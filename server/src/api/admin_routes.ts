@@ -8,6 +8,7 @@ import {
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
+  mergePerceptionConfig,
   mergeRadarConfig,
   mergeRecallConfig,
   saveConfig,
@@ -20,10 +21,12 @@ import {
   type MemoryMcpConfig,
   type ModelMetadataOverride,
   type NotificationsConfig,
+  type PerceptionConfig,
   type PsyberConfig,
   type RadarConfig,
   type RecallConfig,
 } from "../core/config.ts";
+import { PerceptionError, type PerceptionLedgerScope } from "../perception/types.ts";
 import { loadCredentials, saveCredentials, type StoredCredentials } from "../core/credentials.ts";
 import { MAX_MEDIA_UPLOAD_BYTES, MediaStore } from "../core/media.ts";
 import {
@@ -183,6 +186,7 @@ function sanitizeSettings(
     mcpServers,
     memoryMcp,
     cinema: mergeCinemaConfig(cfg.cinema),
+    perception: mergePerceptionConfig(cfg.perception),
     tools: deps.toolRegistry?.listAllTools() ?? [],
     disabledTools: cfg.disabledTools ?? [],
     system: {
@@ -241,6 +245,95 @@ function validateMemoryMcpPatch(patch: Partial<MemoryMcpConfig>): string | null 
   }
   if ((patch as Record<string, unknown>).tokens !== undefined) {
     return "memoryMcp.tokens 不可通过 /settings 直接覆盖，请使用 /api/v1/memory-mcp/tokens 管理令牌";
+  }
+  return null;
+}
+
+function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | null {
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+    return "perception.enabled 须为布尔值";
+  }
+  if (patch.logEnabled !== undefined && typeof patch.logEnabled !== "boolean") {
+    return "perception.logEnabled 须为布尔值";
+  }
+  if (patch.desk !== undefined) {
+    if (!patch.desk || typeof patch.desk !== "object" || Array.isArray(patch.desk)) {
+      return "perception.desk 必须为对象";
+    }
+    if (patch.desk.enabled !== undefined && typeof patch.desk.enabled !== "boolean") {
+      return "perception.desk.enabled 须为布尔值";
+    }
+    if (
+      patch.desk.pollIntervalSec !== undefined &&
+      !isNumInRange(patch.desk.pollIntervalSec, 15, 600)
+    ) {
+      return "perception.desk.pollIntervalSec 须在 15..600 秒之间";
+    }
+    if (
+      patch.desk.idleThresholdMin !== undefined &&
+      !isNumInRange(patch.desk.idleThresholdMin, 1, 60)
+    ) {
+      return "perception.desk.idleThresholdMin 须在 1..60 分钟之间";
+    }
+    if (
+      patch.desk.streakGraceMin !== undefined &&
+      !isNumInRange(patch.desk.streakGraceMin, 1, 60)
+    ) {
+      return "perception.desk.streakGraceMin 须在 1..60 分钟之间";
+    }
+  }
+  if (patch.place !== undefined) {
+    if (!patch.place || typeof patch.place !== "object" || Array.isArray(patch.place)) {
+      return "perception.place 必须为对象";
+    }
+    if (patch.place.enabled !== undefined && typeof patch.place.enabled !== "boolean") {
+      return "perception.place.enabled 须为布尔值";
+    }
+  }
+  if (patch.phone !== undefined) {
+    if (!patch.phone || typeof patch.phone !== "object" || Array.isArray(patch.phone)) {
+      return "perception.phone 必须为对象";
+    }
+    if (patch.phone.enabled !== undefined && typeof patch.phone.enabled !== "boolean") {
+      return "perception.phone.enabled 须为布尔值";
+    }
+  }
+  if (patch.weather !== undefined) {
+    if (!patch.weather || typeof patch.weather !== "object" || Array.isArray(patch.weather)) {
+      return "perception.weather 必须为对象";
+    }
+    if (patch.weather.enabled !== undefined && typeof patch.weather.enabled !== "boolean") {
+      return "perception.weather.enabled 须为布尔值";
+    }
+    if (patch.weather.city !== undefined && typeof patch.weather.city !== "string") {
+      return "perception.weather.city 须为字符串";
+    }
+    if (
+      patch.weather.latitude !== undefined &&
+      patch.weather.latitude !== null &&
+      !isNumInRange(patch.weather.latitude, -90, 90)
+    ) {
+      return "perception.weather.latitude 须在 -90..90 之间";
+    }
+    if (
+      patch.weather.longitude !== undefined &&
+      patch.weather.longitude !== null &&
+      !isNumInRange(patch.weather.longitude, -180, 180)
+    ) {
+      return "perception.weather.longitude 须在 -180..180 之间";
+    }
+    if (
+      patch.weather.pollIntervalMin !== undefined &&
+      !isNumInRange(patch.weather.pollIntervalMin, 15, 360)
+    ) {
+      return "perception.weather.pollIntervalMin 须在 15..360 分钟之间";
+    }
+    if (
+      patch.weather.tempSwingThresholdC !== undefined &&
+      !isNumInRange(patch.weather.tempSwingThresholdC, 3, 15)
+    ) {
+      return "perception.weather.tempSwingThresholdC 须在 3..15 ℃之间";
+    }
   }
   return null;
 }
@@ -863,6 +956,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       credentials?: Record<string, { apiKey?: string }>;
       bash?: Partial<BashToolConfig>;
       cinema?: Partial<CinemaConfig>;
+      perception?: Partial<PerceptionConfig>;
       mcpServers?: McpServerConfig[];
       mcpSecrets?: Record<string, string>;
       memoryMcp?: Partial<MemoryMcpConfig>;
@@ -963,6 +1057,13 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "memoryMcp 配置必须为对象" } }, 400);
       }
       const err = validateMemoryMcpPatch(body.memoryMcp);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.perception !== undefined) {
+      if (!body.perception || typeof body.perception !== "object" || Array.isArray(body.perception)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "perception 配置必须为对象" } }, 400);
+      }
+      const err = validatePerceptionPatch(body.perception);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
 
@@ -1089,6 +1190,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.cinema && typeof body.cinema === "object" && !Array.isArray(body.cinema)) {
       cfg.cinema = mergeCinemaConfig(cfg.cinema, body.cinema);
+    }
+    if (body.perception && typeof body.perception === "object" && !Array.isArray(body.perception)) {
+      cfg.perception = mergePerceptionConfig(cfg.perception, body.perception);
     }
     if (Array.isArray(body.disabledTools)) {
       const sanitizedDisabled = body.disabledTools
@@ -1457,5 +1561,85 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       await saveConfig(deps.dataDir, cfg);
     }
     return c.json({ ok: true, revokedId: id });
+  });
+
+  // Ring 2 伴生余光感知上报（iPhone 快捷指令 / 桌面端）与透明感知账本
+  app.post("/api/v1/perception/report", async (c) => {
+    if (!deps.perception) {
+      return c.json({ error: { code: "PERCEPTION_UNAVAILABLE", message: "感知服务未就绪" } }, 503);
+    }
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await c.req.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体必须为 JSON 对象" } }, 400);
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+
+    try {
+      const res = await deps.perception.ingestReport(body);
+      return c.json({
+        ok: true,
+        recorded: res.recorded,
+        changed: res.changed,
+        events: res.events.map((e) => ({
+          id: e.id,
+          domain: e.domain,
+          eventType: e.eventType,
+          summary: e.summary,
+          at: e.at,
+        })),
+      });
+    } catch (err) {
+      if (err instanceof PerceptionError) {
+        return c.json(
+          { error: { code: err.code, message: err.message } },
+          err.status as 400 | 403,
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/perception/ledger", (c) => {
+    if (!deps.perception) {
+      return c.json({ error: { code: "PERCEPTION_UNAVAILABLE", message: "感知服务未就绪" } }, 503);
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    const scheduleView = deps.getResidentScheduleView?.();
+    const triggerCount = scheduleView?.schedule?.triggers.length ?? 0;
+    return c.json(deps.perception.getLedger({ limit, triggerCount }));
+  });
+
+  app.delete("/api/v1/perception/ledger/:scope", async (c) => {
+    if (!deps.perception) {
+      return c.json({ error: { code: "PERCEPTION_UNAVAILABLE", message: "感知服务未就绪" } }, 503);
+    }
+    const rawScope = c.req.param("scope").trim().toLowerCase();
+    const validScopes = new Set<PerceptionLedgerScope>([
+      "desk",
+      "place",
+      "phone",
+      "weather",
+      "mobile",
+      "all",
+    ]);
+    if (!validScopes.has(rawScope as PerceptionLedgerScope)) {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_SCOPE",
+            message: `不支持的擦除域「${rawScope}」，可选：desk / place / phone / weather / mobile / all`,
+          },
+        },
+        400,
+      );
+    }
+    const res = await deps.perception.clearLedger(rawScope as PerceptionLedgerScope);
+    return c.json({ ok: true, scope: rawScope, deletedCount: res.deletedCount });
   });
 }

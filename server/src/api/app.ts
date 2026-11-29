@@ -23,6 +23,7 @@ import { getTurnRecallTraces, saveRecallFeedback } from "../memory/recall.ts";
 import type { MemoryTools } from "../memory/tools.ts";
 import type { ResidentScheduleView } from "../mood/schedule.ts";
 import type { NotificationHub } from "../notifications/hub.ts";
+import type { PerceptionHub } from "../perception/hub.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { registerAdminRoutes } from "./admin_routes.ts";
@@ -182,6 +183,7 @@ export interface AppDeps {
   media?: MediaStore;
   mcp?: McpManager;
   cinema?: CinemaActivityPlugin;
+  perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
   notifications?: NotificationHub;

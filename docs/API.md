@@ -94,8 +94,9 @@
 | `GET /api/v1/usage/stats` | Ring 1.5 | 设置页消耗统计（今日/累计/按日/按模型 Token 消耗、估算费用与 Prompt Cache 命中率；绝不常驻主聊天面） |
 | `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | Ring 1.5 | 读取或更新用户侧双人状态签（手动心绪短句 + 勿扰开关，勿扰态抑制非紧急 `wake`） |
 | `POST /api/v1/avatars/:who` | Ring 1.5 | 上传用户或Psyber头像（`:who` 为 `user` 或 `resident`，SHA-256 落盘 `media/`） |
-| `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（列出Psyber此刻可见的全部感知快照、看屏次数/理由、健康申请历史与双方留意程度） |
-| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（`screen` / `mobile` / `health` / `all`；擦除权永久归用户） |
+| `POST /api/v1/perception/report` | Ring 2 | 外部设备/快捷指令上报语义感知（`sensor: "place" \| "phone" \| "desk"`，严格校验 `perception` 采集上限开关，严禁传原始 GPS 坐标，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
+| `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
+| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（`desk` / `place` / `phone` / `weather` / `mobile` / `all`；擦除权永久归用户） |
 
 ---
 

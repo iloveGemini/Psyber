@@ -1,0 +1,774 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, test } from "bun:test";
+import { hashBearerToken } from "../src/api/app.ts";
+import { VirtualClock } from "../src/core/clock.ts";
+import { saveConfig } from "../src/core/config.ts";
+import { bootPsyberRuntime } from "../src/index.ts";
+import {
+  evaluateMatchingTriggers,
+  parseResidentSchedule,
+  triggerFiredKey,
+  type ResidentScheduleRecord,
+} from "../src/mood/schedule.ts";
+import type { NotificationPayload } from "../src/notifications/hub.ts";
+import {
+  classifyDeskApp,
+  isPsyberSelfApp,
+  parseMacFrontAppName,
+  parseMacIdleSeconds,
+  parseMacScreenLocked,
+} from "../src/perception/desk_mac.ts";
+import type { DeskSample, WeatherSnapshot } from "../src/perception/types.ts";
+import { detectWeatherChanges } from "../src/perception/weather.ts";
+import { MockChatModel } from "./mocks/chat_model.ts";
+
+describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers）", () => {
+  test("macOS 桌面解析器、应用分类与天气剧变边沿检测", () => {
+    expect(parseMacIdleSeconds(`  | | "HIDIdleTime" = 42350000000\n`)).toBe(42);
+    expect(parseMacScreenLocked(`"CGSSessionScreenIsLocked" = Yes`)).toBe(true);
+    expect(parseMacScreenLocked(`"CGSSessionScreenIsLocked" = No`, "Cursor")).toBe(false);
+    expect(parseMacScreenLocked(``, "loginwindow")).toBe(true);
+    expect(parseMacFrontAppName(`"LSDisplayName"="Cursor"\n`)).toBe("Cursor");
+
+    expect(classifyDeskApp("Cursor")).toBe("coding");
+    expect(classifyDeskApp("Zoom.us")).toBe("meeting");
+    expect(classifyDeskApp("Safari")).toBe("browser");
+    expect(classifyDeskApp("Obsidian")).toBe("writing");
+    expect(classifyDeskApp("Psyber")).toBe("chat");
+    expect(isPsyberSelfApp("Psyber")).toBe(true);
+    expect(isPsyberSelfApp("Cursor")).toBe(false);
+
+    const baseWeather: WeatherSnapshot = {
+      locationLabel: "上海",
+      temperatureC: 22,
+      apparentTempC: 22,
+      weatherCode: 0,
+      conditionLabel: "晴",
+      conditionGroup: "clear",
+      windSpeedKmh: 12,
+      precipitationMm: 0,
+      tempDelta24hC: 0,
+      lastChanges: [],
+      updatedAt: 1000,
+    };
+    const steadyWeather: WeatherSnapshot = { ...baseWeather, temperatureC: 23, updatedAt: 2000 };
+    expect(detectWeatherChanges(baseWeather, steadyWeather, 6)).toEqual([]);
+
+    const rainyDrop: WeatherSnapshot = {
+      ...baseWeather,
+      temperatureC: 14,
+      weatherCode: 63,
+      conditionLabel: "雨",
+      conditionGroup: "rain",
+      tempDelta24hC: -8,
+      updatedAt: 3000,
+    };
+    expect(detectWeatherChanges(baseWeather, rainyDrop, 6)).toEqual(["rain", "temp_drop"]);
+  });
+
+  test("schedule.triggers 严格校验与纯确定性匹配（冷却、时段、once、fromBusyMin、主类别）", () => {
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 10, 29, 11, 0, 0), tz); // 19:00
+
+    // 非法输入均拒绝
+    expect(() =>
+      parseResidentSchedule(
+        { triggers: [{ on: "desk.active_streak", note: "缺 minMinutes" }] },
+        clock.now(),
+        tz,
+      ),
+    ).toThrow();
+    expect(() =>
+      parseResidentSchedule(
+        { triggers: [{ on: "place.entered", cooldownMin: 10, note: "冷却太短" }] },
+        clock.now(),
+        tz,
+      ),
+    ).toThrow();
+    expect(() =>
+      parseResidentSchedule(
+        { triggers: [{ on: "invalid.event", note: "不支持的事件" }] },
+        clock.now(),
+        tz,
+      ),
+    ).toThrow();
+
+    const sched = parseResidentSchedule(
+      {
+        triggers: [
+          {
+            id: "home-once",
+            on: "place.entered",
+            match: { value: "home" },
+            between: { from: "18:00", to: "23:30" },
+            once: true,
+            note: "今晚到家叫醒我",
+          },
+          {
+            id: "code-3h",
+            on: "desk.active_streak",
+            match: { minMinutes: 180, category: "coding" },
+            cooldownMin: 240,
+            note: "连续写代码满 3 小时",
+          },
+          {
+            id: "lock-after-busy",
+            on: "desk.locked",
+            match: { fromBusyMin: 45 },
+            cooldownMin: 120,
+            note: "忙完一阵刚锁屏",
+          },
+          {
+            id: "rain-alert",
+            on: "weather.changed",
+            match: { weatherKinds: ["rain", "storm", "temp_drop"] },
+            cooldownMin: 360,
+            note: "外面变天了",
+          },
+        ],
+      },
+      clock.now(),
+      tz,
+    );
+    const record: ResidentScheduleRecord = { schedule: sched, why: "自己定的条件", updatedAt: clock.now() };
+
+    // 1) 到家命中
+    const homeHit = evaluateMatchingTriggers({
+      record,
+      firedKeys: {},
+      signal: { eventType: "place.entered", summary: "到达「在家」", value: "home", at: clock.now() },
+      nowMs: clock.now(),
+      timeZone: tz,
+    });
+    expect(homeHit[0]!.matched).toBe(true);
+
+    // once 触发过一次后不再匹配
+    const homeAgain = evaluateMatchingTriggers({
+      record,
+      firedKeys: { [triggerFiredKey("home-once")]: clock.now() },
+      signal: { eventType: "place.entered", summary: "到达「在家」", value: "home", at: clock.now() + 7_200_000 },
+      nowMs: clock.now() + 7_200_000,
+      timeZone: tz,
+    });
+    expect(homeAgain[0]!.matched).toBe(false);
+    expect(homeAgain[0]!.skipReason).toBe("once_already_fired");
+
+    // 2) 连续写代码中途切浏览器查文档，只要 dominantCategory === "coding" 仍正常命中
+    const streakHit = evaluateMatchingTriggers({
+      record,
+      firedKeys: {},
+      signal: {
+        eventType: "desk.active_streak",
+        summary: "连续使用电脑约 3 小时（主要为开发）",
+        minutes: 185,
+        category: "browser",
+        dominantCategory: "coding",
+        at: clock.now(),
+      },
+      nowMs: clock.now(),
+      timeZone: tz,
+    });
+    expect(streakHit[0]!.matched).toBe(true);
+
+    // 3) 锁屏前只忙了 10 分钟，不满足 fromBusyMin=45
+    const shortLock = evaluateMatchingTriggers({
+      record,
+      firedKeys: {},
+      signal: { eventType: "desk.locked", summary: "电脑刚锁屏", fromBusyMin: 10, at: clock.now() },
+      nowMs: clock.now(),
+      timeZone: tz,
+    });
+    expect(shortLock[0]!.matched).toBe(false);
+    expect(shortLock[0]!.skipReason).toBe("from_busy_not_met");
+
+    // 4) 天气变天命中
+    const weatherHit = evaluateMatchingTriggers({
+      record,
+      firedKeys: {},
+      signal: {
+        eventType: "weather.changed",
+        summary: "上海开始下雨",
+        weatherKinds: ["rain"],
+        at: clock.now(),
+      },
+      nowMs: clock.now(),
+      timeZone: tz,
+    });
+    expect(weatherHit[0]!.matched).toBe(true);
+  });
+
+  test("Runtime 端到端：默认关闭与 GPS 拦截、快捷指令上报触发自主策略、桌面连续活跃/锁屏、天气剧变、Dynamic Tail、JSONL 日志与账本擦除", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-perception-e2e-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 10, 29, 7, 0, 0), tz); // 2026-11-29 15:00
+    const mockModel = new MockChatModel();
+    const sentNotifs: NotificationPayload[] = [];
+    let currentDeskSample: DeskSample = {
+      idleSec: 5,
+      locked: false,
+      appName: "Cursor",
+      source: "local_mac",
+    };
+    let weatherStep = 0;
+
+    const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("geocoding-api.open-meteo.com")) {
+        return new Response(
+          JSON.stringify({ results: [{ name: "上海", latitude: 31.23, longitude: 121.47 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("api.open-meteo.com")) {
+        const times: string[] = [];
+        const temps: number[] = [];
+        for (let i = 0; i < 30; i++) {
+          const hh = String(i % 24).padStart(2, "0");
+          const day = i < 24 ? "2026-11-28" : "2026-11-29";
+          times.push(`${day}T${hh}:00`);
+          temps.push(i < 24 ? 22 : weatherStep === 0 ? 22 : 14);
+        }
+        const payload =
+          weatherStep === 0
+            ? {
+                current: {
+                  time: "2026-11-29T05:00",
+                  temperature_2m: 22,
+                  apparent_temperature: 22,
+                  weather_code: 0,
+                  wind_speed_10m: 10,
+                  precipitation: 0,
+                },
+                hourly: { time: times, temperature_2m: temps },
+              }
+            : {
+                current: {
+                  time: "2026-11-29T05:00",
+                  temperature_2m: 14,
+                  apparent_temperature: 12,
+                  weather_code: 63,
+                  wind_speed_10m: 24,
+                  precipitation: 3.2,
+                },
+                hourly: { time: times, temperature_2m: temps },
+              };
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => currentDeskSample,
+      fetchImpl: fakeFetch,
+      desktopSender: async (payload) => {
+        sentNotifs.push(payload);
+      },
+    });
+
+    try {
+      const token = "psyber-perception-e2e-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-perc-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Test iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      // 1) 默认关闭：上报返回 403 PERCEPTION_DISABLED（严守 NG-6 零静默采集）
+      const disabledRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      expect(disabledRes.status).toBe(403);
+
+      // 2) 通过 PATCH /api/v1/settings 开启全部 4 路感知
+      const patchRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          circadian: { dailyWakeBudget: 4, proactiveEnabled: true },
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+            place: { enabled: true },
+            phone: { enabled: true },
+            weather: { enabled: true, city: "Shanghai", pollIntervalMin: 45, tempSwingThresholdC: 6 },
+            logEnabled: true,
+          },
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchJson = (await patchRes.json()) as { settings: { perception: { enabled: boolean } } };
+      expect(patchJson.settings.perception.enabled).toBe(true);
+
+      // 3) 上报携带原始 GPS 经纬度被硬拦截（400 GPS_NOT_ALLOWED）
+      const gpsRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home", lat: 31.23, lon: 121.47 }),
+      });
+      expect(gpsRes.status).toBe(400);
+      const gpsJson = (await gpsRes.json()) as { error: { code: string } };
+      expect(gpsJson.error.code).toBe("GPS_NOT_ALLOWED");
+
+      // 4) 零管家预设：在 Psyber 自己写进 schedule.triggers 之前，上报“到家”绝不会擅自唤醒
+      const preTriggerHome = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "work" }),
+      });
+      expect(preTriggerHome.status).toBe(200);
+      await runtime.waitForIdle();
+      expect(mockModel.requests.length).toBe(0);
+
+      const queueText = (text: string) =>
+        mockModel.queueStream(() => [{ type: "text_delta", delta: text }]);
+
+      // 5) Psyber 自己通过 schedule 工具查看已开启感知源，并写下自己的条件触发策略
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-sched-1",
+          name: "call_tool",
+          args: {
+            name: "schedule",
+            arguments: {
+              schedule: {
+                triggers: [
+                  {
+                    id: "home-tonight",
+                    on: "place.entered",
+                    match: { value: "home" },
+                    between: { from: "15:00", to: "23:30" },
+                    once: true,
+                    note: "到家了叫醒我打个招呼",
+                  },
+                  {
+                    id: "coding-3h",
+                    on: "desk.active_streak",
+                    match: { minMinutes: 180, category: "coding" },
+                    cooldownMin: 240,
+                    note: "连续写代码满 3 小时了",
+                  },
+                  {
+                    id: "lock-after-work",
+                    on: "desk.locked",
+                    match: { fromBusyMin: 45 },
+                    cooldownMin: 180,
+                    note: "忙完一阵刚锁屏",
+                  },
+                  {
+                    id: "rain-change",
+                    on: "weather.changed",
+                    match: { weatherKinds: ["rain", "temp_drop"] },
+                    cooldownMin: 360,
+                    note: "突然下雨降温了",
+                  },
+                ],
+              },
+              why: "按自己的节奏盯这四个时刻",
+            },
+          },
+        },
+      ]);
+      queueText("好，我记着自己的节奏了。");
+
+      const chatRes = await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "今天在公司赶代码", clientMessageId: "c-perc-1" }),
+      });
+      expect(chatRes.status).toBe(202);
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 验证 Dynamic Tail 注入了 <perception> 位置：公司
+      const firstPromptUserMsg = mockModel.requests[0]?.messages.at(-1)?.content;
+      const firstPromptText = typeof firstPromptUserMsg === "string" ? firstPromptUserMsg : "";
+      expect(firstPromptText).toContain("<perception>");
+      expect(firstPromptText).toContain("位置：公司");
+
+      // 6) 活跃对话期内（刚聊完 5 分钟）到家 → 受 30m 活跃窗口保护不额外触发唤醒，且不消耗 once
+      clock.advance(5 * 60_000); // 15:05
+      const activeChatHome = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      expect(activeChatHome.status).toBe(200);
+      await runtime.waitForIdle();
+      const callsBeforeOffline = mockModel.requests.length;
+
+      // 离开家并推进 40 分钟（走出活跃对话窗）→ 再次到家命中 once 触发器！
+      clock.advance(35 * 60_000); // 15:40
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "out" }),
+      });
+      clock.advance(10 * 60_000); // 15:50
+      queueText("刚看你到家了，今天累不累？");
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      await runtime.waitForIdle();
+      expect(mockModel.requests.length).toBe(callsBeforeOffline + 1);
+      expect(sentNotifs.length).toBe(1);
+      const wakeCallText = String(mockModel.requests.at(-1)?.messages.at(-1)?.content ?? "");
+      expect(wakeCallText).toContain("感知条件触发（到达「在家」）");
+      expect(wakeCallText).toContain("到家了叫醒我打个招呼");
+
+      // 验证 once 触发器已从现行只读视图中移除，且今日唤醒额度消耗 1/4
+      const settingsAfterHome = (await (
+        await runtime.app.request("/api/v1/settings", { headers })
+      ).json()) as {
+        residentSchedule: {
+          budget: { used: number; limit: number };
+          schedule: { triggers: Array<{ id: string }> };
+        };
+      };
+      expect(settingsAfterHome.residentSchedule.budget.used).toBe(1);
+      expect(settingsAfterHome.residentSchedule.schedule.triggers.some((t) => t.id === "home-tonight")).toBe(false);
+
+      // 7) 连续写代码满 3 小时（按 8 分钟步进连续采样，中途短切浏览器查文档）→ 触发 coding-3h
+      currentDeskSample = { idleSec: 5, locked: false, appName: "Cursor", source: "local_mac" };
+      await runtime.perception.pollDesk();
+      for (let step = 1; step <= 23; step++) {
+        clock.advance(8 * 60_000); // 23 * 8 = 184 分钟
+        currentDeskSample =
+          step === 10
+            ? { idleSec: 10, locked: false, appName: "Safari", source: "local_mac" }
+            : { idleSec: 5, locked: false, appName: "Cursor", source: "local_mac" };
+        if (step === 23) {
+          queueText("连着写三小时代码了，起来伸个懒腰吧。");
+        }
+        await runtime.perception.pollDesk();
+      }
+      await runtime.waitForIdle();
+      expect(sentNotifs.length).toBe(2);
+
+      // 重置连续未回计数器（模拟用户回了一句，之后继续连续工作 40 分钟再锁屏）
+      queueText("收到，去倒杯水。");
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "马上歇会儿", clientMessageId: "c-perc-2" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+      for (let i = 0; i < 5; i++) {
+        clock.advance(8 * 60_000); // 连续工作 40 分钟（走出 30m 活跃对话窗）
+        currentDeskSample = { idleSec: 5, locked: false, appName: "Cursor", source: "local_mac" };
+        await runtime.perception.pollDesk();
+      }
+      clock.advance(1 * 60_000);
+
+      // 8) 忙完锁屏 + 用户勿扰护栏：开启勿扰时锁屏被拦且不耗额度
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+      currentDeskSample = { idleSec: 30, locked: true, appName: null, source: "local_mac" };
+      const callsBeforeLockedDnd = mockModel.requests.length;
+      await runtime.perception.pollDesk();
+      await runtime.waitForIdle();
+      expect(mockModel.requests.length).toBe(callsBeforeLockedDnd);
+
+      // 关闭勿扰并模拟天气从晴转雨+降温 8°C → 命中 rain-change 触发器！
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      weatherStep = 0;
+      await runtime.perception.pollWeather(); // 首次基线晴 22°C，不触发 changed
+      clock.advance(45 * 60_000); // 20:17
+      weatherStep = 1;
+      queueText("外面刚下起雨还降温了，出门记得带伞。");
+      await runtime.perception.pollWeather();
+      await runtime.waitForIdle();
+      expect(sentNotifs.length).toBe(3);
+
+      // 9) 检查 JSONL 调试日志已落盘（含 signal / trigger_blocked / trigger_woke）
+      const logPath = path.join(dataDir, "logs", "perception.jsonl");
+      const logContent = await fs.readFile(logPath, "utf8");
+      expect(logContent).toContain(`"kind":"signal"`);
+      expect(logContent).toContain(`"kind":"trigger_blocked"`);
+      expect(logContent).toContain(`"blockReason":"user_undisturbed"`);
+      expect(logContent).toContain(`"kind":"trigger_woke"`);
+
+      // 10) 检查透明感知账本与按域一键擦除
+      const ledgerBefore = (await (
+        await runtime.app.request("/api/v1/perception/ledger", { headers })
+      ).json()) as {
+        enabled: boolean;
+        counts: { desk: number; place: number; phone: number; weather: number };
+        recentEvents: unknown[];
+      };
+      expect(ledgerBefore.enabled).toBe(true);
+      expect(ledgerBefore.counts.place).toBeGreaterThan(0);
+      expect(ledgerBefore.counts.weather).toBeGreaterThan(0);
+
+      // 仅擦除 mobile（place + phone），weather 保留
+      const delMobile = await runtime.app.request("/api/v1/perception/ledger/mobile", {
+        method: "DELETE",
+        headers,
+      });
+      expect(delMobile.status).toBe(200);
+      const ledgerMid = (await (
+        await runtime.app.request("/api/v1/perception/ledger", { headers })
+      ).json()) as {
+        snapshot: { place: unknown; weather: unknown };
+        counts: { place: number; weather: number };
+      };
+      expect(ledgerMid.counts.place).toBe(0);
+      expect(ledgerMid.snapshot.place).toBeNull();
+      expect(ledgerMid.counts.weather).toBeGreaterThan(0);
+      expect(ledgerMid.snapshot.weather).not.toBeNull();
+
+      // 擦除 all → 账本与日志彻底清空
+      const delAll = await runtime.app.request("/api/v1/perception/ledger/all", {
+        method: "DELETE",
+        headers,
+      });
+      expect(delAll.status).toBe(200);
+      const ledgerAfter = (await (
+        await runtime.app.request("/api/v1/perception/ledger", { headers })
+      ).json()) as {
+        counts: { desk: number; place: number; phone: number; weather: number };
+        recentEvents: unknown[];
+      };
+      expect(ledgerAfter.counts).toEqual({ desk: 0, place: 0, phone: 0, weather: 0 });
+      expect(ledgerAfter.recentEvents).toEqual([]);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：合盖休眠防虚高、desk.idle 长空闲命中、关门拦截、精确 lastBusyMin、place/phone 过期与换城不误报", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-perception-reg-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 10, 29, 2, 0, 0), tz); // 2026-11-29 10:00
+    const mockModel = new MockChatModel();
+    const sentNotifs: NotificationPayload[] = [];
+    let currentDeskSample: DeskSample = {
+      idleSec: 5,
+      locked: false,
+      appName: "Cursor",
+      source: "local_mac",
+    };
+
+    const fakeFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("geocoding-api.open-meteo.com")) {
+        const isBeijing = url.includes("Beijing");
+        return new Response(
+          JSON.stringify({
+            results: [
+              isBeijing
+                ? { name: "北京", latitude: 39.9, longitude: 116.4 }
+                : { name: "上海", latitude: 31.23, longitude: 121.47 },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("api.open-meteo.com")) {
+        const isBeijing = url.includes("latitude=39.9");
+        return new Response(
+          JSON.stringify({
+            current: {
+              time: "2026-11-29T10:00",
+              temperature_2m: isBeijing ? 2 : 22,
+              apparent_temperature: isBeijing ? -1 : 22,
+              weather_code: isBeijing ? 63 : 0, // 北京下雨、上海晴
+              wind_speed_10m: 12,
+              precipitation: isBeijing ? 2 : 0,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => currentDeskSample,
+      fetchImpl: fakeFetch,
+      desktopSender: async (payload) => {
+        sentNotifs.push(payload);
+      },
+    });
+
+    try {
+      const token = "psyber-perception-reg-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-reg-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Reg Client",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          circadian: { dailyWakeBudget: 5, proactiveEnabled: true },
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+            place: { enabled: true },
+            phone: { enabled: true },
+            weather: { enabled: true, city: "Shanghai", pollIntervalMin: 45, tempSwingThresholdC: 6 },
+            logEnabled: true,
+          },
+        }),
+      });
+
+      // #1 & #7b：合盖休眠 8 小时后恢复 active 必须重置 streak，不能算出 480m；且 5 分钟连续活跃即可发信号
+      await runtime.perception.pollDesk(); // 10:00 开始活跃
+      clock.advance(5 * 60_000); // 10:05
+      const sigs5m = await runtime.perception.pollDesk();
+      expect(sigs5m.some((s) => s.eventType === "desk.active_streak" && s.minutes === 5)).toBe(true);
+
+      // 模拟合盖休眠 8 小时（无中间采样）
+      clock.advance(8 * 3600_000); // 18:05
+      const afterSleepSigs = await runtime.perception.pollDesk();
+      expect(afterSleepSigs).toEqual([]);
+      expect(runtime.perception.getSnapshot().desk?.activeStreakMin).toBe(0);
+
+      // #5：活跃 20 分钟后转 idle（已空闲 6 分钟），lastBusyMin 应扣除 6 分钟空闲，绝不算 26 分钟
+      for (let i = 0; i < 4; i++) {
+        clock.advance(5 * 60_000);
+        await runtime.perception.pollDesk();
+      }
+      // 此时已连续活跃 20 分钟；6 分钟后采样发现 idleSec=360 (6m)
+      clock.advance(6 * 60_000);
+      currentDeskSample = { idleSec: 360, locked: false, appName: "Cursor", source: "local_mac" };
+      const idleEdge = await runtime.perception.pollDesk();
+      expect(idleEdge[0]?.eventType).toBe("desk.idle");
+      expect(idleEdge[0]?.fromBusyMin).toBe(20);
+      expect(runtime.perception.getSnapshot().desk?.lastBusyMin).toBe(20);
+
+      // #2：设置 desk.idle(minMinutes=20) 触发器，继续空闲到 20m 时通过 ephemeral 信号命中唤醒（且账本不重复刷）
+      const schedStore = runtime.events;
+      schedStore.setCursor(
+        "schedule:resident",
+        JSON.stringify({
+          schedule: {
+            daily: [],
+            alarms: [],
+            dnd: [],
+            triggers: [
+              {
+                id: "idle-20m",
+                on: "desk.idle",
+                match: { minMinutes: 20 },
+                cooldownMin: 180,
+                note: "空闲满 20 分钟了",
+              },
+              {
+                id: "home-door-check",
+                on: "place.entered",
+                match: { value: "home" },
+                cooldownMin: 60,
+                note: "到家测试关门护栏",
+              },
+            ],
+          },
+          why: "回归测试",
+          updatedAt: clock.now(),
+        }),
+      );
+
+      const deskLedgerBefore = runtime.perception.getLedger().counts.desk;
+      clock.advance(14 * 60_000); // 累计空闲 20 分钟
+      currentDeskSample = { idleSec: 20 * 60, locked: false, appName: "Cursor", source: "local_mac" };
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "歇了二十分钟啦。" }]);
+      await runtime.perception.pollDesk();
+      await runtime.waitForIdle();
+      expect(sentNotifs.length).toBe(1);
+      // ephemeral 空闲信号不重复写入 perception_events 账本
+      expect(runtime.perception.getLedger().counts.desk).toBe(deskLedgerBefore);
+
+      // #3：关门态（door.state === "closed"）下感知触发器必须被拦截，绝不唤醒
+      runtime.config.door = { state: "closed", note: "独处中", updatedAt: clock.now() };
+      const callsBeforeClosed = mockModel.requests.length;
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      await runtime.waitForIdle();
+      expect(mockModel.requests.length).toBe(callsBeforeClosed);
+      const regLog = await fs.readFile(path.join(dataDir, "logs", "perception.jsonl"), "utf8");
+      expect(regLog).toContain(`"blockReason":"door_closed"`);
+      runtime.config.door = { state: "open", note: null, updatedAt: clock.now() };
+
+      // #7a：切换天气城市（上海晴 -> 北京雨）不误报 weather.changed
+      const shSigs = await runtime.perception.pollWeather();
+      expect(shSigs).toEqual([]);
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ perception: { weather: { city: "Beijing" } } }),
+      });
+      const bjSigs = await runtime.perception.pollWeather();
+      expect(bjSigs).toEqual([]);
+      expect(runtime.perception.getSnapshot().weather?.locationLabel).toBe("北京");
+
+      // #6：place 跨日显示 MM-DD HH:mm起，phone 超 18h 过期不注入，place 超 48h 过期不注入
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "phone", value: "driving" }),
+      });
+      // 推进 20 小时（跨到次日，phone > 18h 过期，place < 48h 仍有效且带日期）
+      clock.advance(20 * 3600_000);
+      const line20h = runtime.perception.renderContextLine({ activeChatRecent: false });
+      expect(line20h).not.toBeNull();
+      expect(line20h!).toContain("位置：在家（11-29 ");
+      expect(line20h!).not.toContain("驾驶专注");
+
+      // 再推进 30 小时（place 累计 50h > 48h，亦过期不再注入）
+      clock.advance(30 * 3600_000);
+      const line50h = runtime.perception.renderContextLine({ activeChatRecent: false });
+      expect(line50h).toBeNull();
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});

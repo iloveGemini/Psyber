@@ -1,10 +1,14 @@
 import type { Clock } from "../core/clock.ts";
 import { localDateTime } from "../core/clock.ts";
-import { mergeCircadianConfig, type PsyberConfig } from "../core/config.ts";
+import { mergeCircadianConfig, mergePerceptionConfig, type PsyberConfig } from "../core/config.ts";
 import {
+  RESIDENT_TRIGGER_EVENTS,
   ScheduleError,
+  TRIGGER_DESK_CATEGORIES,
+  TRIGGER_WEATHER_KINDS,
   parseResidentSchedule,
   type ResidentScheduleStore,
+  type ResidentTriggerRule,
 } from "../mood/schedule.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 
@@ -15,9 +19,28 @@ export interface RegisterScheduleToolDeps {
   onScheduleUpdated: () => void;
 }
 
+function formatTriggerSummary(t: ResidentTriggerRule): string {
+  const parts: string[] = [`[${t.id}]`, t.on];
+  const m = t.match;
+  if (m) {
+    const conds: string[] = [];
+    if (m.value) conds.push(`value=${m.value}`);
+    if (m.minMinutes !== undefined) conds.push(`>=${m.minMinutes}m`);
+    if (m.fromBusyMin !== undefined) conds.push(`忙满${m.fromBusyMin}m`);
+    if (m.category) conds.push(`类=${m.category}`);
+    if (m.weatherKinds?.length) conds.push(`天气=${m.weatherKinds.join("/")}`);
+    if (conds.length) parts.push(`(${conds.join(", ")})`);
+  }
+  if (t.between) parts.push(`${t.between.from}–${t.between.to}`);
+  parts.push(t.once ? "一次性" : `冷却${t.cooldownMin}m`);
+  parts.push(t.note);
+  return parts.join(" ");
+}
+
 function formatScheduleView(deps: RegisterScheduleToolDeps): string {
   const cfg = deps.getConfig();
   const c = mergeCircadianConfig(cfg.circadian);
+  const p = mergePerceptionConfig(cfg.perception);
   const nowMs = deps.clock.now();
   const tz = cfg.timezone;
   const view = deps.scheduleStore.buildReadOnlyView({
@@ -65,10 +88,30 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
           : "没有"
       }`,
     );
+    out.push(
+      `感知条件触发器：${
+        sc.triggers.length
+          ? sc.triggers.map((t) => formatTriggerSummary(t)).join("；")
+          : "没有"
+      }`,
+    );
     if (view.why) {
       out.push(`上次这么排的理由：${view.why}`);
     }
   }
+
+  const enabledPerception: string[] = [];
+  if (p.enabled) {
+    if (p.desk.enabled) enabledPerception.push("desk（桌面忙闲/锁屏）");
+    if (p.place.enabled) enabledPerception.push("place（语义地点）");
+    if (p.phone.enabled) enabledPerception.push("phone（手机专注态）");
+    if (p.weather.enabled) enabledPerception.push("weather（天气剧变）");
+  }
+  out.push(
+    `当前已开启感知源：${
+      enabledPerception.length > 0 ? enabledPerception.join("、") : "未开启（感知条件触发器暂不会收到信号）"
+    }`,
+  );
 
   out.push(
     `下次唤醒：${
@@ -78,7 +121,7 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     }`,
   );
   out.push(
-    `今天主动唤醒额度：${view.budget.used}/${view.budget.limit}（闹钟、定点、闲置心跳在我没醒着时叫醒各花一次；到点时 30 分钟内刚聊过、出勿扰回复消息、睡前整理不花额度）`,
+    `今天主动唤醒额度：${view.budget.used}/${view.budget.limit}（闹钟、定点、感知触发器、闲置心跳在我没醒着时叫醒各花一次；到点时 30 分钟内刚聊过、出勿扰回复消息、睡前整理不花额度）`,
   );
   if (!c.proactiveEnabled) {
     out.push("护栏状态：用户当前暂停了主动唤醒（正常聊天、睡前整理与出勿扰回复不受影响）。");
@@ -95,6 +138,7 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     "- daily：每天定点 [{ at, note? }]，at 用 24 小时制 HH:mm（如 21:30）。",
     "- alarms：一次性闹钟 [{ id?, at, note }]，at 用本地时间（如 2026-11-30 19:00 或 ISO 8601）；保留已有闹钟须原样带回 id。",
     "- dnd：我的定时勿扰 [{ when: { time: { from, to } }, except?: { urgent?: boolean }, note? }]（HH:mm，可跨零点）。不写 except 表示勿扰时段内用户消息照常落盘但不立刻叫醒、出勿扰再醒来看；except: { urgent: true } 表示仅标急时立刻叫醒。",
+    `- triggers：感知条件唤醒 [{ id?, on, match?, between?, cooldownMin?, once?, note }]；on 可选 ${RESIDENT_TRIGGER_EVENTS.join(" / ")}；match 可选 { value, minMinutes, fromBusyMin, category, weatherKinds }；desk.active_streak 必填 match.minMinutes；cooldownMin 默认 180（30..1440）；once: true 表示命中一次后自动失效；保留已有触发器须原样带回 id。`,
   );
 
   return out.join("\n");
@@ -114,7 +158,7 @@ export function registerScheduleTool(
     tier: 3,
     security: "auto",
     description:
-      "查看或重排我的自主作息（每天定点 daily、一次性闹钟 alarms、我的勿扰时段 dnd）。不传 schedule 查看现行作息与今日唤醒额度；传 schedule + why 全量替换。",
+      "查看或重排我的自主作息与感知条件唤醒（每天定点 daily、一次性闹钟 alarms、我的勿扰时段 dnd、感知条件触发器 triggers）。不传 schedule 查看现行作息、已开启感知源与今日唤醒额度；传 schedule + why 全量替换。",
     tags: [
       "schedule",
       "alarm",
@@ -122,6 +166,8 @@ export function registerScheduleTool(
       "reminder",
       "daily",
       "dnd",
+      "trigger",
+      "perception",
       "circadian",
       "作息",
       "闹钟",
@@ -129,6 +175,8 @@ export function registerScheduleTool(
       "提醒",
       "定点",
       "勿扰",
+      "触发器",
+      "感知",
     ],
     parameters: {
       type: "object",
@@ -194,6 +242,66 @@ export function registerScheduleTool(
                   note: { type: "string", description: "勿扰事由备注（可选）" },
                 },
                 required: ["when"],
+              },
+            },
+            triggers: {
+              type: "array",
+              description: "按客观感知边沿或持续状态唤醒自己的条件规则（零预设，完全自主决定）",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string", description: "保留已有触发器时原样带回；新增可省略" },
+                  on: {
+                    type: "string",
+                    enum: [...RESIDENT_TRIGGER_EVENTS],
+                    description: "监听的感知事件类型",
+                  },
+                  match: {
+                    type: "object",
+                    properties: {
+                      value: {
+                        type: "string",
+                        description: "语义值匹配（如 place 的 home/work/out，或 phone 的 work/driving）",
+                      },
+                      minMinutes: {
+                        type: "integer",
+                        description: "持续或空闲最低分钟数（desk.active_streak 必填，如 180）",
+                      },
+                      fromBusyMin: {
+                        type: "integer",
+                        description: "锁屏或空闲前刚结束的连续忙碌最低分钟数（如 45）",
+                      },
+                      category: {
+                        type: "string",
+                        enum: [...TRIGGER_DESK_CATEGORIES],
+                        description: "桌面活动粗分类（coding/meeting/browser/media/chat/writing/other/any）",
+                      },
+                      weatherKinds: {
+                        type: "array",
+                        items: { type: "string", enum: [...TRIGGER_WEATHER_KINDS] },
+                        description: "天气剧变类型列表（如 [\"rain\", \"storm\", \"temp_drop\"]）",
+                      },
+                    },
+                  },
+                  between: {
+                    type: "object",
+                    properties: {
+                      from: { type: "string", description: "生效起始 HH:mm" },
+                      to: { type: "string", description: "生效结束 HH:mm（可跨零点）" },
+                    },
+                    required: ["from", "to"],
+                  },
+                  cooldownMin: {
+                    type: "integer",
+                    description: "最短冷却分钟数（默认 180，范围 30..1440）",
+                  },
+                  once: {
+                    type: "boolean",
+                    description: "true 表示一次性条件唤醒（命中一次后自动失效）",
+                  },
+                  note: { type: "string", description: "命中时提醒自己的事由（必填，最多 240 字）" },
+                },
+                required: ["on", "note"],
               },
             },
           },

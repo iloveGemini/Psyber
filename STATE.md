@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-28（落地 Psyche 风格自主作息 `schedule` 与勿扰边界 `dnd` + 每日唤醒额度护栏；前期已完成双层记忆淡出、观影伴看 `cinema`、外部 MCP 图片透传、P0 源头凭证过滤与 P1 高敏隔离区）。
+> 最后更新：2026-11-29（落地纯后端「伴生余光感知 + Psyber 自主条件触发器 `schedule.triggers` + 透明感知账本 + iPhone 快捷指令指南」；前期已完成自主作息 `schedule`/`dnd`、双层记忆淡出、观影伴看 `cinema`、外部 MCP 图片透传与 P0/P1 隐私护栏）。
 
-## 1. 当前阶段：Ring 1.5 自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层（第一、二阶段）、源头凭证过滤（P0）、高敏隔离区与记忆补齐（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
+## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
 
 ### 已完成
+- **伴生余光感知、自主条件触发器与透明账本（纯后端，`docs/` + `prompts/` + `server/`，2026-11-29）**：
+  - 契约与指南：更新 [docs/API.md](docs/API.md) §2.6、[docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §6.2、`prompts/main.md`（v12），新增 [docs/howto/perception-shortcuts.md](docs/howto/perception-shortcuts.md)（iPhone 快捷指令 1 分钟接入说明）。
+  - 感知采集与账本：`core/config.ts` 新增默认全关 `perception` 采集上限（`desk`/`place`/`phone`/`weather`/`logEnabled`）并建 `logs/`；`core/db.ts` 迁移 v5 新增独立表 `perception_events`；新增独立模块 `server/src/perception/{types,desk_mac,weather,hub}.ts`（macOS 零权限弹窗 `ioreg`+`lsappinfo` 采样与粗分类、Open-Meteo 免 Key 天气剧变边沿检测、硬拦截原始 GPS 字段、`<dataDir>/logs/perception.jsonl` 轮转调试日志与按域一键擦除账本）。
+  - 自主策略与接口：`mood/schedule.ts` 与 Tier 3 `extensions/schedule.ts` 扩展第 4 项 `triggers[]`（9 类客观事件、`match`/`between`/`cooldownMin`/`once`/`note`，零管家预设，并透明列出已开启感知源）；`engine/direct.ts` 动态注入防抖单行 `<perception>`（活跃对话抑制自引用、`place` 跨日带日期且 48h 过期、`phone` 18h 过期）；`index.ts` 将命中触发器纳入关门态/睡眠窗/勿扰/观影/30m 活跃对话/未回上限/`dailyWakeBudget`/防重入统一护栏并写日志；`admin_routes.ts` 落地 `POST /api/v1/perception/report`、`GET/DELETE /api/v1/perception/ledger` 与 `/settings` 校验；新增 `tests/perception_triggers.test.ts`（4 组用例 / 76 断言，含合盖休眠防虚高、长空闲命中、关门拦截、精确 `lastBusyMin` 与换城不误报回归）。
 - **Psyche 风格自主作息、勿扰边界与每日唤醒额度护栏（`docs/` + `server/` + `app/`，2026-11-28）**：
   - 权责与主链路：`config.ts` 仅留用户护栏（`circadian.dailyWakeBudget` 默认 `5`、`0..48`）；新增 `mood/schedule.ts`（独立存 `task_cursors`、`fromWallClock` 夏令时安全、跨零点 `daily` 宽容期、重叠 `dnd` 按 `blockedEndsAtMs` 释放与并发防误清游标）并重写 Tier 3 `extensions/schedule.ts`（无参查看 + `schedule/why` 全量替换）。`app.ts` 对发消息与编辑消息统一执行 `dnd` 暂缓唤醒（普通 `chat` 落盘返 `deferredByDnd: true`），出勿扰失败保底重试且暂缓期间避让 `bedtime` 换段；`direct.ts`/`index.ts` 延后至成功落盘再扣额度与 `markFired`、用户勿扰/观影退避 5m 防空转且显式闹钟穿透睡眠窗通知；Flutter 改为护栏配置 + 只读作息卡 + `deferredByDnd` 提示，同步 `docs/API.md` 与 `tests/alarms_schedule.test.ts`（4 组用例）。
 - **双层记忆淡出机制（`docs/` + `prompts/` + `server/`，2026-11-28）**：
@@ -80,17 +84,14 @@
   - 记忆目录重构为 `core/`（含 `self.md`/`user.md`）、`episodes/`、`threads/`、`lessons/`；`gist.ts`、`frontmatter.ts` 与 `tidy.ts` 实现基于 `covered_until` 的日/月/年梗概零重叠拼接与 8,000 字总预算滚动。
 - **模型元数据目录（`models.dev`）、设置页重构与截断防护（`docs/spec/` + `server/` + `app/`，2026-11-23，`270b552`）**：
   - 新增 `llm/catalog.ts`（内置快照 + 每日同步 + `modelOverrides`）、`registry.ts` 工具开关（Tier 1 锁定常驻）、`DEFAULT_FALLBACK_MAX_TOKENS=16384` 与 `stopReason=length` 回滚/截断防护；前端设置页拆分为服务商/模型配置/用量/作息/居所/工具与设备/关于与数据 7 个分区。
-- **通用纸条/紧急卡片、双向门条与 Bark/ntfy/macOS 通知（`server/` + `app/`，2026-11-22，`4f524b7`）**：
-  - `core_tools.ts`/`direct.ts`/`timeline_items.dart` 落地通用纸条与紧急卡片及双向门条交互；`notifications/hub.ts` 接入 Bark/ntfy 推送；前端新增 `local_notifier.dart` 与 `MainFlutterWindow.swift` macOS 后台本地通知。
-- **静默整理上下文与身份/同步换段/主题/SSE 稳定性基础（`docs/` + `prompts/` + `server/` + `app/`，2026-11-21–22）**：
-  - 完成 `tidy.md` v7 与 `<tidy_context>`、`self.md`/`user.md` 身份简化与全仓去「住户」统一、iOS 沙盒存储适配、同步收尾换段与 `<continuity>`、日夜独立色板与无字纸纹（旧书暖纸/岸线·晨/岸线·夜）、SSE `Last-Event-ID` 500 帧环形缓冲与 `TurnCheckpoint` 断点续跑、Ring 1.5 外部 MCP 桥接与同步审批。
+- **通用纸条/紧急卡片、双向门条、Bark/ntfy/macOS 通知与静默整理基础（`docs/` + `prompts/` + `server/` + `app/`，2026-11-21–22）**：
+  - 完成 `tidy.md` v7、通用纸条/紧急卡片与双向门条、Bark/ntfy/macOS 本地通知、日夜独立色板与无字纸纹、SSE 500 帧环形缓冲与 `TurnCheckpoint` 断点续跑、外部 MCP 桥接与同步审批。
 
 ### 下一步
+- 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）；后端跑顺后在 Flutter 设置页补齐 `perception` 分源开关/城市配置、只读 `triggers` 列表与透明感知账本一键清空。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
-- 按需拓展：Flutter 设置页补齐 `memoryMcp` 开关与令牌管理 UI；如需全自动挂机批量搬家，可在 `memory_replay` 之上薄包一层 CLI 循环驱动脚本。
-- 语音下一期：不看屏幕 / 戴耳机场景下的「回复自动朗读（TTS / 系统语音）」开关与可选云端 STT 槽位。
-- 按需推进 Ring 1.5 剩余项：多端点竞速、GFS 三级备份与 `export`/`restore` CLI、观影结束自动派发 `activity:cinema` 专题整理轮。
+- 按需拓展：Flutter 设置页补齐 `memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-28）**：`bun run typecheck` 零错误；`bun test`（33 文件 / 152 用例 / 2256 断言，含 `tests/alarms_schedule.test.ts` 4 用例）全部通过。
-- **`app/`（2026-11-28）**：`flutter analyze` 零问题；`flutter test`（31 用例）全部通过。
+- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`bun test`（34 文件 / 156 用例 / 2332 断言，含 `tests/perception_triggers.test.ts` 4 用例 / 76 断言）全部通过。
+- **`app/`（2026-11-28）**：`flutter analyze` 零问题；`flutter test`（31 用例）全部通过（本轮纯后端未改动客户端）。

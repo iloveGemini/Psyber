@@ -75,9 +75,11 @@ import {
   type HeartbeatDecision,
 } from "./mood/circadian.ts";
 import {
+  AWAKE_WINDOW_MS,
   ResidentScheduleStore,
   computeNextScheduleDelayMs,
   evaluateDnd,
+  evaluateMatchingTriggers,
   findPendingDue,
   formatCompactTime,
   renderDeliveredDueBlock,
@@ -87,6 +89,8 @@ import {
   NotificationHub,
   type NotificationPayload,
 } from "./notifications/hub.ts";
+import { PerceptionHub } from "./perception/hub.ts";
+import type { DeskSample, PerceptionSignalEvent } from "./perception/types.ts";
 import { EventStore } from "./store/events.ts";
 import { ToolRegistry, registerCoreTier1Tools } from "./tools/registry.ts";
 
@@ -121,6 +125,8 @@ export interface BootOptions {
   rerankerClient?: RerankerClient;
   /** 可注入桌面通知发送器，供离线测试阻断系统弹窗 */
   desktopSender?: (payload: NotificationPayload) => Promise<void>;
+  /** 可注入桌面状态采样器（用于离线测试替代本机 macOS ioreg/lsappinfo） */
+  deskSampler?: () => Promise<DeskSample | null>;
   /** 可注入 fetch 实现，供离线测试阻断外网请求 */
   fetchImpl?: typeof fetch;
   /** 可注入模型探测工厂，供 /api/v1/llm/test 离线测试 */
@@ -167,6 +173,7 @@ export interface PsyberRuntime {
   media: MediaStore;
   mcp: McpManager;
   cinema: CinemaActivityPlugin;
+  perception: PerceptionHub;
   pairing: PairingManager;
   sse: SseHub;
   notifications: NotificationHub;
@@ -335,6 +342,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   cinema.registerTools(registry);
   registry.setDisabledTools(config.disabledTools ?? []);
+
+  let onPerceptionSignalsHook: (signals: PerceptionSignalEvent[]) => Promise<void> = async () => {};
+  const perception = new PerceptionHub({
+    db,
+    dataDir,
+    clock,
+    cursors: events,
+    getConfig: () => config,
+    deskSampler: opts.deskSampler,
+    fetchImpl: opts.fetchImpl,
+    onSignals: (signals) => onPerceptionSignalsHook(signals),
+  });
   const notifications = new NotificationHub({
     clock,
     getConfig: () => config,
@@ -788,6 +807,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     digestModel,
     forceDigestModel: Boolean(opts.digestModel),
     activityProvider: cinema,
+    perceptionProvider: {
+      getContextLine: (o) => perception.renderContextLine(o),
+    },
     scheduleProvider: {
       getContextLine: () => {
         const nowMs = clock.now();
@@ -1003,14 +1025,141 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   };
 
   let heartbeatInFlight = false;
+  let perceptionWakeInFlight = false;
   let alarmBackoffMinMs = 0;
+
+  onPerceptionSignalsHook = async (signals: PerceptionSignalEvent[]): Promise<void> => {
+    if (stopped || isMemoryMcpActive() || signals.length === 0) return;
+    const nowMs = clock.now();
+    const record = scheduleStore.readRecord();
+    if (!record || !record.schedule.triggers?.length) return;
+    const firedKeys = scheduleStore.readFiredKeys(nowMs);
+
+    let chosen: {
+      signal: PerceptionSignalEvent;
+      rule: ReturnType<typeof evaluateMatchingTriggers>[number]["rule"];
+      firedKey: string;
+    } | null = null;
+
+    for (const signal of signals) {
+      const decisions = evaluateMatchingTriggers({
+        record,
+        firedKeys,
+        signal,
+        nowMs,
+        timeZone: config.timezone,
+      });
+      for (const d of decisions) {
+        if (d.matched) {
+          if (!chosen) {
+            chosen = { signal, rule: d.rule, firedKey: d.firedKey };
+          }
+        } else if (
+          !(
+            signal.ephemeral &&
+            (d.skipReason === "min_minutes_not_met" || d.skipReason === "cooldown")
+          )
+        ) {
+          await perception.appendDebugLog({
+            kind: "trigger_skipped",
+            triggerId: d.rule.id,
+            on: d.rule.on,
+            signalSummary: signal.summary,
+            skipReason: d.skipReason,
+          });
+        }
+      }
+    }
+
+    if (!chosen) return;
+    const { signal, rule, firedKey } = chosen;
+
+    const circadianCfg = mergeCircadianConfig(config.circadian);
+    const today = localDay(nowMs, config.timezone);
+    const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, circadianCfg);
+    const dndEval = evaluateDnd(record.schedule, nowMs, config.timezone);
+    const budgetLimit = circadianCfg.dailyWakeBudget ?? 5;
+    const budgetUsed = scheduleStore.getBudgetUsedToday(today);
+    const lastUserMs = events.getLastUserMessageMs();
+
+    let blockReason: string | null = null;
+    if (perceptionWakeInFlight || heartbeatInFlight) {
+      blockReason = "wake_in_flight";
+    } else if (config.door.state !== "open") {
+      blockReason = `door_${config.door.state}`;
+    } else if (!circadianCfg.proactiveEnabled) {
+      blockReason = "proactive_disabled";
+    } else if (config.userStatus?.undisturbed) {
+      blockReason = "user_undisturbed";
+    } else if (sleepStatus.inSleepWindow) {
+      blockReason = "in_sleep_window";
+    } else if (dndEval.inDnd) {
+      blockReason = "in_resident_dnd";
+    } else if (cinema.getActiveSession()) {
+      blockReason = "cinema_active";
+    } else if (budgetUsed >= budgetLimit) {
+      blockReason = "budget_exhausted";
+    } else if (consecutiveUnansweredWakes >= 2) {
+      blockReason = "unanswered_cap";
+    } else if (lastUserMs !== null && nowMs - lastUserMs < AWAKE_WINDOW_MS) {
+      blockReason = "user_in_active_chat";
+    }
+
+    if (blockReason) {
+      await perception.appendDebugLog({
+        kind: "trigger_blocked",
+        triggerId: rule.id,
+        on: rule.on,
+        signalSummary: signal.summary,
+        note: rule.note,
+        blockReason,
+      });
+      return;
+    }
+
+    perceptionWakeInFlight = true;
+    const wakeReason = `感知条件触发（${signal.summary}）· 自设事由：${rule.note}`;
+    const job = (async () => {
+      try {
+        const wakeOutcome = await executeWakeTurn(wakeReason, {
+          countTowardsUnanswered: true,
+        });
+        if (wakeOutcome.ok) {
+          scheduleStore.markFired(firedKey, clock.now());
+          if (!wakeOutcome.silent) {
+            scheduleStore.incrementBudgetUsedToday(localDay(clock.now(), config.timezone));
+          }
+          await perception.appendDebugLog({
+            kind: "trigger_woke",
+            triggerId: rule.id,
+            on: rule.on,
+            signalSummary: signal.summary,
+            note: rule.note,
+            outcome: wakeOutcome.silent ? "silent" : "replied",
+            budgeted: !wakeOutcome.silent,
+          });
+        } else {
+          await perception.appendDebugLog({
+            kind: "trigger_wake_error",
+            triggerId: rule.id,
+            on: rule.on,
+            signalSummary: signal.summary,
+            note: rule.note,
+          });
+        }
+      } finally {
+        perceptionWakeInFlight = false;
+      }
+    })();
+    void trackBackground(job);
+  };
 
   const tickHeartbeat = async (): Promise<
     | HeartbeatDecision
     | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
     | { action: "dnd_release"; count: number; reason: string }
   > => {
-    if (stopped || heartbeatInFlight || isMemoryMcpActive()) {
+    if (stopped || heartbeatInFlight || perceptionWakeInFlight || isMemoryMcpActive()) {
       return { action: "idle" };
     }
     heartbeatInFlight = true;
@@ -1201,6 +1350,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       heartbeatTimer = null;
     }
     rescheduleAlarmTimer();
+    perception.reconfigureTimers({
+      enableTimers: opts.startHeartbeatTimer !== false && !isMemoryMcpActive(),
+    });
     if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
     const intervalMin =
       config.circadian?.heartbeatIntervalMin ?? DEFAULT_CIRCADIAN_CONFIG.heartbeatIntervalMin;
@@ -1287,6 +1439,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    perception,
     toolRegistry: registry,
     modelCatalog,
     notifications,
@@ -1347,6 +1500,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const stop = async (stopOpts?: { waitTimeoutMs?: number }): Promise<void> => {
     stopped = true;
+    perception.stop();
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -1394,6 +1548,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    perception,
     pairing,
     sse,
     notifications,
