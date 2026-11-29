@@ -102,19 +102,29 @@ Future<void> showAppearancePopover(
   if (!isWide) {
     return showModalBottomSheet<void>(
       context: context,
-      backgroundColor: context.colors.letterSurface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (sheetCtx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
-          child: AppearanceQuickCard(
-            controller: controller,
-            onClose: () => Navigator.of(sheetCtx).pop(),
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      builder: (sheetCtx) {
+        final sheetColors = sheetCtx.colors;
+        return Material(
+          key: const Key('appearance_bottom_sheet_card'),
+          color: sheetColors.letterSurface,
+          shape: RoundedRectangleBorder(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
+            side: BorderSide(color: sheetColors.hairline),
           ),
-        ),
-      ),
+          clipBehavior: Clip.antiAlias,
+          child: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
+              child: AppearanceQuickCard(
+                controller: controller,
+                onClose: () => Navigator.of(sheetCtx).pop(),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

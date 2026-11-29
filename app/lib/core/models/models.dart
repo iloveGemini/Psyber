@@ -1839,6 +1839,51 @@ class SettingsSnapshot {
   final SystemInfoView? systemInfo;
   final bool recallEvalNoticeResident;
 
+  SettingsSnapshot copyWith({
+    String? userAvatarUrl,
+    String? residentAvatarUrl,
+  }) {
+    return SettingsSnapshot(
+      timezone: timezone,
+      providers: providers,
+      chatSlot: chatSlot,
+      fallbackSlots: fallbackSlots,
+      memoryTaskSlot: memoryTaskSlot,
+      digestSlot: digestSlot,
+      decisionSlot: decisionSlot,
+      embeddingSlot: embeddingSlot,
+      rerankerSlot: rerankerSlot,
+      visionSlot: visionSlot,
+      imageGenSlot: imageGenSlot,
+      thinkingEnabled: thinkingEnabled,
+      thinkingLevel: thinkingLevel,
+      chatContextLimit: chatContextLimit,
+      soloContextLimit: soloContextLimit,
+      userAvatarUrl: userAvatarUrl ?? this.userAvatarUrl,
+      residentAvatarUrl: residentAvatarUrl ?? this.residentAvatarUrl,
+      identity: identity,
+      circadian: circadian,
+      residentSchedule: residentSchedule,
+      perception: perception,
+      desktopNotifyEnabled: desktopNotifyEnabled,
+      webhookEnabled: webhookEnabled,
+      webhookUrl: webhookUrl,
+      barkEnabled: barkEnabled,
+      barkServerUrl: barkServerUrl,
+      hasBarkKey: hasBarkKey,
+      ntfyEnabled: ntfyEnabled,
+      ntfyServerUrl: ntfyServerUrl,
+      ntfyTopic: ntfyTopic,
+      hasNtfyToken: hasNtfyToken,
+      devices: devices,
+      mcpServers: mcpServers,
+      tools: tools,
+      disabledTools: disabledTools,
+      systemInfo: systemInfo,
+      recallEvalNoticeResident: recallEvalNoticeResident,
+    );
+  }
+
   factory SettingsSnapshot.fromJson(Map<String, dynamic> json) {
     final llm = json['llm'] is Map<String, dynamic>
         ? json['llm'] as Map<String, dynamic>

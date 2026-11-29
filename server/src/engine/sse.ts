@@ -5,6 +5,7 @@ export type Ring1SseEventName =
   | "door_notes.read"
   | "door_note.opened"
   | "identity.updated"
+  | "avatars.updated"
   | "user_status.updated"
   | "memory_mcp.updated"
   | "activity.updated"

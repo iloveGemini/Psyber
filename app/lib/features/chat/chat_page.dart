@@ -63,6 +63,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   bool _showScrollToBottom = false;
   bool _isDraggingFiles = false;
   bool _autoScrollScheduled = false;
+  bool _didInitialScrollToBottom = false;
+  bool _initialScrollInProgress = false;
   double _lastBottomInset = 0.0;
   String _lastSavedDraft = '';
 
@@ -75,6 +77,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.timelineNotifier.addListener(_onStreamOrTimelineUpdated);
     _scrollController.addListener(_onScroll);
     _inputController.addListener(_onDraftChanged);
+    if (widget.controller.timelineNotifier.value.isNotEmpty) {
+      _scheduleInitialScrollToBottom();
+    }
     unawaited(_restoreDraft());
     DesktopMediaBridge.listenDropEvents(
       onDragStateChanged: (active) {
@@ -107,7 +112,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   void _onScroll() {
-    if (!_scrollController.hasClients) return;
+    if (!_scrollController.hasClients || _initialScrollInProgress) return;
     final distFromBottom =
         _scrollController.position.maxScrollExtent - _scrollController.offset;
     final shouldShow = distFromBottom > 240;
@@ -123,9 +128,49 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  /// 首次打开窗口或首批历史到达时，逐帧贴底直至 ListView.builder 估算的最大滚动范围稳定。
+  void _scheduleInitialScrollToBottom({int attempt = 0}) {
+    if (!mounted || _didInitialScrollToBottom) return;
+    if (attempt == 0 && _initialScrollInProgress) return;
+    _initialScrollInProgress = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _didInitialScrollToBottom) {
+        _initialScrollInProgress = false;
+        return;
+      }
+      if (!_scrollController.hasClients) {
+        if (attempt < 5) {
+          _scheduleInitialScrollToBottom(attempt: attempt + 1);
+        } else {
+          _initialScrollInProgress = false;
+        }
+        return;
+      }
+      final maxExtent = _scrollController.position.maxScrollExtent;
+      final moved = (maxExtent - _scrollController.offset).abs() > 1.0;
+      if (moved) {
+        _scrollController.jumpTo(maxExtent);
+      }
+      if (_showScrollToBottom) {
+        setState(() => _showScrollToBottom = false);
+      }
+      if ((moved || attempt == 0) && attempt < 5) {
+        _scheduleInitialScrollToBottom(attempt: attempt + 1);
+      } else {
+        _didInitialScrollToBottom = true;
+        _initialScrollInProgress = false;
+      }
+    });
+  }
+
   /// 当用户停留在底部附近时，随流式生成或新消息到来自动轻滑贴底，避免正文长出视口外。
   void _onStreamOrTimelineUpdated() {
-    if (!mounted || !_scrollController.hasClients || _showScrollToBottom) return;
+    if (!mounted) return;
+    if (!_didInitialScrollToBottom && widget.controller.timelineNotifier.value.isNotEmpty) {
+      _scheduleInitialScrollToBottom();
+      return;
+    }
+    if (!_scrollController.hasClients || _showScrollToBottom) return;
     final distFromBottom =
         _scrollController.position.maxScrollExtent - _scrollController.offset;
     if (distFromBottom > 160 || _autoScrollScheduled) return;
@@ -740,15 +785,23 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                             final topListPad = isWide
                                                 ? 28.0
                                                 : (MediaQuery.paddingOf(context).top + 68.0);
-                                            return ListView.builder(
-                                              controller: _scrollController,
-                                              padding: EdgeInsets.fromLTRB(
-                                                16,
-                                                topListPad,
-                                                16,
-                                                28,
-                                              ),
-                                              itemCount: headerCount + items.length + 1,
+                                            return NotificationListener<UserScrollNotification>(
+                                              onNotification: (_) {
+                                                if (!_didInitialScrollToBottom) {
+                                                  _didInitialScrollToBottom = true;
+                                                  _initialScrollInProgress = false;
+                                                }
+                                                return false;
+                                              },
+                                              child: ListView.builder(
+                                                controller: _scrollController,
+                                                padding: EdgeInsets.fromLTRB(
+                                                  16,
+                                                  topListPad,
+                                                  16,
+                                                  28,
+                                                ),
+                                                itemCount: headerCount + items.length + 1,
                                             itemBuilder: (context, index) {
                                               if (hasMore && index == 0) {
                                                 return Center(
@@ -965,7 +1018,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                 ],
                                               );
                                             },
-                                          );
+                                          ),
+                                        );
                                           },
                                         ),
                                       );
