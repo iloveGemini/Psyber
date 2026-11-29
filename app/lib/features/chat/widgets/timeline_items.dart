@@ -563,7 +563,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 : null,
           )
         : null;
-    final double stickerExtent = !hasText ? 112 : 96;
+    const double stickerExtent = 112;
 
     Widget buildStickerWidget({required double bottomGap}) {
       return Padding(
@@ -1455,8 +1455,8 @@ class StreamingAssistantBubble extends StatelessWidget {
                                 child: Image.network(
                                   profile!.resolveMediaUrl(liveSticker.url),
                                   headers: {'Authorization': 'Bearer ${profile!.token}'},
-                                  width: 96,
-                                  height: 96,
+                                  width: 112,
+                                  height: 112,
                                   fit: BoxFit.contain,
                                   errorBuilder: (_, __, ___) => Text(
                                     '[贴纸：${liveSticker.label}]',

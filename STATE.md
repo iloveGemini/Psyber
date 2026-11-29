@@ -6,6 +6,7 @@
 ## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
 
 ### 已完成
+- **客户端体验小修（`app/` + `server/`，2026-11-29）**：修复首次打开窗口未停在最新消息（`chat_page.dart` 逐帧贴底直至布局稳定且遇用户滚动立即让权）、头像上传后左上角未即时刷新（`app_controller.dart` 立即回填本地 `SettingsSnapshot` + `avatars.updated` SSE 跨端广播 + 头像组件 `ValueKey`）、用户侧与 AI 侧贴纸尺寸不一致（`timeline_items.dart` 历史与流式统一 `112×112`）、macOS 桌面窗口初始尺寸偏小（`MainFlutterWindow.swift` / `MainMenu.xib` 调大至 `1180×800` 并按屏幕可视区限幅）及 iOS 快捷外观弹窗切换主题色时底色不跟随（`settings_panel.dart` 改由 `sheetCtx.colors` 动态渲染）。
 - **伴生余光感知、自主条件触发器与透明账本（纯后端，`docs/` + `prompts/` + `server/`，2026-11-29）**：
   - 契约与指南：更新 [docs/API.md](docs/API.md) §2.6、[docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §6.2、`prompts/main.md`（v12），新增 [docs/howto/perception-shortcuts.md](docs/howto/perception-shortcuts.md)（iPhone 快捷指令 1 分钟接入说明）。
   - 感知采集与账本：`core/config.ts` 新增默认全关 `perception` 采集上限（`desk`/`place`/`phone`/`weather`/`logEnabled`）并建 `logs/`；`core/db.ts` 迁移 v5 新增独立表 `perception_events`；新增独立模块 `server/src/perception/{types,desk_mac,weather,hub}.ts`（macOS 零权限弹窗 `ioreg`+`lsappinfo` 采样与粗分类、Open-Meteo 免 Key 天气剧变边沿检测、硬拦截原始 GPS 字段、`<dataDir>/logs/perception.jsonl` 轮转调试日志与按域一键擦除账本）。
@@ -93,5 +94,5 @@
 - 按需拓展：Flutter 设置页补齐 `memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`bun test`（34 文件 / 156 用例 / 2332 断言，含 `tests/perception_triggers.test.ts` 4 用例 / 76 断言）全部通过。
-- **`app/`（2026-11-28）**：`flutter analyze` 零问题；`flutter test`（31 用例）全部通过（本轮纯后端未改动客户端）。
+- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`bun test avatar`（4 用例 / 37 断言）通过。
+- **`app/`（2026-11-29）**：沙箱内无权写入 Homebrew Flutter cache 锁文件与 `~/.pub-cache`，待本机终端跑 `cd app && flutter analyze && flutter test` 复验。

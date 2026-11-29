@@ -1190,6 +1190,13 @@ class AppController {
       mimeType: mimeType,
     );
     if (!_disposed) {
+      if (url.isNotEmpty) {
+        final current = settingsNotifier.value ?? const SettingsSnapshot();
+        settingsNotifier.value = current.copyWith(
+          userAvatarUrl: who == 'user' ? url : null,
+          residentAvatarUrl: who == 'resident' ? url : null,
+        );
+      }
       await loadSettings();
     }
     return url;
@@ -1389,6 +1396,15 @@ class AppController {
         return;
       case 'identity.updated':
         identityNotifier.value = IdentityInfo.fromJson(frame.data);
+        return;
+      case 'avatars.updated':
+        final userUrl = frame.data['userUrl'] as String?;
+        final residentUrl = frame.data['residentUrl'] as String?;
+        final current = settingsNotifier.value ?? const SettingsSnapshot();
+        settingsNotifier.value = current.copyWith(
+          userAvatarUrl: userUrl,
+          residentAvatarUrl: residentUrl,
+        );
         return;
       case 'user_status.updated':
         userStatusNotifier.value = UserStatus.fromJson(frame.data);

@@ -1487,6 +1487,12 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (deps.dataDir) {
       await saveConfig(deps.dataDir, cfg);
     }
+    deps.sse?.emit("avatars.updated", {
+      ...(cfg.avatars.userHash ? { userUrl: `/api/v1/media/${cfg.avatars.userHash}` } : {}),
+      ...(cfg.avatars.residentHash
+        ? { residentUrl: `/api/v1/media/${cfg.avatars.residentHash}` }
+        : {}),
+    });
     return c.json({
       who,
       hash: saved.hash,

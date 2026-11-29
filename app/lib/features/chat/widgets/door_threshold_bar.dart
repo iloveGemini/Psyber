@@ -447,6 +447,7 @@ class _HeaderResidentAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final hasImage = avatarUrl != null && avatarUrl!.isNotEmpty && profile != null;
+    final resolvedUrl = hasImage ? profile!.resolveMediaUrl(avatarUrl!) : null;
     return Container(
       width: size,
       height: size,
@@ -459,11 +460,13 @@ class _HeaderResidentAvatar extends StatelessWidget {
         ),
       ),
       clipBehavior: Clip.antiAlias,
-      child: hasImage
+      child: resolvedUrl != null
           ? Image.network(
-              profile!.resolveMediaUrl(avatarUrl!),
+              resolvedUrl,
+              key: ValueKey<String>(resolvedUrl),
               headers: {'Authorization': 'Bearer ${profile!.token}'},
               fit: BoxFit.cover,
+              gaplessPlayback: true,
               errorBuilder: (_, __, ___) => Center(
                 child: Text(
                   initial,

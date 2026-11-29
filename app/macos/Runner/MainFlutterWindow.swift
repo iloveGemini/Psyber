@@ -12,9 +12,15 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     var windowFrame = self.frame
-    let didResizeDefault = windowFrame.width < 900 || windowFrame.height < 640
+    let didResizeDefault = windowFrame.width < 1100 || windowFrame.height < 740
     if didResizeDefault {
-      windowFrame.size = NSSize(width: 980, height: 700)
+      let screenFrame = (self.screen ?? NSScreen.main)?.visibleFrame
+      let maxWidth = (screenFrame?.width ?? 1440) - 80
+      let maxHeight = (screenFrame?.height ?? 900) - 60
+      windowFrame.size = NSSize(
+        width: max(980, min(1180, maxWidth)),
+        height: max(680, min(800, maxHeight))
+      )
     }
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)

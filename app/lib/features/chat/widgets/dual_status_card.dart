@@ -521,6 +521,7 @@ class _StatusAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final hasImage = imageUrl != null && imageUrl!.isNotEmpty && profile != null;
+    final resolvedUrl = hasImage ? profile!.resolveMediaUrl(imageUrl!) : null;
     final avatar = Stack(
       clipBehavior: Clip.none,
       children: [
@@ -533,11 +534,13 @@ class _StatusAvatar extends StatelessWidget {
             border: Border.all(color: colors.hairline),
           ),
           clipBehavior: Clip.antiAlias,
-          child: hasImage
+          child: resolvedUrl != null
               ? Image.network(
-                  profile!.resolveMediaUrl(imageUrl!),
+                  resolvedUrl,
+                  key: ValueKey<String>(resolvedUrl),
                   headers: {'Authorization': 'Bearer ${profile!.token}'},
                   fit: BoxFit.cover,
+                  gaplessPlayback: true,
                   errorBuilder: (_, __, ___) => Icon(icon, size: 16, color: iconColor),
                 )
               : Icon(icon, size: 16, color: iconColor),
