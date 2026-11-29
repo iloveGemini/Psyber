@@ -292,6 +292,13 @@ export interface DirectEngineDeps {
   digestModel?: ChatModelClient;
   /** 可选活跃活动提供者（如内置 cinema 观影插件，用于在 Dynamic Tail 零延迟注入实时画面与时间轴） */
   activityProvider?: ActiveActivityProvider;
+  /** 可选自主作息提供者（Dynamic Tail 客观展示下次唤醒/额度，聊着天到点时顺手递送并在成功落盘后确认消费） */
+  scheduleProvider?: {
+    getContextLine: () => string | null;
+    peekDueInline?: () => { block: string; keys: string[] } | null;
+    commitDueInline?: (keys: string[]) => void;
+    onAssistantReplied?: () => void;
+  };
   /** 单次附件摘要超时（毫秒，默认 15000） */
   digestTimeoutMs?: number;
   /** 测试注入 digestModel 时强制启用并行摘要（无需额外配置 slots.digest） */
@@ -926,6 +933,7 @@ export class DirectEngine {
     content: ChatUserContent;
     injectedDoorNoteMaxId: string | null;
     injectedNoticeMaxId: string | null;
+    deliveredDueKeys: string[];
     recallCount: number;
   }> {
     const cfg = this.deps.getConfig();
@@ -969,6 +977,19 @@ export class DirectEngine {
       ctxBlocks.push(
         `<user_status>${userLabel}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
       );
+    }
+
+    let deliveredDueKeys: string[] = [];
+    if (this.deps.scheduleProvider) {
+      if (opts.mode === "chat") {
+        const due = this.deps.scheduleProvider.peekDueInline?.();
+        if (due) {
+          ctxBlocks.push(due.block);
+          deliveredDueKeys = due.keys;
+        }
+      }
+      const scheduleLine = this.deps.scheduleProvider.getContextLine();
+      if (scheduleLine) ctxBlocks.push(scheduleLine);
     }
 
     if (cfg.recallEvalNoticeResident) {
@@ -1147,7 +1168,7 @@ export class DirectEngine {
     const fullText = topText ? `${topText}\n\n${runtimeBlock}` : runtimeBlock;
     const content: ChatUserContent =
       imageBlocks.length > 0 ? [{ type: "text", text: fullText }, ...imageBlocks] : fullText;
-    return { content, injectedDoorNoteMaxId, injectedNoticeMaxId, recallCount };
+    return { content, injectedDoorNoteMaxId, injectedNoticeMaxId, deliveredDueKeys, recallCount };
   }
 
   /**
@@ -1397,6 +1418,7 @@ export class DirectEngine {
     let initialHistoryCount = 0;
     let injectedDoorNoteMaxId: string | null;
     let injectedNoticeMaxId: string | null;
+    let deliveredDueKeys: string[] = [];
     let recallCount: number;
 
     const identity = await readIdentityProfile(
@@ -1448,6 +1470,7 @@ export class DirectEngine {
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       injectedNoticeMaxId = dynamic.injectedNoticeMaxId;
+      deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
       messages = [
         ...history,
@@ -2101,6 +2124,12 @@ export class DirectEngine {
         });
         persisted = event;
         opts.callbacks?.onAssistantPersisted?.(event);
+        if (!aborted && deliveredDueKeys.length > 0) {
+          this.deps.scheduleProvider?.commitDueInline?.(deliveredDueKeys);
+        }
+        if (opts.mode === "chat" && !aborted) {
+          this.deps.scheduleProvider?.onAssistantReplied?.();
+        }
         if (activeModelId) {
           this.lastAssistantModel = activeModelId;
         }

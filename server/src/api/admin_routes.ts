@@ -6,6 +6,7 @@ import {
   DEFAULT_NOTIFICATIONS_CONFIG,
   DEFAULT_RECALL_CONFIG,
   mergeCinemaConfig,
+  mergeCircadianConfig,
   mergeMemoryMcpConfig,
   mergeRadarConfig,
   mergeRecallConfig,
@@ -159,7 +160,8 @@ function sanitizeSettings(
       updatedAt: cfg.userStatus?.updatedAt ?? 0,
     },
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
-    circadian: cfg.circadian ?? DEFAULT_CIRCADIAN_CONFIG,
+    circadian: mergeCircadianConfig(cfg.circadian),
+    ...(deps.getResidentScheduleView ? { residentSchedule: deps.getResidentScheduleView() } : {}),
     notifications: {
       ...(cfg.notifications ?? DEFAULT_NOTIFICATIONS_CONFIG),
       hasBarkKey: Boolean(
@@ -258,6 +260,16 @@ function validateCircadianPatch(patch: Partial<CircadianConfig>): string | null 
   }
   if (patch.proactiveEnabled !== undefined && typeof patch.proactiveEnabled !== "boolean") {
     return "circadian.proactiveEnabled 须为布尔值";
+  }
+  if (patch.dailyWakeBudget !== undefined) {
+    if (
+      typeof patch.dailyWakeBudget !== "number" ||
+      !Number.isInteger(patch.dailyWakeBudget) ||
+      patch.dailyWakeBudget < 0 ||
+      patch.dailyWakeBudget > 48
+    ) {
+      return "circadian.dailyWakeBudget 须为 0..48 之间的整数";
+    }
   }
   return null;
 }
@@ -963,7 +975,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       cfg.recallEvalNoticeResident = body.recallEvalNoticeResident;
     }
     if (body.circadian && typeof body.circadian === "object" && !Array.isArray(body.circadian)) {
-      cfg.circadian = { ...(cfg.circadian ?? DEFAULT_CIRCADIAN_CONFIG), ...body.circadian };
+      cfg.circadian = mergeCircadianConfig(cfg.circadian, body.circadian);
     }
     if (body.notifications && typeof body.notifications === "object" && !Array.isArray(body.notifications)) {
       const prev = cfg.notifications ?? DEFAULT_NOTIFICATIONS_CONFIG;
@@ -1263,6 +1275,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (deps.dataDir) {
       await saveConfig(deps.dataDir, cfg);
     }
+    deps.onUserStatusUpdated?.();
     deps.sse?.emit("user_status.updated", { moodText, undisturbed, updatedAt });
     return c.json({ moodText, undisturbed, updatedAt });
   });

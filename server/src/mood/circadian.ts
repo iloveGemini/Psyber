@@ -1,9 +1,5 @@
-import { addCalendarDays, localDateStartMs, localDay } from "../core/clock.ts";
-import {
-  DEFAULT_CIRCADIAN_CONFIG,
-  type CircadianConfig,
-  type DoorState,
-} from "../core/config.ts";
+import { addCalendarDays, fromWallClock, localDay } from "../core/clock.ts";
+import { DEFAULT_CIRCADIAN_CONFIG, type CircadianConfig, type DoorState } from "../core/config.ts";
 
 export type HeartbeatDecision =
   | { action: "idle" }
@@ -42,6 +38,8 @@ export interface HeartbeatSnapshot {
   oldestUnreadDoorNoteMs: number | null;
   /** 用户主动开启的「勿扰」开关：开启时自动抑制非紧急主动 wake */
   userUndisturbed?: boolean;
+  /** 今日剩余主动唤醒额度（未传时视为不限制以兼容旧调用方；<= 0 时抑制 proactive） */
+  wakeBudgetRemaining?: number;
 }
 
 export function parseHhMm(hhmm: string, fallbackMin: number): number {
@@ -65,10 +63,18 @@ function getLocalMinutesOfDay(epochMs: number, timeZone: string): number {
   return h * 60 + m;
 }
 
-/** 计算某自然日（YYYY-MM-DD）指定 HH:mm 在目标时区对应的 Unix 毫秒数 */
-export function localWallClockMs(dayStr: string, hhmm: string, fallbackMin: number, timeZone: string): number {
+/** 计算某自然日（YYYY-MM-DD）指定 HH:mm 在目标时区对应的 Unix 毫秒数（夏令时安全） */
+export function localWallClockMs(
+  dayStr: string,
+  hhmm: string,
+  fallbackMin: number,
+  timeZone: string,
+): number {
   const mins = parseHhMm(hhmm, fallbackMin);
-  return localDateStartMs(dayStr, timeZone) + mins * 60_000;
+  const [y, mon, d] = dayStr.split("-").map(Number);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return fromWallClock(timeZone, y, mon, d, h, m, 0);
 }
 
 /**
@@ -212,7 +218,7 @@ export function renderCircadianState(
  * 3) 跨出睡眠窗（白天）若昨夜因通宵/关机漏跑 bedtime：
  *    - 静默 >= bedtimeIdleMin -> 立即补跑昨夜 sleep_tidy（完整收拢通宵对话）；
  *    - 超过 sleepEnd + bedtimeForceAfterSleepEndMin（默认 4h）仍在连聊 -> 强制按 sleepEnd 截断补跑昨夜 sleep_tidy；
- * 4) 清醒期满足冷却、未回上限 < 2，且满足未读纸条 ≥ 30m 或开门闲置 ≥ proactiveMinGapMin -> proactive。
+ * 4) 清醒期满足总开关、额度余量 > 0、冷却、未回上限 < 2，且满足未读纸条 ≥ 30m 或开门闲置 ≥ proactiveMinGapMin -> proactive。
  */
 export function evaluateHeartbeat(snap: HeartbeatSnapshot): HeartbeatDecision {
   const cfg = snap.circadian ?? DEFAULT_CIRCADIAN_CONFIG;
@@ -272,6 +278,9 @@ export function evaluateHeartbeat(snap: HeartbeatSnapshot): HeartbeatDecision {
     return { action: "idle" };
   }
   if (snap.userUndisturbed) {
+    return { action: "idle" };
+  }
+  if (snap.wakeBudgetRemaining !== undefined && snap.wakeBudgetRemaining <= 0) {
     return { action: "idle" };
   }
   if (snap.consecutiveUnansweredWakes >= 2) {

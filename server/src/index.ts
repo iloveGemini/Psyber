@@ -18,6 +18,7 @@ import {
   DEFAULT_CIRCADIAN_CONFIG,
   initDataDir,
   loadOrCreateConfig,
+  mergeCircadianConfig,
   mergeMemoryMcpConfig,
   saveConfig,
   type PsyberConfig,
@@ -52,6 +53,7 @@ import { registerBashTool } from "./extensions/bash.ts";
 import { CinemaActivityPlugin } from "./extensions/cinema.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
+import { registerScheduleTool } from "./extensions/schedule.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
@@ -72,6 +74,15 @@ import {
   getSleepWindowStatus,
   type HeartbeatDecision,
 } from "./mood/circadian.ts";
+import {
+  ResidentScheduleStore,
+  computeNextScheduleDelayMs,
+  evaluateDnd,
+  findPendingDue,
+  formatCompactTime,
+  renderDeliveredDueBlock,
+  renderScheduleContextLine,
+} from "./mood/schedule.ts";
 import {
   NotificationHub,
   type NotificationPayload,
@@ -161,7 +172,11 @@ export interface PsyberRuntime {
   notifications: NotificationHub;
   engine: DirectEngine;
   /** 手动触发一次作息心跳判定（用于测试或 CLI 调试） */
-  tickHeartbeat: () => Promise<HeartbeatDecision>;
+  tickHeartbeat: () => Promise<
+    | HeartbeatDecision
+    | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
+    | { action: "dnd_release"; count: number; reason: string }
+  >;
   /** 将异步记忆整理任务排入单队列（自动去重，不阻塞前台对话） */
   enqueueTidy: (taskType: TidyTaskType, nightDate?: string, maxSeq?: number | null) => Promise<TidyTaskOutcome | null>;
   /** 手动触发一次日/周深度反思门控与执行（用于测试或 CLI 调试） */
@@ -267,6 +282,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   registerMemoryHistoryTool(registry, {
     dataDir,
+  });
+  const scheduleStore = new ResidentScheduleStore(events);
+  let onScheduleUpdatedHook: () => void = () => {};
+  registerScheduleTool(registry, {
+    clock,
+    getConfig: () => config,
+    scheduleStore,
+    onScheduleUpdated: () => {
+      onScheduleUpdatedHook();
+    },
   });
   registerViewMediaTool(registry, {
     media,
@@ -763,6 +788,50 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     digestModel,
     forceDigestModel: Boolean(opts.digestModel),
     activityProvider: cinema,
+    scheduleProvider: {
+      getContextLine: () => {
+        const nowMs = clock.now();
+        const c = mergeCircadianConfig(config.circadian);
+        const today = localDay(nowMs, config.timezone);
+        return renderScheduleContextLine({
+          record: scheduleStore.readRecord(),
+          firedKeys: scheduleStore.readFiredKeys(nowMs),
+          nowMs,
+          timeZone: config.timezone,
+          budgetUsed: scheduleStore.getBudgetUsedToday(today),
+          budgetLimit: c.dailyWakeBudget ?? 5,
+          proactiveEnabled: c.proactiveEnabled,
+        });
+      },
+      peekDueInline: () => {
+        const nowMs = clock.now();
+        const record = scheduleStore.readRecord();
+        if (!record) return null;
+        const fired = scheduleStore.readFiredKeys(nowMs);
+        const dueItems = findPendingDue(
+          record,
+          fired,
+          nowMs,
+          config.timezone,
+          events.getLastUserMessageMs(),
+        );
+        if (dueItems.length === 0) return null;
+        const block = renderDeliveredDueBlock(dueItems, nowMs, config.timezone);
+        if (!block) return null;
+        return { block, keys: dueItems.map((d) => d.key) };
+      },
+      commitDueInline: (keys: string[]) => {
+        if (keys.length === 0) return;
+        scheduleStore.markFired(keys, clock.now());
+        onScheduleUpdatedHook();
+      },
+      onAssistantReplied: () => {
+        if (scheduleStore.readDndPending()) {
+          scheduleStore.clearDndPending();
+          onScheduleUpdatedHook();
+        }
+      },
+    },
     onAttachmentDigestUpdated: (ev) => {
       sse.emit("message.updated", {
         action: "digest",
@@ -862,18 +931,177 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       .some((r) => r.space === "episodes" && episodeCardDay(r.path, r.created_at) === nightDate);
   };
 
-  let heartbeatInFlight = false;
+  const executeWakeTurn = async (
+    wakeReason: string,
+    wakeOpts: { countTowardsUnanswered: boolean; bypassSleepWindow?: boolean },
+  ): Promise<{ ok: boolean; silent: boolean; replied: boolean }> => {
+    lastWakeMs = clock.now();
 
-  const tickHeartbeat = async (): Promise<HeartbeatDecision> => {
+    const wakeTurnId = ulid(clock.now());
+    const wakeRes = await engine.runTurn({
+      mode: "wake",
+      wakeReason,
+      turnId: wakeTurnId,
+      callbacks: {
+        onTurnStart: (info) => sse.emit("turn.start", info),
+        onThinkingDelta: (delta, step) =>
+          sse.emit("turn.thinking", {
+            turnId: wakeTurnId,
+            delta,
+            ...(step !== undefined ? { step } : {}),
+          }),
+        onToolProgress: (info) => sse.emit("turn.tool", { ...info }),
+        onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
+        onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
+        onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: ev }),
+        onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
+        onDoorUpdated: (state, note) => {
+          sse.emit("door.updated", { state, note, updatedAt: clock.now() });
+          void notifications.notify({
+            kind: "door_updated",
+            title: "门状态更新",
+            body: note ? `门牌：${note}` : `当前门状态：${state}`,
+          });
+        },
+        onDoorNotePersisted: (ev) => {
+          sse.emit("message.created", { message: ev });
+        },
+        onDoorNotesRead: (upToId) => {
+          sse.emit("door_notes.read", { upToId });
+        },
+        onTurnSilence: (info) => {
+          // 仅当前端正处于前台观看时才推轻呼吸痕，绝不唤醒后台客户端或发推送
+          if (sse.foregroundSubscriberCount > 0) {
+            sse.emit("turn.silence", info);
+          }
+        },
+        onTurnDone: (info) => sse.emit("turn.done", info),
+        onTurnError: (err) => sse.emit("turn.error", err),
+      },
+    });
+
+    const ok = !wakeRes.error && !wakeRes.aborted;
+    const replied = ok && !wakeRes.silent && Boolean(wakeRes.message);
+    // 对齐 Spec 03 §3.1：仅在真正开口且非 [SILENT]、非报错时才发送通知；自约闹钟与出勿扰回复不计入闲置连续未回上限
+    if (replied && wakeRes.message) {
+      if (wakeOpts.countTowardsUnanswered) {
+        consecutiveUnansweredWakes += 1;
+      }
+      sse.emit("message.created", { message: wakeRes.message });
+      const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
+      await notifications.notify(
+        {
+          kind: "wake",
+          title: identity.residentName || "Psyber",
+          body: wakeRes.text.trim().slice(0, 140) || "有一条新消息",
+          turnId: wakeRes.turnId,
+        },
+        { bypassSleepWindow: wakeOpts.bypassSleepWindow },
+      );
+    }
+    return { ok, silent: wakeRes.silent, replied };
+  };
+
+  let heartbeatInFlight = false;
+  let alarmBackoffMinMs = 0;
+
+  const tickHeartbeat = async (): Promise<
+    | HeartbeatDecision
+    | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
+    | { action: "dnd_release"; count: number; reason: string }
+  > => {
     if (stopped || heartbeatInFlight || isMemoryMcpActive()) {
       return { action: "idle" };
     }
     heartbeatInFlight = true;
+    alarmBackoffMinMs = 0;
     try {
       const nowMs = clock.now();
       const today = localDay(nowMs, config.timezone);
-      const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, config.circadian);
+      const circadianCfg = mergeCircadianConfig(config.circadian);
+      const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, circadianCfg);
       await cinema.checkIdleStatus(sleepStatus.inSleepWindow).catch(() => {});
+
+      const scheduleRecord = scheduleStore.readRecord();
+      const firedKeys = scheduleStore.readFiredKeys(nowMs);
+      const dndPending = scheduleStore.readDndPending();
+      const cinemaActive = Boolean(cinema.getActiveSession());
+      const budgetLimit = circadianCfg.dailyWakeBudget ?? 5;
+      const budgetUsed = scheduleStore.getBudgetUsedToday(today);
+
+      // 1) 走出 Psyber 自设阻塞勿扰时段：合并唤醒回复暂缓的用户消息（成功后再按 latestEventId 清理游标，失败 5 分钟后重试，不扣额度）
+      if (dndPending) {
+        const dndEval = evaluateDnd(scheduleRecord?.schedule, nowMs, config.timezone);
+        if (!dndEval.blocked) {
+          if (cinemaActive) {
+            alarmBackoffMinMs = 5 * 60_000;
+          } else {
+            const reason = `刚才在我的勿扰时段里收到 ${dndPending.count} 条新消息，现在已走出勿扰时段。`;
+            const wakeOutcome = await executeWakeTurn(reason, {
+              countTowardsUnanswered: false,
+              bypassSleepWindow: true,
+            });
+            if (wakeOutcome.ok) {
+              scheduleStore.clearDndPendingIfMatch(dndPending.latestEventId);
+              rescheduleAlarmTimer();
+              return { action: "dnd_release", count: dndPending.count, reason };
+            }
+            alarmBackoffMinMs = 5 * 60_000;
+            rescheduleAlarmTimer();
+            return { action: "idle" };
+          }
+        }
+      }
+
+      // 2) Psyber 自约一次性闹钟与每日定点（受用户总开关、勿扰与每日唤醒额度护栏约束；30m 内真实对话不扣额度）
+      if (scheduleRecord) {
+        const dueItems = findPendingDue(
+          scheduleRecord,
+          firedKeys,
+          nowMs,
+          config.timezone,
+          events.getLastUserMessageMs(),
+        );
+        if (dueItems.length > 0) {
+          if (cinemaActive || config.userStatus?.undisturbed) {
+            // 观影活跃期或用户开勿扰时退避 5 分钟，杜绝 1 秒死循环空转
+            alarmBackoffMinMs = 5 * 60_000;
+          } else {
+            const due = dueItems[0]!;
+            const needsBudget = !due.awakeAtDue;
+            if (!circadianCfg.proactiveEnabled || (needsBudget && budgetUsed >= budgetLimit)) {
+              scheduleStore.markFired(due.key, nowMs);
+              rescheduleAlarmTimer();
+            } else {
+              const label = due.by === "alarm" ? "一次性闹钟" : "每日定点";
+              const timeText = formatCompactTime(due.dueMs, nowMs, config.timezone);
+              const reason = `${label}到点（${timeText}）${due.note ? `：${due.note}` : ""}`;
+              const wakeOutcome = await executeWakeTurn(reason, {
+                countTowardsUnanswered: false,
+                bypassSleepWindow: true,
+              });
+              if (wakeOutcome.ok) {
+                scheduleStore.markFired(due.key, nowMs);
+                if (needsBudget && !wakeOutcome.silent) {
+                  scheduleStore.incrementBudgetUsedToday(today);
+                }
+                rescheduleAlarmTimer();
+                return {
+                  action: "alarm",
+                  by: due.by,
+                  key: due.key,
+                  reason,
+                  budgeted: needsBudget && !wakeOutcome.silent,
+                };
+              }
+              alarmBackoffMinMs = 5 * 60_000;
+              rescheduleAlarmTimer();
+              return { action: "idle" };
+            }
+          }
+        }
+      }
+
       const coverage = await resolveBedtimeCoverage(today);
       const unsettledPriorNightDate = sleepStatus.inSleepWindow
         ? null
@@ -888,7 +1116,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       const decision = evaluateHeartbeat({
         nowMs,
         timeZone: config.timezone,
-        circadian: config.circadian,
+        circadian: circadianCfg,
         doorState: config.door.state,
         lastBedtimeNightDate: coverage.effectiveLast,
         hasUnsettledCurrentNight,
@@ -900,9 +1128,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         unreadDoorNotesCount,
         oldestUnreadDoorNoteMs,
         userUndisturbed: Boolean(config.userStatus?.undisturbed),
+        wakeBudgetRemaining: Math.max(0, budgetLimit - scheduleStore.getBudgetUsedToday(today)),
       });
 
-      if (decision.action === "sleep_tidy") {
+      // 若存在尚未出勿扰回复的暂缓用户消息，暂缓触发 bedtime 换段，避免把未回消息切进旧会话
+      if (decision.action === "sleep_tidy" && !scheduleStore.readDndPending()) {
         let cutoffSeq: number | null | undefined;
         if (decision.cutoffBeforeSleepEnd && typeof decision.sleepEndMs === "number") {
           const row = db
@@ -917,63 +1147,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           cutoffSeq = row?.max_seq ?? null;
         }
         void enqueueTidy("bedtime", decision.nightDate, cutoffSeq);
-      } else if (decision.action === "proactive" && !cinema.getActiveSession()) {
-        lastWakeMs = clock.now();
-
-        const wakeTurnId = ulid(clock.now());
-        const wakeRes = await engine.runTurn({
-          mode: "wake",
-          wakeReason: decision.reason,
-          turnId: wakeTurnId,
-          callbacks: {
-            onTurnStart: (info) => sse.emit("turn.start", info),
-            onThinkingDelta: (delta, step) =>
-              sse.emit("turn.thinking", {
-                turnId: wakeTurnId,
-                delta,
-                ...(step !== undefined ? { step } : {}),
-              }),
-            onToolProgress: (info) => sse.emit("turn.tool", { ...info }),
-            onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
-            onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
-            onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: ev }),
-            onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
-            onDoorUpdated: (state, note) => {
-              sse.emit("door.updated", { state, note, updatedAt: clock.now() });
-              void notifications.notify({
-                kind: "door_updated",
-                title: "门状态更新",
-                body: note ? `门牌：${note}` : `当前门状态：${state}`,
-              });
-            },
-            onDoorNotePersisted: (ev) => {
-              sse.emit("message.created", { message: ev });
-            },
-            onDoorNotesRead: (upToId) => {
-              sse.emit("door_notes.read", { upToId });
-            },
-            onTurnSilence: (info) => {
-              // 仅当前端正处于前台观看时才推轻呼吸痕，绝不唤醒后台客户端或发推送
-              if (sse.foregroundSubscriberCount > 0) {
-                sse.emit("turn.silence", info);
-              }
-            },
-            onTurnDone: (info) => sse.emit("turn.done", info),
-            onTurnError: (err) => sse.emit("turn.error", err),
-          },
+      } else if (decision.action === "proactive" && !cinemaActive) {
+        const wakeOutcome = await executeWakeTurn(decision.reason, {
+          countTowardsUnanswered: true,
         });
-
-        // 对齐 Spec 03 §3.1：仅在真正开口且非 [SILENT]、非报错时才递增 consecutiveUnansweredWakes
-        if (!wakeRes.silent && !wakeRes.error && wakeRes.message) {
-          consecutiveUnansweredWakes += 1;
-          sse.emit("message.created", { message: wakeRes.message });
-          const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
-          await notifications.notify({
-            kind: "wake",
-            title: identity.residentName || "Psyber",
-            body: wakeRes.text.trim().slice(0, 140) || "有一条新消息",
-            turnId: wakeRes.turnId,
-          });
+        if (wakeOutcome.ok && !wakeOutcome.silent) {
+          scheduleStore.incrementBudgetUsedToday(today);
         }
       }
 
@@ -984,11 +1163,44 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   };
 
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let alarmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const rescheduleAlarmTimer = (): void => {
+    if (alarmTimer !== null) {
+      clearTimeout(alarmTimer);
+      alarmTimer = null;
+    }
+    if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
+    const nowMs = clock.now();
+    const delayMs = computeNextScheduleDelayMs(
+      scheduleStore.readRecord(),
+      scheduleStore.readFiredKeys(nowMs),
+      scheduleStore.readDndPending(),
+      nowMs,
+      config.timezone,
+    );
+    if (delayMs === null) return;
+    // 最长每小时重算一次，避开 setTimeout 溢出与夏令时偏移；+500ms 保证触发时已跨过目标时刻
+    const waitMs = Math.min(Math.max(1_000, alarmBackoffMinMs, delayMs + 500), 60 * 60_000);
+    alarmTimer = setTimeout(() => {
+      alarmTimer = null;
+      void tickHeartbeat()
+        .catch((err) => {
+          console.error("[psyber] Schedule tick error:", err);
+        })
+        .finally(() => {
+          rescheduleAlarmTimer();
+        });
+    }, waitMs);
+  };
+  onScheduleUpdatedHook = rescheduleAlarmTimer;
+
   const rescheduleHeartbeatTimer = (): void => {
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
+    rescheduleAlarmTimer();
     if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
     const intervalMin =
       config.circadian?.heartbeatIntervalMin ?? DEFAULT_CIRCADIAN_CONFIG.heartbeatIntervalMin;
@@ -1085,6 +1297,24 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();
     },
+    onUserStatusUpdated: () => {
+      alarmBackoffMinMs = 0;
+      rescheduleAlarmTimer();
+    },
+    getResidentScheduleView: () => {
+      const c = mergeCircadianConfig(config.circadian);
+      return scheduleStore.buildReadOnlyView({
+        nowMs: clock.now(),
+        timeZone: config.timezone,
+        dailyWakeBudget: c.dailyWakeBudget ?? 5,
+      });
+    },
+    checkResidentDnd: (o) =>
+      evaluateDnd(scheduleStore.readRecord()?.schedule, clock.now(), config.timezone, o),
+    onDndMessageDeferred: (eventId) => {
+      scheduleStore.recordDndDeferredMessage(eventId, clock.now());
+      rescheduleAlarmTimer();
+    },
     onMemoryMcpTransition: (prevEnabled, nextEnabled) =>
       handleMemoryMcpTransition(prevEnabled, nextEnabled),
     getClientIp: opts.getClientIp,
@@ -1120,6 +1350,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+    }
+    if (alarmTimer !== null) {
+      clearTimeout(alarmTimer);
+      alarmTimer = null;
     }
     sse.disconnectAll();
     if (opts.writeLocalPairFile) {

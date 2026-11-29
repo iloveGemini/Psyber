@@ -1,0 +1,239 @@
+import type { Clock } from "../core/clock.ts";
+import { localDateTime } from "../core/clock.ts";
+import { mergeCircadianConfig, type PsyberConfig } from "../core/config.ts";
+import {
+  ScheduleError,
+  parseResidentSchedule,
+  type ResidentScheduleStore,
+} from "../mood/schedule.ts";
+import type { ToolRegistry } from "../tools/registry.ts";
+
+export interface RegisterScheduleToolDeps {
+  clock: Clock;
+  getConfig: () => PsyberConfig;
+  scheduleStore: ResidentScheduleStore;
+  onScheduleUpdated: () => void;
+}
+
+function formatScheduleView(deps: RegisterScheduleToolDeps): string {
+  const cfg = deps.getConfig();
+  const c = mergeCircadianConfig(cfg.circadian);
+  const nowMs = deps.clock.now();
+  const tz = cfg.timezone;
+  const view = deps.scheduleStore.buildReadOnlyView({
+    nowMs,
+    timeZone: tz,
+    dailyWakeBudget: c.dailyWakeBudget ?? 5,
+  });
+
+  const out: string[] = [
+    `当前时区：${tz}（此刻 ${localDateTime(nowMs, tz)}）`,
+  ];
+
+  if (!view.schedule) {
+    out.push("现行作息：还没排过作息。");
+  } else {
+    const sc = view.schedule;
+    out.push(
+      `每天定点：${
+        sc.daily.length
+          ? sc.daily.map((d) => `${d.at}${d.note ? ` ${d.note}` : ""}`).join("；")
+          : "没有"
+      }`,
+    );
+    out.push(
+      `一次性闹钟：${
+        sc.alarms.length
+          ? sc.alarms.map((a) => `[${a.id}] ${a.atText} ${a.note}`).join("；")
+          : "没有"
+      }`,
+    );
+    out.push(
+      `我的勿扰时段：${
+        sc.dnd.length
+          ? sc.dnd
+              .map((r) => {
+                const ex =
+                  r.except?.urgent === true
+                    ? "（例外：急事可叫醒）"
+                    : r.except?.urgent === false
+                      ? "（例外：用户消息可叫醒）"
+                      : "（无例外，出勿扰再看）";
+                return `${r.when.time.from}–${r.when.time.to}${r.note ? ` ${r.note}` : ""}${ex}`;
+              })
+              .join("；")
+          : "没有"
+      }`,
+    );
+    if (view.why) {
+      out.push(`上次这么排的理由：${view.why}`);
+    }
+  }
+
+  out.push(
+    `下次唤醒：${
+      view.nextWake
+        ? `${view.nextWake.dueText}（${view.nextWake.by === "alarm" ? "闹钟" : "定点"}${view.nextWake.note ? `：${view.nextWake.note}` : ""}）`
+        : "没有排着的"
+    }`,
+  );
+  out.push(
+    `今天主动唤醒额度：${view.budget.used}/${view.budget.limit}（闹钟、定点、闲置心跳在我没醒着时叫醒各花一次；到点时 30 分钟内刚聊过、出勿扰回复消息、睡前整理不花额度）`,
+  );
+  if (!c.proactiveEnabled) {
+    out.push("护栏状态：用户当前暂停了主动唤醒（正常聊天、睡前整理与出勿扰回复不受影响）。");
+  }
+  if (view.inDnd) {
+    out.push(
+      `当前正处自设勿扰时段${view.dndPendingCount > 0 ? `，已暂缓 ${view.dndPendingCount} 条未回复消息，出勿扰后会自动唤醒查看` : ""}。`,
+    );
+  }
+
+  out.push(
+    "",
+    "排作息说明（传 schedule + why 全量替换，没写的会被清空）：",
+    "- daily：每天定点 [{ at, note? }]，at 用 24 小时制 HH:mm（如 21:30）。",
+    "- alarms：一次性闹钟 [{ id?, at, note }]，at 用本地时间（如 2026-11-30 19:00 或 ISO 8601）；保留已有闹钟须原样带回 id。",
+    "- dnd：我的定时勿扰 [{ when: { time: { from, to } }, except?: { urgent?: boolean }, note? }]（HH:mm，可跨零点）。不写 except 表示勿扰时段内用户消息照常落盘但不立刻叫醒、出勿扰再醒来看；except: { urgent: true } 表示仅标急时立刻叫醒。",
+  );
+
+  return out.join("\n");
+}
+
+/**
+ * 注册 Tier 3 自主作息管理工具 `schedule`（参考 Psyche 设计）：
+ * - 不传 schedule：查看现行作息、下次唤醒、今日额度、勿扰状态与字段说明；
+ * - 传 schedule + why：全量替换 Psyber 自己的作息（daily / alarms / dnd），实时生效并重排精准定时器。
+ */
+export function registerScheduleTool(
+  registry: ToolRegistry,
+  deps: RegisterScheduleToolDeps,
+): void {
+  registry.register({
+    name: "schedule",
+    tier: 3,
+    security: "auto",
+    description:
+      "查看或重排我的自主作息（每天定点 daily、一次性闹钟 alarms、我的勿扰时段 dnd）。不传 schedule 查看现行作息与今日唤醒额度；传 schedule + why 全量替换。",
+    tags: [
+      "schedule",
+      "alarm",
+      "timer",
+      "reminder",
+      "daily",
+      "dnd",
+      "circadian",
+      "作息",
+      "闹钟",
+      "定时",
+      "提醒",
+      "定点",
+      "勿扰",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        schedule: {
+          type: "object",
+          description: "要重排作息时传入（全量替换，未传字段会清空）；省略表示仅查看现行作息",
+          properties: {
+            daily: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  at: { type: "string", description: "24 小时制 HH:mm，如 21:30" },
+                  note: { type: "string", description: "到点事由（可选，最多 240 字）" },
+                },
+                required: ["at"],
+              },
+            },
+            alarms: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string", description: "保留已有闹钟时原样带回；新增可省略" },
+                  at: {
+                    type: "string",
+                    description: "未来时间：YYYY-MM-DD HH:mm 或 ISO 8601（如 2026-11-30T19:00）",
+                  },
+                  note: { type: "string", description: "到点提醒自己的事由（必填，最多 240 字）" },
+                },
+                required: ["at", "note"],
+              },
+            },
+            dnd: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  when: {
+                    type: "object",
+                    properties: {
+                      time: {
+                        type: "object",
+                        properties: {
+                          from: { type: "string", description: "开始时刻 HH:mm" },
+                          to: { type: "string", description: "结束时刻 HH:mm（可跨零点）" },
+                        },
+                        required: ["from", "to"],
+                      },
+                    },
+                    required: ["time"],
+                  },
+                  except: {
+                    type: "object",
+                    properties: {
+                      urgent: {
+                        type: "boolean",
+                        description: "true 表示仅标急时立刻叫醒；false 表示用户消息都立刻叫醒；省略 except 表示都不立刻叫醒",
+                      },
+                    },
+                  },
+                  note: { type: "string", description: "勿扰事由备注（可选）" },
+                },
+                required: ["when"],
+              },
+            },
+          },
+        },
+        why: {
+          type: "string",
+          description: "重排作息时必填：为什么这么排",
+        },
+      },
+    },
+    execute: async (args) => {
+      if (args.schedule === undefined || args.schedule === null) {
+        return { ok: true, output: formatScheduleView(deps) };
+      }
+
+      const why = typeof args.why === "string" ? args.why.trim() : "";
+      if (!why) {
+        return { ok: false, output: "排作息需要填写 why（为什么这么排）。" };
+      }
+
+      const cfg = deps.getConfig();
+      const nowMs = deps.clock.now();
+      try {
+        const parsed = parseResidentSchedule(args.schedule, nowMs, cfg.timezone);
+        deps.scheduleStore.saveRecord({
+          schedule: parsed,
+          why: why.slice(0, 240),
+          updatedAt: nowMs,
+        });
+        deps.onScheduleUpdated();
+        return {
+          ok: true,
+          output: `作息已更新。\n\n${formatScheduleView(deps)}`,
+        };
+      } catch (err) {
+        if (err instanceof ScheduleError) {
+          return { ok: false, output: err.message };
+        }
+        throw err;
+      }
+    },
+  });
+}

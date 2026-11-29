@@ -373,11 +373,11 @@ export function mergeRadarConfig(
   };
 }
 
-/** 作息与主动心跳可调参数（集中维护于 config.json 的 circadian 节点） */
+/** 作息免打扰与主动唤醒护栏可调参数（用户侧护栏，集中维护于 config.json 的 circadian 节点；Psyber 自主作息独立存库） */
 export interface CircadianConfig {
-  /** 睡眠静默窗开始时刻（HH:mm，实例本地时区，默认 "23:30"；仅控制夜间静默与抑制主动打扰） */
+  /** 用户夜间免打扰开始时刻（HH:mm，实例本地时区，默认 "23:30"；抑制夜间离线推送与闲置招呼，并作为日结参考边界） */
   sleepStart: string;
-  /** 睡眠静默窗结束时刻（HH:mm，实例本地时区，默认 "07:30"；调晚会延长早晨免打扰） */
+  /** 用户夜间免打扰结束时刻（HH:mm，实例本地时区，默认 "07:30"；调晚会延长早晨免打扰） */
   sleepEnd: string;
   /** 进入睡眠窗（或通宵跨出睡眠窗）后，距上次互动静默至少多久才触发 bedtime 日结（单位：分钟，默认 30） */
   bedtimeIdleMin?: number;
@@ -385,11 +385,13 @@ export interface CircadianConfig {
   bedtimeForceAfterSleepEndMin?: number;
   /** 心跳巡检间隔（单位：分钟，默认 30；调小响应更及时，调大更省后台开销） */
   heartbeatIntervalMin: number;
-  /** 是否启用定时心跳主动唤醒（默认 true；关闭后仅保留睡前整理与正常聊天） */
+  /** 是否允许定时心跳与主动唤醒（总开关，默认 true；关闭后仅保留睡前整理、正常聊天与出勿扰回复） */
   proactiveEnabled: boolean;
-  /** 距上次互动至少间隔多久才考虑主动唤醒（单位：分钟，默认 240；调大更克制） */
+  /** 每日主动唤醒额度上限（单位：次/天，默认 5，范围 0..48；约束 Psyber 自约闹钟/定点与闲置心跳每日总次数，30 分钟内有互动不扣额度） */
+  dailyWakeBudget?: number;
+  /** 距上次互动至少间隔多久才考虑闲置主动唤醒（单位：分钟，默认 240；调大更克制） */
   proactiveMinGapMin: number;
-  /** 两次主动唤醒最小冷却间隔（单位：分钟，默认 180；调大减少模型额度消耗） */
+  /** 两次闲置主动唤醒最小冷却间隔（单位：分钟，默认 180；调大减少模型额度消耗） */
   proactiveCooldownMin: number;
 }
 
@@ -400,9 +402,30 @@ export const DEFAULT_CIRCADIAN_CONFIG: CircadianConfig = {
   bedtimeForceAfterSleepEndMin: 240,
   heartbeatIntervalMin: 30,
   proactiveEnabled: true,
+  dailyWakeBudget: 5,
   proactiveMinGapMin: 240,
   proactiveCooldownMin: 180,
 };
+
+export function mergeCircadianConfig(
+  base?: Partial<CircadianConfig>,
+  patch?: Partial<CircadianConfig>,
+): CircadianConfig {
+  const b = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  const p = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+  const rawBudget = pickFinite(
+    b.dailyWakeBudget,
+    p.dailyWakeBudget,
+    DEFAULT_CIRCADIAN_CONFIG.dailyWakeBudget!,
+  );
+  const dailyWakeBudget = Math.max(0, Math.min(48, Math.floor(rawBudget)));
+  return {
+    ...DEFAULT_CIRCADIAN_CONFIG,
+    ...b,
+    ...p,
+    dailyWakeBudget,
+  };
+}
 
 /** 离线通知配置（桌面本地通知 + Webhook + Bark + ntfy，绝不存明文密钥） */
 export interface NotificationsConfig {
@@ -871,7 +894,7 @@ export async function loadOrCreateConfig(
       },
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
-      circadian: { ...DEFAULT_CIRCADIAN_CONFIG },
+      circadian: mergeCircadianConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
       memoryMcp: mergeMemoryMcpConfig(),
       cinema: mergeCinemaConfig(),
@@ -904,10 +927,7 @@ export async function loadOrCreateConfig(
     },
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
-    circadian: {
-      ...DEFAULT_CIRCADIAN_CONFIG,
-      ...(cfg.circadian ?? {}),
-    },
+    circadian: mergeCircadianConfig(cfg.circadian),
     notifications: {
       ...DEFAULT_NOTIFICATIONS_CONFIG,
       ...(cfg.notifications ?? {}),

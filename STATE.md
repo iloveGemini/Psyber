@@ -1,11 +1,13 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-28（落地双层记忆淡出机制与 MCP replay 质量对齐；前期已完成观影伴看 `cinema`、外部 MCP 图片透传、P0 源头凭证过滤与 P1 高敏隔离区）。
+> 最后更新：2026-11-28（落地 Psyche 风格自主作息 `schedule` 与勿扰边界 `dnd` + 每日唤醒额度护栏；前期已完成双层记忆淡出、观影伴看 `cinema`、外部 MCP 图片透传、P0 源头凭证过滤与 P1 高敏隔离区）。
 
-## 1. 当前阶段：Ring 1.5 外部 MCP 桥接、对外记忆 MCP 工具层（第一、二阶段）、双层记忆淡出、源头凭证过滤（P0）、高敏隔离区与记忆补齐（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
+## 1. 当前阶段：Ring 1.5 自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层（第一、二阶段）、源头凭证过滤（P0）、高敏隔离区与记忆补齐（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
 
 ### 已完成
+- **Psyche 风格自主作息、勿扰边界与每日唤醒额度护栏（`docs/` + `server/` + `app/`，2026-11-28）**：
+  - 权责与主链路：`config.ts` 仅留用户护栏（`circadian.dailyWakeBudget` 默认 `5`、`0..48`）；新增 `mood/schedule.ts`（独立存 `task_cursors`、`fromWallClock` 夏令时安全、跨零点 `daily` 宽容期、重叠 `dnd` 按 `blockedEndsAtMs` 释放与并发防误清游标）并重写 Tier 3 `extensions/schedule.ts`（无参查看 + `schedule/why` 全量替换）。`app.ts` 对发消息与编辑消息统一执行 `dnd` 暂缓唤醒（普通 `chat` 落盘返 `deferredByDnd: true`），出勿扰失败保底重试且暂缓期间避让 `bedtime` 换段；`direct.ts`/`index.ts` 延后至成功落盘再扣额度与 `markFired`、用户勿扰/观影退避 5m 防空转且显式闹钟穿透睡眠窗通知；Flutter 改为护栏配置 + 只读作息卡 + `deferredByDnd` 提示，同步 `docs/API.md` 与 `tests/alarms_schedule.test.ts`（4 组用例）。
 - **双层记忆淡出机制（`docs/` + `prompts/` + `server/`，2026-11-28）**：
   - `episodes/` 索引层软淡出：数据库迁移 v4 为 `card_index` 增加 `pinned` 列；`config.ts` / `admin_routes.ts` 新增 `recall.episodeFadeDays`（默认 90 天，`0` 禁用，范围 `0..3650`）；`MemoryIndex.computeSoftFadedEpisodePaths` 对超期、未 `pinned` 且无 `core/`/`favorite/`/`lessons/` 有效入链的 `ep-*.md` 在索引层自动软淡出，退出主召回（含 1 跳扩展）、对外 `memory_search`（含 1 跳邻居）与体检雷达，绝不改盘且 `read` 可直接读回；`recallMemories` 确认命中落库 `recall_traces` 时同步刷新 `access_count` / `last_accessed` 实现召回保活；`MemoryTools.read` 按 `kind === 'state'` 区分「已过短期 TTL」与「已自然淡出」文案。
   - `threads/` 周反思久未更新只读雷达：`memory/radar.ts` 新增 0-LLM 本地扫描 `scanStaleThreadFindings`（按 `threads/REGISTRY.yaml` `decay` 阈值 `short` ≥ 30d / `slow` ≥ 90d，豁免 `decay: none`/`thread:lists`/`kind: work`，活跃度取 `max(updated_at, last_accessed, 最新入链 updated_at)`，单次上限 5 条）并渲染至 `<memory_radar>` 的 `[久未更新 / 可考虑淡出]`；`runMemoryRadar` 在 `weekly` 模式下兼容无 `decisionClient` 与无新卡场景，`reflect.ts`/`replay_runner.ts`/`tidy.ts` 统一透传 `episodeFadeDays`；同步更新 `prompts/_memory-schema.md`、`prompts/reflect.md`、`docs/MEMORY.md` 并新增 `tests/memory_fading.test.ts`。
@@ -90,5 +92,5 @@
 - 按需推进 Ring 1.5 剩余项：多端点竞速、GFS 三级备份与 `export`/`restore` CLI、观影结束自动派发 `activity:cinema` 专题整理轮。
 
 ## 2. 验证结果
-- **`server/`（2026-11-28）**：`bun run typecheck` 零错误；`bun test`（32 文件 / 148 用例 / 2191 断言，含 `tests/memory_fading.test.ts` 3 用例）全部通过。
+- **`server/`（2026-11-28）**：`bun run typecheck` 零错误；`bun test`（33 文件 / 152 用例 / 2256 断言，含 `tests/alarms_schedule.test.ts` 4 用例）全部通过。
 - **`app/`（2026-11-28）**：`flutter analyze` 零问题；`flutter test`（31 用例）全部通过。

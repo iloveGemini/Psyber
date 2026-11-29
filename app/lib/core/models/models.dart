@@ -1011,11 +1011,13 @@ class SendMessageResult {
     required this.message,
     required this.deliveredAs,
     this.turnId,
+    this.deferredByDnd = false,
   });
 
   final TimelineItem message;
   final String deliveredAs;
   final String? turnId;
+  final bool deferredByDnd;
 
   factory SendMessageResult.fromJson(Map<String, dynamic> json) {
     return SendMessageResult(
@@ -1024,6 +1026,7 @@ class SendMessageResult {
       ),
       deliveredAs: json['deliveredAs'] as String? ?? 'chat',
       turnId: json['turnId'] as String?,
+      deferredByDnd: json['deferredByDnd'] == true,
     );
   }
 }
@@ -1306,12 +1309,154 @@ class ModelSlotView {
 }
 
 @immutable
+class ResidentDailyItemView {
+  const ResidentDailyItemView({required this.at, this.note});
+
+  final String at;
+  final String? note;
+
+  factory ResidentDailyItemView.fromJson(Map<String, dynamic> json) {
+    final rawNote = json['note'] as String?;
+    return ResidentDailyItemView(
+      at: json['at'] as String? ?? '',
+      note: rawNote != null && rawNote.trim().isNotEmpty ? rawNote.trim() : null,
+    );
+  }
+}
+
+@immutable
+class ResidentAlarmItemView {
+  const ResidentAlarmItemView({
+    required this.id,
+    required this.at,
+    required this.atText,
+    required this.note,
+  });
+
+  final String id;
+  final int at;
+  final String atText;
+  final String note;
+
+  factory ResidentAlarmItemView.fromJson(Map<String, dynamic> json) {
+    return ResidentAlarmItemView(
+      id: json['id'] as String? ?? '',
+      at: (json['at'] as num?)?.toInt() ?? 0,
+      atText: json['atText'] as String? ?? '',
+      note: json['note'] as String? ?? '',
+    );
+  }
+}
+
+@immutable
+class ResidentDndRuleView {
+  const ResidentDndRuleView({
+    required this.from,
+    required this.to,
+    this.exceptUrgent,
+    this.note,
+  });
+
+  final String from;
+  final String to;
+  final bool? exceptUrgent;
+  final String? note;
+
+  factory ResidentDndRuleView.fromJson(Map<String, dynamic> json) {
+    final when = json['when'] is Map ? Map<String, dynamic>.from(json['when'] as Map) : const <String, dynamic>{};
+    final time = when['time'] is Map ? Map<String, dynamic>.from(when['time'] as Map) : const <String, dynamic>{};
+    final except = json['except'] is Map ? Map<String, dynamic>.from(json['except'] as Map) : null;
+    final rawNote = json['note'] as String?;
+    return ResidentDndRuleView(
+      from: time['from'] as String? ?? '',
+      to: time['to'] as String? ?? '',
+      exceptUrgent: except?['urgent'] is bool ? except!['urgent'] as bool : null,
+      note: rawNote != null && rawNote.trim().isNotEmpty ? rawNote.trim() : null,
+    );
+  }
+}
+
+@immutable
+class ResidentScheduleView {
+  const ResidentScheduleView({
+    this.hasSchedule = false,
+    this.daily = const [],
+    this.alarms = const [],
+    this.dnd = const [],
+    this.why,
+    this.updatedAt,
+    this.nextWakeBy,
+    this.nextWakeText,
+    this.nextWakeNote,
+    this.budgetUsed = 0,
+    this.budgetLimit = 5,
+    this.inDnd = false,
+    this.dndPendingCount = 0,
+  });
+
+  final bool hasSchedule;
+  final List<ResidentDailyItemView> daily;
+  final List<ResidentAlarmItemView> alarms;
+  final List<ResidentDndRuleView> dnd;
+  final String? why;
+  final int? updatedAt;
+  final String? nextWakeBy;
+  final String? nextWakeText;
+  final String? nextWakeNote;
+  final int budgetUsed;
+  final int budgetLimit;
+  final bool inDnd;
+  final int dndPendingCount;
+
+  factory ResidentScheduleView.fromJson(Map<String, dynamic> json) {
+    final rawSched = json['schedule'];
+    final sched = rawSched is Map ? Map<String, dynamic>.from(rawSched) : null;
+    final daily = (sched?['daily'] is List)
+        ? (sched!['daily'] as List)
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => ResidentDailyItemView.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+        : const <ResidentDailyItemView>[];
+    final alarms = (sched?['alarms'] is List)
+        ? (sched!['alarms'] as List)
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => ResidentAlarmItemView.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+        : const <ResidentAlarmItemView>[];
+    final dnd = (sched?['dnd'] is List)
+        ? (sched!['dnd'] as List)
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => ResidentDndRuleView.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+        : const <ResidentDndRuleView>[];
+    final next = json['nextWake'] is Map ? Map<String, dynamic>.from(json['nextWake'] as Map) : null;
+    final budget = json['budget'] is Map ? Map<String, dynamic>.from(json['budget'] as Map) : const <String, dynamic>{};
+    return ResidentScheduleView(
+      hasSchedule: sched != null,
+      daily: daily,
+      alarms: alarms,
+      dnd: dnd,
+      why: json['why'] as String?,
+      updatedAt: (json['updatedAt'] as num?)?.toInt(),
+      nextWakeBy: next?['by'] as String?,
+      nextWakeText: next?['dueText'] as String?,
+      nextWakeNote: next?['note'] as String?,
+      budgetUsed: (budget['used'] as num?)?.toInt() ?? 0,
+      budgetLimit: (budget['limit'] as num?)?.toInt() ?? 5,
+      inDnd: json['inDnd'] == true,
+      dndPendingCount: (json['dndPendingCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
 class CircadianSettings {
   const CircadianSettings({
     this.sleepStart = '23:30',
     this.sleepEnd = '07:30',
     this.heartbeatIntervalMin = 30,
     this.proactiveEnabled = true,
+    this.dailyWakeBudget = 5,
     this.proactiveMinGapMin = 240,
     this.proactiveCooldownMin = 180,
   });
@@ -1320,6 +1465,7 @@ class CircadianSettings {
   final String sleepEnd;
   final int heartbeatIntervalMin;
   final bool proactiveEnabled;
+  final int dailyWakeBudget;
   final int proactiveMinGapMin;
   final int proactiveCooldownMin;
 
@@ -1329,6 +1475,7 @@ class CircadianSettings {
       sleepEnd: json['sleepEnd'] as String? ?? '07:30',
       heartbeatIntervalMin: (json['heartbeatIntervalMin'] as num?)?.toInt() ?? 30,
       proactiveEnabled: json['proactiveEnabled'] != false,
+      dailyWakeBudget: (json['dailyWakeBudget'] as num?)?.toInt() ?? 5,
       proactiveMinGapMin: (json['proactiveMinGapMin'] as num?)?.toInt() ?? 240,
       proactiveCooldownMin: (json['proactiveCooldownMin'] as num?)?.toInt() ?? 180,
     );
@@ -1387,6 +1534,7 @@ class SettingsSnapshot {
     this.residentAvatarUrl,
     this.identity,
     this.circadian = const CircadianSettings(),
+    this.residentSchedule,
     this.desktopNotifyEnabled = true,
     this.webhookEnabled = false,
     this.webhookUrl = '',
@@ -1424,6 +1572,7 @@ class SettingsSnapshot {
   final String? residentAvatarUrl;
   final IdentityInfo? identity;
   final CircadianSettings circadian;
+  final ResidentScheduleView? residentSchedule;
   final bool desktopNotifyEnabled;
   final bool webhookEnabled;
   final String webhookUrl;
@@ -1549,6 +1698,9 @@ class SettingsSnapshot {
           ? IdentityInfo.fromJson(rawIdentity)
           : null,
       circadian: CircadianSettings.fromJson(rawCircadian),
+      residentSchedule: json['residentSchedule'] is Map<String, dynamic>
+          ? ResidentScheduleView.fromJson(json['residentSchedule'] as Map<String, dynamic>)
+          : null,
       desktopNotifyEnabled: desktopMap['enabled'] != false,
       webhookEnabled: webhookMap['enabled'] == true,
       webhookUrl: webhookMap['url'] as String? ?? '',
