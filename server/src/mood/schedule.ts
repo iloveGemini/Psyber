@@ -34,10 +34,94 @@ export interface ResidentDndRule {
   note?: string;
 }
 
+export const RESIDENT_TRIGGER_EVENTS = [
+  "place.entered",
+  "place.left",
+  "desk.locked",
+  "desk.unlocked",
+  "desk.idle",
+  "desk.active_streak",
+  "weather.changed",
+  "phone.focus_started",
+  "phone.focus_ended",
+] as const;
+
+export type ResidentTriggerEventKind = (typeof RESIDENT_TRIGGER_EVENTS)[number];
+
+export const TRIGGER_DESK_CATEGORIES = [
+  "any",
+  "coding",
+  "meeting",
+  "browser",
+  "media",
+  "chat",
+  "writing",
+  "other",
+] as const;
+
+export const TRIGGER_WEATHER_KINDS = [
+  "rain",
+  "snow",
+  "storm",
+  "temp_drop",
+  "temp_rise",
+  "wind",
+  "extreme",
+  "clear",
+] as const;
+
+export interface ResidentTriggerMatch {
+  /** 语义值匹配（如 place.entered 的 home/work/out，或 phone.focus_ended 的 work/driving） */
+  value?: string;
+  /** 最低持续/空闲分钟数（用于 desk.active_streak 或 desk.idle，如 180 表示连续活跃满 3 小时） */
+  minMinutes?: number;
+  /** 此前连续忙碌最低分钟数（用于 desk.locked / desk.idle，如 45 表示忙满 45 分钟后锁屏才触发） */
+  fromBusyMin?: number;
+  /** 桌面活动粗分类（coding / meeting / browser / media / chat / writing / other / any） */
+  category?: string;
+  /** 天气剧变类型白名单（rain / snow / storm / temp_drop / temp_rise / wind / extreme / clear） */
+  weatherKinds?: string[];
+}
+
+/**
+ * Psyber 自主编写的感知条件唤醒规则（零管家预设，初始为空，由 Psyber 自行决定在意哪些时刻）：
+ * 命中后统一走每日唤醒额度、睡眠窗、勿扰与活跃对话抑制护栏。
+ */
+export interface ResidentTriggerRule {
+  /** 唯一标识（保留已有触发器时原样带回） */
+  id: string;
+  /** 监听的客观感知边沿或持续条件 */
+  on: ResidentTriggerEventKind;
+  /** 可选匹配条件 */
+  match?: ResidentTriggerMatch;
+  /** 可选生效时段（HH:mm，支持跨零点） */
+  between?: { from: string; to: string };
+  /** 两次触发间最短冷却分钟数（默认 180，范围 30..1440） */
+  cooldownMin: number;
+  /** 是否一次性（触发一次后自动失效，像一次性条件闹钟） */
+  once?: boolean;
+  /** 给自己看的唤醒事由（必填，最多 240 字） */
+  note: string;
+}
+
+/** 供 evaluateMatchingTriggers 消费的只读感知信号结构（与 perception/ 零耦合） */
+export interface TriggerSignalInput {
+  eventType: ResidentTriggerEventKind;
+  summary: string;
+  value?: string;
+  minutes?: number;
+  fromBusyMin?: number;
+  category?: string;
+  dominantCategory?: string;
+  weatherKinds?: string[];
+  at: number;
+}
+
 export interface ResidentSchedule {
   daily: ResidentDailyItem[];
   alarms: ResidentAlarmItem[];
   dnd: ResidentDndRule[];
+  triggers?: ResidentTriggerRule[];
 }
 
 export interface ResidentScheduleRecord {
@@ -81,6 +165,7 @@ export interface ResidentScheduleView {
     daily: ResidentDailyItem[];
     alarms: Array<{ id: string; at: number; atText: string; note: string }>;
     dnd: ResidentDndRule[];
+    triggers: Array<ResidentTriggerRule & { lastFiredAt?: number }>;
   } | null;
   why: string | null;
   updatedAt: number | null;
@@ -102,6 +187,10 @@ export const ONE_SHOT_GRACE_MS = 24 * 60 * 60_000;
 export const MAX_DAILY_ITEMS = 20;
 export const MAX_ALARM_ITEMS = 50;
 export const MAX_DND_RULES = 10;
+export const MAX_TRIGGER_ITEMS = 20;
+export const DEFAULT_TRIGGER_COOLDOWN_MIN = 180;
+export const MIN_TRIGGER_COOLDOWN_MIN = 30;
+export const MAX_TRIGGER_COOLDOWN_MIN = 1440;
 export const MAX_SCHEDULE_NOTE_CHARS = 240;
 
 const HH_MM_STRICT_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -115,6 +204,7 @@ const CURSOR_DND_PENDING = "schedule:dnd_pending";
 
 export const alarmFiredKey = (id: string) => `alarm:${id}`;
 export const dailyFiredKey = (at: string, dayStr: string) => `daily:${at}:${dayStr}`;
+export const triggerFiredKey = (id: string) => `trigger:${id}`;
 
 function getLocalMinutes(epochMs: number, timeZone: string): number {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -198,11 +288,11 @@ export function parseResidentSchedule(
   timeZone: string,
 ): ResidentSchedule {
   if (!isPlainObject(raw)) {
-    throw new ScheduleError("schedule 应为对象 { daily?, alarms?, dnd? }");
+    throw new ScheduleError("schedule 应为对象 { daily?, alarms?, dnd?, triggers? }");
   }
   for (const k of Object.keys(raw)) {
-    if (!["daily", "alarms", "dnd"].includes(k)) {
-      throw new ScheduleError(`schedule 里没有 ${k} 这一项（仅支持 daily / alarms / dnd）`);
+    if (!["daily", "alarms", "dnd", "triggers"].includes(k)) {
+      throw new ScheduleError(`schedule 里没有 ${k} 这一项（仅支持 daily / alarms / dnd / triggers）`);
     }
   }
 
@@ -323,7 +413,173 @@ export function parseResidentSchedule(
     });
   }
 
-  return { daily, alarms, dnd };
+  const triggers: ResidentTriggerRule[] = [];
+  if (raw.triggers !== undefined) {
+    if (!Array.isArray(raw.triggers)) throw new ScheduleError("triggers 应为数组");
+    if (raw.triggers.length > MAX_TRIGGER_ITEMS) {
+      throw new ScheduleError(`triggers 最多设 ${MAX_TRIGGER_ITEMS} 条`);
+    }
+    const validEvents = new Set<string>(RESIDENT_TRIGGER_EVENTS);
+    const validCategories = new Set<string>(TRIGGER_DESK_CATEGORIES);
+    const validWeatherKinds = new Set<string>(TRIGGER_WEATHER_KINDS);
+
+    raw.triggers.forEach((item, idx) => {
+      const label = `第 ${idx + 1} 条触发器`;
+      if (!isPlainObject(item)) {
+        throw new ScheduleError(`${label}应为对象 { id?, on, match?, between?, cooldownMin?, once?, note }`);
+      }
+      for (const tk of Object.keys(item)) {
+        if (!["id", "on", "match", "between", "cooldownMin", "once", "note"].includes(tk)) {
+          throw new ScheduleError(`${label}包含不支持的字段「${tk}」`);
+        }
+      }
+      const onRaw = typeof item.on === "string" ? item.on.trim() : "";
+      if (!validEvents.has(onRaw)) {
+        throw new ScheduleError(
+          `${label}的 on「${String(item.on)}」不合法，可选：${RESIDENT_TRIGGER_EVENTS.join(" / ")}`,
+        );
+      }
+      const on = onRaw as ResidentTriggerEventKind;
+
+      const note =
+        typeof item.note === "string" ? item.note.trim().slice(0, MAX_SCHEDULE_NOTE_CHARS) : "";
+      if (!note) {
+        throw new ScheduleError(`${label}缺少 note（命中时提醒自己的事由）`);
+      }
+
+      if (item.id !== undefined && (typeof item.id !== "string" || !item.id.trim())) {
+        throw new ScheduleError(`${label}的 id 应为非空字符串`);
+      }
+      const tid =
+        typeof item.id === "string" && item.id.trim()
+          ? item.id.trim().slice(0, 64)
+          : `t${nowMs.toString(36)}${idx}`;
+      if (triggers.some((x) => x.id === tid)) {
+        throw new ScheduleError(`触发器 id「${tid}」重复`);
+      }
+
+      let match: ResidentTriggerMatch | undefined;
+      if (item.match !== undefined && item.match !== null) {
+        if (!isPlainObject(item.match)) {
+          throw new ScheduleError(`${label}的 match 应为对象`);
+        }
+        const m = item.match;
+        for (const mk of Object.keys(m)) {
+          if (!["value", "minMinutes", "fromBusyMin", "category", "weatherKinds"].includes(mk)) {
+            throw new ScheduleError(`${label}的 match 包含不支持的字段「${mk}」`);
+          }
+        }
+        const parsedMatch: ResidentTriggerMatch = {};
+        if (m.value !== undefined) {
+          if (typeof m.value !== "string" || !m.value.trim()) {
+            throw new ScheduleError(`${label}的 match.value 应为非空字符串`);
+          }
+          parsedMatch.value = m.value.trim().slice(0, 32).toLowerCase();
+        }
+        if (m.minMinutes !== undefined) {
+          if (
+            typeof m.minMinutes !== "number" ||
+            !Number.isFinite(m.minMinutes) ||
+            m.minMinutes < 5 ||
+            m.minMinutes > 1440
+          ) {
+            throw new ScheduleError(`${label}的 match.minMinutes 须为 5..1440 之间的数字`);
+          }
+          parsedMatch.minMinutes = Math.floor(m.minMinutes);
+        }
+        if (m.fromBusyMin !== undefined) {
+          if (
+            typeof m.fromBusyMin !== "number" ||
+            !Number.isFinite(m.fromBusyMin) ||
+            m.fromBusyMin < 1 ||
+            m.fromBusyMin > 1440
+          ) {
+            throw new ScheduleError(`${label}的 match.fromBusyMin 须为 1..1440 之间的数字`);
+          }
+          parsedMatch.fromBusyMin = Math.floor(m.fromBusyMin);
+        }
+        if (m.category !== undefined) {
+          if (typeof m.category !== "string" || !validCategories.has(m.category.trim().toLowerCase())) {
+            throw new ScheduleError(
+              `${label}的 match.category 不合法，可选：${TRIGGER_DESK_CATEGORIES.join(" / ")}`,
+            );
+          }
+          parsedMatch.category = m.category.trim().toLowerCase();
+        }
+        if (m.weatherKinds !== undefined) {
+          if (!Array.isArray(m.weatherKinds) || m.weatherKinds.length === 0) {
+            throw new ScheduleError(`${label}的 match.weatherKinds 须为非空数组`);
+          }
+          const normalizedKinds: string[] = [];
+          for (const wk of m.weatherKinds) {
+            if (typeof wk !== "string" || !validWeatherKinds.has(wk.trim().toLowerCase())) {
+              throw new ScheduleError(
+                `${label}的 weatherKinds 包含不支持的值「${String(wk)}」，可选：${TRIGGER_WEATHER_KINDS.join(" / ")}`,
+              );
+            }
+            const k = wk.trim().toLowerCase();
+            if (!normalizedKinds.includes(k)) normalizedKinds.push(k);
+          }
+          parsedMatch.weatherKinds = normalizedKinds;
+        }
+        if (Object.keys(parsedMatch).length > 0) {
+          match = parsedMatch;
+        }
+      }
+
+      if (on === "desk.active_streak" && !match?.minMinutes) {
+        throw new ScheduleError(
+          `${label}监听 desk.active_streak 时必须指定 match.minMinutes（如 120 或 180）`,
+        );
+      }
+
+      let between: { from: string; to: string } | undefined;
+      if (item.between !== undefined && item.between !== null) {
+        if (!isPlainObject(item.between)) {
+          throw new ScheduleError(`${label}的 between 应为对象 { from, to }`);
+        }
+        const from = typeof item.between.from === "string" ? item.between.from.trim() : "";
+        const to = typeof item.between.to === "string" ? item.between.to.trim() : "";
+        if (!HH_MM_STRICT_RE.test(from) || !HH_MM_STRICT_RE.test(to) || from === to) {
+          throw new ScheduleError(
+            `${label}的 between 时段不合法：from / to 须为 24 小时制 HH:mm 且不能相同`,
+          );
+        }
+        between = { from, to };
+      }
+
+      let cooldownMin = DEFAULT_TRIGGER_COOLDOWN_MIN;
+      if (item.cooldownMin !== undefined) {
+        if (
+          typeof item.cooldownMin !== "number" ||
+          !Number.isFinite(item.cooldownMin) ||
+          item.cooldownMin < MIN_TRIGGER_COOLDOWN_MIN ||
+          item.cooldownMin > MAX_TRIGGER_COOLDOWN_MIN
+        ) {
+          throw new ScheduleError(
+            `${label}的 cooldownMin 须在 ${MIN_TRIGGER_COOLDOWN_MIN}..${MAX_TRIGGER_COOLDOWN_MIN} 分钟之间`,
+          );
+        }
+        cooldownMin = Math.floor(item.cooldownMin);
+      }
+
+      if (item.once !== undefined && typeof item.once !== "boolean") {
+        throw new ScheduleError(`${label}的 once 须为布尔值`);
+      }
+
+      triggers.push({
+        id: tid,
+        on,
+        ...(match ? { match } : {}),
+        ...(between ? { between } : {}),
+        cooldownMin,
+        ...(item.once ? { once: true } : {}),
+        note,
+      });
+    });
+  }
+
+  return { daily, alarms, dnd, ...(triggers.length > 0 ? { triggers } : {}) };
 }
 
 /** 判断此刻是否处于 Psyber 自己的 dnd 勿扰时段，以及用户消息是否被拦截暂缓唤醒 */
@@ -390,15 +646,120 @@ export function evaluateDnd(
   return { inDnd, blocked, endsAtMs, blockedEndsAtMs, ...(matchedRule ? { matchedRule } : {}) };
 }
 
-/** 过滤掉已触发过的一次性闹钟，返回现行有效作息 */
+/** 过滤掉已触发过的一次性闹钟与一次性触发器，返回现行有效作息 */
 export function filterActiveAlarms(
   schedule: ResidentSchedule,
   firedKeys: Readonly<Record<string, number>>,
 ): ResidentSchedule {
+  const activeTriggers = (schedule.triggers ?? []).filter(
+    (t) => !(t.once && firedKeys[triggerFiredKey(t.id)] !== undefined),
+  );
   return {
     ...schedule,
     alarms: schedule.alarms.filter((a) => firedKeys[alarmFiredKey(a.id)] === undefined),
+    ...(activeTriggers.length > 0 ? { triggers: activeTriggers } : {}),
   };
+}
+
+/** 判断某时刻是否落在 HH:mm 时段内（支持跨零点，如 22:00 – 02:00） */
+function isWithinHhMmRange(nowMs: number, timeZone: string, range: { from: string; to: string }): boolean {
+  const fromMin = parseStrictHhMmMinutes(range.from);
+  const toMin = parseStrictHhMmMinutes(range.to);
+  if (fromMin < 0 || toMin < 0 || fromMin === toMin) return false;
+  const curMin = getLocalMinutes(nowMs, timeZone);
+  if (fromMin < toMin) {
+    return curMin >= fromMin && curMin < toMin;
+  }
+  return curMin >= fromMin || curMin < toMin;
+}
+
+export interface TriggerMatchDecision {
+  rule: ResidentTriggerRule;
+  firedKey: string;
+  matched: boolean;
+  skipReason?: string;
+}
+
+/**
+ * 评估一条感知信号是否命中 Psyber 自己写进 schedule.triggers 的条件规则（纯确定性，绝无内置管家规则）。
+ * 返回每条同类型规则的判定明细，便于直接落盘到 perception.jsonl 调试日志。
+ */
+export function evaluateMatchingTriggers(opts: {
+  record: ResidentScheduleRecord | null;
+  firedKeys: Readonly<Record<string, number>>;
+  signal: TriggerSignalInput;
+  nowMs: number;
+  timeZone: string;
+}): TriggerMatchDecision[] {
+  const { record, firedKeys, signal, nowMs, timeZone } = opts;
+  if (!record || !record.schedule.triggers?.length) return [];
+
+  const decisions: TriggerMatchDecision[] = [];
+  for (const rule of record.schedule.triggers) {
+    if (rule.on !== signal.eventType) continue;
+    const key = triggerFiredKey(rule.id);
+    const lastFired = firedKeys[key];
+
+    if (rule.once && lastFired !== undefined) {
+      decisions.push({ rule, firedKey: key, matched: false, skipReason: "once_already_fired" });
+      continue;
+    }
+
+    if (lastFired !== undefined && nowMs - lastFired < rule.cooldownMin * 60_000) {
+      decisions.push({ rule, firedKey: key, matched: false, skipReason: "cooldown" });
+      continue;
+    }
+
+    if (rule.between && !isWithinHhMmRange(nowMs, timeZone, rule.between)) {
+      decisions.push({ rule, firedKey: key, matched: false, skipReason: "outside_between_window" });
+      continue;
+    }
+
+    const m = rule.match;
+    if (m) {
+      if (m.value !== undefined) {
+        const sigVal = signal.value?.trim().toLowerCase() ?? "";
+        if (sigVal !== m.value) {
+          decisions.push({ rule, firedKey: key, matched: false, skipReason: "value_mismatch" });
+          continue;
+        }
+      }
+      if (m.minMinutes !== undefined) {
+        const sigMin = signal.minutes ?? 0;
+        if (sigMin < m.minMinutes) {
+          decisions.push({ rule, firedKey: key, matched: false, skipReason: "min_minutes_not_met" });
+          continue;
+        }
+      }
+      if (m.fromBusyMin !== undefined) {
+        const sigBusy = signal.fromBusyMin ?? 0;
+        if (sigBusy < m.fromBusyMin) {
+          decisions.push({ rule, firedKey: key, matched: false, skipReason: "from_busy_not_met" });
+          continue;
+        }
+      }
+      if (m.category !== undefined && m.category !== "any") {
+        const curCat = signal.category?.toLowerCase();
+        const domCat = signal.dominantCategory?.toLowerCase();
+        if (curCat !== m.category && domCat !== m.category) {
+          decisions.push({ rule, firedKey: key, matched: false, skipReason: "category_mismatch" });
+          continue;
+        }
+      }
+      if (m.weatherKinds !== undefined && m.weatherKinds.length > 0) {
+        const sigKinds = new Set((signal.weatherKinds ?? []).map((k) => k.toLowerCase()));
+        const hit = m.weatherKinds.some((k) => sigKinds.has(k.toLowerCase()));
+        if (!hit) {
+          decisions.push({ rule, firedKey: key, matched: false, skipReason: "weather_kind_mismatch" });
+          continue;
+        }
+      }
+    }
+
+    decisions.push({ rule, firedKey: key, matched: true });
+  }
+
+  return decisions;
 }
 
 /** 找出此刻已到点且未触发的闹钟与每日定点（严格校验 t >= record.updatedAt，刚写过去的点不补响） */
@@ -557,6 +918,11 @@ export function renderScheduleContextLine(opts: {
   } else {
     parts.push("当前无待响闹钟");
   }
+  const active = filterActiveAlarms(record.schedule, firedKeys);
+  const triggerCount = active.triggers?.length ?? 0;
+  if (triggerCount > 0) {
+    parts.push(`条件触发器 ${triggerCount} 条`);
+  }
   const dndEval = evaluateDnd(record.schedule, nowMs, timeZone);
   if (dndEval.inDnd) {
     parts.push(
@@ -598,11 +964,15 @@ export class ResidentScheduleStore {
       const parsed = JSON.parse(raw) as unknown;
       if (!isPlainObject(parsed) || !isPlainObject(parsed.schedule)) return null;
       const sched = parsed.schedule as Record<string, unknown>;
+      const triggers = Array.isArray(sched.triggers)
+        ? (sched.triggers as ResidentTriggerRule[])
+        : [];
       return {
         schedule: {
           daily: Array.isArray(sched.daily) ? (sched.daily as ResidentDailyItem[]) : [],
           alarms: Array.isArray(sched.alarms) ? (sched.alarms as ResidentAlarmItem[]) : [],
           dnd: Array.isArray(sched.dnd) ? (sched.dnd as ResidentDndRule[]) : [],
+          ...(triggers.length > 0 ? { triggers } : {}),
         },
         why: typeof parsed.why === "string" ? parsed.why : "",
         updatedAt: typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
@@ -623,8 +993,11 @@ export class ResidentScheduleStore {
       const parsed = JSON.parse(raw) as unknown;
       if (!isPlainObject(parsed)) return {};
       const out: Record<string, number> = {};
-      const cutoff = nowMs !== undefined ? nowMs - 7 * 24 * 3600_000 : 0;
+      const dailyCutoff = nowMs !== undefined ? nowMs - 7 * 24 * 3600_000 : 0;
+      // 一次性闹钟与条件触发器（含 once）保留 90 天防重复触发
+      const persistentCutoff = nowMs !== undefined ? nowMs - 90 * 24 * 3600_000 : 0;
       for (const [k, v] of Object.entries(parsed)) {
+        const cutoff = k.startsWith("daily:") ? dailyCutoff : persistentCutoff;
         if (typeof v === "number" && Number.isFinite(v) && v >= cutoff) {
           out[k] = v;
         }
@@ -749,6 +1122,13 @@ export class ResidentScheduleStore {
           note: a.note,
         })),
         dnd: active.dnd,
+        triggers: (active.triggers ?? []).map((t) => {
+          const lastFiredAt = fired[triggerFiredKey(t.id)];
+          return {
+            ...t,
+            ...(lastFiredAt !== undefined ? { lastFiredAt } : {}),
+          };
+        }),
       },
       why: record.why,
       updatedAt: record.updatedAt,

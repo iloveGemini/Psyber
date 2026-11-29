@@ -268,13 +268,21 @@ export interface McpServerConfig {
 ### 6.1 `bash` 废纸篓可逆守卫（用机制替代审批疲劳）
 - **核心原则「拦 `rm` 不拦删除」**：对常规允许目录内的文件整理/删除，引导重定向至系统废纸篓（100% 可逆，免频繁审批打断）；仅当命令命中不可逆删除（`rm` / `mkfs` / `dd`）、绕路偷截屏（`screencapture`）或试图读取 RP 幕后区/未授权敏感目录时硬拦截或升级为审批/异步申请。
 
-### 6.2 三层轻重伴生感知与透明感知账本（对应 C5.2）
-1. **双层决定权**：用户在设置里配置采集上限 `perceptionCeiling`（关闭项绝不采集、绝不上报）；Psyber在上限之内可自主选择每项的留意程度（看 / 只看变化 / 不看），设置页透明展示双方选择。
-2. **三轻重分级**：
-   - **余光扫到（被动粗粒度）**：语义地理围栏（在家/公司/外出，绝不存 GPS 轨迹）、粗略昨晚睡眠时长、桌面锁屏/键鼠空闲/前台应用、音乐两态（仅在「开始放 / 停了」边沿记录，暂停不刷屏）；
-   - **凑过来看一眼（`look_at_screen` 显式工具）**：默认关闭；开启后截屏原图仅进当轮多模态上下文并**即用即删不落盘进记忆**，同时写入 `events (kind='perception.screen')` 与感知账本，聊天流独立渲染带理由与缩略图的 `ScreenCard`（永不折叠进工具聚合卡）；
-   - **开口问（`ask_user` 异步申请卡）**：详细睡眠分期/心率或未授权本机目录，绝不后台静默读取；Psyber发起带理由的异步申请，用户通过 `POST /api/v1/requests/:id/decide` 选择 `approve`（仅本次）/ `allow_today`（今天都允许）/ `decline`（不了），结果写入 `request.decided` 并作为新消息触达Psyber。
-3. **透明感知账本（`GET/DELETE /api/v1/perception/ledger`）**：集中展示Psyber此刻能看到的全部用户感知与历史看屏/健康申请记录，支持按域（`screen` / `mobile` / `health` / `all`）一键彻底擦除（Psyber只写不擦，擦除权永久归用户）。
+### 6.2 三层轻重伴生感知、自主条件触发器与透明感知账本（对应 C5.1, C5.2）
+1. **双层主权与零管家预设**：
+   - 用户在 `config.json` 的 `perception` 节点配置采集上限（总开关 `enabled` + 分源开关 `desk` / `place` / `phone` / `weather`，全部默认 `false`，关闭即不采不存）；
+   - 系统侧模块 `server/src/perception/`（仅依赖 `core/`，严禁反向依赖 `memory/` / `engine/`）只产出纯客观状态快照与变化边沿事件，**严禁内置任何“连续工作满 X 小时提醒喝水”之类的管家硬规则**；
+   - Psyber 侧通过 Tier 3 `schedule` 工具的 `triggers[]`（与 `daily`/`alarms`/`dnd` 并列，初始为空 `[]`）自主编写何时唤醒自己的条件规则（如 `place.entered`、`place.left`、`desk.locked`、`desk.unlocked`、`desk.idle`、`desk.active_streak`、`weather.changed`、`phone.focus_started`、`phone.focus_ended`，支持 `match` / `between` / `cooldownMin` / `once` / `note`）；命中后统一受睡眠窗、Psyber 自设 `dnd`、用户勿扰、观影活跃期、活跃对话窗口（30m 内不额外唤醒）、连续未回退避与 `dailyWakeBudget` 护栏约束。
+2. **三轻重分级（第一批落地余光感知与条件触发）**：
+   - **余光扫到（被动粗粒度 · 已落地）**：
+     - `desk`：macOS 本机轻量轮询（`ioreg` 空闲/锁屏 + `lsappinfo` 前台应用名，绝不采窗口标题/URL/输入）或客户端上报，归一化为 `active`/`idle`/`locked`、连续活跃时长与 App 粗分类（`coding`/`meeting`/`browser`/`media`/`chat`/`writing`/`other`），活跃聊天期自动抑制自引用刷屏；
+     - `place`：经 `POST /api/v1/perception/report` 接收语义地点标签（`home`/`work`/`out`/`transit` 等，**服务端硬拦截原始 GPS 坐标字段**）；
+     - `phone`：经 `POST /api/v1/perception/report` 接收手机专注模式（`work`/`driving`/`sleep`/`personal`/`dnd`/`off`）；
+     - `weather`：Open-Meteo 免 Key 定时拉取（按配置城市或粗略经纬度），仅在显著天气剧变（转雨/雪、雷暴、24h 温差超阈值、大风/极端温度）时发出边沿事件；
+     - Dynamic Tail 在开启感知且存在新鲜数据时注入极简防抖一行 `<perception>...</perception>`；全部采样边沿与触发器判定写入 `<dataDir>/logs/perception.jsonl` 便于离线调试，不污染主陪伴 UI（NG-4）。
+   - **凑过来看一眼（`look_at_screen` 显式工具 · 待后续）**：默认关闭；开启后截屏原图仅进当轮多模态上下文并**即用即删不落盘进记忆**，同时写入 `events (kind='perception.screen')` 与感知账本，聊天流独立渲染带理由与缩略图的 `ScreenCard`（永不折叠进工具聚合卡）；
+   - **开口问（`ask_user` 异步申请卡 · 待后续）**：详细睡眠分期/心率或未授权本机目录，绝不后台静默读取；Psyber发起带理由的异步申请，用户通过 `POST /api/v1/requests/:id/decide` 选择 `approve`（仅本次）/ `allow_today`（今天都允许）/ `decline`（不了），结果写入 `request.decided` 并作为新消息触达Psyber。
+3. **透明感知账本（`GET /api/v1/perception/ledger` · `DELETE /api/v1/perception/ledger/:scope`）**：独立存储于 SQLite `perception_events` 表（不混入 `events` 或 `memory/`），集中展示当前余光快照、近期状态变化与开关状态，支持按域（`desk` / `place` / `phone` / `weather` / `mobile` / `all`）一键彻底擦除（擦除权永久归用户）。
 
 ### 6.3 音乐伴听与 RP 同窗舞台
 - **音乐（`music`）**：遵循两态边沿感知，客户端提供可自由拖拽定位的迷你悬浮唱片/氛围白噪音胶囊（内置雨声/咖啡馆/微风等白噪音与同步歌词）。

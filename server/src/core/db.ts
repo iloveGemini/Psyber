@@ -167,6 +167,21 @@ CREATE INDEX IF NOT EXISTS idx_activity_sessions_status ON activity_sessions(sta
 CREATE INDEX IF NOT EXISTS idx_activity_sessions_ended  ON activity_sessions(status, ended_at) WHERE status = 'ended';
 `;
 
+const MIGRATION_005_PERCEPTION = `
+-- 11. 伴生余光感知透明账本表（独立于 events 与 memory/，支持按域一键彻底擦除）
+CREATE TABLE IF NOT EXISTS perception_events (
+  id          TEXT PRIMARY KEY,
+  domain      TEXT NOT NULL,
+  event_type  TEXT NOT NULL,
+  summary     TEXT NOT NULL,
+  payload     TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perception_domain_at ON perception_events(domain, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_perception_created_at ON perception_events(created_at DESC);
+`;
+
 /**
  * 打开 SQLite 数据库并启用 WAL + 外键 + 忙等待，保证单进程并发读写稳定。
  */
@@ -204,5 +219,10 @@ export function runMigrations(db: Database, nowMs: number): void {
       db.exec("ALTER TABLE card_index ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
     }
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (4, ?)").run(nowMs);
+  }
+  const v5 = db.query("SELECT 1 FROM _migrations WHERE version = 5").get();
+  if (!v5) {
+    db.exec(MIGRATION_005_PERCEPTION);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (5, ?)").run(nowMs);
   }
 }

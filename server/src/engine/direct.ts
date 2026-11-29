@@ -299,6 +299,10 @@ export interface DirectEngineDeps {
     commitDueInline?: (keys: string[]) => void;
     onAssistantReplied?: () => void;
   };
+  /** 可选伴生余光感知提供者（Dynamic Tail 注入防抖客观余光单行摘要，绝不带浮点数或管家指令） */
+  perceptionProvider?: {
+    getContextLine: (opts: { activeChatRecent: boolean }) => string | null;
+  };
   /** 单次附件摘要超时（毫秒，默认 15000） */
   digestTimeoutMs?: number;
   /** 测试注入 digestModel 时强制启用并行摘要（无需额外配置 slots.digest） */
@@ -990,6 +994,14 @@ export class DirectEngine {
       }
       const scheduleLine = this.deps.scheduleProvider.getContextLine();
       if (scheduleLine) ctxBlocks.push(scheduleLine);
+    }
+
+    if (this.deps.perceptionProvider) {
+      const lastUserMs = this.deps.events.getLastUserMessageMs();
+      const activeChatRecent =
+        opts.mode === "chat" || (lastUserMs !== null && nowMs - lastUserMs < 10 * 60_000);
+      const perceptionLine = this.deps.perceptionProvider.getContextLine({ activeChatRecent });
+      if (perceptionLine) ctxBlocks.push(perceptionLine);
     }
 
     if (cfg.recallEvalNoticeResident) {

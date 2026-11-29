@@ -737,6 +737,213 @@ export function mergeCinemaConfig(
   };
 }
 
+/** 伴生余光感知：桌面忙闲采集配置（仅 macOS 空闲/锁屏/前台应用名，绝不抓窗口标题或按键） */
+export interface PerceptionDeskConfig {
+  /** 是否开启桌面忙闲感知（默认 false；关闭时停止本机采样并拒收桌面端上报） */
+  enabled: boolean;
+  /** 本机 macOS 自动轮询间隔（单位：秒，默认 60，范围 15..600；调小更灵敏，调大更省子进程开销） */
+  pollIntervalSec: number;
+  /** 键鼠无操作超过多少分钟判定为 idle 空闲（单位：分钟，默认 5，范围 1..60；调小更敏感，调大容忍看片/读长文） */
+  idleThresholdMin: number;
+  /** 两次活跃间隔小于多少分钟时仍算作同一段连续工作（单位：分钟，默认 10，范围 1..60；调大容忍中途倒水不断开计数） */
+  streakGraceMin: number;
+}
+
+/** 伴生余光感知：语义地点（仅收 home/work/out 等语义标签，硬拦截 GPS 坐标） */
+export interface PerceptionPlaceConfig {
+  /** 是否允许接收外部上报（如 iPhone 快捷指令）的语义地点（默认 false） */
+  enabled: boolean;
+}
+
+/** 伴生余光感知：手机专注态（work/driving/sleep/off） */
+export interface PerceptionPhoneConfig {
+  /** 是否允许接收外部上报的手机专注态（默认 false） */
+  enabled: boolean;
+}
+
+/** 伴生余光感知：天气与剧变边沿（免 Key Open-Meteo，超时静默降级） */
+export interface PerceptionWeatherConfig {
+  /** 是否开启天气与剧变感知（默认 false） */
+  enabled: boolean;
+  /** 城市名（可选，如 "Shanghai" 或 "上海"；优先使用经纬度） */
+  city?: string;
+  /** 粗略纬度（可选，-90..90，两位小数即可） */
+  latitude?: number;
+  /** 粗略经度（可选，-180..180，两位小数即可） */
+  longitude?: number;
+  /** 天气轮询间隔（单位：分钟，默认 45，范围 15..360；调小更快捕捉阵雨，调大省网络请求） */
+  pollIntervalMin: number;
+  /** 判定“剧烈降温/升温”的 24h 温差阈值（单位：℃，默认 6，范围 3..15；调小更敏感） */
+  tempSwingThresholdC: number;
+}
+
+/**
+ * 伴生余光感知总配置（落盘于 <dataDir>/config.json 的 perception 节点）。
+ * 严守 NG-6：默认全部关闭，由用户显式划定采集上限；系统绝不内置管家式自动提醒规则。
+ */
+export interface PerceptionConfig {
+  /** 总开关（默认 false；关闭时停跑所有采集器、拒收上报、不向对话注入 <perception>） */
+  enabled: boolean;
+  desk: PerceptionDeskConfig;
+  place: PerceptionPlaceConfig;
+  phone: PerceptionPhoneConfig;
+  weather: PerceptionWeatherConfig;
+  /** 是否向 <dataDir>/logs/perception.jsonl 追加结构化调试日志（默认 true，超 2MB 自动轮转） */
+  logEnabled: boolean;
+}
+
+export const DEFAULT_PERCEPTION_CONFIG: PerceptionConfig = {
+  enabled: false,
+  desk: {
+    enabled: false,
+    pollIntervalSec: 60,
+    idleThresholdMin: 5,
+    streakGraceMin: 10,
+  },
+  place: {
+    enabled: false,
+  },
+  phone: {
+    enabled: false,
+  },
+  weather: {
+    enabled: false,
+    pollIntervalMin: 45,
+    tempSwingThresholdC: 6,
+  },
+  logEnabled: true,
+};
+
+export function mergePerceptionConfig(
+  base?: Partial<PerceptionConfig>,
+  patch?: Partial<PerceptionConfig>,
+): PerceptionConfig {
+  const b = isPlainRecord(base) ? (base as Partial<PerceptionConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<PerceptionConfig>) : undefined;
+  const bDesk = isPlainRecord(b?.desk) ? (b!.desk as Partial<PerceptionDeskConfig>) : undefined;
+  const pDesk = isPlainRecord(p?.desk) ? (p!.desk as Partial<PerceptionDeskConfig>) : undefined;
+  const bPlace = isPlainRecord(b?.place) ? (b!.place as Partial<PerceptionPlaceConfig>) : undefined;
+  const pPlace = isPlainRecord(p?.place) ? (p!.place as Partial<PerceptionPlaceConfig>) : undefined;
+  const bPhone = isPlainRecord(b?.phone) ? (b!.phone as Partial<PerceptionPhoneConfig>) : undefined;
+  const pPhone = isPlainRecord(p?.phone) ? (p!.phone as Partial<PerceptionPhoneConfig>) : undefined;
+  const bWeather = isPlainRecord(b?.weather)
+    ? (b!.weather as Partial<PerceptionWeatherConfig>)
+    : undefined;
+  const pWeather = isPlainRecord(p?.weather)
+    ? (p!.weather as Partial<PerceptionWeatherConfig>)
+    : undefined;
+
+  const rawCity =
+    pWeather?.city !== undefined
+      ? typeof pWeather.city === "string"
+        ? pWeather.city.trim().slice(0, 64)
+        : ""
+      : typeof bWeather?.city === "string"
+        ? bWeather.city.trim().slice(0, 64)
+        : "";
+
+  const pickCoord = (
+    bv: unknown,
+    pv: unknown,
+    min: number,
+    max: number,
+  ): number | undefined => {
+    if (pv === null) return undefined;
+    const candidate = pv !== undefined ? pv : bv;
+    if (typeof candidate !== "number" || !Number.isFinite(candidate)) return undefined;
+    if (candidate < min || candidate > max) return undefined;
+    return candidate;
+  };
+  const latitude = pickCoord(bWeather?.latitude, pWeather?.latitude, -90, 90);
+  const longitude = pickCoord(bWeather?.longitude, pWeather?.longitude, -180, 180);
+
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_PERCEPTION_CONFIG.enabled),
+    desk: {
+      enabled: pickBool(bDesk?.enabled, pDesk?.enabled, DEFAULT_PERCEPTION_CONFIG.desk.enabled),
+      pollIntervalSec: Math.max(
+        15,
+        Math.min(
+          600,
+          Math.floor(
+            pickFinite(
+              bDesk?.pollIntervalSec,
+              pDesk?.pollIntervalSec,
+              DEFAULT_PERCEPTION_CONFIG.desk.pollIntervalSec,
+            ),
+          ),
+        ),
+      ),
+      idleThresholdMin: Math.max(
+        1,
+        Math.min(
+          60,
+          Math.floor(
+            pickFinite(
+              bDesk?.idleThresholdMin,
+              pDesk?.idleThresholdMin,
+              DEFAULT_PERCEPTION_CONFIG.desk.idleThresholdMin,
+            ),
+          ),
+        ),
+      ),
+      streakGraceMin: Math.max(
+        1,
+        Math.min(
+          60,
+          Math.floor(
+            pickFinite(
+              bDesk?.streakGraceMin,
+              pDesk?.streakGraceMin,
+              DEFAULT_PERCEPTION_CONFIG.desk.streakGraceMin,
+            ),
+          ),
+        ),
+      ),
+    },
+    place: {
+      enabled: pickBool(bPlace?.enabled, pPlace?.enabled, DEFAULT_PERCEPTION_CONFIG.place.enabled),
+    },
+    phone: {
+      enabled: pickBool(bPhone?.enabled, pPhone?.enabled, DEFAULT_PERCEPTION_CONFIG.phone.enabled),
+    },
+    weather: {
+      enabled: pickBool(
+        bWeather?.enabled,
+        pWeather?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.weather.enabled,
+      ),
+      ...(rawCity ? { city: rawCity } : {}),
+      ...(latitude !== undefined && longitude !== undefined ? { latitude, longitude } : {}),
+      pollIntervalMin: Math.max(
+        15,
+        Math.min(
+          360,
+          Math.floor(
+            pickFinite(
+              bWeather?.pollIntervalMin,
+              pWeather?.pollIntervalMin,
+              DEFAULT_PERCEPTION_CONFIG.weather.pollIntervalMin,
+            ),
+          ),
+        ),
+      ),
+      tempSwingThresholdC: Math.max(
+        3,
+        Math.min(
+          15,
+          pickFinite(
+            bWeather?.tempSwingThresholdC,
+            pWeather?.tempSwingThresholdC,
+            DEFAULT_PERCEPTION_CONFIG.weather.tempSwingThresholdC,
+          ),
+        ),
+      ),
+    },
+    logEnabled: pickBool(b?.logEnabled, p?.logEnabled, DEFAULT_PERCEPTION_CONFIG.logEnabled),
+  };
+}
+
 /**
  * 单 Psyber 实例核心配置（存盘于 <dataDir>/config.json，绝不含明文密钥）。
  */
@@ -792,6 +999,8 @@ export interface PsyberConfig {
   bash?: BashToolConfig;
   /** 内置观影伴看（cinema）本地采集桥接配置（如 cowatch HTTP /pull） */
   cinema?: CinemaConfig;
+  /** 伴生余光感知采集上限配置（默认全部关闭，绝不静默采集） */
+  perception?: PerceptionConfig;
   /** 用户手动停用的非核心扩展工具名列表（Tier 1 元工具不可停用） */
   disabledTools?: string[];
   /** 是否已完成初生引导 */
@@ -850,6 +1059,7 @@ export async function initDataDir(dataDir: string): Promise<void> {
     path.join(dataDir, "media"),
     path.join(dataDir, "stickers"),
     path.join(dataDir, "backups"),
+    path.join(dataDir, "logs"),
     path.join(dataDir, "memory"),
     path.join(dataDir, "memory", "core"),
     path.join(dataDir, "memory", "episodes"),
@@ -898,6 +1108,7 @@ export async function loadOrCreateConfig(
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
       memoryMcp: mergeMemoryMcpConfig(),
       cinema: mergeCinemaConfig(),
+      perception: mergePerceptionConfig(),
       genesisCompleted: false,
     };
     await saveConfig(dataDir, cfg);
@@ -958,6 +1169,7 @@ export async function loadOrCreateConfig(
     mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [],
     memoryMcp: mergeMemoryMcpConfig(cfg.memoryMcp),
     cinema: mergeCinemaConfig(cfg.cinema),
+    perception: mergePerceptionConfig(cfg.perception),
     bash: cfg.bash
       ? {
           ...(Array.isArray(cfg.bash.allowedDirs)
