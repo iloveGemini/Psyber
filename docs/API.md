@@ -85,8 +85,8 @@
 | :--- | :--- | :--- |
 | `POST /api/v1/media` | **Ring 1** | 上传用户图片/音频/多模态附件（含 `audio/mp4` / `audio/m4a` 等异步语音条音频，SHA-256 去重落盘 `media/`，返回 `{ hash, url, mimeType, size }`） |
 | `GET /api/v1/media/:hash` | **Ring 1** | 按 SHA-256 哈希拉取图片、头像与贴纸（带 `ETag` + `Cache-Control: immutable`） |
-| `GET /api/v1/settings` | **Ring 1** | 读取脱敏配置快照（模型槽位、召回与只读体检雷达 `recall`/`radar`、对外记忆 MCP `memoryMcp`、用户免打扰与唤醒护栏 `circadian`、只读的 Psyber 自主作息视图 `residentSchedule`、通知与设备概览，严禁返回明文密钥或哈希） |
-| `PATCH /api/v1/settings` | **Ring 1** | 更新模型槽位/新 BYOK `apiKey`（落 `credentials.json`）、`recall`/`radar` 召回与体检参数、`memoryMcp` 开关与权限配置、用户免打扰窗与每日唤醒额度 `circadian.dailyWakeBudget` 及通知配置（Ring 1.5 补 `digest`/主备降级链/思考档位/双上下文上限/`bash`/MCP 与设备吊销；不直接篡改 Psyber 自主作息） |
+| `GET /api/v1/settings` | **Ring 1** | 读取脱敏配置快照（模型槽位、召回与只读体检雷达 `recall`/`radar`、对外记忆 MCP `memoryMcp`、观影伴看采集 `cinema`、用户免打扰与唤醒护栏 `circadian`、只读的 Psyber 自主作息视图 `residentSchedule`、通知与设备概览，严禁返回明文密钥或哈希） |
+| `PATCH /api/v1/settings` | **Ring 1** | 更新模型槽位/新 BYOK `apiKey`（落 `credentials.json`）、`recall`/`radar` 召回与体检参数、`memoryMcp` 开关与权限配置、`cinema` 本地采集桥接、按需自启、防溢出静默接力与伴看主动搭话配置（`bridgeUrl`/`autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd`/`timeoutMs`/`syncPauseResume`/`relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）、用户免打扰窗与每日唤醒额度 `circadian.dailyWakeBudget` 及通知配置（Ring 1.5 补 `digest`/主备降级链/思考档位/双上下文上限/`bash`/MCP 与设备吊销；不直接篡改 Psyber 自主作息） |
 | `GET /api/v1/activities` | Ring 1.5 | 列出已加载的 `ActivityPlugin` 当前状态 + `REGISTRY.yaml` 空间概览 |
 | `GET /api/v1/stickers` / `POST /api/v1/stickers` | Ring 1.5 | 动态管理/上传互发表情贴纸包（Ring 1 读静态 `stickers/` 目录） |
 | `POST /api/v1/devices/push-token` | Ring 1.5 | 注册或更新单设备离线推送令牌（Ring 1 用全局 `desktop` + `webhook`） |
@@ -103,9 +103,9 @@
 ## 3. 观影扩展子路由（Ring 1.5 首个 `ActivityPlugin`: `cinema`）
 
 挂载于 `/api/v1/activities/cinema/*`，完全隔离在扩展模块内：
-- `POST /api/v1/activities/cinema/start` — 开启观影会话（支持自动探测本地 `cinema.bridgeUrl` 如 `cowatch serve` 补全剧名/集数/进度，或手传片名/来源/集数），激活 `activityHint: "cinema"`
+- `POST /api/v1/activities/cinema/start` — 开启观影会话（当 `cinema.bridgeUrl` 指向本机回环地址且 `/health` 不可达、并开启 `cinema.autoStart` 时，自动拉起本地采集命令如 `cowatch serve` 并轮询等待就绪后再执行 `/resume` 补全剧名/集数/进度；若命令行缺失或超时则安全降级纯文字伴看并附可读 `bridge.error`），激活 `activityHint: "cinema"`
 - `POST /api/v1/activities/cinema/frame` — 手动上报当前进度、可选字幕、单帧或 **2×2 四宫格分镜图**（存 `media/` 返回 hash）及可选角色定妆小抄同步
-- `POST /api/v1/activities/cinema/end` — 结束观影（按配置联动采集源 `/pause` 休眠），触发活动收尾回调
+- `POST /api/v1/activities/cinema/end` — 结束观影（若采集进程由服务端本次自动拉起且 `cinema.stopOnEnd` 为 `true`，执行 `SIGTERM` 优雅关闭；否则按 `syncPauseResume` 联动 `/pause` 休眠且绝不误杀外部手动启动进程），触发活动收尾回调
 - `GET /api/v1/activities/cinema/grid` — 带 Bearer 鉴权代理本地采集源的最新 2×2 四宫格缩略图（供跨端 Flutter 顶栏预览）
 - `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口、切换 `auto` / `drama` / `variety` 内容模式
 

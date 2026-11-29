@@ -508,8 +508,15 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
       _error = null;
     });
     try {
-      await widget.controller.startCinemaActivity();
-      if (mounted) {
+      final result = await widget.controller.startCinemaActivity();
+      if (!mounted) return;
+      final bridge = result?.bridge;
+      final failedAutoBridge =
+          bridge != null && !bridge.reachable && (bridge.error?.isNotEmpty ?? false);
+      if (failedAutoBridge) {
+        // 保留弹窗让用户直接看到自启失败原因（stderr/退出码/超时），不静默关窗
+        setState(() => _error = null);
+      } else {
         widget.onAfterEnd();
       }
     } catch (e) {
@@ -621,6 +628,26 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     }
   }
 
+  Future<void> _toggleProactiveComment(bool next) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.patchSettings(<String, dynamic>{
+        'cinema': <String, dynamic>{'proactiveCommentEnabled': next},
+      });
+      await widget.controller.refreshCinemaBridgeStatus();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '更新设置失败：$e');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -630,172 +657,235 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
         return ValueListenableBuilder<CinemaBridgeInfo?>(
           valueListenable: widget.controller.cinemaBridgeNotifier,
           builder: (context, bridge, _) {
-            final isActive = activity != null;
-            final bridgeReachable = bridge?.reachable == true;
-            final detectedTitle = (bridge?.activeDrama?.isNotEmpty == true)
-                ? bridge!.activeDrama!
-                : (bridge?.episodeTitle?.isNotEmpty == true ? bridge!.episodeTitle! : null);
-            final statusBadge = isActive
-                ? '伴看进行中'
-                : (bridgeReachable ? '采集就绪' : '待启动');
-            final activeProgress = (activity?.metadata['progress'] as String?)?.trim();
-            final mode = (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'auto';
+            return ValueListenableBuilder<SettingsSnapshot?>(
+              valueListenable: widget.controller.settingsNotifier,
+              builder: (context, settings, _) {
+                final isActive = activity != null;
+                final bridgeReachable = bridge?.reachable == true;
+                final canAutoStart = bridge?.canAutoStart == true;
+                final autoStartEnabled = bridge?.autoStart == true;
+                final bridgeError = (bridge?.error ?? '').trim();
+                final proactiveEnabled = settings?.cinema.proactiveCommentEnabled ??
+                    bridge?.proactiveCommentEnabled ??
+                    false;
+                final metaHasRelay =
+                    activity != null && activity.metadata.containsKey('relaySegmentsCount');
+                final relaySegmentsCount = metaHasRelay
+                    ? ((activity.metadata['relaySegmentsCount'] as num?)?.toInt() ?? 0)
+                    : (bridge?.relaySegmentsCount ?? 0);
+                final detectedTitle = (bridge?.activeDrama?.isNotEmpty == true)
+                    ? bridge!.activeDrama!
+                    : (bridge?.episodeTitle?.isNotEmpty == true ? bridge!.episodeTitle! : null);
+                final statusBadge = isActive
+                    ? '伴看进行中'
+                    : (bridgeReachable
+                        ? '采集就绪'
+                        : (canAutoStart ? '自动拉起' : '待启动'));
+                final activeProgress = (activity?.metadata['progress'] as String?)?.trim();
+                final mode =
+                    (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'auto';
 
-            String subtitle;
-            if (isActive) {
-              final title = activity.title.isEmpty ? '伴看视频' : activity.title;
-              subtitle = activeProgress != null && activeProgress.isNotEmpty
-                  ? '正在一起看：$title · $activeProgress'
-                  : '正在一起看：$title';
-            } else if (bridgeReachable) {
-              subtitle = detectedTitle != null
-                  ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}，开启后发消息会自动附带四宫格与台词。'
-                  : '本地伴看服务已连通，开启后发消息会自动附带最新四宫格与台词。';
-            } else {
-              subtitle = '先在终端运行 cowatch serve，再点「开始一起看」，发消息时会自动附带实时画面与字幕。';
-            }
+                String subtitle;
+                if (isActive) {
+                  final title = activity.title.isEmpty ? '伴看视频' : activity.title;
+                  final parts = <String>[
+                    '正在一起看：$title',
+                    if (activeProgress != null && activeProgress.isNotEmpty) activeProgress,
+                    if (relaySegmentsCount > 0) '已暂存 $relaySegmentsCount 段前情',
+                  ];
+                  subtitle = parts.join(' · ');
+                } else if (bridgeReachable) {
+                  subtitle = detectedTitle != null
+                      ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}，开启后发消息会自动附带四宫格与台词。'
+                      : '本地伴看服务已连通，开启后发消息会自动附带最新四宫格与台词。';
+                } else if (canAutoStart) {
+                  subtitle = '点击「开始一起看」会自动拉起本地采集服务，发消息时自动附带实时画面与字幕。';
+                } else if (autoStartEnabled && bridge?.configured == true) {
+                  subtitle =
+                      '未配置可用本地采集命令或当前为远程地址；可到「设置 → 工具与设备」配置，或手动运行 cowatch serve。';
+                } else {
+                  subtitle = '先在终端运行 cowatch serve，再点「开始一起看」，发消息时会自动附带实时画面与字幕。';
+                }
 
-            return Container(
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: isActive ? colors.celadonWash : colors.mineralCanvas,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: isActive ? colors.accentBorder : colors.hairline,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(PhosphorIconsLight.filmStrip, size: 18, color: colors.inkDeep),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          '放映伴看',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: (isActive || bridgeReachable)
-                              ? colors.statusSuccessSoft
-                              : colors.letterSurface,
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: colors.hairline),
-                        ),
-                        child: Text(
-                          statusBadge,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: (isActive || bridgeReachable)
-                                ? colors.statusSuccess
-                                : colors.inkQuiet,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    subtitle,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: colors.inkQuiet,
-                      height: 1.45,
+                return Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: isActive ? colors.celadonWash : colors.mineralCanvas,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: isActive ? colors.accentBorder : colors.hairline,
                     ),
                   ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      _error!,
-                      style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (bridgeReachable || isActive)
-                        TextButton.icon(
-                          onPressed: _busy ? null : _showWindowPicker,
-                          icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
-                          label: const Text('选窗口', style: TextStyle(fontSize: 12)),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      Row(
+                        children: [
+                          Icon(PhosphorIconsLight.filmStrip, size: 18, color: colors.inkDeep),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              '放映伴看',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
                           ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: (isActive || bridgeReachable)
+                                  ? colors.statusSuccessSoft
+                                  : colors.letterSurface,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: colors.hairline),
+                            ),
+                            child: Text(
+                              statusBadge,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: (isActive || bridgeReachable)
+                                    ? colors.statusSuccess
+                                    : colors.inkQuiet,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: colors.inkQuiet,
+                          height: 1.45,
                         ),
-                      if (isActive) ...[
-                        const SizedBox(width: 4),
-                        TextButton(
-                          onPressed: _busy
-                              ? null
-                              : () async {
-                                  final next = mode == 'variety' ? 'drama' : 'variety';
-                                  setState(() => _busy = true);
-                                  try {
-                                    await widget.controller.setCinemaMode(next);
-                                  } catch (e) {
-                                    if (mounted) setState(() => _error = '切换模式失败：$e');
-                                  } finally {
-                                    if (mounted) setState(() => _busy = false);
-                                  }
-                                },
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          child: Text(
-                            mode == 'variety' ? '综艺模式' : '影视模式',
-                            style: const TextStyle(fontSize: 12),
-                          ),
+                      ),
+                      if (_error != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          _error!,
+                          style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
+                        ),
+                      ] else if (isActive &&
+                          (!bridgeReachable || activity.metadata['bridgeConnected'] == false) &&
+                          bridgeError.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          bridgeError,
+                          style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
                         ),
                       ],
-                      const Spacer(),
-                      if (isActive)
-                        FilledButton(
-                          key: const Key('end_activity_button'),
-                          onPressed: _busy ? null : _handleEnd,
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '看剧时允许主动搭话',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: colors.inkDeep,
+                              ),
                             ),
-                            minimumSize: Size.zero,
                           ),
-                          child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
-                        )
-                      else
-                        FilledButton(
-                          key: const Key('start_activity_button'),
-                          onPressed: _busy ? null : _handleStart,
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
+                          SizedBox(
+                            height: 26,
+                            child: Transform.scale(
+                              scale: 0.78,
+                              alignment: Alignment.centerRight,
+                              child: Switch.adaptive(
+                                key: const Key('cinema_card_proactive_switch'),
+                                value: proactiveEnabled,
+                                onChanged: _busy ? null : _toggleProactiveComment,
+                              ),
                             ),
-                            minimumSize: Size.zero,
                           ),
-                          child: Text(
-                            _busy ? '开启中…' : '开始一起看',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          if (bridgeReachable || isActive)
+                            TextButton.icon(
+                              onPressed: _busy ? null : _showWindowPicker,
+                              icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
+                              label: const Text('选窗口', style: TextStyle(fontSize: 12)),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                          if (isActive) ...[
+                            const SizedBox(width: 4),
+                            TextButton(
+                              onPressed: _busy
+                                  ? null
+                                  : () async {
+                                      final next = mode == 'variety' ? 'drama' : 'variety';
+                                      setState(() => _busy = true);
+                                      try {
+                                        await widget.controller.setCinemaMode(next);
+                                      } catch (e) {
+                                        if (mounted) setState(() => _error = '切换模式失败：$e');
+                                      } finally {
+                                        if (mounted) setState(() => _busy = false);
+                                      }
+                                    },
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: Text(
+                                mode == 'variety' ? '综艺模式' : '影视模式',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          ],
+                          const Spacer(),
+                          if (isActive)
+                            FilledButton(
+                              key: const Key('end_activity_button'),
+                              onPressed: _busy ? null : _handleEnd,
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                minimumSize: Size.zero,
+                              ),
+                              child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
+                            )
+                          else
+                            FilledButton(
+                              key: const Key('start_activity_button'),
+                              onPressed: _busy ? null : _handleStart,
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                minimumSize: Size.zero,
+                              ),
+                              child: Text(
+                                _busy
+                                    ? (!bridgeReachable && canAutoStart ? '拉起并开启…' : '开启中…')
+                                    : '开始一起看',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                        ],
+                      ),
                     ],
                   ),
-                ],
-              ),
+                );
+              },
             );
           },
         );

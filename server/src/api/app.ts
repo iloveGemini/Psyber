@@ -61,7 +61,7 @@ function parseVoiceClip(raw: unknown): VoiceClipMeta | undefined {
 
 export { hashBearerToken };
 
-function toTimelineItem(ev: StoredEvent, events: EventStore) {
+export function toTimelineItem(ev: StoredEvent, events: EventStore) {
   const meta = ev.metadata ?? {};
   if (ev.status === "retracted") {
     const retractedBy =
@@ -131,6 +131,10 @@ function toTimelineItem(ev: StoredEvent, events: EventStore) {
       : attachmentDigest
         ? "done"
         : undefined;
+  const cinemaSnapshot =
+    meta.cinemaSnapshot && typeof meta.cinemaSnapshot === "object" && !Array.isArray(meta.cinemaSnapshot)
+      ? meta.cinemaSnapshot
+      : undefined;
   const urgent = meta.urgent === true ? true : undefined;
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
   const openedAt = typeof meta.openedAt === "number" ? meta.openedAt : undefined;
@@ -154,6 +158,7 @@ function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(voiceClip !== undefined ? { voiceClip } : {}),
     ...(attachmentDigest !== undefined ? { attachmentDigest } : {}),
     ...(attachmentDigestStatus !== undefined ? { attachmentDigestStatus } : {}),
+    ...(cinemaSnapshot !== undefined ? { cinemaSnapshot } : {}),
     ...(urgent ? { urgent: true } : {}),
     ...(shares !== undefined ? { shares } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
@@ -1495,8 +1500,20 @@ export function createApp(deps: AppDeps): Hono {
             ? body.durationSec
             : undefined,
         topicHint: typeof body.topicHint === "string" ? body.topicHint : undefined,
+        signal: c.req.raw.signal,
       });
       if (!started.ok) {
+        if (started.code === "START_ABORTED") {
+          return c.json(
+            {
+              error: {
+                code: started.code,
+                message: started.message,
+              },
+            },
+            503,
+          );
+        }
         return c.json(
           {
             error: {

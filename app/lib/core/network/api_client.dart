@@ -225,8 +225,8 @@ abstract class PsyberApiClient {
   /// Ring 1.5：探测本地伴看采集服务状态（如 cowatch serve）。
   Future<CinemaBridgeInfo?> getCinemaBridgeStatus(ConnectionProfile profile);
 
-  /// Ring 1.5：开启观影伴看活动（支持自动从本地采集服务探测剧名）。
-  Future<ActivitySessionView> startCinemaActivity(
+  /// Ring 1.5：开启观影伴看活动（支持按需自动拉起本地采集服务并返回当次 bridge 诊断状态）。
+  Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
   });
@@ -1090,7 +1090,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<ActivitySessionView> startCinemaActivity(
+  Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
   }) async {
@@ -1104,10 +1104,18 @@ class HttpPsyberApiClient implements PsyberApiClient {
       body: {
         if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
       },
+      // 自动拉起本地采集服务并等待就绪可能需要数秒，放宽超时避免提前报错
+      timeout: const Duration(seconds: 35),
     );
     final raw = json['session'];
     if (raw is Map<String, dynamic>) {
-      return ActivitySessionView.fromJson(raw);
+      final rawBridge = json['bridge'];
+      return CinemaStartResult(
+        session: ActivitySessionView.fromJson(raw),
+        bridge: rawBridge is Map<String, dynamic>
+            ? CinemaBridgeInfo.fromJson(rawBridge)
+            : null,
+      );
     }
     throw const ApiException(
       statusCode: 500,

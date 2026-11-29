@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
-import { saveConfig } from "../src/core/config.ts";
+import { DEFAULT_CINEMA_CONFIG, saveConfig } from "../src/core/config.ts";
+import type { CinemaManagedProcess, CinemaProcessSpawner } from "../src/extensions/cinema.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
 
@@ -256,12 +257,40 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       });
       expect(settingsPatch.status).toBe(200);
       const settingsJson = (await settingsPatch.json()) as {
-        settings: { cinema: { bridgeUrl: string; timeoutMs: number; syncPauseResume: boolean } };
+        settings: {
+          cinema: {
+            bridgeUrl: string;
+            timeoutMs: number;
+            syncPauseResume: boolean;
+            autoStart: boolean;
+            command: string;
+            args: string[];
+            startTimeoutMs: number;
+            stopOnEnd: boolean;
+            relayEnabled: boolean;
+            relayPollIntervalSec: number;
+            relayThreshold: number;
+            relayMaxChars: number;
+            proactiveCommentEnabled: boolean;
+            proactiveCooldownMin: number;
+          };
+        };
       };
       expect(settingsJson.settings.cinema).toEqual({
         bridgeUrl: "http://127.0.0.1:19999",
         timeoutMs: 3000,
         syncPauseResume: false,
+        autoStart: true,
+        command: "cowatch",
+        args: ["serve"],
+        startTimeoutMs: 8000,
+        stopOnEnd: true,
+        relayEnabled: true,
+        relayPollIntervalSec: 20,
+        relayThreshold: 75,
+        relayMaxChars: 3600,
+        proactiveCommentEnabled: false,
+        proactiveCooldownMin: 5,
       });
     } finally {
       await rt.stop();
@@ -400,6 +429,1363 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       clock.advance(4 * 60 * 60_000);
       await rt.tickHeartbeat();
       expect(rt.cinema.getActiveSession()).toBeNull();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("开伴看自动拉起本地采集服务、stopOnEnd 清理、复用外部进程与早退降级", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-autostart-");
+    const cwdDir = await makeTempDir("psyber-cowatch-cwd-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T12:00:00Z"), "Asia/Shanghai");
+
+    let bridgeAlive = false;
+    let bridgeActive = false;
+    let earlyExitMode = false;
+    const bridgeCalls: string[] = [];
+    const spawnCalls: Array<{
+      command: string;
+      args: string[];
+      cwd?: string;
+      env: Record<string, string>;
+      signals: string[];
+    }> = [];
+
+    const mockFetch: typeof fetch = (async (input) => {
+      if (!bridgeAlive) {
+        throw new Error("ECONNREFUSED");
+      }
+      const url = new URL(String(input));
+      bridgeCalls.push(url.pathname);
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: bridgeActive,
+            active_drama: "自动拉起测试剧",
+            progress: "01:20 / 40:00",
+            content_mode: "drama",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/resume") {
+        bridgeActive = true;
+        return new Response(JSON.stringify({ ok: true, cowatch: true }), { status: 200 });
+      }
+      if (url.pathname === "/pause") {
+        bridgeActive = false;
+        return new Response(JSON.stringify({ ok: true, cowatch: false }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const spawner: CinemaProcessSpawner = (opts) => {
+      const record = {
+        command: opts.command,
+        args: [...opts.args],
+        cwd: opts.cwd,
+        env: { ...opts.env },
+        signals: [] as string[],
+      };
+      spawnCalls.push(record);
+
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+
+      if (earlyExitMode) {
+        const stderr = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("Traceback...\nModuleNotFoundError: No module named 'cowatch'\n"));
+            controller.close();
+          },
+        });
+        setTimeout(() => resolveExited(1), 10);
+        const proc: CinemaManagedProcess = {
+          pid: 9001,
+          exited,
+          stderr,
+          kill: (sig) => {
+            record.signals.push(String(sig ?? "SIGTERM"));
+            resolveExited(0);
+          },
+        };
+        return proc;
+      }
+
+      // 模拟短暂启动延迟后绑定端口就绪
+      setTimeout(() => {
+        bridgeAlive = true;
+      }, 25);
+
+      const proc: CinemaManagedProcess = {
+        pid: 9000 + spawnCalls.length,
+        exited,
+        kill: (sig) => {
+          record.signals.push(String(sig ?? "SIGTERM"));
+          bridgeAlive = false;
+          bridgeActive = false;
+          resolveExited(0);
+        },
+      };
+      return proc;
+    };
+
+    const mockModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawner,
+      cinemaStartPollIntervalMs: 15,
+      cinemaKillGraceMs: 50,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = "psb_cinema_auto_1";
+      rt.config.auth.devices.push({
+        deviceId: "dev-auto-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      // 配置相对命令与 cwd，验证自动按 cwd 解析且注入端口环境变量
+      const cfgPatch = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          cinema: {
+            bridgeUrl: "http://127.0.0.1:18899",
+            autoStart: true,
+            command: ".venv/bin/python",
+            args: ["-u", "-m", "cowatch.cli", "serve"],
+            cwd: cwdDir,
+            startTimeoutMs: 2000,
+            stopOnEnd: true,
+          },
+        }),
+      });
+      expect(cfgPatch.status).toBe(200);
+
+      // 非法配置拦截验证
+      const badPatch = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          cinema: { startTimeoutMs: 500 },
+        }),
+      });
+      expect(badPatch.status).toBe(400);
+
+      // 1. 探测尚未启动时应展示 canAutoStart=true
+      const actBefore = await rt.app.request("/api/v1/activities", {
+        headers: makeAuthHeader(token),
+      });
+      expect(actBefore.status).toBe(200);
+      const actBeforeJson = (await actBefore.json()) as {
+        cinema: { reachable: boolean; autoStart: boolean; canAutoStart: boolean; managedByServer: boolean };
+      };
+      expect(actBeforeJson.cinema.reachable).toBe(false);
+      expect(actBeforeJson.cinema.autoStart).toBe(true);
+      expect(actBeforeJson.cinema.canAutoStart).toBe(true);
+      expect(actBeforeJson.cinema.managedByServer).toBe(false);
+
+      // 2. 开启伴看：自动拉起、等 /health 就绪、再 /resume、识别剧名
+      const startRes = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(startRes.status).toBe(200);
+      const startJson = (await startRes.json()) as {
+        session: { title: string; metadata: Record<string, unknown> };
+        bridge: { reachable: boolean; managedByServer: boolean; health?: { cowatch?: boolean } };
+      };
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0]?.command).toBe(path.join(cwdDir, ".venv/bin/python"));
+      expect(spawnCalls[0]?.args).toEqual(["-u", "-m", "cowatch.cli", "serve"]);
+      expect(spawnCalls[0]?.cwd).toBe(path.resolve(cwdDir));
+      expect(spawnCalls[0]?.env.COWATCH_HOST).toBe("127.0.0.1");
+      expect(spawnCalls[0]?.env.COWATCH_PORT).toBe("18899");
+      expect(startJson.bridge.reachable).toBe(true);
+      expect(startJson.bridge.managedByServer).toBe(true);
+      expect(startJson.bridge.health?.cowatch).toBe(true);
+      expect(startJson.session.title).toBe("自动拉起测试剧");
+      expect(rt.cinema.hasManagedProcess()).toBe(true);
+
+      // 3. stopOnEnd=true：结束伴看直接 SIGTERM 关闭自起进程
+      const endRes = await rt.app.request("/api/v1/activities/cinema/end", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ reason: "user_ended" }),
+      });
+      expect(endRes.status).toBe(200);
+      expect(spawnCalls[0]?.signals).toEqual(["SIGTERM"]);
+      expect(rt.cinema.hasManagedProcess()).toBe(false);
+      expect(bridgeAlive).toBe(false);
+
+      // 4. stopOnEnd=false：结束只 /pause 保留热进程，由 runtime.stop() 最终清理
+      await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { stopOnEnd: false } }),
+      });
+      const start2 = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(start2.status).toBe(200);
+      expect(spawnCalls).toHaveLength(2);
+
+      bridgeCalls.length = 0;
+      await rt.app.request("/api/v1/activities/cinema/end", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ reason: "user_ended" }),
+      });
+      expect(spawnCalls[1]?.signals).toEqual([]);
+      expect(bridgeCalls).toContain("/pause");
+      expect(rt.cinema.hasManagedProcess()).toBe(true);
+
+      // 模拟外部已运行的采集服务：先人工清理，再置 bridgeAlive=true，不应再触发 spawn 也不得误杀
+      await rt.cinema.stopManagedBridge();
+      expect(spawnCalls[1]?.signals).toEqual(["SIGTERM"]);
+      bridgeAlive = true;
+      bridgeActive = false;
+      const startExternal = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(startExternal.status).toBe(200);
+      expect(spawnCalls).toHaveLength(2);
+      expect(rt.cinema.hasManagedProcess()).toBe(false);
+      await rt.app.request("/api/v1/activities/cinema/end", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ reason: "user_ended" }),
+      });
+      expect(bridgeAlive).toBe(true);
+
+      // 5. 早退降级：命令退出码非 0 时快速降级为纯对话伴看并附可读错误
+      bridgeAlive = false;
+      earlyExitMode = true;
+      const startFail = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ title: "纯聊兜底" }),
+      });
+      expect(startFail.status).toBe(200);
+      const failJson = (await startFail.json()) as {
+        session: { title: string; metadata: Record<string, unknown> };
+        bridge: { reachable: boolean; error?: string };
+      };
+      expect(failJson.session.title).toBe("纯聊兜底");
+      expect(failJson.session.metadata.bridgeConnected).toBe(false);
+      expect(failJson.bridge.reachable).toBe(false);
+      expect(failJson.bridge.error).toContain("退出码 1");
+      expect(failJson.bridge.error).toContain("ModuleNotFoundError");
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+      await fs.rm(cwdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("回归：取消/停机不落僵尸会话与孤儿进程、stopOnEnd=false 换端口重拉、秒退延迟 stderr 排空", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-races-");
+    const cwdDir = await makeTempDir("psyber-cowatch-race-cwd-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T13:00:00Z"), "Asia/Shanghai");
+
+    let activeBridgePort: string | null = null;
+    let mode: "slow_ready" | "instant_exit_delayed_stderr" | "never_ready" = "slow_ready";
+    const spawned: Array<{ port: string; signals: string[] }> = [];
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      const reqPort = url.port || "80";
+      if (!activeBridgePort || activeBridgePort !== reqPort) {
+        throw new Error("ECONNREFUSED");
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({ ok: true, cowatch: true, active_drama: `端口${reqPort}剧` }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const spawner: CinemaProcessSpawner = (opts) => {
+      const port = opts.env.COWATCH_PORT ?? "";
+      const rec = { port, signals: [] as string[] };
+      spawned.push(rec);
+
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+
+      if (mode === "instant_exit_delayed_stderr") {
+        // 进程 0ms 立刻退出，stderr 延迟 20ms 才到达，验证 drainManagedStderr 能兜住
+        const stderr = new ReadableStream<Uint8Array>({
+          start(controller) {
+            setTimeout(() => {
+              controller.enqueue(new TextEncoder().encode("ImportError: delayed stderr detail\n"));
+              controller.close();
+            }, 20);
+          },
+        });
+        resolveExited(2);
+        return {
+          pid: 9500 + spawned.length,
+          exited,
+          stderr,
+          kill: (sig) => rec.signals.push(String(sig ?? "SIGTERM")),
+        };
+      }
+
+      if (mode === "slow_ready") {
+        setTimeout(() => {
+          activeBridgePort = port;
+        }, 20);
+      }
+
+      return {
+        pid: 9500 + spawned.length,
+        exited,
+        kill: (sig) => {
+          rec.signals.push(String(sig ?? "SIGTERM"));
+          if (activeBridgePort === port) activeBridgePort = null;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawner,
+      cinemaStartPollIntervalMs: 15,
+      cinemaKillGraceMs: 50,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        bridgeUrl: "http://127.0.0.1:18891",
+        timeoutMs: 1500,
+        syncPauseResume: true,
+        autoStart: true,
+        command: "cowatch",
+        args: ["serve"],
+        cwd: cwdDir,
+        startTimeoutMs: 2000,
+        stopOnEnd: false,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      // 1. stopOnEnd=false 保留旧端口热进程后，修改 bridgeUrl 到新端口应清掉旧进程并立即重拉新端口
+      const s1 = await rt.cinema.start();
+      expect(s1.ok).toBe(true);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]?.port).toBe("18891");
+      await rt.cinema.end();
+      expect(rt.cinema.hasManagedProcess()).toBe(true);
+      expect(spawned[0]?.signals).toEqual([]);
+
+      rt.config.cinema = {
+        ...rt.config.cinema,
+        bridgeUrl: "http://127.0.0.1:18892",
+      };
+      const s2 = await rt.cinema.start();
+      expect(s2.ok).toBe(true);
+      if (s2.ok) {
+        expect(s2.bridge.reachable).toBe(true);
+        expect(s2.session.title).toBe("端口18892剧");
+      }
+      expect(spawned[0]?.signals).toEqual(["SIGTERM"]);
+      expect(spawned).toHaveLength(2);
+      expect(spawned[1]?.port).toBe("18892");
+      await rt.cinema.end();
+      await rt.cinema.stopManagedBridge();
+
+      // 2. 秒退延迟 stderr：即使 exited 立刻 resolve，仍应等管道排空拿到完整错误摘要
+      mode = "instant_exit_delayed_stderr";
+      activeBridgePort = null;
+      const s3 = await rt.cinema.start({ title: "秒退兜底" });
+      expect(s3.ok).toBe(true);
+      if (s3.ok) {
+        expect(s3.bridge.reachable).toBe(false);
+        expect(s3.bridge.error).toContain("退出码 2");
+        expect(s3.bridge.error).toContain("ImportError: delayed stderr detail");
+      }
+      await rt.cinema.end();
+
+      // 3. 客户端中途取消：返回 START_ABORTED，不写僵尸会话、不留孤儿进程
+      mode = "never_ready";
+      activeBridgePort = null;
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      const s4 = await rt.cinema.start({ signal: ac.signal });
+      expect(s4.ok).toBe(false);
+      if (!s4.ok) {
+        expect(s4.code).toBe("START_ABORTED");
+      }
+      expect(rt.cinema.getActiveSession()).toBeNull();
+      expect(rt.cinema.hasManagedProcess()).toBe(false);
+
+      // 4. 停机中止：stopManagedBridge({ shutdown: true }) 后启动直接返回 START_ABORTED 且不再拉起新进程
+      const beforeShutdownSpawns = spawned.length;
+      await rt.cinema.stopManagedBridge({ shutdown: true });
+      const s5 = await rt.cinema.start();
+      expect(s5.ok).toBe(false);
+      if (!s5.ok) {
+        expect(s5.code).toBe("START_ABORTED");
+      }
+      expect(spawned.length).toBe(beforeShutdownSpawns);
+      expect(rt.cinema.getActiveSession()).toBeNull();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+      await fs.rm(cwdDir, { recursive: true, force: true });
+    }
+  });
+
+  test("观影卡快照：发消息自动落盘四宫格与时间轴、SSE 推送 message.updated、连发无变化标记 reusedGrid 且不回灌模型历史", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-snapshot-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T14:00:00Z"), "Asia/Shanghai");
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 11, 22, 33, 44, 55, 66]);
+    const gridB64 = Buffer.from(gridBytes).toString("base64");
+
+    let pullCount = 0;
+    let bridgeOffline = false;
+
+    const mockFetch: typeof fetch = (async (input) => {
+      if (bridgeOffline) throw new Error("ECONNREFUSED");
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: "观影卡测试剧",
+            episode_title: "观影卡测试剧 第2集",
+            progress: "08:15 / 45:00",
+            content_mode: "drama",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullCount += 1;
+        const isSecondNoChange = pullCount === 2;
+        return new Response(
+          JSON.stringify({
+            drama_name: "观影卡测试剧",
+            episode_title: "观影卡测试剧 第2集",
+            content_mode: "drama",
+            latest_playback_progress: isSecondNoChange ? "08:16 / 45:00" : "08:15 / 45:00",
+            is_paused: false,
+            grid_image_path: "/tmp/grid_snap.jpg",
+            characters: [{ name: "主角甲" }, { name: "主角乙" }],
+            subtitles_timeline: isSecondNoChange ? [] : ["[08:10] 你怎么在这里？", "[08:14] 别回头。"],
+            scene_texts_timeline: isSecondNoChange ? [] : ["[08:12] 地下档案室"],
+            weaved_timeline: isSecondNoChange
+              ? ["📍 画面 #1 (08:15) · 抽帧"]
+              : ["📍 画面 #1 (08:10)", "[08:10] 「你怎么在这里？」", "[08:12] [📜] 「地下档案室」", "[08:14] 「别回头。」"],
+            prompt_block: isSecondNoChange
+              ? "<video_cowatch_context>\n正在观看：观影卡测试剧 第2集 | 进度：08:16 / 45:00\n📍 画面 #1 (08:15) · 抽帧\n</video_cowatch_context>"
+              : "<video_cowatch_context>\n正在观看：观影卡测试剧 第2集 | 进度：08:15 / 45:00\n📍 画面 #1 (08:10)\n[08:10] 「你怎么在这里？」\n</video_cowatch_context>",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const historySnapshotsInLlm: string[] = [];
+    const mockModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const prior = req.messages.slice(0, -1);
+        historySnapshotsInLlm.push(JSON.stringify(prior));
+        yield { type: "text_delta", delta: "看到了！" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = "psb_cinema_snap_1";
+      rt.config.auth.devices.push({
+        deviceId: "dev-snap-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      const started = await rt.cinema.start();
+      expect(started.ok).toBe(true);
+
+      const sseUpdates: Array<{ action?: string; message?: Record<string, unknown> }> = [];
+      const unsub = rt.sse.subscribe((frame) => {
+        if (frame.event === "message.updated") {
+          sseUpdates.push((frame.data ?? {}) as { action?: string; message?: Record<string, unknown> });
+        }
+      });
+
+      // 1. 第一条消息：应生成完整 cinemaSnapshot、将四宫格落盘至 MediaStore 并广播 SSE
+      const send1 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "哇这幕好紧张" }),
+      });
+      expect(send1.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      const snapUpdate1 = sseUpdates.find((u) => u.action === "cinema_snapshot");
+      expect(snapUpdate1).toBeDefined();
+      const snap1 = snapUpdate1?.message?.cinemaSnapshot as Record<string, unknown>;
+      expect(snap1.title).toBe("观影卡测试剧");
+      expect(snap1.episodeTitle).toBe("观影卡测试剧 第2集");
+      expect(snap1.progress).toBe("08:15 / 45:00");
+      expect(snap1.bridgeConnected).toBe(true);
+      expect(snap1.subtitlesCount).toBe(2);
+      expect(snap1.sceneTextsCount).toBe(1);
+      expect(snap1.charactersCount).toBe(2);
+      expect(snap1.reusedGrid).toBeUndefined();
+      expect(typeof snap1.gridMediaHash).toBe("string");
+      expect(snap1.gridMediaUrl).toBe(`/api/v1/media/${snap1.gridMediaHash}`);
+      expect(Array.isArray(snap1.weavedTimeline)).toBe(true);
+      expect((snap1.weavedTimeline as string[]).length).toBe(4);
+
+      // 四宫格图片应可通过 /api/v1/media/<hash> 拉取
+      const mediaRes = await rt.app.request(String(snap1.gridMediaUrl), {
+        headers: makeAuthHeader(token),
+      });
+      expect(mediaRes.status).toBe(200);
+      expect(mediaRes.headers.get("content-type")).toBe("image/jpeg");
+
+      // 2. 第二条连发消息（同图且无新台词）：应标记 reusedGrid=true，且第一条消息的快照绝不回灌进模型历史
+      const send2 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "快看快看" }),
+      });
+      expect(send2.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      const snapUpdates = sseUpdates.filter((u) => u.action === "cinema_snapshot");
+      expect(snapUpdates.length).toBe(2);
+      const snap2 = snapUpdates[1]?.message?.cinemaSnapshot as Record<string, unknown>;
+      expect(snap2.reusedGrid).toBe(true);
+      expect(snap2.gridMediaHash).toBe(snap1.gridMediaHash);
+      // 严守 Prompt Cache：第二轮 LLM 历史消息中绝不含第一轮的四宫格 base64 或 cinemaSnapshot
+      expect(historySnapshotsInLlm[1]).not.toContain(gridB64);
+      expect(historySnapshotsInLlm[1]).not.toContain("cinemaSnapshot");
+      expect(historySnapshotsInLlm[1]).not.toContain("地下档案室");
+
+      // 3. 第三条消息在采集离线时发送：应落盘 bridgeConnected=false 与可读 bridgeNote
+      bridgeOffline = true;
+      const send3 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "刚才卡了吗" }),
+      });
+      expect(send3.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      const histRes = await rt.app.request("/api/v1/chat/history?limit=20", {
+        headers: makeAuthHeader(token),
+      });
+      expect(histRes.status).toBe(200);
+      const histJson = (await histRes.json()) as {
+        items: Array<{ role: string; content: string; cinemaSnapshot?: Record<string, unknown> }>;
+      };
+      const userItems = histJson.items.filter((i) => i.role === "user");
+      expect(userItems.length).toBe(3);
+      expect(userItems[0]?.cinemaSnapshot?.gridMediaHash).toBe(snap1.gridMediaHash);
+      expect(userItems[1]?.cinemaSnapshot?.reusedGrid).toBe(true);
+      expect(userItems[2]?.cinemaSnapshot?.bridgeConnected).toBe(false);
+      expect(String(userItems[2]?.cinemaSnapshot?.bridgeNote ?? "")).toContain("不可达");
+
+      unsub();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("第 1 层静默防溢出接力：达水位自动 /pull?clear=1 暂存、不刷新心跳、超长触发 digest 压缩与切剧清空、用户发言合入 <cowatch_relay>", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-relay-l1-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T06:00:00Z"), "Asia/Shanghai"); // 14:00
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 21, 22, 23, 24]);
+
+    let subtitlesBuffered = 30;
+    let isPaused = false;
+    let activeDrama = "接力测试剧";
+    let progress = "10:00 / 45:00";
+    let pullSeq = 0;
+    const pullCalls: string[] = [];
+    const seenChatUserTexts: string[] = [];
+    const digestPrompts: string[] = [];
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: activeDrama,
+            episode_title: `${activeDrama} 第1集`,
+            progress,
+            content_mode: "drama",
+            is_paused: isPaused,
+            subtitles_buffered: subtitlesBuffered,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullSeq += 1;
+        pullCalls.push(`${url.pathname}${url.search}`);
+        if (url.searchParams.get("clear") === "1") {
+          subtitlesBuffered = 0;
+        }
+        const pad = "这是一段较长的台词内容用于触发前情缓冲字数上限。".repeat(12);
+        return new Response(
+          JSON.stringify({
+            drama_name: activeDrama,
+            episode_title: `${activeDrama} 第1集`,
+            content_mode: "drama",
+            latest_playback_progress: progress,
+            is_paused: false,
+            grid_image_path: "/tmp/grid_relay.jpg",
+            weaved_timeline: [
+              `[10:0${pullSeq}] 「第${pullSeq}段台词：${pad}」`,
+              `[10:1${pullSeq}] [📜] 「第${pullSeq}段场景字卡」`,
+            ],
+            prompt_block: `<video_cowatch_context>\n正在观看：${activeDrama} 第1集 | 进度：${progress}\n[10:1${pullSeq}] 最新一帧台词\n</video_cowatch_context>`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-chat-relay-l1",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+        if (lastUser && typeof lastUser.content === "string") {
+          seenChatUserTexts.push(lastUser.content);
+        } else if (lastUser && Array.isArray(lastUser.content)) {
+          seenChatUserTexts.push(
+            lastUser.content
+              .filter((p) => p.type === "text")
+              .map((p) => (p.type === "text" ? p.text : ""))
+              .join("\n"),
+          );
+        }
+        yield { type: "text_delta", delta: "前情和最新画面我都接上了。" };
+      },
+    };
+
+    const digestModel: ChatModelClient = {
+      modelId: "mock-digest-relay-l1",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const txt = req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+        digestPrompts.push(txt);
+        yield { type: "text_delta", delta: "前情压缩提要：主角在档案室发现线索并开始追查。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel,
+      digestModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = "cinema-relay-l1-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-relay-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        relayEnabled: true,
+        relayThreshold: 60,
+        relayMaxChars: 800,
+        proactiveCommentEnabled: false,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      // 1. 开启伴看，记录初始心跳时间
+      const startRes = await rt.cinema.start();
+      expect(startRes.ok).toBe(true);
+      const initialHeartbeat = rt.cinema.getActiveSession()!.lastHeartbeatAt;
+
+      // 2. 低于阈值不拉取
+      const t1 = await rt.tickCinemaRelay();
+      expect(t1.relay.action).toBe("below_threshold");
+      expect(pullCalls).toHaveLength(0);
+
+      // 3. 暂停态跳过拉取
+      subtitlesBuffered = 80;
+      isPaused = true;
+      const t2 = await rt.tickCinemaRelay();
+      expect(t2.relay.action).toBe("skipped_paused");
+      expect(pullCalls).toHaveLength(0);
+
+      // 4. 恢复播放且达到水位 -> 静默 /pull?clear=1 暂存，但绝不推进 lastHeartbeatAt（保护防误结束机制）
+      isPaused = false;
+      clock.advance(5 * 60_000);
+      progress = "15:00 / 45:00";
+      const t3 = await rt.tickCinemaRelay();
+      expect(t3.relay.action).toBe("harvested");
+      expect(t3.proactiveWake).toBe("disabled");
+      expect(pullCalls).toEqual(["/pull?clear=1"]);
+      expect(rt.cinema.getActiveSession()!.lastHeartbeatAt).toBe(initialHeartbeat);
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      // 5. 连续多次达水位超过 relayMaxChars -> 触发 digest 槽位压缩较早段落
+      for (const p of ["20:00 / 45:00", "25:00 / 45:00", "30:00 / 45:00"]) {
+        subtitlesBuffered = 75;
+        progress = p;
+        clock.advance(60_000);
+        const tick = await rt.tickCinemaRelay();
+        expect(tick.relay.action).toBe("harvested");
+      }
+      expect(digestPrompts.length).toBeGreaterThanOrEqual(1);
+      expect(rt.cinema.getRelayStats().totalChars).toBeLessThanOrEqual(900);
+
+      // 6. 用户终于发言 -> <cowatch_relay> 拼在 <video_cowatch_context> 前面注入，随后清空前情缓冲
+      const sendRes = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "刚才这一大段发生啥了" }),
+      });
+      expect(sendRes.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      expect(seenChatUserTexts).toHaveLength(1);
+      const injected = seenChatUserTexts[0]!;
+      expect(injected).toContain("<cowatch_relay ");
+      expect(injected).toContain("前情压缩提要：主角在档案室发现线索并开始追查。");
+      expect(injected).toContain("<video_cowatch_context>");
+      expect(injected.indexOf("<cowatch_relay ")).toBeLessThan(
+        injected.indexOf("<video_cowatch_context>"),
+      );
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
+      expect(rt.cinema.getRelayStats().totalChars).toBe(0);
+
+      // 7. 再次暂存一段后切剧 -> 自动清空旧剧缓冲，不串剧
+      subtitlesBuffered = 80;
+      progress = "35:00 / 45:00";
+      const tBeforeSwitch = await rt.tickCinemaRelay();
+      expect(tBeforeSwitch.relay.action).toBe("harvested");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      activeDrama = "另一部新剧";
+      subtitlesBuffered = 70;
+      progress = "02:00 / 40:00";
+      const tAfterSwitch = await rt.tickCinemaRelay();
+      expect(tAfterSwitch.relay.action).toBe("harvested");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+      const ctx = await rt.cinema.getActiveTurnContext({ mode: "wake", consume: false });
+      expect(ctx?.promptBlock).toContain("另一部新剧");
+      expect(ctx?.promptBlock).not.toContain("第5段台词");
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("第 2 层可选主动搭话：门/勿扰/睡眠/冷却拦截、[SILENT] 保留前情、开口确认消费与未回上限及 settings 校验", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-relay-l2-");
+    // 2026-11-29 14:00 Asia/Shanghai（非睡眠窗）
+    const clock = new VirtualClock(Date.parse("2026-11-29T06:00:00Z"), "Asia/Shanghai");
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 31, 32, 33, 34]);
+
+    let subtitlesBuffered = 80;
+    let progress = "12:00 / 45:00";
+    let pullIdx = 0;
+    let nextWakeReply = "[SILENT]";
+    const wakePrompts: string[] = [];
+    const wakeImageCounts: number[] = [];
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: "搭话测试剧",
+            episode_title: "搭话测试剧 第3集",
+            progress,
+            content_mode: "drama",
+            is_paused: false,
+            subtitles_buffered: subtitlesBuffered,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullIdx += 1;
+        if (url.searchParams.get("clear") === "1") {
+          subtitlesBuffered = 0;
+        }
+        return new Response(
+          JSON.stringify({
+            drama_name: "搭话测试剧",
+            episode_title: "搭话测试剧 第3集",
+            content_mode: "drama",
+            latest_playback_progress: progress,
+            is_paused: false,
+            grid_image_path: "/tmp/grid_l2.jpg",
+            weaved_timeline: [`[12:0${pullIdx}] 「反转台词#${pullIdx}」`],
+            prompt_block: `<video_cowatch_context>\n正在观看：搭话测试剧 第3集 | 进度：${progress}\n[12:0${pullIdx}] 反转台词#${pullIdx}\n</video_cowatch_context>`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-chat-relay-l2",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const isWake = req.systemPrompt.includes("[SILENT]") ||
+          req.messages.some(
+            (m) =>
+              m.role === "user" &&
+              (typeof m.content === "string"
+                ? m.content.includes("刚收拢了一段新剧情")
+                : m.content.some((p) => p.type === "text" && p.text.includes("刚收拢了一段新剧情"))),
+          );
+        if (isWake) {
+          const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+          if (lastUser && Array.isArray(lastUser.content)) {
+            wakePrompts.push(
+              lastUser.content
+                .filter((p) => p.type === "text")
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n"),
+            );
+            wakeImageCounts.push(lastUser.content.filter((p) => p.type === "image").length);
+          } else if (lastUser && typeof lastUser.content === "string") {
+            wakePrompts.push(lastUser.content);
+            wakeImageCounts.push(0);
+          }
+          yield { type: "text_delta", delta: nextWakeReply };
+          return;
+        }
+        yield { type: "text_delta", delta: "收到你的消息了。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = "cinema-relay-l2-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-relay-2",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        relayEnabled: true,
+        relayThreshold: 60,
+        proactiveCommentEnabled: true,
+        proactiveCooldownMin: 5,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      // 1. 校验 PATCH /api/v1/settings 对新字段的边界检查
+      const badThreshold = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { relayThreshold: 5 } }),
+      });
+      expect(badThreshold.status).toBe(400);
+
+      const badCooldown = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ cinema: { proactiveCooldownMin: 120 } }),
+      });
+      expect(badCooldown.status).toBe(400);
+
+      const okPatch = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          cinema: {
+            relayEnabled: true,
+            relayPollIntervalSec: 15,
+            relayThreshold: 60,
+            relayMaxChars: 2400,
+            proactiveCommentEnabled: true,
+            proactiveCooldownMin: 5,
+          },
+        }),
+      });
+      expect(okPatch.status).toBe(200);
+
+      await rt.cinema.start();
+
+      // 2. 关门状态拦截主动搭话，但第 1 层前情仍照常暂存
+      rt.config.door.state = "closed";
+      subtitlesBuffered = 80;
+      const blockedDoor = await rt.tickCinemaRelay();
+      expect(blockedDoor.relay.action).toBe("harvested");
+      expect(blockedDoor.proactiveWake).toBe("blocked");
+      expect(blockedDoor.blockReason).toBe("door_closed");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      // 3. 勿扰状态拦截主动搭话
+      rt.config.door.state = "open";
+      rt.config.userStatus = { moodText: null, undisturbed: true, updatedAt: clock.now() };
+      subtitlesBuffered = 80;
+      const blockedUndisturbed = await rt.tickCinemaRelay();
+      expect(blockedUndisturbed.relay.action).toBe("harvested");
+      expect(blockedUndisturbed.proactiveWake).toBe("blocked");
+      expect(blockedUndisturbed.blockReason).toBe("user_undisturbed");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(2);
+
+      // 4. 解除勿扰后触发 wake，模型返回 [SILENT] -> 前情缓冲绝不能清空，防止漏剧情
+      rt.config.userStatus = { moodText: null, undisturbed: false, updatedAt: clock.now() };
+      nextWakeReply = "[SILENT]";
+      subtitlesBuffered = 80;
+      progress = "18:00 / 45:00";
+      const silentTick = await rt.tickCinemaRelay();
+      expect(silentTick.relay.action).toBe("harvested");
+      expect(silentTick.proactiveWake).toBe("silent");
+      expect(wakePrompts).toHaveLength(1);
+      expect(wakePrompts[0]).toContain("<cowatch_relay ");
+      expect(wakePrompts[0]).toContain("反转台词#1");
+      expect(wakeImageCounts[0]).toBe(1); // 临时带当前四宫格图
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(3);
+
+      // 5. 冷却期内再次收拢被 cooldown 拦截
+      subtitlesBuffered = 80;
+      clock.advance(2 * 60_000);
+      const cooldownTick = await rt.tickCinemaRelay();
+      expect(cooldownTick.relay.action).toBe("harvested");
+      expect(cooldownTick.proactiveWake).toBe("blocked");
+      expect(cooldownTick.blockReason).toBe("cooldown");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
+
+      // 6. 过冷却期后模型真正开口 -> 按水位线清空已消费前情，并计入连续未回上限
+      clock.advance(6 * 60_000);
+      nextWakeReply = "这段反转也太突然了吧，主角居然早有准备。";
+      subtitlesBuffered = 80;
+      progress = "24:00 / 45:00";
+      const repliedTick = await rt.tickCinemaRelay();
+      expect(repliedTick.relay.action).toBe("harvested");
+      expect(repliedTick.proactiveWake).toBe("replied");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
+
+      // 7. 用户尚未回复时，再过冷却期也受 unanswered_cap 保护不刷屏
+      clock.advance(10 * 60_000);
+      subtitlesBuffered = 80;
+      const capTick = await rt.tickCinemaRelay();
+      expect(capTick.relay.action).toBe("harvested");
+      expect(capTick.proactiveWake).toBe("blocked");
+      expect(capTick.blockReason).toBe("unanswered_cap");
+
+      // 8. 用户回复一条消息 -> 重置连续未回计数；先受 recent_user_message 冷却，过冷却后恢复可主动搭话
+      const userSend = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "我也没想到他留了后手" }),
+      });
+      expect(userSend.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      subtitlesBuffered = 80;
+      clock.advance(60_000);
+      const recentTick = await rt.tickCinemaRelay();
+      expect(recentTick.proactiveWake).toBe("blocked");
+      expect(recentTick.blockReason).toBe("recent_user_message");
+
+      clock.advance(6 * 60_000);
+      subtitlesBuffered = 80;
+      nextWakeReply = "后面这段节奏又提起来了。";
+      const resumedTick = await rt.tickCinemaRelay();
+      expect(resumedTick.proactiveWake).toBe("replied");
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：reroll/无断点重试不覆写历史观影卡、前情接力不误判 reusedGrid、远程禁用本地回退与魔数校验、积压补评及报错短退避", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-review-reg-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T07:00:00Z"), "Asia/Shanghai"); // 15:00
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 41, 42, 43, 44, 45, 46]);
+    const secretTextPath = path.join(dataDir, "not_an_image.txt");
+    await fs.writeFile(secretTextPath, "SECRET_TOKEN_SHOULD_NOT_BE_READ", "utf-8");
+    const validLocalImgPath = path.join(dataDir, "local_grid.jpg");
+    await fs.writeFile(validLocalImgPath, gridBytes);
+
+    let subtitlesBuffered = 0;
+    let healthIncludeIsPaused = true;
+    let pullIsPaused = false;
+    let pullProgress = "05:00 / 45:00";
+    let pullSubtitles: string[] = ["[05:00] 第一轮台词"];
+    let pullGridPath = validLocalImgPath;
+    let httpGridOk = true;
+    let pullCallCount = 0;
+    let failNextChat = false;
+    let failNextWake = false;
+    let nextWakeReply = "[SILENT]";
+    const seenTexts: string[] = [];
+    const seenImgCounts: number[] = [];
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: "回归测试剧",
+            episode_title: "回归测试剧 第1集",
+            progress: pullProgress,
+            content_mode: "drama",
+            ...(healthIncludeIsPaused ? { is_paused: false } : {}),
+            subtitles_buffered: subtitlesBuffered,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullCallCount += 1;
+        if (url.searchParams.get("clear") === "1") {
+          subtitlesBuffered = 0;
+        }
+        return new Response(
+          JSON.stringify({
+            drama_name: "回归测试剧",
+            episode_title: "回归测试剧 第1集",
+            content_mode: "drama",
+            latest_playback_progress: pullProgress,
+            is_paused: pullIsPaused,
+            grid_image_path: pullGridPath,
+            subtitles_timeline: pullSubtitles,
+            scene_texts_timeline: [],
+            weaved_timeline: pullSubtitles,
+            prompt_block: `<video_cowatch_context>\n正在观看：回归测试剧 第1集 | 进度：${pullProgress}\n${pullSubtitles.join("\n")}\n</video_cowatch_context>`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        if (!httpGridOk) return new Response("fail", { status: 500 });
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-review-reg",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+        const isWake =
+          lastUser !== undefined &&
+          (typeof lastUser.content === "string"
+            ? lastUser.content.includes("<wake_mode>")
+            : lastUser.content.some((p) => p.type === "text" && p.text.includes("<wake_mode>")));
+        if (lastUser) {
+          if (typeof lastUser.content === "string") {
+            seenTexts.push(lastUser.content);
+            seenImgCounts.push(0);
+          } else {
+            seenTexts.push(
+              lastUser.content
+                .filter((p) => p.type === "text")
+                .map((p) => (p.type === "text" ? p.text : ""))
+                .join("\n"),
+            );
+            seenImgCounts.push(lastUser.content.filter((p) => p.type === "image").length);
+          }
+        }
+        if (isWake) {
+          if (failNextWake) {
+            yield { type: "error", code: "AUTH_EXPIRED", message: "transient auth error", retryable: false };
+            return;
+          }
+          yield { type: "text_delta", delta: nextWakeReply };
+          return;
+        }
+        if (failNextChat) {
+          failNextChat = false;
+          yield { type: "error", code: "PROVIDER_ERROR", message: "502 temporary", retryable: true };
+          return;
+        }
+        yield { type: "text_delta", delta: "看到了这幕。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = "cinema-review-reg-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-reg-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        relayEnabled: true,
+        relayThreshold: 60,
+        proactiveCommentEnabled: true,
+        proactiveCooldownMin: 5,
+      };
+      await saveConfig(dataDir, rt.config);
+      await rt.cinema.start();
+
+      // 1. 第一条消息落盘初始观影快照（05:00 / 第一轮台词）
+      const send1 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "第一句评论" }),
+      });
+      expect(send1.status).toBe(202);
+      const send1Body = (await send1.json()) as { message: { id: string } };
+      await rt.engine.waitForTurnIdle();
+      const firstUserEv = rt.events.getById(send1Body.message.id)!;
+      const firstSnap = firstUserEv.metadata?.cinemaSnapshot as Record<string, unknown>;
+      expect(firstSnap.progress).toBe("05:00 / 45:00");
+
+      // 2. 后台收拢一段前情（此时进度推进到 15:00），然后用户对第一条回复点 reroll
+      subtitlesBuffered = 80;
+      pullProgress = "15:00 / 45:00";
+      pullSubtitles = ["[15:00] 后台收拢的新前情"];
+      const harvestBeforeReroll = await rt.tickCinemaRelay();
+      expect(harvestBeforeReroll.relay.action).toBe("harvested");
+      expect(harvestBeforeReroll.proactiveWake).toBe("blocked");
+      expect(harvestBeforeReroll.blockReason).toBe("recent_user_message");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      const histBeforeRes = await rt.app.request("/api/v1/chat/history?limit=10", {
+        headers: makeAuthHeader(token),
+      });
+      expect(histBeforeRes.status).toBe(200);
+      const histBeforeJson = (await histBeforeRes.json()) as {
+        items: Array<{ id: string; role: string }>;
+      };
+      const firstAssistantEv = histBeforeJson.items.find((e) => e.role === "assistant")!;
+      const pullsBeforeReroll = pullCallCount;
+      const rerollRes = await rt.app.request(`/api/v1/chat/messages/${firstAssistantEv.id}/reroll`, {
+        method: "POST",
+        headers: makeAuthHeader(token),
+      });
+      expect(rerollRes.status).toBe(202);
+      await rt.engine.waitForTurnIdle();
+
+      // reroll 绝不拉新 /pull、绝不清前情、绝不覆写原消息 05:00 快照，且向模型回放原 05:00 快照与四宫格
+      expect(pullCallCount).toBe(pullsBeforeReroll);
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+      const afterRerollUserEv = rt.events.getById(send1Body.message.id)!;
+      expect((afterRerollUserEv.metadata?.cinemaSnapshot as Record<string, unknown>).progress).toBe(
+        "05:00 / 45:00",
+      );
+      expect(seenTexts[seenTexts.length - 1]).toContain("第一轮台词");
+      expect(seenImgCounts[seenImgCounts.length - 1]).toBe(1);
+
+      // 3. 无 checkpoint 重试（模拟重启后直接复跑已带 cinemaSnapshot 的用户消息）：也不再拉 /pull、不覆写原快照
+      const pullsBeforeRetry = pullCallCount;
+      await rt.engine.runTurn({
+        mode: "chat",
+        userEventId: firstUserEv.id,
+        userText: firstUserEv.content,
+      });
+      expect(pullCallCount).toBe(pullsBeforeRetry);
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      // 4. 存在 <cowatch_relay> 且当次 /pull 字幕为空、四宫格未变 -> reusedGrid 必须为 false，rawPromptBlock 包含 <cowatch_relay
+      pullSubtitles = [];
+      const send2 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "刚才这一段讲了啥" }),
+      });
+      expect(send2.status).toBe(202);
+      const send2Body = (await send2.json()) as { message: { id: string } };
+      await rt.engine.waitForTurnIdle();
+      const snap2 = rt.events.getById(send2Body.message.id)?.metadata?.cinemaSnapshot as Record<
+        string,
+        unknown
+      >;
+      expect(snap2.reusedGrid).toBeUndefined();
+      expect(snap2.relaySegmentsCount).toBe(1);
+      expect(String(snap2.rawPromptBlock ?? "")).toContain("<cowatch_relay ");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
+
+      // 5. /health 无 is_paused 而 /pull 返回 is_paused=true -> 二次兜底拦截主动搭话（video_paused）
+      clock.advance(6 * 60_000);
+      healthIncludeIsPaused = false;
+      pullIsPaused = true;
+      subtitlesBuffered = 80;
+      pullSubtitles = ["[20:00] 暂停前遗留台词"];
+      const pausedFallbackTick = await rt.tickCinemaRelay();
+      expect(pausedFallbackTick.relay.action).toBe("harvested");
+      expect(pausedFallbackTick.proactiveWake).toBe("blocked");
+      expect(pausedFallbackTick.blockReason).toBe("video_paused");
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+
+      // 6. 恢复播放但水位低于阈值（below_threshold）-> 仍有未评估积压前情，先模拟瞬时报错进入 60s 短退避，61s 后成功补评
+      pullIsPaused = false;
+      healthIncludeIsPaused = true;
+      subtitlesBuffered = 10;
+      failNextWake = true;
+      const errTick = await rt.tickCinemaRelay();
+      failNextWake = false;
+      expect(errTick.relay.action).toBe("below_threshold");
+      expect(errTick.proactiveWake).toBe("error");
+
+      // 30s 内受 error_backoff 拦截
+      clock.advance(30_000);
+      const backoffTick = await rt.tickCinemaRelay();
+      expect(backoffTick.proactiveWake).toBe("blocked");
+      expect(backoffTick.blockReason).toBe("error_backoff");
+
+      // 61s 后短退避结束（无需等满 5 分钟），补评积压前情并返回 [SILENT]
+      clock.advance(35_000);
+      nextWakeReply = "[SILENT]";
+      const backlogSilentTick = await rt.tickCinemaRelay();
+      expect(backlogSilentTick.relay.action).toBe("below_threshold");
+      expect(backlogSilentTick.proactiveWake).toBe("silent");
+
+      // 再过 6 分钟且无新段入队 -> 同一水位已被评估过，不再重复唤醒
+      clock.advance(6 * 60_000);
+      const noRepeatTick = await rt.tickCinemaRelay();
+      expect(noRepeatTick.proactiveWake).toBe("none");
+
+      // 7. 安全回归：本地回环拒绝非图片魔数文件；远程非回环彻底禁止本地文件回退
+      httpGridOk = false;
+      pullGridPath = secretTextPath;
+      const localNonImgCtx = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(localNonImgCtx?.images).toBeUndefined();
+
+      rt.config.cinema = { ...rt.config.cinema, bridgeUrl: "https://remote-cowatch.example.com:18765" };
+      pullGridPath = validLocalImgPath;
+      const remoteLocalFallbackCtx = await rt.cinema.getActiveTurnContext({
+        mode: "chat",
+        consume: false,
+      });
+      expect(remoteLocalFallbackCtx?.images).toBeUndefined();
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

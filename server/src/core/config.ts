@@ -717,6 +717,18 @@ export interface CinemaConfig {
   startTimeoutMs: number;
   /** 结束伴看或超时自动结束时，是否关闭由 Psyber 自动拉起的采集子进程（默认 true；false 时仅发 /pause 休眠保留热进程，绝不误杀外部手动启动进程） */
   stopOnEnd: boolean;
+  /** 观影活跃期间是否启用防溢出静默接力缓冲（默认 true；在 cowatch 队列满 100 句前自动收割纯文字时间轴，长时间不说话也不丢剧情） */
+  relayEnabled: boolean;
+  /** 观影活跃期间后台探查 cowatch /health 队列水位的间隔（单位：秒，默认 20，范围 5..120；调小更及时，调大更省本机轮询） */
+  relayPollIntervalSec: number;
+  /** cowatch 的 subtitles_buffered 达到此条数时提前触发静默收割（单位：条，默认 75，范围 10..95；建议低于 cowatch 100 上限留出安全余量） */
+  relayThreshold: number;
+  /** 接力缓冲注入单轮上下文的最大字符预算（单位：字符，默认 3600，范围 800..12000；超限时优先用 digest 槽位压成前情提要，未配则按预算保留最新段） */
+  relayMaxChars: number;
+  /** 伴看期间对方较久未发言且后台收到新剧情段落时，是否允许 Psyber 主动搭话（默认 false；开启后受冷却与连续未回上限约束，选 [SILENT] 仍保留接力缓冲） */
+  proactiveCommentEnabled: boolean;
+  /** 伴看主动搭话的最小冷却与静默观看门槛（单位：分钟，默认 5，范围 1..60；调小更频繁搭话，调大更克制） */
+  proactiveCooldownMin: number;
 }
 
 export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
@@ -728,6 +740,12 @@ export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   args: ["serve"],
   startTimeoutMs: 8000,
   stopOnEnd: true,
+  relayEnabled: true,
+  relayPollIntervalSec: 20,
+  relayThreshold: 75,
+  relayMaxChars: 3600,
+  proactiveCommentEnabled: false,
+  proactiveCooldownMin: 5,
 };
 
 function sanitizeCinemaArgs(raw: unknown): string[] | undefined {
@@ -770,6 +788,34 @@ export function mergeCinemaConfig(
     DEFAULT_CINEMA_CONFIG.startTimeoutMs,
   );
   const startTimeoutMs = Math.max(1000, Math.min(30_000, Math.floor(rawStartTimeout)));
+  const relayPollIntervalSec = Math.max(
+    5,
+    Math.min(
+      120,
+      Math.floor(pickFinite(b?.relayPollIntervalSec, p?.relayPollIntervalSec, DEFAULT_CINEMA_CONFIG.relayPollIntervalSec)),
+    ),
+  );
+  const relayThreshold = Math.max(
+    10,
+    Math.min(
+      95,
+      Math.floor(pickFinite(b?.relayThreshold, p?.relayThreshold, DEFAULT_CINEMA_CONFIG.relayThreshold)),
+    ),
+  );
+  const relayMaxChars = Math.max(
+    800,
+    Math.min(
+      12_000,
+      Math.floor(pickFinite(b?.relayMaxChars, p?.relayMaxChars, DEFAULT_CINEMA_CONFIG.relayMaxChars)),
+    ),
+  );
+  const proactiveCooldownMin = Math.max(
+    1,
+    Math.min(
+      60,
+      Math.floor(pickFinite(b?.proactiveCooldownMin, p?.proactiveCooldownMin, DEFAULT_CINEMA_CONFIG.proactiveCooldownMin)),
+    ),
+  );
   const command =
     typeof p?.command === "string"
       ? p.command.trim()
@@ -804,6 +850,16 @@ export function mergeCinemaConfig(
     ...(env !== undefined ? { env } : {}),
     startTimeoutMs,
     stopOnEnd: pickBool(b?.stopOnEnd, p?.stopOnEnd, DEFAULT_CINEMA_CONFIG.stopOnEnd),
+    relayEnabled: pickBool(b?.relayEnabled, p?.relayEnabled, DEFAULT_CINEMA_CONFIG.relayEnabled),
+    relayPollIntervalSec,
+    relayThreshold,
+    relayMaxChars,
+    proactiveCommentEnabled: pickBool(
+      b?.proactiveCommentEnabled,
+      p?.proactiveCommentEnabled,
+      DEFAULT_CINEMA_CONFIG.proactiveCommentEnabled,
+    ),
+    proactiveCooldownMin,
   };
 }
 

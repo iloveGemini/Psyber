@@ -701,6 +701,111 @@ class UserStatus {
   }
 }
 
+/// 伴看当轮实际送给 AI 的画面与台词快照（挂在用户消息上供透明查看）。
+@immutable
+class CinemaTurnSnapshot {
+  const CinemaTurnSnapshot({
+    required this.sessionId,
+    required this.title,
+    this.episodeTitle,
+    this.progress,
+    this.isPaused = false,
+    this.contentMode,
+    this.bridgeConnected = true,
+    this.bridgeNote,
+    this.gridMediaHash,
+    this.gridMediaUrl,
+    this.reusedGrid = false,
+    this.charactersCount,
+    this.subtitlesCount = 0,
+    this.sceneTextsCount = 0,
+    this.relaySegmentsCount = 0,
+    this.weavedTimeline = const <String>[],
+    this.rawPromptBlock,
+    this.capturedAt = 0,
+  });
+
+  final String sessionId;
+  final String title;
+  final String? episodeTitle;
+  final String? progress;
+  final bool isPaused;
+  final String? contentMode;
+  final bool bridgeConnected;
+  final String? bridgeNote;
+  final String? gridMediaHash;
+  final String? gridMediaUrl;
+  final bool reusedGrid;
+  final int? charactersCount;
+  final int subtitlesCount;
+  final int sceneTextsCount;
+  final int relaySegmentsCount;
+  final List<String> weavedTimeline;
+  final String? rawPromptBlock;
+  final int capturedAt;
+
+  bool get hasGridImage => resolvedGridPath != null;
+
+  String? get resolvedGridPath {
+    final url = gridMediaUrl?.trim() ?? '';
+    if (url.isNotEmpty) return url;
+    final hash = gridMediaHash?.trim() ?? '';
+    if (hash.isNotEmpty) return '/api/v1/media/$hash';
+    return null;
+  }
+
+  String? get modeLabel {
+    switch (contentMode) {
+      case 'drama':
+        return '影视模式';
+      case 'variety':
+        return '综艺模式';
+      case 'auto':
+        return '自动识别';
+      default:
+        return null;
+    }
+  }
+
+  factory CinemaTurnSnapshot.fromJson(Map<String, dynamic> json) {
+    String? clean(Object? v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    final rawTimeline = json['weavedTimeline'];
+    final timeline = rawTimeline is List<dynamic>
+        ? rawTimeline
+            .whereType<String>()
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+
+    return CinemaTurnSnapshot(
+      sessionId: (json['sessionId'] as String? ?? '').trim(),
+      title: clean(json['title']) ?? '伴看视频',
+      episodeTitle: clean(json['episodeTitle']),
+      progress: clean(json['progress']),
+      isPaused: json['isPaused'] == true,
+      contentMode: clean(json['contentMode']),
+      bridgeConnected: json['bridgeConnected'] != false,
+      bridgeNote: clean(json['bridgeNote']),
+      gridMediaHash: clean(json['gridMediaHash']),
+      gridMediaUrl: clean(json['gridMediaUrl']),
+      reusedGrid: json['reusedGrid'] == true,
+      charactersCount: (json['charactersCount'] as num?)?.toInt(),
+      subtitlesCount: (json['subtitlesCount'] as num?)?.toInt() ?? 0,
+      sceneTextsCount: (json['sceneTextsCount'] as num?)?.toInt() ?? 0,
+      relaySegmentsCount: (json['relaySegmentsCount'] as num?)?.toInt() ?? 0,
+      weavedTimeline: timeline,
+      rawPromptBlock: clean(json['rawPromptBlock']),
+      capturedAt: (json['capturedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 @immutable
 class TimelineItem {
   const TimelineItem({
@@ -729,6 +834,7 @@ class TimelineItem {
     this.voiceClip,
     this.attachmentDigest,
     this.attachmentDigestStatus,
+    this.cinemaSnapshot,
     this.recallCount,
     this.aborted = false,
     this.retracted = false,
@@ -762,6 +868,7 @@ class TimelineItem {
   final VoiceClipInfo? voiceClip;
   final String? attachmentDigest;
   final String? attachmentDigestStatus;
+  final CinemaTurnSnapshot? cinemaSnapshot;
   final int? recallCount;
   final bool aborted;
   final bool retracted;
@@ -851,6 +958,14 @@ class TimelineItem {
             rawDigestStatus == 'failed')
         ? rawDigestStatus as String
         : (attachmentDigest != null ? 'done' : null);
+    final rawCinemaSnap = json['cinemaSnapshot'] ?? metaMap['cinemaSnapshot'];
+    final cinemaSnapshot = rawCinemaSnap is Map<String, dynamic>
+        ? CinemaTurnSnapshot.fromJson(rawCinemaSnap)
+        : (rawCinemaSnap is Map
+            ? CinemaTurnSnapshot.fromJson(
+                Map<String, dynamic>.from(rawCinemaSnap),
+              )
+            : null);
     final retracted = json['retracted'] == true || json['status'] == 'retracted';
     final retractedBy = (json['retractedBy'] ?? metaMap['retractedBy']) as String?;
     final urgent = json['urgent'] == true || metaMap['urgent'] == true;
@@ -897,6 +1012,7 @@ class TimelineItem {
               : null),
       attachmentDigest: retracted ? null : attachmentDigest,
       attachmentDigestStatus: retracted ? null : attachmentDigestStatus,
+      cinemaSnapshot: retracted ? null : cinemaSnapshot,
       recallCount: rawRecall is num ? rawRecall.toInt() : null,
       aborted: json['aborted'] == true || metaMap['aborted'] == true,
       retracted: retracted,
@@ -915,6 +1031,7 @@ class TimelineItem {
     List<ShareCardItem>? shares,
     String? attachmentDigest,
     String? attachmentDigestStatus,
+    CinemaTurnSnapshot? cinemaSnapshot,
   }) {
     return TimelineItem(
       id: id,
@@ -942,6 +1059,7 @@ class TimelineItem {
       attachmentDigest: attachmentDigest ?? this.attachmentDigest,
       attachmentDigestStatus:
           attachmentDigestStatus ?? this.attachmentDigestStatus,
+      cinemaSnapshot: cinemaSnapshot ?? this.cinemaSnapshot,
       recallCount: recallCount,
       aborted: aborted,
       retracted: retracted,
@@ -1795,6 +1913,7 @@ class SettingsSnapshot {
     this.hasNtfyToken = false,
     this.devices = const <PairedDeviceView>[],
     this.mcpServers = const <McpServerView>[],
+    this.cinema = const CinemaSettings(),
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
     this.systemInfo,
@@ -1834,6 +1953,7 @@ class SettingsSnapshot {
   final bool hasNtfyToken;
   final List<PairedDeviceView> devices;
   final List<McpServerView> mcpServers;
+  final CinemaSettings cinema;
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
@@ -1877,6 +1997,7 @@ class SettingsSnapshot {
       hasNtfyToken: hasNtfyToken,
       devices: devices,
       mcpServers: mcpServers,
+      cinema: cinema,
       tools: tools,
       disabledTools: disabledTools,
       systemInfo: systemInfo,
@@ -2015,6 +2136,9 @@ class SettingsSnapshot {
               .map(McpServerView.fromJson)
               .toList(growable: false)
           : const <McpServerView>[],
+      cinema: json['cinema'] is Map<String, dynamic>
+          ? CinemaSettings.fromJson(json['cinema'] as Map<String, dynamic>)
+          : const CinemaSettings(),
       tools: (json['tools'] is List<dynamic>)
           ? (json['tools'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()
@@ -2385,6 +2509,69 @@ class ActivitySessionView {
   }
 }
 
+/// 观影伴看采集配置（对应后端 <dataDir>/config.json 的 cinema 节点）。
+@immutable
+class CinemaSettings {
+  const CinemaSettings({
+    this.bridgeUrl = 'http://127.0.0.1:18765',
+    this.timeoutMs = 2500,
+    this.syncPauseResume = true,
+    this.autoStart = true,
+    this.command = 'cowatch',
+    this.args = const <String>['serve'],
+    this.cwd,
+    this.startTimeoutMs = 8000,
+    this.stopOnEnd = true,
+    this.relayEnabled = true,
+    this.relayPollIntervalSec = 20,
+    this.relayThreshold = 75,
+    this.relayMaxChars = 3600,
+    this.proactiveCommentEnabled = false,
+    this.proactiveCooldownMin = 5,
+  });
+
+  final String bridgeUrl;
+  final int timeoutMs;
+  final bool syncPauseResume;
+  final bool autoStart;
+  final String command;
+  final List<String> args;
+  final String? cwd;
+  final int startTimeoutMs;
+  final bool stopOnEnd;
+  final bool relayEnabled;
+  final int relayPollIntervalSec;
+  final int relayThreshold;
+  final int relayMaxChars;
+  final bool proactiveCommentEnabled;
+  final int proactiveCooldownMin;
+
+  factory CinemaSettings.fromJson(Map<String, dynamic> json) {
+    final rawArgs = json['args'];
+    return CinemaSettings(
+      bridgeUrl: json['bridgeUrl'] as String? ?? 'http://127.0.0.1:18765',
+      timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 2500,
+      syncPauseResume: json['syncPauseResume'] != false,
+      autoStart: json['autoStart'] != false,
+      command: json['command'] as String? ?? 'cowatch',
+      args: rawArgs is List<dynamic>
+          ? rawArgs.whereType<String>().toList(growable: false)
+          : const <String>['serve'],
+      cwd: (json['cwd'] as String?)?.trim().isNotEmpty == true
+          ? (json['cwd'] as String).trim()
+          : null,
+      startTimeoutMs: (json['startTimeoutMs'] as num?)?.toInt() ?? 8000,
+      stopOnEnd: json['stopOnEnd'] != false,
+      relayEnabled: json['relayEnabled'] != false,
+      relayPollIntervalSec: (json['relayPollIntervalSec'] as num?)?.toInt() ?? 20,
+      relayThreshold: (json['relayThreshold'] as num?)?.toInt() ?? 75,
+      relayMaxChars: (json['relayMaxChars'] as num?)?.toInt() ?? 3600,
+      proactiveCommentEnabled: json['proactiveCommentEnabled'] == true,
+      proactiveCooldownMin: (json['proactiveCooldownMin'] as num?)?.toInt() ?? 5,
+    );
+  }
+}
+
 /// 本地伴看采集桥接状态（如 cowatch serve 127.0.0.1:18765）。
 @immutable
 class CinemaBridgeInfo {
@@ -2392,6 +2579,15 @@ class CinemaBridgeInfo {
     required this.bridgeUrl,
     required this.configured,
     required this.reachable,
+    this.autoStart = false,
+    this.canAutoStart = false,
+    this.managedByServer = false,
+    this.stopOnEnd = true,
+    this.relayEnabled = true,
+    this.relaySegmentsCount = 0,
+    this.relayChars = 0,
+    this.proactiveCommentEnabled = false,
+    this.error,
     this.activeDrama,
     this.episodeTitle,
     this.progress,
@@ -2401,6 +2597,15 @@ class CinemaBridgeInfo {
   final String bridgeUrl;
   final bool configured;
   final bool reachable;
+  final bool autoStart;
+  final bool canAutoStart;
+  final bool managedByServer;
+  final bool stopOnEnd;
+  final bool relayEnabled;
+  final int relaySegmentsCount;
+  final int relayChars;
+  final bool proactiveCommentEnabled;
+  final String? error;
   final String? activeDrama;
   final String? episodeTitle;
   final String? progress;
@@ -2413,12 +2618,33 @@ class CinemaBridgeInfo {
       bridgeUrl: json['bridgeUrl'] as String? ?? '',
       configured: json['configured'] == true,
       reachable: json['reachable'] == true,
+      autoStart: json['autoStart'] == true,
+      canAutoStart: json['canAutoStart'] == true,
+      managedByServer: json['managedByServer'] == true,
+      stopOnEnd: json['stopOnEnd'] != false,
+      relayEnabled: json['relayEnabled'] != false,
+      relaySegmentsCount: (json['relaySegmentsCount'] as num?)?.toInt() ?? 0,
+      relayChars: (json['relayChars'] as num?)?.toInt() ?? 0,
+      proactiveCommentEnabled: json['proactiveCommentEnabled'] == true,
+      error: (json['error'] as String?)?.trim(),
       activeDrama: (health['active_drama'] as String?)?.trim(),
       episodeTitle: (health['episode_title'] as String?)?.trim(),
       progress: (health['progress'] as String?)?.trim(),
       contentMode: (health['content_mode'] as String?)?.trim(),
     );
   }
+}
+
+/// 开启观影伴看接口返回值：保留服务端当次自启/探测返回的 bridge 诊断信息。
+@immutable
+class CinemaStartResult {
+  const CinemaStartResult({
+    required this.session,
+    this.bridge,
+  });
+
+  final ActivitySessionView session;
+  final CinemaBridgeInfo? bridge;
 }
 
 /// 本地可伴看视频窗口条目。

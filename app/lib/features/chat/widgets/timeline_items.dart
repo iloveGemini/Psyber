@@ -12,6 +12,7 @@ import '../../../expression/expression_renderer.dart';
 import '../../../shared/paper_grain.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
+import 'cinema_snapshot_card.dart';
 import 'recall_feedback_bar.dart';
 import 'share_card.dart';
 import 'turn_journal_card.dart';
@@ -900,6 +901,15 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                           ),
                         ),
                     ],
+                  ),
+                ),
+              if (item.cinemaSnapshot != null && !item.retracted)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: CinemaSnapshotCard(
+                    messageId: item.id,
+                    snapshot: item.cinemaSnapshot!,
+                    profile: profile,
                   ),
                 ),
             ],
