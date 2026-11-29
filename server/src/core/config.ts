@@ -551,7 +551,7 @@ export interface McpServerConfig {
 
 /** 内置 bash 工具安全边界配置（落盘于 <dataDir>/config.json 的 bash 节点） */
 export interface BashToolConfig {
-  /** 允许免审读/废纸篓删除的目录列表（支持 ~/ 展开；始终默认包含 <dataDir>/workspace） */
+  /** 允许免审读/废纸篓删除的目录列表（支持 ~/ 展开；始终默认包含 <dataDir>/desk） */
   allowedDirs?: string[];
   /** 单次命令执行超时（毫秒，默认 30_000，上限 120_000） */
   timeoutMs?: number;
@@ -703,13 +703,51 @@ export interface CinemaConfig {
   timeoutMs: number;
   /** 在 Psyber 开启/结束观影时是否自动联动采集服务的 /resume 与 /pause 休眠采集（默认 true） */
   syncPauseResume: boolean;
+  /** 当 bridgeUrl 指向本机且采集服务未运行时，是否在开启伴看时自动拉起本地采集子进程（默认 true） */
+  autoStart: boolean;
+  /** 自动拉起本地采集服务的命令名或路径（默认 "cowatch"；若走项目虚拟环境可设 ".venv/bin/python" 等，支持 ~/...） */
+  command: string;
+  /** 自动拉起本地采集服务的命令行参数（默认 ["serve"]；如走 python 模块入口可设 ["-u", "-m", "cowatch.cli", "serve"]） */
+  args: string[];
+  /** 可选：启动命令的工作目录（支持 ~/...；留空使用当前服务端工作目录） */
+  cwd?: string;
+  /** 可选：附加给采集子进程的环境变量（默认按 bridgeUrl 注入 COWATCH_HOST 与 COWATCH_PORT，此处显式字段优先） */
+  env?: Record<string, string>;
+  /** 自动拉起后轮询等待 /health 就绪的超时上限（单位：毫秒，默认 8000，范围 1000..30000；调小更快降级，调大容忍冷启动较慢） */
+  startTimeoutMs: number;
+  /** 结束伴看或超时自动结束时，是否关闭由 Psyber 自动拉起的采集子进程（默认 true；false 时仅发 /pause 休眠保留热进程，绝不误杀外部手动启动进程） */
+  stopOnEnd: boolean;
 }
 
 export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   bridgeUrl: "http://127.0.0.1:18765",
   timeoutMs: 2500,
   syncPauseResume: true,
+  autoStart: true,
+  command: "cowatch",
+  args: ["serve"],
+  startTimeoutMs: 8000,
+  stopOnEnd: true,
 };
+
+function sanitizeCinemaArgs(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function sanitizeCinemaEnv(raw: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    if (!key || typeof v !== "string") continue;
+    out[key] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export function mergeCinemaConfig(
   base?: Partial<CinemaConfig>,
@@ -726,6 +764,31 @@ export function mergeCinemaConfig(
   const bridgeUrl = rawUrl.replace(/\/+$/, "");
   const rawTimeout = pickFinite(b?.timeoutMs, p?.timeoutMs, DEFAULT_CINEMA_CONFIG.timeoutMs);
   const timeoutMs = Math.max(500, Math.min(15_000, Math.floor(rawTimeout)));
+  const rawStartTimeout = pickFinite(
+    b?.startTimeoutMs,
+    p?.startTimeoutMs,
+    DEFAULT_CINEMA_CONFIG.startTimeoutMs,
+  );
+  const startTimeoutMs = Math.max(1000, Math.min(30_000, Math.floor(rawStartTimeout)));
+  const command =
+    typeof p?.command === "string"
+      ? p.command.trim()
+      : typeof b?.command === "string"
+        ? b.command.trim()
+        : DEFAULT_CINEMA_CONFIG.command;
+  const args =
+    sanitizeCinemaArgs(p?.args) ??
+    sanitizeCinemaArgs(b?.args) ??
+    [...DEFAULT_CINEMA_CONFIG.args];
+  const cwd =
+    p && Object.prototype.hasOwnProperty.call(p, "cwd")
+      ? (typeof p.cwd === "string" && p.cwd.trim() ? p.cwd.trim() : undefined)
+      : (typeof b?.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined);
+  const env =
+    p && Object.prototype.hasOwnProperty.call(p, "env")
+      ? sanitizeCinemaEnv(p.env)
+      : sanitizeCinemaEnv(b?.env);
+
   return {
     bridgeUrl,
     timeoutMs,
@@ -734,6 +797,13 @@ export function mergeCinemaConfig(
       p?.syncPauseResume,
       DEFAULT_CINEMA_CONFIG.syncPauseResume,
     ),
+    autoStart: pickBool(b?.autoStart, p?.autoStart, DEFAULT_CINEMA_CONFIG.autoStart),
+    command,
+    args,
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(env !== undefined ? { env } : {}),
+    startTimeoutMs,
+    stopOnEnd: pickBool(b?.stopOnEnd, p?.stopOnEnd, DEFAULT_CINEMA_CONFIG.stopOnEnd),
   };
 }
 

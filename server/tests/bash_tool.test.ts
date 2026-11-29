@@ -40,18 +40,18 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
   test("硬拦截不可逆删除、绕路截屏、提权、敏感路径与符号链接绕过", async () => {
     const dataDir = await makeTempDir("psyber-bash-guard-");
     try {
-      await fs.mkdir(path.join(dataDir, "workspace"), { recursive: true });
+      await fs.mkdir(path.join(dataDir, "desk"), { recursive: true });
       await fs.mkdir(path.join(dataDir, "private"), { recursive: true });
       await fs.mkdir(path.join(dataDir, "memory", "core"), { recursive: true });
       await fs.writeFile(path.join(dataDir, "private", "secret.sealed"), "sealed", "utf8");
       await fs.writeFile(path.join(dataDir, "memory", "core", "self.md"), "self", "utf8");
 
-      // 在 workspace 中制造指向 private/ 的符号链接尝试绕过
-      const symlinkPath = path.join(dataDir, "workspace", "sneak");
+      // 在 desk 中制造指向 private/ 的符号链接尝试绕过
+      const symlinkPath = path.join(dataDir, "desk", "sneak");
       await fs.symlink(path.join(dataDir, "private"), symlinkPath);
 
       const policy = await buildBashPolicy(dataDir);
-      const cwd = policy.workspaceDir;
+      const cwd = policy.deskDir;
 
       // 1. 不可逆删除全部拦截并提示改用 trash
       for (const cmd of [
@@ -137,7 +137,7 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
         }),
       });
 
-      const workspace = path.join(dataDir, "workspace");
+      const workspace = path.join(dataDir, "desk");
       await fs.mkdir(workspace, { recursive: true });
       await fs.writeFile(path.join(workspace, "draft.txt"), "v1", "utf8");
 
@@ -247,7 +247,7 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
         }),
       });
 
-      const workspace = path.join(dataDir, "workspace");
+      const workspace = path.join(dataDir, "desk");
       await fs.mkdir(workspace, { recursive: true });
       await fs.writeFile(path.join(workspace, "big.txt"), "X".repeat(600), "utf8");
 
@@ -395,8 +395,8 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
       await turnDonePromise;
       unsub();
 
-      // 验证文件确实落盘在 workspace 中，且 Tier 1 工具清单绝不含 bash（Prompt Cache 零污染）
-      expect(await fs.readFile(path.join(dataDir, "workspace", "notes", "ok.txt"), "utf8")).toBe("hi\n");
+      // 验证文件确实落盘在 desk 中，且 Tier 1 工具清单绝不含 bash（Prompt Cache 零污染）
+      expect(await fs.readFile(path.join(dataDir, "desk", "notes", "ok.txt"), "utf8")).toBe("hi\n");
       expect(seenTier1ToolNames.every((list) => !list.includes("bash"))).toBe(true);
     } finally {
       await rt.stop();
@@ -422,18 +422,18 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
       });
       await saveConfig(dataDir, rt.config);
 
-      // 1. GET 返回默认 bash 配置与 workspaceDir
+      // 1. GET 返回默认 bash 配置与 deskDir
       const getRes = await rt.app.request("/api/v1/settings", {
         headers: makeAuthHeader(token),
       });
       expect(getRes.status).toBe(200);
       const getJson = (await getRes.json()) as {
-        bash: { allowedDirs: string[]; timeoutMs: number; maxOutputChars: number; workspaceDir?: string };
+        bash: { allowedDirs: string[]; timeoutMs: number; maxOutputChars: number; deskDir?: string };
       };
       expect(getJson.bash.allowedDirs).toEqual([]);
       expect(getJson.bash.timeoutMs).toBe(30_000);
       expect(getJson.bash.maxOutputChars).toBe(8_000);
-      expect(getJson.bash.workspaceDir).toBe(path.join(dataDir, "workspace"));
+      expect(getJson.bash.deskDir).toBe(path.join(dataDir, "desk"));
 
       // 2. 非法目录（/、~、受保护目录、相对路径）与越界参数均被 400 拦截
       const badPayloads = [

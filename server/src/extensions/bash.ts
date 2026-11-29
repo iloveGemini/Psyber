@@ -94,7 +94,7 @@ export interface BashAnalysisResult {
 
 export interface BashPolicy {
   dataDir: string;
-  workspaceDir: string;
+  deskDir: string;
   allowedDirs: string[];
   protectedPaths: string[];
 }
@@ -252,8 +252,20 @@ export async function resolveSymlinkEntryPathSafe(absPath: string): Promise<stri
 
 export async function buildBashPolicy(dataDir: string, cfg?: BashToolConfig): Promise<BashPolicy> {
   const realDataDir = await resolveRealPathSafe(dataDir);
-  const workspaceDir = path.join(realDataDir, "workspace");
-  const rawAllowed = [workspaceDir, ...(cfg?.allowedDirs ?? [])];
+  const deskDir = path.join(realDataDir, "desk");
+  const legacyWorkspaceDir = path.join(realDataDir, "workspace");
+  let hasLegacyWorkspace = false;
+  try {
+    const st = await fs.lstat(legacyWorkspaceDir);
+    hasLegacyWorkspace = st.isDirectory();
+  } catch {
+    // 无历史 workspace/ 目录时忽略
+  }
+  const rawAllowed = [
+    deskDir,
+    ...(hasLegacyWorkspace ? [legacyWorkspaceDir] : []),
+    ...(cfg?.allowedDirs ?? []),
+  ];
   const allowedDirs: string[] = [];
   for (const dir of rawAllowed) {
     if (typeof dir !== "string" || !dir.trim()) continue;
@@ -286,7 +298,7 @@ export async function buildBashPolicy(dataDir: string, cfg?: BashToolConfig): Pr
 
   return {
     dataDir: realDataDir,
-    workspaceDir,
+    deskDir,
     allowedDirs,
     protectedPaths,
   };
@@ -735,16 +747,16 @@ export function registerBashTool(registry: ToolRegistry, deps: RegisterBashToolD
   const resolveWorkingContext = async (args: Record<string, unknown>) => {
     const cfg = getConfig().bash;
     const policy = await buildBashPolicy(dataDir, cfg);
-    await fs.mkdir(policy.workspaceDir, { recursive: true });
+    await fs.mkdir(policy.deskDir, { recursive: true });
 
     const rawCwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : null;
     const resolvedCwd = rawCwd
       ? await resolveRealPathSafe(
           path.isAbsolute(expandHomePath(rawCwd))
             ? expandHomePath(rawCwd)
-            : path.resolve(policy.workspaceDir, expandHomePath(rawCwd)),
+            : path.resolve(policy.deskDir, expandHomePath(rawCwd)),
         )
-      : policy.workspaceDir;
+      : policy.deskDir;
 
     return { cfg, policy, resolvedCwd };
   };
@@ -765,7 +777,7 @@ export function registerBashTool(registry: ToolRegistry, deps: RegisterBashToolD
         },
         cwd: {
           type: "string",
-          description: "可选：工作目录路径（支持 ~/），默认位于实例专属 workspace/ 目录",
+          description: "可选：工作目录路径（支持 ~/），默认位于实例专属 desk/ 书桌目录",
         },
         timeoutMs: {
           type: "integer",

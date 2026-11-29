@@ -26,7 +26,7 @@ function makeCtx(overrides: Partial<ToolExecutionContext> = {}): ToolExecutionCo
 }
 
 describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
-  test("workspace 内免审读/写/改，支持分段读取与唯一匹配校验", async () => {
+  test("desk 内免审读/写/改，支持分段读取与唯一匹配校验", async () => {
     const dataDir = await makeTempDir("psyber-fs-ws-");
     try {
       const registry = new ToolRegistry();
@@ -48,7 +48,7 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
         },
       });
 
-      // 1. workspace 内免审写入
+      // 1. desk 内免审写入
       const writeRes = await registry.invoke(
         "fs_write",
         { path: "notes/todo.txt", content: "line1\nline2\nline1\n" },
@@ -57,7 +57,7 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
       expect(writeRes.ok).toBe(true);
       expect(approvalCalls).toBe(0);
 
-      // 2. workspace 内免审读取与分页
+      // 2. desk 内免审读取与分页
       const readSlice = await registry.invoke(
         "fs_read",
         { path: "notes/todo.txt", offset: 0, limit: 5 },
@@ -89,7 +89,7 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
       expect(after.output).toBe("line1\nLINE2\nline1\n");
 
       // 5. 二进制文件拒绝以文本读取与编辑
-      await fs.writeFile(path.join(dataDir, "workspace", "bin.dat"), Buffer.from([0x00, 0x01, 0x02]));
+      await fs.writeFile(path.join(dataDir, "desk", "bin.dat"), Buffer.from([0x00, 0x01, 0x02]));
       const binRes = await registry.invoke("fs_read", { path: "bin.dat" }, ctx);
       expect(binRes.ok).toBe(false);
       expect(binRes.output).toContain("二进制");
@@ -102,10 +102,10 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
       expect(binEditRes.output).toContain("二进制");
 
       // 6. fs_write 写入已有目录时失败且不残留临时文件
-      await fs.mkdir(path.join(dataDir, "workspace", "sub_dir"), { recursive: true });
+      await fs.mkdir(path.join(dataDir, "desk", "sub_dir"), { recursive: true });
       const dirWriteRes = await registry.invoke("fs_write", { path: "sub_dir", content: "x" }, ctx);
       expect(dirWriteRes.ok).toBe(false);
-      const wsEntries = await fs.readdir(path.join(dataDir, "workspace"));
+      const wsEntries = await fs.readdir(path.join(dataDir, "desk"));
       expect(wsEntries.some((n) => n.startsWith(".psyber-tmp-"))).toBe(false);
     } finally {
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -115,13 +115,13 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
   test("前置硬拦截受保护路径（memory/private/credentials/符号链接绕过）", async () => {
     const dataDir = await makeTempDir("psyber-fs-guard-");
     try {
-      await fs.mkdir(path.join(dataDir, "workspace"), { recursive: true });
+      await fs.mkdir(path.join(dataDir, "desk"), { recursive: true });
       await fs.mkdir(path.join(dataDir, "memory", "core"), { recursive: true });
       await fs.mkdir(path.join(dataDir, "private"), { recursive: true });
       await fs.writeFile(path.join(dataDir, "memory", "core", "self.md"), "self", "utf8");
       await fs.writeFile(path.join(dataDir, "private", "diary.sealed"), "sealed", "utf8");
       await fs.writeFile(path.join(dataDir, "credentials.json"), "{}", "utf8");
-      await fs.symlink(path.join(dataDir, "private"), path.join(dataDir, "workspace", "link_priv"));
+      await fs.symlink(path.join(dataDir, "private"), path.join(dataDir, "desk", "link_priv"));
 
       const registry = new ToolRegistry();
       registerFsTools(registry, {
