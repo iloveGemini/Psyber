@@ -15,12 +15,13 @@ import '../../core/state/app_controller.dart';
 import '../../shared/qr_code_view.dart';
 import '../../shared/theme.dart';
 
-/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、外观、全量工具/设备与关于数据。
+/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、全量工具/设备与关于数据。
 enum SettingsSection {
   modelProviders,
   modelUsage,
   usage,
   rhythmNotify,
+  perception,
   appearance,
   toolsDevices,
   about,
@@ -32,6 +33,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.modelUsage => '模型配置',
         SettingsSection.usage => '用量',
         SettingsSection.rhythmNotify => '作息与通知',
+        SettingsSection.perception => '余光感知',
         SettingsSection.appearance => '居所与外观',
         SettingsSection.toolsDevices => '工具与设备',
         SettingsSection.about => '关于与数据',
@@ -42,6 +44,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.modelUsage => PhosphorIconsLight.slidersHorizontal,
         SettingsSection.usage => PhosphorIconsLight.chartBar,
         SettingsSection.rhythmNotify => PhosphorIconsLight.moonStars,
+        SettingsSection.perception => PhosphorIconsLight.compass,
         SettingsSection.appearance => PhosphorIconsLight.palette,
         SettingsSection.toolsDevices => PhosphorIconsLight.wrench,
         SettingsSection.about => PhosphorIconsLight.info,
@@ -571,6 +574,17 @@ class _SettingsPageState extends State<SettingsPage> {
           return '夜间静默 ${c.sleepStart} – ${c.sleepEnd}';
         }
         return '作息、主动招呼与离线推送';
+      case SettingsSection.perception:
+        final p = snap?.perception;
+        if (p == null || !p.enabled) return '默认关闭（零静默采集）';
+        final activeNames = <String>[
+          if (p.deskEnabled) '桌面',
+          if (p.placeEnabled) '地点',
+          if (p.phoneEnabled) '专注态',
+          if (p.weatherEnabled) '天气',
+        ];
+        if (activeNames.isEmpty) return '已启用 · 尚未开启具体感知源';
+        return '已开启 ${activeNames.length} 路 · ${activeNames.join(' / ')}';
       case SettingsSection.appearance:
         final modeLabel = switch (mode) {
           ThemeMode.system => '跟随系统',
@@ -1302,9 +1316,10 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                     !residentSched.hasSchedule ||
                     (residentSched.daily.isEmpty &&
                         residentSched.alarms.isEmpty &&
-                        residentSched.dnd.isEmpty))
+                        residentSched.dnd.isEmpty &&
+                        residentSched.triggers.isEmpty))
                   Text(
-                    '$residentLabel 还没有给自己排定时作息（闹钟、每日定点与勿扰时段由它自己决定）。',
+                    '$residentLabel 还没有给自己排定时作息（闹钟、每日定点、勿扰时段与感知条件触发器由它自己决定）。',
                     style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
                   )
                 else ...[
@@ -1387,6 +1402,46 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  for (final t in residentSched.triggers)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              t.on,
+                              style: PsyberTheme.monoStyle.copyWith(fontSize: 11, color: colors.inkDeep),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  t.note,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12.5, color: colors.inkDeep),
+                                ),
+                                Text(
+                                  t.conditionSummary,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                                ),
+                              ],
                             ),
                           ),
                         ],
@@ -2005,6 +2060,8 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
             return _UsageSection(controller: widget.controller);
           case SettingsSection.rhythmNotify:
             return _buildRhythmNotifySection(context);
+          case SettingsSection.perception:
+            return _PerceptionSection(controller: widget.controller, snap: snap);
           case SettingsSection.appearance:
             return _buildAppearanceSection(context);
           case SettingsSection.toolsDevices:
@@ -4936,6 +4993,747 @@ class _AboutDataSectionState extends State<_AboutDataSection> {
           const SizedBox(height: 8),
           Text(_syncMsg!, style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
         ],
+      ],
+    );
+  }
+}
+
+/// 伴生余光感知设置与透明感知账本：用户划定采集上限与擦除权，系统绝不内置管家提醒规则。
+class _PerceptionSection extends StatefulWidget {
+  const _PerceptionSection({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_PerceptionSection> createState() => _PerceptionSectionState();
+}
+
+class _PerceptionSectionState extends State<_PerceptionSection> {
+  final _cityCtrl = TextEditingController();
+  bool _hydrated = false;
+  bool _enabled = false;
+  bool _deskEnabled = false;
+  int _deskPollIntervalSec = 60;
+  int _deskIdleThresholdMin = 5;
+  int _deskStreakGraceMin = 10;
+  bool _placeEnabled = false;
+  bool _phoneEnabled = false;
+  bool _weatherEnabled = false;
+  int _weatherPollIntervalMin = 45;
+  int _weatherTempSwingThresholdC = 6;
+  bool _logEnabled = true;
+
+  bool _saving = false;
+  String? _feedback;
+  String? _error;
+
+  PerceptionLedgerView? _ledger;
+  bool _loadingLedger = false;
+  String? _ledgerError;
+  bool _clearing = false;
+  bool _shortcutHelpExpanded = false;
+  String? _copiedHint;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromSnap(widget.snap);
+    unawaited(_loadLedger());
+  }
+
+  @override
+  void didUpdateWidget(covariant _PerceptionSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.snap?.perception != widget.snap?.perception) {
+      _syncFromSnap(widget.snap);
+    }
+  }
+
+  void _syncFromSnap(SettingsSnapshot? snap) {
+    final p = snap?.perception;
+    if (p == null) return;
+    if (!_hydrated) {
+      _cityCtrl.text = p.weatherCity;
+      _hydrated = true;
+    }
+    _enabled = p.enabled;
+    _deskEnabled = p.deskEnabled;
+    _deskPollIntervalSec = p.deskPollIntervalSec;
+    _deskIdleThresholdMin = p.deskIdleThresholdMin;
+    _deskStreakGraceMin = p.deskStreakGraceMin;
+    _placeEnabled = p.placeEnabled;
+    _phoneEnabled = p.phoneEnabled;
+    _weatherEnabled = p.weatherEnabled;
+    _weatherPollIntervalMin = p.weatherPollIntervalMin;
+    _weatherTempSwingThresholdC = p.weatherTempSwingThresholdC;
+    _logEnabled = p.logEnabled;
+  }
+
+  @override
+  void dispose() {
+    _cityCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _savePerception() async {
+    setState(() {
+      _saving = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      await widget.controller.patchSettings({
+        'perception': {
+          'enabled': _enabled,
+          'desk': {
+            'enabled': _deskEnabled,
+            'pollIntervalSec': _deskPollIntervalSec,
+            'idleThresholdMin': _deskIdleThresholdMin,
+            'streakGraceMin': _deskStreakGraceMin,
+          },
+          'place': {'enabled': _placeEnabled},
+          'phone': {'enabled': _phoneEnabled},
+          'weather': {
+            'enabled': _weatherEnabled,
+            'city': _cityCtrl.text.trim(),
+            'pollIntervalMin': _weatherPollIntervalMin,
+            'tempSwingThresholdC': _weatherTempSwingThresholdC,
+          },
+          'logEnabled': _logEnabled,
+        },
+      });
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedback = '感知采集上限已保存并即时生效';
+      });
+      unawaited(_loadLedger());
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = '保存感知配置失败，请检查网络连接';
+      });
+    }
+  }
+
+  Future<void> _loadLedger() async {
+    if (_loadingLedger) return;
+    setState(() {
+      _loadingLedger = true;
+      _ledgerError = null;
+    });
+    try {
+      final res = await widget.controller.loadPerceptionLedger(limit: 30);
+      if (!mounted) return;
+      setState(() {
+        _ledger = res;
+        _loadingLedger = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingLedger = false;
+        _ledgerError = e.isEndpointUnavailable ? '当前服务端版本暂未开启透明感知账本' : e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loadingLedger = false;
+        _ledgerError = '暂时无法读取感知账本';
+      });
+    }
+  }
+
+  Future<void> _clearScope(String scope, String label) async {
+    if (_clearing) return;
+    if (scope == 'all') {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('清空全部感知账本'),
+          content: const Text('将彻底删除全部感知历史记录、当前余光快照及本地调试日志（perception.jsonl），此操作不可恢复。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('perception_clear_all_confirm'),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('确认清空'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() {
+      _clearing = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      final deleted = await widget.controller.clearPerceptionLedger(scope);
+      if (!mounted) return;
+      setState(() {
+        _clearing = false;
+        _feedback = '已清空$label（移除 ${deleted ?? 0} 条记录）';
+      });
+      await _loadLedger();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _clearing = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _clearing = false;
+        _error = '擦除账本失败，请稍后重试';
+      });
+    }
+  }
+
+  String _domainLabel(String domain) => switch (domain) {
+        'desk' => '桌面',
+        'place' => '位置',
+        'phone' => '手机',
+        'weather' => '天气',
+        _ => domain,
+      };
+
+  List<(String, String)> _buildSnapshotLines(PerceptionLedgerView ledger) {
+    final lines = <(String, String)>[];
+    final snap = ledger.snapshot;
+    final desk = snap['desk'];
+    if (desk is Map) {
+      final state = desk['state'] as String? ?? '';
+      final streakMin = (desk['activeStreakMin'] as num?)?.toInt() ?? 0;
+      final domCat = desk['dominantCategory'] as String? ?? '';
+      final idleSec = (desk['idleSec'] as num?)?.toInt() ?? 0;
+      final text = switch (state) {
+        'locked' => '已锁屏',
+        'idle' => '空闲约 ${(idleSec / 60).floor().clamp(1, 999)} 分钟',
+        _ => streakMin >= 5 ? '连续活跃约 $streakMin 分钟（$domCat）' : '活跃中（$domCat）',
+      };
+      lines.add(('桌面', text));
+    }
+    final place = snap['place'];
+    if (place is Map) {
+      final label = place['label'] as String? ?? place['value'] as String? ?? '';
+      if (label.isNotEmpty) lines.add(('位置', label));
+    }
+    final phone = snap['phone'];
+    if (phone is Map) {
+      final focus = phone['focus'] as String? ?? 'off';
+      final label = phone['label'] as String? ?? focus;
+      lines.add(('手机', focus == 'off' ? '未开启专注' : label));
+    }
+    final weather = snap['weather'];
+    if (weather is Map) {
+      final loc = weather['locationLabel'] as String? ?? '当地';
+      final cond = weather['conditionLabel'] as String? ?? '';
+      final temp = weather['temperatureC'];
+      lines.add(('天气', '$loc $cond ${temp ?? ''}°C'.trim()));
+    }
+    return lines;
+  }
+
+  Widget _buildStepperRow({
+    required String label,
+    required String valueText,
+    required VoidCallback? onDec,
+    required VoidCallback? onInc,
+  }) {
+    final colors = context.colors;
+    return Row(
+      children: [
+        Expanded(
+          child: Text(label, style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+        ),
+        IconButton(
+          icon: Icon(Icons.remove_circle_outline_rounded, size: 17, color: colors.inkQuiet),
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          padding: EdgeInsets.zero,
+          onPressed: onDec,
+        ),
+        SizedBox(
+          width: 48,
+          child: Text(
+            valueText,
+            textAlign: TextAlign.center,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 12, color: colors.inkDeep),
+          ),
+        ),
+        IconButton(
+          icon: Icon(Icons.add_circle_outline_rounded, size: 17, color: colors.inkQuiet),
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          padding: EdgeInsets.zero,
+          onPressed: onInc,
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final residentLabel = widget.controller.identityNotifier.value.displayResidentName;
+    final ledger = _ledger;
+    final baseUrl = widget.controller.profileNotifier.value?.baseUrl ?? 'http://127.0.0.1:3721';
+    final cleanBase = baseUrl.endsWith('/') ? baseUrl.substring(0, baseUrl.length - 1) : baseUrl;
+    final reportEndpoint = '$cleanBase/api/v1/perception/report';
+
+    return ListView(
+      key: const Key('perception_settings_section'),
+      padding: const EdgeInsets.all(20),
+      children: [
+        const _SectionLabel('感知采集上限（默认全部关闭）'),
+        _SurfaceBox(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _QuietSwitchTile(
+                  key: const Key('perception_enabled_switch'),
+                  contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                  title: '启用伴生余光感知',
+                  subtitle: '仅你显式开启的维度会被采集；系统绝不内置管家式催促规则，何时开口由 $residentLabel 自己决定',
+                  value: _enabled,
+                  onChanged: (v) {
+                    setState(() => _enabled = v);
+                    unawaited(_savePerception());
+                  },
+                ),
+                if (_enabled) ...[
+                  Divider(height: 16, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_desk_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '桌面忙闲（Mac 本机）',
+                    subtitle: '仅采样空闲时长、锁屏与前台应用粗分类，绝不读取窗口标题、网址或按键',
+                    value: _deskEnabled,
+                    onChanged: (v) {
+                      setState(() => _deskEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  if (_deskEnabled) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 4, 4, 8),
+                      child: Column(
+                        children: [
+                          _buildStepperRow(
+                            label: '空闲判定阈值',
+                            valueText: '${_deskIdleThresholdMin}m',
+                            onDec: _saving || _deskIdleThresholdMin <= 1
+                                ? null
+                                : () {
+                                    setState(() => _deskIdleThresholdMin -= 1);
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _deskIdleThresholdMin >= 60
+                                ? null
+                                : () {
+                                    setState(() => _deskIdleThresholdMin += 1);
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                          _buildStepperRow(
+                            label: '连续活跃容错间隔（倒水不断链）',
+                            valueText: '${_deskStreakGraceMin}m',
+                            onDec: _saving || _deskStreakGraceMin <= 1
+                                ? null
+                                : () {
+                                    setState(() => _deskStreakGraceMin -= 1);
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _deskStreakGraceMin >= 60
+                                ? null
+                                : () {
+                                    setState(() => _deskStreakGraceMin += 1);
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                          _buildStepperRow(
+                            label: '本机采样间隔',
+                            valueText: '${_deskPollIntervalSec}s',
+                            onDec: _saving || _deskPollIntervalSec <= 15
+                                ? null
+                                : () {
+                                    setState(() => _deskPollIntervalSec = (_deskPollIntervalSec - 15).clamp(15, 600));
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _deskPollIntervalSec >= 600
+                                ? null
+                                : () {
+                                    setState(() => _deskPollIntervalSec = (_deskPollIntervalSec + 15).clamp(15, 600));
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_place_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '语义地点（iPhone 快捷指令）',
+                    subtitle: '仅收 home / work / out 等语义标签，服务端硬拦截任何经纬度 GPS 坐标',
+                    value: _placeEnabled,
+                    onChanged: (v) {
+                      setState(() => _placeEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_phone_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '手机专注态（iPhone 快捷指令）',
+                    subtitle: '接收工作 / 驾驶 / 睡眠等专注模式开启与结束边沿',
+                    value: _phoneEnabled,
+                    onChanged: (v) {
+                      setState(() => _phoneEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_weather_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '天气与剧变边沿',
+                    subtitle: '免 Key Open-Meteo，仅在突降阵雨、雷暴或 24h 剧烈温差时触发变化事件',
+                    value: _weatherEnabled,
+                    onChanged: (v) {
+                      setState(() => _weatherEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  if (_weatherEnabled) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('perception_weather_city_field'),
+                            controller: _cityCtrl,
+                            style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
+                            decoration: const InputDecoration(
+                              labelText: '城市名（如 Shanghai / 上海）',
+                              isDense: true,
+                            ),
+                            onSubmitted: (_) => unawaited(_savePerception()),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          key: const Key('perception_weather_save_btn'),
+                          onPressed: _saving ? null : () => unawaited(_savePerception()),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                          child: const Text('保存', style: TextStyle(fontSize: 12.5)),
+                        ),
+                      ],
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 6, 4, 4),
+                      child: Column(
+                        children: [
+                          _buildStepperRow(
+                            label: '24h 剧烈温差阈值',
+                            valueText: '$_weatherTempSwingThresholdC℃',
+                            onDec: _saving || _weatherTempSwingThresholdC <= 3
+                                ? null
+                                : () {
+                                    setState(() => _weatherTempSwingThresholdC -= 1);
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _weatherTempSwingThresholdC >= 15
+                                ? null
+                                : () {
+                                    setState(() => _weatherTempSwingThresholdC += 1);
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                          _buildStepperRow(
+                            label: '天气轮询间隔',
+                            valueText: '${_weatherPollIntervalMin}m',
+                            onDec: _saving || _weatherPollIntervalMin <= 15
+                                ? null
+                                : () {
+                                    setState(() => _weatherPollIntervalMin = (_weatherPollIntervalMin - 15).clamp(15, 360));
+                                    unawaited(_savePerception());
+                                  },
+                            onInc: _saving || _weatherPollIntervalMin >= 360
+                                ? null
+                                : () {
+                                    setState(() => _weatherPollIntervalMin = (_weatherPollIntervalMin + 15).clamp(15, 360));
+                                    unawaited(_savePerception());
+                                  },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_log_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '记录本地调试日志',
+                    subtitle: '写入 <dataDir>/logs/perception.jsonl，便于排查采样边沿与触发器护栏',
+                    value: _logEnabled,
+                    onChanged: (v) {
+                      setState(() => _logEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                ],
+                if (_error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(_error!, style: TextStyle(fontSize: 12, color: colors.dangerInk)),
+                ],
+                if (_feedback != null) ...[
+                  const SizedBox(height: 8),
+                  Text(_feedback!, style: TextStyle(fontSize: 12, color: colors.statusSuccess)),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        const _SectionLabel('透明感知账本与擦除权'),
+        _SurfaceBox(
+          child: Padding(
+            key: const Key('perception_ledger_card'),
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        ledger == null
+                            ? '此刻 $residentLabel 看得到什么'
+                            : '此刻 $residentLabel 看得到什么 · 已设条件触发器 ${ledger.triggerCount} 条',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: colors.inkDeep),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('perception_ledger_refresh_btn'),
+                      tooltip: '刷新账本',
+                      icon: Icon(PhosphorIconsLight.arrowClockwise, size: 16, color: colors.inkQuiet),
+                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                      padding: EdgeInsets.zero,
+                      onPressed: _loadingLedger ? null : () => unawaited(_loadLedger()),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (_loadingLedger && ledger == null)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+                  )
+                else if (_ledgerError != null)
+                  Text(_ledgerError!, style: TextStyle(fontSize: 12, color: colors.inkQuiet))
+                else if (ledger != null) ...[
+                  Builder(
+                    builder: (context) {
+                      final lines = _buildSnapshotLines(ledger);
+                      if (lines.isEmpty) {
+                        return Text(
+                          '当前没有任何余光快照（关闭或尚未收到新状态）。',
+                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        );
+                      }
+                      return Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final item in lines)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: colors.mineralCanvas,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: colors.hairline),
+                              ),
+                              child: Text(
+                                '${item.$1}：${item.$2}',
+                                style: TextStyle(fontSize: 12, color: colors.inkDeep),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      OutlinedButton(
+                        key: const Key('perception_clear_desk'),
+                        onPressed: _clearing ? null : () => unawaited(_clearScope('desk', '桌面记录')),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text('清桌面 (${ledger.countOf('desk')})', style: const TextStyle(fontSize: 11.5)),
+                      ),
+                      OutlinedButton(
+                        key: const Key('perception_clear_mobile'),
+                        onPressed: _clearing ? null : () => unawaited(_clearScope('mobile', '位置与手机记录')),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          '清位置/手机 (${ledger.countOf('place') + ledger.countOf('phone')})',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                      OutlinedButton(
+                        key: const Key('perception_clear_weather'),
+                        onPressed: _clearing ? null : () => unawaited(_clearScope('weather', '天气记录')),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text('清天气 (${ledger.countOf('weather')})', style: const TextStyle(fontSize: 11.5)),
+                      ),
+                      OutlinedButton(
+                        key: const Key('perception_clear_all'),
+                        onPressed: _clearing ? null : () => unawaited(_clearScope('all', '全部账本与日志')),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: colors.dangerInk,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text('全部清空 (${ledger.totalCount})', style: const TextStyle(fontSize: 11.5)),
+                      ),
+                    ],
+                  ),
+                  if (ledger.recentEvents.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Divider(height: 1, color: colors.hairline),
+                    const SizedBox(height: 8),
+                    for (final ev in ledger.recentEvents.take(15))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: colors.mineralCanvas,
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: Text(
+                                _domainLabel(ev.domain),
+                                style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                ev.summary,
+                                style: TextStyle(fontSize: 12, color: colors.inkDeep),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              _formatEpochTime(ev.createdAt),
+                              style: PsyberTheme.monoStyle.copyWith(fontSize: 10.5, color: colors.inkFaint),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        _SurfaceBox(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                InkWell(
+                  onTap: () => setState(() => _shortcutHelpExpanded = !_shortcutHelpExpanded),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _shortcutHelpExpanded ? PhosphorIconsLight.caretDown : PhosphorIconsLight.caretRight,
+                        size: 14,
+                        color: colors.inkQuiet,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'iPhone 快捷指令上报端点与示例',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: colors.inkDeep),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_shortcutHelpExpanded) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'POST $reportEndpoint',
+                          style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkQuiet),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      IconButton(
+                        icon: Icon(PhosphorIconsLight.copy, size: 15, color: colors.inkQuiet),
+                        tooltip: '复制端点地址',
+                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                        padding: EdgeInsets.zero,
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(text: reportEndpoint));
+                          if (mounted) setState(() => _copiedHint = '已复制上报端点 URL');
+                        },
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '请求头加 Authorization: Bearer <设备Token>，JSON 体如 {"sensor":"place","value":"home"} 或 {"sensor":"phone","value":"work"}（结束传 "off"）。完整图文步骤见 docs/howto/perception-shortcuts.md。',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet, height: 1.45),
+                  ),
+                  if (_copiedHint != null) ...[
+                    const SizedBox(height: 4),
+                    Text(_copiedHint!, style: TextStyle(fontSize: 11.5, color: colors.statusSuccess)),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }

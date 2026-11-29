@@ -105,6 +105,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   int notificationTestCount = 0;
   final List<String> reconnectedMcpIds = <String>[];
   final List<Map<String, Object?>> resolvedApprovals = <Map<String, Object?>>[];
+  PerceptionLedgerView perceptionLedger = const PerceptionLedgerView();
+  final List<String> clearedPerceptionScopes = <String>[];
   List<McpPresetView> mcpPresets = const [
     McpPresetView(
       id: 'fetch',
@@ -248,10 +250,72 @@ class FakePsyberApiClient implements PsyberApiClient {
           proactiveEnabled:
               rawCircadian['proactiveEnabled'] as bool? ?? settings.circadian.proactiveEnabled,
         ),
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
         desktopNotifyEnabled: settings.desktopNotifyEnabled,
         webhookEnabled: settings.webhookEnabled,
         webhookUrl: settings.webhookUrl,
         devices: settings.devices,
+        mcpServers: settings.mcpServers,
+      );
+    }
+    final rawPerception = patch['perception'];
+    if (rawPerception is Map<String, dynamic>) {
+      final cur = settings.perception;
+      final desk = rawPerception['desk'] is Map
+          ? Map<String, dynamic>.from(rawPerception['desk'] as Map)
+          : const <String, dynamic>{};
+      final place = rawPerception['place'] is Map
+          ? Map<String, dynamic>.from(rawPerception['place'] as Map)
+          : const <String, dynamic>{};
+      final phone = rawPerception['phone'] is Map
+          ? Map<String, dynamic>.from(rawPerception['phone'] as Map)
+          : const <String, dynamic>{};
+      final weather = rawPerception['weather'] is Map
+          ? Map<String, dynamic>.from(rawPerception['weather'] as Map)
+          : const <String, dynamic>{};
+      final nextPerception = PerceptionSettings(
+        enabled: rawPerception['enabled'] as bool? ?? cur.enabled,
+        deskEnabled: desk['enabled'] as bool? ?? cur.deskEnabled,
+        deskPollIntervalSec:
+            (desk['pollIntervalSec'] as num?)?.toInt() ?? cur.deskPollIntervalSec,
+        deskIdleThresholdMin:
+            (desk['idleThresholdMin'] as num?)?.toInt() ?? cur.deskIdleThresholdMin,
+        deskStreakGraceMin:
+            (desk['streakGraceMin'] as num?)?.toInt() ?? cur.deskStreakGraceMin,
+        placeEnabled: place['enabled'] as bool? ?? cur.placeEnabled,
+        phoneEnabled: phone['enabled'] as bool? ?? cur.phoneEnabled,
+        weatherEnabled: weather['enabled'] as bool? ?? cur.weatherEnabled,
+        weatherCity: weather.containsKey('city')
+            ? ((weather['city'] as String?) ?? '').trim()
+            : cur.weatherCity,
+        weatherLatitude:
+            (weather['latitude'] as num?)?.toDouble() ?? cur.weatherLatitude,
+        weatherLongitude:
+            (weather['longitude'] as num?)?.toDouble() ?? cur.weatherLongitude,
+        weatherPollIntervalMin:
+            (weather['pollIntervalMin'] as num?)?.toInt() ?? cur.weatherPollIntervalMin,
+        weatherTempSwingThresholdC:
+            (weather['tempSwingThresholdC'] as num?)?.toInt() ??
+                cur.weatherTempSwingThresholdC,
+        logEnabled: rawPerception['logEnabled'] as bool? ?? cur.logEnabled,
+      );
+      settings = SettingsSnapshot(
+        timezone: settings.timezone,
+        providers: settings.providers,
+        chatSlot: settings.chatSlot,
+        thinkingEnabled: settings.thinkingEnabled,
+        thinkingLevel: settings.thinkingLevel,
+        userAvatarUrl: settings.userAvatarUrl,
+        residentAvatarUrl: settings.residentAvatarUrl,
+        circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: nextPerception,
+        desktopNotifyEnabled: settings.desktopNotifyEnabled,
+        webhookEnabled: settings.webhookEnabled,
+        webhookUrl: settings.webhookUrl,
+        devices: settings.devices,
+        mcpServers: settings.mcpServers,
       );
     }
     final rawMcp = patch['mcpServers'];
@@ -281,6 +345,8 @@ class FakePsyberApiClient implements PsyberApiClient {
         userAvatarUrl: settings.userAvatarUrl,
         residentAvatarUrl: settings.residentAvatarUrl,
         circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
         desktopNotifyEnabled: settings.desktopNotifyEnabled,
         webhookEnabled: settings.webhookEnabled,
         webhookUrl: settings.webhookUrl,
@@ -298,6 +364,8 @@ class FakePsyberApiClient implements PsyberApiClient {
         chatSlot: settings.chatSlot,
         thinkingEnabled: settings.thinkingEnabled,
         circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
         desktopNotifyEnabled: settings.desktopNotifyEnabled,
         webhookEnabled: settings.webhookEnabled,
         webhookUrl: settings.webhookUrl,
@@ -776,6 +844,50 @@ class FakePsyberApiClient implements PsyberApiClient {
       'decision': decision,
       'scope': scope,
     });
+  }
+
+  @override
+  Future<PerceptionLedgerView> getPerceptionLedger(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async =>
+      perceptionLedger;
+
+  @override
+  Future<int> clearPerceptionLedger(
+    ConnectionProfile profile,
+    String scope,
+  ) async {
+    clearedPerceptionScopes.add(scope);
+    final prevCount = perceptionLedger.recentEvents.length;
+    if (scope == 'all') {
+      perceptionLedger = PerceptionLedgerView(
+        enabled: perceptionLedger.enabled,
+        sources: perceptionLedger.sources,
+        snapshot: const <String, dynamic>{},
+        counts: const <String, int>{},
+        recentEvents: const <PerceptionLedgerEntryView>[],
+        triggerCount: perceptionLedger.triggerCount,
+      );
+      return prevCount;
+    }
+    final domains = scope == 'mobile' ? const {'place', 'phone'} : {scope};
+    final remaining = perceptionLedger.recentEvents
+        .where((e) => !domains.contains(e.domain))
+        .toList(growable: false);
+    final nextCounts = Map<String, int>.from(perceptionLedger.counts);
+    for (final d in domains) {
+      nextCounts[d] = 0;
+    }
+    perceptionLedger = PerceptionLedgerView(
+      enabled: perceptionLedger.enabled,
+      sources: perceptionLedger.sources,
+      snapshot: perceptionLedger.snapshot,
+      counts: nextCounts,
+      recentEvents: remaining,
+      triggerCount: perceptionLedger.triggerCount,
+    );
+    return prevCount - remaining.length;
   }
 
   @override
@@ -3002,6 +3114,125 @@ void main() {
     final field = tester.widget<TextField>(find.byKey(const Key('chat_input_field')));
     expect(field.controller?.text, '顺便买杯热拿铁');
   });
+
+  testWidgets(
+    '设置页「余光感知」采集上限、透明账本抹除与自主条件触发只读展示',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      api.settings = SettingsSnapshot(
+        timezone: api.settings.timezone,
+        providers: api.settings.providers,
+        chatSlot: api.settings.chatSlot,
+        circadian: api.settings.circadian,
+        residentSchedule: const ResidentScheduleView(
+          hasSchedule: true,
+          triggers: [
+            ResidentTriggerRuleView(
+              id: 'trg_home',
+              on: 'place.entered',
+              note: '回到家后顺口问一句累不累',
+              matchValue: '家',
+              cooldownMin: 240,
+            ),
+          ],
+        ),
+        perception: const PerceptionSettings(),
+        desktopNotifyEnabled: true,
+        devices: api.settings.devices,
+      );
+      api.perceptionLedger = const PerceptionLedgerView(
+        enabled: true,
+        sources: {'desk': true, 'place': true, 'phone': false, 'weather': true},
+        snapshot: {
+          'desk': {'state': 'active', 'activeStreakMin': 35, 'dominantCategory': 'coding'},
+          'place': {'label': '家'},
+          'weather': {'locationLabel': '上海', 'conditionLabel': '小雨', 'temperatureC': 18},
+        },
+        counts: {'desk': 2, 'place': 1, 'phone': 0, 'weather': 1},
+        recentEvents: [
+          PerceptionLedgerEntryView(
+            id: 'pe_1',
+            domain: 'place',
+            eventType: 'place.entered',
+            summary: '到达：家',
+            source: 'iphone',
+            createdAt: 1795046400000,
+          ),
+        ],
+        triggerCount: 1,
+      );
+
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. 打开设置弹层，先在「作息与通知」确认只读自主条件触发可见
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_rhythmNotify')));
+      await tester.pumpAndSettle();
+      expect(find.text('place.entered'), findsOneWidget);
+      expect(find.textContaining('回到家后顺口问一句累不累'), findsOneWidget);
+
+      // 2. 切到「余光感知」分组，开启总开关 + 书桌 + 天气并保存城市
+      await tester.tap(find.byKey(const Key('settings_nav_perception')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('perception_enabled_switch')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('perception_enabled_switch')));
+      await tester.pumpAndSettle();
+      final p1 = api.settingsPatches.last['perception'] as Map<String, dynamic>;
+      expect(p1['enabled'], isTrue);
+
+      await tester.tap(find.byKey(const Key('perception_desk_switch')));
+      await tester.pumpAndSettle();
+      final p2 = api.settingsPatches.last['perception'] as Map<String, dynamic>;
+      expect((p2['desk'] as Map<String, dynamic>)['enabled'], isTrue);
+
+      await tester.ensureVisible(find.byKey(const Key('perception_weather_switch')));
+      await tester.tap(find.byKey(const Key('perception_weather_switch')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('perception_weather_city_field')));
+      await tester.enterText(find.byKey(const Key('perception_weather_city_field')), '杭州');
+      await tester.tap(find.byKey(const Key('perception_weather_save_btn')));
+      await tester.pumpAndSettle();
+      final p3 = api.settingsPatches.last['perception'] as Map<String, dynamic>;
+      expect((p3['weather'] as Map<String, dynamic>)['enabled'], isTrue);
+      expect((p3['weather'] as Map<String, dynamic>)['city'], '杭州');
+
+      // 3. 验证透明感知账本展示当前快照、触发器数量、近期记录，并验证按域抹除
+      await tester.ensureVisible(find.byKey(const Key('perception_ledger_card')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('位置：家'), findsOneWidget);
+      expect(find.textContaining('到达：家'), findsOneWidget);
+      expect(find.textContaining('已设条件触发器 1 条'), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('perception_clear_mobile')));
+      await tester.tap(find.byKey(const Key('perception_clear_mobile')));
+      await tester.pumpAndSettle();
+      expect(api.clearedPerceptionScopes, ['mobile']);
+      expect(find.textContaining('到达：家'), findsNothing);
+    },
+  );
 }
 
 class _FakeVoiceBridge implements VoiceBridge {

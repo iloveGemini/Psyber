@@ -1211,6 +1211,18 @@ class AppController {
     return updated;
   }
 
+  Future<PerceptionLedgerView?> loadPerceptionLedger({int limit = 50}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getPerceptionLedger(profile, limit: limit);
+  }
+
+  Future<int?> clearPerceptionLedger(String scope) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.clearPerceptionLedger(profile, scope);
+  }
+
   Future<void> respondToApproval({
     required String decision,
     String scope = 'once',
