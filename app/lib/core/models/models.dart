@@ -1377,12 +1377,85 @@ class ResidentDndRuleView {
 }
 
 @immutable
+class ResidentTriggerRuleView {
+  const ResidentTriggerRuleView({
+    required this.id,
+    required this.on,
+    required this.note,
+    this.cooldownMin = 180,
+    this.once = false,
+    this.betweenFrom,
+    this.betweenTo,
+    this.matchValue,
+    this.matchMinMinutes,
+    this.matchFromBusyMin,
+    this.matchCategory,
+    this.matchWeatherKinds = const <String>[],
+    this.lastFiredAt,
+  });
+
+  final String id;
+  final String on;
+  final String note;
+  final int cooldownMin;
+  final bool once;
+  final String? betweenFrom;
+  final String? betweenTo;
+  final String? matchValue;
+  final int? matchMinMinutes;
+  final int? matchFromBusyMin;
+  final String? matchCategory;
+  final List<String> matchWeatherKinds;
+  final int? lastFiredAt;
+
+  String get conditionSummary {
+    final parts = <String>[];
+    if (matchValue != null && matchValue!.isNotEmpty) parts.add(matchValue!);
+    if (matchMinMinutes != null) parts.add('≥${matchMinMinutes}m');
+    if (matchFromBusyMin != null) parts.add('忙满${matchFromBusyMin}m');
+    if (matchCategory != null && matchCategory!.isNotEmpty) parts.add(matchCategory!);
+    if (matchWeatherKinds.isNotEmpty) parts.add(matchWeatherKinds.join('/'));
+    if (betweenFrom != null && betweenTo != null) parts.add('$betweenFrom–$betweenTo');
+    parts.add(once ? '一次性' : '冷却${cooldownMin}m');
+    return parts.join(' · ');
+  }
+
+  factory ResidentTriggerRuleView.fromJson(Map<String, dynamic> json) {
+    final match = json['match'] is Map
+        ? Map<String, dynamic>.from(json['match'] as Map)
+        : const <String, dynamic>{};
+    final between = json['between'] is Map
+        ? Map<String, dynamic>.from(json['between'] as Map)
+        : null;
+    final rawKinds = match['weatherKinds'];
+    return ResidentTriggerRuleView(
+      id: json['id'] as String? ?? '',
+      on: json['on'] as String? ?? '',
+      note: json['note'] as String? ?? '',
+      cooldownMin: (json['cooldownMin'] as num?)?.toInt() ?? 180,
+      once: json['once'] == true,
+      betweenFrom: between?['from'] as String?,
+      betweenTo: between?['to'] as String?,
+      matchValue: match['value'] as String?,
+      matchMinMinutes: (match['minMinutes'] as num?)?.toInt(),
+      matchFromBusyMin: (match['fromBusyMin'] as num?)?.toInt(),
+      matchCategory: match['category'] as String?,
+      matchWeatherKinds: rawKinds is List
+          ? rawKinds.whereType<String>().toList(growable: false)
+          : const <String>[],
+      lastFiredAt: (json['lastFiredAt'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
 class ResidentScheduleView {
   const ResidentScheduleView({
     this.hasSchedule = false,
     this.daily = const [],
     this.alarms = const [],
     this.dnd = const [],
+    this.triggers = const [],
     this.why,
     this.updatedAt,
     this.nextWakeBy,
@@ -1398,6 +1471,7 @@ class ResidentScheduleView {
   final List<ResidentDailyItemView> daily;
   final List<ResidentAlarmItemView> alarms;
   final List<ResidentDndRuleView> dnd;
+  final List<ResidentTriggerRuleView> triggers;
   final String? why;
   final int? updatedAt;
   final String? nextWakeBy;
@@ -1429,6 +1503,12 @@ class ResidentScheduleView {
               .map((e) => ResidentDndRuleView.fromJson(Map<String, dynamic>.from(e)))
               .toList(growable: false)
         : const <ResidentDndRuleView>[];
+    final triggers = (sched?['triggers'] is List)
+        ? (sched!['triggers'] as List)
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => ResidentTriggerRuleView.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+        : const <ResidentTriggerRuleView>[];
     final next = json['nextWake'] is Map ? Map<String, dynamic>.from(json['nextWake'] as Map) : null;
     final budget = json['budget'] is Map ? Map<String, dynamic>.from(json['budget'] as Map) : const <String, dynamic>{};
     return ResidentScheduleView(
@@ -1436,6 +1516,7 @@ class ResidentScheduleView {
       daily: daily,
       alarms: alarms,
       dnd: dnd,
+      triggers: triggers,
       why: json['why'] as String?,
       updatedAt: (json['updatedAt'] as num?)?.toInt(),
       nextWakeBy: next?['by'] as String?,
@@ -1478,6 +1559,172 @@ class CircadianSettings {
       dailyWakeBudget: (json['dailyWakeBudget'] as num?)?.toInt() ?? 5,
       proactiveMinGapMin: (json['proactiveMinGapMin'] as num?)?.toInt() ?? 240,
       proactiveCooldownMin: (json['proactiveCooldownMin'] as num?)?.toInt() ?? 180,
+    );
+  }
+}
+
+@immutable
+class PerceptionSettings {
+  const PerceptionSettings({
+    this.enabled = false,
+    this.deskEnabled = false,
+    this.deskPollIntervalSec = 60,
+    this.deskIdleThresholdMin = 5,
+    this.deskStreakGraceMin = 10,
+    this.placeEnabled = false,
+    this.phoneEnabled = false,
+    this.weatherEnabled = false,
+    this.weatherCity = '',
+    this.weatherLatitude,
+    this.weatherLongitude,
+    this.weatherPollIntervalMin = 45,
+    this.weatherTempSwingThresholdC = 6,
+    this.logEnabled = true,
+  });
+
+  final bool enabled;
+  final bool deskEnabled;
+  final int deskPollIntervalSec;
+  final int deskIdleThresholdMin;
+  final int deskStreakGraceMin;
+  final bool placeEnabled;
+  final bool phoneEnabled;
+  final bool weatherEnabled;
+  final String weatherCity;
+  final double? weatherLatitude;
+  final double? weatherLongitude;
+  final int weatherPollIntervalMin;
+  final int weatherTempSwingThresholdC;
+  final bool logEnabled;
+
+  int get activeSourceCount {
+    if (!enabled) return 0;
+    var count = 0;
+    if (deskEnabled) count += 1;
+    if (placeEnabled) count += 1;
+    if (phoneEnabled) count += 1;
+    if (weatherEnabled) count += 1;
+    return count;
+  }
+
+  factory PerceptionSettings.fromJson(Map<String, dynamic> json) {
+    final desk = json['desk'] is Map
+        ? Map<String, dynamic>.from(json['desk'] as Map)
+        : const <String, dynamic>{};
+    final place = json['place'] is Map
+        ? Map<String, dynamic>.from(json['place'] as Map)
+        : const <String, dynamic>{};
+    final phone = json['phone'] is Map
+        ? Map<String, dynamic>.from(json['phone'] as Map)
+        : const <String, dynamic>{};
+    final weather = json['weather'] is Map
+        ? Map<String, dynamic>.from(json['weather'] as Map)
+        : const <String, dynamic>{};
+    return PerceptionSettings(
+      enabled: json['enabled'] == true,
+      deskEnabled: desk['enabled'] == true,
+      deskPollIntervalSec: (desk['pollIntervalSec'] as num?)?.toInt() ?? 60,
+      deskIdleThresholdMin: (desk['idleThresholdMin'] as num?)?.toInt() ?? 5,
+      deskStreakGraceMin: (desk['streakGraceMin'] as num?)?.toInt() ?? 10,
+      placeEnabled: place['enabled'] == true,
+      phoneEnabled: phone['enabled'] == true,
+      weatherEnabled: weather['enabled'] == true,
+      weatherCity: (weather['city'] as String? ?? '').trim(),
+      weatherLatitude: (weather['latitude'] as num?)?.toDouble(),
+      weatherLongitude: (weather['longitude'] as num?)?.toDouble(),
+      weatherPollIntervalMin: (weather['pollIntervalMin'] as num?)?.toInt() ?? 45,
+      weatherTempSwingThresholdC: (weather['tempSwingThresholdC'] as num?)?.toInt() ?? 6,
+      logEnabled: json['logEnabled'] != false,
+    );
+  }
+}
+
+@immutable
+class PerceptionLedgerEntryView {
+  const PerceptionLedgerEntryView({
+    required this.id,
+    required this.domain,
+    required this.eventType,
+    required this.summary,
+    required this.source,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String domain;
+  final String eventType;
+  final String summary;
+  final String source;
+  final int createdAt;
+
+  factory PerceptionLedgerEntryView.fromJson(Map<String, dynamic> json) {
+    return PerceptionLedgerEntryView(
+      id: json['id'] as String? ?? '',
+      domain: json['domain'] as String? ?? '',
+      eventType: json['eventType'] as String? ?? '',
+      summary: json['summary'] as String? ?? '',
+      source: json['source'] as String? ?? '',
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class PerceptionLedgerView {
+  const PerceptionLedgerView({
+    this.enabled = false,
+    this.sources = const <String, bool>{},
+    this.snapshot = const <String, dynamic>{},
+    this.counts = const <String, int>{},
+    this.recentEvents = const <PerceptionLedgerEntryView>[],
+    this.triggerCount = 0,
+  });
+
+  final bool enabled;
+  final Map<String, bool> sources;
+  final Map<String, dynamic> snapshot;
+  final Map<String, int> counts;
+  final List<PerceptionLedgerEntryView> recentEvents;
+  final int triggerCount;
+
+  int countOf(String domain) => counts[domain] ?? 0;
+  int get totalCount => counts.values.fold(0, (a, b) => a + b);
+
+  factory PerceptionLedgerView.fromJson(Map<String, dynamic> json) {
+    final rawSources = json['sources'];
+    final sources = <String, bool>{};
+    if (rawSources is Map) {
+      for (final e in rawSources.entries) {
+        if (e.key is String) sources[e.key as String] = e.value == true;
+      }
+    }
+    final rawCounts = json['counts'];
+    final counts = <String, int>{};
+    if (rawCounts is Map) {
+      for (final e in rawCounts.entries) {
+        if (e.key is String && e.value is num) {
+          counts[e.key as String] = (e.value as num).toInt();
+        }
+      }
+    }
+    final rawSnap = json['snapshot'];
+    final snapshot = rawSnap is Map
+        ? Map<String, dynamic>.from(rawSnap)
+        : const <String, dynamic>{};
+    final rawEvents = json['recentEvents'];
+    final recentEvents = rawEvents is List
+        ? rawEvents
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => PerceptionLedgerEntryView.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+        : const <PerceptionLedgerEntryView>[];
+    return PerceptionLedgerView(
+      enabled: json['enabled'] == true,
+      sources: sources,
+      snapshot: snapshot,
+      counts: counts,
+      recentEvents: recentEvents,
+      triggerCount: (json['triggerCount'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -1535,6 +1782,7 @@ class SettingsSnapshot {
     this.identity,
     this.circadian = const CircadianSettings(),
     this.residentSchedule,
+    this.perception = const PerceptionSettings(),
     this.desktopNotifyEnabled = true,
     this.webhookEnabled = false,
     this.webhookUrl = '',
@@ -1573,6 +1821,7 @@ class SettingsSnapshot {
   final IdentityInfo? identity;
   final CircadianSettings circadian;
   final ResidentScheduleView? residentSchedule;
+  final PerceptionSettings perception;
   final bool desktopNotifyEnabled;
   final bool webhookEnabled;
   final String webhookUrl;
@@ -1701,6 +1950,9 @@ class SettingsSnapshot {
       residentSchedule: json['residentSchedule'] is Map<String, dynamic>
           ? ResidentScheduleView.fromJson(json['residentSchedule'] as Map<String, dynamic>)
           : null,
+      perception: json['perception'] is Map<String, dynamic>
+          ? PerceptionSettings.fromJson(json['perception'] as Map<String, dynamic>)
+          : const PerceptionSettings(),
       desktopNotifyEnabled: desktopMap['enabled'] != false,
       webhookEnabled: webhookMap['enabled'] == true,
       webhookUrl: webhookMap['url'] as String? ?? '',

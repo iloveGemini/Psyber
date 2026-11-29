@@ -292,6 +292,18 @@ abstract class PsyberApiClient {
   /// Ring 1.5：手动重连单个外部 MCP 服务器。
   Future<McpServerView?> reconnectMcpServer(ConnectionProfile profile, String serverId);
 
+  /// Ring 2：读取透明感知账本（当前余光快照、各域计数与近期状态变化）。
+  Future<PerceptionLedgerView> getPerceptionLedger(
+    ConnectionProfile profile, {
+    int limit = 50,
+  });
+
+  /// Ring 2：按域一键彻底擦除感知账本（desk / place / phone / weather / mobile / all）。
+  Future<int> clearPerceptionLedger(
+    ConnectionProfile profile,
+    String scope,
+  );
+
   /// Ring 1.5/2：响应同步高风险工具审批卡。
   Future<void> resolveToolApproval(
     ConnectionProfile profile, {
@@ -1359,6 +1371,38 @@ class HttpPsyberApiClient implements PsyberApiClient {
     );
     final raw = json['server'];
     return raw is Map<String, dynamic> ? McpServerView.fromJson(raw) : null;
+  }
+
+  @override
+  Future<PerceptionLedgerView> getPerceptionLedger(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/perception/ledger',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return PerceptionLedgerView.fromJson(json);
+  }
+
+  @override
+  Future<int> clearPerceptionLedger(
+    ConnectionProfile profile,
+    String scope,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/perception/ledger/$scope',
+    );
+    final json = await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return (json['deletedCount'] as num?)?.toInt() ?? 0;
   }
 
   @override
