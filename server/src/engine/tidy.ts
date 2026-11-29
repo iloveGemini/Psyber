@@ -176,7 +176,7 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
     "- **高敏私密区（`sensitive/<前缀-slug>.md`，单层目录）**：双方共享、需要记住但高度私密的内容（亲密互动与习惯、个人创伤与脆弱经历、身体/心理健康病史、敏感家庭或财务隐痛）统一单独立卡收进 `sensitive/`，推荐按 `health-*`、`trauma-*`、`intimacy-*`、`personal-*` 命名，frontmatter **必填** `when_to_recall`。",
     "- **重要日子与里程碑（`core/dates.md`）**：固定周期的生日、纪念日、忌日以及关系/人生重大节点每条一行，格式为 `- [MM-DD | celebrate] 标题`、`- [MM-DD | gentle] 标题`、`- [YYYY-MM-DD | milestone] 标题` 或 `- [YYYY-MM-DD | deadline] 标题`。",
     "- **专属暗语与内部梗（`core/glossary.md`，总字数 ≤ 600 字）**：双方处出来、外人字面看不懂的专属暗语、外号、内部梗或固定小仪式，每条一行写清“暗语 = 意思（[[出处]]）”。",
-    "- **`workspace/` 边界**：大段半成品文档、长篇攻略或排查日志留在 `workspace/`，记忆卡片里只留简短结论与文件指针。",
+    "- **`desk/` 书桌边界**：大段半成品文档、长篇攻略或排查日志留在 `desk/`，记忆卡片里只留简短结论与文件指针。",
   ].join("\n"),
   bedtime: [
     "# 层级时间梗概与睡前兜底规则",

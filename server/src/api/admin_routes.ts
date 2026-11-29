@@ -181,7 +181,7 @@ function sanitizeSettings(
       allowedDirs: cfg.bash?.allowedDirs ?? [],
       timeoutMs: cfg.bash?.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
       maxOutputChars: cfg.bash?.maxOutputChars ?? DEFAULT_BASH_MAX_OUTPUT_CHARS,
-      ...(deps.dataDir ? { workspaceDir: path.join(deps.dataDir, "workspace") } : {}),
+      ...(deps.dataDir ? { deskDir: path.join(deps.dataDir, "desk") } : {}),
     },
     mcpServers,
     memoryMcp,
@@ -1040,6 +1040,72 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       if (body.cinema.syncPauseResume !== undefined && typeof body.cinema.syncPauseResume !== "boolean") {
         return c.json(
           { error: { code: "INVALID_SETTINGS", message: "cinema.syncPauseResume 须为布尔值" } },
+          400,
+        );
+      }
+      if (body.cinema.autoStart !== undefined && typeof body.cinema.autoStart !== "boolean") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.autoStart 须为布尔值" } },
+          400,
+        );
+      }
+      if (body.cinema.stopOnEnd !== undefined && typeof body.cinema.stopOnEnd !== "boolean") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.stopOnEnd 须为布尔值" } },
+          400,
+        );
+      }
+      if (body.cinema.command !== undefined) {
+        if (typeof body.cinema.command !== "string" || /[\0\r\n]/.test(body.cinema.command)) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "cinema.command 须为合法单行命令字符串" } },
+            400,
+          );
+        }
+      }
+      if (body.cinema.args !== undefined) {
+        if (
+          !Array.isArray(body.cinema.args) ||
+          body.cinema.args.some((a) => typeof a !== "string" || /[\0\r\n]/.test(a))
+        ) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "cinema.args 须为合法单行字符串数组" } },
+            400,
+          );
+        }
+      }
+      if (body.cinema.cwd !== undefined) {
+        if (typeof body.cinema.cwd !== "string" || /[\0\r\n]/.test(body.cinema.cwd)) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "cinema.cwd 须为合法单行路径字符串" } },
+            400,
+          );
+        }
+      }
+      if (body.cinema.env !== undefined) {
+        if (
+          !body.cinema.env ||
+          typeof body.cinema.env !== "object" ||
+          Array.isArray(body.cinema.env) ||
+          Object.entries(body.cinema.env).some(
+            ([k, v]) => typeof v !== "string" || /[\0\r\n]/.test(k) || /\0/.test(v),
+          )
+        ) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "cinema.env 须为字符串键值对象" } },
+            400,
+          );
+        }
+      }
+      if (
+        body.cinema.startTimeoutMs !== undefined &&
+        (typeof body.cinema.startTimeoutMs !== "number" ||
+          !Number.isFinite(body.cinema.startTimeoutMs) ||
+          body.cinema.startTimeoutMs < 1000 ||
+          body.cinema.startTimeoutMs > 30_000)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.startTimeoutMs 须为 1000..30000 的数值" } },
           400,
         );
       }

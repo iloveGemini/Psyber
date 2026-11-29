@@ -1,12 +1,17 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-29（落地纯后端「伴生余光感知 + Psyber 自主条件触发器 `schedule.triggers` + 透明感知账本 + iPhone 快捷指令指南」；前期已完成自主作息 `schedule`/`dnd`、双层记忆淡出、观影伴看 `cinema`、外部 MCP 图片透传与 P0/P1 隐私护栏）。
+> 最后更新：2026-11-29（落地观影伴看 `cinema` 自动拉起本地采集服务与优雅启停、`desk/` 目录改名与客户端体验修复；前期已完成伴生余光感知与 `schedule.triggers`、自主作息 `schedule`/`dnd`、双层记忆淡出、外部 MCP 图片透传与 P0/P1 隐私护栏）。
 
-## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
+## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 观影伴看自动拉起、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
 
 ### 已完成
-- **客户端体验小修（`app/` + `server/`，2026-11-29）**：修复首次打开窗口未停在最新消息（`chat_page.dart` 逐帧贴底直至布局稳定且遇用户滚动立即让权）、头像上传后左上角未即时刷新（`app_controller.dart` 立即回填本地 `SettingsSnapshot` + `avatars.updated` SSE 跨端广播 + 头像组件 `ValueKey`）、用户侧与 AI 侧贴纸尺寸不一致（`timeline_items.dart` 历史与流式统一 `112×112`）、macOS 桌面窗口初始尺寸偏小（`MainFlutterWindow.swift` / `MainMenu.xib` 调大至 `1180×800` 并按屏幕可视区限幅）及 iOS 快捷外观弹窗切换主题色时底色不跟随（`settings_panel.dart` 改由 `sheetCtx.colors` 动态渲染）。
+- **观影伴看（`cinema`）本地采集服务自动拉起与生命周期管理（`docs/` + `server/` + `app/`，2026-11-29）**：
+  - 契约与配置：更新 [docs/API.md](docs/API.md) §2.6/§3 与 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §4.3；`core/config.ts` 与 `admin_routes.ts` 扩展 `cinema` 配置与校验（`autoStart`、`command`、`args`、`cwd`、`env`、`startTimeoutMs`、`stopOnEnd`）。
+  - 后端生命周期：`extensions/cinema.ts`（`CinemaActivityPlugin`）新增单飞加锁自启逻辑——仅当 `bridgeUrl` 为本机回环地址、`autoStart=true` 且 `/health` 不可达时按 `cwd`/`COWATCH_HOST`/`COWATCH_PORT` 拉起子进程并短轮询等待就绪（早退/超时安全降级附可读 stderr 摘要），复用外部已有进程不误杀；`end()` 按 `stopOnEnd` 优先 `SIGTERM`/`SIGKILL` 清理自启进程，并在 `index.ts` `stop()` 停机时兜底清理；新增 `tests/cinema_activity.test.ts` 第 3 组全离线生命周期用例。
+  - 客户端 UI：`models.dart`/`api_client.dart`/`app_controller.dart` 补齐 `CinemaSettings`、`CinemaBridgeInfo` 自启状态与 `startCinemaActivity` 35s 超时；`app_drawers.dart`（`ActivityCardBody`）按 `canAutoStart` 展示「自动拉起」提示；`settings_panel.dart`（工具与设备）新增「放映伴看采集（Cinema）」开关与配置弹窗；补充 `psyber_app_test.dart` 对应 Widget 单测。
+- **默认可写目录改名为 `desk/`（`prompts/` + `docs/spec/` + `server/`，2026-11-29）**：将 Psyber 默认免审读写及 `bash` 默认工作目录由 `<dataDir>/workspace/` 改名为 `<dataDir>/desk/`（书桌），同步更新 `prompts/main.md`（v13）、Spec 01/06、`bash.ts`（兼容旧 `workspace/` 只读回退）、`fs_tools.ts`、`admin_routes.ts`（`bash.deskDir`）、`tidy.ts` 与回归测试。
+- **客户端体验小修（`app/` + `server/`，2026-11-29）**：修复首次开窗自动贴底（`chat_page.dart`）、头像上传即时刷新与 `avatars.updated` SSE（`app_controller.dart`）、贴纸统一 `112×112`（`timeline_items.dart`）、macOS 初始窗调大至 `1180×800` 及 iOS 快捷外观弹窗动态底色（`settings_panel.dart`）。
 - **伴生余光感知、自主条件触发器与透明账本（纯后端，`docs/` + `prompts/` + `server/`，2026-11-29）**：
   - 契约与指南：更新 [docs/API.md](docs/API.md) §2.6、[docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §6.2、`prompts/main.md`（v12），新增 [docs/howto/perception-shortcuts.md](docs/howto/perception-shortcuts.md)（iPhone 快捷指令 1 分钟接入说明）。
   - 感知采集与账本：`core/config.ts` 新增默认全关 `perception` 采集上限（`desk`/`place`/`phone`/`weather`/`logEnabled`）并建 `logs/`；`core/db.ts` 迁移 v5 新增独立表 `perception_events`；新增独立模块 `server/src/perception/{types,desk_mac,weather,hub}.ts`（macOS 零权限弹窗 `ioreg`+`lsappinfo` 采样与粗分类、Open-Meteo 免 Key 天气剧变边沿检测、硬拦截原始 GPS 字段、`<dataDir>/logs/perception.jsonl` 轮转调试日志与按域一键擦除账本）。

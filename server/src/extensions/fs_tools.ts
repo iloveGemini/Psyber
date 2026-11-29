@@ -38,7 +38,7 @@ async function resolveTargetPath(
   const expanded = expandHomePath(trimmed);
   const absPath = path.isAbsolute(expanded)
     ? path.resolve(expanded)
-    : path.resolve(policy.workspaceDir, expanded);
+    : path.resolve(policy.deskDir, expanded);
   const realPath = await resolveRealPathSafe(absPath);
 
   const hit = findProtectedPathHit(realPath, policy);
@@ -153,7 +153,7 @@ async function requestFsApproval(
  * - 复用 bash.ts 的 buildBashPolicy（敏感路径与符号链接硬拦截、allowedDirs 目录边界）；
  * - 权限梯度：
  *   1. 受保护敏感路径（memory/、private/、credentials.json、~/.ssh 等）前置硬拦截；
- *   2. 实例专属 workspace/ 内读/写/改全部免审批；
+ *   2. 实例专属 desk/ 书桌内读/写/改全部免审批；
  *   3. 其余 allowedDirs 内 fs_read 免审批，fs_write / fs_edit 走同步审批；
  *   4. allowedDirs 外（非敏感路径）读/写/改统一走同步审批。
  */
@@ -162,7 +162,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
 
   const loadPolicy = async (): Promise<BashPolicy> => {
     const policy = await buildBashPolicy(dataDir, getConfig().bash);
-    await fs.mkdir(policy.workspaceDir, { recursive: true });
+    await fs.mkdir(policy.deskDir, { recursive: true });
     return policy;
   };
 
@@ -171,12 +171,12 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
     tier: 3,
     security: "guarded",
     description:
-      "读取本机非记忆文本文件（相对路径默认位于实例 workspace/，支持绝对路径与 ~/）。严禁读取 memory/、private/ 及凭据文件；允许目录内免审批，目录外需用户确认。",
+      "读取本机非记忆文本文件（相对路径默认位于实例 desk/ 书桌目录，支持绝对路径与 ~/）。严禁读取 memory/、private/ 及凭据文件；允许目录内免审批，目录外需用户确认。",
     tags: ["system", "fs", "file", "read", "本机", "文件", "读取"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 workspace/）" },
+        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 desk/）" },
         offset: { type: "integer", description: "可选：起始字符偏移量（默认 0）" },
         limit: { type: "integer", description: "可选：最多读取字符数（默认 8000，上限 32000）" },
       },
@@ -249,12 +249,12 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
     tier: 3,
     security: "guarded",
     description:
-      "新建或覆写本机非记忆文本文件（相对路径默认位于实例 workspace/，支持绝对路径与 ~/）。workspace/ 内免审批，其他目录需用户确认审批；严禁写入 memory/、private/ 与敏感目录。",
+      "新建或覆写本机非记忆文本文件（相对路径默认位于实例 desk/ 书桌目录，支持绝对路径与 ~/）。desk/ 内免审批，其他目录需用户确认审批；严禁写入 memory/、private/ 与敏感目录。",
     tags: ["system", "fs", "file", "write", "本机", "文件", "写入"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 workspace/）" },
+        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 desk/）" },
         content: { type: "string", description: "要写入的完整文本内容" },
       },
       required: ["path", "content"],
@@ -274,8 +274,8 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
       const resolved = await ensureWriteAllowedTarget(String(args.path ?? ""), policy);
       if (!resolved.ok) return { ok: false, output: resolved.reason };
 
-      // 仅实例专属 workspace/ 内免审批写入，其余目录均走同步确认审批
-      if (!isPathInside(resolved.realPath, policy.workspaceDir)) {
+      // 仅实例专属 desk/ 内免审批写入，其余目录均走同步确认审批
+      if (!isPathInside(resolved.realPath, policy.deskDir)) {
         const approved = await requestFsApproval(
           ctx,
           "fs_write",
@@ -304,12 +304,12 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
     tier: 3,
     security: "guarded",
     description:
-      "局部精确替换本机非记忆文本文件中的唯一片段（相对路径默认位于实例 workspace/）。workspace/ 内免审批，其他目录需用户确认审批；严禁修改 memory/、private/ 与敏感目录。",
+      "局部精确替换本机非记忆文本文件中的唯一片段（相对路径默认位于实例 desk/ 书桌目录）。desk/ 内免审批，其他目录需用户确认审批；严禁修改 memory/、private/ 与敏感目录。",
     tags: ["system", "fs", "file", "edit", "本机", "文件", "编辑"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 workspace/）" },
+        path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 desk/）" },
         old_string: { type: "string", description: "待替换的唯一原文片段" },
         new_string: { type: "string", description: "替换后的新内容" },
       },
@@ -331,7 +331,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
       const resolved = await ensureWriteAllowedTarget(String(args.path ?? ""), policy);
       if (!resolved.ok) return { ok: false, output: resolved.reason };
 
-      if (!isPathInside(resolved.realPath, policy.workspaceDir)) {
+      if (!isPathInside(resolved.realPath, policy.deskDir)) {
         const approved = await requestFsApproval(
           ctx,
           "fs_edit",
