@@ -79,7 +79,7 @@ export class NotificationHub {
 
   async notify(
     payload: NotificationPayload,
-    opts?: { bypassSuppression?: boolean },
+    opts?: { bypassSuppression?: boolean; bypassSleepWindow?: boolean },
   ): Promise<NotificationDispatchResult> {
     const cfg = this.deps.getConfig();
     if (!opts?.bypassSuppression) {
@@ -91,7 +91,7 @@ export class NotificationHub {
         return { suppressedReason: "user_undisturbed", sentChannels: [], failedChannels: [] };
       }
 
-      if (payload.kind === "wake" && this.deps.isInSleepWindow?.()) {
+      if (payload.kind === "wake" && !opts?.bypassSleepWindow && this.deps.isInSleepWindow?.()) {
         return { suppressedReason: "sleep_window", sentChannels: [], failedChannels: [] };
       }
     }

@@ -74,6 +74,26 @@ export function localDay(epochMs: number, timeZone: string): string {
 }
 
 /**
+ * 将目标时区的墙上时间（year, month 1-12, day, hour, minute, second）转为精确 Unix 毫秒时间戳。
+ * 两次校准时区偏移，避免夏令时切换日直接加减毫秒产生 ±1 小时漂移。
+ */
+export function fromWallClock(
+  timeZone: string,
+  year: number,
+  month: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+): number {
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
+  const offset1 = getTimeZoneOffsetMs(utcGuess, timeZone);
+  const candidate = utcGuess - offset1;
+  const offset2 = getTimeZoneOffsetMs(candidate, timeZone);
+  return utcGuess - offset2;
+}
+
+/**
  * 将 YYYY-MM-DD 解析为目标时区当天 00:00:00 的 Unix 毫秒时间戳。
  * 通过 Intl 校准时区偏移，避免直接加减 86_400_000 在夏令时切换日产生 1 小时漂移。
  */
@@ -82,16 +102,7 @@ export function localDateStartMs(dateStr: string, timeZone: string): number {
   if (!match) {
     throw new Error(`Invalid date format (expected YYYY-MM-DD): ${dateStr}`);
   }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-
-  // 先取 UTC 零点作为初值，再通过目标时区 wall-clock 差值反推精确零点
-  const utcGuess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  const offset1 = getTimeZoneOffsetMs(utcGuess, timeZone);
-  const candidate = utcGuess - offset1;
-  const offset2 = getTimeZoneOffsetMs(candidate, timeZone);
-  return utcGuess - offset2;
+  return fromWallClock(timeZone, Number(match[1]), Number(match[2]), Number(match[3]), 0, 0, 0);
 }
 
 function getTimeZoneOffsetMs(epochMs: number, timeZone: string): number {

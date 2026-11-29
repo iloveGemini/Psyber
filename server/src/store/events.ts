@@ -780,6 +780,17 @@ export class EventStore {
     return typeof row?.ts === "number" ? row.ts : null;
   }
 
+  /** 返回最近一条活跃用户消息时间戳（用于判断闹钟到点时是否处于真实对话窗口，防止自约 wake 绕过每日额度） */
+  getLastUserMessageMs(): number | null {
+    const row = this.db
+      .query(
+        `SELECT MAX(created_at) AS ts FROM events
+         WHERE status = 'active' AND role = 'user' AND kind IN ('chat', 'door_note')`,
+      )
+      .get() as { ts: number | null } | null;
+    return typeof row?.ts === "number" ? row.ts : null;
+  }
+
   getLastWakeMs(): number | null {
     const row = this.db
       .query(

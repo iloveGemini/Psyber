@@ -21,6 +21,7 @@ import { readIdentityProfile } from "../memory/genesis.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import { getTurnRecallTraces, saveRecallFeedback } from "../memory/recall.ts";
 import type { MemoryTools } from "../memory/tools.ts";
+import type { ResidentScheduleView } from "../mood/schedule.ts";
 import type { NotificationHub } from "../notifications/hub.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -192,6 +193,18 @@ export interface AppDeps {
   onUserMessagePersisted?: () => void;
   /** 设置变更（PATCH /api/v1/settings）后回调，用于热更新作息心跳定时器 */
   onSettingsUpdated?: () => void;
+  /** 用户双人状态签（勿扰开关）变更后回调，用于及时重排闹钟调度 */
+  onUserStatusUpdated?: () => void;
+  /** 读取 Psyber 自主作息只读视图（供 GET /api/v1/settings 展示） */
+  getResidentScheduleView?: () => ResidentScheduleView;
+  /** 检查 Psyber 自设勿扰（dnd）是否暂缓本次用户消息唤醒 */
+  checkResidentDnd?: (opts: { urgent?: boolean }) => {
+    inDnd: boolean;
+    blocked: boolean;
+    endsAtMs: number | null;
+  };
+  /** 用户消息被 Psyber 勿扰暂缓唤醒时的回调（用于登记出勿扰后合并唤醒） */
+  onDndMessageDeferred?: (eventId: string) => void;
   /** 仅在明确部署于可信反向代理后时才信任 x-forwarded-for */
   trustProxy?: boolean;
   /** 自定义获取客户端连接 IP（用于 /auth/pair 与 /auth/local-pair 防爆破限流及回环守卫） */
@@ -661,15 +674,21 @@ export function createApp(deps: AppDeps): Hono {
     const isUrgentBypass = doorState === "closed" && urgentRequested;
     const deliverAsDoorNote =
       (doorState === "closed" && !isUrgentBypass) || doorState === "cooling_off";
+    const dndCheck = !deliverAsDoorNote
+      ? deps.checkResidentDnd?.({ urgent: urgentRequested })
+      : undefined;
+    const deferredByDnd = Boolean(dndCheck?.blocked);
+    const isUrgentEffective =
+      isUrgentBypass || Boolean(urgentRequested && dndCheck?.inDnd && !dndCheck.blocked);
     const kind = deliverAsDoorNote ? "door_note" : "chat";
-    const turnId = deliverAsDoorNote ? null : ulid(deps.clock.now());
+    const turnId = deliverAsDoorNote || deferredByDnd ? null : ulid(deps.clock.now());
 
     const metadata: Record<string, unknown> = {};
     if (hasAttachments) metadata.attachments = attachments;
     if (hasSticker) metadata.stickerId = stickerId;
     if (videoClip) metadata.videoClip = videoClip;
     if (voiceClip) metadata.voiceClip = voiceClip;
-    if (isUrgentBypass) metadata.urgent = true;
+    if (isUrgentEffective) metadata.urgent = true;
 
     const activeActivity = deps.cinema?.getActiveSession() ?? null;
     const { event, deduplicated } = deps.events.append({
@@ -686,7 +705,7 @@ export function createApp(deps: AppDeps): Hono {
     const timelineItem = toTimelineItem(event, deps.events);
 
     if (!deduplicated) {
-      // 对齐 Spec 04 §2.2：新消息（含门缝纸条）落盘时立即重置连续未回唤醒计数
+      // 对齐 Spec 04 §2.2：新消息（含门缝纸条与勿扰暂缓消息）落盘时立即重置连续未回唤醒计数
       deps.onUserMessagePersisted?.();
       deps.sse?.emit("message.created", { message: timelineItem });
       if ((hasAttachments || videoClip) && deps.engine) {
@@ -697,7 +716,9 @@ export function createApp(deps: AppDeps): Hono {
           userText: event.content,
         });
       }
-      if (!deliverAsDoorNote && deps.engine && event.turnId) {
+      if (deferredByDnd) {
+        deps.onDndMessageDeferred?.(event.id);
+      } else if (!deliverAsDoorNote && deps.engine && event.turnId) {
         for (const entry of retryOrigins.values()) {
           entry.checkpoint = undefined;
         }
@@ -714,7 +735,7 @@ export function createApp(deps: AppDeps): Hono {
           attachments: hasAttachments ? attachments : undefined,
           videoClip,
           voiceClip,
-          urgent: isUrgentBypass || undefined,
+          urgent: isUrgentEffective || undefined,
           activityHint,
         });
       }
@@ -724,6 +745,7 @@ export function createApp(deps: AppDeps): Hono {
       {
         message: timelineItem,
         deliveredAs: deliverAsDoorNote ? "door_note" : "chat",
+        ...(deferredByDnd ? { deferredByDnd: true } : {}),
         turnId: event.turnId,
       },
       202,
@@ -987,7 +1009,12 @@ export function createApp(deps: AppDeps): Hono {
 
     const existing = deps.events.getById(id);
     const isDoorNote = existing?.kind === "door_note";
-    const newTurnId = isDoorNote ? null : ulid(deps.clock.now());
+    const existingUrgent = existing?.metadata?.urgent === true;
+    const dndCheck = !isDoorNote
+      ? deps.checkResidentDnd?.({ urgent: existingUrgent })
+      : undefined;
+    const deferredByDnd = Boolean(dndCheck?.blocked);
+    const newTurnId = isDoorNote || deferredByDnd ? null : ulid(deps.clock.now());
     const res = deps.events.editLatestUserMessage(id, content, {
       doorState,
       newTurnId,
@@ -1009,7 +1036,9 @@ export function createApp(deps: AppDeps): Hono {
       message: timelineItem,
     });
 
-    if (res.event.kind === "chat" && deps.engine && res.event.turnId) {
+    if (deferredByDnd) {
+      deps.onDndMessageDeferred?.(res.event.id);
+    } else if (res.event.kind === "chat" && deps.engine && res.event.turnId) {
       const meta = res.event.metadata ?? {};
       const attachments = Array.isArray(meta.attachments)
         ? meta.attachments.filter((x): x is string => typeof x === "string")
@@ -1032,7 +1061,14 @@ export function createApp(deps: AppDeps): Hono {
       });
     }
 
-    return c.json({ message: timelineItem, turnId: res.event.turnId }, 202);
+    return c.json(
+      {
+        message: timelineItem,
+        ...(deferredByDnd ? { deferredByDnd: true } : {}),
+        turnId: res.event.turnId,
+      },
+      202,
+    );
   });
 
   app.post("/api/v1/chat/messages/:id/reroll", (c) => {

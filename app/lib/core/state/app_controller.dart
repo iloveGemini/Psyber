@@ -885,6 +885,9 @@ class AppController {
       doorNotifier.value = doorNotifier.value.copyWith(
         unreadDoorNotes: doorNotifier.value.unreadDoorNotes + 1,
       );
+    } else if (res.deferredByDnd) {
+      final name = identityNotifier.value.displayResidentName;
+      turnErrorNotifier.value = '$name 当前处于自设勿扰时段，出勿扰后会看这条消息';
     }
     return res;
   }

@@ -837,6 +837,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
   String _sleepStart = '23:30';
   String _sleepEnd = '07:30';
   bool _proactiveEnabled = true;
+  int _dailyWakeBudget = 5;
   bool _desktopNotifyEnabled = true;
   bool _webhookEnabled = false;
   bool _barkEnabled = false;
@@ -874,6 +875,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       _ntfyServerUrlCtrl.text = snap.ntfyServerUrl;
       _ntfyTopicCtrl.text = snap.ntfyTopic;
       _proactiveEnabled = snap.circadian.proactiveEnabled;
+      _dailyWakeBudget = snap.circadian.dailyWakeBudget;
       _desktopNotifyEnabled = snap.desktopNotifyEnabled;
       _webhookEnabled = snap.webhookEnabled;
       _barkEnabled = snap.barkEnabled;
@@ -882,6 +884,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       _hasNtfyToken = snap.hasNtfyToken;
       _hydrated = true;
     } else {
+      _dailyWakeBudget = snap.circadian.dailyWakeBudget;
       _hasBarkKey = snap.hasBarkKey;
       _hasNtfyToken = snap.hasNtfyToken;
     }
@@ -960,6 +963,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           'sleepStart': _sleepStart,
           'sleepEnd': _sleepEnd,
           'proactiveEnabled': _proactiveEnabled,
+          'dailyWakeBudget': _dailyWakeBudget,
         },
         'notifications': {
           'desktop': {'enabled': _desktopNotifyEnabled},
@@ -1168,10 +1172,12 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
 
   Widget _buildRhythmNotifySection(BuildContext context) {
     final colors = context.colors;
+    final residentSched = widget.controller.settingsNotifier.value?.residentSchedule;
+    final residentLabel = widget.controller.identityNotifier.value.displayResidentName;
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        const _SectionLabel('作息节律'),
+        const _SectionLabel('我的免打扰与唤醒护栏'),
         _SurfaceBox(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -1183,7 +1189,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                     Expanded(
                       child: _TimePickerBox(
                         key: const Key('sleep_start_picker'),
-                        label: '夜间休息开始',
+                        label: '夜间免打扰开始',
                         value: _sleepStart,
                         onTap: () => unawaited(_pickCircadianTime(isStart: true)),
                       ),
@@ -1192,7 +1198,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                     Expanded(
                       child: _TimePickerBox(
                         key: const Key('sleep_end_picker'),
-                        label: '早晨醒来',
+                        label: '夜间免打扰结束',
                         value: _sleepEnd,
                         onTap: () => unawaited(_pickCircadianTime(isStart: false)),
                       ),
@@ -1203,14 +1209,197 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                 _QuietSwitchTile(
                   key: const Key('proactive_enabled_switch'),
                   contentPadding: const EdgeInsets.symmetric(vertical: 6),
-                  title: '允许定时主动招呼',
-                  subtitle: '静默时段不打扰，连续未回会自动安静',
+                  title: '允许主动唤醒',
+                  subtitle: '关闭后暂停主动招呼与自约闹钟（正常聊天、睡前整理与出勿扰回复不受影响）',
                   value: _proactiveEnabled,
                   onChanged: (v) {
                     setState(() => _proactiveEnabled = v);
                     unawaited(_saveCircadianAndNotifications());
                   },
                 ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '每日主动唤醒额度',
+                            style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '限制自约闹钟、定点与闲置唤醒每日总次数（刚聊过或出勿扰回消息不扣额度）',
+                            style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    IconButton(
+                      key: const Key('wake_budget_dec_btn'),
+                      tooltip: '减少',
+                      icon: Icon(Icons.remove_circle_outline_rounded, size: 18, color: colors.inkQuiet),
+                      onPressed: _savingRhythm || _dailyWakeBudget <= 0
+                          ? null
+                          : () {
+                              setState(() => _dailyWakeBudget -= 1);
+                              unawaited(_saveCircadianAndNotifications());
+                            },
+                    ),
+                    Text(
+                      '$_dailyWakeBudget',
+                      key: const Key('wake_budget_value'),
+                      style: PsyberTheme.monoStyle.copyWith(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkDeep,
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('wake_budget_inc_btn'),
+                      tooltip: '增加',
+                      icon: Icon(Icons.add_circle_outline_rounded, size: 18, color: colors.inkQuiet),
+                      onPressed: _savingRhythm || _dailyWakeBudget >= 48
+                          ? null
+                          : () {
+                              setState(() => _dailyWakeBudget += 1);
+                              unawaited(_saveCircadianAndNotifications());
+                            },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        _SectionLabel('$residentLabel 的自主作息（只读）'),
+        _SurfaceBox(
+          child: Padding(
+            key: const Key('resident_schedule_readonly_card'),
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (residentSched != null) ...[
+                  Text(
+                    '今日已用唤醒额度：${residentSched.budgetUsed} / ${residentSched.budgetLimit}'
+                    '${residentSched.nextWakeText != null ? ' · 下次 ${residentSched.nextWakeText}（${residentSched.nextWakeBy == 'alarm' ? '闹钟' : '定点'}${residentSched.nextWakeNote != null ? '：${residentSched.nextWakeNote}' : ''}）' : ''}',
+                    style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                  ),
+                  if (residentSched.inDnd) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '当前正处于自设勿扰时段${residentSched.dndPendingCount > 0 ? '（已暂缓 ${residentSched.dndPendingCount} 条消息，出勿扰后回复）' : ''}',
+                      style: TextStyle(fontSize: 12, color: colors.thresholdAmber),
+                    ),
+                  ],
+                ],
+                const SizedBox(height: 8),
+                if (residentSched == null ||
+                    !residentSched.hasSchedule ||
+                    (residentSched.daily.isEmpty &&
+                        residentSched.alarms.isEmpty &&
+                        residentSched.dnd.isEmpty))
+                  Text(
+                    '$residentLabel 还没有给自己排定时作息（闹钟、每日定点与勿扰时段由它自己决定）。',
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  )
+                else ...[
+                  for (final d in residentSched.daily)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '每日 ${d.at}',
+                              style: PsyberTheme.monoStyle.copyWith(fontSize: 12, color: colors.inkDeep),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              d.note ?? '每日定点',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  for (final a in residentSched.alarms)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              a.atText,
+                              style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkDeep),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              a.note,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  for (final r in residentSched.dnd)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '勿扰 ${r.from}–${r.to}',
+                              style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkDeep),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '${r.note != null ? '${r.note} · ' : ''}${r.exceptUrgent == true ? '急事可叫醒' : (r.exceptUrgent == false ? '用户消息可叫醒' : '出勿扰再看')}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  if (residentSched.why != null && residentSched.why!.trim().isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '排作息理由：${residentSched.why}',
+                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
