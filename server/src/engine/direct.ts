@@ -259,12 +259,15 @@ export interface ActiveActivityTurnContext {
   topicHint: string;
   promptBlock: string;
   images?: ChatImageContent[];
+  /** 可选：供前端挂在用户消息上的伴看快照（仅用于 UI 透明呈现，绝不回灌后续模型历史） */
+  snapshot?: object;
 }
 
 export interface ActiveActivityProvider {
   getActiveTurnContext(opts: {
     mode: "chat" | "wake";
     consume: boolean;
+    replaySnapshot?: object;
     signal?: AbortSignal;
   }): Promise<ActiveActivityTurnContext | null>;
 }
@@ -309,6 +312,8 @@ export interface DirectEngineDeps {
   forceDigestModel?: boolean;
   /** 附件摘要状态变更回调（pending / done / failed，供 SSE 推送 message.updated） */
   onAttachmentDigestUpdated?: (event: StoredEvent) => void;
+  /** 伴看观影快照回填用户消息后的回调（供 SSE 推送 message.updated） */
+  onCinemaSnapshotUpdated?: (event: StoredEvent) => void;
   /** 429/5xx 指数退避延迟（默认 [1000, 3000] ms，离线测试可传 [0, 0]） */
   retryDelaysMs?: number[];
   /**
@@ -933,12 +938,16 @@ export class DirectEngine {
     urgent?: boolean;
     wakeReason?: string;
     activityHint?: string;
+    replayActivitySnapshot?: object;
+    skipLiveActivityFetch?: boolean;
+    signal?: AbortSignal;
   }): Promise<{
     content: ChatUserContent;
     injectedDoorNoteMaxId: string | null;
     injectedNoticeMaxId: string | null;
     deliveredDueKeys: string[];
     recallCount: number;
+    activitySnapshot?: object;
   }> {
     const cfg = this.deps.getConfig();
     const nowMs = this.deps.clock.now();
@@ -1072,14 +1081,18 @@ export class DirectEngine {
     }
 
     // 若存在活跃活动（如观影伴看 cinema），在 Dynamic Tail 零延迟拉取最新画面与时间轴（跨轮不落盘 base64）
-    const activeActivityCtx = this.deps.activityProvider
-      ? await this.deps.activityProvider
-          .getActiveTurnContext({
-            mode: opts.mode,
-            consume: opts.mode === "chat",
-          })
-          .catch(() => null)
-      : null;
+    // 对 reroll 或已有观影快照的无断点重试，仅回放原快照，绝不二次 /pull?clear=1 消费新台词或覆写历史快照
+    const activeActivityCtx =
+      this.deps.activityProvider && !opts.skipLiveActivityFetch
+        ? await this.deps.activityProvider
+            .getActiveTurnContext({
+              mode: opts.mode,
+              consume: opts.mode === "chat" && !opts.replayActivitySnapshot,
+              ...(opts.replayActivitySnapshot ? { replaySnapshot: opts.replayActivitySnapshot } : {}),
+              signal: opts.signal,
+            })
+            .catch(() => null)
+        : null;
     const effectiveActivityHint = opts.activityHint ?? activeActivityCtx?.activityHint;
 
     // Ring 1 极简 3 步召回注入（chat 模式且非空文本输入；查询先脱敏，绝不把明文凭证写入 recall_traces 或发往外部向量/决策接口）
@@ -1180,7 +1193,14 @@ export class DirectEngine {
     const fullText = topText ? `${topText}\n\n${runtimeBlock}` : runtimeBlock;
     const content: ChatUserContent =
       imageBlocks.length > 0 ? [{ type: "text", text: fullText }, ...imageBlocks] : fullText;
-    return { content, injectedDoorNoteMaxId, injectedNoticeMaxId, deliveredDueKeys, recallCount };
+    return {
+      content,
+      injectedDoorNoteMaxId,
+      injectedNoticeMaxId,
+      deliveredDueKeys,
+      recallCount,
+      ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
+    };
   }
 
   /**
@@ -1465,6 +1485,18 @@ export class DirectEngine {
         )
         .slice(-(this.deps.getConfig().recall?.queryWindowTurns ?? 4))
         .map((m) => ({ role: m.role, content: m.content }));
+      const isReroll = Boolean(opts.groupId || opts.historyBeforeSeq !== undefined);
+      const storedUserForActivity =
+        opts.mode === "chat" && opts.userEventId
+          ? this.deps.events.getById(opts.userEventId)
+          : null;
+      const rawExistingSnapshot = storedUserForActivity?.metadata?.cinemaSnapshot;
+      const existingCinemaSnapshot =
+        rawExistingSnapshot &&
+        typeof rawExistingSnapshot === "object" &&
+        !Array.isArray(rawExistingSnapshot)
+          ? (rawExistingSnapshot as object)
+          : undefined;
       const dynamic = await this.buildDynamicUserMessage({
         mode: opts.mode,
         turnId,
@@ -1478,7 +1510,25 @@ export class DirectEngine {
         urgent: opts.urgent,
         wakeReason: opts.wakeReason,
         activityHint: opts.activityHint,
+        ...(existingCinemaSnapshot ? { replayActivitySnapshot: existingCinemaSnapshot } : {}),
+        ...(isReroll && !existingCinemaSnapshot ? { skipLiveActivityFetch: true } : {}),
+        signal: opts.signal,
       });
+      if (
+        opts.mode === "chat" &&
+        !isReroll &&
+        !existingCinemaSnapshot &&
+        opts.userEventId &&
+        dynamic.activitySnapshot
+      ) {
+        const updatedUserEv = this.deps.events.setCinemaSnapshot(
+          opts.userEventId,
+          dynamic.activitySnapshot,
+        );
+        if (updatedUserEv) {
+          this.deps.onCinemaSnapshotUpdated?.(updatedUserEv);
+        }
+      }
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       injectedNoticeMaxId = dynamic.injectedNoticeMaxId;

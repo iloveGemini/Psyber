@@ -626,6 +626,34 @@ export class EventStore {
     return this.setAttachmentDigestState(eventId, { status: "done", digest: cleaned }) !== null;
   }
 
+  /** 将伴看当轮实际送给模型的观影快照回填至用户事件的 metadata.cinemaSnapshot（仅供前端展示，绝不回灌历史上下文） */
+  setCinemaSnapshot(eventId: string, snapshot: object): StoredEvent | null {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT * FROM events WHERE id = ? AND status != 'deleted'")
+        .get(eventId) as EventRow | null;
+      if (!row) return null;
+      let meta: Record<string, unknown> = {};
+      if (row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed as Record<string, unknown>;
+          }
+        } catch {
+          meta = {};
+        }
+      }
+      meta.cinemaSnapshot = redactUnknownJson(snapshot).value;
+      this.db
+        .query("UPDATE events SET metadata = ? WHERE id = ?")
+        .run(JSON.stringify(meta), eventId);
+      const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow;
+      return mapRow(updated);
+    });
+    return tx();
+  }
+
   /** 冷启动续接原会话时恢复最后一次助手回复的上下文总 Token 占用 */
   getLatestSessionUsageTokens(sessionId: string): number {
     const row = this.db

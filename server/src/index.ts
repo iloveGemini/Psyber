@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Hono } from "hono";
-import { createApp } from "./api/app.ts";
+import { createApp, toTimelineItem } from "./api/app.ts";
 import {
   DEFAULT_DISCOVERY_PORT,
   getLanUrls,
@@ -18,6 +18,7 @@ import {
   DEFAULT_CIRCADIAN_CONFIG,
   initDataDir,
   loadOrCreateConfig,
+  mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
   saveConfig,
@@ -50,7 +51,12 @@ import {
 } from "./engine/tidy.ts";
 import { syncStaticStickers } from "./expression/stickers.ts";
 import { registerBashTool } from "./extensions/bash.ts";
-import { CinemaActivityPlugin } from "./extensions/cinema.ts";
+import {
+  CinemaActivityPlugin,
+  type CinemaProcessSpawner,
+  type CinemaRelayHarvestResult,
+  type CinemaRelaySummarizer,
+} from "./extensions/cinema.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
@@ -129,6 +135,11 @@ export interface BootOptions {
   deskSampler?: () => Promise<DeskSample | null>;
   /** 可注入 fetch 实现，供离线测试阻断外网请求 */
   fetchImpl?: typeof fetch;
+  /** 观影伴看（cinema）子进程启动器与生命周期参数（默认禁用在 mock fetch 测试里误拉真实系统进程） */
+  cinemaProcessSpawner?: CinemaProcessSpawner;
+  cinemaAllowAutoSpawn?: boolean;
+  cinemaStartPollIntervalMs?: number;
+  cinemaKillGraceMs?: number;
   /** 可注入模型探测工厂，供 /api/v1/llm/test 离线测试 */
   llmTestClientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   /** 可注入外部 MCP 客户端工厂与超时配置，供离线单测验证 */
@@ -161,6 +172,12 @@ export interface BootOptions {
   mcpOnly?: boolean;
 }
 
+export interface CinemaRelayTickResult {
+  relay: CinemaRelayHarvestResult;
+  proactiveWake: "none" | "disabled" | "blocked" | "replied" | "silent" | "error";
+  blockReason?: string;
+}
+
 export interface PsyberRuntime {
   app: Hono;
   dataDir: string;
@@ -184,6 +201,8 @@ export interface PsyberRuntime {
     | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
     | { action: "dnd_release"; count: number; reason: string }
   >;
+  /** 手动触发一次观影防溢出静默接力与可选主动搭话巡检（用于测试或 CLI 调试） */
+  tickCinemaRelay: () => Promise<CinemaRelayTickResult>;
   /** 将异步记忆整理任务排入单队列（自动去重，不阻塞前台对话） */
   enqueueTidy: (taskType: TidyTaskType, nightDate?: string, maxSeq?: number | null) => Promise<TidyTaskOutcome | null>;
   /** 手动触发一次日/周深度反思门控与执行（用于测试或 CLI 调试） */
@@ -329,14 +348,24 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   }
 
   const sse = new SseHub();
+  let summarizeCinemaRelayHook: CinemaRelaySummarizer | undefined;
+  let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   const cinema = new CinemaActivityPlugin({
     db,
     events,
     clock,
     getConfig: () => config,
     getActiveSessionId: () => engineRef?.getActiveSessionId() ?? events.getActiveSessionState()?.sessionId ?? ulid(clock.now()),
+    media,
     fetchImpl: opts.fetchImpl,
+    allowAutoSpawn: opts.cinemaAllowAutoSpawn ?? (opts.cinemaProcessSpawner ? true : !opts.fetchImpl),
+    spawnProcess: opts.cinemaProcessSpawner,
+    startPollIntervalMs: opts.cinemaStartPollIntervalMs,
+    killGraceMs: opts.cinemaKillGraceMs,
+    summarizeRelayText: (o) =>
+      summarizeCinemaRelayHook ? summarizeCinemaRelayHook(o) : Promise.resolve(null),
     onSessionUpdated: (session) => {
+      onCinemaSessionChangedHook(session);
       sse.emit("activity.updated", { session });
     },
   });
@@ -390,6 +419,46 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           slot: "digest",
           catalog: modelCatalog,
         }));
+  summarizeCinemaRelayHook = async ({ title, existingSummary, segmentsText, maxChars, signal }) => {
+    const hasExplicitDigest = Boolean(opts.digestModel || config.llm?.slots?.digest?.model);
+    if (!digestModel || !hasExplicitDigest) return null;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 12_000);
+    timer.unref?.();
+    const onAbort = () => ac.abort();
+    if (signal) {
+      if (signal.aborted) ac.abort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const userParts: string[] = [`当前观看：《${title}》`];
+      if (existingSummary.trim()) {
+        userParts.push(`已有较早前情提要：\n${existingSummary.trim()}`);
+      }
+      userParts.push(`新增台词与画面时间轴：\n${segmentsText}`);
+      userParts.push(`请整合为按时间顺序的客观前情提要（控制在 ${maxChars} 字以内）。`);
+      let out = "";
+      for await (const chunk of digestModel.stream({
+        systemPrompt:
+          "你是客观剧情时间轴压缩器。仅基于提供的伴看台词与字卡压缩出简明客观的前情提要，保留关键事件、人物、冲突与进度时间；绝不使用第一人称，绝不编造未出现的剧情或剧透。",
+        messages: [{ role: "user", content: userParts.join("\n\n"), timestamp: clock.now() }],
+        tools: [],
+        maxTokens: 700,
+        signal: ac.signal,
+      })) {
+        if (chunk.type === "text_delta") {
+          out += chunk.delta;
+        }
+      }
+      const trimmed = out.trim();
+      return trimmed ? trimmed.slice(0, maxChars) : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  };
   const decisionClient: DecisionClient =
     opts.decisionClient ??
     (opts.chatModel
@@ -858,15 +927,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       sse.emit("message.updated", {
         action: "digest",
         messageId: ev.id,
-        message: {
-          ...ev,
-          ...(typeof ev.metadata?.attachmentDigest === "string"
-            ? { attachmentDigest: ev.metadata.attachmentDigest }
-            : {}),
-          ...(typeof ev.metadata?.attachmentDigestStatus === "string"
-            ? { attachmentDigestStatus: ev.metadata.attachmentDigestStatus }
-            : {}),
-        },
+        message: toTimelineItem(ev, events),
+      });
+    },
+    onCinemaSnapshotUpdated: (ev) => {
+      sse.emit("message.updated", {
+        action: "cinema_snapshot",
+        messageId: ev.id,
+        message: toTimelineItem(ev, events),
       });
     },
     onBeforeRollover: (ctx) => runSyncDailyWrapup(ctx),
@@ -1311,8 +1379,157 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
+  let cinemaRelayInFlight = false;
+  let cinemaWakeInFlight = false;
+  let lastCinemaProactiveWakeMs = 0;
+  let cinemaProactiveErrorBackoffUntilMs = 0;
+  let lastEvaluatedCinemaRelayWatermark = 0;
+  let consecutiveUnansweredCinemaWakes = 0;
+  let lastCinemaSessionIdForWake: string | null = cinema.getActiveSession()?.id ?? null;
+
+  onCinemaSessionChangedHook = (session) => {
+    const nextId = session?.id ?? null;
+    if (nextId !== lastCinemaSessionIdForWake) {
+      lastCinemaSessionIdForWake = nextId;
+      consecutiveUnansweredCinemaWakes = 0;
+      lastCinemaProactiveWakeMs = 0;
+      cinemaProactiveErrorBackoffUntilMs = 0;
+      lastEvaluatedCinemaRelayWatermark = 0;
+    }
+  };
+
+  /**
+   * 观影伴看双层巡检：
+   * - 第 1 层（静默防溢出接力）：探查 cowatch /health 队列水位，达阈值时静默拉取并暂存纯文字时间轴；
+   * - 第 2 层（可选主动搭话）：开启 proactiveCommentEnabled 且满足冷却/门状态/勿扰/睡眠窗/未回上限时触发 wake 轮；
+   *   若上次收拢因冷却或忙碌被拦下，在后续巡检中仍有未评估的积压前情（watermark > lastEvaluated）时会自动补评一次；
+   *   仅在真正开口落盘后按水位线确认消费接力缓冲，若模型输出 [SILENT] 则记水位与完整冷却，若瞬时报错仅做 60s 短退避。
+   */
+  const tickCinemaRelay = async (): Promise<CinemaRelayTickResult> => {
+    if (stopped || cinemaRelayInFlight || isMemoryMcpActive()) {
+      return { relay: { action: "idle" }, proactiveWake: "none" };
+    }
+    cinemaRelayInFlight = true;
+    try {
+      const harvested = await cinema.harvestRelayIfNeeded();
+      const relayStats = cinema.getRelayStats();
+      const hasPendingUnseenBacklog =
+        harvested.action === "below_threshold" &&
+        !harvested.isPaused &&
+        relayStats.segmentsCount > 0 &&
+        relayStats.watermarkSeq > lastEvaluatedCinemaRelayWatermark;
+
+      if (harvested.action !== "harvested" && !hasPendingUnseenBacklog) {
+        return { relay: harvested, proactiveWake: "none" };
+      }
+
+      const cinemaCfg = mergeCinemaConfig(config.cinema);
+      if (!cinemaCfg.proactiveCommentEnabled) {
+        return { relay: harvested, proactiveWake: "disabled" };
+      }
+
+      if (harvested.isPaused) {
+        return { relay: harvested, proactiveWake: "blocked", blockReason: "video_paused" };
+      }
+
+      const targetWatermarkSeq = harvested.watermarkSeq ?? relayStats.watermarkSeq;
+      const nowMs = clock.now();
+      const active = cinema.getActiveSession();
+      const circadianCfg = mergeCircadianConfig(config.circadian);
+      const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, circadianCfg);
+      const dndEval = evaluateDnd(scheduleStore.readRecord()?.schedule, nowMs, config.timezone);
+      const lastUserMs = events.getLastUserMessageMs();
+      const cooldownMs = cinemaCfg.proactiveCooldownMin * 60_000;
+
+      let blockReason: string | null = null;
+      if (cinemaWakeInFlight || heartbeatInFlight || perceptionWakeInFlight) {
+        blockReason = "wake_in_flight";
+      } else if (!active || active.status !== "active") {
+        blockReason = "session_not_active";
+      } else if (config.door.state !== "open") {
+        blockReason = `door_${config.door.state}`;
+      } else if (config.userStatus?.undisturbed) {
+        blockReason = "user_undisturbed";
+      } else if (sleepStatus.inSleepWindow) {
+        blockReason = "in_sleep_window";
+      } else if (dndEval.inDnd) {
+        blockReason = "in_resident_dnd";
+      } else if (consecutiveUnansweredCinemaWakes >= 1) {
+        blockReason = "unanswered_cap";
+      } else if (lastUserMs !== null && nowMs - lastUserMs < cooldownMs) {
+        blockReason = "recent_user_message";
+      } else if (cinemaProactiveErrorBackoffUntilMs > nowMs) {
+        blockReason = "error_backoff";
+      } else if (lastCinemaProactiveWakeMs > 0 && nowMs - lastCinemaProactiveWakeMs < cooldownMs) {
+        blockReason = "cooldown";
+      }
+
+      if (blockReason) {
+        return { relay: harvested, proactiveWake: "blocked", blockReason };
+      }
+
+      cinemaWakeInFlight = true;
+      try {
+        const title = harvested.title || active?.title || "一起看视频";
+        const progPart = harvested.progress ? `（进度：${harvested.progress}）` : "";
+        const wakeReason = `一起看《${title}》${progPart}，对方有一会儿没发言，刚收拢了一段新剧情与台词`;
+        const wakeOutcome = await executeWakeTurn(wakeReason, {
+          countTowardsUnanswered: false,
+        });
+        if (wakeOutcome.replied) {
+          lastCinemaProactiveWakeMs = clock.now();
+          cinemaProactiveErrorBackoffUntilMs = 0;
+          lastEvaluatedCinemaRelayWatermark = Math.max(
+            lastEvaluatedCinemaRelayWatermark,
+            targetWatermarkSeq,
+          );
+          consecutiveUnansweredCinemaWakes += 1;
+          if (targetWatermarkSeq > 0) {
+            await cinema.acknowledgeRelayUpTo(targetWatermarkSeq);
+          }
+          return { relay: harvested, proactiveWake: "replied" };
+        }
+        if (wakeOutcome.ok && wakeOutcome.silent) {
+          lastCinemaProactiveWakeMs = clock.now();
+          cinemaProactiveErrorBackoffUntilMs = 0;
+          lastEvaluatedCinemaRelayWatermark = Math.max(
+            lastEvaluatedCinemaRelayWatermark,
+            targetWatermarkSeq,
+          );
+          return { relay: harvested, proactiveWake: "silent" };
+        }
+        // 瞬时模型/网络报错仅做 60s 短退避，不吃满完整 proactiveCooldownMin 且保留水位供退避后补评
+        cinemaProactiveErrorBackoffUntilMs = clock.now() + Math.min(60_000, cooldownMs);
+        return { relay: harvested, proactiveWake: "error" };
+      } finally {
+        cinemaWakeInFlight = false;
+      }
+    } finally {
+      cinemaRelayInFlight = false;
+    }
+  };
+
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let alarmTimer: ReturnType<typeof setTimeout> | null = null;
+  let cinemaRelayTimer: ReturnType<typeof setInterval> | null = null;
+
+  const rescheduleCinemaRelayTimer = (): void => {
+    if (cinemaRelayTimer !== null) {
+      clearInterval(cinemaRelayTimer);
+      cinemaRelayTimer = null;
+    }
+    if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
+    const cinemaCfg = mergeCinemaConfig(config.cinema);
+    if (!cinemaCfg.relayEnabled) return;
+    const intervalMs = Math.max(5_000, cinemaCfg.relayPollIntervalSec * 1000);
+    cinemaRelayTimer = setInterval(() => {
+      if (!cinema.getActiveSession()) return;
+      void tickCinemaRelay().catch((err) => {
+        console.error("[psyber] Cinema relay tick error:", err);
+      });
+    }, intervalMs);
+    cinemaRelayTimer.unref?.();
+  };
 
   const rescheduleAlarmTimer = (): void => {
     if (alarmTimer !== null) {
@@ -1350,6 +1567,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       heartbeatTimer = null;
     }
     rescheduleAlarmTimer();
+    rescheduleCinemaRelayTimer();
     perception.reconfigureTimers({
       enableTimers: opts.startHeartbeatTimer !== false && !isMemoryMcpActive(),
     });
@@ -1446,6 +1664,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     approvalTimeoutMs: opts.approvalTimeoutMs,
     onUserMessagePersisted: () => {
       consecutiveUnansweredWakes = 0;
+      consecutiveUnansweredCinemaWakes = 0;
     },
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();
@@ -1509,6 +1728,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       clearTimeout(alarmTimer);
       alarmTimer = null;
     }
+    if (cinemaRelayTimer !== null) {
+      clearInterval(cinemaRelayTimer);
+      cinemaRelayTimer = null;
+    }
     sse.disconnectAll();
     if (opts.writeLocalPairFile) {
       await fs.rm(localPairPath, { force: true }).catch(() => {});
@@ -1525,6 +1748,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       }
     }
     await mcp.stop().catch(() => {});
+    await cinema.stopManagedBridge({ shutdown: true }).catch(() => {});
     const idle = await waitForIdle(stopOpts?.waitTimeoutMs);
     if (!idle) {
       console.warn("[psyber] 后台整理任务收尾超时，已跳过等待并继续停机。");
@@ -1554,6 +1778,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     notifications,
     engine,
     tickHeartbeat,
+    tickCinemaRelay,
     enqueueTidy,
     triggerReflect: (scope: ReflectScope, targetDay?: string) =>
       tidyMutex.runExclusive(() =>

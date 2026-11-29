@@ -1085,14 +1085,19 @@ class AppController {
     }
   }
 
-  Future<ActivitySessionView?> startCinemaActivity({String? title}) async {
+  Future<CinemaStartResult?> startCinemaActivity({String? title}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    final session = await _api.startCinemaActivity(profile, title: title);
+    final result = await _api.startCinemaActivity(profile, title: title);
     if (!_disposed) {
-      activeActivityNotifier.value = session;
+      activeActivityNotifier.value = result.session;
+      if (result.bridge != null) {
+        cinemaBridgeNotifier.value = result.bridge;
+      } else {
+        unawaited(refreshCinemaBridgeStatus());
+      }
     }
-    return session;
+    return result;
   }
 
   Future<List<CinemaWindowItem>> listCinemaWindows() async {
@@ -1122,6 +1127,7 @@ class AppController {
     await _api.endCinemaActivity(profile, sessionId: session.id);
     if (!_disposed) {
       activeActivityNotifier.value = null;
+      unawaited(refreshCinemaBridgeStatus());
     }
   }
 

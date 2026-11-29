@@ -1109,6 +1109,69 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           400,
         );
       }
+      if (body.cinema.relayEnabled !== undefined && typeof body.cinema.relayEnabled !== "boolean") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.relayEnabled 须为布尔值" } },
+          400,
+        );
+      }
+      if (
+        body.cinema.relayPollIntervalSec !== undefined &&
+        (typeof body.cinema.relayPollIntervalSec !== "number" ||
+          !Number.isFinite(body.cinema.relayPollIntervalSec) ||
+          body.cinema.relayPollIntervalSec < 5 ||
+          body.cinema.relayPollIntervalSec > 120)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.relayPollIntervalSec 须为 5..120 的数值" } },
+          400,
+        );
+      }
+      if (
+        body.cinema.relayThreshold !== undefined &&
+        (typeof body.cinema.relayThreshold !== "number" ||
+          !Number.isFinite(body.cinema.relayThreshold) ||
+          body.cinema.relayThreshold < 10 ||
+          body.cinema.relayThreshold > 95)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.relayThreshold 须为 10..95 的数值" } },
+          400,
+        );
+      }
+      if (
+        body.cinema.relayMaxChars !== undefined &&
+        (typeof body.cinema.relayMaxChars !== "number" ||
+          !Number.isFinite(body.cinema.relayMaxChars) ||
+          body.cinema.relayMaxChars < 800 ||
+          body.cinema.relayMaxChars > 12_000)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.relayMaxChars 须为 800..12000 的数值" } },
+          400,
+        );
+      }
+      if (
+        body.cinema.proactiveCommentEnabled !== undefined &&
+        typeof body.cinema.proactiveCommentEnabled !== "boolean"
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.proactiveCommentEnabled 须为布尔值" } },
+          400,
+        );
+      }
+      if (
+        body.cinema.proactiveCooldownMin !== undefined &&
+        (typeof body.cinema.proactiveCooldownMin !== "number" ||
+          !Number.isFinite(body.cinema.proactiveCooldownMin) ||
+          body.cinema.proactiveCooldownMin < 1 ||
+          body.cinema.proactiveCooldownMin > 60)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.proactiveCooldownMin 须为 1..60 的数值" } },
+          400,
+        );
+      }
     }
     let validatedMcpServers: McpServerConfig[] | null = null;
     if (body.mcpServers !== undefined) {

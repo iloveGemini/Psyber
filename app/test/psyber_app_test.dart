@@ -51,6 +51,18 @@ class FakePsyberApiClient implements PsyberApiClient {
     ],
   );
   ActivitySessionView? activeActivity;
+  CinemaBridgeInfo cinemaBridgeInfo = const CinemaBridgeInfo(
+    bridgeUrl: 'http://127.0.0.1:18765',
+    configured: true,
+    reachable: true,
+    autoStart: true,
+    canAutoStart: true,
+    activeDrama: '测试剧集',
+    progress: '12:03 / 45:00',
+    contentMode: 'drama',
+  );
+  CinemaBridgeInfo? cinemaStartBridgeOverride;
+  int cinemaBridgeProbeCount = 0;
   List<DrawerEntryView> drawerEntries = const <DrawerEntryView>[];
   Map<String, DrawerOpenedContent> drawerContents = <String, DrawerOpenedContent>{};
   bool drawerUnavailable = false;
@@ -352,6 +364,56 @@ class FakePsyberApiClient implements PsyberApiClient {
         webhookUrl: settings.webhookUrl,
         devices: settings.devices,
         mcpServers: nextMcp,
+      );
+    }
+    final rawCinema = patch['cinema'];
+    if (rawCinema is Map<String, dynamic>) {
+      final cur = settings.cinema;
+      final rawArgs = rawCinema['args'];
+      final nextCinema = CinemaSettings(
+        bridgeUrl: rawCinema['bridgeUrl'] as String? ?? cur.bridgeUrl,
+        timeoutMs: (rawCinema['timeoutMs'] as num?)?.toInt() ?? cur.timeoutMs,
+        syncPauseResume: rawCinema['syncPauseResume'] as bool? ?? cur.syncPauseResume,
+        autoStart: rawCinema['autoStart'] as bool? ?? cur.autoStart,
+        command: rawCinema['command'] as String? ?? cur.command,
+        args: rawArgs is List<dynamic>
+            ? rawArgs.whereType<String>().toList(growable: false)
+            : cur.args,
+        cwd: rawCinema.containsKey('cwd')
+            ? ((rawCinema['cwd'] as String?)?.trim().isNotEmpty == true
+                ? (rawCinema['cwd'] as String).trim()
+                : null)
+            : cur.cwd,
+        startTimeoutMs:
+            (rawCinema['startTimeoutMs'] as num?)?.toInt() ?? cur.startTimeoutMs,
+        stopOnEnd: rawCinema['stopOnEnd'] as bool? ?? cur.stopOnEnd,
+        relayEnabled: rawCinema['relayEnabled'] as bool? ?? cur.relayEnabled,
+        relayPollIntervalSec: (rawCinema['relayPollIntervalSec'] as num?)?.toInt() ??
+            cur.relayPollIntervalSec,
+        relayThreshold: (rawCinema['relayThreshold'] as num?)?.toInt() ?? cur.relayThreshold,
+        relayMaxChars: (rawCinema['relayMaxChars'] as num?)?.toInt() ?? cur.relayMaxChars,
+        proactiveCommentEnabled:
+            rawCinema['proactiveCommentEnabled'] as bool? ?? cur.proactiveCommentEnabled,
+        proactiveCooldownMin: (rawCinema['proactiveCooldownMin'] as num?)?.toInt() ??
+            cur.proactiveCooldownMin,
+      );
+      settings = SettingsSnapshot(
+        timezone: settings.timezone,
+        providers: settings.providers,
+        chatSlot: settings.chatSlot,
+        thinkingEnabled: settings.thinkingEnabled,
+        thinkingLevel: settings.thinkingLevel,
+        userAvatarUrl: settings.userAvatarUrl,
+        residentAvatarUrl: settings.residentAvatarUrl,
+        circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
+        desktopNotifyEnabled: settings.desktopNotifyEnabled,
+        webhookEnabled: settings.webhookEnabled,
+        webhookUrl: settings.webhookUrl,
+        devices: settings.devices,
+        mcpServers: settings.mcpServers,
+        cinema: nextCinema,
       );
     }
     final revokeIds = patch['revokeDeviceIds'];
@@ -688,22 +750,17 @@ class FakePsyberApiClient implements PsyberApiClient {
 
   @override
   Future<CinemaBridgeInfo?> getCinemaBridgeStatus(ConnectionProfile profile) async {
-    return const CinemaBridgeInfo(
-      bridgeUrl: 'http://127.0.0.1:18765',
-      configured: true,
-      reachable: true,
-      activeDrama: '测试剧集',
-      progress: '12:03 / 45:00',
-      contentMode: 'drama',
-    );
+    cinemaBridgeProbeCount += 1;
+    return cinemaBridgeInfo;
   }
 
   @override
-  Future<ActivitySessionView> startCinemaActivity(
+  Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final bridge = cinemaStartBridgeOverride ?? cinemaBridgeInfo;
     final session = ActivitySessionView(
       id: 'act-started',
       slug: 'cinema',
@@ -712,10 +769,13 @@ class FakePsyberApiClient implements PsyberApiClient {
       status: 'active',
       startedAt: now,
       lastHeartbeatAt: now,
-      metadata: const {'progress': '12:03 / 45:00', 'bridgeConnected': true},
+      metadata: {
+        'progress': '12:03 / 45:00',
+        'bridgeConnected': bridge.reachable,
+      },
     );
     activeActivity = session;
-    return session;
+    return CinemaStartResult(session: session, bridge: bridge);
   }
 
   @override
@@ -3233,6 +3293,293 @@ void main() {
       expect(find.textContaining('到达：家'), findsNothing);
     },
   );
+
+  testWidgets(
+    '放映伴看展示自动拉起状态并在工具与设备设置中支持编辑采集命令',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient()
+        ..cinemaBridgeInfo = const CinemaBridgeInfo(
+          bridgeUrl: 'http://127.0.0.1:18765',
+          configured: true,
+          reachable: false,
+          autoStart: true,
+          canAutoStart: true,
+          error: 'ECONNREFUSED',
+        )
+        ..cinemaStartBridgeOverride = const CinemaBridgeInfo(
+          bridgeUrl: 'http://127.0.0.1:18765',
+          configured: true,
+          reachable: false,
+          autoStart: true,
+          canAutoStart: true,
+          relaySegmentsCount: 2,
+          error: '自动拉起伴看采集服务失败（退出码 1）：ModuleNotFoundError: cowatch',
+        );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. 打开常用活动浮层：未运行时应提示可自动拉起
+      await tester.tap(find.byKey(const Key('right_drawer_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('自动拉起'), findsOneWidget);
+      expect(find.textContaining('会自动拉起本地采集服务'), findsOneWidget);
+
+      // 点击「开始一起看」且自启失败：保留弹窗并展示服务端返回的精确 bridge.error，绝不被重新探测的 ECONNREFUSED 覆盖
+      final probesBeforeStart = api.cinemaBridgeProbeCount;
+      await tester.tap(find.byKey(const Key('start_activity_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('activity_popover_card')), findsOneWidget);
+      expect(find.textContaining('ModuleNotFoundError: cowatch'), findsOneWidget);
+      expect(find.textContaining('已暂存 2 段前情'), findsOneWidget);
+      expect(api.cinemaBridgeProbeCount, probesBeforeStart);
+
+      // 弹窗内直接切换「看剧时允许主动搭话」
+      await tester.tap(find.byKey(const Key('cinema_card_proactive_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        (api.settingsPatches.last['cinema'] as Map<String, dynamic>)['proactiveCommentEnabled'],
+        isTrue,
+      );
+
+      // 回归 #4：SSE 推送 activity.updated 将 relaySegmentsCount 归零后，即使 bridge 仍是旧快照 2，界面也应立刻清除「已暂存 2 段前情」
+      final curAct = controller.activeActivityNotifier.value!;
+      controller.activeActivityNotifier.value = ActivitySessionView(
+        id: curAct.id,
+        slug: curAct.slug,
+        title: curAct.title,
+        topicHint: curAct.topicHint,
+        status: curAct.status,
+        startedAt: curAct.startedAt,
+        lastHeartbeatAt: curAct.lastHeartbeatAt,
+        metadata: const <String, dynamic>{'relaySegmentsCount': 0},
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('已暂存 2 段前情'), findsNothing);
+
+      Navigator.of(tester.element(find.byKey(const Key('activity_popover_card')))).pop();
+      await tester.pumpAndSettle();
+
+      // 2. 打开设置 -> 工具与设备，调整自动拉起/防溢出/主动搭话开关与命令配置
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+      await tester.pumpAndSettle();
+      final toolsScrollable = find
+          .descendant(
+            of: find.byType(SettingsPanelContent),
+            matching: find.byType(Scrollable),
+          )
+          .last;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('cinema_edit_config_button')),
+        200,
+        scrollable: toolsScrollable,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cinema_settings_section')), findsOneWidget);
+
+      final probesBeforeSwitch = api.cinemaBridgeProbeCount;
+      await tester.ensureVisible(find.byKey(const Key('cinema_stop_on_end_switch')));
+      await tester.tap(find.byKey(const Key('cinema_stop_on_end_switch')));
+      await tester.pumpAndSettle();
+      expect((api.settingsPatches.last['cinema'] as Map<String, dynamic>)['stopOnEnd'], isFalse);
+      expect(api.cinemaBridgeProbeCount, greaterThan(probesBeforeSwitch));
+
+      await tester.ensureVisible(find.byKey(const Key('cinema_relay_enabled_switch')));
+      await tester.tap(find.byKey(const Key('cinema_relay_enabled_switch')));
+      await tester.pumpAndSettle();
+      expect((api.settingsPatches.last['cinema'] as Map<String, dynamic>)['relayEnabled'], isFalse);
+
+      await tester.ensureVisible(find.byKey(const Key('cinema_proactive_comment_switch')));
+      await tester.tap(find.byKey(const Key('cinema_proactive_comment_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        (api.settingsPatches.last['cinema'] as Map<String, dynamic>)['proactiveCommentEnabled'],
+        isFalse,
+      );
+
+      await tester.ensureVisible(find.byKey(const Key('cinema_edit_config_button')));
+      await tester.tap(find.byKey(const Key('cinema_edit_config_button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('cinema_command_field')), '.venv/bin/python');
+      await tester.enterText(
+        find.byKey(const Key('cinema_args_field')),
+        '-u -m cowatch.cli serve',
+      );
+      await tester.enterText(
+        find.byKey(const Key('cinema_cwd_field')),
+        '~/workspace/screen-share',
+      );
+      await tester.enterText(find.byKey(const Key('cinema_relay_threshold_field')), '65');
+      await tester.enterText(find.byKey(const Key('cinema_proactive_cooldown_field')), '8');
+      await tester.tap(find.byKey(const Key('cinema_save_config_button')));
+      await tester.pumpAndSettle();
+
+      final savedCinema = api.settingsPatches.last['cinema'] as Map<String, dynamic>;
+      expect(savedCinema['command'], '.venv/bin/python');
+      expect(savedCinema['args'], ['-u', '-m', 'cowatch.cli', 'serve']);
+      expect(savedCinema['cwd'], '~/workspace/screen-share');
+      expect(savedCinema['relayThreshold'], 65);
+      expect(savedCinema['proactiveCooldownMin'], 8);
+    },
+  );
+
+  testWidgets('伴看观影卡：SSE 挂入微缩胶囊、点击展开时间轴与原始注入文本、支持连发沿用与离线降级提示', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..history = [
+        const TimelineItem(
+          id: 'ev_cine_1',
+          seq: 1,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'chat',
+          activity: 'cinema',
+          content: '这段反转太绝了',
+          createdAt: 1795046401000,
+        ),
+        const TimelineItem(
+          id: 'ev_cine_2',
+          seq: 2,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'chat',
+          activity: 'cinema',
+          content: '哈哈哈哈',
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act_1',
+            title: '测试悬疑剧',
+            progress: '12:04 / 45:00',
+            bridgeConnected: true,
+            reusedGrid: true,
+            capturedAt: 1795046402000,
+          ),
+          createdAt: 1795046402000,
+        ),
+        const TimelineItem(
+          id: 'ev_cine_3',
+          seq: 3,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'chat',
+          activity: 'cinema',
+          content: '怎么卡住了',
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act_1',
+            title: '测试悬疑剧',
+            progress: '12:04 / 45:00',
+            bridgeConnected: false,
+            bridgeNote: '本地伴看采集服务当前不可达（ECONNREFUSED）',
+            capturedAt: 1795046403000,
+          ),
+          createdAt: 1795046403000,
+        ),
+      ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. 初始尚未收到第一条消息的观影快照；第二条显示连发沿用胶囊；第三条显示离线提示
+    expect(find.byKey(const Key('cinema_snapshot_card_ev_cine_1')), findsNothing);
+    expect(find.byKey(const Key('cinema_snapshot_reused_ev_cine_2')), findsOneWidget);
+    expect(find.text('沿用 12:04 画面'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_snapshot_card_ev_cine_3')), findsOneWidget);
+    expect(find.text('采集未连通 · 仅同步进度'), findsOneWidget);
+
+    // 2. 通过 SSE message.updated (action=cinema_snapshot) 异步挂载第一条消息的观影卡
+    api.emitSse('message.updated', {
+      'action': 'cinema_snapshot',
+      'messageId': 'ev_cine_1',
+      'message': {
+        'id': 'ev_cine_1',
+        'seq': 1,
+        'sessionId': 'sess_1',
+        'role': 'user',
+        'kind': 'chat',
+        'activity': 'cinema',
+        'content': '这段反转太绝了',
+        'createdAt': 1795046401000,
+        'cinemaSnapshot': {
+          'sessionId': 'act_1',
+          'title': '测试悬疑剧',
+          'episodeTitle': '测试悬疑剧 第4集',
+          'progress': '12:03 / 45:00',
+          'contentMode': 'drama',
+          'bridgeConnected': true,
+          'charactersCount': 2,
+          'subtitlesCount': 2,
+          'sceneTextsCount': 1,
+          'weavedTimeline': [
+            '📍 画面 #1 (12:00)',
+            '[12:01] 「钥匙一直在你手里。」',
+            '[12:02] [📜] 「三年前的案卷」',
+          ],
+          'rawPromptBlock': '<video_cowatch_context>\n原始注入调试文本\n</video_cowatch_context>',
+          'capturedAt': 1795046401500,
+        },
+      },
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('cinema_snapshot_card_ev_cine_1')), findsOneWidget);
+    expect(find.text('12:03 · 测试悬疑剧'), findsOneWidget);
+    expect(find.text('2 条台词 · 1 条字卡'), findsOneWidget);
+
+    // 3. 点击观影卡打开详情弹窗，查看时间轴台词并展开原始注入文本
+    await tester.tap(find.byKey(const Key('cinema_snapshot_card_ev_cine_1')));
+    await tester.pumpAndSettle();
+    expect(find.text('本轮伴看所见'), findsOneWidget);
+    expect(find.text('测试悬疑剧 第4集'), findsOneWidget);
+    expect(find.text('已带入 2 位角色'), findsOneWidget);
+    expect(find.text('[12:01] 「钥匙一直在你手里。」'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_snapshot_raw_content')), findsNothing);
+
+    await tester.tap(find.byKey(const Key('cinema_snapshot_raw_toggle')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_snapshot_raw_content')), findsOneWidget);
+    expect(find.textContaining('原始注入调试文本'), findsOneWidget);
+  });
 }
 
 class _FakeVoiceBridge implements VoiceBridge {

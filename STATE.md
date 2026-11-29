@@ -1,15 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-29（落地观影伴看 `cinema` 自动拉起本地采集服务与优雅启停、`desk/` 目录改名与客户端体验修复；前期已完成伴生余光感知与 `schedule.triggers`、自主作息 `schedule`/`dnd`、双层记忆淡出、外部 MCP 图片透传与 P0/P1 隐私护栏）。
+> 最后更新：2026-11-29（落地观影伴看 `cinema` 自动拉起本地采集服务、双层防溢出前情接力与可选主动搭话、`desk/` 目录改名与客户端体验修复；前期已完成伴生余光感知与 `schedule.triggers`、自主作息 `schedule`/`dnd`、双层记忆淡出、外部 MCP 图片透传与 P0/P1 隐私护栏）。
 
 ## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 观影伴看自动拉起、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
 
 ### 已完成
-- **观影伴看（`cinema`）本地采集服务自动拉起与生命周期管理（`docs/` + `server/` + `app/`，2026-11-29）**：
-  - 契约与配置：更新 [docs/API.md](docs/API.md) §2.6/§3 与 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §4.3；`core/config.ts` 与 `admin_routes.ts` 扩展 `cinema` 配置与校验（`autoStart`、`command`、`args`、`cwd`、`env`、`startTimeoutMs`、`stopOnEnd`）。
-  - 后端生命周期：`extensions/cinema.ts`（`CinemaActivityPlugin`）新增单飞加锁自启逻辑——仅当 `bridgeUrl` 为本机回环地址、`autoStart=true` 且 `/health` 不可达时按 `cwd`/`COWATCH_HOST`/`COWATCH_PORT` 拉起子进程并短轮询等待就绪（早退/超时安全降级附可读 stderr 摘要），复用外部已有进程不误杀；`end()` 按 `stopOnEnd` 优先 `SIGTERM`/`SIGKILL` 清理自启进程，并在 `index.ts` `stop()` 停机时兜底清理；新增 `tests/cinema_activity.test.ts` 第 3 组全离线生命周期用例。
-  - 客户端 UI：`models.dart`/`api_client.dart`/`app_controller.dart` 补齐 `CinemaSettings`、`CinemaBridgeInfo` 自启状态与 `startCinemaActivity` 35s 超时；`app_drawers.dart`（`ActivityCardBody`）按 `canAutoStart` 展示「自动拉起」提示；`settings_panel.dart`（工具与设备）新增「放映伴看采集（Cinema）」开关与配置弹窗；补充 `psyber_app_test.dart` 对应 Widget 单测。
+- **观影伴看（`cinema`）自动拉起、双层防溢出接力与可选主动搭话（`docs/` + `server/` + `app/`，2026-11-29）**：
+  - 契约与配置：更新 [docs/API.md](docs/API.md) §2.6/§3 与 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §4.3；`core/config.ts` 与 `admin_routes.ts` 扩展 `cinema` 配置与校验（自启 `autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd` 及双层接力 `relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）。
+  - 后端生命周期与双层接力：`extensions/cinema.ts`（`CinemaActivityPlugin`）落地单飞加锁自启（仅本机回环地址生效、失配重拉、秒退 stderr 排空、取消/停机零僵尸孤儿守卫、复用外部进程、`end()` 按 `stopOnEnd` 清理；远程 `bridgeUrl` 禁本地文件回退且严格校验图片魔数）；新增第 1 层静默防溢出接力（默认开启，轮询 `/health` 水位达 `relayThreshold` 时静默 `/pull?clear=1` 暂存纯文字时间轴、绝不刷新 `lastHeartbeatAt`、超预算走显式 `digest` 槽位客观压缩或确定性裁剪、切剧清空、用户发言以 `<cowatch_relay>` 拼入并随观影卡留痕且不误判 `reusedGrid`）与第 2 层可选主动搭话（默认关闭，`index.ts` 经 `tickCinemaRelay` 受关门/勿扰/睡眠窗/暂停兜底/冷却/未回上限护栏，支持积压前情补评、水位线防重评与报错 60s 短退避）；`engine/direct.ts` 透传 `AbortSignal` 并让 reroll/无断点重试只读回放原观影快照绝不覆写历史；`tests/cinema_activity.test.ts` 扩充至 8 组离线用例（228 断言）。
+  - 客户端 UI：`models.dart`/`api_client.dart`/`app_controller.dart` 补齐 `CinemaSettings`/`CinemaBridgeInfo`/`CinemaStartResult`（完整透传自启诊断不覆写）；`app_drawers.dart` 新增「自动拉起」提示、失败留窗诊断、「已暂存 N 段前情」（优先读实时 SSE 元数据消费即归零）与「看剧时允许主动搭话」快捷开关；`cinema_snapshot_card.dart` 补齐全屏四宫格失效占位与前情段数标签；`settings_panel.dart` 新增全套伴看开关与配置弹窗；补充 `psyber_app_test.dart` 回归单测。
 - **默认可写目录改名为 `desk/`（`prompts/` + `docs/spec/` + `server/`，2026-11-29）**：将 Psyber 默认免审读写及 `bash` 默认工作目录由 `<dataDir>/workspace/` 改名为 `<dataDir>/desk/`（书桌），同步更新 `prompts/main.md`（v13）、Spec 01/06、`bash.ts`（兼容旧 `workspace/` 只读回退）、`fs_tools.ts`、`admin_routes.ts`（`bash.deskDir`）、`tidy.ts` 与回归测试。
 - **客户端体验小修（`app/` + `server/`，2026-11-29）**：修复首次开窗自动贴底（`chat_page.dart`）、头像上传即时刷新与 `avatars.updated` SSE（`app_controller.dart`）、贴纸统一 `112×112`（`timeline_items.dart`）、macOS 初始窗调大至 `1180×800` 及 iOS 快捷外观弹窗动态底色（`settings_panel.dart`）。
 - **伴生余光感知、自主条件触发器与透明账本（纯后端，`docs/` + `prompts/` + `server/`，2026-11-29）**：
@@ -84,14 +84,7 @@
 - **配对安全补强、局域网自动发现、扫码配对、本机免码与多实例去重（`docs/` + `server/` + `app/`，2026-11-23，`8fb7f42` / `7afd01f`）**：
   - 后端：`index.ts` 注入真实客户端 IP、支持 `PSYBER_TLS_CERT`/`PSYBER_TLS_KEY` 原生 HTTPS；`pairing.ts` 常量时间比对；`sse.ts`/`app.ts`/`admin_routes.ts` 绑定 `deviceId` 与同 `clientId` 去重、增加 `Origin` 守卫；新增 `discovery.ts`（UDP `37219`）、`qr.ts`、`POST /api/v1/auth/pair-code` 与 `local-pair`（`0600` `local_pair.json`）。
   - 前端：`lan_discovery.dart`、`qr_code_view.dart` 与 `AppDelegate.swift` 实现桌面端本机免码、局域网点选、iOS 原生扫码自动关闭及 `SessionStorage` 多实例凭证缓存。
-- **独立反思管线（Git + Decision 门控）与重放脚本（`prompts/` + `server/` + `app/`，2026-11-23，`b887e3f`）**：
-  - 新增 `prompts/reflect.md`、`server/src/engine/reflect.ts`（日/周反思 `rf-*.md` 心路历程与 `core/`/`lessons/`/`threads/`/`entities/` 分流）、`server/src/llm/decision.ts`（`decision` 轻量裁决槽位）及 `server/scripts/replay.ts`；创世页与设置页接入 `decision` 槽位。
-- **记忆四分法重构与 `covered_until` 梗概滚动（`docs/` + `prompts/` + `memory_template/` + `server/`，2026-11-23，`d811bf3`）**：
-  - 记忆目录重构为 `core/`（含 `self.md`/`user.md`）、`episodes/`、`threads/`、`lessons/`；`gist.ts`、`frontmatter.ts` 与 `tidy.ts` 实现基于 `covered_until` 的日/月/年梗概零重叠拼接与 8,000 字总预算滚动。
-- **模型元数据目录（`models.dev`）、设置页重构与截断防护（`docs/spec/` + `server/` + `app/`，2026-11-23，`270b552`）**：
-  - 新增 `llm/catalog.ts`（内置快照 + 每日同步 + `modelOverrides`）、`registry.ts` 工具开关（Tier 1 锁定常驻）、`DEFAULT_FALLBACK_MAX_TOKENS=16384` 与 `stopReason=length` 回滚/截断防护；前端设置页拆分为服务商/模型配置/用量/作息/居所/工具与设备/关于与数据 7 个分区。
-- **通用纸条/紧急卡片、双向门条、Bark/ntfy/macOS 通知与静默整理基础（`docs/` + `prompts/` + `server/` + `app/`，2026-11-21–22）**：
-  - 完成 `tidy.md` v7、通用纸条/紧急卡片与双向门条、Bark/ntfy/macOS 本地通知、日夜独立色板与无字纸纹、SSE 500 帧环形缓冲与 `TurnCheckpoint` 断点续跑、外部 MCP 桥接与同步审批。
+- **早期基座（`prompts/` + `docs/` + `server/` + `app/`，2026-11-21–24）**：完成记忆四分法与 `covered_until` 8000 字滚动、`models.dev` 目录与截断防护、日/周反思与重放、配对安全/局域网发现/扫码/本机免码、`bash`/`fs_tools`/`web_fetch`/`memory_history` Tier 3 工具、通用纸条/紧急卡/门条、通知与 SSE 500 帧断点续传（详情见 `git log`）。
 
 ### 下一步
 - 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）；后端跑顺后在 Flutter 设置页补齐 `perception` 分源开关/城市配置、只读 `triggers` 列表与透明感知账本一键清空。
@@ -99,5 +92,5 @@
 - 按需拓展：Flutter 设置页补齐 `memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`bun test avatar`（4 用例 / 37 断言）通过。
-- **`app/`（2026-11-29）**：沙箱内无权写入 Homebrew Flutter cache 锁文件与 `~/.pub-cache`，待本机终端跑 `cd app && flutter analyze && flutter test` 复验。
+- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts`（8 组 / 228 断言）与 `tests/direct_engine.test.ts`（8 组 / 80 断言）全部通过。
+- **`app/`（2026-11-29）**：`flutter analyze` 零问题；`flutter test`（34 用例）全部通过。
