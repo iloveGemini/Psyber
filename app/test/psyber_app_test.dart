@@ -845,6 +845,129 @@ class FakePsyberApiClient implements PsyberApiClient {
     return const LlmTestResult(ok: true, latencyMs: 128);
   }
 
+  final Map<String, OAuthSessionView> oauthSessions = <String, OAuthSessionView>{};
+  final List<String> disconnectedOAuthProviders = <String>[];
+
+  @override
+  Future<OAuthSessionView> startLlmOAuth(
+    ConnectionProfile profile, {
+    required String kind,
+    String? providerId,
+  }) async {
+    final pid = (providerId != null && providerId.isNotEmpty) ? providerId : kind;
+    final sid = 'oauth_sess_${oauthSessions.length + 1}';
+    final session = OAuthSessionView(
+      sessionId: sid,
+      kind: kind,
+      providerId: pid,
+      status: 'awaiting_auth',
+      authUrl: 'https://example.invalid/oauth/$kind',
+      instructions: '请在浏览器中完成官方授权',
+      needsManualCode: true,
+    );
+    oauthSessions[sid] = session;
+    return session;
+  }
+
+  @override
+  Future<OAuthSessionView> getLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  ) async {
+    return oauthSessions[sessionId] ??
+        OAuthSessionView(
+          sessionId: sessionId,
+          kind: 'openai',
+          providerId: 'openai',
+          status: 'failed',
+          error: '会话不存在',
+        );
+  }
+
+  @override
+  Future<void> submitLlmOAuthInput(
+    ConnectionProfile profile, {
+    required String sessionId,
+    required String input,
+  }) async {
+    final cur = oauthSessions[sessionId];
+    if (cur == null) return;
+    oauthSessions[sessionId] = OAuthSessionView(
+      sessionId: cur.sessionId,
+      kind: cur.kind,
+      providerId: cur.providerId,
+      status: 'succeeded',
+      progressMessage: '授权成功',
+    );
+    final nextProviders = Map<String, ProviderSettingsView>.from(settings.providers);
+    nextProviders[cur.providerId] = ProviderSettingsView(
+      id: cur.providerId,
+      kind: cur.kind,
+      authMode: 'oauth',
+      authStatus: 'configured',
+      baseUrl: cur.kind == 'openrouter'
+          ? 'https://openrouter.ai/api/v1'
+          : 'https://api.openai.com/v1',
+    );
+    settings = SettingsSnapshot(
+      timezone: settings.timezone,
+      providers: nextProviders,
+      chatSlot: settings.chatSlot,
+      thinkingEnabled: settings.thinkingEnabled,
+      thinkingLevel: settings.thinkingLevel,
+      circadian: settings.circadian,
+      desktopNotifyEnabled: settings.desktopNotifyEnabled,
+      devices: settings.devices,
+    );
+  }
+
+  @override
+  Future<void> cancelLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  ) async {
+    final cur = oauthSessions[sessionId];
+    if (cur != null && !cur.isTerminal) {
+      oauthSessions[sessionId] = OAuthSessionView(
+        sessionId: cur.sessionId,
+        kind: cur.kind,
+        providerId: cur.providerId,
+        status: 'cancelled',
+      );
+    }
+  }
+
+  @override
+  Future<SettingsSnapshot> disconnectLlmOAuth(
+    ConnectionProfile profile,
+    String providerId,
+  ) async {
+    disconnectedOAuthProviders.add(providerId);
+    final nextProviders = Map<String, ProviderSettingsView>.from(settings.providers);
+    final existing = nextProviders[providerId];
+    if (existing != null) {
+      nextProviders[providerId] = ProviderSettingsView(
+        id: existing.id,
+        kind: existing.kind,
+        authMode: existing.authMode,
+        authStatus: 'unset',
+        baseUrl: existing.baseUrl,
+        models: existing.models,
+      );
+    }
+    settings = SettingsSnapshot(
+      timezone: settings.timezone,
+      providers: nextProviders,
+      chatSlot: settings.chatSlot,
+      thinkingEnabled: settings.thinkingEnabled,
+      thinkingLevel: settings.thinkingLevel,
+      circadian: settings.circadian,
+      desktopNotifyEnabled: settings.desktopNotifyEnabled,
+      devices: settings.devices,
+    );
+    return settings;
+  }
+
   @override
   Future<NotificationTestResult> testNotifications(ConnectionProfile profile) async {
     notificationTestCount += 1;
@@ -3580,6 +3703,73 @@ void main() {
     expect(find.byKey(const Key('cinema_snapshot_raw_content')), findsOneWidget);
     expect(find.textContaining('原始注入调试文本'), findsOneWidget);
   });
+
+  testWidgets(
+    '设置页模型服务商支持 ChatGPT / OpenRouter 官方白名单 OAuth 授权与断开',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_modelProviders')));
+      await tester.pumpAndSettle();
+
+      // 1. 添加服务商弹窗展示两家官方合规 OAuth 入口
+      await tester.tap(find.byKey(const Key('add_provider_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('add_provider_oauth_openai')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_oauth_openrouter')), findsOneWidget);
+
+      // 2. 点击 ChatGPT 账号登录，通过手动粘贴回调完成授权并自动更新服务商状态
+      await tester.tap(find.byKey(const Key('add_provider_oauth_openai')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.byKey(const Key('oauth_login_dialog')), findsOneWidget);
+      expect(find.byKey(const Key('oauth_open_browser_button')), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('oauth_manual_code_field')),
+        'fixture-callback-input',
+      );
+      await tester.tap(find.byKey(const Key('oauth_manual_submit_button')));
+      await tester.pump(const Duration(milliseconds: 1100));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('oauth_login_dialog')), findsNothing);
+      expect(find.text('已通过官方账号授权（自动续期）'), findsOneWidget);
+      expect(find.byKey(const Key('provider_oauth_disconnect_openai')), findsOneWidget);
+
+      // 3. 点击断开授权，状态立即回退为已断开
+      await tester.tap(find.byKey(const Key('provider_oauth_disconnect_openai')));
+      await tester.pumpAndSettle();
+      expect(api.disconnectedOAuthProviders, ['openai']);
+      expect(find.text('官方账号授权已断开'), findsOneWidget);
+    },
+  );
 }
 
 class _FakeVoiceBridge implements VoiceBridge {

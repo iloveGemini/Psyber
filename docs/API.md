@@ -24,8 +24,10 @@
 | `POST /api/v1/auth/pair` | **Ring 1** | 新设备使用桌面端/CLI 生成的一次性配对码兑换长期 Bearer Token（按真实客户端 IP 限流 + Origin 防跨站） |
 | `POST /api/v1/auth/local-pair` | **Ring 1.5** | 仅限本机桌面端免码配对（严格校验回环 IP、无浏览器 Origin 头及 `0600` `local_pair.json` 启动密钥） |
 | `POST /api/v1/auth/pair-code` | **Ring 1.5** | 已配对设备签发 5 分钟一次性配对码与扫码二维码 JSON 载荷 `{ v: 1, urls, code }` |
-| `POST /api/v1/auth/oauth/:provider/start` | Ring 1.5 | 发起 `pi-ai` 订阅 OAuth 登录（PKCE 或 Device Code，Ring 1 先用 BYOK / 本机凭证） |
-| `POST /api/v1/auth/oauth/:provider/exchange` | Ring 1.5 | 提交回调授权码或轮询 Device Code 完成 OAuth Token 落盘 |
+| `GET /api/v1/llm/oauth/providers` | Ring 1.5 | 列出官方白名单 OAuth 服务商（严格限定 `openai` Sign in with ChatGPT 与 `openrouter` PKCE） |
+| `POST /api/v1/llm/oauth/start` | Ring 1.5 | 发起官方白名单 OAuth 授权会话（返回 `sessionId`、`authUrl`、`status`；拒绝灰区/非白名单 Provider） |
+| `GET /api/v1/llm/oauth/sessions/:sessionId` / `POST .../submit` / `DELETE ...` | Ring 1.5 | 轮询授权进度、远程服务端手动粘贴回调 URL、或取消会话释放本地回调端口 |
+| `POST /api/v1/llm/oauth/disconnect` | Ring 1.5 | 断开指定 Provider 的 OAuth 授权并从 `0600` `credentials.json` 清除凭证 |
 | `GET /api/v1/door` | **Ring 1** | 获取当前门状态（Ring 1 为 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、门牌便签与未读门缝纸条数 |
 | `GET /api/v1/genesis` | **Ring 1** | 查询Psyber初始化状态（凭证、基础称呼、作息窗） |
 | `POST /api/v1/genesis` | **Ring 1** | 提交初始化配置（支持空白中性开局，前几轮对话自然定名） |
