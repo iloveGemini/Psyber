@@ -1,11 +1,17 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-30（独立纯净时间梗概轮 `gist_pass` 四层日/周/月/年压缩与硬门禁、话单去逐行时间戳与 `write_episodes`/`felt`/`source_seq`、`main.md` v15 变量代入与 `userPrompt` 版本管理、`chat_history` + `event_fts` 及全量审查缺陷修复）。
+> 最后更新：2026-11-30（官方白名单 OAuth 一键登录 `openai`/`openrouter`；`favorite/`/`lessons/`/`sensitive/` 最多 2 层自定义子目录、`lessons/REGISTRY.yaml` 阶段性复核与 `favorite/` 软水位提醒；独立纯净时间梗概轮 `gist_pass`、`write_episodes`、`main.md` v15 与 `chat_history`）。
 
-## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 观影伴看自动拉起、四层独立梗概轮与 `write_episodes`、`chat_history`/`user_prompt_history`、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、P0/P1 隐私护栏、记忆反思与向量+Decision 召回/体检已落地
+## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、官方白名单 OAuth 一键登录、Ring 1.5 观影伴看自动拉起、四层独立梗概轮与 `write_episodes`、`chat_history`/`user_prompt_history`、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、P0/P1 隐私护栏、记忆反思与向量+Decision 召回/体检已落地
 
 ### 已完成
+- **官方合规白名单 OAuth 一键授权（OpenAI Sign in with ChatGPT + OpenRouter PKCE，`docs/` + `server/` + `app/`，2026-11-30）**：
+  - 后端严格白名单放行 `openai` 与 `openrouter`（拒绝灰区/非官方 OAuth Provider 防封号风险）：`core/config.ts` 新增 `openrouter` 协议、`core/credentials.ts` 扩展 `0600` `oauth`/`oauthDeviceId` 存储；新增 `llm/oauth.ts`（`OAuthSessionManager` 桥接 `@earendil-works/pi-ai` 为 HTTP 轮询 + 远程手动粘贴回调 + `agentName: "Psyber"` + 稳定 UUID `oauthDeviceId`，`resolveOAuthAccessToken` 按 Provider 互斥锁自动续期）；`llm/router.ts` 与 `api/admin_routes.ts` 接入 OAuth 凭证路由、自动续期及 `/api/v1/llm/oauth/*`（`providers`/`start`/`sessions/:id`/`submit`/`disconnect`）与脱敏设置透出；新增 `tests/llm_oauth.test.ts`（4 组用例）。
+  - 客户端：`models.dart`/`api_client.dart`/`app_controller.dart` 新增 `OAuthSessionView` 与 5 个接口；新增 `features/settings/oauth_login_dialog.dart` 并在 `settings_panel.dart` 模型服务商页及添加弹窗提供「使用 ChatGPT 账号登录」「使用 OpenRouter 账号登录」、自动拉起浏览器/复制链接、远程手动粘贴回调与重新授权/断开操作；同步 `docs/API.md` 与 `psyber_app_test.dart`。
+- **`favorite/`、`lessons/`、`sensitive/` 最多 2 层自定义子目录、`lessons/REGISTRY.yaml` 与收藏软水位提醒（`docs/` + `prompts/` + `server/`，2026-11-30）**：
+  - `memory/tools.ts` 将三分区由单层平铺放开为「根目录平铺 + 最多 2 层中英文自定义子目录」（仅守非隐藏目录/非越界/`.md` 安全底线，且 `sensitive/` 顶层隔离不变），并放行 `lessons/REGISTRY.yaml`；`memory/index.ts` 为 `lessons/REGISTRY.yaml` 新增宽松结构校验（`categories` + `title` + 可选 `decay`/`description`）。
+  - `memory/radar.ts` 新增 0-LLM `scanStaleLessonFindings`（仅对 `lessons/REGISTRY.yaml` 显式标 `short`/`slow` 的阶段性分类在周反思提示复核）、`listMemorySubdirsSummary`（整理/反思轮自动注入现存子目录清单，MCP 搬家严格排除 `sensitive/`）与 `computeFavoriteWatermarkHint`；`core/config.ts` 与 `admin_routes.ts` 新增 `radar.favoriteMaxTotal`（默认 100）与 `radar.favoriteMaxPerFolder`（默认 30，`0` 禁用，超线仅提示绝不拒写）；同步更新 `docs/MEMORY.md`、`prompts/_memory-schema.md`（v3）、`prompts/reflect.md`（v7）、`tidy.ts`/`reflect.ts`/`replay_runner.ts` 及新增 `tests/memory_folders_and_limits.test.ts`。
 - **独立纯净时间梗概轮（`gist_pass`）、四层（日→周→月→年）压缩与 `write_episodes` 情景提质（`docs/` + `prompts/` + `server/`，2026-11-30）**：
   - 独立梗概轮与硬门禁：新增 `prompts/gist.md`（v2）与 `engine/gist_pass.ts`（纯净 `<self>` + `gist.md`，隔离注册表与复杂 Schema，达 80% 软水位优先保留最老待滚梗概，步数耗尽安全回滚）；`memory/gist.ts` 升级四层分形（`DD`/`Www`/`MM`/`YYYY`，含跨月 ISO 周退场防重叠与 `computePendingHigherGists` 严格下层隔离）；`memory/tools.ts` 落地硬字数（300/500/800/1200）与禁 `[[短标题]]`/标题/列表/加粗门禁；`tidy.ts` 将 `bedtime` 拆分为按需反思看板核实（禁写 `index.md`）+ 独立梗概轮；同步 `replay_runner.ts` 周梗概、`docs/MEMORY.md`、`docs/spec/01-engine-tools-prompts.md` 与 `prompts/README.md`，新增 `tests/gist_p0_layers_and_gates.test.ts`。
   - 情景卡片提质与批量写卡：`tidy.ts` `formatTidyTranscript` 改按粗时段与 ≥30m 间隔分组去除逐行精确时刻；`frontmatter.ts`/`tools/core_tools.ts`/`tidy.ts` 新增 `felt`、`source_seq` 与冷写批量工具 `write_episodes`（含合法日历日/序号区间/同批重名校验与同名短标题提醒透出），并在 `buildContinuityBlock` 与 `gist_pass` 透出 `felt`；`prompts/tidy.md`（v16）与 `prompts/_memory-schema.md`（v2）补齐第一人称视角、项目细节隔离与逻辑日落盘规范；新增 `tests/episode_p1_quality_and_batch.test.ts`。
@@ -64,5 +70,5 @@
 - 按需拓展：Flutter 设置页补齐 `serviceDevice` 编辑、`memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-30）**：审查修复与回归测试后 `bun run typecheck` 零错误，`bun test` 174 pass / 0 fail（37 文件，2,735 断言）。
-- **`app/`（2026-11-30）**：`flutter analyze` 零问题；`flutter test`（34 用例）全部通过。
+- **`server/`（2026-11-30）**：`bun run typecheck` 零错误，`bun test` 187 pass / 0 fail（39 文件，2,902 断言）。
+- **`app/`（2026-11-30）**：已补齐 OAuth 回归用例（沙箱受限无法访问 `~/.pub-cache`，待本机终端运行 `cd app && flutter analyze && flutter test` 复核）。

@@ -1,5 +1,5 @@
 ---
-version: 2
+version: 3
 name: _memory-schema.md
 slot: memory_shared
 description: 记忆整理与深度反思共用的硬规范底座（[[短标题]]引用、标题唯一性、按事件实际逻辑日落盘、最小 Frontmatter、注册表 Schema 与跨阶段安全红线）
@@ -10,11 +10,11 @@ description: 记忆整理与深度反思共用的硬规范底座（[[短标题]]
 - **标题唯一性规范（短且全局唯一，≤ 12 字，严禁拼盘标题）**：日期格式统一用 `YYYY-MM-DD` / `MM-DD`（月/日两位补零），**以事件实际发生的逻辑作息日（凌晨 00:00 至睡眠窗结束归属前一晚）为准**——默认取本轮 `<tidy_context>` / `<reflect_context>` 给出的日期；若待整理话单包含低量顺延或跨天补整理的早期对话，须按话单里实际发生日期落入对应 `episodes/YYYY/MM/DD/` 目录、填对应 `created` 与 `MM-DD` 标题，绝不张冠李戴到整理当日：
   - 情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）：`MM-DD 核心事件`
   - 反思卡片（`reflections/days/YYYY-MM-DD-<slug>.md` / `reflections/weeks/YYYY-Www-<slug>.md` / `reflections/months/YYYY-MM-<slug>.md` / `reflections/years/YYYY-<slug>.md`）：`MM-DD 反思·主题` / `Www 反思·主题`
-  - 收藏原话（`favorite/YYYY-MM-DD-<slug>.md`）：`MM-DD 原话·主题`
+  - 收藏原话（`favorite/[<子目录>/]YYYY-MM-DD-<slug>.md`，平铺或最多 2 层子目录）：`MM-DD 原话·主题`
   - 长期线索（`threads/<space>/<topic>.md`）：`分类·主题` 或短专名
   - 实体档案（`entities/<category>/<slug>.md`）：实体本名
-  - 有条件经验（`lessons/<slug>.md`）：`经验·场景`
-  - 高敏私密卡片（`sensitive/<slug>.md`）：`类别·主题`
+  - 有条件经验（`lessons/[<子目录>/]<slug>.md`，平铺或最多 2 层子目录）：`经验·场景`
+  - 高敏私密卡片（`sensitive/[<子目录>/]<slug>.md`，平铺或最多 2 层子目录）：`类别·主题`
   - 日/周/月/年梗概（`gists/{days,weeks,months,years}/*.md`）：`YYYY-MM-DD 日梗概` / `YYYY-Www 周梗概` / `YYYY-MM 月梗概` / `YYYY 年梗概`
 - **卡片 Frontmatter 保持极薄**（仅用标准字段，不自造 `type` 字段）：
   - `title`: 遵循上方短且唯一的标题规范
@@ -47,7 +47,19 @@ description: 记忆整理与深度反思共用的硬规范底座（[[短标题]]
         relation: 对方小区楼下经常喂的一只橘猫
         first_seen: 2026-11-12
     ```
+  - `lessons/REGISTRY.yaml`（轻量分类索引，不强制建表；`decay` 可选，缺省 `none`，仅随阶段/环境变化的分类填 `slow` 或 `short`）：
+    ```yaml
+    categories:
+      communication:
+        title: 相处与沟通
+        decay: none
+        description: 长期通用的沟通节奏与相处经验
+      work-env:
+        title: 当前工作阶段
+        decay: slow
+        description: 随工作或作息环境变化需定期复核的经验
+    ```
 - **跨阶段通用红线**：
   1. **不留明文凭证**：严禁在任何卡片里写入明文密码、API 密钥、Token、私钥、短信验证码、完整银行卡号或证件号（涉及配环境、换密钥或查账单时只记事件本身）。
-  2. **高敏严格留白**：涉及亲密互动与习惯、个人创伤与脆弱经历、身心健康病史、敏感家庭或财务隐痛的内容单独立卡收进 `sensitive/`（推荐按 `health-*`、`trauma-*`、`intimacy-*`、`personal-*` 命名，必填 `when_to_recall`），普通 `episodes/` 切片与 `gists/` 时间梗概绝不复述私密细节（需要时间锚点时最多写一句克制留白，如“晚间聊了一些很私人的事”）。
+  2. **高敏严格留白**：涉及亲密互动与习惯、个人创伤与脆弱经历、身心健康病史、敏感家庭或财务隐痛的内容单独立卡收进 `sensitive/`（平铺或最多 2 层子目录，如 `sensitive/health/`、`sensitive/intimacy/`、`sensitive/trauma/`，必填 `when_to_recall`），普通 `episodes/` 切片与 `gists/` 时间梗概绝不复述私密细节（需要时间锚点时最多写一句克制留白，如“晚间聊了一些很私人的事”）。
   3. **核心画像局部修订**：修订 `core/self.md`、`core/user.md` 时始终用 `edit` 局部更新，绝不整篇覆写。
