@@ -779,9 +779,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                       return ValueListenableBuilder<DoorStatus>(
                                         valueListenable: widget.controller.doorNotifier,
                                         builder: (context, door, _) =>
-                                            ValueListenableBuilder<IdentityInfo>(
-                                          valueListenable: widget.controller.identityNotifier,
-                                          builder: (context, identity, _) {
+                                            ValueListenableBuilder<String?>(
+                                          valueListenable: widget.controller.activeSessionIdNotifier,
+                                          builder: (context, activeSid, _) =>
+                                              ValueListenableBuilder<IdentityInfo>(
+                                            valueListenable: widget.controller.identityNotifier,
+                                            builder: (context, identity, _) {
                                             final topListPad = isWide
                                                 ? 28.0
                                                 : (MediaQuery.paddingOf(context).top + 68.0);
@@ -972,6 +975,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                               Widget entry;
                                               if (item.isShareOpened) {
                                                 entry = const SizedBox.shrink();
+                                              } else if (item.isWakeTrigger) {
+                                                entry = WakeTriggerRow(
+                                                  key: Key('wake_trigger_${item.id}'),
+                                                  item: item,
+                                                );
                                               } else if (item.retracted) {
                                                 entry = RetractedMessageRow(
                                                   item: item,
@@ -980,21 +988,44 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                               } else if (item.isMemoryTask) {
                                                 entry = MemoryTaskRow(item: item);
                                               } else if (item.isSilence) {
-                                                entry = SilenceLine(
-                                                  key: Key('silence_item_${item.id}'),
-                                                  seed: item.id,
-                                                  ownTime: item.kind == 'wake' ||
-                                                      item.kind == 'silence',
-                                                );
+                                                entry = (item.isSilentWake &&
+                                                        item.wakeCategories.isNotEmpty)
+                                                    ? WakeActivityLine(
+                                                        key: Key(
+                                                          'wake_activity_${item.id}',
+                                                        ),
+                                                        item: item,
+                                                      )
+                                                    : SilenceLine(
+                                                        key: Key('silence_item_${item.id}'),
+                                                        seed: item.id,
+                                                        ownTime: item.ownTime ||
+                                                            item.kind == 'wake' ||
+                                                            item.kind == 'silence',
+                                                      );
                                               } else if (item.isSystemNotice) {
                                                 entry = SystemNoticeRow(item: item);
                                               } else {
+                                                final isInActiveSession = activeSid == null ||
+                                                    activeSid.isEmpty ||
+                                                    item.sessionId.isEmpty ||
+                                                    item.sessionId == activeSid;
+                                                final hasSubsequentInSession = isInActiveSession &&
+                                                    item.sessionId.isNotEmpty &&
+                                                    items.skip(msgIndex + 1).any(
+                                                      (next) =>
+                                                          next.sessionId == item.sessionId &&
+                                                          next.seq > item.seq &&
+                                                          !next.isShareOpened,
+                                                    );
                                                 entry = MessageBubbleRow(
                                                   item: item,
                                                   controller: widget.controller,
                                                   showRecallBar: evalEnabled,
                                                   isLatestUserMessage: item.id == latestUserId,
                                                   isLatestAssistantMessage: item.id == latestAssistantId,
+                                                  isInActiveSession: isInActiveSession,
+                                                  hasSubsequentInSession: hasSubsequentInSession,
                                                   doorState: door.state,
                                                   voiceBridge: widget.voiceBridge,
                                                 );
@@ -1020,7 +1051,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                             },
                                           ),
                                         );
-                                          },
+                                            },
+                                          ),
                                         ),
                                       );
                                     },

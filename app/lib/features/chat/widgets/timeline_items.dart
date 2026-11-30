@@ -258,6 +258,8 @@ class MessageBubbleRow extends StatefulWidget {
     required this.showRecallBar,
     required this.isLatestUserMessage,
     this.isLatestAssistantMessage = false,
+    this.isInActiveSession = true,
+    this.hasSubsequentInSession = false,
     required this.doorState,
     this.voiceBridge,
   });
@@ -267,6 +269,8 @@ class MessageBubbleRow extends StatefulWidget {
   final bool showRecallBar;
   final bool isLatestUserMessage;
   final bool isLatestAssistantMessage;
+  final bool isInActiveSession;
+  final bool hasSubsequentInSession;
   final DoorState doorState;
   final VoiceBridge? voiceBridge;
 
@@ -409,9 +413,11 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
   void _openContextActions() {
     final item = widget.item;
     final colors = context.colors;
-    final canEdit = widget.isLatestUserMessage &&
+    final canEdit = widget.isInActiveSession &&
+        widget.isLatestUserMessage &&
         (!widget.doorState.isDoorNoteMode || item.isDoorNote);
-    final canReroll = item.isAssistant &&
+    final canReroll = widget.isInActiveSession &&
+        item.isAssistant &&
         item.kind == 'chat' &&
         !widget.doorState.isDoorNoteMode &&
         !widget.doorState.isReadOnly;
@@ -419,6 +425,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
         !item.retracted &&
         !widget.doorState.isReadOnly &&
         widget.controller.activeTurnNotifier.value == null;
+    final canDelete = widget.isInActiveSession && !widget.doorState.isReadOnly;
 
     unawaited(
       showModalBottomSheet<void>(
@@ -455,7 +462,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 ListTile(
                   key: Key('reroll_msg_${item.id}'),
                   leading: Icon(PhosphorIconsLight.arrowClockwise, size: 19, color: colors.inkQuiet),
-                  title: Text('再说一次（Reroll）', style: TextStyle(color: colors.inkDeep)),
+                  title: Text(
+                    widget.hasSubsequentInSession
+                        ? '再说一次（将清除后续消息）'
+                        : '再说一次（Reroll）',
+                    style: TextStyle(color: colors.inkDeep),
+                  ),
                   onTap: () {
                     Navigator.of(ctx).pop();
                     unawaited(_handleReroll());
@@ -474,7 +486,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     unawaited(_handleRetract());
                   },
                 ),
-              if (!widget.doorState.isReadOnly)
+              if (canDelete)
                 ListTile(
                   key: Key('delete_msg_${item.id}'),
                   leading: Icon(
@@ -483,7 +495,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     color: colors.dangerInk,
                   ),
                   title: Text(
-                    '静默删除（从记录里抹掉）',
+                    widget.hasSubsequentInSession
+                        ? '删除并清除后续消息'
+                        : '静默删除（从记录里抹掉）',
                     style: TextStyle(color: colors.dangerInk),
                   ),
                   onTap: () {
@@ -1032,7 +1046,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                       style: TextStyle(fontSize: 11, color: colors.inkFaint),
                     ),
                   ),
-                if (item.isAssistant && item.versionCount > 1)
+                if (widget.isInActiveSession && item.isAssistant && item.versionCount > 1)
                   Padding(
                     padding: const EdgeInsets.only(top: 6),
                     child: Row(
@@ -1270,9 +1284,11 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     final isDesktop = MediaQuery.sizeOf(context).width >= 720;
 
     final hasText = item.content.trim().isNotEmpty;
-    final canEdit = widget.isLatestUserMessage &&
+    final canEdit = widget.isInActiveSession &&
+        widget.isLatestUserMessage &&
         (!widget.doorState.isDoorNoteMode || item.isDoorNote);
-    final canReroll = item.isAssistant &&
+    final canReroll = widget.isInActiveSession &&
+        item.isAssistant &&
         item.kind == 'chat' &&
         !widget.doorState.isDoorNoteMode &&
         !widget.doorState.isReadOnly;
@@ -1280,7 +1296,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
         !item.retracted &&
         !widget.doorState.isReadOnly &&
         widget.controller.activeTurnNotifier.value == null;
-    final canDelete = !widget.doorState.isReadOnly;
+    final canDelete = widget.isInActiveSession && !widget.doorState.isReadOnly;
     final iconColor = colors.inkQuiet;
 
     Widget buildActionIcon({
@@ -1332,7 +1348,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 buildActionIcon(
                   key: Key('reroll_msg_${item.id}'),
                   icon: PhosphorIconsLight.arrowClockwise,
-                  tooltip: '再说一次',
+                  tooltip: widget.hasSubsequentInSession ? '再说一次（将清除后续消息）' : '再说一次',
                   onPressed: () => unawaited(_handleReroll()),
                 ),
               if (canRetract)
@@ -1357,7 +1373,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                           Padding(
                             padding: const EdgeInsets.only(right: 3),
                             child: Text(
-                              '再点删除',
+                              widget.hasSubsequentInSession ? '再点删含后续' : '再点删除',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: colors.dangerInk,
