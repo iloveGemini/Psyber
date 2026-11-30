@@ -1,6 +1,6 @@
 # Psyber 前后端 API 契约（API）
 
-> **版本**：v0.8（2026-11-21，保持 Ring 1 15 REST + 1 SSE 零破坏；Ring 1.5/2 扩展端点补齐社交撤回、原地无痕重试、手动存记忆换段、主动分享卡拆阅回执、用户双人状态签、双人头像、模型发现与测试、消耗统计、观影四宫格/角色定妆小抄、透明感知账本与异步申请卡契约）
+> **版本**：v0.9（2026-11-30，补齐已落地的附件重算摘要 `/digest`、门缝纸条拆封 `/door-notes/:id/open`、测试通知 `/notifications/test`、MCP 预设与重连、模型目录同步 `/llm/catalog/sync`、全部 SSE 实时事件，以及两步式 `memory_replay` 参数范围与 `cowatch` 控量说明）
 > **原则**：极简、版本化、面向 Flutter 多端（支持本机/局域网/公网选路、断线重连与离线安全降级），严禁泄露底层内部字段。
 
 ---
@@ -46,6 +46,8 @@
 | `POST /api/v1/chat/messages/:id/version` | Ring 1.5 | 切换同一 `group_id` 的历史版本 |
 | `POST /api/v1/chat/messages/:id/retract` | Ring 1.5 | 双向社交撤回（用户撤回自己的消息，置 `status='retracted'`，Psyber仅见占位不知原文；与静默 `DELETE` 严格区分） |
 | `POST /api/v1/chat/wrap-up` | Ring 1.5 | 用户手动触发「存记忆换段」：先同步完成旧会话 `daily_wrapup` 整理再切新 `session_id`（前端显示「正在收拢这段记忆…」） |
+| `POST /api/v1/chat/messages/:id/digest` | Ring 1.5 | 手动重算或重试失败的图片/短视频附件摘要（返 `202` `{ ok, messageId, status: "pending" }`；未配置 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`） |
+| `POST /api/v1/door-notes/:id/open` | **Ring 1** | 标记对方或Psyber门缝纸条已拆阅，写入 `openedAt` 并广播 `door_note.opened` |
 | `POST /api/v1/shares/:id/open` | Ring 1.5 | 用户首次点开Psyber递出的折叠分享卡（`ShareCard`）时上报拆阅回执，写入 `share.opened` 并告知Psyber |
 | `POST /api/v1/turns/:turnId/approval` | Ring 2 | 响应同步高风险工具审批（`bash` / `browser` / 外部 MCP 120s 实时确认卡） |
 | `GET /api/v1/requests` | Ring 2 | 获取待处理与近期的异步申请卡列表（高敏健康数据、未授权本机目录访问等） |
@@ -57,14 +59,14 @@
 - **Ring 1 核心事件（8 类 + `ping`）**：
   - `message.created` — 新消息 / 门缝纸条 / 助手落盘同步
   - `door.updated` — 门状态与门牌便签变更
-  - `turn.start` — 新一轮开始（`mode: "chat" | "wake" | "memory_task"`；`wake` 模式在前 16 字符确认非 `[SILENT]` 前暂缓广播）
+  - `turn.start` — 新一轮开始（`mode: "chat" | "wake"`；`wake` 模式在前 16 字符确认非 `[SILENT]` 前暂缓广播）
   - `turn.thinking` — 流式思考增量（`wake` 模式下随 `turn.start` 一并暂缓）
   - `turn.expression` — 具身身体语言事件（`haptic` / `atmosphere` / `motion` / `stickerId`）
   - `turn.text` — 流式正文增量（`delta`）
-  - `turn.done` — 本轮结束（含 `messageId`、`recallCount`、`aborted?`）
+  - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回）、`turn.tool`（同轮手账聚合工具进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`、`activity.updated`、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 
@@ -89,15 +91,17 @@
 | `GET /api/v1/media/:hash` | **Ring 1** | 按 SHA-256 哈希拉取图片、头像与贴纸（带 `ETag` + `Cache-Control: immutable`） |
 | `GET /api/v1/settings` | **Ring 1** | 读取脱敏配置快照（模型槽位、召回与只读体检雷达 `recall`/`radar`、对外记忆 MCP `memoryMcp`、观影伴看采集 `cinema`、伴生余光感知 `perception`、部署设备与用户自定义提示词及近 5 版发送历史 `serviceDevice`/`userPrompt`/`userPromptUpdatedAt`/`userPromptHistory`、用户免打扰与唤醒护栏 `circadian`、只读的 Psyber 自主作息视图 `residentSchedule`、通知与设备概览，严禁返回明文密钥或哈希） |
 | `PATCH /api/v1/settings` | **Ring 1** | 更新模型槽位/新 BYOK `apiKey`（落 `credentials.json`）、`recall`/`radar` 召回与体检参数、`memoryMcp` 开关与权限配置、`cinema` 本地采集桥接、按需自启、防溢出静默接力与伴看主动搭话配置（`bridgeUrl`/`autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd`/`timeoutMs`/`syncPauseResume`/`relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）、`serviceDevice`/`userPrompt`（自动脱敏并失效静态前缀缓存）、用户免打扰窗与每日唤醒额度 `circadian.dailyWakeBudget` 及通知配置（Ring 1.5 补 `digest`/主备降级链/思考档位/双上下文上限/`bash`/MCP 与设备吊销；不直接篡改 Psyber 自主作息） |
-| `GET /api/v1/activities` | Ring 1.5 | 列出已加载的 `ActivityPlugin` 当前状态 + `REGISTRY.yaml` 空间概览 |
-| `GET /api/v1/stickers` / `POST /api/v1/stickers` | Ring 1.5 | 动态管理/上传互发表情贴纸包（Ring 1 读静态 `stickers/` 目录） |
-| `POST /api/v1/devices/push-token` | Ring 1.5 | 注册或更新单设备离线推送令牌（Ring 1 用全局 `desktop` + `webhook`） |
-| `GET /api/v1/llm/models` / `POST /api/v1/llm/test` | Ring 1.5 | 按已配置 Provider 自动发现可用模型（含上下文窗口、思考档位能力）并一键测试连通性 |
-| `GET /api/v1/usage/stats` | Ring 1.5 | 设置页消耗统计（今日/累计/按日/按模型 Token 消耗、估算费用与 Prompt Cache 命中率；绝不常驻主聊天面） |
+| `GET /api/v1/activities` | Ring 1.5 | 列出已加载的 `ActivityPlugin` 当前状态（支持 `?probe=0` 跳过桥接探测；`spaces` 字段当前固定返回 `[]`） |
+| `GET /api/v1/stickers` / `POST /api/v1/stickers` | Ring 1.5 | `GET` 已落地读静态 `stickers/`；`POST` 动态上传为 Ring 1.5 规划待补（后端暂未实现） |
+| `POST /api/v1/devices/push-token` | Ring 1.5 | 注册或更新单设备离线推送令牌（Ring 1.5/2 规划待补；当前使用全局 `desktop` + `webhook`/`bark`/`ntfy`） |
+| `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` / `POST /api/v1/llm/test` | Ring 1.5 | 自动发现可用模型、手动刷新远端模型目录缓存及一键连通性测试 |
+| `GET /api/v1/usage/stats` | Ring 1.5 | 设置页消耗统计（支持 `?days=N` 过滤；返回今日/累计/按日/按模型 Token 消耗、估算费用与 Prompt Cache 命中率） |
+| `POST /api/v1/notifications/test` | Ring 1.5 | 向指定通道（`webhook` / `bark` / `ntfy` / `desktop`）发送一条测试通知 |
+| `GET /api/v1/mcp/presets` / `POST /api/v1/mcp/:id/reconnect` | Ring 1.5 | 读取内置开源 MCP 生态预设清单、手动重连指定外部 MCP 服务器 |
 | `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | Ring 1.5 | 读取或更新用户侧双人状态签（手动心绪短句 + 勿扰开关，勿扰态抑制非紧急 `wake`） |
 | `POST /api/v1/avatars/:who` | Ring 1.5 | 上传用户或Psyber头像（`:who` 为 `user` 或 `resident`，SHA-256 落盘 `media/`） |
 | `POST /api/v1/perception/report` | Ring 2 | 外部设备/快捷指令上报语义感知（`sensor: "place" \| "phone" \| "desk"`，严格校验 `perception` 采集上限开关，严禁传原始 GPS 坐标，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
-| `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
+| `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（支持 `?limit=N`，列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
 | `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（`desk` / `place` / `phone` / `weather` / `mobile` / `all`；擦除权永久归用户） |
 
 ---
@@ -106,7 +110,7 @@
 
 挂载于 `/api/v1/activities/cinema/*`，完全隔离在扩展模块内：
 - `POST /api/v1/activities/cinema/start` — 开启观影会话（当 `cinema.bridgeUrl` 指向本机回环地址且 `/health` 不可达、并开启 `cinema.autoStart` 时，自动拉起本地采集命令如 `cowatch serve` 并轮询等待就绪后再执行 `/resume` 补全剧名/集数/进度；若命令行缺失或超时则安全降级纯文字伴看并附可读 `bridge.error`），激活 `activityHint: "cinema"`
-- `POST /api/v1/activities/cinema/frame` — 手动上报当前进度、可选字幕、单帧或 **2×2 四宫格分镜图**（存 `media/` 返回 hash）及可选角色定妆小抄同步
+- `POST /api/v1/activities/cinema/frame` — 手动上报当前进度、可选字幕、单帧或 **2×2 四宫格分镜图**（存 `media/` 返回 hash；注：推流采样间隔由采集端 `cowatch` 自控，服务端仅校验 `≤ 512 KB` 单图体积并原样落盘）及可选角色定妆小抄同步
 - `POST /api/v1/activities/cinema/end` — 结束观影（若采集进程由服务端本次自动拉起且 `cinema.stopOnEnd` 为 `true`，执行 `SIGTERM` 优雅关闭；否则按 `syncPauseResume` 联动 `/pause` 休眠且绝不误杀外部手动启动进程），触发活动收尾回调
 - `GET /api/v1/activities/cinema/grid` — 带 Bearer 鉴权代理本地采集源的最新 2×2 四宫格缩略图（供跨端 Flutter 顶栏预览）
 - `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口、切换 `auto` / `drama` / `variety` 内容模式
@@ -130,10 +134,10 @@
   - `DELETE /api/v1/memory-mcp/tokens/:id` — 立即吊销指定 MCP 令牌
 - **暴露工具**：
   - 只读（`read_only` / `read_write`）：`memory_context`、`memory_search`（向量/FTS5 + 1 跳双链邻居，零额外 LLM 成本）、`memory_glob`、`memory_grep`、`memory_read`（`countAccess: false`）、`memory_history`；
-  - 写入（仅 `read_write` 且令牌未降权时在 `tools/list` 暴露）：`memory_write`、`memory_edit`（受 `protectCoreFiles` 与 `MemoryTools` 沙箱保护，写后自动提交带来源标记的 Git Commit；当处于 `memory_replay` 活跃步骤内时，暂存变动并按该步历史时钟校验/索引，在 `next` 结算时统一单次 Commit，并允许对 `core/state.md` 及周反思期的 `core/open.md` 对账更新）。
+  - 写入（仅 `read_write` 且令牌未降权时在 `tools/list` 暴露）：`memory_write`、`memory_edit`（受 `protectCoreFiles` 与 `MemoryTools` 沙箱保护，写后自动提交带来源标记的 Git Commit；当处于 `memory_replay` 活跃步骤内时，暂存变动并按该步历史时钟校验/索引，在 `next` 结算时统一单次 Commit，允许更新 `core/state.md`/`core/dates.md`/`core/glossary.md` 及反思期 `core/open.md`；其中完整模式 `phase: "bedtime"` 核实/反思步禁写 `gists/`，随后的纯净 `phase: "gist"` 步仅允许写 `gists/{days,weeks,months,years}/*.md`）。
   - 历史搬家任务工具（三重门控：仅当 `enabled === true && effectiveAccessMode === "read_write" && replayToolsEnabled === true` 时在 `tools/list` 暴露，默认 `replayToolsEnabled = false`）：`memory_replay`
-    - 参数：`action: "start" | "next" | "status" | "abort"`，可选 `days`（默认 `1`，上限 `365`）、`until`（`YYYY-MM-DD`）、`all`（布尔）、`step_id`、`summary`、`max_chars`（默认 `20000`，范围 `4000..60000`）、`min_chars`（默认 `500`，范围 `0..20000`）、`rollback`（仅 `abort` 有效，默认 `false`）、`cancel_plan`（仅 `abort` 有效，默认 `true`，设 `false` 仅中止当前步保留计划）。
-    - **断点防跳步**：仅当携带匹配当前在途步骤的 `step_id` 调用 `next` 时，才在互斥锁内统一 Git 提交本步改动、同步推进 `daily_wrapup` / `bedtime` / `reflect` 游标与 `replay_state.json` 并返回下一步；若新窗口未带 `step_id` 调用 `next` 或重调 `start`，服务端原样续接未完步骤与已写清单，绝不跳过未完成对话。CLI 执行 `bun run mcp -- disable` 时会只读检查是否存在未结算搬家步骤并打印提醒。
+    - 参数：`action: "start" | "next" | "status" | "abort"`，可选 `days`（默认 `1`，上限 `365`）、`until`（`YYYY-MM-DD`）、`all`（布尔）、`step_id`、`summary`、`max_chars`（默认 `20000`，范围 `4000..100000`）、`min_chars`（默认 `5000`，范围 `0..40000`）、`mode`（`"full" | "lite" | "auto"`，默认 `"full"`）、`compact_rules`（布尔，默认 `false`）、`daily_reflect`（布尔，缺省按决策模型门控自动判定）、`output_to_file`（布尔，默认 `false`）、`rollback`（仅 `abort` 有效，默认 `false`）、`cancel_plan`（仅 `abort` 有效，默认 `true`，设 `false` 仅中止当前步保留计划）。
+    - **断点防跳步**：仅当携带匹配当前在途步骤的 `step_id` 调用 `next` 时，才在互斥锁内统一 Git 提交本步改动、同步推进 `daily_wrapup` / `bedtime` / `reflect` 游标与 `replay_state.json` 并返回下一步；完整模式按 `wrapup` → 按需 `bedtime`（反思与看板核实） → 独立纯净 `gist`（写 `gists/`） → 周日 `reflect_weekly` 推进；若新窗口未带 `step_id` 调用 `next` 或重调 `start`，服务端原样续接未完步骤与已写清单，绝不跳过未完成对话。CLI 执行 `bun run mcp -- disable` 时会只读检查是否存在未结算搬家步骤并打印提醒。
     - **截断豁免与隐私边界**：`memory_replay` 返回的任务包完全豁免全局 `maxOutputChars` 截断，确保已纳入批次的原始对话完整送达；仅在 `replayToolsEnabled` 开启时按游标分批受控下发非删除/非撤回原文的历史 `chat`/`wake`/`door_note` 对话，严禁暴露 `private/` 上锁抽屉、`deleted` 消息或用户 `retracted` 原文。
 
 ---

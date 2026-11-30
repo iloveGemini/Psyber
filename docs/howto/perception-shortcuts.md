@@ -105,7 +105,7 @@ curl -X POST http://127.0.0.1:3721/api/v1/perception/report \
   -H "Content-Type: application/json" \
   -d '{"sensor":"place","value":"home"}'
 
-# 2. 查看透明感知账本（此刻 Psyber 看得到什么 + 最近状态变化）
+# 2. 查看透明感知账本（此刻 Psyber 看得到什么 + 最近状态变化，支持 ?limit=N）
 curl -H "Authorization: Bearer <你的Token>" \
   http://127.0.0.1:3721/api/v1/perception/ledger
 

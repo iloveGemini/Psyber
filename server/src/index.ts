@@ -1053,7 +1053,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onToolProgress: (info) => sse.emit("turn.tool", { ...info }),
         onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
         onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
-        onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: ev }),
+        onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
         onDoorUpdated: (state, note) => {
           sse.emit("door.updated", { state, note, updatedAt: clock.now() });
@@ -1064,7 +1064,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           });
         },
         onDoorNotePersisted: (ev) => {
-          sse.emit("message.created", { message: ev });
+          sse.emit("message.created", { message: toTimelineItem(ev, events) });
         },
         onDoorNotesRead: (upToId) => {
           sse.emit("door_notes.read", { upToId });
@@ -1087,7 +1087,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       if (wakeOpts.countTowardsUnanswered) {
         consecutiveUnansweredWakes += 1;
       }
-      sse.emit("message.created", { message: wakeRes.message });
+      sse.emit("message.created", { message: toTimelineItem(wakeRes.message, events) });
       const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
       await notifications.notify(
         {

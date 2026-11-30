@@ -1,7 +1,7 @@
 # Spec 03 · 主体性边界、具身表达、离线通知、`ActivityPlugin`（观影）与外部 MCP 规程
 
-> **版本**：v0.5（2026-11-21，同步 CAPABILITIES v1.4 / ARCHITECTURE v0.8：补齐 `closed` 态一次性紧急通道、用户双人状态签与勿扰抑制、`ShareCard` 主动折叠分享与拆阅回执、观影 2×2 四宫格/角色定妆小抄/分屏网页伴看、MCP 生态预设，以及 Ring 2 废纸篓守卫、三层轻重伴生感知与透明账本、音乐两态/白噪胶囊与 RP 同窗舞台蓝图）
-> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.8 · [`MEMORY.md`](../MEMORY.md) v0.8 · [`API.md`](../API.md) v0.8 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.2 · [`02-memory-execution.md`](02-memory-execution.md) v0.8
+> **版本**：v0.6（2026-11-30，同步最新实现：更新 `notifications` 扁平配置与 macOS 客户端原生通知、`core/db.ts` 内联迁移、`circadian.ts` 夜间宽容期与 `dailyWakeBudget`、明确 `/cinema/frame` 由 `cowatch` 自控采样间隔与 `cinema.bookmark` 规划状态、标注已落地的 `bash` 与余光感知）
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9
 > **负责模块**：`server/src/expression/`、`server/src/notifications/`、`server/src/mood/`、`server/src/extensions/`
 
 ---
@@ -106,13 +106,13 @@
 
 ### 3.1 `NotificationProvider` 路由、通道与反骚扰退避（`server/src/notifications/`）
 
-所有通知发送经由 `NotificationHub` 统一调度，对 `config.json` `notifications.channels` 中已启用的全局通道及 `credentials.json` `pushTokens[deviceId]` 中各配对设备注册的推送目标执行 `Promise.allSettled` 并发扇出（单通道硬超时 `5000ms`，任意通道失败只打告警日志，绝不阻塞主对话或心跳；设备吊销时同步清除对应 `pushTokens[deviceId]`）。
+所有通知发送经由 `NotificationHub` 统一调度，对 `config.json` `notifications` 下已启用的全局通道（`desktop`、`webhook`、`bark`、`ntfy`）执行 `Promise.allSettled` 并发扇出（单通道硬超时 `5000ms`，任意通道失败只打告警日志，绝不阻塞主对话或心跳；注：单设备 `pushTokens` 与 `POST /api/v1/devices/push-token` 为后续 Ring 1.5/2 预留）。
 
-#### 离线通知通道（Ring 1 先落 `desktop` + `webhook`；`bark`/`ntfy` 独立适配于 Ring 1.5 补齐）
+#### 离线通知通道（`desktop` + `webhook` + `bark` + `ntfy` 均已落地）
 
-| 通道标识 | 适用场景 | 核心配置（位于 `config.json` `notifications.channels`；密钥放 `credentials.json`） |
+| 通道标识 | 适用场景 | 核心配置（位于 `config.json` `notifications` 扁平对象；密钥放 `credentials.json`） |
 | :--- | :--- | :--- |
-| `desktop` | 本机常驻桌面端（macOS / Linux / Windows） | `enabled: boolean`（macOS 调用 `osascript`，Linux 调用 `notify-send`，无图形会话环境静默跳过） |
+| `desktop` | 本机常驻桌面端（macOS / Linux） | `enabled: boolean`（Linux 调用 `notify-send`；macOS 已迁至 Flutter 客户端 `local_notifier.dart` 走原生 `UNUserNotificationCenter`，服务端 `defaultDesktopNotify` 在 macOS 自动跳过不调用 `osascript`） |
 | `webhook` | 通用自动化 / 自建桥接 | `url`, `credentialKey?`（引用 `credentials.json` 中的 Bearer Token）, `headers?`；POST JSON `{ kind, title, body, turnId?, timestamp }` |
 | `bark` | iOS 轻量离线推送 | `serverUrl`（默认 `https://api.day.app`）, `deviceKeyRef`（存 `credentials.json`）, `group?`（默认 `"Psyber"`） |
 | `ntfy` | 跨端开源自建/托管推送 | `serverUrl`, `topic`, `credentialKey?`（可选鉴权 Token 引用） |
@@ -135,17 +135,19 @@
 | `proactiveEnabled` | 布尔 | `true` | 是否允许定时心跳触发主动 `wake`；关掉后仅保留睡前整理与正常聊天 |
 | `proactiveMinGapMin` | 分钟 | `240` | 距上次用户互动至少间隔多久才考虑主动 `wake`；调小会更频繁惦记找人，调大更克制 |
 | `proactiveCooldownMin` | 分钟 | `180` | 两次主动 `wake` 之间的最小冷却时间；调大减少模型额度消耗与打扰感 |
+| `bedtimeIdleMin` | 分钟 | `30` | 进入睡眠窗后至少静默多久才触发 `bedtime` 睡前整理，避免用户正聊到兴头上被打断 |
+| `bedtimeForceAfterSleepEndMin` | 分钟 | `240` | 醒来后白天补跑昨夜遗漏整理的兜底截止宽容时长 |
+| `dailyWakeBudget` | 次/日 | `5` | 每日主动唤醒总次数硬护栏（`0..48`），防高频唤醒刷屏或消耗过多额度 |
 
-#### `onHeartbeat(now)` 确定性判定顺序
-1. `door.state === "departed"` → 直接返回 `{ action: "idle" }`；
-2. `door.state === "cooling_off"` 且 `coolingOffStartedAt !== null` 且 `now - coolingOffStartedAt >= 72h` → 触发冷静期超时自然回落 `closed`（清空 `coolingOffStartedAt` 并保留原便签）；
-3. 当前时刻落入 `[sleepStart, sleepEnd)` 且 `task_cursors['bedtime'].meta_json.last_gist_date !== localDate(now)`（支持跨午夜窗口按“所属夜晚日期”判定，避免 00:05 重复跑两次 `bedtime`）→ 返回 `{ action: "sleep_tidy" }`；
-4. 当前时刻仍在睡眠静默窗内 → 返回 `{ action: "idle" }`；
-5. 若 `proactiveEnabled === true`、当前无活跃 `ActivityPlugin`、`consecutiveUnansweredWakes < 2`、距上次 `wake` ≥ `proactiveCooldownMin`，且满足以下任一动因：
+#### `onHeartbeat(now)` 确定性判定顺序（`circadian.ts`）
+1. **Ring 2 预留**：`departed` / `cooling_off` 72h 自然回落将在 Ring 2 启用（当前 `DoorState` 仅 `open | quiet | closed`）；
+2. 若命中睡眠窗或夜间遗漏整理补跑窗口（且距最后对话 ≥ `bedtimeIdleMin`、未达 `bedtimeForceAfterSleepEndMin` 截断线）且 `last_gist_date` 未结算 → 返回 `{ action: "sleep_tidy" }`；
+3. 当前时刻仍在睡眠静默窗内 → 返回 `{ action: "idle" }`；
+4. 若 `proactiveEnabled === true`、当前无活跃 `ActivityPlugin`、未命中用户勿扰 `userUndisturbed` / 自主 `schedule.dnd`、`wakeBudgetRemaining > 0`、`consecutiveUnansweredWakes < 2`、距上次 `wake` ≥ `proactiveCooldownMin`，且满足以下任一动因：
    - 存在未读 `door_note`（`id > door_notes_read`）且距最早未读纸条已过 `≥ 30` 分钟（让Psyber在关门独处时有机会自主醒来看看纸条）；
    - 或 `door.state === "open"` 且距上次任意 `chat`/`wake` 互动已过 `≥ proactiveMinGapMin`；
    → 返回 `{ action: "proactive", reason }`（`reason` 为客观事实句，如 `"距上次对话已过 4 小时"` 或 `"门缝有 1 条未读纸条"`，绝不代写心理判断）；
-6. 其余情况返回 `{ action: "idle" }`。
+5. 其余情况返回 `{ action: "idle" }`（自主作息 `schedule.ts` 闹钟/每日定点/触发器命中逻辑在 `index.ts` 与 `schedule.ts` 并行判定）。
 
 #### `renderContext(now)` 输出约束
 - 仅返回客观作息状态短语（`清醒` / `临近睡前` / `夜间静默窗`）供 `<runtime circadian="..." />` 注入；严禁输出情绪分数或虚构心情（NG-4）。
@@ -154,9 +156,9 @@
 
 ## 4. `ActivityPlugin` 生命周期与首个观影扩展（`cinema` · Ring 1.5）（`server/src/extensions/`）
 
-### 4.1 SQLite 新增表迁移（`server/src/core/migrations/002_activities_stickers.sql`）
+### 4.1 SQLite 新增表迁移（内联于 `server/src/core/db.ts`）
 
-本迁移承接 [`02-memory-execution.md`](02-memory-execution.md) §8.3 的 `media_assets.activity_session_id` 外键约定与贴纸元数据：
+`stickers` 在 `MIGRATION_001_INIT` 建表，`activity_sessions` 在 `MIGRATION_003_ACTIVITIES` 建表，配合 `media_assets.activity_session_id` 外键约定与贴纸元数据：
 
 ```sql
 -- 1. 活动会话生命周期表（供 ActivityPlugin、daily_wrapup 前沿门禁与 media/ 24h 淘汰任务共用）
@@ -202,19 +204,19 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
   - 先探测 `/health`；若已可达则直接复用外部运行中的采集源（不重复拉起）；
   - 若不可达、且 `cinema.autoStart === true`、`bridgeUrl` 为本机回环地址（`127.0.0.1` / `localhost` / `::1`）且 `cinema.command` 非空，则由服务端通过 `Bun.spawn` 按需拉起采集子进程（自动按 `bridgeUrl` 注入默认 `COWATCH_HOST`/`COWATCH_PORT`，支持 `cwd` 与 `~/` 展开），短轮询 `/health` 直至就绪（上限 `cinema.startTimeoutMs`，默认 `8000ms`）；若命令缺失、早退或超时则安全降级并以 `bridge.reachable = false` 附可读 `bridge.error` 继续开启纯对话观影；
   - 采集就绪后按 `cinema.syncPauseResume` 最佳努力唤醒 `/resume` 并探测 `/health` 自动补全剧名/集数/进度；若 `topicHint` 未传，由服务端对 `title` + `season` 做确定性 slug 归一化（保留小写字母/数字/中文短词并用 `-` 连接，最大 48 字符）；写入 `events (role='system', kind='activity_event', activity='cinema')` 与 `activity_sessions (status='active')`，广播 SSE `activity.updated`；
-- **`POST /api/v1/activities/cinema/frame`**：接收 `{ sessionId?, positionSec, playbackState: "playing" | "paused", frameBase64?, frameMode?: "single" | "grid_2x2", mediaHash?, subtitle?, characters?: Array<{ name: string; aliases?: string; outfit?: string; relation?: string }> }`（`sessionId` 可选，缺省自动命中当前唯一活跃 `cinema` 会话；支持单帧或 **2×2 四宫格分镜图**以单张图片 Token 承载连续动作，并同步维护防脸盲角色定妆小抄）。更新 `last_heartbeat_at = Clock.now()` 与 `metadata`（若原为 `stale`，自动恢复为 `active`），按下方控量规则决定是否落盘新帧，并广播 `activity.updated`；
-- **`POST /api/v1/activities/cinema/end`**：接收 `{ sessionId?, reason?: "user_ended" | "finished" }`（`sessionId` 可选，缺省命中当前活跃 `cinema` 会话）。若该采集进程为 Psyber 本次自动拉起且 `cinema.stopOnEnd === true`（默认），优先执行 `SIGTERM`（超时 `SIGKILL`）优雅关闭释放端口与权限占用；若 `stopOnEnd === false` 或采集源为外部预先启动，则在启用 `cinema.syncPauseResume` 时最佳努力通知 `/pause` 休眠（绝不误杀外部手动启动的进程）。随后将 `status` 置为 `ended`、写入 `ended_at` 与 `end_event_id`、写结束 `activity_event`、广播 `activity.updated` 并触发 `onActivityEnded`；主服务停机时亦统一清理全部由 Psyber 拉起的采集子进程。
+- **`POST /api/v1/activities/cinema/frame`**：接收 `{ sessionId?, positionSec, playbackState: "playing" | "paused", frameBase64?, mediaHash?, subtitle?, characters?: Array<{ name: string; aliases?: string; outfit?: string; relation?: string }> }`（`sessionId` 可选，缺省自动命中当前唯一活跃 `cinema` 会话；支持外部推入单帧或 **2×2 四宫格分镜图**，并同步维护防脸盲角色定妆小抄）。更新 `last_heartbeat_at = Clock.now()` 与 `metadata`（若原为 `stale`，自动恢复为 `active`），并广播 `activity.updated`；
+- **`POST /api/v1/activities/cinema/end`**：接收 `{ sessionId?, reason?: "user_ended" | "finished" | "timeout" }`（`sessionId` 可选，缺省命中当前活跃 `cinema` 会话）。若该采集进程为 Psyber 本次自动拉起且 `cinema.stopOnEnd === true`（默认），优先执行 `SIGTERM`（超时 `SIGKILL`）优雅关闭释放端口与权限占用；若 `stopOnEnd === false` 或采集源为外部预先启动，则在启用 `cinema.syncPauseResume` 时最佳努力通知 `/pause` 休眠（绝不误杀外部手动启动的进程）。随后将 `status` 置为 `ended`、写入 `ended_at` 与 `end_event_id`、写结束 `activity_event`、广播 `activity.updated`（`onActivityEnded` 回调预留用于后续 `activity:cinema` 专题整理）；主服务停机时亦统一清理全部由 Psyber 拉起的采集子进程。
 - **本地 HTTP `/pull` 零延迟前置桥接、防溢出接力缓冲与可选主动搭话**：
   - 观影活跃期间，用户每次发送消息时 `DirectEngine` 自动请求 `<bridgeUrl>/pull?clear=1`（超时默认 `2500ms`，异常自动降级不阻塞聊天），将 `<video_cowatch_context>` 图文时间轴注入 Dynamic Tail，并经 `<bridgeUrl>/api/grid.jpg` 拉取最新 2×2 四宫格作为**仅当轮可见的临时多模态图片块**（绝不落盘 base64 进 `events`，下一轮自动回收保护 Prompt Cache），同时自动同步剧名切换与进度到 `activity_sessions`；
   - **第 1 层 · 防溢出静默接力（默认开启 `cinema.relayEnabled=true`）**：观影活跃期间，后端定时轻探 `<bridgeUrl>/health`（间隔 `cinema.relayPollIntervalSec`，默认 `20s`）；当非暂停态且 `subtitles_buffered >= cinema.relayThreshold`（默认 `75`，提前于 `cowatch` 的 `maxlen=100` 队列上限）时，静默调用 `/pull?clear=1` 仅收割清洗后的文本时间轴存入当前会话接力缓冲（不落盘旧大图，不刷新 `last_heartbeat_at` 以防破坏防误结束巡检；切剧或结束伴看自动清空）。若累计字符超过 `cinema.relayMaxChars`（默认 `3600`），配齐 `digest` 槽位时后台自动将较早分段压缩为客观前情提要，未配时按预算滚动保留最新段；用户下次发言时与最新台词及四宫格一并注入 `<cowatch_relay>` 后清空；
   - **第 2 层 · 伴看主动搭话（可选开关 `cinema.proactiveCommentEnabled=false`）**：开启后，仅在后台刚收割到新剧情段落、且满足全部护栏（门为 `open`、非勿扰/睡眠窗/自设 `dnd`、距上次用户发言及上次伴看主动搭话均 ≥ `cinema.proactiveCooldownMin` 默认 `5` 分钟、且连续未回伴看主动搭话 `< 1`）时，触发一次带 `[SILENT]` 协议的 `wake` 轮并附带接力文本与当轮最新四宫格图；仅当真正开口落盘（非 `[SILENT]`）后才按水位线确认已消费对应接力段，若选择沉默或调用失败则完整保留接力缓冲不丢剧情；
   - 配套只读/控制路由：`GET /api/v1/activities/cinema/grid`（带鉴权代理四宫格缩略图供跨端 Flutter 预览）、`GET /api/v1/activities/cinema/windows`、`POST /api/v1/activities/cinema/window`、`POST /api/v1/activities/cinema/mode`。
 
-#### 抽帧控量与上下文预算护栏（防磁盘与视觉 Token 爆炸）
-- **最小落盘间隔**：`MIN_FRAME_INTERVAL_SEC = 15`（可配置）。距上一张已落盘帧不足 15 秒，或 `playbackState === "paused"` 且 `positionSec` 未变化超过 3 秒时，**仅更新进度元数据，不重复落盘图片**；
+#### 抽帧控量与上下文预算护栏（由 `cowatch` 自控采样，服务端控体积与注入）
+- **采样节流由 `cowatch` 自控**：抽帧频率、静音/暂停去重与环形帧缓存均由本地采集端 `cowatch` 自主控制，服务端 `/pull` 按需拉取最新 2×2 四宫格而不缓存旧大图；若外部调用手动推流端点 `POST /api/v1/activities/cinema/frame`，服务端不再做额外 15 秒时间节流；
 - **体积与格式约束**：客户端上报前缩放至长边 `≤ 1024px`（JPEG/WebP）；服务端校验单帧解码后 `≤ 512 KB`（超限返回 `413 PAYLOAD_TOO_LARGE`），按 SHA-256 去重存入 `media/`（`origin = 'cinema_frame'`, `activity_session_id = session.id`, `pinned = 0`）；
-- **单帧 / 四宫格注入红线**：主对话 Dynamic Tail 的 `<active_activity>` 仅展示当前片名、集数、播放进度、已登记的角色定妆小抄、可选近期字幕（`≤ 300` 字）以及**最新 1 张有效抽帧或 2×2 四宫格分镜图**（仅当该帧距当前对话不超过 `90` 秒且 `vision` 槽位可用时附带多模态图像块；不可用时退化为纯文字进度与字幕描述），严禁把整场历史抽帧堆进历史消息；
-- **24h 淘汰衔接**：观影结束满 24 小时后，由 `Spec 02` §8.3 睡前清理任务按 `activity_sessions.ended_at` 自动淘汰冗余临时帧（每场等距保留 3 张代表帧 + 全部 `pinned = 1` 帧）。
+- **单帧 / 四宫格注入红线**：主对话 Dynamic Tail 的 `<active_activity>` 仅展示当前片名、集数、播放进度、已登记的角色定妆小抄、近期台词与**当轮最新 2×2 四宫格分镜图**（仅当轮以临时多模态图像块送入模型，跨轮绝不落盘 base64，采集离线时自动降级为纯文字进度与台词描述）；
+- **24h 淘汰衔接（待补）**：`cinema.bookmark` 工具与结束满 24 小时的冗余 `cinema_frame` 定时淘汰任务当前尚未实现，留待 Ring 1.5 专题整理闭环时一并补齐。
 
 #### 防误结束机制（Anti-Premature-End）
 - 客户端切后台、断网重连或暂停倒水**绝不自动结束观影**；
@@ -268,10 +270,10 @@ export interface McpServerConfig {
 
 ---
 
-## 6. Ring 2 扩展规程蓝图（安全守卫、三层轻重感知、音乐与 RP 舞台）
+## 6. 独立扩展规程与 Ring 2 蓝图（`bash`、三层轻重感知、音乐与 RP 舞台）
 
-### 6.1 `bash` 废纸篓可逆守卫（用机制替代审批疲劳）
-- **核心原则「拦 `rm` 不拦删除」**：对常规允许目录内的文件整理/删除，引导重定向至系统废纸篓（100% 可逆，免频繁审批打断）；仅当命令命中不可逆删除（`rm` / `mkfs` / `dd`）、绕路偷截屏（`screencapture`）或试图读取 RP 幕后区/未授权敏感目录时硬拦截或升级为审批/异步申请。
+### 6.1 `bash` 废纸篓可逆守卫（已落地，用机制替代审批疲劳）
+- **核心原则「拦 `rm` 不拦删除」**：在默认工作区 `desk/` 内免审读写，日常删除重定向至系统废纸篓（100% 可逆，免频繁审批打断）；仅当命令命中不可逆删除（`rm` / `mkfs` / `dd`）、绕路偷截屏（`screencapture`）或试图读取 `memory/`/`private/`/`credentials.json` 等受保护路径时硬拦截或升级为 `confirm` 审批。
 
 ### 6.2 三层轻重伴生感知、自主条件触发器与透明感知账本（对应 C5.1, C5.2）
 1. **双层主权与零管家预设**：
@@ -304,6 +306,6 @@ export interface McpServerConfig {
 
 ### Ring 1.5 / Ring 2 扩展验收
 - [ ] （Ring 1.5）`private/` 上锁抽屉 `GET /drawer` 绝不解封正文、`POST /drawer/:id/open` 严格先写 `privacy.peeked` 再返回明文；Bark / ntfy 独立通道与单设备推送令牌扇出；
-- [ ] （Ring 1.5）`activity_sessions` 建表、单活跃活动互斥、`cinema` 15s 抽帧节流 + 512KB 上限 + 单帧注入 + 30m `stale`/4h 软结束防误结束、`cinema.bookmark` 钉帧免淘汰与 24h 清理衔接；
+- [ ] （Ring 1.5）`activity_sessions` 建表、单活跃活动互斥、`cinema`（`cowatch` 自控采样与 512KB 上限 + 当轮临时四宫格注入 + 30m `stale`/4h 软结束防误结束）；`cinema.bookmark` 与 24h 清理衔接待补；
 - [ ] （Ring 1.5）外部 MCP 桥接全部归入 Tier 3 `mcp.<serverId>.<toolName>`、凭证分离、单服宕机零阻塞主服务、8000 字截断与热重载子进程清理；
 - [ ] （Ring 2）冷静期 24–72h 时间锁与超时自然退回 `closed`、`DEPARTED.md` 原子写出诚实声明并转为只读 `410 GONE`。

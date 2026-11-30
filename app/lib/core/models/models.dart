@@ -221,12 +221,14 @@ class HealthInfo {
     required this.version,
     required this.instanceId,
     required this.serverTimeMs,
+    this.memoryMcpEnabled = false,
   });
 
   final bool ok;
   final String version;
   final String instanceId;
   final int serverTimeMs;
+  final bool memoryMcpEnabled;
 
   factory HealthInfo.fromJson(Map<String, dynamic> json) {
     return HealthInfo(
@@ -234,6 +236,7 @@ class HealthInfo {
       version: json['version'] as String? ?? '0.0.0',
       instanceId: json['instanceId'] as String? ?? '',
       serverTimeMs: (json['serverTimeMs'] as num?)?.toInt() ?? 0,
+      memoryMcpEnabled: json['memoryMcpEnabled'] == true,
     );
   }
 }

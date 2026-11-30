@@ -1,15 +1,15 @@
 # Psyber 记忆系统契约（MEMORY）
 
-> **版本**：v0.9（2026-11-22，记忆目录重构：`core/` 常驻成果含 `boundaries.md` 与 `state.md`、`episodes/YYYY/MM/DD/` 分形情景树合并 `daily/` 与 `gist/` 并移除固定 `week`、`threads/` 替代 `activities/`、新增 `lessons/` 按场景触发经验、全库 Markdown 路径链接去重；明确用户自定义系统提示词注入槽归属配置层）
+> **版本**：v1.0（2026-11-30，四层时间梗概 `gists/{days,weeks,months,years}/*.md` 恢复并独立为纯净写作轮 `gist_pass`；新增 `favorite/`、`lessons/`、`sensitive/` 最多 2 层自定义子目录、`lessons/REGISTRY.yaml`、`write_episodes` 批量写卡与 `userPrompt` 配置层注入）
 > **核心理念**：记忆不是通用客观知识库，而是**为人与 AI 的真实互动服务的活代码库**；`memory/` 中的一切皆由 AI 自己记录、双方相处演化而来。
 
 ## 1. 双层真相切分与配置层隔离
 
 | 层级 | 载体 | 存储内容 | 修改方式 |
 | :--- | :--- | :--- | :--- |
-| **原始账本 + 派生索引** | SQLite (`psyber.sqlite`) | `events`（只追加对话、具身表达与系统事件）、`card_index`（卡片元信息缓存）、`card_embeddings`（分模型向量缓存）、`card_fts`（FTS5 全文）、`card_links`（`[[短标题]]` 与相对路径双向链接缓存）、`recall_traces`、`recall_feedback`、`task_cursors` | 系统程序确定性维护；除 `events` 与 `recall_feedback` 外，其余索引表随时可删可全量重建 |
-| **记忆卡片唯一真相** | 磁盘 Markdown (`memory/`) | 常驻成果（`core/`）、情景切片（`episodes/`）、四层时间梗概（`gists/`）、深度反思（`reflections/`）、跨天内容线（`threads/`）、有条件经验（`lessons/`）、实体档案（`entities/`）、逐字原话收藏（`favorite/`）、高敏私密记忆隔离区（`sensitive/`） | **仅由主 AI 通过原生 5 文件工具直接读写**，每次整理任务结束及主对话当轮即时写卡自动 `git commit` 留痕 |
-| **用户自定义系统提示词（规划）** | 配置文件 (`config.json`) | 用户显式设定的硬规则或系统偏好注入槽（独立于 `memory/`） | 由用户在设置中维护，不混入 AI 自主书写的 `memory/` 记忆库 |
+| **原始账本 + 派生索引** | SQLite (`psyber.sqlite`) | `events`（只追加对话、具身表达与系统事件）、`event_fts`（历史原文回查全文索引）、`media_assets`、`stickers`、`activity_sessions`、`perception_events`、`card_index`（卡片元信息缓存）、`card_embeddings`（分模型向量缓存）、`card_fts`（FTS5 全文）、`card_links`（`[[短标题]]` 与相对路径双向链接缓存）、`recall_traces`、`recall_feedback`、`task_cursors` | 系统程序确定性维护；除 `events`、`recall_feedback`、`media_assets` 与 `perception_events` 账本外，其余索引表随时可删可全量重建 |
+| **记忆卡片唯一真相** | 磁盘 Markdown (`memory/`) | 常驻成果（`core/`）、情景切片（`episodes/`）、四层时间梗概（`gists/`）、深度反思（`reflections/`）、跨天内容线（`threads/`）、有条件经验（`lessons/`）、实体档案（`entities/`）、逐字原话收藏（`favorite/`）、高敏私密记忆隔离区（`sensitive/`） | 由主 AI 通过原生 5 文件工具直接读写（冷写整理轮含批量写卡辅助工具 `write_episodes`，出差互斥模式下可经外部 `memory_mcp` 受控读写），每次整理任务结束及主对话当轮即时写卡自动 `git commit` 留痕 |
+| **用户自定义系统提示词** | 配置文件 (`config.json`) | 用户显式设定的偏好与约定注入槽（`userPrompt`，独立于 `memory/`，含版本与日期标注及近 5 版发送历史） | 由用户在设置中维护，不混入 AI 自主书写的 `memory/` 记忆库 |
 
 - **零双写漂移**：系统绝不在 SQLite 维护另一份需要强双向同步的记忆正文；只要 `memory/` 下文件被 `write`/`edit`（或用户在磁盘外部修改），按文件 `mtime/hash` 增量刷新 `card_index`、`card_fts` 与 `card_embeddings`。
 - **多模态与大产物分离**：观影抽帧、互发表情、轻量生图/生视频的二进制资产全部落盘在 `<dataDir>/media/`（SHA-256 寻址）并记在 `events.metadata` 中；Markdown 记忆卡片仅写第一人称文字感受与 `[照片](media/<hash>)` 引用。
@@ -61,7 +61,7 @@ memory/
 
 ### 2.2 存一份、用链接串起来 & 过程与成果分离
 
-- **统一链接格式**：跨文件引用统一使用相对 `memory/` 根目录的标准 Markdown 链接（如 `[希腊神话故事集](threads/bedtime-stories/greek-myths.md)`、`[原话](favorite/2026-10-13-memory-belongs-to-you.md)`、`[Psyche](entities/projects/psyche.md)`、`[照片](media/<hash>)`），AI 看到即可直接 `read(path)` 展开。
+- **统一链接格式**：站内跨卡片引用统一使用双链短标题 `[[短标题]]`（兼容相对 `memory/` 根目录的标准 Markdown 链接如 `[希腊神话故事集](threads/bedtime-stories/greek-myths.md)`）；媒体附件固定使用相对路径引用（如 `[照片](media/<hash>)`），AI 看到 `[[短标题]]` 或相对路径即可直接 `read(path)` 展开。
 - **情景切片瘦身（`ep-*.md`）**：已收进 `threads/`、`favorite/`、`entities/` 的长内容在 `ep-` 中只留一句钩子与链接；无专卡的一次性生活片段与当下感受留在 `ep-` 写具体。
 - **反思闭环（`reflections/`）**：`reflections/{days,weeks,months,years}/*.md` 专门承载心路历程、参考依据与分流去向台账，其最终成果按作用范围以干净自然语言分流到三处（`core/` 正文不堆砌溯源链接）：
   1. **想明白了、全局适用** → 极简结论写入 `core/`（`self.md` / `user.md` / `boundaries.md` / `mirror.md`）；
@@ -119,7 +119,7 @@ source: live                      # live | import
 1. **高频整理（`daily_wrapup` / `bedtime`，聚焦事实与情景归档）**：
    - **换段结晶（`daily_wrapup`）**：按窗口预算分批排空未整理对话，只整理事实与归档：`episodes/YYYY/MM/DD/ep-*.md`、`threads/`、`entities/`、`favorite/`、`sensitive/`、`core/state.md`；本轮不写 `gists/`，也不做深度反思。
    - **每日睡前整理（`bedtime`）**：先排空剩余未整理对话并按需完成反思/雷达核实与看板对账，再进入独立纯净时间梗概轮写 `gists/days/YYYY-MM-DD.md`；系统报告当前时间梗概水位（8,000 字上限 / 80% 软提醒），由 AI 自主决定是否向上滚动至 `gists/weeks/`、`gists/months/` 或 `gists/years/` 并更新 `covered_until`。
-   - **前置只读体检雷达（`memory/radar.ts`，严守 NG-2 绝不代写）**：在 `bedtime` Step 2 之前与 `reflect_weekly` 启动之前，若 `radar.enabled` 且配置了 `llm.slots.decision`，系统以严格只读方式执行两路低成本扫描：① 把近期新卡摘要对照 `core/state.md` / `core/open.md` 活跃条目，并行判定 `board_obsolete` / `board_contradiction`；② 为新卡通过 `card_embeddings`（降级 FTS5）挑出相似历史旧卡，每对一次并行问 5 个结构化问题（`redundant`、`contradiction`、`obsolete`、`link`、`representation`，其中已有 `card_links` 双向连边自动跳过 `link`，并对历史 `ep-*.md` 屏蔽 `obsolete`/`merge` 护栏）。高置信度线索渲染为客观的 `<memory_radar>` 清单递给 Psyber 自主核实与处置（`bedtime` 含 `link` 补链提示，`reflect_weekly` 聚焦 `promote` / `contradiction` / `redundant` / `obsolete`）；高置信 `contradiction` / `promote` 线索同步作为参考上下文送入日/周反思门控综合判断。超时、异常或未配置时静默跳过，绝不阻塞整理或反思。
+   - **前置只读体检雷达（`memory/radar.ts`，严守 NG-2 绝不代写）**：在 `bedtime` Step 2 之前（当存在新增/改动卡片且配置了 `llm.slots.decision` 时）与 `reflect_weekly` 启动之前，若 `radar.enabled` 开启，系统以严格只读方式执行两路低成本扫描（其中 `reflect_weekly` 即使未配 `decision` 槽位也会纯本地执行 `threads/` 与阶段性 `lessons/` 久未活跃扫描）：① 把近期新卡摘要对照 `core/state.md` / `core/open.md` 活跃条目，并行判定 `board_obsolete` / `board_contradiction`；② 为新卡通过 `card_embeddings`（降级 FTS5）挑出相似历史旧卡，每对一次并行问 5 个结构化问题（`redundant`、`contradiction`、`obsolete`、`link`、`representation`，其中已有 `card_links` 双向连边自动跳过 `link`，并对历史 `ep-*.md` 屏蔽 `obsolete`/`merge` 护栏）。高置信度线索渲染为客观的 `<memory_radar>` 清单递给 Psyber 自主核实与处置（`bedtime` 含 `link` 补链提示，`reflect_weekly` 聚焦 `promote` / `contradiction` / `redundant` / `obsolete`）；高置信 `contradiction` / `promote` 线索同步作为参考上下文送入日/周反思门控综合判断。超时、异常或未配置时静默跳过，绝不阻塞整理或反思。
 2. **独立深度反思（`reflect`，`bedtime` 后按 Git + Decision 门控按需触发）**：
    - **每日门控（`reflect_daily`）**：`bedtime` 完成后，对比 `memory/` 自上次日反思 commit 到 `HEAD` 的 Git 变更（忽略 `gists/`、`reflections/`、`core/state.md`）。无实质变更则 0 Token 跳过；有实质变更时交由决策槽位（`llm.slots.decision`，原生支持 Google `gemini-decision-1` 的 `POST /v1beta/decisions`，未配时自动降级至 `digest` / `memory_task` / `chat`）判断是否值得启动反思。
    - **周日门控（`reflect_weekly`）**：仅周日 `bedtime` 后额外对比自上周反思 commit 至今的 Git 变更（连同本周已写过的日反思 `reflections/days/*.md` 摘要一起送入决策模型），若新增内容已被日反思充分吸收且无跨天新规律则直接跳过。

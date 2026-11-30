@@ -1,6 +1,6 @@
 ---
 version: 3
-name: recall-gate
+name: recall-gate.md
 slot: decision
 description: 每轮主对话召回门控、候选卡片精排及 1 跳双链扩展早停的系统分类器指令（含 true/false 双边判据，不送入 Psyber 人格上下文）
 ---

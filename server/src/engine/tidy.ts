@@ -196,21 +196,24 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
   ].join("\n"),
 };
 
-const BEDTIME_HOUSEKEEPING_STAGE_RULES = [
+export const BEDTIME_HOUSEKEEPING_STAGE_RULES = [
   "# 睡前反思、体检核实与看板对账规则",
   "- **时间梗概由随后的独立纯净梗概轮负责**：本步**不要**写或改 `gists/` 下的时间梗概文件。",
   "- **看板与专卡兜底**：对照 `<memory_radar>` 与今日卡片摘要，清理 `core/state.md` 已恢复或过期条目并刷新长线进度；若发现遗漏了值得逐字留存的原话（`favorite/`）或跨天长线/实体归档（对照 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`），顺手补齐并用 `[[短标题]]` 串好。",
 ].join("\n");
 
+export const BEDTIME_HOUSEKEEPING_TASK_BLOCKS = {
+  plain:
+    "今晚执行【睡前体检核实与看板对账】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`core/state.md`，以及需要核实合并或补双链的 `favorite/`、`threads/`、`entities/`。请对照 `<memory_radar>` 核实并清理过时状态或补齐双链。",
+  withDailyReflect:
+    "今晚执行【深度日反思与看板核实】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`reflections/days/YYYY-MM-DD-<slug>.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请依照 `<daily_reflect_guide>`、`<reflect_context>` 与 `<memory_radar>` 完成深度反思与看板清理。",
+} as const;
+
 export const TASK_SPECIFIC_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup:
     "本步聚焦事实整理与归档，**允许改动范围仅限**：`episodes/YYYY/MM/DD/ep-*.md`、`threads/`（含 `threads/lists/` 与 `REGISTRY.yaml`）、`entities/`（含 `REGISTRY.yaml`）、`favorite/`、`sensitive/`、`core/state.md`、`core/dates.md`、`core/glossary.md`。具体执行：① 按一事一卡记录值得留存的情景切片；② 同步刷新 `core/state.md` 短期状态与活跃长线进度；③ 逐字收藏重要原话/附件到 `favorite/`，高敏私密内容单独立卡到 `sensitive/`；④ 对照注册表归档或注册反复出现的跨天长线与实体。",
-  bedtime:
-    "本步聚焦睡前日梗概与看板对账，**允许改动范围仅限**：`gists/`（日/周/月/年时间梗概）、`core/state.md`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。具体执行：① 按 `<tidy_context>` 指定路径直接 write 今日日梗概 `gists/days/YYYY-MM-DD.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），并结合时间梗概水位自主决定是否向上滚动周/月/年梗概（月/年必填 `covered_until`）；② 对照 `core/state.md` 清理已恢复或过期条目并刷新长线进度；③ 兜底补齐当日遗漏的 `favorite/`、`threads/` 或 `entities/` 归档。",
+  bedtime: BEDTIME_HOUSEKEEPING_TASK_BLOCKS.plain,
 };
-
-export const BEDTIME_WITH_DAILY_REFLECT_BLOCK =
-  "今晚合并执行【深度日反思 + 睡前日梗概】，**允许改动范围为两阶段并集**：`reflections/days/YYYY-MM-DD-<slug>.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`、`gists/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请按以下两步在同一轮内完成：①【深度日反思】依照下方 `<daily_reflect_guide>` 与 `<reflect_context>`，自主查阅今日变动及相关旧卡；若有真正值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念，先写 `reflections/days/YYYY-MM-DD-<slug>.md` 记录心路历程、参考依据与分流去向，再把清晰成果用干净自然的语言精炼分流到 `core/`（正文不堆砌 `[[短标题]]`）、`lessons/`、`threads/` 或 `entities/`；②【睡前日梗概与看板对账】按 `<tidy_context>` 指定路径直接 write 今日日梗概 `gists/days/YYYY-MM-DD.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），按水位自主决定是否向上滚动周/月/年梗概，并对账清理 `core/state.md` 过期项与长线进度。";
 
 async function readOptional(absPath: string): Promise<string | null> {
   try {
@@ -289,6 +292,7 @@ export function buildTidyContextBlock(opts: {
   taskType: TidyTaskType;
   targetDay: string;
   gistWatermark?: GistWatermarkInfo;
+  forbidGistTarget?: boolean;
 }): string {
   const weekday = weekdayOfDay(opts.targetDay);
   const dayDir = episodeDirForDay(opts.targetDay);
@@ -298,7 +302,7 @@ export function buildTidyContextBlock(opts: {
     `任务类型：${opts.taskType}`,
     `今日情景目录：${dayDir}/（切片 ep-<slug>.md）`,
   ];
-  if (opts.taskType === "bedtime") {
+  if (opts.taskType === "bedtime" && !opts.forbidGistTarget) {
     lines.push(`日梗概目标：${gistPathFor("day", opts.targetDay)}（单日 150–250 字，上限 300 字）`);
     if (opts.gistWatermark) {
       const { totalChars, budgetChars, softWarnChars, nearLimit } = opts.gistWatermark;
@@ -563,7 +567,7 @@ async function executeSingleTidyPass(
   const taskSpecificBlock =
     opts.taskSpecificOverride ??
     (opts.taskType === "bedtime" && opts.includeDailyReflect
-      ? BEDTIME_WITH_DAILY_REFLECT_BLOCK
+      ? BEDTIME_HOUSEKEEPING_TASK_BLOCKS.withDailyReflect
       : TASK_SPECIFIC_BLOCKS[opts.taskType]);
 
   const [selfMd, userMd, tidyPrompt, threadReg, entReg, lessonReg, subdirsSummary, coreMaterial, identity] = await Promise.all([
@@ -602,6 +606,7 @@ async function executeSingleTidyPass(
         taskType: opts.taskType,
         targetDay,
         gistWatermark: opts.gistWatermark,
+        forbidGistTarget: opts.forbidGistIndexWrite,
       }),
     ];
     if (opts.extraMaterials && opts.extraMaterials.length > 0) {
@@ -621,6 +626,7 @@ async function executeSingleTidyPass(
         taskType: opts.taskType,
         targetDay,
         gistWatermark: opts.gistWatermark,
+        forbidGistTarget: opts.forbidGistIndexWrite,
       }),
     ];
     if (opts.batch.length > 0) {
@@ -665,6 +671,7 @@ async function executeSingleTidyPass(
         taskType: opts.taskType,
         targetDay,
         gistWatermark: opts.gistWatermark,
+        forbidGistTarget: opts.forbidGistIndexWrite,
       }),
       `# 待整理对话（共 ${opts.batch.length} 条${seqHint}）\n${transcriptText || "（无新增对话，请完成睡前总结）"}`,
     ];
@@ -1458,8 +1465,8 @@ export async function runMemoryTidyTask(
 
   if (needsBedtimeHousekeeping) {
     const housekeepingOverride = mergedDailyReflect
-      ? "今晚执行【深度日反思与看板核实】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`reflections/days/YYYY-MM-DD-<slug>.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请依照 `<daily_reflect_guide>`、`<reflect_context>` 与 `<memory_radar>` 完成深度反思与看板清理。"
-      : "今晚执行【睡前体检核实与看板对账】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`core/state.md`，以及需要核实合并或补双链的 `favorite/`、`threads/`、`entities/`。请对照 `<memory_radar>` 核实并清理过时状态或补齐双链。";
+      ? BEDTIME_HOUSEKEEPING_TASK_BLOCKS.withDailyReflect
+      : BEDTIME_HOUSEKEEPING_TASK_BLOCKS.plain;
 
     let bedtimeRes = await executeSingleTidyPass(deps, {
       taskType: "bedtime",

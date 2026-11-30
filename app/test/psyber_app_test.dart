@@ -3770,6 +3770,51 @@ void main() {
       expect(find.text('官方账号授权已断开'), findsOneWidget);
     },
   );
+
+  test('HealthInfo 解析 memoryMcpEnabled 且 AppController 响应 memory_mcp.updated SSE', () async {
+    final healthOn = HealthInfo.fromJson(const <String, dynamic>{
+      'ok': true,
+      'version': '0.1.0',
+      'instanceId': 'inst-1',
+      'serverTimeMs': 1795046400000,
+      'memoryMcpEnabled': true,
+    });
+    expect(healthOn.memoryMcpEnabled, isTrue);
+
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    expect(controller.memoryMcpActiveNotifier.value, isFalse);
+
+    api.emitSse('memory_mcp.updated', <String, dynamic>{
+      'enabled': true,
+      'accessMode': 'read_write',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.memoryMcpActiveNotifier.value, isTrue);
+
+    api.emitSse('memory_mcp.updated', <String, dynamic>{
+      'enabled': false,
+      'accessMode': 'read_write',
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(controller.memoryMcpActiveNotifier.value, isFalse);
+  });
 }
 
 class _FakeVoiceBridge implements VoiceBridge {

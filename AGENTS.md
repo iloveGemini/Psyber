@@ -17,7 +17,7 @@
 - **隐私与样本隔离**：部署者与用户的真实对话、`<dataDir>/private/*.sealed` 上锁抽屉私密日记、真实召回评测标注（`recall_feedback`）导出数据绝不进仓库；严禁读取任何真实用户的正式库当样本；测试一律使用合成测试夹具（synthetic fixtures）。
 - **第一人称主权与零后台器官代笔**（对应 C2.1, C2.7, NG-2，提示词写法细则见 [`prompts/README.md`](prompts/README.md) 与 `docs/spec/01-engine-tools-prompts.md`）：
   - **文风一律不给，只给事实与授权**：用清单不写散文，让记忆和情境定调，提示词绝不定调或下达廉价演出动作脚本（NG-7）；
-  - **事实可用「我」，判断禁用「我」**：行为规则、脊柱底线与身份使用通用中文第一人称，严禁写死任何特定名字、性别、职业或私人关系预设（个人身份由 `memory/self.md` 和 `memory/user.md` 自然读取）；系统算出的客观状态与检索结果只报事实与来源，绝不替Psyber用「我」预先宣布心理判断；
+  - **事实可用「我」，判断禁用「我」**：行为规则、脊柱底线与身份使用通用中文第一人称，严禁写死任何特定名字、性别、职业或私人关系预设（个人身份由 `memory/core/self.md` 和 `memory/core/user.md` 自然读取）；系统算出的客观状态与检索结果只报事实与来源，绝不替Psyber用「我」预先宣布心理判断；
   - **零独立后台“记忆官”代写（NG-2）**：记忆卡片唯一真相在 `memory/` Markdown，全部由Psyber 本人以第一人称在静默整理轮中通过原生 5 工具（`glob`/`grep`/`read`/`write`/`edit`）自主读写，无第三方后台编译器代笔；
   - **C2.7 复核只读不代笔**：写后独立复核轮只对照原文段与新写卡片找事实出处与缺漏，只报问题不改卡；改卡与驳回由Psyber在修订轮最终决定并留痕 Git Commit；
   - **不搞脆弱谓词 DSL 强机检（NG-2）**：卡片正文 100% 自由第一人称自然语言，YAML Frontmatter 保持极薄，不因格式微瑕回滚整晚整理；
@@ -68,11 +68,12 @@
   - `memory/`：5 记忆工具、Markdown 扫描、SQLite 向量/FTS5/过期索引、双轨召回、评测反馈
   - `tools/`：三层工具注册中心（`Registry`）、`tool_search` / `call_tool`、统一权限守卫与审批状态机
   - `expression/`：具身表达工具（`express`）与贴纸包管理（`stickers`）
-  - `llm/`：`@earendil-works/pi-ai` 协议封装、OAuth/BYOK 凭证管理、5 槽位模型路由、Embedding/Reranker 客户端
-  - `engine/`：极薄 Direct Engine（三明治上下文、工具循环与审批挂起、主对话/静默整理轮调度）
-  - `mood/`：可插拔 `MoodProvider` 接口与默认作息/心跳实现
-  - `notifications/`：可插拔 `NotificationProvider` 接口与桌面/Webhook/Bark/ntfy 实现
-  - `extensions/`：`ActivityPlugin` 接口、外部 MCP 桥接与内置活动（如 `cinema`）
+  - `llm/`：`@earendil-works/pi-ai` 协议封装、官方 OAuth/BYOK 凭证管理、多槽位模型路由、Embedding/Reranker/Decision 客户端
+  - `engine/`：极薄 Direct Engine（三明治上下文、工具循环与审批挂起、主对话/静默整理/反思/独立梗概/MCP 搬家调度）
+  - `mood/`：默认作息心跳（`circadian.ts`）与自主日程/条件触发器（`schedule.ts`；多态 `MoodProvider` 为 Ring 2 预留槽）
+  - `notifications/`：离线通知 Hub（`NotificationHub` + 桌面通知/Webhook/Bark/ntfy 实现）
+  - `perception/`：伴生余光感知（macOS 桌面采样、气象边沿、透明感知账本 `PerceptionHub`）
+  - `extensions/`：内置活动（如 `cinema`）、外部 MCP 桥接、Tier 3 工具（`bash`/`fs_tools`/`web_fetch`/`schedule`/`chat_history`/`memory_history`/`user_prompt_history`/`view_media`）
   - `api/`：Hono HTTP + SSE 路由、Token 鉴权、静态媒体流
 - **客户端（`app/lib/`，Flutter / Dart）**：按 `core/`（网络与选路）、`expression/`（具身渲染）、`features/`（业务页面）、`shared/`（通用组件与主题）分层，不放服务端核心逻辑。
 

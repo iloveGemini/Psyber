@@ -338,16 +338,18 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     });
     expect(testRes.status).toBe(200);
     const testJson = (await testRes.json()) as { sentChannels: string[]; failedChannels: string[] };
-    expect(testJson.sentChannels).toEqual(["desktop", "bark", "ntfy"]);
+    expect([...testJson.sentChannels].sort()).toEqual(["bark", "desktop", "ntfy"]);
     expect(testJson.failedChannels).toEqual([]);
 
     expect(pushedCalls.length).toBe(2);
-    expect(pushedCalls[0].url).toBe("https://bark.example.com/push");
-    expect(pushedCalls[0].body.device_key).toBe("bark-secret-key-001");
-    expect(pushedCalls[0].body.url).toBe("psyber://open");
-    expect(pushedCalls[1].url).toBe("https://ntfy.example.com");
-    expect(pushedCalls[1].body.topic).toBe("psyber-room");
-    expect(pushedCalls[1].headers.authorization).toBe("Bearer ntfy-secret-tok-002");
+    const barkCall = pushedCalls.find((call) => call.url === "https://bark.example.com/push");
+    const ntfyCall = pushedCalls.find((call) => call.url === "https://ntfy.example.com");
+    expect(barkCall).toBeDefined();
+    expect(barkCall!.body.device_key).toBe("bark-secret-key-001");
+    expect(barkCall!.body.url).toBe("psyber://open");
+    expect(ntfyCall).toBeDefined();
+    expect(ntfyCall!.body.topic).toBe("psyber-room");
+    expect(ntfyCall!.headers.authorization).toBe("Bearer ntfy-secret-tok-002");
   });
 
   test("runMemoryTidyTask: 沙箱外越界路径绝不进回滚备份；模型异常回滚磁盘；bedtime 先排空对话再汇总当日卡片", async () => {

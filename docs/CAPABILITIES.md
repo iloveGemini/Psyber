@@ -30,8 +30,8 @@
 - **C2.5 长程时间脉络与自我反思**：通过天/周/月多尺度梗概保住跨月记忆骨架；通过对照双向真实对话反馈修订「自我镜子」与「明说的规矩」。
 - **C2.6 真实召回评测闭环**：默认保持纯净陪伴面，随时可开启轻量「本轮召回评测标注」（`准 / 噪声 / 漏召`），把真实日常互动积累成黄金评测集用于量化优化召回算法；可选配置开启评测检视时对Psyber坦诚透明告知；远期提供纯美学化的**记忆星图视图**。
 - **C2.7 记忆对账与写后复核**：发现问题，递给Psyber自己改；复核只读不代笔。
-  - **冲突对账**：只盯 `daily/` 里的 `kind: state` 卡（`state` 卡必填 `tags`）。Ring 1 默认在整理轮注入全部未关闭的 `daily/` `state` 清单，由Psyber以第一人称将已恢复/变更的旧卡改为 `resolved`；Ring 1.5 按需启用启动两两 `tags` 重叠扫描、写时即时提醒与 `status: disputed` 挂入 `shelf/threads.md`（只标记，不判断谁对谁错；用户亲口纠正直接解，不标冲突）。
-  - **写后复核（Ring 1.5 可选非阻塞项）**：Ring 1 先用单轮写作 + Git 留痕验证真实幻觉率；Ring 1.5 若按实测需要启用独立复核，只拿原文段 + 本轮变更卡片（**新建卡核全文，修改旧卡仅核本轮新增/修改片段，不对历史旧文报刺**；`private/` 不进入复核），只读、只报带出处的实质问题，由Psyber自主修改或驳回并记入 Git Commit。**非阻塞红线**：复核调用本身失败（超时/模型报错/输出不可解析）仅记录告警日志，**绝不回滚阶段 A 已写好的合法卡片**（避免弱模型抖动拖垮整晚整理）。
+  - **冲突对账**：聚焦短期状态（`core/state.md`）与 `kind: state` 卡。整理轮注入现行 `core/state.md` 并结合只读体检雷达（`memory/radar.ts`）扫出的 `<memory_radar>` 线索，由Psyber以第一人称将已恢复/变更条目清理或标为 `resolved`、`disputed` 挂入 `core/open.md`（只标记，不判断谁对谁错；用户亲口纠正直接解，不标冲突）。
+  - **写后复核（Ring 1.5 规划待接）**：Ring 1 先用单轮写作 + Git 留痕验证真实幻觉率；Ring 1.5 若按实测需要启用独立复核（`prompts/review.md` / `revision.md` 模板已预留，运行时暂未接入），只拿原文段 + 本轮变更卡片（**新建卡核全文，修改旧卡仅核本轮新增/修改片段，不对历史旧文报刺**；`private/` 不进入复核），只读、只报带出处的实质问题，由Psyber自主修改或驳回并记入 Git Commit。**非阻塞红线**：复核调用本身失败（超时/模型报错/输出不可解析）仅记录告警日志，**绝不回滚阶段 A 已写好的合法卡片**（避免弱模型抖动拖垮整晚整理）。
   - **复核清单**：① 归属——卡里每句事实能在原文里找到出处，没有凭空编的引言与细节；② 不串味——没把别的日子、别的活动的事写进这张卡；③ 漏记——原文里具体的承诺、偏好、决定与事件，有没有哪件没落进任何一张卡。格式（frontmatter、状态取值）走沙箱机械校验，不进复核。
   - **红线**：不建新器官，不写谓词 DSL（NG-2）。复核是整理轮里的一个角色，不是第三方的记忆官。
 
@@ -86,26 +86,23 @@
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Ring 2 · 独立扩展模块（插槽已留好，彼此零耦合，按兴趣逐个装入）            │
-│   · bash（废纸篓可逆免审+越界异步申请） / browser（自逛网页） / 生图生视频 │
-│   · 异步语音条（STT/TTS，不做实时通话）/ 原生 APNs & FCM / 桌面轻量浮窗    │
-│   · 独立心境/驱力插件（如 11 维 mind 接入 MoodProvider）+ 离线独居循环    │
+│   · [已落地] bash（废纸篓可逆免审+越界审批） / [待落] browser / 生图生视频 │
+│   · [已落STT录播] 异步语音条（TTS/云端STT待补）/ 原生 APNs & FCM / 桌面浮窗  │
+│   · 周期脉冲与主动唤醒门控（Spec 06 30m Pulse + Decision Gate，替代数值心境）│
 │   · 关系边界深化（door 5 态 Schema 在 Ring 0 冻结、Ring 1 暂拒后两态，   │
 │     Ring 2 开放 cooling_off → departed 告别只读归档 + 诚实声明）        │
 │   · 音乐同步（两态边沿+悬浮白噪唱片胶囊）/ RP 同窗舞台（双括号戏外+让开） │
-│   · 三层轻重伴生感知（余光 / look_at_screen 留账 / 异步健康目录申请卡）  │
-│     + 设置页透明感知账本 / 天气与忌日守卫                                │
-│   · Flutter 记忆星图视图 / 历史系统数据一键迁移脚本                     │
+│   · [已落余光/天气/账本UI] 三层伴生感知（look_at_screen/ask_user 待后续）│
+│   · Flutter 记忆星图视图 / [已落地] 历史记忆搬家（replay + memory_replay） │
 │ ┌─────────────────────────────────────────────────────────────────────┐ │
 │ │ Ring 1.5 · 实测驱动的深化与独立功能包（攒够首批真实标注后按需启用）  │ │
-│ │   · 召回进阶（IDF/单字 LIKE/Reranker/延寿）+ 可选非阻塞 C2.7 复核    │ │
-│ │   · 上锁抽屉（drawer_read/write）+ 折叠分享卡 ShareCard（拆阅回执） │ │
-│ │   · 观影伴看（2×2 四宫格/角色定妆小抄/分屏网页）+ 外部 MCP（带预设） │ │
-│ │   · 静默修对话（Edit/Reroll/Version + 二步删）vs 双向社交撤回 Retract│ │
-│ │   · 沉默/故障视觉隔离（原地重试）+ 整轮工具手账聚合 + 双人状态签     │ │
-│ │   · 关门一次性紧急通道 + 手动存记忆换段 + 草稿/粘图/短视频抽帧渲染  │ │
-│ │   · 附件摘要 digest 槽位/主备降级链/思考档位/双上下文上限/用量统计  │ │
-│ │   · 远端 OAuth + 模型发现测试 + 多地址竞速 + streamSeq 500 缓冲 +   │ │
-│ │     Bark/ntfy + 双人头像 & 5 套手账色板 + 三时区 DST / GFS 备份     │ │
+│ │   · [已落Reranker/保活/四层gists] 召回进阶与 [待接] C2.7 复核       │ │
+│ │   · [已落地] 上锁抽屉 / 折叠分享卡 / 观影伴看（专题整理待补）/ MCP  │ │
+│ │   · [已落地] Edit/Reroll/Version/Retract / SilenceLine/FailureLine  │ │
+│ │   · [已落地] 紧急通道 / 手动换段 / 草稿/粘图/VideoTile / 双人状态签 │ │
+│ │   · [已落地] digest / fallbacks / 思考档位 / 双上下文 / 用量统计    │ │
+│ │   · [已落地] 白名单 OAuth / 模型测试 / 500 缓冲 / Bark/ntfy / 色板  │ │
+│ │   · [待补] 多地址竞速 / GFS 备份 / export-restore CLI               │ │
 │ │ ┌─────────────────────────────────────────────────────────────────┐ │ │
 │ │ │ Ring 1 · 极简 MVP 闭环（跑通即可日常真实使用与积累评测数据）     │ │ │
 │ │ │   · Flutter 薄客户端（单地址配对、聊天流、thinking 折叠、发图、  │ │ │
@@ -136,8 +133,8 @@
 | C1.4, C6.2 | `events` 只追加表 + `group_id/version/status`（区分静默修对话 `deleted`/`discarded` 与双向社交撤回 `retracted`）+ `clientMessageId` 幂等 + 原地重试 + 手动换段 + 短视频前端抽帧渲染 + Ring 2 异步语音条 | `MEMORY.md`, `API.md`, `Spec 04` |
 | C1.5 | 声明式 `express` 常驻工具 + `turn.expression` SSE + `ShareCard`（折叠分享与 `share.opened` 拆阅回执）+ Flutter Expression Renderer + `/api/v1/stickers` | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C1.6, C6.3 | `door_state` 状态机（5 态 + 门缝留言 + `closed` 态一次性紧急通道）+ 用户双人状态签（心绪与勿扰）+ `<dataDir>/private/*.sealed` 火漆抽屉 + `privacy.peeked` + `DEPARTED.md` | `ARCHITECTURE.md`, `MEMORY.md`, `API.md`, `Spec 03` |
-| C2.1–C2.5 | `memory/` Markdown 唯一真相 + 原生 5 文件工具 + `activities/REGISTRY.yaml` + 独立静默整理轮 + 双轨/Reranker 召回与降级 + `daily/` TTL/`resolved` | `MEMORY.md`, `Spec 02` |
-| C2.6 | `recall_traces` + `recall_feedback` SQLite 表 + 可开关评测浮条（可选透明告知）+ `eval:recall` 离线回归 | `MEMORY.md`, `API.md` |
+| C2.1–C2.5 | `memory/` Markdown 唯一真相 + 原生 5 文件工具 + `threads`/`entities`/`lessons/REGISTRY.yaml` + 独立静默整理轮 & 独立 `gist_pass` + 双轨/Reranker 召回与降级 + `episodes/` 软淡出与 `core/state.md` `resolved` | `MEMORY.md`, `Spec 02` |
+| C2.6 | `recall_traces` + `recall_feedback` SQLite 表 + 可开关评测浮条（可选透明告知）+ `eval:recall-replay` 离线回放评测 | `MEMORY.md`, `API.md` |
 | C2.7 | `disputed` 状态 + state 卡 tag 重叠机械标记 + 整理轮对账规则 + 独立复核轮（只读、带出处、Psyber自改、非阻塞） | `MEMORY.md`, `Spec 02` |
 | C3.1–C3.7 | 三层工具治理（Core 9 工具冻结 + `tool_search`/`call_tool` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C3.5, C3.6, C5.2 | 统一工具安全分级（`auto`/`guarded`/`confirm`）+ `bash` 废纸篓可逆守卫 + 三层轻重伴生感知（余光 / `look_at_screen` 留账即删 / 异步申请卡）+ 设置页透明感知账本 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |

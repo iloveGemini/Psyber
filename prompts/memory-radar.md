@@ -1,6 +1,6 @@
 ---
 version: 2
-name: memory-radar
+name: memory-radar.md
 slot: decision
 description: 睡前整理与周反思前置只读体检雷达指令（结构化卡片比对 + 独立 promote 跨天提炼判据 + 看板条目过时/冲突巡检，含双边判据与单选说明，不送入 Psyber 人格上下文）
 ---

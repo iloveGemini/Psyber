@@ -123,6 +123,7 @@ class AppController {
   final ValueNotifier<bool> retryingTurnNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> wrappingUpNotifier = ValueNotifier<bool>(false);
   bool _manualWrapUpInFlight = false;
+  final ValueNotifier<bool> memoryMcpActiveNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<String?> pendingModelSwitchNotifier =
       ValueNotifier<String?>(null);
   final ValueNotifier<SettingsSnapshot?> settingsNotifier =
@@ -625,6 +626,7 @@ class AppController {
         return;
       }
       instanceMismatchNotifier.value = false;
+      memoryMcpActiveNotifier.value = health.memoryMcpEnabled;
       if (turnErrorNotifier.value != null &&
           turnErrorNotifier.value!.contains('实例 ID 与配对记录不一致')) {
         turnErrorNotifier.value = null;
@@ -1463,6 +1465,13 @@ class AppController {
       case 'user_status.updated':
         userStatusNotifier.value = UserStatus.fromJson(frame.data);
         return;
+      case 'memory_mcp.updated':
+        final mcpEnabled = frame.data['enabled'] == true;
+        memoryMcpActiveNotifier.value = mcpEnabled;
+        if (!mcpEnabled) {
+          unawaited(refreshSnapshot());
+        }
+        return;
       case 'share.opened':
         final shareId = frame.data['shareId'] as String?;
         final openedAt = (frame.data['openedAt'] as num?)?.toInt();
@@ -1918,6 +1927,7 @@ class AppController {
     contextUsageNotifier.dispose();
     retryingTurnNotifier.dispose();
     wrappingUpNotifier.dispose();
+    memoryMcpActiveNotifier.dispose();
     pendingModelSwitchNotifier.dispose();
     settingsNotifier.dispose();
     activeActivityNotifier.dispose();
