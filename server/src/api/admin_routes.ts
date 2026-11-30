@@ -42,6 +42,11 @@ import {
 } from "../extensions/bash.ts";
 import { MCP_PRESETS, validateMcpServers } from "../extensions/mcp.ts";
 import {
+  isOfficialOAuthKind,
+  OFFICIAL_OAUTH_PROVIDERS,
+  OAuthSessionManager,
+} from "../llm/oauth.ts";
+import {
   buildPiAiChatClient,
   discoverProviderModels,
   resolveEffectiveThinkingLevel,
@@ -86,6 +91,10 @@ function sanitizeSettings(
   > = {};
   if (cfg.llm?.providers) {
     for (const [id, p] of Object.entries(cfg.llm.providers)) {
+      const isConfigured =
+        p.authMode === "oauth"
+          ? Boolean(creds.oauth?.[id]?.access)
+          : Boolean(creds.apiKeys[id]);
       providers[id] = {
         kind: p.kind,
         authMode: p.authMode,
@@ -94,7 +103,7 @@ function sanitizeSettings(
         ...(p.modelOverrides && Object.keys(p.modelOverrides).length > 0
           ? { modelOverrides: p.modelOverrides }
           : {}),
-        authStatus: creds.apiKeys[id] ? "configured" : "unset",
+        authStatus: isConfigured ? "configured" : "unset",
       };
     }
   }
@@ -493,6 +502,8 @@ function validateRadarPatch(patch: Partial<RadarConfig>): string | null {
     ["timeoutMs", 500, 120_000],
     ["maxFindingsDaily", 1, 20],
     ["maxFindingsWeekly", 1, 30],
+    ["favoriteMaxTotal", 0, 10_000],
+    ["favoriteMaxPerFolder", 0, 5_000],
   ];
   for (const [field, min, max] of numericBounds) {
     if (patch[field] !== undefined && !isNumInRange(patch[field], min, max)) {
@@ -765,7 +776,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       ? await loadCredentials(deps.dataDir)
       : { apiKeys: {}, channelTokens: {}, mcpSecrets: {} };
     const chatProvider = cfg.llm?.slots?.chat?.provider;
-    const hasChatProvider = Boolean(chatProvider && creds.apiKeys[chatProvider]);
+    const hasChatProvider = Boolean(
+      chatProvider && (creds.apiKeys[chatProvider] || creds.oauth?.[chatProvider]?.access),
+    );
     const circadian = cfg.circadian ?? DEFAULT_CIRCADIAN_CONFIG;
 
     return c.json({
@@ -1394,8 +1407,14 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       let credsChanged = false;
       if (Array.isArray(body.llm?.deleteProviderIds)) {
         for (const pid of body.llm.deleteProviderIds) {
-          if (typeof pid === "string" && pid.trim() && creds.apiKeys[pid.trim()]) {
-            delete creds.apiKeys[pid.trim()];
+          const cleanPid = typeof pid === "string" ? pid.trim() : "";
+          if (!cleanPid) continue;
+          if (creds.apiKeys[cleanPid]) {
+            delete creds.apiKeys[cleanPid];
+            credsChanged = true;
+          }
+          if (creds.oauth?.[cleanPid]) {
+            delete creds.oauth[cleanPid];
             credsChanged = true;
           }
         }
@@ -1405,6 +1424,10 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           if (entry && typeof entry.apiKey === "string" && entry.apiKey.trim()) {
             creds.apiKeys[provider] = entry.apiKey.trim();
             credsChanged = true;
+            const pCfg = cfg.llm?.providers?.[provider];
+            if (pCfg && pCfg.authMode === "oauth" && body.llm?.providers?.[provider]?.authMode !== "oauth") {
+              pCfg.authMode = "api_key";
+            }
           }
         }
       }
@@ -1561,6 +1584,118 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     return c.json({ moodText, undisturbed, updatedAt });
   });
 
+  // 官方白名单 OAuth 一键授权（仅限 OpenAI Sign in with ChatGPT 与 OpenRouter OAuth PKCE）
+  const oauthManager =
+    deps.oauthManager ??
+    (deps.dataDir
+      ? new OAuthSessionManager({
+          dataDir: deps.dataDir,
+          getConfig: deps.getConfig,
+          oauthResolver: deps.oauthResolver,
+          onSettingsUpdated: deps.onSettingsUpdated,
+          now: () => deps.clock.now(),
+        })
+      : null);
+
+  app.get("/api/v1/llm/oauth/providers", (c) => {
+    return c.json({ providers: OFFICIAL_OAUTH_PROVIDERS });
+  });
+
+  app.post("/api/v1/llm/oauth/start", async (c) => {
+    if (!oauthManager) {
+      return c.json({ error: { code: "OAUTH_UNAVAILABLE", message: "当前实例未配置数据目录，无法启动授权" } }, 503);
+    }
+    let body: { kind?: string; providerId?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const rawKind = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "";
+    if (!isOfficialOAuthKind(rawKind)) {
+      return c.json(
+        {
+          error: {
+            code: "UNSUPPORTED_OAUTH_PROVIDER",
+            message: "为保护账号安全，仅支持官方白名单授权：openai（Sign in with ChatGPT）与 openrouter",
+          },
+        },
+        400,
+      );
+    }
+    const providerId =
+      typeof body.providerId === "string" && body.providerId.trim()
+        ? body.providerId.trim().slice(0, 64)
+        : undefined;
+    const session = await oauthManager.start({ kind: rawKind, providerId });
+    return c.json(session, 202);
+  });
+
+  app.get("/api/v1/llm/oauth/sessions/:sessionId", (c) => {
+    if (!oauthManager) {
+      return c.json({ error: { code: "OAUTH_UNAVAILABLE", message: "授权服务未就绪" } }, 503);
+    }
+    const session = oauthManager.getSession(c.req.param("sessionId").trim());
+    if (!session) {
+      return c.json({ error: { code: "NOT_FOUND", message: "授权会话不存在或已过期" } }, 404);
+    }
+    return c.json(session);
+  });
+
+  app.post("/api/v1/llm/oauth/sessions/:sessionId/submit", async (c) => {
+    if (!oauthManager) {
+      return c.json({ error: { code: "OAUTH_UNAVAILABLE", message: "授权服务未就绪" } }, 503);
+    }
+    let body: { input?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const input = typeof body.input === "string" ? body.input : "";
+    const res = oauthManager.submitManualInput(c.req.param("sessionId").trim(), input);
+    if (!res.ok) {
+      return c.json({ error: { code: "INVALID_OAUTH_INPUT", message: res.error } }, 400);
+    }
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/v1/llm/oauth/sessions/:sessionId", (c) => {
+    if (!oauthManager) {
+      return c.json({ error: { code: "OAUTH_UNAVAILABLE", message: "授权服务未就绪" } }, 503);
+    }
+    const cancelled = oauthManager.cancel(c.req.param("sessionId").trim());
+    return c.json({ ok: true, cancelled });
+  });
+
+  app.post("/api/v1/llm/oauth/disconnect", async (c) => {
+    if (!oauthManager) {
+      return c.json({ error: { code: "OAUTH_UNAVAILABLE", message: "授权服务未就绪" } }, 503);
+    }
+    let body: { providerId?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const providerId = typeof body.providerId === "string" ? body.providerId.trim() : "";
+    if (!providerId) {
+      return c.json({ error: { code: "INVALID_REQUEST", message: "缺少 providerId" } }, 400);
+    }
+    const res = await oauthManager.disconnect(providerId);
+    const cfg = deps.getConfig();
+    const creds = deps.dataDir
+      ? await loadCredentials(deps.dataDir)
+      : { apiKeys: {}, channelTokens: {}, mcpSecrets: {} };
+    const identity = deps.dataDir
+      ? await readIdentityProfile(deps.dataDir, deps.clock.now(), cfg.timezone)
+      : undefined;
+    return c.json({
+      ...res,
+      settings: sanitizeSettings(cfg, creds, deps, identity),
+    });
+  });
+
   // Ring 1.5 模型自动发现与一键连通测试
   app.get("/api/v1/llm/models", async (c) => {
     const provider = c.req.query("provider")?.trim() || undefined;
@@ -1573,6 +1708,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       provider,
       deps.fetchImpl,
       deps.modelCatalog,
+      { dataDir: deps.dataDir, oauthResolver: deps.oauthResolver },
     );
     return c.json({ models });
   });
@@ -1609,6 +1745,8 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       creds,
       providerId,
       modelId,
+      dataDir: deps.dataDir,
+      oauthResolver: deps.oauthResolver,
       clientFactory:
         deps.llmTestClientFactory ??
         ((resolved) => buildPiAiChatClient(resolved, deps.modelCatalog)),

@@ -9,6 +9,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 
 import type {
   ModelMetadataOverride,
@@ -26,15 +27,21 @@ import {
 } from "./client.ts";
 import { GeminiDecisionClient, isGeminiDecisionModel } from "./decision.ts";
 import { buildEmbeddingClient, isEmbeddingModelId } from "./embedding.ts";
+import {
+  isOfficialOAuthKind,
+  resolveOAuthAccessToken,
+  type OAuthAuthResolver,
+} from "./oauth.ts";
 import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
 export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker";
 
-export type ProviderKind = "anthropic" | "openai" | "google" | "openai-compat";
+export type ProviderKind = "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
 
 export interface ResolvedByokSlot {
   providerId: string;
   kind: ProviderKind;
+  authMode?: "oauth" | "api_key";
   modelId: string;
   apiKey: string;
   baseUrl?: string;
@@ -128,11 +135,18 @@ function resolveModelRef(
     };
   }
 
-  const apiKey = creds.apiKeys[providerId]?.trim() ?? "";
+  const authMode: "oauth" | "api_key" = providerCfg.authMode === "oauth" ? "oauth" : "api_key";
+  const apiKey =
+    authMode === "oauth"
+      ? (creds.oauth?.[providerId]?.access?.trim() ?? "")
+      : (creds.apiKeys[providerId]?.trim() ?? "");
   if (!apiKey) {
     return {
       ok: false,
-      reason: `尚未配置 ${providerId} 的 API Key，请先在 Genesis 或设置中填入凭证`,
+      reason:
+        authMode === "oauth"
+          ? `尚未完成 ${providerId} 的官方账号授权，请先在设置中登录`
+          : `尚未配置 ${providerId} 的 API Key，请先在 Genesis 或设置中填入凭证`,
     };
   }
 
@@ -150,6 +164,7 @@ function resolveModelRef(
     slot: {
       providerId,
       kind: providerCfg.kind,
+      authMode,
       modelId: trimmedModelId,
       apiKey,
       baseUrl,
@@ -244,7 +259,10 @@ function buildFallbackModel(
   catalog: ModelCatalogService = defaultCatalog,
 ): Model<Api> {
   const meta = catalog.lookup(resolved.modelId, {
-    providerHint: resolved.kind === "openai-compat" ? undefined : resolved.kind,
+    providerHint:
+      resolved.kind === "openai-compat" || resolved.kind === "openrouter"
+        ? undefined
+        : resolved.kind,
     override: resolved.metadataOverride,
   });
   const defaultMaxTokens =
@@ -301,6 +319,20 @@ function buildFallbackModel(
       maxTokens: defaultMaxTokens,
     };
   }
+  if (resolved.kind === "openrouter") {
+    return {
+      id: resolved.modelId,
+      name: meta?.name ?? resolved.modelId,
+      api: "openai-completions",
+      provider: "openrouter",
+      baseUrl: resolved.baseUrl ?? "https://openrouter.ai/api/v1",
+      reasoning: meta?.reasoning ?? false,
+      input: resolvedInput,
+      cost: resolvedCost,
+      contextWindow: meta?.contextWindow ?? 128_000,
+      maxTokens: defaultMaxTokens,
+    };
+  }
   return {
     id: resolved.modelId,
     name: meta?.name ?? resolved.modelId,
@@ -316,7 +348,7 @@ function buildFallbackModel(
 }
 
 /**
- * 基于 @earendil-works/pi-ai 构建可执行的流式模型客户端（支持 anthropic / openai / google / openai-compat）。
+ * 基于 @earendil-works/pi-ai 构建可执行的流式模型客户端（支持 anthropic / openai / google / openrouter / openai-compat）。
  */
 export function buildPiAiChatClient(
   resolved: ResolvedByokSlot,
@@ -349,6 +381,10 @@ export function buildPiAiChatClient(
     models.setProvider(googleProvider());
     const builtin = models.getModel("google", resolved.modelId);
     model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
+  } else if (resolved.kind === "openrouter") {
+    models.setProvider(openrouterProvider());
+    const builtin = models.getModel("openrouter", resolved.modelId);
+    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
   } else {
     model = buildFallbackModel(resolved, catalog);
     models.setProvider(
@@ -368,9 +404,27 @@ export function buildPiAiChatClient(
   return new PiAiChatClient(models, model, resolved.apiKey);
 }
 
+async function resolveFreshSlotApiKey(
+  slot: ResolvedByokSlot,
+  opts: { dataDir?: string; oauthResolver?: OAuthAuthResolver; signal?: AbortSignal },
+): Promise<ResolvedByokSlot> {
+  if (slot.authMode !== "oauth" || !opts.dataDir || !isOfficialOAuthKind(slot.kind)) {
+    return slot;
+  }
+  const accessToken = await resolveOAuthAccessToken({
+    dataDir: opts.dataDir,
+    providerId: slot.providerId,
+    kind: slot.kind,
+    oauthResolver: opts.oauthResolver,
+    signal: opts.signal,
+  });
+  return accessToken === slot.apiKey ? slot : { ...slot, apiKey: accessToken };
+}
+
 /**
  * 模型自动发现（GET /api/v1/llm/models）：
- * - 官方提供商直接读取 @earendil-works/pi-ai 内置目录（零外网延迟）；
+ * - 官方提供商直接读取 @earendil-works/pi-ai 内置目录并优先拉取实时 /models；
+ * - openrouter 优先拉取 /models/user（按当前账号/Key 过滤）并合并 pi-ai 内置目录；
  * - openai-compat 在有 baseUrl + apiKey 时尝试请求 GET <baseUrl>/models（5s 超时），失败温和回退已配置模型。
  */
 export async function discoverProviderModels(
@@ -379,6 +433,7 @@ export async function discoverProviderModels(
   providerFilter?: string,
   fetchImpl: typeof fetch = fetch,
   catalog: ModelCatalogService = defaultCatalog,
+  opts?: { dataDir?: string; oauthResolver?: OAuthAuthResolver },
 ): Promise<DiscoveredModelInfo[]> {
   const providers = config.llm?.providers ?? {};
   const entries = providerFilter
@@ -394,7 +449,10 @@ export async function discoverProviderModels(
   ): DiscoveredModelInfo => {
     const pCfg = providers[providerId];
     const meta = catalog.lookup(modelId, {
-      providerHint: pCfg && pCfg.kind !== "openai-compat" ? pCfg.kind : undefined,
+      providerHint:
+        pCfg && pCfg.kind !== "openai-compat" && pCfg.kind !== "openrouter"
+          ? pCfg.kind
+          : undefined,
       override: pCfg?.modelOverrides?.[modelId],
     });
     const reasoning = meta?.reasoning ?? base?.reasoning ?? false;
@@ -421,15 +479,40 @@ export async function discoverProviderModels(
     results.push(item);
   };
 
+  const resolveProviderToken = async (providerId: string, kind: ProviderKind, authMode: string) => {
+    if (authMode === "oauth") {
+      if (opts?.dataDir && isOfficialOAuthKind(kind)) {
+        try {
+          return await resolveOAuthAccessToken({
+            dataDir: opts.dataDir,
+            providerId,
+            kind,
+            oauthResolver: opts.oauthResolver,
+            signal: AbortSignal.timeout(5000),
+          });
+        } catch {
+          return creds.oauth?.[providerId]?.access?.trim() ?? "";
+        }
+      }
+      return creds.oauth?.[providerId]?.access?.trim() ?? "";
+    }
+    return creds.apiKeys[providerId]?.trim() ?? "";
+  };
+
   for (const [providerId, p] of entries) {
     for (const mId of p.models ?? []) {
       if (typeof mId === "string" && mId.trim()) {
         addUnique(enrich(providerId, mId.trim()));
       }
     }
-    if (p.kind === "anthropic" || p.kind === "openai" || p.kind === "google") {
-      const apiKey = creds.apiKeys[providerId]?.trim() ?? "";
-      // 若已配置 API Key，优先拉取官网实时 /models 列表（5s 超时，失败静默回落内置目录）
+    if (
+      p.kind === "anthropic" ||
+      p.kind === "openai" ||
+      p.kind === "google" ||
+      p.kind === "openrouter"
+    ) {
+      const apiKey = await resolveProviderToken(providerId, p.kind, p.authMode);
+      // 若已配置凭证，优先拉取官网实时 /models 列表（5s 超时，失败静默回落内置目录）
       if (apiKey) {
         try {
           if (p.kind === "google") {
@@ -506,6 +589,44 @@ export async function discoverProviderModels(
                 }
               }
             }
+          } else if (p.kind === "openrouter") {
+            const base = (p.baseUrl?.trim() || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+            let res = await fetchImpl(`${base}/models/user`, {
+              headers: { accept: "application/json", authorization: `Bearer ${apiKey}` },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!res.ok) {
+              res = await fetchImpl(`${base}/models`, {
+                headers: { accept: "application/json", authorization: `Bearer ${apiKey}` },
+                signal: AbortSignal.timeout(5000),
+              });
+            }
+            if (res.ok) {
+              const json = (await res.json()) as {
+                data?: Array<{
+                  id?: string;
+                  name?: string;
+                  context_length?: number;
+                  top_provider?: { context_length?: number; max_completion_tokens?: number };
+                }>;
+              };
+              if (Array.isArray(json.data)) {
+                for (const item of json.data.slice(0, 200)) {
+                  if (typeof item?.id === "string" && item.id.trim()) {
+                    addUnique(
+                      enrich(providerId, item.id.trim(), {
+                        ...(typeof item.name === "string" && item.name.trim()
+                          ? { name: item.name.trim() }
+                          : {}),
+                        contextWindow: item.top_provider?.context_length || item.context_length,
+                        maxTokens: item.top_provider?.max_completion_tokens,
+                        source: "catalog",
+                      }),
+                    );
+                  }
+                }
+              }
+            }
           }
         } catch {
           // 网络受限或网关不支持 /models 时静默回落 pi-ai 内置目录
@@ -515,6 +636,7 @@ export async function discoverProviderModels(
       const models = createModels();
       if (p.kind === "anthropic") models.setProvider(anthropicProvider());
       else if (p.kind === "openai") models.setProvider(openaiProvider());
+      else if (p.kind === "openrouter") models.setProvider(openrouterProvider());
       else models.setProvider(googleProvider());
 
       const list = models.getModels(p.kind);
@@ -630,6 +752,8 @@ export async function testModelConnection(opts: {
   creds: StoredCredentials;
   providerId: string;
   modelId: string;
+  dataDir?: string;
+  oauthResolver?: OAuthAuthResolver;
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   fetchImpl?: typeof fetch;
 }): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
@@ -642,11 +766,24 @@ export async function testModelConnection(opts: {
   if (!resolved.ok) {
     return { ok: false, latencyMs: Date.now() - start, error: resolved.reason };
   }
-  if (isGeminiDecisionModel(resolved.slot.modelId)) {
+  let activeSlot = resolved.slot;
+  try {
+    activeSlot = await resolveFreshSlotApiKey(activeSlot, {
+      dataDir: opts.dataDir,
+      oauthResolver: opts.oauthResolver,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - start,
+      error: err instanceof Error ? err.message : "OAuth 令牌续期失败",
+    };
+  }
+  if (isGeminiDecisionModel(activeSlot.modelId)) {
     const decisionClient = new GeminiDecisionClient({
-      apiKey: resolved.slot.apiKey,
-      modelId: resolved.slot.modelId,
-      baseUrl: resolved.slot.baseUrl,
+      apiKey: activeSlot.apiKey,
+      modelId: activeSlot.modelId,
+      baseUrl: activeSlot.baseUrl,
       fetchImpl: opts.fetchImpl,
     });
     try {
@@ -663,8 +800,8 @@ export async function testModelConnection(opts: {
       };
     }
   }
-  if (isEmbeddingModelId(resolved.slot.modelId)) {
-    const embeddingClient = buildEmbeddingClient(resolved.slot, opts.fetchImpl);
+  if (isEmbeddingModelId(activeSlot.modelId)) {
+    const embeddingClient = buildEmbeddingClient(activeSlot, opts.fetchImpl);
     try {
       const vec = await embeddingClient.embed("ping", { taskType: "query" });
       if (vec.length === 0) {
@@ -679,8 +816,8 @@ export async function testModelConnection(opts: {
       };
     }
   }
-  if (isRerankerModelId(resolved.slot.modelId)) {
-    const rerankerClient = buildRerankerClient(resolved.slot, opts.fetchImpl);
+  if (isRerankerModelId(activeSlot.modelId)) {
+    const rerankerClient = buildRerankerClient(activeSlot, opts.fetchImpl);
     try {
       const items = await rerankerClient.rerank("ping", ["pong"]);
       if (items.length === 0) {
@@ -695,7 +832,7 @@ export async function testModelConnection(opts: {
       };
     }
   }
-  const client = (opts.clientFactory ?? buildPiAiChatClient)(resolved.slot);
+  const client = (opts.clientFactory ?? buildPiAiChatClient)(activeSlot);
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 15_000);
   try {
@@ -735,13 +872,14 @@ export interface DynamicChatModelDeps {
   getConfig: () => PsyberConfig;
   slot?: LlmSlotName;
   catalog?: ModelCatalogService;
+  oauthResolver?: OAuthAuthResolver;
   /** 可注入客户端构造工厂，供离线测试验证动态热更新与主备降级链而零外网调用 */
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
 }
 
 /**
- * 动态 BYOK 模型路由器（Ring 1.5 支持主备模型降级链）：
- * - 每次发轮前热读取 config.json + credentials.json，配置完 Genesis 或 PATCH /settings 后无需重启立即可用；
+ * 动态 BYOK / OAuth 模型路由器（Ring 1.5 支持主备模型降级链）：
+ * - 每次发轮前热读取 config.json + credentials.json，OAuth 凭证临期时自动加锁续期；
  * - 主模型在尚未产生输出前遇到 429 / 5xx 可重试错误时，按 slots.fallbacks 顺序自动无缝降级到备用模型；
  * - 按配置签名缓存底层 PiAiChatClient，配置不变时零重复构建开销。
  */
@@ -777,6 +915,7 @@ export class DynamicChatModel implements ChatModelClient {
     const signature = [
       s.providerId,
       s.kind,
+      s.authMode ?? "api_key",
       s.baseUrl ?? "",
       s.modelId,
       s.apiKey,
@@ -810,7 +949,22 @@ export class DynamicChatModel implements ChatModelClient {
     let lastErrorChunk: Extract<ChatStreamChunk, { type: "error" }> | null = null;
 
     for (let i = 0; i < chain.length; i++) {
-      const candidate = chain[i]!;
+      let candidate = chain[i]!;
+      try {
+        candidate = await resolveFreshSlotApiKey(candidate, {
+          dataDir: this.deps.dataDir,
+          oauthResolver: this.deps.oauthResolver,
+          signal: request.signal,
+        });
+      } catch (err) {
+        yield {
+          type: "error",
+          code: "AUTH_EXPIRED",
+          message: err instanceof Error ? err.message : "OAuth 授权已过期，请在设置中重新登录",
+          retryable: false,
+        };
+        return;
+      }
       const client = this.getOrCreateClient(candidate);
       this.activeClient = client;
       this.activeModelId = candidate.modelId;

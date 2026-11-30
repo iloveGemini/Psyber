@@ -14,6 +14,7 @@ import '../../core/notifications/local_notifier.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/qr_code_view.dart';
 import '../../shared/theme.dart';
+import 'oauth_login_dialog.dart';
 
 /// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、全量工具/设备与关于数据。
 enum SettingsSection {
@@ -3193,6 +3194,7 @@ String _formatEpochTime(int? ms) {
 
 String _defaultBaseUrlForKind(String kind) => switch (kind) {
       'openai' => 'https://api.openai.com/v1',
+      'openrouter' => 'https://openrouter.ai/api/v1',
       'anthropic' => 'https://api.anthropic.com',
       'google' => 'https://generativelanguage.googleapis.com/v1beta',
       _ => '',
@@ -3490,6 +3492,56 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
     }
   }
 
+  Future<void> _startOAuthLogin(String kind, {String? providerId}) async {
+    final authedId = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => OAuthLoginDialog(
+        controller: widget.controller,
+        kind: kind,
+        providerId: providerId,
+      ),
+    );
+    if (authedId != null && mounted) {
+      setState(() {
+        _selectedId = authedId;
+        _syncInputsFor(authedId);
+        _feedbackOk = true;
+        _feedback = '官方账号授权成功，已安全保存凭证';
+      });
+    }
+  }
+
+  Future<void> _disconnectOAuth(ProviderSettingsView p) async {
+    setState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      await widget.controller.disconnectLlmOAuth(p.id);
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = true;
+        _feedback = '已断开官方账号授权';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = false;
+        _feedback = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = false;
+        _feedback = '断开授权失败，请检查网络连接';
+      });
+    }
+  }
+
   Future<void> _deleteProvider(ProviderSettingsView p) async {
     await widget.controller.patchSettings({
       'llm': {
@@ -3640,7 +3692,13 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                             ),
                             const SizedBox(width: 5),
                             Text(
-                              configured ? '密钥已配置' : '尚未配置密钥',
+                              p.authMode == 'oauth'
+                                  ? (configured
+                                      ? (p.kind == 'openai'
+                                          ? '已通过官方账号授权（自动续期）'
+                                          : '已通过官方账号授权')
+                                      : '官方账号授权已断开')
+                                  : (configured ? '密钥已配置' : '尚未配置密钥'),
                               style: TextStyle(fontSize: 11.5, color: configured ? colors.statusSuccess : colors.thresholdAmber),
                             ),
                           ],
@@ -3680,8 +3738,41 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                   ),
                 ],
               ),
+              if (supportsOfficialOAuth(p.kind)) ...[
+                const SizedBox(height: 12),
+                Text('官方账号授权', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep)),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    OutlinedButton.icon(
+                      key: Key('provider_oauth_login_${p.id}'),
+                      onPressed: _saving
+                          ? null
+                          : () => unawaited(_startOAuthLogin(p.kind, providerId: p.id)),
+                      icon: const Icon(PhosphorIconsLight.signIn, size: 14),
+                      label: Text(
+                        p.authMode == 'oauth' && configured
+                            ? '重新授权'
+                            : (p.kind == 'openai' ? '使用 ChatGPT 账号授权' : '使用 OpenRouter 账号授权'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    if (p.authMode == 'oauth' && configured)
+                      TextButton(
+                        key: Key('provider_oauth_disconnect_${p.id}'),
+                        onPressed: _saving ? null : () => unawaited(_disconnectOAuth(p)),
+                        child: Text('断开授权', style: TextStyle(fontSize: 12, color: colors.dangerInk)),
+                      ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 12),
-              Text('API 密钥', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep)),
+              Text(
+                p.authMode == 'oauth' ? 'API 密钥（可选，填入将切换为手动 Key）' : 'API 密钥',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep),
+              ),
               const SizedBox(height: 6),
               Row(
                 children: [
@@ -3834,12 +3925,36 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                   child: Column(
                     children: [
                       Text('尚未添加模型服务商', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: colors.inkDeep)),
-                      const SizedBox(height: 10),
-                      FilledButton.icon(
-                        key: const Key('add_provider_button'),
-                        onPressed: () => unawaited(_openAddProviderDialog()),
-                        icon: const Icon(PhosphorIconsLight.plus, size: 15),
-                        label: const Text('添加模型服务商'),
+                      const SizedBox(height: 6),
+                      Text(
+                        '支持官方合规账号一键授权，或手动填写任意兼容 API Key。',
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          FilledButton.icon(
+                            key: const Key('oauth_quick_openai'),
+                            onPressed: () => unawaited(_startOAuthLogin('openai')),
+                            icon: const Icon(PhosphorIconsLight.signIn, size: 15),
+                            label: const Text('使用 ChatGPT 账号登录'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('oauth_quick_openrouter'),
+                            onPressed: () => unawaited(_startOAuthLogin('openrouter')),
+                            icon: const Icon(PhosphorIconsLight.key, size: 15),
+                            label: const Text('使用 OpenRouter 账号登录'),
+                          ),
+                          OutlinedButton.icon(
+                            key: const Key('add_provider_button'),
+                            onPressed: () => unawaited(_openAddProviderDialog()),
+                            icon: const Icon(PhosphorIconsLight.plus, size: 15),
+                            label: const Text('手动添加服务商'),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -4160,7 +4275,62 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text('添加模型服务商', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: colors.inkDeep)),
+              const SizedBox(height: 10),
+              Text('官方账号一键授权（免手动填 Key）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkQuiet)),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const Key('add_provider_oauth_openai'),
+                    onPressed: _saving
+                        ? null
+                        : () async {
+                            final nav = Navigator.of(context);
+                            final authedId = await showDialog<String>(
+                              context: context,
+                              barrierDismissible: false,
+                              builder: (_) => OAuthLoginDialog(
+                                controller: widget.controller,
+                                kind: 'openai',
+                              ),
+                            );
+                            if (authedId != null && mounted) {
+                              nav.pop(authedId);
+                            }
+                          },
+                    icon: const Icon(PhosphorIconsLight.signIn, size: 14),
+                    label: const Text('使用 ChatGPT 账号登录', style: TextStyle(fontSize: 12)),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('add_provider_oauth_openrouter'),
+                    onPressed: _saving
+                        ? null
+                        : () async {
+                            final nav = Navigator.of(context);
+                            final authedId = await showDialog<String>(
+                              context: context,
+                              barrierDismissible: false,
+                              builder: (_) => OAuthLoginDialog(
+                                controller: widget.controller,
+                                kind: 'openrouter',
+                              ),
+                            );
+                            if (authedId != null && mounted) {
+                              nav.pop(authedId);
+                            }
+                          },
+                    icon: const Icon(PhosphorIconsLight.key, size: 14),
+                    label: const Text('使用 OpenRouter 账号登录', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
               const SizedBox(height: 12),
+              Divider(height: 1, color: colors.hairline),
+              const SizedBox(height: 12),
+              Text('或手动配置 API Key', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkQuiet)),
+              const SizedBox(height: 8),
               TextField(
                 controller: _idCtrl,
                 style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
@@ -4173,6 +4343,7 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
                 items: const [
                   DropdownMenuItem(value: 'openai-compat', child: Text('OpenAI 兼容接口')),
                   DropdownMenuItem(value: 'openai', child: Text('OpenAI 官方')),
+                  DropdownMenuItem(value: 'openrouter', child: Text('OpenRouter')),
                   DropdownMenuItem(value: 'anthropic', child: Text('Anthropic')),
                   DropdownMenuItem(value: 'google', child: Text('Google Gemini')),
                 ],

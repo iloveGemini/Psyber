@@ -15,6 +15,7 @@ import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
+import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
 import type { ResolvedByokSlot } from "../llm/router.ts";
 import { isValidDrawerId, type DrawerStore } from "../memory/drawer.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
@@ -224,6 +225,10 @@ export interface AppDeps {
   fetchImpl?: typeof fetch;
   /** 可注入 LLM 探测工厂（用于 /llm/test 离线测试） */
   llmTestClientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
+  /** 可注入官方 OAuth 会话管理器（缺省按 dataDir 自动创建） */
+  oauthManager?: OAuthSessionManager;
+  /** 可注入 OAuth 协议实现（供离线自动化测试使用） */
+  oauthResolver?: OAuthAuthResolver;
 }
 
 /**

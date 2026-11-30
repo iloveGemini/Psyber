@@ -2488,6 +2488,51 @@ class LlmTestResult {
 }
 
 @immutable
+class OAuthSessionView {
+  const OAuthSessionView({
+    required this.sessionId,
+    required this.kind,
+    required this.providerId,
+    required this.status,
+    this.authUrl,
+    this.instructions,
+    this.progressMessage,
+    this.needsManualCode = false,
+    this.error,
+  });
+
+  final String sessionId;
+  final String kind;
+  final String providerId;
+
+  /// starting / awaiting_auth / exchanging / succeeded / failed / cancelled
+  final String status;
+  final String? authUrl;
+  final String? instructions;
+  final String? progressMessage;
+  final bool needsManualCode;
+  final String? error;
+
+  bool get isTerminal =>
+      status == 'succeeded' || status == 'failed' || status == 'cancelled';
+  bool get isSucceeded => status == 'succeeded';
+
+  factory OAuthSessionView.fromJson(Map<String, dynamic> json) {
+    return OAuthSessionView(
+      sessionId: json['sessionId'] as String? ?? '',
+      kind: json['kind'] as String? ?? '',
+      providerId: json['providerId'] as String? ?? '',
+      status: json['status'] as String? ?? 'starting',
+      authUrl: json['authUrl'] as String?,
+      instructions: json['instructions'] as String?,
+      progressMessage: json['progressMessage'] as String?,
+      needsManualCode: json['needsManualCode'] == true,
+      error: json['error'] as String?,
+    );
+  }
+}
+
+@immutable
 class NotificationTestResult {
   const NotificationTestResult({
     this.sentChannels = const <String>[],

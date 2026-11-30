@@ -1174,6 +1174,54 @@ class AppController {
     return _api.testLlmModel(profile, provider: provider, model: model);
   }
 
+  Future<OAuthSessionView?> startLlmOAuth({
+    required String kind,
+    String? providerId,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.startLlmOAuth(profile, kind: kind, providerId: providerId);
+  }
+
+  Future<OAuthSessionView?> getLlmOAuthSession(String sessionId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getLlmOAuthSession(profile, sessionId);
+  }
+
+  Future<void> submitLlmOAuthInput({
+    required String sessionId,
+    required String input,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.submitLlmOAuthInput(
+      profile,
+      sessionId: sessionId,
+      input: input,
+    );
+  }
+
+  Future<void> cancelLlmOAuthSession(String sessionId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    try {
+      await _api.cancelLlmOAuthSession(profile, sessionId);
+    } catch (_) {
+      // 取消会话失败不阻塞弹窗关闭
+    }
+  }
+
+  Future<SettingsSnapshot?> disconnectLlmOAuth(String providerId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final snap = await _api.disconnectLlmOAuth(profile, providerId);
+    if (!_disposed) {
+      settingsNotifier.value = snap;
+    }
+    return snap;
+  }
+
   Future<NotificationTestResult?> testNotifications() async {
     final profile = profileNotifier.value;
     if (profile == null) return null;

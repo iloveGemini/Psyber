@@ -71,4 +71,4 @@
 
 ## 2. 验证结果
 - **`server/`（2026-11-30）**：`bun run typecheck` 零错误，`bun test` 187 pass / 0 fail（39 文件，2,902 断言）。
-- **`app/`（2026-11-30）**：已补齐 OAuth 回归用例（沙箱受限无法访问 `~/.pub-cache`，待本机终端运行 `cd app && flutter analyze && flutter test` 复核）。
+- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test`（35 用例）全部通过。

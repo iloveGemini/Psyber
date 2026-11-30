@@ -274,6 +274,38 @@ abstract class PsyberApiClient {
     required String model,
   });
 
+  /// 官方白名单 OAuth 登录（仅 openai / openrouter）：发起授权会话。
+  Future<OAuthSessionView> startLlmOAuth(
+    ConnectionProfile profile, {
+    required String kind,
+    String? providerId,
+  });
+
+  /// 轮询官方 OAuth 授权会话状态。
+  Future<OAuthSessionView> getLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  );
+
+  /// 远程服务端场景下手动提交浏览器回调 URL 或授权码。
+  Future<void> submitLlmOAuthInput(
+    ConnectionProfile profile, {
+    required String sessionId,
+    required String input,
+  });
+
+  /// 取消进行中的 OAuth 授权会话并释放本地回调端口。
+  Future<void> cancelLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  );
+
+  /// 断开指定服务商的 OAuth 授权并清除本地凭证。
+  Future<SettingsSnapshot> disconnectLlmOAuth(
+    ConnectionProfile profile,
+    String providerId,
+  );
+
   /// 发送一条测试离线通知。
   Future<NotificationTestResult> testNotifications(ConnectionProfile profile);
 
@@ -1283,6 +1315,93 @@ class HttpPsyberApiClient implements PsyberApiClient {
       timeout: const Duration(seconds: 20),
     );
     return LlmTestResult.fromJson(json);
+  }
+
+  @override
+  Future<OAuthSessionView> startLlmOAuth(
+    ConnectionProfile profile, {
+    required String kind,
+    String? providerId,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/oauth/start');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'kind': kind,
+        if (providerId != null && providerId.trim().isNotEmpty) 'providerId': providerId.trim(),
+      },
+      timeout: const Duration(seconds: 15),
+    );
+    return OAuthSessionView.fromJson(json);
+  }
+
+  @override
+  Future<OAuthSessionView> getLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/oauth/sessions/$sessionId',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return OAuthSessionView.fromJson(json);
+  }
+
+  @override
+  Future<void> submitLlmOAuthInput(
+    ConnectionProfile profile, {
+    required String sessionId,
+    required String input,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/oauth/sessions/$sessionId/submit',
+    );
+    await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'input': input},
+    );
+  }
+
+  @override
+  Future<void> cancelLlmOAuthSession(
+    ConnectionProfile profile,
+    String sessionId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/oauth/sessions/$sessionId',
+    );
+    await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+  }
+
+  @override
+  Future<SettingsSnapshot> disconnectLlmOAuth(
+    ConnectionProfile profile,
+    String providerId,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/oauth/disconnect');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'providerId': providerId},
+    );
+    final rawSettings = json['settings'];
+    if (rawSettings is Map<String, dynamic>) {
+      return SettingsSnapshot.fromJson(rawSettings);
+    }
+    return getSettings(profile);
   }
 
   @override
