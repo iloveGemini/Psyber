@@ -231,7 +231,8 @@ export function isEligibleRadarRow(row: CardIndexRow, nowMs: number): boolean {
     row.space === "self" ||
     row.space === "user" ||
     row.space === "core" ||
-    row.space === "episode_index" ||
+    row.space === "gists" ||
+    row.space === "reflections" ||
     row.space === "private" ||
     row.space === "sensitive" ||
     row.kind === "reflection"

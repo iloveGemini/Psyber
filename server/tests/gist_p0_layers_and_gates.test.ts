@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { runMemoryGistPass } from "../src/engine/gist_pass.ts";
+import { computeGistTranscriptBudgetChars, runMemoryGistPass } from "../src/engine/gist_pass.ts";
 import {
   buildContinuityBlock,
   computePendingHigherGists,
@@ -30,7 +30,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 1. 拦截空正文
     const emptyRes = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       "---\ntitle: 2026-11-20 日梗概\nkind: note\n---\n   \n",
     );
     expect(emptyRes.ok).toBe(false);
@@ -38,21 +38,21 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 2. 拦截超字数（日 > 300、周 > 500、月 > 800、年 > 1200）
     const overDay = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       `---\ntitle: 2026-11-20 日梗概\nkind: note\n---\n${"字".repeat(301)}\n`,
     );
     expect(overDay.ok).toBe(false);
     expect(overDay.output).toContain("日梗概正文最多 300 字");
 
     const overWeek = await ctx.tools.write(
-      "episodes/2026/W47/index.md",
+      "gists/weeks/2026-W47.md",
       `---\ntitle: 2026-W47 周梗概\nkind: note\n---\n${"周".repeat(501)}\n`,
     );
     expect(overWeek.ok).toBe(false);
     expect(overWeek.output).toContain("周梗概正文最多 500 字");
 
     const overMonth = await ctx.tools.write(
-      "episodes/2026/10/index.md",
+      "gists/months/2026-10.md",
       `---\ntitle: 2026-10 月梗概\nkind: note\ncovered_until: 2026-10-31\n---\n${"月".repeat(801)}\n`,
     );
     expect(overMonth.ok).toBe(false);
@@ -60,39 +60,39 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 3. 拦截 [[短标题]]、列表符号、标题与加粗
     const withLink = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       "---\ntitle: 2026-11-20 日梗概\nkind: note\n---\n今天去散步了（[[11-20 散步]]）。\n",
     );
     expect(withLink.ok).toBe(false);
     expect(withLink.output).toContain("禁止挂 [[短标题]]");
 
     const withBullets = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       "---\ntitle: 2026-11-20 日梗概\nkind: note\n---\n- 上午看书\n- 下午散步\n",
     );
     expect(withBullets.ok).toBe(false);
     expect(withBullets.output).toContain("自然段叙述");
 
     const withBold = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       "---\ntitle: 2026-11-20 日梗概\nkind: note\n---\n今天敲定了 **Psyber** 的新结构。\n",
     );
     expect(withBold.ok).toBe(false);
     expect(withBold.output).toContain("自然段叙述");
 
-    // 4. 合法四层全部放行且归入 episode_index 空间
+    // 4. 合法四层全部放行且归入 gists 空间
     const okDay = await ctx.tools.write(
-      "episodes/2026/11/20/index.md",
+      "gists/days/2026-11-20.md",
       `---\ntitle: 2026-11-20 日梗概\nkind: note\nstatus: active\ncreated: 2026-11-20\nupdated: 2026-11-20\n---\n${"天".repeat(300)}\n`,
     );
     expect(okDay.ok).toBe(true);
 
     const okWeek = await ctx.tools.write(
-      "episodes/2026/W47/index.md",
+      "gists/weeks/2026-W47.md",
       `---\ntitle: 2026-W47 周梗概\nkind: note\nstatus: active\ncreated: 2026-11-22\nupdated: 2026-11-22\n---\n${"周".repeat(500)}\n`,
     );
     expect(okWeek.ok).toBe(true);
-    expect(ctx.index.getRow("episodes/2026/W47/index.md")?.space).toBe("episode_index");
+    expect(ctx.index.getRow("gists/weeks/2026-W47.md")?.space).toBe("gists");
   });
 
   test("四层零重叠拼接（年→月→周→天）与 computePendingHigherGists 严格下层隔离", async () => {
@@ -106,23 +106,23 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 写入 2026-10 月梗概（覆盖 10-31）、2026-W47 周梗概（11-16..11-22），以及 W47 内的日梗概和 W48 内的日梗概
     await ctx.tools.write(
-      "episodes/2026/10/index.md",
+      "gists/months/2026-10.md",
       "---\ntitle: 2026-10 月梗概\nkind: note\ncovered_until: 2026-10-31\n---\n十月完成地基搭建。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/W47/index.md",
+      "gists/weeks/2026-W47.md",
       "---\ntitle: 2026-W47 周梗概\nkind: note\n---\n第四十七周稳步推进新框架。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/18/index.md",
+      "gists/days/2026-11-18.md",
       "---\ntitle: 2026-11-18 日梗概\nkind: note\n---\n已被W47周梗概覆盖，不应重复出现在天层。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/25/index.md",
+      "gists/days/2026-11-25.md",
       "---\ntitle: 2026-11-25 日梗概\nkind: note\n---\n周三晚上聊了搬家计划。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/28/index.md",
+      "gists/days/2026-11-28.md",
       "---\ntitle: 2026-11-28 日梗概\nkind: note\n---\n周六一口气追完剧还定了名字。\n",
     );
 
@@ -148,13 +148,13 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
     expect(pendingOnSun).toHaveLength(1);
     expect(pendingOnSun[0]!.span).toBe("week");
     expect(pendingOnSun[0]!.key).toBe("2026-W48");
-    expect(pendingOnSun[0]!.targetPath).toBe("episodes/2026/W48/index.md");
+    expect(pendingOnSun[0]!.targetPath).toBe("gists/weeks/2026-W48.md");
     expect(pendingOnSun[0]!.includesCurrentTargetDay).toBe(true);
     expect(pendingOnSun[0]!.sources.map((s) => s.label)).toEqual(["2026-11-25", "2026-11-28"]);
 
     // 补写完 W48 后到了月末 2026-11-30：computePendingHigherGists 产出 2026-11 月梗概，且只喂 W47/W48 周梗概（不重复喂已被周覆盖的日梗概）
     await ctx.tools.write(
-      "episodes/2026/W48/index.md",
+      "gists/weeks/2026-W48.md",
       "---\ntitle: 2026-W48 周梗概\nkind: note\n---\n第四十八周顺利搬家入住新房。\n",
     );
     const pendingOnMonthEnd = await computePendingHigherGists(memoryDir, "2026-11-30");
@@ -164,7 +164,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
     expect(pendingOnMonthEnd[0]!.sources.map((s) => s.label)).toEqual(["2026-W47", "2026-W48"]);
   });
 
-  test("runMemoryGistPass 纯净隔离 prompts/gist.md，拦截非梗概写入，超字数被退回后同轮重写成功", async () => {
+  test("runMemoryGistPass 纯净隔离 prompts/gist.md，拦截非梗概写入，超字数被退回后同轮重写成功；无切片时回退原文", async () => {
     ctx = await createTestContext();
     await ctx.tools.write(
       "core/self.md",
@@ -189,7 +189,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
         id: "g-too-long",
         name: "write",
         args: {
-          path: "episodes/2026/11/29/index.md",
+          path: "gists/days/2026-11-29.md",
           content: `---\ntitle: 2026-11-29 日梗概\nkind: note\n---\n${"长".repeat(320)}\n`,
         },
       },
@@ -201,7 +201,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
         id: "g-ok",
         name: "write",
         args: {
-          path: "episodes/2026/11/29/index.md",
+          path: "gists/days/2026-11-29.md",
           content:
             "---\ntitle: 2026-11-29 日梗概\nkind: note\nstatus: active\ncreated: 2026-11-29\nupdated: 2026-11-29\n---\n今晚正式把记忆迁进了 Psyber 新家，测通了闹钟和贴纸，也顺手塞好了第一晚的睡前故事。\n",
         },
@@ -223,7 +223,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     expect(res.ok).toBe(true);
     expect(res.committed).toBe(true);
-    expect(res.touchedMemoryPaths).toEqual(["episodes/2026/11/29/index.md"]);
+    expect(res.touchedMemoryPaths).toEqual(["gists/days/2026-11-29.md"]);
 
     // 验证纯净隔离：只含 <self> + prompts/gist.md，无注册表/Schema/雷达/反思污染
     const firstReq = mockChat.requests[0]!;
@@ -244,10 +244,46 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 验证磁盘文件干净落盘
     const saved = await fs.readFile(
-      path.join(ctx.dataDir, "memory", "episodes/2026/11/29/index.md"),
+      path.join(ctx.dataDir, "memory", "gists/days/2026-11-29.md"),
       "utf8",
     );
     expect(saved).toContain("今晚正式把记忆迁进了 Psyber 新家");
+
+    // 验证无 ep-*.md 时自动回退到 fallbackTranscript（供精简搬家模式使用）
+    const fallbackChat = new MockChatModel();
+    fallbackChat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "g-fb",
+        name: "write",
+        args: {
+          path: "gists/days/2026-11-30.md",
+          content:
+            "---\ntitle: 2026-11-30 日梗概\nkind: note\nstatus: active\ncreated: 2026-11-30\nupdated: 2026-11-30\n---\n直接看原始对话记下了今天一起挑圣诞树的事。\n",
+        },
+      },
+    ]);
+    fallbackChat.queueStream(() => [{ type: "text_delta", delta: '{"summary": "原文直出日梗概"}' }]);
+
+    const fbRes = await runMemoryGistPass(
+      {
+        dataDir: ctx.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: ctx.clock,
+        memoryIndex: ctx.index,
+        memoryTools: ctx.tools,
+        chatModel: fallbackChat,
+      },
+      {
+        targetDay: "2026-11-30",
+        fallbackTranscript: "小夏：今年想挑一棵小小的圣诞树放书桌。\n我：好呀，带暖黄灯串的那种。",
+      },
+    );
+    expect(fbRes.ok).toBe(true);
+    expect(fbRes.touchedMemoryPaths).toEqual(["gists/days/2026-11-30.md"]);
+    const fbPrompt = String(fallbackChat.requests[0]!.messages[0]!.content);
+    expect(fbPrompt).toContain("今日对话原文");
+    expect(fbPrompt).toContain("挑一棵小小的圣诞树放书桌");
   });
 
   test("审查回归：跨月 ISO 周退场防重叠、软水位保留最老梗概与步数耗尽安全回滚", async () => {
@@ -256,11 +292,11 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 1. 2026-W44（10-26 周一 ~ 11-01 周日，周四落在 2026-10）：2026-10 月梗概覆盖至 10-31 后，W44 应立即退场不重复拼接
     await ctx.tools.write(
-      "episodes/2026/10/index.md",
+      "gists/months/2026-10.md",
       "---\ntitle: 2026-10 月梗概\nkind: note\ncovered_until: 2026-10-31\n---\n十月完成整体搬迁。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/W44/index.md",
+      "gists/weeks/2026-W44.md",
       "---\ntitle: 2026-W44 周梗概\nkind: note\n---\n第四十四周跨月收尾。\n",
     );
     const crossMonthLayers = await selectActiveGistLayers(memoryDir, "2026-11-05");
@@ -269,15 +305,15 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
 
     // 11-30 已滚入 2026-11 月梗概后，次周周日 12-06 汇总 2026-W49 时不应把 11-30 重复喂给 W49
     await ctx.tools.write(
-      "episodes/2026/11/index.md",
+      "gists/months/2026-11.md",
       "---\ntitle: 2026-11 月梗概\nkind: note\ncovered_until: 2026-11-30\n---\n十一月完成日常磨合。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/30/index.md",
+      "gists/days/2026-11-30.md",
       "---\ntitle: 2026-11-30 日梗概\nkind: note\n---\n十一月最后一天。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/12/02/index.md",
+      "gists/days/2026-12-02.md",
       "---\ntitle: 2026-12-02 日梗概\nkind: note\n---\n十二月初散步。\n",
     );
     const pendingW49 = await computePendingHigherGists(memoryDir, "2026-12-06");
@@ -289,7 +325,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
     for (let d = 1; d <= 26; d++) {
       const dd = String(d).padStart(2, "0");
       const w = await ctx.tools.write(
-        `episodes/2026/12/${dd}/index.md`,
+        `gists/days/2026-12-${dd}.md`,
         `---\ntitle: 2026-12-${dd} 日梗概\nkind: note\n---\n十二月第${d}天：${"记".repeat(250)}\n`,
       );
       expect(w.ok).toBe(true);
@@ -308,7 +344,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
       { targetDay: "2026-12-27" },
     );
     const watermarkInput = String(watermarkMock.requests[0]!.messages[0]!.content);
-    expect(watermarkInput).toContain("### 2026-10（episodes/2026/10/index.md）");
+    expect(watermarkInput).toContain("### 2026-10（gists/months/2026-10.md）");
     expect(watermarkInput).toContain("十月完成整体搬迁");
 
     // 3. 步数耗尽（连续 12 步仍发工具调用）必须按失败回滚，绝不返回 ok:true
@@ -320,7 +356,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
           id: `loop-${i}`,
           name: "write",
           args: {
-            path: "episodes/2026/12/27/index.md",
+            path: "gists/days/2026-12-27.md",
             content: `---\ntitle: 2026-12-27 日梗概\nkind: note\n---\n${"超".repeat(310)}\n`,
           },
         },
@@ -340,5 +376,65 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
     expect(loopRes.ok).toBe(false);
     expect(loopRes.error).toContain("MAX_STEPS_EXCEEDED");
     expect(loopRes.committed).toBe(false);
+  });
+
+  test("fallbackTranscript 按模型窗口容量动态放行超 6000 字原文，仅在超出窗口预算时显式标注截断", async () => {
+    ctx = await createTestContext();
+
+    // 200k 默认窗口 -> 200_000 * 0.75 * 0.6 = 90_000 字预算
+    expect(computeGistTranscriptBudgetChars({ contextWindow: 200_000 })).toBe(90_000);
+    // 自定义紧窗口 10_000 tokens -> 6_000 字下限
+    expect(
+      computeGistTranscriptBudgetChars({ contextWindow: 200_000 }, {
+        ...ctx.config,
+        llm: { providers: {}, slots: {}, thinking: { enabled: false }, ...ctx.config.llm, contextLimits: { chat: 10_000 } },
+      }),
+    ).toBe(6_000);
+
+    const longTranscript =
+      "上午聊了很多日常。" + "细节记录，".repeat(2_000) + "睡前关键约定：TAIL_BEDTIME_PROMISE";
+    expect(longTranscript.length).toBeGreaterThan(10_000);
+
+    // 1. 常规 128k 窗口下 10k+ 字完整透传，睡前关键内容绝不静默丢弃
+    const fullChat = new MockChatModel();
+    fullChat.queueStream(() => [{ type: "text_delta", delta: '{"summary": "完整接收原文"}' }]);
+    const resFull = await runMemoryGistPass(
+      {
+        dataDir: ctx.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: ctx.clock,
+        memoryIndex: ctx.index,
+        memoryTools: ctx.tools,
+        chatModel: fullChat,
+      },
+      { targetDay: "2026-11-30", fallbackTranscript: longTranscript },
+    );
+    expect(resFull.ok).toBe(true);
+    const fullPrompt = String(fullChat.requests[0]!.messages[0]!.content);
+    expect(fullPrompt).toContain("TAIL_BEDTIME_PROMISE");
+    expect(fullPrompt).not.toContain("已截断");
+
+    // 2. 紧窗口限制下超出预算时，显式告知模型已截断多少字
+    const tightChat = new MockChatModel();
+    tightChat.queueStream(() => [{ type: "text_delta", delta: '{"summary": "窗口受限"}' }]);
+    const resTight = await runMemoryGistPass(
+      {
+        dataDir: ctx.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: ctx.clock,
+        memoryIndex: ctx.index,
+        memoryTools: ctx.tools,
+        chatModel: tightChat,
+        getConfig: () => ({
+          ...ctx!.config,
+          llm: { providers: {}, slots: {}, thinking: { enabled: false }, ...ctx!.config.llm, contextLimits: { chat: 10_000 } },
+        }),
+      },
+      { targetDay: "2026-11-30", fallbackTranscript: longTranscript },
+    );
+    expect(resTight.ok).toBe(true);
+    const tightPrompt = String(tightChat.requests[0]!.messages[0]!.content);
+    expect(tightPrompt).toContain("已超出当前模型窗口预算（6000 字）");
+    expect(tightPrompt).not.toContain("TAIL_BEDTIME_PROMISE");
   });
 });

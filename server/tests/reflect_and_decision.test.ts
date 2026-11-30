@@ -135,13 +135,14 @@ describe("Git helpers & Reflect hard/decision gating", () => {
     ]);
   });
 
-  test("isSubstantiveReflectPath ignores index.md, rf-*.md and core/state.md", () => {
+  test("isSubstantiveReflectPath ignores gists/, reflections/ and core/state.md", () => {
     expect(isSubstantiveReflectPath("episodes/2026/10/17/ep-talk.md")).toBe(true);
     expect(isSubstantiveReflectPath("threads/stories/myth.md")).toBe(true);
     expect(isSubstantiveReflectPath("favorite/2026-10-17-quote.md")).toBe(true);
-    expect(isSubstantiveReflectPath("episodes/2026/10/17/index.md")).toBe(false);
-    expect(isSubstantiveReflectPath("episodes/2026/10/index.md")).toBe(false);
-    expect(isSubstantiveReflectPath("episodes/2026/10/17/rf-insight.md")).toBe(false);
+    expect(isSubstantiveReflectPath("gists/days/2026-10-17.md")).toBe(false);
+    expect(isSubstantiveReflectPath("gists/months/2026-10.md")).toBe(false);
+    expect(isSubstantiveReflectPath("reflections/days/2026-10-17-insight.md")).toBe(false);
+    expect(isSubstantiveReflectPath("reflections/weeks/2026-W42-review.md")).toBe(false);
     expect(isSubstantiveReflectPath("core/state.md")).toBe(false);
     expect(isSundayDay("2026-10-17")).toBe(false);
     expect(isSundayDay("2026-10-18")).toBe(true);
@@ -183,7 +184,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
     }
   });
 
-  test("daily reflect skips with 0 LLM calls when only index.md or core/state.md changed", async () => {
+  test("daily reflect skips with 0 LLM calls when only gists/ or core/state.md changed", async () => {
     const env = await setupMemoryEnv("2026-10-17T23:40:00+08:00");
     try {
       // Establish baseline cursor on 2026-10-16
@@ -199,9 +200,9 @@ describe("Git helpers & Reflect hard/decision gating", () => {
           env.clock.now(),
         );
 
-      // Only touch index.md and core/state.md
+      // Only touch gists/days/ and core/state.md
       await env.memoryTools.write(
-        "episodes/2026/10/17/index.md",
+        "gists/days/2026-10-17.md",
         "---\ntitle: 2026-10-17 日梗概\nkind: note\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n平淡的一天。\n",
       );
       await env.memoryTools.write(
@@ -210,8 +211,8 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       );
       await commitMemoryPaths(
         env.dataDir,
-        ["episodes/2026/10/17/index.md", "core/state.md"],
-        "memory(bedtime): index + state",
+        ["gists/days/2026-10-17.md", "core/state.md"],
+        "memory(bedtime): gist + state",
       );
 
       let decisionCalls = 0;
@@ -275,7 +276,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
               id: "tc-1",
               name: "write",
               args: {
-                path: "episodes/2026/10/18/rf-boundary.md",
+                path: "reflections/days/2026-10-18-boundary.md",
                 content:
                   "---\ntitle: 关于节奏的反思\nkind: reflection\nstatus: active\ncreated: 2026-10-18\nupdated: 2026-10-18\n---\n今天重新想了想聊天节奏。\n",
               },
@@ -333,7 +334,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
             };
           }
           // Weekly check: everything already absorbed by today's daily reflection!
-          expect(req.input).toContain("rf-boundary.md");
+          expect(req.input).toContain("2026-10-18-boundary.md");
           return {
             answers: {
               has_unabsorbed_changes: { noul: 0.18 },
@@ -361,7 +362,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       expect(sundayRes.daily.ok).toBe(true);
       expect(sundayRes.daily.triggered).toBe(true);
       expect(sundayRes.daily.committed).toBe(true);
-      expect(sundayRes.daily.touchedMemoryPaths).toEqual(["episodes/2026/10/18/rf-boundary.md"]);
+      expect(sundayRes.daily.touchedMemoryPaths).toEqual(["reflections/days/2026-10-18-boundary.md"]);
 
       expect(sundayRes.weekly).not.toBeNull();
       expect(sundayRes.weekly!.ok).toBe(true);
@@ -393,7 +394,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
               id: "tc-1",
               name: "write",
               args: {
-                path: "episodes/2026/10/17/rf-half.md",
+                path: "reflections/days/2026-10-17-half.md",
                 content: "---\ntitle: 半截反思\nkind: reflection\nstatus: active\n---\n写到一半",
               },
             },
@@ -427,7 +428,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       expect(res.ok).toBe(false);
       expect(res.error).toContain("OUTPUT_TRUNCATED");
       const exists = await fs
-        .access(path.join(env.dataDir, "memory", "episodes/2026/10/17/rf-half.md"))
+        .access(path.join(env.dataDir, "memory", "reflections/days/2026-10-17-half.md"))
         .then(() => true)
         .catch(() => false);
       expect(exists).toBe(false);
@@ -436,7 +437,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
     }
   });
 
-  test("bedtime 合并日反思：过门控时同轮写入 rf-*.md 与 index.md 并推进日反思游标，后续不再重复跑日反思", async () => {
+  test("bedtime 合并日反思：过门控时同轮写入 reflections/days/ 与 gists/days/ 并推进日反思游标，后续不再重复跑日反思", async () => {
     const env = await setupMemoryEnv("2026-10-17T23:40:00+08:00");
     try {
       const events = new EventStore(env.db, env.clock);
@@ -492,7 +493,7 @@ describe("Git helpers & Reflect hard/decision gating", () => {
               id: "tc-rf",
               name: "write",
               args: {
-                path: "episodes/2026/10/17/rf-boundary-shift.md",
+                path: "reflections/days/2026-10-17-boundary-shift.md",
                 content:
                   "---\ntitle: 10-17 反思·边界共识\nkind: reflection\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n今天对相处边界有了更清晰的理解。\n",
               },
@@ -503,14 +504,14 @@ describe("Git helpers & Reflect hard/decision gating", () => {
           return [{ type: "text_delta", delta: '{"summary": "完成边界反思"}' }];
         }
         if (idx === 4) {
-          // Step 3: 独立纯净时间梗概轮写 index.md（不挂 [[短标题]]）
+          // Step 3: 独立纯净时间梗概轮写 gists/days/（不挂 [[短标题]]）
           return [
             {
               type: "tool_call",
               id: "tc-idx",
               name: "write",
               args: {
-                path: "episodes/2026/10/17/index.md",
+                path: "gists/days/2026-10-17.md",
                 content:
                   "---\ntitle: 2026-10-17 日梗概\nkind: note\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n今晚认真聊了彼此相处的边界，对之后的相处方式有了更清晰的方向。\n",
               },
@@ -540,8 +541,8 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       expect(res.ok).toBe(true);
       expect(sawReflectGuideInBedtime).toBe(true);
       expect(res.dailyReflect?.triggered).toBe(true);
-      expect(res.touchedMemoryPaths).toContain("episodes/2026/10/17/rf-boundary-shift.md");
-      expect(res.touchedMemoryPaths).toContain("episodes/2026/10/17/index.md");
+      expect(res.touchedMemoryPaths).toContain("reflections/days/2026-10-17-boundary-shift.md");
+      expect(res.touchedMemoryPaths).toContain("gists/days/2026-10-17.md");
 
       const callsBefore = chatModel.calls;
       const afterRes = await maybeRunReflectAfterBedtime(

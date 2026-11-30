@@ -14,6 +14,7 @@ import {
 } from "./frontmatter.ts";
 import {
   GIST_HARD_MAX_CHARS,
+  GIST_PATH_RE,
   GIST_SPAN_LABEL,
   gistSpanFromPath,
 } from "./gist.ts";
@@ -46,8 +47,10 @@ const FIXED_WRITABLE_FILES = new Set([
 ]);
 
 const SINGLE_LAYER_MD_DIRS = new Set(["favorite", "lessons", "sensitive"]);
-export const EPISODE_INDEX_PATH_RE = /^episodes\/\d{4}(?:\/(?:W\d{2}|\d{2}(?:\/\d{2})?))?\/index\.md$/;
-const EPISODE_CARD_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/(?:ep|rf)-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
+export { GIST_PATH_RE };
+export const REFLECTION_CARD_PATH_RE =
+  /^reflections\/(?:days\/\d{4}-\d{2}-\d{2}|weeks\/\d{4}-W\d{2}|months\/\d{4}-\d{2}|years\/\d{4})-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
+const EPISODE_CARD_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/ep-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
 const LIVING_DIR_PATH_RE = /^(threads|entities)\/[a-z0-9][a-z0-9_-]{0,31}\/[^/]+\.md$/;
 const REGISTRY_FILES = ["threads/REGISTRY.yaml", "entities/REGISTRY.yaml"] as const;
 
@@ -81,7 +84,8 @@ export function normalizeRelPath(rawPath: string): { ok: true; rel: string } | {
 
 export function isAllowedWritePath(rel: string): boolean {
   if (FIXED_WRITABLE_FILES.has(rel)) return true;
-  if (EPISODE_INDEX_PATH_RE.test(rel)) return true;
+  if (GIST_PATH_RE.test(rel)) return true;
+  if (REFLECTION_CARD_PATH_RE.test(rel)) return true;
   if (EPISODE_CARD_PATH_RE.test(rel)) return true;
   if (LIVING_DIR_PATH_RE.test(rel)) return true;
 
@@ -324,7 +328,7 @@ export class MemoryTools {
     }
     const normTitle = parsed.title.trim().replace(/\s+/g, " ").toLowerCase();
     const isFixedCoreOrIndex =
-      rel.startsWith("core/") || EPISODE_INDEX_PATH_RE.test(rel);
+      rel.startsWith("core/") || GIST_PATH_RE.test(rel);
     if (normTitle && !isFixedCoreOrIndex) {
       const dup = this.index
         .listAllRows()
@@ -352,7 +356,7 @@ export class MemoryTools {
     if (!rel || !isAllowedWritePath(rel)) {
       return {
         ok: false,
-        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、REGISTRY.yaml、episodes/YYYY[/Www|/MM[/DD]]/{index,ep-*,rf-*}.md 或 threads/lessons/entities/favorite/sensitive 下的合规 .md 文件）`,
+        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md 或 threads/lessons/entities/favorite/sensitive 下的合规 .md 文件）`,
       };
     }
     const abs = path.join(this.memoryDir, rel);

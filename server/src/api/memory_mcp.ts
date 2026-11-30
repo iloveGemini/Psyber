@@ -219,8 +219,14 @@ const MCP_MEMORY_TOOL_DEFS: McpToolDefinition[] = [
           description: "action=next 时传入当前步 step_id 确认交卷；新窗口续接可不传",
         },
         summary: { type: "string", description: "action=next 时的 15 字以内中文摘要（用于 Git 提交说明）" },
-        max_chars: { type: "integer", description: "单批原始对话字符上限（4000..100000，默认 40000）" },
+        max_chars: { type: "integer", description: "单批原始对话字符上限（4000..100000，默认 20000）" },
         min_chars: { type: "integer", description: "低量日攒批顺延阈值（0..40000，默认 5000）" },
+        mode: {
+          type: "string",
+          enum: ["full", "lite", "auto"],
+          description:
+            "搬家模式：full（默认，每天完整写 ep-*.md）；lite（精简模式，不写 ep-*.md、免 gate/radar，直读原文写日梗概与长期专卡，周反思直接读 7 天日梗概）；auto（远简近详：早于 episodeFadeDays 走 lite，近期走 full）",
+        },
         compact_rules: {
           type: "boolean",
           description: "同会话连续 next 时是否省略重复的 <tidy_rules>/<self>/<user> 并改发精简硬约束清单（默认 false；start 首步、reflect_weekly 周反思与新窗口续接会自动下发完整规则）",
@@ -460,7 +466,8 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
         r.space === "self" ||
         r.space === "user" ||
         r.space === "core" ||
-        r.space === "episode_index" ||
+        r.space === "gists" ||
+        r.space === "reflections" ||
         r.space === "sensitive" ||
         softFadedEpisodes.has(r.path)
       ) {

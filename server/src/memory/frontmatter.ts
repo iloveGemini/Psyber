@@ -62,19 +62,18 @@ export function extractCardFelt(markdown: string): string | null {
   return null;
 }
 
-const EPISODE_INDEX_RE = /^episodes\/\d{4}(?:\/(?:w\d{2}|\d{2}(?:\/\d{2})?))?\/index\.md$/;
-
 /** 根据相对路径推导卡片所属空间标识（对顶层目录统一做大小写归一化，防止 macOS 大小写不敏感磁盘绕过分区判定） */
 export function inferSpace(relPath: string): string {
   const lowerRel = relPath.toLowerCase();
   if (lowerRel === "core/self.md") return "self";
   if (lowerRel === "core/user.md") return "user";
-  if (EPISODE_INDEX_RE.test(lowerRel)) return "episode_index";
   const parts = relPath.split("/");
   const top = (parts[0] ?? "").toLowerCase();
   if (
     top === "core" ||
     top === "episodes" ||
+    top === "gists" ||
+    top === "reflections" ||
     top === "lessons" ||
     top === "favorite" ||
     top === "sensitive" ||
@@ -91,12 +90,10 @@ export function inferSpace(relPath: string): string {
   return top;
 }
 
-function defaultKindForSpace(space: string, relPath: string): CardKind {
-  if (space === "episodes") {
-    const base = path.basename(relPath, ".md");
-    if (base.startsWith("rf-")) return "reflection";
-    return "episode";
-  }
+function defaultKindForSpace(space: string, _relPath: string): CardKind {
+  if (space === "episodes") return "episode";
+  if (space === "reflections") return "reflection";
+  if (space === "gists") return "note";
   if (space === "lessons") return "lesson";
   if (space.startsWith("thread:")) return "work";
   return "note";
@@ -120,7 +117,12 @@ function extractFirstHeading(body: string): string | null {
 
 function fallbackTitleFromPath(relPath: string): string {
   const base = path.basename(relPath, ".md");
-  return base.replace(/^\d{4}-\d{2}-\d{2}-/, "").replace(/^(?:ep|rf|st)-/, "") || base;
+  return (
+    base
+      .replace(/^\d{4}-(?:\d{2}-\d{2}|W\d{2}|\d{2})-/, "")
+      .replace(/^\d{4}-/, "")
+      .replace(/^(?:ep|rf|st)-/, "") || base
+  );
 }
 
 function datePrefixFromPath(relPath: string): string | null {

@@ -5,12 +5,14 @@
 # Psyber
 
 > **cyber + psyche** — 一个开源、本地优先、全栈可用的数字生命与长期陪伴系统。
+>
+> **早期快速迭代提示**：Psyber 目前仍处于快速迭代期，记忆目录结构、卡片格式与数据库 Schema 可能会随架构演进引入不兼容变更（Breaking Changes），现阶段不承诺旧版本数据的向后兼容迁移；生产使用前建议做好备份。
 
 Psyber 从「最终需要一个具备哪些能力的 AI Agent」出发反向推导架构，将**常驻单进程后端**、**面向互动生长的代码库式记忆系统**、**分层工具与具身表达通道**以及**跨端 Flutter 客户端**收敛在同一个 Monorepo 中：
 
 - **窗不跑生活（纯 C/S 架构）**：后端单进程常驻（Bun + SQLite + Hono + `@earendil-works/pi-ai` Direct Engine），Flutter 客户端覆盖 macOS / iOS / Android / Windows / Web。
 - **代码库式活记忆 + 100% 第一人称主权**：磁盘 Markdown 仓是记忆卡片唯一真相（Git 留痕）；AI 用原生 5 文件工具（`glob`/`grep`/`read`/`write`/`edit`）自主读写，无第三方后台编译器代笔。
-- **记忆服务于互动，而非通用知识库**：六大职责单一目录（`core/` 常驻成果、`episodes/` 年/月/日分形情景树、`threads/` 跨天内容线、`lessons/` 按场景触发经验、`entities/` 实体档案、`favorite/` 逐字原话收藏），以相对路径 Markdown 链接去重，并由 AI 基于 `covered_until` 与共享预算水位自主滚动梗概。
+- **记忆服务于互动，而非通用知识库**：职责单一的分层目录（`core/` 常驻认知、`gists/` 日/周/月/年四层时间梗概、`reflections/` 日/周/月/年心路与溯源反思、`episodes/` 纯净情景切片、`threads/` 跨天长线、`lessons/` 按场景触发经验、`entities/` 实体档案、`favorite/` 逐字原话收藏、`sensitive/` 高敏隔离区），以 `[[短标题]]` 串联去重，并由 AI 基于 `covered_until` 与共享预算水位自主滚动梗概。
 - **具身表达、主体边界与三层工具治理**：用可调用的震动/光温/微动效/贴纸作为 AI 的身体语言出口；用「一扇可开可关的门 + 拆封必留痕的上锁抽屉 + 三段式离开权」代替无意义的多房间布景；用 `tool_search` + `call_tool` 在不破坏 Prompt Cache 的前提下优雅挂载 `bash`、`browser`、生图/生视频、观影与外部 MCP。
 - **动态 BYOK 路由与零重启热切换**：原生支持 `openai`、`anthropic`、`google` 与 `openai-compat`（兼容 DeepSeek / Ollama / LocalAI / 自建网关），支持初生引导与运行期动态切换模型槽位。
 - **内置真实召回评测闭环**：日常纯净陪伴，随时可开启轻量「本轮召回标注」，在真实互动中积累黄金召回数据集。
