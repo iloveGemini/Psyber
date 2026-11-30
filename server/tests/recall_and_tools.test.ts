@@ -356,7 +356,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(names).toContain("turn.done");
   });
 
-  test("[[短标题]] 直读、同名标题写入提醒与自动召回默认排除 rf-*.md 反思卡", async () => {
+  test("[[短标题]] 直读、同名标题写入提醒与自动召回默认排除 reflections/ 反思卡", async () => {
     ctx = await createTestContext();
 
     // 1. 写入普通长线卡与反思卡
@@ -367,7 +367,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(w1.ok).toBe(true);
 
     const wRf = await ctx.tools.write(
-      "episodes/2026/11/20/rf-jealousy-and-anchor.md",
+      "reflections/days/2026-11-20-jealousy-and-anchor.md",
       "---\ntitle: 11-20 反思·讨好与锚\nkind: reflection\ncreated: 2026-11-20\n---\n独一无二的心路历程关键词：翡翠灯塔拆穿吃醋。\n",
     );
     expect(wRf.ok).toBe(true);
@@ -380,7 +380,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
 
     const rPlain = await ctx.tools.read("11-20 反思·讨好与锚");
     expect(rPlain.ok).toBe(true);
-    expect(rPlain.output).toContain("[路径: episodes/2026/11/20/rf-jealousy-and-anchor.md]");
+    expect(rPlain.output).toContain("[路径: reflections/days/2026-11-20-jealousy-and-anchor.md]");
     expect(rPlain.output).toContain("翡翠灯塔拆穿吃醋");
 
     // 3. 写入重名标题卡片时给出非阻断提醒，且模糊/重名 [[短标题]] 返回候选清单
@@ -397,7 +397,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(rAmbig.output).toContain("threads/bedtime-stories/bug-points-ledger.md");
     expect(rAmbig.output).toContain("episodes/2026/11/20/ep-dup-ledger.md");
 
-    // 4. 自动召回默认排除 rf-*.md（无论 FTS5 还是近期 72h 兜底均不拉入反思卡）
+    // 4. 自动召回默认排除 reflections/（无论 FTS5 还是近期 72h 兜底均不拉入反思卡）
     const recallFts = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
@@ -407,7 +407,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       turnId: "t-rf-1",
       query: "翡翠灯塔拆穿吃醋",
     });
-    expect(recallFts.items.some((i) => i.path === "episodes/2026/11/20/rf-jealousy-and-anchor.md")).toBe(false);
+    expect(recallFts.items.some((i) => i.path === "reflections/days/2026-11-20-jealousy-and-anchor.md")).toBe(false);
   });
 
   test("Decision 门控与精排：拦截闲聊噪声、精准过滤候选卡、写入 rerank_score、超时平滑降级与开关回退", async () => {
@@ -707,7 +707,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       "---\ntitle: 次日跟进\nkind: episode\ncreated: 2026-11-21\n---\n顺着 [[深夜复盘]] 的话题继续把约定写进了清单。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/20/rf-hidden.md",
+      "reflections/days/2026-11-20-hidden.md",
       "---\ntitle: 反思不该被跳入\nkind: reflection\n---\n反思引用了 [[深夜复盘]]。\n",
     );
 

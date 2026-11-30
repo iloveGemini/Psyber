@@ -231,7 +231,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       "---\ntitle: 巷口手冲咖啡\nkind: episode\ncreated: 2026-11-19\n---\n昨天下午喝了一杯埃塞水洗手冲。\n",
     );
     await ctx.tools.write(
-      "episodes/2026/11/19/index.md",
+      "gists/days/2026-11-19.md",
       "---\ntitle: 2026-11-19 日梗概\n---\n一起聊了手冲咖啡。\n",
     );
 

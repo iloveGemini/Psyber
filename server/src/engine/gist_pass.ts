@@ -23,7 +23,7 @@ import {
 import { extractCardFelt } from "../memory/frontmatter.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
-  EPISODE_INDEX_PATH_RE,
+  GIST_PATH_RE,
   normalizeRelPath,
   type MemoryTools,
 } from "../memory/tools.ts";
@@ -58,9 +58,40 @@ export interface GistPassOutcome {
 
 const MAX_GIST_STEPS = 12;
 const DEFAULT_GIST_RETRY_DELAYS_MS = [3_000, 10_000, 25_000];
+const GIST_TRANSCRIPT_WINDOW_RATIO = 0.75;
+const GIST_TRANSCRIPT_SHARE = 0.6;
+const MIN_GIST_TRANSCRIPT_BUDGET_CHARS = 6_000;
 const GIST_TOOL_DEFINITIONS = MEMORY_5_TOOL_DEFINITIONS.filter(
   (t) => t.name === "read" || t.name === "write" || t.name === "edit",
 );
+
+/**
+ * 根据模型上下文窗口与 llm.contextLimits.chat 计算精简搬家日梗概直读原文的字符预算：
+ * - 与冷写换段上限对齐：effectiveTokens = min(contextWindow * 0.75, contextLimits.chat)
+ * - 预留 40% 给系统提示词、已有上层梗概与工具调用，余下 60% 分配给当日原文（默认 200k 窗口约 90k 字）
+ */
+export function computeGistTranscriptBudgetChars(
+  chatModel: Pick<ChatModelClient, "contextWindow">,
+  config?: PsyberConfig,
+): number {
+  const rawWindow = chatModel.contextWindow;
+  const modelWindow =
+    typeof rawWindow === "number" && Number.isFinite(rawWindow) && rawWindow > 0
+      ? rawWindow
+      : 128_000;
+  const baseTokens = Math.max(1_000, Math.floor(modelWindow * GIST_TRANSCRIPT_WINDOW_RATIO));
+  const customChatLimit = config?.llm?.contextLimits?.chat;
+  const effectiveTokens =
+    typeof customChatLimit === "number" &&
+    Number.isFinite(customChatLimit) &&
+    customChatLimit >= 1_000
+      ? Math.min(baseTokens, Math.floor(customChatLimit))
+      : baseTokens;
+  return Math.max(
+    MIN_GIST_TRANSCRIPT_BUDGET_CHARS,
+    Math.floor(effectiveTokens * GIST_TRANSCRIPT_SHARE),
+  );
+}
 
 function isTransientGistError(code: string, message: string, retryable?: boolean): boolean {
   if (code === "CONTEXT_OVERFLOW" || code === "AUTH_EXPIRED") return false;
@@ -139,7 +170,7 @@ function parseOptionalSummary(text: string, touched: string[]): string {
 /**
  * 独立纯净的时间梗概写作轮（加载 prompts/gist.md，隔离 _memory-schema.md / 注册表 / 看板 / 反思污染）：
  * - 系统提示词仅含 `<self>` + `prompts/gist.md`；
- * - 写入工具仅允许读写 `episodes/.../index.md`（日/周/月/年），并由 MemoryTools 执行硬字数与格式门禁；
+ * - 写入工具仅允许读写 `gists/{days,weeks,months,years}/*.md`（日/周/月/年），并由 MemoryTools 执行硬字数与格式门禁；
  * - 自动注入今日 `ep-*.md` 正文、已过完待写的周梗概（仅喂日梗概）与月梗概（优先喂周梗概）及 8000 字水位提示。
  */
 export async function runMemoryGistPass(
@@ -147,6 +178,8 @@ export async function runMemoryGistPass(
   opts: {
     targetDay?: string;
     recentCards?: GistPassCardHint[];
+    /** 当日无 ep-*.md 时自动回退使用的原始对话话单 */
+    fallbackTranscript?: string;
     signal?: AbortSignal;
   } = {},
 ): Promise<GistPassOutcome> {
@@ -155,7 +188,7 @@ export async function runMemoryGistPass(
   const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
   const weekday = weekdayOfDay(targetDay);
   const dayDir = episodeDirForDay(targetDay);
-  const dayIndexPath = `${dayDir}/index.md`;
+  const dayIndexPath = gistPathFor("day", targetDay);
 
   const [selfMd, gistPrompt, layers, pendingHigher] = await Promise.all([
     readOptional(path.join(memoryDir, "core", "self.md")),
@@ -187,7 +220,7 @@ export async function runMemoryGistPass(
   }
   if (nearLimit) {
     contextLines.push(
-      `时间梗概水位：${layers.totalChars} / ${DEFAULT_GIST_CHAR_BUDGET} 字（已达 ${pct}%，超过 ${softWarnChars} 字软水位；可将较早的周/日梗概滚入 episodes/YYYY/MM/index.md 或将较早的月梗概滚入 episodes/YYYY/index.md，并在 frontmatter 标明 covered_until）`,
+      `时间梗概水位：${layers.totalChars} / ${DEFAULT_GIST_CHAR_BUDGET} 字（已达 ${pct}%，超过 ${softWarnChars} 字软水位；可将较早的周/日梗概滚入 gists/months/YYYY-MM.md 或将较早的月梗概滚入 gists/years/YYYY.md，并在 frontmatter 标明 covered_until）`,
     );
   } else {
     contextLines.push(
@@ -238,6 +271,17 @@ export async function runMemoryGistPass(
       cardBlocks.push(`### ${c.title}（${c.path}）`);
     }
     materialParts.push(`# 今日经历素材（共 ${fallbackCards.length} 条）\n${cardBlocks.join("\n\n")}`);
+  } else if (opts.fallbackTranscript && opts.fallbackTranscript.trim()) {
+    const trimmedTranscript = opts.fallbackTranscript.trim();
+    const budgetChars = computeGistTranscriptBudgetChars(chatModel, deps.getConfig?.());
+    const chars = Array.from(trimmedTranscript);
+    const isTruncated = chars.length > budgetChars;
+    const transcriptBody = isTruncated
+      ? `${chars.slice(0, budgetChars).join("")}\n\n[注：本日原始对话共 ${chars.length} 字，已超出当前模型窗口预算（${budgetChars} 字），尾部约 ${chars.length - budgetChars} 字已截断；请仅基于已见内容提炼，切勿编造截断部分]`
+      : trimmedTranscript;
+    materialParts.push(
+      `# 今日对话原文（本日未生成情景切片，请直接从中提炼日梗概，对高敏私密内容严格留白）\n${transcriptBody}`,
+    );
   } else {
     materialParts.push("# 今日经历素材\n（今日暂无新增情景切片，如确无值得留下的事也请写一句简短说明）");
   }
@@ -302,7 +346,7 @@ export async function runMemoryGistPass(
 
   const recordBackupIfGistPath = async (rawPath: string): Promise<string | null> => {
     const norm = normalizeRelPath(rawPath);
-    if (!norm.ok || !norm.rel || !EPISODE_INDEX_PATH_RE.test(norm.rel)) {
+    if (!norm.ok || !norm.rel || !GIST_PATH_RE.test(norm.rel)) {
       return null;
     }
     const rel = norm.rel;
@@ -471,7 +515,7 @@ export async function runMemoryGistPass(
           if (!safeRel) {
             res = {
               ok: false,
-              output: `时间梗概轮仅允许写入 episodes/YYYY[/Www|/MM[/DD]]/index.md，已拦截 ${p}`,
+              output: `时间梗概轮仅允许写入 gists/{days,weeks,months,years}/*.md，已拦截 ${p}`,
             };
           } else {
             res = await memoryTools.write(p, String(tc.arguments.content ?? ""));
@@ -482,7 +526,7 @@ export async function runMemoryGistPass(
           if (!safeRel) {
             res = {
               ok: false,
-              output: `时间梗概轮仅允许编辑 episodes/YYYY[/Www|/MM[/DD]]/index.md，已拦截 ${p}`,
+              output: `时间梗概轮仅允许编辑 gists/{days,weeks,months,years}/*.md，已拦截 ${p}`,
             };
           } else {
             res = await memoryTools.edit(

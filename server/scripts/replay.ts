@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { VirtualClock, localDateTime, localDay, localWeekday } from "../src/core/clock.ts";
+import { VirtualClock, addCalendarDays, localDateTime, localDay, localWeekday } from "../src/core/clock.ts";
 import {
   DEFAULT_CIRCADIAN_CONFIG,
   atomicWriteFile,
@@ -20,18 +20,20 @@ import { openDatabase, runMigrations } from "../src/core/db.ts";
 import {
   cleanupTransientLocks,
   commitMemoryPaths,
+  getMemoryHeadCommit,
   initMemoryGitRepo,
 } from "../src/core/git.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { redactSecrets } from "../src/core/redact.ts";
 import { ulid } from "../src/core/ulid.ts";
-import { maybeRunReflectAfterBedtime } from "../src/engine/reflect.ts";
-import { runMemoryTidyTask } from "../src/engine/tidy.ts";
+import { runMemoryGistPass } from "../src/engine/gist_pass.ts";
+import { markReflectCursorCompleted, maybeRunReflectAfterBedtime } from "../src/engine/reflect.ts";
+import { formatTidyTranscript, runMemoryTidyTask, type RawEventRow } from "../src/engine/tidy.ts";
 import type { ChatModelClient, ChatStreamChunk } from "../src/llm/client.ts";
 import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import { DynamicEmbeddingClient } from "../src/llm/embedding.ts";
 import { DynamicChatModel, resolveByokSlot } from "../src/llm/router.ts";
-import { applyGenesisMemory } from "../src/memory/genesis.ts";
+import { applyGenesisMemory, readIdentityProfile } from "../src/memory/genesis.ts";
 import { MemoryIndex } from "../src/memory/index.ts";
 import { MemoryTools } from "../src/memory/tools.ts";
 import { EventStore } from "../src/store/events.ts";
@@ -40,6 +42,7 @@ const DEFAULT_PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
 const STATE_FILENAME = "replay_state.json";
 
 type SourceFormat = "auto" | "jsonl" | "psyche";
+type ReplayMode = "auto" | "full" | "lite";
 
 interface NormalizedAttachment {
   kind: "file" | "psyche_material";
@@ -105,6 +108,7 @@ interface CliOptions {
   dataDir: string;
   sourcePath: string;
   format: SourceFormat;
+  mode: ReplayMode;
   promptsDir: string;
   tz: string;
   userName: string;
@@ -168,6 +172,7 @@ function parseArgs(argv: string[]): CliOptions {
     dataDir: expandHome(process.env.PSYBER_DATA_DIR || "~/.psyber/test"),
     sourcePath: envSource ? expandHome(envSource) : "",
     format: "auto",
+    mode: "auto",
     promptsDir: DEFAULT_PROMPTS_DIR,
     tz: "Asia/Shanghai",
     userName: "",
@@ -215,6 +220,12 @@ function parseArgs(argv: string[]): CliOptions {
         throw new Error(`--format 须为 auto | jsonl | psyche，收到: ${f}`);
       }
       opts.format = f;
+    } else if (a === "--mode") {
+      const m = (argv[++i] ?? "").toLowerCase();
+      if (m !== "auto" && m !== "full" && m !== "lite") {
+        throw new Error(`--mode 须为 auto | full | lite，收到: ${m}`);
+      }
+      opts.mode = m;
     } else if (a === "--prompts-dir") opts.promptsDir = expandHome(argv[++i] ?? "");
     else if (a === "--tz") opts.tz = argv[++i] ?? "Asia/Shanghai";
     else if (a === "--user-name") opts.userName = argv[++i] ?? "";
@@ -291,6 +302,7 @@ Psyber 历史对话导入与按天回放脚本（支持标准 JSONL 导入与断
 选项:
   --source <path>        必填（或设 PSYBER_REPLAY_SOURCE）：标准 .jsonl 文件路径（也兼容旧 Psyche .db）
   --format <fmt>         auto（默认，按后缀识别）| jsonl | psyche
+  --mode <mode>          auto（默认：90 天前走精简直出日梗概，近期走完整模式）| full | lite
   --data-dir <path>      目标 Psyber 数据目录（默认 ~/.psyber/test，禁止指向 ~/.psyber/default）
   --status               仅查看各活跃日进度与统计
   --init                 初始化目录、SQLite、memory/.git 与初始 core/self.md、core/user.md
@@ -994,8 +1006,12 @@ async function main(): Promise<void> {
   const events = new EventStore(db, clock);
   const mediaStore = new MediaStore(db, opts.dataDir);
   const memoryTools = new MemoryTools(opts.dataDir, memoryIndex, clock);
+  const fadeDays = config.recall?.episodeFadeDays ?? 90;
+  const liteCutoffDay = addCalendarDays(localDay(Date.now(), opts.tz), -fadeDays);
 
-  console.log(`\n准备推进 ${targetDays.length} 天: ${targetDays[0]} .. ${targetDays[targetDays.length - 1]}\n`);
+  console.log(
+    `\n准备推进 ${targetDays.length} 天: ${targetDays[0]} .. ${targetDays[targetDays.length - 1]}（mode=${opts.mode}${opts.mode === "auto" ? `, liteCutoff=${liteCutoffDay}` : ""}）\n`,
+  );
 
   for (const day of targetDays) {
     const dayRows = byDay.get(day)!;
@@ -1058,6 +1074,8 @@ async function main(): Promise<void> {
       clock.setTime(bedtimeAtMs);
       const weekday = localWeekday(clock.now(), clock.timeZone);
       const clockLabel = localDateTime(clock.now(), clock.timeZone);
+      const useLiteToday =
+        opts.mode === "lite" || (opts.mode === "auto" && day < liteCutoffDay);
       const decisionClient = opts.mock
         ? undefined
         : new DynamicDecisionClient({
@@ -1070,59 +1088,146 @@ async function main(): Promise<void> {
             dataDir: opts.dataDir,
             getConfig: () => config,
           });
-      console.log(`[${day} ${weekday}] 开始静默整理 (VirtualClock = ${clockLabel})...`);
-      const t0 = Date.now();
-      const outcome = await runMemoryTidyTask(
-        {
-          db,
-          dataDir: opts.dataDir,
-          promptsDir: opts.promptsDir,
-          clock,
-          events,
-          memoryIndex,
-          memoryTools,
-          chatModel,
-          decisionClient,
-          embedding,
-          getConfig: () => config,
-        },
-        { taskType: "bedtime", nightDate: day, maxSeq: dayMaxSeq },
-      );
-      const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
 
-      if (!outcome.ok) {
-        console.error(`\n[${day}] 整理失败 (${elapsedSec}s): ${outcome.error}`);
-        console.error("  已自动回滚本批未提交卡片且未推进游标；修改提示词/代码或配额恢复后直接重跑即可从今天续跑。");
-        db.close();
-        srcDb?.close();
-        process.exit(1);
+      if (useLiteToday) {
+        console.log(`[${day} ${weekday}] 开始精简搬家（lite：免 ep-*.md 直出日梗概, VirtualClock = ${clockLabel}）...`);
+        const t0 = Date.now();
+        const cursorId = events.getCursor("daily_wrapup") ?? "";
+        const pendingRows = (
+          typeof dayMaxSeq === "number" && Number.isFinite(dayMaxSeq)
+            ? db
+                .query(
+                  `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+                   FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant')
+                     AND kind IN ('chat', 'wake', 'door_note')
+                     AND id > ?
+                     AND seq <= ?
+                   ORDER BY seq ASC`,
+                )
+                .all(cursorId, dayMaxSeq)
+            : db
+                .query(
+                  `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+                   FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant')
+                     AND kind IN ('chat', 'wake', 'door_note')
+                     AND id > ?
+                   ORDER BY seq ASC`,
+                )
+                .all(cursorId)
+        ) as RawEventRow[];
+
+        const identity = await readIdentityProfile(opts.dataDir, clock.now(), clock.timeZone);
+        const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
+        const fallbackTranscript = formatTidyTranscript(pendingRows, clock.timeZone, userLabel, {
+          includeMediaHashes: true,
+        });
+        const gistOutcome = await runMemoryGistPass(
+          {
+            dataDir: opts.dataDir,
+            promptsDir: opts.promptsDir,
+            clock,
+            memoryIndex,
+            memoryTools,
+            chatModel,
+            getConfig: () => config,
+          },
+          { targetDay: day, fallbackTranscript },
+        );
+        const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+        if (!gistOutcome.ok) {
+          console.error(`\n[${day}] 精简日梗概失败 (${elapsedSec}s): ${gistOutcome.error}`);
+          db.close();
+          srcDb?.close();
+          process.exit(1);
+        }
+
+        const lastEventId = pendingRows[pendingRows.length - 1]?.id ?? cursorId;
+        if (lastEventId) {
+          events.setCursor("daily_wrapup", lastEventId);
+        }
+        events.setCursor("bedtime", lastEventId, {
+          last_gist_date: day,
+          last_run_at: Math.max(lastAtMs, Date.now()),
+        });
+        const headCommit = await getMemoryHeadCommit(opts.dataDir);
+        markReflectCursorCompleted(db, "daily", Date.now(), {
+          targetDay: day,
+          commitHash: headCommit,
+          committed: gistOutcome.committed,
+        });
+
+        tidiedSet.add(day);
+        state.tidiedDays = days.filter((x) => tidiedSet.has(x));
+        state.results[day] = {
+          ...(state.results[day] ?? { day, importedAt: new Date().toISOString(), importedEvents: 0, importedAttachments: 0 }),
+          tidiedAt: new Date().toISOString(),
+          processedEvents: pendingRows.length,
+          touchedMemoryPaths: gistOutcome.touchedMemoryPaths,
+          summary: gistOutcome.summary,
+        };
+        await saveReplayState(opts.dataDir, state);
+        console.log(
+          `[${day}] 精简搬家成功 (${elapsedSec}s): 消化 ${pendingRows.length} 条 | 摘要: ${gistOutcome.summary} | 触碰 (${gistOutcome.touchedMemoryPaths.length}): ${gistOutcome.touchedMemoryPaths.join(", ") || "无"}`,
+        );
+      } else {
+        console.log(`[${day} ${weekday}] 开始静默整理 (VirtualClock = ${clockLabel})...`);
+        const t0 = Date.now();
+        const outcome = await runMemoryTidyTask(
+          {
+            db,
+            dataDir: opts.dataDir,
+            promptsDir: opts.promptsDir,
+            clock,
+            events,
+            memoryIndex,
+            memoryTools,
+            chatModel,
+            decisionClient,
+            embedding,
+            getConfig: () => config,
+          },
+          { taskType: "bedtime", nightDate: day, maxSeq: dayMaxSeq },
+        );
+        const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+
+        if (!outcome.ok) {
+          console.error(`\n[${day}] 整理失败 (${elapsedSec}s): ${outcome.error}`);
+          console.error("  已自动回滚本批未提交卡片且未推进游标；修改提示词/代码或配额恢复后直接重跑即可从今天续跑。");
+          db.close();
+          srcDb?.close();
+          process.exit(1);
+        }
+
+        tidiedSet.add(day);
+        state.tidiedDays = days.filter((x) => tidiedSet.has(x));
+        state.results[day] = {
+          ...(state.results[day] ?? { day, importedAt: new Date().toISOString(), importedEvents: 0, importedAttachments: 0 }),
+          tidiedAt: new Date().toISOString(),
+          processedEvents: outcome.processedEvents,
+          touchedMemoryPaths: outcome.touchedMemoryPaths,
+          summary: outcome.summary,
+        };
+        await saveReplayState(opts.dataDir, state);
+        const dailyRefTag = outcome.dailyReflect
+          ? outcome.dailyReflect.triggered
+            ? ` | 已合并日反思${outcome.dailyReflect.decisionScores ? ` scores=${JSON.stringify(outcome.dailyReflect.decisionScores)}` : ""}`
+            : ` | 日反思跳过(${outcome.dailyReflect.skipReason ?? "无需反思"}${outcome.dailyReflect.decisionScores ? ` scores=${JSON.stringify(outcome.dailyReflect.decisionScores)}` : ""})`
+          : "";
+        const radarTag =
+          outcome.radar?.executed && outcome.radar.findingsCount > 0
+            ? ` | 雷达命中 ${outcome.radar.findingsCount} 条(板${outcome.radar.boardItemsChecked}/对${outcome.radar.pairsEvaluated})`
+            : "";
+        console.log(
+          `[${day}] 整理成功 (${elapsedSec}s): 消化 ${outcome.processedEvents} 条 | 摘要: ${outcome.summary}${dailyRefTag}${radarTag} | 触碰卡片 (${outcome.touchedMemoryPaths.length}): ${outcome.touchedMemoryPaths.join(", ") || "无"}`,
+        );
       }
 
-      tidiedSet.add(day);
-      state.tidiedDays = days.filter((x) => tidiedSet.has(x));
-      state.results[day] = {
-        ...(state.results[day] ?? { day, importedAt: new Date().toISOString(), importedEvents: 0, importedAttachments: 0 }),
-        tidiedAt: new Date().toISOString(),
-        processedEvents: outcome.processedEvents,
-        touchedMemoryPaths: outcome.touchedMemoryPaths,
-        summary: outcome.summary,
-      };
-      await saveReplayState(opts.dataDir, state);
-      const dailyRefTag = outcome.dailyReflect
-        ? outcome.dailyReflect.triggered
-          ? ` | 已合并日反思${outcome.dailyReflect.decisionScores ? ` scores=${JSON.stringify(outcome.dailyReflect.decisionScores)}` : ""}`
-          : ` | 日反思跳过(${outcome.dailyReflect.skipReason ?? "无需反思"}${outcome.dailyReflect.decisionScores ? ` scores=${JSON.stringify(outcome.dailyReflect.decisionScores)}` : ""})`
-        : "";
-      const radarTag =
-        outcome.radar?.executed && outcome.radar.findingsCount > 0
-          ? ` | 雷达命中 ${outcome.radar.findingsCount} 条(板${outcome.radar.boardItemsChecked}/对${outcome.radar.pairsEvaluated})`
-          : "";
-      console.log(
-        `[${day}] 整理成功 (${elapsedSec}s): 消化 ${outcome.processedEvents} 条 | 摘要: ${outcome.summary}${dailyRefTag}${radarTag} | 触碰卡片 (${outcome.touchedMemoryPaths.length}): ${outcome.touchedMemoryPaths.join(", ") || "无"}`,
-      );
-
       if (!opts.mock && decisionClient) {
-        // 日反思已合并在 bedtime 中完成，此处在周日或跨过周日时补跑独立周反思（daily 将按游标 0 token 跳过）
+        // 日反思已合并在 bedtime 中完成（或精简模式跳过），此处在周日或跨过周日时补跑独立周反思
         const refRes = await maybeRunReflectAfterBedtime(
           {
             db,

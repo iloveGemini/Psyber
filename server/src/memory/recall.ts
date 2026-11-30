@@ -411,7 +411,8 @@ export async function recallMemories(opts: {
       r.space === "self" ||
       r.space === "user" ||
       r.space === "core" ||
-      r.space === "episode_index" ||
+      r.space === "gists" ||
+      r.space === "reflections" ||
       r.kind === "reflection" ||
       softFadedEpisodes.has(r.path)
     ) {

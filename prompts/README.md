@@ -31,7 +31,7 @@
 | [`revision.md`](revision.md) | `memory_task` | Psyber 复核修订轮（Ring 1.5 可选） | C2.7 Psyber 复核修订 Prompt（Ring 1.5 启用）：原写作 Psyber 根据复核 issues 自主决定修改或驳回，并输出 `{fixed, rejected, summary}` 用于 Git Commit 留痕 |
 | [`genesis.md`](genesis.md) | `dynamic_tail` | Dynamic Tail（`self.md` `name` 为空时） | 创世中性开局：第一次正式相遇，不带刻板标签，中性打招呼并在互动中慢慢认识；定名后由 Psyber `edit` 填上 `name`（自定代词可写 `pronoun`）退出 |
 | [`wake.md`](wake.md) | `dynamic_tail` | Dynamic Tail（`wake` 模式） | 主动唤醒：由定时心跳/边际感知驱动主动破冰开口，自主掌握开口节奏与边界；选择保持安静时仅输出 `[SILENT]` |
-| [`reflect.md`](reflect.md) | `memory_task` | 每日睡前合流反思与周日独立反思 | 记忆深度反思 Prompt（v3）：指导 Psyber 结合 `<memory_radar>` 只读线索清单写 `rf-*.md` 反思卡片，并将长期认识分流至 `core/`、`lessons/`、`threads/`、`entities/` |
+| [`reflect.md`](reflect.md) | `memory_task` | 每日睡前合流反思与周日独立反思 | 记忆深度反思 Prompt（v6）：指导 Psyber 结合 `<memory_radar>` 只读线索清单写 `reflections/{days,weeks}/` 反思卡片（含参考依据与分流去向），并以干净自然语言分流至 `core/`、`lessons/`、`threads/`、`entities/` |
 | [`recall-gate.md`](recall-gate.md) | `decision` | 召回管线门控、精排与 1 跳早停 | 系统分类器指令（v3 含 `## true` / `## false` 双边判据）：首跳并行判定 `needs_memory` 与候选卡相关性；存在双链邻卡时按 `evidence_sufficient` 早停并筛查 `hop_neighbor_relevance`，不进入 Psyber 对话上下文 |
 | [`memory-radar.md`](memory-radar.md) | `decision` | 睡前整理与周反思前置只读体检雷达 | 系统只读分类器指令（v2 含 `noul` 双边判据与 `choice` 选项说明）：对比新卡与相似旧卡并行判定 `redundant`/`contradiction`/`obsolete`/`link`/`promote`/`representation`，并巡检 `core/state.md` 与 `core/open.md` 过时/冲突条目；绝不代写，仅输出 `<memory_radar>` 只读线索清单 |
 
@@ -43,15 +43,15 @@ Direct Engine 在派发 `tidy.md` 时，根据触发类型将下列纯文本段�
 
 - **活动收尾（`activity:<slug>`）**：
   ```text
-  本次我整理共同活动「{{activityTitle}}」的记录。我对照 activities/REGISTRY.yaml 中该空间的 card_style，更新或新建 activities/{{slug}}/<topic>.md，记录进度、一起聊到的梗与各自被打动的点；若期间出现值得逐字留存的原话或附件，顺手收入 favorite/。
+  本次我整理共同活动「{{activityTitle}}」的记录。我对照 threads/REGISTRY.yaml 中该空间的说明，更新或新建 threads/{{slug}}/<topic>.md，记录进度、一起聊到的梗与各自被打动的点；若期间出现值得逐字留存的原话或附件，顺手收入 favorite/。
   ```
 - **换段 / 闲置收尾（`daily_wrapup`）**：
   ```text
-  我整理游标后的近期对话：在 daily/YYYY-MM-DD-<slug>.md 记录值得留存的事件切片（kind: episode）或短期状态（kind: state，必填 tags 与 ttl_days），完成旧 state 卡的 resolved/disputed 对账；若聊天中明说了新的规矩、承诺或重要原话，按需同步到 shelf/rules.md、shelf/threads.md 或 favorite/；若识别出反复出现的隐式互动或值得收录的实体，对照 activities/REGISTRY.yaml 与 entities/REGISTRY.yaml 的双次/收录规则归档或注册。本轮不写 gist/ 梗概。
+  我整理游标后的近期对话：在 episodes/YYYY/MM/DD/ep-<slug>.md 按一事一卡记录值得留存的情景切片（kind: episode），同步刷新 core/state.md 短期状态与活跃长线进度；若聊天中出现重要日子、专属暗语或值得逐字留存的原话，按需同步到 core/dates.md、core/glossary.md 或 favorite/；若识别出反复出现的跨天长线或实体，对照 threads/REGISTRY.yaml 与 entities/REGISTRY.yaml 归档或注册。本轮不写 gists/ 梗概。
   ```
 - **每日睡前整理（`bedtime`）**（反思与看板核实见 `server/src/engine/tidy.ts`；时间梗概在独立纯净轮由 `prompts/gist.md` + `server/src/engine/gist_pass.ts` 执行）：
   ```text
-  ① 按需执行睡前反思/体检雷达核实与看板清理（不写 index.md）；② 进入独立纯净时间梗概轮（prompts/gist.md），按四层硬上限写 episodes/YYYY[/Www|/MM[/DD]]/index.md（日 ≤ 300 字、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字，kind: note，禁止 [[短标题]] 与列表/标题/加粗），并按待写周/月清单或 8000 字软水位整篇提炼向上滚动（月/年必填 covered_until）。
+  ① 按需执行睡前反思/体检雷达核实与看板清理（不写 gists/）；② 进入独立纯净时间梗概轮（prompts/gist.md），按四层硬上限写 gists/{days,weeks,months,years}/*.md（日 ≤ 300 字、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字，kind: note，禁止 [[短标题]] 与列表/标题/加粗），并按待写周/月清单或 8000 字软水位整篇提炼向上滚动（月/年必填 covered_until）。
   ```
 
 ---

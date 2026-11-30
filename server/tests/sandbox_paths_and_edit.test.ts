@@ -60,7 +60,10 @@ describe("T01+T02: 原生 5 记忆工具沙箱、原子写与两阶段唯一 edi
 
     expect((await ctx.tools.write("core/boundaries.md", "# 相处边界\n\n- 困了直接睡。\n")).ok).toBe(true);
     expect((await ctx.tools.write("lessons/bedtime-pace.md", "---\ntitle: 睡前节奏\n---\n少抛开放题。\n")).ok).toBe(true);
-    expect((await ctx.tools.write("episodes/2026/11/20/rf-pace.md", "---\ntitle: 反思\n---\n今天注意到直接讲故事更好。\n")).ok).toBe(true);
+    expect((await ctx.tools.write("reflections/days/2026-11-20-pace.md", "---\ntitle: 反思\n---\n今天注意到直接讲故事更好。\n")).ok).toBe(true);
+    expect((await ctx.tools.write("reflections/weeks/2026-W47-pace.md", "---\ntitle: 周反思\n---\n这一周节奏更稳了。\n")).ok).toBe(true);
+    expect((await ctx.tools.write("reflections/months/2026-11-review.md", "---\ntitle: 月反思\n---\n这个月相处更有默契。\n")).ok).toBe(true);
+    expect((await ctx.tools.write("reflections/years/2026-review.md", "---\ntitle: 年反思\n---\n这一年成长了很多。\n")).ok).toBe(true);
   });
 
   test("edit 支持标点/空白归一化回退匹配，零命中时返回相近片段与行号", async () => {

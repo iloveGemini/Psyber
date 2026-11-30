@@ -83,7 +83,7 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
         id: "bt-gist",
         name: "write",
         args: {
-          path: "episodes/2026/11/21/index.md",
+          path: "gists/days/2026-11-21.md",
           content: "---\nupdated: 2026-11-21\n---\n下午聊了去植物园看银杏。\n",
         },
       },
@@ -502,50 +502,48 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
     activeRuntimes.push(rt);
 
     // 写入基于 covered_until 的年/月/日分形梗概，验证零重叠零断层拼接
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2025"), { recursive: true });
+    await fs.mkdir(path.join(dataDir, "memory", "gists", "years"), { recursive: true });
+    await fs.mkdir(path.join(dataDir, "memory", "gists", "months"), { recursive: true });
+    await fs.mkdir(path.join(dataDir, "memory", "gists", "days"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2025", "index.md"),
+      path.join(dataDir, "memory", "gists", "years", "2025.md"),
       "---\ncovered_until: 2025-12\nupdated: 2025-12-31\n---\n2025年我们刚刚认识。\n",
       "utf8",
     );
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "08"), { recursive: true });
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "09"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "index.md"),
+      path.join(dataDir, "memory", "gists", "years", "2026.md"),
       "---\ncovered_until: 2026-08\nupdated: 2026-08-31\n---\n2026年前八个月一起打好了地基。\n",
       "utf8",
     );
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "08", "index.md"),
+      path.join(dataDir, "memory", "gists", "months", "2026-08.md"),
       "---\ncovered_until: 2026-08-31\nupdated: 2026-08-31\n---\n八月已滚入年梗概，不应重复出现。\n",
       "utf8",
     );
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "09", "index.md"),
+      path.join(dataDir, "memory", "gists", "months", "2026-09.md"),
       `---\ncovered_until: 2026-09-30\nupdated: 2026-09-30\n---\n九月一起跑通了初版原型。${"月".repeat(400)}\n`,
       "utf8",
     );
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "11", "10"), { recursive: true });
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "11", "20"), { recursive: true });
     await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "11", "21"), { recursive: true });
     await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "11", "22"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "11", "index.md"),
+      path.join(dataDir, "memory", "gists", "months", "2026-11.md"),
       "---\ncovered_until: 2026-11-15\nupdated: 2026-11-15\n---\n十一月上半月换了新键盘并试做了面包。\n",
       "utf8",
     );
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "11", "10", "index.md"),
+      path.join(dataDir, "memory", "gists", "days", "2026-11-10.md"),
       "---\nupdated: 2026-11-10\n---\n十号已滚入月梗概，不应重复出现。\n",
       "utf8",
     );
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "11", "20", "index.md"),
+      path.join(dataDir, "memory", "gists", "days", "2026-11-20.md"),
       `---\nupdated: 2026-11-20\n---\n前天整理了桌面。${"天".repeat(500)}\n`,
       "utf8",
     );
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "11", "21", "index.md"),
+      path.join(dataDir, "memory", "gists", "days", "2026-11-21.md"),
       "---\nupdated: 2026-11-21\n---\n昨天完成了周末大扫除。\n",
       "utf8",
     );

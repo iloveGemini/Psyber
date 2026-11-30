@@ -405,7 +405,7 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     expect(ctx.index.getRow("episodes/2026/11/20/ep-strawberry.md")).toBeNull();
     expect(await fs.readFile(path.join(ctx.dataDir, "config.json"), "utf8")).toBe(originalConfigText);
 
-    // 2. bedtime 模式：先自动排空 daily_wrapup 写入草莓卡，再在 bedtime 轮注入当日已整理卡片摘要并写 episodes/YYYY/MM/DD/index.md
+    // 2. bedtime 模式：先自动排空 daily_wrapup 写入草莓卡，再在 bedtime 轮注入当日已整理卡片摘要并写 gists/days/YYYY-MM-DD.md
     mockChat.queueStream(() => [
       {
         type: "tool_call",
@@ -425,7 +425,7 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
         id: "tc-bed-1",
         name: "write",
         args: {
-          path: "episodes/2026/11/20/index.md",
+          path: "gists/days/2026-11-20.md",
           content: "---\ntitle: 2026-11-20 日梗概\n---\n对方买了草莓放进冰箱。\n",
         },
       },
@@ -452,7 +452,7 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     expect(ctx.events.getCursor("bedtime")).toBeTruthy();
     // 整理轮绝不推进 door_notes_read
     expect(ctx.events.countUnreadDoorNotes()).toBe(1);
-    // bedtime 轮的输入应包含 <tidy_context>、目标 index.md 路径与今日已整理卡片摘要及正文节选
+    // bedtime 轮的输入应包含 <tidy_context>、目标日梗概路径与今日已整理卡片摘要及正文节选
     const drainReq = mockChat.requests[mockChat.requests.length - 4];
     const drainUserMsg = drainReq.messages[0];
     expect(drainUserMsg.role === "user" && drainUserMsg.content).toContain("<tidy_context>");
@@ -467,7 +467,7 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     expect(bedtimeReq.systemPrompt).not.toContain("threads/REGISTRY.yaml");
     const bedtimeUserMsg = bedtimeReq.messages[0];
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("<gist_context>");
-    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("日梗概目标：episodes/2026/11/20/index.md");
+    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("日梗概目标：gists/days/2026-11-20.md");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("今日经历素材");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("episodes/2026/11/20/ep-strawberry.md");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("对方买了一袋草莓放冰箱");
@@ -477,7 +477,7 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     for (let d = 1; d <= 26; d++) {
       const dd = String(d).padStart(2, "0");
       const wRes = await ctx.tools.write(
-        `episodes/2026/11/${dd}/index.md`,
+        `gists/days/2026-11-${dd}.md`,
         `---\nupdated: 2026-11-${dd}\n---\n十一月第${d}天记录：${"记".repeat(250)}\n`,
       );
       expect(wRes.ok).toBe(true);

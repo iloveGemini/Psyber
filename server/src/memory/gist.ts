@@ -70,37 +70,31 @@ export interface PendingHigherGist {
 
 const FULL_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const FULL_MONTH_RE = /^\d{4}-\d{2}$/;
-const YEAR_DIR_RE = /^\d{4}$/;
-const MONTH_OR_DAY_DIR_RE = /^\d{2}$/;
-const WEEK_DIR_RE = /^W\d{2}$/;
+const DAY_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.md$/;
+const WEEK_FILE_RE = /^(\d{4}-W\d{2})\.md$/;
+const MONTH_FILE_RE = /^(\d{4}-\d{2})\.md$/;
+const YEAR_FILE_RE = /^(\d{4})\.md$/;
 
-const DAY_INDEX_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/index\.md$/;
-const WEEK_INDEX_PATH_RE = /^episodes\/\d{4}\/W\d{2}\/index\.md$/;
-const MONTH_INDEX_PATH_RE = /^episodes\/\d{4}\/\d{2}\/index\.md$/;
-const YEAR_INDEX_PATH_RE = /^episodes\/\d{4}\/index\.md$/;
+const GIST_DAY_PATH_RE = /^gists\/days\/\d{4}-\d{2}-\d{2}\.md$/;
+const GIST_WEEK_PATH_RE = /^gists\/weeks\/\d{4}-W\d{2}\.md$/;
+const GIST_MONTH_PATH_RE = /^gists\/months\/\d{4}-\d{2}\.md$/;
+const GIST_YEAR_PATH_RE = /^gists\/years\/\d{4}\.md$/;
+export const GIST_PATH_RE =
+  /^gists\/(?:days\/\d{4}-\d{2}-\d{2}|weeks\/\d{4}-W\d{2}|months\/\d{4}-\d{2}|years\/\d{4})\.md$/;
 
 export function gistSpanFromPath(relPath: string): GistSpan | null {
-  if (DAY_INDEX_PATH_RE.test(relPath)) return "day";
-  if (WEEK_INDEX_PATH_RE.test(relPath)) return "week";
-  if (MONTH_INDEX_PATH_RE.test(relPath)) return "month";
-  if (YEAR_INDEX_PATH_RE.test(relPath)) return "year";
+  if (GIST_DAY_PATH_RE.test(relPath)) return "day";
+  if (GIST_WEEK_PATH_RE.test(relPath)) return "week";
+  if (GIST_MONTH_PATH_RE.test(relPath)) return "month";
+  if (GIST_YEAR_PATH_RE.test(relPath)) return "year";
   return null;
 }
 
 export function gistPathFor(span: GistSpan, key: string): string {
-  if (span === "day") {
-    const [y, m, d] = key.split("-");
-    return `episodes/${y}/${m}/${d}/index.md`;
-  }
-  if (span === "week") {
-    const [y, w] = key.split("-");
-    return `episodes/${y}/${w}/index.md`;
-  }
-  if (span === "month") {
-    const [y, m] = key.split("-");
-    return `episodes/${y}/${m}/index.md`;
-  }
-  return `episodes/${key}/index.md`;
+  if (span === "day") return `gists/days/${key}.md`;
+  if (span === "week") return `gists/weeks/${key}.md`;
+  if (span === "month") return `gists/months/${key}.md`;
+  return `gists/years/${key}.md`;
 }
 
 // ── ISO 8601 日历辅助（按纯日历字符串算，不依赖运行机时区） ──
@@ -238,13 +232,13 @@ async function readIndexFile(
 }
 
 /**
- * 扫描分形情景目录 `memory/episodes/` 下的四层 `index.md`：
- * - `episodes/YYYY/index.md` -> year（含 covered_until: YYYY-MM）
- * - `episodes/YYYY/MM/index.md` -> month（含 covered_until: YYYY-MM-DD）
- * - `episodes/YYYY/Www/index.md` -> week（ISO 周 YYYY-Www）
- * - `episodes/YYYY/MM/DD/index.md` -> day
+ * 扫描按粒度分目录的时间梗概 `memory/gists/`：
+ * - `gists/years/YYYY.md` -> year（含 covered_until: YYYY-MM）
+ * - `gists/months/YYYY-MM.md` -> month（含 covered_until: YYYY-MM-DD）
+ * - `gists/weeks/YYYY-Www.md` -> week（ISO 周 YYYY-Www）
+ * - `gists/days/YYYY-MM-DD.md` -> day
  */
-export async function scanEpisodeIndexes(
+export async function scanGistFiles(
   memoryDir: string,
   today = new Date().toISOString().slice(0, 10),
 ): Promise<{
@@ -253,88 +247,39 @@ export async function scanEpisodeIndexes(
   months: GistEntry[];
   years: GistEntry[];
 }> {
-  const episodesDir = path.join(memoryDir, "episodes");
-  const days: GistEntry[] = [];
-  const weeks: GistEntry[] = [];
-  const months: GistEntry[] = [];
-  const years: GistEntry[] = [];
-
-  let yearEntries;
-  try {
-    yearEntries = await fs.readdir(episodesDir, { withFileTypes: true });
-  } catch {
-    return { days, weeks, months, years };
-  }
-
-  for (const yEnt of yearEntries) {
-    if (!yEnt.isDirectory() || !YEAR_DIR_RE.test(yEnt.name)) continue;
-    const yearKey = yEnt.name;
-    const yearDir = path.join(episodesDir, yearKey);
-
-    const yearEntry = await readIndexFile(path.join(yearDir, "index.md"), "year", yearKey, today);
-    if (yearEntry) years.push(yearEntry);
-
-    let subEntries;
+  const gistsDir = path.join(memoryDir, "gists");
+  const scanDir = async (subDir: string, re: RegExp, span: GistSpan): Promise<GistEntry[]> => {
+    const targetDir = path.join(gistsDir, subDir);
+    let entries;
     try {
-      subEntries = await fs.readdir(yearDir, { withFileTypes: true });
+      entries = await fs.readdir(targetDir, { withFileTypes: true });
     } catch {
-      continue;
+      return [];
     }
-
-    for (const sEnt of subEntries) {
-      if (!sEnt.isDirectory()) continue;
-
-      if (WEEK_DIR_RE.test(sEnt.name)) {
-        const weekKey = `${yearKey}-${sEnt.name}`;
-        const weekEntry = await readIndexFile(
-          path.join(yearDir, sEnt.name, "index.md"),
-          "week",
-          weekKey,
-          today,
-        );
-        if (weekEntry) weeks.push(weekEntry);
-        continue;
-      }
-
-      if (!MONTH_OR_DAY_DIR_RE.test(sEnt.name)) continue;
-      const monthKey = `${yearKey}-${sEnt.name}`;
-      const monthDir = path.join(yearDir, sEnt.name);
-
-      const monthEntry = await readIndexFile(
-        path.join(monthDir, "index.md"),
-        "month",
-        monthKey,
-        today,
-      );
-      if (monthEntry) months.push(monthEntry);
-
-      let dayEntries;
-      try {
-        dayEntries = await fs.readdir(monthDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-
-      for (const dEnt of dayEntries) {
-        if (!dEnt.isDirectory() || !MONTH_OR_DAY_DIR_RE.test(dEnt.name)) continue;
-        const dayKey = `${monthKey}-${dEnt.name}`;
-        const dayEntry = await readIndexFile(
-          path.join(monthDir, dEnt.name, "index.md"),
-          "day",
-          dayKey,
-          today,
-        );
-        if (dayEntry) days.push(dayEntry);
-      }
+    const out: GistEntry[] = [];
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const m = re.exec(ent.name);
+      if (!m) continue;
+      const key = m[1]!;
+      const entry = await readIndexFile(path.join(targetDir, ent.name), span, key, today);
+      if (entry) out.push(entry);
     }
-  }
+    out.sort((a, b) => a.key.localeCompare(b.key));
+    return out;
+  };
 
-  days.sort((a, b) => a.key.localeCompare(b.key));
-  weeks.sort((a, b) => a.key.localeCompare(b.key));
-  months.sort((a, b) => a.key.localeCompare(b.key));
-  years.sort((a, b) => a.key.localeCompare(b.key));
+  const [days, weeks, months, years] = await Promise.all([
+    scanDir("days", DAY_FILE_RE, "day"),
+    scanDir("weeks", WEEK_FILE_RE, "week"),
+    scanDir("months", MONTH_FILE_RE, "month"),
+    scanDir("years", YEAR_FILE_RE, "year"),
+  ]);
   return { days, weeks, months, years };
 }
+
+/** 兼容导出别名 */
+export const scanEpisodeIndexes = scanGistFiles;
 
 /**
  * 计算严格零重叠、零断层的激活态四层梗概集合：

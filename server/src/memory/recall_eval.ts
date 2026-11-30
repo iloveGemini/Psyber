@@ -737,7 +737,8 @@ function listRecallableRows(index: MemoryIndex, nowMs: number): CardIndexRow[] {
       r.space === "self" ||
       r.space === "user" ||
       r.space === "core" ||
-      r.space === "episode_index" ||
+      r.space === "gists" ||
+      r.space === "reflections" ||
       r.space === "sensitive" ||
       r.kind === "reflection"
     ) {

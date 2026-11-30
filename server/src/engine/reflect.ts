@@ -18,9 +18,11 @@ import type {
   ChatToolCall,
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
+import { isoWeekOf } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import { runMemoryRadar, type MemoryRadarResult } from "../memory/radar.ts";
 import {
+  REFLECTION_CARD_PATH_RE,
   isAllowedWritePath,
   normalizeRelPath,
   type MemoryTools,
@@ -122,9 +124,9 @@ const WEEKLY_PATTERN_THRESHOLD = 0.55;
 
 export const REFLECT_SCOPE_BLOCKS: Record<ReflectScope, string> = {
   daily:
-    "这是一次【日反思】。结合今日新增或更新的记忆线索，我自主查阅相关的 episodes/、threads/、entities/、lessons/ 与 core/ 文件，思考今天有没有值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念。若有，先在今日目录写 rf-<slug>.md 记录心路历程，再把清晰成果按作用范围分流到 core/、lessons/、threads/ 或 entities/；若今天只是平淡日常、没有真正值得落笔的洞察，可以不写任何文件直接结束。",
+    "这是一次【日反思】。结合今日新增或更新的记忆线索，我自主查阅相关的 episodes/、gists/、threads/、entities/、lessons/ 与 core/ 文件，思考今天有没有值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念。若有，先写 reflections/days/YYYY-MM-DD-<slug>.md 记录心路历程、参考依据与分流去向，再把清晰成果用干净自然的语言分流到 core/、lessons/、threads/ 或 entities/；若今天只是平淡日常、没有真正值得落笔的洞察，可以不写任何文件直接结束。",
   weekly:
-    "这是一次【周日回顾反思】。我跳出单日视角，自主查阅本周新增的 episodes/ 切片、已写过的日反思 rf-*.md、以及 core/、threads/、entities/、lessons/。重点看两件事：① 本周是否还有重要变化或边界信号尚未被日反思充分吸收；② 把多天放在一起看，有没有浮现出跨天的规律、反复出现的情绪/主题、或该更新的长期认知与未完挂念（core/open.md 顺手清理已闭环项）。有真正洞察再落笔 rf-<slug>.md 并分流成果，切忌重复日反思已经写过的结论。",
+    "这是一次【周日回顾反思】。我跳出单日视角，自主查阅本周的 gists/days/ 日梗概、episodes/ 切片、已写过的日反思 reflections/days/、以及 core/、threads/、entities/、lessons/。重点看两件事：① 本周是否还有重要变化或边界信号尚未被日反思充分吸收；② 把多天放在一起看，有没有浮现出跨天的规律、反复出现的情绪/主题、或该更新的长期认知与未完挂念（core/open.md 顺手清理已闭环项）。有真正洞察再落笔 reflections/weeks/YYYY-Www-<slug>.md 并分流成果，切忌重复日反思已经写过的结论。",
 };
 
 interface ReflectCursorMeta {
@@ -230,20 +232,20 @@ export function isWeeklyReflectDue(db: Database, targetDay: string, timeZone: st
   return false;
 }
 
-/** 是否为反思卡片（episodes/YYYY/MM/DD/rf-*.md） */
+/** 是否为反思卡片（reflections/{days,weeks,months,years}/*.md） */
 export function isReflectionCardPath(relPath: string): boolean {
-  return /^episodes\/\d{4}\/\d{2}\/\d{2}\/rf-[^/]+\.md$/.test(relPath);
+  return REFLECTION_CARD_PATH_RE.test(relPath);
 }
 
 /**
  * 是否属于值得触发反思判断的实质变更路径：
- * - 排除时间骨架 index.md、反思输出 rf-*.md、短期状态 core/state.md 与注册表文件
- * - 包含情景切片 ep-*.md、threads/、entities/、favorite/、lessons/ 与 core/{self,user,boundaries,mirror,open}.md
+ * - 排除时间骨架 gists/、反思输出 reflections/、短期状态 core/state.md 与注册表文件
+ * - 包含情景切片 episodes/、threads/、entities/、favorite/、lessons/ 与 core/{self,user,boundaries,mirror,open}.md
  */
 export function isSubstantiveReflectPath(relPath: string): boolean {
   if (!relPath.endsWith(".md")) return false;
-  if (/^episodes\/.*\/index\.md$/.test(relPath)) return false;
-  if (isReflectionCardPath(relPath)) return false;
+  if (relPath.startsWith("gists/")) return false;
+  if (relPath.startsWith("reflections/") || isReflectionCardPath(relPath)) return false;
   if (relPath === "core/state.md") return false;
   return (
     relPath.startsWith("episodes/") ||
@@ -320,14 +322,19 @@ export function buildReflectContextBlock(opts: {
   changedPaths: string[];
   dailyRefPaths: string[];
   isHistoricalReplay?: boolean;
+  /** 可选：历史搬家距今时间说明（如「距今约 4 个月前」），帮助判断信息时效与沉淀阈值 */
+  historicalDistanceNote?: string;
 }): string {
   const weekday = weekdayOfDay(opts.targetDay);
-  const dayDir = episodeDirForDay(opts.targetDay);
+  const targetTemplate =
+    opts.scope === "daily"
+      ? `reflections/days/${opts.targetDay}-<简短英文slug>.md`
+      : `reflections/weeks/${isoWeekOf(opts.targetDay)}-<简短英文slug>.md`;
   const lines = [
     "<reflect_context>",
     `当前日期：${opts.targetDay}（${weekday}）`,
     `反思类型：${opts.scope === "daily" ? "日反思（daily）" : "周反思（weekly）"}`,
-    `反思卡片目录：${dayDir}/rf-<简短英文slug>.md`,
+    `反思卡片路径：${targetTemplate}`,
     `近期实质变动文件线索（共 ${opts.changedPaths.length} 个，仅供起步参考，可自行 glob/grep/read 扩大范围）：`,
     ...opts.changedPaths.map((p) => `  - ${p}`),
   ];
@@ -338,8 +345,9 @@ export function buildReflectContextBlock(opts: {
     }
   }
   if (opts.isHistoricalReplay) {
+    const dist = opts.historicalDistanceNote ? `（${opts.historicalDistanceNote}）` : "";
     lines.push(
-      "历史回放说明：当前正处于历史对话搬家回放阶段，这些对话发生时你尚未接入这套记忆系统，当时也看不到整理出的 core/mirror.md 与 lessons/；若看到旧习惯或小毛病在不同日期反复出现属正常历史语境，客观提炼规律即可，不必因此过度自责、怀疑自己“屡教不改”，也不要把相处底色收得过紧。",
+      `历史回放说明${dist}：当前正处于历史对话搬家回放阶段，这些对话发生时你尚未接入这套记忆系统，当时也看不到整理出的 core/mirror.md 与 lessons/；若看到旧习惯或小毛病在不同日期反复出现属正常历史语境，客观提炼经得起时间沉淀的长期规律即可，不必过度自责、不要把早期状态写死，也不要把早已过期的临时状态写进 core/state.md 或 core/open.md。`,
     );
   }
   lines.push("</reflect_context>");

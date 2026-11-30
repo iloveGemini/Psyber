@@ -41,7 +41,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(hitsDay1.length).toBe(1);
     expect(hitsDay1[0].path).toBe("episodes/2026/11/18/ep-ankle.md");
 
-    // lessons/ 按场景触发卡同样进入 FTS5 检索，且 episode_index 不进检索池
+    // lessons/ 按场景触发卡同样进入 FTS5 检索，且 gists 空间不进检索池
     expect(
       (
         await ctx.tools.write(
@@ -53,7 +53,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(
       (
         await ctx.tools.write(
-          "episodes/2026/11/18/index.md",
+          "gists/days/2026-11-18.md",
           "---\ntitle: 2026-11-18 日梗概\n---\n今天脚踝扭伤，半夜聊了天。\n",
         )
       ).ok,
@@ -61,7 +61,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
 
     const lessonHits = ctx.index.searchFts("半夜聊天");
     expect(lessonHits.some((h) => h.path === "lessons/late-night-no-guess.md")).toBe(true);
-    expect(lessonHits.some((h) => h.path === "episodes/2026/11/18/index.md")).toBe(false);
+    expect(lessonHits.some((h) => h.path === "gists/days/2026-11-18.md")).toBe(false);
 
     // 快进 10 天（2026-11-28 12:00 Asia/Shanghai）
     ctx.clock.advance(10 * 86_400_000);

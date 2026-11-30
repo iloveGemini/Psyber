@@ -160,7 +160,7 @@ describe("index.ts 运行时全链路串联（配对、75% 异步整理、作息
         id: "tc-bed-1",
         name: "write",
         args: {
-          path: "episodes/2026/11/20/index.md",
+          path: "gists/days/2026-11-20.md",
           content: "喝热红茶早睡。\n",
         },
       },
@@ -173,7 +173,7 @@ describe("index.ts 运行时全链路串联（配对、75% 异步整理、作息
 
     // 验证记忆卡片与当日热备均已落盘
     const gistExists = await fs
-      .access(path.join(dataDir, "memory", "episodes", "2026", "11", "20", "index.md"))
+      .access(path.join(dataDir, "memory", "gists", "days", "2026-11-20.md"))
       .then(() => true)
       .catch(() => false);
     expect(gistExists).toBe(true);
@@ -332,9 +332,9 @@ describe("index.ts 运行时全链路串联（配对、75% 异步整理、作息
     await rt1.stop();
 
     // 写入一份既有日梗概，验证跨日重启首轮也能同步注入 <continuity>
-    await fs.mkdir(path.join(dataDir, "memory", "episodes", "2026", "11", "20"), { recursive: true });
+    await fs.mkdir(path.join(dataDir, "memory", "gists", "days"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "11", "20", "index.md"),
+      path.join(dataDir, "memory", "gists", "days", "2026-11-20.md"),
       "---\nupdated: 2026-11-20\n---\n前天整理了相机和三脚架。",
       "utf8",
     );
@@ -462,8 +462,9 @@ describe("index.ts 运行时全链路串联（配对、75% 异步整理、作息
       "---\ntitle: 旧日记录\nkind: episode\ncreated: 2026-10-31\n---\n已经整理完的旧记忆（故意不写 updated 字段，测试 mtime 不误伤）。\n",
       "utf8",
     );
+    await fs.mkdir(path.join(dataDir, "memory", "gists", "days"), { recursive: true });
     await fs.writeFile(
-      path.join(dataDir, "memory", "episodes", "2026", "10", "31", "index.md"),
+      path.join(dataDir, "memory", "gists", "days", "2026-10-31.md"),
       "---\nupdated: 2026-10-31\n---\n十月最后一天已完整日结。\n",
       "utf8",
     );

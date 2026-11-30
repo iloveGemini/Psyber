@@ -463,7 +463,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(headAfterStep1).not.toBe(headBeforeNext);
 
     const wIdx1 = await callMcpTool(app, mcpToken, "memory_write", {
-      path: "episodes/2026/06/12/index.md",
+      path: "gists/days/2026-06-12.md",
       content:
         "---\ntitle: 2026-06-12 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-12\nupdated: 2026-06-12\n---\n周五晚买了一杯耶加雪菲散步放松，周末节奏慢了下来。",
     });
@@ -525,7 +525,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
 
     // 写 2026-06-14 日梗概并交卷 -> 周日触发 reflect_weekly
     const wIdx2 = await callMcpTool(app, mcpToken, "memory_write", {
-      path: "episodes/2026/06/14/index.md",
+      path: "gists/days/2026-06-14.md",
       content:
         "---\ntitle: 2026-06-14 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-14\nupdated: 2026-06-14\n---\n河滨长走后复盘散步路线，南门槐树长椅也修好了。",
     });
@@ -569,7 +569,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s8.text).toContain("phase: bedtime");
 
     await callMcpTool(app, mcpToken, "memory_write", {
-      path: "episodes/2026/06/15/index.md",
+      path: "gists/days/2026-06-15.md",
       content:
         "---\ntitle: 2026-06-15 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-15\nupdated: 2026-06-15\n---\n周一整理书桌与书单，状态笃定。",
     });
@@ -806,7 +806,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
       summary: "记06-10往事",
     });
     await callMcpTool(runtime.app, mcpToken, "memory_write", {
-      path: "episodes/2026/06/10/index.md",
+      path: "gists/days/2026-06-10.md",
       content: "---\ntitle: 2026-06-10 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-10\nupdated: 2026-06-10\n---\n记下了六月十号往事。",
     });
     const sEnd = await callMcpTool(runtime.app, mcpToken, "memory_replay", {
@@ -1637,5 +1637,234 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
         REFLECT_SCOPE_BLOCK: "test",
       }),
     ).rejects.toThrow("escapes promptsDir");
+  });
+
+  test("精简搬家 mode=lite 与 mode=auto：单步 lite_day 免 ep-*.md、带历史时间距离、周反思直递 7 天日梗概", async () => {
+    // 当前现实时间：2026-11-20；90 天前分界日为 2026-08-22
+    const c = (ctx = await createTestContext({
+      initialTimeMs: Date.UTC(2026, 10, 20, 4, 0, 0),
+    }));
+    await c.tools.write(
+      "core/self.md",
+      "---\ntitle: 关于我\nkind: note\nstatus: active\ncreated: 2026-06-01\nupdated: 2026-06-01\n---\n我是阿白。",
+    );
+    await commitMemoryPaths(c.dataDir, ["core/self.md"], "memory(genesis): init");
+
+    // 插入两段历史：
+    // 1) 2026-06-14（周日，距今约 5.3 个月前，严格早于 90 天分界日）
+    // 2) 2026-10-15（距今约 36 天前，晚于 90 天分界日 -> auto 模式下走 full）
+    let seq = 1;
+    insertHistoricalEvent(c, {
+      seq: seq++,
+      atMs: Date.UTC(2026, 5, 14, 12, 0, 0),
+      role: "user",
+      turnId: "t-lite-1",
+      content: "六月十四号周日我们聊了夏天的旅行计划和最喜欢的海边小镇，聊了很久。".repeat(12),
+    });
+    insertHistoricalEvent(c, {
+      seq: seq++,
+      atMs: Date.UTC(2026, 5, 14, 12, 5, 0),
+      role: "assistant",
+      turnId: "t-lite-1",
+      content: "听起来海边小镇很适合放空，我记下这个心愿。",
+    });
+    insertHistoricalEvent(c, {
+      seq: seq++,
+      atMs: Date.UTC(2026, 9, 15, 12, 0, 0),
+      role: "user",
+      turnId: "t-recent-1",
+      content: "十月中旬刚换了新咖啡机，每天早上自己萃一杯拿铁，生活节奏稳了很多。".repeat(12),
+    });
+    insertHistoricalEvent(c, {
+      seq: seq++,
+      atMs: Date.UTC(2026, 9, 15, 12, 5, 0),
+      role: "assistant",
+      turnId: "t-recent-1",
+      content: "早上有一杯稳定的拿铁真的很治愈。",
+    });
+
+    const app = createApp({
+      version: "0.1.0",
+      clock: c.clock,
+      getConfig: () => c.config,
+      events: c.events,
+      getActiveSessionId: () => "sess-1",
+      dataDir: c.dataDir,
+      promptsDir: PROMPTS_DIR,
+      db: c.db,
+      memoryIndex: c.index,
+      memoryTools: c.tools,
+      memoryGitMutex: new AsyncMutex(),
+    });
+    const authHeaders = { authorization: `Bearer ${c.authToken}`, "content-type": "application/json" };
+    const tokRes = await app.request("/api/v1/memory-mcp/tokens", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: "lite-client" }),
+    });
+    const mcpToken = ((await tokRes.json()) as { token: string }).token;
+    await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        memoryMcp: { enabled: true, accessMode: "read_write", replayToolsEnabled: true },
+      }),
+    });
+
+    // 开启 mode=auto：2026-06-14 应进入 lite_day，并附带 historical_context 时间距离说明
+    const s1 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "start",
+      all: true,
+      mode: "auto",
+      min_chars: 0,
+    });
+    expect(s1.isError).toBe(false);
+    expect(s1.text).toContain("day: 2026-06-14");
+    expect(s1.text).toContain("phase: lite_day");
+    expect(s1.text).toContain("replay_mode: auto");
+    expect(s1.text).toContain("historical_context:");
+    expect(s1.text).toContain("距今约");
+    expect(s1.text).toContain("跳过 episodes/ 情景切片");
+    expect(s1.text).toContain("gists/days/2026-06-14.md");
+
+    // 写入 2026-06-14 日梗概（不写任何 ep-*.md）
+    const wDayGist = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-06-14.md",
+      content:
+        "---\ntitle: 2026-06-14 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-14\nupdated: 2026-06-14\n---\n周日一起聊了夏天的海边小镇旅行计划，感觉彼此都挺期待放空一阵。",
+    });
+    expect(wDayGist.isError).toBe(false);
+
+    // 交卷 2026-06-14 lite_day -> 直接跳过 bedtime，因周日且有本周日梗概，直通 lite reflect_weekly（递交 7 天日梗概）
+    const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s1.text),
+      summary: "06-14精简日梗概",
+    });
+    expect(s2.isError).toBe(false);
+    expect(s2.text).toContain("day: 2026-06-14");
+    expect(s2.text).toContain("phase: reflect_weekly");
+    expect(s2.text).toContain("weekly_mode: lite");
+    expect(s2.text).toContain("本周日梗概汇总");
+    expect(s2.text).toContain("海边小镇旅行计划");
+    expect(s2.text).toContain("reflections/weeks/2026-W24-");
+    expect(s2.text).toContain("gists/weeks/2026-W24.md");
+
+    // 写入周反思与周梗概
+    const wWeekRef = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "reflections/weeks/2026-W24-summer-pace.md",
+      content:
+        "---\ntitle: W24 反思·松弛感\nkind: reflection\nstatus: active\ncreated: 2026-06-14\nupdated: 2026-06-14\n---\n这一周聊起旅行时很放松。\n\n## 参考依据\n- 2026-06-14 日梗概\n\n## 分流去向\n- 无额外核心改写\n",
+    });
+    expect(wWeekRef.isError).toBe(false);
+
+    // 交卷周反思 -> 切到 2026-10-15（90 天内），mode=auto 自动切回完整模式 phase: wrapup
+    const s3 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s2.text),
+      summary: "W24精简周反思",
+    });
+    expect(s3.isError).toBe(false);
+    expect(s3.text).toContain("day: 2026-10-15");
+    expect(s3.text).toContain("phase: wrapup");
+    expect(s3.text).toContain("historical_context:");
+  });
+
+  test("精简搬家顺延补跑周反思：周日无消息在周一触发时，目标周与 7 天日梗概严格锚定到上周周日（防跨周偏移）", async () => {
+    const c = (ctx = await createTestContext({
+      initialTimeMs: Date.UTC(2026, 10, 20, 4, 0, 0),
+    }));
+    await c.tools.write(
+      "core/self.md",
+      "---\ntitle: 关于我\nkind: note\nstatus: active\ncreated: 2026-06-01\nupdated: 2026-06-01\n---\n我是阿白。",
+    );
+    // 上周（2026-W24: 2026-06-08 周一 .. 2026-06-14 周日）周一 2026-06-08 有日梗概，周日 06-14 无消息
+    await c.tools.write(
+      "gists/days/2026-06-08.md",
+      "---\ntitle: 2026-06-08 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-08\nupdated: 2026-06-08\n---\n上周一确定了六月读书计划（W24_MONDAY_MARKER）。",
+    );
+    await commitMemoryPaths(
+      c.dataDir,
+      ["core/self.md", "gists/days/2026-06-08.md"],
+      "memory(genesis): init W24 monday gist",
+    );
+
+    // 数据库中有一条 2026-06-08 的已整理旧消息（让 isWeeklyReflectDue 知道上周已有记录）+ 一条新周周一 2026-06-15 的待整理消息
+    const oldId = insertHistoricalEvent(c, {
+      seq: 1,
+      atMs: Date.UTC(2026, 5, 8, 12, 0, 0),
+      role: "user",
+      turnId: "t-w24-mon",
+      content: "上周一聊读书计划。",
+    });
+    c.events.setCursor("daily_wrapup", oldId);
+    c.events.setCursor("bedtime", oldId, { last_gist_date: "2026-06-08", last_run_at: Date.now() });
+
+    insertHistoricalEvent(c, {
+      seq: 2,
+      atMs: Date.UTC(2026, 5, 15, 12, 0, 0),
+      role: "user",
+      turnId: "t-w25-mon",
+      content: "新周周一 2026-06-15 聊了完全不同的新话题。".repeat(15),
+    });
+
+    const app = createApp({
+      version: "0.1.0",
+      clock: c.clock,
+      getConfig: () => c.config,
+      events: c.events,
+      getActiveSessionId: () => "sess-1",
+      dataDir: c.dataDir,
+      promptsDir: PROMPTS_DIR,
+      db: c.db,
+      memoryIndex: c.index,
+      memoryTools: c.tools,
+      memoryGitMutex: new AsyncMutex(),
+    });
+    const authHeaders = { authorization: `Bearer ${c.authToken}`, "content-type": "application/json" };
+    const tokRes = await app.request("/api/v1/memory-mcp/tokens", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: "deferred-weekly-client" }),
+    });
+    const mcpToken = ((await tokRes.json()) as { token: string }).token;
+    await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        memoryMcp: { enabled: true, accessMode: "read_write", replayToolsEnabled: true },
+      }),
+    });
+
+    const s1 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "start",
+      all: true,
+      mode: "lite",
+      min_chars: 0,
+    });
+    expect(s1.isError).toBe(false);
+    expect(s1.text).toContain("day: 2026-06-15");
+    expect(s1.text).toContain("phase: lite_day");
+
+    // 写入新周周一 2026-06-15 的日梗概
+    await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-06-15.md",
+      content:
+        "---\ntitle: 2026-06-15 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-15\nupdated: 2026-06-15\n---\n新周周一的新话题（W25_MONDAY_SHOULD_NOT_LEAK）。",
+    });
+
+    // 交卷 2026-06-15 -> 补触发 reflect_weekly，目标周必须锚定到 2026-W24（2026-06-08..2026-06-14）
+    const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s1.text),
+      summary: "06-15精简日梗概",
+    });
+    expect(s2.isError).toBe(false);
+    expect(s2.text).toContain("phase: reflect_weekly");
+    expect(s2.text).toContain("reflections/weeks/2026-W24-");
+    expect(s2.text).toContain("gists/weeks/2026-W24.md");
+    expect(s2.text).toContain("W24_MONDAY_MARKER");
+    expect(s2.text).not.toContain("W25_MONDAY_SHOULD_NOT_LEAK");
+    expect(s2.text).not.toContain("reflections/weeks/2026-W25-");
   });
 });

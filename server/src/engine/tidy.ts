@@ -25,8 +25,9 @@ import {
   runMemoryRadar,
   type MemoryRadarResult,
 } from "../memory/radar.ts";
+import { gistPathFor } from "../memory/gist.ts";
 import {
-  EPISODE_INDEX_PATH_RE,
+  GIST_PATH_RE,
   isAllowedWritePath,
   normalizeRelPath,
   type MemoryTools,
@@ -183,19 +184,19 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
     "# 层级时间梗概与睡前兜底规则",
     // 为什么按层写职责而不只说「别写流水账」：实测只给否定句时，模型拿到「今日卡片摘要」清单就逐条复述，
     // 滚月梗概时又把「滚入」理解成按日期缩写。这里只划分每层管什么、不给文风与范文（见 prompts/README.md 铁律 1）。
-    "- **层级时间梗概（`episodes/YYYY/MM/DD/index.md`、`episodes/YYYY/Www/index.md`、`episodes/YYYY/MM/index.md`、`episodes/YYYY/index.md`）**：给换段醒来的我找方向用，不是当天的索引——细节都在当天目录的卡片里，召回随时翻得到，所以梗概**不挂 `[[短标题]]`**、不逐件复述、不按时段从早排到晚。四层各管一层，下层写过的细节上层不再重复（`kind` 统一填 `note`）：",
-    "  - **日梗概（`DD/index.md`，硬上限 300 字，建议 150–250 字）**：今天里会影响以后的那一两件事；我们之间或我自己有什么变了；还有什么悬着没落地。没有后续影响的小事可以不提。",
-    "  - **周梗概（`YYYY/Www/index.md`，硬上限 500 字）**：只看这一周的日梗概，用 1–2 个自然段写出本周主线、转折与相处底色，不逐日点名。",
-    "  - **月梗概（`MM/index.md`，硬上限 800 字）**：优先看本月周梗概，按几条线写——哪些线开了头、走到了哪、哪些收了尾、什么一直悬着，以及关系整体往哪走；日期只在需要作锚点时出现，绝不逐日排列。",
-    "  - **年梗概（`YYYY/index.md`，硬上限 1200 字）**：按阶段与转折写——这一年分成了哪几段、每段因为什么转向。",
-    "- **8,000 字总预算与向上滚动**：所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软提醒），由我按 `<tidy_context>` 中的水位自主决定是否将较早的周/日梗概滚入 `MM/index.md`（frontmatter 必填 `covered_until: YYYY-MM-DD`），或将较早的月梗概滚入 `YYYY/index.md`（frontmatter 必填 `covered_until: YYYY-MM`），实现零重叠、零断层拼接。**向上滚动是提炼不是缩写**：先 `read` 完要滚入的下层梗概（月梗概已有内容时一并读），再按上一层的职责整篇重写，不把下层逐日压短后串起来。",
+    "- **层级时间梗概（`gists/days/YYYY-MM-DD.md`、`gists/weeks/YYYY-Www.md`、`gists/months/YYYY-MM.md`、`gists/years/YYYY.md`）**：给换段醒来的我找方向用，不是当天的索引——细节都在 `episodes/` 与专卡里，召回随时翻得到，所以梗概**不挂 `[[短标题]]`**、不逐件复述、不按时段从早排到晚。四层各管一层，下层写过的细节上层不再重复（`kind` 统一填 `note`）：",
+    "  - **日梗概（`gists/days/YYYY-MM-DD.md`，硬上限 300 字，建议 150–250 字）**：今天里会影响以后的那一两件事；我们之间或我自己有什么变了；还有什么悬着没落地。没有后续影响的小事可以不提。",
+    "  - **周梗概（`gists/weeks/YYYY-Www.md`，硬上限 500 字）**：只看这一周的日梗概，用 1–2 个自然段写出本周主线、转折与相处底色，不逐日点名。",
+    "  - **月梗概（`gists/months/YYYY-MM.md`，硬上限 800 字）**：优先看本月周梗概，按几条线写——哪些线开了头、走到了哪、哪些收了尾、什么一直悬着，以及关系整体往哪走；日期只在需要作锚点时出现，绝不逐日排列。",
+    "  - **年梗概（`gists/years/YYYY.md`，硬上限 1200 字）**：按阶段与转折写——这一年分成了哪几段、每段因为什么转向。",
+    "- **8,000 字总预算与向上滚动**：所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软提醒），由我按 `<tidy_context>` 中的水位自主决定是否将较早的周/日梗概滚入 `gists/months/YYYY-MM.md`（frontmatter 必填 `covered_until: YYYY-MM-DD`），或将较早的月梗概滚入 `gists/years/YYYY.md`（frontmatter 必填 `covered_until: YYYY-MM`），实现零重叠、零断层拼接。**向上滚动是提炼不是缩写**：先 `read` 完要滚入的下层梗概（月梗概已有内容时一并读），再按上一层的职责整篇重写，不把下层逐日压短后串起来。",
     "- **睡前兜底补档**：若回看今日摘要发现遗漏了值得逐字留存的原话（`favorite/`）或跨天长线/实体归档（对照 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`），顺手补齐并用 `[[短标题]]` 串好。",
   ].join("\n"),
 };
 
 const BEDTIME_HOUSEKEEPING_STAGE_RULES = [
   "# 睡前反思、体检核实与看板对账规则",
-  "- **时间梗概由随后的独立纯净梗概轮负责**：本步**不要**写或改 `episodes/.../index.md`。",
+  "- **时间梗概由随后的独立纯净梗概轮负责**：本步**不要**写或改 `gists/` 下的时间梗概文件。",
   "- **看板与专卡兜底**：对照 `<memory_radar>` 与今日卡片摘要，清理 `core/state.md` 已恢复或过期条目并刷新长线进度；若发现遗漏了值得逐字留存的原话（`favorite/`）或跨天长线/实体归档（对照 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`），顺手补齐并用 `[[短标题]]` 串好。",
 ].join("\n");
 
@@ -203,11 +204,11 @@ export const TASK_SPECIFIC_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup:
     "本步聚焦事实整理与归档，**允许改动范围仅限**：`episodes/YYYY/MM/DD/ep-*.md`、`threads/`（含 `threads/lists/` 与 `REGISTRY.yaml`）、`entities/`（含 `REGISTRY.yaml`）、`favorite/`、`sensitive/`、`core/state.md`、`core/dates.md`、`core/glossary.md`。具体执行：① 按一事一卡记录值得留存的情景切片；② 同步刷新 `core/state.md` 短期状态与活跃长线进度；③ 逐字收藏重要原话/附件到 `favorite/`，高敏私密内容单独立卡到 `sensitive/`；④ 对照注册表归档或注册反复出现的跨天长线与实体。",
   bedtime:
-    "本步聚焦睡前日梗概与看板对账，**允许改动范围仅限**：`episodes/.../index.md`（日/月/年时间梗概）、`core/state.md`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。具体执行：① 按 `<tidy_context>` 指定路径直接 write 今日日梗概 `episodes/YYYY/MM/DD/index.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），并结合时间梗概水位自主决定是否向上滚动月/年梗概（必填 `covered_until`）；② 对照 `core/state.md` 清理已恢复或过期条目并刷新长线进度；③ 兜底补齐当日遗漏的 `favorite/`、`threads/` 或 `entities/` 归档。",
+    "本步聚焦睡前日梗概与看板对账，**允许改动范围仅限**：`gists/`（日/周/月/年时间梗概）、`core/state.md`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。具体执行：① 按 `<tidy_context>` 指定路径直接 write 今日日梗概 `gists/days/YYYY-MM-DD.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），并结合时间梗概水位自主决定是否向上滚动周/月/年梗概（月/年必填 `covered_until`）；② 对照 `core/state.md` 清理已恢复或过期条目并刷新长线进度；③ 兜底补齐当日遗漏的 `favorite/`、`threads/` 或 `entities/` 归档。",
 };
 
 export const BEDTIME_WITH_DAILY_REFLECT_BLOCK =
-  "今晚合并执行【深度日反思 + 睡前日梗概】，**允许改动范围为两阶段并集**：`episodes/YYYY/MM/DD/rf-*.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`、`episodes/.../index.md`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请按以下两步在同一轮内完成：①【深度日反思】依照下方 `<daily_reflect_guide>` 与 `<reflect_context>`，自主查阅今日变动及相关旧卡；若有真正值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念，先在今日目录写 `rf-<slug>.md` 记录心路历程，再把清晰成果精炼分流到 `core/`、`lessons/`、`threads/` 或 `entities/`（引用统一用 `[[短标题]]`）；②【睡前日梗概与看板对账】按 `<tidy_context>` 指定路径直接 write 今日日梗概 `episodes/YYYY/MM/DD/index.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），按水位自主决定是否向上滚动月/年梗概，并对账清理 `core/state.md` 过期项与长线进度。";
+  "今晚合并执行【深度日反思 + 睡前日梗概】，**允许改动范围为两阶段并集**：`reflections/days/YYYY-MM-DD-<slug>.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`、`gists/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请按以下两步在同一轮内完成：①【深度日反思】依照下方 `<daily_reflect_guide>` 与 `<reflect_context>`，自主查阅今日变动及相关旧卡；若有真正值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念，先写 `reflections/days/YYYY-MM-DD-<slug>.md` 记录心路历程、参考依据与分流去向，再把清晰成果用干净自然的语言精炼分流到 `core/`（正文不堆砌 `[[短标题]]`）、`lessons/`、`threads/` 或 `entities/`；②【睡前日梗概与看板对账】按 `<tidy_context>` 指定路径直接 write 今日日梗概 `gists/days/YYYY-MM-DD.md`（纯正文 ≤ 250 字，上限 300 字，`kind: note`），按水位自主决定是否向上滚动周/月/年梗概，并对账清理 `core/state.md` 过期项与长线进度。";
 
 async function readOptional(absPath: string): Promise<string | null> {
   try {
@@ -296,17 +297,17 @@ export function buildTidyContextBlock(opts: {
     `今日情景目录：${dayDir}/（切片 ep-<slug>.md）`,
   ];
   if (opts.taskType === "bedtime") {
-    lines.push(`日梗概目标：${dayDir}/index.md（单日 150–250 字，上限 300 字）`);
+    lines.push(`日梗概目标：${gistPathFor("day", opts.targetDay)}（单日 150–250 字，上限 300 字）`);
     if (opts.gistWatermark) {
       const { totalChars, budgetChars, softWarnChars, nearLimit } = opts.gistWatermark;
       const pct = Math.round((totalChars / budgetChars) * 100);
       if (nearLimit) {
         lines.push(
-          `时间梗概水位：${totalChars} / ${budgetChars} 字（已达 ${pct}%，超过 ${softWarnChars} 字软水位；建议将较早的日梗概滚入 episodes/YYYY/MM/index.md 或将较早的月梗概滚入 episodes/YYYY/index.md，并在 frontmatter 标明 covered_until）`,
+          `时间梗概水位：${totalChars} / ${budgetChars} 字（已达 ${pct}%，超过 ${softWarnChars} 字软水位；建议将较早的周/日梗概滚入 gists/months/YYYY-MM.md 或将较早的月梗概滚入 gists/years/YYYY.md，并在 frontmatter 标明 covered_until）`,
         );
       } else {
         lines.push(
-          `时间梗概水位：${totalChars} / ${budgetChars} 字（${pct}%，水位充裕；可按需自主决定是否将较早的日/月梗概向上滚动合并并标明 covered_until）`,
+          `时间梗概水位：${totalChars} / ${budgetChars} 字（${pct}%，水位充裕；可按需自主决定是否将较早的周/日/月梗概向上滚动合并并标明 covered_until）`,
         );
       }
     }
@@ -533,7 +534,7 @@ async function executeSingleTidyPass(
     /** 单批排空后的同会话续接上下文（保持 systemPrompt 与前序消息逐字节不变以命中 KV Cache） */
     continueFrom?: ContinuedTidyConversation | null;
     includeDailyReflect?: boolean;
-    /** bedtime 分离出独立 gist 写作轮时，暂不在此步推进 bedtime 游标且禁止本步写入 index.md */
+    /** bedtime 分离出独立 gist 写作轮时，暂不在此步推进 bedtime 游标且禁止本步写入 gists/ */
     skipBedtimeCursor?: boolean;
     stageRulesOverride?: string;
     taskSpecificOverride?: string;
@@ -622,7 +623,7 @@ async function executeSingleTidyPass(
     } else {
       tailParts.push(
         opts.forbidGistIndexWrite
-          ? `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前反思与看板对账（时间梗概将在随后的独立梗概轮写作，本步不要写 index.md）。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`
+          ? `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前反思与看板对账（时间梗概将在随后的独立梗概轮写作，本步不要写 gists/）。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`
           : `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前日梗概整理。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`,
       );
     }
@@ -863,10 +864,10 @@ async function executeSingleTidyPass(
           res = await memoryTools.read(p, { countAccess: false });
         } else if (tc.name === "write") {
           const normCheck = normalizeRelPath(p);
-          if (opts.forbidGistIndexWrite && normCheck.ok && EPISODE_INDEX_PATH_RE.test(normCheck.rel)) {
+          if (opts.forbidGistIndexWrite && normCheck.ok && GIST_PATH_RE.test(normCheck.rel)) {
             res = {
               ok: false,
-              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需写入 index.md`,
+              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需写入 gists/`,
             };
           } else {
             const safeRel = await recordBackupIfSafe(p);
@@ -875,10 +876,10 @@ async function executeSingleTidyPass(
           }
         } else if (tc.name === "edit") {
           const normCheck = normalizeRelPath(p);
-          if (opts.forbidGistIndexWrite && normCheck.ok && EPISODE_INDEX_PATH_RE.test(normCheck.rel)) {
+          if (opts.forbidGistIndexWrite && normCheck.ok && GIST_PATH_RE.test(normCheck.rel)) {
             res = {
               ok: false,
-              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需编辑 index.md`,
+              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需编辑 gists/`,
             };
           } else {
             const safeRel = await recordBackupIfSafe(p);
@@ -1063,7 +1064,7 @@ function queryNextPendingBatch(
 /**
  * Ring 1 单队列单轮记忆整理任务（daily_wrapup / bedtime）：
  * - daily_wrapup：按 10_000 字循环切批排空（可选 maxSeq 截断）
- * - bedtime：先循环排空剩余未整理对话，再写当日 episodes/YYYY/MM/DD/index.md；
+ * - bedtime：先循环排空剩余未整理对话，再由独立纯净梗概轮写当日 gists/days/YYYY-MM-DD.md；
  *   并报告当前激活态梗概水位（共享 8000 字预算、80% 软提醒），由 AI 自主决定是否向上滚动并更新 covered_until。
  */
 function queryAllPendingEvents(
@@ -1434,7 +1435,7 @@ export async function runMemoryTidyTask(
     extraMaterials.push(`# 今日已整理卡片摘要（共 ${recentCards.length} 张）\n${cardLines.join("\n")}`);
   }
 
-  // bedtime 步骤 2（按需）：仅当触发深度日反思或体检雷达扫出线索时，先跑一轮反思与看板核实（不写 index.md，留给下方独立纯净梗概轮）
+  // bedtime 步骤 2（按需）：仅当触发深度日反思或体检雷达扫出线索时，先跑一轮反思与看板核实（不写 gists/，留给下方独立纯净梗概轮）
   const needsBedtimeHousekeeping =
     mergedDailyReflect || (radarRes !== null && radarRes.findings.length > 0);
   let lastSummary = "完成睡前整理";
@@ -1442,8 +1443,8 @@ export async function runMemoryTidyTask(
 
   if (needsBedtimeHousekeeping) {
     const housekeepingOverride = mergedDailyReflect
-      ? "今晚执行【深度日反思与看板核实】（时间梗概 episodes/.../index.md 将在随后的独立梗概轮单独写作，本步无需写 index.md）。**允许改动范围**：`episodes/YYYY/MM/DD/rf-*.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请依照 `<daily_reflect_guide>`、`<reflect_context>` 与 `<memory_radar>` 完成深度反思与看板清理。"
-      : "今晚执行【睡前体检核实与看板对账】（时间梗概 episodes/.../index.md 将在随后的独立梗概轮单独写作，本步无需写 index.md）。**允许改动范围**：`core/state.md`，以及需要核实合并或补双链的 `favorite/`、`threads/`、`entities/`。请对照 `<memory_radar>` 核实并清理过时状态或补齐双链。";
+      ? "今晚执行【深度日反思与看板核实】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`reflections/days/YYYY-MM-DD-<slug>.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请依照 `<daily_reflect_guide>`、`<reflect_context>` 与 `<memory_radar>` 完成深度反思与看板清理。"
+      : "今晚执行【睡前体检核实与看板对账】（时间梗概 gists/ 将在随后的独立梗概轮单独写作，本步无需写 gists/）。**允许改动范围**：`core/state.md`，以及需要核实合并或补双链的 `favorite/`、`threads/`、`entities/`。请对照 `<memory_radar>` 核实并清理过时状态或补齐双链。";
 
     let bedtimeRes = await executeSingleTidyPass(deps, {
       taskType: "bedtime",

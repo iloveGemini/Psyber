@@ -103,7 +103,8 @@ export function extractMarkdownLinks(body: string, srcPath?: string): ExtractedC
 const RESERVED_SPACES = new Set([
   "core",
   "episodes",
-  "episode_index",
+  "gists",
+  "reflections",
   "threads",
   "lessons",
   "favorite",
@@ -451,7 +452,8 @@ export class MemoryIndex {
         row.space === "self" ||
         row.space === "user" ||
         row.space === "core" ||
-        row.space === "episode_index" ||
+        row.space === "gists" ||
+        row.space === "reflections" ||
         row.kind === "reflection"
       ) {
         return false;
@@ -652,7 +654,7 @@ export class MemoryIndex {
          FROM card_fts f
          JOIN card_index c ON c.path = f.path
          WHERE card_fts MATCH ?
-           AND c.space NOT IN ('self', 'user', 'core', 'episode_index')
+           AND c.space NOT IN ('self', 'user', 'core', 'gists', 'reflections')
            AND c.status NOT IN ('resolved', 'archived', 'faded')
          ORDER BY rank ASC
          LIMIT ?`,
