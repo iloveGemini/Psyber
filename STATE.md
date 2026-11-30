@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-30（全仓文档与代码对齐梳理、`prompts/main.md` v16、`memory_replay` 两步拆分 `bedtime`→`gist`、`index.ts` wake SSE `toTimelineItem` 修复、`HealthInfo.memoryMcpEnabled` 与 `memory_mcp.updated` SSE）。
+> 最后更新：2026-11-30（`tool`/`wake_trigger`/`silent` 全量落库与同段回放、整理话单头尾 500 字截断、`replay.ts` 支持 `role=tool` 导入、旧会话锁死与同会话级联删改重摇）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、MCP `memory_replay` 两步拆分（`bedtime`→`gist`）、官方白名单 OAuth 一键登录、Ring 2 伴生余光感知、Ring 1.5 观影伴看与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、MCP `memory_replay` 两步拆分、官方白名单 OAuth、伴生余光感知与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **`tool` / `wake_trigger` / `silent` 全量落库、同段回放、头尾截断与同会话级联删改重摇（`docs/` + `server/` + `app/`，2026-11-30）**：
+  - **原始账本与同段回放**：`store/events.ts` 与 `engine/direct.ts` 将 `wake_trigger`、`tool_step`、`tool_result` 与沉默唤醒 `[SILENT]` 完整落库并在同会话内原样回放不断链（延迟至轮次确认落盘前写入，杜绝失败轮孤儿记录；沉默唤醒不刷新 `getLastInteractionMs`）；`listHistory`/`toTimelineItem` 隐藏中间工具行，仅向前端透出粗粒度 `wakePhrase`（中性文案）与 `wakeCategories`，Flutter 新增 `WakeTriggerRow` 与 `WakeActivityLine`。
+  - **整理与搬家支持**：`engine/tidy.ts` 抽出 `clipHeadTail(500)` 与 `effectiveEventChars`（统一 `tidy.ts`/`replay_runner.ts`/`replay.ts` 工具字数折算）；`scripts/replay.ts` 支持标准 JSONL `role="tool"` 原样落库，同步更新 `docs/howto/memory-migration.md`。
+  - **旧会话锁死与当前会话级联清理**：`softDelete`/`editLatestUserMessage`/`prepareRerollAssistantMessage`/`switchVersion` 统一按 `activeSessionId` 锁死已换段旧会话（`409`）；当前会话内删除与重摇级联清理后续消息与关联工具行（重摇仅限 `kind='chat'` 且保留同 `group_id` 兄弟候选版本）；`/chat/history` 返回 `activeSessionId`，Flutter 隐藏旧会话删改重摇入口并在级联操作时明确提示；新增 `tests/tool_wake_events_and_cascade.test.ts`（5 组用例）。
 - **全仓文档与代码对齐、MCP 搬家两步拆分与遗留缺陷修复（`docs/` + `prompts/` + `server/` + `app/`，2026-11-30）**：
   - **文档与提示词对齐**：对齐 `README.md`、`AGENTS.md`、`docs/{CAPABILITIES,ARCHITECTURE,MEMORY,API,ROADMAP}.md`、`docs/spec/01..05`、`docs/howto/{memory-migration,perception-shortcuts}.md` 与 `prompts/README.md`（去除过期 SHA-256 自检、`days|weeks`、`activity:<slug>`、`daily/`、`threads.md` 与 `11 维 mind` 旧描述，补全 `/digest`、`/door-notes/:id/open`、`/notifications/test`、`/mcp/*`、`/llm/catalog/sync` 与完整 SSE 事件表，明确 `/cinema/frame` 采样间隔由 `cowatch` 自控）；`prompts/main.md` 升至 v16（`episodes/` 拆回 `episodes/`/`gists/`/`reflections/`），规范化 `recall-gate.md` 与 `memory-radar.md` 元数据。
   - **MCP `memory_replay` 睡前两步拆分与护栏**：`engine/replay_runner.ts`、`engine/tidy.ts`、`engine/gist_pass.ts`（抽共享 `buildGistPassInput`）与 `api/memory_mcp.ts` 将全量模式睡前结算拆为条件 `phase: "bedtime"`（日反思看板+禁写 `gists/*`）→ 纯净 `phase: "gist"`（仅注 `<self>` + `gist.md` + 梗概原料，仅许写 `gists/*`）；更新 `tests/replay_mcp.test.ts`（13 组用例全过）。
@@ -74,5 +78,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-30）**：`bun run typecheck` 零错误，`bun test` 187 pass / 0 fail（39 文件，2,919 断言）。
-- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail。
+- **`server/`（2026-11-30）**：`bun x tsc --noEmit` 零错误，`bun test` 192 pass / 0 fail（40 文件，2,992 断言）。
+- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail（本次前端改动已静态核查，待本机终端复跑）。

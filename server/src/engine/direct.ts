@@ -101,6 +101,7 @@ export interface TurnStreamCallbacks {
   onDoorNotePersisted?: (event: StoredEvent) => void;
   onDoorNotesRead?: (upToId: string) => void;
   onMessageRetracted?: (event: StoredEvent) => void;
+  onWakeTriggerPersisted?: (event: StoredEvent) => void;
   onAssistantPersisted?: (event: StoredEvent) => void;
   onSystemNoticePersisted?: (event: StoredEvent) => void;
   onIdentityUpdated?: (identity: IdentityProfile) => void;
@@ -182,6 +183,83 @@ export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): 
   return toolName;
 }
 
+/** 参考 Roxy 粗粒度存在感：把底层唤醒缘由映射为面向用户的简短粗粒度短语，不暴露内部触发细节 */
+export function formatCoarseWakePhrase(wakeReason?: string | null): string {
+  const raw = (wakeReason ?? "").trim();
+  if (!raw) return "自己醒来了一会儿";
+  if (raw.includes("一次性闹钟")) return "闹钟响了";
+  if (raw.includes("每日定点")) return "到了定好的钟点";
+  if (raw.includes("感知条件触发")) return "感知到动静醒的";
+  if (raw.includes("勿扰时段")) return "走出勿扰时段醒的";
+  if (raw.includes("一起看《")) return "一起看视频时醒的";
+  if (raw.includes("门缝") || raw.includes("纸条")) return "门缝下有新纸条";
+  if (raw.includes("久无音讯")) return "很久没消息，自己醒了";
+  return "自己醒来了一会儿";
+}
+
+/** 参考 Roxy 粗粒度活动类别：按首次出现顺序去重聚合独处工具类别（不含工具名与参数，share/express/door 等非杂务不计入） */
+export function categorizeWakeTools(toolNames: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (cat: string) => {
+    if (!seen.has(cat)) {
+      seen.add(cat);
+      out.push(cat);
+    }
+  };
+  for (const name of toolNames) {
+    if (
+      name === "share" ||
+      name === "express" ||
+      name === "door" ||
+      name === "leave_door_note" ||
+      name === "retract_message" ||
+      name === "tool_search"
+    ) {
+      continue;
+    }
+    if (
+      name === "glob" ||
+      name === "grep" ||
+      name === "read" ||
+      name === "write" ||
+      name === "edit" ||
+      name === "memory_history"
+    ) {
+      add("memory");
+    } else if (name === "drawer_read" || name === "drawer_write") {
+      add("drawer");
+    } else if (name === "web_fetch" || name.startsWith("mcp.")) {
+      add("search");
+    } else if (name === "bash" || name.startsWith("fs_")) {
+      add("workspace");
+    } else if (name === "look_at_screen" || name === "view_media" || name.startsWith("cinema.")) {
+      add("screen");
+    } else if (name === "schedule") {
+      add("schedule");
+    } else if (name === "chat_history" || name === "user_prompt_history") {
+      add("history");
+    } else {
+      add("other");
+    }
+  }
+  return out;
+}
+
+export interface PendingToolStepRecord {
+  step: number;
+  content: string;
+  thinking: string | null;
+  toolCalls: ChatToolCall[];
+  toolResults: Array<{
+    toolCallId: string;
+    toolName: string;
+    arguments: Record<string, unknown>;
+    ok: boolean;
+    output: string;
+  }>;
+}
+
 export interface TurnCheckpoint {
   turnId: string;
   sessionId: string;
@@ -206,6 +284,7 @@ export interface TurnCheckpoint {
   }>;
   toolProgress: ToolProgressEvent[];
   journalSteps?: JournalStepRecord[];
+  pendingToolSteps?: PendingToolStepRecord[];
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
   touchedMemoryPaths: string[];
@@ -517,8 +596,8 @@ export class DirectEngine {
               .query(
                 `SELECT 1 AS hit FROM events
                  WHERE status IN ('active', 'retracted')
-                   AND role IN ('user', 'assistant')
-                   AND kind IN ('chat', 'wake', 'door_note')
+                   AND role IN ('user', 'assistant', 'tool')
+                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                    AND id > ?
                    AND seq <= ?
                    AND session_id != ?
@@ -529,8 +608,8 @@ export class DirectEngine {
               .query(
                 `SELECT 1 AS hit FROM events
                  WHERE status IN ('active', 'retracted')
-                   AND role IN ('user', 'assistant')
-                   AND kind IN ('chat', 'wake', 'door_note')
+                   AND role IN ('user', 'assistant', 'tool')
+                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                    AND id > ?
                    AND session_id != ?
                  LIMIT 1`,
@@ -908,7 +987,7 @@ export class DirectEngine {
     return `${prefix}${lines.join("\n")}${suffix}`;
   }
 
-  /** 构造 Segment 2：完整回放当前 sessionId 内的历史轮次（剥除历史 thinking；<continuity> 已冻结在 Static Prefix） */
+  /** 构造 Segment 2：完整回放当前 sessionId 内的历史轮次（含唤醒触发、工具调用与工具结果、沉默痕，保 Prompt Cache 且不断链；剥除历史 thinking） */
   private buildHistoryMessages(
     userLabel: string,
     excludeEventId?: string,
@@ -919,8 +998,17 @@ export class DirectEngine {
       excludeEventId,
       beforeSeq,
     });
+    const pendingToolCallIds = new Set<string>();
     for (const ev of sessionEvents) {
-      if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
+      if (ev.role === "user" && ev.kind === "wake_trigger") {
+        pendingToolCallIds.clear();
+        history.push({
+          role: "user",
+          content: `[系统唤醒] ${ev.content}`,
+          timestamp: ev.createdAt,
+        });
+      } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
+        pendingToolCallIds.clear();
         // 双向社交撤回不对称性：用户撤回后，Psyber上下文只见占位看不到原文
         let content: string;
         if (ev.status === "retracted") {
@@ -940,10 +1028,61 @@ export class DirectEngine {
           content,
           timestamp: ev.createdAt,
         });
+      } else if (ev.role === "assistant" && ev.kind === "tool_step") {
+        const rawCalls = ev.metadata?.toolCalls;
+        const toolCalls: ChatToolCall[] = Array.isArray(rawCalls)
+          ? rawCalls
+              .filter(
+                (tc): tc is ChatToolCall =>
+                  Boolean(tc) &&
+                  typeof tc === "object" &&
+                  typeof (tc as ChatToolCall).id === "string" &&
+                  typeof (tc as ChatToolCall).name === "string",
+              )
+              .map((tc) => ({
+                id: tc.id,
+                name: tc.name,
+                arguments:
+                  tc.arguments && typeof tc.arguments === "object" && !Array.isArray(tc.arguments)
+                    ? tc.arguments
+                    : {},
+              }))
+          : [];
+        if (toolCalls.length > 0) {
+          for (const tc of toolCalls) pendingToolCallIds.add(tc.id);
+          history.push({
+            role: "assistant",
+            content: ev.content,
+            toolCalls,
+            timestamp: ev.createdAt,
+          });
+        }
+      } else if (ev.role === "tool" && ev.kind === "tool_result") {
+        const toolCallId = typeof ev.metadata?.toolCallId === "string" ? ev.metadata.toolCallId : "";
+        const toolName = typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "tool";
+        if (toolCallId && pendingToolCallIds.has(toolCallId)) {
+          pendingToolCallIds.delete(toolCallId);
+          history.push({
+            role: "toolResult",
+            toolCallId,
+            toolName,
+            content: ev.content,
+            isError: ev.metadata?.ok === false,
+            timestamp: ev.createdAt,
+          });
+        }
       } else if (ev.role === "assistant" && (ev.kind === "chat" || ev.kind === "wake" || ev.kind === "door_note")) {
+        pendingToolCallIds.clear();
         // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话
+        const isSilentWake = ev.kind === "wake" && ev.metadata?.silent === true;
+        const rawBody =
+          isSilentWake
+            ? "[SILENT]"
+            : typeof ev.metadata?.finalStepText === "string"
+              ? ev.metadata.finalStepText
+              : ev.content;
         const baseContent =
-          ev.kind === "door_note" ? `[我留在门缝下的纸条] ${ev.content}` : ev.content;
+          ev.kind === "door_note" ? `[我留在门缝下的纸条] ${rawBody}` : rawBody;
         const content =
           ev.status === "retracted"
             ? `${baseContent}\n（我后来撤回了这条消息，${userLabel}看不到内容）`
@@ -1657,6 +1796,15 @@ export class DirectEngine {
           tools: [...s.tools],
         }))
       : [];
+    const pendingToolSteps: PendingToolStepRecord[] = cp?.pendingToolSteps
+      ? cp.pendingToolSteps.map((s) => ({
+          step: s.step,
+          content: s.content,
+          thinking: s.thinking,
+          toolCalls: s.toolCalls.map((tc) => ({ ...tc, arguments: { ...tc.arguments } })),
+          toolResults: s.toolResults.map((tr) => ({ ...tr, arguments: { ...tr.arguments } })),
+        }))
+      : [];
     const ensureJournalStep = (stepNum: number): JournalStepRecord => {
       let existing = journalSteps.find((s) => s.step === stepNum);
       if (!existing) {
@@ -1688,6 +1836,8 @@ export class DirectEngine {
 
     let fullText = cp?.fullText ?? "";
     let fullThinking = cp?.fullThinking ?? "";
+    let lastStepText = "";
+    let hadToolStepsInTurn = (cp?.completedToolSteps ?? 0) > 0;
     let committedText = fullText;
     let committedThinking = fullThinking;
     let completedToolSteps = cp?.completedToolSteps ?? 0;
@@ -1763,6 +1913,20 @@ export class DirectEngine {
           step: s.step,
           ...(s.thinking ? { thinking: redactSecrets(s.thinking).text } : {}),
           tools: [...s.tools],
+        })),
+        pendingToolSteps: pendingToolSteps.map((s) => ({
+          step: s.step,
+          content: redactSecrets(s.content).text,
+          thinking: s.thinking ? redactSecrets(s.thinking).text : null,
+          toolCalls: s.toolCalls.map((tc) => ({
+            ...tc,
+            arguments: redactUnknownJson(tc.arguments).value,
+          })),
+          toolResults: s.toolResults.map((tr) => ({
+            ...tr,
+            arguments: redactUnknownJson(tr.arguments).value,
+            output: redactSecrets(tr.output).text,
+          })),
         })),
         expressions: [...toolCtx.expressions],
         shares: (toolCtx.shares ?? []).map((sh) => ({
@@ -1997,8 +2161,9 @@ export class DirectEngine {
           truncated = true;
         }
 
-        // 单轮多步工具循环：完整保留本步 thinking + signature 发回模型
+        // 单轮多步工具循环：完整保留本步 thinking + signature 发回模型，并将工具调用与返回原样落库
         if (!isWrapUpStep && stepToolCalls.length > 0) {
+          hadToolStepsInTurn = true;
           messages.push({
             role: "assistant",
             content: stepText,
@@ -2008,6 +2173,7 @@ export class DirectEngine {
             timestamp: this.deps.clock.now(),
           });
 
+          const stepToolResults: Array<{ tc: ChatToolCall; ok: boolean; output: string }> = [];
           for (const tc of stepToolCalls) {
             const innerCheck =
               tc.name === "call_tool" && typeof tc.arguments.name === "string"
@@ -2037,6 +2203,7 @@ export class DirectEngine {
             }
 
             const result = await this.deps.registry.invoke(tc.name, tc.arguments, toolCtx);
+            stepToolResults.push({ tc, ok: result.ok, output: result.output });
             recordedToolCalls.push({
               id: tc.id,
               name: tc.name,
@@ -2076,12 +2243,29 @@ export class DirectEngine {
               timestamp: this.deps.clock.now(),
             });
           }
+
+          // 暂存本步 tool_step 与 tool_result，待本轮最终落盘（含 silent / aborted）前再按序写入 events，避免中途报错遗留孤儿工具行
+          pendingToolSteps.push({
+            step,
+            content: stepText,
+            thinking: stepThinking || null,
+            toolCalls: stepToolCalls,
+            toolResults: stepToolResults.map((item) => ({
+              toolCallId: item.tc.id,
+              toolName: item.tc.name,
+              arguments: item.tc.arguments,
+              ok: item.ok,
+              output: item.output,
+            })),
+          });
+
           committedText = fullText;
           committedThinking = fullThinking;
           completedToolSteps = step + 1;
           continue;
         }
 
+        lastStepText = stepText;
         break;
       }
 
@@ -2145,12 +2329,96 @@ export class DirectEngine {
         opts.callbacks?.onDoorNotesRead?.(injectedDoorNoteMaxId);
       }
 
+      let auditEventsFlushed = false;
+      const flushTurnAuditEvents = () => {
+        if (auditEventsFlushed) return;
+        auditEventsFlushed = true;
+        if (opts.mode === "wake") {
+          const wakeReasonText = opts.wakeReason ?? "定时心跳";
+          const { event: wakeTriggerEv } = this.deps.events.append({
+            sessionId: turnSessionId,
+            turnId,
+            role: "user",
+            kind: "wake_trigger",
+            content: wakeReasonText,
+            metadata: {
+              wakeReason: wakeReasonText,
+              wakePhrase: formatCoarseWakePhrase(wakeReasonText),
+            },
+          });
+          opts.callbacks?.onWakeTriggerPersisted?.(wakeTriggerEv);
+        }
+        for (const stepRec of pendingToolSteps) {
+          this.deps.events.append({
+            sessionId: turnSessionId,
+            turnId,
+            groupId: opts.groupId ?? null,
+            version: opts.version ?? 1,
+            role: "assistant",
+            kind: "tool_step",
+            content: stepRec.content,
+            thinking: stepRec.thinking,
+            metadata: {
+              step: stepRec.step,
+              toolCalls: stepRec.toolCalls,
+            },
+          });
+          for (const item of stepRec.toolResults) {
+            this.deps.events.append({
+              sessionId: turnSessionId,
+              turnId,
+              groupId: opts.groupId ?? null,
+              version: opts.version ?? 1,
+              role: "tool",
+              kind: "tool_result",
+              content: item.output,
+              metadata: {
+                step: stepRec.step,
+                toolCallId: item.toolCallId,
+                toolName: item.toolName,
+                arguments: item.arguments,
+                ok: item.ok,
+              },
+            });
+          }
+        }
+        pendingToolSteps.length = 0;
+      };
+
       if (isSilent) {
+        flushTurnAuditEvents();
+        const nonEmptyJournalSteps = journalSteps.filter(
+          (s) => (s.thinking && s.thinking.trim().length > 0) || s.tools.length > 0,
+        );
+        const wakeCategories = categorizeWakeTools(toolSummary.map((t) => t.name));
+        const silentMeta: Record<string, unknown> = {
+          silent: true,
+          ownTime: true,
+          wakeReason: opts.wakeReason ?? "定时心跳",
+        };
+        if (wakeCategories.length > 0) silentMeta.wakeCategories = wakeCategories;
+        if (recordedToolCalls.length > 0) silentMeta.toolCalls = recordedToolCalls;
+        if (toolSummary.length > 0) silentMeta.toolSummary = toolSummary;
+        if (nonEmptyJournalSteps.length > 0) silentMeta.journalSteps = nonEmptyJournalSteps;
+        if (activeModelId) silentMeta.model = activeModelId;
+        if (lastUsage) silentMeta.usage = lastUsage;
+        if (recallCount > 0) silentMeta.recallCount = recallCount;
+        const { event: silentEvent } = this.deps.events.append({
+          sessionId: turnSessionId,
+          turnId,
+          role: "assistant",
+          kind: "wake",
+          content: "[SILENT]",
+          thinking: fullThinking || null,
+          metadata: silentMeta,
+        });
+        opts.callbacks?.onAssistantPersisted?.(silentEvent);
         flushPendingDoorUpdates();
         if (thresholdReached) {
           const roll = await this.performRollover({
             reason: "threshold",
             runWrapup: true,
+            cutoffSeq: silentEvent.seq,
           });
           if (roll.ok) rolledOver = true;
         }
@@ -2158,7 +2426,7 @@ export class DirectEngine {
         return {
           turnId,
           sessionId: turnSessionId,
-          message: null,
+          message: silentEvent,
           text: "",
           thinking: fullThinking,
           recallCount,
@@ -2205,6 +2473,15 @@ export class DirectEngine {
         );
         const metadata: Record<string, unknown> = {};
         if (opts.userEventId) metadata.inReplyTo = opts.userEventId;
+        if (opts.mode === "wake") {
+          metadata.ownTime = true;
+          metadata.wakeReason = opts.wakeReason ?? "定时心跳";
+          const wakeCategories = categorizeWakeTools(toolSummary.map((t) => t.name));
+          if (wakeCategories.length > 0) metadata.wakeCategories = wakeCategories;
+        }
+        if (hadToolStepsInTurn && lastStepText !== fullText) {
+          metadata.finalStepText = lastStepText;
+        }
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;
         if (shareCount > 0 && toolCtx.shares) metadata.shares = toolCtx.shares;
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
@@ -2215,6 +2492,7 @@ export class DirectEngine {
         if (recallCount > 0) metadata.recallCount = recallCount;
         if (aborted) metadata.aborted = true;
         if (truncated) metadata.truncated = true;
+        flushTurnAuditEvents();
         const { event } = this.deps.events.append({
           sessionId: turnSessionId,
           turnId,

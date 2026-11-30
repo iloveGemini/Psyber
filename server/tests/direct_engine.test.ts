@@ -152,7 +152,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(doorStates).toEqual(["closed"]);
   });
 
-  test("wake 模式 [SILENT] 静默抑制一切外部回调且不落盘，但仍推进 door_notes_read 游标", async () => {
+  test("wake 模式 [SILENT] 静默抑制前台流式回调但完整落库唤醒触发与沉默痕，且推进 door_notes_read 游标", async () => {
     ctx = await createTestContext();
     const { event: noteEvent } = ctx.events.append({
       sessionId: "sess-0",
@@ -184,8 +184,15 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     });
 
     expect(res.silent).toBe(true);
-    expect(res.message).toBeNull();
+    expect(res.message).not.toBeNull();
+    expect(res.message?.kind).toBe("wake");
+    expect(res.message?.content).toBe("[SILENT]");
+    expect(res.message?.metadata?.silent).toBe(true);
     expect(emitted).toEqual([]);
+    // 唤醒触发行（role: "user", kind: "wake_trigger"）与沉默行均已落库
+    const hist = ctx.events.listHistory({ limit: 10 }).items;
+    expect(hist.some((e) => e.role === "user" && e.kind === "wake_trigger" && e.content.includes("未读纸条"))).toBe(true);
+    expect(hist.some((e) => e.role === "assistant" && e.kind === "wake" && e.metadata?.silent === true)).toBe(true);
     // 门缝纸条游标已推进至 noteEvent.id
     expect(ctx.events.getCursor("door_notes_read")).toBe(noteEvent.id);
     expect(ctx.events.countUnreadDoorNotes()).toBe(0);

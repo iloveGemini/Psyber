@@ -1053,6 +1053,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onToolProgress: (info) => sse.emit("turn.tool", { ...info }),
         onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
         onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
+        onWakeTriggerPersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
         onDoorUpdated: (state, note) => {
@@ -1082,6 +1083,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
     const ok = !wakeRes.error && !wakeRes.aborted;
     const replied = ok && !wakeRes.silent && Boolean(wakeRes.message);
+    // 沉默唤醒落盘后同步推送时间线记录（粗粒度活动/沉默痕），但不发离线推送、不扣额度、不计入未回上限
+    if (ok && wakeRes.silent && wakeRes.message) {
+      sse.emit("message.created", { message: toTimelineItem(wakeRes.message, events) });
+    }
     // 对齐 Spec 03 §3.1：仅在真正开口且非 [SILENT]、非报错时才发送通知；自约闹钟与出勿扰回复不计入闲置连续未回上限
     if (replied && wakeRes.message) {
       if (wakeOpts.countTowardsUnanswered) {
@@ -1366,8 +1371,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             .query(
               `SELECT MAX(seq) AS max_seq FROM events
                WHERE status IN ('active', 'retracted')
-                 AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                  AND created_at <= ?`,
             )
             .get(decision.sleepEndMs) as { max_seq: number | null } | null;

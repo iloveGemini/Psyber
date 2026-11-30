@@ -28,7 +28,12 @@ import { redactSecrets } from "../src/core/redact.ts";
 import { ulid } from "../src/core/ulid.ts";
 import { runMemoryGistPass } from "../src/engine/gist_pass.ts";
 import { markReflectCursorCompleted, maybeRunReflectAfterBedtime } from "../src/engine/reflect.ts";
-import { formatTidyTranscript, runMemoryTidyTask, type RawEventRow } from "../src/engine/tidy.ts";
+import {
+  effectiveEventChars,
+  formatTidyTranscript,
+  runMemoryTidyTask,
+  type RawEventRow,
+} from "../src/engine/tidy.ts";
 import type { ChatModelClient, ChatStreamChunk } from "../src/llm/client.ts";
 import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import { DynamicEmbeddingClient } from "../src/llm/embedding.ts";
@@ -57,11 +62,14 @@ interface NormalizedMessage {
   id: string;
   at: number;
   day: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "tool";
   text: string;
   session?: string;
   source: string;
   attachments: NormalizedAttachment[];
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  ok?: boolean;
 }
 
 interface PsycheSourceRow {
@@ -273,10 +281,11 @@ Psyber 历史对话导入与按天回放脚本（支持标准 JSONL 导入与断
 标准导入格式（JSONL，每行一条消息）:
   {"at":"2026-10-11T23:34:00+08:00","role":"user","text":"睡前聊到我睡着"}
   {"at":"2026-10-11T23:34:25+08:00","role":"assistant","text":"好呀，先讲个冷知识。"}
+  {"at":"2026-10-11T23:50:10+08:00","role":"tool","tool_name":"web_fetch","tool_args":{"url":"https://example.com"},"text":"抓取结果正文..."}
   {"id":"m-3","at":"2026-10-12T00:18:10+08:00","role":"user","text":"看照片","session":"s1","attachments":["./media/cat.jpg"]}
 
-  必填字段: at (ISO 8601 或 Unix 毫秒), role ("user"|"assistant"), text (字符串)
-  可选字段: id (幂等去重), session (会话分组), source (源平台标记), attachments (相对/绝对图片路径数组)
+  必填字段: at (ISO 8601 或 Unix 毫秒), role ("user"|"assistant"|"tool"), text (字符串)
+  可选字段: id (幂等去重), session (会话分组), source (源平台标记), attachments (相对/绝对图片路径数组), tool_name / tool_args / ok (仅 role="tool" 时有效)
 
 常用流程:
   1. 查看源数据各天概况与当前进度:
@@ -353,13 +362,28 @@ async function loadJsonlMessages(filePath: string, timeZone: string): Promise<No
     }
 
     const role = obj.role;
-    if (role !== "user" && role !== "assistant") {
-      throw new Error(`JSONL 第 ${lineNum} 行 role 必须为 "user" 或 "assistant"，收到: ${String(role)}`);
+    if (role !== "user" && role !== "assistant" && role !== "tool") {
+      throw new Error(`JSONL 第 ${lineNum} 行 role 必须为 "user"、"assistant" 或 "tool"，收到: ${String(role)}`);
     }
 
     const at = parseTimestamp(obj.at, lineNum);
     const text = typeof obj.text === "string" ? obj.text : "";
     const day = localDay(at, timeZone);
+
+    const rawToolName =
+      typeof obj.tool_name === "string" && obj.tool_name.trim()
+        ? obj.tool_name.trim()
+        : typeof obj.toolName === "string" && obj.toolName.trim()
+          ? obj.toolName.trim()
+          : typeof obj.name === "string" && obj.name.trim()
+            ? obj.name.trim()
+            : undefined;
+    const rawToolArgs = obj.tool_args ?? obj.arguments ?? obj.args;
+    const toolArgs =
+      rawToolArgs && typeof rawToolArgs === "object" && !Array.isArray(rawToolArgs)
+        ? (rawToolArgs as Record<string, unknown>)
+        : undefined;
+    const ok = typeof obj.ok === "boolean" ? obj.ok : undefined;
 
     const attachments: NormalizedAttachment[] = [];
     if (Array.isArray(obj.attachments)) {
@@ -385,12 +409,12 @@ async function loadJsonlMessages(filePath: string, timeZone: string): Promise<No
       }
     }
 
-    if (!text.trim() && attachments.length === 0) continue;
+    if (!text.trim() && attachments.length === 0 && !(role === "tool" && rawToolName)) continue;
 
     const explicitId = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : "";
     const fallbackId = crypto
       .createHash("sha256")
-      .update(`${lineNum}:${at}:${role}:${text}`)
+      .update(`${lineNum}:${at}:${role}:${rawToolName ?? ""}:${text}`)
       .digest("hex")
       .slice(0, 16);
 
@@ -403,6 +427,9 @@ async function loadJsonlMessages(filePath: string, timeZone: string): Promise<No
       session: typeof obj.session === "string" && obj.session.trim() ? obj.session.trim() : undefined,
       source: typeof obj.source === "string" && obj.source.trim() ? obj.source.trim() : "jsonl",
       attachments,
+      ...(role === "tool" && rawToolName ? { toolName: rawToolName } : {}),
+      ...(role === "tool" && toolArgs ? { toolArgs } : {}),
+      ...(role === "tool" && ok !== undefined ? { ok } : {}),
     });
   }
 
@@ -548,8 +575,8 @@ function groupByLogicalNight(
     for (const r of list) {
       r.day = day;
       if (r.role === "user") msgIn++;
-      else msgOut++;
-      chars += r.text.length;
+      else if (r.role === "assistant") msgOut++;
+      chars += effectiveEventChars(r.role, r.text);
       attachments += r.attachments.length;
     }
     const firstAtMs = list[0]!.at;
@@ -731,7 +758,7 @@ async function importSingleDay(opts: {
       id, seq, session_id, turn_id, client_message_id,
       group_id, version, status, role, kind,
       source, fonds, activity, content, thinking, metadata, created_at
-    ) VALUES (?, ?, ?, ?, ?, NULL, 1, 'active', ?, 'chat', 'import', ?, NULL, ?, NULL, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, NULL, 1, 'active', ?, ?, 'import', ?, NULL, ?, NULL, ?, ?)
     ON CONFLICT(client_message_id) DO NOTHING`,
   );
 
@@ -765,7 +792,13 @@ async function importSingleDay(opts: {
       if (attachments && attachments.length > 0) {
         metadata.attachments = attachments;
       }
+      if (row.role === "tool") {
+        if (row.toolName) metadata.toolName = row.toolName;
+        if (row.toolArgs) metadata.arguments = row.toolArgs;
+        if (row.ok !== undefined) metadata.ok = row.ok;
+      }
 
+      const eventKind = row.role === "tool" ? "tool_result" : "chat";
       const safeText = redactSecrets(row.text).text;
       const res = insertStmt.run(
         newId,
@@ -774,6 +807,7 @@ async function importSingleDay(opts: {
         turnId,
         clientMsgId,
         row.role,
+        eventKind,
         fonds,
         safeText,
         JSON.stringify(metadata),
@@ -837,22 +871,22 @@ function getPendingTidyStats(
     typeof maxSeq === "number" && Number.isFinite(maxSeq)
       ? db
           .query(
-            `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(content)), 0) AS chars
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN role = 'tool' THEN MIN(LENGTH(content), 600) ELSE LENGTH(content) END), 0) AS chars
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?
                AND seq <= ?`,
           )
           .get(cursorId, maxSeq)
       : db
           .query(
-            `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(content)), 0) AS chars
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(CASE WHEN role = 'tool' THEN MIN(LENGTH(content), 600) ELSE LENGTH(content) END), 0) AS chars
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?`,
           )
           .get(cursorId)
@@ -1100,8 +1134,8 @@ async function main(): Promise<void> {
                   `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
                    FROM events
                    WHERE status IN ('active', 'retracted')
-                     AND role IN ('user', 'assistant')
-                     AND kind IN ('chat', 'wake', 'door_note')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                      AND id > ?
                      AND seq <= ?
                    ORDER BY seq ASC`,
@@ -1112,8 +1146,8 @@ async function main(): Promise<void> {
                   `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
                    FROM events
                    WHERE status IN ('active', 'retracted')
-                     AND role IN ('user', 'assistant')
-                     AND kind IN ('chat', 'wake', 'door_note')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                      AND id > ?
                    ORDER BY seq ASC`,
                 )

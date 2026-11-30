@@ -845,6 +845,10 @@ class TimelineItem {
     this.urgent = false,
     this.openedAt,
     this.readByResident = false,
+    this.wakePhrase,
+    this.silent = false,
+    this.ownTime = false,
+    this.wakeCategories = const <String>[],
   });
 
   final String id;
@@ -879,14 +883,20 @@ class TimelineItem {
   final bool urgent;
   final int? openedAt;
   final bool readByResident;
+  final String? wakePhrase;
+  final bool silent;
+  final bool ownTime;
+  final List<String> wakeCategories;
   final int createdAt;
 
-  bool get isUser => role == 'user';
+  bool get isWakeTrigger => kind == 'wake_trigger';
+  bool get isSilentWake => kind == 'wake' && silent;
+  bool get isUser => role == 'user' && !isWakeTrigger;
   bool get isAssistant => role == 'assistant';
   bool get isDoorNote => kind == 'door_note';
   bool get isOpened => openedAt != null;
   bool get isMemoryTask => kind == 'memory_task';
-  bool get isSilence => kind == 'silence';
+  bool get isSilence => kind == 'silence' || isSilentWake;
   bool get isShareOpened => kind == 'share.opened';
   bool get isSystemNotice =>
       role == 'system' ||
@@ -972,6 +982,24 @@ class TimelineItem {
     final retracted = json['retracted'] == true || json['status'] == 'retracted';
     final retractedBy = (json['retractedBy'] ?? metaMap['retractedBy']) as String?;
     final urgent = json['urgent'] == true || metaMap['urgent'] == true;
+    final rawWakePhrase = json['wakePhrase'] ?? metaMap['wakePhrase'];
+    final wakePhrase = rawWakePhrase is String && rawWakePhrase.trim().isNotEmpty
+        ? rawWakePhrase.trim()
+        : null;
+    final silent = json['silent'] == true || metaMap['silent'] == true;
+    final kindStr = json['kind'] as String? ?? 'chat';
+    final ownTime = json['ownTime'] == true ||
+        metaMap['ownTime'] == true ||
+        kindStr == 'wake' ||
+        kindStr == 'wake_trigger';
+    final rawWakeCats = json['wakeCategories'] ?? metaMap['wakeCategories'];
+    final wakeCategories = rawWakeCats is List<dynamic>
+        ? rawWakeCats
+            .whereType<String>()
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
     StickerView? resolvedSticker =
         rawSticker is Map<String, dynamic> ? StickerView.fromJson(rawSticker) : null;
     if (resolvedSticker == null) {
@@ -993,7 +1021,7 @@ class TimelineItem {
       versionCount: (json['versionCount'] as num?)?.toInt() ?? 1,
       activity: json['activity'] as String?,
       role: json['role'] as String? ?? 'system',
-      kind: json['kind'] as String? ?? 'chat',
+      kind: kindStr,
       content: retracted ? '' : (json['content'] as String? ?? ''),
       thinking: retracted ? null : (json['thinking'] as String?),
       attachments: retracted ? const <String>[] : attachments,
@@ -1024,6 +1052,10 @@ class TimelineItem {
       openedAt: (json['openedAt'] as num?)?.toInt() ??
           (metaMap['openedAt'] as num?)?.toInt(),
       readByResident: json['readByResident'] == true,
+      wakePhrase: wakePhrase,
+      silent: silent,
+      ownTime: ownTime,
+      wakeCategories: wakeCategories,
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
     );
   }
@@ -1070,6 +1102,10 @@ class TimelineItem {
       urgent: urgent,
       openedAt: openedAt ?? this.openedAt,
       readByResident: readByResident ?? this.readByResident,
+      wakePhrase: wakePhrase,
+      silent: silent,
+      ownTime: ownTime,
+      wakeCategories: wakeCategories,
       createdAt: createdAt,
     );
   }
@@ -1082,6 +1118,7 @@ class HistoryPage {
     required this.hasMore,
     required this.latestEventSeq,
     this.nextBefore,
+    this.activeSessionId,
     this.activeTurnId,
     this.rolloverInProgress = false,
     this.identity,
@@ -1092,6 +1129,7 @@ class HistoryPage {
   final bool hasMore;
   final String? nextBefore;
   final int latestEventSeq;
+  final String? activeSessionId;
   final String? activeTurnId;
   final bool rolloverInProgress;
   final IdentityInfo? identity;
@@ -1114,6 +1152,7 @@ class HistoryPage {
       hasMore: json['hasMore'] == true,
       nextBefore: json['nextBefore'] as String?,
       latestEventSeq: (json['latestEventSeq'] as num?)?.toInt() ?? 0,
+      activeSessionId: json['activeSessionId'] as String?,
       activeTurnId: json['activeTurnId'] as String?,
       rolloverInProgress: json['rolloverInProgress'] == true,
       identity: rawIdentity is Map<String, dynamic>

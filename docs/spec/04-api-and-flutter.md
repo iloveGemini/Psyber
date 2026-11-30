@@ -75,7 +75,7 @@ export interface TimelineItem {
   version: number;                       // 当前版本号（1-based）
   versionCount: number;                  // 同 groupId 下可切换版本总数（candidate + active）
   role: "user" | "assistant" | "system" | "task";
-  kind: "chat" | "door_note" | "wake" | "silence" | "memory_task" | "activity_event" | "door.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
+  kind: "chat" | "door_note" | "wake" | "wake_trigger" | "silence" | "memory_task" | "activity_event" | "door.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
   activity: string | null;
   content: string;
   thinking?: string | null;              // 仅 assistant 折叠展示
@@ -97,6 +97,10 @@ export interface TimelineItem {
   urgent?: boolean;                      // Ring 1.5 关门态一次性紧急直达标记
   openedAt?: number;                     // 门缝纸条首次拆阅时间戳
   readByResident?: boolean;              // 用户门缝纸条是否已被 Psyber 读取
+  wakePhrase?: string;                   // 仅 wake_trigger；粗粒度唤醒短语
+  silent?: boolean;                      // 仅 wake；独处沉默痕标记
+  ownTime?: boolean;                     // 独处/唤醒标识
+  wakeCategories?: string[];             // 独处工具粗粒度活动类别
   recallCount?: number;                  // 仅 assistant；供评测模式浮条显示
   aborted?: boolean;
   createdAt: number;
@@ -105,15 +109,15 @@ export interface TimelineItem {
 
 | 端点 | 请求载荷 / Query | 响应结构与关键状态码 |
 | :--- | :--- | :--- |
-| `GET /api/v1/chat/history` | `?before=<eventId>&limit=50`（`limit` 夹逼 `1..100`） | `200`: `{ "items": TimelineItem[], "hasMore": boolean, "nextBefore": string \| null, "latestEventSeq": number, "activeTurnId": string \| null, "rolloverInProgress": boolean, "identity"?: { "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }, "contextUsage"?: ContextUsageSnapshot }`（返回 `status IN ('active', 'retracted')` 项，其中 `retracted` 项剥除正文与思考；按 `seq DESC` 截取 `limit` 条后翻转为 `seq ASC` 旧→新返回） |
+| `GET /api/v1/chat/history` | `?before=<eventId>&limit=50`（`limit` 夹逼 `1..100`） | `200`: `{ "items": TimelineItem[], "hasMore": boolean, "nextBefore": string \| null, "latestEventSeq": number, "activeSessionId": string, "activeTurnId": string \| null, "rolloverInProgress": boolean, "identity"?: { "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }, "contextUsage"?: ContextUsageSnapshot }`（返回 `status IN ('active', 'retracted')` 且排除中间 `tool_step`/`tool_result` 的项，其中 `retracted` 项剥除正文与思考；按 `seq DESC` 截取 `limit` 条后翻转为 `seq ASC` 旧→新返回） |
 | `POST /api/v1/chat/messages` | `{ "clientMessageId": string, "content": string, "activityHint"?: string, "attachments"?: string[], "stickerId"?: string, "videoClip"?: object, "voiceClip"?: { "mediaHash": string, "durationSec": number, "mimeType"?: string }, "urgent"?: boolean }`（`attachments` 为已上传的 media hash 数组；纯图/纯贴纸/纯语音条允许 `content` 为 `""`；`urgent: true` 仅于 `closed` 态一次性直达，`cooling_off` 返 `409 DOOR_COOLING_OFF`） | `202 Accepted`: `{ "message": TimelineItem, "deliveredAs": "chat" \| "door_note", "turnId": string \| null, "deferredByDnd"?: true }`；重复 `clientMessageId` 幂等返回原记录；落盘新消息时立即重置 `consecutiveUnansweredWakes = 0`；出差互斥态返 `409 MCP_ACTIVE`；上下文达阈值时先同步整理旧会话再切新段；空消息返 `400 EMPTY_MESSAGE`；无效附件/贴纸返 `400 INVALID_ATTACHMENTS` / `400 INVALID_STICKER`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
 | `POST /api/v1/chat/messages/:id/digest` | 无 | `202`: `{ "ok": true, "messageId": string, "status": "pending" }`（未配 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`；无媒体返 `400 NO_MEDIA_ATTACHMENTS`） |
-| `POST /api/v1/chat/messages/:id/edit` | `{ "content": string, "clientMessageId"?: string }` | `202`: `{ "message": TimelineItem, "turnId": string \| null, "deferredByDnd"?: true }`（静默修对话，见 §4 状态机）；出差态返 `409 MCP_ACTIVE`；非末条活跃用户消息返 `409 NOT_LATEST_USER_MESSAGE`；关门态编辑 `chat` 返 `409 DOOR_CLOSED`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
-| `POST /api/v1/chat/messages/:id/reroll` | `{}` | `202`: `{ "turnId": string, "groupId": string, "nextVersion": number }`（静默修对话，绝不告知Psyber）；出差态返 `409 MCP_ACTIVE`；`closed`/`cooling_off` 返 `409 DOOR_CLOSED`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
-| `POST /api/v1/chat/messages/:id/version` | `{ "version": number }` | `200`: `{ "activated": TimelineItem, "groupId": string }`（仅允许在 `candidate` 助手版本组间切换并广播 `message.updated`）；目标非 `candidate` 返 `409 INVALID_VERSION_TARGET`；流式生成中返 `409 TURN_IN_PROGRESS` |
+| `POST /api/v1/chat/messages/:id/edit` | `{ "content": string, "clientMessageId"?: string }` | `202`: `{ "message": TimelineItem, "turnId": string \| null, "deferredByDnd"?: true }`（静默修对话，见 §4 状态机）；出差态返 `409 MCP_ACTIVE`；旧会话或非末条活跃用户消息返 `409 NOT_LATEST_USER_MESSAGE`；关门态编辑 `chat` 返 `409 DOOR_CLOSED`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
+| `POST /api/v1/chat/messages/:id/reroll` | `{}` | `202`: `{ "turnId": string, "groupId": string, "nextVersion": number, "discardedAfterIds"?: string[] }`（静默修对话，仅限当前会话 `kind='chat'` 活跃助手回复，级联弃用同会话其后轮次，绝不告知Psyber）；旧会话或非目标类型返 `409 INVALID_REROLL_TARGET`；出差态返 `409 MCP_ACTIVE`；`closed`/`cooling_off` 返 `409 DOOR_CLOSED`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
+| `POST /api/v1/chat/messages/:id/version` | `{ "version": number }` | `200`: `{ "activated": TimelineItem, "groupId": string }`（仅允许在当前会话的 `candidate` 助手版本组间切换并广播 `message.updated`）；旧会话返 `409 SESSION_LOCKED`；目标非 `candidate` 返 `409 INVALID_VERSION_TARGET`；流式生成中返 `409 TURN_IN_PROGRESS` |
 | `POST /api/v1/chat/messages/:id/retract` | `{}`（Ring 1.5 社交撤回） | `200`: `{ "retractedId": string, "eventSeq": number, "message": TimelineItem }`（仅允许用户撤回自己的活跃消息，置 `status = 'retracted'` 并广播 `message.updated`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED`） |
 | `POST /api/v1/door-notes/:id/open` | 无 | `200`: `{ "ok": true, "id": string, "openedAt": number, "firstOpen": boolean }`（标记门缝纸条首次拆阅并广播 `door_note.opened`） |
-| `DELETE /api/v1/chat/messages/:id` | 无 | `200`: `{ "deletedId": string, "eventSeq": number }`（静默软删置 `status = 'deleted'`，绝不告知Psyber，广播 `message.updated`）；`departed` 返 `410 GONE` |
+| `DELETE /api/v1/chat/messages/:id` | 无 | `200`: `{ "deletedId": string, "deletedIds": string[], "eventSeq": number }`（当前会话静默级联软删目标及其后续消息与工具行，置 `status = 'deleted'`，绝不告知Psyber，广播 `message.updated`）；旧会话返 `409 SESSION_LOCKED`；`departed` 返 `410 GONE` |
 | `POST /api/v1/turns/:turnId/abort` | 无 | `200`: `{ "ok": true, "turnId": string, "aborted": boolean }`（幂等；已结束轮返回 `aborted: false`） |
 | `POST /api/v1/turns/:turnId/retry` | `{}`（Ring 1.5 原地无痕重试） | `202`: `{ "turnId": string, "retriedFromTurnId": string }`（沿用上一失败轮次的用户原话直接续跑，绝不重复插入用户消息气泡；若上一轮已在多步工具循环中完成部分步骤，则补推已完成进度并从断点步骤接续）；非可重试失败轮返 `409 TURN_NOT_RETRYABLE` |
 | `POST /api/v1/chat/wrap-up` | `{}`（Ring 1.5 手动存记忆换段） | `202`: `{ "oldSessionId": string, "newSessionId": string, "queued": false, "wrapped": boolean }`（同步完成旧会话 `daily_wrapup` 整理后切新段；若整理失败返 `502 ROLLOVER_FAILED` 且保留旧段不硬切） |
@@ -258,10 +262,10 @@ export interface SanitizedSettings {
 
 | 操作 | 合法前置条件 | 数据库状态流转 | 与记忆整理游标（`daily_wrapup`）联动 |
 | :--- | :--- | :--- | :--- |
-| **`Edit`**（编辑用户消息） | 目标行须为当前会话**最后一条 `role = 'user' AND status = 'active'`**（否则返 `409 NOT_LATEST_USER_MESSAGE`）；若当前 `door.state ∈ {'closed', 'cooling_off'}`，**仅允许编辑 `kind === 'door_note'`**（编辑 `kind === 'chat'` 返回 `409 DOOR_CLOSED` 防止绕过关门唤醒）；若正在流式生成，服务端先自动 `abort` 旧轮 | ① 原用户行置 `status = 'discarded'`，紧随其后的原助手回复（若有）置 `status = 'discarded'`；② 复用/新建 `group_id`，写入 `version = maxVersion + 1, status = 'active'` 的新用户行（带新 `turn_id`）；③ 若为 `chat`（此时门必为 `open`/`quiet`），立即用新 `turn_id` 重新触发回复；若为 `door_note` 仅广播 `message.updated` 不唤醒 | 若原用户行 `id > daily_wrapup` 游标（尚未被整理），旧行已标 `discarded`，整理轮只看新 `active` 行；若已被历史整理轮消化，**不强行回滚历史 Git 提交**，仅更新后续对话上下文 |
-| **`Reroll`**（重摇助手回复） | 目标行须为 `role = 'assistant' AND status = 'active'`，`door.state ∈ {'open', 'quiet'}`（否则返 `409 DOOR_CLOSED`），且当前无进行中的流式生成（否则返 `409 TURN_IN_PROGRESS`） | ① 原助手行置 `status = 'candidate'`（保留在版本组中供切回）；② 复用/新建 `group_id`，分配**全新 `turn_id`** 重新生成 `version = maxVersion + 1, status = 'active'` 的新助手行 | 新版本落盘为 `active`、旧版本为 `candidate`；若尚未进 `daily_wrapup` 游标，整理轮仅消费当前 `active` 版本 |
-| **`Version`**（切换历史版本） | 目标 `group_id` 下存在指定 `version` 且 **`status === 'candidate'`**（仅限 `Reroll` 产生的助手版本组；`Edit` 弃用的 `discarded` 行与 `deleted` 行一律返 `409 INVALID_VERSION_TARGET`，防止时间线用户/助手错位） | 单事务内将该组原 `active` 行置 `candidate`，将目标 `version` 置 `active`，广播 `message.updated` | 仅切换后续上下文与未整理区间的可见版本，不改写已提交的记忆卡片 |
-| **`Delete`**（静默软删 · 修对话） | 目标行 `status = 'active'` 且 `door.state != 'departed'` | 将目标行置 `status = 'deleted'`（**绝不告知Psyber**，前端采用 3 秒两步点击「再点删除」防误触确认），广播 `message.updated` | 未进游标则整理轮直接忽略；已进游标则仅从后续聊天历史隐藏，不回滚历史 Git |
+| **`Edit`**（编辑用户消息） | 目标行须归属当前活跃会话且为**最后一条 `role = 'user' AND kind IN ('chat', 'door_note') AND status = 'active'`**（旧会话或非末条返 `409 NOT_LATEST_USER_MESSAGE`）；若当前 `door.state ∈ {'closed', 'cooling_off'}`，**仅允许编辑 `kind === 'door_note'`**（编辑 `kind === 'chat'` 返回 `409 DOOR_CLOSED` 防止绕过关门唤醒）；若正在流式生成，服务端先自动 `abort` 旧轮 | ① 原用户行及其后同会话全部事件（含工具行/唤醒行/回复）置 `status = 'discarded'`；② 复用/新建 `group_id`，写入 `version = maxVersion + 1, status = 'active'` 的新用户行（带新 `turn_id`）；③ 若为 `chat`（此时门必为 `open`/`quiet`），立即用新 `turn_id` 重新触发回复；若为 `door_note` 仅广播 `message.updated` 不唤醒 | 若原用户行 `id > daily_wrapup` 游标（尚未被整理），旧行已标 `discarded`，整理轮只看新 `active` 行；已换段旧会话直接锁定不允许编辑 |
+| **`Reroll`**（重摇助手回复） | 目标行须归属当前活跃会话且为 `role = 'assistant' AND kind = 'chat' AND status = 'active'`（旧会话或 `wake` 回复返 `409 INVALID_REROLL_TARGET`），`door.state ∈ {'open', 'quiet'}`（否则返 `409 DOOR_CLOSED`），且当前无进行中的流式生成（否则返 `409 TURN_IN_PROGRESS`） | ① 原助手行及其同轮 `tool_step`/`tool_result` 置 `status = 'candidate'`（保留在版本组中供切回）；② 级联弃用同会话 `seq > target.seq` 且非同 `group_id` 的全部后续轮次（保留同组兄弟候选版本）；③ 分配**全新 `turn_id`** 重新生成 `version = maxVersion + 1, status = 'active'` 的新助手行 | 新版本落盘为 `active`、旧版本为 `candidate`；若尚未进 `daily_wrapup` 游标，整理轮仅消费当前 `active` 版本 |
+| **`Version`**（切换历史版本） | 目标行须归属当前活跃会话（旧会话返 `409 SESSION_LOCKED`），且同 `group_id` 下存在指定 `version` 且 **`status === 'candidate'`**（仅限 `Reroll` 产生的助手版本组；`Edit` 弃用的 `discarded` 行与 `deleted` 行一律返 `409 INVALID_VERSION_TARGET`，防止时间线用户/助手错位） | 单事务内将该组原 `active` 行（含同轮工具行）置 `candidate`，将目标 `version`（含同轮工具行）置 `active`，广播 `message.updated` | 仅切换当前未收尾会话的上下文与可见版本，不改写已提交的记忆卡片 |
+| **`Delete`**（静默软删 · 修对话） | 目标行须归属当前活跃会话（已换段旧会话返 `409 SESSION_LOCKED`）、`status IN ('active', 'retracted')` 且 `door.state != 'departed'` | 单事务内级联将目标行、同轮工具行及同会话 `seq >= target.seq` 的后续消息一并置 `status = 'deleted'`（**绝不告知Psyber**，前端在非末尾消息时明确提示级联清除后续消息），逐条广播 `message.updated` | 当前未收尾会话软删后整理轮直接忽略；已换段入记忆的旧会话锁死不可删 |
 | **`Retract`**（双向社交撤回 · Ring 1.5） | 用户只能撤回自己的活跃消息，且当前无流式生成；Psyber通过 Tier 3 `retract_message(quote)` 精确引原文撤回自己的消息 | 将目标行置 `status = 'retracted'`（记 `metadata.retractedBy = 'user' \| 'resident'`），广播 `message.updated`；界面统一渲染居中一行「你撤回了一条消息」/「<residentName/Psyber>撤回了一条消息」（隐藏正文与思考） | **天然不对称**：用户撤回后，对Psyber上下文与未整理转录均替换为`（<userLabel>撤回了一条消息）`不露原文；Psyber撤回后，Psyber自身上下文与记忆整理仍保留原话并注「已撤回」 |
 
 ---

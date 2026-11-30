@@ -8,7 +8,7 @@ import type { EmbeddingClient } from "../core/embedding.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { ulid } from "../core/ulid.ts";
-import type { DirectEngine, TurnCheckpoint } from "../engine/direct.ts";
+import { formatCoarseWakePhrase, type DirectEngine, type TurnCheckpoint } from "../engine/direct.ts";
 import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
@@ -145,6 +145,18 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     readByResident = Boolean(cursor && ev.id <= cursor);
   }
 
+  const wakePhrase =
+    ev.kind === "wake_trigger"
+      ? typeof meta.wakePhrase === "string" && meta.wakePhrase.trim()
+        ? meta.wakePhrase.trim()
+        : formatCoarseWakePhrase(ev.content)
+      : undefined;
+  const silent = ev.kind === "wake" && meta.silent === true ? true : undefined;
+  const ownTime = ev.kind === "wake" || ev.kind === "wake_trigger" ? true : undefined;
+  const wakeCategories = Array.isArray(meta.wakeCategories)
+    ? meta.wakeCategories.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : undefined;
+
   const versionCount = ev.role === "assistant" && ev.groupId ? events.countGroupVersions(ev.groupId) : 1;
 
   return {
@@ -165,6 +177,10 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(openedAt !== undefined ? { openedAt } : {}),
     ...(readByResident !== undefined ? { readByResident } : {}),
     ...(resolvedSticker ? { sticker: resolvedSticker } : {}),
+    ...(wakePhrase !== undefined ? { wakePhrase } : {}),
+    ...(silent ? { silent: true } : {}),
+    ...(ownTime ? { ownTime: true } : {}),
+    ...(wakeCategories && wakeCategories.length > 0 ? { wakeCategories } : {}),
   };
 }
 
@@ -592,6 +608,7 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({
       ...page,
       items: page.items.map((ev) => toTimelineItem(ev, deps.events)),
+      activeSessionId: deps.getActiveSessionId(),
       activeTurnId,
       rolloverInProgress,
       ...(identity ? { identity } : {}),
@@ -903,12 +920,18 @@ export function createApp(deps: AppDeps): Hono {
         410,
       );
     }
-    const res = deps.events.softDelete(id);
+    const res = deps.events.softDelete(id, { activeSessionId: deps.getActiveSessionId() });
     if (!res.deleted) {
-      return c.json({ error: { code: "NOT_FOUND", message: "消息不存在或已删除" } }, 404);
+      const status = res.code === "SESSION_LOCKED" ? 409 : 404;
+      return c.json(
+        { error: { code: res.code ?? "NOT_FOUND", message: res.error ?? "消息不存在或已删除" } },
+        status,
+      );
     }
-    deps.sse?.emit("message.updated", { action: "delete", deletedId: id });
-    return c.json({ deletedId: id, eventSeq: res.eventSeq });
+    for (const delId of res.deletedIds) {
+      deps.sse?.emit("message.updated", { action: "delete", deletedId: delId });
+    }
+    return c.json({ deletedId: id, deletedIds: res.deletedIds, eventSeq: res.eventSeq });
   });
 
   app.post("/api/v1/chat/messages/:id/digest", (c) => {
@@ -1112,6 +1135,9 @@ export function createApp(deps: AppDeps): Hono {
       const status = prep.code === "NOT_FOUND" ? 404 : 409;
       return c.json({ error: { code: prep.code, message: prep.error } }, status);
     }
+    for (const discardedId of prep.discardedAfterIds) {
+      deps.sse?.emit("message.updated", { action: "delete", deletedId: discardedId });
+    }
 
     const newTurnId = ulid(deps.clock.now());
     const meta = prep.userEvent.metadata ?? {};
@@ -1139,7 +1165,12 @@ export function createApp(deps: AppDeps): Hono {
     });
 
     return c.json(
-      { turnId: newTurnId, groupId: prep.groupId, nextVersion: prep.nextVersion },
+      {
+        turnId: newTurnId,
+        groupId: prep.groupId,
+        nextVersion: prep.nextVersion,
+        ...(prep.discardedAfterIds.length > 0 ? { discardedAfterIds: prep.discardedAfterIds } : {}),
+      },
       202,
     );
   });
@@ -1175,7 +1206,9 @@ export function createApp(deps: AppDeps): Hono {
         409,
       );
     }
-    const res = deps.events.switchVersion(id, version);
+    const res = deps.events.switchVersion(id, version, {
+      activeSessionId: deps.getActiveSessionId(),
+    });
     if (!res.ok) {
       const status = res.code === "NOT_FOUND" ? 404 : 409;
       return c.json({ error: { code: res.code, message: res.error } }, status);

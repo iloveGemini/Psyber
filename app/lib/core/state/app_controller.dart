@@ -120,6 +120,7 @@ class AppController {
       ValueNotifier<TurnSilenceNotice?>(null);
   final ValueNotifier<ContextUsageInfo?> contextUsageNotifier =
       ValueNotifier<ContextUsageInfo?>(null);
+  final ValueNotifier<String?> activeSessionIdNotifier = ValueNotifier<String?>(null);
   final ValueNotifier<bool> retryingTurnNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> wrappingUpNotifier = ValueNotifier<bool>(false);
   bool _manualWrapUpInFlight = false;
@@ -546,6 +547,7 @@ class AppController {
     instanceMismatchNotifier.value = false;
     turnFailureNotifier.value = null;
     turnSilenceNotifier.value = null;
+    activeSessionIdNotifier.value = null;
     contextUsageNotifier.value = null;
     pendingModelSwitchNotifier.value = null;
     settingsNotifier.value = null;
@@ -706,6 +708,9 @@ class AppController {
     final page = results[1] as HistoryPage;
     if (page.identity != null) {
       identityNotifier.value = page.identity!;
+    }
+    if (page.activeSessionId != null && page.activeSessionId!.isNotEmpty) {
+      activeSessionIdNotifier.value = page.activeSessionId;
     }
     if (page.contextUsage != null) {
       contextUsageNotifier.value = page.contextUsage;
@@ -959,8 +964,17 @@ class AppController {
     if (profile == null) return;
     await _api.deleteMessage(profile, messageId);
     if (_disposed) return;
+    final targetIdx = timelineNotifier.value.indexWhere((e) => e.id == messageId);
+    if (targetIdx < 0) return;
+    final target = timelineNotifier.value[targetIdx];
     timelineNotifier.value = List<TimelineItem>.unmodifiable(
-      timelineNotifier.value.where((e) => e.id != messageId),
+      timelineNotifier.value.where(
+        (e) =>
+            e.id != messageId &&
+            !(target.sessionId.isNotEmpty &&
+                e.sessionId == target.sessionId &&
+                e.seq >= target.seq),
+      ),
     );
   }
 
@@ -1400,6 +1414,9 @@ class AppController {
           final item = TimelineItem.fromJson(rawMsg);
           _recordTurnMotionFromItem(item);
           _upsertTimelineItem(item);
+          if (item.isSilentWake) {
+            turnSilenceNotifier.value = null;
+          }
           if (item.isAssistant &&
               item.turnId != null &&
               activeTurnNotifier.value?.turnId == item.turnId) {
@@ -1673,6 +1690,10 @@ class AppController {
           if (!_manualWrapUpInFlight) {
             wrappingUpNotifier.value = false;
           }
+          final newSessionId = frame.data['newSessionId'] as String?;
+          if (phase == 'done' && newSessionId != null && newSessionId.isNotEmpty) {
+            activeSessionIdNotifier.value = newSessionId;
+          }
           final rawUsage = frame.data['contextUsage'];
           if (rawUsage is Map<String, dynamic>) {
             contextUsageNotifier.value = ContextUsageInfo.fromJson(rawUsage);
@@ -1925,6 +1946,7 @@ class AppController {
     turnFailureNotifier.dispose();
     turnSilenceNotifier.dispose();
     contextUsageNotifier.dispose();
+    activeSessionIdNotifier.dispose();
     retryingTurnNotifier.dispose();
     wrappingUpNotifier.dispose();
     memoryMcpActiveNotifier.dispose();

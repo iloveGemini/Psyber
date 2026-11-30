@@ -271,6 +271,21 @@ export function clipExcerpt(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(20, maxChars - 1))}…`;
 }
 
+/** 工具输出头尾截断（默认总上限 500 字）：保留首尾关键路径/主题与结果结论，过滤大段正文噪音 */
+export function clipHeadTail(text: string, maxChars = 500): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const headLen = Math.floor(maxChars / 2);
+  const tailLen = maxChars - headLen;
+  const omitted = trimmed.length - maxChars;
+  return `${trimmed.slice(0, headLen)}…（省略中间 ${omitted} 字）…${trimmed.slice(trimmed.length - tailLen)}`;
+}
+
+/** 统一折算单条事件在整理/搬家预算与低量日攒批中的有效字数（工具输出按头尾 500 字截断 + 头部开销封顶 600 字） */
+export function effectiveEventChars(role: string, content: string): number {
+  return role === "tool" ? Math.min(content.length, 600) : content.length;
+}
+
 export function tailSlice(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `…（前文略）\n${text.slice(text.length - maxChars)}`;
@@ -342,7 +357,7 @@ export interface RawEventRow {
   created_at: number;
 }
 
-/** 将单条事件渲染为第一人称整理话单行（严格遮罩用户撤回消息原文；omitTimestamp=true 时不贴逐行精确时刻） */
+/** 将单条事件渲染为第一人称整理话单行（严格遮罩用户撤回消息原文；工具输出仅保留头尾最多 500 字；omitTimestamp=true 时不贴逐行精确时刻） */
 export function formatTidyTranscriptLine(
   e: RawEventRow,
   timeZone: string,
@@ -352,6 +367,43 @@ export function formatTidyTranscriptLine(
   const prefixStamp = opts?.omitTimestamp ? "" : `[${localDateTime(e.created_at, timeZone)}] `;
   const attSuffix = formatTidyAttachmentSuffix(e.metadata, opts);
   const safeContent = redactSecrets(e.content).text;
+  if (e.role === "tool" || e.kind === "tool_result") {
+    let toolName = "";
+    let argsHint = "";
+    let okFlag: boolean | undefined;
+    if (e.metadata) {
+      try {
+        const parsed = JSON.parse(e.metadata) as {
+          toolName?: unknown;
+          arguments?: unknown;
+          ok?: unknown;
+        };
+        if (typeof parsed.toolName === "string" && parsed.toolName.trim()) {
+          toolName = parsed.toolName.trim();
+        }
+        if (parsed.arguments && typeof parsed.arguments === "object") {
+          const rawArgs = redactSecrets(JSON.stringify(parsed.arguments)).text;
+          if (rawArgs && rawArgs !== "{}") {
+            argsHint = rawArgs.length > 160 ? `${rawArgs.slice(0, 159)}…` : rawArgs;
+          }
+        }
+        if (typeof parsed.ok === "boolean") {
+          okFlag = parsed.ok;
+        }
+      } catch {
+        // 忽略损坏 JSON
+      }
+    }
+    const statusTag = okFlag === false ? " · 失败" : okFlag === true ? " · 成功" : "";
+    const header = toolName
+      ? `[工具 ${toolName}${argsHint ? `(${argsHint})` : ""}${statusTag}]`
+      : `[工具${statusTag}]`;
+    const clipped = clipHeadTail(safeContent, 500);
+    return `${prefixStamp}${header} ${clipped || "（无输出）"}`;
+  }
+  if (e.kind === "wake_trigger") {
+    return `${prefixStamp}[系统唤醒] ${safeContent}`;
+  }
   if (e.status === "retracted") {
     if (e.role === "user") {
       return `${prefixStamp}${userLabel}: （${userLabel}撤回了一条消息）`;
@@ -360,6 +412,16 @@ export function formatTidyTranscriptLine(
   }
   if (e.kind === "door_note") {
     return `${prefixStamp}[${userLabel}从门缝塞进来的纸条 · 当时门处于关闭状态] ${safeContent}${attSuffix}`;
+  }
+  if (e.role === "assistant" && e.kind === "wake" && e.metadata) {
+    try {
+      const meta = JSON.parse(e.metadata) as { silent?: unknown };
+      if (meta.silent === true) {
+        return `${prefixStamp}我: [保持安静，未发言]`;
+      }
+    } catch {
+      // 忽略损坏 JSON
+    }
   }
   return `${prefixStamp}${e.role === "user" ? userLabel : "我"}: ${safeContent}${attSuffix}`;
 }
@@ -1049,8 +1111,8 @@ function queryNextPendingBatch(
             `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?
                AND seq <= ?
              ORDER BY seq ASC`,
@@ -1061,8 +1123,8 @@ function queryNextPendingBatch(
             `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?
              ORDER BY seq ASC`,
           )
@@ -1073,7 +1135,8 @@ function queryNextPendingBatch(
   let chars = 0;
   for (let i = 0; i < allPending.length; i++) {
     const ev = allPending[i];
-    const nextChars = chars + ev.content.length;
+    const effectiveLen = effectiveEventChars(ev.role, ev.content);
+    const nextChars = chars + effectiveLen;
     if (batch.length > 0 && nextChars > budgetChars && ev.turn_id !== batch[batch.length - 1].turn_id) {
       break;
     }
@@ -1101,8 +1164,8 @@ function queryAllPendingEvents(
             `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?
                AND seq <= ?
              ORDER BY seq ASC`,
@@ -1113,8 +1176,8 @@ function queryAllPendingEvents(
             `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
              FROM events
              WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND role IN ('user', 'assistant', 'tool')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
                AND id > ?
              ORDER BY seq ASC`,
           )

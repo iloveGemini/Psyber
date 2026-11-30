@@ -4,11 +4,14 @@ import { buildSafeFtsQuery, tokenizeForFts } from "../core/fts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 
-export type EventRole = "user" | "assistant" | "system" | "task";
+export type EventRole = "user" | "assistant" | "tool" | "system" | "task";
 export type EventKind =
   | "chat"
   | "door_note"
   | "wake"
+  | "wake_trigger"
+  | "tool_step"
+  | "tool_result"
   | "memory_task"
   | "activity_event"
   | "door.updated"
@@ -183,7 +186,7 @@ export class EventStore {
     const row = this.db
       .query(
         `SELECT * FROM events
-         WHERE turn_id = ? AND role = 'user' AND status = 'active'
+         WHERE turn_id = ? AND role = 'user' AND kind IN ('chat', 'door_note') AND status = 'active'
          ORDER BY seq DESC
          LIMIT 1`,
       )
@@ -191,13 +194,13 @@ export class EventStore {
     return row ? mapRow(row) : null;
   }
 
-  /** 判断指定 turnId 或用户消息 ID 是否已经成功落盘过活跃助手回复 */
+  /** 判断指定 turnId 或用户消息 ID 是否已经成功落盘过活跃助手回复（不含中间 tool_step） */
   hasAssistantReplyForTurn(turnId: string, userEventId?: string): boolean {
     const row = userEventId
       ? this.db
           .query(
             `SELECT 1 FROM events
-             WHERE role = 'assistant' AND status = 'active'
+             WHERE role = 'assistant' AND kind IN ('chat', 'wake') AND status = 'active'
                AND (turn_id = ? OR json_extract(metadata, '$.inReplyTo') = ?)
              LIMIT 1`,
           )
@@ -205,7 +208,7 @@ export class EventStore {
       : this.db
           .query(
             `SELECT 1 FROM events
-             WHERE turn_id = ? AND role = 'assistant' AND status = 'active'
+             WHERE turn_id = ? AND role = 'assistant' AND kind IN ('chat', 'wake') AND status = 'active'
              LIMIT 1`,
           )
           .get(turnId);
@@ -235,7 +238,10 @@ export class EventStore {
         ? this.db
             .query(
               `SELECT * FROM events
-               WHERE status IN ('active', 'retracted') AND seq < ?
+               WHERE status IN ('active', 'retracted')
+                 AND role != 'tool'
+                 AND kind NOT IN ('tool_step', 'tool_result')
+                 AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -244,6 +250,8 @@ export class EventStore {
             .query(
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
+                 AND role != 'tool'
+                 AND kind NOT IN ('tool_step', 'tool_result')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -266,18 +274,76 @@ export class EventStore {
     };
   }
 
-  softDelete(id: string): { deleted: boolean; eventSeq: number | null } {
+  softDelete(
+    id: string,
+    opts?: { activeSessionId?: string },
+  ): {
+    deleted: boolean;
+    eventSeq: number | null;
+    deletedIds: string[];
+    code?: string;
+    error?: string;
+  } {
     const tx = this.db.transaction(() => {
-      const row = this.db.query("SELECT seq, status FROM events WHERE id = ?").get(id) as {
+      const row = this.db
+        .query("SELECT id, seq, session_id, turn_id, status FROM events WHERE id = ?")
+        .get(id) as {
+        id: string;
         seq: number;
+        session_id: string;
+        turn_id: string | null;
         status: EventStatus;
       } | null;
       if (!row || (row.status !== "active" && row.status !== "retracted")) {
-        return { deleted: false, eventSeq: null };
+        return {
+          deleted: false,
+          eventSeq: null,
+          deletedIds: [] as string[],
+          code: "NOT_FOUND",
+          error: "消息不存在或已删除",
+        };
       }
-      this.db.query("UPDATE events SET status = 'deleted' WHERE id = ?").run(id);
-      this.deleteEventFts(row.seq);
-      return { deleted: true, eventSeq: row.seq };
+      if (opts?.activeSessionId && row.session_id !== opts.activeSessionId) {
+        return {
+          deleted: false,
+          eventSeq: null,
+          deletedIds: [] as string[],
+          code: "SESSION_LOCKED",
+          error: "该消息属于已落记忆的旧会话，不支持删除",
+        };
+      }
+      const targets = (
+        row.turn_id
+          ? this.db
+              .query(
+                `SELECT id, seq, role, kind FROM events
+                 WHERE session_id = ?
+                   AND status IN ('active', 'retracted', 'candidate')
+                   AND (seq >= ? OR (turn_id = ? AND kind IN ('tool_step', 'tool_result')))
+                 ORDER BY seq ASC`,
+              )
+              .all(row.session_id, row.seq, row.turn_id)
+          : this.db
+              .query(
+                `SELECT id, seq, role, kind FROM events
+                 WHERE session_id = ?
+                   AND status IN ('active', 'retracted', 'candidate')
+                   AND seq >= ?
+                 ORDER BY seq ASC`,
+              )
+              .all(row.session_id, row.seq)
+      ) as Array<{ id: string; seq: number; role: EventRole; kind: EventKind }>;
+
+      const delStmt = this.db.query("UPDATE events SET status = 'deleted' WHERE id = ?");
+      const visibleDeletedIds: string[] = [];
+      for (const t of targets) {
+        delStmt.run(t.id);
+        this.deleteEventFts(t.seq);
+        if (t.role !== "tool" && t.kind !== "tool_step" && t.kind !== "tool_result") {
+          visibleDeletedIds.push(t.id);
+        }
+      }
+      return { deleted: true, eventSeq: row.seq, deletedIds: visibleDeletedIds };
     });
     return tx();
   }
@@ -471,8 +537,8 @@ export class EventStore {
             .query(
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
-                 AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'door_note', 'wake')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result')
                  AND seq < ?
                ORDER BY seq ASC`,
             )
@@ -481,8 +547,8 @@ export class EventStore {
             .query(
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
-                 AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'door_note', 'wake')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result')
                ORDER BY seq ASC`,
             )
             .all(sessionId)
@@ -665,7 +731,7 @@ export class EventStore {
     const row = this.db
       .query(
         `SELECT metadata FROM events
-         WHERE session_id = ? AND role = 'assistant' AND status = 'active'
+         WHERE session_id = ? AND role = 'assistant' AND kind IN ('chat', 'wake') AND status = 'active'
            AND metadata IS NOT NULL
          ORDER BY seq DESC
          LIMIT 1`,
@@ -794,8 +860,8 @@ export class EventStore {
       .query(
         `SELECT created_at FROM events
          WHERE status IN ('active', 'retracted')
-           AND role IN ('user', 'assistant')
-           AND kind IN ('chat', 'wake', 'door_note')
+           AND role IN ('user', 'assistant', 'tool')
+           AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
            AND id > ?
          ORDER BY seq ASC
          LIMIT 1`,
@@ -808,7 +874,9 @@ export class EventStore {
     const row = this.db
       .query(
         `SELECT MAX(created_at) AS ts FROM events
-         WHERE status = 'active' AND kind IN ('chat', 'wake', 'door_note')`,
+         WHERE status = 'active'
+           AND kind IN ('chat', 'wake', 'door_note')
+           AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1`,
       )
       .get() as { ts: number | null } | null;
     return typeof row?.ts === "number" ? row.ts : null;
@@ -1022,7 +1090,7 @@ export class EventStore {
     const row = this.db
       .query(
         `SELECT COUNT(*) AS cnt FROM events
-         WHERE group_id = ? AND role = 'assistant' AND status IN ('active', 'candidate')`,
+         WHERE group_id = ? AND role = 'assistant' AND kind IN ('chat', 'wake') AND status IN ('active', 'candidate')`,
       )
       .get(groupId) as { cnt: number };
     return Math.max(1, row.cnt);
@@ -1030,9 +1098,9 @@ export class EventStore {
 
   /**
    * 静默编辑当前会话最后一条活跃用户消息（Spec 04 §4）：
-   * - 仅允许编辑同会话最后一条 role='user' AND status='active'；
+   * - 仅允许编辑同会话最后一条 role='user' AND kind IN ('chat', 'door_note') AND status='active'；
    * - closed/cooling_off 态仅允许编辑 door_note，禁止编辑 chat；
-   * - 弃用原用户行及紧随其后的助手回复（status='discarded'），只追加新版本 active 用户行。
+   * - 弃用原用户行及紧随其后的所有事件（含工具行/唤醒行/回复），只追加新版本 active 用户行。
    */
   editLatestUserMessage(
     id: string,
@@ -1058,7 +1126,11 @@ export class EventStore {
           error: "该消息属于已收尾的旧会话，不能再编辑",
         };
       }
-      if (target.role !== "user" || target.status !== "active") {
+      if (
+        target.role !== "user" ||
+        (target.kind !== "chat" && target.kind !== "door_note") ||
+        target.status !== "active"
+      ) {
         return {
           ok: false as const,
           code: "NOT_LATEST_USER_MESSAGE",
@@ -1068,7 +1140,7 @@ export class EventStore {
       const latestUser = this.db
         .query(
           `SELECT id FROM events
-           WHERE session_id = ? AND role = 'user' AND status = 'active'
+           WHERE session_id = ? AND role = 'user' AND kind IN ('chat', 'door_note') AND status = 'active'
            ORDER BY seq DESC
            LIMIT 1`,
         )
@@ -1098,23 +1170,30 @@ export class EventStore {
       this.db.query("UPDATE events SET status = 'discarded' WHERE id = ?").run(target.id);
       this.deleteEventFts(target.seq);
 
-      const trailingAssts = this.db
+      const trailingRows = this.db
         .query(
-          `SELECT id, seq FROM events
-           WHERE session_id = ? AND role = 'assistant' AND seq > ?
-             AND status IN ('active', 'candidate')`,
+          `SELECT id, seq, role, kind FROM events
+           WHERE session_id = ? AND seq > ?
+             AND status IN ('active', 'candidate', 'retracted')`,
         )
-        .all(target.session_id, target.seq) as Array<{ id: string; seq: number }>;
-      const discardedAssistantIds = trailingAssts.map((r) => r.id);
-      if (discardedAssistantIds.length > 0) {
+        .all(target.session_id, target.seq) as Array<{
+        id: string;
+        seq: number;
+        role: EventRole;
+        kind: EventKind;
+      }>;
+      const discardedAssistantIds = trailingRows
+        .filter((r) => r.role !== "tool" && r.kind !== "tool_step" && r.kind !== "tool_result")
+        .map((r) => r.id);
+      if (trailingRows.length > 0) {
         this.db
           .query(
             `UPDATE events SET status = 'discarded'
-             WHERE session_id = ? AND role = 'assistant' AND seq > ?
-               AND status IN ('active', 'candidate')`,
+             WHERE session_id = ? AND seq > ?
+               AND status IN ('active', 'candidate', 'retracted')`,
           )
           .run(target.session_id, target.seq);
-        for (const a of trailingAssts) {
+        for (const a of trailingRows) {
           this.deleteEventFts(a.seq);
         }
       }
@@ -1183,6 +1262,7 @@ export class EventStore {
         nextVersion: number;
         userEvent: StoredEvent;
         previousAssistantEvent: StoredEvent;
+        discardedAfterIds: string[];
       }
     | { ok: false; code: string; error: string } {
     const tx = this.db.transaction(() => {
@@ -1200,12 +1280,12 @@ export class EventStore {
       if (
         target.role !== "assistant" ||
         target.status !== "active" ||
-        (target.kind !== "chat" && target.kind !== "wake")
+        target.kind !== "chat"
       ) {
         return {
           ok: false as const,
           code: "INVALID_REROLL_TARGET",
-          error: "仅允许重摇当前活跃的助手回复",
+          error: "仅允许重摇当前活跃的普通对话助手回复",
         };
       }
       if (opts.doorState !== "open" && opts.doorState !== "quiet") {
@@ -1220,14 +1300,16 @@ export class EventStore {
       let userRow: EventRow | null = null;
       if (typeof meta.inReplyTo === "string" && meta.inReplyTo) {
         userRow = this.db
-          .query("SELECT * FROM events WHERE id = ? AND role = 'user' AND status = 'active'")
+          .query(
+            "SELECT * FROM events WHERE id = ? AND role = 'user' AND kind IN ('chat', 'door_note') AND status = 'active'",
+          )
           .get(meta.inReplyTo) as EventRow | null;
       }
       if (!userRow) {
         userRow = this.db
           .query(
             `SELECT * FROM events
-             WHERE session_id = ? AND role = 'user' AND status = 'active' AND seq < ?
+             WHERE session_id = ? AND role = 'user' AND kind IN ('chat', 'door_note') AND status = 'active' AND seq < ?
              ORDER BY seq DESC
              LIMIT 1`,
           )
@@ -1247,6 +1329,49 @@ export class EventStore {
         .run(groupId, target.id);
       this.deleteEventFts(target.seq);
 
+      // 将同轮中间工具步骤与工具结果一并挂入该版本候选，防止污染后续历史回放
+      if (target.turn_id) {
+        this.db
+          .query(
+            `UPDATE events SET group_id = ?, version = ?, status = 'candidate'
+             WHERE session_id = ? AND turn_id = ?
+               AND kind IN ('tool_step', 'tool_result')
+               AND status = 'active'`,
+          )
+          .run(groupId, target.version, target.session_id, target.turn_id);
+      }
+
+      // 级联弃用同会话中该回复之后的全部后续消息（含工具行/唤醒行/对话），但保留同版本组内的其他候选版本
+      const trailingRows = this.db
+        .query(
+          `SELECT id, seq, role, kind FROM events
+           WHERE session_id = ? AND seq > ?
+             AND (group_id IS NULL OR group_id != ?)
+             AND status IN ('active', 'candidate', 'retracted')`,
+        )
+        .all(target.session_id, target.seq, groupId) as Array<{
+        id: string;
+        seq: number;
+        role: EventRole;
+        kind: EventKind;
+      }>;
+      const discardedAfterIds = trailingRows
+        .filter((r) => r.role !== "tool" && r.kind !== "tool_step" && r.kind !== "tool_result")
+        .map((r) => r.id);
+      if (trailingRows.length > 0) {
+        this.db
+          .query(
+            `UPDATE events SET status = 'discarded'
+             WHERE session_id = ? AND seq > ?
+               AND (group_id IS NULL OR group_id != ?)
+               AND status IN ('active', 'candidate', 'retracted')`,
+          )
+          .run(target.session_id, target.seq, groupId);
+        for (const r of trailingRows) {
+          this.deleteEventFts(r.seq);
+        }
+      }
+
       const verRow = this.db
         .query("SELECT COALESCE(MAX(version), 0) AS max_ver FROM events WHERE group_id = ?")
         .get(groupId) as { max_ver: number };
@@ -1261,20 +1386,38 @@ export class EventStore {
         nextVersion,
         userEvent: mapRow(userRow),
         previousAssistantEvent: mapRow(prevUpdated),
+        discardedAfterIds,
       };
     });
     return tx();
   }
 
-  /** 若 Reroll 生成失败或空中断，将原 candidate 助手回复恢复为 active，避免时间线丢消息 */
+  /** 若 Reroll 生成失败或空中断，将原 candidate 助手回复及其同轮工具记录恢复为 active，避免时间线丢消息 */
   restoreAssistantCandidate(previousId: string): void {
     const row = this.db
-      .query("SELECT seq, role, kind, content FROM events WHERE id = ? AND status = 'candidate'")
-      .get(previousId) as { seq: number; role: EventRole; kind: EventKind; content: string } | null;
+      .query("SELECT seq, session_id, turn_id, role, kind, content FROM events WHERE id = ? AND status = 'candidate'")
+      .get(previousId) as {
+      seq: number;
+      session_id: string;
+      turn_id: string | null;
+      role: EventRole;
+      kind: EventKind;
+      content: string;
+    } | null;
     if (!row) return;
     this.db
       .query("UPDATE events SET status = 'active' WHERE id = ? AND status = 'candidate'")
       .run(previousId);
+    if (row.turn_id) {
+      this.db
+        .query(
+          `UPDATE events SET status = 'active'
+           WHERE session_id = ? AND turn_id = ?
+             AND kind IN ('tool_step', 'tool_result')
+             AND status = 'candidate'`,
+        )
+        .run(row.session_id, row.turn_id);
+    }
     if (this.isSearchableChatEvent(row.role, row.kind)) {
       this.upsertEventFts(row.seq, row.content);
     }
@@ -1287,6 +1430,7 @@ export class EventStore {
   switchVersion(
     messageId: string,
     targetVersion: number,
+    opts?: { activeSessionId?: string },
   ):
     | { ok: true; activated: StoredEvent; groupId: string }
     | { ok: false; code: string; error: string } {
@@ -1296,6 +1440,13 @@ export class EventStore {
         .get(messageId) as EventRow | null;
       if (!anchor) {
         return { ok: false as const, code: "NOT_FOUND", error: "找不到这条消息" };
+      }
+      if (opts?.activeSessionId && anchor.session_id !== opts.activeSessionId) {
+        return {
+          ok: false as const,
+          code: "SESSION_LOCKED",
+          error: "该消息属于已收尾的旧会话，不能再切换版本",
+        };
       }
       if (!anchor.group_id || anchor.role !== "assistant") {
         return {
@@ -1309,6 +1460,7 @@ export class EventStore {
         .query(
           `SELECT * FROM events
            WHERE group_id = ? AND version = ? AND role = 'assistant'
+             AND kind IN ('chat', 'wake')
            LIMIT 1`,
         )
         .get(anchor.group_id, targetVersion) as EventRow | null;
@@ -1322,20 +1474,36 @@ export class EventStore {
 
       const prevActives = this.db
         .query(
-          `SELECT seq FROM events
-           WHERE group_id = ? AND role = 'assistant' AND status = 'active'`,
+          `SELECT seq, turn_id FROM events
+           WHERE group_id = ? AND role = 'assistant' AND kind IN ('chat', 'wake') AND status = 'active'`,
         )
-        .all(anchor.group_id) as Array<{ seq: number }>;
+        .all(anchor.group_id) as Array<{ seq: number; turn_id: string | null }>;
       this.db
         .query(
           `UPDATE events SET status = 'candidate'
-           WHERE group_id = ? AND role = 'assistant' AND status = 'active'`,
+           WHERE group_id = ? AND status = 'active'`,
         )
         .run(anchor.group_id);
       for (const p of prevActives) {
         this.deleteEventFts(p.seq);
+        if (p.turn_id) {
+          this.db
+            .query(
+              `UPDATE events SET status = 'candidate'
+               WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result') AND status = 'active'`,
+            )
+            .run(anchor.session_id, p.turn_id);
+        }
       }
       this.db.query("UPDATE events SET status = 'active' WHERE id = ?").run(target.id);
+      if (target.turn_id) {
+        this.db
+          .query(
+            `UPDATE events SET status = 'active'
+             WHERE session_id = ? AND turn_id = ? AND kind IN ('tool_step', 'tool_result') AND status = 'candidate'`,
+          )
+          .run(target.session_id, target.turn_id);
+      }
       if (this.isSearchableChatEvent(target.role, target.kind)) {
         this.upsertEventFts(target.seq, target.content);
       }

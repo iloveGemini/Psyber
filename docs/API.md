@@ -36,14 +36,14 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡；媒体仅返回 URL，**严禁内联 base64**；断线重连可直接拉取补齐） |
+| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连可直接拉取补齐） |
 | `POST /api/v1/chat/messages` | **Ring 1** | 发送用户消息（携带 `clientMessageId` 幂等键防重发，可附 `attachments`、`stickerId`、`videoClip`、`voiceClip: { mediaHash, durationSec, mimeType? }`、Ring 1.5 可选 `urgent: true` 仅于 `closed` 态一次性紧急直达或穿透 Psyber 勿扰 `except: { urgent: true }`）；门为 `closed` 且非紧急时自动作为「门缝纸条」落盘不唤醒回复；命中 Psyber 自主勿扰（`schedule.dnd`）且未放行时仍按普通 `chat` 消息落盘并返回 `deferredByDnd: true`、`turnId: null`，待出勿扰时段后自动唤醒合并回复（不扣唤醒额度）；上下文达阈值时先同步整理旧会话再切新会话 |
-| `DELETE /api/v1/chat/messages/:id` | **Ring 1** | 静默软删消息（修对话，标记 `deleted`，绝不告知Psyber，不污染后续记忆整理） |
+| `DELETE /api/v1/chat/messages/:id` | **Ring 1** | 静默软删当前活跃会话内的消息并**级联软删同会话后续消息与关联工具行**（返回 `deletedIds`；已换段的旧会话返回 `409 SESSION_LOCKED`；绝不告知Psyber，不污染后续记忆整理） |
 | `POST /api/v1/turns/:turnId/abort` | **Ring 1** | 主动中止正在生成的对话轮或工具循环（保留已落盘的部分内容） |
 | `POST /api/v1/turns/:turnId/retry` | Ring 1.5 | 失败轮次原地无痕重试（不重复插入用户消息，避免聊天流出现重复气泡） |
-| `POST /api/v1/chat/messages/:id/edit` | Ring 1.5 | 静默编辑最后一条用户消息并重新生成（`closed`/`cooling_off` 时仅允许编辑 `door_note` 不唤醒） |
-| `POST /api/v1/chat/messages/:id/reroll` | Ring 1.5 | 静默重摇助手回复（保留版本组，可切版本，绝不告知Psyber） |
-| `POST /api/v1/chat/messages/:id/version` | Ring 1.5 | 切换同一 `group_id` 的历史版本 |
+| `POST /api/v1/chat/messages/:id/edit` | Ring 1.5 | 静默编辑当前会话最后一条用户消息、级联弃用后续消息并重新生成（旧会话返 `409`；`closed`/`cooling_off` 时仅允许编辑 `door_note` 不唤醒） |
+| `POST /api/v1/chat/messages/:id/reroll` | Ring 1.5 | 静默重摇当前会话的普通对话助手回复（仅 `kind='chat'`，旧会话返 `409`；保留同 `group_id` 候选版本组，级联弃用同会话其后轮次并返回可选 `discardedAfterIds`，绝不告知Psyber） |
+| `POST /api/v1/chat/messages/:id/version` | Ring 1.5 | 切换当前会话同一 `group_id` 的历史版本（旧会话返 `409 SESSION_LOCKED`） |
 | `POST /api/v1/chat/messages/:id/retract` | Ring 1.5 | 双向社交撤回（用户撤回自己的消息，置 `status='retracted'`，Psyber仅见占位不知原文；与静默 `DELETE` 严格区分） |
 | `POST /api/v1/chat/wrap-up` | Ring 1.5 | 用户手动触发「存记忆换段」：先同步完成旧会话 `daily_wrapup` 整理再切新 `session_id`（前端显示「正在收拢这段记忆…」） |
 | `POST /api/v1/chat/messages/:id/digest` | Ring 1.5 | 手动重算或重试失败的图片/短视频附件摘要（返 `202` `{ ok, messageId, status: "pending" }`；未配置 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`） |

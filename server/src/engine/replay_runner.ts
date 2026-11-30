@@ -55,6 +55,7 @@ import {
   TASK_SPECIFIC_BLOCKS,
   buildTidyContextBlock,
   clipExcerpt,
+  effectiveEventChars,
   episodeDirForDay,
   formatTidyTranscript,
   tailSlice,
@@ -71,7 +72,7 @@ const MAX_DAYS_PER_PLAN = 365;
 const REPLAY_STATE_FILENAME = "replay_state.json";
 const REPLAY_STEP_TMP_REL = path.join(".tmp", "replay_step.md");
 const ELIGIBLE_CHAT_WHERE =
-  "status IN ('active', 'retracted') AND role IN ('user', 'assistant') AND kind IN ('chat', 'wake', 'door_note')";
+  "status IN ('active', 'retracted') AND role IN ('user', 'assistant', 'tool') AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')";
 
 export type McpReplayMode = "full" | "lite" | "auto";
 export type McpReplayPhase = "wrapup" | "bedtime" | "gist" | "lite_day" | "reflect_weekly";
@@ -364,7 +365,7 @@ function splitRowsIntoTurnChunks(rows: RawEventRow[], maxChars: number): RawEven
 
   for (let i = 0; i < rows.length; i++) {
     const ev = rows[i]!;
-    const evChars = ev.content.length;
+    const evChars = effectiveEventChars(ev.role, ev.content);
     if (
       cur.length > 0 &&
       chars + evChars > maxChars &&
@@ -481,7 +482,7 @@ export class McpReplayRunner {
       const rows = byDay.get(day)!;
       const last = rows[rows.length - 1]!;
       let totalChars = 0;
-      for (const r of rows) totalChars += r.content.length;
+      for (const r of rows) totalChars += effectiveEventChars(r.role, r.content);
       const g: ReplayDayGroup = {
         day,
         rows,
@@ -1212,7 +1213,7 @@ export class McpReplayRunner {
       }
 
       const pendingRows = this.queryPendingEventsUpToSeq(group.lastSeq);
-      const pendingChars = pendingRows.reduce((sum, r) => sum + r.content.length, 0);
+      const pendingChars = pendingRows.reduce((sum, r) => sum + effectiveEventChars(r.role, r.content), 0);
       const dayIdx = plan.targetDays.indexOf(nextDay);
       const hasMoreDaysInPlan = dayIdx >= 0 && dayIdx < plan.targetDays.length - 1;
       const allDayIdx = allGroups.findIndex((g) => g.day === nextDay);
@@ -1260,7 +1261,7 @@ export class McpReplayRunner {
         const batch = chunks[0]!;
         const partIndex = state.dayPartDone + 1;
         const totalParts = state.dayPartDone + chunks.length;
-        const batchChars = batch.reduce((sum, r) => sum + r.content.length, 0);
+        const batchChars = batch.reduce((sum, r) => sum + effectiveEventChars(r.role, r.content), 0);
         const phase: McpReplayPhase = useLiteToday ? "lite_day" : "wrapup";
         state.activeStep = {
           stepId: `${nextDay}:${phase}:${partIndex}#${stepSeq}`,
@@ -1667,7 +1668,7 @@ export class McpReplayRunner {
       const state = this.loadState();
       const wrapupCursor = this.deps.events.getCursor("daily_wrapup") ?? "";
       const remainingEvents = allEvents.filter((e) => e.id > wrapupCursor);
-      const remainingChars = remainingEvents.reduce((s, e) => s + e.content.length, 0);
+      const remainingChars = remainingEvents.reduce((s, e) => s + effectiveEventChars(e.role, e.content), 0);
       const bedtimeDate = this.deps.events.getBedtimeNightDate();
       const firstDay = groups[0]?.day ?? "无";
       const lastDay = groups[groups.length - 1]?.day ?? "无";

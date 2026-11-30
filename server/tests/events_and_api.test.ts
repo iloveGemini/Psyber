@@ -142,7 +142,12 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
       headers: { authorization: `Bearer ${ctx.authToken}` },
     });
     expect(delRes.status).toBe(200);
+    const delJson = (await delRes.json()) as { deletedId: string; deletedIds: string[] };
+    expect(delJson.deletedId).toBe(j1.message.id);
+    // 级联软删：删除 j1 时同会话后续消息 jClosed 一并删除
+    expect(delJson.deletedIds).toEqual([j1.message.id, jClosed.message.id]);
     expect(frames.some((f) => f.event === "message.updated" && f.data.action === "delete" && f.data.deletedId === j1.message.id)).toBe(true);
+    expect(frames.some((f) => f.event === "message.updated" && f.data.action === "delete" && f.data.deletedId === jClosed.message.id)).toBe(true);
 
     // 4. 启动静态 stickers/ 目录同步入库
     await fs.writeFile(path.join(ctx.dataDir, "stickers", "wave.png"), new Uint8Array([137, 80, 78, 71]));
@@ -187,11 +192,9 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
         sticker?: { id: string; label: string; url: string };
       }>;
     };
-    expect(histJson.items.length).toBe(2);
-    expect(histJson.items[0].content).toBe("门口放了热茶");
-    expect(histJson.items[0].versionCount).toBe(1);
-    expect(histJson.items[1].sticker?.id).toBe("wave-hi");
-    expect(histJson.items[1].sticker?.label).toBe("挥手打招呼");
-    expect(histJson.items[1].sticker?.url).toContain("/api/v1/media/");
+    expect(histJson.items.length).toBe(1);
+    expect(histJson.items[0].sticker?.id).toBe("wave-hi");
+    expect(histJson.items[0].sticker?.label).toBe("挥手打招呼");
+    expect(histJson.items[0].sticker?.url).toContain("/api/v1/media/");
   });
 });
