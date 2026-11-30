@@ -30,6 +30,8 @@ import {
 } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
+  computeFavoriteWatermarkHint,
+  listMemorySubdirsSummary,
   renderMemoryRadarBlock,
   runMemoryRadar,
   type MemoryRadarResult,
@@ -719,13 +721,22 @@ export class McpReplayRunner {
       readIdentityProfile(this.deps.dataDir, stepClock.now(), tz),
     ]);
     const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
+    const radarCfgForHint = mergeRadarConfig(cfg.radar);
+    const favoriteWatermarkHint = computeFavoriteWatermarkHint(
+      this.deps.memoryIndex,
+      stepClock.now(),
+      {
+        maxTotal: radarCfgForHint.favoriteMaxTotal,
+        maxPerFolder: radarCfgForHint.favoriteMaxPerFolder,
+      },
+    );
 
     const sections: string[] = [headerLines.join("\n")];
     if (selfMd) sections.push(`<self>\n${selfMd}\n</self>`);
     if (userMd) sections.push(`<user>\n${userMd}\n</user>`);
 
     if (step.phase === "wrapup") {
-      const [tidyPrompt, stateRaw, threadReg, entReg] = await Promise.all([
+      const [tidyPrompt, stateRaw, threadReg, entReg, lessonReg, subdirsSummary] = await Promise.all([
         useCompactRules
           ? Promise.resolve(null)
           : readPrompt(this.deps.promptsDir, "tidy.md", {
@@ -735,6 +746,8 @@ export class McpReplayRunner {
         readOptional(path.join(memoryDir, "core", "state.md")),
         readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
         readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
+        readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
+        listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
       ]);
       if (tidyPrompt) {
         sections.push(`<tidy_rules>\n${stripPromptCompletionSection(tidyPrompt.body)}\n</tidy_rules>`);
@@ -747,8 +760,11 @@ export class McpReplayRunner {
       if (stateFiltered) {
         sections.push(`# 现行 core/state.md（按 ${step.day} 过滤后，供对账）\n${tailSlice(stateFiltered, 1500)}`);
       }
+      if (subdirsSummary) sections.push(subdirsSummary);
+      if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
       if (threadReg) sections.push(`# threads/REGISTRY.yaml\n${threadReg}`);
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
+      if (lessonReg) sections.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
 
       const rows = this.loadStepEvents(step);
       const transcriptText = formatTidyTranscript(rows, tz, userLabel, { includeMediaHashes: true });
@@ -758,10 +774,11 @@ export class McpReplayRunner {
         `# 待整理对话（共 ${rows.length} 条，约 ${step.charCount ?? 0} 字${seqRangeNote}）\n${transcriptText || "（本段无有效文本消息）"}`,
       );
     } else if (step.phase === "lite_day") {
-      const [gistPrompt, threadReg, entReg, pendingHigher] = await Promise.all([
+      const [gistPrompt, threadReg, entReg, subdirsSummary, pendingHigher] = await Promise.all([
         useCompactRules ? Promise.resolve(null) : readPrompt(this.deps.promptsDir, "gist.md"),
         readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
         readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
+        listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
         computePendingHigherGists(memoryDir, step.day),
       ]);
       if (gistPrompt) {
@@ -792,6 +809,8 @@ export class McpReplayRunner {
         );
       }
       sections.push(liteTaskLines.join("\n"));
+      if (subdirsSummary) sections.push(subdirsSummary);
+      if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
       if (threadReg) sections.push(`# threads/REGISTRY.yaml\n${threadReg}`);
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
 
@@ -804,7 +823,7 @@ export class McpReplayRunner {
       );
     } else if (step.phase === "bedtime") {
       const includeDailyReflect = Boolean(step.includeDailyReflect);
-      const [tidyPrompt, reflectPrompt, stateRaw, openMd, threadReg, entReg, layers, coreWatermark] = await Promise.all([
+      const [tidyPrompt, reflectPrompt, stateRaw, openMd, threadReg, entReg, lessonReg, subdirsSummary, layers, coreWatermark] = await Promise.all([
         useCompactRules
           ? Promise.resolve(null)
           : readPrompt(this.deps.promptsDir, "tidy.md", {
@@ -823,6 +842,8 @@ export class McpReplayRunner {
         includeDailyReflect ? readOptional(path.join(memoryDir, "core", "open.md")) : Promise.resolve(null),
         readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
         readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
+        includeDailyReflect ? readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")) : Promise.resolve(null),
+        listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
         selectActiveGistLayers(memoryDir, step.day),
         includeDailyReflect ? buildCoreBudgetWatermark(memoryDir) : Promise.resolve(null),
       ]);
@@ -961,10 +982,13 @@ export class McpReplayRunner {
       if (stateFiltered) {
         sections.push(`# 现行 core/state.md（按 ${step.day} 过滤后，供睡前对账）\n${tailSlice(stateFiltered, 1500)}`);
       }
+      if (subdirsSummary) sections.push(subdirsSummary);
+      if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
       if (threadReg) sections.push(`# threads/REGISTRY.yaml\n${threadReg}`);
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
+      if (lessonReg) sections.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
     } else {
-      const [reflectPrompt, openMd, coreWatermark] = await Promise.all([
+      const [reflectPrompt, openMd, coreWatermark, lessonReg, subdirsSummary] = await Promise.all([
         useCompactRules
           ? Promise.resolve(null)
           : readPrompt(this.deps.promptsDir, "reflect.md", {
@@ -973,7 +997,12 @@ export class McpReplayRunner {
             }),
         readOptional(path.join(memoryDir, "core", "open.md")),
         buildCoreBudgetWatermark(memoryDir),
+        readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
+        listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
       ]);
+      if (subdirsSummary) sections.push(subdirsSummary);
+      if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
+      if (lessonReg) sections.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
       if (reflectPrompt) {
         sections.push(
           `<reflect_rules>\n${stripPromptCompletionSection(reflectPrompt.body)}\n</reflect_rules>`,

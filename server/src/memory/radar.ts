@@ -754,6 +754,215 @@ export async function scanStaleThreadFindings(opts: {
   });
 }
 
+/**
+ * 纯本地 SQLite + lessons/REGISTRY.yaml 扫描显式标注了 decay(short/slow) 的阶段性经验卡片（0 LLM 调用，绝不改盘）：
+ * - 缺省/未登记/decay: none 的经验默认长期有效、不打扰；
+ * - 仅对在 lessons/REGISTRY.yaml 中显式标注 short(>=30d) 或 slow(>=90d) 的分类子目录卡片提示复核；
+ * - 优先匹配二级目录键（a/b），再匹配一级目录键（a）。
+ */
+export async function scanStaleLessonFindings(opts: {
+  db: Database;
+  dataDir: string;
+  memoryIndex: MemoryIndex;
+  nowMs: number;
+  maxItems?: number;
+}): Promise<RadarFinding[]> {
+  const { db, dataDir, memoryIndex, nowMs } = opts;
+  const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 5));
+  if (maxItems <= 0) return [];
+
+  const decayByCategory = new Map<string, "none" | "slow" | "short">();
+  try {
+    const regPath = path.join(dataDir, "memory", "lessons", "REGISTRY.yaml");
+    const rawYaml = await fs.readFile(regPath, "utf8");
+    const parsed = YAML.parse(rawYaml) as {
+      categories?: Record<string, { decay?: string }>;
+    } | null;
+    if (parsed?.categories && typeof parsed.categories === "object") {
+      for (const [key, cfg] of Object.entries(parsed.categories)) {
+        const d = cfg?.decay;
+        if (d === "none" || d === "slow" || d === "short") {
+          decayByCategory.set(key.trim(), d);
+        }
+      }
+    }
+  } catch {
+    return [];
+  }
+  if (decayByCategory.size === 0) return [];
+
+  const resolveLessonDecay = (relPath: string): "short" | "slow" | null => {
+    const parts = relPath.split("/");
+    // lessons/<cat>/<file>.md -> parts.length === 3；lessons/<cat1>/<cat2>/<file>.md -> parts.length === 4
+    if (parts.length === 4) {
+      const twoLevel = decayByCategory.get(`${parts[1]}/${parts[2]}`);
+      if (twoLevel === "none") return null;
+      if (twoLevel === "short" || twoLevel === "slow") return twoLevel;
+    }
+    if (parts.length >= 3) {
+      const oneLevel = decayByCategory.get(parts[1]!);
+      if (oneLevel === "short" || oneLevel === "slow") return oneLevel;
+    }
+    return null;
+  };
+
+  const candidates: Array<{ row: CardIndexRow; decay: "short" | "slow" }> = [];
+  for (const r of memoryIndex.listAllRows()) {
+    if (r.space !== "lessons") continue;
+    if (effectiveStatus(r, nowMs) !== "active") continue;
+    const decay = resolveLessonDecay(r.path);
+    if (decay) candidates.push({ row: r, decay });
+  }
+  if (candidates.length === 0) return [];
+
+  const maxInboundByPath = new Map<string, number>();
+  const maxInboundByWiki = new Map<string, number>();
+  try {
+    const edges = db
+      .query(
+        `SELECT l.src_path, l.link_kind, l.target_ref, s.updated_at
+         FROM card_links l
+         JOIN card_index s ON s.path = l.src_path
+         WHERE s.status NOT IN ('resolved', 'archived', 'faded')`,
+      )
+      .all() as Array<{ src_path: string; link_kind: string; target_ref: string; updated_at: number }>;
+    for (const e of edges) {
+      if (e.link_kind === "path") {
+        if (e.src_path === e.target_ref) continue;
+        const prev = maxInboundByPath.get(e.target_ref) ?? 0;
+        if (e.updated_at > prev) maxInboundByPath.set(e.target_ref, e.updated_at);
+      } else if (e.link_kind === "wiki") {
+        const prev = maxInboundByWiki.get(e.target_ref) ?? 0;
+        if (e.updated_at > prev) maxInboundByWiki.set(e.target_ref, e.updated_at);
+      }
+    }
+  } catch {
+    // 忽略链接查询异常
+  }
+
+  const staleEntries: Array<{ row: CardIndexRow; idleDays: number; decay: "slow" | "short"; thresholdDays: number }> = [];
+  for (const { row, decay } of candidates) {
+    const thresholdDays = decay === "short" ? 30 : 90;
+    const normTitle = normalizeWikiTitle(row.title);
+    const inboundPathAt = maxInboundByPath.get(row.path) ?? 0;
+    const inboundWikiAt = normTitle ? (maxInboundByWiki.get(normTitle) ?? 0) : 0;
+    const lastActivityAt = Math.max(row.updated_at, row.last_accessed ?? 0, inboundPathAt, inboundWikiAt);
+    const idleDays = Math.floor((nowMs - lastActivityAt) / 86_400_000);
+    if (idleDays >= thresholdDays) {
+      staleEntries.push({ row, idleDays, decay, thresholdDays });
+    }
+  }
+
+  staleEntries.sort((a, b) => b.idleDays - a.idleDays || a.row.path.localeCompare(b.row.path));
+  return staleEntries.slice(0, maxItems).map((item) => {
+    const recallNote =
+      item.row.access_count === 0
+        ? "（尚未被召回）"
+        : `（累计召回 ${item.row.access_count} 次）`;
+    const score = Math.min(0.99, 0.5 + (item.idleDays - item.thresholdDays) / (item.thresholdDays * 4));
+    return {
+      kind: "stale" as const,
+      score,
+      source: "stale" as const,
+      targetPath: item.row.path,
+      targetTitle: item.row.title,
+      detail: `已 ${item.idleDays} 天无更新、无入链提及且未被召回（lessons 阶段性分类 decay=${item.decay}，阈值 ${item.thresholdDays} 天）${recallNote}；可核对当前环境或相处阶段是否已变化，不再适用可改为 status: archived / faded，仍有效可保持 active`,
+    };
+  });
+}
+
+/**
+ * 扫描指定记忆分区下现存的 1~2 层自定义子目录（忽略隐藏目录），拼成一行极短客观提示供整理/反思轮参考复用。
+ */
+export async function listMemorySubdirsSummary(
+  memoryDir: string,
+  topDirs: readonly string[] = ["favorite", "lessons", "sensitive"],
+): Promise<string | null> {
+  const parts: string[] = [];
+  for (const top of topDirs) {
+    const found: string[] = [];
+    const rootAbs = path.join(memoryDir, top);
+    let l1Entries: Array<{ name: string; isDirectory: () => boolean }>;
+    try {
+      l1Entries = await fs.readdir(rootAbs, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const l1Dirs = l1Entries
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const d1 of l1Dirs) {
+      let l2Names: string[] = [];
+      try {
+        const l2Entries = await fs.readdir(path.join(rootAbs, d1), { withFileTypes: true });
+        l2Names = l2Entries
+          .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+          .map((e) => e.name)
+          .sort((a, b) => a.localeCompare(b));
+      } catch {
+        l2Names = [];
+      }
+      found.push(d1);
+      for (const d2 of l2Names) {
+        found.push(`${d1}/${d2}`);
+      }
+    }
+    if (found.length > 0) {
+      const capped = found.slice(0, 24);
+      const more = found.length > 24 ? ` 等 ${found.length} 个` : "";
+      parts.push(`${top}/[${capped.join(", ")}${more}]`);
+    }
+  }
+  return parts.length > 0 ? `现存自定义子目录（新建前优先复用语义相近目录，最多 2 层）：${parts.join(" · ")}` : null;
+}
+
+/**
+ * 纯本地统计 favorite/ 活跃收藏卡片水位（绝不拦截写入）：
+ * - 仅在超过总软水位（默认 100）或任一文件夹软水位（默认 30）时返回客观提示，未超线返回 null。
+ */
+export function computeFavoriteWatermarkHint(
+  memoryIndex: MemoryIndex,
+  nowMs: number,
+  opts: { maxTotal?: number; maxPerFolder?: number } = {},
+): string | null {
+  const maxTotal = opts.maxTotal ?? 100;
+  const maxPerFolder = opts.maxPerFolder ?? 30;
+  if (maxTotal <= 0 && maxPerFolder <= 0) return null;
+
+  const folderCounts = new Map<string, number>();
+  let totalActive = 0;
+  for (const row of memoryIndex.listAllRows()) {
+    if (row.space !== "favorite") continue;
+    if (effectiveStatus(row, nowMs) !== "active") continue;
+    totalActive++;
+    const dir = path.posix.dirname(row.path);
+    folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
+  }
+
+  const totalExceeded = maxTotal > 0 && totalActive > maxTotal;
+  const hotFolders = maxPerFolder > 0
+    ? Array.from(folderCounts.entries())
+        .filter(([, cnt]) => cnt > maxPerFolder)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    : [];
+
+  if (!totalExceeded && hotFolders.length === 0) return null;
+
+  const segments: string[] = [];
+  if (totalExceeded) {
+    segments.push(`活跃收藏总数 ${totalActive} 张（软水位 ${maxTotal} 张）`);
+  }
+  if (hotFolders.length > 0) {
+    const topFolders = hotFolders
+      .slice(0, 4)
+      .map(([dir, cnt]) => `${dir}/ ${cnt} 张`)
+      .join("、");
+    segments.push(`单夹超软水位（${maxPerFolder} 张）：${topFolders}`);
+  }
+  return `收藏软水位提醒（绝不拦截写入）：当前 favorite/ ${segments.join("；")}。新增收藏请更克制（仅留半年后仍值得原样重读的高光原话/瞬间），可按需拆分子文件夹或将含金量不高的旧条目标为 status: archived。`;
+}
+
 export function renderMemoryRadarBlock(
   findings: readonly RadarFinding[],
   opts: {
@@ -809,7 +1018,8 @@ export function renderMemoryRadarBlock(
         lines.push(`- 看板 \`${f.targetPath}\` 条目：「${f.targetTitle}」`);
         lines.push(`  信号：${detailText}`);
       } else if (f.source === "stale") {
-        lines.push(`- 长期线索 \`${f.targetPath}\`（[[${f.targetTitle}]]）`);
+        const staleLabel = f.targetPath.startsWith("lessons/") ? "阶段性经验" : "长期线索";
+        lines.push(`- ${staleLabel} \`${f.targetPath}\`（[[${f.targetTitle}]]）`);
         lines.push(`  信号：${detailText}`);
       } else {
         const newLabel = f.newCardPath
@@ -900,14 +1110,27 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
   const targetDay = opts.targetDay ?? localDay(nowMs, opts.clock.timeZone);
   const memoryDir = path.join(opts.dataDir, "memory");
 
-  if (!opts.decisionClient) {
-    if (scope === "weekly") {
-      const staleFindings = await scanStaleThreadFindings({
+  const collectWeeklyStaleFindings = async (): Promise<RadarFinding[]> => {
+    const [staleThreads, staleLessons] = await Promise.all([
+      scanStaleThreadFindings({
         db: opts.db,
         dataDir: opts.dataDir,
         memoryIndex: opts.memoryIndex,
         nowMs,
-      }).catch(() => []);
+      }).catch(() => []),
+      scanStaleLessonFindings({
+        db: opts.db,
+        dataDir: opts.dataDir,
+        memoryIndex: opts.memoryIndex,
+        nowMs,
+      }).catch(() => []),
+    ]);
+    return [...staleThreads, ...staleLessons];
+  };
+
+  if (!opts.decisionClient) {
+    if (scope === "weekly") {
+      const staleFindings = await collectWeeklyStaleFindings();
       if (staleFindings.length > 0) {
         const renderedBlock = renderMemoryRadarBlock(staleFindings, {
           scope: "weekly",
@@ -958,12 +1181,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
 
     if (newCards.length === 0) {
       if (scope === "weekly") {
-        const staleFindings = await scanStaleThreadFindings({
-          db: opts.db,
-          dataDir: opts.dataDir,
-          memoryIndex: opts.memoryIndex,
-          nowMs,
-        }).catch(() => []);
+        const staleFindings = await collectWeeklyStaleFindings();
         if (staleFindings.length > 0) {
           const renderedBlock = renderMemoryRadarBlock(staleFindings, {
             scope: "weekly",
@@ -1456,12 +1674,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
     }
 
     if (scope === "weekly") {
-      const staleFindings = await scanStaleThreadFindings({
-        db: opts.db,
-        dataDir: opts.dataDir,
-        memoryIndex: opts.memoryIndex,
-        nowMs,
-      }).catch(() => []);
+      const staleFindings = await collectWeeklyStaleFindings();
       findings.push(...staleFindings);
     }
 

@@ -21,6 +21,8 @@ import { readIdentityProfile } from "../memory/genesis.ts";
 import { runMemoryGistPass } from "./gist_pass.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
+  computeFavoriteWatermarkHint,
+  listMemorySubdirsSummary,
   renderMemoryRadarBlock,
   runMemoryRadar,
   type MemoryRadarResult,
@@ -174,8 +176,8 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
     "- **情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）**：严格**一事一卡（建议 150–350 字，软上限 400 字，宁短勿水）**——一两句话能说清的小事就写一两句；同一天聊了多个不相关主题时拆成多张短卡（有 `write_episodes` 工具时可一次批量交卷），不要把多件事揉成大拼盘。写自然第一人称段落，**不用加粗小标题或项目符号清单**，项目代码细节留在 git/`desk/`；当时有真实情绪触动的可顺手填在 frontmatter 的 `felt` 字段里。已有专卡的用一句钩子 + `[[短标题]]` 指过去。", 
     "- **长期线索（`threads/<space-slug>/<topic-slug>.md`）**：同样坚持**一事/一篇一卡（上限 1,000 字，不设下限；双方共创并值得完整留存的原创作品 `kind: work` 可保留完整正文）**；账本或持续演进类单卡把**最新余额/当前状态放在文件最顶部**，早期已结清流水可定期折叠为简短阶段小结。新建目录前先对照 `threads/REGISTRY.yaml`，语义相近直接复用；新活动类别至少在不同日期/会话出现 2 次才注册（**特例豁免**：`threads/lists/` 可直接收纳零碎但长期有用的个人偏好、心愿与随手记）。",
     "- **实体档案（`entities/<category>/<entity-slug>.md`）**：只保留**稳定画像、当前阶段与关键里程碑索引**（单卡软上限 ~2,000 字）；按日过程留在 `episodes/` 并用 `[[MM-DD ...]]` 挂短链。新建前先对照 `entities/REGISTRY.yaml`，须满足「有实质联系、有具体内容、不同日期/会话出现两次以上（或被亲口嘱咐记住）」才建档。",
-    "- **逐字收藏（`favorite/`）**：值得以后回头原样重读的原话或附件（如直击关系转折、观念碰撞、彼此坦露心声或共同造词的句子；有这类时刻的日子顺手挑 1–2 句），一事一卡，逐字保留原话并注明说话人（附件记 `[照片](media/<hash>)`），附一句为什么想留着。",
-    "- **高敏私密区（`sensitive/<前缀-slug>.md`，单层目录）**：双方共享、需要记住但高度私密的内容（亲密互动与习惯、个人创伤与脆弱经历、身体/心理健康病史、敏感家庭或财务隐痛）统一单独立卡收进 `sensitive/`，推荐按 `health-*`、`trauma-*`、`intimacy-*`、`personal-*` 命名，frontmatter **必填** `when_to_recall`。",
+    "- **逐字收藏（`favorite/`，平铺或最多 2 层子文件夹）**：严格精选值得半年后仍原样重读的高光原话或定格瞬间（日常小梗留 `episodes/` 或 `core/glossary.md`，防无脑囤粮；新建文件夹前先看现存子目录并优先复用），一事一卡，逐字保留原话并注明说话人（附件记 `[照片](media/<hash>)`），附一句为什么想留着。",
+    "- **高敏私密区（`sensitive/`，平铺或最多 2 层子文件夹）**：双方共享、需要记住但高度私密的内容（亲密互动与习惯、个人创伤与脆弱经历、身体/心理健康病史、敏感家庭或财务隐痛）统一单独立卡收进 `sensitive/`（可按主题建子文件夹如 `sensitive/health/`、`sensitive/intimacy/`），frontmatter **必填** `when_to_recall`。",
     "- **重要日子与里程碑（`core/dates.md`）**：固定周期的生日、纪念日、忌日以及关系/人生重大节点每条一行，格式为 `- [MM-DD | celebrate] 标题`、`- [MM-DD | gentle] 标题`、`- [YYYY-MM-DD | milestone] 标题` 或 `- [YYYY-MM-DD | deadline] 标题`。",
     "- **专属暗语与内部梗（`core/glossary.md`，总字数 ≤ 600 字）**：双方处出来、外人字面看不懂的专属暗语、外号、内部梗或固定小仪式，每条一行写清“暗语 = 意思（[[出处]]）”。",
     "- **`desk/` 书桌边界**：大段半成品文档、长篇攻略或排查日志留在 `desk/`，记忆卡片里只留简短结论与文件指针。",
@@ -564,7 +566,7 @@ async function executeSingleTidyPass(
       ? BEDTIME_WITH_DAILY_REFLECT_BLOCK
       : TASK_SPECIFIC_BLOCKS[opts.taskType]);
 
-  const [selfMd, userMd, tidyPrompt, threadReg, entReg, coreMaterial, identity] = await Promise.all([
+  const [selfMd, userMd, tidyPrompt, threadReg, entReg, lessonReg, subdirsSummary, coreMaterial, identity] = await Promise.all([
     hot || cont ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "self.md")),
     hot || cont ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "user.md")),
     cont
@@ -575,9 +577,16 @@ async function executeSingleTidyPass(
         }),
     readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
     readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
+    readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
+    listMemorySubdirsSummary(memoryDir),
     buildCoreSummaryMaterial(memoryDir),
     readIdentityProfile(dataDir, clock.now(), clock.timeZone),
   ]);
+  const radarCfgForHint = mergeRadarConfig(deps.getConfig?.()?.radar);
+  const favoriteWatermarkHint = computeFavoriteWatermarkHint(memoryIndex, clock.now(), {
+    maxTotal: radarCfgForHint.favoriteMaxTotal,
+    maxPerFolder: radarCfgForHint.favoriteMaxPerFolder,
+  });
   const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
 
   const targetDay = opts.nightDate ?? localDay(clock.now(), clock.timeZone);
@@ -631,8 +640,11 @@ async function executeSingleTidyPass(
       tailParts.push(...opts.extraMaterials);
     }
     if (coreMaterial) tailParts.push(coreMaterial);
+    if (subdirsSummary) tailParts.push(subdirsSummary);
+    if (favoriteWatermarkHint) tailParts.push(favoriteWatermarkHint);
     if (threadReg) tailParts.push(`# threads/REGISTRY.yaml\n${threadReg}`);
     if (entReg) tailParts.push(`# entities/REGISTRY.yaml\n${entReg}`);
+    if (lessonReg) tailParts.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
 
     messages = [
       ...hot.historyMessages,
@@ -660,8 +672,11 @@ async function executeSingleTidyPass(
       materialParts.push(...opts.extraMaterials);
     }
     if (coreMaterial) materialParts.push(coreMaterial);
+    if (subdirsSummary) materialParts.push(subdirsSummary);
+    if (favoriteWatermarkHint) materialParts.push(favoriteWatermarkHint);
     if (threadReg) materialParts.push(`# threads/REGISTRY.yaml\n${threadReg}`);
     if (entReg) materialParts.push(`# entities/REGISTRY.yaml\n${entReg}`);
+    if (lessonReg) materialParts.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
 
     messages = [
       { role: "user", content: materialParts.join("\n\n"), timestamp: clock.now() },

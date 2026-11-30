@@ -117,9 +117,9 @@ const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ENTITY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const VALID_DECAYS = new Set(["none", "slow", "short"]);
 
-/** 写前严格校验 threads/REGISTRY.yaml 或 entities/REGISTRY.yaml，防止 AI 写坏注册表 */
+/** 写前校验 REGISTRY.yaml（threads/entities 严格校验；lessons 宽松校验，仅防 YAML 写坏与非法 decay） */
 export function validateRegistryYaml(
-  relPath: "threads/REGISTRY.yaml" | "entities/REGISTRY.yaml",
+  relPath: "threads/REGISTRY.yaml" | "entities/REGISTRY.yaml" | "lessons/REGISTRY.yaml",
   content: string,
 ): { ok: true } | { ok: false; error: string } {
   let doc: unknown;
@@ -134,6 +134,45 @@ export function validateRegistryYaml(
   }
 
   const obj = doc as Record<string, unknown>;
+  if (relPath === "lessons/REGISTRY.yaml") {
+    if (!obj.categories || typeof obj.categories !== "object" || Array.isArray(obj.categories)) {
+      return { ok: false, error: "lessons/REGISTRY.yaml 缺少 categories 映射节点" };
+    }
+    for (const [key, val] of Object.entries(obj.categories as Record<string, unknown>)) {
+      const segs = key.split("/");
+      if (
+        !key.trim() ||
+        key !== key.trim() ||
+        segs.length > 2 ||
+        segs.some(
+          (s) =>
+            !s ||
+            s !== s.trim() ||
+            s === "." ||
+            s === ".." ||
+            s.startsWith(".") ||
+            /[\r\n\t\\]/.test(s),
+        )
+      ) {
+        return { ok: false, error: `非法经验分类目录名: "${key}"（支持 1~2 层非隐藏且无首尾空白的目录名）` };
+      }
+      if (!val || typeof val !== "object" || Array.isArray(val)) {
+        return { ok: false, error: `经验分类 "${key}" 必须为对象` };
+      }
+      const c = val as Record<string, unknown>;
+      if (typeof c.title !== "string" || !c.title.trim()) {
+        return { ok: false, error: `经验分类 "${key}" 缺少非空 title` };
+      }
+      if (c.decay !== undefined && (typeof c.decay !== "string" || !VALID_DECAYS.has(c.decay))) {
+        return { ok: false, error: `经验分类 "${key}" 的 decay 若填写须为 none | slow | short` };
+      }
+      if (c.description !== undefined && typeof c.description !== "string") {
+        return { ok: false, error: `经验分类 "${key}" 的 description 须为字符串` };
+      }
+    }
+    return { ok: true };
+  }
+
   if (relPath === "threads/REGISTRY.yaml") {
     if (!obj.spaces || typeof obj.spaces !== "object" || Array.isArray(obj.spaces)) {
       return { ok: false, error: "threads/REGISTRY.yaml 缺少 spaces 映射节点" };

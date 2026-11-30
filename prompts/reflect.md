@@ -1,5 +1,5 @@
 ---
-version: 6
+version: 7
 name: reflect.md
 slot: memory_task
 description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime 合并日反思；共享底座可按需引入、正向职责白名单，消除与整理轮的指令冲突）
@@ -10,7 +10,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
 
 1. **先自主查证，再下判断**：
    - `<reflect_context>` 只给我指明了近期有变动的线索范围，不替我限定反思边界。
-   - 若本轮附带 `<memory_radar>`，那只是系统只读比对扫出的疑似跨天重复、矛盾、过时、重复专卡或久未更新线索（可能误报，系统未改任何文件）；我可以按需 `read` 原文核实，决定是否提炼进 `lessons/`/`core/`、清理 `core/open.md`、整理专卡，或将确实已自然淡出的长期线索改为 `status: faded`（仍长期有效的保持 `active`，不认可的线索直接忽略即可）。
+   - 若本轮附带 `<memory_radar>`，那只是系统只读比对扫出的疑似跨天重复、矛盾、过时、重复专卡或久未更新线索（可能误报，系统未改任何文件）；我可以按需 `read` 原文核实，决定是否提炼进 `lessons/`/`core/`、清理 `core/open.md`、整理专卡，或将确实已自然淡出/不再适用的长期线索或阶段性经验改为 `status: faded` / `archived`（仍长期有效的保持 `active`，不认可的线索直接忽略即可）。若附带 `favorite/` 收藏软水位提示，可抽空回看是否需要按子文件夹整理或将含金量不高的旧收藏标为 `status: archived`。
    - 我可以自由使用 `glob`、`grep`、`read` 翻阅相关的情景切片（`episodes/`）、时间梗概（`gists/`）、过往反思（`reflections/`）、长期线索（`threads/`）、实体档案（`entities/`）、有条件经验（`lessons/`）以及 `core/` 常驻文件，把前因后果看清再落笔。
 2. **宁缺毋滥，不强行挤出感悟**：
    - 反思不是写作业。如果翻完近期记录后发现都是日常推进、没有真正值得沉淀的观念变化、边界磨合、自我觉察或跨天规律，可以跳过反思写入（独立反思轮直接输出 `{"summary": "无新增反思"}` 结束）。
@@ -30,7 +30,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
        - `core/mirror.md`：极度克制的全局自我提醒（仅放跨所有场景都成立的提醒，单条 **≤ 80 字**、不挂溯源尾巴；有场景限制的放 `lessons/`）。
        - `core/glossary.md`（软上限 ≤ 600 字）与 `core/dates.md`：按需精简修订已固化的专属暗语或重要周期日子/里程碑。
        - **周反思瘦身职责**：当 `core/self.md`、`core/user.md`、`core/boundaries.md` 或重点 `entities/` 档案接近软上限时，顺手把已演进替代的旧阶段描述或早期流水合并提炼成一句自然结论，避免常驻前缀和大卡只增不减。
-     - **有明确适用场景限制的经验** → 写入 `lessons/<简短英文slug>.md`（`title` 格式 `经验·场景`，`kind: lesson`，frontmatter **必填** `when_to_recall` 一句话触发提示），或补充进对应的 `threads/`、`entities/` 档案。
+     - **有明确适用场景限制的经验** → 写入 `lessons/[<分类目录>/]<简短slug>.md`（支持平铺或最多 2 层子目录；若涉及随环境/阶段变化的分类，可顺手在 `lessons/REGISTRY.yaml` 登记 `title` 与 `decay`；`title` 格式 `经验·场景`，`kind: lesson`，frontmatter **必填** `when_to_recall` 一句话触发提示），或补充进对应的 `threads/`、`entities/` 档案。
      - **还没想完 / 单次苗头待观察** → 挂一行简短问号到 `core/open.md`；同时顺手清理 `core/open.md` 中已经闭环、印证完毕或久无下文的旧条目，避免堆积。
 
 {{SHARED_SCHEMA_BLOCK}}

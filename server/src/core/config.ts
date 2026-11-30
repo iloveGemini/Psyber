@@ -305,6 +305,10 @@ export interface RadarConfig {
   maxFindingsDaily: number;
   /** 每周 reflect_weekly 注入 <memory_radar> 的最多线索条数（单位：条，默认 8；调大展示更多周度跨天线索，调小保持反思输入精简） */
   maxFindingsWeekly: number;
+  /** favorite/ 活跃收藏总数软水位上限（单位：张，默认 100；设为 0 禁用提醒；超线绝不拦截写入，仅在整理与周反思提示精选整理；调大更宽松、调小更克制防囤粮） */
+  favoriteMaxTotal?: number;
+  /** favorite/ 单个文件夹（含根目录或子文件夹）活跃收藏数软水位上限（单位：张，默认 30；设为 0 禁用提醒；超线仅提示拆分文件夹或归档旧条目） */
+  favoriteMaxPerFolder?: number;
   /** 各维度高置信门槛 */
   thresholds?: Partial<RadarThresholdsConfig>;
 }
@@ -328,6 +332,8 @@ export const DEFAULT_RADAR_CONFIG: RadarConfig & { thresholds: RadarThresholdsCo
   timeoutMs: 20_000,
   maxFindingsDaily: 5,
   maxFindingsWeekly: 8,
+  favoriteMaxTotal: 100,
+  favoriteMaxPerFolder: 30,
   thresholds: { ...DEFAULT_RADAR_THRESHOLDS },
 };
 
@@ -357,6 +363,22 @@ export function mergeRadarConfig(
       b?.maxFindingsWeekly,
       p?.maxFindingsWeekly,
       DEFAULT_RADAR_CONFIG.maxFindingsWeekly,
+    ),
+    favoriteMaxTotal: Math.max(
+      0,
+      Math.floor(
+        pickFinite(b?.favoriteMaxTotal, p?.favoriteMaxTotal, DEFAULT_RADAR_CONFIG.favoriteMaxTotal!),
+      ),
+    ),
+    favoriteMaxPerFolder: Math.max(
+      0,
+      Math.floor(
+        pickFinite(
+          b?.favoriteMaxPerFolder,
+          p?.favoriteMaxPerFolder,
+          DEFAULT_RADAR_CONFIG.favoriteMaxPerFolder!,
+        ),
+      ),
     ),
     thresholds: {
       redundant: pickFinite(bt?.redundant, pt?.redundant, DEFAULT_RADAR_THRESHOLDS.redundant),
@@ -488,7 +510,7 @@ export interface ModelMetadataOverride {
 }
 
 export interface LlmProviderConfig {
-  kind: "anthropic" | "openai" | "google" | "openai-compat";
+  kind: "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
   authMode: "oauth" | "api_key";
   baseUrl?: string;
   /** 该服务商下用户显式启用/收藏的模型 ID 列表 */

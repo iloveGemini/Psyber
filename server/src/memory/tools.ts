@@ -44,15 +44,21 @@ const FIXED_WRITABLE_FILES = new Set([
   "core/dates.md",
   "threads/REGISTRY.yaml",
   "entities/REGISTRY.yaml",
+  "lessons/REGISTRY.yaml",
 ]);
 
-const SINGLE_LAYER_MD_DIRS = new Set(["favorite", "lessons", "sensitive"]);
+/** 允许根目录平铺及最多 2 层自定义子目录（共 2..4 段路径）的记忆分区 */
+const FLEX_SUBDIR_MD_DIRS = new Set(["favorite", "lessons", "sensitive"]);
 export { GIST_PATH_RE };
 export const REFLECTION_CARD_PATH_RE =
   /^reflections\/(?:days\/\d{4}-\d{2}-\d{2}|weeks\/\d{4}-W\d{2}|months\/\d{4}-\d{2}|years\/\d{4})-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
 const EPISODE_CARD_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/ep-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
 const LIVING_DIR_PATH_RE = /^(threads|entities)\/[a-z0-9][a-z0-9_-]{0,31}\/[^/]+\.md$/;
-const REGISTRY_FILES = ["threads/REGISTRY.yaml", "entities/REGISTRY.yaml"] as const;
+const REGISTRY_FILES = [
+  "threads/REGISTRY.yaml",
+  "entities/REGISTRY.yaml",
+  "lessons/REGISTRY.yaml",
+] as const;
 
 /** 规范化相对路径并拦截绝对路径、..、\0、隐藏系统目录与 private/ */
 export function normalizeRelPath(rawPath: string): { ok: true; rel: string } | { ok: false; error: string } {
@@ -90,7 +96,24 @@ export function isAllowedWritePath(rel: string): boolean {
   if (LIVING_DIR_PATH_RE.test(rel)) return true;
 
   const parts = rel.split("/");
-  if (parts.length === 2 && SINGLE_LAYER_MD_DIRS.has(parts[0]) && parts[1].endsWith(".md")) {
+  const last = parts[parts.length - 1] ?? "";
+  // favorite / lessons / sensitive 支持平铺（2 段）及最多 2 层自定义子文件夹（3~4 段），不强卡英文 slug，只拦截隐藏点目录、空白/控制字符与非法文件名
+  if (
+    parts.length >= 2 &&
+    parts.length <= 4 &&
+    FLEX_SUBDIR_MD_DIRS.has(parts[0]!) &&
+    last.endsWith(".md") &&
+    last.slice(0, -3).trim().length > 0 &&
+    parts
+      .slice(1)
+      .every(
+        (seg) =>
+          seg.length > 0 &&
+          seg === seg.trim() &&
+          !seg.startsWith(".") &&
+          !/[\r\n\t]/.test(seg),
+      )
+  ) {
     return true;
   }
   return false;
@@ -268,7 +291,11 @@ export class MemoryTools {
       return { error: formatMemorySecretBlockError(secretHits), note: "" };
     }
 
-    if (rel === "threads/REGISTRY.yaml" || rel === "entities/REGISTRY.yaml") {
+    if (
+      rel === "threads/REGISTRY.yaml" ||
+      rel === "entities/REGISTRY.yaml" ||
+      rel === "lessons/REGISTRY.yaml"
+    ) {
       const check = validateRegistryYaml(rel, content);
       return { error: check.ok ? null : check.error, note: "" };
     }
@@ -356,7 +383,7 @@ export class MemoryTools {
     if (!rel || !isAllowedWritePath(rel)) {
       return {
         ok: false,
-        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md 或 threads/lessons/entities/favorite/sensitive 下的合规 .md 文件）`,
+        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、{threads,entities,lessons}/REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md、threads/entities 一级子目录 .md，或 favorite/lessons/sensitive 下平铺及最多 2 层子目录的 .md 文件）`,
       };
     }
     const abs = path.join(this.memoryDir, rel);

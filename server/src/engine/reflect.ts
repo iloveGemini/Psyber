@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
 import { localDay, weekdayOfDay } from "../core/clock.ts";
-import type { PsyberConfig } from "../core/config.ts";
+import { mergeRadarConfig, type PsyberConfig } from "../core/config.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import {
   commitMemoryPaths,
@@ -20,7 +20,12 @@ import type {
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { isoWeekOf } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
-import { runMemoryRadar, type MemoryRadarResult } from "../memory/radar.ts";
+import {
+  computeFavoriteWatermarkHint,
+  listMemorySubdirsSummary,
+  runMemoryRadar,
+  type MemoryRadarResult,
+} from "../memory/radar.ts";
 import {
   REFLECTION_CARD_PATH_RE,
   isAllowedWritePath,
@@ -374,7 +379,7 @@ export async function runMemoryReflectTask(
   const memoryDir = path.join(dataDir, "memory");
   const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
 
-  const [selfMd, userMd, reflectPrompt, openMd] = await Promise.all([
+  const [selfMd, userMd, reflectPrompt, openMd, lessonReg, subdirsSummary] = await Promise.all([
     readOptional(path.join(memoryDir, "core", "self.md")),
     readOptional(path.join(memoryDir, "core", "user.md")),
     readPrompt(promptsDir, "reflect.md", {
@@ -382,6 +387,8 @@ export async function runMemoryReflectTask(
       REFLECT_SCOPE_BLOCK: REFLECT_SCOPE_BLOCKS[opts.scope],
     }),
     readOptional(path.join(memoryDir, "core", "open.md")),
+    readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
+    listMemorySubdirsSummary(memoryDir),
   ]);
 
   const sysSections: string[] = [];
@@ -403,6 +410,20 @@ export async function runMemoryReflectTask(
     if (body) {
       materialParts.push(`# 现行 core/open.md（未完挂念与待观察问号）\n${tailSlice(body, 1500)}`);
     }
+  }
+  if (subdirsSummary) {
+    materialParts.push(subdirsSummary);
+  }
+  if (lessonReg) {
+    materialParts.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
+  }
+  if (opts.scope === "weekly") {
+    const radarCfg = mergeRadarConfig(deps.getConfig?.()?.radar);
+    const favHint = computeFavoriteWatermarkHint(memoryIndex, clock.now(), {
+      maxTotal: radarCfg.favoriteMaxTotal,
+      maxPerFolder: radarCfg.favoriteMaxPerFolder,
+    });
+    if (favHint) materialParts.push(favHint);
   }
   if (opts.radarBlock) {
     materialParts.push(opts.radarBlock);
