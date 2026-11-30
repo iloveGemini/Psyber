@@ -449,7 +449,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
       expect(logBeforeNext.stdout).not.toContain("06-12");
     }
 
-    // 交卷 Step 1 -> 拿到 2026-06-12 bedtime，且 core/state.md 按 2026-06-12 过滤（未因今天 2026-11-20 过期消失！）
+    // 交卷 Step 1 -> 无日反思/雷达线索时跳过 bedtime 核实，直接进入独立纯净 phase: gist（隔离 <user>/注册表/雷达，并拦截非 gists/ 写入）
     const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
       step_id: step1Id,
@@ -457,8 +457,17 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     });
     expect(s2.isError).toBe(false);
     expect(s2.text).toContain("day: 2026-06-12");
-    expect(s2.text).toContain("phase: bedtime");
-    expect(s2.text).toContain("本周整理散步路线");
+    expect(s2.text).toContain("phase: gist");
+    expect(s2.text).toContain("<gist_rules>");
+    expect(s2.text).toContain("<gist_context>");
+    expect(s2.text).not.toContain("<user>");
+    expect(s2.text).not.toContain("threads/REGISTRY.yaml");
+    const blockedNonGist = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "core/state.md",
+      content: "---\ntitle: 禁止改\nkind: note\nstatus: active\ncreated: 2026-06-12\nupdated: 2026-06-12\n---\n应被拦截",
+    });
+    expect(blockedNonGist.isError).toBe(true);
+    expect(blockedNonGist.text).toContain("phase: gist");
     const headAfterStep1 = await getMemoryHeadCommit(c.dataDir);
     expect(headAfterStep1).not.toBe(headBeforeNext);
 
@@ -512,7 +521,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(parkRow).not.toBeNull();
     expect(localDay(parkRow!.updated_at, "Asia/Shanghai")).toBe("2026-06-14");
 
-    // 交卷 2026-06-14 wrapup 2/2 -> 进入 2026-06-14 bedtime
+    // 交卷 2026-06-14 wrapup 2/2 -> 进入 2026-06-14 独立纯净 gist
     const s5 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
       step_id: extractStepId(s4.text),
@@ -520,8 +529,8 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     });
     expect(s5.isError).toBe(false);
     expect(s5.text).toContain("day: 2026-06-14");
-    expect(s5.text).toContain("phase: bedtime");
-    expect(s5.text).toContain("本周整理散步路线");
+    expect(s5.text).toContain("phase: gist");
+    expect(s5.text).toContain("gists/days/2026-06-14.md");
 
     // 写 2026-06-14 日梗概并交卷 -> 周日触发 reflect_weekly
     const wIdx2 = await callMcpTool(app, mcpToken, "memory_write", {
@@ -566,7 +575,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     });
     expect(s8.isError).toBe(false);
     expect(s8.text).toContain("day: 2026-06-15");
-    expect(s8.text).toContain("phase: bedtime");
+    expect(s8.text).toContain("phase: gist");
 
     await callMcpTool(app, mcpToken, "memory_write", {
       path: "gists/days/2026-06-15.md",
@@ -1011,10 +1020,13 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
 
     expect(n1.isError).toBe(false);
     expect(n2.isError).toBe(false);
-    expect(wConcurrent.isError).toBe(false);
-    // 两者之一结算 wrapup 进入 bedtime，另一者在锁内看到已进入 bedtime 且 step_id 不匹配 -> 原样续接 bedtime，绝不跳过
-    expect(n1.text).toContain("phase: bedtime");
-    expect(n2.text).toContain("phase: bedtime");
+    // 若 wConcurrent 排在 next 之前则正常落入 wrapup，若排在 next 之后切入 phase: gist 则应被独立梗概轮边界安全拦截
+    if (wConcurrent.isError) {
+      expect(wConcurrent.text).toContain("phase: gist");
+    }
+    // 两者之一结算 wrapup 进入 gist，另一者在锁内看到已进入 gist 且 step_id 不匹配 -> 原样续接 gist，绝不跳过
+    expect(n1.text).toContain("phase: gist");
+    expect(n2.text).toContain("phase: gist");
     expect([n1.text, n2.text].some((t) => t.includes("续接上次未提交步骤"))).toBe(true);
     expect(c.events.getBedtimeNightDate()).toBeNull();
   });
@@ -1122,31 +1134,30 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s1.text).toContain("<tidy_rules>");
     expect(s1.text).toContain("<self>");
 
-    // 3. 连续 next 进入 bedtime：compact_rules 生效省略重复规则，stepSeq = #2
+    // 3. 连续 next 进入 gist：compact_rules 生效省略重复规则，stepSeq = #2
     const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
       step_id: "2026-06-23:wrapup:1#1",
       summary: "06-23切片",
     });
     expect(s2.isError).toBe(false);
-    expect(extractStepId(s2.text)).toBe("2026-06-23:bedtime:1#2");
+    expect(extractStepId(s2.text)).toBe("2026-06-23:gist:1#2");
     expect(s2.text).toContain("compact_rules");
-    expect(s2.text).not.toContain("<tidy_rules>\n");
-    expect(s2.text).not.toContain("# 整理原则");
+    expect(s2.text).not.toContain("<gist_rules>\n");
     expect(s2.text).not.toContain("<self>\n");
 
     // 4. 新窗口续接（不传 step_id）：自动回退为完整规则
     const resumed = await callMcpTool(app, mcpToken, "memory_replay", { action: "next" });
     expect(resumed.isError).toBe(false);
-    expect(extractStepId(resumed.text)).toBe("2026-06-23:bedtime:1#2");
+    expect(extractStepId(resumed.text)).toBe("2026-06-23:gist:1#2");
     expect(resumed.text).toContain("续接上次未提交步骤");
-    expect(resumed.text).toContain("<tidy_rules>");
+    expect(resumed.text).toContain("<gist_rules>");
     expect(resumed.text).toContain("<self>");
 
-    // 5. 结算 06-23 bedtime 后，窗口末尾的 06-24（低量 < 500）自动顺延并拉入 06-28 合并消化，stepSeq 连续为 #3（无空跳）
+    // 5. 结算 06-23 gist 后，窗口末尾的 06-24（低量 < 500）自动顺延并拉入 06-28 合并消化，stepSeq 连续为 #3（无空跳）
     const s3 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
-      step_id: "2026-06-23:bedtime:1#2",
+      step_id: "2026-06-23:gist:1#2",
       summary: "06-23日梗概",
     });
     expect(s3.isError).toBe(false);
@@ -1166,10 +1177,10 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
       step_id: "2026-06-28:wrapup:1#3",
       summary: "06-28切片",
     });
-    expect(extractStepId(s4.text)).toBe("2026-06-28:bedtime:1#4");
+    expect(extractStepId(s4.text)).toBe("2026-06-28:gist:1#4");
     const s5 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
-      step_id: "2026-06-28:bedtime:1#4",
+      step_id: "2026-06-28:gist:1#4",
       summary: "06-28日梗概",
     });
     expect(s5.isError).toBe(false);
@@ -1289,14 +1300,14 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     const blockedGlob = await callMcpTool(app, mcpToken, "memory_glob", { pattern: "sensitive/*" });
     expect(blockedGlob.isError).toBe(true);
 
-    // 4. 结算进入 bedtime：新私密卡已落盘并提交，但 bedtime 今日卡片摘要绝不回流敏感正文
+    // 4. 结算进入 gist：新私密卡已落盘并提交，但 gist 素材绝不回流敏感正文
     const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
       step_id: step1Id,
       summary: "记06-29私密卡",
     });
     expect(s2.isError).toBe(false);
-    expect(s2.text).toContain("phase: bedtime");
+    expect(s2.text).toContain("phase: gist");
     expect(s2.text).not.toContain("SENSITIVE_BODY_SECRET_V2");
     expect(s2.text).not.toContain("sensitive/intimacy-0629.md");
     expect(
@@ -1391,10 +1402,10 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
       summary: "06-30切片",
     });
     expect(s2.isError).toBe(false);
-    expect(s2.text).toContain("phase: bedtime");
+    expect(s2.text).toContain("phase: gist");
     expect(s2.text).toContain(`task_file: ${taskFilePath}`);
     const fileContent2 = await fs.readFile(taskFilePath, "utf8");
-    expect(fileContent2).toContain("phase: bedtime");
+    expect(fileContent2).toContain("phase: gist");
 
     // 计划收尾后自动清理临时文件
     const sDone = await callMcpTool(app, mcpToken, "memory_replay", {
@@ -1523,7 +1534,15 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s2.text).toContain("# entities/REGISTRY.yaml");
     expect(s2.text).toContain("xiaoju");
 
-    // 合并日反思的 bedtime 在 protectCoreFiles=true 下应放行 core/open.md
+    // 睡前日反思步骤（phase: bedtime）在 protectCoreFiles=true 下放行 core/open.md，并禁写 gists/
+    const blockedGistInBedtime = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-07-01.md",
+      content:
+        "---\ntitle: 2026-07-01 日梗概\nkind: note\nstatus: active\ncreated: 2026-07-01\nupdated: 2026-07-01\n---\n应被拦截。",
+    });
+    expect(blockedGistInBedtime.isError).toBe(true);
+    expect(blockedGistInBedtime.text).toContain("phase: bedtime");
+
     const wOpen = await callMcpTool(app, mcpToken, "memory_write", {
       path: "core/open.md",
       content:
@@ -1531,18 +1550,38 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     });
     expect(wOpen.isError).toBe(false);
 
-    const sDone = await callMcpTool(app, mcpToken, "memory_replay", {
+    // 交卷 bedtime -> 自动进入独立纯净时间梗概轮（phase: gist）
+    const s3Gist = await callMcpTool(app, mcpToken, "memory_replay", {
       action: "next",
       step_id: extractStepId(s2.text),
-      summary: "07-01日梗概与日反思",
+      summary: "07-01日反思与看板核实",
+    });
+    expect(s3Gist.isError).toBe(false);
+    expect(s3Gist.text).toContain("phase: gist");
+    expect(s3Gist.text).toContain("<compact_checklist>");
+    expect(s3Gist.text).toContain("写入范围锁定");
+    expect(s3Gist.text).not.toContain("threads/REGISTRY.yaml");
+
+    const wGist0701 = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-07-01.md",
+      content:
+        "---\ntitle: 2026-07-01 日梗概\nkind: note\nstatus: active\ncreated: 2026-07-01\nupdated: 2026-07-01\n---\n今晚聊了彼此的边界与共读书单，心里很踏实。",
+    });
+    expect(wGist0701.isError).toBe(false);
+
+    const sDone = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s3Gist.text),
+      summary: "07-01日梗概",
     });
     expect(sDone.isError).toBe(false);
     expect(sDone.text).toContain("status: finished");
 
-    const logRes = await readMemoryGitLog(c.dataDir, { limit: 3 });
+    const logRes = await readMemoryGitLog(c.dataDir, { limit: 5 });
     expect(logRes.ok).toBe(true);
     if (logRes.ok) {
       expect(logRes.stdout).toContain("import-bedtime+reflect-2026-07-01");
+      expect(logRes.stdout).toContain("import-gist-2026-07-01");
     }
   });
 

@@ -1,7 +1,7 @@
 # Spec 01 · 引擎、模型路由、三层工具与第一人称 Prompt 规程
 
-> **版本**：v1.2（2026-11-21，同步 CAPABILITIES v1.4 / ARCHITECTURE v0.8：扩展 `LlmConfig` 支持 `digest` 附件摘要槽位、`fallbacks` 主备降级链、`thinking.level` 离散档位与 `contextLimits` 双上下文上限；补齐手动存记忆换段、原地无痕重试与 `usage` 消耗落盘规程；Dynamic Tail 补入 `<user_status>` 与 `<events_notice>` 分享拆阅/评测透明告知）
-> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.8 · [`MEMORY.md`](../MEMORY.md) v0.8 · [`API.md`](../API.md) v0.8
+> **版本**：v1.3（2026-11-30，同步 MEMORY v1.0 / ARCHITECTURE v0.9：补全 `openrouter`/`models`/`modelOverrides`/`decision`/`image_gen` 与 `thinking.level: "auto"`、正式 OAuth 路由 `/api/v1/llm/oauth/*`、Tier 1 功能分组排序、Static Prefix 内嵌 `<self>`/`<user>`/`<user_prompt>` 与 `<core>` 结构、Dynamic Tail 全量标签、8,000 字四层 `<continuity>`、两步式 `bedtime` + 独立纯净 `gist_pass`、无 `escalateToConfirm` 签名及最新 Prompt 版本表）
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9
 > **负责模块**：`server/src/llm/`、`server/src/engine/`、`server/src/tools/`
 
 ---
@@ -20,22 +20,26 @@
 ```ts
 export interface LlmConfig {
   providers: Record<string, {
-    kind: "anthropic" | "openai" | "google" | "openai-compat";
+    kind: "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
     authMode: "oauth" | "api_key";
     baseUrl?: string;           // 自建或兼容网关必填
+    models?: string[];
+    modelOverrides?: Record<string, Partial<ModelCapabilities>>;
   }>;
   slots: {
     chat: ModelRef;             // 主对话（必填）
-    fallbacks?: ModelRef[];     // 可选主备模型降级链（Ring 1.5：主模型重试耗尽后按顺序切备用，切换点广播 turn.model_switched）
-    memory_task?: ModelRef;     // 缺省自动继承 chat（整理轮 + C2.7 复核轮共用）
-    vision?: ModelRef;          // 缺省回落 chat（若 chat 支持多模态），否则退化为文字描述
-    digest?: ModelRef;          // 可选附件摘要模型（Ring 1.5：图片/短视频仅当轮传原件，回完后由本模型生成文字摘要替代历史原图省 Token；未配则每轮带原件）
-    embedding?: ModelRef;       // 缺省启用 SQLite FTS5 2-gram 纯字面降级（Ring 1.5 按需启用 IDF）
+    fallbacks?: ModelRef[];     // 可选主备模型降级链（主模型重试耗尽后按顺序切备用，切换点广播 turn.model_switched）
+    memory_task?: ModelRef;     // 缺省自动继承 chat（整理轮 + 梗概轮共用）
+    digest?: ModelRef;          // 可选附件摘要模型（图片/短视频仅当轮传原件，回完后由本模型生成文字摘要替代历史原图省 Token；未配则每轮带原件）
+    decision?: ModelRef;        // 可选门控/精排/体检雷达分类器槽位（如 gemini-decision-1）
+    vision?: ModelRef;          // 预留配置占位；当前缺省回落 chat
+    embedding?: ModelRef;       // 缺省启用 SQLite FTS5 2-gram 纯字面降级
     reranker?: ModelRef;        // 可选二阶段精排；缺省跳过
+    image_gen?: ModelRef;       // 预留生图槽位占位
   };
   thinking: {
     enabled: boolean;
-    level?: "off" | "low" | "medium" | "high"; // 推荐面向 UI 的离散思考档位（Ring 1.5）；缺省按 enabled 映射
+    level?: "auto" | "off" | "low" | "medium" | "high"; // 推荐面向 UI 的离散思考档位；缺省按 enabled 映射
     budgetTokens?: number;      // 仅对支持自定义思考预算的厂商生效
   };
   contextLimits?: {             // Ring 1.5 聊天 vs 独处双上下文换段上限（默认按模型窗口 75%）
@@ -55,7 +59,7 @@ export interface ModelRef {
 ### 1.2 OAuth 远程授权与单飞刷新（Ring 1.5 启用；Ring 1 先用 BYOK / 本机凭证）
 
 1. **Ring 1 简化**：先支持 `credentials.json` 写入 BYOK API Key 或本机既有凭证即可跑通主对话。
-2. **Ring 1.5 远端触发流程与单飞刷新**：通过 `/auth/oauth/:provider/{start,exchange}` 支持 PKCE / Device Code，提前 3 分钟按 `provider` 单飞刷新；刷新报 `401/invalid_grant` 时标记 `expired` 并推 `turn.error { code: "AUTH_EXPIRED" }`。
+2. **官方白名单 OAuth 与单飞刷新**：通过 `/api/v1/llm/oauth/{providers,start,sessions/:id,submit,disconnect}` 仅放行官方白名单 `openai`（Sign in with ChatGPT）与 `openrouter`（PKCE），支持本机回调与远程手动粘贴回调 URL，提前按 `provider` 互斥锁自动续期；刷新失效时推 `turn.error { code: "AUTH_EXPIRED" }`。
 
 ### 1.3 标准错误码与异常降级表
 
@@ -81,13 +85,13 @@ export interface ModelRef {
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ [Segment 1 · Static Prefix] —— 整会话快照锁定，严禁盘中回改              │
-│   · 请求参数 tools[]：固定 9 个 Tier 1 工具（按 name ASCII 升序冻结）    │
+│   · 请求参数 tools[]：固定 9 个 Tier 1 工具（按 TIER1_TOOL_ORDER 冻结： │
+│     glob, grep, read, write, edit, express, door, tool_search, call_tool）│
 │   · 请求参数 system：                                                   │
-│     1. <self> memory/self.md 快照（置顶！Psyber自我认同与"我是谁"唯一真相）│
-│     2. System Base Prompt（`prompts/main.md` · 脊柱底线、相处准绳与工具）│
-│     3. <user> memory/user.md 快照                                       │
-│     4. <shelf> memory/shelf/{rules,mirror,threads}.md 快照              │
-│     5. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
+│     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
+│        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
+│     2. <core> `memory/core/{boundaries,mirror,open,state,glossary}.md`   │
+│     3. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 2 · Append-Only History] —— 映射为 messages[]，严禁回改历史消息 │
@@ -96,18 +100,25 @@ export interface ModelRef {
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 3 · Dynamic Tail] —— 每轮注入当前最新 user 消息，严禁进 system   │
 │   · 用户原始输入正文（置顶！纯自然原话，不包任何人工 tag）               │
-│   · 贴纸 / 图片多模态附件块                                             │
+│   · 贴纸 / 图片 / 语音条多模态或语义标注块                               │
 │   · <runtime_context>（置底！单轮多步循环内仅首发携带，工具结果不重复塞）   │
-│       ├─ <runtime> 当前模糊时段、星期、作息状态、门状态、未读纸条数       │
-│       ├─ <user_status> 用户手动心绪短句与勿扰标记（Ring 1.5，若有）       │
-│       ├─ <mood> MoodProvider 定性摘要（若有）                           │
-│       ├─ <stickers> 可用贴纸清单（id + 简短语义，供 express.stickerId） │
-│       ├─ <events_notice> 待告知系统事实（拆封抽屉、分享已拆阅、可选评测态）│
+│       ├─ <runtime> 模糊时段、星期、作息状态、门状态、未读纸条数及可选属性 │
+│       │            （urgent="true" / user_dnd="true" / eval_mode="true"）│
+│       ├─ <user_status> 用户手动心绪短句与勿扰标记（若有）                │
+│       ├─ <upcoming_dates> `core/dates.md` 未来 7 天命中周期日子（若有）  │
+│       ├─ <urgent_channel> 关门紧急通道一次性送达提示（若有）            │
+│       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
+│       ├─ <perception> 开启余光感知时的防抖单行近况快照（若有）          │
+│       ├─ <mood> 预留扩展槽位（`MoodProvider` 尚未实现）                 │
+│       ├─ <stickers> 可用贴纸清单（id + 简短语义，≤30 条 / ≤500 字）     │
+│       ├─ <events_notice> 待告知系统事实（拆封抽屉、分享已拆阅）          │
+│       ├─ <eval_notice> 开启召回评测透明告知时的客观提示（若有）          │
+│       ├─ <shared_items> 本段已递出分享卡标题防重复列表（若有）          │
 │       ├─ <door_notes> 未读门缝纸条正文（id > door_notes_read，带模糊时间）│
-│       ├─ <prefix_delta> 盘中 edit 修改 self/user/shelf 的增量（持续至换段）│
-│       ├─ <recalled_memories> 双轨召回卡片块（标注 disputed 冲突提示）    │
-│       ├─ <active_activity> 活跃 ActivityPlugin 状态 + Tier 2 工具提示   │
-│       └─ 按条件拼入的模式提示（`prompts/genesis.md` 或 `prompts/wake.md`）│
+│       ├─ <prefix_delta> 盘中 edit 修改 core/* 的增量（持续至换段）       │
+│       ├─ <recalled_memories> 双轨召回卡片块（含高敏标签与 disputed 提示）│
+│       ├─ <active_activity> 活跃活动状态（内嵌 <cowatch_relay>）+ Tier 2 │
+│       └─ 条件模式标签（`<genesis_mode>` 或 `<wake_mode>`，按需拼入）     │
 │   （本段完全不设 Cache 断点，每轮动态变化）                             │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -126,7 +137,7 @@ export interface ModelRef {
      <runtime_context>
      <runtime time="傍晚" weekday="周四" circadian="清醒" door="open" notes="0" />
      <recalled_memories>
-     - daily/2026-10-15-cat.md (kind: episode): 上个月在小区车库也喂过一只流浪猫。
+     - episodes/2026/10/15/ep-cat.md (kind: episode): 上个月在小区车库也喂过一只流浪猫。
      </recalled_memories>
      </runtime_context>
      ```
@@ -137,7 +148,7 @@ export interface ModelRef {
    - 当存在 `events.kind = 'door_note' AND id > task_cursors['door_notes_read']` 的未读纸条时，在 `<runtime notes="N" />` 报数量的同时，于 `<door_notes>` 块中按时间顺序注入未读纸条正文与 `vagueWhen` 模糊时间（格式如 `- [昨天 · 门缝纸条] <正文>`）；
    - **`door_notes_read` 仅由具备对外表达与 `door` 权限的交互/唤醒轮（`chat` / `wake` / 未来 mind 唤醒）推进**：只要该轮正常完成（**包括 `wake` 亲眼看过纸条后自主决定不回并输出 `[SILENT]`**），即推进至已注入的最大纸条 `event.id`（仅模型报错/超时未完成时不推进，避免同一张已看过却不想回的纸条在下次唤醒反复弹出）；静默整理轮（`daily_wrapup` / `bedtime`）可照常读取 `door_note` 记记忆，但**不推进 `door_notes_read`**，确保Psyber下次醒来时仍能看到门口纸条并自主决定是否回应或开门。
 5. **`<prefix_delta>` 会话内持续有效**：
-   - 若盘中Psyber通过 `edit` 修改了 `self.md`、`user.md` 或 `shelf/`，Segment 1 快照保持冻结不改（保护 Breakpoint #1），同时将该文件最新增量记入当前会话状态，在**本会话剩余每一轮**的 `<prefix_delta>` 中持续注入，直至下次会话换段重新生成 Static Prefix 时清空，防止隔轮“忘掉刚改过的自述或规矩”。
+   - 若盘中Psyber通过 `edit` 修改了 `core/{self,user,boundaries,mirror,open,state,glossary}.md`，Segment 1 快照保持冻结不改（保护 Breakpoint #1），同时将该文件最新增量记入当前会话状态，在**本会话剩余每一轮**的 `<prefix_delta>` 中持续注入，直至下次会话换段重新生成 Static Prefix 时清空，防止隔轮“忘掉刚改过的自述或规矩”。
 
 ### 2.3 Extended Thinking 思考流在单轮多步与跨轮沉淀的处理
 
@@ -173,10 +184,10 @@ export interface ModelRef {
    - **排队新消息不拒收、不串段**：收尾期间用户仍可正常 `POST /api/v1/chat/messages`（`202`），落盘后的排队消息在轮到执行时若检测到已切新段，自动重绑至新 `session_id`，绝不落进旧段过渡原话导致双发。
 3. **新会话 `<continuity>` 连续性块（冻结在 Static Prefix 末尾）**：
    - 新段 `fresh === true` 期间只记录 `carryOverUntilSeq`；等到**新会话第一轮真正开口时**才惰性组装 `<continuity>` 并落盘定格至 `active_session.continuity`（同时置 `fresh = false`），后续同段与短停重启字节级复用，既吃满 Cache Breakpoint #1，又绝不在 `messages[0]` 伪造 `assistant` 消息破坏模型角色交替。
-   - `<continuity>` 参照 Psyche 分层结构按预算从新到旧保底拼装（越远越粗，层层不重叠）：
-     - **不重叠自传梗概金字塔（预算 `≤ 16000` 字；单条读时防跑偏上限：天 `400` / 周 `650` / 月 `1000` / 年 `1200` 字）**：优先保最近 **7 天**（`gist/days/`），再补早于最旧那天的最近 **4 周**（`gist/weeks/`），再补早于最旧那周的最近 **12 月**（`gist/months/`）与跨年（`gist/years/`）；
-     - **【最近的经历】（预算 `≤ 1800` 字）**：仅收录**晚于最后一条日梗概日期（`day > lastGistDay`）**的活跃 `daily/` **卡片正文**（用于填平白天盘中换段时尚未写今日日梗概的空白；睡前换段后自动为空；**旧天 `daily/` 与 `activities/` 全部交给双轨召回按需检索，不占开局预算**）；
-     - **【上一段末尾的原话】（预算 `≤ 2000` 字）**：按 `seq <= carryOverUntilSeq` 从旧段末尾向前按字符预算截取真实对话，按模糊时间分组，仅用于无缝接住刚说完的话头与语气。
+   - `<continuity>` 由 `server/src/memory/gist.ts` 按预算从远到近零重叠拼装（详见 `Spec 02` §2.3）：
+     - **四层自传梗概金字塔（总预算 `DEFAULT_GIST_CHAR_BUDGET = 8,000` 字，80% 即 `6,400` 字软水位；单条读时防跑偏截断上限：天 `400` / 周 `600` / 月 `900` / 年 `1300` 字）**：按 `covered_until` 动态过滤已向上覆盖的下层，严格按「`gists/years/` + 未被年覆盖的 `gists/months/` + 未被月/年覆盖的 `gists/weeks/` + 未被周/月/年覆盖的 `gists/days/`」拼接，天然零重叠；
+     - **【最近的经历】（预算 `≤ 1,800` 字）**：仅收录**晚于最后一条日梗概日期（`day > lastGistDay`）**的活跃 `episodes/` 卡片正文（透出 `felt` 字段，严禁回流 `sensitive/` 与 `reflections/`；**旧天 `episodes/` 与 `threads/` 全部交给双轨召回按需检索，不占开局预算**）；
+     - **【上一段末尾的原话】（预算 `≤ 2,000` 字）**：按 `seq <= carryOverUntilSeq` 从旧段末尾向前按字符预算截取真实对话，按模糊时间分组，仅用于无缝接住刚说完的话头与语气。
 
 ---
 
@@ -193,13 +204,15 @@ export interface ModelRef {
 
 ### 3.2 整理轮极简原子协议（Ring 1 单轮写作 + Git 留痕；C2.7 复核延后至 Ring 1.5）
 
-静默整理轮按单队列串行消费 `events`（单批上限 `TASK_BUDGET = 10_000` 字，每批独立提交推进游标）：
+静默整理轮按单队列串行消费 `events`（支持**热写**延续主会话上下文，或冷写按模型窗口动态计算 `computeColdTidyBudgetChars()` 字符预算，每批独立提交推进游标）：
 
-1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期、ISO 周号 `YYYY-Www` 及 `bedtime` 对应的 `gist/days/YYYY-MM.md` / 周日 `gist/weeks/YYYY.md` 目标路径与节标题）；读取游标后 `status IN ('active', 'retracted')` 对话并附本地时间戳 `[YYYY-MM-DD HH:mm]` 与图片附件提示（`daily_wrapup` 与 `bedtime` 复用单游标推进；`bedtime` 额外注入当日已写/改卡片摘要与简短正文、现行 `gist/days/YYYY-MM.md` 片段与 `shelf/` 现行摘要）、`activities/REGISTRY.yaml`、`entities/REGISTRY.yaml` 与当前未关闭 `daily/` `state` 卡清单。
+1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期，及 `bedtime` 的日梗概目标路径 `gists/days/YYYY-MM-DD.md` 与 8,000 字水位）；`formatTidyTranscript` 按粗时段与 `≥30m` 间隔分组（去除逐行精确时刻）渲染游标后 `status IN ('active', 'retracted')` 对话及图片/附件摘要提示；额外注入 `core/state.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`、`favorite/`/`lessons/` 现存子目录清单与 `favoriteWatermarkHint`。
 2. **获取 `MemoryWriteMutex` 并开启 `MemoryTx`**：仅记录 `memory/` 下触碰路径（`touchedMemoryPaths`）及其写前字节备份；主对话只读（`read`/`glob`/`grep`）无锁放行。
-3. **Psyber单轮写作**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v7），由 `chat`（或配置的 `memory_task`）调用原生 5 工具完成写卡与状态更新，末尾解析可选 `{"summary": "..."}`（缺失或微瑕降级由触碰文件名兜底，绝不回滚）。
+3. **两段式执行（`daily_wrapup` / `bedtime`）**：
+   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v16），冷写额外注入批量写卡工具 `write_episodes` 完成情景切片与专卡更新；
+   - **`bedtime` 拆分**：先排空当日未整理对话 → 若触发深度日反思或 `<memory_radar>` 扫出线索，先跑一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，禁写 `gists/`） → 最后进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅加载 `<self>` + `prompts/gist.md` v2 与 `read`/`write`/`edit` 3 工具，强制执行硬字数与格式门禁）。
 4. **精准提交与游标推进**：
-   - 若写作轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
+   - 若写作/梗概轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
    - 正常完成且 `touchedMemoryPaths` 非空 → 仅执行 `git add -- <...touchedMemoryPaths>` 与 `git commit -m "memory(<task>): <summary>"`，随后在同一 SQLite 事务更新 `task_cursors`、刷新增量索引并释放锁。
 
 > **Ring 1.5 可选扩展（C2.7 独立复核）**：真机运行积累真实对话后，若 Git diff 抽检显示单轮幻觉率确实需要治理，再启用 `prompts/review.md` / `revision.md` 作为**非阻塞辅助检查**——复核失败或格式异常仅打告警日志，**绝不回滚已写好的合法卡片**。
@@ -221,17 +234,19 @@ export interface RegisteredTool {
   description: string;           // 简短中文说明（供 tool_search 检索）
   tags: string[];                // 检索关键词
   parameters: JsonSchema;
-  guard?: (args: unknown, ctx: ToolContext) => Promise<{ ok: true } | { ok: false; reason: string; escalateToConfirm?: boolean }>;
+  guard?: (args: unknown, ctx: ToolContext) => Promise<{ ok: true } | { ok: false; reason: string }>;
   execute: (args: unknown, ctx: ToolContext) => Promise<ToolResult>;
 }
 ```
 
-### 4.2 Tier 1 常驻 9 工具（字母序冻结，100% 稳态 Cache）
+### 4.2 Tier 1 常驻 9 工具（功能分组固定冻结，100% 稳态 Cache）
 
-以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，名称按 ASCII 升序排列。各工具安全级别（`security`）：
+以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, door, tool_search, call_tool`）固定排序。各工具安全级别（`security`）：
 - **`auto`**：`express`、`glob`、`grep`、`read`、`tool_search`（只读或温和表达，直接放行）；
-- **`guarded`**：`door`（冷静期时间锁守卫）、`edit` / `write`（沙箱路径守卫、禁覆写 `self.md`/`user.md`、`REGISTRY.yaml` 写前校验）；
-- **动态继承**：`call_tool` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流。
+- **`guarded`**：`door`（冷静期时间锁守卫，Ring 1 暂拒 `cooling_off`/`departed`）、`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁）；
+- **动态继承**：`call_tool` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
+
+> 注：为控制 Static Prefix Token，代码中 `core_tools.ts` 的参数字段省略了子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留参数类型供契约查阅。
 
 ```ts
 // 1. call_tool
@@ -270,7 +285,7 @@ export interface RegisteredTool {
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "相对路径，如 daily/2026-11-19-foot.md" },
+      path: { type: "string", description: "相对路径，如 episodes/2026/11/19/ep-foot.md" },
       old_string: { type: "string", description: "待替换的原文字符串（必须唯一）" },
       new_string: { type: "string", description: "替换后的新文字符串" }
     },
@@ -308,7 +323,7 @@ export interface RegisteredTool {
   parameters: {
     type: "object",
     properties: {
-      pattern: { type: "string", description: "匹配通配符，如 daily/*.md 或 activities/**/*.md" }
+      pattern: { type: "string", description: "匹配通配符，如 episodes/**/*.md 或 threads/**/*.md" }
     },
     required: ["pattern"]
   }
@@ -332,11 +347,11 @@ export interface RegisteredTool {
 // 7. read
 {
   name: "read",
-  description: "精读某篇记忆卡片正文（会自动增加该卡片的精读巩固计数）",
+  description: "精读某篇记忆卡片正文（支持相对路径或 [[短标题]]）",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "相对路径，如 shelf/rules.md" },
+      path: { type: "string", description: "相对路径或 [[短标题]]，如 core/boundaries.md" },
       offset: { type: "integer", description: "起始字符偏移量" },
       limit: { type: "integer", description: "读取字符上限" }
     },
@@ -361,11 +376,11 @@ export interface RegisteredTool {
 // 9. write
 {
   name: "write",
-  description: "新建或整篇覆写记忆卡片（严禁覆写 self.md 与 user.md）",
+  description: "新建或整篇覆写记忆卡片（严禁覆写 core/self.md 与 core/user.md）",
   parameters: {
     type: "object",
     properties: {
-      path: { type: "string", description: "相对路径，如 daily/2026-11-19-walk.md" },
+      path: { type: "string", description: "相对路径，如 episodes/2026/11/19/ep-walk.md" },
       content: { type: "string", description: "包含 YAML Frontmatter 的完整 Markdown 正文" }
     },
     required: ["path", "content"]
@@ -389,9 +404,9 @@ export interface RegisteredTool {
    │
    ├─ security === "guarded" ──► guard(args)
    │                               ├─ ok: true ────────► execute()
-   │                               ├─ ok: false & !escalate ─► 返回可读拒绝理由给模型
-   │                               └─ escalateToConfirm ─────┐
-   │                                                         ▼
+   │    ├─ guard ok: false ─────────► 返回可读拒绝理由给模型
+   │    └─ execute 内动态审批 ──────┐
+   │                                ▼
    └─ security === "confirm" ──► 检查 session 白名单 ──► 未命中则挂起工具循环：
                                    1. 生成 approvalId (ULID)，expiresAt = now + 120_000ms
                                    2. 广播 SSE: turn.approval_required { approvalId, turnId, toolName, arguments, expiresAt }
@@ -415,20 +430,21 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v15 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入 `self_profile`/`user_profile`/`user_name`/`user_pronoun`/`service_device`/`user_prompt`；含第一人称记忆机制、`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v16 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入 `self_profile`/`user_profile`/`user_name`/`user_pronoun`/`service_device`/`user_prompt`；含第一人称记忆机制、`episodes/`/`gists/`/`reflections/` 拆分、`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v16 | 静默整理轮（含第一人称视角约束、去项目代码细节与逐行时间戳、`felt`/`source_seq`、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v2 | 独立纯净时间梗概写作轮（日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
-| `prompts/reflect.md` | v4 | 每日睡前合流反思与周日独立反思（含 `<memory_radar>` 线索核实与 `rf-*.md`/四区及 `glossary`/`dates`/`sensitive` 沉淀） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
-| `prompts/review.md` | v3 | C2.7 写后独立复核轮（Ring 1.5 可选非阻塞） | memory_task 复核轮（无历史只读，Ring 1 不调用） |
-| `prompts/revision.md` | v3 | C2.7 Psyber 复核修订轮（Ring 1.5 可选） | memory_task 修订轮（延续写作轮会话，Ring 1 不调用） |
-| `prompts/genesis.md` | v5 | 创世中性开局 | Dynamic Tail（`self.md` `name` 为空时拼入） |
+| `prompts/_memory-schema.md` | v3 | 共享记忆规范底座（`[[短标题]]`、逻辑日落盘、最多 2 层自定义子目录、极薄 Frontmatter 与注册表红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
+| `prompts/reflect.md` | v7 | 每日睡前合流反思与周日独立反思（含 `<memory_radar>` 线索核实、`lessons/REGISTRY.yaml` 阶段性复核、收藏软水位提醒与 `reflections/` 沉淀） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
+| `prompts/review.md` | v4 | C2.7 写后独立复核轮（Ring 1.5 规划未接入） | memory_task 复核轮（无历史只读，当前不调用） |
+| `prompts/revision.md` | v3 | C2.7 Psyber 复核修订轮（Ring 1.5 规划未接入） | memory_task 修订轮（延续写作轮会话，当前不调用） |
+| `prompts/genesis.md` | v7 | 创世中性开局 | Dynamic Tail（`core/self.md` `name` 为空时拼入） |
 | `prompts/wake.md` | v3 | 主动唤醒（含 `[SILENT]` 沉默协议） | Dynamic Tail（`wake` 模式拼入） |
 | `prompts/recall-gate.md` | v3 | 召回门控、精排与 1 跳双链早停指令（含双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |
 | `prompts/memory-radar.md` | v2 | 睡前整理与周反思前置只读体检雷达指令（含 `promote` 与看板巡检双边判据） | `decision` 分类器槽位（产出 `<memory_radar>` 只读线索清单） |
 
 ### 5.1 条件模式触发与退出协议
 
-- **创世模式（`genesis.md`）退出判定**：由 `memory_template/self.md` 初始化生成的 `self.md` 头部带有极薄 YAML Frontmatter `name: ""` 与 `pronoun: ""`（不再设 `named` 布尔开关；`user.md` 头部带有 `name: ""` 与 `pronoun: ""`）。判定是否定名以 `self.md` 的 `name` 为唯一真相：只要 `self.md` 存在且显式包含 `name: ""` 空字段（或文件尚不存在），即处于未定名状态，引擎每轮在 Dynamic Tail 拼入 `prompts/genesis.md`；当 Psyber 在互动中定名并用 `edit` 将 `self.md` 的 `name` 填为非空名字（或用户在 `POST /api/v1/genesis` 直接填好初始名字由后端写入 `name`）后，自动退出创世模式（若为无 `name` 键的旧版历史 `self.md` 且无旧版 `named: false`，兼容视为已定名并按正文回退解析名字）。`self.md` 中的 `pronoun` 初始化为空，**不在创世页预设**，留待 Psyber 在后续相处中自主决定或自然留空；服务端从 `self.md` / `user.md` frontmatter 解析 `residentName`、`residentPronoun`、`userName`、`userPronoun` 供运行期称谓、通知标题与客户端展示填充（未定名时客户端界面统一兜底显示 `Psyber`）。
+- **创世模式（`genesis.md`）退出判定**：由 `memory_template/core/self.md` 初始化生成的 `core/self.md` 头部带有极薄 YAML Frontmatter `name: ""` 与 `pronoun: ""`（不再设 `named` 布尔开关；`core/user.md` 头部带有 `name: ""` 与 `pronoun: ""`）。判定是否定名以 `self.md` 的 `name` 为唯一真相：只要 `self.md` 存在且显式包含 `name: ""` 空字段（或文件尚不存在），即处于未定名状态，引擎每轮在 Dynamic Tail 拼入 `prompts/genesis.md`；当 Psyber 在互动中定名并用 `edit` 将 `self.md` 的 `name` 填为非空名字（或用户在 `POST /api/v1/genesis` 直接填好初始名字由后端写入 `name`）后，自动退出创世模式（若为无 `name` 键的旧版历史 `self.md` 且无旧版 `named: false`，兼容视为已定名并按正文回退解析名字）。`self.md` 中的 `pronoun` 初始化为空，**不在创世页预设**，留待 Psyber 在后续相处中自主决定或自然留空；服务端从 `self.md` / `user.md` frontmatter 解析 `residentName`、`residentPronoun`、`userName`、`userPronoun` 供运行期称谓、通知标题与客户端展示填充（未定名时客户端界面统一兜底显示 `Psyber`）。
 - **主动唤醒沉默协议（`wake.md` → `[SILENT]`）**：`wake` 模式下若Psyber决定此刻不开口，仅输出 `[SILENT]`。引擎在流式阶段做前缀缓冲：**在前 16 字符确认非 `[SILENT]`（或产生 `express` 等实质工具调用）之前，暂缓广播 SSE `turn.start` 与 `turn.thinking`**，避免客户端先画出“正在思考/输入”再突然悬空消失；确认开口后再补推 `turn.start`、已缓冲的思考/正文增量；一旦最终正文经 `trim()` 等于 `[SILENT]`（或为空且未产生贴纸等实质表达），**静默中止推送**——不落盘对外聊天消息、不推任何 SSE 事件、不触发 `NotificationProvider("wake")`，仅写入内部调试日志（若本轮注入了 `<door_notes>`，按 §2.2 仍推进 `door_notes_read`）。
 
 脊柱已并入 `prompts/main.md` 的【脊柱底线与相处准绳】，不单独成节（2026-11-19 定）；四类底线（安全/道德/认同/人格）与三句底线（对错先于讨好 / 冲突不逃避到底 / 情绪不进决策但事后告知）见 `prompts/README.md`。

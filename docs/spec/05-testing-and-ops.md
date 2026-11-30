@@ -1,8 +1,8 @@
 # Spec 05 · 测试矩阵、虚拟时钟、SQLite 灾备与运维编排规程
 
-> **版本**：v0.4（2026-11-20，修正 T03/T11/T12 套件断言对齐非阻塞复核与 75% 异步换段、拆分 §6 出口验收清单分期）
-> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.8 · [`MEMORY.md`](../MEMORY.md) v0.8 · [`API.md`](../API.md) v0.8 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.2 · [`02-memory-execution.md`](02-memory-execution.md) v0.8 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.5 · [`04-api-and-flutter.md`](04-api-and-flutter.md) v0.5
-> **负责模块**：`server/src/core/`（`clock.ts`, `backup.ts`, `boot.ts`）、`server/tests/`、`server/src/cli/`
+> **版本**：v0.5（2026-11-30，同步实际测试文件矩阵、`core/db.ts` 内联迁移、`bootPsyberRuntime` 启动流程、`rotateDailyBackups` 7 份日备现状与 `server/package.json` 实际脚本映射）
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6 · [`04-api-and-flutter.md`](04-api-and-flutter.md) v0.6
+> **负责模块**：`server/src/core/`（`clock.ts`, `backup.ts`）、`server/src/index.ts`、`server/tests/`、`server/scripts/`
 
 ---
 
@@ -202,28 +202,24 @@ export async function createTestContext(opts: { timeZone?: string; initialTimeMs
 
 ---
 
-## 3. 核心契约自动化回归用例清单（Ring 1 先落 5 套主链路；全量 15 套按分期逐步激活）
+## 3. 核心契约自动化回归用例清单（当前已落地 39 个离线测试文件）
 
-- **Ring 1 必过 5 套核心主链路**：① 沙箱路径与 `edit` 原子写（对应 T01+T02）；② 主对话 + 75% 异步换段整理 + Git 留痕（对应 T09+T12 精简版）；③ 极简 3 步召回 + `daily/` `state` 10 天 `faded`/`resolved`（对应 T05+T06 精简版）；④ `door` 3 态关门 `door_note` 不唤醒 + `wake` `[SILENT]`（对应 T07 精简版）；⑤ 幂等发消息 + SSE 推流与中止（对应 T11+T13 精简版）。
-- 下表为全量 15 套远期蓝图（C2.7、抽屉、观影、MCP、四态版本组等随 Ring 1.5 / Ring 2 功能同步启用）：
+下表列出最初规划的 T01–T15 契约主题与当前 `server/tests/` 实际测试文件的对应关系（另含 `llm_oauth.test.ts`、`perception_triggers.test.ts`、`chat_history.test.ts`、`episode_p1_quality_and_batch.test.ts`、`gist_p0_layers_and_gates.test.ts`、`replay_mcp.test.ts`、`voice_clip.test.ts`、`redact.test.ts` 等扩展套件，全量 39 文件共 187 项测试）：
 
-| 编号 | 测试套件文件 | 覆盖的核心契约与断言目标 |
+| 编号 | 原规划主题 | 实际测试文件（`server/tests/`）与当前状态 |
 | :--- | :--- | :--- |
-| **T01** | `tests/sandbox_paths.test.ts` | 5 文件工具沙箱边界：`..` 与绝对路径拦截、`private/` 隔离绝不跌落 `memory/`、`gist/(days\|weeks\|months\|years)/*.md` 正确放行、孤儿目录与无 `.md` 后缀拦截。 |
-| **T02** | `tests/edit_diff.test.ts` | `edit` 两阶段唯一匹配算法：单次精确命中零字节漂移、中英文标点/空白折叠归一化回退命中、多重命中与零命中自救报错。 |
-| **T03** | `tests/c27_review.test.ts` | C2.7 独立复核协议（Ring 1.5 非阻塞）：新建卡全审、旧卡 diff 审、归一化出处强过滤（剔除假阳性）、阶段 B 报错/不可解析仅打告警且**绝不回滚阶段 A 合法卡片**、阶段 C 摘要微瑕降级提交。 |
-| **T04** | `tests/fts5_cjk.test.ts` | 纯 TS `tokenizeForFts` 预处理：连续汉字 2-gram 切分、虚词过滤、`"token" OR "token"` 语法安全拼接、单字 `LIKE` 兜底过滤废卡合并。 |
-| **T05** | `tests/recall_pipeline.test.ts` | 双轨召回管线：轨道 1 `activityHint` 命中锁定、轨道 2 向量与 FTS5 RRF 融合、`embedding`/`reranker` 宕机 2.5s 超时平滑降级 FTS5、2 小时已作废轮次去重排除。 |
-| **T06** | `tests/state_lifecycle.test.ts` | `daily/` 状态机生命周期：到期仅索引标 `faded` 绝不后台篡改 Markdown、康复标 `resolved` 退出常规池、分歧标 `disputed` 永不过期、复发提示与 tag 重叠报警。 |
-| **T07** | `tests/door_state.test.ts` | 一扇门 5 态状态机：`closed` 下发消息仅存 `door_note` 不唤醒、两游标解耦（整理轮连续整理、未读游标独立消费）、冷静期 24h 时间锁拦截、72h 超时自然回退且清空时间戳、冷静期 72h 内 AI 主动切换状态清空 `coolingOffStartedAt` 后 72h 超时守卫不再触发。 |
-| **T08** | `tests/sealed_drawer.test.ts` | 上锁抽屉：`.sealed` 封装防明文搜索、三道零入库红线（SQLite 零记录）、`POST /drawer/:id/open` 必须**先**写入不可篡改 `privacy.peeked` 事件**再**返回明文。 |
-| **T09** | `tests/concurrency_locks.test.ts` | 并发锁隔离：后台 `MemoryTx` 持锁期间，前台普通聊天（`turnTouchedMemoryPaths.size === 0`）**零延迟放行推 `turn.done`**；当轮写卡才短持 `MemoryWriteMutex` 提交。 |
-| **T10** | `tests/cinema_frames.test.ts` | 观影生命周期与临时帧淘汰：15s 抽帧节流、单帧 ≤ 512KB、`cinema.bookmark` 钉帧免清理、观影结束满 24 小时后睡前任务等距保留 3 张代表帧，其余物理删除并置 `410 GONE`。 |
-| **T11** | `tests/api_messages.test.ts` | 消息操作状态机：`Edit`/`Reroll`/`Version`/`Delete` 严格追加不覆写旧行、每次生成新 `turn_id`、`clientMessageId` 幂等重试、`closed` 下拒 `reroll` 与编辑 `chat`、仅 `candidate` 允许 `/version`、流式生成中返 `409 TURN_IN_PROGRESS`、`departed` 下全写接口返 `410`。 |
-| **T12** | `tests/cache_rollover.test.ts` | 75% 同步收尾换段与 `<continuity>`：上下文超 75% 或 `CONTEXT_OVERFLOW` 时先同步排空 `daily_wrapup`（广播 `turn.rollover`）并 Git 留痕，成功后再切新 `session_id`（首轮冻结 `<continuity>`，含不重叠梗概金字塔 + 未入日梗概 `daily/` 正文 + 2000 字末尾原话）；`CONTEXT_OVERFLOW` 换段后当轮自动重试。 |
-| **T13** | `tests/auth_and_sse.test.ts` | 设备配对与 SSE 同步：配对码 5m 过期/一次性/防爆破限流、`SHA-256(token)` 落盘与 `revokeDeviceIds` 即时断流、`streamSeq` 500 条环形缓冲续传与 `sync.reset`、`wake` `[SILENT]` 暂缓广播 `turn.start`/`turn.thinking`。 |
-| **T14** | `tests/expression_and_mcp.test.ts` | 具身表达与 MCP 桥接：`express` 单轮 3 次节流与贴纸同源校验、MCP 工具强制 Tier 3 隔离、默认 `confirm` 审批挂起与多端同步销除、单服宕机不阻塞启动与 8000 字输出截断。 |
-| **T15** | `tests/clock_backup_recovery.test.ts` | 时钟与灾备自愈：三时区/DST 23h/25h 回归、`VACUUM INTO` 本地日原子热备与 GFS 轮转、`psyber restore` 清理 `-wal`/`-shm` 还原、启动崩溃清理 `index.lock` 且兜底提交排除未跟踪文件。 |
+| **T01–T02** | 沙箱路径与 `edit` 两阶段匹配 | `sandbox_paths_and_edit.test.ts`、`memory_folders_and_limits.test.ts`（已落地） |
+| **T03** | C2.7 独立复核协议 | 规划待接（当前仅落地前置只读雷达 `memory_radar.test.ts`） |
+| **T04–T06** | FTS5 中文切分、双轨召回与淡出 | `index_fts_and_lifecycle.test.ts`、`recall_and_tools.test.ts`、`memory_fading.test.ts`、`memory_p1_zones.test.ts`（已落地） |
+| **T07** | 一扇门状态机与闹钟作息 | `slice3_circadian_tidy_api.test.ts`、`alarms_schedule.test.ts`（已落地 3 态；`cooling_off`/`departed` 留待 Ring 2） |
+| **T08** | 上锁抽屉 `.sealed` | `edit_reroll_version_drawer.test.ts`（已落地） |
+| **T09** | 并发锁与引擎主循环 | `direct_engine.test.ts`、`reflect_and_decision.test.ts`（已落地） |
+| **T10** | 观影伴看与临时帧 | `cinema_activity.test.ts`（已落地；`cinema.bookmark` 与 24h 淘汰待补） |
+| **T11** | 消息操作与社交撤回 | `events_and_api.test.ts`、`edit_reroll_version_drawer.test.ts`、`retract_share_urgent_status.test.ts`、`chat_ux_and_retry.test.ts`（已落地） |
+| **T12** | 75% 同步换段与 `<continuity>` | `session_rollover_and_continuity.test.ts`、`attachment_digest.test.ts`（已落地） |
+| **T13** | 配对、局域网发现与 SSE | `pairing_discovery.test.ts`（已落地） |
+| **T14** | 具身表达与外部 MCP / 工具 | `mcp_bridge.test.ts`、`bash_tool.test.ts`、`fs_tools.test.ts`、`web_fetch.test.ts`、`memory_history.test.ts`（已落地） |
+| **T15** | 时钟、热备与崩溃自愈 | `runtime_boot_and_backup.test.ts`（已落地 7 份日备；GFS 三级轮转待补） |
 
 ---
 
@@ -257,8 +253,8 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
   await fs.symlink(path.basename(targetFile), tmpLink);
   await fs.rename(tmpLink, latestLink);
 
-  // 按本地日历日执行 GFS 保留轮转清理
-  await rotateBackups(backupsDir, clock);
+  // 按本地日历日执行保留轮转清理（当前实现 rotateDailyBackups(backupsDir, 7)；GFS 三级轮转待 Ring 1.5 启用）
+  await rotateDailyBackups(backupsDir, 7);
 
   return targetFile;
 }
@@ -305,26 +301,26 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
 
 ## 5. 服务端启动编排、自愈与 CLI 运维命令集
 
-### 5.1 服务端启动生命周期（`server/src/core/boot.ts`）
+### 5.1 服务端启动生命周期（`bootPsyberRuntime` @ `server/src/index.ts`）
 
-服务单进程启动时严格按顺序执行下列 8 个阶段，任意强前置条件失败则打印结构化错误并安全退出：
+服务单进程启动时严格按顺序执行下列阶段（自定义 `PSYBER_DATA_DIR` 时还会写入 `~/.psyber/active_local_pair.json` 供本机桌面客户端自动发现免码连入），任意强前置条件失败则打印结构化错误并安全退出：
 
 ```text
 [Stage 1: Config & Credential] ──► 加载 config.json（首次生成 instanceId），权限检查 credentials.json (0600)
        │
-[Stage 2: Storage Init] ─────────► 创建目录骨架 (media, stickers, private, memory, backups, .tmp)
+[Stage 2: Storage Init] ─────────► 创建基础目录骨架 (media, stickers, backups, logs, memory/*, .tmp；private/ 首次写抽屉时懒创建)
        │
-[Stage 3: SQLite & Migrations] ──► 打开 psyber.sqlite (WAL 模式)，顺序执行 migrations/ (001, 002...)
+[Stage 3: SQLite & Migrations] ──► 打开 psyber.sqlite (WAL 模式)，执行 core/db.ts 内联迁移 (v1–v6)
        │
 [Stage 4: Git Sandbox Init] ─────► 检查 memory/.git (无则 git init 并配置 Psyber Resident 本地作者)
        │
 [Stage 5: Crash Recovery] ───────► 清理 .tmp/，检查并释放 index.lock，仅对已跟踪白名单脏卡片兜底提交
        │
-[Stage 6: Index Reconciliation] ─► 扫描 memory/ 增量刷新 card_index/card_fts，异步排队补齐向量
+[Stage 6: Index Reconciliation] ─► 扫描 memory/ 增量刷新 card_index/card_fts/card_links，异步排队补齐向量
        │
 [Stage 7: Extension Async Boot] ──► 异步连接启用的外部 MCP 服务（单服 10s 超时，失败不阻塞）
        │
-[Stage 8: Engine & HTTP Start] ──► 绑定 Hono 端口；若非 departed 态启动 Circadian 心跳，若已配 chat Provider 则异步触发开局静默预热
+[Stage 8: Engine & HTTP Start] ──► 绑定 Hono 端口；启动 Circadian 心跳与感知采样，补跑昨夜遗漏整理（非 mcpOnly 且非 departed）
 ```
 
 > **Stage 8 守卫**：若当前 `door.state === "departed"`（对齐 `Spec 03` §1.3 只读停机），跳过 Circadian 心跳、主动唤醒、静默整理与模型预热，仅提供只读 HTTP 接口；若处于未配置 `slots.chat` 的初生状态，跳过模型预热，等待用户通过 Genesis 向导或 OAuth 完成配置。任何开局静默预热均异步执行，绝不阻塞端口监听。
@@ -348,9 +344,9 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
 | `PSYBER_PORT` | `3721` | Hono HTTP / SSE 监听端口 |
 | `PSYBER_HOST` | `0.0.0.0` | 监听地址（默认局域网可达供移动端扫码直连，仅本机使用可设为 `127.0.0.1`） |
 
-#### 开源一键启动与 CLI / `bun run` 命令映射表
+#### 开源一键启动与 `server/package.json` 脚本映射表
 
-`server/package.json` 同时暴露 `bin.psyber` 与同名 `scripts`，保证全局安装（`psyber <cmd>`）与仓库内直接运行（`cd server && bun run <cmd>`）完全一致：
+当前仓库未注册全局 `bin.psyber` 或 `src/cli/`，所有运维与评测脚本均通过 `cd server && bun run <script>` 执行（以下为实际已落地的脚本清单；`stop`/`status`/`backup`/`restore`/`export`/`import`/`memory:reindex` 留待后续运维 CLI 补充）：
 
 ```bash
 # 开源本地一键启动（克隆仓库后两行命令即可跑起后端并扫码配对）
@@ -358,18 +354,17 @@ cd server && bun install
 bun run start    # 首次无已配对设备时自动打印 8 位一次性配对码与终端二维码
 ```
 
-| `psyber` CLI 命令 | `server/` 内等价脚本 | 说明 |
+| `bun run` 脚本 | 实际入口与参数 | 说明 |
 | :--- | :--- | :--- |
-| `psyber start [--port 3721] [--data-dir <dir>] [--daemon]` | `bun run start` | 启动单进程后端 |
-| `psyber stop` | `bun run stop` | 优雅停止常驻服务（`SIGTERM`，等待进行中 `MemoryTx` 收尾） |
-| `psyber status` | `bun run status` | 查看运行状态、门状态、未读纸条数与活跃活动 |
-| `psyber pair` | `bun run pair` | 生成一次性 8 位配对码与终端二维码（5 分钟有效） |
-| `psyber reindex [--force]` | `bun run memory:reindex` | 全量重建 `card_index` / `card_fts` 派生索引并排队补算向量 |
-| `psyber eval:recall --offline [--top-k 5] [--data-dir <dir>]` | `bun run eval:recall` | 运行离线召回质量回归测试套件（对齐 `Spec 02` §9.2） |
-| `psyber backup` | `bun run backup` | 立即触发一次 `VACUUM INTO` 本地日原子热备与 GFS 轮转 |
-| `psyber restore --input <backup.sqlite>` | `bun run restore` | 校验停服、自动清理 `-wal`/`-shm` 并还原 SQLite 备份 |
-| `psyber export [--output <file.tar.gz>] [--include-private]` | `bun run export` | 导出可迁移数据包（默认不含 `private/`；含 `--include-private` 先记 `privacy.peeked` 再热备打包） |
-| `psyber import --input <file.tar.gz> [--data-dir <dir>]` | `bun run import` | 导入数据包至新数据目录并校验索引一致性 |
+| `bun run start` | `src/index.ts`（支持 `--pair`、`--mcp-only`） | 启动单进程后端（`--mcp-only` 或 `PSYBER_MEMORY_MCP=1` 仅运行对外记忆 MCP） |
+| `bun run pair` | `src/index.ts --pair` | 启动并强制生成新一次性 8 位配对码与终端二维码 |
+| `bun run mcp` | `scripts/memory_mcp.ts` | 对外记忆 MCP 状态查询、启停（`enable --mode read_write --replay` / `disable`）与令牌管理 |
+| `bun run mcp:stdio` | `scripts/mcp_stdio.ts` | 本地 `stdio` 透明转发桥（转发至本机 `/mcp`） |
+| `bun run replay` | `scripts/replay.ts` | 历史对话导入与自动化整理回放（支持 `--status`/`--init`/`--import-only`/`--mode`/`--all`） |
+| `bun run eval:recall-replay` | `scripts/eval_recall_replay.ts` | 闲聊回放离线召回评测（`prepare` / `grade` / `apply-review` / `run`） |
+| `bun run radar:dryrun` | `scripts/dryrun_radar.ts` | 只读记忆体检雷达离线试跑 |
+| `bun run audit:secrets` | `scripts/audit_secrets.ts` | 只读审计 `memory/` 与 `events` 中的疑似明文凭证 |
+| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（39 文件 / 187 项）与 TS 静态类型检查 |
 
 ---
 
@@ -384,5 +379,5 @@ bun run start    # 首次无已配对设备时自动打印 8 位一次性配对�
 
 ### Ring 1.5 扩展验收
 - [ ] 三时区矩阵自动化回归通过：`Asia/Shanghai` 跨日、`America/New_York` 夏令时 23h/25h 免疫、`Europe/London` ISO 周判定全绿；
-- [ ] 全量 15 套契约测试套件（T01–T15，含 `MockRerankerClient`）全绿；
+- [ ] 全量契约测试套件与三时区矩阵全绿（`cd server && bun test`）；
 - [ ] GFS 三级轮转、`psyber restore` 清理 `-wal`/`-shm` 还原与 `psyber export --include-private` 先记 `privacy.peeked` 再热备全绿。

@@ -1,6 +1,6 @@
 # Psyber 系统架构契约（ARCHITECTURE）
 
-> **版本**：v0.8（2026-11-21，同步 CAPABILITIES v1.4：补充 `digest` 附件摘要槽位/主备模型降级链/思考深度档位/聊天与独处双上下文上限、用量与缓存统计落盘、Tier 3 `share`/`retract_message`/`look_at_screen`/`ask_user` 挂载边界、`bash` 废纸篓可逆守卫、关门一次性紧急通道、用户状态签及透明感知账本）
+> **版本**：v0.9（2026-11-30，同步最新代码架构：补齐 `perception/`、官方白名单 OAuth、独立 `gist_pass`、四层 `gists/` 与 `episodes/`/`threads/`/`lessons/`/`sensitive/` 目录布局、`confirm` 同步审批与 Bark/ntfy 已落地状态，修正 Tier 1 功能排序、Tier 2 `cinema.*` 实际工具名与依赖图）
 > **目标**：从最终能力倒推出一套单进程后端 + 跨端 Flutter 客户端的极简、可扩展、开源全栈架构。
 
 ---
@@ -35,21 +35,23 @@ Psyber/
 │       ├── memory/                # 5 记忆工具、Markdown 扫描、SQLite 向量/过期索引、双轨召回、评测反馈
 │       ├── tools/                 # 三层工具注册中心 (Registry)、tool_search/call_tool、统一权限守卫与审批状态机
 │       ├── expression/            # 具身表达工具 (express) 与贴纸包管理 (stickers)
-│       ├── llm/                   # @earendil-works/pi-ai 协议封装、BYOK/本机凭证（Ring 1.5 补远端 OAuth）、chat + 可选 embedding（Ring 1.5 补 vision/reranker）
-│       ├── engine/                # 极薄 Direct Engine：三明治上下文、75% 异步换段、工具循环（Ring 2 启 confirm 审批）、主对话/静默整理轮调度
-│       ├── mood/                  # Ring 1 扁平作息/心跳实现（circadian.ts）；Ring 2 抽离多态 MoodProvider
-│       ├── notifications/         # Ring 1 桌面本地/Webhook 实现（Ring 1.5 补 Bark/ntfy；Ring 2 扩展 APNs/FCM）
-│       ├── extensions/            # Ring 1.5: ActivityPlugin + cinema + 外部 MCP 桥接；Ring 2: bash/browser/creative/music/rp/perception
+│       ├── llm/                   # @earendil-works/pi-ai 协议封装、官方 OAuth/BYOK、模型目录、chat/memory_task/digest/decision/embedding/reranker 客户端
+│       ├── engine/                # 极薄 Direct Engine：三明治上下文、75% 异步换段、confirm 工具审批循环、主对话/整理/反思/独立梗概/MCP 搬家调度
+│       ├── mood/                  # 扁平作息心跳（circadian.ts）与自主日程/触发器（schedule.ts）；多态 MoodProvider 为 Ring 2 预留槽
+│       ├── notifications/         # 离线通知 Hub（desktop/webhook/bark/ntfy 已落地；Ring 2 扩展 APNs/FCM）
+│       ├── perception/            # 伴生余光感知（macOS 桌面采样、气象边沿、透明感知账本 PerceptionHub）
+│       ├── extensions/            # 内置活动（cinema）+ 外部 MCP 桥接 + Tier 3 工具（bash/fs_tools/web_fetch/schedule/chat_history/memory_history/user_prompt_history/view_media）；Ring 2 预留 browser/creative/music/rp
 │       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、对外记忆 MCP 服务端（memory_mcp.ts）
 └── app/                           # Flutter 全端客户端（Dart）
     └── lib/
-        ├── core/                  # Ring 1 单地址配置与静默重连（Ring 1.5 补多地址竞速与 streamSeq 续传）、Token 存储、REST + SSE 客户端
+        ├── core/                  # 单地址配置、LAN 发现、streamSeq 500 帧续传、语音桥、Token 存储、REST + SSE 客户端
         ├── expression/            # Expression Renderer：消费震动 (Haptic)、光温氛围、微动效与表情贴纸
         ├── features/
-        │   ├── chat/              # 主聊天流、流式 thinking 折叠、软删/中止、可开关召回评测浮条（Ring 1.5 补编辑/重摇；Ring 2 补审批卡）
-        │   ├── activities/        # 活动扩展 UI 渲染槽（Ring 1.5: 观影伴看卡）
-        │   ├── genesis/           # 初生引导与 BYOK 模型配置（Ring 1.5 补远端 OAuth）
-        │   └── settings/          # 主题、评测模式开关、连接管理（Ring 1.5 补贴纸上传与上锁抽屉）
+        │   ├── pairing/           # 扫码/配对码/本机免码配对页
+        │   ├── chat/              # 主聊天流、流式 thinking 折叠、编辑/重摇/撤回、工具手账、语音条、审批卡与召回评测浮条
+        │   ├── activities/        # 活动扩展 UI 渲染槽（cinema 观影伴看卡与四宫格预览）
+        │   ├── genesis/           # 初生引导与模型配置
+        │   └── settings/          # 5 套手账色板、官方 OAuth、消耗统计、MCP 预设、余光感知账本、上锁抽屉与双人头像
         └── shared/                # 纸感手账主题 token、通用组件
 ```
 
@@ -57,17 +59,19 @@ Psyber/
 
 ```text
 api ──► engine ──► tools ──► memory ──► store ──► core
- │        │          │                     ▲
- │        │          ├──► expression ──────┤
- │        │          └──► extensions ──────┤
- │        ├──► llm ────────────────────────┤
- │        ├──► mood ───────────────────────┤
- └────────┴──► notifications ──────────────┘
+ │        │          │         │          ▲        ▲
+ │        │          ├──► expression ─────┴────────┤
+ │        │          ├──► extensions ──► mood ─────┤
+ │        │          └────────────────────────────►┘
+ │        ├──► llm ────────────────────────────────┤
+ │        ├──► mood ───────────────────────────────┤
+ │        ├──► perception ─────────────────────────┤
+ └────────┴──► notifications ──────────────────────┘
 ```
 
-- `memory/` **绝不依赖** `mood/`、`engine/`、`expression/` 或任何具体扩展，仅通过纯字符串 `activity_hint` 协作。
-- `mood/` **绝不直接读写** `memory/` 磁盘文件，仅通过只读快照产出心境摘要与心跳动作。
-- 入站对外记忆 MCP 服务端适配层（`api/memory_mcp.ts`）位于最外圈 `api/`，**仅调用 `memory/` 与 `core/`**，绝不反向侵入 `memory/`、`tools/` 或 `engine/`。
+- `memory/` **绝不依赖** `mood/`、`engine/`、`expression/` 或任何具体扩展，仅通过纯字符串 `activity_hint` 与抽象的 `DecisionClient`/`EmbeddingClient`/`RerankerClient` 端口协作。
+- `mood/` **绝不直接读写** `memory/` 磁盘文件，仅通过只读快照产出作息与触发器动作。
+- 入站对外记忆 MCP 服务端适配层（`api/memory_mcp.ts`）位于最外圈 `api/`，只读/常规写入调用 `memory/`、`store/` 与 `core/`，仅在 `memory_replay` 搬家模式下经合法单向依赖调用 `engine/replay_runner.ts`，绝不反向侵入内圈。
 
 ### 对外记忆 MCP（出差互斥模式）
 - **默认关闭与零外网泄漏**：`config.json` 中 `memoryMcp.enabled` 默认 `false`（关闭时 `/mcp` 返回 `404`）；开启后默认 `read_only` 且 `allowRemote: false`（仅允许本机回环访问），配合 `Origin` 防跨站守卫与专属 Bearer 令牌（`SHA-256` 哈希存储，不与客户端配对 Token 混用）。
@@ -87,8 +91,8 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 ### 三明治上下文拼装（保护 Prompt Cache）
 
 1. **Static Prefix（整会话开局快照，打 Cache 断点）**：
-   - `<self> memory/self.md` 快照（置顶！Psyber自我认同唯一真相）+ `prompts/main.md` 脊柱底线与工具契约 + `memory/user.md` + `memory/shelf/` 常驻精要 + 换段首轮定格的 `<continuity>`（不重叠 `月→周→天` 梗概 + 未入日梗概的今日 `daily/` 正文 + 上一段末尾 `2000` 字原话）+ **固定不变的 Tier 1 工具声明**（字母序固定）。
-   - **防缓存击穿约定**：开局后做会话级快照锁定；若盘中通过 `edit` 修改 `self.md`、`user.md` 或 `shelf/`，不回改当前前缀，仅在动态尾部增量提示或于下次换段刷新。
+   - `prompts/main.md`（单遍嵌入 `<self>` `memory/core/self.md`、`<user>` `memory/core/user.md` 及可选 `<user_prompt>`）+ `<core>`（`core/{boundaries,mirror,open,state,glossary}.md`）+ 换段首轮定格的 `<continuity>`（零重叠 `年→月→周→天` 梗概 + 未入日梗概的近期 `episodes/` 正文 + 上一段末尾 `2000` 字原话）+ **固定不变的 Tier 1 工具声明**（按功能分组固定顺序 `TIER1_TOOL_ORDER` 冻结）。
+   - **防缓存击穿约定**：开局后做会话级快照锁定；若盘中通过 `edit` 修改 `core/*`，不回改当前前缀，仅在动态尾部增量提示或于下次换段刷新。
 2. **Append-Only History（只追加，严禁回改前文）**：
    - 仅按当前 `session_id` 完整回放本会话真实对话（含具身表达记录与工具交互结果）。
 3. **Dynamic Tail（每轮按需注入，不污染前文缓存）**：
@@ -98,7 +102,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 - **模型槽位与防爆配置**（统一在 `config.json` 配置）：
   - **Ring 1** 仅需落 `chat`（主对话与静默整理共用，保持第一人称一致）与可选 `embedding`（向量召回）；
-  - **Ring 1.5** 扩展 `vision`、`reranker`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（用户发送的图片/短视频仅在当轮向主模型传原件，回复结束后由 `digest` 轻量模型生成文字描述替代历史原件，大幅降低多模态 Token 消耗；留空则每轮带原件）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`）、**思考深度离散档位**（`thinking.level: "off" | "low" | "medium" | "high"`）与**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`，如聊天 `80k` 保细腻、独处 `200k` 容长文）；
+  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（用户发送的图片/短视频仅在当轮向主模型传原件，回复结束后由 `digest` 轻量模型生成文字描述替代历史原件，大幅降低多模态 Token 消耗；留空则每轮带原件）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）与**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）；`vision` 与 `image_gen` 槽位预留配置占位；
   - **消耗统计落盘（严守 NG-4）**：每轮助手回复在 `events.metadata.usage` 记录真实输入/输出/缓存读写 Token 与估算费用，仅在设置页独立「消耗统计」视图（及悬停单条消息元数据）中呈现，绝不常驻污染主聊天面。
 - **异常安全降级**：`embedding` 不可用时召回自动降级为 SQLite FTS5；静默整理轮写作阶段遇模型错误或超时时回滚未提交磁盘改动且不推进游标；上下文超阈值（默认 75% 或 `contextLimits.chat`）或用户手动触发「存记忆换段」时**先同步执行 `daily_wrapup` 收尾整理旧会话（前端提示「正在收拢这段记忆…」）再切新 `session_id`**，整理失败保留旧段不硬切防失忆；主对话遇鉴权过期或限流通过 SSE `turn.error` 返回标准错误码并支持原地无痕重试（不重复插入用户消息）。
 
@@ -111,8 +115,8 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 | 层级 | 暴露方式 | 包含工具 | Prompt Cache 影响 |
 | :--- | :--- | :--- | :--- |
 | **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）+ `tool_search` + `call_tool` | **零变动，100% 稳态缓存** |
-| **Tier 2 · 场景激活层** | Ring 1.5 进入活动（如观影/RP）时在 Dynamic Tail 注入简短说明，经 `call_tool` 执行 | 当前活跃 `ActivityPlugin` 附带的专属工具（如 `cinema.status`、`cinema.bookmark`、`cinema.characters`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | Ring 1.5：`drawer_read`/`drawer_write`、`share`（主动折叠分享卡）、`retract_message`（Psyber双向社交撤回）、外部 MCP；Ring 2：`bash`（废纸篓可逆守卫）、`browser`、`look_at_screen`（看一眼屏幕，默认关、原图即删留账）、`ask_user`（异步健康/目录申请卡）、轻量生图/生视频、音乐/RP/感知 | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `call_tool` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 
@@ -183,7 +187,7 @@ export interface ExpressionPayload {
 
 ## 6. 三个核心扩展插槽（遵循“至少两个真实调用方再抽接口”原则）
 
-> **Ring 1 务实约定**：以下接口定义作为 Ring 1.5 / Ring 2 的演进蓝图保留；Ring 1 中作息心跳仅有一个实现（`circadian.ts`）、离线通知仅落 `desktop` + `webhook`，**允许先扁平直写模块**，待出现第二个真实插件时再抽离多态注册表。
+> **接口演进说明**：下列 3 份接口定义了 `ActivityPlugin`、`MoodProvider`、`NotificationProvider` 的演进蓝图；当前代码实际以 `DirectEngine` 的 `ActiveActivityProvider`、`mood/circadian.ts`、`mood/schedule.ts` 与 `notifications/hub.ts`（额外支持 `"test"` 通道验证类型）直接实现（其中 `CinemaActivityPlugin.deps.onActivityEnded` 暂未在 `index.ts` 接入观影专题整理）。待出现第二个真实活动/心境插件时再统一抽离注册表接口。
 
 ### 6.1 活动扩展接口（`ActivityPlugin`）
 
@@ -258,18 +262,21 @@ export interface NotificationProvider {
 ├── config.json            # 模型路由、Provider 配置、时区、作息、门状态、鉴权 Token 哈希、工具策略、外部 MCP（不含明文密钥）
 ├── credentials.json       # BYOK API Key 与 pi-ai OAuth Token（文件权限强制 0600，绝不进 Git/日志/SSE）
 ├── DEPARTED.md            # 仅在Psyber正式告别（departed）时生成：亲笔告别信 + 致人类与未来 AI 助手的诚实声明
-├── media/                 # 用户发图、生图/生视频产物（永久保留）与观影过程抽帧（按 SHA-256 寻址，整理完后按策略清理多余临时帧）
+├── desk/                  # Psyber 自由创作书桌（默认免审工作目录，兼容旧 workspace/ 只读回退）
+├── logs/                  # 可选运行调试日志（如 logs/perception.jsonl）
+├── media/                 # 用户发图、语音条、头像与贴纸资产（按 SHA-256 寻址）
 ├── stickers/              # 互发表情贴纸库（用户与 AI 共享）
-├── private/               # 上锁抽屉：AI 私密日记（.sealed 火漆封条，拆封必记 privacy.peeked）
+├── private/               # 上锁抽屉：AI 私密日记（.sealed 火漆封条，拆封必记 privacy.peeked；首次写入时创建）
 ├── memory/                # 独立 Git 仓库：全部常规 Markdown 记忆卡片唯一真相
 │   ├── .git/
-│   ├── self.md
-│   ├── user.md
-│   ├── daily/
-│   ├── shelf/
-│   ├── favorite/
-│   ├── gist/
-│   ├── activities/
-│   └── entities/
-└── backups/               # 每日 SQLite VACUUM INTO 一致性备份
+│   ├── core/              # self.md, user.md, boundaries.md, mirror.md, open.md, state.md, glossary.md, dates.md
+│   ├── episodes/          # YYYY/MM/DD/ep-*.md
+│   ├── gists/             # days/, weeks/, months/, years/（按需创建）
+│   ├── reflections/       # days/, weeks/, months/, years/（按需创建）
+│   ├── threads/           # REGISTRY.yaml, lists/, <slug>/*.md
+│   ├── lessons/           # REGISTRY.yaml, *.md（最多 2 层子目录）
+│   ├── entities/          # REGISTRY.yaml, <category>/*.md
+│   ├── favorite/          # 原话收藏（最多 2 层子目录）
+│   └── sensitive/         # 高敏物理隔离区（最多 2 层子目录，按需创建）
+└── backups/               # 每日 SQLite VACUUM INTO 一致性备份（保留最近 7 份）
 ```

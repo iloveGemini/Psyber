@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-30（官方白名单 OAuth 一键登录 `openai`/`openrouter`；`favorite/`/`lessons/`/`sensitive/` 最多 2 层自定义子目录、`lessons/REGISTRY.yaml` 阶段性复核与 `favorite/` 软水位提醒；独立纯净时间梗概轮 `gist_pass`、`write_episodes`、`main.md` v15 与 `chat_history`）。
+> 最后更新：2026-11-30（全仓文档与代码对齐梳理、`prompts/main.md` v16、`memory_replay` 两步拆分 `bedtime`→`gist`、`index.ts` wake SSE `toTimelineItem` 修复、`HealthInfo.memoryMcpEnabled` 与 `memory_mcp.updated` SSE）。
 
-## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、官方白名单 OAuth 一键登录、Ring 1.5 观影伴看自动拉起、四层独立梗概轮与 `write_episodes`、`chat_history`/`user_prompt_history`、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、P0/P1 隐私护栏、记忆反思与向量+Decision 召回/体检已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、MCP `memory_replay` 两步拆分（`bedtime`→`gist`）、官方白名单 OAuth 一键登录、Ring 2 伴生余光感知、Ring 1.5 观影伴看与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **全仓文档与代码对齐、MCP 搬家两步拆分与遗留缺陷修复（`docs/` + `prompts/` + `server/` + `app/`，2026-11-30）**：
+  - **文档与提示词对齐**：对齐 `README.md`、`AGENTS.md`、`docs/{CAPABILITIES,ARCHITECTURE,MEMORY,API,ROADMAP}.md`、`docs/spec/01..05`、`docs/howto/{memory-migration,perception-shortcuts}.md` 与 `prompts/README.md`（去除过期 SHA-256 自检、`days|weeks`、`activity:<slug>`、`daily/`、`threads.md` 与 `11 维 mind` 旧描述，补全 `/digest`、`/door-notes/:id/open`、`/notifications/test`、`/mcp/*`、`/llm/catalog/sync` 与完整 SSE 事件表，明确 `/cinema/frame` 采样间隔由 `cowatch` 自控）；`prompts/main.md` 升至 v16（`episodes/` 拆回 `episodes/`/`gists/`/`reflections/`），规范化 `recall-gate.md` 与 `memory-radar.md` 元数据。
+  - **MCP `memory_replay` 睡前两步拆分与护栏**：`engine/replay_runner.ts`、`engine/tidy.ts`、`engine/gist_pass.ts`（抽共享 `buildGistPassInput`）与 `api/memory_mcp.ts` 将全量模式睡前结算拆为条件 `phase: "bedtime"`（日反思看板+禁写 `gists/*`）→ 纯净 `phase: "gist"`（仅注 `<self>` + `gist.md` + 梗概原料，仅许写 `gists/*`）；更新 `tests/replay_mcp.test.ts`（13 组用例全过）。
+  - **全栈对齐修复**：`server/src/index.ts` 修复 wake 广播 `message.created` 改经 `toTimelineItem` 打包；`tests/llm_guardrails_usage_avatars.test.ts` 补离线 `fetchImpl` mock；Flutter `models.dart` 与 `app_controller.dart` 补齐 `HealthInfo.memoryMcpEnabled`、`memoryMcpActiveNotifier` 与 `memory_mcp.updated` SSE 处理，并补充 `psyber_app_test.dart` 回归单测。
 - **官方合规白名单 OAuth 一键授权（OpenAI Sign in with ChatGPT + OpenRouter PKCE，`docs/` + `server/` + `app/`，2026-11-30）**：
   - 后端严格白名单放行 `openai` 与 `openrouter`（拒绝灰区/非官方 OAuth Provider 防封号风险）：`core/config.ts` 新增 `openrouter` 协议、`core/credentials.ts` 扩展 `0600` `oauth`/`oauthDeviceId` 存储；新增 `llm/oauth.ts`（`OAuthSessionManager` 桥接 `@earendil-works/pi-ai` 为 HTTP 轮询 + 远程手动粘贴回调 + `agentName: "Psyber"` + 稳定 UUID `oauthDeviceId`，`resolveOAuthAccessToken` 按 Provider 互斥锁自动续期）；`llm/router.ts` 与 `api/admin_routes.ts` 接入 OAuth 凭证路由、自动续期及 `/api/v1/llm/oauth/*`（`providers`/`start`/`sessions/:id`/`submit`/`disconnect`）与脱敏设置透出；新增 `tests/llm_oauth.test.ts`（4 组用例）。
   - 客户端：`models.dart`/`api_client.dart`/`app_controller.dart` 新增 `OAuthSessionView` 与 5 个接口；新增 `features/settings/oauth_login_dialog.dart` 并在 `settings_panel.dart` 模型服务商页及添加弹窗提供「使用 ChatGPT 账号登录」「使用 OpenRouter 账号登录」、自动拉起浏览器/复制链接、远程手动粘贴回调与重新授权/断开操作；同步 `docs/API.md` 与 `psyber_app_test.dart`。
@@ -64,11 +68,11 @@
 - **历史阶段基座（`prompts/` + `docs/` + `server/` + `app/`，2026-11-21–26）**：完成快脑只读体检雷达（`memory/radar.ts`、`prompts/memory-radar.md`）、向量+独立精排+Decision `noul` 双边判据与 1 跳双链早停、闲聊回放评测（`eval:recall-replay`）、`hot-tidy` 与睡前日反思合流、Tier 3 工具集（`bash`/`fs_tools`/`web_fetch`/`memory_history`）、配对安全/局域网发现/扫码/本机免码、聊天输入台与时间线重设计及 SSE 500 帧断点续传（详情见 `git log`）。
 
 ### 下一步
-- 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。Spec 01/02 仍残留旧 `gist/days|weeks` 描述，待统一清理。
-- 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）；后端跑顺后在 Flutter 设置页补齐 `perception` 分源开关/城市配置、只读 `triggers` 列表与透明感知账本一键清空。
+- 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。
+- 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
-- 按需拓展：Flutter 设置页补齐 `serviceDevice` 编辑、`memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
+- 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-30）**：`bun run typecheck` 零错误，`bun test` 187 pass / 0 fail（39 文件，2,902 断言）。
-- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test`（35 用例）全部通过。
+- **`server/`（2026-11-30）**：`bun run typecheck` 零错误，`bun test` 187 pass / 0 fail（39 文件，2,919 断言）。
+- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail。

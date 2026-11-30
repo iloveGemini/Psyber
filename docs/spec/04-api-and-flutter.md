@@ -1,7 +1,7 @@
 # Spec 04 · REST/SSE 精确契约、多端同步、消息版本状态机与 Flutter 客户端架构规程
 
-> **版本**：v0.5（2026-11-21，同步 API v0.8 / CAPABILITIES v1.4：保持 Ring 1 15 REST + 1 SSE 零破坏；补齐 Ring 1.5/2 社交撤回 `Retract`、原地无痕重试、手动存记忆换段、折叠分享卡拆阅、双人状态签、双人头像、模型发现与测试、消耗统计、透明感知账本、异步申请卡精确 Schema，以及 Flutter 沉默/故障视觉隔离、整轮手账工具卡、5 套暖调色板、草稿/粘图/短视频抽帧与桌面轻量浮窗 UI 契约）
-> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.8 · [`MEMORY.md`](../MEMORY.md) v0.8 · [`API.md`](../API.md) v0.8 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.2 · [`02-memory-execution.md`](02-memory-execution.md) v0.8 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.5
+> **版本**：v0.6（2026-11-30，同步 API v0.9 / ARCHITECTURE v0.9：修正 `/health`、`pair`、官方 OAuth `/llm/oauth/*`、`TimelineItem` 新字段、`SanitizedSettings` 真实结构、`perception/ledger` 响应、`cinema` 响应与全量 SSE 事件载荷）
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6
 > **负责模块**：`server/src/api/`、`server/src/store/`、`app/lib/`
 
 ---
@@ -49,11 +49,14 @@
 
 | 端点 | 请求载荷 / Query | 响应 `200 OK` 精确结构 |
 | :--- | :--- | :--- |
-| `GET /api/v1/health` | 无（免鉴权，硬性 `< 20ms`，不扫磁盘/不调外网） | `{ "ok": true, "version": string, "instanceId": string, "serverTimeMs": number }` |
-| `POST /api/v1/auth/pair` | `{ "code": string, "deviceName": string, "platform": string }` | `{ "deviceId": string, "token": string, "instanceId": string, "serverVersion": string }` |
-| `POST /api/v1/auth/oauth/:provider/start` | `{ "redirectUri"?: string }` | `{ "flow": "pkce" \| "device_code", "authorizeUrl": string, "userCode"?: string, "verificationUri"?: string, "state": string, "expiresAt": number }` |
-| `POST /api/v1/auth/oauth/:provider/exchange` | `{ "state": string, "code"?: string }` | `{ "ok": true, "provider": string, "expiresAt": number }` |
-| `GET /api/v1/door` | 无 | `{ "state": "open"\|"quiet"\|"closed"\|"cooling_off"\|"departed", "note": string \| null, "updatedAt": number, "unreadDoorNotes": number, "coolingOffStartedAt"?: number, "departedAt"?: number, "farewell"?: string }` |
+| `GET /api/v1/health` | 无（免鉴权，硬性 `< 20ms`，不扫磁盘/不调外网） | `{ "ok": true, "version": string, "instanceId": string, "serverTimeMs": number, "memoryMcpEnabled": boolean }` |
+| `POST /api/v1/auth/pair` | `{ "code": string, "deviceName": string, "platform": string, "clientId"?: string }` | `{ "deviceId": string, "token": string, "instanceId": string, "serverVersion": string }` |
+| `POST /api/v1/auth/pair-code` | 无（需已配对鉴权） | `{ "code": string, "expiresAt": number, "urls": string[], "qrPayload": string }` |
+| `GET /api/v1/llm/oauth/providers` | 无 | `{ "providers": Array<{ "id": "openai"\|"openrouter", "label": string, "supportsBrowserCallback": boolean, "supportsManualPaste": boolean }> }` |
+| `POST /api/v1/llm/oauth/start` | `{ "provider": "openai"\|"openrouter", "mode"?: "auto"\|"manual" }` | `{ "sessionId": string, "provider": string, "authUrl": string, "status": "pending", "expiresAt": number }` |
+| `GET/POST/DELETE /api/v1/llm/oauth/sessions/:sessionId(/submit)` | `submit`: `{ "redirectUrl"?: string, "code"?: string }` | `GET`/`POST`: `{ "sessionId": string, "status": string, "error"?: string }`；`DELETE`: `{ "ok": true }` |
+| `POST /api/v1/llm/oauth/disconnect` | `{ "provider": "openai"\|"openrouter" }` | `{ "ok": true, "provider": string }` |
+| `GET /api/v1/door` | 无 | `{ "state": "open"\|"quiet"\|"closed", "note": string \| null, "updatedAt": number, "unreadDoorNotes": number }`（`cooling_off`/`departed` 留待 Ring 2 启用） |
 | `GET /api/v1/genesis` | 无 | `{ "initialized": boolean, "named": boolean, "residentName": string \| null, "residentPronoun": string \| null, "userName": string \| null, "userPronoun": string \| null, "hasChatProvider": boolean, "timezone": string, "sleepWindow": { "start": string, "end": string } }` |
 | `POST /api/v1/genesis` | `{ "residentName"?: string, "userName"?: string, "userPronoun"?: string, "timezone": string, "sleepWindow"?: { "start": string, "end": string }, "llm"?: Partial<LlmConfig>, "credentials"?: Record<string, { "apiKey": string }> }` | `{ "ok": true, "named": boolean, "residentName": string \| null, "residentPronoun": string \| null, "userName": string \| null, "userPronoun": string \| null }`（`credentials` 中的 BYOK `apiKey` 直落 `credentials.json` 0600，绝不写入 `config.json`；`self.md` 以 `name` 与可选 `pronoun: ""` 初始化（不再设 `named` 字段），若填 `residentName` 则写入 `name` 并直接完成定名，留空保持 `name: ""` 进入中性初生；同步初始化 `user.md` `name` 与 `pronoun`） |
 
@@ -72,19 +75,28 @@ export interface TimelineItem {
   version: number;                       // 当前版本号（1-based）
   versionCount: number;                  // 同 groupId 下可切换版本总数（candidate + active）
   role: "user" | "assistant" | "system" | "task";
-  kind: "chat" | "door_note" | "wake" | "memory_task" | "activity_event" | "door.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
+  kind: "chat" | "door_note" | "wake" | "silence" | "memory_task" | "activity_event" | "door.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
   activity: string | null;
   content: string;
   thinking?: string | null;              // 仅 assistant 折叠展示
   attachments?: Array<{ hash: string; url: string; mimeType: string; digest?: string }>;
+  videoClip?: { mediaHash: string; durationSec?: number; mimeType?: string };
+  voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
+  attachmentDigest?: string;
+  attachmentDigestStatus?: "pending" | "done" | "failed";
+  cinemaSnapshot?: Record<string, unknown>;
   sticker?: { id: string; label: string; url: string } | null;
   expressions?: ExpressionPayload[];     // 历史具身表达记录
   shares?: Array<{ id: string; title: string; content: string; openedAt?: number }>; // Ring 1.5 折叠分享卡
   toolSummary?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen" }>;
   journalSteps?: Array<{ step: number; thinking?: string; tools?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen" }> }>;
-  usage?: { model: string; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; estimatedCostUsd?: number };
+  model?: string;
+  usage?: { model?: string; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; estimatedCostUsd?: number };
   retracted?: boolean;                   // Ring 1.5 双向社交撤回标记（为 true 时界面隐藏正文与思考）
+  retractedBy?: "user" | "resident";
   urgent?: boolean;                      // Ring 1.5 关门态一次性紧急直达标记
+  openedAt?: number;                     // 门缝纸条首次拆阅时间戳
+  readByResident?: boolean;              // 用户门缝纸条是否已被 Psyber 读取
   recallCount?: number;                  // 仅 assistant；供评测模式浮条显示
   aborted?: boolean;
   createdAt: number;
@@ -94,11 +106,13 @@ export interface TimelineItem {
 | 端点 | 请求载荷 / Query | 响应结构与关键状态码 |
 | :--- | :--- | :--- |
 | `GET /api/v1/chat/history` | `?before=<eventId>&limit=50`（`limit` 夹逼 `1..100`） | `200`: `{ "items": TimelineItem[], "hasMore": boolean, "nextBefore": string \| null, "latestEventSeq": number, "activeTurnId": string \| null, "rolloverInProgress": boolean, "identity"?: { "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }, "contextUsage"?: ContextUsageSnapshot }`（返回 `status IN ('active', 'retracted')` 项，其中 `retracted` 项剥除正文与思考；按 `seq DESC` 截取 `limit` 条后翻转为 `seq ASC` 旧→新返回） |
-| `POST /api/v1/chat/messages` | `{ "clientMessageId": string, "content": string, "activityHint"?: string, "attachments"?: string[], "stickerId"?: string, "urgent"?: boolean }`（`attachments` 为已上传的 media hash 数组；纯图/纯贴纸允许 `content` 为 `""`，但 `content.trim()`、`attachments`、`stickerId` 至少一项非空；`urgent: true` 仅 Ring 1.5 于 `closed` 态一次性直达，`cooling_off` 返 `409 DOOR_COOLING_OFF`） | `202 Accepted`: `{ "message": TimelineItem, "deliveredAs": "chat" \| "door_note", "turnId": string \| null }`；重复 `clientMessageId` 幂等返回原记录；落盘新消息时立即重置 `consecutiveUnansweredWakes = 0`；上下文达阈值时先同步整理旧会话再切新段（收尾期间新消息照常 `202` 排队，切段后自动重绑至新 `session_id`）；三者皆空返 `400 EMPTY_MESSAGE`；无效 `stickerId` 返 `400 INVALID_STICKER`；`departed` 返 `410 GONE` |
-| `POST /api/v1/chat/messages/:id/edit` | `{ "content": string, "clientMessageId"?: string }` | `202`: `{ "message": TimelineItem, "turnId": string \| null }`（静默修对话，见 §4 状态机）；非末条活跃用户消息返 `409 NOT_LATEST_USER_MESSAGE`；关门态编辑 `chat` 返 `409 DOOR_CLOSED`；`departed` 返 `410 GONE` |
-| `POST /api/v1/chat/messages/:id/reroll` | `{}` | `202`: `{ "turnId": string, "groupId": string, "nextVersion": number }`（静默修对话，绝不告知Psyber）；`closed`/`cooling_off` 返 `409 DOOR_CLOSED`；当前有进行中流式生成返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 GONE` |
+| `POST /api/v1/chat/messages` | `{ "clientMessageId": string, "content": string, "activityHint"?: string, "attachments"?: string[], "stickerId"?: string, "videoClip"?: object, "voiceClip"?: { "mediaHash": string, "durationSec": number, "mimeType"?: string }, "urgent"?: boolean }`（`attachments` 为已上传的 media hash 数组；纯图/纯贴纸/纯语音条允许 `content` 为 `""`；`urgent: true` 仅于 `closed` 态一次性直达，`cooling_off` 返 `409 DOOR_COOLING_OFF`） | `202 Accepted`: `{ "message": TimelineItem, "deliveredAs": "chat" \| "door_note", "turnId": string \| null, "deferredByDnd"?: true }`；重复 `clientMessageId` 幂等返回原记录；落盘新消息时立即重置 `consecutiveUnansweredWakes = 0`；出差互斥态返 `409 MCP_ACTIVE`；上下文达阈值时先同步整理旧会话再切新段；空消息返 `400 EMPTY_MESSAGE`；无效附件/贴纸返 `400 INVALID_ATTACHMENTS` / `400 INVALID_STICKER`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
+| `POST /api/v1/chat/messages/:id/digest` | 无 | `202`: `{ "ok": true, "messageId": string, "status": "pending" }`（未配 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`；无媒体返 `400 NO_MEDIA_ATTACHMENTS`） |
+| `POST /api/v1/chat/messages/:id/edit` | `{ "content": string, "clientMessageId"?: string }` | `202`: `{ "message": TimelineItem, "turnId": string \| null, "deferredByDnd"?: true }`（静默修对话，见 §4 状态机）；出差态返 `409 MCP_ACTIVE`；非末条活跃用户消息返 `409 NOT_LATEST_USER_MESSAGE`；关门态编辑 `chat` 返 `409 DOOR_CLOSED`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
+| `POST /api/v1/chat/messages/:id/reroll` | `{}` | `202`: `{ "turnId": string, "groupId": string, "nextVersion": number }`（静默修对话，绝不告知Psyber）；出差态返 `409 MCP_ACTIVE`；`closed`/`cooling_off` 返 `409 DOOR_CLOSED`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
 | `POST /api/v1/chat/messages/:id/version` | `{ "version": number }` | `200`: `{ "activated": TimelineItem, "groupId": string }`（仅允许在 `candidate` 助手版本组间切换并广播 `message.updated`）；目标非 `candidate` 返 `409 INVALID_VERSION_TARGET`；流式生成中返 `409 TURN_IN_PROGRESS` |
-| `POST /api/v1/chat/messages/:id/retract` | `{}`（Ring 1.5 社交撤回） | `200`: `{ "retractedId": string, "eventSeq": number }`（仅允许用户撤回自己的活跃消息，置 `status = 'retracted'` 并广播 `message.updated`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 GONE`） |
+| `POST /api/v1/chat/messages/:id/retract` | `{}`（Ring 1.5 社交撤回） | `200`: `{ "retractedId": string, "eventSeq": number, "message": TimelineItem }`（仅允许用户撤回自己的活跃消息，置 `status = 'retracted'` 并广播 `message.updated`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED`） |
+| `POST /api/v1/door-notes/:id/open` | 无 | `200`: `{ "ok": true, "id": string, "openedAt": number, "firstOpen": boolean }`（标记门缝纸条首次拆阅并广播 `door_note.opened`） |
 | `DELETE /api/v1/chat/messages/:id` | 无 | `200`: `{ "deletedId": string, "eventSeq": number }`（静默软删置 `status = 'deleted'`，绝不告知Psyber，广播 `message.updated`）；`departed` 返 `410 GONE` |
 | `POST /api/v1/turns/:turnId/abort` | 无 | `200`: `{ "ok": true, "turnId": string, "aborted": boolean }`（幂等；已结束轮返回 `aborted: false`） |
 | `POST /api/v1/turns/:turnId/retry` | `{}`（Ring 1.5 原地无痕重试） | `202`: `{ "turnId": string, "retriedFromTurnId": string }`（沿用上一失败轮次的用户原话直接续跑，绝不重复插入用户消息气泡；若上一轮已在多步工具循环中完成部分步骤，则补推已完成进度并从断点步骤接续）；非可重试失败轮返 `409 TURN_NOT_RETRYABLE` |
@@ -127,8 +141,12 @@ export interface ActivitySessionView {
 // 脱敏设置快照（严禁返回任何 API Key / OAuth Token / Push Token 明文）
 export interface SanitizedSettings {
   timezone: string;
+  serviceDevice?: string;
+  userPrompt?: string;
+  userPromptUpdatedAt?: number | null;
+  userPromptHistory?: Array<{ version: number; text: string; firstSentAt: number }>;
   llm: {
-    providers: Record<string, { kind: string; authMode: "oauth" | "api_key"; baseUrl?: string; authStatus: "configured" | "expired" | "unset" }>;
+    providers: Record<string, { kind: string; authMode: "oauth" | "api_key"; baseUrl?: string; models?: string[]; modelOverrides?: Record<string, unknown>; authStatus: "configured" | "unset" }>;
     slots: LlmConfig["slots"];
     thinking: LlmConfig["thinking"];
     contextLimits?: LlmConfig["contextLimits"];
@@ -139,11 +157,18 @@ export interface SanitizedSettings {
   recallEvalNoticeResident?: boolean; // 可选：开启召回评测检视时是否坦诚告知Psyber
   recall: RecallConfig;
   radar: RadarConfig;
-  circadian: { sleepStart: string; sleepEnd: string; heartbeatIntervalMin: number; proactiveEnabled: boolean; proactiveMinGapMin: number; proactiveCooldownMin: number };
-  notifications: { channels: Record<string, { enabled: boolean; configured: boolean; summary?: string }> };
-  tools: { defaultConfirmTimeoutSec: number; sessionAllowEnabled: boolean };
+  circadian: { sleepStart: string; sleepEnd: string; bedtimeIdleMin: number; bedtimeForceAfterSleepEndMin: number; heartbeatIntervalMin: number; proactiveEnabled: boolean; proactiveMinGapMin: number; proactiveCooldownMin: number; dailyWakeBudget: number };
+  residentSchedule?: ResidentScheduleView;
+  notifications: { desktop?: { enabled: boolean }; webhook?: { enabled: boolean; url?: string }; bark?: { enabled: boolean; serverUrl?: string }; ntfy?: { enabled: boolean; serverUrl?: string; topic?: string }; hasBarkKey: boolean; hasNtfyToken: boolean };
+  bash?: { enabled: boolean; deskDir: string; allowedDirs: string[]; timeoutMs: number };
+  memoryMcp?: SanitizedMemoryMcpConfig;
+  cinema?: CinemaConfig;
+  perception?: PerceptionConfig;
+  tools: ToolCatalogItem[];
+  disabledTools?: string[];
   mcpServers: Array<{ id: string; enabled: boolean; transport: "stdio" | "streamable_http"; trustLevel: "confirm" | "auto"; status: "connected" | "degraded" | "disabled" }>;
-  devices: Array<{ deviceId: string; deviceName: string; platform: string; createdAt: number; lastSeenAt: number; hasPushToken: boolean }>;
+  devices: Array<{ deviceId: string; deviceName: string; platform: string; createdAt: number; lastSeenAt: number }>;
+  system?: { platform: string; arch: string; dataDir: string };
 }
 ```
 
@@ -154,27 +179,30 @@ export interface SanitizedSettings {
 | `GET /api/v1/recall/stats` | 无 | `{ "total": number, "useful": number, "noisy": number, "missed": number, "precision": number \| null, "byTrack": Record<string, { "hits": number, "useful": number, "noisy": number }> }` |
 | `GET /api/v1/drawer` | 无 | `{ "items": Array<{ "id": string, "title": string, "createdAt": number, "updatedAt": number, "peeked": boolean, "lastPeekedAt"?: number }> }`（**绝不返回正文**） |
 | `POST /api/v1/drawer/:id/open` | `{ "confirmed": true }`（防误触显式确认字段） | `{ "id": string, "title": string, "content": string, "createdAt": number, "updatedAt": number, "peekedEventId": string }`（严格写 `privacy.peeked` 先于返回） |
-| `GET /api/v1/activities` | 无 | `{ "activeSession": ActivitySessionView \| null, "spaces": Array<{ "slug": string, "title": string, "decay": string, "cardCount": number }> }` |
+| `GET /api/v1/activities` | `?probe=0` 可选 | `{ "activeSession": ActivitySessionView \| null, "spaces": [], "cinema"?: CinemaBridgeStatus }` |
 | `POST /api/v1/media` | `multipart/form-data`（字段 `file`，上限 `20 MB`） | `{ "hash": string, "url": string, "mimeType": string, "size": number }`；超 `20 MB` 返 `413 PAYLOAD_TOO_LARGE` |
 | `GET /api/v1/media/:hash` | 无（支持 `If-None-Match`） | 二进制流 + `ETag` + `Cache-Control: public, max-age=31536000, immutable`；已淘汰临时观影帧返 `410 GONE` |
 | `GET /api/v1/stickers` | 无 | `{ "items": Array<{ "id": string, "label": string, "pack": string, "url": string, "useCount": number }> }` |
-| `POST /api/v1/stickers` | `multipart/form-data`（`file`、`id`、`label`、`pack?`，上限 `2 MB`） | `{ "id": string, "label": string, "pack": string, "url": string }`；超 `2 MB` 返 `413 PAYLOAD_TOO_LARGE` |
-| `POST /api/v1/devices/push-token` | `{ "provider": "bark"\|"ntfy"\|"webhook"\|"apns"\|"fcm", "token": string, "endpoint"?: string }` | `{ "ok": true, "deviceId": string }`（敏感令牌写入 `credentials.json` 的 `pushTokens[deviceId] = { provider, token, endpoint, updatedAt }`，由 `NotificationHub` 与 `config.json` 全局 `notifications.channels` 合并扇出；设备吊销时自动清除对应项） |
-| `GET /api/v1/settings` | 无 | `SanitizedSettings`（**严禁返回任何 API Key / OAuth Token / Push Token 明文**） |
-| `PATCH /api/v1/settings` | 局部配置补丁（支持更新 `llm` / 新 `apiKey`（写入 `credentials.json`）、`recall`、`radar`、`circadian`、`notifications`、`tools`、`bash`、`mcpServers`、`timezone`、`recallEvalNoticeResident` 及 `revokeDeviceIds?: string[]`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `mcpServers` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
-| `GET /api/v1/llm/models` | `?provider=<id>`（Ring 1.5 模型发现） | `{ "models": Array<{ "id": string; "name": string; "provider": string; "contextWindow"?: number; "maxTokens"?: number; "thinkingLevels"?: string[] }> }` |
-| `POST /api/v1/llm/test` | `{ "provider": string; "model": string }`（Ring 1.5 一键测试） | `{ "ok": boolean; "latencyMs": number; "error"?: string }` |
-| `GET /api/v1/usage/stats` | 无（Ring 1.5 设置页消耗统计） | `{ "today": UsageBucket, "total": UsageBucket, "daily": Array<{ "date": string } & UsageBucket>, "byModel": Array<{ "model": string } & UsageBucket> }`（含 `inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheHitRate`/`estimatedCostUsd`） |
-| `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | `{ "moodText"?: string \| null, "undisturbed"?: boolean }`（Ring 1.5） | `{ "moodText": string \| null, "undisturbed": boolean, "updatedAt": number }`（广播 `user_status.updated`） |
-| `POST /api/v1/avatars/:who` | `multipart/form-data`（`file`，`:who` 为 `user` 或 `resident`，上限 `5 MB`，Ring 1.5） | `{ "who": "user" \| "resident", "hash": string, "url": string }`（落盘 `media/`，`pinned = 1`） |
-| `GET /api/v1/perception/ledger` | 无（Ring 2 透明感知账本） | `{ "ceiling": Record<string, boolean>, "residentAttention": Record<string, string>, "desktop"?: object, "mobile"?: object, "screenViews": { "count": number, "lastAt"?: number, "lastReason"?: string }, "healthRequests": AsyncRequestView[] }` |
-| `DELETE /api/v1/perception/ledger/:scope` | 无（`:scope` 为 `screen` \| `mobile` \| `health` \| `all`，Ring 2） | `{ "ok": true, "clearedScope": string }`（彻底擦除对应感知数据与账本，擦除权永久归用户） |
+| `POST /api/v1/stickers` | `multipart/form-data`（规划待补） | Ring 1.5 规划接口，后端当前仅实现 `GET` |
+| `POST /api/v1/devices/push-token` | 规划待补 | Ring 1.5/2 规划接口，后端当前使用全局通知通道 |
+| `GET /api/v1/settings` | 无 | `SanitizedSettings`（**严禁返回任何 API Key / OAuth Token 明文**） |
+| `PATCH /api/v1/settings` | 局部配置补丁（支持 `llm`/`apiKeys`/`deleteProviderIds`/`credentials`、`recall`、`radar`、`circadian`、`notifications`/`notificationSecrets`、`bash`、`mcpServers`/`mcpSecrets`、`memoryMcp`、`cinema`、`perception`、`disabledTools`、`serviceDevice`、`userPrompt`、`timezone`、`recallEvalNoticeResident`、`revokeDeviceIds`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `mcpServers`/`perception`/`cinema` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
+| `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` | `?provider=<id>` | `{ "models": Array<{ "id": string; "name": string; "provider": string; "contextWindow"?: number; "maxTokens"?: number; "thinkingLevels"?: string[] }> }` / `{ "ok": true, "syncedAt": number }` |
+| `POST /api/v1/llm/test` | `{ "provider": string; "model": string }` | `{ "ok": boolean; "latencyMs": number; "error"?: string }` |
+| `GET /api/v1/usage/stats` | `?days=N` 可选 | `{ "today": UsageBucket, "total": UsageBucket, "daily": Array<{ "date": string } & UsageBucket>, "byModel": Array<{ "model": string } & UsageBucket>, "range"?: UsageBucket, "rangeDays"?: number }` |
+| `POST /api/v1/notifications/test` | `{ "channel": "desktop"\|"webhook"\|"bark"\|"ntfy" }` | `{ "ok": boolean, "error"?: string }` |
+| `GET /api/v1/mcp/presets` / `POST /api/v1/mcp/:id/reconnect` | 无 | 返回内置 MCP 预设清单 / 重连结果 `{ "ok": boolean, "status": string }` |
+| `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | `{ "moodText"?: string \| null, "undisturbed"?: boolean }` | `{ "moodText": string \| null, "undisturbed": boolean, "updatedAt": number }`（广播 `user_status.updated`） |
+| `POST /api/v1/avatars/:who` | `multipart/form-data`（`file`，`:who` 为 `user` 或 `resident`，上限 `5 MB`） | `{ "who": "user" \| "resident", "hash": string, "url": string }`（落盘 `media/`，`pinned = 1`，广播 `avatars.updated`） |
+| `POST /api/v1/perception/report` | `{ "sensor": "place" \| "phone" \| "desk", "value": string }` | `{ "ok": true, "recorded": boolean, "event"?: object }`（硬拦截原始 GPS 字段） |
+| `GET /api/v1/perception/ledger` | `?limit=50` 可选 | `{ "enabled": boolean, "sources": { "desk": boolean, "place": boolean, "phone": boolean, "weather": boolean }, "snapshot": { "desk"?: object, "place"?: object, "phone"?: object, "weather"?: object }, "counts": object, "recentEvents": Array<object>, "triggerCount": number }` |
+| `DELETE /api/v1/perception/ledger/:scope` | 无（`:scope` 为 `desk` \| `place` \| `phone` \| `weather` \| `mobile` \| `all`） | `{ "ok": true, "scope": string, "deletedCount": number }`（彻底擦除对应感知数据与账本，擦除权永久归用户） |
 
-### 2.4 观影扩展子路由（3 端点，对齐 `Spec 03` §4.3）
+### 2.4 观影扩展子路由（对齐 `Spec 03` §4.3 与 `API.md` §3）
 
-- `POST /api/v1/activities/cinema/start`：`{ "title": string, "source"?: string, "season"?: number, "episode"?: number, "durationSec"?: number, "topicHint"?: string }` → `200`: `{ "session": ActivitySessionView }`（已有活跃活动返 `409 ACTIVITY_ALREADY_ACTIVE`；`departed` 返 `410 GONE`）
-- `POST /api/v1/activities/cinema/frame`：`{ "sessionId"?: string, "positionSec": number, "playbackState": "playing"\|"paused", "frameBase64"?: string, "frameMode"?: "single"\|"grid_2x2", "mediaHash"?: string, "subtitle"?: string, "characters"?: Array<{ "name": string, "aliases"?: string, "outfit"?: string, "relation"?: string }> }` → `200`: `{ "accepted": true, "frameSaved": boolean, "mediaHash"?: string, "sessionStatus": "active" }`（单帧/四宫格解码超 `512 KB` 返 `413 PAYLOAD_TOO_LARGE`；`departed` 返 `410 GONE`）
-- `POST /api/v1/activities/cinema/end`：`{ "sessionId"?: string, "reason"?: "user_ended"\|"finished" }` → `200`: `{ "ok": true, "sessionId": string, "endedAt": number }`（`departed` 返 `410 GONE`）
+- `POST /api/v1/activities/cinema/start`：`{ "title"?: string, "source"?: string, "season"?: number, "episode"?: number, "durationSec"?: number, "topicHint"?: string }` → `200`: `{ "session": ActivitySessionView, "bridge": CinemaBridgeStatus }`（已有活跃活动返 `409 ACTIVITY_ALREADY_ACTIVE`；`START_ABORTED` 返 `503`）
+- `POST /api/v1/activities/cinema/frame`：`{ "sessionId"?: string, "positionSec": number, "playbackState": "playing"\|"paused", "frameBase64"?: string, "mediaHash"?: string, "subtitle"?: string, "characters"?: Array<{ "name": string, "aliases"?: string, "outfit"?: string, "relation"?: string }> }` → `200`: `{ "accepted": true, "frameSaved": boolean, "mediaHash"?: string, "sessionStatus": string, "session": ActivitySessionView }`（单帧/四宫格解码超 `512 KB` 返 `413 PAYLOAD_TOO_LARGE`；由 `cowatch` 自控采样）
+- `POST /api/v1/activities/cinema/end`：`{ "sessionId"?: string, "reason"?: "user_ended"\|"finished"\|"timeout" }` → `200`: `{ "ok": true, "sessionId": string, "endedAt": number }`
 
 ---
 
@@ -184,18 +212,22 @@ export interface SanitizedSettings {
 
 连接地址：`GET /api/v1/stream?lastEventId=<streamSeq>&foreground=<true|false>`（支持标准请求头 `Last-Event-ID`，Query 优先）。服务端维护内存环形事件缓冲（默认保留最近 **`500` 条**事件，覆盖短时切后台/弱网断连）。
 
-### 3.1 20 类实时事件 + `ping` 心跳精确 JSON 载荷
+### 3.1 实时事件 + `ping` 心跳精确 JSON 载荷
 
 每条非心跳 SSE 帧均携带内存流全局单调整数 `id: <streamSeq>`（与 SQLite `events.seq` 独立，服务重启后从 1 重新递增并向携带旧 `lastEventId` 的客户端下发 `sync.reset`）、`event: <name>` 与 `data: <json>`（`ping` 不递增 `streamSeq`）：
 
 | `event` 名称 | `data` JSON 结构 | 备注 |
 | :--- | :--- | :--- |
-| `message.created` | `{ "message": TimelineItem }` | 任一端发消息、塞纸条或助手落盘时广播给全部在线端 |
-| `message.updated` | `{ "action": "edit"\|"version"\|"delete"\|"retract", "message"?: TimelineItem, "deletedId"?: string, "retractedId"?: string, "groupId"?: string }` | 多端同步版本切换、静默编辑/软删与双向社交撤回 |
+| `message.created` | `{ "message": TimelineItem }` | 任一端发消息、塞纸条、系统提醒或助手落盘时广播给全部在线端 |
+| `message.updated` | `{ "action": "edit"\|"version"\|"delete"\|"retract"\|"digest"\|"cinema_snapshot", "message"?: TimelineItem, "deletedId"?: string, "retractedId"?: string, "groupId"?: string }` | 多端同步版本切换、静默编辑/软删、社交撤回、附件摘要与观影快照回填 |
 | `door.updated` | `{ "state": string, "note": string \| null, "updatedAt": number }` | 门状态或门牌便签变更时广播 |
-| `identity.updated` | `{ "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }` | `self.md` / `user.md` 名字或代词变更时同步广播 |
-| `user_status.updated` | `{ "moodText": string \| null, "undisturbed": boolean, "updatedAt": number }` | 用户侧双人状态签（心绪与勿扰）多端实时同步（Ring 1.5） |
-| `turn.start` | `{ "turnId": string, "mode": "chat"\|"wake"\|"memory_task"\|"solitary", "label"?: string }` | **`wake` 模式在前 16 字符确认非 `[SILENT]`（或产生实质工具调用）前暂缓广播** |
+| `door_notes.read` / `door_note.opened` | `{ "upToId": string }` / `{ "id": string, "openedAt": number }` | 门缝纸条已读推进与首次拆阅多端同步 |
+| `identity.updated` | `{ "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }` | `core/self.md` / `core/user.md` 名字或代词变更时同步广播 |
+| `avatars.updated` | `{ "userUrl"?: string, "residentUrl"?: string }` | 双人头像上传后即时刷新 |
+| `user_status.updated` | `{ "moodText": string \| null, "undisturbed": boolean, "updatedAt": number }` | 用户侧双人状态签（心绪与勿扰）多端实时同步 |
+| `memory_mcp.updated` | `{ "enabled": boolean, "accessMode": "read_only"\|"read_write" }` | 对外记忆 MCP 出差互斥模式开关或读写模式热切换广播 |
+| `turn.start` | `{ "turnId": string, "mode": "chat"\|"wake", "label"?: string }` | **`wake` 模式在前 16 字符确认非 `[SILENT]`（或产生实质工具调用）前暂缓广播** |
+| `turn.tidy` | `{ "phase": "started"\|"done"\|"deferred"\|"error", "taskType": string, "mode": string, "reason"?: string, "sessionId"?: string, "message"?: string }` | 静默整理轮进度与错误广播 |
 | `turn.thinking` | `{ "turnId": string, "delta": string, "step"?: number }` | `wake` 模式下随 `turn.start` 一并暂缓；`step` 区分单轮多步思考归属 |
 | `turn.expression` | `{ "turnId": string, "haptic"?: string, "atmosphere"?: object, "motion"?: string, "sticker"?: { "id": string, "label": string, "url": string } }` | 客户端 Expression Renderer 实时消费 |
 | `turn.tool` | `{ "turnId": string, "callId": string, "name": string, "label": string, "kind"?: "general"\|"screen", "status": "running"\|"done"\|"error", "step"?: number, "screenshotUrl"?: string, "reason"?: string }` | 前端同轮手账按 `step` 聚合工具进度（`kind === 'screen'` 永不折叠，独立渲染 `ScreenCard`） |
@@ -208,7 +240,7 @@ export interface SanitizedSettings {
 | `request.created` / `request.decided` | `{ "request": AsyncRequestView }` | 异步健康/目录申请卡创建与用户响应同步（Ring 2） |
 | `turn.text` | `{ "turnId": string, "delta": string }` | 流式回复增量 |
 | `turn.error` | `{ "turnId": string \| null, "code": "AUTH_EXPIRED"\|"RATE_LIMITED"\|"PROVIDER_ERROR"\|"CONTEXT_OVERFLOW", "message": string, "retryable": boolean }` | 结构化错误提示 |
-| `turn.done` | `{ "turnId": string, "mode": string, "messageId"?: string, "recallCount"?: number, "aborted"?: boolean, "media"?: Array<{ "hash": string, "url": string }> }` | 本轮结束；`memory_task` 结束时附简短折叠摘要 |
+| `turn.done` | `{ "turnId": string, "mode": string, "messageId"?: string, "recallCount"?: number, "aborted"?: boolean, "silent"?: boolean, "rolledOver"?: boolean, "contextUsage"?: ContextUsageSnapshot }` | 本轮结束 |
 | `activity.updated` | `{ "session": ActivitySessionView \| null }` | 观影开始、进度/帧刷新、`stale` 提醒或结束 |
 | `sync.reset` | `{ "reason": "buffer_overflow"\|"server_restarted", "latestStreamSeq": number }` | 客户端收到后记录 `latestStreamSeq` 作为新游标，并全量重拉 `/chat/history`、`/door`、`/activities` |
 | `ping` | `{ "ts": number }` | 每 `25s` 发送一次保活心跳（不递增 `streamSeq`） |

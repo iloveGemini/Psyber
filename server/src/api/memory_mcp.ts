@@ -29,7 +29,7 @@ import { effectiveStatus, filterActiveStateMarkdown } from "../memory/frontmatte
 import { renderUpcomingDatesBlock } from "../memory/dates.ts";
 import { buildContinuityBlock } from "../memory/gist.ts";
 import type { CardIndexRow, MemoryIndex } from "../memory/index.ts";
-import { normalizeRelPath, type MemoryTools, type ToolResult } from "../memory/tools.ts";
+import { GIST_PATH_RE, normalizeRelPath, type MemoryTools, type ToolResult } from "../memory/tools.ts";
 import { hashBearerToken, isLoopbackIp, timingSafeEqualString } from "./pairing.ts";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
@@ -686,6 +686,20 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
               "高敏私密区（sensitive/）在搬家期间处于只写不读模式，为防盲写覆盖已有私密卡，禁止覆写已存在文件；请更换新的文件名（例如带上日期 slug）。",
           };
         }
+      }
+
+      if (activeStep?.phase === "bedtime" && GIST_PATH_RE.test(norm.rel)) {
+        return {
+          ok: false,
+          output:
+            "睡前反思与看板核实步骤（phase: bedtime）禁止写 gists/；请完成反思/看板核实后调用 memory_replay(action=\"next\")，时间梗概将在下一步独立纯净 gist 轮次写入。",
+        };
+      }
+      if (activeStep?.phase === "gist" && !GIST_PATH_RE.test(norm.rel)) {
+        return {
+          ok: false,
+          output: `独立纯净时间梗概轮（phase: gist）仅允许写入或编辑 gists/{days,weeks,months,years}/*.md，已拦截 ${norm.rel}。`,
+        };
       }
 
       if (protectCoreFiles && norm.rel.startsWith("core/")) {

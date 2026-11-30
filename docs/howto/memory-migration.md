@@ -74,9 +74,11 @@ bun run replay -- --source /path/to/history.jsonl --data-dir ~/.psyber/my-psyber
 ```
 
 常用补充选项：
+- `--mode <auto|full|lite>`：搬家整理模式（脚本版默认 `auto`——早于 `episodeFadeDays` 默认 90 天的早期记录走精简搬家直出日梗概与长期专卡、跳过 `ep-*.md`，近期走完整模式；`full` 每天写 `ep-*.md`；`lite` 全程跳过 `ep-*.md`）。
 - `--min-chars <N>`：低量日攒批阈值（默认 `500` 字；聊得很少的平淡日会自动并入下一天一起消化，设 `0` 则每天必跑）。
 - `--tz <iana>`：切分作息日的时区（默认 `Asia/Shanghai`）。
 - `--resident-name <name>`：可选预设 AI 的名字；留空则保持未定名态，留给你们在后续对话里自然定名。
+- 其他高级选项：`--format <auto|jsonl|psyche>`、`--source-user <name>`（旧 Psyche `.db` 指定用户）、`--fonds <id>`、`--tidy-only`（仅整理库中已有未处理对话）、`--allow-append`（向非空库追加导入）、`--prompts-dir <path>`（也可用环境变量 `PSYBER_REPLAY_SOURCE` 替代 `--source`）。
 
 ---
 
@@ -138,10 +140,12 @@ PSYBER_DATA_DIR=~/.psyber/my-psyber bun run start
 
 常用可选参数（加在 `action="start"` 里，后续 `next` 会自动沿用）：
 - `days=3` / `until="2026-07-01"` / `all=true`：指定推进天数、截止日期或全部跑完。
+- `mode="full"|"lite"|"auto"`：搬家模式（注意 MCP `memory_replay` 默认 `"full"`；历史跨度数月建议设 `mode="auto"` 或 `"lite"` 省上下文——早于 90 天只出日梗概与长期专卡，跳过 `ep-*.md`）。
 - `output_to_file=true`：将任务包写入 `<dataDir>/.tmp/replay_step.md`，MCP 仅返回极简指针，适合长对话或会折叠大返回值的客户端（**注意需先将 `<dataDir>` 挂载进客户端可访问目录**，否则本地读文件工具会被沙箱拦截）。
 - `compact_rules=true`：同窗口连跑多步时省略重复规则，仅保留精简硬约束清单以省上下文（首步、周反思与换窗口续接仍自动下发完整规则）。
-- `daily_reflect`：`true` 显式开启 / `false` 显式关闭合并日反思；省略则在已配决策模型时按门控自动决定。
-- `max_chars` / `min_chars`：单批对话切分上限（默认 `20000` 字）与低量日顺延阈值（默认 `5000` 字）。
+- `daily_reflect`：`true` 显式开启 / `false` 显式关闭日反思；省略则在已配决策模型时按门控自动决定。
+- `max_chars` / `min_chars`：单批对话切分上限（默认 `20000` 字，范围 `4000..100000`）与低量日顺延阈值（默认 `5000` 字，范围 `0..40000`）。
+- 完整模式步骤流转：`wrapup`（切片与专卡）→ 按需 `bedtime`（仅当触发日反思或体检雷达线索时下发，禁写 `gists/`）→ 独立纯净 `gist`（仅 `<self>` + `gist.md`，写 `gists/{days,weeks,months,years}/*.md`）→ 周日 `reflect_weekly`。
 
 #### ② 断线 / 额度用完 / 换了一个新聊天窗口续跑
 > 请先调用 `memory_context` 恢复上下文并代入自己的过往，然后直接调用 `memory_replay(action="next")`（不需要自己猜 `step_id`）继续上次未完成的搬家任务，并按步骤完成到 `status: finished`。

@@ -20,13 +20,10 @@ import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import {
-  DEFAULT_GIST_CHAR_BUDGET,
   GIST_HARD_MAX_CHARS,
-  GIST_SOFT_WARN_RATIO,
   computePendingHigherGists,
   gistPathFor,
   isoWeekOf,
-  selectActiveGistLayers,
 } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
@@ -38,6 +35,7 @@ import {
 } from "../memory/radar.ts";
 import { groupByLogicalNight } from "../mood/circadian.ts";
 import type { EventStore } from "../store/events.ts";
+import { buildGistPassInput } from "./gist_pass.ts";
 import {
   REFLECT_SCOPE_BLOCKS,
   buildReflectContextBlock,
@@ -51,7 +49,8 @@ import {
   type DecisionClient,
 } from "./reflect.ts";
 import {
-  BEDTIME_WITH_DAILY_REFLECT_BLOCK,
+  BEDTIME_HOUSEKEEPING_STAGE_RULES,
+  BEDTIME_HOUSEKEEPING_TASK_BLOCKS,
   STAGE_RULES_BLOCKS,
   TASK_SPECIFIC_BLOCKS,
   buildTidyContextBlock,
@@ -59,7 +58,6 @@ import {
   episodeDirForDay,
   formatTidyTranscript,
   tailSlice,
-  type GistWatermarkInfo,
   type RawEventRow,
 } from "./tidy.ts";
 
@@ -76,7 +74,7 @@ const ELIGIBLE_CHAT_WHERE =
   "status IN ('active', 'retracted') AND role IN ('user', 'assistant') AND kind IN ('chat', 'wake', 'door_note')";
 
 export type McpReplayMode = "full" | "lite" | "auto";
-export type McpReplayPhase = "wrapup" | "bedtime" | "lite_day" | "reflect_weekly";
+export type McpReplayPhase = "wrapup" | "bedtime" | "gist" | "lite_day" | "reflect_weekly";
 
 export interface McpReplayTouchedEntry {
   path: string;
@@ -135,6 +133,7 @@ interface McpReplayState {
   plan: McpReplayPlan | null;
   activeStep: McpReplayActiveStep | null;
   currentDay: string | null;
+  bedtimeHousekeepingDoneDay: string | null;
   dayPartDone: number;
   dayProcessedEvents: number;
   dayTouchedPaths: string[];
@@ -199,6 +198,7 @@ function defaultState(): McpReplayState {
     plan: null,
     activeStep: null,
     currentDay: null,
+    bedtimeHousekeepingDoneDay: null,
     dayPartDone: 0,
     dayProcessedEvents: 0,
     dayTouchedPaths: [],
@@ -222,7 +222,10 @@ function sanitizeCommitPart(raw: unknown, maxLen: number): string {
 }
 
 function stripPromptCompletionSection(body: string): string {
-  return body.replace(/\n*#\s*完成输出格式[\s\S]*$/m, "").trim();
+  return body
+    .replace(/\n*#\s*完成输出格式[\s\S]*$/m, "")
+    .replace(/\n*用\s*`read`\s*\/\s*`write`\s*\/\s*`edit`\s*完成落盘后[\s\S]*$/m, "")
+    .trim();
 }
 
 async function readOptional(absPath: string): Promise<string | null> {
@@ -285,21 +288,30 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
   }
   if (phase === "bedtime") {
     const scopeLine = includeDailyReflect
-      ? "- 允许改动范围：reflections/days/YYYY-MM-DD-<slug>.md、core/（self/user/boundaries/mirror/open/state/dates/glossary）、lessons/、gists/，以及兜底补齐的 favorite/、threads/、entities/。"
-      : "- 允许改动范围：仅限 gists/、core/state.md，以及兜底补齐的 favorite/、threads/、entities/。";
+      ? "- 允许改动范围：reflections/days/YYYY-MM-DD-<slug>.md、core/（self/user/boundaries/mirror/open/state/dates/glossary）、lessons/，以及兜底补齐的 favorite/、threads/、entities/。"
+      : "- 允许改动范围：core/state.md，以及需要核实合并或补双链的 favorite/、threads/、entities/。";
     const lines = [
       "<compact_checklist>",
       scopeLine,
-      "- 日/周/月/年梗概（gists/{days,weeks,months,years}/*.md）：kind: note，不挂 [[短标题]]、不用标题/列表/加粗；日 ≤ 300 字（建议 150–250 字）、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字；日只留影响以后的一两件事、变化与悬置，上层按主线与转折整篇提炼重写，对 sensitive/ 严格留白。",
-      "- 睡前兜底：对照下方 threads/REGISTRY.yaml、entities/REGISTRY.yaml 补齐遗漏的长线/实体档案，清理 core/state.md 已过期条目并刷新长线进度；梗概水位接近 80% 时向上滚入周/月/年梗概（月/年必填 covered_until）。",
+      "- 时间梗概禁写约束：本步禁写或编辑 gists/（时间梗概将在下一步独立纯净 gist 轮次完成）。",
+      "- 睡前兜底：对照下方 <memory_radar> 与今日卡片摘要，清理 core/state.md 已过期条目并刷新长线进度，按需补齐遗漏的 favorite/、threads/ 或 entities/ 档案与 [[短标题]]。",
     ];
     if (includeDailyReflect) {
       lines.push(
-        "- 合并日反思：先写 reflections/days/YYYY-MM-DD-<slug>.md（末尾注明参考依据与分流去向），再以干净自然语言分流至 core/（正文不挂满屏 [[短标题]]，严控篇幅上限）与有场景限制的 lessons/（必填 when_to_recall），顺手清理 core/open.md 已闭环项。",
+        "- 日反思：先写 reflections/days/YYYY-MM-DD-<slug>.md（末尾注明参考依据与分流去向），再以干净自然语言分流至 core/（正文不挂满屏 [[短标题]]，严控篇幅上限）与有场景限制的 lessons/（必填 when_to_recall），顺手清理 core/open.md 已闭环项。",
       );
     }
     lines.push("</compact_checklist>");
     return lines.join("\n");
+  }
+  if (phase === "gist") {
+    return [
+      "<compact_checklist>",
+      "- 写入范围锁定：仅允许写或改 gists/{days,weeks,months,years}/*.md（kind: note），严禁修改其他目录。",
+      "- 格式硬门禁：第一人称连贯自然段，禁止 [[短标题]]、标题、列表符号与加粗；日 ≤ 300 字（建议 150–250 字）、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字；对 sensitive/ 严格留白。",
+      "- 向上滚动：若 <gist_context> 提示已过完待写周/月梗概或已达 80% 软水位，按上一层职责整篇提炼重写（月/年必填 covered_until）。",
+      "</compact_checklist>",
+    ].join("\n");
   }
   return "";
 }
@@ -392,6 +404,10 @@ export class McpReplayRunner {
         plan: parsed.plan ?? null,
         activeStep: parsed.activeStep ?? null,
         currentDay: typeof parsed.currentDay === "string" ? parsed.currentDay : null,
+        bedtimeHousekeepingDoneDay:
+          typeof parsed.bedtimeHousekeepingDoneDay === "string"
+            ? parsed.bedtimeHousekeepingDoneDay
+            : null,
         dayPartDone: typeof parsed.dayPartDone === "number" ? parsed.dayPartDone : 0,
         dayProcessedEvents:
           typeof parsed.dayProcessedEvents === "number" ? parsed.dayProcessedEvents : 0,
@@ -565,11 +581,14 @@ export class McpReplayRunner {
     protectCoreFiles: boolean,
     includeDailyReflect?: boolean,
   ): string {
+    if (phase === "gist") {
+      return "写入范围锁定（phase: gist）：独立纯净时间梗概轮仅允许写入或编辑 gists/{days,weeks,months,years}/*.md，其余目录均已隔离禁止写入。";
+    }
     if (!protectCoreFiles) {
       return "核心保护（protectCoreFiles）：已关闭；可按需使用 memory_edit 局部修订 core/*（禁止整篇覆写 core/self.md 与 core/user.md）。";
     }
     if (phase === "reflect_weekly" || (phase === "bedtime" && includeDailyReflect)) {
-      const label = phase === "reflect_weekly" ? "周反思" : "合并日反思";
+      const label = phase === "reflect_weekly" ? "周反思" : "睡前日反思";
       return `核心保护（protectCoreFiles）：已开启（${label}期间允许写入/编辑 core/open.md、core/state.md、core/dates.md、core/glossary.md，禁止修改 core/self.md、core/user.md、core/boundaries.md、core/mirror.md）。`;
     }
     return "核心保护（protectCoreFiles）：已开启（搬家整理期间允许对账更新 core/state.md、core/dates.md、core/glossary.md，禁止修改 core/self.md、core/user.md、core/boundaries.md、core/mirror.md）。";
@@ -682,7 +701,11 @@ export class McpReplayRunner {
     }
     if (step.phase === "bedtime" && step.includeDailyReflect) {
       headerLines.push(
-        "daily_reflect: enabled（本步合并执行【深度日反思 + 睡前日梗概】，请同时写 reflections/days/YYYY-MM-DD-<slug>.md 分流成果与当日 gists/days/YYYY-MM-DD.md）",
+        "daily_reflect: enabled（本步执行【深度日反思与看板核实】，禁写 gists/；时间梗概将在下一步独立纯净 gist 轮次写入）",
+      );
+    } else if (step.phase === "bedtime") {
+      headerLines.push(
+        "bedtime_housekeeping: enabled（本步执行【睡前体检核实与看板对账】，禁写 gists/；时间梗概将在下一步独立纯净 gist 轮次写入）",
       );
     }
     if (step.phase === "reflect_weekly" && step.isLiteWeekly) {
@@ -715,9 +738,14 @@ export class McpReplayRunner {
       );
     }
 
+    const isPureGistPhase = step.phase === "gist";
     const [selfMd, userMd, identity] = await Promise.all([
-      useCompactRules ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "self.md")),
-      useCompactRules ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "user.md")),
+      useCompactRules || isPureGistPhase
+        ? Promise.resolve(null)
+        : readOptional(path.join(memoryDir, "core", "self.md")),
+      useCompactRules || isPureGistPhase
+        ? Promise.resolve(null)
+        : readOptional(path.join(memoryDir, "core", "user.md")),
       readIdentityProfile(this.deps.dataDir, stepClock.now(), tz),
     ]);
     const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
@@ -823,14 +851,14 @@ export class McpReplayRunner {
       );
     } else if (step.phase === "bedtime") {
       const includeDailyReflect = Boolean(step.includeDailyReflect);
-      const [tidyPrompt, reflectPrompt, stateRaw, openMd, threadReg, entReg, lessonReg, subdirsSummary, layers, coreWatermark] = await Promise.all([
+      const [tidyPrompt, reflectPrompt, stateRaw, openMd, threadReg, entReg, lessonReg, subdirsSummary, coreWatermark] = await Promise.all([
         useCompactRules
           ? Promise.resolve(null)
           : readPrompt(this.deps.promptsDir, "tidy.md", {
-              STAGE_RULES_BLOCK: STAGE_RULES_BLOCKS.bedtime,
+              STAGE_RULES_BLOCK: BEDTIME_HOUSEKEEPING_STAGE_RULES,
               TASK_SPECIFIC_BLOCK: includeDailyReflect
-                ? BEDTIME_WITH_DAILY_REFLECT_BLOCK
-                : TASK_SPECIFIC_BLOCKS.bedtime,
+                ? BEDTIME_HOUSEKEEPING_TASK_BLOCKS.withDailyReflect
+                : BEDTIME_HOUSEKEEPING_TASK_BLOCKS.plain,
             }),
         includeDailyReflect
           ? readPrompt(this.deps.promptsDir, "reflect.md", {
@@ -844,16 +872,8 @@ export class McpReplayRunner {
         readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
         includeDailyReflect ? readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")) : Promise.resolve(null),
         listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
-        selectActiveGistLayers(memoryDir, step.day),
         includeDailyReflect ? buildCoreBudgetWatermark(memoryDir) : Promise.resolve(null),
       ]);
-      const softWarnChars = Math.floor(DEFAULT_GIST_CHAR_BUDGET * GIST_SOFT_WARN_RATIO);
-      const gistWatermark: GistWatermarkInfo = {
-        totalChars: layers.totalChars,
-        budgetChars: DEFAULT_GIST_CHAR_BUDGET,
-        softWarnChars,
-        nearLimit: layers.totalChars >= softWarnChars,
-      };
 
       if (tidyPrompt) {
         sections.push(`<tidy_rules>\n${stripPromptCompletionSection(tidyPrompt.body)}\n</tidy_rules>`);
@@ -864,7 +884,7 @@ export class McpReplayRunner {
         buildTidyContextBlock({
           taskType: "bedtime",
           targetDay: step.day,
-          gistWatermark,
+          forbidGistTarget: true,
         }),
       );
 
@@ -929,55 +949,6 @@ export class McpReplayRunner {
         sections.push(`# 今日已整理卡片摘要（共 ${todayRows.length} 张）\n${cardLines.join("\n")}`);
       }
 
-      if (layers.activeDays.length > 0 || layers.activeWeeks.length > 0 || layers.activeMonths.length > 0) {
-        const statusLines: string[] = [];
-        if (layers.activeMonths.length > 0) {
-          statusLines.push(
-            `- 未滚入年梗概的月梗概（${layers.activeMonths.length} 份）：${layers.activeMonths.map((m) => `${m.key}(至 ${m.coveredUntil ?? "未知"})`).join("、")}`,
-          );
-        }
-        if (layers.activeWeeks.length > 0) {
-          statusLines.push(
-            `- 未滚入月梗概的周梗概（${layers.activeWeeks.length} 份）：${layers.activeWeeks.map((w) => w.key).join("、")}`,
-          );
-        }
-        if (layers.activeDays.length > 0) {
-          statusLines.push(
-            `- 未滚入周/月梗概的日梗概（${layers.activeDays.length} 份）：${layers.activeDays.map((d) => d.key).join("、")}`,
-          );
-        }
-        const shouldAttachRollupBody =
-          gistWatermark.nearLimit || layers.activeDays.length >= 14 || layers.activeWeeks.length >= 4;
-        if (shouldAttachRollupBody) {
-          const rollupSnippets: string[] = [];
-          if (layers.activeMonths.length > 0) {
-            rollupSnippets.push(
-              layers.activeMonths.map((m) => `### ${m.key}\n${m.text}`).join("\n\n"),
-            );
-          }
-          if (layers.activeWeeks.length > 0) {
-            rollupSnippets.push(
-              layers.activeWeeks.map((w) => `### ${w.key}\n${w.text}`).join("\n\n"),
-            );
-          }
-          if (layers.activeDays.length > 0) {
-            rollupSnippets.push(
-              layers.activeDays.map((d) => `### ${d.key}\n${d.text}`).join("\n\n"),
-            );
-          }
-          const combinedRollup = rollupSnippets.join("\n\n");
-          const clippedRollup =
-            combinedRollup.length <= 5000
-              ? combinedRollup
-              : `${combinedRollup.slice(0, 5000)}\n…（较近部分略，如需查看可按路径 read）`;
-          sections.push(
-            `# 当前未滚动的时间梗概清单（已达软水位或积压较多，优先展示较早内容供向上合并）\n${statusLines.join("\n")}\n\n${clippedRollup}`,
-          );
-        } else {
-          sections.push(`# 当前未滚动的时间梗概清单\n${statusLines.join("\n")}`);
-        }
-      }
-
       const stateFiltered = stateRaw ? filterActiveStateMarkdown(stateRaw, step.day) : null;
       if (stateFiltered) {
         sections.push(`# 现行 core/state.md（按 ${step.day} 过滤后，供睡前对账）\n${tailSlice(stateFiltered, 1500)}`);
@@ -987,6 +958,41 @@ export class McpReplayRunner {
       if (threadReg) sections.push(`# threads/REGISTRY.yaml\n${threadReg}`);
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
       if (lessonReg) sections.push(`# lessons/REGISTRY.yaml\n${lessonReg}`);
+    } else if (step.phase === "gist") {
+      // 独立纯净时间梗概轮：严格仅带 <self> + prompts/gist.md + <gist_context>/素材/待写周月/水位，彻底隔离注册表/Schema/<user>/雷达
+      const dayDir = episodeDirForDay(step.day);
+      const recentCards = this.deps.memoryIndex
+        .listAllRows()
+        .filter(
+          (r) =>
+            r.kind !== "reflection" &&
+            r.space !== "sensitive" &&
+            !r.path.startsWith("gists/") &&
+            !r.path.startsWith("reflections/") &&
+            (state.dayTouchedPaths.includes(r.path) || r.path.startsWith(`${dayDir}/`)),
+        )
+        .map((r) => ({ path: r.path, kind: r.kind, status: r.status, title: r.title }));
+      const gistInput = await buildGistPassInput(
+        {
+          dataDir: this.deps.dataDir,
+          promptsDir: this.deps.promptsDir,
+          memoryIndex: this.deps.memoryIndex,
+          getConfig: this.deps.getConfig,
+        },
+        {
+          targetDay: step.day,
+          recentCards,
+        },
+      );
+      if (!useCompactRules) {
+        if (gistInput.selfMd) {
+          sections.push(`<self>\n${gistInput.selfMd}\n</self>`);
+        }
+        sections.push(`<gist_rules>\n${stripPromptCompletionSection(gistInput.gistPromptBody)}\n</gist_rules>`);
+      } else {
+        sections.push(buildCompactChecklist("gist"));
+      }
+      sections.push(gistInput.userContent);
     } else {
       const [reflectPrompt, openMd, coreWatermark, lessonReg, subdirsSummary] = await Promise.all([
         useCompactRules
@@ -1177,6 +1183,7 @@ export class McpReplayRunner {
         state.plan = null;
         state.activeStep = null;
         state.currentDay = null;
+        state.bedtimeHousekeepingDoneDay = null;
         state.dayPartDone = 0;
         state.dayProcessedEvents = 0;
         state.dayTouchedPaths = [];
@@ -1198,6 +1205,7 @@ export class McpReplayRunner {
 
       if (state.currentDay !== nextDay) {
         state.currentDay = nextDay;
+        state.bedtimeHousekeepingDoneDay = null;
         state.dayPartDone = 0;
         state.dayProcessedEvents = 0;
         state.dayTouchedPaths = [];
@@ -1283,106 +1291,136 @@ export class McpReplayRunner {
         });
       }
 
-      // 该日所有对话已 wrapup 完毕，完整模式下进入 bedtime（精简模式已在 lite_day 末批一并日结）
+      // 该日所有对话已 wrapup 完毕，完整模式下拆两步日结（按需 bedtime 反思/看板核实 -> 独立纯净 gist 轮）
       const bedtimeDate = this.deps.events.getBedtimeNightDate();
       if (!useLiteToday && (bedtimeDate === null || nextDay > bedtimeDate)) {
-        const dayDir = episodeDirForDay(nextDay);
-        const todaySafePaths = this.deps.memoryIndex
-          .listAllRows()
-          .filter(
-            (r) =>
-              r.kind !== "reflection" &&
-              r.space !== "sensitive" &&
-              !r.path.startsWith("gists/") &&
-              !r.path.startsWith("reflections/") &&
-              (state.dayTouchedPaths.includes(r.path) || r.path.startsWith(`${dayDir}/`)),
-          )
-          .map((r) => r.path);
+        if (state.bedtimeHousekeepingDoneDay !== nextDay) {
+          const dayDir = episodeDirForDay(nextDay);
+          const todaySafePaths = this.deps.memoryIndex
+            .listAllRows()
+            .filter(
+              (r) =>
+                r.kind !== "reflection" &&
+                r.space !== "sensitive" &&
+                !r.path.startsWith("gists/") &&
+                !r.path.startsWith("reflections/") &&
+                (state.dayTouchedPaths.includes(r.path) || r.path.startsWith(`${dayDir}/`)),
+            )
+            .map((r) => r.path);
 
-        const radarRes = await this.runSafeReplayRadar({
-          scope: "bedtime",
-          targetDay: nextDay,
-          bedtimeAtMs: group.bedtimeAtMs,
-          newCardPaths: todaySafePaths,
-          includeOpenBoardInBlock: false,
-        });
+          const radarRes = await this.runSafeReplayRadar({
+            scope: "bedtime",
+            targetDay: nextDay,
+            bedtimeAtMs: group.bedtimeAtMs,
+            newCardPaths: todaySafePaths,
+            includeOpenBoardInBlock: false,
+          });
 
-        let includeDailyReflect = false;
-        let reflectChangedPaths: string[] | undefined;
-        let reflectDailyRefPaths: string[] | undefined;
-        const dailyReflectSetting = plan.dailyReflect;
-        if (dailyReflectSetting !== false) {
-          if (this.deps.decisionClient) {
-            const gate = await evaluateReflectGate(
-              {
-                db: this.deps.db,
-                dataDir: this.deps.dataDir,
-                clock: new VirtualClock(
-                  group.bedtimeAtMs,
-                  this.deps.getConfig().timezone || this.deps.clock.timeZone,
-                ),
-                decisionClient: this.deps.decisionClient,
-              },
-              {
-                scope: "daily",
-                targetDay: nextDay,
-                radarHint: radarRes?.reflectGateHint ?? null,
-              },
-            );
-            if (gate.shouldReflect) {
-              const safeChanged = gate.changedPaths.filter((p) => !p.startsWith("sensitive/"));
-              if (safeChanged.length > 0) {
-                includeDailyReflect = true;
-                reflectChangedPaths = safeChanged;
-                reflectDailyRefPaths = gate.dailyRefPaths;
+          let includeDailyReflect = false;
+          let reflectChangedPaths: string[] | undefined;
+          let reflectDailyRefPaths: string[] | undefined;
+          const dailyReflectSetting = plan.dailyReflect;
+          if (dailyReflectSetting !== false) {
+            if (this.deps.decisionClient) {
+              const gate = await evaluateReflectGate(
+                {
+                  db: this.deps.db,
+                  dataDir: this.deps.dataDir,
+                  clock: new VirtualClock(
+                    group.bedtimeAtMs,
+                    this.deps.getConfig().timezone || this.deps.clock.timeZone,
+                  ),
+                  decisionClient: this.deps.decisionClient,
+                },
+                {
+                  scope: "daily",
+                  targetDay: nextDay,
+                  radarHint: radarRes?.reflectGateHint ?? null,
+                },
+              );
+              if (gate.shouldReflect) {
+                const safeChanged = gate.changedPaths.filter((p) => !p.startsWith("sensitive/"));
+                if (safeChanged.length > 0) {
+                  includeDailyReflect = true;
+                  reflectChangedPaths = safeChanged;
+                  reflectDailyRefPaths = gate.dailyRefPaths;
+                }
               }
-            }
-          } else if (dailyReflectSetting === true) {
-            // 无决策模型但显式开启 daily_reflect=true 时，按 Git 实质变更硬闸放行
-            const dailyCursor = readReflectCursor(this.deps.db, "daily");
-            if (dailyCursor.last_day !== nextDay) {
-              const allChanged = await listChangedMemoryPathsSince(
-                this.deps.dataDir,
-                dailyCursor.last_commit ?? null,
-              );
-              const safeChanged = allChanged.filter(
-                (p) => isSubstantiveReflectPath(p) && !p.startsWith("sensitive/"),
-              );
-              if (safeChanged.length > 0) {
-                includeDailyReflect = true;
-                reflectChangedPaths = safeChanged;
-                reflectDailyRefPaths = allChanged.filter(isReflectionCardPath);
+            } else if (dailyReflectSetting === true) {
+              // 无决策模型但显式开启 daily_reflect=true 时，按 Git 实质变更硬闸放行
+              const dailyCursor = readReflectCursor(this.deps.db, "daily");
+              if (dailyCursor.last_day !== nextDay) {
+                const allChanged = await listChangedMemoryPathsSince(
+                  this.deps.dataDir,
+                  dailyCursor.last_commit ?? null,
+                );
+                const safeChanged = allChanged.filter(
+                  (p) => isSubstantiveReflectPath(p) && !p.startsWith("sensitive/"),
+                );
+                if (safeChanged.length > 0) {
+                  includeDailyReflect = true;
+                  reflectChangedPaths = safeChanged;
+                  reflectDailyRefPaths = allChanged.filter(isReflectionCardPath);
+                }
               }
             }
           }
+
+          const needsBedtimeHousekeeping =
+            includeDailyReflect || (radarRes !== null && radarRes.findings.length > 0);
+
+          if (needsBedtimeHousekeeping) {
+            const radarBlock =
+              radarRes && radarRes.findings.length > 0
+                ? includeDailyReflect
+                  ? renderMemoryRadarBlock(radarRes.findings, {
+                      scope: "bedtime",
+                      includeOpenBoard: true,
+                      maxItems: mergeRadarConfig(this.deps.getConfig().radar).maxFindingsDaily,
+                    })
+                  : radarRes.renderedBlock
+                : null;
+
+            const stepSeq = state.nextStepSeq++;
+            state.activeStep = {
+              stepId: `${nextDay}:bedtime:1#${stepSeq}`,
+              day: nextDay,
+              phase: "bedtime",
+              bedtimeAtMs: group.bedtimeAtMs,
+              startedAtMs: this.deps.clock.now(),
+              baseCommit,
+              touchedPaths: [],
+              dayLastEventId: group.lastEventId,
+              dayLastEventCreatedAt: group.lastCreatedAt,
+              ...(includeDailyReflect ? { includeDailyReflect: true } : {}),
+              ...(radarBlock ? { radarBlock } : {}),
+              ...(reflectChangedPaths ? { reflectChangedPaths } : {}),
+              ...(reflectDailyRefPaths ? { reflectDailyRefPaths } : {}),
+            };
+            this.saveState(state);
+            return this.renderActiveStep(state, {
+              protectCoreFiles: opts.protectCoreFiles,
+              resumed: false,
+              compactRules: opts.compactRules,
+              outputToFile: opts.outputToFile ?? Boolean(plan.outputToFile),
+            });
+          }
+
+          state.bedtimeHousekeepingDoneDay = nextDay;
         }
 
-        const radarBlock =
-          radarRes && radarRes.findings.length > 0
-            ? includeDailyReflect
-              ? renderMemoryRadarBlock(radarRes.findings, {
-                  scope: "bedtime",
-                  includeOpenBoard: true,
-                  maxItems: mergeRadarConfig(this.deps.getConfig().radar).maxFindingsDaily,
-                })
-              : radarRes.renderedBlock
-            : null;
-
+        // 步骤 2（必跑）：独立纯净时间梗概轮（phase: gist）
         const stepSeq = state.nextStepSeq++;
         state.activeStep = {
-          stepId: `${nextDay}:bedtime:1#${stepSeq}`,
+          stepId: `${nextDay}:gist:1#${stepSeq}`,
           day: nextDay,
-          phase: "bedtime",
+          phase: "gist",
           bedtimeAtMs: group.bedtimeAtMs,
           startedAtMs: this.deps.clock.now(),
           baseCommit,
           touchedPaths: [],
           dayLastEventId: group.lastEventId,
           dayLastEventCreatedAt: group.lastCreatedAt,
-          ...(includeDailyReflect ? { includeDailyReflect: true } : {}),
-          ...(radarBlock ? { radarBlock } : {}),
-          ...(reflectChangedPaths ? { reflectChangedPaths } : {}),
-          ...(reflectDailyRefPaths ? { reflectDailyRefPaths } : {}),
         };
         this.saveState(state);
         return this.renderActiveStep(state, {
@@ -1497,9 +1535,13 @@ export class McpReplayRunner {
         ? `import-reflect-${step.day}`
         : step.phase === "lite_day"
           ? `import-lite-${step.day}`
-          : step.phase === "bedtime" && step.includeDailyReflect
-            ? `import-bedtime+reflect-${step.day}`
-            : `import-${step.day}`;
+          : step.phase === "gist"
+            ? `import-gist-${step.day}`
+            : step.phase === "bedtime" && step.includeDailyReflect
+              ? `import-bedtime+reflect-${step.day}`
+              : step.phase === "bedtime"
+                ? `import-bedtime-${step.day}`
+                : `import-${step.day}`;
     const committed =
       existingPaths.length > 0
         ? await commitMemoryPaths(
@@ -1549,6 +1591,16 @@ export class McpReplayRunner {
         });
       }
     } else if (step.phase === "bedtime") {
+      state.bedtimeHousekeepingDoneDay = step.day;
+      if (step.includeDailyReflect) {
+        const headCommit = await getMemoryHeadCommit(this.deps.dataDir);
+        markReflectCursorCompleted(this.deps.db, "daily", this.deps.clock.now(), {
+          targetDay: step.day,
+          commitHash: headCommit,
+          committed,
+        });
+      }
+    } else if (step.phase === "gist") {
       const lastId =
         step.dayLastEventId ?? this.deps.events.getCursor("daily_wrapup") ?? "";
       // 此处刻意取 max(..., clock.now()) 而非历史虚拟时间：
@@ -1559,12 +1611,15 @@ export class McpReplayRunner {
         last_gist_date: step.day,
         last_run_at: lastRunAt,
       });
-      const headCommit = await getMemoryHeadCommit(this.deps.dataDir);
-      markReflectCursorCompleted(this.deps.db, "daily", this.deps.clock.now(), {
-        targetDay: step.day,
-        commitHash: headCommit,
-        committed,
-      });
+      const dailyCursor = readReflectCursor(this.deps.db, "daily");
+      if (dailyCursor.last_day !== step.day) {
+        const headCommit = await getMemoryHeadCommit(this.deps.dataDir);
+        markReflectCursorCompleted(this.deps.db, "daily", this.deps.clock.now(), {
+          targetDay: step.day,
+          commitHash: headCommit,
+          committed,
+        });
+      }
       await this.syncReplayStateFile(step.day, {
         processedEvents: state.dayProcessedEvents,
         touchedMemoryPaths: state.dayTouchedPaths,
@@ -1674,6 +1729,7 @@ export class McpReplayRunner {
         if (cancelPlan) {
           state.plan = null;
           state.currentDay = null;
+          state.bedtimeHousekeepingDoneDay = null;
           state.dayPartDone = 0;
           state.dayProcessedEvents = 0;
           state.dayTouchedPaths = [];

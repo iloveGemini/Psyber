@@ -148,6 +148,7 @@ describe("Ring 1.5 模型省钱护栏（主备降级、思考档位、双上下�
       clock,
       chatModel,
       startHeartbeatTimer: false,
+      fetchImpl: (async () => new Response("offline mock", { status: 404 })) as unknown as typeof fetch,
       llmTestClientFactory: (resolved) => ({
         contextWindow: 128_000,
         modelId: resolved.modelId,

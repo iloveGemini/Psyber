@@ -1,7 +1,7 @@
 # Spec 02 · 记忆底座、沙箱工具、C2.7 对账复核与双轨召回执行规程
 
-> **版本**：v0.8（2026-11-21，同步 MEMORY v0.8 / CAPABILITIES v1.4：补充 `retracted` 社交撤回与静默修对话的隔离查询口径、补全 `share.opened`/`perception.screen`/`request.decided` 通知游标与 `events.metadata.usage` 记录）
-> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.8 · [`MEMORY.md`](../MEMORY.md) v0.8 · [`API.md`](../API.md) v0.8 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.2
+> **版本**：v0.9（2026-11-30，同步 MEMORY v1.0 / ARCHITECTURE v0.9：更新 2 层自定义子目录、`lessons/REGISTRY.yaml`、`gists/` 四层分形与硬字数/格式门禁、`episodes/YYYY/MM/DD/ep-*.md` 路径规则、`pinned`/`felt`/`source_seq`/`covered_until` 字段、SQLite 内联迁移与 `event_fts`、两步式 `bedtime` + `gist_pass`、简化召回口径与 `eval:recall-replay`）
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3
 > **负责模块**：`server/src/memory/`、`server/src/store/`、`server/src/core/media.ts`
 
 ---
@@ -30,8 +30,8 @@
    - `realpath` 逃逸检测：落盘路径（若目标尚不存在则取最近已存在祖先目录）经 `realpath` 解析符号链接后，必须严格位于 `<dataDir>/memory/` 之内。**本检查只针对解析后的用户目标路径**；工具内部的原子写暂存路径 `<dataDir>/.tmp/<uuid>.tmp` 是固定内部路径、不接受用户输入，不参与本检查（最终 `rename` 落盘目标仍受本检查约束）。
 3. **目录白名单约束（映射到 `<dataDir>/memory/<relPath>`）**：
    - `grep` 的 `path` 可为文件或子目录前缀；
-   - 写操作（`write` / `edit`）额外受顶级路径、二级结构与扩展名白名单约束：仅允许 `core/{self,user,boundaries,mirror,open,state,glossary,dates}.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`，或位于 `favorite/`、`lessons/`、`sensitive/` 下的单层 `.md` 文件，或 `episodes/YYYY[/MM[/DD]]/{index,ep-*,rf-*}.md`，或 `threads/<slug>/*.md`、`entities/<category>/*.md`（拒绝在 `core/` 下新建非固定文件名，拒绝无 `.md` 后缀的路径或直接写在 `threads/foo.md`、`entities/foo.md` 的单层孤儿路径）。
-   - **高敏私密隔离区（`sensitive/`）规则**：原生 5 工具允许 Psyber 在本机正常读写 `sensitive/*.md`；但对外 `memory_mcp` 全工具（`memory_search`/`memory_glob`/`memory_grep`/`memory_read`/`memory_write`/`memory_edit`/`memory_history`）默认物理硬屏蔽 `sensitive/`（路径经 `normalizeRelPath` + 大小写归一化，杜绝 macOS 大小写不敏感磁盘绕过）；召回层默认关闭外部 Embedding（`recall.sensitive.allowExternalEmbedding = false`，改走本地 FTS5 命中 + 高门槛精排 `0.55`，未配 Embedding 的全卡直扫同样先经本地 FTS5 过滤再拼入 `<memory_catalog>`，绝不把未命中高敏卡标题外发给云端决策模型），严禁 `daily_recent` 补挂与 `linked_hop` 1 跳自动带出；快脑体检雷达与召回评测默认排除 `sensitive/`。
+   - 写操作（`write` / `edit`）额外受顶级路径、二级结构与扩展名白名单约束：仅允许 `core/{self,user,boundaries,mirror,open,state,glossary,dates}.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`，位于 `favorite/`、`lessons/`、`sensitive/` 根目录平铺或**最多 2 层中英文自定义子目录**下的 `.md` 文件，或 `episodes/YYYY/MM/DD/ep-*.md`、`gists/{days,weeks,months,years}/*.md`、`reflections/{days,weeks,months,years}/*.md`、`threads/<slug>/*.md`、`entities/<category>/*.md`（拒绝在 `core/` 下新建非固定文件名，拒绝无 `.md` 后缀的路径或直接写在 `threads/foo.md`、`entities/foo.md` 的单层孤儿路径）。
+   - **高敏私密隔离区（`sensitive/`）规则**：原生 5 工具允许 Psyber 在本机正常读写 `sensitive/**/*.md`（最多 2 层子目录）；但对外 `memory_mcp` 全工具（`memory_search`/`memory_glob`/`memory_grep`/`memory_read`/`memory_write`/`memory_edit`/`memory_history`）默认物理硬屏蔽 `sensitive/`（路径经 `normalizeRelPath` + 大小写归一化，杜绝 macOS 大小写不敏感磁盘绕过；仅在 `memory_replay` 搬家步骤内支持单向新建 `memory_write`）；召回层默认关闭外部 Embedding（`recall.sensitive.allowExternalEmbedding = false`，改走本地 FTS5 命中 + 高门槛精排 `0.55`，未配 Embedding 的全卡直扫同样先经本地 FTS5 过滤再拼入 `<memory_catalog>`，绝不把未命中高敏卡标题外发给云端决策模型），严禁 `daily_recent` 补挂与 `linked_hop` 1 跳自动带出；快脑体检雷达与召回评测默认排除 `sensitive/`。
    - **周期重要日子（`core/dates.md`）动态注入**：不全文常驻 Static Prefix，由 `server/src/memory/dates.ts` 按当日日期筛选「今天 + 未来 7 天」命中条目（支持 `MM-DD` 每年循环、`YYYY-MM-DD` 周年/一次性日程与 `celebrate`/`gentle`/`milestone`/`deadline` 分类）注入 Dynamic Tail `<upcoming_dates>`。
 4. **`glob` 模式防线（`resolveGlobPattern`）**：同样拦截绝对路径、`..`、`\0`、`.git` 与 `private/`，所有通配符均仅扫描 `<dataDir>/memory/`。
 
@@ -41,8 +41,8 @@
 | :--- | :--- | :--- | :--- |
 | **`glob`** | `auto` | `pattern: string` | 从 `card_index` 读取（并允许附带 `REGISTRY.yaml`），按 `updated_at DESC` 排序，先按 §8.1 计算 `effectiveStatus(row, Clock.now())`，每行输出 `<path> [status=<effectiveStatus> \| <vagueWhen(row.updated_at)>]`，单次上限 200 条并提示总数与截断。 |
 | **`grep`** | `auto` | `pattern: string`, `path?: string`, `include_archived?: boolean`（默认 `false`） | 在 `memory/` 内按 `effectiveStatus` 跳过 `resolved` / `archived` 卡片（`faded` 保留在字面精查范围内以便显式追问时可翻出；未入 `card_index` 的 `REGISTRY.yaml` 仍参与全文检索；设 `include_archived: true` 时覆盖全量）。若 `pattern` 不是合法正则，自动退化为大小写不敏感字面匹配并在首行提示；输出 `<path>:<line>: <excerpt>`，最多 50 条命中、每条截断至 200 字符。 |
-| **`read`** | `auto` | `path: string`, `offset?: number`（默认 `0`）, `limit?: number`（默认 `8000`） | 读 `<dataDir>/memory/<path>`。若该路径在 `card_index` 中且有效状态为 `faded`，在返回值首行附客观提示 `[索引状态: faded（已过短期 TTL）]`；仅当处于**主对话轮且 `offset === 0`** 成功读取 `card_index` 卡片时，异步更新 `access_count += 1`、`last_accessed = Clock.now()`（不改写磁盘文件；翻页续读与静默整理轮不重复累加）。文件不存在时返回近似文件名 Top-3 建议（按前缀与编辑距离匹配），引导Psyber自救。 |
-| **`write`** | `guarded` | `path: string`, `content: string` | ① 禁止覆盖已存在的 `core/self.md` / `core/user.md`（返还自救报错）；② **明文凭证硬拦截**：通过 `core/redact.ts` 的 `detectSecrets(content)` 检测高置信度密钥/私钥/含密码 URL/JWT/高熵配置凭证，命中则拒写并返回命中类别与自救提示（不静默篡改正文，由 Psyber 改写为不含明文的描述再写）；③ 目标为 `threads/REGISTRY.yaml` 或 `entities/REGISTRY.yaml` 时走 §3.2 写前 Schema 校验；④ 在 `MemoryWriteMutex` 保护下先写入同文件系统暂存区 `<dataDir>/.tmp/<uuid>.tmp`，执行 `fsync` 后原子 `rename` 落盘（绝不在 `memory/` 内创建临时文件）；⑤ 写完立刻同步刷新单文件 `card_index` + `card_fts` 并异步补向量。 |
+| **`read`** | `auto` | `path: string`, `offset?: number`（默认 `0`）, `limit?: number`（默认 `8000`） | 读 `<dataDir>/memory/<path>`（原生支持按 `[[短标题]]` 或纯标题解析到对应卡片路径）。若该路径在 `card_index` 中且有效状态为 `faded`，在返回值首行附客观提示：对 `kind === 'state'` 附 `[索引状态: faded（已过短期 TTL）]`，其余类型附 `[索引状态: faded（已自然淡出）]`；仅当处于**主对话轮且 `offset === 0`** 成功读取 `card_index` 卡片时，异步更新 `access_count += 1`、`last_accessed = Clock.now()`（不改写磁盘文件；翻页续读与静默整理轮不重复累加）。文件不存在时返回近似文件名 Top-3 建议（按前缀与编辑距离匹配），引导Psyber自救。 |
+| **`write`** | `guarded` | `path: string`, `content: string` | ① 禁止覆盖已存在的 `core/self.md` / `core/user.md`（返还自救报错）；② **明文凭证硬拦截**：通过 `core/redact.ts` 的 `detectSecrets(content)` 检测高置信度密钥/私钥/含密码 URL/JWT/高熵配置凭证，命中则拒写并返回命中类别与自救提示（不静默篡改正文，由 Psyber 改写为不含明文的描述再写）；③ 目标为 `threads/REGISTRY.yaml` / `entities/REGISTRY.yaml` / `lessons/REGISTRY.yaml` 时走 §3.2 写前 Schema 校验；④ 目标为 `gists/{days,weeks,months,years}/*.md` 时强制校验硬字数上限（300/500/800/1200）并禁止 `[[短标题]]`、标题、列表与加粗（月/年校验 `covered_until`）；⑤ 在 `MemoryWriteMutex` 保护下先写入同文件系统暂存区 `<dataDir>/.tmp/<uuid>.tmp`，执行 `fsync` 后原子 `rename` 落盘（绝不在 `memory/` 内创建临时文件）；⑥ 写完立刻同步刷新单文件 `card_index` + `card_fts` + `card_links` 并异步补向量。 |
 | **`edit`** | `guarded` | `path: string`, `old_string: string`, `new_string: string` | 前置拦截 `old_string === ""`（直接返回自救报错），其余与 `write` 共用全部前置守卫（允许局部编辑 `core/self.md` / `core/user.md`），落盘前执行两阶段唯一匹配替换（见 §1.3）。替换完成后同样执行**明文凭证硬拦截**与 `REGISTRY.yaml`/Frontmatter 校验，立即刷新单文件增量索引。 |
 
 ### 1.3 `edit` 两阶段唯一匹配算法（保补丁外字节严格不变）
@@ -74,7 +74,7 @@ PSYBER-SEALED-V1
 ```
 
 - **第 1 行**：魔数头 `PSYBER-SEALED-V1`；
-- **第 2 行**：未加密的轻量清单 JSON（仅含 `id`、`title`、`createdAt`、`updatedAt`、`sha256`，**绝不含正文摘要**），其中 `id` 严格等于去扩展名的文件名 `<name>`，供 `GET /api/v1/drawer` 在**不解封正文**的前提下向客户端展示封蜡列表，并与 `POST /api/v1/drawer/:id/open`（入参同样过 `/^[\p{Script=Han}a-zA-Z0-9_-]+$/u` 校验）一一对应；覆盖写或 `edit` 既有抽屉条目时须保留原 `createdAt`，仅更新 `updatedAt = Clock.now()`；
+- **第 2 行**：未加密的轻量清单 JSON（仅含 `id`、`title`、`createdAt`、`updatedAt`、`sha256`，**绝不含正文摘要**），其中 `id` 严格等于去扩展名的文件名 `<name>`（长度 `1..80` 字符，`title` 截断至 `100` 字符），供 `GET /api/v1/drawer` 在**不解封正文**的前提下向客户端展示封蜡列表，并与 `POST /api/v1/drawer/:id/open`（入参同样过 `/^[\p{Script=Han}a-zA-Z0-9_-]{1,80}$/u` 校验）一一对应；覆盖写或 `edit` 既有抽屉条目时须保留原 `createdAt`，仅更新 `updatedAt = Clock.now()`；
 - **第 3 行起**：用固定版本派生掩码（基于持久化在 `<dataDir>/config.json` 中的可迁移 `instanceId` + 条目 `id` + 常量域分离盐 `"psyber-sealed-v1"` 派生的 SHA-256 计数器流式混淆，保证 `<dataDir>` 跨机迁移不失效且不同条目密钥流互不复用）对 UTF-8 明文做可逆编码后 Base64 落盘，防止普通文件管理器预览或全文搜索直接扫出明文；解封时强校验 `sha256` 完整性。
 
 ### 2.2 三道零入库隔离红线
@@ -90,11 +90,11 @@ PSYBER-SEALED-V1
 
 承接 `Spec 01` §2.5 与 `MEMORY.md` §2.1，`<continuity>` 是Psyber亲笔滚动的自传时间骨架 + 未入日梗概的近期日常笔记正文 + 上一段末尾原话，在新会话首轮开口前由 Direct Engine 调用 `server/src/memory/gist.ts` 组装并落盘定格至 `task_cursors['active_session']`：
 
-1. **分期磁盘结构与不重叠金字塔**：
-   - `memory/gist/days/YYYY-MM.md`（每日 `### YYYY-MM-DD`，≲ 300 字）、`memory/gist/weeks/YYYY.md`（每周 `### YYYY-Www`，≲ 500 字）、`memory/gist/months/YYYY.md`（每月 `### YYYY-MM`，≲ 800 字）与 `memory/gist/years/YYYY.md`（每年 ≲ 1000 字）；
-   - 按从近到远、**层级不重叠**规则保底拼装（梗概金字塔总预算 `≤ 16000` 字，单条读时防跑偏上限：天 `400` / 周 `650` / 月 `1000` / 年 `1200` 字）：先取最近 7 天 → 再取早于最旧那天的最近 4 周 → 再取早于最旧那周的最近 12 月与更早年份，防止早期周/月梗概挤占最近几天的预算，同时确保运行满一年及以上时月/年梗概不被误裁；
-2. **未入日梗概的近期 `daily/` 正文（`≤ 1800` 字）**：
-   - 仅收录日期晚于 `lastGistDay`（今日及尚未写日梗概的前日）的活跃/待核对 `daily/` **卡片正文**（去 Frontmatter，从新往旧保预算，超出提示用 `grep`/`read` 查阅）；睡前换段后自动为空；**旧天 `daily/` 与 `activities/` 全部交由双轨召回按需检索，不占开局预算**；
+1. **分期磁盘结构与零重叠金字塔**：
+   - `memory/gists/days/YYYY-MM-DD.md`（硬上限 300 字，建议 150–250 字）、`memory/gists/weeks/YYYY-Www.md`（硬上限 500 字）、`memory/gists/months/YYYY-MM.md`（硬上限 800 字，必填 `covered_until: YYYY-MM-DD`）与 `memory/gists/years/YYYY.md`（硬上限 1200 字，必填 `covered_until: YYYY-MM`）；
+   - 按从远到近、**层级零重叠**规则保底拼装（梗概金字塔总预算 `DEFAULT_GIST_CHAR_BUDGET = 8,000` 字，80% 即 `6,400` 字软水位；单条读时防跑偏截断上限：天 `400` / 周 `600` / 月 `900` / 年 `1300` 字）：根据 `covered_until` 动态过滤已被上层覆盖的下层，严格按「`years` + 未被年覆盖的 `months` + 未被月/年覆盖的 `weeks` + 未被周/月/年覆盖的 `days`」拼接；
+2. **未入日梗概的近期 `episodes/` 正文（`≤ 1800` 字）**：
+   - 仅收录日期晚于 `lastGistDay`（今日及尚未写日梗概的前日）的活跃 `episodes/` **卡片正文**（去 Frontmatter 并透出 `felt` 字段，严禁回流 `sensitive/` 与 `reflections/`，从新往旧保预算，超出提示用 `grep`/`read` 查阅）；睡前换段后自动为空；**旧天 `episodes/` 与 `threads/` 全部交由双轨召回按需检索，不占开局预算**；
 3. **上一段末尾原话（`≤ 2000` 字）**：
    - 按 `seq <= carryOverUntilSeq` 从旧段末尾向前按字符预算截取真实对话，按 `vagueWhen` 模糊时间分组呈现，用于无缝接住刚说完的话头与语气。
 
@@ -110,26 +110,30 @@ PSYBER-SEALED-V1
 | 字段 | 缺省 / 宽容回落规则 | 合法值约束 |
 | :--- | :--- | :--- |
 | `title` | 缺省取 Markdown 首个 `# ` 标题，再缺省取文件名（去除 `YYYY-MM-DD-` 前缀） | 非空字符串 |
-| `kind` | 按目录推断：`daily/` → `episode`；`activities/` → `work`；其余目录 → `note` | `episode \| state \| work \| serial \| note`（非法值读时回落目录默认值） |
+| `kind` | 按目录推断：`episodes/` → `episode`；`reflections/` → `reflection`；`lessons/` → `lesson`；`threads/` → `work`；其余目录（含 `gists/`）→ `note` | `episode \| reflection \| lesson \| state \| work \| serial \| note`（非法值读时回落目录默认值） |
 | `status` | 缺省 `active` | `active \| resolved \| disputed \| faded \| archived`（写时枚举非法由沙箱拒写并给合法清单） |
+| `pinned` | 可选布尔，缺省 `false` | `boolean`（仅 `episodes/.../ep-*.md` 标 `true` 时豁免 90 天索引软淡出） |
+| `felt` | 可选单行字符串，缺省 `null` | `string`（仅 `ep-*.md` 使用，供 `<continuity>` 与 `gist_pass` 透出当时感受） |
+| `source_seq` | 可选二元正整数区间，缺省 `null` | `[number, number]`（仅 `ep-*.md` 使用，标记对应原始对话 `events.seq` 血缘） |
+| `covered_until` | 仅 `gists/months/` 与 `gists/years/` 必填 | 月梗概填 `YYYY-MM-DD`，年梗概填 `YYYY-MM` |
 | `created` | 缺省取文件名日期前缀（若有），再缺省取文件 `birthtime`/`mtime` 的本地日期 | `YYYY-MM-DD`（解析为 `config.json` 时区当天 `00:00:00` 毫秒戳存入 `created_at`） |
 | `updated` | 缺省取文件 `mtime`；若所填 `YYYY-MM-DD` 等于文件 `mtime` 的本地日期，保留精确 `mtime` 毫秒戳（保同日排序与 `vagueWhen` 精度），否则先按该日 `00:00:00` 解析；**非 `source: import` 且文件 `content_hash` 发生变化时，取 `max(frontmatterUpdated, fileMtime)`**（防止 LLM 用 `edit` 改旧卡忘改 `updated:` 导致当晚 `bedtime` 漏掉或连载 `recency` 不刷新） | `YYYY-MM-DD` |
-| `ttl_days` | 仅 `daily/` `kind: state` 生效，缺省 `10` | 正整数（`1..365`，越界或非整数读时宽容回落 `10`） |
-| `expires_at` | 仅 `daily/` `kind: state` 且 `status === 'active'` 时生效；若未填则按 `config.json` 时区的**日历日加减** `addCalendarDays(baseDate, ttl_days)` 取到期日 `00:00:00` 毫秒戳（免疫夏令时 23h/25h 偏移）：新建或常规 `active` 续编时 `baseDate = createdDate`，由 `disputed`/`faded` 恢复为 `active` 且未显式填 `expires_at` 时 `baseDate` 取当日（`updated` 本地日期）重新计时；`status === 'disputed'` 的卡不设 `expires_at`（写/改时若带，沙箱自动清除并在返回值注明） | `YYYY-MM-DD`（按实例时区当天 `00:00:00` 解析）或毫秒戳 |
-| `when_to_recall` | 缺省 `null` | 短自然语言字符串（建议 ≤ 120 字） |
+| `ttl_days` | 仅 `kind: state` 生效（不限目录），缺省 `10` | 正整数（`1..365`，越界或非整数读时宽容回落 `10`） |
+| `expires_at` | 仅 `kind: state` 且 `status === 'active'` 时生效；若未填则按 `config.json` 时区的**日历日加减** `addCalendarDays(baseDate, ttl_days)` 取到期日 `00:00:00` 毫秒戳（免疫夏令时 23h/25h 偏移）：新建或常规 `active` 续编时 `baseDate = createdDate`，由 `disputed`/`faded` 恢复为 `active` 且未显式填 `expires_at` 时 `baseDate` 取当日（`updated` 本地日期）重新计时；`status === 'disputed'` 的卡不设 `expires_at`（写/改时若带，沙箱自动清除并在返回值注明） | `YYYY-MM-DD`（按实例时区当天 `00:00:00` 解析）或毫秒戳 |
+| `when_to_recall` | 缺省 `null`（`lessons/`、`sensitive/` 与持久体验建议必填） | 短自然语言字符串（建议 ≤ 120 字） |
 | `date_kind` | 缺省 `ordinary` | `ordinary \| celebrate \| gentle \| deadline` |
-| `tags` | 字符串自动包为单元素数组，缺省 `[]`；`daily/` `kind: state` 写时必填非空 | `string[]`（归一化去重后以 JSON 存入 `card_index.tags`） |
+| `tags` | 字符串自动包为单元素数组，缺省 `[]`（写时宽松允许为空） | `string[]`（归一化去重后以 JSON 存入 `card_index.tags`） |
 | `source` | 缺省 `live` | `live \| import` |
 | `name` | 仅 `self.md` / `user.md` 读取；`self.md` 显式为空 `""` 时判定为未定名（注入 `genesis.md`），无该键的旧版档案兼容视为已定名 | `string` |
 | `pronoun` | 仅 `self.md` / `user.md` 读取；可选（`self.md` 初始为 `""`，不于创世页预设，由后续相处自主填写或留空） | `string` |
 
-### 3.2 两份 `REGISTRY.yaml` 写前严格校验钩子
+### 3.2 三份 `REGISTRY.yaml` 写前校验钩子
 
-任意 `write`/`edit` 触碰以下两个注册表文件时，沙箱在**落盘前**执行严格 YAML（禁重复键）+ Schema 校验，失败立即拒写并返还精确错误位置让Psyber自修：
+任意 `write`/`edit` 触碰以下三个注册表文件时，沙箱在**落盘前**执行严格 YAML（禁重复键）+ Schema 校验，失败立即拒写并返还精确错误位置让Psyber自修：
 
-1. **`activities/REGISTRY.yaml`**：
+1. **`threads/REGISTRY.yaml`**：
    ```ts
-   export interface ActivitiesRegistrySchema {
+   export interface ThreadsRegistrySchema {
      spaces: Record<string, {
        title: string;                       // 必填，非空
        triggers: string[];                  // 必填，至少 1 个非空触发词
@@ -138,9 +142,7 @@ PSYBER-SEALED-V1
      }>;
    }
    ```
-   - 键名 `slug` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，且不得与顶层保留目录名（`daily`/`shelf`/`favorite`/`gist`/`entities`/`private`/`self`/`user`）冲突；
-   - **重复空间软警告**：若新增空间的归一化 `triggers` 与任一既有空间的重叠比例 `|A ∩ B| / min(|A|, |B|) ≥ 0.5`（或 `title` 归一化后相同），写入仍放行但返回值附带警告提示，建议核对是否应复用既有空间；
-   - 另：常规写操作落盘 `activities/<slug>/<file>.md` 时，若 `<slug>` 尚未在 `activities/REGISTRY.yaml` 注册，放行写入并在 `tool_result` 附带提醒建议核对或补登 `REGISTRY.yaml`（防止 Track 1 触发词路由遗漏）。
+   - 键名 `slug` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，且不得与顶层保留目录名冲突。
 
 2. **`entities/REGISTRY.yaml`**：
    ```ts
@@ -150,26 +152,27 @@ PSYBER-SEALED-V1
        aliases?: string[];                  // 可选别名数组（元素非空）
        category: string;                    // 必填目录 slug，匹配 ^[a-z0-9][a-z0-9_-]{0,31}$
        relation: string;                    // 必填一句话关系描述（非空）
-       first_seen: string;                  // 缺省自动补当天日期；若填写须为合法 YYYY-MM-DD
+       first_seen?: string;                 // 可选，若填写须为合法 YYYY-MM-DD（缺省宽容放行不改写）
      }>;
    }
    ```
    - 键名 `id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,47}$`；
    - **重名碰撞防线**：若新条目的 `name` 或任一 `aliases` 与其他既有条目的 `name`/`aliases` 完全冲突（归一化后相等），拒写并返还冲突条目 ID，防同一实体重复建档。
-   - **first_seen 缺省自动补**：新建条目未填 `first_seen` 时，沙箱按实例时区自动补当天日期（与 §3.1 的宽容回落一致，不因缺一字段拒写）；若填写非法日期则拒写并提示合法格式。
-   - 另：常规写操作落盘 `entities/<category>/<file>.md` 时，若 `<category>` 尚未在 `entities/REGISTRY.yaml` 中被任一实体声明，放行写入并在 `tool_result` 附带提醒建议核对或补登（与 `activities/` 侧一致，防止实体归档遗漏）。
+
+3. **`lessons/REGISTRY.yaml`**：
+   - 宽松结构校验：`categories` 映射下每项要求非空 `title`，可选 `decay: "none" | "slow" | "short"` 与 `description`；不强制先建注册表才能写 `lessons/` 卡片。
 
 ---
 
 ## 4. SQLite 精确 Schema、CJK FTS5 索引与增量刷新机制
 
-### 4.1 核心 DDL（`server/src/core/migrations/001_init.sql`）
+### 4.1 核心 DDL（内联于 `server/src/core/db.ts` 迁移 v1–v6）
 
-除 `events`、`recall_feedback` 与 `media_assets` 外，其余全部为派生表，可随时清空重建：
+除 `events`、`recall_feedback`、`media_assets` 与 `perception_events` 外，其余全部为派生表，可随时清空重建：
 
 ```sql
--- 1. 只追加原始事件账本（与 MEMORY.md v0.7 严格一致）
--- 注意：SQLite 仅对 INTEGER PRIMARY KEY 自动递增，seq 由写事务内单调递增生成（如 SELECT COALESCE(MAX(seq), 0) + 1 配合单进程写事务或独立序列表）
+-- 1. 只追加原始事件账本（Migration v1 + v6 补 idx_events_created_at 与 event_fts）
+-- 注意：SQLite 仅对 INTEGER PRIMARY KEY 自动递增，seq 由写事务内单调递增生成
 CREATE TABLE events (
   id                TEXT PRIMARY KEY,          -- ULID（按时间词典序递增）
   seq               INTEGER UNIQUE NOT NULL,   -- 全局单调递增事件序号（事务内原子生成，与 SSE 内存 streamSeq 分离）
@@ -178,27 +181,28 @@ CREATE TABLE events (
   client_message_id TEXT UNIQUE,               -- 客户端发消息幂等键
   group_id          TEXT,                      -- edit / reroll 版本组 ID
   version           INTEGER NOT NULL DEFAULT 1,
-  status            TEXT NOT NULL DEFAULT 'active', -- active | candidate | discarded | deleted
+  status            TEXT NOT NULL DEFAULT 'active', -- active | candidate | discarded | deleted | retracted
   role              TEXT NOT NULL,             -- user | assistant | system | task
-  kind              TEXT NOT NULL,             -- chat | door_note | wake | memory_task | activity_event | door.updated | privacy.peeked | relationship.departed
+  kind              TEXT NOT NULL,             -- chat | door_note | wake | memory_task | activity_event | door.updated | privacy.peeked | share.opened | relationship.departed
   source            TEXT NOT NULL DEFAULT 'live',
   fonds             TEXT NOT NULL DEFAULT '',
   activity          TEXT,                      -- 当时所处活动 slug（可选）
   content           TEXT NOT NULL,
   thinking          TEXT,                      -- 扩展思考全量文本（独立列，跨轮拼历史剥除）
-  metadata          TEXT,                      -- JSON（attachments、expressions、可回放 tool_calls/tool_results、aborted 等）
+  metadata          TEXT,                      -- JSON（attachments、expressions、shares、videoClip、voiceClip、attachmentDigest、usage、可回放 tool_calls/tool_results、aborted 等）
   created_at        INTEGER NOT NULL
 );
-CREATE INDEX idx_events_session   ON events(session_id, seq);
-CREATE INDEX idx_events_status_id ON events(status, id);
-CREATE INDEX idx_events_activity  ON events(activity, id) WHERE activity IS NOT NULL;
-CREATE INDEX idx_events_group     ON events(group_id, version) WHERE group_id IS NOT NULL;
-CREATE INDEX idx_events_turn      ON events(turn_id) WHERE turn_id IS NOT NULL;
+CREATE INDEX idx_events_session    ON events(session_id, seq);
+CREATE INDEX idx_events_status_id  ON events(status, id);
+CREATE INDEX idx_events_activity   ON events(activity, id) WHERE activity IS NOT NULL;
+CREATE INDEX idx_events_group      ON events(group_id, version) WHERE group_id IS NOT NULL;
+CREATE INDEX idx_events_turn       ON events(turn_id) WHERE turn_id IS NOT NULL;
+CREATE INDEX idx_events_created_at ON events(created_at);
 
--- 2. 卡片可重建元索引（仅扫描 memory/**/*.md，绝不包含 private/）
+-- 2. 卡片可重建元索引（仅扫描 memory/**/*.md，绝不包含 private/；Migration v4 补 pinned 列）
 CREATE TABLE card_index (
   path           TEXT PRIMARY KEY,
-  space          TEXT NOT NULL,                -- self | user | daily | shelf | gist | favorite | activity:<slug> | entity:<category>
+  space          TEXT NOT NULL,                -- core | episodes | gists | reflections | favorite | lessons | sensitive | thread:<slug> | entity:<category>
   title          TEXT NOT NULL,
   kind           TEXT NOT NULL,
   status         TEXT NOT NULL,                -- active | resolved | disputed | faded | archived
@@ -206,6 +210,7 @@ CREATE TABLE card_index (
   when_to_recall TEXT,
   date_kind      TEXT NOT NULL DEFAULT 'ordinary',
   expires_at     INTEGER,
+  pinned         INTEGER NOT NULL DEFAULT 0,   -- 1 = 豁免 episodes/ 90 天索引软淡出
   access_count   INTEGER NOT NULL DEFAULT 0,
   last_accessed  INTEGER,
   content_hash   TEXT NOT NULL,
@@ -263,22 +268,16 @@ CREATE TABLE recall_feedback (
 );
 CREATE INDEX idx_recall_feedback_turn ON recall_feedback(turn_id);
 
--- 6. 静默整理游标、通知游标与已消化活动区间（彻底消除三类任务重复消费与重复告知）
+-- 6. 静默整理游标、通知游标与搬家/反思游标
 CREATE TABLE task_cursors (
-  task_key      TEXT PRIMARY KEY,              -- daily_wrapup | bedtime | activity:<slug> | events_notice | door_notes_read
+  task_key      TEXT PRIMARY KEY,              -- daily_wrapup | bedtime | events_notice | door_notes_read | mcp_replay | reflect_daily | reflect_weekly 等
   last_event_id TEXT NOT NULL,
   meta_json     TEXT,                          -- 如 bedtime 记录 { last_gist_date, last_commit_sha, last_run_at }
   updated_at    INTEGER NOT NULL
 );
 
-CREATE TABLE digested_activity_spans (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  slug           TEXT NOT NULL,
-  start_event_id TEXT NOT NULL,
-  end_event_id   TEXT NOT NULL,
-  created_at     INTEGER NOT NULL
-);
-CREATE INDEX idx_digested_spans ON digested_activity_spans(start_event_id, end_event_id);
+-- 注：stickers（v1）、activity_sessions（v3）、perception_events（v5）、event_fts（v6）详见 core/db.ts；
+-- digested_activity_spans 为 Ring 1.5 观影专题整理预留表，当前尚未建表。
 
 -- 7. 媒体内容寻址账本（支撑临时观影帧淘汰；activity_session_id 关联 Spec 03 活动会话表或 activity_event 判定结束时刻）
 CREATE TABLE media_assets (
@@ -313,18 +312,17 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 2. 连续汉字段（`/\p{Script=Han}+/gu`）：
    - 长度 `= 1`：保留单字；
    - 长度 `≥ 2`：输出全部相邻 **2-gram**（如 `右脚踝扭伤` → `右脚 脚踝 踝扭 扭伤`）；
-3. 日文假名/韩文及拉丁扩展字母段（`/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[\p{L}\p{N}]+/gu` 去除已处理片段）：保留词元与 2-gram，避免动漫/外语作品名被直接丢弃；
-4. 查询端对 `query` 执行**完全相同的 `tokenizeForFts`**，过滤轻量高频虚词表（`我们/你们/今天/刚才/什么/怎么/还是/可以/就是/已经/这个/那个/一下/觉得/时候` 等，保留实词与专名）后，**将每个 token 用双引号包裹并用 `OR` 拼接**（如 `"脚踝" OR "扭伤"`，防 FTS5 保留字或特殊字符引发语法错）并启用 `bm25(card_fts, 0.0, 2.0, 2.0, 1.0)` 加权（跳过第 0 列 `path`，标题与触发词双倍权重）；
-5. **孤立单字兜底**：若查询中存在长度 `= 1` 的孤立汉字 token（如 `"还记得那只猫吗"` 中的 `"猫"`，无法命中仅存 `"三花 花猫"` 的 2-gram FTS 词条），补充执行关联 `card_index` 过滤废卡的兜底查询：`SELECT f.path FROM card_fts f JOIN card_index c ON c.path = f.path WHERE c.status NOT IN ('resolved', 'archived', 'faded') AND (f.title_tokens LIKE ? OR f.trigger_tokens LIKE ? OR f.body_tokens LIKE ?) LIMIT 30`（`%猫%`）并入字面候选池。
+3. 日文假名与韩文段（`/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu`）：保留词元与 2-gram，避免动漫/外语作品名被直接丢弃；
+4. 查询端对 `query` 执行**完全相同的 `tokenizeForFts`**（来自共享模块 `server/src/core/fts.ts`，同时服务 `card_fts` 与 `event_fts`），过滤轻量高频虚词表后，**将每个 token 用双引号包裹并用 `OR` 拼接**（如 `"脚踝" OR "扭伤"`，防 FTS5 保留字或特殊字符引发语法错）并启用 `bm25(card_fts, 0.0, 2.0, 2.0, 1.0)` 加权（跳过第 0 列 `path`，标题与触发词双倍权重；注：孤立单字 `LIKE` 兜底当前未启用）。
 
 ### 4.3 增量索引与启动对账触发时机
 
 | 触发时机 | 行为 |
 | :--- | :--- |
-| `write` / `edit` 落盘 `memory/**/*.md` | **同步**计算 SHA-256 `content_hash`，若变化则在单事务内刷新 `card_index` + `card_fts` + `card_links`（提取正文 `[[短标题]]` 与相对 `.md` 路径，跳过 YAML Frontmatter；耗时 `< 3ms`；**若落盘路径匹配 `entities/<category>/*.md`，索引器同步读取 `entities/REGISTRY.yaml`，将该实体声明的 `name`、`aliases` 与 `relation` 自动拼入 `trigger_tokens` 分词索引**，彻底解决口语称谓/别名搜不到实体问题）；同时将 `{ path, contentHash }` 推入异步单并发向量补齐队列（若 `slots.embedding` 已配置），**绝不阻塞工具返回**。`REGISTRY.yaml` 变更仅刷新内存空间描述向量缓存，不进 `card_index`。 |
+| `write` / `edit` 落盘 `memory/**/*.md` | **同步**计算 SHA-256 `content_hash`，若变化则在单事务内刷新 `card_index` + `card_fts` + `card_links`（提取正文 `[[短标题]]` 与相对 `.md` 路径，跳过 YAML Frontmatter；耗时 `< 3ms`）；同时将 `{ path, contentHash }` 推入异步单并发向量补齐队列（若 `slots.embedding` 已配置），**绝不阻塞工具返回**。`REGISTRY.yaml` 变更仅刷新内存空间描述缓存，不进 `card_index`。 |
 | `MemoryTx` 异常回滚 | 对回滚还原的每个 `touchedMemoryPaths` 调用 `reindexFile(path)`（新建被删文件则 `removeFromIndex(path)`，单事务清除 `card_index` + `card_fts` + `card_embeddings` + `card_links`），保证磁盘与索引 100% 一致。 |
-| 服务启动 & `bun run memory:reindex` | 扫描 `<dataDir>/memory/**/*.md`（跳过 `.git/` 与 `REGISTRY.yaml`）：新增/哈希变化的文件刷新索引，磁盘已删但表里残留的孤儿路径同时从 `card_index` / `card_fts` / `card_embeddings` / `card_links` 清除；v1→v2 升级时由 `task_cursors['index:card_links_v2']` 保障全量无遗漏补建链接索引；向量仅对 `card_embeddings` 中缺失当前 `model_key + content_hash` 的卡片异步补算，不阻塞 HTTP 启动。 |
-| 索引层过期巡检（`expireOverdueStateCards`） | 每次定时心跳、双轨召回、`glob`/`grep` 及 §6.1 状态对账前，先将 `space = 'daily' AND kind = 'state' AND status = 'active' AND expires_at <= Clock.now()` 的 `card_index.status` 置为 `faded`（见 §8.1）。 |
+| 服务启动 / MCP 关闭回家 | 调用 `reindexAll()` 扫描 `<dataDir>/memory/**/*.md`（跳过 `.git/` 与 `REGISTRY.yaml`）：新增/哈希变化的文件刷新索引，磁盘已删但表里残留的孤儿路径同时从 `card_index` / `card_fts` / `card_embeddings` / `card_links` 清除；v1→v2 升级时由 `task_cursors['index:card_links_v2']` 保障全量无遗漏补建链接索引；向量仅对 `card_embeddings` 中缺失当前 `model_key + content_hash` 的卡片异步补算，不阻塞 HTTP 启动（注：独立 `bun run memory:reindex` 脚本当前未单设）。 |
+| 索引层过期巡检（`expireOverdueStateCards`） | 每次定时心跳、双轨召回、`glob`/`grep` 及 §6.1 状态对账前，先将 `kind = 'state' AND status = 'active' AND expires_at <= Clock.now()` 的 `card_index.status` 置为 `faded`（见 §8.1）。 |
 
 ---
 
@@ -356,11 +354,11 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
   ORDER BY e.seq ASC;
   ```
   - **切批防卡死**：按累计字符数达到 `TASK_BUDGET = 10_000` 字切批，严格不断开同一 `turn_id` 的 user/assistant 对；若首个完整 `turn_id` 即超过 `10_000` 字，仍整轮纳入本批（保证每批至少推进 1 个 `turn_id`）；每批提交后立即将 `task_cursors['daily_wrapup']` 推进至本批末条 `event.id`（ULID 单调递增与 `seq` 同序）；若本批中恰包含已结束但未建 span 的历史残留活动事件，同步补记其 `digested_activity_spans`；
-- **`bedtime` 执行顺序**：
-  1. 先循环调用 `daily_wrapup` 排空游标之后剩余未整理对话（每条对话附本地 `[YYYY-MM-DD HH:mm]` 时间与附件提示，顶部注入 `<tidy_context>` 当前日期/星期/ISO 周）；
-  2. 提取**上次 `bedtime` 以来（`updated_at >= meta.last_run_at`，首次取当日零点）**新写/修改的卡片摘要与正文节选，并附上现行 `gist/days/YYYY-MM.md`（尾部）与 `shelf/` 摘要防重复写；
-  3. 在 `<tidy_context>` 中按目标日（`nightDate ?? localDay(now)`）明确给出日梗概目标 `gist/days/YYYY-MM.md`（节标题 `### YYYY-MM-DD`）；若目标日恰逢 ISO 周日（或月末/年末），明确给出周梗概目标 `gist/weeks/YYYY.md`（节标题 `### YYYY-Www`）并注入当月 `gist/days/YYYY-MM.md` 供滚动汇总；
-  4. 成功后将 `task_cursors['bedtime']` 推进至当前最新 `event.id`，并在 `meta_json` 记下 `{ last_gist_date, last_run_at, last_commit_sha }`（保证同日不重复触发且不错过昨日深夜睡前后的新增卡片）。
+- **`bedtime` 执行顺序（两步拆分，与 `Spec 01` §3.2 一致）**：
+  1. 先循环调用 `daily_wrapup` 排空游标之后剩余未整理对话（每条对话按粗时段与 `≥30m` 间隔分组，去除逐行精确时刻，含图片/附件摘要提示，冷写注入 `write_episodes`）；
+  2. 若触发日反思门控或 `<memory_radar>` 扫出线索，先运行一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，**禁写 `gists/`**）；
+  3. 进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅 `<self>` + `prompts/gist.md` v2 + `read`/`write`/`edit` 3 工具），写 `gists/days/YYYY-MM-DD.md` 并按待写周/月清单与 8,000 字软水位滚动上层梗概；
+  4. 成功后将 `task_cursors['bedtime']` 推进至当前最新 `event.id`，并在 `meta_json` 记下 `{ last_gist_date, last_run_at, last_commit_sha }`（MCP 搬家 `memory_replay` 在完整模式下同样按 `wrapup` → 按需 `bedtime` 核实/反思 → 独立纯净 `gist` 两步结算）。
 
 ### 5.3 异常回滚与崩溃自愈
 
@@ -434,7 +432,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 ## 7. 召回管线（Ring 1 极简 3 步召回；Ring 1.5 按真实标注启用进阶公式）
 
 > **Ring 1 极简实现口径**：先调用 `expireOverdueStateCards(Clock.now())` 过滤到期 `state` 卡，过 §7.1 空档短路后执行：① 拼装查询窗口（当前用户消息 + 最近 `queryWindowTurns` 轮对话截断）与常驻核心摘要 `<resident_context>`（`core/{open,state,user,self}.md` 精简 ≤ 1500 字）；② 若 `recall.gate.enabled` 开启且 `decisionClient` 可用：当已配置 `slots.embedding` 时，优先走**纯向量粗筛（`candidatePool=15`、`hybridFtsWithEmbedding=false`，按标题 + `when_to_recall` + 1200 字正文余弦相似度召回，超时自动降级 FTS5）+ 单次 Decision 联合门控与正文摘要精排**；未配置 `slots.embedding` 时，活跃卡总数 `≤ catalogScanMaxCards`（默认 `250`）则直接用单次决策全卡扫描「标题 + `when_to_recall`」（绕开 FTS5 字面漏召），超出上限则走 FTS5 宽召回候选池再单次门控精排。硬超时 `decisionTimeoutMs`（默认 `3000ms`，带 `AbortSignal`）：`needs_memory < gate.threshold`（默认 `0.35`）时跳过本轮召回，否则仅保留 `rerankScore >= rerank.threshold`（默认 `0.30`）的 Top-5 并写入 `recall_traces.rerank_score`；若未开启、未配置或超时报错，平滑降级为现行规则 + FTS 分数门槛（`ftsMinScore`）；③ **轻量 1 跳双链扩展与早停（`recall.multiHop`）**：若门控放行且选卡未满 5 张，查 `card_links` 获取锚点卡的双向 `[[短标题]]` / 相对路径邻卡（优先按查询向量相似度与多锚点共指排序，上限 `maxNeighbors=6`；无邻卡时 0 额外调用）；在剩余超时预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient`（`≥ sufficientThreshold` 则早停不追加）与各邻卡增量价值，将高分邻卡以 `track = "linked_hop"` 补入结果（超时或异常绝不丢弃首跳结果）；④ 按 `3200` 字符截断并写入 `recall_traces`。门控、精排与早停指令（含 `noul` 的 `criteria: { true_description, false_description }` 双边判据）统一维护于 [`prompts/recall-gate.md`](../../prompts/recall-gate.md)。
-> 下文 §7.2–§7.4 中的全库实时 `MATCH` IDF 公式、单字 `LIKE` 兜底、`access_count` 半衰期延寿与独立 `Reranker` 二阶段精排**按数据评估按需启用**。
+> **注**：当前代码（`server/src/memory/embeddings.ts` 与 `recall.ts`）已落地上述精简主链路；`embeddings.ts` 实际拼接 `${title}\n${when_to_recall}\n${body.slice(0, 1200)}`（不含 `tags`）；轨道 1 仅按 `activityHint` 或 `threads/REGISTRY.yaml` `triggers` 子串命中 `space === thread:<slug>` 直取前 3/4 张；默认 `hybridFtsWithEmbedding: false`（开启混合时 RRF 权重为 `1.15/(60+r)` vs `1.0/(60+r)`），FTS `kwScore` 为 `-rank / (-rank + 1.2)`，Reranker 启用时直接取 `relevanceScore`；`daily_recent` 仅在无门控且轨道 1 未命中时查 `episodes/`；`truncateToBudget` 直接截断并加省略号；**下文 §7.2–§7.4 中的 `decayFactor`、IDF 覆盖率、`titleTriggerBonus`、空间描述向量相似度与 `topicHint` 锁定仍属于按需启用的远期进阶公式**。
 
 ### 7.1 空档短路检测（Blank-Turn Short-Circuit）
 
@@ -579,13 +577,7 @@ const FILLER_EXACT = new Set([
 ### 8.3 `media/` 内容寻址仓（Ring 1 仅做 SHA-256 存取；观影临时帧 24h 淘汰于 Ring 1.5 启用）
 
 - **内容寻址落盘**：所有二进制资产按 SHA-256 去重存入 `<dataDir>/media/<hash[0..1]>/<hash>.<ext>`，同步写 `media_assets`。
-- **永久保留判定（`pinned = 1`）**：
-  - `origin IN ('user_upload', 'creative', 'sticker')` 一律默认 `pinned = 1`；
-  - 每次 `memory/**/*.md` 增量索引扫描时，提取正文中引用的 `media/<64-hex>` 或 `/api/v1/media/<64-hex>` 哈希，自动将对应 `media_assets.pinned` 置为 `1`（确保常规记忆或收藏引用的关键画面永不被误删；`private/` 不扫不入库）。
-- **高频观影抽帧淘汰任务（每日睡前定时触发）**：
-  - 仅扫描 `origin = 'cinema_frame' AND pinned = 0 AND expired = 0` 且通过 `activity_session_id` 关联（`Spec 03` 活动会话表或 `events` 结束标记）已结束超过 **24 小时**的记录；
-  - 按每场 `activity_session_id` 保留**最多 3 张代表帧**（等距采样：首帧 + 中段帧 + 末帧，已 `pinned` 的关键帧优先计入配额；新选出的代表帧同步置 `pinned = 1`，避免次日重复扫描历史已清理场次）；
-  - 其余冗余临时帧删除磁盘文件并将 `media_assets.expired` 置为 `1`（保留 `events` 历史行，客户端请求已淘汰帧时 `GET /api/v1/media/:hash` 返回 `410 GONE` 供前端优雅渲染占位图）。
+- **`media/` 永久保留判定（`pinned = 1`）**：当前 `origin IN ('user_upload', 'creative', 'sticker')` 与用户头像等直接传 `pinned = true` 入库；扫描正文 `media/<hash>` 自动置 `pinned = 1` 及睡前 `cinema_frame` 24 小时淘汰任务当前尚未落地，留待 Ring 1.5 专题整理闭环时补齐。
 
 ---
 
@@ -599,7 +591,9 @@ const FILLER_EXACT = new Set([
    - `noisy`（噪声）：与当下语境无关或令人出戏的误召卡（必填 `cardPath`）；
    - `missed`（漏召回）：本应想起但未命中的卡片（`cardPath` 填目标卡路径，或用 `note` 描述漏掉的事实供人工补标）。
 
-### 9.2 离线回归命令（`bun run eval:recall`）
+### 9.2 离线回归命令（已由 `bun run eval:recall-replay` 承载）
+
+> 注：早期设计的基于线上 `recall_feedback` 表的 `bun run eval:recall` CLI 暂未单设；当前离线回归评测由下节 `bun run eval:recall-replay` 统一承载。
 
 ```bash
 bun run eval:recall --data-dir ~/.psyber/test --offline --top-k 5

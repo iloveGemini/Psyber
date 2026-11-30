@@ -167,25 +167,38 @@ function parseOptionalSummary(text: string, touched: string[]): string {
   return touched.length > 0 ? `gist ${touched.join(", ")}` : "无新增梗概";
 }
 
+export interface GistPassInput {
+  targetDay: string;
+  dayIndexPath: string;
+  selfMd: string | null;
+  gistPromptBody: string;
+  systemPrompt: string;
+  userContent: string;
+  nearLimit: boolean;
+}
+
 /**
- * 独立纯净的时间梗概写作轮（加载 prompts/gist.md，隔离 _memory-schema.md / 注册表 / 看板 / 反思污染）：
- * - 系统提示词仅含 `<self>` + `prompts/gist.md`；
- * - 写入工具仅允许读写 `gists/{days,weeks,months,years}/*.md`（日/周/月/年），并由 MemoryTools 执行硬字数与格式门禁；
- * - 自动注入今日 `ep-*.md` 正文、已过完待写的周梗概（仅喂日梗概）与月梗概（优先喂周梗概）及 8000 字水位提示。
+ * 组装独立纯净时间梗概轮的提示词与材料（供 gist_pass.ts 与 MCP 搬家 phase: "gist" 共用）：
+ * - 严格只带 `<self>` + `prompts/gist.md` + `<gist_context>` + 今日 `ep-*.md`（含 `felt`，排除 `sensitive/`）+ 待写周/月 + 80% 水位；
+ * - 彻底隔离注册表、Schema、`<user>`、看板与体检雷达污染。
  */
-export async function runMemoryGistPass(
-  deps: GistPassDeps,
+export async function buildGistPassInput(
+  deps: {
+    dataDir: string;
+    promptsDir: string;
+    memoryIndex: MemoryIndex;
+    getConfig?: () => PsyberConfig;
+    chatModel?: Pick<ChatModelClient, "contextWindow">;
+  },
   opts: {
-    targetDay?: string;
+    targetDay: string;
     recentCards?: GistPassCardHint[];
-    /** 当日无 ep-*.md 时自动回退使用的原始对话话单 */
     fallbackTranscript?: string;
-    signal?: AbortSignal;
-  } = {},
-): Promise<GistPassOutcome> {
-  const { dataDir, promptsDir, clock, memoryIndex, memoryTools, chatModel } = deps;
+  },
+): Promise<GistPassInput> {
+  const { dataDir, promptsDir, memoryIndex } = deps;
   const memoryDir = path.join(dataDir, "memory");
-  const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
+  const targetDay = opts.targetDay;
   const weekday = weekdayOfDay(targetDay);
   const dayDir = episodeDirForDay(targetDay);
   const dayIndexPath = gistPathFor("day", targetDay);
@@ -273,7 +286,10 @@ export async function runMemoryGistPass(
     materialParts.push(`# 今日经历素材（共 ${fallbackCards.length} 条）\n${cardBlocks.join("\n\n")}`);
   } else if (opts.fallbackTranscript && opts.fallbackTranscript.trim()) {
     const trimmedTranscript = opts.fallbackTranscript.trim();
-    const budgetChars = computeGistTranscriptBudgetChars(chatModel, deps.getConfig?.());
+    const budgetChars = computeGistTranscriptBudgetChars(
+      deps.chatModel ?? { contextWindow: 128_000 },
+      deps.getConfig?.(),
+    );
     const chars = Array.from(trimmedTranscript);
     const isTruncated = chars.length > budgetChars;
     const transcriptBody = isTruncated
@@ -337,8 +353,47 @@ export async function runMemoryGistPass(
     );
   }
 
+  return {
+    targetDay,
+    dayIndexPath,
+    selfMd,
+    gistPromptBody: gistPrompt.body,
+    systemPrompt,
+    userContent: materialParts.join("\n\n"),
+    nearLimit,
+  };
+}
+
+/**
+ * 独立纯净的时间梗概写作轮（加载 prompts/gist.md，隔离 _memory-schema.md / 注册表 / 看板 / 反思污染）：
+ * - 系统提示词仅含 `<self>` + `prompts/gist.md`；
+ * - 写入工具仅允许读写 `gists/{days,weeks,months,years}/*.md`（日/周/月/年），并由 MemoryTools 执行硬字数与格式门禁；
+ * - 自动注入今日 `ep-*.md` 正文、已过完待写的周梗概（仅喂日梗概）与月梗概（优先喂周梗概）及 8000 字水位提示。
+ */
+export async function runMemoryGistPass(
+  deps: GistPassDeps,
+  opts: {
+    targetDay?: string;
+    recentCards?: GistPassCardHint[];
+    /** 当日无 ep-*.md 时自动回退使用的原始对话话单 */
+    fallbackTranscript?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<GistPassOutcome> {
+  const { dataDir, promptsDir, clock, memoryIndex, memoryTools, chatModel } = deps;
+  const memoryDir = path.join(dataDir, "memory");
+  const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
+  const { systemPrompt, userContent } = await buildGistPassInput(
+    { dataDir, promptsDir, memoryIndex, getConfig: deps.getConfig, chatModel },
+    {
+      targetDay,
+      recentCards: opts.recentCards,
+      fallbackTranscript: opts.fallbackTranscript,
+    },
+  );
+
   const messages: ChatMessage[] = [
-    { role: "user", content: materialParts.join("\n\n"), timestamp: clock.now() },
+    { role: "user", content: userContent, timestamp: clock.now() },
   ];
 
   const backups = new Map<string, Uint8Array | null>();
