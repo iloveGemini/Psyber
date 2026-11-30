@@ -12,11 +12,10 @@
 - **读时现读，不缓存**：由后端（`server/src/core/prompts.ts`）`readPrompt()` 实时读取并剥离 YAML frontmatter。修改 `.md` 文件在下一次对话/整理轮直接生效。
 - **YAML Frontmatter 元数据**：每个 `.md` 头部维护 `version: N`、`name`、`slot` 与 `description`。解析时正文剥除 frontmatter，支持基于 SHA-256 哈希的变更审计与系统日志留痕。
 - **剥离 Frontmatter 即纯净送模正文**：所有 `.md` 正文必须是直接送给模型的纯净文本，禁止包含外部开发元说明、嵌套列表代码块等污染内容。
-- **`<self>` 置顶与单一真理源**：`prompts/main.md` 绝不硬编码「我是谁」。Psyber 的自我定位、性格、称呼、审美与偏好全部收敛于磁盘 [`memory/self.md`](../docs/MEMORY.md)。在拼装 Static Prefix（Segment 1）时，**`<self>` 置顶放在 system prompt 的最头部**，赋予 Psyber 自我认同以绝对的最高优先级（Primacy Effect）；`prompts/main.md` 作为外部宪法底线紧随其后。
-- **运行时微模板注入**：正文中统一使用**双花括号**占位符，仅用于 Dynamic Tail 与静默任务轮（`Static Prefix` 的 `main.md` 禁止使用在 Genesis 初生期尚未确立的称呼/关系占位符，以免快照锁死或渲染残缺）：
-  - `{{wakeReason}}`：主动唤醒起因（心跳/惦记事项/作息）
-  - `{{TASK_SPECIFIC_BLOCK}}`：静默整理任务目标注入块
-  - `{{FILTERED_ISSUES_JSON}}`：复核查出的出处核验问题 JSON
+- **`<self>` 置顶与三层优先级结构**：`prompts/main.md` 绝不硬编码「我是谁」。Psyber 的自我定位、性格、称呼、审美与偏好全部收敛于磁盘 [`memory/core/self.md`](../docs/MEMORY.md)。`main.md` 采用三层结构：**① 身份与共同约定（`# 我是谁` + `# {{user_name}}是谁`，嵌入 `<self>` / `<user>` / `<user_prompt>`）→ ② 最高优先级 `# 不可逾越的底线`（不可覆盖）→ ③ `# 关于 Psyber 与默认指南`（不触碰底线时以两人磨合约定优先）**。
+- **运行时微模板注入**：正文中统一使用**双花括号**占位符。`main.md` 通过 `renderPromptVariables()` 单遍安全代入（绝不对用户内容二次展开或触发 `{{> include}}`），且在创世未定名时自动回落至安全兜底值：
+  - `main.md`：`{{self_profile}}`（`<self>`）、`{{user_profile}}`（`<user>`）、`{{user_name}}`（回落 `pronoun` → `TA`）、`{{user_pronoun}}`（回落 `TA`）、`{{service_device}}`（`config.serviceDevice` 或自动检测平台）、`{{user_prompt}}`（`config.userPrompt`，非空时包裹 `<user_prompt>`）
+  - Dynamic Tail 与静默任务轮：`{{wakeReason}}`、`{{TASK_SPECIFIC_BLOCK}}`、`{{FILTERED_ISSUES_JSON}}`
 
 ---
 
@@ -24,8 +23,10 @@
 
 | 提示词文件 | 逻辑槽位 / 轮次 | 载入位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| [`main.md`](main.md) | `chat` | Static Prefix（`<self>` 之后） | 主对话 Static System Base Prompt：产品宪法级脊柱底线、相处准绳、防劫持注入、身体语言（`express`）与三层工具指南（自我定义由置顶的 `<self>` 提供） |
-| [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt：指导 Psyber 以第一人称调用原生 5 工具（`glob`/`grep`/`read`/`write`/`edit`）整理活动收尾、换段闲置收尾或睡前整理，完成 `daily/` state 冲突对账 |
+| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v15）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南、记忆机制与作息工具） |
+| [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v16）：指导 Psyber 以第一人称调用记忆工具（冷写含 `write_episodes`）完成情景切片、长线/实体与看板对账 |
+| [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v2）：仅携带 `<self>` + `gist.md`，完成日/周/月/年四层自然段压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
+| [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆规范底座（v2）：`[[短标题]]`、唯一短标题、按逻辑日落盘、极薄 Frontmatter（含 `felt`/`source_seq`）与注册表/红线 |
 | [`review.md`](review.md) | `memory_task` | 写后独立复核轮（Ring 1.5 可选） | C2.7 写后独立复核 Prompt（Ring 1.5 非阻塞启用）：全新无历史只读上下文，只对照原文段与写后卡片核对归属、不串味与漏记，输出严格 JSON issues |
 | [`revision.md`](revision.md) | `memory_task` | Psyber 复核修订轮（Ring 1.5 可选） | C2.7 Psyber 复核修订 Prompt（Ring 1.5 启用）：原写作 Psyber 根据复核 issues 自主决定修改或驳回，并输出 `{fixed, rejected, summary}` 用于 Git Commit 留痕 |
 | [`genesis.md`](genesis.md) | `dynamic_tail` | Dynamic Tail（`self.md` `name` 为空时） | 创世中性开局：第一次正式相遇，不带刻板标签，中性打招呼并在互动中慢慢认识；定名后由 Psyber `edit` 填上 `name`（自定代词可写 `pronoun`）退出 |
@@ -48,9 +49,9 @@ Direct Engine 在派发 `tidy.md` 时，根据触发类型将下列纯文本段�
   ```text
   我整理游标后的近期对话：在 daily/YYYY-MM-DD-<slug>.md 记录值得留存的事件切片（kind: episode）或短期状态（kind: state，必填 tags 与 ttl_days），完成旧 state 卡的 resolved/disputed 对账；若聊天中明说了新的规矩、承诺或重要原话，按需同步到 shelf/rules.md、shelf/threads.md 或 favorite/；若识别出反复出现的隐式互动或值得收录的实体，对照 activities/REGISTRY.yaml 与 entities/REGISTRY.yaml 的双次/收录规则归档或注册。本轮不写 gist/ 梗概。
   ```
-- **每日睡前整理（`bedtime`）**：
+- **每日睡前整理（`bedtime`）**（反思与看板核实见 `server/src/engine/tidy.ts`；时间梗概在独立纯净轮由 `prompts/gist.md` + `server/src/engine/gist_pass.ts` 执行）：
   ```text
-  我回顾今日已整理的卡片摘要、剩余未整理片段与现行书架：① 按 <tidy_context> 指定的路径与 ### YYYY-MM-DD 节标题，在 gist/days/YYYY-MM.md 追加今日梗概（≲ 300 字，只留会影响后续的脉络与挂念；若 <tidy_context> 标明今日为周日，写完今日梗概后同步汇总本周日梗概到 gist/weeks/YYYY.md 的 ### YYYY-Www 节，≲ 500 字）；② 若对话中明说了新的规矩、边界或承诺，局部 edit 到 shelf/rules.md 或 shelf/threads.md（已闭环的线索及时清理）；③ 若经过足够清晰的互动反馈，对我自己的做法或 user.md 里的朋友有了值得沉淀的新认识，克制地 edit 到 shelf/mirror.md、self.md 或 user.md（不与 shelf/rules.md 重复抄写；定名、自定代词或更新称呼/代词时同步更新 frontmatter 的 name / pronoun）；④ 兜底补记值得逐字保留的原话到 favorite/，或按双次规则归档实体到 entities/。
+  ① 按需执行睡前反思/体检雷达核实与看板清理（不写 index.md）；② 进入独立纯净时间梗概轮（prompts/gist.md），按四层硬上限写 episodes/YYYY[/Www|/MM[/DD]]/index.md（日 ≤ 300 字、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字，kind: note，禁止 [[短标题]] 与列表/标题/加粗），并按待写周/月清单或 8000 字软水位整篇提炼向上滚动（月/年必填 covered_until）。
   ```
 
 ---

@@ -3,11 +3,11 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
 import { localDay, localWeekday, vagueTimeOfDay, vagueWhen } from "../core/clock.ts";
-import type { DoorState, PsyberConfig } from "../core/config.ts";
+import { detectServiceDevice, type DoorState, type PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
-import { readPrompt } from "../core/prompts.ts";
+import { readPrompt, renderPromptVariables } from "../core/prompts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 import type {
@@ -740,10 +740,40 @@ export class DirectEngine {
     if (this.staticPrefixSnapshot !== null) {
       return this.staticPrefixSnapshot;
     }
-    const today = localDay(this.deps.clock.now(), this.deps.clock.timeZone);
-    const selfMd = (await readOptionalMemoryFile(this.deps.dataDir, "core/self.md")) ?? "";
-    const mainPrompt = await readPrompt(this.deps.promptsDir, "main.md");
-    const userMd = await readOptionalMemoryFile(this.deps.dataDir, "core/user.md");
+    const nowMs = this.deps.clock.now();
+    const tz = this.deps.clock.timeZone;
+    const today = localDay(nowMs, tz);
+    const cfg = this.deps.getConfig();
+    const [selfMdRaw, userMd, identity, mainPrompt] = await Promise.all([
+      readOptionalMemoryFile(this.deps.dataDir, "core/self.md"),
+      readOptionalMemoryFile(this.deps.dataDir, "core/user.md"),
+      readIdentityProfile(this.deps.dataDir, nowMs, tz),
+      readPrompt(this.deps.promptsDir, "main.md"),
+    ]);
+    const selfMd = selfMdRaw ?? "";
+    const hasSelfSlot = /\{\{\s*self_profile\s*\}\}/.test(mainPrompt.body);
+    const hasUserSlot = /\{\{\s*user_profile\s*\}\}/.test(mainPrompt.body);
+    const userPronoun = identity.userPronoun || "TA";
+    const userName = identity.userName || userPronoun;
+    const serviceDevice = cfg.serviceDevice?.trim() || detectServiceDevice();
+    const userPromptText = redactSecrets(cfg.userPrompt?.trim() ?? "").text;
+    let userPromptBlock = "";
+    if (userPromptText) {
+      const resolved = this.deps.events.resolveUserPromptVersionForSend(userPromptText);
+      const updatedMs =
+        cfg.userPromptUpdatedAt ?? (!resolved.isNew ? resolved.firstSentAt : undefined) ?? nowMs;
+      const updatedDay = localDay(updatedMs, tz);
+      userPromptBlock = `<user_prompt version="v${resolved.version}" updated="${updatedDay}">\n${userPromptText}\n</user_prompt>`;
+    }
+    const renderedMain = renderPromptVariables(mainPrompt.body, {
+      self_profile: selfMd ? `<self>\n${selfMd}\n</self>` : "",
+      user_profile: userMd ? `<user>\n${userMd}\n</user>` : "",
+      user_name: userName,
+      user_pronoun: userPronoun,
+      service_device: serviceDevice,
+      user_prompt: userPromptBlock,
+    });
+
     const coreParts: string[] = [];
     for (const f of [
       "core/boundaries.md",
@@ -759,9 +789,9 @@ export class DirectEngine {
     }
 
     const sections: string[] = [];
-    if (selfMd) sections.push(`<self>\n${selfMd}\n</self>`);
-    sections.push(mainPrompt.body);
-    if (userMd) sections.push(`<user>\n${userMd}\n</user>`);
+    if (selfMd && !hasSelfSlot) sections.push(`<self>\n${selfMd}\n</self>`);
+    sections.push(renderedMain);
+    if (userMd && !hasUserSlot) sections.push(`<user>\n${userMd}\n</user>`);
     if (coreParts.length > 0) {
       sections.push(`<core>\n${coreParts.join("\n\n")}\n</core>`);
     }
@@ -1460,6 +1490,14 @@ export class DirectEngine {
     );
     const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
 
+    const userPromptForTurn = this.deps.getConfig().userPrompt ?? "";
+    let recordedSentUserPrompt = Boolean(cp);
+    const markUserPromptSentOnce = () => {
+      if (recordedSentUserPrompt) return;
+      recordedSentUserPrompt = true;
+      this.deps.events.recordSentUserPrompt(userPromptForTurn, this.deps.clock.now());
+    };
+
     if (cp) {
       systemPrompt = cp.systemPrompt;
       messages = [...cp.messages];
@@ -1783,6 +1821,7 @@ export class DirectEngine {
               maybeBroadcastModelSwitch(activeModelId, "fallback");
             }
             if (chunk.type === "thinking_delta") {
+              markUserPromptSentOnce();
               if (chunk.delta.length > 0) {
                 producedOutputInAttempt = true;
                 if (stepThinking.length === 0 && fullThinking.length > 0) {
@@ -1802,6 +1841,7 @@ export class DirectEngine {
                 }
               }
             } else if (chunk.type === "text_delta") {
+              markUserPromptSentOnce();
               producedOutputInAttempt = true;
               stepText += chunk.delta;
               fullText += chunk.delta;
@@ -1818,11 +1858,13 @@ export class DirectEngine {
                 }
               }
             } else if (chunk.type === "tool_call") {
+              markUserPromptSentOnce();
               producedOutputInAttempt = true;
               if (!isWrapUpStep) {
                 stepToolCalls.push({ id: chunk.id, name: chunk.name, arguments: chunk.args });
               }
             } else if (chunk.type === "usage") {
+              markUserPromptSentOnce();
               if (chunk.stopReason) stepStopReason = chunk.stopReason;
               this.lastUsedTokens = chunk.totalTokens;
               lastUsage = {

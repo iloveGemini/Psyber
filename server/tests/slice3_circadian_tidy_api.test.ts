@@ -457,27 +457,30 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     const drainUserMsg = drainReq.messages[0];
     expect(drainUserMsg.role === "user" && drainUserMsg.content).toContain("<tidy_context>");
     expect(drainUserMsg.role === "user" && drainUserMsg.content).toContain("当前日期：2026-11-20（周五）");
-    expect(drainUserMsg.role === "user" && drainUserMsg.content).toContain("[2026-11-20 ");
+    expect(drainUserMsg.role === "user" && drainUserMsg.content).toContain("--- 2026-11-20 ");
+    expect(drainUserMsg.role === "user" && drainUserMsg.content).not.toMatch(/\[2026-11-20 \d{2}:\d{2}\]/);
 
     const bedtimeReq = mockChat.requests[mockChat.requests.length - 2];
-    // 单批排空后应同会话续接 Step 2（保持 systemPrompt 逐字节一致且 messages 包含 Step 1 原话与工具调用历史）
-    expect(bedtimeReq.systemPrompt).toBe(drainReq.systemPrompt);
-    expect(bedtimeReq.messages.length).toBeGreaterThan(1);
-    const bedtimeUserMsg = bedtimeReq.messages[bedtimeReq.messages.length - 1];
-    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("<bedtime_phase>");
+    // 独立纯净时间梗概轮：加载 prompts/gist.md，不携带 tidy/schema/注册表污染
+    expect(bedtimeReq.systemPrompt).not.toBe(drainReq.systemPrompt);
+    expect(bedtimeReq.systemPrompt).toContain("时间梗概");
+    expect(bedtimeReq.systemPrompt).not.toContain("threads/REGISTRY.yaml");
+    const bedtimeUserMsg = bedtimeReq.messages[0];
+    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("<gist_context>");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("日梗概目标：episodes/2026/11/20/index.md");
-    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("今日已整理卡片摘要");
+    expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("今日经历素材");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("episodes/2026/11/20/ep-strawberry.md");
     expect(bedtimeUserMsg.role === "user" && bedtimeUserMsg.content).toContain("对方买了一袋草莓放冰箱");
 
-    // 3. 当激活态时间梗概达到 80% 软水位（>= 6400 / 8000 字）时，bedtime 应提示软水位告警并递入未滚清单
+    // 3. 当激活态时间梗概达到 80% 软水位（>= 6400 / 8000 字）时，独立梗概轮应提示软水位告警并递入未滚清单
     ctx.clock.jumpToWallClock(2026, 11, 30, 23, 35, 0);
-    for (let d = 1; d <= 18; d++) {
+    for (let d = 1; d <= 26; d++) {
       const dd = String(d).padStart(2, "0");
-      await ctx.tools.write(
+      const wRes = await ctx.tools.write(
         `episodes/2026/11/${dd}/index.md`,
-        `---\nupdated: 2026-11-${dd}\n---\n十一月第${d}天记录：${"记".repeat(360)}\n`,
+        `---\nupdated: 2026-11-${dd}\n---\n十一月第${d}天记录：${"记".repeat(250)}\n`,
       );
+      expect(wRes.ok).toBe(true);
     }
     ctx.events.append({
       sessionId: "s2",

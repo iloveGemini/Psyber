@@ -50,7 +50,7 @@ import {
   buildTidyContextBlock,
   clipExcerpt,
   episodeDirForDay,
-  formatTidyTranscriptLine,
+  formatTidyTranscript,
   tailSlice,
   type GistWatermarkInfo,
   type RawEventRow,
@@ -239,8 +239,8 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
     const lines = [
       "<compact_checklist>",
       scopeLine,
-      "- 日梗概 episodes/YYYY/MM/DD/index.md：总字数 ≤ 250 字（上限 300 字），kind: note，不挂 [[短标题]]，用自然第一人称口吻记录当天主线与心境变化，对 sensitive/ 严格留白。",
-      "- 睡前兜底：对照下方 threads/REGISTRY.yaml、entities/REGISTRY.yaml 补齐遗漏的长线/实体档案，清理 core/state.md 已过期条目并刷新长线进度；梗概水位接近 80% 时向上滚入 MM/index.md（≤ 600 字，必填 covered_until）。",
+      "- 日/周/月/年梗概（episodes/YYYY[/Www|/MM[/DD]]/index.md）：kind: note，不挂 [[短标题]]、不用标题/列表/加粗；日 ≤ 300 字（建议 150–250 字）、周 ≤ 500 字、月 ≤ 800 字、年 ≤ 1200 字；日只留影响以后的一两件事、变化与悬置，上层按主线与转折整篇提炼重写，对 sensitive/ 严格留白。",
+      "- 睡前兜底：对照下方 threads/REGISTRY.yaml、entities/REGISTRY.yaml 补齐遗漏的长线/实体档案，清理 core/state.md 已过期条目并刷新长线进度；梗概水位接近 80% 时向上滚入周/月/年梗概（月/年必填 covered_until）。",
     ];
     if (includeDailyReflect) {
       lines.push(
@@ -677,11 +677,11 @@ export class McpReplayRunner {
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
 
       const rows = this.loadStepEvents(step);
-      const transcript = rows.map((e) =>
-        formatTidyTranscriptLine(e, tz, userLabel, { includeMediaHashes: true }),
-      );
+      const transcriptText = formatTidyTranscript(rows, tz, userLabel, { includeMediaHashes: true });
+      const seqRangeNote =
+        rows.length > 0 ? `，seq ${rows[0]!.seq}..${rows[rows.length - 1]!.seq}` : "";
       sections.push(
-        `# 待整理对话（共 ${rows.length} 条，约 ${step.charCount ?? 0} 字）\n${transcript.join("\n") || "（本段无有效文本消息）"}`,
+        `# 待整理对话（共 ${rows.length} 条，约 ${step.charCount ?? 0} 字${seqRangeNote}）\n${transcriptText || "（本段无有效文本消息）"}`,
       );
     } else if (step.phase === "bedtime") {
       const includeDailyReflect = Boolean(step.includeDailyReflect);
@@ -787,20 +787,25 @@ export class McpReplayRunner {
         sections.push(`# 今日已整理卡片摘要（共 ${todayRows.length} 张）\n${cardLines.join("\n")}`);
       }
 
-      if (layers.activeDays.length > 0 || layers.activeMonths.length > 0) {
+      if (layers.activeDays.length > 0 || layers.activeWeeks.length > 0 || layers.activeMonths.length > 0) {
         const statusLines: string[] = [];
         if (layers.activeMonths.length > 0) {
           statusLines.push(
             `- 未滚入年梗概的月梗概（${layers.activeMonths.length} 份）：${layers.activeMonths.map((m) => `${m.key}(至 ${m.coveredUntil ?? "未知"})`).join("、")}`,
           );
         }
+        if (layers.activeWeeks.length > 0) {
+          statusLines.push(
+            `- 未滚入月梗概的周梗概（${layers.activeWeeks.length} 份）：${layers.activeWeeks.map((w) => w.key).join("、")}`,
+          );
+        }
         if (layers.activeDays.length > 0) {
           statusLines.push(
-            `- 未滚入月梗概的日梗概（${layers.activeDays.length} 份）：${layers.activeDays.map((d) => d.key).join("、")}`,
+            `- 未滚入周/月梗概的日梗概（${layers.activeDays.length} 份）：${layers.activeDays.map((d) => d.key).join("、")}`,
           );
         }
         const shouldAttachRollupBody =
-          gistWatermark.nearLimit || layers.activeDays.length >= 14;
+          gistWatermark.nearLimit || layers.activeDays.length >= 14 || layers.activeWeeks.length >= 4;
         if (shouldAttachRollupBody) {
           const rollupSnippets: string[] = [];
           if (layers.activeMonths.length > 0) {
@@ -808,13 +813,23 @@ export class McpReplayRunner {
               layers.activeMonths.map((m) => `### ${m.key}\n${m.text}`).join("\n\n"),
             );
           }
+          if (layers.activeWeeks.length > 0) {
+            rollupSnippets.push(
+              layers.activeWeeks.map((w) => `### ${w.key}\n${w.text}`).join("\n\n"),
+            );
+          }
           if (layers.activeDays.length > 0) {
             rollupSnippets.push(
               layers.activeDays.map((d) => `### ${d.key}\n${d.text}`).join("\n\n"),
             );
           }
+          const combinedRollup = rollupSnippets.join("\n\n");
+          const clippedRollup =
+            combinedRollup.length <= 5000
+              ? combinedRollup
+              : `${combinedRollup.slice(0, 5000)}\n…（较近部分略，如需查看可按路径 read）`;
           sections.push(
-            `# 当前未滚动的时间梗概清单（已达软水位或积压较多，供向上合并参考）\n${statusLines.join("\n")}\n\n${tailSlice(rollupSnippets.join("\n\n"), 5000)}`,
+            `# 当前未滚动的时间梗概清单（已达软水位或积压较多，优先展示较早内容供向上合并）\n${statusLines.join("\n")}\n\n${clippedRollup}`,
           );
         } else {
           sections.push(`# 当前未滚动的时间梗概清单\n${statusLines.join("\n")}`);

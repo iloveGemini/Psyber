@@ -29,6 +29,7 @@ import {
 import { PerceptionError, type PerceptionLedgerScope } from "../perception/types.ts";
 import { loadCredentials, saveCredentials, type StoredCredentials } from "../core/credentials.ts";
 import { MAX_MEDIA_UPLOAD_BYTES, MediaStore } from "../core/media.ts";
+import { redactSecrets } from "../core/redact.ts";
 import {
   buildBashPolicy,
   DEFAULT_BASH_MAX_OUTPUT_CHARS,
@@ -163,6 +164,10 @@ function sanitizeSettings(
       updatedAt: cfg.userStatus?.updatedAt ?? 0,
     },
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
+    serviceDevice: cfg.serviceDevice ?? "",
+    userPrompt: cfg.userPrompt ?? "",
+    userPromptUpdatedAt: cfg.userPromptUpdatedAt ?? null,
+    userPromptHistory: deps.events.listSentUserPromptHistory(),
     circadian: mergeCircadianConfig(cfg.circadian),
     ...(deps.getResidentScheduleView ? { residentSchedule: deps.getResidentScheduleView() } : {}),
     notifications: {
@@ -963,6 +968,8 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       disabledTools?: string[];
       revokeDeviceIds?: string[];
       recallEvalNoticeResident?: boolean;
+      serviceDevice?: string | null;
+      userPrompt?: string | null;
     };
     try {
       body = await c.req.json();
@@ -1204,6 +1211,44 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (typeof body.recallEvalNoticeResident === "boolean") {
       cfg.recallEvalNoticeResident = body.recallEvalNoticeResident;
     }
+    let staticPrefixDirty = false;
+    if (body.serviceDevice !== undefined) {
+      const prevDevice = cfg.serviceDevice ?? "";
+      if (body.serviceDevice === null) {
+        delete cfg.serviceDevice;
+      } else if (typeof body.serviceDevice === "string" && !/[\0\r\n]/.test(body.serviceDevice)) {
+        const trimmed = body.serviceDevice.trim().slice(0, 64);
+        if (trimmed) cfg.serviceDevice = trimmed;
+        else delete cfg.serviceDevice;
+      } else {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "serviceDevice 须为单行字符串或 null" } },
+          400,
+        );
+      }
+      if ((cfg.serviceDevice ?? "") !== prevDevice) {
+        staticPrefixDirty = true;
+      }
+    }
+    if (body.userPrompt !== undefined) {
+      const prevPrompt = cfg.userPrompt ?? "";
+      if (body.userPrompt === null) {
+        delete cfg.userPrompt;
+      } else if (typeof body.userPrompt === "string" && !/\0/.test(body.userPrompt)) {
+        const trimmed = redactSecrets(body.userPrompt.trim().slice(0, 8000)).text;
+        if (trimmed) cfg.userPrompt = trimmed;
+        else delete cfg.userPrompt;
+      } else {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "userPrompt 须为字符串或 null" } },
+          400,
+        );
+      }
+      if ((cfg.userPrompt ?? "") !== prevPrompt) {
+        cfg.userPromptUpdatedAt = deps.clock.now();
+        staticPrefixDirty = true;
+      }
+    }
     if (body.circadian && typeof body.circadian === "object" && !Array.isArray(body.circadian)) {
       cfg.circadian = mergeCircadianConfig(cfg.circadian, body.circadian);
     }
@@ -1420,6 +1465,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       await deps.onMemoryMcpTransition?.(prevMemoryMcpEnabled, nextMemoryMcpEnabled);
     }
 
+    if (staticPrefixDirty) {
+      await deps.engine?.invalidateStaticPrefix();
+    }
     deps.onSettingsUpdated?.();
     const identity = deps.dataDir
       ? await readIdentityProfile(deps.dataDir, deps.clock.now(), cfg.timezone)

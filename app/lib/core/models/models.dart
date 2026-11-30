@@ -1878,6 +1878,33 @@ class PairedDeviceView {
 }
 
 @immutable
+class UserPromptHistoryItem {
+  const UserPromptHistoryItem({
+    required this.version,
+    required this.content,
+    required this.firstSentAt,
+    required this.lastSentAt,
+    this.sentTurns = 1,
+  });
+
+  final int version;
+  final String content;
+  final int firstSentAt;
+  final int lastSentAt;
+  final int sentTurns;
+
+  factory UserPromptHistoryItem.fromJson(Map<String, dynamic> json) {
+    return UserPromptHistoryItem(
+      version: (json['version'] as num?)?.toInt() ?? 1,
+      content: json['content'] as String? ?? '',
+      firstSentAt: (json['firstSentAt'] as num?)?.toInt() ?? 0,
+      lastSentAt: (json['lastSentAt'] as num?)?.toInt() ?? 0,
+      sentTurns: (json['sentTurns'] as num?)?.toInt() ?? 1,
+    );
+  }
+}
+
+@immutable
 class SettingsSnapshot {
   const SettingsSnapshot({
     this.timezone = 'Asia/Shanghai',
@@ -1918,6 +1945,10 @@ class SettingsSnapshot {
     this.disabledTools = const <String>[],
     this.systemInfo,
     this.recallEvalNoticeResident = false,
+    this.serviceDevice = '',
+    this.userPrompt = '',
+    this.userPromptUpdatedAt,
+    this.userPromptHistory = const <UserPromptHistoryItem>[],
   });
 
   final String timezone;
@@ -1958,6 +1989,10 @@ class SettingsSnapshot {
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
   final bool recallEvalNoticeResident;
+  final String serviceDevice;
+  final String userPrompt;
+  final int? userPromptUpdatedAt;
+  final List<UserPromptHistoryItem> userPromptHistory;
 
   SettingsSnapshot copyWith({
     String? userAvatarUrl,
@@ -2002,6 +2037,10 @@ class SettingsSnapshot {
       disabledTools: disabledTools,
       systemInfo: systemInfo,
       recallEvalNoticeResident: recallEvalNoticeResident,
+      serviceDevice: serviceDevice,
+      userPrompt: userPrompt,
+      userPromptUpdatedAt: userPromptUpdatedAt,
+      userPromptHistory: userPromptHistory,
     );
   }
 
@@ -2152,6 +2191,15 @@ class SettingsSnapshot {
           ? SystemInfoView.fromJson(rawSystem)
           : null,
       recallEvalNoticeResident: json['recallEvalNoticeResident'] == true,
+      serviceDevice: json['serviceDevice'] as String? ?? '',
+      userPrompt: json['userPrompt'] as String? ?? '',
+      userPromptUpdatedAt: (json['userPromptUpdatedAt'] as num?)?.toInt(),
+      userPromptHistory: (json['userPromptHistory'] is List<dynamic>)
+          ? (json['userPromptHistory'] as List<dynamic>)
+              .whereType<Map<String, dynamic>>()
+              .map(UserPromptHistoryItem.fromJson)
+              .toList(growable: false)
+          : const <UserPromptHistoryItem>[],
     );
   }
 }

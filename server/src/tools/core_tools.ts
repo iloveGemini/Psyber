@@ -74,6 +74,58 @@ export const MEMORY_5_TOOL_DEFINITIONS: ToolDefinition[] = [
   },
 ];
 
+/** 批量写入原子情景切片的工具定义（仅冷写整理轮注入，不破坏会话热写 KV Cache） */
+export const WRITE_EPISODES_TOOL_DEFINITION: ToolDefinition = {
+  name: "write_episodes",
+  description:
+    "一次批量写入多张原子情景切片（episodes/YYYY/MM/DD/ep-<slug>.md），自动补全 YAML frontmatter、felt 感受字段与 source_seq 原话序号血缘，鼓励一事一卡（每条 150–350 字自然段，拒绝拼盘与工单清单）。",
+  parameters: {
+    type: "object",
+    properties: {
+      entries: {
+        type: "array",
+        description: "待写入的情景切片列表（一事一条）",
+        items: {
+          type: "object",
+          properties: {
+            day: {
+              type: "string",
+              description: "可选：事件实际发生的逻辑日 YYYY-MM-DD（省略则取本轮目标日期）",
+            },
+            slug: {
+              type: "string",
+              description: "必填：简短英文/数字/连字符文件名后缀（不含 ep- 前缀与 .md）",
+            },
+            title: {
+              type: "string",
+              description: "必填：全局唯一短标题（≤ 12 字，如 11-29 晚间散步）",
+            },
+            text: {
+              type: "string",
+              description: "必填：第一人称自然段正文（不写项目代码细节、不用列表与加粗小标题）",
+            },
+            felt: {
+              type: "string",
+              description: "可选：一句话记录这件事当时我真实的感受或心境",
+            },
+            pinned: {
+              type: "boolean",
+              description: "可选：极少数值得长期保活的关键切片填 true",
+            },
+            source_seq: {
+              type: "array",
+              description: "可选：对应的原始对话序号区间 [start_seq, end_seq]（省略时自动填本批区间）",
+              items: { type: "integer" },
+            },
+          },
+          required: ["slug", "title", "text"],
+        },
+      },
+    },
+    required: ["entries"],
+  },
+};
+
 /** 注册 Ring 1 常驻 9 个 Tier 1 核心工具 */
 export function registerCoreTier1Tools(
   registry: ToolRegistry,

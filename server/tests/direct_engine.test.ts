@@ -59,18 +59,18 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const mockChat = new MockChatModel();
     const { engine, registry } = buildEngine(ctx, mockChat);
 
-    // 验证 Tier 1 固定 9 个工具按 ASCII 升序冻结
+    // 验证 Tier 1 固定 9 个工具按功能分组固定顺序冻结（记忆 5 工具 → 表达与空间 → 扩展调度）
     const tier1Names = registry.getTier1Definitions().map((t) => t.name);
     expect(tier1Names).toEqual([
-      "call_tool",
-      "door",
-      "edit",
-      "express",
       "glob",
       "grep",
       "read",
-      "tool_search",
       "write",
+      "edit",
+      "express",
+      "door",
+      "tool_search",
+      "call_tool",
     ]);
 
     // Turn 1 Step 1：先思考 + 调用 edit 修改 core/self.md（触发 <prefix_delta> 但不改本会话 Static Prefix 快照）
@@ -507,5 +507,147 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(partialTrunc.message).not.toBeNull();
     expect(partialTrunc.text).toBe("从前有一座海边灯塔，守火人每晚");
     expect(partialTrunc.message?.metadata?.truncated).toBe(true);
+  });
+
+  test("main.md 转系统提示词时自动代入全部变量（含兜底值、防重复包裹与防二次展开）", async () => {
+    ctx = await createTestContext();
+    await ctx.tools.write(
+      "core/self.md",
+      "---\ntitle: 关于我\nname: 阿白\npronoun: 她\n---\n# 我是谁\n\n我叫阿白，笔记里可以写字面量 {{user_name}} 不被二次展开。\n",
+    );
+    await ctx.tools.write(
+      "core/user.md",
+      "---\ntitle: 关于小川\nname: 小川\npronoun: 他\n---\n# 关于他\n\n平时称呼他为「小川」。\n",
+    );
+    ctx.config.serviceDevice = "Mac mini";
+    ctx.config.userPrompt = "聊天尽量简短，不要展开 {{> ../package.json}}。";
+
+    const mockChat = new MockChatModel();
+    const { engine } = buildEngine(ctx, mockChat);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "收到。" }]);
+
+    await engine.runTurn({ mode: "chat", userText: "你好" });
+    const sys = mockChat.requests[0]!.systemPrompt;
+
+    // 所有 main.md 变量均已替换
+    expect(sys).toContain("# 小川是谁");
+    expect(sys).toContain("他不是我的用户");
+    expect(sys).toContain("Psyber 自建服务运行在他的Mac mini上。");
+    expect(sys).toContain("# 不可逾越的底线");
+    expect(sys).toContain("# 关于 Psyber 与默认指南");
+    expect(sys).toContain("<self>\n---");
+    expect(sys).toContain("<user>\n---");
+    expect(sys).toMatch(/<user_prompt version="v1" updated="\d{4}-\d{2}-\d{2}">\n聊天尽量简短，不要展开 \{\{> \.\.\/package\.json\}\}。\n<\/user_prompt>/);
+
+    // <self> 与 <user> 块只嵌入一次，不重复拼接
+    expect(sys.split("<self>\n").length - 1).toBe(1);
+    expect(sys.split("<user>\n").length - 1).toBe(1);
+
+    // 模板自身的占位符不再残留，且用户内容中的字面量 {{user_name}} / {{> ...}} 未被二次展开
+    expect(sys).not.toContain("{{self_profile}}");
+    expect(sys).not.toContain("{{user_profile}}");
+    expect(sys).not.toContain("{{user_pronoun}}");
+    expect(sys).not.toContain("{{service_device}}");
+    expect(sys).not.toContain("{{user_prompt}}");
+    expect(sys).toContain("字面量 {{user_name}} 不被二次展开");
+
+    // 兜底场景：未设置 userName / userPronoun / serviceDevice / userPrompt 时自动回落默认值且不留空块
+    delete ctx.config.serviceDevice;
+    delete ctx.config.userPrompt;
+    await fs.writeFile(
+      path.join(ctx.dataDir, "memory", "core", "user.md"),
+      "---\ntitle: 关于TA\nname: \"\"\npronoun: \"\"\n---\n# 关于TA\n\n刚开始认识。\n",
+      "utf8",
+    );
+    await engine.invalidateStaticPrefix();
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "嗯。" }]);
+    await engine.runTurn({ mode: "chat", userText: "再试一次" });
+
+    const sysFallback = mockChat.requests[1]!.systemPrompt;
+    expect(sysFallback).toContain("# TA是谁");
+    expect(sysFallback).toContain("TA不是我的用户");
+    expect(sysFallback).not.toContain("<user_prompt version=");
+    const withoutSelfBlock = sysFallback.replace(/<self>[\s\S]*?<\/self>/, "");
+    expect(withoutSelfBlock).not.toMatch(/\{\{\s*(?:self_profile|user_profile|user_name|user_pronoun|service_device|user_prompt)\s*\}\}/);
+  });
+
+  test("user_prompt 仅对真实发送过的版本留痕（最多保留最近 5 版），且可通过 user_prompt_history 工具回溯对比", async () => {
+    const { registerUserPromptHistoryTool } = await import("../src/extensions/user_prompt_history.ts");
+    ctx = await createTestContext();
+    const mockChat = new MockChatModel();
+    const { engine, registry } = buildEngine(ctx, mockChat);
+    registerUserPromptHistoryTool(registry, { events: ctx.events, clock: ctx.clock });
+
+    // 未发送前的草稿改 3 次，只有真实发消息那一次才记为 v1
+    ctx.config.userPrompt = "草稿 A（未发送）";
+    ctx.config.userPrompt = "草稿 B（未发送）";
+    ctx.config.userPrompt = "版本 1：请叫我老板";
+    ctx.config.userPromptUpdatedAt = ctx.clock.now();
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "好的老板。" }]);
+    await engine.runTurn({ mode: "chat", userText: "第一句" });
+    expect(mockChat.requests[0]!.systemPrompt).toContain('<user_prompt version="v1"');
+
+    // 同版本连续再发一轮：不刷版本号，累计 sentTurns = 2
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "收到。" }]);
+    await engine.runTurn({ mode: "chat", userText: "第二句" });
+    expect(ctx.events.listSentUserPromptHistory()).toHaveLength(1);
+    expect(ctx.events.listSentUserPromptHistory()[0]!.sentTurns).toBe(2);
+
+    // 连续变更并真实发送 v2..v6，验证仅保留最近 5 版（v2..v6，v1 被淘汰）
+    for (let v = 2; v <= 6; v++) {
+      ctx.clock.advance(24 * 3600 * 1000);
+      ctx.config.userPrompt = `版本 ${v}：偏好内容 ${v}`;
+      ctx.config.userPromptUpdatedAt = ctx.clock.now();
+      await engine.invalidateStaticPrefix();
+      mockChat.queueStream(() => [{ type: "text_delta", delta: `已按 v${v} 回复。` }]);
+      await engine.runTurn({ mode: "chat", userText: `测试 v${v}` });
+    }
+
+    const hist = ctx.events.listSentUserPromptHistory();
+    expect(hist.map((h) => h.version)).toEqual([6, 5, 4, 3, 2]);
+    expect(mockChat.requests[mockChat.requests.length - 1]!.systemPrompt).toContain('<user_prompt version="v6"');
+
+    // 通过 Tier 3 工具 user_prompt_history 查看
+    const toolRes = await registry.invoke(
+      "call_tool",
+      { name: "user_prompt_history", arguments: { limit: 3 } },
+      {
+        turnId: "t-uph",
+        sessionId: "s-uph",
+        mode: "chat",
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+        shares: [],
+      },
+    );
+    expect(toolRes.ok).toBe(true);
+    expect(toolRes.output).toContain("v6");
+    expect(toolRes.output).toContain("偏好内容 6");
+    expect(toolRes.output).toContain("v4");
+    expect(toolRes.output).not.toContain("偏好内容 2");
+
+    // 审查回归：若模型调用直接失败（未返回任何有效分片），绝不记为已发送版本也不递增 sentTurns
+    ctx.clock.advance(24 * 3600 * 1000);
+    ctx.config.userPrompt = "版本 7：失败轮不应落痕";
+    ctx.config.userPromptUpdatedAt = ctx.clock.now();
+    await engine.invalidateStaticPrefix();
+    mockChat.queueStream(() => [
+      { type: "error", code: "AUTH_EXPIRED", message: "bad key", retryable: false },
+    ]);
+    await engine.runTurn({ mode: "chat", userText: "触发失败" });
+    expect(ctx.events.listSentUserPromptHistory()[0]!.version).toBe(6);
+
+    // 审查回归：无 userPromptUpdatedAt 的存量配置跨天重建前缀时，updated 锚定在首次发送日而不随当天漂移
+    const v6Entry = ctx.events.listSentUserPromptHistory()[0]!;
+    ctx.config.userPrompt = v6Entry.content;
+    delete ctx.config.userPromptUpdatedAt;
+    ctx.clock.advance(3 * 24 * 3600 * 1000);
+    await engine.invalidateStaticPrefix();
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "日期未漂移。" }]);
+    await engine.runTurn({ mode: "chat", userText: "三天后复查" });
+    const latestSys = mockChat.requests[mockChat.requests.length - 1]!.systemPrompt;
+    const expectedDay = new Date(v6Entry.firstSentAt + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    expect(latestSys).toContain(`<user_prompt version="v6" updated="${expectedDay}">`);
   });
 });

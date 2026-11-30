@@ -415,8 +415,9 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v13 | 主对话 Static System Prompt（含不记明文凭证、`sensitive/`、`core/dates.md`、`core/glossary.md`、`desk/` 书桌分工与 `schedule` 自主作息/勿扰/感知条件触发提示） | Static Prefix 第二项（紧随置顶 `<self>` 之后） |
-| `prompts/tidy.md` | v13 | 静默整理轮（含目录分工、`sensitive/` 隔离、`core/{dates,glossary}.md`、`threads/lists/` 豁免、不记明文凭证护栏、`<memory_radar>` 线索核实与 3 类任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
+| `prompts/main.md` | v15 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入 `self_profile`/`user_profile`/`user_name`/`user_pronoun`/`service_device`/`user_prompt`；含第一人称记忆机制、`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/tidy.md` | v16 | 静默整理轮（含第一人称视角约束、去项目代码细节与逐行时间戳、`felt`/`source_seq`、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
+| `prompts/gist.md` | v2 | 独立纯净时间梗概写作轮（日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/reflect.md` | v4 | 每日睡前合流反思与周日独立反思（含 `<memory_radar>` 线索核实与 `rf-*.md`/四区及 `glossary`/`dates`/`sensitive` 沉淀） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
 | `prompts/review.md` | v3 | C2.7 写后独立复核轮（Ring 1.5 可选非阻塞） | memory_task 复核轮（无历史只读，Ring 1 不调用） |
 | `prompts/revision.md` | v3 | C2.7 Psyber 复核修订轮（Ring 1.5 可选） | memory_task 修订轮（延续写作轮会话，Ring 1 不调用） |

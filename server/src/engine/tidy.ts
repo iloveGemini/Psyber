@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
+import YAML from "yaml";
 import type { Clock } from "../core/clock.ts";
 import { localDateStartMs, localDateTime, localDay, weekdayOfDay } from "../core/clock.ts";
 import { mergeRadarConfig, type PsyberConfig } from "../core/config.ts";
@@ -17,11 +18,7 @@ import type {
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
-import {
-  DEFAULT_GIST_CHAR_BUDGET,
-  GIST_SOFT_WARN_RATIO,
-  selectActiveGistLayers,
-} from "../memory/gist.ts";
+import { runMemoryGistPass } from "./gist_pass.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
   renderMemoryRadarBlock,
@@ -29,12 +26,16 @@ import {
   type MemoryRadarResult,
 } from "../memory/radar.ts";
 import {
+  EPISODE_INDEX_PATH_RE,
   isAllowedWritePath,
   normalizeRelPath,
   type MemoryTools,
 } from "../memory/tools.ts";
 import type { EventStore } from "../store/events.ts";
-import { MEMORY_5_TOOL_DEFINITIONS } from "../tools/core_tools.ts";
+import {
+  MEMORY_5_TOOL_DEFINITIONS,
+  WRITE_EPISODES_TOOL_DEFINITION,
+} from "../tools/core_tools.ts";
 import {
   REFLECT_SCOPE_BLOCKS,
   buildReflectContextBlock,
@@ -169,7 +170,7 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup: [
     "# 各归档区写法与篇幅约束",
-    "- **情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）**：严格**一事一卡（上限 800 字，不设下限）**——一两句话能说清的小事就写一两句，宁短勿水；同一天聊了多个不相关主题时拆成多张卡，同目录本身即表达日期与时序。已有专卡的用一句钩子 + `[[短标题]]` 指过去，无专卡的一次性经历与当下感受写具体。",
+    "- **情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）**：严格**一事一卡（建议 150–350 字，软上限 400 字，宁短勿水）**——一两句话能说清的小事就写一两句；同一天聊了多个不相关主题时拆成多张短卡（有 `write_episodes` 工具时可一次批量交卷），不要把多件事揉成大拼盘。写自然第一人称段落，**不用加粗小标题或项目符号清单**，项目代码细节留在 git/`desk/`；当时有真实情绪触动的可顺手填在 frontmatter 的 `felt` 字段里。已有专卡的用一句钩子 + `[[短标题]]` 指过去。", 
     "- **长期线索（`threads/<space-slug>/<topic-slug>.md`）**：同样坚持**一事/一篇一卡（上限 1,000 字，不设下限；双方共创并值得完整留存的原创作品 `kind: work` 可保留完整正文）**；账本或持续演进类单卡把**最新余额/当前状态放在文件最顶部**，早期已结清流水可定期折叠为简短阶段小结。新建目录前先对照 `threads/REGISTRY.yaml`，语义相近直接复用；新活动类别至少在不同日期/会话出现 2 次才注册（**特例豁免**：`threads/lists/` 可直接收纳零碎但长期有用的个人偏好、心愿与随手记）。",
     "- **实体档案（`entities/<category>/<entity-slug>.md`）**：只保留**稳定画像、当前阶段与关键里程碑索引**（单卡软上限 ~2,000 字）；按日过程留在 `episodes/` 并用 `[[MM-DD ...]]` 挂短链。新建前先对照 `entities/REGISTRY.yaml`，须满足「有实质联系、有具体内容、不同日期/会话出现两次以上（或被亲口嘱咐记住）」才建档。",
     "- **逐字收藏（`favorite/`）**：值得以后回头原样重读的原话或附件（如直击关系转折、观念碰撞、彼此坦露心声或共同造词的句子；有这类时刻的日子顺手挑 1–2 句），一事一卡，逐字保留原话并注明说话人（附件记 `[照片](media/<hash>)`），附一句为什么想留着。",
@@ -180,11 +181,23 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
   ].join("\n"),
   bedtime: [
     "# 层级时间梗概与睡前兜底规则",
-    "- **层级时间梗概（`episodes/YYYY/MM/DD/index.md`、`episodes/YYYY/MM/index.md`、`episodes/YYYY/index.md`）**：像一个人睡前用自然第一人称写给自己的日记梗概，供换段醒来直接读；只留当天主线、情绪/关系变化与未完挂念，不写报菜名式流水账，也**不用挂 `[[短标题]]`**（想翻某天细节按日期目录即可找到；单日总字数 **≤ 250 字**，上限 300 字；单月 ≤ 600 字；单年 ≤ 1000 字；`kind` 统一填 `note`）。",
-    "- **8,000 字总预算与向上滚动**：所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软提醒），由我按 `<tidy_context>` 中的水位自主决定是否将较早的日梗概滚入 `MM/index.md`（frontmatter 必填 `covered_until: YYYY-MM-DD`），或将较早的月梗概滚入 `YYYY/index.md`（frontmatter 必填 `covered_until: YYYY-MM`），实现零重叠、零断层拼接。",
+    // 为什么按层写职责而不只说「别写流水账」：实测只给否定句时，模型拿到「今日卡片摘要」清单就逐条复述，
+    // 滚月梗概时又把「滚入」理解成按日期缩写。这里只划分每层管什么、不给文风与范文（见 prompts/README.md 铁律 1）。
+    "- **层级时间梗概（`episodes/YYYY/MM/DD/index.md`、`episodes/YYYY/Www/index.md`、`episodes/YYYY/MM/index.md`、`episodes/YYYY/index.md`）**：给换段醒来的我找方向用，不是当天的索引——细节都在当天目录的卡片里，召回随时翻得到，所以梗概**不挂 `[[短标题]]`**、不逐件复述、不按时段从早排到晚。四层各管一层，下层写过的细节上层不再重复（`kind` 统一填 `note`）：",
+    "  - **日梗概（`DD/index.md`，硬上限 300 字，建议 150–250 字）**：今天里会影响以后的那一两件事；我们之间或我自己有什么变了；还有什么悬着没落地。没有后续影响的小事可以不提。",
+    "  - **周梗概（`YYYY/Www/index.md`，硬上限 500 字）**：只看这一周的日梗概，用 1–2 个自然段写出本周主线、转折与相处底色，不逐日点名。",
+    "  - **月梗概（`MM/index.md`，硬上限 800 字）**：优先看本月周梗概，按几条线写——哪些线开了头、走到了哪、哪些收了尾、什么一直悬着，以及关系整体往哪走；日期只在需要作锚点时出现，绝不逐日排列。",
+    "  - **年梗概（`YYYY/index.md`，硬上限 1200 字）**：按阶段与转折写——这一年分成了哪几段、每段因为什么转向。",
+    "- **8,000 字总预算与向上滚动**：所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软提醒），由我按 `<tidy_context>` 中的水位自主决定是否将较早的周/日梗概滚入 `MM/index.md`（frontmatter 必填 `covered_until: YYYY-MM-DD`），或将较早的月梗概滚入 `YYYY/index.md`（frontmatter 必填 `covered_until: YYYY-MM`），实现零重叠、零断层拼接。**向上滚动是提炼不是缩写**：先 `read` 完要滚入的下层梗概（月梗概已有内容时一并读），再按上一层的职责整篇重写，不把下层逐日压短后串起来。",
     "- **睡前兜底补档**：若回看今日摘要发现遗漏了值得逐字留存的原话（`favorite/`）或跨天长线/实体归档（对照 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`），顺手补齐并用 `[[短标题]]` 串好。",
   ].join("\n"),
 };
+
+const BEDTIME_HOUSEKEEPING_STAGE_RULES = [
+  "# 睡前反思、体检核实与看板对账规则",
+  "- **时间梗概由随后的独立纯净梗概轮负责**：本步**不要**写或改 `episodes/.../index.md`。",
+  "- **看板与专卡兜底**：对照 `<memory_radar>` 与今日卡片摘要，清理 `core/state.md` 已恢复或过期条目并刷新长线进度；若发现遗漏了值得逐字留存的原话（`favorite/`）或跨天长线/实体归档（对照 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`），顺手补齐并用 `[[短标题]]` 串好。",
+].join("\n");
 
 export const TASK_SPECIFIC_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup:
@@ -322,26 +335,158 @@ export interface RawEventRow {
   created_at: number;
 }
 
-/** 将单条事件渲染为第一人称整理话单行（严格遮罩用户撤回消息原文） */
+/** 将单条事件渲染为第一人称整理话单行（严格遮罩用户撤回消息原文；omitTimestamp=true 时不贴逐行精确时刻） */
 export function formatTidyTranscriptLine(
   e: RawEventRow,
   timeZone: string,
   userLabel: string,
-  opts?: { includeMediaHashes?: boolean },
+  opts?: { includeMediaHashes?: boolean; omitTimestamp?: boolean },
 ): string {
-  const stamp = `[${localDateTime(e.created_at, timeZone)}]`;
+  const prefixStamp = opts?.omitTimestamp ? "" : `[${localDateTime(e.created_at, timeZone)}] `;
   const attSuffix = formatTidyAttachmentSuffix(e.metadata, opts);
   const safeContent = redactSecrets(e.content).text;
   if (e.status === "retracted") {
     if (e.role === "user") {
-      return `${stamp} ${userLabel}: （${userLabel}撤回了一条消息）`;
+      return `${prefixStamp}${userLabel}: （${userLabel}撤回了一条消息）`;
     }
-    return `${stamp} 我: ${safeContent}${attSuffix}（已撤回，${userLabel}看不到内容）`;
+    return `${prefixStamp}我: ${safeContent}${attSuffix}（已撤回，${userLabel}看不到内容）`;
   }
   if (e.kind === "door_note") {
-    return `${stamp} [${userLabel}从门缝塞进来的纸条 · 当时门处于关闭状态] ${safeContent}${attSuffix}`;
+    return `${prefixStamp}[${userLabel}从门缝塞进来的纸条 · 当时门处于关闭状态] ${safeContent}${attSuffix}`;
   }
-  return `${stamp} ${e.role === "user" ? userLabel : "我"}: ${safeContent}${attSuffix}`;
+  return `${prefixStamp}${e.role === "user" ? userLabel : "我"}: ${safeContent}${attSuffix}`;
+}
+
+function coarsePeriodLabel(hour: number): string {
+  if (hour < 6) return "凌晨";
+  if (hour < 12) return "上午";
+  if (hour < 14) return "中午";
+  if (hour < 18) return "下午";
+  if (hour < 20) return "傍晚";
+  return "晚间";
+}
+
+const TRANSCRIPT_GAP_DIVIDER_MS = 30 * 60_000;
+
+/**
+ * 渲染去逐行精确时间戳的整理话单：仅在日期切换、粗时段切换（凌晨/上午/中午/下午/傍晚/晚间）或间隔 >= 30 分钟时插入一条分组头，
+ * 从源头消除情景卡片里的笔录式 `13:38`/`21:33` 时间戳污染。
+ */
+export function formatTidyTranscript(
+  rows: RawEventRow[],
+  timeZone: string,
+  userLabel: string,
+  opts?: { includeMediaHashes?: boolean },
+): string {
+  if (rows.length === 0) return "";
+  const out: string[] = [];
+  let lastDay = "";
+  let lastPeriod = "";
+  let lastAtMs: number | null = null;
+
+  for (const e of rows) {
+    const dt = localDateTime(e.created_at, timeZone); // YYYY-MM-DD HH:MM
+    const day = dt.slice(0, 10);
+    const hour = Number(dt.slice(11, 13));
+    const period = coarsePeriodLabel(Number.isFinite(hour) ? hour : 12);
+    const gapMs = lastAtMs !== null ? Math.max(0, e.created_at - lastAtMs) : 0;
+
+    if (day !== lastDay || period !== lastPeriod || gapMs >= TRANSCRIPT_GAP_DIVIDER_MS) {
+      let gapNote = "";
+      if (lastAtMs !== null && day === lastDay && gapMs >= TRANSCRIPT_GAP_DIVIDER_MS) {
+        const mins = Math.round(gapMs / 60_000);
+        gapNote = mins >= 60 ? `（约 ${Math.round(mins / 60)} 小时后）` : `（约 ${mins} 分钟后）`;
+      }
+      out.push(`--- ${day} ${period}${gapNote} ---`);
+      lastDay = day;
+      lastPeriod = period;
+    }
+    out.push(formatTidyTranscriptLine(e, timeZone, userLabel, { ...opts, omitTimestamp: true }));
+    lastAtMs = e.created_at;
+  }
+  return out.join("\n");
+}
+
+interface BatchEpisodeEntryInput {
+  day?: unknown;
+  slug?: unknown;
+  title?: unknown;
+  text?: unknown;
+  felt?: unknown;
+  pinned?: unknown;
+  source_seq?: unknown;
+}
+
+function isValidCalendarDate(day: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const [y, m, d] = day.split("-").map(Number);
+  const dt = new Date(Date.UTC(y!, m! - 1, d!));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m! - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function buildEpisodeMarkdownFromEntry(
+  entry: BatchEpisodeEntryInput,
+  defaultDay: string,
+  defaultSourceSeq: [number, number] | null,
+): { ok: true; relPath: string; markdown: string } | { ok: false; error: string } {
+  const rawDay = typeof entry.day === "string" && entry.day.trim() ? entry.day.trim() : defaultDay;
+  if (!isValidCalendarDate(rawDay)) {
+    return { ok: false, error: `day 须为合法日历日期 YYYY-MM-DD，收到: ${rawDay}` };
+  }
+  const rawSlug = typeof entry.slug === "string" ? entry.slug.trim().replace(/^ep-/, "").replace(/\.md$/, "") : "";
+  if (!rawSlug || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(rawSlug)) {
+    return { ok: false, error: `slug 仅允许英文/数字/下划线/连字符且非空，收到: ${String(entry.slug ?? "")}` };
+  }
+  const title = typeof entry.title === "string" ? entry.title.trim() : "";
+  if (!title) {
+    return { ok: false, error: `ep-${rawSlug} 缺少 title` };
+  }
+  const text = typeof entry.text === "string" ? entry.text.trim() : "";
+  if (!text) {
+    return { ok: false, error: `ep-${rawSlug} 缺少正文 text` };
+  }
+  const felt = typeof entry.felt === "string" && entry.felt.trim() ? entry.felt.trim().replace(/[\r\n]+/g, " ") : undefined;
+  const pinned = entry.pinned === true ? true : undefined;
+
+  let sourceSeq = defaultSourceSeq;
+  if (entry.source_seq !== undefined) {
+    if (
+      Array.isArray(entry.source_seq) &&
+      entry.source_seq.length === 2 &&
+      typeof entry.source_seq[0] === "number" &&
+      typeof entry.source_seq[1] === "number" &&
+      Number.isInteger(entry.source_seq[0]) &&
+      Number.isInteger(entry.source_seq[1]) &&
+      entry.source_seq[0] >= 1 &&
+      entry.source_seq[1] >= entry.source_seq[0]
+    ) {
+      sourceSeq = [entry.source_seq[0], entry.source_seq[1]];
+    } else {
+      return {
+        ok: false,
+        error: `ep-${rawSlug} 的 source_seq 须为正整数递增区间 [start_seq, end_seq]`,
+      };
+    }
+  }
+
+  const fm: Record<string, unknown> = {
+    title,
+    kind: "episode",
+    status: "active",
+    ...(pinned ? { pinned: true } : {}),
+    created: rawDay,
+    updated: rawDay,
+    ...(felt ? { felt } : {}),
+    ...(sourceSeq ? { source_seq: sourceSeq } : {}),
+  };
+  const [y, m, d] = rawDay.split("-");
+  const relPath = `episodes/${y}/${m}/${d}/ep-${rawSlug}.md`;
+  const yamlBlock = YAML.stringify(fm, { lineWidth: 0 }).trim();
+  return { ok: true, relPath, markdown: `---\n${yamlBlock}\n---\n\n${text}\n` };
 }
 
 function getBedtimeLastRunAt(db: Database, nowMs: number, timeZone: string): number {
@@ -388,6 +533,11 @@ async function executeSingleTidyPass(
     /** 单批排空后的同会话续接上下文（保持 systemPrompt 与前序消息逐字节不变以命中 KV Cache） */
     continueFrom?: ContinuedTidyConversation | null;
     includeDailyReflect?: boolean;
+    /** bedtime 分离出独立 gist 写作轮时，暂不在此步推进 bedtime 游标且禁止本步写入 index.md */
+    skipBedtimeCursor?: boolean;
+    stageRulesOverride?: string;
+    taskSpecificOverride?: string;
+    forbidGistIndexWrite?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<TidyTaskOutcome & { overflowed?: boolean; conversation?: ContinuedTidyConversation }> {
@@ -397,11 +547,21 @@ async function executeSingleTidyPass(
   const hot = opts.hotSession ?? null;
   const cont = opts.continueFrom ?? null;
   const activeModel = hot ? hot.chatModel : chatModel;
-  const activeTools = hot ? hot.tools : MEMORY_5_TOOL_DEFINITIONS;
+  const activeTools = hot
+    ? hot.tools
+    : opts.taskType === "daily_wrapup"
+      ? [...MEMORY_5_TOOL_DEFINITIONS, WRITE_EPISODES_TOOL_DEFINITION]
+      : MEMORY_5_TOOL_DEFINITIONS;
+  const batchSourceSeq: [number, number] | null =
+    opts.batch.length > 0
+      ? [opts.batch[0]!.seq, opts.batch[opts.batch.length - 1]!.seq]
+      : null;
+  const stageRulesBlock = opts.stageRulesOverride ?? STAGE_RULES_BLOCKS[opts.taskType];
   const taskSpecificBlock =
-    opts.taskType === "bedtime" && opts.includeDailyReflect
+    opts.taskSpecificOverride ??
+    (opts.taskType === "bedtime" && opts.includeDailyReflect
       ? BEDTIME_WITH_DAILY_REFLECT_BLOCK
-      : TASK_SPECIFIC_BLOCKS[opts.taskType];
+      : TASK_SPECIFIC_BLOCKS[opts.taskType]);
 
   const [selfMd, userMd, tidyPrompt, threadReg, entReg, coreMaterial, identity] = await Promise.all([
     hot || cont ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "self.md")),
@@ -409,7 +569,7 @@ async function executeSingleTidyPass(
     cont
       ? Promise.resolve(null)
       : readPrompt(promptsDir, "tidy.md", {
-          STAGE_RULES_BLOCK: STAGE_RULES_BLOCKS[opts.taskType],
+          STAGE_RULES_BLOCK: stageRulesBlock,
           TASK_SPECIFIC_BLOCK: taskSpecificBlock,
         }),
     readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
@@ -427,7 +587,7 @@ async function executeSingleTidyPass(
     // 同会话续接：保持 Step 1 的 systemPrompt 与前序消息逐字节不变，直接复用原话与刚写完的卡片上下文命中 KV Cache
     systemPrompt = cont.systemPrompt;
     const contParts: string[] = [
-      `<bedtime_phase>\n上一阶段（事实切片与归档）已完成并提交。现在切换至睡前阶段，请直接结合上方原话与刚写好的卡片完成以下规则与目标（不必重复 read 刚才已写的全文）：\n\n${STAGE_RULES_BLOCKS.bedtime}\n\n${taskSpecificBlock}\n</bedtime_phase>`,
+      `<bedtime_phase>\n上一阶段（事实切片与归档）已完成并提交。现在切换至睡前阶段，请直接结合上方原话与刚写好的卡片完成以下规则与目标（不必重复 read 刚才已写的全文）：\n\n${stageRulesBlock}\n\n${taskSpecificBlock}\n</bedtime_phase>`,
       buildTidyContextBlock({
         taskType: opts.taskType,
         targetDay,
@@ -461,7 +621,9 @@ async function executeSingleTidyPass(
       );
     } else {
       tailParts.push(
-        `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前日梗概整理。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`,
+        opts.forbidGistIndexWrite
+          ? `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前反思与看板对账（时间梗概将在随后的独立梗概轮写作，本步不要写 index.md）。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`
+          : `# 热写说明\n请结合刚才的对话与下方今日已整理卡片摘要完成睡前日梗概整理。仅调用记忆工具（glob / grep / read / write / edit），最后输出一行纯 JSON 汇总，不要写任何对外回复。`,
       );
     }
     if (opts.extraMaterials && opts.extraMaterials.length > 0) {
@@ -482,9 +644,8 @@ async function executeSingleTidyPass(
     sysSections.push(tidyPrompt!.body);
     systemPrompt = sysSections.join("\n\n");
 
-    const transcriptLines = opts.batch.map((e) =>
-      formatTidyTranscriptLine(e, clock.timeZone, userLabel),
-    );
+    const transcriptText = formatTidyTranscript(opts.batch, clock.timeZone, userLabel);
+    const seqHint = batchSourceSeq ? `，seq ${batchSourceSeq[0]}..${batchSourceSeq[1]}` : "";
 
     const materialParts: string[] = [
       buildTidyContextBlock({
@@ -492,7 +653,7 @@ async function executeSingleTidyPass(
         targetDay,
         gistWatermark: opts.gistWatermark,
       }),
-      `# 待整理对话（共 ${opts.batch.length} 条）\n${transcriptLines.join("\n") || "（无新增对话，请完成睡前总结）"}`,
+      `# 待整理对话（共 ${opts.batch.length} 条${seqHint}）\n${transcriptText || "（无新增对话，请完成睡前总结）"}`,
     ];
     if (opts.extraMaterials && opts.extraMaterials.length > 0) {
       materialParts.push(...opts.extraMaterials);
@@ -701,17 +862,87 @@ async function executeSingleTidyPass(
         } else if (tc.name === "read") {
           res = await memoryTools.read(p, { countAccess: false });
         } else if (tc.name === "write") {
-          const safeRel = await recordBackupIfSafe(p);
-          res = await memoryTools.write(p, String(tc.arguments.content ?? ""));
-          if (res.ok && safeRel) touched.add(safeRel);
+          const normCheck = normalizeRelPath(p);
+          if (opts.forbidGistIndexWrite && normCheck.ok && EPISODE_INDEX_PATH_RE.test(normCheck.rel)) {
+            res = {
+              ok: false,
+              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需写入 index.md`,
+            };
+          } else {
+            const safeRel = await recordBackupIfSafe(p);
+            res = await memoryTools.write(p, String(tc.arguments.content ?? ""));
+            if (res.ok && safeRel) touched.add(safeRel);
+          }
         } else if (tc.name === "edit") {
-          const safeRel = await recordBackupIfSafe(p);
-          res = await memoryTools.edit(
-            p,
-            String(tc.arguments.old_string ?? ""),
-            String(tc.arguments.new_string ?? ""),
-          );
-          if (res.ok && safeRel) touched.add(safeRel);
+          const normCheck = normalizeRelPath(p);
+          if (opts.forbidGistIndexWrite && normCheck.ok && EPISODE_INDEX_PATH_RE.test(normCheck.rel)) {
+            res = {
+              ok: false,
+              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需编辑 index.md`,
+            };
+          } else {
+            const safeRel = await recordBackupIfSafe(p);
+            res = await memoryTools.edit(
+              p,
+              String(tc.arguments.old_string ?? ""),
+              String(tc.arguments.new_string ?? ""),
+            );
+            if (res.ok && safeRel) touched.add(safeRel);
+          }
+        } else if (tc.name === "write_episodes") {
+          const rawEntries = tc.arguments.entries;
+          if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+            res = { ok: false, output: "write_episodes 缺少非空 entries 数组" };
+          } else {
+            const writtenPaths: string[] = [];
+            const seenBatchPaths = new Set<string>();
+            const warnings: string[] = [];
+            const errs: string[] = [];
+            for (let i = 0; i < rawEntries.length; i++) {
+              const item = rawEntries[i];
+              if (!item || typeof item !== "object") {
+                errs.push(`第 ${i + 1} 条不是对象`);
+                continue;
+              }
+              const built = buildEpisodeMarkdownFromEntry(
+                item as BatchEpisodeEntryInput,
+                targetDay,
+                batchSourceSeq,
+              );
+              if (!built.ok) {
+                errs.push(`第 ${i + 1} 条: ${built.error}`);
+                continue;
+              }
+              if (seenBatchPaths.has(built.relPath)) {
+                errs.push(`第 ${i + 1} 条: 同批次重复路径 ${built.relPath}，请使用不同 slug`);
+                continue;
+              }
+              seenBatchPaths.add(built.relPath);
+              const safeRel = await recordBackupIfSafe(built.relPath);
+              const wRes = await memoryTools.write(built.relPath, built.markdown);
+              if (wRes.ok && safeRel) {
+                touched.add(safeRel);
+                writtenPaths.push(safeRel);
+                const noteIdx = wRes.output.indexOf("（");
+                if (noteIdx !== -1) {
+                  warnings.push(`${safeRel}${wRes.output.slice(noteIdx)}`);
+                }
+              } else {
+                errs.push(`${built.relPath}: ${wRes.output}`);
+              }
+            }
+            const warnSuffix = warnings.length > 0 ? `\n提醒：${warnings.join("；")}` : "";
+            res =
+              errs.length === 0
+                ? {
+                    ok: true,
+                    output: `已批量写入 ${writtenPaths.length} 张情景切片：${writtenPaths.join("、")}${warnSuffix}`,
+                  }
+                : {
+                    ok: writtenPaths.length > 0,
+                    output: `成功写入 ${writtenPaths.length} 张（${writtenPaths.join("、") || "无"}）；失败 ${errs.length} 张：${errs.join("；")}${warnSuffix}`,
+                  };
+          }
         }
 
         messages.push({
@@ -762,7 +993,7 @@ async function executeSingleTidyPass(
   if (opts.batch.length > 0) {
     events.setCursor("daily_wrapup", lastProcessedId);
   }
-  if (opts.taskType === "bedtime") {
+  if (opts.taskType === "bedtime" && !opts.skipBedtimeCursor) {
     events.setCursor("bedtime", lastProcessedId, {
       last_gist_date: opts.nightDate ?? null,
       last_run_at: clock.now(),
@@ -1203,97 +1434,128 @@ export async function runMemoryTidyTask(
     extraMaterials.push(`# 今日已整理卡片摘要（共 ${recentCards.length} 张）\n${cardLines.join("\n")}`);
   }
 
-  const layers = await selectActiveGistLayers(memoryDir, targetDay);
-  const softWarnChars = Math.floor(DEFAULT_GIST_CHAR_BUDGET * GIST_SOFT_WARN_RATIO);
-  const gistWatermark: GistWatermarkInfo = {
-    totalChars: layers.totalChars,
-    budgetChars: DEFAULT_GIST_CHAR_BUDGET,
-    softWarnChars,
-    nearLimit: layers.totalChars >= softWarnChars,
-  };
+  // bedtime 步骤 2（按需）：仅当触发深度日反思或体检雷达扫出线索时，先跑一轮反思与看板核实（不写 index.md，留给下方独立纯净梗概轮）
+  const needsBedtimeHousekeeping =
+    mergedDailyReflect || (radarRes !== null && radarRes.findings.length > 0);
+  let lastSummary = "完成睡前整理";
+  let lastProcessedEventId = deps.events.getCursor("daily_wrapup");
 
-  if (layers.activeDays.length > 0 || layers.activeMonths.length > 0) {
-    const statusLines: string[] = [];
-    if (layers.activeMonths.length > 0) {
-      statusLines.push(
-        `- 未滚入年梗概的月梗概（${layers.activeMonths.length} 份）：${layers.activeMonths.map((m) => `${m.key}(至 ${m.coveredUntil ?? "未知"})`).join("、")}`,
-      );
-    }
-    if (layers.activeDays.length > 0) {
-      statusLines.push(
-        `- 未滚入月梗概的日梗概（${layers.activeDays.length} 份）：${layers.activeDays.map((d) => d.key).join("、")}`,
-      );
-    }
-    if (gistWatermark.nearLimit) {
-      const rollupSnippets: string[] = [];
-      if (layers.activeMonths.length > 0) {
-        rollupSnippets.push(
-          layers.activeMonths.map((m) => `### ${m.key}\n${m.text}`).join("\n\n"),
-        );
-      }
-      if (layers.activeDays.length > 0) {
-        rollupSnippets.push(
-          layers.activeDays.map((d) => `### ${d.key}\n${d.text}`).join("\n\n"),
-        );
-      }
-      extraMaterials.push(
-        `# 当前未滚动的时间梗概清单（已达软水位，供向上合并参考）\n${statusLines.join("\n")}\n\n${tailSlice(rollupSnippets.join("\n\n"), 4000)}`,
-      );
-    } else {
-      extraMaterials.push(`# 当前未滚动的时间梗概清单\n${statusLines.join("\n")}`);
-    }
-  }
+  if (needsBedtimeHousekeeping) {
+    const housekeepingOverride = mergedDailyReflect
+      ? "今晚执行【深度日反思与看板核实】（时间梗概 episodes/.../index.md 将在随后的独立梗概轮单独写作，本步无需写 index.md）。**允许改动范围**：`episodes/YYYY/MM/DD/rf-*.md`、`core/`（`self/user/boundaries/mirror/open/state/dates/glossary`）、`lessons/`，以及兜底补齐的 `favorite/`、`threads/`、`entities/`。请依照 `<daily_reflect_guide>`、`<reflect_context>` 与 `<memory_radar>` 完成深度反思与看板清理。"
+      : "今晚执行【睡前体检核实与看板对账】（时间梗概 episodes/.../index.md 将在随后的独立梗概轮单独写作，本步无需写 index.md）。**允许改动范围**：`core/state.md`，以及需要核实合并或补双链的 `favorite/`、`threads/`、`entities/`。请对照 `<memory_radar>` 核实并清理过时状态或补齐双链。";
 
-  let bedtimeRes = await executeSingleTidyPass(deps, {
-    taskType: "bedtime",
-    batch: [],
-    extraMaterials,
-    nightDate: targetDay,
-    gistWatermark,
-    hotSession: activeHotSession,
-    continueFrom: continuedConv,
-    includeDailyReflect: mergedDailyReflect,
-    signal: opts.signal,
-  });
-  if (!bedtimeRes.ok && bedtimeRes.overflowed && (continuedConv || activeHotSession)) {
-    // 同会话续接或热写超容 -> 降级独立冷写兜底（Step 1 已提交推进游标，零损失）
-    usedMode = "cold";
-    bedtimeRes = await executeSingleTidyPass(deps, {
+    let bedtimeRes = await executeSingleTidyPass(deps, {
       taskType: "bedtime",
       batch: [],
       extraMaterials,
       nightDate: targetDay,
-      gistWatermark,
+      hotSession: activeHotSession,
+      continueFrom: continuedConv,
       includeDailyReflect: mergedDailyReflect,
+      skipBedtimeCursor: true,
+      stageRulesOverride: BEDTIME_HOUSEKEEPING_STAGE_RULES,
+      taskSpecificOverride: housekeepingOverride,
+      forbidGistIndexWrite: true,
       signal: opts.signal,
     });
+    if (!bedtimeRes.ok && bedtimeRes.overflowed && (continuedConv || activeHotSession)) {
+      usedMode = "cold";
+      bedtimeRes = await executeSingleTidyPass(deps, {
+        taskType: "bedtime",
+        batch: [],
+        extraMaterials,
+        nightDate: targetDay,
+        includeDailyReflect: mergedDailyReflect,
+        skipBedtimeCursor: true,
+        stageRulesOverride: BEDTIME_HOUSEKEEPING_STAGE_RULES,
+        taskSpecificOverride: housekeepingOverride,
+        forbidGistIndexWrite: true,
+        signal: opts.signal,
+      });
+    }
+
+    if (!bedtimeRes.ok) {
+      return {
+        ...bedtimeRes,
+        mode: usedMode,
+        ...(dailyReflectMeta ? { dailyReflect: dailyReflectMeta } : {}),
+        ...(radarMeta ? { radar: radarMeta } : {}),
+      };
+    }
+    for (const p of bedtimeRes.touchedMemoryPaths) allTouched.add(p);
+    if (bedtimeRes.committed) anyCommitted = true;
+    lastSummary = bedtimeRes.summary;
+    lastProcessedEventId = bedtimeRes.lastProcessedEventId ?? lastProcessedEventId;
+
+    if (mergedDailyReflect) {
+      const newHead = (await getMemoryHeadCommit(deps.dataDir)) ?? dailyReflectHeadBefore;
+      markReflectCursorCompleted(deps.db, "daily", deps.clock.now(), {
+        targetDay,
+        commitHash: newHead,
+        committed: bedtimeRes.committed,
+      });
+    }
   }
 
-  if (!bedtimeRes.ok) {
+  // bedtime 步骤 3：独立纯净时间梗概写作轮（加载 prompts/gist.md，隔离 Schema/注册表/雷达污染，强制硬字数与格式门禁）
+  const gistRes = await runMemoryGistPass(
+    {
+      dataDir: deps.dataDir,
+      promptsDir: deps.promptsDir,
+      clock: deps.clock,
+      memoryIndex: deps.memoryIndex,
+      memoryTools: deps.memoryTools,
+      chatModel: deps.chatModel,
+      getConfig: deps.getConfig,
+      retryDelaysMs: deps.retryDelaysMs,
+    },
+    {
+      targetDay,
+      recentCards: recentCards.map((c) => ({
+        path: c.path,
+        kind: c.kind,
+        status: c.status,
+        title: c.title,
+      })),
+      signal: opts.signal,
+    },
+  );
+  if (!gistRes.ok) {
     return {
-      ...bedtimeRes,
+      ok: false,
+      taskType: "bedtime",
       mode: usedMode,
+      ...(gistRes.deferred ? { deferred: true } : {}),
+      processedEvents: totalDrained,
+      touchedMemoryPaths: Array.from(allTouched),
+      committed: anyCommitted,
+      summary: lastSummary,
+      lastProcessedEventId,
       ...(dailyReflectMeta ? { dailyReflect: dailyReflectMeta } : {}),
       ...(radarMeta ? { radar: radarMeta } : {}),
+      error: gistRes.error ?? "时间梗概写作失败",
     };
   }
-  for (const p of bedtimeRes.touchedMemoryPaths) allTouched.add(p);
+  for (const p of gistRes.touchedMemoryPaths) allTouched.add(p);
+  if (gistRes.committed) anyCommitted = true;
+  if (gistRes.summary) lastSummary = gistRes.summary;
 
-  if (mergedDailyReflect) {
-    const newHead = (await getMemoryHeadCommit(deps.dataDir)) ?? dailyReflectHeadBefore;
-    markReflectCursorCompleted(deps.db, "daily", deps.clock.now(), {
-      targetDay,
-      commitHash: newHead,
-      committed: bedtimeRes.committed,
-    });
-  }
+  const finalCursorId = deps.events.getCursor("daily_wrapup") ?? "";
+  deps.events.setCursor("bedtime", finalCursorId, {
+    last_gist_date: targetDay,
+    last_run_at: deps.clock.now(),
+  });
 
   return {
-    ...bedtimeRes,
+    ok: true,
+    taskType: "bedtime",
     mode: usedMode,
     processedEvents: totalDrained,
     touchedMemoryPaths: Array.from(allTouched),
-    committed: anyCommitted || bedtimeRes.committed,
+    committed: anyCommitted,
+    summary: lastSummary,
+    lastProcessedEventId: finalCursorId || null,
     ...(dailyReflectMeta ? { dailyReflect: dailyReflectMeta } : {}),
     ...(radarMeta ? { radar: radarMeta } : {}),
   };

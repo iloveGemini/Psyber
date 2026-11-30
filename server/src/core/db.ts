@@ -182,6 +182,15 @@ CREATE INDEX IF NOT EXISTS idx_perception_domain_at ON perception_events(domain,
 CREATE INDEX IF NOT EXISTS idx_perception_created_at ON perception_events(created_at DESC);
 `;
 
+const MIGRATION_006_EVENT_FTS = `
+-- 12. 对话原件可重建 FTS5 派生索引（rowid 绑定 events.seq，供 chat_history 模糊检索，随时可从 events 重建）
+CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
+  content_tokens,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at, seq);
+`;
+
 /**
  * 打开 SQLite 数据库并启用 WAL + 外键 + 忙等待，保证单进程并发读写稳定。
  */
@@ -224,5 +233,10 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!v5) {
     db.exec(MIGRATION_005_PERCEPTION);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (5, ?)").run(nowMs);
+  }
+  const v6 = db.query("SELECT 1 FROM _migrations WHERE version = 6").get();
+  if (!v6) {
+    db.exec(MIGRATION_006_EVENT_FTS);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (6, ?)").run(nowMs);
   }
 }
