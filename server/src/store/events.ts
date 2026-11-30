@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { localDay, type Clock } from "../core/clock.ts";
+import { buildSafeFtsQuery, tokenizeForFts } from "../core/fts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 
@@ -161,6 +162,9 @@ export class EventStore {
           safeMetadata ? JSON.stringify(safeMetadata) : null,
           nowMs,
         );
+      if (this.isSearchableChatEvent(input.role, input.kind)) {
+        this.upsertEventFts(nextSeq, safeContent);
+      }
       const inserted = this.db.query("SELECT * FROM events WHERE id = ?").get(id) as EventRow;
       return { row: inserted, deduplicated: false };
     });
@@ -272,6 +276,7 @@ export class EventStore {
         return { deleted: false, eventSeq: null };
       }
       this.db.query("UPDATE events SET status = 'deleted' WHERE id = ?").run(id);
+      this.deleteEventFts(row.seq);
       return { deleted: true, eventSeq: row.seq };
     });
     return tx();
@@ -311,6 +316,7 @@ export class EventStore {
       this.db
         .query("UPDATE events SET status = 'retracted', metadata = ? WHERE id = ?")
         .run(JSON.stringify(meta), id);
+      this.deleteEventFts(row.seq);
       const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(id) as EventRow;
       return { ok: true as const, event: mapRow(updated) };
     });
@@ -1090,14 +1096,15 @@ export class EventStore {
         this.db.query("UPDATE events SET group_id = ? WHERE id = ?").run(groupId, target.id);
       }
       this.db.query("UPDATE events SET status = 'discarded' WHERE id = ?").run(target.id);
+      this.deleteEventFts(target.seq);
 
       const trailingAssts = this.db
         .query(
-          `SELECT id FROM events
+          `SELECT id, seq FROM events
            WHERE session_id = ? AND role = 'assistant' AND seq > ?
              AND status IN ('active', 'candidate')`,
         )
-        .all(target.session_id, target.seq) as Array<{ id: string }>;
+        .all(target.session_id, target.seq) as Array<{ id: string; seq: number }>;
       const discardedAssistantIds = trailingAssts.map((r) => r.id);
       if (discardedAssistantIds.length > 0) {
         this.db
@@ -1107,6 +1114,9 @@ export class EventStore {
                AND status IN ('active', 'candidate')`,
           )
           .run(target.session_id, target.seq);
+        for (const a of trailingAssts) {
+          this.deleteEventFts(a.seq);
+        }
       }
 
       const verRow = this.db
@@ -1144,6 +1154,9 @@ export class EventStore {
           target.metadata,
           nowMs,
         );
+      if (this.isSearchableChatEvent("user", target.kind)) {
+        this.upsertEventFts(nextSeq, safeNewContent);
+      }
       const inserted = this.db.query("SELECT * FROM events WHERE id = ?").get(newId) as EventRow;
       return {
         ok: true as const,
@@ -1232,6 +1245,7 @@ export class EventStore {
       this.db
         .query("UPDATE events SET group_id = ?, status = 'candidate' WHERE id = ?")
         .run(groupId, target.id);
+      this.deleteEventFts(target.seq);
 
       const verRow = this.db
         .query("SELECT COALESCE(MAX(version), 0) AS max_ver FROM events WHERE group_id = ?")
@@ -1254,9 +1268,16 @@ export class EventStore {
 
   /** 若 Reroll 生成失败或空中断，将原 candidate 助手回复恢复为 active，避免时间线丢消息 */
   restoreAssistantCandidate(previousId: string): void {
+    const row = this.db
+      .query("SELECT seq, role, kind, content FROM events WHERE id = ? AND status = 'candidate'")
+      .get(previousId) as { seq: number; role: EventRole; kind: EventKind; content: string } | null;
+    if (!row) return;
     this.db
       .query("UPDATE events SET status = 'active' WHERE id = ? AND status = 'candidate'")
       .run(previousId);
+    if (this.isSearchableChatEvent(row.role, row.kind)) {
+      this.upsertEventFts(row.seq, row.content);
+    }
   }
 
   /**
@@ -1299,13 +1320,25 @@ export class EventStore {
         };
       }
 
+      const prevActives = this.db
+        .query(
+          `SELECT seq FROM events
+           WHERE group_id = ? AND role = 'assistant' AND status = 'active'`,
+        )
+        .all(anchor.group_id) as Array<{ seq: number }>;
       this.db
         .query(
           `UPDATE events SET status = 'candidate'
            WHERE group_id = ? AND role = 'assistant' AND status = 'active'`,
         )
         .run(anchor.group_id);
+      for (const p of prevActives) {
+        this.deleteEventFts(p.seq);
+      }
       this.db.query("UPDATE events SET status = 'active' WHERE id = ?").run(target.id);
+      if (this.isSearchableChatEvent(target.role, target.kind)) {
+        this.upsertEventFts(target.seq, target.content);
+      }
 
       const activated = this.db
         .query("SELECT * FROM events WHERE id = ?")
@@ -1535,6 +1568,398 @@ export class EventStore {
       byModel,
     };
   }
+
+  private isSearchableChatEvent(role: EventRole, kind: EventKind): boolean {
+    return (
+      (role === "user" || role === "assistant") &&
+      (kind === "chat" || kind === "wake" || kind === "door_note")
+    );
+  }
+
+  private upsertEventFts(seq: number, content: string): void {
+    try {
+      this.db.query("DELETE FROM event_fts WHERE rowid = ?").run(seq);
+      const tokens = tokenizeForFts(content);
+      if (tokens) {
+        this.db.query("INSERT INTO event_fts(rowid, content_tokens) VALUES (?, ?)").run(seq, tokens);
+      }
+    } catch {
+      // 兼容尚未跑迁移 v6 的极简测试库
+    }
+  }
+
+  private deleteEventFts(seq: number): void {
+    try {
+      this.db.query("DELETE FROM event_fts WHERE rowid = ?").run(seq);
+    } catch {
+      // 兼容尚未跑迁移 v6 的极简测试库
+    }
+  }
+
+  /** 全量从 events 重建 event_fts 派生索引（绝不修改原始事件表） */
+  rebuildEventFts(): number {
+    const tx = this.db.transaction(() => {
+      this.db.exec("DELETE FROM event_fts;");
+      const rows = this.db
+        .query(
+          `SELECT seq, content FROM events
+           WHERE status = 'active'
+             AND role IN ('user', 'assistant')
+             AND kind IN ('chat', 'wake', 'door_note')
+           ORDER BY seq ASC`,
+        )
+        .all() as Array<{ seq: number; content: string }>;
+      const insert = this.db.query("INSERT INTO event_fts(rowid, content_tokens) VALUES (?, ?)");
+      let count = 0;
+      let maxSeq = 0;
+      for (const r of rows) {
+        if (r.seq > maxSeq) maxSeq = r.seq;
+        const tokens = tokenizeForFts(r.content);
+        if (tokens) {
+          insert.run(r.seq, tokens);
+          count += 1;
+        }
+      }
+      this.setCursor("event_fts_sync", String(maxSeq), { backfilled: true });
+      return count;
+    });
+    return tx();
+  }
+
+  /**
+   * 增量补齐未入 event_fts 的活跃对话（含 v5->v6 升级与历史搬家直插行）：
+   * - 首次运行（尚未记录 event_fts_sync 游标）用 NOT EXISTS 扫全量缺口，避免新消息先入库抬高 MAX(rowid) 导致历史行永久漏索引；
+   * - 完成首次回填后仅按 seq > syncedSeq 增量扫描，保持 O(1) 探测开销。
+   */
+  syncUnindexedEventFts(): number {
+    try {
+      this.db.query("SELECT 1 FROM event_fts LIMIT 1").get();
+    } catch {
+      return 0;
+    }
+
+    const cursorRaw = this.getCursor("event_fts_sync");
+    const syncedSeq = cursorRaw ? Number(cursorRaw) : NaN;
+    const needsFullBackfill = !Number.isFinite(syncedSeq) || syncedSeq < 0;
+
+    const missing = needsFullBackfill
+      ? (this.db
+          .query(
+            `SELECT e.seq, e.content FROM events e
+             WHERE e.status = 'active'
+               AND e.role IN ('user', 'assistant')
+               AND e.kind IN ('chat', 'wake', 'door_note')
+               AND NOT EXISTS (SELECT 1 FROM event_fts f WHERE f.rowid = e.seq)
+             ORDER BY e.seq ASC`,
+          )
+          .all() as Array<{ seq: number; content: string }>)
+      : (this.db
+          .query(
+            `SELECT seq, content FROM events
+             WHERE seq > ?
+               AND status = 'active'
+               AND role IN ('user', 'assistant')
+               AND kind IN ('chat', 'wake', 'door_note')
+             ORDER BY seq ASC`,
+          )
+          .all(syncedSeq) as Array<{ seq: number; content: string }>);
+
+    const maxRow = this.db
+      .query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events")
+      .get() as { max_seq: number } | null;
+    const latestSeq = maxRow?.max_seq ?? 0;
+
+    if (missing.length === 0) {
+      if (needsFullBackfill || latestSeq > syncedSeq) {
+        this.setCursor("event_fts_sync", String(latestSeq), { backfilled: true });
+      }
+      return 0;
+    }
+
+    const tx = this.db.transaction(() => {
+      const del = this.db.query("DELETE FROM event_fts WHERE rowid = ?");
+      const insert = this.db.query("INSERT INTO event_fts(rowid, content_tokens) VALUES (?, ?)");
+      let count = 0;
+      for (const r of missing) {
+        const tokens = tokenizeForFts(r.content);
+        if (tokens) {
+          del.run(r.seq);
+          insert.run(r.seq, tokens);
+          count += 1;
+        }
+      }
+      this.setCursor("event_fts_sync", String(latestSeq), { backfilled: true });
+      return count;
+    });
+    return tx();
+  }
+
+  /**
+   * 只读检索历史对话（供 Tier 3 chat_history 工具调用）：
+   * - 严格只查 status='active' 的 chat/wake/door_note，绝不泄露 deleted 或用户已撤回消息原文；
+   * - 有 query 时：精准多词子串匹配优先，不足 limit 时由 event_fts 2-gram 模糊补全；
+   * - 仅按日期范围查时：按时间正序返回并附带总条数。
+   */
+  searchChatHistory(opts: {
+    query?: string;
+    fromMs?: number;
+    toMs?: number;
+    role?: "user" | "assistant" | "all";
+    limit?: number;
+  }): { hits: ChatHistoryHit[]; totalCount: number } {
+    const limit = Math.max(1, Math.min(40, Math.floor(opts.limit ?? 15)));
+    const roleFilter = opts.role === "user" || opts.role === "assistant" ? opts.role : null;
+    const rawQuery = (opts.query ?? "").trim();
+
+    const whereParts: string[] = [
+      "e.status = 'active'",
+      "e.role IN ('user', 'assistant')",
+      "e.kind IN ('chat', 'wake', 'door_note')",
+    ];
+    const baseParams: Array<string | number> = [];
+    if (roleFilter) {
+      whereParts.push("e.role = ?");
+      baseParams.push(roleFilter);
+    }
+    if (typeof opts.fromMs === "number" && Number.isFinite(opts.fromMs)) {
+      whereParts.push("e.created_at >= ?");
+      baseParams.push(opts.fromMs);
+    }
+    if (typeof opts.toMs === "number" && Number.isFinite(opts.toMs)) {
+      whereParts.push("e.created_at < ?");
+      baseParams.push(opts.toMs);
+    }
+    const baseWhere = whereParts.join(" AND ");
+
+    if (!rawQuery) {
+      const countRow = this.db
+        .query(`SELECT COUNT(*) AS cnt FROM events e WHERE ${baseWhere}`)
+        .get(...baseParams) as { cnt: number };
+      const rows = this.db
+        .query(
+          `SELECT e.* FROM events e
+           WHERE ${baseWhere}
+           ORDER BY e.seq ASC
+           LIMIT ?`,
+        )
+        .all(...baseParams, limit) as EventRow[];
+      return {
+        hits: rows.map((r) => ({ event: mapRow(r), matchType: "date" as const })),
+        totalCount: countRow.cnt,
+      };
+    }
+
+    this.syncUnindexedEventFts();
+
+    // 阶段 1：精准多词子串匹配（空格拆词全部命中，不区分大小写）
+    const terms = rawQuery
+      .split(/\s+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => t.length > 0)
+      .slice(0, 6);
+    const exactConditions = terms.map(() => "LOWER(e.content) LIKE ? ESCAPE '\\'");
+    const exactParams = terms.map((t) => `%${t.replace(/[%_\\]/g, "\\$&")}%`);
+    const exactRows = this.db
+      .query(
+        `SELECT e.* FROM events e
+         WHERE ${baseWhere} AND ${exactConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT ?`,
+      )
+      .all(...baseParams, ...exactParams, limit) as EventRow[];
+
+    const hits: ChatHistoryHit[] = exactRows.map((r) => ({
+      event: mapRow(r),
+      matchType: "exact" as const,
+    }));
+    const seenSeq = new Set(hits.map((h) => h.event.seq));
+
+    // 阶段 2：不足 limit 时使用 event_fts CJK 2-gram 模糊补全
+    if (hits.length < limit) {
+      const ftsExpr = buildSafeFtsQuery(rawQuery);
+      if (ftsExpr) {
+        const remain = limit - hits.length;
+        try {
+          const ftsRows = this.db
+            .query(
+              `SELECT e.* FROM event_fts f
+               JOIN events e ON e.seq = f.rowid
+               WHERE event_fts MATCH ? AND ${baseWhere}
+               ORDER BY bm25(event_fts) ASC, e.seq DESC
+               LIMIT ?`,
+            )
+            .all(ftsExpr, ...baseParams, remain + seenSeq.size) as EventRow[];
+          for (const r of ftsRows) {
+            if (seenSeq.has(r.seq)) continue;
+            seenSeq.add(r.seq);
+            hits.push({ event: mapRow(r), matchType: "fuzzy" });
+            if (hits.length >= limit) break;
+          }
+        } catch {
+          // 异常 FTS 查询静默降级为已有精准命中
+        }
+      }
+    }
+
+    return { hits, totalCount: hits.length };
+  }
+
+  /**
+   * 展开指定 seq 前后的对话上下文（按 seq ASC 返回，供 chat_history around_seq 使用）：
+   * 包含 active 与 retracted，调用方须对用户撤回消息隐藏原文以守住撤回不对称性；
+   * 若 targetSeq 不存在或已删除，返回空数组避免误吐全库最新消息。
+   */
+  listChatHistoryAroundSeq(
+    targetSeq: number,
+    opts: { before?: number; after?: number } = {},
+  ): StoredEvent[] {
+    const anchor = this.db
+      .query(
+        `SELECT 1 FROM events
+         WHERE seq = ?
+           AND status IN ('active', 'retracted')
+           AND role IN ('user', 'assistant')
+           AND kind IN ('chat', 'wake', 'door_note')
+         LIMIT 1`,
+      )
+      .get(targetSeq);
+    if (!anchor) return [];
+
+    const before = Math.max(0, Math.min(20, Math.floor(opts.before ?? 6)));
+    const after = Math.max(0, Math.min(20, Math.floor(opts.after ?? 6)));
+    const prevRows = this.db
+      .query(
+        `SELECT * FROM events
+         WHERE status IN ('active', 'retracted')
+           AND role IN ('user', 'assistant')
+           AND kind IN ('chat', 'wake', 'door_note')
+           AND seq <= ?
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(targetSeq, before + 1) as EventRow[];
+    const nextRows =
+      after > 0
+        ? (this.db
+            .query(
+              `SELECT * FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant')
+                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND seq > ?
+               ORDER BY seq ASC
+               LIMIT ?`,
+            )
+            .all(targetSeq, after) as EventRow[])
+        : [];
+    return [...prevRows.reverse(), ...nextRows].map(mapRow);
+  }
+
+  /** 读取最近真实发送过的用户自定义提示词历史版本（最多 5 版，按版本号降序：最新在前） */
+  listSentUserPromptHistory(limit = 5): UserPromptHistoryEntry[] {
+    const cap = Math.max(1, Math.min(MAX_USER_PROMPT_HISTORY, Math.floor(limit)));
+    const entries = this.readUserPromptHistoryAsc();
+    return entries.slice(-cap).reverse();
+  }
+
+  /** 预判当前自定义提示词在本次发送时对应的版本号（未变动沿用最新版号，变动则递增，绝不因草稿保存刷号） */
+  resolveUserPromptVersionForSend(rawContent: string): {
+    version: number;
+    isNew: boolean;
+    firstSentAt?: number;
+  } {
+    const safe = redactSecrets(rawContent.trim()).text;
+    const entries = this.readUserPromptHistoryAsc();
+    const latest = entries[entries.length - 1];
+    if (latest && latest.content === safe) {
+      return { version: latest.version, isNew: false, firstSentAt: latest.firstSentAt };
+    }
+    return { version: (latest?.version ?? 0) + 1, isNew: true };
+  }
+
+  /**
+   * 在真实对话/唤醒轮实际送出系统提示词时记录自定义提示词版本：
+   * - 仅保留最近 5 个真实发送过的版本；
+   * - 同内容复用当前版本并累计 sentTurns；
+   * - 若此前有内容、之后被用户清空并真实对话，也记为新版本（content=""）以便回溯对比。
+   */
+  recordSentUserPrompt(rawContent: string, sentAtMs?: number): UserPromptHistoryEntry | null {
+    const safe = redactSecrets(rawContent.trim()).text;
+    const nowMs = sentAtMs ?? this.clock.now();
+    const entries = this.readUserPromptHistoryAsc();
+    const latest = entries[entries.length - 1];
+
+    if (!safe && !latest) {
+      return null;
+    }
+
+    let active: UserPromptHistoryEntry;
+    if (latest && latest.content === safe) {
+      active = {
+        ...latest,
+        lastSentAt: nowMs,
+        sentTurns: latest.sentTurns + 1,
+      };
+      entries[entries.length - 1] = active;
+    } else {
+      active = {
+        version: (latest?.version ?? 0) + 1,
+        content: safe,
+        firstSentAt: nowMs,
+        lastSentAt: nowMs,
+        sentTurns: 1,
+      };
+      entries.push(active);
+    }
+
+    const trimmed = entries.slice(-MAX_USER_PROMPT_HISTORY);
+    this.setCursor("user_prompt_history", `v${active.version}`, {
+      entries: trimmed,
+    });
+    return active;
+  }
+
+  private readUserPromptHistoryAsc(): UserPromptHistoryEntry[] {
+    const row = this.db
+      .query("SELECT meta_json FROM task_cursors WHERE task_key = 'user_prompt_history'")
+      .get() as { meta_json: string | null } | null;
+    if (!row?.meta_json) return [];
+    try {
+      const parsed = JSON.parse(row.meta_json) as { entries?: unknown };
+      if (!Array.isArray(parsed.entries)) return [];
+      const out: UserPromptHistoryEntry[] = [];
+      for (const item of parsed.entries) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const version = typeof rec.version === "number" && Number.isInteger(rec.version) ? rec.version : 0;
+        const content = typeof rec.content === "string" ? rec.content : "";
+        const firstSentAt = typeof rec.firstSentAt === "number" && Number.isFinite(rec.firstSentAt) ? rec.firstSentAt : 0;
+        const lastSentAt = typeof rec.lastSentAt === "number" && Number.isFinite(rec.lastSentAt) ? rec.lastSentAt : firstSentAt;
+        const sentTurns = typeof rec.sentTurns === "number" && Number.isFinite(rec.sentTurns) ? Math.max(1, Math.floor(rec.sentTurns)) : 1;
+        if (version >= 1) {
+          out.push({ version, content, firstSentAt, lastSentAt, sentTurns });
+        }
+      }
+      return out.sort((a, b) => a.version - b.version);
+    } catch {
+      return [];
+    }
+  }
+}
+
+export const MAX_USER_PROMPT_HISTORY = 5;
+
+export interface UserPromptHistoryEntry {
+  version: number;
+  content: string;
+  firstSentAt: number;
+  lastSentAt: number;
+  sentTurns: number;
+}
+
+export interface ChatHistoryHit {
+  event: StoredEvent;
+  matchType: "exact" | "fuzzy" | "date";
 }
 
 export interface UsageBucket {

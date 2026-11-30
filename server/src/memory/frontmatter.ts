@@ -36,13 +36,33 @@ export interface ParsedCard {
   ttlDays: number | null;
   expiresAt: number | null;
   pinned: boolean;
+  felt: string | null;
+  sourceSeq: [number, number] | null;
   createdAt: number;
   updatedAt: number;
   body: string;
   rawFrontmatter: Record<string, unknown>;
 }
 
-const EPISODE_INDEX_RE = /^episodes\/\d{4}(?:\/\d{2}(?:\/\d{2})?)?\/index\.md$/;
+/** 从情景卡片 Markdown 的 YAML frontmatter 提取可选 felt 字段（单行感受） */
+export function extractCardFelt(markdown: string): string | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
+  if (!match) return null;
+  try {
+    const parsed = YAML.parse(match[1]);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const rawFelt = (parsed as Record<string, unknown>).felt;
+      if (typeof rawFelt === "string" && rawFelt.trim()) {
+        return rawFelt.trim();
+      }
+    }
+  } catch {
+    // 忽略损坏 frontmatter
+  }
+  return null;
+}
+
+const EPISODE_INDEX_RE = /^episodes\/\d{4}(?:\/(?:w\d{2}|\d{2}(?:\/\d{2})?))?\/index\.md$/;
 
 /** 根据相对路径推导卡片所属空间标识（对顶层目录统一做大小写归一化，防止 macOS 大小写不敏感磁盘绕过分区判定） */
 export function inferSpace(relPath: string): string {
@@ -238,6 +258,18 @@ export function parseCardMarkdown(
   }
 
   const pinned = raw.pinned === true;
+  const felt = typeof raw.felt === "string" && raw.felt.trim() ? raw.felt.trim() : null;
+  let sourceSeq: [number, number] | null = null;
+  if (
+    Array.isArray(raw.source_seq) &&
+    raw.source_seq.length === 2 &&
+    typeof raw.source_seq[0] === "number" &&
+    typeof raw.source_seq[1] === "number" &&
+    Number.isInteger(raw.source_seq[0]) &&
+    Number.isInteger(raw.source_seq[1])
+  ) {
+    sourceSeq = [raw.source_seq[0], raw.source_seq[1]];
+  }
 
   return {
     relPath,
@@ -251,6 +283,8 @@ export function parseCardMarkdown(
     ttlDays,
     expiresAt,
     pinned,
+    felt,
+    sourceSeq,
     createdAt,
     updatedAt,
     body,

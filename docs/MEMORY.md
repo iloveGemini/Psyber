@@ -64,7 +64,8 @@ memory/
   1. **想明白了、全局适用** → 极简结论写入 `core/`（`self.md` / `user.md` / `boundaries.md` / `mirror.md`）并挂 `rf-` 链接；
   2. **想明白了、有使用场景限制** → 写入对应的 `threads/`、`entities/` 或 `lessons/`（必填 `when_to_recall`）并挂 `rf-` 链接；
   3. **还没想完 / 单次苗头待观察** → 挂一行简短问号到 `core/open.md`（附 `rf-` 链接），后续印证或证伪后再迁移/清理。
-- **层级时间梗概（`index.md` + `covered_until`）**：移除固定周与硬编码天数窗口，改为按「有内容的日子」建 `DD/index.md`；所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软水位提醒），由 AI 在 `bedtime` 自主决定将较早的日梗概滚入 `MM/index.md`（frontmatter 必填 `covered_until: YYYY-MM-DD`）或将较早的月梗概滚入 `YYYY/index.md`（frontmatter 必填 `covered_until: YYYY-MM`）。`<continuity>` 严格按「`年` + `未滚进年的月` + `未滚进月的天`」拼接，天然零重叠、零断层。
+- **四层时间梗概（`index.md` + `covered_until` + 独立纯净写作轮 `prompts/gist.md`）**：按「有内容的日子」建 `DD/index.md`（硬上限 300 字）、ISO 周结束时汇总 `Www/index.md`（硬上限 500 字）、月末或水位触发时滚入 `MM/index.md`（硬上限 800 字，必填 `covered_until: YYYY-MM-DD`）与 `YYYY/index.md`（硬上限 1200 字，必填 `covered_until: YYYY-MM`）；所有激活态梗概共享 **8,000 字**总预算（80% 即 6,400 字软水位提醒）。`<continuity>` 严格按「`年` + `未滚进年的月` + `未滚进月的周` + `未滚进周/月的天`」拼接，天然零重叠、零断层。
+  - **分层职责与工具硬门禁（防流水账）**：梗概在独立纯净轮（仅 `<self>` + `prompts/gist.md`，隔离注册表与复杂 Schema）完成，写入时由工具执行硬字数与格式门禁（禁止 `[[短标题]]`、标题、列表与加粗）。日 = 会影响以后的一两件事 + 变化 + 悬而未决；周 = 仅看本周日梗概提炼主线与相处底色；月 = 优先看本月周梗概按几条线与关系走向整篇重写，不逐日排列；年 = 按阶段与转折组织。向上滚动是按上层职责整篇提炼重写，不是把下层逐日压短串联。
 
 ### 2.3 `threads/REGISTRY.yaml` 与 `entities/REGISTRY.yaml` 契约
 
@@ -79,6 +80,8 @@ title: 深夜聊天不瞎猜时间           # 简短标题（缺省取文件名
 kind: lesson                      # episode | reflection | lesson | work | serial | note
 status: active                    # active | resolved | disputed | faded | archived（faded=自然淡出，archived=主动完结/封存）
 pinned: true                      # 可选布尔：仅极少数需长期保活不被软淡出的情景切片 ep-*.md 使用
+felt: "一句话记录当时的真实感受"    # 可选单行字符串：仅 ep-*.md 使用，供近期上下文与梗概写作透出
+source_seq: [101, 118]            # 可选二元正整数区间：仅 ep-*.md 使用，标记对应原始对话序号血缘
 created: 2026-10-12
 updated: 2026-10-13
 when_to_recall: "半夜聊天、看到日期跳转或想关心对方困不困时"  # lessons/ 与 sensitive/ 必填，其他可选

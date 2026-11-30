@@ -57,9 +57,11 @@ import {
   type CinemaRelayHarvestResult,
   type CinemaRelaySummarizer,
 } from "./extensions/cinema.ts";
+import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
+import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
@@ -308,6 +310,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   registerMemoryHistoryTool(registry, {
     dataDir,
+  });
+  registerChatHistoryTool(registry, {
+    events,
+    clock,
+  });
+  registerUserPromptHistoryTool(registry, {
+    events,
+    clock,
   });
   const scheduleStore = new ResidentScheduleStore(events);
   let onScheduleUpdatedHook: () => void = () => {};

@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-29（落地观影伴看 `cinema` 自动拉起本地采集服务、双层防溢出前情接力与可选主动搭话、`desk/` 目录改名与客户端体验修复；前期已完成伴生余光感知与 `schedule.triggers`、自主作息 `schedule`/`dnd`、双层记忆淡出、外部 MCP 图片透传与 P0/P1 隐私护栏）。
+> 最后更新：2026-11-30（独立纯净时间梗概轮 `gist_pass` 四层日/周/月/年压缩与硬门禁、话单去逐行时间戳与 `write_episodes`/`felt`/`source_seq`、`main.md` v15 变量代入与 `userPrompt` 版本管理、`chat_history` + `event_fts` 及全量审查缺陷修复）。
 
-## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 观影伴看自动拉起、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、源头凭证过滤（P0）、高敏隔离区（P1）、Tier 3 工具集、记忆反思、向量+Decision 召回/体检、双端异步语音条与附件并行摘要已落地
+## 1. 当前阶段：Ring 2 伴生余光感知与自主条件触发器（后端）、Ring 1.5 观影伴看自动拉起、四层独立梗概轮与 `write_episodes`、`chat_history`/`user_prompt_history`、自主作息与勿扰边界、双层记忆淡出、外部 MCP 桥接、对外记忆 MCP 工具层、P0/P1 隐私护栏、记忆反思与向量+Decision 召回/体检已落地
 
 ### 已完成
+- **独立纯净时间梗概轮（`gist_pass`）、四层（日→周→月→年）压缩与 `write_episodes` 情景提质（`docs/` + `prompts/` + `server/`，2026-11-30）**：
+  - 独立梗概轮与硬门禁：新增 `prompts/gist.md`（v2）与 `engine/gist_pass.ts`（纯净 `<self>` + `gist.md`，隔离注册表与复杂 Schema，达 80% 软水位优先保留最老待滚梗概，步数耗尽安全回滚）；`memory/gist.ts` 升级四层分形（`DD`/`Www`/`MM`/`YYYY`，含跨月 ISO 周退场防重叠与 `computePendingHigherGists` 严格下层隔离）；`memory/tools.ts` 落地硬字数（300/500/800/1200）与禁 `[[短标题]]`/标题/列表/加粗门禁；`tidy.ts` 将 `bedtime` 拆分为按需反思看板核实（禁写 `index.md`）+ 独立梗概轮；同步 `replay_runner.ts` 周梗概、`docs/MEMORY.md`、`docs/spec/01-engine-tools-prompts.md` 与 `prompts/README.md`，新增 `tests/gist_p0_layers_and_gates.test.ts`。
+  - 情景卡片提质与批量写卡：`tidy.ts` `formatTidyTranscript` 改按粗时段与 ≥30m 间隔分组去除逐行精确时刻；`frontmatter.ts`/`tools/core_tools.ts`/`tidy.ts` 新增 `felt`、`source_seq` 与冷写批量工具 `write_episodes`（含合法日历日/序号区间/同批重名校验与同名短标题提醒透出），并在 `buildContinuityBlock` 与 `gist_pass` 透出 `felt`；`prompts/tidy.md`（v16）与 `prompts/_memory-schema.md`（v2）补齐第一人称视角、项目细节隔离与逻辑日落盘规范；新增 `tests/episode_p1_quality_and_batch.test.ts`。
+- **自定义提示词（`userPrompt`）版本/日期注入、历史版本回溯与 UI 接入（`docs/` + `prompts/` + `server/` + `app/`，2026-11-30）**：`core/config.ts` 新增 `serviceDevice`/`userPrompt`/`userPromptUpdatedAt`；`core/prompts.ts` 新增单遍安全替换 `renderPromptVariables()`；`prompts/main.md` 升级至 v15 三层优先级结构；`store/events.ts` 在 `task_cursors['user_prompt_history']` 仅记录真实发送过的近 5 版（失败轮不落痕、存量锚定 `firstSentAt` 防漂移）；`engine/direct.ts` 注入 `<user_prompt version="vN" updated="YYYY-MM-DD">` 并在首包响应时落痕；`api/admin_routes.ts` 落盘脱敏、下发历史并在改动时失效静态前缀；新增 Tier 3 工具 `extensions/user_prompt_history.ts`；`tools/registry.ts` 按功能固定排序 Tier 1 工具；Flutter `models.dart` 与 `settings_panel.dart` 新增自定义提示词编辑卡（含本地空草稿零请求清空与折叠近 5 版历史），同步 `docs/API.md` 与 `tests/direct_engine.test.ts`。
+- **Tier 3 只读历史对话回查工具 `chat_history` 与 `event_fts` 派生索引（`prompts/` + `server/`，2026-11-30）**：`core/fts.ts` 下沉共享 CJK 2-gram 分词器；`core/db.ts` 迁移 v6 新增可重建 `event_fts` 与 `idx_events_created_at`；`store/events.ts` 同步维护 `event_fts`（首次 `NOT EXISTS` 全量回填防 v5→v6 漏索引，随后按 `event_fts_sync` 增量补齐），新增 `searchChatHistory` 与 `listChatHistoryAroundSeq`（校验目标序号防空误返）；新增 `extensions/chat_history.ts`（Tier 3 免审、严守撤回不对称、剥除 `thinking`、纯语音/图片语义标注与截断）并在 `index.ts` 注册，同步 `tests/chat_history.test.ts`。
 - **观影伴看（`cinema`）自动拉起、双层防溢出接力与可选主动搭话（`docs/` + `server/` + `app/`，2026-11-29）**：
   - 契约与配置：更新 [docs/API.md](docs/API.md) §2.6/§3 与 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §4.3；`core/config.ts` 与 `admin_routes.ts` 扩展 `cinema` 配置与校验（自启 `autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd` 及双层接力 `relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）。
   - 后端生命周期与双层接力：`extensions/cinema.ts`（`CinemaActivityPlugin`）落地单飞加锁自启（仅本机回环地址生效、失配重拉、秒退 stderr 排空、取消/停机零僵尸孤儿守卫、复用外部进程、`end()` 按 `stopOnEnd` 清理；远程 `bridgeUrl` 禁本地文件回退且严格校验图片魔数）；新增第 1 层静默防溢出接力（默认开启，轮询 `/health` 水位达 `relayThreshold` 时静默 `/pull?clear=1` 暂存纯文字时间轴、绝不刷新 `lastHeartbeatAt`、超预算走显式 `digest` 槽位客观压缩或确定性裁剪、切剧清空、用户发言以 `<cowatch_relay>` 拼入并随观影卡留痕且不误判 `reusedGrid`）与第 2 层可选主动搭话（默认关闭，`index.ts` 经 `tickCinemaRelay` 受关门/勿扰/睡眠窗/暂停兜底/冷却/未回上限护栏，支持积压前情补评、水位线防重评与报错 60s 短退避）；`engine/direct.ts` 透传 `AbortSignal` 并让 reroll/无断点重试只读回放原观影快照绝不覆写历史；`tests/cinema_activity.test.ts` 扩充至 8 组离线用例（228 断言）。
@@ -50,47 +55,14 @@
   - 契约与后端：更新 `docs/API.md`；`core/media.ts` 新增 `m4a`/`aac`/`wav` 音频映射；`api/app.ts` 与 `engine/direct.ts` 支持 `voiceClip: { mediaHash, durationSec, mimeType }` 校验、落盘、历史透出、重试/编辑/重摇透传及 `[语音 X秒]` 上下文标注（无转写文本亦允许发纯语音条）；新增 `tests/voice_clip.test.ts`。
   - iOS & macOS 原生桥接：`AppDelegate.swift` 与 `MainFlutterWindow.swift` 新增 `psyber/voice` 通道（`AVAudioEngine` 同步录 AAC `.m4a` + `SFSpeechRecognizer` 实时流式识别与长停顿无缝续接 + `AVAudioPlayer` 本地缓存回放）；补齐双端 `Info.plist` 麦克风/语音识别权限说明与 macOS `com.apple.security.device.audio-input` 沙盒权限。
   - 客户端交互：`core/media/voice_bridge.dart`、`voice_tile.dart`、`adaptive_composer.dart`、`timeline_items.dart` 与 `chat_page.dart` 落地「按住说松手直发（左滑取消 / 上滑锁定免提）」「轻点进入免提录音（可停顿思考、实时看转写、一键转文字编辑或直发）」「macOS `⌘⇧M` 快捷切换 + `Enter` 发 / `Esc` 取消」及气泡内原声语音条回放；补充 `psyber_app_test.dart` 语音条单测。
-- **快脑只读体检雷达（Memory Radar · 严守 NG-2 只读不代写，`docs/` + `prompts/` + `server/`，2026-11-26）**：
-  - 契约与提示词：更新 `docs/MEMORY.md`、`docs/API.md`、`docs/spec/01-engine-tools-prompts.md`、`docs/spec/02-memory-execution.md` §6.1 与 `docs/spec/04-api-and-flutter.md`；新增 `prompts/memory-radar.md`（v2，`slot: decision`，`contradiction`/独立 `promote`/`obsolete`/`link`/`redundant`/`representation` + `core/{state,open}.md` 看板巡检双边判据），同步更新 `prompts/tidy.md`（v11）、`prompts/reflect.md`（v3）与 `prompts/README.md`。
-  - 共享向量与只读引擎：抽出 `memory/embeddings.ts`（单次批量加载 `card_embeddings` 缓存、对齐解码与分块保留部分向量）；新增 `memory/radar.ts`（两路扫描：双看板各保底 6 条配额巡检 + 向量/FTS5 配对受控并发体检，`card_links` 内存邻接表短路 `link` 且跳过「新持久专卡 ↔ 已互链旧 `ep-*`」溯源对，历史 `ep-*.md` 屏蔽 `obsolete`/`merge`、仅持久专卡互比问 `redundant`/`representation`，`weekly` 支持同周跨日新卡互配，修复占位词正则误伤、FTS 跳过预算计数、`ob_b0`/`ct_b0` 模板去重与 `AbortSignal` 即时中止）。
-  - 管线接入与配置：`config.ts` / `admin_routes.ts` 新增 `radar` 独立配置（防 `undefined`/`null`/数组污染）与 `/settings` 校验合并；接入 `engine/tidy.ts`（`bedtime` Step 2，非反思轮隔离 `lessons/`/`core/` 提炼引导）与 `engine/reflect.ts`（`reflect_weekly` 及日/周反思门控 `reflectGateHint`）；同步 `index.ts`、`scripts/replay.ts`，新增 `scripts/dryrun_radar.ts`（`bun run radar:dryrun`，带 `~/` 展开与正式库拦截）与 `tests/memory_radar.test.ts`（7 组单测）。
-- **召回/双链/客户端审查缺陷全量修复与契约同步（`docs/` + `server/`，2026-11-26）**：
-  - 配置与校验：`config.ts` 新增 `mergeRecallConfig` 深度合并 `multiHop`（`neighborThreshold` 默认按 `Math.max(0.4, rerank.threshold)` 生效）；`admin_routes.ts` 补齐 `PATCH /settings` 对超时/阈值/多跳字段校验与深度合并。
-  - 路由与客户端：`llm/decision.ts` 对重复题干去重并动态放大 `maxTokens`；`llm/embedding.ts` / `llm/reranker.ts` / `llm/router.ts` 修复 `openai-compat` 错路、未配 `baseUrl` 默认跳 SiliconFlow、异常响应静默空返回、孤立代理项与非有限向量、预中止 `AbortSignal` 穿透及 `Dynamic*Client` 悬空校验；`recall_eval.ts` / `eval_recall_replay.ts` 补齐虚拟事件 `seq`、并发缓存加载锁、中止重试退避与脚本 `nowMs` 参数。
-  - 索引与召回：`memory/index.ts` 用 `task_cursors['index:card_links_v2']` 保障 v1→v2 无遗漏回填且剥离 Frontmatter；`memory/recall.ts` 修复 `rerankerActive` 门控失败回退、0.35 向量兜底门槛、`daily_recent` 截断、单卡缺失容错与 16 卡分块落库、1 跳锚点打分/`<selected_evidence>`/预算早停及正则空节解析；同步更新 `Spec 01`/`Spec 02` 与回归单测。
-- **基于 `[[短标题]]` 双链的轻量 1 跳扩展与证据充分性早停（`prompts/` + `docs/` + `server/`，2026-11-26）**：
-  - 数据库迁移 v2 新增可重建派生表 `card_links`；`MemoryIndex` 新增 `extractMarkdownLinks`（解析 `[[短标题]]` 与相对 `.md` 链接）与 `findLinkedNeighbors`（双向出/入边查询、多锚点共指优先、兼容 v1 库无损回填）。
-  - `prompts/recall-gate.md` 升级至 v3，保留原两节不变以复用首跳缓存，新增 `# evidence_sufficient` 早停与 `# hop_neighbor_relevance` 邻卡双边判据；`memory/recall.ts` 新增 `linked_hop` 轨道（`[关联延伸]`），在首跳未满 5 张且存在邻卡时至多发起 1 次受预算约束的并行判断（`sufficientThreshold=0.75`、`neighborThreshold=0.40`、`maxNeighbors=6`），超时/异常绝不丢弃首跳结果。
-- **向量嵌入 + 独立精排客户端与三路线回放盲测（`server/`，2026-11-26）**：
-  - 新增 `core/embedding.ts`、`llm/embedding.ts`（Google 原生 `:embedContent`/`:batchEmbedContents` + OpenAI 兼容 `/embeddings` 与 Qwen3 查询指令）、`core/reranker.ts`、`llm/reranker.ts`（标准 `/rerank` HTTP 客户端）；`router.ts` 新增 `embedding`/`reranker` 槽位解析（不回落 `chat`）与连通测试，`index.ts`/`direct.ts` 接入 `DirectEngine`。
-  - `memory/recall.ts` 升级批量卡片嵌入、自动分流路由（配置 `slots.embedding` 时默认走纯向量 Top-15 粗筛 + Decision 联合门控精排，`hybridFtsWithEmbedding=false`；未配置时沿用 ≤250 张全卡直扫）及独立 `reranker` 并行门控路径；默认阈值调整为 `gate.threshold=0.35`、`rerank.threshold=0.30`、`candidatePool=15`；同步更新 `docs/MEMORY.md` 与 `docs/spec/02-memory-execution.md` §7。
-  - `memory/recall_eval.ts` 与 `scripts/eval_recall_replay.ts` 新增磁盘向量/精排缓存及 `embed_*`/`hybrid_*`/`embed_*rerank` 变体；闲聊回放盲测验证纯向量粗筛（`Qwen3-Embedding-8B` / `gemini-embedding-2`）+ `gemini-decision-1` 联合门控精排显著优于全卡直扫、混合 RRF 与传统 Cross-Encoder `Qwen3-Reranker-8B`。
-- **召回门控 `noul` 双边判据（`prompts/` + `docs/` + `server/`，2026-11-26）**：
-  - `prompts/recall-gate.md` 升级至 v2，为 `needs_memory` 与 `card_relevance` 新增 `## true` / `## false` 双边判据（明确排除常驻已覆盖、闲聊情绪宣泄、偶然撞词与硬翻旧账）；同步更新 `prompts/README.md` 与 `docs/spec/02-memory-execution.md` §7。
-  - `memory/recall.ts` 新增 `parseRecallGatePrompt`（向后兼容旧版无子节提示词）并在全卡直扫与候选池精排统一透传 `criteria: { true_description, false_description }`（含 `{{card_id}}` 替换）；`llm/decision.ts` 对齐 Google `/v1beta/decisions` `NoulCriteria` 字段名并兼容 `true`/`false` 简写映射；补充单测覆盖。
-- **Decision 召回门控、全卡目录直扫与闲聊回放评测框架（`docs/` + `prompts/` + `server/`，2026-11-25）**：
-  - 契约与提示词：新增 `prompts/recall-gate.md`，更新 `docs/spec/02-memory-execution.md` §7/§9.3 与 `docs/MEMORY.md`；`core/decision.ts` 抽出共享 `DecisionClient` 接口与 `sanitizeUnicode`（修复截断 emoji 导致 Decisions API HTTP 400）；`llm/decision.ts` 与 `router.ts` 修复本地代理（`/v1` → `/v1beta/decisions`）下 `gemini-decision-*` 原生路由。
-  - 召回优化：`recall.ts` 接入查询窗口、`<resident_context>`（`core/{open,state,user,self}.md` 精简 ≤1500 字）、活跃卡 ≤250 张单次全卡目录直扫（超上限自动切 FTS+精排）、`rerank_score` 落库与超时降级；默认参数经真实闲聊回放集调优定为 `gate.threshold=0.20`、`rerank.threshold=0.25`、`decisionTimeoutMs=3000`（`gate.enabled=false` 可一键回退）。
-  - 闲聊回放评测：新增 `memory/recall_eval.ts`、`scripts/eval_recall_replay.ts`（`bun run eval:recall-replay`）与 `tests/recall_eval.test.ts`，支持按作息逻辑日防穿越 Git 快照、五类时刻分类、分层抽样、人工抽查 `review.md` 回写与本地决策缓存；真实数据评测产物严格隔离于 `<dataDir>/eval/`。
-- **记忆卡片规范重设计、睡前整理与日反思合流及 hot-tidy（`prompts/` + `server/` + `app/`，2026-11-25，`392d5c0`）**：
-  - `prompts/tidy.md`（v10）与 `prompts/reflect.md`（v2）落地严格「一事一卡」、`[[短标题]]` 站内双链、≤12 字唯一短标题与 `core/state.md` 双区进度看板（短期状态与待办 / 进行中的长线），`core/` 常驻档案设 1,800 字软上限。
-  - `tidy.ts` 新增 `hot-tidy` 会话中增量整理、`computeColdTidyBudgetChars` 冷整理预算控制与瞬时错误重试；`circadian.ts` 新增 `bedtimeIdleMin`（30m）与通宵跨睡眠窗 `bedtimeForceAfterSleepEndMin`（240m）截断补跑，并将 `bedtime` 与日反思（`reflect.ts`）合流；`scripts/replay.ts` 支持分批回放。
-- **Tier 3 只读记忆历史工具 `memory_history`（`server/`，2026-11-24，`6576bdc`）**：
-  - 新增 `server/src/extensions/memory_history.ts` 与 `core/git.ts` `readMemoryGitLog`/`readMemoryGitShow`，注册为 Tier 3 只读工具；严格校验 `memory/` 相对路径（拦截 `.git`/`..`/控制字符）与十六进制/`HEAD~N` 提交引用并支持输出截断。
-- **Tier 3 本地执行、文件系统与网页抓取工具（`server/`，2026-11-24，`319129a`）**：
-  - 新增 `bash.ts`（`workspace` + 可配置 `allowedDirs` 白名单、受保护路径拦截、超时与输出上限）、`fs_tools.ts`（本地文件读写/检索）与 `web_fetch.ts`（网页抓取）；`admin_routes.ts` 与 `config.ts` 扩展 `/settings` 下发与校验 `bash` 配置。
-- **聊天输入框、工具时间线弹窗与消息排版重设计（`app/`，2026-11-23，`1104b64`）**：
-  - 重构 `adaptive_composer.dart`（媒体/贴纸按钮、模型与思考深度分段胶囊、主发送/停止按钮）；升级 `turn_journal_card.dart` 为多步时间线节点弹窗（`_JournalDetailContent` / `_TimelineStepRow`）；同步优化 `app_drawers.dart`、`timeline_items.dart` 与 `rich_message_text.dart` 排版。
-- **配对安全补强、局域网自动发现、扫码配对、本机免码与多实例去重（`docs/` + `server/` + `app/`，2026-11-23，`8fb7f42` / `7afd01f`）**：
-  - 后端：`index.ts` 注入真实客户端 IP、支持 `PSYBER_TLS_CERT`/`PSYBER_TLS_KEY` 原生 HTTPS；`pairing.ts` 常量时间比对；`sse.ts`/`app.ts`/`admin_routes.ts` 绑定 `deviceId` 与同 `clientId` 去重、增加 `Origin` 守卫；新增 `discovery.ts`（UDP `37219`）、`qr.ts`、`POST /api/v1/auth/pair-code` 与 `local-pair`（`0600` `local_pair.json`）。
-  - 前端：`lan_discovery.dart`、`qr_code_view.dart` 与 `AppDelegate.swift` 实现桌面端本机免码、局域网点选、iOS 原生扫码自动关闭及 `SessionStorage` 多实例凭证缓存。
-- **早期基座（`prompts/` + `docs/` + `server/` + `app/`，2026-11-21–24）**：完成记忆四分法与 `covered_until` 8000 字滚动、`models.dev` 目录与截断防护、日/周反思与重放、配对安全/局域网发现/扫码/本机免码、`bash`/`fs_tools`/`web_fetch`/`memory_history` Tier 3 工具、通用纸条/紧急卡/门条、通知与 SSE 500 帧断点续传（详情见 `git log`）。
+- **历史阶段基座（`prompts/` + `docs/` + `server/` + `app/`，2026-11-21–26）**：完成快脑只读体检雷达（`memory/radar.ts`、`prompts/memory-radar.md`）、向量+独立精排+Decision `noul` 双边判据与 1 跳双链早停、闲聊回放评测（`eval:recall-replay`）、`hot-tidy` 与睡前日反思合流、Tier 3 工具集（`bash`/`fs_tools`/`web_fetch`/`memory_history`）、配对安全/局域网发现/扫码/本机免码、聊天输入台与时间线重设计及 SSE 500 帧断点续传（详情见 `git log`）。
 
 ### 下一步
+- 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。Spec 01/02 仍残留旧 `gist/days|weeks` 描述，待统一清理。
 - 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）；后端跑顺后在 Flutter 设置页补齐 `perception` 分源开关/城市配置、只读 `triggers` 列表与透明感知账本一键清空。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
-- 按需拓展：Flutter 设置页补齐 `memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
+- 按需拓展：Flutter 设置页补齐 `serviceDevice` 编辑、`memoryMcp` 开关与令牌管理 UI；语音下一期补「回复自动朗读（TTS）」开关与可选云端 STT 槽位；Ring 1.5 剩余项（多端点竞速、GFS 备份、`activity:cinema` 专题整理轮）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-29）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts`（8 组 / 228 断言）与 `tests/direct_engine.test.ts`（8 组 / 80 断言）全部通过。
-- **`app/`（2026-11-29）**：`flutter analyze` 零问题；`flutter test`（34 用例）全部通过。
+- **`server/`（2026-11-30）**：审查修复与回归测试后 `bun run typecheck` 零错误，`bun test` 174 pass / 0 fail（37 文件，2,735 断言）。
+- **`app/`（2026-11-30）**：`flutter analyze` 零问题；`flutter test`（34 用例）全部通过。

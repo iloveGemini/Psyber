@@ -465,7 +465,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     const wIdx1 = await callMcpTool(app, mcpToken, "memory_write", {
       path: "episodes/2026/06/12/index.md",
       content:
-        "---\ntitle: 2026-06-12 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-12\nupdated: 2026-06-12\n---\n周五晚买了一杯耶加雪菲散步放松（[[06-12 晚风手冲]]）。",
+        "---\ntitle: 2026-06-12 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-12\nupdated: 2026-06-12\n---\n周五晚买了一杯耶加雪菲散步放松，周末节奏慢了下来。",
     });
     expect(wIdx1.isError).toBe(false);
 
@@ -527,7 +527,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     const wIdx2 = await callMcpTool(app, mcpToken, "memory_write", {
       path: "episodes/2026/06/14/index.md",
       content:
-        "---\ntitle: 2026-06-14 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-14\nupdated: 2026-06-14\n---\n河滨长走后复盘散步路线，南门槐树长椅也修好了（[[公园长椅]]）。",
+        "---\ntitle: 2026-06-14 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-14\nupdated: 2026-06-14\n---\n河滨长走后复盘散步路线，南门槐树长椅也修好了。",
     });
     expect(wIdx2.isError).toBe(false);
 

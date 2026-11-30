@@ -12,6 +12,11 @@ import {
   parseCardMarkdown,
   type CardStatus,
 } from "./frontmatter.ts";
+import {
+  GIST_HARD_MAX_CHARS,
+  GIST_SPAN_LABEL,
+  gistSpanFromPath,
+} from "./gist.ts";
 import { MemoryIndex, validateRegistryYaml } from "./index.ts";
 
 export interface ToolResultImage {
@@ -41,7 +46,7 @@ const FIXED_WRITABLE_FILES = new Set([
 ]);
 
 const SINGLE_LAYER_MD_DIRS = new Set(["favorite", "lessons", "sensitive"]);
-const EPISODE_INDEX_PATH_RE = /^episodes\/\d{4}(?:\/\d{2}(?:\/\d{2})?)?\/index\.md$/;
+export const EPISODE_INDEX_PATH_RE = /^episodes\/\d{4}(?:\/(?:W\d{2}|\d{2}(?:\/\d{2})?))?\/index\.md$/;
 const EPISODE_CARD_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/(?:ep|rf)-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
 const LIVING_DIR_PATH_RE = /^(threads|entities)\/[a-z0-9][a-z0-9_-]{0,31}\/[^/]+\.md$/;
 const REGISTRY_FILES = ["threads/REGISTRY.yaml", "entities/REGISTRY.yaml"] as const;
@@ -275,6 +280,39 @@ export class MemoryTools {
       };
     }
 
+    // 时间梗概硬门禁（借鉴 Psyche writeGist：超字数、挂 [[短标题]] 或带排版噪音直接拒写退回重写）
+    const gistSpan = gistSpanFromPath(rel);
+    if (gistSpan) {
+      const gistBody = parsed.body.trim();
+      if (!gistBody) {
+        return { error: "时间梗概正文不能为空", note: "" };
+      }
+      const bodyLen = Array.from(gistBody).length;
+      const maxChars = GIST_HARD_MAX_CHARS[gistSpan];
+      if (bodyLen > maxChars) {
+        return {
+          error: `${GIST_SPAN_LABEL[gistSpan]}梗概正文最多 ${maxChars} 字，当前 ${bodyLen} 字，请精简删减后再交`,
+          note: "",
+        };
+      }
+      if (gistBody.includes("[[")) {
+        return {
+          error: "时间梗概禁止挂 [[短标题]] 引用，请直接用第一人称自然语言叙述",
+          note: "",
+        };
+      }
+      if (
+        /^\s*#{1,6}\s+/m.test(gistBody) ||
+        /^\s*[-*•]\s+/m.test(gistBody) ||
+        /\*\*[^*]+\*\*/.test(gistBody)
+      ) {
+        return {
+          error: "时间梗概请用连贯的第一人称自然段叙述，不要使用标题、列表符号或加粗小标题",
+          note: "",
+        };
+      }
+    }
+
     const notes: string[] = [];
     if (
       parsed.kind === "state" &&
@@ -314,7 +352,7 @@ export class MemoryTools {
     if (!rel || !isAllowedWritePath(rel)) {
       return {
         ok: false,
-        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、REGISTRY.yaml、episodes/YYYY[/MM[/DD]]/{index,ep-*,rf-*}.md 或 threads/lessons/entities/favorite/sensitive 下的合规 .md 文件）`,
+        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、REGISTRY.yaml、episodes/YYYY[/Www|/MM[/DD]]/{index,ep-*,rf-*}.md 或 threads/lessons/entities/favorite/sensitive 下的合规 .md 文件）`,
       };
     }
     const abs = path.join(this.memoryDir, rel);

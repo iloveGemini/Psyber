@@ -101,9 +101,24 @@ function resolveToolCategory(tool: RegisteredTool): string {
   return "其他工具";
 }
 
+/** Tier 1 固定 9 工具的功能分组确定性顺序（记忆 5 工具 → 表达与空间 → 扩展调度），保护 Prompt Cache 零失效且同组 Schema 紧邻 */
+const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
+  [
+    "glob",
+    "grep",
+    "read",
+    "write",
+    "edit",
+    "express",
+    "door",
+    "tool_search",
+    "call_tool",
+  ].map((name, idx) => [name, idx]),
+);
+
 /**
  * 三层工具注册中心：
- * - Tier 1 固定 9 工具按 ASCII 升序冻结在 Static Prefix，保护 Prompt Cache 零失效；
+ * - Tier 1 固定 9 工具按功能分组固定顺序冻结在 Static Prefix，保护 Prompt Cache 零失效；
  * - Tier 2/3 工具通过 tool_search + call_tool 按需检索与调用。
  */
 export class ToolRegistry {
@@ -171,11 +186,15 @@ export class ToolRegistry {
       }));
   }
 
-  /** 返回按 name ASCII 升序冻结的 Tier 1 工具定义列表 */
+  /** 返回按功能分组固定顺序冻结的 Tier 1 工具定义列表 */
   getTier1Definitions(): ToolDefinition[] {
     return Array.from(this.tools.values())
       .filter((t) => t.tier === 1)
-      .sort((a, b) => a.name.localeCompare(b.name))
+      .sort(
+        (a, b) =>
+          (TIER1_TOOL_ORDER.get(a.name) ?? 999) - (TIER1_TOOL_ORDER.get(b.name) ?? 999) ||
+          a.name.localeCompare(b.name),
+      )
       .map((t) => ({
         name: t.name,
         description: t.description,

@@ -1127,10 +1127,24 @@ export interface PsyberConfig {
   cinema?: CinemaConfig;
   /** 伴生余光感知采集上限配置（默认全部关闭，绝不静默采集） */
   perception?: PerceptionConfig;
+  /** 运行 Psyber 自建服务的设备名称（如 "Mac mini" / "家里服务器"；留空时按运行平台自动识别，注入 main.md 的 {{service_device}}） */
+  serviceDevice?: string;
+  /** 用户自定义补充提示词（留空时不注入；非空时自动注入 main.md 的 {{user_prompt}}） */
+  userPrompt?: string;
+  /** 用户自定义补充提示词最近一次修改时间戳（Unix 毫秒） */
+  userPromptUpdatedAt?: number;
   /** 用户手动停用的非核心扩展工具名列表（Tier 1 元工具不可停用） */
   disabledTools?: string[];
   /** 是否已完成初生引导 */
   genesisCompleted?: boolean;
+}
+
+/** 按当前运行平台推算默认的部署设备称呼（当 config.serviceDevice 未显式设置时作为 {{service_device}} 兜底值） */
+export function detectServiceDevice(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "darwin") return "Mac";
+  if (platform === "win32") return "Windows 电脑";
+  if (platform === "linux") return "Linux 设备";
+  return "本地设备";
 }
 
 /**
@@ -1313,6 +1327,15 @@ export async function loadOrCreateConfig(
             : {}),
         }
       : undefined,
+    ...(typeof cfg.serviceDevice === "string" && cfg.serviceDevice.trim()
+      ? { serviceDevice: cfg.serviceDevice.trim().slice(0, 64) }
+      : {}),
+    ...(typeof cfg.userPrompt === "string" && cfg.userPrompt.trim()
+      ? { userPrompt: cfg.userPrompt.trim().slice(0, 8000) }
+      : {}),
+    ...(typeof cfg.userPromptUpdatedAt === "number" && Number.isFinite(cfg.userPromptUpdatedAt)
+      ? { userPromptUpdatedAt: cfg.userPromptUpdatedAt }
+      : {}),
     disabledTools: Array.isArray(cfg.disabledTools)
       ? cfg.disabledTools.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
       : [],

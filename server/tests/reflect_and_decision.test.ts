@@ -497,6 +497,14 @@ describe("Git helpers & Reflect hard/decision gating", () => {
                   "---\ntitle: 10-17 反思·边界共识\nkind: reflection\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n今天对相处边界有了更清晰的理解。\n",
               },
             },
+          ];
+        }
+        if (idx === 3) {
+          return [{ type: "text_delta", delta: '{"summary": "完成边界反思"}' }];
+        }
+        if (idx === 4) {
+          // Step 3: 独立纯净时间梗概轮写 index.md（不挂 [[短标题]]）
+          return [
             {
               type: "tool_call",
               id: "tc-idx",
@@ -504,12 +512,12 @@ describe("Git helpers & Reflect hard/decision gating", () => {
               args: {
                 path: "episodes/2026/10/17/index.md",
                 content:
-                  "---\ntitle: 2026-10-17 日梗概\nkind: note\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n认真聊了相处边界（[[10-17 边界深聊]]）。\n",
+                  "---\ntitle: 2026-10-17 日梗概\nkind: note\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n今晚认真聊了彼此相处的边界，对之后的相处方式有了更清晰的方向。\n",
               },
             },
           ];
         }
-        return [{ type: "text_delta", delta: '{"summary": "完成日梗概与边界反思"}' }];
+        return [{ type: "text_delta", delta: '{"summary": "完成日梗概"}' }];
       });
 
       const res = await runMemoryTidyTask(
