@@ -1,9 +1,18 @@
 /**
  * 伴生余光感知核心类型定义（仅依赖纯类型，零反向依赖）。
- * 严守 C5.2 与 NG-6：只表达客观状态与变化边沿，绝不包含 GPS 轨迹、窗口标题或管家式规则。
+ * 严守 C5.2 与 NG-6：只表达客观状态与变化边沿，绝不包含 GPS 轨迹、窗口标题、日历明细或管家式规则。
  */
 
-export type PerceptionDomain = "desk" | "place" | "phone" | "weather";
+export type PerceptionDomain =
+  | "desk"
+  | "place"
+  | "phone"
+  | "weather"
+  | "music"
+  | "routine"
+  | "ambient"
+  | "presence"
+  | "calendar_busy";
 
 export type PerceptionLedgerScope = PerceptionDomain | "mobile" | "all";
 
@@ -28,7 +37,8 @@ export type WeatherChangeKind =
   | "temp_rise"
   | "wind"
   | "extreme"
-  | "clear";
+  | "clear"
+  | "aqi_bad";
 
 export type PerceptionSignalKind =
   | "place.entered"
@@ -37,21 +47,37 @@ export type PerceptionSignalKind =
   | "desk.unlocked"
   | "desk.idle"
   | "desk.active_streak"
+  | "desk.call_started"
+  | "desk.call_ended"
   | "weather.changed"
   | "phone.focus_started"
-  | "phone.focus_ended";
+  | "phone.focus_ended"
+  | "music.started"
+  | "music.stopped"
+  | "routine.woke_up"
+  | "routine.bedtime_ready"
+  | "routine.low_battery"
+  | "ambient.timezone_changed"
+  | "calendar.busy_started"
+  | "calendar.busy_ended";
 
 export interface DeskSample {
   /** 系统键鼠无操作秒数（>= 0） */
   idleSec: number;
   /** 屏幕是否已锁定 */
   locked: boolean;
-  /** 前台应用展示名（仅应用名，绝不含窗口标题或 URL） */
+  /** 前台应用展示名（可选；仅应用名，绝不含窗口标题或 URL；客户端可本地脱敏留空） */
   appName?: string | null;
   /** 可选调用方显式指定的粗分类 */
   category?: DeskAppCategory;
+  /** 是否检测到麦克风或摄像头正在被通话/会议占用（仅布尔值，不碰音视频流） */
+  inCall?: boolean;
+  /** 可选上报设备短 ID（用于多设备仲裁） */
+  deviceId?: string | null;
+  /** 可选上报设备平台（如 macos / windows） */
+  devicePlatform?: string | null;
   /** 上报来源 */
-  source?: "local_mac" | "client";
+  source?: string;
 }
 
 export interface DeskSnapshot {
@@ -75,6 +101,14 @@ export interface DeskSnapshot {
   lastBusyEndedAt: number | null;
   /** 当前状态起始时间戳 */
   stateSinceAt: number;
+  /** 当前是否处于麦克风/摄像头通话或会议占用状态 */
+  inCall?: boolean;
+  /** 上报来源标识（如 local_mac / client:macos） */
+  source?: string;
+  /** 上报设备短 ID */
+  deviceId?: string | null;
+  /** 上报设备平台 */
+  devicePlatform?: string | null;
   /** 最近采样时间戳 */
   updatedAt: number;
 }
@@ -111,9 +145,79 @@ export interface WeatherSnapshot {
   precipitationMm: number;
   /** 相比约 24 小时前的温度变化（正=升温，负=降温） */
   tempDelta24hC: number | null;
+  /** 当地 US AQI 空气质量指数（可选，来自 Open-Meteo Air Quality） */
+  usAqi?: number | null;
+  /** 当日日出时刻（HH:mm，可选） */
+  sunrise?: string | null;
+  /** 当日日落时刻（HH:mm，可选） */
+  sunset?: string | null;
   /** 最近一次检测到的显著变化类别 */
   lastChanges: WeatherChangeKind[];
   updatedAt: number;
+}
+
+export interface MusicSnapshot {
+  state: "playing" | "stopped";
+  title: string | null;
+  artist: string | null;
+  changedAt: number;
+  updatedAt: number;
+  source: string;
+}
+
+export type RoutineEventValue = "woke_up" | "bedtime_ready" | "low_battery" | "sleep_summary";
+
+export interface RoutineSnapshot {
+  /** 最近一次起床信号时间 */
+  wokeUpAt: number | null;
+  /** 最近一次睡前准备（如深夜插电）时间 */
+  bedtimeReadyAt: number | null;
+  /** 最近一次低电量边沿时间与电量 */
+  lowBatteryAt: number | null;
+  lowBatteryPct: number | null;
+  /** 最近一次昨晚睡眠粗档位摘要 */
+  sleepSummary: {
+    hours: number | null;
+    quality: "short" | "normal" | "long" | null;
+    label: string;
+    reportedAt: number;
+  } | null;
+  updatedAt: number;
+  source: string;
+}
+
+export interface AmbientSnapshot {
+  /** 客户端最近上报的 IANA 时区名 */
+  clientTimezone: string | null;
+  previousTimezone: string | null;
+  timezoneChangedAt: number | null;
+  updatedAt: number;
+  source: string;
+}
+
+export interface PresenceSnapshot {
+  state: "active" | "background";
+  platform: string;
+  deviceId: string | null;
+  updatedAt: number;
+}
+
+export interface CalendarBusyWindow {
+  startMs: number;
+  endMs: number;
+}
+
+export interface CalendarBusySnapshot {
+  /** 客户端本地剥光详情后上报的纯忙闲区间（已排序合并） */
+  windows: CalendarBusyWindow[];
+  /** 上一次状态评估是否处于忙碌中 */
+  inBusy: boolean;
+  /** 当前或最近结束忙碌区间的截止时间 */
+  currentWindowEndMs: number | null;
+  /** 最近一次结束忙碌的时间戳 */
+  lastBusyEndedAt: number | null;
+  updatedAt: number;
+  source: string;
 }
 
 export interface PerceptionSnapshot {
@@ -121,6 +225,11 @@ export interface PerceptionSnapshot {
   place: PlaceSnapshot | null;
   phone: PhoneSnapshot | null;
   weather: WeatherSnapshot | null;
+  music: MusicSnapshot | null;
+  routine: RoutineSnapshot | null;
+  ambient: AmbientSnapshot | null;
+  presence: PresenceSnapshot | null;
+  calendarBusy: CalendarBusySnapshot | null;
 }
 
 /** 归一化感知信号事件（供 schedule.triggers 判定器与调试日志消费） */
@@ -130,7 +239,7 @@ export interface PerceptionSignalEvent {
   eventType: PerceptionSignalKind;
   /** 一句客观中文事实摘要（供日志、账本与 wake 上下文） */
   summary: string;
-  /** 归一化语义值（如 home / work / coding / rain） */
+  /** 归一化语义值（如 home / work / coding / rain / playing / woke_up） */
   value?: string;
   previousValue?: string | null;
   /** 连续时长或空闲时长（分钟） */
@@ -166,6 +275,11 @@ export interface PerceptionLedgerView {
     place: boolean;
     phone: boolean;
     weather: boolean;
+    music: boolean;
+    routine: boolean;
+    ambient: boolean;
+    presence: boolean;
+    calendar_busy: boolean;
   };
   snapshot: PerceptionSnapshot;
   counts: Record<PerceptionDomain, number>;

@@ -41,9 +41,19 @@ export const RESIDENT_TRIGGER_EVENTS = [
   "desk.unlocked",
   "desk.idle",
   "desk.active_streak",
+  "desk.call_started",
+  "desk.call_ended",
   "weather.changed",
   "phone.focus_started",
   "phone.focus_ended",
+  "music.started",
+  "music.stopped",
+  "routine.woke_up",
+  "routine.bedtime_ready",
+  "routine.low_battery",
+  "ambient.timezone_changed",
+  "calendar.busy_started",
+  "calendar.busy_ended",
 ] as const;
 
 export type ResidentTriggerEventKind = (typeof RESIDENT_TRIGGER_EVENTS)[number];
@@ -68,6 +78,7 @@ export const TRIGGER_WEATHER_KINDS = [
   "wind",
   "extreme",
   "clear",
+  "aqi_bad",
 ] as const;
 
 export interface ResidentTriggerMatch {

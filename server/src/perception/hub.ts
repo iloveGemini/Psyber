@@ -9,6 +9,7 @@ import {
   type PsyberConfig,
 } from "../core/config.ts";
 import { ulid } from "../core/ulid.ts";
+import { isValidIanaTimeZone, resolveAmbientDayStatus } from "./ambient.ts";
 import {
   DESK_CATEGORY_LABELS,
   classifyDeskApp,
@@ -17,9 +18,13 @@ import {
 } from "./desk_mac.ts";
 import {
   PerceptionError,
+  type AmbientSnapshot,
+  type CalendarBusySnapshot,
+  type CalendarBusyWindow,
   type DeskAppCategory,
   type DeskSample,
   type DeskSnapshot,
+  type MusicSnapshot,
   type PerceptionDomain,
   type PerceptionLedgerEntry,
   type PerceptionLedgerScope,
@@ -28,6 +33,8 @@ import {
   type PerceptionSnapshot,
   type PhoneSnapshot,
   type PlaceSnapshot,
+  type PresenceSnapshot,
+  type RoutineSnapshot,
   type WeatherSnapshot,
 } from "./types.ts";
 import {
@@ -44,6 +51,19 @@ const DESK_STALE_MS = 15 * 60_000;
 const PLACE_STALE_MS = 48 * 3600_000;
 const PHONE_STALE_MS = 18 * 3600_000;
 const WEATHER_STALE_MS = 6 * 3600_000;
+const MUSIC_PLAYING_STALE_MS = 2 * 3600_000;
+const MUSIC_STOPPED_AFTERGLOW_MS = 15 * 60_000;
+const ROUTINE_WOKE_STALE_MS = 6 * 3600_000;
+const ROUTINE_BEDTIME_STALE_MS = 3 * 3600_000;
+const ROUTINE_BATTERY_STALE_MS = 2 * 3600_000;
+const ROUTINE_SLEEP_STALE_MS = 14 * 3600_000;
+const ROUTINE_DEDUP_MS = 10 * 60_000;
+const PRESENCE_STALE_MS = 30 * 60_000;
+const CALENDAR_STALE_MS = 24 * 3600_000;
+const CALENDAR_MAX_SINGLE_BUSY_MS = 24 * 3600_000;
+const CALENDAR_AFTERGLOW_MS = 30 * 60_000;
+const CALENDAR_UPCOMING_MS = 30 * 60_000;
+const TIMEZONE_NOTICE_STALE_MS = 48 * 3600_000;
 
 const FORBIDDEN_GPS_KEYS = new Set([
   "lat",
@@ -55,6 +75,27 @@ const FORBIDDEN_GPS_KEYS = new Set([
   "coordinates",
   "gps",
 ]);
+
+const FORBIDDEN_CALENDAR_KEYS = new Set([
+  "title",
+  "summary",
+  "description",
+  "location",
+  "attendees",
+  "notes",
+  "organizer",
+  "subject",
+  "body",
+  "content",
+]);
+
+const PLATFORM_LABELS: Record<string, string> = {
+  ios: "手机",
+  android: "手机",
+  macos: "Mac",
+  windows: "电脑",
+  web: "网页",
+};
 
 const PLACE_ALIASES: Record<string, { value: string; label: string }> = {
   home: { value: "home", label: "在家" },
@@ -115,6 +156,8 @@ export interface PerceptionHubDeps {
   deskSampler?: () => Promise<DeskSample | null>;
   fetchImpl?: typeof fetch;
   onSignals?: (signals: PerceptionSignalEvent[]) => Promise<void> | void;
+  /** 当开启 perception.ambient.autoSyncTimezone 且客户端上报新 IANA 时区时触发 */
+  onTimezoneChanged?: (newTimeZone: string) => Promise<void> | void;
 }
 
 function normalizeSemanticPlace(raw: string, customLabel?: string): { value: string; label: string } {
@@ -178,9 +221,65 @@ function formatDurationMinutes(min: number): string {
   return rem >= 10 ? `${h} 小时 ${rem} 分钟` : `${h} 小时`;
 }
 
+function emptySnapshot(): PerceptionSnapshot {
+  return {
+    desk: null,
+    place: null,
+    phone: null,
+    weather: null,
+    music: null,
+    routine: null,
+    ambient: null,
+    presence: null,
+    calendarBusy: null,
+  };
+}
+
+function normalizeCalendarWindows(
+  rawWindows: unknown[],
+  nowMs: number,
+): CalendarBusyWindow[] {
+  const valid: CalendarBusyWindow[] = [];
+  for (const item of rawWindows.slice(0, 80)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new PerceptionError("INVALID_WINDOWS", "calendar_busy.windows 元素必须为对象 { startMs, endMs }");
+    }
+    const obj = item as Record<string, unknown>;
+    for (const k of Object.keys(obj)) {
+      if (FORBIDDEN_CALENDAR_KEYS.has(k.toLowerCase())) {
+        throw new PerceptionError(
+          "CALENDAR_DETAIL_NOT_ALLOWED",
+          "日程感知仅接受脱敏后的起止时间戳（startMs/endMs），严禁上报标题、地点或参会人等明细字段",
+          400,
+        );
+      }
+    }
+    const startMs = typeof obj.startMs === "number" ? obj.startMs : Number.NaN;
+    const endMs = typeof obj.endMs === "number" ? obj.endMs : Number.NaN;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      throw new PerceptionError("INVALID_WINDOWS", "calendar_busy.windows 须包含合法的 startMs < endMs");
+    }
+    // 丢弃已过去超过 2 小时的旧段，保留近期与未来 48 小时内区间
+    if (endMs < nowMs - 2 * 3600_000 || startMs > nowMs + 48 * 3600_000) continue;
+    valid.push({ startMs: Math.floor(startMs), endMs: Math.floor(endMs) });
+  }
+  valid.sort((a, b) => a.startMs - b.startMs);
+  const merged: CalendarBusyWindow[] = [];
+  for (const w of valid) {
+    const last = merged[merged.length - 1];
+    if (last && w.startMs <= last.endMs) {
+      last.endMs = Math.max(last.endMs, w.endMs);
+    } else if (merged.length < 50) {
+      merged.push({ ...w });
+    }
+  }
+  return merged;
+}
+
 /**
  * 伴生余光感知中心（仅依赖 core/ 与 SQLite 独立表 perception_events）：
  * - 严格遵守用户 perception 采集上限开关（未开不采不存）；
+ * - 桌面端支持客户端优先上报 + 同机自动抑制本机双采；
  * - 只产客观状态快照与变化边沿，绝不内置管家式自动提醒规则；
  * - 全量边沿与触发器判定写入 <dataDir>/logs/perception.jsonl 供离线调试；
  * - 账本独立存 perception_events，支持按域一键彻底擦除。
@@ -190,6 +289,7 @@ export class PerceptionHub {
   private cachedWeatherGeo: ResolvedWeatherGeo | null = null;
   private deskTimer: ReturnType<typeof setInterval> | null = null;
   private weatherTimer: ReturnType<typeof setInterval> | null = null;
+  private calendarTimer: ReturnType<typeof setInterval> | null = null;
   private deskInFlight = false;
   private weatherInFlight = false;
   private stopped = false;
@@ -211,6 +311,11 @@ export class PerceptionHub {
     if (cfg.place.enabled) out.push("place");
     if (cfg.phone.enabled) out.push("phone");
     if (cfg.weather.enabled) out.push("weather");
+    if (cfg.music.enabled) out.push("music");
+    if (cfg.routine.enabled) out.push("routine");
+    if (cfg.ambient.enabled) out.push("ambient");
+    if (cfg.presence.enabled) out.push("presence");
+    if (cfg.calendarBusy.enabled) out.push("calendar_busy");
     return out;
   }
 
@@ -220,12 +325,29 @@ export class PerceptionHub {
       place: this.snapshot.place ? { ...this.snapshot.place } : null,
       phone: this.snapshot.phone ? { ...this.snapshot.phone } : null,
       weather: this.snapshot.weather ? { ...this.snapshot.weather } : null,
+      music: this.snapshot.music ? { ...this.snapshot.music } : null,
+      routine: this.snapshot.routine
+        ? {
+            ...this.snapshot.routine,
+            sleepSummary: this.snapshot.routine.sleepSummary
+              ? { ...this.snapshot.routine.sleepSummary }
+              : null,
+          }
+        : null,
+      ambient: this.snapshot.ambient ? { ...this.snapshot.ambient } : null,
+      presence: this.snapshot.presence ? { ...this.snapshot.presence } : null,
+      calendarBusy: this.snapshot.calendarBusy
+        ? {
+            ...this.snapshot.calendarBusy,
+            windows: this.snapshot.calendarBusy.windows.map((w) => ({ ...w })),
+          }
+        : null,
     };
   }
 
   private loadSnapshotFromCursor(): PerceptionSnapshot {
     const raw = this.deps.cursors.getCursor(CURSOR_STATE);
-    if (!raw) return { desk: null, place: null, phone: null, weather: null };
+    if (!raw) return emptySnapshot();
     try {
       const parsed = JSON.parse(raw) as Partial<PerceptionSnapshot>;
       return {
@@ -233,9 +355,14 @@ export class PerceptionHub {
         place: parsed.place ?? null,
         phone: parsed.phone ?? null,
         weather: parsed.weather ?? null,
+        music: parsed.music ?? null,
+        routine: parsed.routine ?? null,
+        ambient: parsed.ambient ?? null,
+        presence: parsed.presence ?? null,
+        calendarBusy: parsed.calendarBusy ?? null,
       };
     } catch {
-      return { desk: null, place: null, phone: null, weather: null };
+      return emptySnapshot();
     }
   }
 
@@ -320,7 +447,7 @@ export class PerceptionHub {
     const cfg = this.getConfig();
     if (!cfg.enabled) return;
 
-    if (cfg.desk.enabled) {
+    if (cfg.desk.enabled && cfg.desk.localFallback) {
       const intervalMs = Math.max(15_000, cfg.desk.pollIntervalSec * 1000);
       this.deskTimer = setInterval(() => {
         void this.pollDesk().catch(() => {});
@@ -339,6 +466,13 @@ export class PerceptionHub {
         void this.pollWeather().catch(() => {});
       }
     }
+
+    if (cfg.calendarBusy.enabled) {
+      this.calendarTimer = setInterval(() => {
+        void this.tickCalendarBusy().catch(() => {});
+      }, 60_000);
+      this.calendarTimer.unref?.();
+    }
   }
 
   stopTimers(): void {
@@ -350,6 +484,10 @@ export class PerceptionHub {
       clearInterval(this.weatherTimer);
       this.weatherTimer = null;
     }
+    if (this.calendarTimer !== null) {
+      clearInterval(this.calendarTimer);
+      this.calendarTimer = null;
+    }
   }
 
   stop(): void {
@@ -357,10 +495,24 @@ export class PerceptionHub {
     this.stopTimers();
   }
 
-  /** 轮询一次本机桌面状态并处理边沿事件 */
+  /**
+   * 轮询一次本机桌面状态并处理边沿事件：
+   * - 若关闭 desk.localFallback 则跳过；
+   * - 同机防重仲裁：若最近收到来自桌面客户端的上报，则自动跳过服务端本机采样，避免双采打架。
+   */
   async pollDesk(): Promise<PerceptionSignalEvent[]> {
     const cfg = this.getConfig();
-    if (!cfg.enabled || !cfg.desk.enabled || this.deskInFlight) return [];
+    if (!cfg.enabled || !cfg.desk.enabled || !cfg.desk.localFallback || this.deskInFlight) return [];
+    const nowMs = this.deps.clock.now();
+    const curDesk = this.snapshot.desk;
+    const clientGraceMs = Math.max(180_000, cfg.desk.pollIntervalSec * 3_000);
+    if (
+      curDesk?.source &&
+      curDesk.source.startsWith("client") &&
+      nowMs - curDesk.updatedAt <= clientGraceMs
+    ) {
+      return [];
+    }
     this.deskInFlight = true;
     try {
       const sampler = this.deps.deskSampler ?? sampleMacDesk;
@@ -391,7 +543,10 @@ export class PerceptionHub {
       sample.category && VALID_DESK_CATEGORIES.has(sample.category)
         ? sample.category
         : classifyDeskApp(appName);
+    const inCall = sample.inCall === true;
     const source = sample.source ?? "local_mac";
+    const deviceId = sample.deviceId?.trim().slice(0, 48) || null;
+    const devicePlatform = sample.devicePlatform?.trim().toLowerCase().slice(0, 16) || null;
     const prev = this.snapshot.desk;
     const graceMs = cfg.desk.streakGraceMin * 60_000;
     // 防合盖休眠或隔夜重启导致 active_streak 虚高：相邻两次采样断档超上限即视为新一段活跃
@@ -472,6 +627,10 @@ export class PerceptionHub {
       lastBusyMin,
       lastBusyEndedAt,
       stateSinceAt,
+      inCall,
+      source,
+      ...(deviceId ? { deviceId } : {}),
+      ...(devicePlatform ? { devicePlatform } : {}),
       updatedAt: nowMs,
     };
     this.snapshot.desk = nextDesk;
@@ -480,6 +639,23 @@ export class PerceptionHub {
     const signals: PerceptionSignalEvent[] = [];
     const recentBusyMin =
       lastBusyEndedAt !== null && nowMs - lastBusyEndedAt <= graceMs * 2 ? lastBusyMin : 0;
+
+    const prevCallFresh = prev !== null && nowMs - prev.updatedAt <= maxSampleGapMs;
+    const prevInCall = prevCallFresh && Boolean(prev?.inCall);
+    if (prevInCall !== inCall) {
+      signals.push({
+        id: ulid(nowMs),
+        domain: "desk",
+        eventType: inCall ? "desk.call_started" : "desk.call_ended",
+        summary: inCall ? "电脑进入通话或会议状态（麦克风/摄像头占用）" : "电脑通话或会议刚结束",
+        value: inCall ? "in_call" : "ended",
+        previousValue: prev ? (prevInCall ? "in_call" : "ended") : null,
+        category,
+        dominantCategory,
+        source,
+        at: nowMs,
+      });
+    }
 
     if (prev && prev.state !== nextState) {
       if (nextState === "locked") {
@@ -774,21 +950,483 @@ export class PerceptionHub {
         VALID_DESK_CATEGORIES.has(rawBody.category as DeskAppCategory)
           ? (rawBody.category as DeskAppCategory)
           : undefined;
+      const inCall = rawBody.inCall === true;
+      const deviceId =
+        typeof rawBody.deviceId === "string" && rawBody.deviceId.trim()
+          ? rawBody.deviceId.trim().slice(0, 48)
+          : undefined;
+      const devicePlatform =
+        typeof rawBody.devicePlatform === "string" && rawBody.devicePlatform.trim()
+          ? rawBody.devicePlatform.trim().toLowerCase().slice(0, 16)
+          : undefined;
+      const deskSource = devicePlatform ? `client:${devicePlatform}` : "client";
       const events = await this.ingestDeskSample({
         idleSec,
         locked,
         appName,
         ...(category ? { category } : {}),
-        source: "client",
+        inCall,
+        ...(deviceId ? { deviceId } : {}),
+        ...(devicePlatform ? { devicePlatform } : {}),
+        source: deskSource,
       });
       return { recorded: true, changed: events.some((e) => !e.ephemeral), events };
     }
 
+    if (sensor === "music") {
+      if (!cfg.music.enabled) {
+        throw new PerceptionError("SOURCE_DISABLED", "音乐两态感知（music）未开启", 403);
+      }
+      const rawVal = typeof rawBody.value === "string" ? rawBody.value.trim().toLowerCase() : "";
+      const state: MusicSnapshot["state"] =
+        rawVal === "playing" || rawVal === "play"
+          ? "playing"
+          : rawVal === "stopped" || rawVal === "stop" || rawVal === "off"
+            ? "stopped"
+            : (() => {
+                throw new PerceptionError(
+                  "INVALID_VALUE",
+                  "music 上报 value 须为 playing 或 stopped（暂停不刷屏）",
+                );
+              })();
+      const includeInfo = cfg.music.includeTrackInfo;
+      const title =
+        includeInfo && state === "playing" && typeof rawBody.title === "string" && rawBody.title.trim()
+          ? rawBody.title.trim().slice(0, 80)
+          : null;
+      const artist =
+        includeInfo && state === "playing" && typeof rawBody.artist === "string" && rawBody.artist.trim()
+          ? rawBody.artist.trim().slice(0, 64)
+          : null;
+      const nowMs = this.deps.clock.now();
+      const prev = this.snapshot.music;
+      // 长时间未收到 stopped（如直接退 App 或合盖），过期后自动视作已停止，避免新一次放歌不发 music.started
+      const prevPlayingStale =
+        prev?.state === "playing" && nowMs - prev.updatedAt > MUSIC_PLAYING_STALE_MS;
+      const prevState: MusicSnapshot["state"] = prevPlayingStale ? "stopped" : (prev?.state ?? "stopped");
+      const trackLabel =
+        title && artist ? `《${title}》- ${artist}` : title ? `《${title}》` : null;
+
+      const nextMusic: MusicSnapshot = {
+        state,
+        title,
+        artist,
+        changedAt: prevState !== state ? nowMs : (prev?.changedAt ?? nowMs),
+        updatedAt: nowMs,
+        source,
+      };
+      this.snapshot.music = nextMusic;
+      this.persistSnapshot();
+
+      const signals: PerceptionSignalEvent[] = [];
+      if (state === "playing" && prevState !== "playing") {
+        signals.push({
+          id: ulid(nowMs),
+          domain: "music",
+          eventType: "music.started",
+          summary: trackLabel ? `开始听歌：${trackLabel}` : "开始听音乐",
+          value: "playing",
+          previousValue: prevState,
+          source,
+          at: nowMs,
+        });
+      } else if (state === "stopped" && prevState === "playing") {
+        signals.push({
+          id: ulid(nowMs),
+          domain: "music",
+          eventType: "music.stopped",
+          summary: "音乐刚停下来",
+          value: "stopped",
+          previousValue: "playing",
+          source,
+          at: nowMs,
+        });
+      }
+
+      for (const sig of signals) {
+        this.recordLedgerEvent(sig);
+        await this.appendDebugLog({
+          kind: "signal",
+          domain: sig.domain,
+          eventType: sig.eventType,
+          summary: sig.summary,
+          value: sig.value,
+          source: sig.source,
+        });
+      }
+      if (signals.length > 0 && this.deps.onSignals) {
+        await this.deps.onSignals(signals);
+      }
+      const trackChanged = prev?.title !== title || prev?.artist !== artist;
+      return { recorded: true, changed: signals.length > 0 || trackChanged, events: signals };
+    }
+
+    if (sensor === "routine") {
+      if (!cfg.routine.enabled) {
+        throw new PerceptionError("SOURCE_DISABLED", "生活节律感知（routine）未开启", 403);
+      }
+      const rawVal = typeof rawBody.value === "string" ? rawBody.value.trim().toLowerCase() : "";
+      const nowMs = this.deps.clock.now();
+      const prev: RoutineSnapshot = this.snapshot.routine ?? {
+        wokeUpAt: null,
+        bedtimeReadyAt: null,
+        lowBatteryAt: null,
+        lowBatteryPct: null,
+        sleepSummary: null,
+        updatedAt: nowMs,
+        source,
+      };
+      const nextRoutine: RoutineSnapshot = { ...prev, updatedAt: nowMs, source };
+      const signals: PerceptionSignalEvent[] = [];
+
+      if (rawVal === "woke_up" || rawVal === "wake_up" || rawVal === "起床") {
+        if (prev.wokeUpAt !== null && nowMs - prev.wokeUpAt < ROUTINE_DEDUP_MS) {
+          this.snapshot.routine = nextRoutine;
+          this.persistSnapshot();
+          return { recorded: true, changed: false, events: [] };
+        }
+        nextRoutine.wokeUpAt = nowMs;
+        signals.push({
+          id: ulid(nowMs),
+          domain: "routine",
+          eventType: "routine.woke_up",
+          summary: "刚起床（早晨闹钟停/唤醒）",
+          value: "woke_up",
+          source,
+          at: nowMs,
+        });
+      } else if (rawVal === "bedtime_ready" || rawVal === "bedtime" || rawVal === "准备休息") {
+        if (prev.bedtimeReadyAt !== null && nowMs - prev.bedtimeReadyAt < ROUTINE_DEDUP_MS) {
+          this.snapshot.routine = nextRoutine;
+          this.persistSnapshot();
+          return { recorded: true, changed: false, events: [] };
+        }
+        nextRoutine.bedtimeReadyAt = nowMs;
+        signals.push({
+          id: ulid(nowMs),
+          domain: "routine",
+          eventType: "routine.bedtime_ready",
+          summary: "设备已插电准备休息",
+          value: "bedtime_ready",
+          source,
+          at: nowMs,
+        });
+      } else if (rawVal === "low_battery" || rawVal === "低电量") {
+        const pct =
+          typeof rawBody.batteryPct === "number" &&
+          Number.isFinite(rawBody.batteryPct) &&
+          rawBody.batteryPct >= 0 &&
+          rawBody.batteryPct <= 100
+            ? Math.round(rawBody.batteryPct)
+            : null;
+        if (prev.lowBatteryAt !== null && nowMs - prev.lowBatteryAt < ROUTINE_DEDUP_MS) {
+          nextRoutine.lowBatteryPct = pct ?? prev.lowBatteryPct;
+          this.snapshot.routine = nextRoutine;
+          this.persistSnapshot();
+          return { recorded: true, changed: false, events: [] };
+        }
+        nextRoutine.lowBatteryAt = nowMs;
+        nextRoutine.lowBatteryPct = pct;
+        signals.push({
+          id: ulid(nowMs),
+          domain: "routine",
+          eventType: "routine.low_battery",
+          summary: pct !== null ? `手机电量偏低（约 ${pct}%）` : "手机电量偏低",
+          value: "low_battery",
+          source,
+          at: nowMs,
+        });
+      } else if (rawVal === "sleep_summary" || rawVal === "睡眠摘要") {
+        const hours =
+          typeof rawBody.hours === "number" &&
+          Number.isFinite(rawBody.hours) &&
+          rawBody.hours >= 0 &&
+          rawBody.hours <= 24
+            ? Math.round(rawBody.hours * 10) / 10
+            : null;
+        const rawQ = typeof rawBody.quality === "string" ? rawBody.quality.trim().toLowerCase() : "";
+        const quality: "short" | "normal" | "long" | null =
+          rawQ === "short" || rawQ === "normal" || rawQ === "long"
+            ? rawQ
+            : hours !== null
+              ? hours < 6
+                ? "short"
+                : hours >= 8.5
+                  ? "long"
+                  : "normal"
+              : null;
+        const qualityLabel =
+          quality === "short" ? "偏少" : quality === "long" ? "很充足" : quality === "normal" ? "正常" : "";
+        const customLabel =
+          typeof rawBody.label === "string" && rawBody.label.trim()
+            ? rawBody.label.trim().slice(0, 32)
+            : hours !== null
+              ? `昨晚约睡 ${hours} 小时${qualityLabel ? `（${qualityLabel}）` : ""}`
+              : qualityLabel
+                ? `昨晚睡眠${qualityLabel}`
+                : "已记录昨晚睡眠";
+        nextRoutine.sleepSummary = {
+          hours,
+          quality,
+          label: customLabel,
+          reportedAt: nowMs,
+        };
+      } else {
+        throw new PerceptionError(
+          "INVALID_VALUE",
+          "routine 上报 value 须为 woke_up / bedtime_ready / low_battery / sleep_summary",
+        );
+      }
+
+      this.snapshot.routine = nextRoutine;
+      this.persistSnapshot();
+
+      for (const sig of signals) {
+        this.recordLedgerEvent(sig);
+        await this.appendDebugLog({
+          kind: "signal",
+          domain: sig.domain,
+          eventType: sig.eventType,
+          summary: sig.summary,
+          value: sig.value,
+          source: sig.source,
+        });
+      }
+      if (signals.length > 0 && this.deps.onSignals) {
+        await this.deps.onSignals(signals);
+      }
+      return { recorded: true, changed: true, events: signals };
+    }
+
+    if (sensor === "timezone") {
+      if (!cfg.ambient.enabled) {
+        throw new PerceptionError("SOURCE_DISABLED", "环境感知（ambient）未开启", 403);
+      }
+      const tzVal = typeof rawBody.value === "string" ? rawBody.value.trim() : "";
+      if (!isValidIanaTimeZone(tzVal)) {
+        throw new PerceptionError(
+          "INVALID_TIMEZONE",
+          `时区「${tzVal || "空"}」不是合法的 IANA 时区名（如 Asia/Shanghai、Asia/Tokyo）`,
+          400,
+        );
+      }
+      const nowMs = this.deps.clock.now();
+      const prev = this.snapshot.ambient;
+      const serverTz = this.deps.getConfig().timezone;
+      const prevTz = prev?.clientTimezone ?? serverTz;
+
+      if (prev && prev.clientTimezone === tzVal) {
+        this.snapshot.ambient = { ...prev, updatedAt: nowMs, source };
+        this.persistSnapshot();
+        if (cfg.ambient.autoSyncTimezone && serverTz !== tzVal && this.deps.onTimezoneChanged) {
+          await this.deps.onTimezoneChanged(tzVal);
+          return { recorded: true, changed: true, events: [] };
+        }
+        return { recorded: true, changed: false, events: [] };
+      }
+
+      const nextAmbient: AmbientSnapshot = {
+        clientTimezone: tzVal,
+        previousTimezone: prevTz !== tzVal ? prevTz : (prev?.previousTimezone ?? null),
+        timezoneChangedAt: prevTz !== tzVal ? nowMs : (prev?.timezoneChangedAt ?? null),
+        updatedAt: nowMs,
+        source,
+      };
+      this.snapshot.ambient = nextAmbient;
+      this.persistSnapshot();
+
+      const signals: PerceptionSignalEvent[] = [];
+      if (prevTz !== tzVal) {
+        signals.push({
+          id: ulid(nowMs),
+          domain: "ambient",
+          eventType: "ambient.timezone_changed",
+          summary: `客户端时区切换为 ${tzVal}（原 ${prevTz}）`,
+          value: tzVal,
+          previousValue: prevTz,
+          source,
+          at: nowMs,
+        });
+      }
+
+      for (const sig of signals) {
+        this.recordLedgerEvent(sig);
+        await this.appendDebugLog({
+          kind: "signal",
+          domain: sig.domain,
+          eventType: sig.eventType,
+          summary: sig.summary,
+          value: sig.value,
+          previousValue: sig.previousValue,
+          source: sig.source,
+        });
+      }
+      if (prevTz !== tzVal && cfg.ambient.autoSyncTimezone && this.deps.onTimezoneChanged) {
+        await this.deps.onTimezoneChanged(tzVal);
+      }
+      if (signals.length > 0 && this.deps.onSignals) {
+        await this.deps.onSignals(signals);
+      }
+      return { recorded: true, changed: prevTz !== tzVal, events: signals };
+    }
+
+    if (sensor === "presence") {
+      if (!cfg.presence.enabled) {
+        throw new PerceptionError("SOURCE_DISABLED", "多端在场感（presence）未开启", 403);
+      }
+      const rawVal = typeof rawBody.value === "string" ? rawBody.value.trim().toLowerCase() : "";
+      const state: PresenceSnapshot["state"] =
+        rawVal === "active" || rawVal === "foreground"
+          ? "active"
+          : rawVal === "background" || rawVal === "inactive"
+            ? "background"
+            : (() => {
+                throw new PerceptionError("INVALID_VALUE", "presence 上报 value 须为 active 或 background");
+              })();
+      const platform =
+        typeof rawBody.platform === "string" && rawBody.platform.trim()
+          ? rawBody.platform.trim().toLowerCase().slice(0, 16)
+          : "unknown";
+      const deviceId =
+        typeof rawBody.deviceId === "string" && rawBody.deviceId.trim()
+          ? rawBody.deviceId.trim().slice(0, 48)
+          : null;
+      const nowMs = this.deps.clock.now();
+      const prev = this.snapshot.presence;
+      const changed = !prev || prev.state !== state || prev.platform !== platform;
+      this.snapshot.presence = { state, platform, deviceId, updatedAt: nowMs };
+      this.persistSnapshot();
+      // presence 仅更新内存/游标快照，不刷账本历史、不触发唤醒
+      return { recorded: true, changed, events: [] };
+    }
+
+    if (sensor === "calendar_busy") {
+      if (!cfg.calendarBusy.enabled) {
+        throw new PerceptionError("SOURCE_DISABLED", "日程忙闲感知（calendar_busy）未开启", 403);
+      }
+      for (const k of Object.keys(rawBody)) {
+        if (FORBIDDEN_CALENDAR_KEYS.has(k.toLowerCase())) {
+          throw new PerceptionError(
+            "CALENDAR_DETAIL_NOT_ALLOWED",
+            "日程感知仅接受脱敏后的忙闲时间块，严禁上报标题、地点或参会人等明细字段",
+            400,
+          );
+        }
+      }
+      const nowMs = this.deps.clock.now();
+      const prev = this.snapshot.calendarBusy;
+      let windows: CalendarBusyWindow[];
+      if (Array.isArray(rawBody.windows)) {
+        windows = normalizeCalendarWindows(rawBody.windows, nowMs);
+      } else {
+        const rawVal = typeof rawBody.value === "string" ? rawBody.value.trim().toLowerCase() : "";
+        if (rawVal === "busy") {
+          const untilMs =
+            typeof rawBody.untilMs === "number" &&
+            Number.isFinite(rawBody.untilMs) &&
+            rawBody.untilMs > nowMs
+              ? Math.min(Math.floor(rawBody.untilMs), nowMs + CALENDAR_MAX_SINGLE_BUSY_MS)
+              : nowMs + 60 * 60_000;
+          windows = [{ startMs: nowMs, endMs: untilMs }];
+        } else if (rawVal === "free") {
+          windows = [];
+        } else {
+          throw new PerceptionError(
+            "INVALID_VALUE",
+            "calendar_busy 须传 windows 数组 [{ startMs, endMs }] 或 value: busy / free",
+          );
+        }
+      }
+
+      // 旧快照超期或上次忙碌结束已久时，重置 inBusy 避免次日上报空日程误报 calendar.busy_ended
+      const prevBusyExpired =
+        !prev ||
+        nowMs - prev.updatedAt > CALENDAR_STALE_MS ||
+        (prev.currentWindowEndMs !== null && nowMs - prev.currentWindowEndMs > CALENDAR_AFTERGLOW_MS);
+
+      this.snapshot.calendarBusy = {
+        windows,
+        inBusy: prevBusyExpired ? false : prev.inBusy,
+        currentWindowEndMs: prevBusyExpired ? null : prev.currentWindowEndMs,
+        lastBusyEndedAt: prev?.lastBusyEndedAt ?? null,
+        updatedAt: nowMs,
+        source,
+      };
+      this.persistSnapshot();
+      const events = await this.tickCalendarBusy();
+      return { recorded: true, changed: true, events };
+    }
+
     throw new PerceptionError(
       "INVALID_SENSOR",
-      `不支持的感知类型「${sensor || "空"}」（仅支持 place / phone / desk）`,
+      `不支持的感知类型「${sensor || "空"}」（可选：place / phone / desk / music / routine / timezone / presence / calendar_busy）`,
       400,
     );
+  }
+
+  /** 按当前时钟评估客户端上报的脱敏日程忙闲区间起止边沿（零网络开销） */
+  async tickCalendarBusy(): Promise<PerceptionSignalEvent[]> {
+    const cfg = this.getConfig();
+    if (!cfg.enabled || !cfg.calendarBusy.enabled) return [];
+    const snap = this.snapshot.calendarBusy;
+    if (!snap) return [];
+    const nowMs = this.deps.clock.now();
+    if (nowMs - snap.updatedAt > CALENDAR_STALE_MS) return [];
+
+    const activeWin = snap.windows.find((w) => w.startMs <= nowMs && nowMs < w.endMs) ?? null;
+    const nowInBusy = activeWin !== null;
+    const prevInBusy = snap.inBusy;
+    const tz = this.deps.getConfig().timezone;
+    const signals: PerceptionSignalEvent[] = [];
+
+    if (nowInBusy && !prevInBusy) {
+      const endHhMm = localDateTime(activeWin!.endMs, tz).slice(11);
+      signals.push({
+        id: ulid(nowMs),
+        domain: "calendar_busy",
+        eventType: "calendar.busy_started",
+        summary: `进入日程忙碌时段（至 ${endHhMm}）`,
+        value: "busy",
+        previousValue: "free",
+        source: snap.source,
+        at: nowMs,
+      });
+    } else if (!nowInBusy && prevInBusy) {
+      signals.push({
+        id: ulid(nowMs),
+        domain: "calendar_busy",
+        eventType: "calendar.busy_ended",
+        summary: "刚结束一段日程忙碌",
+        value: "free",
+        previousValue: "busy",
+        source: snap.source,
+        at: nowMs,
+      });
+    }
+
+    this.snapshot.calendarBusy = {
+      ...snap,
+      inBusy: nowInBusy,
+      currentWindowEndMs: activeWin ? activeWin.endMs : null,
+      lastBusyEndedAt: !nowInBusy && prevInBusy ? nowMs : snap.lastBusyEndedAt,
+    };
+    this.persistSnapshot();
+
+    for (const sig of signals) {
+      this.recordLedgerEvent(sig);
+      await this.appendDebugLog({
+        kind: "signal",
+        domain: sig.domain,
+        eventType: sig.eventType,
+        summary: sig.summary,
+        value: sig.value,
+        source: sig.source,
+      });
+    }
+    if (signals.length > 0 && this.deps.onSignals) {
+      await this.deps.onSignals(signals);
+    }
+    return signals;
   }
 
   /** 拉取一次天气并在出现显著剧变时发出 weather.changed 边沿事件 */
@@ -804,6 +1442,7 @@ export class PerceptionHub {
         onGeoResolved: (geo) => this.persistGeo(geo),
         nowMs,
         fetchImpl: this.deps.fetchImpl,
+        fetchAqi: cfg.ambient.enabled,
       });
       if (!next) return [];
       const prev = this.snapshot.weather;
@@ -877,6 +1516,22 @@ export class PerceptionHub {
     const tz = this.deps.getConfig().timezone;
     const parts: string[] = [];
 
+    if (cfg.ambient.enabled) {
+      const dayStatus = resolveAmbientDayStatus(localDay(nowMs, tz), cfg.ambient.region);
+      if (dayStatus) {
+        parts.push(`今日：${dayStatus.label}`);
+      }
+      const amb = this.snapshot.ambient;
+      if (
+        amb?.clientTimezone &&
+        amb.clientTimezone !== tz &&
+        amb.timezoneChangedAt !== null &&
+        nowMs - amb.timezoneChangedAt <= TIMEZONE_NOTICE_STALE_MS
+      ) {
+        parts.push(`客户端时区：${amb.clientTimezone}`);
+      }
+    }
+
     if (
       cfg.place.enabled &&
       this.snapshot.place &&
@@ -891,22 +1546,48 @@ export class PerceptionHub {
       parts.push(`位置：${p.label}（${since}起）`);
     }
 
+    let renderedDeskActive = false;
     if (cfg.desk.enabled && this.snapshot.desk && nowMs - this.snapshot.desk.updatedAt <= DESK_STALE_MS) {
       const d = this.snapshot.desk;
       const suppressSelfActive =
-        opts.activeChatRecent && d.state === "active" && isPsyberSelfApp(d.appName);
+        opts.activeChatRecent && d.state === "active" && !d.inCall && isPsyberSelfApp(d.appName);
       if (!suppressSelfActive) {
-        if (d.state === "locked") {
+        if (d.inCall) {
+          renderedDeskActive = true;
+          parts.push("桌面：正在通话/会议中");
+        } else if (d.state === "locked") {
           parts.push("桌面：已锁屏");
         } else if (d.state === "idle") {
           parts.push(`桌面：空闲约 ${Math.max(1, Math.floor(d.idleSec / 60))} 分钟`);
         } else {
+          renderedDeskActive = true;
           const catLabel = DESK_CATEGORY_LABELS[d.dominantCategory] ?? d.dominantCategory;
           const streakStr =
             d.activeStreakMin >= 10
               ? `连续活跃约 ${formatDurationMinutes(d.activeStreakMin)}`
               : "活跃中";
           parts.push(`桌面：${streakStr}（${catLabel}）`);
+        }
+      }
+    }
+
+    if (
+      cfg.calendarBusy.enabled &&
+      this.snapshot.calendarBusy &&
+      nowMs - this.snapshot.calendarBusy.updatedAt <= CALENDAR_STALE_MS
+    ) {
+      const cb = this.snapshot.calendarBusy;
+      const activeWin = cb.windows.find((w) => w.startMs <= nowMs && nowMs < w.endMs);
+      if (activeWin) {
+        const endHhMm = localDateTime(activeWin.endMs, tz).slice(11);
+        parts.push(`日程：忙碌中（至 ${endHhMm}）`);
+      } else if (cb.lastBusyEndedAt !== null && nowMs - cb.lastBusyEndedAt <= CALENDAR_AFTERGLOW_MS) {
+        parts.push("日程：刚结束忙碌");
+      } else {
+        const nextWin = cb.windows.find((w) => w.startMs > nowMs && w.startMs - nowMs <= CALENDAR_UPCOMING_MS);
+        if (nextWin) {
+          const startHhMm = localDateTime(nextWin.startMs, tz).slice(11);
+          parts.push(`日程：${startHhMm} 起有安排`);
         }
       }
     }
@@ -920,6 +1601,48 @@ export class PerceptionHub {
       parts.push(`手机：${this.snapshot.phone.label}`);
     }
 
+    if (cfg.music.enabled && this.snapshot.music) {
+      const m = this.snapshot.music;
+      if (m.state === "playing" && nowMs - m.updatedAt <= MUSIC_PLAYING_STALE_MS) {
+        if (cfg.music.includeTrackInfo && m.title) {
+          parts.push(`听歌：${m.artist ? `《${m.title}》- ${m.artist}` : `《${m.title}》`}`);
+        } else {
+          parts.push("听歌：正在听音乐");
+        }
+      } else if (m.state === "stopped" && nowMs - m.changedAt <= MUSIC_STOPPED_AFTERGLOW_MS) {
+        parts.push("听歌：刚停下来");
+      }
+    }
+
+    if (cfg.routine.enabled && this.snapshot.routine) {
+      const r = this.snapshot.routine;
+      if (r.bedtimeReadyAt !== null && nowMs - r.bedtimeReadyAt <= ROUTINE_BEDTIME_STALE_MS) {
+        parts.push("节律：已插电准备休息");
+      } else if (r.wokeUpAt !== null && nowMs - r.wokeUpAt <= ROUTINE_WOKE_STALE_MS) {
+        const wokeHhMm = localDateTime(r.wokeUpAt, tz).slice(11);
+        parts.push(`节律：${wokeHhMm} 起床`);
+      }
+      if (r.sleepSummary && nowMs - r.sleepSummary.reportedAt <= ROUTINE_SLEEP_STALE_MS) {
+        parts.push(r.sleepSummary.label);
+      }
+      if (r.lowBatteryAt !== null && nowMs - r.lowBatteryAt <= ROUTINE_BATTERY_STALE_MS) {
+        parts.push(
+          r.lowBatteryPct !== null ? `电量：偏低（约 ${r.lowBatteryPct}%）` : "电量：偏低",
+        );
+      }
+    }
+
+    if (
+      cfg.presence.enabled &&
+      !renderedDeskActive &&
+      this.snapshot.presence &&
+      this.snapshot.presence.state === "active" &&
+      nowMs - this.snapshot.presence.updatedAt <= PRESENCE_STALE_MS
+    ) {
+      const pLabel = PLATFORM_LABELS[this.snapshot.presence.platform] ?? this.snapshot.presence.platform;
+      parts.push(`当前端：${pLabel}`);
+    }
+
     if (
       cfg.weather.enabled &&
       this.snapshot.weather &&
@@ -930,7 +1653,17 @@ export class PerceptionHub {
         w.lastChanges.length > 0
           ? `（刚${w.lastChanges.map((c) => WEATHER_CHANGE_LABELS[c]).join("、")}）`
           : "";
-      parts.push(`天气：${w.locationLabel} ${w.conditionLabel} ${w.temperatureC}°C${changeSuffix}`);
+      const extras: string[] = [];
+      if (cfg.ambient.enabled && typeof w.usAqi === "number" && w.usAqi >= 150) {
+        extras.push(`AQI ${w.usAqi}`);
+      }
+      if (cfg.ambient.enabled && w.sunset) {
+        extras.push(`日落 ${w.sunset}`);
+      }
+      const extraSuffix = extras.length > 0 ? ` [${extras.join(" · ")}]` : "";
+      parts.push(
+        `天气：${w.locationLabel} ${w.conditionLabel} ${w.temperatureC}°C${changeSuffix}${extraSuffix}`,
+      );
     }
 
     if (parts.length === 0) return null;
@@ -966,6 +1699,11 @@ export class PerceptionHub {
       place: 0,
       phone: 0,
       weather: 0,
+      music: 0,
+      routine: 0,
+      ambient: 0,
+      presence: 0,
+      calendar_busy: 0,
     };
     for (const r of countRows) {
       if (r.domain in counts) counts[r.domain] = r.n;
@@ -996,6 +1734,11 @@ export class PerceptionHub {
         place: cfg.enabled && cfg.place.enabled,
         phone: cfg.enabled && cfg.phone.enabled,
         weather: cfg.enabled && cfg.weather.enabled,
+        music: cfg.enabled && cfg.music.enabled,
+        routine: cfg.enabled && cfg.routine.enabled,
+        ambient: cfg.enabled && cfg.ambient.enabled,
+        presence: cfg.enabled && cfg.presence.enabled,
+        calendar_busy: cfg.enabled && cfg.calendarBusy.enabled,
       },
       snapshot: this.getSnapshot(),
       counts,
@@ -1008,9 +1751,19 @@ export class PerceptionHub {
   async clearLedger(scope: PerceptionLedgerScope): Promise<{ deletedCount: number }> {
     const domains: PerceptionDomain[] =
       scope === "all"
-        ? ["desk", "place", "phone", "weather"]
+        ? [
+            "desk",
+            "place",
+            "phone",
+            "weather",
+            "music",
+            "routine",
+            "ambient",
+            "presence",
+            "calendar_busy",
+          ]
         : scope === "mobile"
-          ? ["place", "phone"]
+          ? ["place", "phone", "routine"]
           : [scope];
 
     const placeholders = domains.map(() => "?").join(", ");
@@ -1019,7 +1772,11 @@ export class PerceptionHub {
       .run(...domains);
 
     for (const d of domains) {
-      this.snapshot[d] = null;
+      if (d === "calendar_busy") {
+        this.snapshot.calendarBusy = null;
+      } else {
+        this.snapshot[d] = null;
+      }
     }
     this.persistSnapshot();
 

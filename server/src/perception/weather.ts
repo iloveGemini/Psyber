@@ -41,6 +41,7 @@ export const WEATHER_CHANGE_LABELS: Record<WeatherChangeKind, string> = {
   wind: "大风",
   extreme: "极端气温",
   clear: "雨雪转晴",
+  aqi_bad: "空气质量明显转差",
 };
 
 /**
@@ -84,6 +85,15 @@ export function detectWeatherChanges(
     } else if (nextDelta >= tempSwingThresholdC && prevDelta < tempSwingThresholdC) {
       add("temp_rise");
     }
+
+    // 空气质量显著恶化边沿（如雾霾/沙尘暴），带迟滞防反复抖动
+    if (
+      typeof next.usAqi === "number" &&
+      next.usAqi >= 150 &&
+      (typeof prev.usAqi !== "number" || prev.usAqi < 130)
+    ) {
+      add("aqi_bad");
+    }
   }
 
   return changes;
@@ -117,12 +127,41 @@ export async function geocodeWeatherCity(
   };
 }
 
+function extractHhMm(isoLike: unknown): string | null {
+  if (typeof isoLike !== "string") return null;
+  const m = /T(\d{2}:\d{2})/.exec(isoLike);
+  return m ? m[1]! : null;
+}
+
+async function fetchOpenMeteoUsAqi(
+  lat: number,
+  lon: number,
+  fetchFn: typeof fetch,
+): Promise<number | null> {
+  try {
+    const aqiUrl =
+      `https://air-quality-api.open-meteo.com/v1/air-quality` +
+      `?latitude=${encodeURIComponent(String(lat))}` +
+      `&longitude=${encodeURIComponent(String(lon))}` +
+      `&current=us_aqi`;
+    const res = await fetchFn(aqiUrl, { signal: AbortSignal.timeout(5_000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { current?: { us_aqi?: number } };
+    const aqi = data.current?.us_aqi;
+    return typeof aqi === "number" && Number.isFinite(aqi) && aqi >= 0 ? Math.round(aqi) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchOpenMeteoWeather(opts: {
   cfg: PerceptionWeatherConfig;
   cachedGeo: ResolvedWeatherGeo | null;
   onGeoResolved?: (geo: ResolvedWeatherGeo) => void;
   nowMs: number;
   fetchImpl?: typeof fetch;
+  /** 是否顺带拉取空气质量 US AQI（默认 true，失败静默降级） */
+  fetchAqi?: boolean;
 }): Promise<WeatherSnapshot | null> {
   const fetchFn = opts.fetchImpl ?? fetch;
   let lat = opts.cfg.latitude;
@@ -151,9 +190,12 @@ export async function fetchOpenMeteoWeather(opts: {
     `?latitude=${encodeURIComponent(String(lat))}` +
     `&longitude=${encodeURIComponent(String(lon))}` +
     `&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,precipitation` +
-    `&hourly=temperature_2m&past_days=1&forecast_days=1&timezone=auto`;
+    `&hourly=temperature_2m&daily=sunrise,sunset&past_days=1&forecast_days=1&timezone=auto`;
 
-  const res = await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
+  const [res, usAqi] = await Promise.all([
+    fetchFn(url, { signal: AbortSignal.timeout(8_000) }),
+    opts.fetchAqi === false ? Promise.resolve(null) : fetchOpenMeteoUsAqi(lat, lon, fetchFn),
+  ]);
   if (!res.ok) return null;
   const data = (await res.json()) as {
     current?: {
@@ -167,6 +209,11 @@ export async function fetchOpenMeteoWeather(opts: {
     hourly?: {
       time?: string[];
       temperature_2m?: number[];
+    };
+    daily?: {
+      time?: string[];
+      sunrise?: string[];
+      sunset?: string[];
     };
   };
   const cur = data.current;
@@ -187,6 +234,21 @@ export async function fetchOpenMeteoWeather(opts: {
     }
   }
 
+  // 当日日出/日落（past_days=1 时 daily 通常包含昨天与今天，优先匹配 cur.time 日期前缀）
+  let sunrise: string | null = null;
+  let sunset: string | null = null;
+  if (Array.isArray(data.daily?.sunrise) || Array.isArray(data.daily?.sunset)) {
+    const curDayPrefix = cur.time?.slice(0, 10) ?? "";
+    const dTimes = data.daily?.time;
+    const dayIdx =
+      curDayPrefix && Array.isArray(dTimes)
+        ? dTimes.findIndex((t) => typeof t === "string" && t.startsWith(curDayPrefix))
+        : -1;
+    const pickIdx = dayIdx >= 0 ? dayIdx : Math.max(0, (data.daily?.sunset?.length ?? 1) - 1);
+    sunrise = extractHhMm(data.daily?.sunrise?.[pickIdx]);
+    sunset = extractHhMm(data.daily?.sunset?.[pickIdx]);
+  }
+
   return {
     locationLabel: label,
     temperatureC: Math.round(cur.temperature_2m * 10) / 10,
@@ -201,6 +263,9 @@ export async function fetchOpenMeteoWeather(opts: {
     precipitationMm:
       typeof cur.precipitation === "number" ? Math.round(cur.precipitation * 10) / 10 : 0,
     tempDelta24hC,
+    ...(usAqi !== null ? { usAqi } : {}),
+    ...(sunrise ? { sunrise } : {}),
+    ...(sunset ? { sunset } : {}),
     lastChanges: [],
     updatedAt: opts.nowMs,
   };

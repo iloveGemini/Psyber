@@ -102,10 +102,15 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
 
   const enabledPerception: string[] = [];
   if (p.enabled) {
-    if (p.desk.enabled) enabledPerception.push("desk（桌面忙闲/锁屏）");
+    if (p.desk.enabled) enabledPerception.push("desk（桌面忙闲/锁屏/通话）");
     if (p.place.enabled) enabledPerception.push("place（语义地点）");
     if (p.phone.enabled) enabledPerception.push("phone（手机专注态）");
     if (p.weather.enabled) enabledPerception.push("weather（天气剧变）");
+    if (p.music.enabled) enabledPerception.push("music（音乐两态）");
+    if (p.routine.enabled) enabledPerception.push("routine（起床/睡前/低电节律）");
+    if (p.ambient.enabled) enabledPerception.push("ambient（时区/节假日/AQI）");
+    if (p.presence.enabled) enabledPerception.push("presence（多端在场感）");
+    if (p.calendarBusy.enabled) enabledPerception.push("calendar_busy（脱敏日程忙闲）");
   }
   out.push(
     `当前已开启感知源：${

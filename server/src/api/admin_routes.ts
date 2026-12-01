@@ -287,6 +287,9 @@ function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | nul
     if (patch.desk.enabled !== undefined && typeof patch.desk.enabled !== "boolean") {
       return "perception.desk.enabled 须为布尔值";
     }
+    if (patch.desk.localFallback !== undefined && typeof patch.desk.localFallback !== "boolean") {
+      return "perception.desk.localFallback 须为布尔值";
+    }
     if (
       patch.desk.pollIntervalSec !== undefined &&
       !isNumInRange(patch.desk.pollIntervalSec, 15, 600)
@@ -357,6 +360,72 @@ function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | nul
       !isNumInRange(patch.weather.tempSwingThresholdC, 3, 15)
     ) {
       return "perception.weather.tempSwingThresholdC 须在 3..15 ℃之间";
+    }
+  }
+  if (patch.music !== undefined) {
+    if (!patch.music || typeof patch.music !== "object" || Array.isArray(patch.music)) {
+      return "perception.music 必须为对象";
+    }
+    if (patch.music.enabled !== undefined && typeof patch.music.enabled !== "boolean") {
+      return "perception.music.enabled 须为布尔值";
+    }
+    if (
+      patch.music.includeTrackInfo !== undefined &&
+      typeof patch.music.includeTrackInfo !== "boolean"
+    ) {
+      return "perception.music.includeTrackInfo 须为布尔值";
+    }
+  }
+  if (patch.routine !== undefined) {
+    if (!patch.routine || typeof patch.routine !== "object" || Array.isArray(patch.routine)) {
+      return "perception.routine 必须为对象";
+    }
+    if (patch.routine.enabled !== undefined && typeof patch.routine.enabled !== "boolean") {
+      return "perception.routine.enabled 须为布尔值";
+    }
+  }
+  if (patch.ambient !== undefined) {
+    if (!patch.ambient || typeof patch.ambient !== "object" || Array.isArray(patch.ambient)) {
+      return "perception.ambient 必须为对象";
+    }
+    if (patch.ambient.enabled !== undefined && typeof patch.ambient.enabled !== "boolean") {
+      return "perception.ambient.enabled 须为布尔值";
+    }
+    if (
+      patch.ambient.region !== undefined &&
+      patch.ambient.region !== "CN" &&
+      patch.ambient.region !== "NONE"
+    ) {
+      return "perception.ambient.region 仅支持 CN 或 NONE";
+    }
+    if (
+      patch.ambient.autoSyncTimezone !== undefined &&
+      typeof patch.ambient.autoSyncTimezone !== "boolean"
+    ) {
+      return "perception.ambient.autoSyncTimezone 须为布尔值";
+    }
+  }
+  if (patch.presence !== undefined) {
+    if (!patch.presence || typeof patch.presence !== "object" || Array.isArray(patch.presence)) {
+      return "perception.presence 必须为对象";
+    }
+    if (patch.presence.enabled !== undefined && typeof patch.presence.enabled !== "boolean") {
+      return "perception.presence.enabled 须为布尔值";
+    }
+  }
+  if (patch.calendarBusy !== undefined) {
+    if (
+      !patch.calendarBusy ||
+      typeof patch.calendarBusy !== "object" ||
+      Array.isArray(patch.calendarBusy)
+    ) {
+      return "perception.calendarBusy 必须为对象";
+    }
+    if (
+      patch.calendarBusy.enabled !== undefined &&
+      typeof patch.calendarBusy.enabled !== "boolean"
+    ) {
+      return "perception.calendarBusy.enabled 须为布尔值";
     }
   }
   return null;
@@ -1964,6 +2033,11 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       "place",
       "phone",
       "weather",
+      "music",
+      "routine",
+      "ambient",
+      "presence",
+      "calendar_busy",
       "mobile",
       "all",
     ]);
@@ -1972,7 +2046,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         {
           error: {
             code: "INVALID_SCOPE",
-            message: `不支持的擦除域「${rawScope}」，可选：desk / place / phone / weather / mobile / all`,
+            message: `不支持的擦除域「${rawScope}」，可选：desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / mobile / all`,
           },
         },
         400,

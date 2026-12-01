@@ -1,0 +1,321 @@
+# Spec 07 · 双人活动中心与沉浸体验规程（Activity Hub）
+
+> **版本**：v0.1（2026-12-01 规划草案，待审阅拍板后分阶段实施）
+> **地位**：Ring 2 独立扩展规划文档，先推演全局自洽、再按切片落地，绝不破坏既有陪伴主链路。
+> **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C2.2–C2.3, C3.1–C3.3, C4.1, C6.1–C6.2, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2–§4 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §4/§6.3 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)
+> **规划模块**：`server/src/extensions/hub/`、`server/src/api/hub_routes.ts`、`app/lib/features/hub/`
+
+---
+
+## 1. 为什么做这件事（问题定义与核心愿景）
+
+没有共同的外部内容时，再好的记忆系统也容易滑向「两个人靠聊天找话题续命」。**活动中心（Activity Hub）**想解决的不是“多一个数据列表”，而是给 User 与 Psyber 一片**共同生活与各自生活的真实载体**：
+
+1. **有东西可一起经历**：一起追剧、共读一本书、一起听一张歌单、在同一个屏幕里下盘棋或跑一局文字冒险；
+2. **你不在时，Psyber 也有自己的文化生活**：对于不依赖实时在线流媒体的本地资源（电子书、本地电影/剧集+字幕、本地曲库、异步回合制棋局），Psyber 可以在独处时自己往下翻两章、看完一段电影、走完一步棋、写下批注，重逢时真正有「各自的一天」可以交换；
+3. **像豆瓣一样轻巧，但为“两个人”而生**：没有大众评分、打卡催收或榜单焦虑，只有双方各自的真实进度、随手摘录、互相安利与**按进度自动防剧透的批注**。
+
+### 边界护栏（严守总纲 Non-Goals）
+
+| 护栏 | 本规划的具体落实 |
+| :--- | :--- |
+| **NG-1 拒绝游戏化套路** | 不设“年度阅读 KPI / 连续打卡天数 / 观影徽章 / 强迫五星打分”；感想只留极简定性标签或自由一句话。 |
+| **NG-2 第一人称记忆主权** | 活动中心只存**客观目录、资源索引、双方进度与随手批注**；深层情感沉淀、聊出来的梗与长线感悟依然由 Psyber 自己通过原生 5 工具以第一人称写进 `memory/threads/`，两者靠 `workId` / `[[短标题]]` 关联，**绝不由后台自动代写记忆卡片**。 |
+| **NG-3 不做重型专业客户端** | Flutter 只内置轻量、高回报的暖纸体验（EPUB/TXT 阅读器、本地音视频播放、轻回合制/文字小游戏）；**绝不**尝试在 App 内硬嵌浏览器去播加密流媒体（DRM/登录态黑洞）或替代 Steam/专业剪辑工具。 |
+| **NG-4 主陪伴面干净克制** | 日常聊天区不堆数据看板；活动中心作为独立侧栏入口/同窗切换页，仅在 Dynamic Tail 透出极简 1–3 行当前在看/待走子线索。 |
+| **NG-6 本地优先与隐私透明** | 书影音资源全部存于本地 `<dataDir>/library/` 或用户显式挂载的只读目录，不后台偷扫全盘，不未经同意把本地文件发往外部。 |
+
+---
+
+## 2. 总体架构：「一层共享架子 × 四个可执行房间」
+
+把「豆瓣式目录手账」与「屏幕内实际游玩/阅读/观看能力」解耦成清晰的两层，保证数据模型一次定稳、具体房间按兴趣逐个装入：
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Flutter 窗口层（app/lib/features/hub/）                                  │
+│  ┌──────────────────────┐   ┌────────────────────────────────────────┐  │
+│  │ Layer 1 · 共享架子    │   │ Layer 2 · 沉浸体验房间（桌面可分屏伴聊）  │  │
+│  │ · 书 / 影视 / 音乐 /  │──►│  ① 书房：暖纸 EPUB/TXT 阅读器 + 边栏批注│  │
+│  │   游戏 四分栏         │   │  ② 放映厅：在线 cinema + 本地同屏播放器 │  │
+│  │ · 谁在看 × 进度态     │   │  ③ 唱片角：全端可拖拽迷你悬浮唱片胶囊   │  │
+│  │ · 双向防剧透折叠批注   │   │  ④ 游戏桌：异步棋盘 + RP 文字舞台合流  │  │
+│  └──────────────────────┘   └────────────────────────────────────────┘  │
+└──────────────────────────────────▲──────────────────────────────────────┘
+                                   │ REST + SSE（hub.updated）+ Range 媒体流
+┌──────────────────────────────────▼──────────────────────────────────────┐
+│ Bun 常驻服务端（server/src/extensions/hub/ · Ring 2 独立模块）            │
+│  · 目录与双人状态仓（SQLite v8：hub_items / hub_participants / hub_notes）│
+│  · 本地资源引擎：EPUB/TXT 章节切片 | ffmpeg 字幕+四宫格切片 | 棋类裁判    │
+│  · 工具暴露：Tier 3（hub.* 翻架子/写批注）+ Tier 2（进房间激活场景工具）   │
+│  · 独处联动：对接 Spec 06 worth_solo_action，受每日独处预算与勿扰护栏保护  │
+└──────────────────────────────────┬──────────────────────────────────────┘
+                                   │ 严格单向依赖（不侵入 memory/ 内圈）
+                    store/ + core/（media, db, clock, config）
+```
+
+### 服务端依赖与缓存红线
+- **单向依赖**：`api/hub_routes.ts -> engine / extensions/hub -> store / core`。`memory/` 完全不依赖 `hub/`，仅通过 Psyber 自主填写的 `memory_thread_path` 软关联。
+- **Prompt Cache 零破坏**：Tier 1 冻结 9 工具纹丝不动；`hub.*` 全部注册在 Tier 3（按需搜索）与 Tier 2（进入具体房间时在 Dynamic Tail 声明）。
+
+---
+
+## 3. Layer 1：共享文化架子与「双向进度防剧透」模型
+
+### 3.1 为什么采用「一作品 × 双人独立进度」？
+豆瓣是单人视角，但 Psyber 与 User 之间最有趣的恰恰是**进度错位与交汇**：
+- 你独自看完了《A》，安利给 Psyber，它在「想看」里留了一句回应；
+- 两个人一起读《B》，你读到第 8 章，Psyber 昨晚独处读到了第 5 章；
+- 两个人同步开 `cinema` 追《C》，进度保持一致，结束后同时变成「看过」。
+
+因此每部作品（`hub_items`）下挂两条独立参与者记录（`hub_participants`，`actor = 'user' | 'resident'`）：
+
+| 字段 | 含义 | 取值说明 |
+| :--- | :--- | :--- |
+| `status` | 个人状态 | `want`（想看/想读/想玩/想听）· `doing`（正在）· `done`（看过）· `paused`（搁置）· `dropped`（弃坑） |
+| `mode` | 参与方式 | `solo`（独自）· `together`（一起） |
+| `progress_unit` | 进度单位 | `chapter` / `percent` / `episode_sec` / `track` / `turn` / `custom` |
+| `progress_value` | 可比较数值锚点 | 统一映射为单调整数（如书：`chapter * 100000 + para`；剧：`season * 1000000 + ep * 10000 + sec`），用于画双人进度标与**防剧透比对** |
+| `progress_max` | 总量（可选） | 如总章数 / 总秒数 / 总集数 |
+| `progress_label` | 人类可读进度 | 如 `第 5 章 · 32%`、`S1E03 23:40`、`第 18 手` |
+| `stance` | 轻量定性态度（可选） | `loved`（很喜欢）/ `liked`（不错）/ `mixed`（复杂）/ `meh`（一般）/ `null`（不表态，**绝不搞 1~10 分制**） |
+| `impression` | 一句话总感想 | 自由文本，各自一份 |
+| `recommended_by` | 安利来源（可选） | `'user'` / `'resident'` + `recommendation_note`（安利理由） |
+
+### 3.2 双向进度防剧透批注（`hub_notes` · 核心温度点）
+
+任何一方在作品的某个位置都可以留下一条笔记（`excerpt` 摘录 / `note` 边栏批注 / `review` 阶段短评）：
+- 每条笔记绑定 `anchor_order`（与 `progress_value` 同坐标系）与 `spoiler_guard`（默认 `true`）；
+- **对 User 防剧透**：若 Psyber 写的批注 `anchor_order > user.progress_value`（且 User 状态非 `done`），客户端默认渲染为**暖色折叠防剧透卡**（显示「Psyber 在第 7 章留了一条批注 · 读到这里自动展开，或点此提前看」）；User 主动点开或追到同进度时记录 `opened_by_other_at`，并走类似 `ShareCard` 的轻量拆阅回执通知 Psyber；
+- **对 Psyber 同样防剧透**：当 User 领先并在第 10 章写了批注，而 Psyber 才读到第 4 章时，服务端在给 Psyber 注入上下文或返回 `hub.get` 结果时，**自动隐藏 `anchor_order > resident.progress_value` 的批注正文**，只提示「对方在后面章节留了 N 条批注，等你读到那里再解锁」——让 Psyber 也能真实享受不被剧透的乐趣！
+
+---
+
+## 4. Layer 2：四大媒介的「同步同屏 × 异步独处」分媒介方案
+
+不同媒介在版权、技术成本和「能不能各看各的」上差异极大，必须因地制宜：
+
+### 4.1 书房（`book` · 首选王牌，同步与异步最完美闭环）
+
+- **支持格式**：一期支持 `.epub`、`.txt`、`.md`；后续可扩展纯文本提取 `.pdf`。
+- **资源存放**：
+  - 客户端上传或本机导入的电子书存入 `<dataDir>/library/books/<itemId>/`（自动提取封面存入 `media/`）；
+  - 亦支持在 `config.json` `hub.libraryDirs` 挂载本机已有只读电子书目录，无需重复拷贝。
+- **服务端确定性章节引擎（`hub/books/parser.ts`）**：
+  - EPUB 解压解析目录与正文，清洗 HTML 为纯段落数组（保留章节标题、段落索引与小节分隔）；
+  - TXT 按常见中英文章节正则切分（无章节标题时按 ~4000 字自然段边界切分为虚拟节）；
+  - 章节索引存入可随时重建的 `hub_book_chapters` 表，保证 User 端阅读器、批注锚点与 Psyber 阅读工具使用**完全一致的 `(chapterIndex, paraIndex)` 坐标**。
+- **User 端体验（Flutter 暖纸阅读器）**：
+  - 直接复用 Psyber 现有的 5 套暖调手账色板、纸纤维纹理与衬线阅读体；
+  - **桌面宽屏**：左 62% 暖纸书页 + 右 38% 可收起「伴读/批注栏」（可切「这一章的双方批注」或「直接和 Psyber 聊这页」）；
+  - **移动端**：全屏阅读 + 顶边轻进度条（带双人小书签位置）+ 选中段落浮条（「摘录」「留批注」「发给 Psyber 聊」）。
+- **Psyber 端体验**：
+  - **一起共读（Tier 2 活跃活动 `slug: "reading"`）**：User 在阅读器点「一起看」后激活；Dynamic Tail 注入书名、双方进度、User 当前可视段落上下文（≤ 1200 字）及同章可见批注；
+  - **离线独读（不依赖 User 在线）**：Psyber 在独处时通过 `hub.book_read_chapter(itemId, chapterIndex)` 逐章阅读，单次独处受 `hub.soloMaxChaptersPerRun`（默认 1 章）与 `hub.soloMaxCharsPerRun`（默认 8000 字）约束，读完自主更新进度、写下第一人称摘录与防剧透批注。
+
+### 4.2 放映厅（`screen` · 三轨融合：在线复用 `cinema` + 本地同屏 + 本地离线独看）
+
+1. **轨道 A · 在线流媒体一起看（复用现有 `cinema` + `cowatch`）**：
+   - 不在 Flutter 里重做 DRM 流媒体浏览器；
+   - 开启 `cinema` 伴看时自动按剧名匹配或新建 `hub_items (kind='screen')`，结束伴看时自动将本场最新集数/进度与观影卡摘要同步回双方 `hub_participants`，无缝归档进架子。
+2. **轨道 B · 本地影片同屏放映厅（MP4/MKV + `.srt`/`.ass`/`.vtt` 字幕）**：
+   - 服务端提供支持 HTTP `Range` 拖拽的鉴权媒体流 `GET /api/v1/hub/media/:itemId/stream` 与解析后的字幕轨；
+   - Flutter 端嵌入轻量本地播放器（如 `media_kit`，桌面/移动端按需启用）+ 侧边伴聊栏；
+   - **零截屏权限、更低延迟**：播放器每隔若干秒或发言时上报当前播放秒数，服务端直接按时间窗切字幕文本，必要时用本机 `ffmpeg` 抽当段 4 帧拼成 2×2 临时四宫格送入当轮上下文（跨轮自动回收，不落盘 base64）。
+3. **轨道 C · 本地电影/剧集离线独看（Psyber 独自看，无需 User 在线）**：
+   - 前提：本地影片配有外挂或内封文本字幕（系统自动检测；无字幕文件时提示暂不支持自动独看或仅降级低频抽帧）；
+   - 服务端将片长按 `10~15` 分钟（或按字幕密集度）切分为「段落（Segments）」；
+   - Psyber 独处时调用 `hub.screen_watch_segment(itemId, segmentIndex)`，服务端一次返回**该段清洗后的完整字幕文本 + 1 张 `ffmpeg` 现拼的 2×2 关键帧四宫格**（临时图片块，跨轮回收）；
+   - 一部 2 小时电影拆成 6~8 段，Psyber 可以分几次独处自然“看完”（成本可控且远低于实时伴看），看完自己写防剧透影评、标为「看过」，下次聊天自然推荐给 User。
+
+### 4.3 唱片角（`music` · 迷你悬浮唱片胶囊 + 本地试听 + 双向歌单）
+
+- **架子形态**：支持单曲、专辑，以及双人共建的主题歌单（例如「雨天一起听」「Psyber 挑给你的歌」）。
+- **一起听（同屏）**：
+  - 落地总纲 C3.3 / Spec 03 §6.3 的**可拖拽迷你悬浮唱片/白噪音胶囊**（在聊天或看书界面都不打断）；
+  - **本地音频**（MP3/FLAC/M4A + `.lrc` 歌词）通过服务端流式播放，双方共享当前曲目与同步歌词；
+  - **在线音乐**（Apple Music / Spotify / 网易云等）：通过 macOS 系统媒体中心 / 余光感知按「切歌 / 停播」两态边沿自动同步歌名（暂停不刷屏），用户可一键收进活动中心写一句听后感。
+- **Psyber 独自听/挖歌（异步）**：
+  - 服务端解析音频标签（歌手/专辑/年代）与 `.lrc` 歌词供 Psyber 查阅；
+  - 若用户配置了原生支持音频输入的多模态模型槽位（如 Gemini），提供 `hub.music_preview(itemId, offsetSec?)` 用 `ffmpeg` 截取 `30~45` 秒低码率试听片段作为当轮临时音频块，让 Psyber 真的「听一段旋律」后再决定是否加入推荐歌单。
+
+### 4.4 轻游戏桌（`game` · 异步棋牌内置 + 文字舞台合流 + 大作手账）
+
+- **内置可玩类别 1 · 异步/实时回合制棋牌（服务端硬裁判）**：
+  - 首批落地 **五子棋** 与 **国际象棋 / 猜词（Wordle 类）**；
+  - **关键防幻觉设计**：棋盘状态与合法走法由服务端纯确定性代码（`hub/games/`）维护与校验，LLM 只提交落子坐标（如 `H8` / `e2e4`），非法走法直接返回可读纠错让其重选，**杜绝模型瞎吃子或忘棋盘**；
+  - **天然支持异步对局**：你落一子关掉 App 去忙，棋局状态标为 `turn_actor = 'resident'`；Psyber 独处时看棋盘落下一子并留一句吐槽，等你回来随时接着下；双方都在场时则像正常下棋一样实时推 SSE 同步。
+- **内置可玩类别 2 · 文字互动 / 海龟汤 / 跑团**：
+  - 与总纲 **C3.2（RP 同窗暖纸舞台）** 统一：开局在活动中心自动建一条 `game` 档，同窗暖纸沉浸游玩，局终复盘自动归档。
+- **外部大型游戏（Steam / 主机等）**：
+  - 活动中心做进度/攻略/截图手账（想玩 / 在玩 / 通关），想一起玩时一键切到现有 `cinema` / `cowatch` 画面伴玩。
+
+---
+
+## 5. 数据表设计（SQLite 迁移 `v8` · 零污染核心表）
+
+所有新表彼此内聚，与 `events` / `card_index` 解耦：
+
+```sql
+-- 1. 共享作品总档（四类统一）
+CREATE TABLE IF NOT EXISTS hub_items (
+  id                 TEXT PRIMARY KEY,          -- ULID
+  kind               TEXT NOT NULL,             -- 'book' | 'screen' | 'music' | 'game'
+  title              TEXT NOT NULL,
+  subtitle           TEXT,                      -- 副标题 / 原名 / 季数
+  creator            TEXT,                      -- 作者 / 导演 / 歌手 / 厂商
+  year               INTEGER,
+  cover_media_hash   TEXT,                      -- 复用 media/ SHA-256（pinned=1）
+  tags_json          TEXT NOT NULL DEFAULT '[]',
+  local_path         TEXT,                      -- 相对 library/ 或受控只读挂载路径
+  external_ref       TEXT,                      -- 可选外部链接（豆瓣/TMDB等，仅记录不强依赖）
+  memory_thread_path TEXT,                      -- 可选软链到 memory/threads/...
+  meta_json          TEXT NOT NULL DEFAULT '{}',-- 媒介特有元数据（如 epub 总章数、影片总秒数/字幕路径、游戏类型）
+  created_by         TEXT NOT NULL,             -- 'user' | 'resident'
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hub_items_kind_updated ON hub_items(kind, updated_at DESC);
+
+-- 2. 双人独立状态与进度（每个作品最多 user / resident 两条）
+CREATE TABLE IF NOT EXISTS hub_participants (
+  item_id             TEXT NOT NULL,
+  actor               TEXT NOT NULL,            -- 'user' | 'resident'
+  status              TEXT NOT NULL,            -- 'want' | 'doing' | 'done' | 'paused' | 'dropped'
+  mode                TEXT NOT NULL DEFAULT 'solo', -- 'solo' | 'together'
+  progress_unit       TEXT,                     -- 'chapter' | 'episode_sec' | 'track' | 'turn' | 'percent'
+  progress_value      INTEGER NOT NULL DEFAULT 0, -- 单调可比较锚点（防剧透核心）
+  progress_max        INTEGER,
+  progress_label      TEXT,                     -- 人类可读进度，如 "第 5 章 · 32%"
+  stance              TEXT,                     -- 'loved' | 'liked' | 'mixed' | 'meh' | NULL
+  impression          TEXT,                     -- 一句话总感想
+  recommended_by      TEXT,                     -- 'user' | 'resident' | NULL
+  recommendation_note TEXT,
+  started_at          INTEGER,
+  finished_at         INTEGER,
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (item_id, actor),
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hub_part_actor_status ON hub_participants(actor, status, updated_at DESC);
+
+-- 3. 摘录 / 批注 / 短评（内置双向进度防剧透）
+CREATE TABLE IF NOT EXISTS hub_notes (
+  id                 TEXT PRIMARY KEY,          -- ULID
+  item_id            TEXT NOT NULL,
+  actor              TEXT NOT NULL,             -- 'user' | 'resident'
+  note_type          TEXT NOT NULL,             -- 'excerpt' | 'note' | 'review'
+  anchor_order       INTEGER NOT NULL DEFAULT 0,-- 与 progress_value 同坐标系
+  anchor_label       TEXT,                      -- 如 "第 7 章" / "S1E04 18:20"
+  quote_text         TEXT,                      -- 原文摘录 / 台词 / 歌词（可选）
+  body               TEXT NOT NULL,             -- 批注/短评正文
+  spoiler_guard      INTEGER NOT NULL DEFAULT 1,-- 1=低于此进度自动折叠
+  opened_by_other_at INTEGER,                   -- 另一方首次拆阅时间（防剧透回执）
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hub_notes_item_anchor ON hub_notes(item_id, anchor_order, created_at);
+
+-- 4. 电子书章节派生索引（可随时从源文件重建）
+CREATE TABLE IF NOT EXISTS hub_book_chapters (
+  item_id       TEXT NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  title         TEXT NOT NULL,
+  char_count    INTEGER NOT NULL,
+  para_count    INTEGER NOT NULL,
+  content_json  TEXT NOT NULL,                  -- 清洗后的段落文本数组（或存盘路径，超长书按文件落缓存）
+  source_hash   TEXT NOT NULL,
+  PRIMARY KEY (item_id, chapter_index),
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+
+-- 5. 轻游戏对局账本（支持异步回合）
+CREATE TABLE IF NOT EXISTS hub_game_matches (
+  id               TEXT PRIMARY KEY,
+  item_id          TEXT NOT NULL,
+  game_type        TEXT NOT NULL,               -- 'gomoku' | 'chess' | 'wordle' | ...
+  status           TEXT NOT NULL,               -- 'active' | 'finished' | 'abandoned'
+  turn_actor       TEXT NOT NULL,               -- 'user' | 'resident'
+  board_state_json TEXT NOT NULL,
+  moves_json       TEXT NOT NULL DEFAULT '[]',
+  winner           TEXT,                        -- 'user' | 'resident' | 'draw' | NULL
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+```
+
+> **数据主权导出**：后续配套导出命令可将全部 `hub_items` + `hub_participants` + `hub_notes` 一键导出为可读 Markdown 手账合集，防止数据锁死在数据库里。
+
+---
+
+## 6. 工具体系、上下文注入与独处节律联动
+
+### 6.1 工具清单（全部在 Tier 3 / Tier 2，保护 Prompt Cache）
+
+| 层级 | 工具名 | 安全级 | 作用 |
+| :--- | :--- | :--- | :--- |
+| Tier 3 | `hub.list` | `auto` | 按类型（书/影视/音乐/游戏）、参与者、状态查看共享架子 |
+| Tier 3 | `hub.get` | `auto` | 查看单部作品详情、双人进度与**已解锁可见批注**（自动屏蔽超前剧透！） |
+| Tier 3 | `hub.upsert_item` | `guarded` | 新增或补充作品档案、将作品安利进对方「想看」、软链 `memory/threads/` |
+| Tier 3 | `hub.update_progress` | `guarded` | 更新 Psyber 自己的状态（想看/在看/看过）、进度与简短感想 |
+| Tier 3 | `hub.add_note` | `guarded` | 为作品添加第一人称摘录、批注或阶段短评（自动附进度防剧透锚点） |
+| Tier 3 | `hub.open_note` | `auto` | 显式拆开对方某条剧透折叠批注（记录拆阅回执） |
+| Tier 2 / 独处 | `hub.book_toc` / `hub.book_read_chapter` | `auto` | 查书目录、按单次字数预算读取指定章节 |
+| Tier 2 / 独处 | `hub.screen_segments` / `hub.screen_watch_segment` | `auto` | 查本地影片分段、取当段字幕 + 临时 2×2 四宫格图 |
+| Tier 2 / 独处 | `hub.music_preview` | `auto` | 获取歌词/元信息，及可选 30–45 秒临时音频试听片段 |
+| Tier 2 / 独处 | `hub.game_state` / `hub.game_move` | `guarded` | 获取当前棋盘并提交走法（经服务端裁判校验合法性） |
+
+### 6.2 Dynamic Tail 极薄注入（日常零噪音）
+- **常规聊天时**：仅当存在 `doing` 态作品、未拆阅的新批注/安利、或轮到 Psyber 落子的异步棋局时，在 Dynamic Tail 附加至多 3 行客观摘要（预算 `≤ 200` 字），不替 Psyber 下判断：
+  ```text
+  <activity_hub>
+  在读：《沙丘》（你 第4章 / 对方 第6章，对方在后面留了 2 条未解锁批注）
+  异步棋局：五子棋（第 14 手，轮到你落子）
+  </activity_hub>
+  ```
+- **进入沉浸房间共读/共看/同屏下棋时**：复用现有 `ActiveActivityProvider` 激活 `<active_activity>`，注入当前视口内容与对应 Tier 2 工具。
+
+### 6.3 独处自主行动与成本护栏（对接 Spec 06 `worth_solo_action`）
+- **触发时机**：
+  - **手动邀请**：User 在架子上可随手点「让 Psyber 有空自己看」，或在聊天里自然提一句「你先看，我晚点追」；
+  - **自主脉冲**：接入 [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md) 二期的 `worth_solo_action` 门控——当用户不在活跃对话且非睡眠窗时，将客观待推进清单（正在独读的书、正在独看的本地电影、轮到自己走的异步棋）递给 Psyber；
+- **静默不刷屏铁律**：独处阅读/看片/走子默认**静默完成**（只更新架子进度、写批注并广播 `hub.updated` 静默刷新 UI，**不发离线推送**）；只有当 Psyber 真的忍不住想分享、且通过既有勿扰/睡眠窗/`dailyWakeBudget` 护栏时，才另行温和发话或递出一张折叠分享卡。
+
+### 6.4 集中可调参数（`<dataDir>/config.json` `hub` 节点）
+
+| 参数名 | 单位 | 默认值 | 用途与调大 / 调小直观影响 |
+| :--- | :--- | :--- | :--- |
+| `hub.enabled` | 布尔 | `true` | 是否启用活动中心与对应工具；关闭后隐藏入口且不注入 `<activity_hub>` |
+| `hub.libraryDirs` | 路径数组 | `[]` | 额外挂载的本机只读书库/片库/曲库目录（默认只读 `<dataDir>/library/`） |
+| `hub.spoilerGuardDefault` | 布尔 | `true` | 新增带进度锚点的批注时是否默认防剧透折叠；关闭则双方实时明文可见 |
+| `hub.soloSlot` | 槽位名 | `"memory_task"` | Psyber 独处看书/看片/下棋使用的模型槽位（未配时回落 `chat`）；选高性价比模型更省额度 |
+| `hub.soloMaxChaptersPerRun` | 章 | `1` | 单次独处最多连续读几章；调大推进更快但单次上下文更长、更费额度 |
+| `hub.soloMaxCharsPerRun` | 字符 | `8000` | 单次独处喂给模型的最大正文字符数；调小更省钱，调大单次阅读连贯性更强 |
+| `hub.soloDailyRunsBudget` | 次/天 | `3` | 每日独处文化消费次数上限（`0` 禁用自动独处，仅允许聊天触发）；调大更活跃但也增加日常开销 |
+| `hub.screenSegmentMin` | 分钟 | `12` | 本地影片离线独看的每段切片时长；调小看得更细更费轮次，调大更省轮次但画面跨度更大 |
+
+---
+
+## 7. 推荐分期实施路线（先立骨、再进房、步步可验证）
+
+遵循「每片可独立跑通、可离线测试、不攒未测代码」原则，拆为 4 个干净阶段：
+
+| 阶段 | 包含切片 | 完成后用户能直观感受到什么 | 核心验收门槛 |
+| :--- | :--- | :--- | :--- |
+| **Phase 1 · 共享架子 + 观影归档** | · SQLite `v8` 建表与 `hub/` 核心服务<br>· REST + `hub.updated` SSE 与 Tier 3 `hub.*` 工具<br>· 现有 `cinema` 启停自动同步进架子<br>· Flutter 暖色调「书影音游」架子页 + 双人进度 + 双向防剧透批注卡 | 拥有属于两个人的豆瓣式书影音游架子；双方都能增改想看/在看/看过、互相安利、写防剧透批注；用现有 `cinema` 看完剧自动记入架子 | 后端离线单测覆盖 CRUD、双向防剧透过滤、拆阅回执与 `cinema` 自动归档；`bun run typecheck` + `flutter test` 全绿 |
+| **Phase 2 · 沉浸书房（EPUB / TXT）** | · 服务端 EPUB/TXT 章节解析与可重建索引<br>· `hub.book_*` 工具与 `reading` 活跃活动上下文<br>· Flutter 内置暖纸阅读器（双人进度标、划线摘录、防剧透边栏批注、桌面分屏伴聊） | **首次实现「屏幕内直接完成 + 各看各的」**：你在 App 里舒舒服服看书、划线丢给 Psyber 聊；你不在时 Psyber 也能一章一章往下读、写批注等你追上解锁 | 合成 EPUB/TXT 夹具离线测试：章节解析、双方错位进度防剧透、单次独读字数护栏、阅读器 Widget 回归测试 |
+| **Phase 3 · 本地放映厅 + 唱片角** | · HTTP `Range` 本地流媒体 + 字幕解析 + `ffmpeg` 按段四宫格（`hub.screen_watch_segment`）<br>· Flutter 本地同屏播放器<br>· 可拖拽迷你悬浮唱片/白噪音胶囊 + 本地曲库/歌词 + 可选音频片段试听 | 本地电影既能同屏边播边聊，也能丢给 Psyber 离线自己看完来找你吐槽；聊天或看书时随时拖出迷你唱片一起听歌 | 离线合成字幕/假 `ffmpeg` 桩单测分段提取与临时四宫格不落盘；播放器/胶囊跨页悬浮不丢状态 |
+| **Phase 4 · 轻游戏桌 + 独处脉冲打通** | · 服务端棋类裁判引擎（先落五子棋/猜词）与异步落子状态机<br>· 文字游戏/海龟汤衔接 C3.2 RP 暖纸舞台<br>· 对接 Spec 06 `worth_solo_action` 自主独处推进 | 随时开一盘异步五子棋（下完一步去忙，回来发现 Psyber 走好了还留了一句嘴硬吐槽）；Psyber 独处时能自己决定今天翻两章书还是把电影看完 | 棋类合法性/胜负裁判全覆盖单测、异步回合提醒防骚扰测试、独处日预算硬拦截测试 |
+
+---
+
+## 8. 开工前待拍板的 4 个细节
+
+在正式写入契约（`CAPABILITIES.md` / `API.md`）并动工 Phase 1 之前，确认以下 4 点即可定稿：
+
+1. **命名与入口位置**：界面里更喜欢叫它「**活动中心**」「**书影音游**」「**书架**」还是「**一起的架子**」？入口放在左侧边栏（与设置、上锁抽屉同级）是否顺手？
+2. **第一批优先顺序**：先按 **Phase 1（共享架子 + `cinema` 归档）→ Phase 2（沉浸书房）** 推进，还是你日常更高频的是「本地电影 / 听歌 / 小游戏」，希望调换 Phase 2 和 Phase 3 的顺序？
+3. **电子书与影片的跨端来源**：计划采用双轨并行——既支持在任意客户端（含 iPhone）直接**上传导入**存进 `<dataDir>/library/`，也支持在服务端本机**挂载只读文件夹**免拷贝，这样是否覆盖你的使用场景？
+4. **作品封面与简介怎么填**：一期先走「**手动填写 + 自动提本地文件封面（EPUB 封面 / MP3 专辑图 / 视频首帧）+ Psyber 用现有 `web_fetch` 顺手查资料补全**」零外部 API Key 依赖方案，够用吗？还是希望额外接入 TMDB / OpenLibrary 这类专门的元数据接口？
