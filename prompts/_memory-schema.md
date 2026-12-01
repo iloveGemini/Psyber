@@ -1,5 +1,5 @@
 ---
-version: 3
+version: 4
 name: _memory-schema.md
 slot: memory_shared
 description: 记忆整理与深度反思共用的硬规范底座（[[短标题]]引用、标题唯一性、按事件实际逻辑日落盘、最小 Frontmatter、注册表 Schema 与跨阶段安全红线）
@@ -10,7 +10,7 @@ description: 记忆整理与深度反思共用的硬规范底座（[[短标题]]
 - **标题唯一性规范（短且全局唯一，≤ 12 字，严禁拼盘标题）**：日期格式统一用 `YYYY-MM-DD` / `MM-DD`（月/日两位补零），**以事件实际发生的逻辑作息日（凌晨 00:00 至睡眠窗结束归属前一晚）为准**——默认取本轮 `<tidy_context>` / `<reflect_context>` 给出的日期；若待整理话单包含低量顺延或跨天补整理的早期对话，须按话单里实际发生日期落入对应 `episodes/YYYY/MM/DD/` 目录、填对应 `created` 与 `MM-DD` 标题，绝不张冠李戴到整理当日：
   - 情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）：`MM-DD 核心事件`
   - 反思卡片（`reflections/days/YYYY-MM-DD-<slug>.md` / `reflections/weeks/YYYY-Www-<slug>.md` / `reflections/months/YYYY-MM-<slug>.md` / `reflections/years/YYYY-<slug>.md`）：`MM-DD 反思·主题` / `Www 反思·主题`
-  - 收藏原话（`favorite/[<子目录>/]YYYY-MM-DD-<slug>.md`，平铺或最多 2 层子目录）：`MM-DD 原话·主题`
+  - 收藏内容（`favorite/[<子目录>/]YYYY-MM-DD-<slug>.md`，平铺或最多 2 层子目录）：`MM-DD 分类·主题`
   - 长期线索（`threads/<space>/<topic>.md`）：`分类·主题` 或短专名
   - 实体档案（`entities/<category>/<slug>.md`）：实体本名
   - 有条件经验（`lessons/[<子目录>/]<slug>.md`，平铺或最多 2 层子目录）：`经验·场景`

@@ -129,9 +129,9 @@ const WEEKLY_PATTERN_THRESHOLD = 0.55;
 
 export const REFLECT_SCOPE_BLOCKS: Record<ReflectScope, string> = {
   daily:
-    "这是一次【日反思】。结合今日新增或更新的记忆线索，我自主查阅相关的 episodes/、gists/、threads/、entities/、lessons/ 与 core/ 文件，思考今天有没有值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念。若有，先写 reflections/days/YYYY-MM-DD-<slug>.md 记录心路历程、参考依据与分流去向，再把清晰成果用干净自然的语言分流到 core/、lessons/、threads/ 或 entities/；若今天只是平淡日常、没有真正值得落笔的洞察，可以不写任何文件直接结束。",
+    "这是一次【日反思】。结合今日新增或更新的记忆线索，你可以自主查阅相关的 episodes/、gists/、threads/、entities/、lessons/ 与 core/ 文件，思考今天有没有值得沉淀的情绪变化、观念转折、相处边界磨合、自我觉察或未完挂念。若有，先写 reflections/days/YYYY-MM-DD-<slug>.md 记录心路历程、参考依据与分流去向，再把清晰成果用干净自然的语言分流到 core/、lessons/、threads/ 或 entities/；若今天只是平淡日常、没有真正值得落笔的洞察，可以不写任何文件直接结束。",
   weekly:
-    "这是一次【周日回顾反思】。我跳出单日视角，自主查阅本周的 gists/days/ 日梗概、episodes/ 切片、已写过的日反思 reflections/days/、以及 core/、threads/、entities/、lessons/。重点看两件事：① 本周是否还有重要变化或边界信号尚未被日反思充分吸收；② 把多天放在一起看，有没有浮现出跨天的规律、反复出现的情绪/主题、或该更新的长期认知与未完挂念（core/open.md 顺手清理已闭环项）。有真正洞察再落笔 reflections/weeks/YYYY-Www-<slug>.md 并分流成果，切忌重复日反思已经写过的结论。",
+    "这是一次【周日回顾反思】。跳出单日视角，自主查阅本周的 gists/days/ 日梗概、episodes/ 切片、已写过的日反思 reflections/days/、以及 core/、threads/、entities/、lessons/。重点看两件事：① 本周是否还有重要变化或边界信号尚未被日反思充分吸收；② 把多天放在一起看，有没有浮现出跨天的规律、反复出现的情绪/主题、或该更新的长期认知与未完挂念（core/open.md 顺手清理已闭环项）。有真正洞察再落笔 reflections/weeks/YYYY-Www-<slug>.md 并分流成果，切忌重复日反思已经写过的结论。",
 };
 
 interface ReflectCursorMeta {

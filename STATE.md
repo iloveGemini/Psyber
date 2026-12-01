@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（精简搬家 `auto`/`lite` 双任务升级、历史连续性 `<continuity>`、跨空白周周反思修复与脚本版 `replay.ts` 对齐）。
+> 最后更新：2026-12-01（系统任务与触发提示词统一第二人称「你」精简收口、精简搬家 `auto`/`lite` 双任务升级、历史连续性 `<continuity>` 与跨空白周周反思修复）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **系统任务与触发提示词统一第二人称「你」精简收口（`prompts/` + `server/` + `AGENTS.md`，2026-12-01）**：将 `tidy.md`（v17）、`gist.md`（v3）、`reflect.md`（v8）、`revision.md`（v4）、`wake.md`（v4）、`genesis.md`（v8）及 `_memory-schema.md`（v4，`favorite/` 放宽为收藏内容）统一改为系统第二人称派发（保留 `main.md` 身份/脊柱与记忆落盘正文第一人称），精简多余文风说教并保留 `gists/` 硬门禁与第一人称视角约束；同步 `reflect.ts`/`tidy.ts`/`replay_lite.ts` 动态任务注入块、`prompts/README.md`、`AGENTS.md` 与 `tests/gist_p0_layers_and_gates.test.ts`。
 - **精简搬家（`auto`/`lite`）双任务升级、跨空白周周反思与历史连续性修复（`server/`，2026-12-01）**：
   - **共享精简搬家模块与连续性底座**：`memory/gist.ts` 新增严格按历史日截断的 `buildHistoricalGistContinuity`（绝不剧透未来）；新增 `engine/replay_lite.ts` 统一 `buildLiteDayRules`（合并 `_memory-schema.md` 底座与双任务第一人称清单：按需快捞长期专卡 + 必写日梗概，开放全部 5 工具）、`findPendingLiteWeeklyWindow`（扫描上次周反思后全部未反思已完结 ISO 周，修复跨空白断聊周吞周反思与游标越界吞周一的问题）、`buildLiteWeeklyGistSection` 与脚本版执行器 `runLiteReplayDayTask`。
   - **MCP 与脚本版全链路对齐**：`engine/replay_runner.ts` 与 `api/memory_mcp.ts` 将 `lite_day` 改用 `<lite_replay_rules>`、`episodes/` 写拦截、历史 `<continuity>` + 现行 `glossary`/`dates` 与下层周/月梗概素材，并修复跨空白周 `reflect_weekly` 锚点与游标结算；`engine/tidy.ts`/`engine/reflect.ts`/`scripts/replay.ts` 同步切至 `runLiteReplayDayTask`、免 gate 精简周反思、历史距离 `historical_context` 与历史 `<continuity>`；新增 2 组离线回归用例于 `tests/replay_mcp.test.ts`（15 组用例全过）。

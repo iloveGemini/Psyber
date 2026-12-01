@@ -228,7 +228,7 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
     // 验证纯净隔离：只含 <self> + prompts/gist.md，无注册表/Schema/雷达/反思污染
     const firstReq = mockChat.requests[0]!;
     expect(firstReq.systemPrompt).toContain("我是阿白");
-    expect(firstReq.systemPrompt).toContain("现在是我自己写时间梗概的时候");
+    expect(firstReq.systemPrompt).toContain("现在是你自己写时间梗概的时候");
     expect(firstReq.systemPrompt).not.toContain("_memory-schema");
     expect(firstReq.systemPrompt).not.toContain("threads/REGISTRY.yaml");
     expect(firstReq.systemPrompt).not.toContain("<memory_radar>");
