@@ -84,6 +84,8 @@ function sanitizeSettings(
       kind: string;
       authMode: string;
       baseUrl?: string;
+      vertexProject?: string;
+      vertexLocation?: string;
       models?: string[];
       modelOverrides?: Record<string, ModelMetadataOverride>;
       authStatus: "configured" | "unset";
@@ -94,11 +96,15 @@ function sanitizeSettings(
       const isConfigured =
         p.authMode === "oauth"
           ? Boolean(creds.oauth?.[id]?.access)
-          : Boolean(creds.apiKeys[id]);
+          : Boolean(creds.apiKeys[id]) ||
+            (p.kind === "google-vertex" &&
+              Boolean(p.vertexProject?.trim() && p.vertexLocation?.trim()));
       providers[id] = {
         kind: p.kind,
         authMode: p.authMode,
         ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
+        ...(p.vertexProject ? { vertexProject: p.vertexProject } : {}),
+        ...(p.vertexLocation ? { vertexLocation: p.vertexLocation } : {}),
         ...(Array.isArray(p.models) && p.models.length > 0 ? { models: p.models } : {}),
         ...(p.modelOverrides && Object.keys(p.modelOverrides).length > 0
           ? { modelOverrides: p.modelOverrides }
@@ -780,8 +786,14 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       ? await loadCredentials(deps.dataDir)
       : { apiKeys: {}, channelTokens: {}, mcpSecrets: {} };
     const chatProvider = cfg.llm?.slots?.chat?.provider;
+    const chatProviderCfg = chatProvider ? cfg.llm?.providers?.[chatProvider] : undefined;
     const hasChatProvider = Boolean(
-      chatProvider && (creds.apiKeys[chatProvider] || creds.oauth?.[chatProvider]?.access),
+      chatProvider &&
+        (creds.apiKeys[chatProvider] ||
+          creds.oauth?.[chatProvider]?.access ||
+          (chatProviderCfg?.kind === "google-vertex" &&
+            chatProviderCfg.vertexProject?.trim() &&
+            chatProviderCfg.vertexLocation?.trim())),
     );
     const circadian = cfg.circadian ?? DEFAULT_CIRCADIAN_CONFIG;
 

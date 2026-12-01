@@ -205,6 +205,7 @@ export class PiAiChatClient implements ChatModelClient {
     private readonly models: Models,
     private readonly model: Model<Api>,
     private readonly apiKey?: string,
+    private readonly providerEnv?: Record<string, string>,
   ) {
     this.contextWindow = model.contextWindow || 200_000;
     this.maxTokens = model.maxTokens || 16_384;
@@ -236,7 +237,8 @@ export class PiAiChatClient implements ChatModelClient {
 
     try {
       const eventStream = this.models.streamSimple(this.model, context, {
-        apiKey: this.apiKey,
+        ...(this.apiKey ? { apiKey: this.apiKey } : {}),
+        ...(this.providerEnv ? { env: this.providerEnv } : {}),
         sessionId: request.sessionId,
         temperature: request.temperature,
         maxTokens: request.maxTokens,

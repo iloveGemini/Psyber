@@ -3214,6 +3214,8 @@ class _ModelProvidersSection extends StatefulWidget {
 class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
   final _baseUrlCtrl = TextEditingController();
   final _apiKeyCtrl = TextEditingController();
+  final _vertexProjectCtrl = TextEditingController();
+  final _vertexLocationCtrl = TextEditingController();
   String? _selectedId;
   bool _obscureKey = true;
   bool _saving = false;
@@ -3257,6 +3259,8 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
     final p = widget.snap?.providers[id];
     final savedUrl = p?.baseUrl?.trim() ?? '';
     _baseUrlCtrl.text = savedUrl.isNotEmpty ? savedUrl : _defaultBaseUrlForKind(p?.kind ?? '');
+    _vertexProjectCtrl.text = p?.vertexProject?.trim() ?? '';
+    _vertexLocationCtrl.text = p?.vertexLocation?.trim() ?? '';
     _apiKeyCtrl.clear();
     _feedback = null;
     _discoveredById = const <String, DiscoveredModelView>{};
@@ -3266,6 +3270,8 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
   void dispose() {
     _baseUrlCtrl.dispose();
     _apiKeyCtrl.dispose();
+    _vertexProjectCtrl.dispose();
+    _vertexLocationCtrl.dispose();
     super.dispose();
   }
 
@@ -3282,6 +3288,10 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
             p.id: {
               'kind': p.kind,
               'baseUrl': baseUrl,
+              if (p.vertexProject != null && p.vertexProject!.isNotEmpty)
+                'vertexProject': p.vertexProject,
+              if (p.vertexLocation != null && p.vertexLocation!.isNotEmpty)
+                'vertexLocation': p.vertexLocation,
               'authMode': p.authMode,
               'models': p.models,
               if (p.modelOverrides.isNotEmpty)
@@ -3429,6 +3439,53 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
     }
   }
 
+  Future<void> _saveVertexGcp(ProviderSettingsView p) async {
+    setState(() {
+      _saving = true;
+      _feedback = null;
+    });
+    try {
+      final project = _vertexProjectCtrl.text.trim();
+      final location = _vertexLocationCtrl.text.trim();
+      await widget.controller.patchSettings({
+        'llm': {
+          'providers': {
+            p.id: {
+              'kind': p.kind,
+              if (p.baseUrl != null && p.baseUrl!.isNotEmpty) 'baseUrl': p.baseUrl,
+              if (project.isNotEmpty) 'vertexProject': project,
+              if (location.isNotEmpty) 'vertexLocation': location,
+              'authMode': p.authMode,
+              'models': p.models,
+              if (p.modelOverrides.isNotEmpty)
+                'modelOverrides': {for (final e in p.modelOverrides.entries) e.key: e.value.toJson()},
+            },
+          },
+        },
+      });
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = true;
+        _feedback = 'GCP Vertex 参数已更新';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = false;
+        _feedback = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedbackOk = false;
+        _feedback = '保存失败，请检查网络连接';
+      });
+    }
+  }
+
   Future<void> _updateProviderModels(ProviderSettingsView p, List<String> nextModels) async {
     await widget.controller.patchSettings({
       'llm': {
@@ -3436,6 +3493,10 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
           p.id: {
             'kind': p.kind,
             if (p.baseUrl != null && p.baseUrl!.isNotEmpty) 'baseUrl': p.baseUrl,
+            if (p.vertexProject != null && p.vertexProject!.isNotEmpty)
+              'vertexProject': p.vertexProject,
+            if (p.vertexLocation != null && p.vertexLocation!.isNotEmpty)
+              'vertexLocation': p.vertexLocation,
             'authMode': p.authMode,
             'models': nextModels,
             if (p.modelOverrides.isNotEmpty)
@@ -3480,9 +3541,13 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
   }
 
   Future<void> _openAddProviderDialog() async {
+    final existingIds = (widget.snap?.providers.keys ?? const Iterable<String>.empty()).toSet();
     final createdId = await showDialog<String>(
       context: context,
-      builder: (_) => _AddProviderDialog(controller: widget.controller),
+      builder: (_) => _AddProviderDialog(
+        controller: widget.controller,
+        existingProviderIds: existingIds,
+      ),
     );
     if (createdId != null && mounted) {
       setState(() {
@@ -3715,7 +3780,10 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                 ],
               ),
               const SizedBox(height: 12),
-              Text('服务地址', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep)),
+              Text(
+                p.kind == 'google-vertex' ? '自定义端点（可选，留空走官方 Vertex）' : '服务地址',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep),
+              ),
               const SizedBox(height: 6),
               Row(
                 children: [
@@ -3724,9 +3792,11 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                       controller: _baseUrlCtrl,
                       style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
                       decoration: InputDecoration(
-                        hintText: _defaultBaseUrlForKind(p.kind).isNotEmpty
-                            ? _defaultBaseUrlForKind(p.kind)
-                            : 'https://api.example.com/v1',
+                        hintText: p.kind == 'google-vertex'
+                            ? '留空默认走官方 Vertex AI v1'
+                            : (_defaultBaseUrlForKind(p.kind).isNotEmpty
+                                ? _defaultBaseUrlForKind(p.kind)
+                                : 'https://api.example.com/v1'),
                         isDense: true,
                       ),
                     ),
@@ -3770,7 +3840,9 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
               ],
               const SizedBox(height: 12),
               Text(
-                p.authMode == 'oauth' ? 'API 密钥（可选，填入将切换为手动 Key）' : 'API 密钥',
+                p.kind == 'google-vertex'
+                    ? 'Vertex Express API Key'
+                    : (p.authMode == 'oauth' ? 'API 密钥（可选，填入将切换为手动 Key）' : 'API 密钥'),
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep),
               ),
               const SizedBox(height: 6),
@@ -3782,7 +3854,11 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                       obscureText: _obscureKey,
                       style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
                       decoration: InputDecoration(
-                        hintText: configured ? '填入新的密钥才会覆盖' : '请输入 API Key',
+                        hintText: configured
+                            ? '填入新的密钥才会覆盖'
+                            : (p.kind == 'google-vertex'
+                                ? '请输入 Vertex Express API Key'
+                                : '请输入 API Key'),
                         isDense: true,
                         suffixIcon: IconButton(
                           icon: Icon(_obscureKey ? PhosphorIconsLight.eyeSlash : PhosphorIconsLight.eye, size: 16),
@@ -3798,6 +3874,49 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                   ),
                 ],
               ),
+              if (p.kind == 'google-vertex') ...[
+                const SizedBox(height: 12),
+                Text(
+                  'GCP ADC 参数（可选，未填 Express Key 时走本机 gcloud 凭证）',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: Key('provider_vertex_project_${p.id}'),
+                        controller: _vertexProjectCtrl,
+                        style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
+                        decoration: const InputDecoration(
+                          labelText: 'Project ID',
+                          hintText: 'my-gcp-project',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 128,
+                      child: TextField(
+                        key: Key('provider_vertex_location_${p.id}'),
+                        controller: _vertexLocationCtrl,
+                        style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
+                        decoration: const InputDecoration(
+                          labelText: 'Location',
+                          hintText: 'global',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: _saving ? null : () => unawaited(_saveVertexGcp(p)),
+                      child: const Text('更新', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 6),
               Align(
                 alignment: Alignment.centerLeft,
@@ -4181,9 +4300,86 @@ class _AddModelDialogState extends State<_AddModelDialog> {
   }
 }
 
+class _ProviderPresetOption {
+  const _ProviderPresetOption({
+    required this.keyId,
+    required this.kind,
+    required this.defaultId,
+    required this.title,
+    required this.subtitle,
+    required this.badge,
+    required this.modelHint,
+    this.isCustom = false,
+  });
+
+  final String keyId;
+  final String kind;
+  final String defaultId;
+  final String title;
+  final String subtitle;
+  final String badge;
+  final String modelHint;
+  final bool isCustom;
+}
+
+const List<_ProviderPresetOption> _officialApiKeyProviderPresets = [
+  _ProviderPresetOption(
+    keyId: 'anthropic',
+    kind: 'anthropic',
+    defaultId: 'anthropic',
+    title: 'Anthropic',
+    subtitle: 'Claude 官方接口',
+    badge: 'A\\',
+    modelHint: '例如 claude-sonnet-4-5',
+  ),
+  _ProviderPresetOption(
+    keyId: 'openai',
+    kind: 'openai',
+    defaultId: 'openai',
+    title: 'OpenAI',
+    subtitle: 'GPT / o 系列官方接口',
+    badge: 'OA',
+    modelHint: '例如 gpt-4o',
+  ),
+  _ProviderPresetOption(
+    keyId: 'google',
+    kind: 'google',
+    defaultId: 'google',
+    title: 'Google Gemini',
+    subtitle: 'AI Studio · 含免费额度',
+    badge: 'G',
+    modelHint: '例如 gemini-2.5-flash',
+  ),
+  _ProviderPresetOption(
+    keyId: 'google_vertex',
+    kind: 'google-vertex',
+    defaultId: 'vertex',
+    title: 'Google Vertex AI',
+    subtitle: 'Express Key / GCP ADC',
+    badge: 'VX',
+    modelHint: '例如 gemini-2.5-flash',
+  ),
+];
+
+const _ProviderPresetOption _customCompatProviderPreset = _ProviderPresetOption(
+  keyId: 'openai_compat',
+  kind: 'openai-compat',
+  defaultId: 'custom',
+  title: 'OpenAI 兼容接口',
+  subtitle: 'DeepSeek / 硅基流动 / OneAPI / 本地 Ollama 等',
+  badge: '+',
+  modelHint: '例如 deepseek-chat',
+  isCustom: true,
+);
+
 class _AddProviderDialog extends StatefulWidget {
-  const _AddProviderDialog({required this.controller});
+  const _AddProviderDialog({
+    required this.controller,
+    this.existingProviderIds = const <String>{},
+  });
+
   final AppController controller;
+  final Set<String> existingProviderIds;
 
   @override
   State<_AddProviderDialog> createState() => _AddProviderDialogState();
@@ -4194,8 +4390,12 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
   final _baseUrlCtrl = TextEditingController();
   final _apiKeyCtrl = TextEditingController();
   final _modelCtrl = TextEditingController();
-  String _kind = 'openai-compat';
-  String _lastAutoBaseUrl = '';
+  final _vertexProjectCtrl = TextEditingController();
+  final _vertexLocationCtrl = TextEditingController();
+
+  _ProviderPresetOption? _selectedPreset;
+  bool _obscureKey = true;
+  bool _showAdvanced = false;
   bool _saving = false;
   String? _err;
 
@@ -4205,17 +4405,62 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
     _baseUrlCtrl.dispose();
     _apiKeyCtrl.dispose();
     _modelCtrl.dispose();
+    _vertexProjectCtrl.dispose();
+    _vertexLocationCtrl.dispose();
     super.dispose();
   }
 
+  String _suggestUniqueId(String base) {
+    if (!widget.existingProviderIds.contains(base)) return base;
+    var index = 2;
+    while (widget.existingProviderIds.contains('$base-$index')) {
+      index += 1;
+    }
+    return '$base-$index';
+  }
+
+  void _selectPreset(_ProviderPresetOption preset) {
+    setState(() {
+      _selectedPreset = preset;
+      _idCtrl.text = preset.isCustom ? '' : _suggestUniqueId(preset.defaultId);
+      _baseUrlCtrl.text = _defaultBaseUrlForKind(preset.kind);
+      _apiKeyCtrl.clear();
+      _modelCtrl.clear();
+      _vertexProjectCtrl.clear();
+      _vertexLocationCtrl.clear();
+      _showAdvanced = false;
+      _obscureKey = true;
+      _err = null;
+    });
+  }
+
+  Future<void> _launchOAuth(String kind) async {
+    if (_saving) return;
+    final nav = Navigator.of(context);
+    final authedId = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => OAuthLoginDialog(
+        controller: widget.controller,
+        kind: kind,
+      ),
+    );
+    if (authedId != null && mounted) {
+      nav.pop(authedId);
+    }
+  }
+
   Future<void> _save() async {
+    final preset = _selectedPreset;
+    if (preset == null) return;
     final id = _idCtrl.text.trim();
     if (id.isEmpty) {
-      setState(() => _err = '请填写服务商标识（如 openrouter / deepseek / custom）');
+      setState(() => _err = '请填写服务商标识 ID（如 deepseek / siliconflow / vertex）');
       return;
     }
-    if (_kind == 'openai-compat' && _baseUrlCtrl.text.trim().isEmpty) {
-      setState(() => _err = '兼容接口请填写 Base URL');
+    final baseUrl = _baseUrlCtrl.text.trim();
+    if (preset.kind == 'openai-compat' && baseUrl.isEmpty) {
+      setState(() => _err = '兼容接口请填写服务地址 Base URL');
       return;
     }
     setState(() {
@@ -4225,12 +4470,18 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
     try {
       final initModel = _modelCtrl.text.trim();
       final key = _apiKeyCtrl.text.trim();
+      final vertexProject = _vertexProjectCtrl.text.trim();
+      final vertexLocation = _vertexLocationCtrl.text.trim();
       await widget.controller.patchSettings({
         'llm': {
           'providers': {
             id: {
-              'kind': _kind,
-              if (_baseUrlCtrl.text.trim().isNotEmpty) 'baseUrl': _baseUrlCtrl.text.trim(),
+              'kind': preset.kind,
+              if (baseUrl.isNotEmpty) 'baseUrl': baseUrl,
+              if (preset.kind == 'google-vertex' && vertexProject.isNotEmpty)
+                'vertexProject': vertexProject,
+              if (preset.kind == 'google-vertex' && vertexLocation.isNotEmpty)
+                'vertexLocation': vertexLocation,
               'authMode': 'api_key',
               if (initModel.isNotEmpty) 'models': [initModel],
             },
@@ -4257,9 +4508,454 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
     }
   }
 
+  Widget _buildPickerCard({
+    required Key cardKey,
+    required String title,
+    required String subtitle,
+    required Widget trailing,
+    required VoidCallback onTap,
+  }) {
+    final colors = context.colors;
+    return Material(
+      color: colors.mineralCanvas,
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        key: cardKey,
+        borderRadius: BorderRadius.circular(11),
+        onTap: _saving ? null : onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: colors.hairline),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkDeep,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2.5),
+                    Text(
+                      subtitle,
+                      style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              trailing,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBadgeBox({required Widget child, bool accent = false}) {
+    final colors = context.colors;
+    return Container(
+      width: 30,
+      height: 30,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: accent ? colors.accentSoft : colors.letterSurface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: accent ? colors.accentBorder : colors.hairline),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _buildTwoColPair({required Widget left, required Widget right, required bool twoCols}) {
+    if (!twoCols) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          left,
+          const SizedBox(height: 8),
+          right,
+        ],
+      );
+    }
+    return Row(
+      children: [
+        Expanded(child: left),
+        const SizedBox(width: 8),
+        Expanded(child: right),
+      ],
+    );
+  }
+
+  Widget _buildStep1Picker(BuildContext context) {
+    final colors = context.colors;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final twoCols = constraints.maxWidth >= 380;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '添加模型服务商',
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w500,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(PhosphorIconsLight.x, size: 17),
+                  tooltip: '关闭',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '账号一键授权（OAuth）',
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: colors.inkQuiet),
+            ),
+            const SizedBox(height: 7),
+            _buildTwoColPair(
+              twoCols: twoCols,
+              left: _buildPickerCard(
+                cardKey: const Key('add_provider_oauth_openai'),
+                title: 'ChatGPT 账号',
+                subtitle: 'OpenAI 官方 OAuth · 自动续期',
+                trailing: _buildBadgeBox(
+                  accent: true,
+                  child: Icon(PhosphorIconsLight.signIn, size: 15, color: colors.inkDeep),
+                ),
+                onTap: () => unawaited(_launchOAuth('openai')),
+              ),
+              right: _buildPickerCard(
+                cardKey: const Key('add_provider_oauth_openrouter'),
+                title: 'OpenRouter 账号',
+                subtitle: '官方 OAuth PKCE · 免填 Key',
+                trailing: _buildBadgeBox(
+                  accent: true,
+                  child: Icon(PhosphorIconsLight.key, size: 15, color: colors.inkDeep),
+                ),
+                onTap: () => unawaited(_launchOAuth('openrouter')),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '官方 API Key',
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: colors.inkQuiet),
+            ),
+            const SizedBox(height: 7),
+            _buildTwoColPair(
+              twoCols: twoCols,
+              left: _buildOfficialPresetCard(_officialApiKeyProviderPresets[0]),
+              right: _buildOfficialPresetCard(_officialApiKeyProviderPresets[1]),
+            ),
+            const SizedBox(height: 8),
+            _buildTwoColPair(
+              twoCols: twoCols,
+              left: _buildOfficialPresetCard(_officialApiKeyProviderPresets[2]),
+              right: _buildOfficialPresetCard(_officialApiKeyProviderPresets[3]),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '自定义接口',
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: colors.inkQuiet),
+            ),
+            const SizedBox(height: 7),
+            _buildPickerCard(
+              cardKey: Key('add_provider_preset_${_customCompatProviderPreset.keyId}'),
+              title: _customCompatProviderPreset.title,
+              subtitle: _customCompatProviderPreset.subtitle,
+              trailing: _buildBadgeBox(
+                child: Icon(PhosphorIconsLight.plus, size: 15, color: colors.inkQuiet),
+              ),
+              onTap: () => _selectPreset(_customCompatProviderPreset),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildOfficialPresetCard(_ProviderPresetOption preset) {
+    final colors = context.colors;
+    return _buildPickerCard(
+      cardKey: Key('add_provider_preset_${preset.keyId}'),
+      title: preset.title,
+      subtitle: preset.subtitle,
+      trailing: _buildBadgeBox(
+        child: Text(
+          preset.badge,
+          style: PsyberTheme.monoStyle.copyWith(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: colors.inkDeep,
+          ),
+        ),
+      ),
+      onTap: () => _selectPreset(preset),
+    );
+  }
+
+  Widget _buildStep2Form(BuildContext context, _ProviderPresetOption preset) {
+    final colors = context.colors;
+    final isVertex = preset.kind == 'google-vertex';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            IconButton(
+              key: const Key('add_provider_back_button'),
+              icon: const Icon(PhosphorIconsLight.caretLeft, size: 18),
+              tooltip: '返回重选',
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              onPressed: _saving
+                  ? null
+                  : () => setState(() {
+                        _selectedPreset = null;
+                        _err = null;
+                      }),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                preset.title,
+                style: PsyberTheme.editorialSerif.copyWith(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                  color: colors.inkDeep,
+                ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: colors.mineralCanvas,
+                borderRadius: BorderRadius.circular(5),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: Text(
+                preset.kind,
+                style: PsyberTheme.monoStyle.copyWith(fontSize: 10.5, color: colors.inkQuiet),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (preset.isCustom) ...[
+          TextField(
+            key: const Key('add_provider_id_field'),
+            controller: _idCtrl,
+            autofocus: true,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: const InputDecoration(
+              labelText: '服务商标识 ID',
+              hintText: '例如 deepseek / siliconflow / ollama',
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('add_provider_base_url_field'),
+            controller: _baseUrlCtrl,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: const InputDecoration(
+              labelText: '服务地址 Base URL',
+              hintText: 'https://api.example.com/v1',
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('add_provider_api_key_field'),
+            controller: _apiKeyCtrl,
+            obscureText: _obscureKey,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: InputDecoration(
+              labelText: 'API 密钥（可选，本地模型可留空）',
+              isDense: true,
+              suffixIcon: IconButton(
+                icon: Icon(_obscureKey ? PhosphorIconsLight.eyeSlash : PhosphorIconsLight.eye, size: 16),
+                onPressed: () => setState(() => _obscureKey = !_obscureKey),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('add_provider_model_field'),
+            controller: _modelCtrl,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: InputDecoration(
+              labelText: '初始模型 ID（可选）',
+              hintText: preset.modelHint,
+              isDense: true,
+            ),
+          ),
+        ] else ...[
+          TextField(
+            key: const Key('add_provider_api_key_field'),
+            controller: _apiKeyCtrl,
+            autofocus: true,
+            obscureText: _obscureKey,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: InputDecoration(
+              labelText: isVertex ? 'Vertex Express API Key' : 'API 密钥',
+              hintText: isVertex ? '填写 Express API Key（或展开高级改用本机 ADC）' : '稍后也可在详情页补充',
+              isDense: true,
+              suffixIcon: IconButton(
+                icon: Icon(_obscureKey ? PhosphorIconsLight.eyeSlash : PhosphorIconsLight.eye, size: 16),
+                onPressed: () => setState(() => _obscureKey = !_obscureKey),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const Key('add_provider_model_field'),
+            controller: _modelCtrl,
+            style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+            decoration: InputDecoration(
+              labelText: '初始模型 ID（可选）',
+              hintText: preset.modelHint,
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          InkWell(
+            key: const Key('add_provider_advanced_toggle'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => setState(() => _showAdvanced = !_showAdvanced),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    _showAdvanced ? PhosphorIconsLight.caretDown : PhosphorIconsLight.caretRight,
+                    size: 13,
+                    color: colors.inkQuiet,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    isVertex
+                        ? '高级设置（自定义 ID / 改用 GCP ADC / 端点）'
+                        : '高级设置（自定义 ID / 反代地址）',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_showAdvanced) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('add_provider_id_field'),
+              controller: _idCtrl,
+              style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+              decoration: InputDecoration(
+                labelText: '服务商标识 ID',
+                hintText: preset.defaultId,
+                isDense: true,
+              ),
+            ),
+            if (isVertex) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('add_provider_vertex_project_field'),
+                      controller: _vertexProjectCtrl,
+                      style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                      decoration: const InputDecoration(
+                        labelText: 'GCP Project ID（ADC）',
+                        hintText: 'my-gcp-project',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    width: 132,
+                    child: TextField(
+                      key: const Key('add_provider_vertex_location_field'),
+                      controller: _vertexLocationCtrl,
+                      style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                      decoration: const InputDecoration(
+                        labelText: 'Location',
+                        hintText: 'global',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('add_provider_base_url_field'),
+              controller: _baseUrlCtrl,
+              style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+              decoration: InputDecoration(
+                labelText: isVertex ? '自定义端点 Base URL（可选）' : '服务地址 Base URL',
+                hintText: isVertex
+                    ? '留空默认走官方 Vertex AI v1'
+                    : _defaultBaseUrlForKind(preset.kind),
+                isDense: true,
+              ),
+            ),
+          ],
+        ],
+        if (_err != null) ...[
+          const SizedBox(height: 8),
+          Text(_err!, style: TextStyle(fontSize: 12, color: colors.dangerInk)),
+        ],
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            TextButton(
+              onPressed: _saving ? null : () => Navigator.of(context).pop(),
+              child: const Text('取消'),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              key: const Key('add_provider_save_button'),
+              onPressed: _saving ? null : () => unawaited(_save()),
+              child: Text(_saving ? '保存中…' : '添加'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final preset = _selectedPreset;
     return Dialog(
       backgroundColor: colors.letterSurface,
       shape: RoundedRectangleBorder(
@@ -4267,139 +4963,10 @@ class _AddProviderDialogState extends State<_AddProviderDialog> {
         side: BorderSide(color: colors.hairline),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
+        constraints: BoxConstraints(maxWidth: preset == null ? 500 : 440),
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text('添加模型服务商', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: colors.inkDeep)),
-              const SizedBox(height: 10),
-              Text('官方账号一键授权（免手动填 Key）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkQuiet)),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  OutlinedButton.icon(
-                    key: const Key('add_provider_oauth_openai'),
-                    onPressed: _saving
-                        ? null
-                        : () async {
-                            final nav = Navigator.of(context);
-                            final authedId = await showDialog<String>(
-                              context: context,
-                              barrierDismissible: false,
-                              builder: (_) => OAuthLoginDialog(
-                                controller: widget.controller,
-                                kind: 'openai',
-                              ),
-                            );
-                            if (authedId != null && mounted) {
-                              nav.pop(authedId);
-                            }
-                          },
-                    icon: const Icon(PhosphorIconsLight.signIn, size: 14),
-                    label: const Text('使用 ChatGPT 账号登录', style: TextStyle(fontSize: 12)),
-                  ),
-                  OutlinedButton.icon(
-                    key: const Key('add_provider_oauth_openrouter'),
-                    onPressed: _saving
-                        ? null
-                        : () async {
-                            final nav = Navigator.of(context);
-                            final authedId = await showDialog<String>(
-                              context: context,
-                              barrierDismissible: false,
-                              builder: (_) => OAuthLoginDialog(
-                                controller: widget.controller,
-                                kind: 'openrouter',
-                              ),
-                            );
-                            if (authedId != null && mounted) {
-                              nav.pop(authedId);
-                            }
-                          },
-                    icon: const Icon(PhosphorIconsLight.key, size: 14),
-                    label: const Text('使用 OpenRouter 账号登录', style: TextStyle(fontSize: 12)),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Divider(height: 1, color: colors.hairline),
-              const SizedBox(height: 12),
-              Text('或手动配置 API Key', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkQuiet)),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _idCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(labelText: '服务商标识 ID', hintText: '例如 openrouter / deepseek / custom', isDense: true),
-              ),
-              const SizedBox(height: 10),
-              DropdownButtonFormField<String>(
-                initialValue: _kind,
-                decoration: const InputDecoration(labelText: '接口协议', isDense: true),
-                items: const [
-                  DropdownMenuItem(value: 'openai-compat', child: Text('OpenAI 兼容接口')),
-                  DropdownMenuItem(value: 'openai', child: Text('OpenAI 官方')),
-                  DropdownMenuItem(value: 'openrouter', child: Text('OpenRouter')),
-                  DropdownMenuItem(value: 'anthropic', child: Text('Anthropic')),
-                  DropdownMenuItem(value: 'google', child: Text('Google Gemini')),
-                ],
-                onChanged: (v) {
-                  if (v == null) return;
-                  setState(() {
-                    _kind = v;
-                    final nextDefault = _defaultBaseUrlForKind(v);
-                    final current = _baseUrlCtrl.text.trim();
-                    if (current.isEmpty || current == _lastAutoBaseUrl) {
-                      _baseUrlCtrl.text = nextDefault;
-                      _lastAutoBaseUrl = nextDefault;
-                    }
-                  });
-                },
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _baseUrlCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: InputDecoration(
-                  labelText: '服务地址 Base URL',
-                  hintText: _defaultBaseUrlForKind(_kind).isNotEmpty
-                      ? _defaultBaseUrlForKind(_kind)
-                      : 'https://api.example.com/v1',
-                  isDense: true,
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _apiKeyCtrl,
-                obscureText: true,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(labelText: 'API 密钥（可选，稍后也可补充）', isDense: true),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _modelCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(labelText: '初始模型 ID（可选）', hintText: '例如 deepseek-chat', isDense: true),
-              ),
-              if (_err != null) ...[
-                const SizedBox(height: 8),
-                Text(_err!, style: TextStyle(fontSize: 12, color: colors.dangerInk)),
-              ],
-              const SizedBox(height: 14),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(onPressed: _saving ? null : () => Navigator.of(context).pop(), child: const Text('取消')),
-                  const SizedBox(width: 8),
-                  FilledButton(onPressed: _saving ? null : () => unawaited(_save()), child: Text(_saving ? '保存中…' : '添加')),
-                ],
-              ),
-            ],
-          ),
+          child: preset == null ? _buildStep1Picker(context) : _buildStep2Form(context, preset),
         ),
       ),
     );
@@ -4478,6 +5045,10 @@ class _ModelMetadataOverrideDialogState extends State<_ModelMetadataOverrideDial
               'kind': widget.provider.kind,
               if (widget.provider.baseUrl != null && widget.provider.baseUrl!.isNotEmpty)
                 'baseUrl': widget.provider.baseUrl,
+              if (widget.provider.vertexProject != null && widget.provider.vertexProject!.isNotEmpty)
+                'vertexProject': widget.provider.vertexProject,
+              if (widget.provider.vertexLocation != null && widget.provider.vertexLocation!.isNotEmpty)
+                'vertexLocation': widget.provider.vertexLocation,
               'authMode': widget.provider.authMode,
               'models': widget.provider.models,
               'modelOverrides': nextOverrides,

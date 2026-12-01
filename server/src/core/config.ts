@@ -510,9 +510,13 @@ export interface ModelMetadataOverride {
 }
 
 export interface LlmProviderConfig {
-  kind: "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
+  kind: "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
   authMode: "oauth" | "api_key";
   baseUrl?: string;
+  /** Google Vertex AI 可选 GCP Project ID（未填 Express API Key 时走本机 ADC / Service Account） */
+  vertexProject?: string;
+  /** Google Vertex AI 可选区域（如 global / us-central1，仅 ADC 模式使用） */
+  vertexLocation?: string;
   /** 该服务商下用户显式启用/收藏的模型 ID 列表 */
   models?: string[];
   /** 单模型手工覆写参数（最高优先级，覆盖 models.dev 与内置目录） */
