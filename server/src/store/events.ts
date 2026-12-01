@@ -45,6 +45,8 @@ export interface StickerRecord {
   mediaHash: string;
   useCount: number;
   lastUsedAt: number | null;
+  userUseCount: number;
+  userLastUsedAt: number | null;
   createdAt: number;
 }
 
@@ -726,48 +728,55 @@ export class EventStore {
     return tx();
   }
 
-  /** 冷启动续接原会话时恢复最后一次助手回复的上下文总 Token 占用 */
+  /** 冷启动续接原会话或删改回退时恢复最近一次带有效 usage 的助手回复总 Token 占用 */
   getLatestSessionUsageTokens(sessionId: string): number {
-    const row = this.db
+    const rows = this.db
       .query(
         `SELECT metadata FROM events
          WHERE session_id = ? AND role = 'assistant' AND kind IN ('chat', 'wake') AND status = 'active'
            AND metadata IS NOT NULL
          ORDER BY seq DESC
-         LIMIT 1`,
+         LIMIT 20`,
       )
-      .get(sessionId) as { metadata: string | null } | null;
-    if (!row?.metadata) return 0;
-    try {
-      const meta = JSON.parse(row.metadata) as {
-        usage?: {
-          totalTokens?: unknown;
-          inputTokens?: unknown;
-          outputTokens?: unknown;
-          cacheReadTokens?: unknown;
-          cacheWriteTokens?: unknown;
+      .all(sessionId) as Array<{ metadata: string | null }>;
+    for (const row of rows) {
+      if (!row?.metadata) continue;
+      try {
+        const meta = JSON.parse(row.metadata) as {
+          usage?: {
+            totalTokens?: unknown;
+            inputTokens?: unknown;
+            outputTokens?: unknown;
+            cacheReadTokens?: unknown;
+            cacheWriteTokens?: unknown;
+          };
         };
-      };
-      const u = meta.usage;
-      if (!u) return 0;
-      if (typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0) {
-        return Math.floor(u.totalTokens);
+        const u = meta.usage;
+        if (!u) continue;
+        if (typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0) {
+          return Math.floor(u.totalTokens);
+        }
+        const sum =
+          (typeof u.inputTokens === "number" && Number.isFinite(u.inputTokens) ? u.inputTokens : 0) +
+          (typeof u.outputTokens === "number" && Number.isFinite(u.outputTokens) ? u.outputTokens : 0) +
+          (typeof u.cacheReadTokens === "number" && Number.isFinite(u.cacheReadTokens) ? u.cacheReadTokens : 0) +
+          (typeof u.cacheWriteTokens === "number" && Number.isFinite(u.cacheWriteTokens) ? u.cacheWriteTokens : 0);
+        if (Number.isFinite(sum) && sum > 0) {
+          return Math.floor(sum);
+        }
+      } catch {
+        continue;
       }
-      const sum =
-        (typeof u.inputTokens === "number" ? u.inputTokens : 0) +
-        (typeof u.outputTokens === "number" ? u.outputTokens : 0) +
-        (typeof u.cacheReadTokens === "number" ? u.cacheReadTokens : 0) +
-        (typeof u.cacheWriteTokens === "number" ? u.cacheWriteTokens : 0);
-      return Number.isFinite(sum) && sum > 0 ? Math.floor(sum) : 0;
-    } catch {
-      return 0;
     }
+    return 0;
   }
 
   getSticker(stickerId: string): StickerRecord | null {
     const row = this.db
       .query(
-        "SELECT id, label, pack, media_hash, use_count, last_used_at, created_at FROM stickers WHERE id = ?",
+        `SELECT id, label, pack, media_hash, use_count, last_used_at,
+                user_use_count, user_last_used_at, created_at
+         FROM stickers WHERE id = ?`,
       )
       .get(stickerId) as {
       id: string;
@@ -776,6 +785,8 @@ export class EventStore {
       media_hash: string;
       use_count: number;
       last_used_at: number | null;
+      user_use_count: number;
+      user_last_used_at: number | null;
       created_at: number;
     } | null;
     if (!row) return null;
@@ -786,16 +797,24 @@ export class EventStore {
       mediaHash: row.media_hash,
       useCount: row.use_count,
       lastUsedAt: row.last_used_at,
+      userUseCount: row.user_use_count ?? 0,
+      userLastUsedAt: row.user_last_used_at ?? null,
       createdAt: row.created_at,
     };
   }
 
-  listStickers(limit = 30): StickerRecord[] {
+  listStickers(limit = 30, orderBy: "recent" | "catalog" = "recent"): StickerRecord[] {
+    // catalog 顺序按入库原序保留 manifest.json 编排（日常 -> 情绪 -> 静室 -> 自定义），不因使用频次打乱面板位置
+    const orderClause =
+      orderBy === "catalog"
+        ? "ORDER BY created_at ASC, rowid ASC"
+        : "ORDER BY last_used_at DESC, use_count DESC, id ASC";
     const rows = this.db
       .query(
-        `SELECT id, label, pack, media_hash, use_count, last_used_at, created_at
+        `SELECT id, label, pack, media_hash, use_count, last_used_at,
+                user_use_count, user_last_used_at, created_at
          FROM stickers
-         ORDER BY last_used_at DESC, use_count DESC, id ASC
+         ${orderClause}
          LIMIT ?`,
       )
       .all(Math.max(1, limit)) as Array<{
@@ -805,6 +824,8 @@ export class EventStore {
       media_hash: string;
       use_count: number;
       last_used_at: number | null;
+      user_use_count: number;
+      user_last_used_at: number | null;
       created_at: number;
     }>;
     return rows.map((r) => ({
@@ -814,14 +835,30 @@ export class EventStore {
       mediaHash: r.media_hash,
       useCount: r.use_count,
       lastUsedAt: r.last_used_at,
+      userUseCount: r.user_use_count ?? 0,
+      userLastUsedAt: r.user_last_used_at ?? null,
       createdAt: r.created_at,
     }));
   }
 
-  incrementStickerUsage(stickerId: string): void {
+  incrementStickerUsage(stickerId: string, actor: "user" | "resident" = "resident"): void {
+    const now = this.clock.now();
+    if (actor === "user") {
+      this.db
+        .query(
+          `UPDATE stickers
+           SET use_count = use_count + 1,
+               last_used_at = ?,
+               user_use_count = user_use_count + 1,
+               user_last_used_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, now, stickerId);
+      return;
+    }
     this.db
       .query("UPDATE stickers SET use_count = use_count + 1, last_used_at = ? WHERE id = ?")
-      .run(this.clock.now(), stickerId);
+      .run(now, stickerId);
   }
 
   getBedtimeNightDate(): string | null {

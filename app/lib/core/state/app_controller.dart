@@ -481,6 +481,9 @@ class AppController {
     if (_disposed) return snap;
     settingsNotifier.value = snap;
     turnErrorNotifier.value = null;
+    if (patch.containsKey('llm')) {
+      unawaited(refreshSnapshot());
+    }
     return snap;
   }
 
@@ -976,6 +979,7 @@ class AppController {
                 e.seq >= target.seq),
       ),
     );
+    unawaited(refreshSnapshot());
   }
 
   Future<void> retractMessage(String messageId) async {
@@ -1085,6 +1089,7 @@ class AppController {
     if (activated.id.isNotEmpty) {
       _replaceGroupAndUpsertTimelineItem(activated);
     }
+    unawaited(refreshSnapshot());
   }
 
   Future<CinemaBridgeInfo?> refreshCinemaBridgeStatus() async {

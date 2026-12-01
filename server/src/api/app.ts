@@ -486,6 +486,7 @@ export function createApp(deps: AppDeps): Hono {
         activeAborts.delete(activeTurnId);
         if (!persistedInTurn && opts.restoreCandidateIdOnFailure) {
           deps.events.restoreAssistantCandidate(opts.restoreCandidateIdOnFailure);
+          deps.engine?.syncContextUsageFromStore();
         }
       });
   };
@@ -697,7 +698,6 @@ export function createApp(deps: AppDeps): Hono {
       if (!sticker) {
         return c.json({ error: { code: "INVALID_STICKER", message: `未知贴纸 ID: ${stickerId}` } }, 400);
       }
-      deps.events.incrementStickerUsage(stickerId);
     }
 
     const isUrgentBypass = doorState === "closed" && urgentRequested;
@@ -734,6 +734,9 @@ export function createApp(deps: AppDeps): Hono {
     const timelineItem = toTimelineItem(event, deps.events);
 
     if (!deduplicated) {
+      if (hasSticker) {
+        deps.events.incrementStickerUsage(stickerId, "user");
+      }
       // 对齐 Spec 04 §2.2：新消息（含门缝纸条与勿扰暂缓消息）落盘时立即重置连续未回唤醒计数
       deps.onUserMessagePersisted?.();
       deps.sse?.emit("message.created", { message: timelineItem });
@@ -928,10 +931,16 @@ export function createApp(deps: AppDeps): Hono {
         status,
       );
     }
+    const contextUsage = deps.engine?.syncContextUsageFromStore();
     for (const delId of res.deletedIds) {
       deps.sse?.emit("message.updated", { action: "delete", deletedId: delId });
     }
-    return c.json({ deletedId: id, deletedIds: res.deletedIds, eventSeq: res.eventSeq });
+    return c.json({
+      deletedId: id,
+      deletedIds: res.deletedIds,
+      eventSeq: res.eventSeq,
+      ...(contextUsage ? { contextUsage } : {}),
+    });
   });
 
   app.post("/api/v1/chat/messages/:id/digest", (c) => {
@@ -1061,6 +1070,7 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: { code: res.code, message: res.error } }, status);
     }
 
+    const contextUsage = deps.engine?.syncContextUsageFromStore();
     const timelineItem = toTimelineItem(res.event, deps.events);
     for (const discardedId of res.discardedAssistantIds) {
       deps.sse?.emit("message.updated", { action: "delete", deletedId: discardedId });
@@ -1100,6 +1110,7 @@ export function createApp(deps: AppDeps): Hono {
       {
         message: timelineItem,
         ...(deferredByDnd ? { deferredByDnd: true } : {}),
+        ...(contextUsage ? { contextUsage } : {}),
         turnId: res.event.turnId,
       },
       202,
@@ -1213,13 +1224,18 @@ export function createApp(deps: AppDeps): Hono {
       const status = res.code === "NOT_FOUND" ? 404 : 409;
       return c.json({ error: { code: res.code, message: res.error } }, status);
     }
+    const contextUsage = deps.engine?.syncContextUsageFromStore();
     const activatedItem = toTimelineItem(res.activated, deps.events);
     deps.sse?.emit("message.updated", {
       action: "version",
       groupId: res.groupId,
       message: activatedItem,
     });
-    return c.json({ activated: activatedItem, groupId: res.groupId });
+    return c.json({
+      activated: activatedItem,
+      groupId: res.groupId,
+      ...(contextUsage ? { contextUsage } : {}),
+    });
   });
 
   app.post("/api/v1/shares/:id/open", (c) => {

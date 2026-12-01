@@ -311,7 +311,7 @@ export function registerCoreTier1Tools(
           const hint = suggestions ? `；可用贴纸参考：${suggestions}` : "；当前贴纸库为空";
           return { ok: false, output: `未找到贴纸 ID "${payload.stickerId}"${hint}` };
         }
-        events.incrementStickerUsage(stickerRec.id);
+        events.incrementStickerUsage(stickerRec.id, "resident");
         payload.sticker = {
           id: stickerRec.id,
           label: stickerRec.label,

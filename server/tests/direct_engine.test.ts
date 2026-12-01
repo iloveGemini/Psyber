@@ -339,6 +339,19 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     await new Promise((r) => setTimeout(r, 60));
 
     const req1 = mockChat.requests[0];
+    // <stickers> 移至 Static Prefix（整段缓存稳定，严禁每轮重复塞入 Dynamic Tail）
+    const stickersMatch = /<stickers>[\s\S]*<\/stickers>/.exec(req1.systemPrompt);
+    expect(stickersMatch).not.toBeNull();
+    expect(stickersMatch![0].length).toBeLessThanOrEqual(500);
+    expect(stickersMatch![0]).toContain("stk-34");
+    const stickerLines = stickersMatch![0]
+      .split("\n")
+      .filter((l) => l.startsWith("- "));
+    expect(stickerLines.length).toBeLessThanOrEqual(30);
+    // 块内按 pack ASC, id ASC 稳定排序（本测同 pack 应严格升序）
+    const sortedLines = [...stickerLines].sort((a, b) => a.localeCompare(b));
+    expect(stickerLines).toEqual(sortedLines);
+
     const u1 = req1.messages[req1.messages.length - 1];
     expect(u1.role).toBe("user");
     expect(Array.isArray(u1.content)).toBe(true);
@@ -350,10 +363,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
         expect(textPart.text).toContain("[贴纸: 贴纸表情名字很长编号34]");
         expect(textPart.text).toContain("你看这张照片");
         expect(textPart.text).toContain('circadian="临近睡前"');
-        const stickersMatch = /<stickers>[\s\S]*<\/stickers>/.exec(textPart.text);
-        expect(stickersMatch).not.toBeNull();
-        expect(stickersMatch![0].length).toBeLessThanOrEqual(500);
-        expect(stickersMatch![0]).toContain("stk-34");
+        expect(textPart.text).not.toContain("<stickers>");
       }
       expect(imgPart).toEqual({
         type: "image",
@@ -362,16 +372,56 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       });
     }
 
-    // 23:45 -> 夜间静默窗；且第二轮回放历史应保留 [贴纸: ...] 与 [图片 media:<hash>]
+    // 相同 clientMessageId 幂等重发绝不重复累加贴纸使用次数
+    const dupRes = await app.request("/api/v1/chat/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ctx.authToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        clientMessageId: "cmsg-mm-1",
+        content: "你看这张照片",
+        stickerId: "stk-34",
+        attachments: [saved.hash],
+      }),
+    });
+    expect(dupRes.status).toBe(202);
+
+    // 用户发送贴纸后递增 userUseCount/userLastUsedAt，而 Psyber 侧计数不污染 userUseCount
+    const usedByUser = ctx.events.getSticker("stk-34");
+    expect(usedByUser?.userUseCount).toBe(1);
+    expect(usedByUser?.userLastUsedAt).not.toBeNull();
+    ctx.events.incrementStickerUsage("stk-00", "resident");
+    const usedByResident = ctx.events.getSticker("stk-00");
+    expect(usedByResident?.useCount).toBe(1);
+    expect(usedByResident?.userUseCount).toBe(0);
+
+    // GET /api/v1/stickers 保持固定入库目录顺序（不因使用频次打乱位置），并透出 userUseCount
+    const listRes = await app.request("/api/v1/stickers", {
+      headers: { authorization: `Bearer ${ctx.authToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      items: Array<{ id: string; userUseCount: number; userLastUsedAt: number | null }>;
+    };
+    expect(listBody.items[0]?.id).toBe("stk-00");
+    expect(listBody.items[34]?.id).toBe("stk-34");
+    expect(listBody.items[34]?.userUseCount).toBe(1);
+    expect(listBody.items[0]?.userUseCount).toBe(0);
+
+    // 23:45 -> 夜间静默窗；第二轮 Static Prefix 字节级不变命中缓存，历史保留 [贴纸: ...] 与 [图片 media:<hash>]
     ctx.clock.jumpToWallClock(2026, 11, 20, 23, 45, 0);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "晚安。" }]);
     await engine.runTurn({ mode: "chat", userText: "准备睡了" });
     const req2 = mockChat.requests[1];
+    expect(req2.systemPrompt).toBe(req1.systemPrompt);
     const prevUser = req2.messages.find((m) => m.role === "user");
     expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain("[贴纸: 贴纸表情名字很长编号34]");
     expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain(`[图片 media:${saved.hash}]`);
     const curUser = req2.messages[req2.messages.length - 1];
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain('circadian="夜间静默窗"');
+    expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).not.toContain("<stickers>");
   });
 
   test("多步思考按 step 分段落盘 journalSteps；door.updated 严格排在助手回复之后；self/user 格式化名字与代词同步", async () => {

@@ -186,7 +186,7 @@ export interface SanitizedSettings {
 | `GET /api/v1/activities` | `?probe=0` 可选 | `{ "activeSession": ActivitySessionView \| null, "spaces": [], "cinema"?: CinemaBridgeStatus }` |
 | `POST /api/v1/media` | `multipart/form-data`（字段 `file`，上限 `20 MB`） | `{ "hash": string, "url": string, "mimeType": string, "size": number }`；超 `20 MB` 返 `413 PAYLOAD_TOO_LARGE` |
 | `GET /api/v1/media/:hash` | 无（支持 `If-None-Match`） | 二进制流 + `ETag` + `Cache-Control: public, max-age=31536000, immutable`；已淘汰临时观影帧返 `410 GONE` |
-| `GET /api/v1/stickers` | 无 | `{ "items": Array<{ "id": string, "label": string, "pack": string, "url": string, "useCount": number }> }` |
+| `GET /api/v1/stickers` | 无 | `{ "items": Array<{ "id": string, "label": string, "pack": string, "url": string, "useCount": number, "userUseCount": number, "userLastUsedAt": number \| null }> }`（按固定目录顺序返回，前端据此渲染「常用」栏与各分类固定网格） |
 | `POST /api/v1/stickers` | `multipart/form-data`（规划待补） | Ring 1.5 规划接口，后端当前仅实现 `GET` |
 | `POST /api/v1/devices/push-token` | 规划待补 | Ring 1.5/2 规划接口，后端当前使用全局通知通道 |
 | `GET /api/v1/settings` | 无 | `SanitizedSettings`（**严禁返回任何 API Key / OAuth Token 明文**） |

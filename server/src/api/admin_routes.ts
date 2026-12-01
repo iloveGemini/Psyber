@@ -935,14 +935,16 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     });
   });
 
-  // 静态贴纸列表（对齐 Spec 04 §2.3）
+  // 静态贴纸列表（对齐 Spec 04 §2.3：按固定目录顺序返回，附带用户独立常用计数供前端「常用」栏排序）
   app.get("/api/v1/stickers", (c) => {
-    const items = deps.events.listStickers(50).map((s) => ({
+    const items = deps.events.listStickers(200, "catalog").map((s) => ({
       id: s.id,
       label: s.label,
       pack: s.pack,
       url: `/api/v1/media/${s.mediaHash}`,
       useCount: s.useCount,
+      userUseCount: s.userUseCount,
+      userLastUsedAt: s.userLastUsedAt,
     }));
     return c.json({ items });
   });

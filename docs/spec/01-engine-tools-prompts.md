@@ -91,7 +91,8 @@ export interface ModelRef {
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
 │     2. <core> `memory/core/{boundaries,mirror,open,state,glossary}.md`   │
-│     3. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
+│     3. <stickers> 可用贴纸稳定快照（id + 语义，≤30 条 / ≤500 字，进缓存） │
+│     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 2 · Append-Only History] —— 映射为 messages[]，严禁回改历史消息 │
@@ -110,7 +111,6 @@ export interface ModelRef {
 │       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
 │       ├─ <perception> 开启余光感知时的防抖单行近况快照（若有）          │
 │       ├─ <mood> 预留扩展槽位（`MoodProvider` 尚未实现）                 │
-│       ├─ <stickers> 可用贴纸清单（id + 简短语义，≤30 条 / ≤500 字）     │
 │       ├─ <events_notice> 待告知系统事实（拆封抽屉、分享已拆阅）          │
 │       ├─ <eval_notice> 开启召回评测透明告知时的客观提示（若有）          │
 │       ├─ <shared_items> 本段已递出分享卡标题防重复列表（若有）          │

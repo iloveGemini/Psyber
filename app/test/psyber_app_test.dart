@@ -3815,6 +3815,74 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(controller.memoryMcpActiveNotifier.value, isFalse);
   });
+
+  testWidgets('贴纸面板「常用」栏按用户频次排序且隔离 Psyber 计数，原分类保持固定顺序', (tester) async {
+    final api = FakePsyberApiClient()
+      ..stickers = const [
+        StickerView(id: 'hi', label: '嗨', url: '', pack: '日常', useCount: 20, userUseCount: 0),
+        StickerView(
+          id: 'comfort',
+          label: '抱抱',
+          url: '',
+          pack: '日常',
+          useCount: 3,
+          userUseCount: 2,
+          userLastUsedAt: 1000,
+        ),
+        StickerView(
+          id: 'laugh',
+          label: '哈哈笑死',
+          url: '',
+          pack: '情绪',
+          useCount: 5,
+          userUseCount: 5,
+          userLastUsedAt: 2000,
+        ),
+      ];
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('open_stickers_button')));
+    await tester.pumpAndSettle();
+
+    // 「全部」页展示常用栏：仅包含用户用过的贴纸（不含仅 Psyber 用过的 hi），且 laugh(5) 排在 comfort(2) 之前
+    expect(find.byKey(const Key('sticker_frequent_section')), findsOneWidget);
+    expect(find.byKey(const Key('sticker_frequent_option_laugh')), findsOneWidget);
+    expect(find.byKey(const Key('sticker_frequent_option_comfort')), findsOneWidget);
+    expect(find.byKey(const Key('sticker_frequent_option_hi')), findsNothing);
+    final laughX = tester.getTopLeft(find.byKey(const Key('sticker_frequent_option_laugh'))).dx;
+    final comfortX = tester.getTopLeft(find.byKey(const Key('sticker_frequent_option_comfort'))).dx;
+    expect(laughX, lessThan(comfortX));
+
+    // 下方「全部贴纸」保持目录原序（hi 在 comfort 之前）
+    final hiMainX = tester.getTopLeft(find.byKey(const Key('sticker_option_hi'))).dx;
+    final comfortMainX = tester.getTopLeft(find.byKey(const Key('sticker_option_comfort'))).dx;
+    expect(hiMainX, lessThan(comfortMainX));
+
+    // 切到具体分类包时隐藏「常用」栏，只显示该包内固定顺序
+    await tester.tap(find.widgetWithText(ChoiceChip, '日常'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('sticker_frequent_section')), findsNothing);
+    expect(find.byKey(const Key('sticker_option_hi')), findsOneWidget);
+    expect(find.byKey(const Key('sticker_option_comfort')), findsOneWidget);
+    expect(find.byKey(const Key('sticker_option_laugh')), findsNothing);
+  });
 }
 
 class _FakeVoiceBridge implements VoiceBridge {
