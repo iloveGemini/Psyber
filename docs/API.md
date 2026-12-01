@@ -102,7 +102,9 @@
 | `POST /api/v1/avatars/:who` | Ring 1.5 | 上传用户或Psyber头像（`:who` 为 `user` 或 `resident`，SHA-256 落盘 `media/`） |
 | `POST /api/v1/perception/report` | Ring 2 | 外部设备/客户端/快捷指令上报脱敏语义感知（现行支持 `place` / `phone` / `desk`，Spec 08 扩展 `music` / `routine` / `timezone` / `presence` / `calendar_busy`；严格校验 `perception` 采集上限开关，硬拦截原始 GPS 坐标与日历明细字段，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
 | `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（支持 `?limit=N`，列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
-| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `mobile` / `all`，Spec 08 扩展 `music` / `routine` / `ambient` / `calendar_busy`；擦除权永久归用户） |
+| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `mobile` / `all`；擦除权永久归用户） |
+| `GET/POST /api/v1/music/state` | Ring 2 | 读取或同步内置唱片角播放状态（音乐/白噪音模式、当前曲目、队列、播放模式、进度与 `emitter: "client" \| "agent"` 防回环标识；变更广播 `music.updated` SSE） |
+| `GET /api/v1/music/*` | Ring 2 | 唱片角可插拔音源接口：`search`、`parse`（播放链与 LRC 歌词）、`local/:id/stream`（本地曲库 HTTP `Range` 流）、`playlists`、`recommend`、`fm`、`intelligence`、`like` 与网易云可选扫码鉴权 `/auth/*`（Cookie 强制 `0600` 存 `credentials.json`） |
 
 ---
 

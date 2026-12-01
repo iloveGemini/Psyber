@@ -351,6 +351,77 @@ abstract class PsyberApiClient {
     String scope = 'once',
   });
 
+  /// Slice 5：读取内置唱片与音源总览状态（GET /api/v1/music/state）。
+  Future<MusicOverviewView> getMusicState(ConnectionProfile profile);
+
+  /// Slice 5：上报客户端播放态 / 切歌 / 白噪音切换（POST /api/v1/music/state）。
+  Future<MusicPlaybackStateView> updateMusicState(
+    ConnectionProfile profile,
+    Map<String, dynamic> patch,
+  );
+
+  /// Slice 5：按关键词搜索曲库（本地 + 已登录网易云）。
+  Future<List<MusicTrackView>> searchMusic(
+    ConnectionProfile profile, {
+    required String query,
+    String source = 'all',
+    int limit = 15,
+  });
+
+  /// Slice 5：解析单曲播放链接与歌词。
+  Future<MusicTrackView> parseMusicTrack(
+    ConnectionProfile profile,
+    String trackId,
+  );
+
+  /// Slice 5：拉取用户歌单或本地曲库合集。
+  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(ConnectionProfile profile);
+
+  /// Slice 5：拉取歌单内曲目列表。
+  Future<List<MusicTrackView>> getMusicPlaylistTracks(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+  });
+
+  /// Slice 5：每日推荐。
+  Future<List<MusicTrackView>> getMusicRecommend(ConnectionProfile profile);
+
+  /// Slice 5：私人 FM。
+  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile);
+
+  /// Slice 5：FM 垃圾桶标记跳过。
+  Future<bool> trashMusicFmTrack(ConnectionProfile profile, String trackId);
+
+  /// Slice 5：心动模式。
+  Future<List<MusicTrackView>> getMusicIntelligence(
+    ConnectionProfile profile, {
+    required String trackId,
+    required String playlistId,
+  });
+
+  /// Slice 5：红心喜欢 ID 列表。
+  Future<List<String>> getMusicLikes(ConnectionProfile profile);
+
+  /// Slice 5：红心喜欢 / 取消喜欢。
+  Future<bool> toggleMusicLike(
+    ConnectionProfile profile, {
+    required String trackId,
+    required bool like,
+  });
+
+  /// Slice 5：发起网易云二维码登录。
+  Future<MusicQrView> createMusicQrLogin(ConnectionProfile profile);
+
+  /// Slice 5：轮询网易云二维码扫码状态。
+  Future<MusicQrCheckView> checkMusicQrLogin(
+    ConnectionProfile profile,
+    String unikey,
+  );
+
+  /// Slice 5：退出网易云音乐登录。
+  Future<NeteaseAuthStatusView> logoutMusicNetease(ConnectionProfile profile);
+
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
@@ -1576,6 +1647,246 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'scope': scope,
       },
     );
+  }
+
+  @override
+  Future<MusicOverviewView> getMusicState(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/state');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicOverviewView.fromJson(json);
+  }
+
+  @override
+  Future<MusicPlaybackStateView> updateMusicState(
+    ConnectionProfile profile,
+    Map<String, dynamic> patch,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/state');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: patch,
+    );
+    final raw = json['state'];
+    return raw is Map<String, dynamic>
+        ? MusicPlaybackStateView.fromJson(raw)
+        : const MusicPlaybackStateView();
+  }
+
+  @override
+  Future<List<MusicTrackView>> searchMusic(
+    ConnectionProfile profile, {
+    required String query,
+    String source = 'all',
+    int limit = 15,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/search')
+        .replace(queryParameters: {
+      'q': query,
+      'source': source,
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['tracks'];
+    return raw is List<dynamic>
+        ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
+        : const <MusicTrackView>[];
+  }
+
+  @override
+  Future<MusicTrackView> parseMusicTrack(
+    ConnectionProfile profile,
+    String trackId,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/parse')
+        .replace(queryParameters: {'id': trackId});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['track'];
+    if (raw is Map<String, dynamic>) {
+      return MusicTrackView.fromJson(raw);
+    }
+    throw const ApiException(
+        statusCode: 404, code: 'NOT_FOUND', message: '未找到曲目流地址');
+  }
+
+  @override
+  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/playlists');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['playlists'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(MusicPlaylistSummaryView.fromJson)
+            .toList(growable: false)
+        : const <MusicPlaylistSummaryView>[];
+  }
+
+  @override
+  Future<List<MusicTrackView>> getMusicPlaylistTracks(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+  }) async {
+    final encodedId = Uri.encodeComponent(playlistId);
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/playlists/$encodedId/tracks',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['tracks'];
+    return raw is List<dynamic>
+        ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
+        : const <MusicTrackView>[];
+  }
+
+  @override
+  Future<List<MusicTrackView>> getMusicRecommend(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/recommend');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['tracks'];
+    return raw is List<dynamic>
+        ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
+        : const <MusicTrackView>[];
+  }
+
+  @override
+  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/fm');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['tracks'];
+    return raw is List<dynamic>
+        ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
+        : const <MusicTrackView>[];
+  }
+
+  @override
+  Future<bool> trashMusicFmTrack(ConnectionProfile profile, String trackId) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/fm/trash');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'id': trackId},
+    );
+    return json['ok'] == true;
+  }
+
+  @override
+  Future<List<MusicTrackView>> getMusicIntelligence(
+    ConnectionProfile profile, {
+    required String trackId,
+    required String playlistId,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/intelligence')
+        .replace(queryParameters: {'id': trackId, 'pid': playlistId});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['tracks'];
+    return raw is List<dynamic>
+        ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
+        : const <MusicTrackView>[];
+  }
+
+  @override
+  Future<List<String>> getMusicLikes(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/like');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['ids'];
+    return raw is List<dynamic>
+        ? raw.whereType<String>().toList(growable: false)
+        : const <String>[];
+  }
+
+  @override
+  Future<bool> toggleMusicLike(
+    ConnectionProfile profile, {
+    required String trackId,
+    required bool like,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/like');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'id': trackId, 'like': like},
+    );
+    return json['ok'] == true;
+  }
+
+  @override
+  Future<MusicQrView> createMusicQrLogin(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/auth/qr');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicQrView.fromJson(json);
+  }
+
+  @override
+  Future<MusicQrCheckView> checkMusicQrLogin(
+    ConnectionProfile profile,
+    String unikey,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/auth/qr/check')
+        .replace(queryParameters: {'key': unikey});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicQrCheckView.fromJson(json);
+  }
+
+  @override
+  Future<NeteaseAuthStatusView> logoutMusicNetease(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/auth/logout');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['auth'];
+    return raw is Map<String, dynamic>
+        ? NeteaseAuthStatusView.fromJson(raw)
+        : const NeteaseAuthStatusView();
   }
 
   @override

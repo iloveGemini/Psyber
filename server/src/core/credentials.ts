@@ -21,6 +21,8 @@ export interface StoredCredentials {
   channelTokens: Record<string, string>;
   /** 外部 MCP 服务器通过 ${cred:<key>} 引用的敏感密钥（仅存 0600 权限的 credentials.json） */
   mcpSecrets?: Record<string, string>;
+  /** 可选网易云音乐 Cookie（仅存 0600 权限的 credentials.json，绝不进 config.json 或日志） */
+  neteaseCookie?: string;
 }
 
 const EMPTY_CREDENTIALS: StoredCredentials = {
@@ -62,10 +64,15 @@ export async function loadCredentials(dataDir: string): Promise<StoredCredential
       typeof parsed.oauthDeviceId === "string" && parsed.oauthDeviceId.trim()
         ? parsed.oauthDeviceId.trim()
         : undefined;
+    const neteaseCookie =
+      typeof parsed.neteaseCookie === "string" && parsed.neteaseCookie.trim()
+        ? parsed.neteaseCookie.trim()
+        : undefined;
     return {
       apiKeys: parsed.apiKeys && typeof parsed.apiKeys === "object" ? { ...parsed.apiKeys } : {},
       oauth: sanitizeOAuthMap(parsed.oauth),
       ...(oauthDeviceId ? { oauthDeviceId } : {}),
+      ...(neteaseCookie ? { neteaseCookie } : {}),
       channelTokens:
         parsed.channelTokens && typeof parsed.channelTokens === "object"
           ? { ...parsed.channelTokens }
@@ -102,6 +109,9 @@ export async function saveCredentials(dataDir: string, creds: StoredCredentials)
   }
   if (typeof creds.oauthDeviceId === "string" && creds.oauthDeviceId.trim()) {
     payload.oauthDeviceId = creds.oauthDeviceId.trim();
+  }
+  if (typeof creds.neteaseCookie === "string" && creds.neteaseCookie.trim()) {
+    payload.neteaseCookie = creds.neteaseCookie.trim();
   }
   const content = JSON.stringify(payload, null, 2) + "\n";
 

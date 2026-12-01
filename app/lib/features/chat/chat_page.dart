@@ -15,6 +15,8 @@ import '../../../expression/expression_renderer.dart';
 import '../../../shared/paper_grain.dart';
 import '../../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
+import '../music/music_drawer_sheet.dart';
+import '../music/music_mini_capsule.dart';
 import '../settings/settings_panel.dart';
 import 'widgets/adaptive_composer.dart';
 import 'widgets/app_drawers.dart';
@@ -630,7 +632,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   imagePicker: widget.imagePicker,
                 ),
               Expanded(
-                child: Stack(
+                child: LayoutBuilder(
+                  builder: (context, constraints) => Stack(
                   children: [
                     if (colors.hasPaperGrain)
                       Positioned.fill(
@@ -1539,7 +1542,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           ),
                         ),
                       ),
+                    MusicMiniCapsule(
+                      controller: widget.controller.musicController,
+                      viewportSize: constraints.biggest,
+                      onOpenDrawer: () => unawaited(
+                        showMusicDrawerSheet(
+                          context,
+                          controller: widget.controller,
+                        ),
+                      ),
+                    ),
                   ],
+                ),
                 ),
               ),
             ],

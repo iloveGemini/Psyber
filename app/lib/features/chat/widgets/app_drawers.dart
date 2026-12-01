@@ -9,6 +9,7 @@ import '../../../core/media/image_picker.dart';
 import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../shared/theme.dart';
+import '../../music/music_drawer_sheet.dart';
 import '../../settings/drawer_modal.dart';
 import '../../settings/settings_panel.dart';
 import 'dual_status_card.dart';
@@ -215,6 +216,29 @@ class LeftArchivePanelContent extends StatelessWidget {
                       Navigator.of(context).pop();
                     }
                     onOpenSettings();
+                  },
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  key: const Key('music_drawer_button'),
+                  tooltip: '唱片与伴生声景',
+                  icon: Icon(
+                    PhosphorIconsLight.vinylRecord,
+                    size: 18,
+                    color: colors.inkQuiet,
+                  ),
+                  constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(34, 34),
+                    fixedSize: const Size(34, 34),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: () {
+                    if (!isSidebar) {
+                      Navigator.of(context).pop();
+                    }
+                    unawaited(showMusicDrawerSheet(context, controller: controller));
                   },
                 ),
                 const Spacer(),
@@ -1033,12 +1057,10 @@ class ActivityPopoverCard extends StatelessWidget {
               controller: controller,
               onAfterEnd: onClose,
             ),
-            const SizedBox(height: 12),
-            Center(
-              child: Text(
-                '更多共处活动将陆续加入',
-                style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
-              ),
+            const SizedBox(height: 10),
+            _MusicQuickEntryCard(
+              controller: controller,
+              onBeforeOpen: onClose,
             ),
           ],
         ),
@@ -1112,12 +1134,10 @@ class RightActivityDrawer extends StatelessWidget {
                     controller: controller,
                     onAfterEnd: () => Navigator.of(context).pop(),
                   ),
-                  const SizedBox(height: 18),
-                  Center(
-                    child: Text(
-                      '更多共处活动将陆续加入',
-                      style: TextStyle(fontSize: 12, color: colors.inkFaint),
-                    ),
+                  const SizedBox(height: 12),
+                  _MusicQuickEntryCard(
+                    controller: controller,
+                    onBeforeOpen: () => Navigator.of(context).pop(),
                   ),
                 ],
               ),
@@ -1125,6 +1145,85 @@ class RightActivityDrawer extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _MusicQuickEntryCard extends StatelessWidget {
+  const _MusicQuickEntryCard({
+    required this.controller,
+    required this.onBeforeOpen,
+  });
+
+  final AppController controller;
+  final VoidCallback onBeforeOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return ListenableBuilder(
+      listenable: controller.musicController,
+      builder: (context, _) {
+        final music = controller.musicController;
+        final track = music.state.currentTrack;
+        final noiseLabel = switch (music.state.activeNoiseTrack) {
+          'breeze' => '微风',
+          'coffee' => '咖啡馆',
+          _ => '雨声',
+        };
+        final subtitle = music.state.soundTrackMode == 'noise'
+            ? '白噪音 · $noiseLabel'
+            : (track != null ? '${track.title} · ${track.artist}' : '选歌、歌词同步、雨声/微风白噪音');
+        return InkWell(
+          key: const Key('activity_music_entry_card'),
+          borderRadius: BorderRadius.circular(14),
+          onTap: () {
+            onBeforeOpen();
+            unawaited(showMusicDrawerSheet(context, controller: controller));
+          },
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.mineralCanvas,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  PhosphorIconsLight.vinylRecord,
+                  size: 20,
+                  color: music.isPlaying ? colors.accent : colors.inkDeep,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '一起听 · 唱片与声景',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(PhosphorIconsLight.caretRight, size: 15, color: colors.inkFaint),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

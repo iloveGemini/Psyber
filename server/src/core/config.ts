@@ -1235,6 +1235,45 @@ export function mergePerceptionConfig(
   };
 }
 
+/** 唱片角音乐扩展配置（落盘于 <dataDir>/config.json 的 music 节点，绝不含 Cookie 等敏感凭证） */
+export interface MusicConfig {
+  /** 是否开启内置唱片角接口与音源（默认 true） */
+  enabled: boolean;
+  /** 是否挂载可选网易云音乐音源适配（默认 true；关闭后仅使用本地曲库与内置氛围白噪音） */
+  neteaseEnabled: boolean;
+  /** 可选额外只读本地曲库目录（默认扫描 <dataDir>/library/music/） */
+  localDirs?: string[];
+}
+
+export const DEFAULT_MUSIC_CONFIG: MusicConfig = {
+  enabled: true,
+  neteaseEnabled: true,
+};
+
+export function mergeMusicConfig(
+  base?: Partial<MusicConfig>,
+  patch?: Partial<MusicConfig>,
+): MusicConfig {
+  const b = isPlainRecord(base) ? (base as Partial<MusicConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<MusicConfig>) : undefined;
+  const rawDirs = p?.localDirs !== undefined ? p.localDirs : b?.localDirs;
+  const localDirs = Array.isArray(rawDirs)
+    ? rawDirs
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim().slice(0, 512))
+        .slice(0, 12)
+    : undefined;
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_MUSIC_CONFIG.enabled),
+    neteaseEnabled: pickBool(
+      b?.neteaseEnabled,
+      p?.neteaseEnabled,
+      DEFAULT_MUSIC_CONFIG.neteaseEnabled,
+    ),
+    ...(localDirs && localDirs.length > 0 ? { localDirs } : {}),
+  };
+}
+
 /**
  * 单 Psyber 实例核心配置（存盘于 <dataDir>/config.json，绝不含明文密钥）。
  */
@@ -1302,6 +1341,8 @@ export interface PsyberConfig {
   cinema?: CinemaConfig;
   /** 伴生余光感知采集上限配置（默认全部关闭，绝不静默采集） */
   perception?: PerceptionConfig;
+  /** 内置唱片角与可插拔音源配置（默认开启本地曲库/白噪与可选网易云适配） */
+  music?: MusicConfig;
   /** 运行 Psyber 自建服务的设备名称（如 "Mac mini" / "家里服务器"；留空时按运行平台自动识别，注入 main.md 的 {{service_device}}） */
   serviceDevice?: string;
   /** 用户自定义补充提示词（留空时不注入；非空时自动注入 main.md 的 {{user_prompt}}） */
@@ -1424,6 +1465,7 @@ export async function loadOrCreateConfig(
       memoryMcp: mergeMemoryMcpConfig(),
       cinema: mergeCinemaConfig(),
       perception: mergePerceptionConfig(),
+      music: mergeMusicConfig(),
       genesisCompleted: false,
     };
     await saveConfig(dataDir, cfg);
@@ -1501,6 +1543,7 @@ export async function loadOrCreateConfig(
     memoryMcp: mergeMemoryMcpConfig(cfg.memoryMcp),
     cinema: mergeCinemaConfig(cfg.cinema),
     perception: mergePerceptionConfig(cfg.perception),
+    music: mergeMusicConfig(cfg.music),
     bash: cfg.bash
       ? {
           ...(Array.isArray(cfg.bash.allowedDirs)

@@ -3,6 +3,7 @@ import Cocoa
 import CoreAudio
 import CoreMediaIO
 import FlutterMacOS
+import MediaPlayer
 import Speech
 import UserNotifications
 
@@ -11,6 +12,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var localNotificationsChannel: FlutterMethodChannel?
   private var voiceController: PsyberVoiceController?
   private var perceptionController: PsyberMacPerceptionController?
+  private var musicController: PsyberMacMusicPlayerController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -53,11 +55,23 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
     self.localNotificationsChannel = notifyChannel
     UNUserNotificationCenter.current().delegate = self
 
+    let musicChannel = FlutterMethodChannel(
+      name: "psyber/music",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let musicCtrl = PsyberMacMusicPlayerController(channel: musicChannel)
+    musicChannel.setMethodCallHandler { [weak musicCtrl] call, result in
+      musicCtrl?.handle(call, result: result)
+    }
+    self.musicController = musicCtrl
+
     let voiceChannel = FlutterMethodChannel(
       name: "psyber/voice",
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
-    let voiceCtrl = PsyberVoiceController(channel: voiceChannel)
+    let voiceCtrl = PsyberVoiceController(channel: voiceChannel) { [weak musicCtrl] in
+      musicCtrl?.pauseForExternalAudio()
+    }
     voiceChannel.setMethodCallHandler { [weak voiceCtrl] call, result in
       voiceCtrl?.handle(call, result: result)
     }
@@ -282,9 +296,11 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   private var playingAudioId: String?
   private var playbackTimer: Timer?
   private var downloadTask: URLSessionDataTask?
+  private let onAudioTakeover: (() -> Void)?
 
-  init(channel: FlutterMethodChannel) {
+  init(channel: FlutterMethodChannel, onAudioTakeover: (() -> Void)? = nil) {
     self.channel = channel
+    self.onAudioTakeover = onAudioTakeover
     super.init()
   }
 
@@ -355,6 +371,7 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   }
 
   private func startRecording(localeIdentifier: String?, result: @escaping FlutterResult) {
+    onAudioTakeover?()
     stopPlayback(notify: true)
     cancelRecording()
 
@@ -684,6 +701,7 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   }
 
   private func playAudio(id: String, urlString: String, token: String, result: @escaping FlutterResult) {
+    onAudioTakeover?()
     stopPlayback(notify: true)
     let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
       .appendingPathComponent("psyber_voice", isDirectory: true)
@@ -1079,5 +1097,493 @@ private final class PsyberMacPerceptionController {
       }
     }
     return false
+  }
+}
+
+final class PsyberMacMusicPlayerController {
+  private let channel: FlutterMethodChannel
+  private var player: AVPlayer?
+  private var timeObserver: Any?
+  private var endObserver: NSObjectProtocol?
+  private var failObserver: NSObjectProtocol?
+  private var itemStatusObservation: NSKeyValueObservation?
+
+  private var noiseEngine: AVAudioEngine?
+  private var noiseNode: AVAudioSourceNode?
+  private var currentNoiseTrack: String?
+  private var remoteConfigured = false
+  private var remoteTargetTokens: [(MPRemoteCommand, Any)] = []
+  private var lastMeta: [String: Any] = [:]
+  private var lastPublishedDuration: Double = 0
+  private var playGeneration: Int = 0
+  private var isPlaybackActive = false
+
+  init(channel: FlutterMethodChannel) {
+    self.channel = channel
+  }
+
+  deinit {
+    teardownPlayer()
+    stopNoiseEngine()
+    if #available(macOS 10.12.2, *) {
+      for (cmd, token) in remoteTargetTokens {
+        cmd.removeTarget(token)
+      }
+    }
+    remoteTargetTokens.removeAll()
+  }
+
+  func pauseForExternalAudio() {
+    guard isPlaybackActive else { return }
+    pausePlayback()
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    switch call.method {
+    case "playTrack":
+      guard let urlString = args["url"] as? String,
+            let url = URL(string: urlString) else {
+        result(FlutterError(code: "INVALID_ARGS", message: "missing track url", details: nil))
+        return
+      }
+      let token = (args["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let title = (args["title"] as? String) ?? "未知曲目"
+      let artist = (args["artist"] as? String) ?? "未知音乐人"
+      let album = args["album"] as? String
+      let positionSec = (args["positionSec"] as? NSNumber)?.doubleValue ?? 0
+      let durationSec = (args["durationSec"] as? NSNumber)?.doubleValue ?? 0
+      playTrack(
+        url: url,
+        token: (token?.isEmpty == false) ? token : nil,
+        title: title,
+        artist: artist,
+        album: album,
+        positionSec: positionSec,
+        durationSec: durationSec
+      )
+      result(true)
+    case "startNoise":
+      let track = (args["track"] as? String) ?? "rain"
+      startNoise(track: track)
+      result(true)
+    case "pause":
+      pausePlayback()
+      result(true)
+    case "resume":
+      resumePlayback()
+      result(true)
+    case "seek":
+      let pos = (args["positionSec"] as? NSNumber)?.doubleValue ?? 0
+      seekTo(positionSec: pos)
+      result(true)
+    case "stop":
+      stopAll()
+      result(true)
+    case "updateMetadata":
+      updateNowPlaying(
+        title: (args["title"] as? String) ?? (lastMeta["title"] as? String ?? "Psyber 唱片"),
+        artist: (args["artist"] as? String) ?? (lastMeta["artist"] as? String ?? ""),
+        album: args["album"] as? String,
+        positionSec: (args["positionSec"] as? NSNumber)?.doubleValue ?? 0,
+        durationSec: (args["durationSec"] as? NSNumber)?.doubleValue ?? 0,
+        isPlaying: (args["isPlaying"] as? Bool) ?? false
+      )
+      result(true)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func playTrack(
+    url: URL,
+    token: String?,
+    title: String,
+    artist: String,
+    album: String?,
+    positionSec: Double,
+    durationSec: Double
+  ) {
+    configureRemoteCommandsIfNeeded()
+    stopNoiseEngine()
+    teardownPlayer()
+    playGeneration += 1
+    let gen = playGeneration
+    isPlaybackActive = true
+    lastPublishedDuration = durationSec
+
+    let item: AVPlayerItem
+    if let token {
+      let asset = AVURLAsset(
+        url: url,
+        options: [
+          "AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]
+        ]
+      )
+      item = AVPlayerItem(asset: asset)
+    } else {
+      item = AVPlayerItem(url: url)
+    }
+
+    let player = AVPlayer(playerItem: item)
+    player.automaticallyWaitsToMinimizeStalling = true
+    self.player = player
+
+    itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+      guard observed.status == .failed else { return }
+      let msg = observed.error?.localizedDescription ?? "音频加载失败"
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.playGeneration == gen else { return }
+        self.isPlaybackActive = false
+        self.emitEvent(["type": "error", "message": msg])
+      }
+    }
+
+    endObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemDidPlayToEndTime,
+      object: item,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, self.playGeneration == gen else { return }
+      self.emitEvent(["type": "ended"])
+    }
+
+    failObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemFailedToPlayToEndTime,
+      object: item,
+      queue: .main
+    ) { [weak self] note in
+      guard let self, self.playGeneration == gen else { return }
+      self.isPlaybackActive = false
+      let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+      self.emitEvent(["type": "error", "message": err?.localizedDescription ?? "音频播放中断"])
+    }
+
+    let interval = CMTime(seconds: 0.5, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
+      guard let self, let player, let currentItem = player.currentItem else { return }
+      let pos = max(0, CMTimeGetSeconds(time))
+      let rawDur = CMTimeGetSeconds(currentItem.duration)
+      let dur = rawDur.isFinite && rawDur > 0 ? rawDur : durationSec
+      guard pos.isFinite else { return }
+      self.emitEvent([
+        "type": "progress",
+        "positionSec": pos,
+        "durationSec": dur.isFinite ? dur : 0,
+      ])
+      if dur.isFinite && dur > 0 && abs(dur - self.lastPublishedDuration) > 0.5 {
+        self.lastPublishedDuration = dur
+        self.refreshNowPlayingElapsed(positionSec: pos, durationSec: dur, isPlaying: player.rate > 0)
+      }
+    }
+
+    if positionSec > 0.5 {
+      let target = CMTime(seconds: positionSec, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+      player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] _ in
+        DispatchQueue.main.async {
+          guard let self, self.playGeneration == gen, self.isPlaybackActive else { return }
+          player?.play()
+        }
+      }
+    } else {
+      player.play()
+    }
+
+    updateNowPlaying(
+      title: title,
+      artist: artist,
+      album: album,
+      positionSec: positionSec,
+      durationSec: durationSec,
+      isPlaying: true
+    )
+    emitEvent(["type": "state", "isPlaying": true])
+  }
+
+  private func startNoise(track: String) {
+    configureRemoteCommandsIfNeeded()
+    teardownPlayer()
+    stopNoiseEngine()
+    playGeneration += 1
+    isPlaybackActive = true
+    currentNoiseTrack = track
+
+    let engine = AVAudioEngine()
+    let sampleRate: Double = 44100.0
+    guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
+      return
+    }
+
+    var b0L: Float = 0, b1L: Float = 0, b2L: Float = 0
+    var b0R: Float = 0, b1R: Float = 0, b2R: Float = 0
+    var lpL: Float = 0, lpR: Float = 0
+    var phase: Double = 0
+    var dropEnv: Float = 0
+    var seed: UInt64 = 0x5EED_CAFE_1234
+
+    func nextRand() -> Float {
+      seed = seed &* 6364136223846793005 &+ 1442695040888963407
+      let bits = UInt32((seed >> 33) & 0x7FFF_FFFF)
+      return (Float(bits) / Float(0x3FFF_FFFF)) - 1.0
+    }
+
+    let sourceNode = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+      let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
+      guard ablPointer.count >= 2,
+            let leftBuf = ablPointer[0].mData?.assumingMemoryBound(to: Float.self),
+            let rightBuf = ablPointer[1].mData?.assumingMemoryBound(to: Float.self) else {
+        return noErr
+      }
+
+      for i in 0..<Int(frameCount) {
+        let wL = nextRand()
+        let wR = nextRand()
+
+        b0L = 0.99765 * b0L + wL * 0.0990460
+        b1L = 0.96300 * b1L + wL * 0.2965164
+        b2L = 0.57000 * b2L + wL * 1.0526913
+        let pinkL = (b0L + b1L + b2L + wL * 0.1848) * 0.08
+
+        b0R = 0.99765 * b0R + wR * 0.0990460
+        b1R = 0.96300 * b1R + wR * 0.2965164
+        b2R = 0.57000 * b2R + wR * 1.0526913
+        let pinkR = (b0R + b1R + b2R + wR * 0.1848) * 0.08
+
+        phase += 1.0 / sampleRate
+        var outL: Float
+        var outR: Float
+
+        switch track {
+        case "breeze":
+          let swell = Float(0.55 + 0.45 * sin(phase * 2.0 * Double.pi * 0.11))
+          lpL = lpL * 0.96 + pinkL * 0.04
+          lpR = lpR * 0.96 + pinkR * 0.04
+          outL = lpL * 1.6 * swell
+          outR = lpR * 1.6 * swell
+        case "coffee":
+          lpL = lpL * 0.92 + pinkL * 0.08
+          lpR = lpR * 0.92 + pinkR * 0.08
+          let murmur = Float(0.85 + 0.15 * sin(phase * 2.0 * Double.pi * 0.37))
+          outL = (lpL * 1.25 + pinkL * 0.22) * murmur
+          outR = (lpR * 1.25 + pinkR * 0.22) * murmur
+        default:
+          if dropEnv < 0.002 && nextRand() > 0.997 {
+            dropEnv = 0.12
+          }
+          dropEnv *= 0.995
+          lpL = lpL * 0.85 + pinkL * 0.15
+          lpR = lpR * 0.85 + pinkR * 0.15
+          outL = lpL * 0.95 + wL * dropEnv * 0.08
+          outR = lpR * 0.95 + wR * dropEnv * 0.08
+        }
+
+        leftBuf[i] = max(-0.85, min(0.85, outL))
+        rightBuf[i] = max(-0.85, min(0.85, outR))
+      }
+      return noErr
+    }
+
+    engine.attach(sourceNode)
+    engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
+    engine.mainMixerNode.outputVolume = 0.65
+    do {
+      try engine.start()
+      self.noiseEngine = engine
+      self.noiseNode = sourceNode
+      let label: String
+      switch track {
+      case "breeze": label = "环境白噪音 · 微风"
+      case "coffee": label = "环境白噪音 · 咖啡馆"
+      default: label = "环境白噪音 · 雨声"
+      }
+      updateNowPlaying(
+        title: label,
+        artist: "Psyber 伴生声景",
+        album: nil,
+        positionSec: 0,
+        durationSec: 0,
+        isPlaying: true
+      )
+      emitEvent(["type": "state", "isPlaying": true])
+    } catch {
+      emitEvent(["type": "error", "message": error.localizedDescription])
+    }
+  }
+
+  private func pausePlayback() {
+    isPlaybackActive = false
+    player?.pause()
+    noiseEngine?.pause()
+    updateNowPlayingPlaying(false)
+    emitEvent(["type": "state", "isPlaying": false])
+  }
+
+  private func resumePlayback() {
+    if let player {
+      isPlaybackActive = true
+      player.play()
+      updateNowPlayingPlaying(true)
+      emitEvent(["type": "state", "isPlaying": true])
+      return
+    }
+    if let engine = noiseEngine {
+      isPlaybackActive = true
+      try? engine.start()
+      updateNowPlayingPlaying(true)
+      emitEvent(["type": "state", "isPlaying": true])
+    } else if let track = currentNoiseTrack {
+      startNoise(track: track)
+    }
+  }
+
+  private func seekTo(positionSec: Double) {
+    guard let player else { return }
+    let clamped = max(0, positionSec)
+    let target = CMTime(seconds: clamped, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    refreshNowPlayingElapsed(positionSec: clamped, durationSec: lastPublishedDuration, isPlaying: isPlaybackActive)
+  }
+
+  private func stopAll() {
+    playGeneration += 1
+    isPlaybackActive = false
+    teardownPlayer()
+    stopNoiseEngine()
+    currentNoiseTrack = nil
+    if #available(macOS 10.12.2, *) {
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+      MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+    emitEvent(["type": "state", "isPlaying": false])
+  }
+
+  private func teardownPlayer() {
+    if let obs = timeObserver, let p = player {
+      p.removeTimeObserver(obs)
+    }
+    timeObserver = nil
+    itemStatusObservation?.invalidate()
+    itemStatusObservation = nil
+    if let obs = endObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    endObserver = nil
+    if let obs = failObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
+    failObserver = nil
+    player?.pause()
+    player?.replaceCurrentItem(with: nil)
+    player = nil
+  }
+
+  private func stopNoiseEngine() {
+    noiseEngine?.stop()
+    if let node = noiseNode, let engine = noiseEngine {
+      engine.detach(node)
+    }
+    noiseNode = nil
+    noiseEngine = nil
+  }
+
+  private func configureRemoteCommandsIfNeeded() {
+    guard !remoteConfigured else { return }
+    remoteConfigured = true
+    guard #available(macOS 10.12.2, *) else { return }
+    let center = MPRemoteCommandCenter.shared()
+    center.playCommand.isEnabled = true
+    remoteTargetTokens.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remoteToggle", "desiredPlaying": true])
+      return .success
+    }))
+    center.pauseCommand.isEnabled = true
+    remoteTargetTokens.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remoteToggle", "desiredPlaying": false])
+      return .success
+    }))
+    center.togglePlayPauseCommand.isEnabled = true
+    remoteTargetTokens.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remoteToggle"])
+      return .success
+    }))
+    center.nextTrackCommand.isEnabled = true
+    remoteTargetTokens.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remoteNext"])
+      return .success
+    }))
+    center.previousTrackCommand.isEnabled = true
+    remoteTargetTokens.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remotePrev"])
+      return .success
+    }))
+    center.changePlaybackPositionCommand.isEnabled = true
+    remoteTargetTokens.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak self] event in
+      guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
+      }
+      self?.emitEvent(["type": "remoteSeek", "positionSec": posEvent.positionTime])
+      return .success
+    }))
+  }
+
+  private func updateNowPlaying(
+    title: String,
+    artist: String,
+    album: String?,
+    positionSec: Double,
+    durationSec: Double,
+    isPlaying: Bool
+  ) {
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: title,
+      MPMediaItemPropertyArtist: artist,
+      MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, positionSec),
+      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+    ]
+    if let album, !album.isEmpty {
+      info[MPMediaItemPropertyAlbumTitle] = album
+    }
+    if durationSec > 0 {
+      info[MPMediaItemPropertyPlaybackDuration] = durationSec
+    }
+    lastMeta = info
+    if #available(macOS 10.12.2, *) {
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+      MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+    }
+  }
+
+  private func refreshNowPlayingElapsed(positionSec: Double, durationSec: Double, isPlaying: Bool) {
+    guard !lastMeta.isEmpty else { return }
+    lastMeta[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, positionSec)
+    if durationSec > 0 {
+      lastMeta[MPMediaItemPropertyPlaybackDuration] = durationSec
+    }
+    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+    if #available(macOS 10.12.2, *) {
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = lastMeta
+      MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+    }
+  }
+
+  private func updateNowPlayingPlaying(_ isPlaying: Bool) {
+    guard !lastMeta.isEmpty else { return }
+    if let player {
+      let currentPos = CMTimeGetSeconds(player.currentTime())
+      if currentPos.isFinite && currentPos >= 0 {
+        lastMeta[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentPos
+      }
+    }
+    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+    if #available(macOS 10.12.2, *) {
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = lastMeta
+      MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+    }
+  }
+
+  private func emitEvent(_ payload: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      self?.channel.invokeMethod("onMusicEvent", arguments: payload)
+    }
   }
 }

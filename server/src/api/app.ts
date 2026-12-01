@@ -14,6 +14,7 @@ import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import { parseMessageBlocks } from "../expression/express.ts";
 import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
 import type { McpManager } from "../extensions/mcp.ts";
+import type { MusicService } from "../extensions/music/service.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
 import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
@@ -30,6 +31,7 @@ import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { registerAdminRoutes } from "./admin_routes.ts";
 import { registerMemoryMcpRoutes } from "./memory_mcp.ts";
+import { registerMusicRoutes } from "./music_routes.ts";
 import { hashBearerToken, type PairingManager } from "./pairing.ts";
 
 const VALID_ULID_OR_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -208,6 +210,7 @@ export interface AppDeps {
   media?: MediaStore;
   mcp?: McpManager;
   cinema?: CinemaActivityPlugin;
+  music?: MusicService;
   perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
@@ -585,7 +588,12 @@ export function createApp(deps: AppDeps): Hono {
     }
     const authHeader = c.req.header("authorization") ?? "";
     let token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!token && (c.req.path === "/api/v1/stream" || c.req.path.startsWith("/api/v1/media/"))) {
+    if (
+      !token &&
+      (c.req.path === "/api/v1/stream" ||
+        c.req.path.startsWith("/api/v1/media/") ||
+        c.req.path.startsWith("/api/v1/music/local/"))
+    ) {
       token = c.req.query("token") ?? "";
     }
     if (!token) {
@@ -1749,6 +1757,10 @@ export function createApp(deps: AppDeps): Hono {
       }
       return c.json({ ok: true, ...(res.data ?? {}) });
     });
+  }
+
+  if (deps.music) {
+    registerMusicRoutes(app, deps.music);
   }
 
   if (deps.dataDir && deps.db && deps.memoryIndex && deps.memoryTools) {

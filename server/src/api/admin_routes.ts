@@ -8,6 +8,7 @@ import {
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
+  mergeMusicConfig,
   mergePerceptionConfig,
   mergeRadarConfig,
   mergeRecallConfig,
@@ -20,6 +21,7 @@ import {
   type MemoryMcpAccessMode,
   type MemoryMcpConfig,
   type ModelMetadataOverride,
+  type MusicConfig,
   type NotificationsConfig,
   type PerceptionConfig,
   type PsyberConfig,
@@ -211,6 +213,7 @@ function sanitizeSettings(
     memoryMcp,
     cinema: mergeCinemaConfig(cfg.cinema),
     perception: mergePerceptionConfig(cfg.perception),
+    music: mergeMusicConfig(cfg.music),
     tools: deps.toolRegistry?.listAllTools() ?? [],
     disabledTools: cfg.disabledTools ?? [],
     system: {
@@ -1062,6 +1065,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       bash?: Partial<BashToolConfig>;
       cinema?: Partial<CinemaConfig>;
       perception?: Partial<PerceptionConfig>;
+      music?: Partial<MusicConfig>;
       mcpServers?: McpServerConfig[];
       mcpSecrets?: Record<string, string>;
       memoryMcp?: Partial<MemoryMcpConfig>;
@@ -1302,6 +1306,72 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       const err = validatePerceptionPatch(body.perception);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
+    if (body.music !== undefined) {
+      if (!body.music || typeof body.music !== "object" || Array.isArray(body.music)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "music 配置必须为对象" } }, 400);
+      }
+      if (body.music.enabled !== undefined && typeof body.music.enabled !== "boolean") {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "music.enabled 须为布尔值" } }, 400);
+      }
+      if (
+        body.music.neteaseEnabled !== undefined &&
+        typeof body.music.neteaseEnabled !== "boolean"
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "music.neteaseEnabled 须为布尔值" } },
+          400,
+        );
+      }
+      if (body.music.localDirs !== undefined) {
+        if (!Array.isArray(body.music.localDirs)) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "music.localDirs 必须为字符串数组" } },
+            400,
+          );
+        }
+        if (body.music.localDirs.length > 12) {
+          return c.json(
+            { error: { code: "INVALID_SETTINGS", message: "music.localDirs 最多配置 12 个目录" } },
+            400,
+          );
+        }
+        const homeDir = await resolveRealPathSafe(os.homedir());
+        const policy = deps.dataDir ? await buildBashPolicy(deps.dataDir) : null;
+        for (const raw of body.music.localDirs) {
+          if (typeof raw !== "string" || /[\0\r\n]/.test(raw)) {
+            return c.json(
+              { error: { code: "INVALID_SETTINGS", message: "music.localDirs 元素须为合法单行路径字符串" } },
+              400,
+            );
+          }
+          const trimmed = raw.trim();
+          if (!trimmed) continue;
+          const expanded = expandHomePath(trimmed);
+          if (!path.isAbsolute(expanded)) {
+            return c.json(
+              { error: { code: "INVALID_SETTINGS", message: `music.localDirs 须使用绝对路径或 ~/ 开头：${trimmed}` } },
+              400,
+            );
+          }
+          const realDir = await resolveRealPathSafe(expanded);
+          if (realDir === "/" || realDir === homeDir || (policy && realDir === policy.dataDir)) {
+            return c.json(
+              { error: { code: "INVALID_SETTINGS", message: `禁止将根目录、主目录或数据根目录加入本地曲库目录：${trimmed}` } },
+              400,
+            );
+          }
+          if (policy) {
+            const hit = findProtectedPathHit(realDir, policy);
+            if (hit) {
+              return c.json(
+                { error: { code: "INVALID_SETTINGS", message: `禁止将受保护敏感路径（${path.basename(hit)}）加入本地曲库目录：${trimmed}` } },
+                400,
+              );
+            }
+          }
+        }
+      }
+    }
 
     const cfg = deps.getConfig();
     const prevMemoryMcpEnabled = Boolean(cfg.memoryMcp?.enabled);
@@ -1467,6 +1537,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.perception && typeof body.perception === "object" && !Array.isArray(body.perception)) {
       cfg.perception = mergePerceptionConfig(cfg.perception, body.perception);
+    }
+    if (body.music && typeof body.music === "object" && !Array.isArray(body.music)) {
+      cfg.music = mergeMusicConfig(cfg.music, body.music);
     }
     if (Array.isArray(body.disabledTools)) {
       const sanitizedDisabled = body.disabledTools
