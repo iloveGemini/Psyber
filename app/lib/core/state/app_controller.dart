@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import '../../shared/theme.dart';
 import '../models/models.dart';
+import '../music/music_controller.dart';
 import '../network/api_client.dart';
 import '../network/lan_discovery.dart';
 import '../notifications/local_notifier.dart';
@@ -76,6 +77,7 @@ class AppController {
     LocalNotificationSender? localNotifier,
     LanDiscoveryService? lanDiscovery,
     PerceptionPlatformBridge? perceptionBridge,
+    MusicPlatformBridge? musicBridge,
     Future<LocalPairHint?> Function()? localPairHintLoader,
     Duration offlineHintDelay = const Duration(seconds: 5),
     List<Duration> reconnectBackoff = const [
@@ -100,13 +102,20 @@ class AppController {
       getClientId: () => _storage.loadOrCreateClientId(),
       getIsForeground: () => isAppForegroundNotifier.value,
     );
+    musicController = MusicController(
+      api: _api,
+      getProfile: () => profileNotifier.value,
+      bridge: musicBridge,
+    );
   }
 
   final PsyberApiClient _api;
+  PsyberApiClient get api => _api;
   final SessionStorage _storage;
   final LocalNotificationSender? _localNotifier;
   final LanDiscoveryService _lanDiscovery;
   late final ClientPerceptionReporter perceptionReporter;
+  late final MusicController musicController;
   final Future<LocalPairHint?> Function() _localPairHintLoader;
   final Duration _offlineHintDelay;
   final List<Duration> _reconnectBackoff;
@@ -582,6 +591,7 @@ class AppController {
     _consumedMotionTurnIds.clear();
     _cancelSseAndTimers();
     perceptionReporter.stop(clearIosCredentials: true);
+    musicController.reset();
     await _storage.clear();
     if (_disposed) return;
     profileNotifier.value = null;
@@ -695,6 +705,7 @@ class AppController {
 
       unawaited(loadSettings());
       unawaited(_refreshActivitySlot(profile));
+      unawaited(musicController.loadInitialState());
 
       _reconnectAttempt = 0;
       _offlineHintTimer?.cancel();
@@ -1821,6 +1832,16 @@ class AppController {
           activeActivityNotifier.value = null;
         }
         return;
+      case 'music.updated':
+        final rawMusicState = frame.data['state'];
+        if (rawMusicState is Map<String, dynamic>) {
+          unawaited(
+            musicController.handleSseState(
+              MusicPlaybackStateView.fromJson(rawMusicState),
+            ),
+          );
+        }
+        return;
       case 'sync.reset':
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
@@ -2025,6 +2046,7 @@ class AppController {
   void dispose() {
     _disposed = true;
     _cancelSseAndTimers();
+    musicController.dispose();
     profileNotifier.dispose();
     genesisNotifier.dispose();
     identityNotifier.dispose();

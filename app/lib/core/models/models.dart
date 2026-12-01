@@ -2143,6 +2143,7 @@ class SettingsSnapshot {
     this.devices = const <PairedDeviceView>[],
     this.mcpServers = const <McpServerView>[],
     this.cinema = const CinemaSettings(),
+    this.music = const MusicSettings(),
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
     this.systemInfo,
@@ -2188,6 +2189,7 @@ class SettingsSnapshot {
   final List<PairedDeviceView> devices;
   final List<McpServerView> mcpServers;
   final CinemaSettings cinema;
+  final MusicSettings music;
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
@@ -2237,6 +2239,7 @@ class SettingsSnapshot {
       devices: devices,
       mcpServers: mcpServers,
       cinema: cinema,
+      music: music,
       tools: tools,
       disabledTools: disabledTools,
       systemInfo: systemInfo,
@@ -2385,6 +2388,9 @@ class SettingsSnapshot {
       cinema: json['cinema'] is Map<String, dynamic>
           ? CinemaSettings.fromJson(json['cinema'] as Map<String, dynamic>)
           : const CinemaSettings(),
+      music: json['music'] is Map<String, dynamic>
+          ? MusicSettings.fromJson(json['music'] as Map<String, dynamic>)
+          : const MusicSettings(),
       tools: (json['tools'] is List<dynamic>)
           ? (json['tools'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()
@@ -3069,4 +3075,357 @@ class SseEventFrame {
   final String event;
   final Map<String, dynamic> data;
   final String? id;
+}
+
+@immutable
+class MusicSettings {
+  const MusicSettings({
+    this.enabled = true,
+    this.neteaseEnabled = true,
+    this.localEnabled = true,
+  });
+
+  final bool enabled;
+  final bool neteaseEnabled;
+  final bool localEnabled;
+
+  factory MusicSettings.fromJson(Map<String, dynamic> json) {
+    return MusicSettings(
+      enabled: json['enabled'] != false,
+      neteaseEnabled: json['neteaseEnabled'] != false,
+      localEnabled: json['localEnabled'] != false,
+    );
+  }
+}
+
+@immutable
+class MusicTrackView {
+  const MusicTrackView({
+    required this.id,
+    required this.source,
+    required this.externalId,
+    required this.title,
+    required this.artist,
+    this.album,
+    this.durationSec = 0,
+    this.coverUrl,
+    this.streamUrl,
+    this.lrcText,
+    this.liked,
+  });
+
+  final String id;
+  final String source;
+  final String externalId;
+  final String title;
+  final String artist;
+  final String? album;
+  final double durationSec;
+  final String? coverUrl;
+  final String? streamUrl;
+  final String? lrcText;
+  final bool? liked;
+
+  factory MusicTrackView.fromJson(Map<String, dynamic> json) {
+    return MusicTrackView(
+      id: json['id'] as String? ?? '',
+      source: json['source'] as String? ?? 'local',
+      externalId: json['externalId'] as String? ?? '',
+      title: json['title'] as String? ?? '未知曲目',
+      artist: json['artist'] as String? ?? '未知音乐人',
+      album: json['album'] as String?,
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      coverUrl: json['coverUrl'] as String?,
+      streamUrl: json['streamUrl'] as String?,
+      lrcText: json['lrcText'] as String?,
+      liked: json['liked'] as bool?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'source': source,
+        'externalId': externalId,
+        'title': title,
+        'artist': artist,
+        if (album != null) 'album': album,
+        'durationSec': durationSec,
+        if (coverUrl != null) 'coverUrl': coverUrl,
+        if (streamUrl != null) 'streamUrl': streamUrl,
+        if (lrcText != null) 'lrcText': lrcText,
+        if (liked != null) 'liked': liked,
+      };
+
+  MusicTrackView copyWith({
+    String? streamUrl,
+    String? lrcText,
+    bool? liked,
+    double? durationSec,
+  }) {
+    return MusicTrackView(
+      id: id,
+      source: source,
+      externalId: externalId,
+      title: title,
+      artist: artist,
+      album: album,
+      durationSec: durationSec ?? this.durationSec,
+      coverUrl: coverUrl,
+      streamUrl: streamUrl ?? this.streamUrl,
+      lrcText: lrcText ?? this.lrcText,
+      liked: liked ?? this.liked,
+    );
+  }
+}
+
+@immutable
+class MusicPlaylistSummaryView {
+  const MusicPlaylistSummaryView({
+    required this.id,
+    required this.source,
+    required this.externalId,
+    required this.name,
+    this.trackCount = 0,
+    this.coverUrl,
+    this.creatorName,
+  });
+
+  final String id;
+  final String source;
+  final String externalId;
+  final String name;
+  final int trackCount;
+  final String? coverUrl;
+  final String? creatorName;
+
+  factory MusicPlaylistSummaryView.fromJson(Map<String, dynamic> json) {
+    return MusicPlaylistSummaryView(
+      id: json['id'] as String? ?? '',
+      source: json['source'] as String? ?? 'netease',
+      externalId: json['externalId'] as String? ?? '',
+      name: json['name'] as String? ?? '未命名歌单',
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      coverUrl: json['coverUrl'] as String?,
+      creatorName: json['creatorName'] as String?,
+    );
+  }
+}
+
+@immutable
+class MusicPlaybackStateView {
+  const MusicPlaybackStateView({
+    this.soundTrackMode = 'silent',
+    this.activeNoiseTrack = 'rain',
+    this.isPlaying = false,
+    this.currentTrack,
+    this.queue = const <MusicTrackView>[],
+    this.playMode = 'sequence',
+    this.positionSec = 0,
+    this.durationSec = 0,
+    this.reason,
+    this.emitter = 'client',
+    this.updatedAt = 0,
+  });
+
+  final String soundTrackMode;
+  final String activeNoiseTrack;
+  final bool isPlaying;
+  final MusicTrackView? currentTrack;
+  final List<MusicTrackView> queue;
+  final String playMode;
+  final double positionSec;
+  final double durationSec;
+  final String? reason;
+  final String emitter;
+  final int updatedAt;
+
+  static String normalizeSoundTrackMode(String? raw) {
+    if (raw == 'music' || raw == 'noise' || raw == 'silent') return raw!;
+    if (raw == 'white_noise') return 'noise';
+    return 'silent';
+  }
+
+  factory MusicPlaybackStateView.fromJson(Map<String, dynamic> json) {
+    final rawQueue = json['queue'];
+    final queue = rawQueue is List<dynamic>
+        ? rawQueue
+            .whereType<Map<String, dynamic>>()
+            .map(MusicTrackView.fromJson)
+            .toList(growable: false)
+        : const <MusicTrackView>[];
+    return MusicPlaybackStateView(
+      soundTrackMode: normalizeSoundTrackMode(json['soundTrackMode'] as String?),
+      activeNoiseTrack: json['activeNoiseTrack'] as String? ?? 'rain',
+      isPlaying: json['isPlaying'] == true,
+      currentTrack: json['currentTrack'] is Map<String, dynamic>
+          ? MusicTrackView.fromJson(json['currentTrack'] as Map<String, dynamic>)
+          : null,
+      queue: queue,
+      playMode: json['playMode'] as String? ?? 'sequence',
+      positionSec: (json['positionSec'] as num?)?.toDouble() ?? 0,
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      reason: json['reason'] as String?,
+      emitter: json['emitter'] as String? ?? 'client',
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  MusicPlaybackStateView copyWith({
+    String? soundTrackMode,
+    String? activeNoiseTrack,
+    bool? isPlaying,
+    MusicTrackView? currentTrack,
+    bool clearTrack = false,
+    List<MusicTrackView>? queue,
+    String? playMode,
+    double? positionSec,
+    double? durationSec,
+    String? reason,
+    String? emitter,
+    int? updatedAt,
+  }) {
+    return MusicPlaybackStateView(
+      soundTrackMode: soundTrackMode ?? this.soundTrackMode,
+      activeNoiseTrack: activeNoiseTrack ?? this.activeNoiseTrack,
+      isPlaying: isPlaying ?? this.isPlaying,
+      currentTrack: clearTrack ? null : (currentTrack ?? this.currentTrack),
+      queue: queue ?? this.queue,
+      playMode: playMode ?? this.playMode,
+      positionSec: positionSec ?? this.positionSec,
+      durationSec: durationSec ?? this.durationSec,
+      reason: reason ?? this.reason,
+      emitter: emitter ?? this.emitter,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+}
+
+@immutable
+class NeteaseAuthStatusView {
+  const NeteaseAuthStatusView({
+    this.enabled = false,
+    this.isLoggedIn = false,
+    this.nickname,
+    this.avatarUrl,
+    this.userId,
+  });
+
+  final bool enabled;
+  final bool isLoggedIn;
+  final String? nickname;
+  final String? avatarUrl;
+  final int? userId;
+
+  factory NeteaseAuthStatusView.fromJson(Map<String, dynamic> json) {
+    return NeteaseAuthStatusView(
+      enabled: json['enabled'] == true,
+      isLoggedIn: json['isLoggedIn'] == true,
+      nickname: json['nickname'] as String?,
+      avatarUrl: json['avatarUrl'] as String?,
+      userId: (json['userId'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
+class MusicSourceInfoView {
+  const MusicSourceInfoView({
+    required this.slug,
+    required this.label,
+    required this.available,
+  });
+
+  final String slug;
+  final String label;
+  final bool available;
+
+  factory MusicSourceInfoView.fromJson(Map<String, dynamic> json) {
+    return MusicSourceInfoView(
+      slug: json['slug'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      available: json['available'] == true,
+    );
+  }
+}
+
+@immutable
+class MusicOverviewView {
+  const MusicOverviewView({
+    this.enabled = true,
+    this.state = const MusicPlaybackStateView(),
+    this.sources = const <MusicSourceInfoView>[],
+    this.neteaseAuth = const NeteaseAuthStatusView(),
+    this.localTrackCount = 0,
+  });
+
+  final bool enabled;
+  final MusicPlaybackStateView state;
+  final List<MusicSourceInfoView> sources;
+  final NeteaseAuthStatusView neteaseAuth;
+  final int localTrackCount;
+
+  factory MusicOverviewView.fromJson(Map<String, dynamic> json) {
+    final rawSources = json['sources'];
+    final sources = rawSources is List<dynamic>
+        ? rawSources
+            .whereType<Map<String, dynamic>>()
+            .map(MusicSourceInfoView.fromJson)
+            .toList(growable: false)
+        : const <MusicSourceInfoView>[];
+    return MusicOverviewView(
+      enabled: json['enabled'] != false,
+      state: json['state'] is Map<String, dynamic>
+          ? MusicPlaybackStateView.fromJson(json['state'] as Map<String, dynamic>)
+          : const MusicPlaybackStateView(),
+      sources: sources,
+      neteaseAuth: json['neteaseAuth'] is Map<String, dynamic>
+          ? NeteaseAuthStatusView.fromJson(json['neteaseAuth'] as Map<String, dynamic>)
+          : const NeteaseAuthStatusView(),
+      localTrackCount: (json['localTrackCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class MusicQrView {
+  const MusicQrView({
+    required this.unikey,
+    required this.qrUrl,
+    required this.qrImg,
+  });
+
+  final String unikey;
+  final String qrUrl;
+  final String qrImg;
+
+  factory MusicQrView.fromJson(Map<String, dynamic> json) {
+    return MusicQrView(
+      unikey: json['unikey'] as String? ?? '',
+      qrUrl: json['qrUrl'] as String? ?? '',
+      qrImg: json['qrImg'] as String? ?? '',
+    );
+  }
+}
+
+@immutable
+class MusicQrCheckView {
+  const MusicQrCheckView({
+    required this.code,
+    required this.message,
+    this.auth,
+  });
+
+  final int code;
+  final String message;
+  final NeteaseAuthStatusView? auth;
+
+  factory MusicQrCheckView.fromJson(Map<String, dynamic> json) {
+    return MusicQrCheckView(
+      code: (json['code'] as num?)?.toInt() ?? 0,
+      message: json['message'] as String? ?? '',
+      auth: json['auth'] is Map<String, dynamic>
+          ? NeteaseAuthStatusView.fromJson(json['auth'] as Map<String, dynamic>)
+          : null,
+    );
+  }
 }

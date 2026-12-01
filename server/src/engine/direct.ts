@@ -157,6 +157,10 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   "cinema.get_frame_at": "回看了刚才的画面",
   "cinema.switch_window": "调整了伴看视频窗口",
   "cinema.set_mode": "切换了伴看识别模式",
+  music_search: "去曲库里淘了淘歌",
+  music_play: "去唱片机前换了张碟",
+  music_playlist: "翻了翻唱片架歌单",
+  music_comments: "看了看歌曲下的热评",
 };
 
 const WAKE_TOOL_LABELS: Record<string, string> = {
@@ -183,6 +187,10 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   "cinema.get_frame_at": "回看了刚才的画面",
   "cinema.switch_window": "调整了伴看视频窗口",
   "cinema.set_mode": "切换了伴看识别模式",
+  music_search: "趁你不在，去曲库里翻了翻歌",
+  music_play: "趁你不在，在唱片角放了点声音",
+  music_playlist: "趁你不在，翻了翻唱片架歌单",
+  music_comments: "趁你不在，看了看歌曲下的热评",
 };
 
 export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): string {
@@ -253,6 +261,8 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       add("workspace");
     } else if (name === "look_at_screen" || name === "view_media" || name.startsWith("cinema.")) {
       add("screen");
+    } else if (name.startsWith("music_")) {
+      add("music");
     } else if (name === "schedule") {
       add("schedule");
     } else if (name === "chat_history" || name === "user_prompt_history") {
@@ -404,6 +414,10 @@ export interface DirectEngineDeps {
   /** 可选伴生余光感知提供者（Dynamic Tail 注入防抖客观余光单行摘要，绝不带浮点数或管家指令） */
   perceptionProvider?: {
     getContextLine: (opts: { activeChatRecent: boolean }) => string | null;
+  };
+  /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
+  musicProvider?: {
+    getContextLine: () => string | null;
   };
   /** 单次附件摘要超时（毫秒，默认 15000） */
   digestTimeoutMs?: number;
@@ -1248,6 +1262,11 @@ export class DirectEngine {
         opts.mode === "chat" || (lastUserMs !== null && nowMs - lastUserMs < 10 * 60_000);
       const perceptionLine = this.deps.perceptionProvider.getContextLine({ activeChatRecent });
       if (perceptionLine) ctxBlocks.push(perceptionLine);
+    }
+
+    if (this.deps.musicProvider) {
+      const musicLine = this.deps.musicProvider.getContextLine();
+      if (musicLine) ctxBlocks.push(musicLine);
     }
 
     if (cfg.recallEvalNoticeResident) {

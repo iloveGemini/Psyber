@@ -43,11 +43,11 @@
   - [ ] GFS 三级备份轮转与 `export`/`restore` CLI；按 [`UI-POLISH-BRIEF-20261120.md`](UI-POLISH-BRIEF-20261120.md) 完成 Flutter UI 细化收口。
 
 ### Ring 2 · 独立扩展能力（首批 ✅ 已落地，其余按需装入）
-- **✅ 已落地**：`bash`（废纸篓可逆免审 + `confirm` 审批）、`fs_*`/`web_fetch`/`chat_history`/`memory_history`/`user_prompt_history`、异步语音条（`VoiceTile` + Apple 原生 STT 录播）、伴生余光感知（macOS 桌面/地理/专注/天气剧变 + `schedule.triggers[]` + 透明感知账本 UI）、`core/dates.md` 周期日子动态注入、历史记忆搬家（`replay` 脚本 + MCP `memory_replay`）。
+- **✅ 已落地**：`bash`（废纸篓可逆免审 + `confirm` 审批）、`fs_*`/`web_fetch`/`chat_history`/`memory_history`/`user_prompt_history`、异步语音条（`VoiceTile` + Apple 原生 STT 录播）、伴生余光感知（macOS 桌面/地理/专注/天气剧变 + `schedule.triggers[]` + 透明感知账本 UI）、内置迷你唱片胶囊与双轨可插拔音乐源（本地曲库/原生白噪音/可选网易云扫码 + `AVPlayer` + `MPNowPlayingInfoCenter`）、`core/dates.md` 周期日子动态注入、历史记忆搬家（`replay` 脚本 + MCP `memory_replay`）。
 - **⏳ 待装入**：
   - [ ] `docs/spec/06-pulse-and-wake-gate.md`（30m 周期脉冲 + Decision Gate + `GET /api/v1/pulse`）；
   - [ ] `docs/spec/07-activity-hub.md`（双人活动中心：书影音游共享架子、EPUB/TXT 书房、本地放映厅、悬浮唱片角与异步轻游戏桌）；
-  - [ ] `docs/spec/08-client-perception-and-music.md`（客户端感知下沉 + iOS 地理围栏/`AppIntent` + 扩展余光域 + 全端可插拔音源迷你唱片胶囊）；
+  - [ ] `docs/spec/08-client-perception-and-music.md` 尾项（Slice 4：`EventKit` 客户端本地脱敏日程忙闲；Slice 1–3 与 Slice 5 已落地）；
   - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、`ask_user`（异步健康/目录申请卡 `/api/v1/requests*`）；
   - [ ] 轻量生图/生视频执行器（`image_gen`）、语音回复朗读 TTS / 云端 STT、桌面置顶浮窗 `Float`、APNs/FCM 原生推送；
-  - [ ] 三段式关系离开（`door` 开放 `cooling_off` 24–72h 时间锁 → `departed` + `DEPARTED.md`）、`music` 悬浮白噪唱片胶囊、`rp` 同窗舞台、Flutter 记忆星图视图。
+  - [ ] 三段式关系离开（`door` 开放 `cooling_off` 24–72h 时间锁 → `departed` + `DEPARTED.md`）、`rp` 同窗舞台、Flutter 记忆星图视图。

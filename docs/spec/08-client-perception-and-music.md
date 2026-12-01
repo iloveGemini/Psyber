@@ -232,7 +232,6 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
   - 客户端接入自动时区检测、前后台 `presence` 上报、设置页「地点围栏管理」UI，并更新 [`docs/howto/perception-shortcuts.md`](../howto/perception-shortcuts.md)。
 - [ ] **Slice 4 · 客户端本地脱敏日程忙闲（`app/`）**：
   - iOS / macOS 接入 `EventKit` 只读查询，在本地剥离全部标题/参会人并合并当日忙闲区间后低频同步给服务端。
-- [ ] **Slice 5 · 全端内置迷你唱片胶囊 + 可插拔音源接口（`server/` + `app/`）**：
-  - 服务端落地 `extensions/music/`（`MusicSourceProvider`、本地音频 + 白噪音内置源、`/api/v1/music/*`、SSE `music.updated` 与 Tier 2/3 工具）；
-  - 客户端落地可拖拽迷你悬浮唱片胶囊（`just_audio` + `audio_service` 后台播与同步歌词）；
-  - 挂载可选第三方音源插件（如网易云音乐桥接适配）。
+- [x] **Slice 5 · 全端内置迷你唱片胶囊 + 可插拔音源接口（`server/` + `app/`）**：
+  - 服务端落地 `extensions/music/`（`MusicSourceProvider`、`LocalMusicProvider`、可选 `NeteaseMusicProvider` + 网易云 Cookie 仅存 `0600` `credentials.json`、`/api/v1/music/*` 含 HTTP `206` Range 本地流、SSE `music.updated` 与 Tier 3 `music_search`/`music_play`/`music_playlist`/`music_comments` 防幻觉校验）；
+  - 客户端落地零第三方音频插件方案：`app/ios/` + `app/macos/` 原生 `psyber/music` 通道（`AVPlayer` + `AVAudioEngine` 合成雨声/微风/咖啡馆白噪音 + `MPNowPlayingInfoCenter`/`MPRemoteCommandCenter`）、`MusicController`（LRC 同步、启动禁自播、SSE `emitter` 防回环）、可拖拽迷你唱片胶囊 `MusicMiniCapsule` 与信纸风展开抽屉（搜歌/本地曲库/歌单/日推/私人 FM/心动模式/红心/网易云扫码登录）。

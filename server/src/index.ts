@@ -66,6 +66,8 @@ import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
+import type { NcmApiClient } from "./extensions/music/netease_provider.ts";
+import { MusicService, registerMusicTools } from "./extensions/music/service.ts";
 import { ModelCatalogService } from "./llm/catalog.ts";
 import type { ChatModelClient } from "./llm/client.ts";
 import { DynamicDecisionClient, LlmFallbackDecisionClient } from "./llm/decision.ts";
@@ -136,6 +138,8 @@ export interface BootOptions {
   desktopSender?: (payload: NotificationPayload) => Promise<void>;
   /** 可注入桌面状态采样器（用于离线测试替代本机 macOS ioreg/lsappinfo） */
   deskSampler?: () => Promise<DeskSample | null>;
+  /** 可注入网易云 API 客户端，供离线测试阻断外网 */
+  ncmClient?: NcmApiClient;
   /** 可注入 fetch 实现，供离线测试阻断外网请求 */
   fetchImpl?: typeof fetch;
   /** 观影伴看（cinema）子进程启动器与生命周期参数（默认禁用在 mock fetch 测试里误拉真实系统进程） */
@@ -193,6 +197,7 @@ export interface PsyberRuntime {
   media: MediaStore;
   mcp: McpManager;
   cinema: CinemaActivityPlugin;
+  music: MusicService;
   perception: PerceptionHub;
   pairing: PairingManager;
   sse: SseHub;
@@ -390,6 +395,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
   });
   cinema.registerTools(registry);
+
+  let onMusicStateUpdatedHook: (
+    state: ReturnType<MusicService["getState"]>,
+    prev: ReturnType<MusicService["getState"]>,
+  ) => Promise<void> = async () => {};
+  const music = new MusicService({
+    dataDir,
+    clock,
+    cursors: events,
+    getConfig: () => config,
+    ncmClient: opts.ncmClient,
+    onStateBroadcast: (state) => {
+      sse.emit("music.updated", { state });
+    },
+    onPerceptionSync: async (state, prev) => {
+      await onMusicStateUpdatedHook(state, prev);
+    },
+  });
+  registerMusicTools(registry, music);
+
   registry.setDisabledTools(config.disabledTools ?? []);
 
   let onPerceptionSignalsHook: (signals: PerceptionSignalEvent[]) => Promise<void> = async () => {};
@@ -405,6 +430,29 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onSignals: (signals) => onPerceptionSignalsHook(signals),
     onTimezoneChanged: (tz) => onPerceptionTimezoneChangedHook(tz),
   });
+  onMusicStateUpdatedHook = async (state, prev) => {
+    const pCfg = perception.getConfig();
+    if (!pCfg.enabled || !pCfg.music.enabled) return;
+    if (state.soundTrackMode === "music" && state.isPlaying && state.currentTrack) {
+      await perception
+        .ingestReport({
+          sensor: "music",
+          value: "playing",
+          title: state.currentTrack.title,
+          artist: state.currentTrack.artist,
+          source: "built_in",
+        })
+        .catch(() => {});
+    } else if (prev.soundTrackMode === "music" && prev.isPlaying) {
+      await perception
+        .ingestReport({
+          sensor: "music",
+          value: "stopped",
+          source: "built_in",
+        })
+        .catch(() => {});
+    }
+  };
   const notifications = new NotificationHub({
     clock,
     getConfig: () => config,
@@ -900,6 +948,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     activityProvider: cinema,
     perceptionProvider: {
       getContextLine: (o) => perception.renderContextLine(o),
+    },
+    musicProvider: {
+      getContextLine: () => music.getContextLine(),
     },
     scheduleProvider: {
       getContextLine: () => {
@@ -1698,6 +1749,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    music,
     perception,
     toolRegistry: registry,
     modelCatalog,
@@ -1815,6 +1867,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    music,
     perception,
     pairing,
     sse,
