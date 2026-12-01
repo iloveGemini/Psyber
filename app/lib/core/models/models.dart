@@ -1835,6 +1835,40 @@ class CircadianSettings {
 }
 
 @immutable
+class PulseSettings {
+  const PulseSettings({
+    this.mode = 'off',
+    this.intervalMin = 30,
+    this.minCooldownMin = 120,
+    this.threshold = 0.65,
+    this.timeoutMs = 3000,
+    this.logEnabled = true,
+  });
+
+  final String mode;
+  final int intervalMin;
+  final int minCooldownMin;
+  final double threshold;
+  final int timeoutMs;
+  final bool logEnabled;
+
+  factory PulseSettings.fromJson(Map<String, dynamic> json) {
+    final rawMode = json['mode'] as String?;
+    final mode = (rawMode == 'off' || rawMode == 'shadow' || rawMode == 'active')
+        ? rawMode!
+        : 'off';
+    return PulseSettings(
+      mode: mode,
+      intervalMin: (json['intervalMin'] as num?)?.toInt() ?? 30,
+      minCooldownMin: (json['minCooldownMin'] as num?)?.toInt() ?? 120,
+      threshold: (json['threshold'] as num?)?.toDouble() ?? 0.65,
+      timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 3000,
+      logEnabled: json['logEnabled'] != false,
+    );
+  }
+}
+
+@immutable
 class PerceptionSettings {
   const PerceptionSettings({
     this.enabled = false,
@@ -2128,6 +2162,7 @@ class SettingsSnapshot {
     this.residentStatus,
     this.identity,
     this.circadian = const CircadianSettings(),
+    this.pulse = const PulseSettings(),
     this.residentSchedule,
     this.perception = const PerceptionSettings(),
     this.desktopNotifyEnabled = true,
@@ -2174,6 +2209,7 @@ class SettingsSnapshot {
   final ResidentStatus? residentStatus;
   final IdentityInfo? identity;
   final CircadianSettings circadian;
+  final PulseSettings pulse;
   final ResidentScheduleView? residentSchedule;
   final PerceptionSettings perception;
   final bool desktopNotifyEnabled;
@@ -2224,6 +2260,7 @@ class SettingsSnapshot {
       residentStatus: residentStatus,
       identity: identity,
       circadian: circadian,
+      pulse: pulse,
       residentSchedule: residentSchedule,
       perception: perception,
       desktopNotifyEnabled: desktopNotifyEnabled,
@@ -2362,6 +2399,9 @@ class SettingsSnapshot {
           ? IdentityInfo.fromJson(rawIdentity)
           : null,
       circadian: CircadianSettings.fromJson(rawCircadian),
+      pulse: json['pulse'] is Map<String, dynamic>
+          ? PulseSettings.fromJson(json['pulse'] as Map<String, dynamic>)
+          : const PulseSettings(),
       residentSchedule: json['residentSchedule'] is Map<String, dynamic>
           ? ResidentScheduleView.fromJson(json['residentSchedule'] as Map<String, dynamic>)
           : null,

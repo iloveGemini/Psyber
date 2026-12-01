@@ -582,8 +582,14 @@ class _SettingsPageState extends State<SettingsPage> {
         return '按时间范围查看 Token 与费用';
       case SettingsSection.rhythmNotify:
         final c = snap?.circadian;
+        final p = snap?.pulse;
         if (c != null) {
-          return '夜间静默 ${c.sleepStart} – ${c.sleepEnd}';
+          final pulseTag = switch (p?.mode) {
+            'shadow' => ' · 脉冲影子观察',
+            'active' => ' · 周期脉冲开启',
+            _ => '',
+          };
+          return '夜间静默 ${c.sleepStart} – ${c.sleepEnd}$pulseTag';
         }
         return '作息、主动招呼与离线推送';
       case SettingsSection.perception:
@@ -869,6 +875,10 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
   String _sleepEnd = '07:30';
   bool _proactiveEnabled = true;
   int _dailyWakeBudget = 5;
+  String _pulseMode = 'off';
+  int _pulseIntervalMin = 30;
+  int _pulseMinCooldownMin = 120;
+  double _pulseThreshold = 0.65;
   bool _desktopNotifyEnabled = true;
   bool _webhookEnabled = false;
   bool _barkEnabled = false;
@@ -907,6 +917,10 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       _ntfyTopicCtrl.text = snap.ntfyTopic;
       _proactiveEnabled = snap.circadian.proactiveEnabled;
       _dailyWakeBudget = snap.circadian.dailyWakeBudget;
+      _pulseMode = snap.pulse.mode;
+      _pulseIntervalMin = snap.pulse.intervalMin;
+      _pulseMinCooldownMin = snap.pulse.minCooldownMin;
+      _pulseThreshold = snap.pulse.threshold;
       _desktopNotifyEnabled = snap.desktopNotifyEnabled;
       _webhookEnabled = snap.webhookEnabled;
       _barkEnabled = snap.barkEnabled;
@@ -916,6 +930,10 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       _hydrated = true;
     } else {
       _dailyWakeBudget = snap.circadian.dailyWakeBudget;
+      _pulseMode = snap.pulse.mode;
+      _pulseIntervalMin = snap.pulse.intervalMin;
+      _pulseMinCooldownMin = snap.pulse.minCooldownMin;
+      _pulseThreshold = snap.pulse.threshold;
       _hasBarkKey = snap.hasBarkKey;
       _hasNtfyToken = snap.hasNtfyToken;
     }
@@ -995,6 +1013,12 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           'sleepEnd': _sleepEnd,
           'proactiveEnabled': _proactiveEnabled,
           'dailyWakeBudget': _dailyWakeBudget,
+        },
+        'pulse': {
+          'mode': _pulseMode,
+          'intervalMin': _pulseIntervalMin,
+          'minCooldownMin': _pulseMinCooldownMin,
+          'threshold': _pulseThreshold,
         },
         'notifications': {
           'desktop': {'enabled': _desktopNotifyEnabled},
@@ -1201,6 +1225,72 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
   }
 
 
+  Widget _buildPulseParamRow<T>({
+    required PsyberColors colors,
+    required String label,
+    required List<(T, String)> options,
+    required T selected,
+    bool Function(T a, T b)? isSame,
+    required String keyPrefix,
+    required ValueChanged<T> onSelect,
+  }) {
+    final equals = isSame ?? (T a, T b) => a == b;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        SizedBox(
+          width: 62,
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+          ),
+        ),
+        Expanded(
+          child: Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final opt in options)
+                InkWell(
+                  key: Key('$keyPrefix${opt.$1}'),
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _savingRhythm || equals(selected, opt.$1)
+                      ? null
+                      : () => onSelect(opt.$1),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: equals(selected, opt.$1)
+                          ? colors.accent
+                          : colors.mineralCanvas,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: equals(selected, opt.$1)
+                            ? colors.accent
+                            : colors.hairline,
+                      ),
+                    ),
+                    child: Text(
+                      opt.$2,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: equals(selected, opt.$1)
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                        color: equals(selected, opt.$1)
+                            ? colors.onAccent
+                            : colors.inkDeep,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildRhythmNotifySection(BuildContext context) {
     final colors = context.colors;
     final residentSched = widget.controller.settingsNotifier.value?.residentSchedule;
@@ -1301,6 +1391,125 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                Divider(height: 1, color: colors.hairline),
+                const SizedBox(height: 12),
+                Text(
+                  '周期脉冲唤醒门控',
+                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  switch (_pulseMode) {
+                    'shadow' => '影子观察：定时结合余光与近况打分并写 logs/pulse.jsonl，不真正唤醒，适合先试跑校准',
+                    'active' => '正式开启：先过零消耗硬门禁，再按处境门控决定是否唤醒；决策模型不可用时自动退回保底心跳',
+                    _ => '关闭：维持原有 4 小时固定间隔保底唤醒（随时可先切「影子观察」无打扰试跑）',
+                  },
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    for (final opt in const [
+                      ('off', '关闭'),
+                      ('shadow', '影子观察'),
+                      ('active', '正式开启'),
+                    ]) ...[
+                      Expanded(
+                        child: InkWell(
+                          key: Key('pulse_mode_${opt.$1}'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: _savingRhythm || _pulseMode == opt.$1
+                              ? null
+                              : () {
+                                  setState(() => _pulseMode = opt.$1);
+                                  unawaited(_saveCircadianAndNotifications());
+                                },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            decoration: BoxDecoration(
+                              color: _pulseMode == opt.$1
+                                  ? colors.accent
+                                  : colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: _pulseMode == opt.$1
+                                    ? colors.accent
+                                    : colors.hairline,
+                              ),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              opt.$2,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: _pulseMode == opt.$1
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                                color: _pulseMode == opt.$1
+                                    ? colors.onAccent
+                                    : colors.inkDeep,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (opt.$1 != 'active') const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+                if (_pulseMode != 'off') ...[
+                  const SizedBox(height: 10),
+                  _buildPulseParamRow(
+                    colors: colors,
+                    label: '巡检间隔',
+                    options: const [
+                      (15, '15 分钟'),
+                      (30, '30 分钟'),
+                      (60, '60 分钟'),
+                    ],
+                    selected: _pulseIntervalMin,
+                    keyPrefix: 'pulse_interval_',
+                    onSelect: (v) {
+                      setState(() => _pulseIntervalMin = v);
+                      unawaited(_saveCircadianAndNotifications());
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  _buildPulseParamRow(
+                    colors: colors,
+                    label: '最小冷却',
+                    options: const [
+                      (60, '1 小时'),
+                      (120, '2 小时'),
+                      (180, '3 小时'),
+                      (240, '4 小时'),
+                    ],
+                    selected: _pulseMinCooldownMin,
+                    keyPrefix: 'pulse_cooldown_',
+                    onSelect: (v) {
+                      setState(() => _pulseMinCooldownMin = v);
+                      unawaited(_saveCircadianAndNotifications());
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  _buildPulseParamRow<double>(
+                    colors: colors,
+                    label: '放行门槛',
+                    options: const [
+                      (0.55, '0.55 偏积极'),
+                      (0.65, '0.65 均衡'),
+                      (0.75, '0.75 偏克制'),
+                    ],
+                    selected: _pulseThreshold,
+                    isSame: (a, b) => (a - b).abs() < 0.005,
+                    keyPrefix: 'pulse_threshold_',
+                    onSelect: (v) {
+                      setState(() => _pulseThreshold = v);
+                      unawaited(_saveCircadianAndNotifications());
+                    },
+                  ),
+                ],
               ],
             ),
           ),
@@ -1448,7 +1657,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                               children: [
                                 Text(
                                   t.note,
-                                  maxLines: 1,
+                                  maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(fontSize: 12.5, color: colors.inkDeep),
                                 ),

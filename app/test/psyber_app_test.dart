@@ -267,17 +267,31 @@ class FakePsyberApiClient implements PsyberApiClient {
   ) async {
     settingsPatches.add(patch);
     final rawCircadian = patch['circadian'];
-    if (rawCircadian is Map<String, dynamic>) {
+    final rawPulse = patch['pulse'];
+    if (rawCircadian is Map<String, dynamic> || rawPulse is Map<String, dynamic>) {
+      final cMap = rawCircadian is Map<String, dynamic> ? rawCircadian : const <String, dynamic>{};
+      final pMap = rawPulse is Map<String, dynamic> ? rawPulse : const <String, dynamic>{};
       settings = SettingsSnapshot(
         timezone: settings.timezone,
         providers: settings.providers,
         chatSlot: settings.chatSlot,
         thinkingEnabled: settings.thinkingEnabled,
         circadian: CircadianSettings(
-          sleepStart: rawCircadian['sleepStart'] as String? ?? settings.circadian.sleepStart,
-          sleepEnd: rawCircadian['sleepEnd'] as String? ?? settings.circadian.sleepEnd,
+          sleepStart: cMap['sleepStart'] as String? ?? settings.circadian.sleepStart,
+          sleepEnd: cMap['sleepEnd'] as String? ?? settings.circadian.sleepEnd,
           proactiveEnabled:
-              rawCircadian['proactiveEnabled'] as bool? ?? settings.circadian.proactiveEnabled,
+              cMap['proactiveEnabled'] as bool? ?? settings.circadian.proactiveEnabled,
+          dailyWakeBudget:
+              (cMap['dailyWakeBudget'] as num?)?.toInt() ?? settings.circadian.dailyWakeBudget,
+        ),
+        pulse: PulseSettings(
+          mode: pMap['mode'] as String? ?? settings.pulse.mode,
+          intervalMin: (pMap['intervalMin'] as num?)?.toInt() ?? settings.pulse.intervalMin,
+          minCooldownMin:
+              (pMap['minCooldownMin'] as num?)?.toInt() ?? settings.pulse.minCooldownMin,
+          threshold: (pMap['threshold'] as num?)?.toDouble() ?? settings.pulse.threshold,
+          timeoutMs: (pMap['timeoutMs'] as num?)?.toInt() ?? settings.pulse.timeoutMs,
+          logEnabled: pMap['logEnabled'] as bool? ?? settings.pulse.logEnabled,
         ),
         residentSchedule: settings.residentSchedule,
         perception: settings.perception,
@@ -5189,6 +5203,86 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.iOS),
   );
+
+  testWidgets('Spec 06 设置页周期脉冲唤醒门控三态开关与快捷参数自动保存', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final parsed = SettingsSnapshot.fromJson({
+      'pulse': {
+        'mode': 'shadow',
+        'intervalMin': 15,
+        'minCooldownMin': 60,
+        'threshold': 0.75,
+        'timeoutMs': 4000,
+        'logEnabled': true,
+      },
+    });
+    expect(parsed.pulse.mode, 'shadow');
+    expect(parsed.pulse.intervalMin, 15);
+    expect(parsed.pulse.minCooldownMin, 60);
+    expect(parsed.pulse.threshold, 0.75);
+
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3100',
+        token: 'tok-pulse',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 打开设置 -> 作息与通知
+    await tester.tap(find.byKey(const Key('settings_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('作息与通知'));
+    await tester.pumpAndSettle();
+
+    // 默认 off，参数快捷项折叠
+    expect(find.byKey(const Key('pulse_mode_off')), findsOneWidget);
+    expect(find.byKey(const Key('pulse_mode_shadow')), findsOneWidget);
+    expect(find.byKey(const Key('pulse_mode_active')), findsOneWidget);
+    expect(find.byKey(const Key('pulse_interval_15')), findsNothing);
+
+    // 切到影子观察 -> 立即下发 PATCH 并展开参数行
+    await tester.tap(find.byKey(const Key('pulse_mode_shadow')));
+    await tester.pumpAndSettle();
+    expect(api.settingsPatches.last['pulse'], {
+      'mode': 'shadow',
+      'intervalMin': 30,
+      'minCooldownMin': 120,
+      'threshold': 0.65,
+    });
+    expect(find.byKey(const Key('pulse_interval_15')), findsOneWidget);
+
+    // 调巡检间隔与放行门槛，再切到正式开启
+    await tester.tap(find.byKey(const Key('pulse_interval_15')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('pulse_threshold_0.75')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('pulse_mode_active')));
+    await tester.pumpAndSettle();
+
+    expect(api.settingsPatches.last['pulse'], {
+      'mode': 'active',
+      'intervalMin': 15,
+      'minCooldownMin': 120,
+      'threshold': 0.75,
+    });
+  });
 }
 
 class _FakePerceptionBridge implements PerceptionPlatformBridge {

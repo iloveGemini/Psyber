@@ -449,6 +449,80 @@ export function mergeCircadianConfig(
   };
 }
 
+/** 周期脉冲主动唤醒门控模式（Spec 06）：off 维持原 4h 固定规则；shadow 仅跑 Gate 记日志不真唤醒；active 正式接管主动唤醒 */
+export type PulseMode = "off" | "shadow" | "active";
+
+/** 周期脉冲唤醒门控可调参数（集中维护于 config.json 的 pulse 节点，严守 NG-4 不进主聊天 UI） */
+export interface PulseConfig {
+  /** 运行模式（默认 "off"；推荐先用 "shadow" 观测 2-3 天 logs/pulse.jsonl 再切 "active"） */
+  mode: PulseMode;
+  /** 脉冲巡检最小间隔（单位：分钟，默认 30，范围 5..240；调小响应更及时，调大更省 Gate 次数） */
+  intervalMin: number;
+  /** 两次主动唤醒间的最小冷却（单位：分钟，默认 120，范围 10..1440；调大更克制省额度） */
+  minCooldownMin: number;
+  /** worth_reaching_out 放行门槛（0..1，默认 0.65；调高仅时机极佳时才醒，调低增加日常冒泡频率） */
+  threshold: number;
+  /** 单次 Decision Gate 硬超时（单位：毫秒，默认 3000，范围 500..30000；超时自动平滑降级） */
+  timeoutMs: number;
+  /** 是否追加写入 <dataDir>/logs/pulse.jsonl（2MB 轮转，默认 true，仅供离线复盘与调试） */
+  logEnabled: boolean;
+}
+
+export const DEFAULT_PULSE_CONFIG: PulseConfig = {
+  mode: "off",
+  intervalMin: 30,
+  minCooldownMin: 120,
+  threshold: 0.65,
+  timeoutMs: 3000,
+  logEnabled: true,
+};
+
+export function mergePulseConfig(
+  base?: Partial<PulseConfig>,
+  patch?: Partial<PulseConfig>,
+): PulseConfig {
+  const b = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  const p = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+  const rawMode = p.mode ?? b.mode ?? DEFAULT_PULSE_CONFIG.mode;
+  const mode: PulseMode =
+    rawMode === "off" || rawMode === "shadow" || rawMode === "active"
+      ? rawMode
+      : DEFAULT_PULSE_CONFIG.mode;
+  const intervalMin = Math.max(
+    5,
+    Math.min(240, Math.floor(pickFinite(b.intervalMin, p.intervalMin, DEFAULT_PULSE_CONFIG.intervalMin))),
+  );
+  const minCooldownMin = Math.max(
+    10,
+    Math.min(
+      1440,
+      Math.floor(pickFinite(b.minCooldownMin, p.minCooldownMin, DEFAULT_PULSE_CONFIG.minCooldownMin)),
+    ),
+  );
+  const threshold = Math.max(
+    0,
+    Math.min(1, pickFinite(b.threshold, p.threshold, DEFAULT_PULSE_CONFIG.threshold)),
+  );
+  const timeoutMs = Math.max(
+    500,
+    Math.min(30_000, Math.floor(pickFinite(b.timeoutMs, p.timeoutMs, DEFAULT_PULSE_CONFIG.timeoutMs))),
+  );
+  const logEnabled =
+    typeof p.logEnabled === "boolean"
+      ? p.logEnabled
+      : typeof b.logEnabled === "boolean"
+        ? b.logEnabled
+        : DEFAULT_PULSE_CONFIG.logEnabled;
+  return {
+    mode,
+    intervalMin,
+    minCooldownMin,
+    threshold,
+    timeoutMs,
+    logEnabled,
+  };
+}
+
 /** 离线通知配置（桌面本地通知 + Webhook + Bark + ntfy，绝不存明文密钥） */
 export interface NotificationsConfig {
   desktop: { enabled: boolean };
@@ -1325,6 +1399,8 @@ export interface PsyberConfig {
   radar?: RadarConfig;
   /** 作息静默窗与心跳参数 */
   circadian?: CircadianConfig;
+  /** 周期脉冲主动唤醒门控参数（Spec 06） */
+  pulse?: PulseConfig;
   /** 离线通知通道配置 */
   notifications?: NotificationsConfig;
   /** 双人头像内容寻址哈希（落盘 media/ 且 pinned = 1） */
@@ -1461,6 +1537,7 @@ export async function loadOrCreateConfig(
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
       circadian: mergeCircadianConfig(),
+      pulse: mergePulseConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
       memoryMcp: mergeMemoryMcpConfig(),
       cinema: mergeCinemaConfig(),
@@ -1496,6 +1573,7 @@ export async function loadOrCreateConfig(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     circadian: mergeCircadianConfig(cfg.circadian),
+    pulse: mergePulseConfig(cfg.pulse),
     notifications: {
       ...DEFAULT_NOTIFICATIONS_CONFIG,
       ...(cfg.notifications ?? {}),

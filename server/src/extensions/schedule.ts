@@ -101,22 +101,57 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
   }
 
   const enabledPerception: string[] = [];
+  const availableTriggerEvents: string[] = [];
   if (p.enabled) {
-    if (p.desk.enabled) enabledPerception.push("desk（桌面忙闲/锁屏/通话）");
-    if (p.place.enabled) enabledPerception.push("place（语义地点）");
-    if (p.phone.enabled) enabledPerception.push("phone（手机专注态）");
-    if (p.weather.enabled) enabledPerception.push("weather（天气剧变）");
-    if (p.music.enabled) enabledPerception.push("music（音乐两态）");
-    if (p.routine.enabled) enabledPerception.push("routine（起床/睡前/低电节律）");
-    if (p.ambient.enabled) enabledPerception.push("ambient（时区/节假日/AQI）");
+    if (p.desk.enabled) {
+      enabledPerception.push("desk（桌面忙闲/锁屏/通话）");
+      availableTriggerEvents.push(
+        "desk.locked",
+        "desk.unlocked",
+        "desk.idle",
+        "desk.active_streak",
+        "desk.call_started",
+        "desk.call_ended",
+      );
+    }
+    if (p.place.enabled) {
+      enabledPerception.push("place（语义地点）");
+      availableTriggerEvents.push("place.entered", "place.left");
+    }
+    if (p.phone.enabled) {
+      enabledPerception.push("phone（手机专注态）");
+      availableTriggerEvents.push("phone.focus_started", "phone.focus_ended");
+    }
+    if (p.weather.enabled) {
+      enabledPerception.push("weather（天气剧变）");
+      availableTriggerEvents.push("weather.changed");
+    }
+    if (p.music.enabled) {
+      enabledPerception.push("music（音乐两态）");
+      availableTriggerEvents.push("music.started", "music.stopped");
+    }
+    if (p.routine.enabled) {
+      enabledPerception.push("routine（起床/睡前/低电节律）");
+      availableTriggerEvents.push("routine.woke_up", "routine.bedtime_ready", "routine.low_battery");
+    }
+    if (p.ambient.enabled) {
+      enabledPerception.push("ambient（时区/节假日/AQI）");
+      availableTriggerEvents.push("ambient.timezone_changed");
+    }
     if (p.presence.enabled) enabledPerception.push("presence（多端在场感）");
-    if (p.calendarBusy.enabled) enabledPerception.push("calendar_busy（脱敏日程忙闲）");
+    if (p.calendarBusy.enabled) {
+      enabledPerception.push("calendar_busy（脱敏日程忙闲）");
+      availableTriggerEvents.push("calendar.busy_started", "calendar.busy_ended");
+    }
   }
   out.push(
     `当前已开启感知源：${
       enabledPerception.length > 0 ? enabledPerception.join("、") : "未开启（感知条件触发器暂不会收到信号）"
     }`,
   );
+  if (availableTriggerEvents.length > 0) {
+    out.push(`当前可监听的感知事件：${availableTriggerEvents.join(" / ")}`);
+  }
 
   out.push(
     `下次唤醒：${
@@ -143,7 +178,7 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     "- daily：每天定点 [{ at, note? }]，at 用 24 小时制 HH:mm（如 21:30）。",
     "- alarms：一次性闹钟 [{ id?, at, note }]，at 用本地时间（如 2026-11-30 19:00 或 ISO 8601）；保留已有闹钟须原样带回 id。",
     "- dnd：我的定时勿扰 [{ when: { time: { from, to } }, except?: { urgent?: boolean }, note? }]（HH:mm，可跨零点）。不写 except 表示勿扰时段内用户消息照常落盘但不立刻叫醒、出勿扰再醒来看；except: { urgent: true } 表示仅标急时立刻叫醒。",
-    `- triggers：感知条件唤醒 [{ id?, on, match?, between?, cooldownMin?, once?, note }]；on 可选 ${RESIDENT_TRIGGER_EVENTS.join(" / ")}；match 可选 { value, minMinutes, fromBusyMin, category, weatherKinds }；desk.active_streak 必填 match.minMinutes；cooldownMin 默认 180（30..1440）；once: true 表示命中一次后自动失效；保留已有触发器须原样带回 id。`,
+    `- triggers：感知条件唤醒 [{ id?, on, match?, between?, cooldownMin?, once?, note }]；on 可选 ${RESIDENT_TRIGGER_EVENTS.join(" / ")}；match 可选 { value, minMinutes, fromBusyMin, category, weatherKinds }；desk.active_streak 必填 match.minMinutes；cooldownMin 默认 180（30..1440）；once: true 表示命中一次后自动失效；note 是留给醒来时的自己的提示便签（必填，写清为什么让这个信号叫醒自己、醒来打算做什么；暂时没想好也可以写“醒来看看再说”）；保留已有触发器须原样带回 id。`,
   );
 
   return out.join("\n");
@@ -304,7 +339,11 @@ export function registerScheduleTool(
                     type: "boolean",
                     description: "true 表示一次性条件唤醒（命中一次后自动失效）",
                   },
-                  note: { type: "string", description: "命中时提醒自己的事由（必填，最多 240 字）" },
+                  note: {
+                    type: "string",
+                    description:
+                      "命中唤醒时递回给自己的提示便签（必填，最多 240 字）：写清为什么让这个信号叫醒自己、醒来打算做什么；暂时没想好也可以写“醒来看看再说”",
+                  },
                 },
                 required: ["on", "note"],
               },
