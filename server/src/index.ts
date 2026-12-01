@@ -13,7 +13,7 @@ import {
 import { PairingManager, buildPairQrPayload, isLoopbackIp } from "./api/pairing.ts";
 import { renderTerminalQr } from "./api/qr.ts";
 import { performSqliteBackup } from "./core/backup.ts";
-import { SystemClock, localDay, type Clock } from "./core/clock.ts";
+import { SystemClock, localDateStartMs, localDateTime, localDay, type Clock } from "./core/clock.ts";
 import {
   DEFAULT_CIRCADIAN_CONFIG,
   initDataDir,
@@ -21,6 +21,7 @@ import {
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
+  mergePulseConfig,
   saveConfig,
   type PsyberConfig,
 } from "./core/config.ts";
@@ -33,6 +34,7 @@ import {
 } from "./core/git.ts";
 import { MediaStore } from "./core/media.ts";
 import { AsyncMutex } from "./core/mutex.ts";
+import { stripFrontmatter } from "./core/prompts.ts";
 import { ulid } from "./core/ulid.ts";
 import { DirectEngine, type RolloverReason } from "./engine/direct.ts";
 import {
@@ -74,7 +76,9 @@ import { DynamicDecisionClient, LlmFallbackDecisionClient } from "./llm/decision
 import { DynamicEmbeddingClient, type EmbeddingClient } from "./llm/embedding.ts";
 import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
+import { findUpcomingCoreDates } from "./memory/dates.ts";
 import { DrawerStore } from "./memory/drawer.ts";
+import { filterActiveStateMarkdown } from "./memory/frontmatter.ts";
 import { readIdentityProfile } from "./memory/genesis.ts";
 import { scanEpisodeIndexes } from "./memory/gist.ts";
 import { MemoryIndex } from "./memory/index.ts";
@@ -85,6 +89,14 @@ import {
   getSleepWindowStatus,
   type HeartbeatDecision,
 } from "./mood/circadian.ts";
+import {
+  appendPulseLog,
+  evaluatePulseHardGate,
+  evaluatePulseWakeGate,
+  type PulseHardGateInput,
+  type PulseSnapshotInput,
+  type PulseTodayWakeTrace,
+} from "./mood/pulse.ts";
 import {
   AWAKE_WINDOW_MS,
   ResidentScheduleStore,
@@ -563,7 +575,116 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let lastBedtimeNightDate = events.getBedtimeNightDate();
   let lastWakeMs = events.getLastWakeMs();
   let consecutiveUnansweredWakes = 0;
+  let lastPulseEvalMs: number | null = null;
+  let lastProactiveWakeAtMs: number | null = null;
+  let lastProactiveUnanswered = false;
+  let todayWakesDay = "";
+  let todayWakes: PulseTodayWakeTrace[] = [];
   let stopped = false;
+  const shutdownAc = new AbortController();
+
+  // 启动时从 events 回填当日唤醒轨迹（含 [SILENT]）与上次主动唤醒未回状态，避免重启短暂失忆
+  {
+    const bootNowMs = clock.now();
+    const bootToday = localDay(bootNowMs, config.timezone);
+    const bootDayStartMs = localDateStartMs(bootToday, config.timezone);
+    const wakeRows = db
+      .query(
+        `SELECT w.created_at, w.metadata, t.content AS trigger_reason
+         FROM events w
+         LEFT JOIN events t
+           ON t.turn_id = w.turn_id AND t.kind = 'wake_trigger' AND t.status = 'active'
+         WHERE w.role = 'assistant'
+           AND w.kind = 'wake'
+           AND w.status = 'active'
+           AND w.created_at >= ?
+         ORDER BY w.seq DESC
+         LIMIT 5`,
+      )
+      .all(bootDayStartMs) as Array<{
+      created_at: number;
+      metadata: string | null;
+      trigger_reason: string | null;
+    }>;
+    if (wakeRows.length > 0) {
+      todayWakesDay = bootToday;
+      todayWakes = wakeRows.reverse().map((row) => {
+        let isSilent = false;
+        if (row.metadata) {
+          try {
+            const parsed = JSON.parse(row.metadata) as { silent?: unknown };
+            isSilent = parsed.silent === true;
+          } catch {
+            // 忽略损坏 JSON
+          }
+        }
+        return {
+          timeText: localDateTime(row.created_at, config.timezone).slice(11, 16),
+          reasonSummary: row.trigger_reason?.trim() || "主动唤醒",
+          outcome: isSilent ? "silent" : "replied",
+        };
+      });
+    }
+
+    const lastSpokenWake = db
+      .query(
+        `SELECT w.created_at, t.content AS trigger_reason
+         FROM events w
+         LEFT JOIN events t
+           ON t.turn_id = w.turn_id AND t.kind = 'wake_trigger' AND t.status = 'active'
+         WHERE w.role = 'assistant'
+           AND w.kind = 'wake'
+           AND w.status = 'active'
+           AND COALESCE(json_extract(w.metadata, '$.silent'), 0) != 1
+         ORDER BY w.seq DESC
+         LIMIT 1`,
+      )
+      .get() as { created_at: number; trigger_reason: string | null } | null;
+    if (lastSpokenWake) {
+      const reason = lastSpokenWake.trigger_reason ?? "";
+      const isNonProactive =
+        reason.includes("勿扰时段") ||
+        reason.startsWith("一次性闹钟") ||
+        reason.startsWith("每日定点");
+      if (!isNonProactive) {
+        const priorUser = db
+          .query(
+            `SELECT 1 FROM events
+             WHERE role = 'user'
+               AND kind IN ('chat', 'door_note')
+               AND status = 'active'
+               AND created_at >= ?
+               AND created_at <= ?
+             LIMIT 1`,
+          )
+          .get(lastSpokenWake.created_at - AWAKE_WINDOW_MS, lastSpokenWake.created_at);
+        const lastUserMs = events.getLastUserMessageMs();
+        if (!priorUser && (lastUserMs === null || lastUserMs < lastSpokenWake.created_at)) {
+          lastProactiveWakeAtMs = lastSpokenWake.created_at;
+          lastProactiveUnanswered = true;
+        }
+      }
+    }
+  }
+
+  const recordTodayWake = (
+    atMs: number,
+    reasonSummary: string,
+    outcome: "replied" | "silent" | "error",
+  ): void => {
+    const day = localDay(atMs, config.timezone);
+    if (todayWakesDay !== day) {
+      todayWakesDay = day;
+      todayWakes = [];
+    }
+    const timeText = localDateTime(atMs, config.timezone).slice(11, 16);
+    todayWakes.push({ timeText, reasonSummary, outcome });
+    if (todayWakes.length > 5) {
+      todayWakes = todayWakes.slice(-5);
+    }
+  };
+  const getTodayWakes = (today: string): PulseTodayWakeTrace[] =>
+    todayWakesDay === today ? [...todayWakes] : [];
 
   const tidyMutex = new AsyncMutex();
   const memoryGitMutex = new AsyncMutex();
@@ -1098,7 +1219,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     wakeReason: string,
     wakeOpts: { countTowardsUnanswered: boolean; bypassSleepWindow?: boolean },
   ): Promise<{ ok: boolean; silent: boolean; replied: boolean }> => {
-    lastWakeMs = clock.now();
+    const wakeStartMs = clock.now();
+    const lastUserMsBeforeWake = events.getLastUserMessageMs();
+    lastWakeMs = wakeStartMs;
 
     const wakeTurnId = ulid(clock.now());
     const wakeRes = await engine.runTurn({
@@ -1160,6 +1283,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     if (replied && wakeRes.message) {
       if (wakeOpts.countTowardsUnanswered) {
         consecutiveUnansweredWakes += 1;
+        // 仅统计发前 30m 无对方消息的主动发出，避免正常聊完收尾被误判为“超时未回”
+        if (lastUserMsBeforeWake === null || wakeStartMs - lastUserMsBeforeWake >= AWAKE_WINDOW_MS) {
+          lastProactiveWakeAtMs = clock.now();
+          lastProactiveUnanswered = true;
+        }
       }
       sse.emit("message.created", { message: toTimelineItem(wakeRes.message, events) });
       const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
@@ -1270,12 +1398,17 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
 
     perceptionWakeInFlight = true;
-    const wakeReason = `感知条件触发（${signal.summary}）· 自设事由：${rule.note}`;
+    const wakeReason = `感知条件触发（${signal.summary}）｜当时留给自己的提示：${rule.note}`;
     const job = (async () => {
       try {
         const wakeOutcome = await executeWakeTurn(wakeReason, {
           countTowardsUnanswered: true,
         });
+        recordTodayWake(
+          clock.now(),
+          `感知触发（${signal.summary}）`,
+          !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
+        );
         if (wakeOutcome.ok) {
           scheduleStore.markFired(firedKey, clock.now());
           if (!wakeOutcome.silent) {
@@ -1304,6 +1437,142 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       }
     })();
     void trackBackground(job);
+  };
+
+  const extractMarkdownBullets = (raw: string, maxItems: number): string[] => {
+    const body = stripFrontmatter(raw);
+    const items: string[] = [];
+    for (const line of body.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("<!--")) continue;
+      const cleaned = trimmed.replace(/^[-*+]\s+/, "").trim();
+      if (!cleaned) continue;
+      items.push(cleaned);
+      if (items.length >= maxItems) break;
+    }
+    return items;
+  };
+
+  const computeRecent7dActiveDaysInSlot = (nowMs: number, timeZone: string): number => {
+    const sevenDaysAgo = nowMs - 7 * 86_400_000;
+    const nowHm = localDateTime(nowMs, timeZone).slice(11, 16);
+    const [nowH, nowM] = nowHm.split(":").map(Number);
+    const nowMin = (nowH ?? 0) * 60 + (nowM ?? 0);
+    const rows = db
+      .query(
+        `SELECT created_at FROM events
+         WHERE role = 'user'
+           AND kind IN ('chat', 'door_note')
+           AND status = 'active'
+           AND created_at >= ?
+           AND created_at < ?`,
+      )
+      .all(sevenDaysAgo, nowMs) as Array<{ created_at: number }>;
+    const activeDays = new Set<string>();
+    for (const r of rows) {
+      const dt = localDateTime(r.created_at, timeZone);
+      const day = dt.slice(0, 10);
+      const hm = dt.slice(11, 16);
+      const [h, m] = hm.split(":").map(Number);
+      const min = (h ?? 0) * 60 + (m ?? 0);
+      const rawDiff = Math.abs(min - nowMin);
+      const circularDiff = Math.min(rawDiff, 1440 - rawDiff);
+      if (circularDiff <= 60) {
+        activeDays.add(day);
+      }
+    }
+    return Math.min(7, activeDays.size);
+  };
+
+  const readRecentConversationTail = (): string[] => {
+    const rows = db
+      .query(
+        `SELECT role, content FROM events
+         WHERE status = 'active'
+           AND role IN ('user', 'assistant')
+           AND kind IN ('chat', 'wake', 'door_note')
+           AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1
+           AND TRIM(content) != ''
+         ORDER BY seq DESC
+         LIMIT 4`,
+      )
+      .all() as Array<{ role: string; content: string }>;
+    return rows
+      .reverse()
+      .map((r) => `${r.role === "user" ? "对方" : "助手"}：${r.content.replace(/\s+/g, " ").trim()}`);
+  };
+
+  const buildPulseSnapshotInput = async (params: {
+    nowMs: number;
+    today: string;
+    inSleepWindow: boolean;
+    inResidentDnd: boolean;
+    cinemaActive: boolean;
+    proactiveEnabled: boolean;
+    wakeBudgetRemaining: number;
+    unreadDoorNotesCount: number;
+  }): Promise<PulseSnapshotInput> => {
+    const [stateRaw, openRaw, datesRaw] = await Promise.all([
+      fs.readFile(path.join(dataDir, "memory", "core", "state.md"), "utf8").catch(() => ""),
+      fs.readFile(path.join(dataDir, "memory", "core", "open.md"), "utf8").catch(() => ""),
+      fs.readFile(path.join(dataDir, "memory", "core", "dates.md"), "utf8").catch(() => ""),
+    ]);
+
+    const filteredState = stateRaw ? filterActiveStateMarkdown(stateRaw, params.today) : null;
+    const activeStateItems = filteredState ? extractMarkdownBullets(filteredState, 6) : [];
+    const openItems = openRaw ? extractMarkdownBullets(openRaw, 5) : [];
+    const upcomingDates = datesRaw
+      ? findUpcomingCoreDates(datesRaw, params.today, 1).map((m) => {
+          const dayLabel = m.daysUntil === 0 ? "今天" : "明天";
+          const years = m.anniversaryYears ? `（第 ${m.anniversaryYears} 周年）` : "";
+          return `${dayLabel}：${m.entry.text}${years}`;
+        })
+      : [];
+
+    const lastUserMessageMs = events.getLastUserMessageMs();
+    const stillUnanswered =
+      lastProactiveUnanswered &&
+      (lastUserMessageMs === null ||
+        lastProactiveWakeAtMs === null ||
+        lastUserMessageMs < lastProactiveWakeAtMs);
+
+    const pendingRelationSignals = events.listUnnoticedEvents(5).map((ev) => {
+      const meta = ev.metadata ?? {};
+      const title =
+        typeof meta.title === "string" && meta.title.trim() ? `「${meta.title.trim()}」` : "";
+      if (ev.kind === "privacy.peeked") return `对方拆封查看了上锁抽屉条目${title}`;
+      if (ev.kind === "share.opened") return `对方拆阅了之前分享的内容${title}`;
+      return ev.content.trim() || "存在未处理的系统关系事件";
+    });
+
+    return {
+      nowMs: params.nowMs,
+      timeZone: config.timezone,
+      doorState: config.door.state,
+      unreadDoorNotesCount: params.unreadDoorNotesCount,
+      inSleepWindow: params.inSleepWindow,
+      inResidentDnd: params.inResidentDnd,
+      userUndisturbed: Boolean(config.userStatus?.undisturbed),
+      cinemaActive: params.cinemaActive,
+      proactiveEnabled: params.proactiveEnabled,
+      wakeBudgetRemaining: params.wakeBudgetRemaining,
+      consecutiveUnansweredWakes,
+      lastUserMessageMs,
+      lastInteractionMs: events.getLastInteractionMs(),
+      lastWakeMs,
+      lastPulseEvalMs,
+      perceptionLine: perception.renderContextLine({ activeChatRecent: false }),
+      recent7dActiveDaysInSlot: computeRecent7dActiveDaysInSlot(params.nowMs, config.timezone),
+      lastProactiveUnanswered: stillUnanswered,
+      todayWakes: getTodayWakes(params.today),
+      activeStateItems,
+      openItems,
+      upcomingDates,
+      userMoodText: config.userStatus?.moodText ?? null,
+      pendingRelationSignals,
+      recentConversationTail: readRecentConversationTail(),
+      residentMoodNote: config.residentStatus?.moodText ?? config.door.note ?? null,
+    };
   };
 
   const tickHeartbeat = async (): Promise<
@@ -1376,11 +1645,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             } else {
               const label = due.by === "alarm" ? "一次性闹钟" : "每日定点";
               const timeText = formatCompactTime(due.dueMs, nowMs, config.timezone);
-              const reason = `${label}到点（${timeText}）${due.note ? `：${due.note}` : ""}`;
+              const reason = `${label}到点（${timeText}）${due.note ? `｜当时留给自己的提示：${due.note}` : ""}`;
               const wakeOutcome = await executeWakeTurn(reason, {
                 countTowardsUnanswered: false,
                 bypassSleepWindow: true,
               });
+              recordTodayWake(
+                clock.now(),
+                `${label}（${timeText}）${due.note ? `：${due.note}` : ""}`,
+                !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
+              );
               if (wakeOutcome.ok) {
                 scheduleStore.markFired(due.key, nowMs);
                 if (needsBudget && !wakeOutcome.silent) {
@@ -1413,6 +1687,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       const unreadDoorNotesCount = events.countUnreadDoorNotes();
       const oldestUnreadDoorNoteMs =
         unreadDoorNotesCount > 0 ? events.getOldestUnreadDoorNoteMs() : null;
+      const wakeBudgetRemaining = Math.max(0, budgetLimit - scheduleStore.getBudgetUsedToday(today));
 
       const decision = evaluateHeartbeat({
         nowMs,
@@ -1429,7 +1704,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         unreadDoorNotesCount,
         oldestUnreadDoorNoteMs,
         userUndisturbed: Boolean(config.userStatus?.undisturbed),
-        wakeBudgetRemaining: Math.max(0, budgetLimit - scheduleStore.getBudgetUsedToday(today)),
+        wakeBudgetRemaining,
       });
 
       // 若存在尚未出勿扰回复的暂缓用户消息，暂缓触发 bedtime 换段，避免把未回消息切进旧会话
@@ -1448,16 +1723,145 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           cutoffSeq = row?.max_seq ?? null;
         }
         void enqueueTidy("bedtime", decision.nightDate, cutoffSeq);
-      } else if (decision.action === "proactive" && !cinemaActive) {
-        const wakeOutcome = await executeWakeTurn(decision.reason, {
-          countTowardsUnanswered: true,
-        });
-        if (wakeOutcome.ok && !wakeOutcome.silent) {
-          scheduleStore.incrementBudgetUsedToday(today);
-        }
+        return decision;
       }
 
-      return decision;
+      const runCircadianProactiveFallback = async (): Promise<HeartbeatDecision> => {
+        if (decision.action === "proactive" && !cinemaActive) {
+          const wakeOutcome = await executeWakeTurn(decision.reason, {
+            countTowardsUnanswered: true,
+          });
+          const wakeDoneMs = clock.now();
+          recordTodayWake(
+            wakeDoneMs,
+            decision.reason,
+            !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
+          );
+          if (wakeOutcome.ok && !wakeOutcome.silent) {
+            scheduleStore.incrementBudgetUsedToday(localDay(wakeDoneMs, config.timezone));
+          }
+          return decision;
+        }
+        return decision.action === "proactive" ? { action: "idle" } : decision;
+      };
+
+      const pulseCfg = mergePulseConfig(config.pulse);
+      if (pulseCfg.mode === "off") {
+        return await runCircadianProactiveFallback();
+      }
+
+      // Spec 06 · 第 1 层确定性硬门禁（0 Token、零磁盘与全表扫描；睡眠窗/冷却/活跃对话等例行拦阻不刷 pulse.jsonl）
+      const dndEval = evaluateDnd(scheduleRecord?.schedule, nowMs, config.timezone);
+      const lastUserMessageMs = events.getLastUserMessageMs();
+      const hardGateInput: PulseHardGateInput = {
+        nowMs,
+        doorState: config.door.state,
+        unreadDoorNotesCount,
+        inSleepWindow: sleepStatus.inSleepWindow,
+        inResidentDnd: dndEval.inDnd,
+        userUndisturbed: Boolean(config.userStatus?.undisturbed),
+        cinemaActive,
+        proactiveEnabled: circadianCfg.proactiveEnabled,
+        wakeBudgetRemaining,
+        consecutiveUnansweredWakes,
+        lastUserMessageMs,
+        lastWakeMs,
+        lastPulseEvalMs,
+      };
+      const preHard = evaluatePulseHardGate(hardGateInput, pulseCfg);
+      if (!preHard.allowed) {
+        return pulseCfg.mode === "shadow" ? await runCircadianProactiveFallback() : { action: "idle" };
+      }
+
+      // 仅当显式配置了 decision 或 digest 轻量槽位（或测试显式注入）时才进第 2 层；严禁悄悄回落至昂贵 chat 主模型
+      const hasExplicitDecision = Boolean(
+        opts.decisionClient ||
+          (config.llm?.slots?.decision?.provider?.trim() &&
+            config.llm?.slots?.decision?.model?.trim()),
+      );
+      const hasExplicitDigest = Boolean(
+        opts.digestModel ||
+          (config.llm?.slots?.digest?.provider?.trim() &&
+            config.llm?.slots?.digest?.model?.trim()),
+      );
+      const digestDecisionFallback: DecisionClient | undefined =
+        hasExplicitDigest && digestModel
+          ? new LlmFallbackDecisionClient(digestModel, "digest-fallback")
+          : undefined;
+      const pulsePrimaryClient: DecisionClient | undefined = hasExplicitDecision
+        ? bedtimeDecisionClient
+        : digestDecisionFallback;
+      const pulseFallbackClient: DecisionClient | undefined =
+        hasExplicitDecision && digestDecisionFallback ? digestDecisionFallback : undefined;
+
+      // Spec 06 · 第 2 层周期脉冲门控（shadow 仅打分落日志不接管，active 正式接管并在异常时平滑退回保底心跳）
+      const snapshotInput = await buildPulseSnapshotInput({
+        nowMs,
+        today,
+        inSleepWindow: sleepStatus.inSleepWindow,
+        inResidentDnd: dndEval.inDnd,
+        cinemaActive,
+        proactiveEnabled: circadianCfg.proactiveEnabled,
+        wakeBudgetRemaining,
+        unreadDoorNotesCount,
+      });
+      const pulseRes = await evaluatePulseWakeGate(
+        {
+          promptsDir,
+          decisionClient: pulsePrimaryClient,
+          fallbackDecisionClient: pulseFallbackClient,
+          pulseConfig: pulseCfg,
+        },
+        snapshotInput,
+        { signal: shutdownAc.signal },
+      );
+      if (pulseRes.action !== "blocked") {
+        lastPulseEvalMs = nowMs;
+      }
+
+      if (pulseCfg.mode === "shadow") {
+        if (pulseRes.action === "fallback") {
+          console.warn("[psyber] pulse wake gate fallback (shadow):", pulseRes.fallbackReason);
+        }
+        if (pulseRes.action !== "blocked") {
+          await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+        }
+        return await runCircadianProactiveFallback();
+      }
+
+      // pulseCfg.mode === "active"
+      if (pulseRes.action === "wake") {
+        const wakeOutcome = await executeWakeTurn(pulseRes.wakeReason, {
+          countTowardsUnanswered: true,
+        });
+        const wakeDoneMs = clock.now();
+        const outcome: "replied" | "silent" | "error" = !wakeOutcome.ok
+          ? "error"
+          : wakeOutcome.silent
+            ? "silent"
+            : "replied";
+        if (wakeOutcome.ok && !wakeOutcome.silent) {
+          scheduleStore.incrementBudgetUsedToday(localDay(wakeDoneMs, config.timezone));
+        }
+        recordTodayWake(wakeDoneMs, pulseRes.wakeReason, outcome);
+        await appendPulseLog(
+          dataDir,
+          { ...pulseRes.logEntry, outcome },
+          pulseCfg.logEnabled,
+        );
+        return { action: "proactive", reason: pulseRes.wakeReason };
+      }
+
+      if (pulseRes.action === "fallback") {
+        console.warn("[psyber] pulse wake gate fallback:", pulseRes.fallbackReason);
+        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+        return await runCircadianProactiveFallback();
+      }
+
+      if (pulseRes.action !== "blocked") {
+        await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
+      }
+      return { action: "idle" };
     } finally {
       heartbeatInFlight = false;
     }
@@ -1662,8 +2066,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       enableTimers: opts.startHeartbeatTimer !== false && !isMemoryMcpActive(),
     });
     if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
-    const intervalMin =
+    const baseIntervalMin =
       config.circadian?.heartbeatIntervalMin ?? DEFAULT_CIRCADIAN_CONFIG.heartbeatIntervalMin;
+    const pulseCfg = mergePulseConfig(config.pulse);
+    const intervalMin =
+      pulseCfg.mode !== "off" ? Math.min(baseIntervalMin, pulseCfg.intervalMin) : baseIntervalMin;
     const intervalMs = Math.max(60_000, intervalMin * 60_000);
     heartbeatTimer = setInterval(() => {
       void tickHeartbeat().catch((err) => {
@@ -1726,7 +2133,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
-  const shutdownAc = new AbortController();
   const app = createApp({
     version,
     shutdownSignal: shutdownAc.signal,
@@ -1758,6 +2164,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onUserMessagePersisted: () => {
       consecutiveUnansweredWakes = 0;
       consecutiveUnansweredCinemaWakes = 0;
+      lastProactiveUnanswered = false;
     },
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();

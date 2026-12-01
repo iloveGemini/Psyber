@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（修复 macOS 感知 `inCall` 误把 `CoreSpeech`/Siri 后台算作开会的问题，并完成三通道记忆整理/反思对齐）。
+> 最后更新：2026-12-01（落地 Spec 06 周期脉冲唤醒门控与自主 `schedule.triggers` 自留提示升级，及 macOS `inCall` 误报修复与三通道记忆整理对齐）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、Spec 08 Slice 1–3 与 Slice 5（全端可插拔音乐/白噪音迷你唱片胶囊）落地、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：Spec 06 周期脉冲唤醒门控与自主触发器自留提示、Spec 08 Slice 1–3 & 5（全端可插拔音乐/白噪音迷你唱片胶囊）、三通道记忆整理对齐、Vertex AI 与服务商添加 UI、个签/门态/头像分层、轻重分层具身表达与官方白名单 OAuth 已落地
 
 ### 已完成
+- **Spec 06 · 周期脉冲唤醒门控（Slice 1 & 2）与自主 `schedule.triggers` 自留提示升级（`docs/` + `prompts/` + `server/` + `app/`，2026-12-01）**：
+  - **提示词与自设触发器引导**：新增 `prompts/wake-gate.md`（v2，`worth_reaching_out` 双边 `noul` 判据，明确新处境变化/未读纸条优先于旧对话常规收尾）；升级 `prompts/main.md`（v20）、`prompts/wake.md`（v5）与 Tier 3 `extensions/schedule.ts`（动态列出当前已开启感知源对应的可监听事件，并引导 Psyber 在 `triggers[].note` 写清为何唤醒及醒后打算，或写「醒来看看再说」）；`index.ts` 将触发器/闹钟的 `note` 以「当时留给自己的提示」交还 Psyber。
+  - **两层脉冲门控、调试接口与设置页 UI**：`core/config.ts` 新增 `pulse` 配置（`mode` 默认 `"off"`，可选 `"shadow"`/`"active"`、`intervalMin`/`minCooldownMin`/`threshold`/`timeoutMs`/`logEnabled`）；新增纯 `mood/ -> core/` 模块 `server/src/mood/pulse.ts`（第 1 层 0-Token 硬门禁含关门未读纸条白名单 + 客观 5 维 `<pulse_snapshot>` 脱敏渲染 + 第 2 层 `DecisionClient` 门控与超时/未配平滑退回 + `logs/pulse.jsonl` 2MB 轮转）；`index.ts` 接入 `shadow`/`active` 完整生命周期与 `todayWakes`/主动未回追踪；`admin_routes.ts` 接入 `/settings` 校验与只读 `GET /api/v1/pulse`；Flutter `models.dart` 与 `settings_panel.dart` 在「作息与通知」新增三态模式切换与快捷参数（巡检间隔/最小冷却/放行门槛）并放宽只读触发器 `note` 至 2 行显示；同步 `docs/API.md`、`docs/spec/06-pulse-and-wake-gate.md` 并新增 `tests/pulse_wake_gate.test.ts`（6 组 / 85 断言）与 `psyber_app_test.dart` 回归用例。
 - **macOS 桌面通话态误报修复（`app/`，2026-12-01）**：`app/macos/Runner/MainFlutterWindow.swift` 在 `isAnyProcessAudioInputRunning()` 排除 `com.apple.CoreSpeech`/Siri/听写/辅助声音识别/录屏及自身进程，并叠加 `hasAnyInputDeviceRunning(allowDuplex: true)` 物理输入设备运行态双重校验，消除“嘿 Siri”低功耗通道导致 `desk.call_started`/`desk.call_ended` 反复误报。
 - **平时 / 脚本回放 / MCP 回放三通道记忆整理与反思对齐（`docs/` + `server/`，2026-12-01）**：
   - 将 `buildCoreBudgetWatermark` 下沉至共享 `memory/radar.ts`（含 `core/*` 软上限及活跃 `lessons/` 单卡 `> 800` 字拆卡提醒），统一接入 `engine/reflect.ts`、`engine/tidy.ts`（`bedtime` 合并日反思）与 `engine/replay_runner.ts`；
@@ -84,11 +87,11 @@
 
 ### 下一步
 - 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。
-- 感知与周期门控后续：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 完成剩余 **Slice 4**（客户端本地脱敏日程忙闲 `EventKit`，Slice 1–3 与 Slice 5 已落地）；并按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」。
+- 感知与脉冲后续：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 完成剩余 **Slice 4**（客户端本地脱敏日程忙闲 `EventKit`）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
 - 双人活动中心规划（待审阅拍板）：已起草 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.1，共享书影音游架子 + 双向进度防剧透 + 书房/本地放映厅/唱片角/轻游戏桌分期路线），确认 4 项待定项后启动 Phase 1。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun run typecheck` 零错误；记忆整理/反思/搬家/运行时 12 份测试套件 **80/80 pass**（1,309 断言）。
-- **`app/`（2026-12-01）**：macOS 与 iOS `swiftc -parse` 均通过，`flutter analyze` 零告警，`flutter test` **45 pass / 0 fail**。
+- **`server/`（2026-12-01）**：`bun run typecheck` 零错误；脉冲门控、感知触发器、作息闹钟、运行时、引擎与设置 7 份核心套件 **41/41 pass**（638 断言），含新增 `tests/pulse_wake_gate.test.ts`（8/8 pass，117 断言）与多日只读对照脚本 `scripts/dryrun_pulse.ts`（`bun run pulse:dryrun`）。
+- **`app/`（2026-12-01）**：`flutter analyze` 零告警，`flutter test` **46 pass / 0 fail**（含新增 Spec 06 设置页开关回归用例）。

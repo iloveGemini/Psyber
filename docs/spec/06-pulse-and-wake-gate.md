@@ -84,7 +84,7 @@
   - `## false`：对方正深度专注/开会/驾驶/状态签显疲惫勿扰、今日已为同一件事唤醒过（含已选择沉默）、只是刚聊完不久、或纯粹无事找事式的打卡寒暄。
 - **二期预留（待 `browser` 等独居工具落地后启用）· `worth_solo_action`**：
   - 评估是否存在不打扰对方的独处推进事项（查阅 `core/open.md` 问号、整理 `desk/`、自主浏览新事物沉淀次日分享素材），唤醒后走静默独处模式、绝不发离线推送。
-- **超时与无槽位降级**：未配置 `llm.slots.decision` 或调用超时（默认 `3000ms`）时记录告警日志，平滑回退至 `circadian.ts` 现有规则判定，绝不阻塞心跳。
+- **超时与无槽位降级**：优先使用显式配置的 `llm.slots.decision`；若未配置或调用超时/报错，自动降级尝试显式配置的轻量摘要模型 `llm.slots.digest` 判断一次（**绝不悄悄回落至昂贵 `chat` 主模型**）；两者均未配置或均失败时记录告警日志，平滑回退至 `circadian.ts` 现有规则判定，绝不阻塞心跳。
 
 ### 3.3 第 3 层：交给 Psyber 自主决策
 
@@ -122,7 +122,7 @@
 
 ---
 
-## 6. 实施切片清单（待执行）
+## 6. 实施切片清单（已完成）
 
-- [ ] **Slice 1（底座 + 影子模式）**：`core/config.ts` 新增 `pulse` 配置与 `/settings` 校验；新增 `prompts/wake-gate.md`（v1，含 `noul` 双边判据）；实现 `server/src/mood/pulse.ts`（硬门禁 + `<pulse_snapshot>` 组装 + Decision Gate + 降级 + `pulse.jsonl` 日志）与只读 `GET /api/v1/pulse`；补齐全离线单测 `server/tests/pulse_wake_gate.test.ts`。
-- [ ] **Slice 2（正式接管与联调）**：`server/src/index.ts` 在 `pulse.mode === "active"` 时以 Pulse Gate 接管 `circadian` 4h 固定 `proactive`，共享全部护栏与 `dailyWakeBudget`，并在回写日志中记录唤醒最终动作。
+- [x] **Slice 1（底座 + 影子模式）**：`core/config.ts` 新增 `pulse` 配置与 `/settings` 校验；新增 `prompts/wake-gate.md`（v1，含 `noul` 双边判据），同步升级 `prompts/main.md`（v20）、`prompts/wake.md`（v5）与 `extensions/schedule.ts` 引导 Psyber 在自设 `triggers[].note` 留存唤醒事由与自留提示；实现 `server/src/mood/pulse.ts`（硬门禁 + `<pulse_snapshot>` 组装 + Decision Gate + 降级 + `pulse.jsonl` 日志）与只读 `GET /api/v1/pulse`；补齐全离线单测 `server/tests/pulse_wake_gate.test.ts`。
+- [x] **Slice 2（正式接管与联调）**：`server/src/index.ts` 在 `pulse.mode === "active"` 时以 Pulse Gate 接管 `circadian` 4h 固定 `proactive`，共享全部护栏与 `dailyWakeBudget`，并在回写日志中记录唤醒最终动作；同时将 `triggers` 与闹钟唤醒的 `note` 以「当时留给自己的提示」递交 Psyber。

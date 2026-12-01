@@ -10,6 +10,7 @@ import {
   mergeMemoryMcpConfig,
   mergeMusicConfig,
   mergePerceptionConfig,
+  mergePulseConfig,
   mergeRadarConfig,
   mergeRecallConfig,
   saveConfig,
@@ -25,9 +26,11 @@ import {
   type NotificationsConfig,
   type PerceptionConfig,
   type PsyberConfig,
+  type PulseConfig,
   type RadarConfig,
   type RecallConfig,
 } from "../core/config.ts";
+import { readPulseDebugView } from "../mood/pulse.ts";
 import { PerceptionError, type PerceptionLedgerScope } from "../perception/types.ts";
 import { loadCredentials, saveCredentials, type StoredCredentials } from "../core/credentials.ts";
 import { MAX_MEDIA_UPLOAD_BYTES, MediaStore } from "../core/media.ts";
@@ -190,6 +193,7 @@ function sanitizeSettings(
     userPromptUpdatedAt: cfg.userPromptUpdatedAt ?? null,
     userPromptHistory: deps.events.listSentUserPromptHistory(),
     circadian: mergeCircadianConfig(cfg.circadian),
+    pulse: mergePulseConfig(cfg.pulse),
     ...(deps.getResidentScheduleView ? { residentSchedule: deps.getResidentScheduleView() } : {}),
     notifications: {
       ...(cfg.notifications ?? DEFAULT_NOTIFICATIONS_CONFIG),
@@ -459,6 +463,33 @@ function validateCircadianPatch(patch: Partial<CircadianConfig>): string | null 
     ) {
       return "circadian.dailyWakeBudget 须为 0..48 之间的整数";
     }
+  }
+  return null;
+}
+
+function validatePulsePatch(patch: Partial<PulseConfig>): string | null {
+  if (
+    patch.mode !== undefined &&
+    patch.mode !== "off" &&
+    patch.mode !== "shadow" &&
+    patch.mode !== "active"
+  ) {
+    return "pulse.mode 须为 off、shadow 或 active";
+  }
+  if (patch.intervalMin !== undefined && !isNumInRange(patch.intervalMin, 5, 240)) {
+    return "pulse.intervalMin 须在 5..240 分钟之间";
+  }
+  if (patch.minCooldownMin !== undefined && !isNumInRange(patch.minCooldownMin, 10, 1440)) {
+    return "pulse.minCooldownMin 须在 10..1440 分钟之间";
+  }
+  if (patch.threshold !== undefined && !isNumInRange(patch.threshold, 0, 1)) {
+    return "pulse.threshold 须在 0..1 之间";
+  }
+  if (patch.timeoutMs !== undefined && !isNumInRange(patch.timeoutMs, 500, 30_000)) {
+    return "pulse.timeoutMs 须在 500..30000 毫秒之间";
+  }
+  if (patch.logEnabled !== undefined && typeof patch.logEnabled !== "boolean") {
+    return "pulse.logEnabled 须为布尔值";
   }
   return null;
 }
@@ -1053,6 +1084,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     let body: {
       timezone?: string;
       circadian?: Partial<CircadianConfig>;
+      pulse?: Partial<PulseConfig>;
       notifications?: Partial<NotificationsConfig>;
       notificationSecrets?: { barkDeviceKey?: string; ntfyToken?: string };
       recall?: Partial<RecallConfig>;
@@ -1086,6 +1118,13 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "circadian 配置必须为对象" } }, 400);
       }
       const err = validateCircadianPatch(body.circadian);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.pulse !== undefined) {
+      if (!body.pulse || typeof body.pulse !== "object" || Array.isArray(body.pulse)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "pulse 配置必须为对象" } }, 400);
+      }
+      const err = validatePulsePatch(body.pulse);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
     if (body.recall !== undefined) {
@@ -1421,6 +1460,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.circadian && typeof body.circadian === "object" && !Array.isArray(body.circadian)) {
       cfg.circadian = mergeCircadianConfig(cfg.circadian, body.circadian);
+    }
+    if (body.pulse && typeof body.pulse === "object" && !Array.isArray(body.pulse)) {
+      cfg.pulse = mergePulseConfig(cfg.pulse, body.pulse);
     }
     if (body.notifications && typeof body.notifications === "object" && !Array.isArray(body.notifications)) {
       const prev = cfg.notifications ?? DEFAULT_NOTIFICATIONS_CONFIG;
@@ -2127,5 +2169,30 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     const res = await deps.perception.clearLedger(rawScope as PerceptionLedgerScope);
     return c.json({ ok: true, scope: rawScope, deletedCount: res.deletedCount });
+  });
+
+  // Spec 06 · 周期脉冲唤醒门控只读调试日志（绝不进入主聊天 UI，供开发者离线回放与校准阈值）
+  app.get("/api/v1/pulse", async (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 20;
+    const cfg = deps.getConfig();
+    if (!deps.dataDir) {
+      return c.json({
+        config: mergePulseConfig(cfg.pulse),
+        recent: [],
+        stats: {
+          total: 0,
+          passed: 0,
+          blocked: 0,
+          skipped: 0,
+          shadowPassed: 0,
+          replied: 0,
+          silent: 0,
+          errors: 0,
+          fallbacks: 0,
+        },
+      });
+    }
+    return c.json(await readPulseDebugView(deps.dataDir, cfg.pulse, limit));
   });
 }
