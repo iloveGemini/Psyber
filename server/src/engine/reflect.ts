@@ -372,6 +372,9 @@ export async function runMemoryReflectTask(
     dailyRefPaths?: string[];
     decisionScores?: Record<string, number>;
     radarBlock?: string | null;
+    isHistoricalReplay?: boolean;
+    historicalDistanceNote?: string;
+    extraMaterials?: string[];
     signal?: AbortSignal;
   },
 ): Promise<ReflectTaskOutcome> {
@@ -403,8 +406,13 @@ export async function runMemoryReflectTask(
       targetDay,
       changedPaths: opts.changedPaths,
       dailyRefPaths: opts.dailyRefPaths ?? [],
+      isHistoricalReplay: opts.isHistoricalReplay,
+      historicalDistanceNote: opts.historicalDistanceNote,
     }),
   ];
+  if (opts.extraMaterials && opts.extraMaterials.length > 0) {
+    materialParts.push(...opts.extraMaterials);
+  }
   if (openMd) {
     const body = stripFrontmatter(openMd).trim();
     if (body) {
@@ -881,6 +889,9 @@ export async function evaluateAndRunReflect(
   opts: {
     scope: ReflectScope;
     targetDay?: string;
+    isHistoricalReplay?: boolean;
+    historicalDistanceNote?: string;
+    extraMaterials?: string[];
     signal?: AbortSignal;
   },
 ): Promise<ReflectTaskOutcome> {
@@ -974,13 +985,18 @@ export async function evaluateAndRunReflect(
     dailyRefPaths: gate.dailyRefPaths,
     decisionScores: gate.decisionScores,
     radarBlock: (weeklyRadarRes as MemoryRadarResult | null)?.renderedBlock ?? null,
+    isHistoricalReplay: opts.isHistoricalReplay,
+    historicalDistanceNote: opts.historicalDistanceNote,
+    extraMaterials: opts.extraMaterials,
     signal: opts.signal,
   });
 
   if (outcome.ok) {
     const newHead = (await getMemoryHeadCommit(dataDir)) ?? gate.headCommit;
+    const cursorDay =
+      opts.scope === "weekly" ? (mostRecentSundayOnOrBefore(targetDay) ?? targetDay) : targetDay;
     markReflectCursorCompleted(db, opts.scope, clock.now(), {
-      targetDay,
+      targetDay: cursorDay,
       commitHash: newHead,
       committed: outcome.committed,
     });
@@ -999,12 +1015,19 @@ export async function evaluateAndRunReflect(
  */
 export async function maybeRunReflectAfterBedtime(
   deps: ReflectTaskDeps,
-  opts: { targetDay?: string; signal?: AbortSignal } = {},
+  opts: {
+    targetDay?: string;
+    isHistoricalReplay?: boolean;
+    historicalDistanceNote?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<PostBedtimeReflectResult> {
   const targetDay = opts.targetDay ?? localDay(deps.clock.now(), deps.clock.timeZone);
   const daily = await evaluateAndRunReflect(deps, {
     scope: "daily",
     targetDay,
+    isHistoricalReplay: opts.isHistoricalReplay,
+    historicalDistanceNote: opts.historicalDistanceNote,
     signal: opts.signal,
   });
 
@@ -1013,6 +1036,8 @@ export async function maybeRunReflectAfterBedtime(
     weekly = await evaluateAndRunReflect(deps, {
       scope: "weekly",
       targetDay,
+      isHistoricalReplay: opts.isHistoricalReplay,
+      historicalDistanceNote: opts.historicalDistanceNote,
       signal: opts.signal,
     });
   }

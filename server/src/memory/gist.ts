@@ -690,6 +690,55 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
   ].join("\n");
 }
 
+/**
+ * 拼装截至某历史日（严格早于 upToDay）的时间梗概连续性块，供历史搬家（lite_day / wrapup）与冷写整理衔接前文脉络：
+ * - 严格截断至 upToDay 之前，绝不剧透未来日期；
+ * - 复用四层激活态零重叠视图，按从近往远保底分配预算（默认 2400 字）。
+ */
+export async function buildHistoricalGistContinuity(
+  memoryDir: string,
+  upToDay: string,
+  charBudget = 2_400,
+): Promise<string | null> {
+  if (!FULL_DAY_RE.test(upToDay) || charBudget < 120) return null;
+  const layers = await selectActiveGistLayers(memoryDir, upToDay);
+  const shortDay = (day: string) => (day.startsWith(upToDay.slice(0, 5)) ? day.slice(5) : day);
+
+  const pastDays = layers.activeDays.filter((d) => d.key < upToDay);
+  const pastWeeks = layers.activeWeeks.filter((w) => isoWeekEnd(w.key) < upToDay);
+  const pastMonths = layers.activeMonths.filter((m) => lastDayOfMonth(m.key) < upToDay);
+  const pastYears = layers.years.filter((y) => y.key < upToDay.slice(0, 4));
+
+  const remaining = { chars: charBudget };
+  const days = selectWithinBudget(pastDays, remaining);
+  const weeks = selectWithinBudget(pastWeeks, remaining);
+  const months = selectWithinBudget(pastMonths, remaining);
+  const years = selectWithinBudget(pastYears, remaining);
+
+  const sections: string[] = [];
+  if (years.length > 0) {
+    sections.push(`【年】\n${years.map((g) => `${g.key}：${g.text}`).join("\n")}`);
+  }
+  if (months.length > 0) {
+    sections.push(`【月】\n${months.map((g) => `${g.key}：${g.text}`).join("\n")}`);
+  }
+  if (weeks.length > 0) {
+    sections.push(`【周】\n${weeks.map((g) => `${g.key}：${g.text}`).join("\n")}`);
+  }
+  if (days.length > 0) {
+    sections.push(`【天】\n${days.map((g) => `${shortDay(g.key)}：${g.text}`).join("\n")}`);
+  }
+  if (sections.length === 0) return null;
+
+  return [
+    "<continuity>",
+    `以下是截至 ${upToDay} 之前已留下的时间梗概（供衔接前后脉络与判断跨天长线，需要核对具体专卡时用 glob / grep / read 查阅）：`,
+    "",
+    ...sections.flatMap((s, idx) => (idx === 0 ? [s] : ["", s])),
+    "</continuity>",
+  ].join("\n");
+}
+
 /** 兼容入口：仅拼装梗概 + 未入日梗概的近期情景笔记 */
 export async function buildGistBlock(
   dataDir: string,

@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-11-30（`tool`/`wake_trigger`/`silent` 全量落库与同段回放、整理话单头尾 500 字截断、`replay.ts` 支持 `role=tool` 导入、旧会话锁死与同会话级联删改重摇）。
+> 最后更新：2026-12-01（精简搬家 `auto`/`lite` 双任务升级、历史连续性 `<continuity>`、跨空白周周反思修复与脚本版 `replay.ts` 对齐）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、MCP `memory_replay` 两步拆分、官方白名单 OAuth、伴生余光感知与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **精简搬家（`auto`/`lite`）双任务升级、跨空白周周反思与历史连续性修复（`server/`，2026-12-01）**：
+  - **共享精简搬家模块与连续性底座**：`memory/gist.ts` 新增严格按历史日截断的 `buildHistoricalGistContinuity`（绝不剧透未来）；新增 `engine/replay_lite.ts` 统一 `buildLiteDayRules`（合并 `_memory-schema.md` 底座与双任务第一人称清单：按需快捞长期专卡 + 必写日梗概，开放全部 5 工具）、`findPendingLiteWeeklyWindow`（扫描上次周反思后全部未反思已完结 ISO 周，修复跨空白断聊周吞周反思与游标越界吞周一的问题）、`buildLiteWeeklyGistSection` 与脚本版执行器 `runLiteReplayDayTask`。
+  - **MCP 与脚本版全链路对齐**：`engine/replay_runner.ts` 与 `api/memory_mcp.ts` 将 `lite_day` 改用 `<lite_replay_rules>`、`episodes/` 写拦截、历史 `<continuity>` + 现行 `glossary`/`dates` 与下层周/月梗概素材，并修复跨空白周 `reflect_weekly` 锚点与游标结算；`engine/tidy.ts`/`engine/reflect.ts`/`scripts/replay.ts` 同步切至 `runLiteReplayDayTask`、免 gate 精简周反思、历史距离 `historical_context` 与历史 `<continuity>`；新增 2 组离线回归用例于 `tests/replay_mcp.test.ts`（15 组用例全过）。
 - **`tool` / `wake_trigger` / `silent` 全量落库、同段回放、头尾截断与同会话级联删改重摇（`docs/` + `server/` + `app/`，2026-11-30）**：
   - **原始账本与同段回放**：`store/events.ts` 与 `engine/direct.ts` 将 `wake_trigger`、`tool_step`、`tool_result` 与沉默唤醒 `[SILENT]` 完整落库并在同会话内原样回放不断链（延迟至轮次确认落盘前写入，杜绝失败轮孤儿记录；沉默唤醒不刷新 `getLastInteractionMs`）；`listHistory`/`toTimelineItem` 隐藏中间工具行，仅向前端透出粗粒度 `wakePhrase`（中性文案）与 `wakeCategories`，Flutter 新增 `WakeTriggerRow` 与 `WakeActivityLine`。
   - **整理与搬家支持**：`engine/tidy.ts` 抽出 `clipHeadTail(500)` 与 `effectiveEventChars`（统一 `tidy.ts`/`replay_runner.ts`/`replay.ts` 工具字数折算）；`scripts/replay.ts` 支持标准 JSONL `role="tool"` 原样落库，同步更新 `docs/howto/memory-migration.md`。
@@ -78,5 +81,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-11-30）**：`bun x tsc --noEmit` 零错误，`bun test` 192 pass / 0 fail（40 文件，2,992 断言）。
-- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail（本次前端改动已静态核查，待本机终端复跑）。
+- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 194 pass / 0 fail（40 文件，3,058 断言）。
+- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail（本次仅改后端）。

@@ -701,6 +701,13 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
           output: `独立纯净时间梗概轮（phase: gist）仅允许写入或编辑 gists/{days,weeks,months,years}/*.md，已拦截 ${norm.rel}。`,
         };
       }
+      if (activeStep?.phase === "lite_day" && norm.rel.toLowerCase().startsWith("episodes/")) {
+        return {
+          ok: false,
+          output:
+            "精简搬家模式（phase: lite_day）跳过 episodes/ 情景切片（原文已入库，日后可查 chat_history）；请写日梗概 gists/days/ 或按需捞取长期专卡 threads/、entities/、favorite/、sensitive/、core/dates.md、core/glossary.md。",
+        };
+      }
 
       if (protectCoreFiles && norm.rel.startsWith("core/")) {
         const allowedReplayCore =
