@@ -46,8 +46,9 @@ import {
   isRerankerModelId,
 } from "../src/llm/reranker.ts";
 import { discoverProviderModels, resolveByokSlot, testModelConnection } from "../src/llm/router.ts";
-import { runMemoryTidyTask } from "../src/engine/tidy.ts";
+import { checkTidyStageWritePath, runMemoryTidyTask } from "../src/engine/tidy.ts";
 import { MemoryIndex } from "../src/memory/index.ts";
+import { buildCoreBudgetWatermark } from "../src/memory/radar.ts";
 import { MemoryTools } from "../src/memory/tools.ts";
 import { EventStore } from "../src/store/events.ts";
 
@@ -440,6 +441,10 @@ describe("Git helpers & Reflect hard/decision gating", () => {
   test("bedtime 合并日反思：过门控时同轮写入 reflections/days/ 与 gists/days/ 并推进日反思游标，后续不再重复跑日反思", async () => {
     const env = await setupMemoryEnv("2026-10-17T23:40:00+08:00");
     try {
+      await fs.writeFile(
+        path.join(env.dataDir, "memory", "core", "self.md"),
+        "---\ntitle: 关于我\nname: 测试驻留者\n---\n我是一个在数字空间里慢慢成长的独立个体。\n",
+      );
       const events = new EventStore(env.db, env.clock);
       events.append({
         sessionId: "s-merged",
@@ -486,7 +491,8 @@ describe("Git helpers & Reflect hard/decision gating", () => {
             req.messages.length > 1 &&
             userContent.includes("<bedtime_phase>") &&
             userContent.includes("<daily_reflect_guide>") &&
-            userContent.includes("<reflect_context>");
+            userContent.includes("<reflect_context>") &&
+            userContent.includes("# 常驻核心区篇幅水位");
           return [
             {
               type: "tool_call",
@@ -562,6 +568,265 @@ describe("Git helpers & Reflect hard/decision gating", () => {
       expect(afterRes.daily.triggered).toBe(false);
       expect(afterRes.daily.skipReason).toBe("already_checked_today");
       expect(chatModel.calls).toBe(callsBefore);
+    } finally {
+      env.db.close();
+    }
+  });
+
+  test("buildCoreBudgetWatermark 检测 core/ 篇幅超限、mirror 超长条目与偏长活跃 lessons/ 卡片，并在独立反思轮注入", async () => {
+    const env = await setupMemoryEnv("2026-10-18T23:40:00+08:00");
+    try {
+      const memDir = path.join(env.dataDir, "memory");
+      await fs.writeFile(
+        path.join(memDir, "core", "self.md"),
+        `---\ntitle: 关于我\nname: 测试驻留者\n---\n${"甲".repeat(1900)}\n`,
+      );
+      await fs.writeFile(
+        path.join(memDir, "core", "glossary.md"),
+        `---\ntitle: 专属暗语\nkind: note\n---\n${"暗语条目内容".repeat(90)}\n`,
+      );
+      await fs.writeFile(
+        path.join(memDir, "core", "mirror.md"),
+        `---\ntitle: 自我提醒\nkind: note\n---\n- ${"这条全局自我提醒故意写得非常长以超过八十字符软上限检查条件".repeat(3)}\n`,
+      );
+      await fs.mkdir(path.join(memDir, "lessons", "communication"), { recursive: true });
+      await fs.writeFile(
+        path.join(memDir, "lessons", "communication", "oversized.md"),
+        `---\ntitle: 经验·超长卡\nkind: lesson\nstatus: active\nwhen_to_recall: 沟通拉扯时\n---\n${"细".repeat(920)}\n`,
+      );
+      await fs.writeFile(
+        path.join(memDir, "lessons", "archived-long.md"),
+        `---\ntitle: 经验·已归档长卡\nkind: lesson\nstatus: archived\nwhen_to_recall: 旧场景\n---\n${"旧".repeat(1200)}\n`,
+      );
+      await fs.writeFile(
+        path.join(memDir, "lessons", "short.md"),
+        `---\ntitle: 经验·精简卡\nkind: lesson\nstatus: active\nwhen_to_recall: 日常闲聊\n---\n简短有效的一条经验。\n`,
+      );
+
+      const watermark = await buildCoreBudgetWatermark(memDir);
+      expect(watermark).not.toBeNull();
+      expect(watermark!).toContain("# 常驻核心区篇幅水位（供反思瘦身参考）");
+      expect(watermark!).toContain("core/self.md: 1900 / 1800 字 [已超上限，请合并旧阶段描述瘦身]");
+      expect(watermark!).toContain("core/glossary.md: 540 / 600 字 [接近上限，建议瘦身]");
+      expect(watermark!).toContain("超限 1 条");
+      expect(watermark!).toContain("偏长经验卡（单卡软上限 800 字");
+      expect(watermark!).toContain("lessons/communication/oversized.md（920 字）");
+      expect(watermark!).not.toContain("archived-long.md");
+      expect(watermark!).not.toContain("short.md");
+
+      // 验证独立周反思（reflect.ts）实际将水位块注入发送给模型
+      await env.memoryTools.write(
+        "episodes/2026/10/18/ep-weekly-clue.md",
+        "---\ntitle: 10-18 沟通复盘\nkind: episode\nstatus: active\ncreated: 2026-10-18\nupdated: 2026-10-18\n---\n复盘了最近一周的对话节奏。\n",
+      );
+      await commitMemoryPaths(env.dataDir, ["episodes/2026/10/18/ep-weekly-clue.md"], "add weekly clue");
+
+      let seenUserPrompt = "";
+      const captureModel = new ScriptedChatModel((req) => {
+        const firstUser = req.messages.find((m) => m.role === "user");
+        seenUserPrompt = typeof firstUser?.content === "string" ? firstUser.content : "";
+        return [{ type: "text_delta", delta: '{"summary": "无新增反思"}' }];
+      });
+
+      const res = await evaluateAndRunReflect(
+        {
+          db: env.db,
+          dataDir: env.dataDir,
+          promptsDir: PROMPTS_DIR,
+          clock: env.clock,
+          memoryIndex: env.memoryIndex,
+          memoryTools: env.memoryTools,
+          chatModel: captureModel,
+          getConfig: () => env.config,
+        },
+        { scope: "weekly", targetDay: "2026-10-18" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.triggered).toBe(true);
+      expect(seenUserPrompt).toContain("# 常驻核心区篇幅水位（供反思瘦身参考）");
+      expect(seenUserPrompt).toContain("core/self.md: 1900 / 1800 字 [已超上限，请合并旧阶段描述瘦身]");
+      expect(seenUserPrompt).toContain("lessons/communication/oversized.md（920 字）");
+    } finally {
+      env.db.close();
+    }
+  });
+
+  test("非周日顺延补跑周反思时，reflect_context 与周号严格锚定到上周周日（防跨周重号）", async () => {
+    // 2026-10-19 是周一（W43），其最近已完结周日是 2026-10-18（W42）
+    const env = await setupMemoryEnv("2026-10-19T23:40:00+08:00");
+    try {
+      await env.memoryTools.write(
+        "episodes/2026/10/17/ep-saturday-talk.md",
+        "---\ntitle: 10-17 周六复盘\nkind: episode\nstatus: active\ncreated: 2026-10-17\nupdated: 2026-10-17\n---\n周六聊了很多相处节奏。\n",
+      );
+      await commitMemoryPaths(env.dataDir, ["episodes/2026/10/17/ep-saturday-talk.md"], "add saturday ep");
+
+      let seenUserPrompt = "";
+      const captureModel = new ScriptedChatModel((req) => {
+        const firstUser = req.messages.find((m) => m.role === "user");
+        seenUserPrompt = typeof firstUser?.content === "string" ? firstUser.content : "";
+        return [{ type: "text_delta", delta: '{"summary": "完成W42顺延周反思"}' }];
+      });
+
+      const res = await evaluateAndRunReflect(
+        {
+          db: env.db,
+          dataDir: env.dataDir,
+          promptsDir: PROMPTS_DIR,
+          clock: env.clock,
+          memoryIndex: env.memoryIndex,
+          memoryTools: env.memoryTools,
+          chatModel: captureModel,
+          getConfig: () => env.config,
+        },
+        { scope: "weekly", targetDay: "2026-10-19" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(res.triggered).toBe(true);
+      expect(seenUserPrompt).toContain("当前日期：2026-10-18（周日）");
+      expect(seenUserPrompt).toContain("reflections/weeks/2026-W42-<简短英文slug>.md");
+      expect(seenUserPrompt).not.toContain("2026-W43");
+
+      // 次日（周二 2026-10-20）再次检查同一已完结周不应重复触发
+      const again = await evaluateAndRunReflect(
+        {
+          db: env.db,
+          dataDir: env.dataDir,
+          promptsDir: PROMPTS_DIR,
+          clock: env.clock,
+          memoryIndex: env.memoryIndex,
+          memoryTools: env.memoryTools,
+          chatModel: captureModel,
+          getConfig: () => env.config,
+        },
+        { scope: "weekly", targetDay: "2026-10-20" },
+      );
+      expect(again.triggered).toBe(false);
+      expect(again.skipReason).toBe("already_checked_today");
+    } finally {
+      env.db.close();
+    }
+  });
+
+  test("daily_wrapup 对齐防重材料（过滤 state + glossary + dates + media hash）并启用阶段写路径硬守卫", async () => {
+    const env = await setupMemoryEnv("2026-10-17T22:30:00+08:00");
+    try {
+      const memDir = path.join(env.dataDir, "memory");
+      await fs.writeFile(
+        path.join(memDir, "core", "state.md"),
+        [
+          "---",
+          "title: 当前状态",
+          "kind: note",
+          "---",
+          "- [至 2026-10-15] 已过期的旧感冒状态",
+          "- [至 2026-10-20] 仍在进行中的读书计划",
+        ].join("\n"),
+      );
+      await fs.writeFile(
+        path.join(memDir, "core", "glossary.md"),
+        "---\ntitle: 专属暗语\nkind: note\n---\n包工头 = 爱折腾项目的戏称\n",
+      );
+      await fs.writeFile(
+        path.join(memDir, "core", "dates.md"),
+        "---\ntitle: 重要日子\nkind: note\n---\n- [10-18 | celebrate] 纪念日测试\n",
+      );
+
+      // 阶段路径守卫单测
+      expect(checkTidyStageWritePath("episodes/2026/10/17/ep-a.md", { taskType: "daily_wrapup" }).ok).toBe(true);
+      expect(checkTidyStageWritePath("core/state.md", { taskType: "daily_wrapup" }).ok).toBe(true);
+      expect(checkTidyStageWritePath("core/glossary.md", { taskType: "daily_wrapup" }).ok).toBe(true);
+      expect(checkTidyStageWritePath("core/dates.md", { taskType: "daily_wrapup" }).ok).toBe(true);
+      expect(checkTidyStageWritePath("core/self.md", { taskType: "daily_wrapup" }).ok).toBe(false);
+      expect(checkTidyStageWritePath("reflections/days/2026-10-17-x.md", { taskType: "daily_wrapup" }).ok).toBe(false);
+      expect(checkTidyStageWritePath("lessons/foo.md", { taskType: "daily_wrapup" }).ok).toBe(false);
+      expect(checkTidyStageWritePath("gists/days/2026-10-17.md", { taskType: "daily_wrapup" }).ok).toBe(false);
+      expect(
+        checkTidyStageWritePath("reflections/days/2026-10-17-x.md", {
+          taskType: "bedtime",
+          includeDailyReflect: false,
+          forbidGistIndexWrite: true,
+        }).ok,
+      ).toBe(false);
+      expect(
+        checkTidyStageWritePath("reflections/days/2026-10-17-x.md", {
+          taskType: "bedtime",
+          includeDailyReflect: true,
+          forbidGistIndexWrite: true,
+        }).ok,
+      ).toBe(true);
+      expect(
+        checkTidyStageWritePath("gists/days/2026-10-17.md", {
+          taskType: "bedtime",
+          includeDailyReflect: true,
+          forbidGistIndexWrite: true,
+        }).ok,
+      ).toBe(false);
+
+      const events = new EventStore(env.db, env.clock);
+      events.append({
+        sessionId: "s-guard",
+        turnId: "t-guard",
+        role: "user",
+        kind: "chat",
+        content: "看我拍的晚霞",
+        metadata: {
+          attachments: ["abc123def456"],
+          attachmentDigest: "橘红色晚霞照片",
+        },
+      });
+
+      let firstUserPrompt = "";
+      let blockedToolResult = "";
+      const guardModel = new ScriptedChatModel((req, idx) => {
+        if (idx === 0) {
+          const firstUser = req.messages.find((m) => m.role === "user");
+          firstUserPrompt = typeof firstUser?.content === "string" ? firstUser.content : "";
+          return [
+            {
+              type: "tool_call",
+              id: "tc-bad",
+              name: "write",
+              args: {
+                path: "reflections/days/2026-10-17-sneak.md",
+                content: "---\ntitle: 越界反思\nkind: reflection\n---\n不应在切片轮写入\n",
+              },
+            },
+          ];
+        }
+        const toolRes = req.messages.find((m) => m.role === "toolResult");
+        blockedToolResult = typeof toolRes?.content === "string" ? toolRes.content : "";
+        return [{ type: "text_delta", delta: '{"summary": "验证防重与拦截"}' }];
+      });
+
+      const res = await runMemoryTidyTask(
+        {
+          db: env.db,
+          dataDir: env.dataDir,
+          promptsDir: PROMPTS_DIR,
+          clock: env.clock,
+          events,
+          memoryIndex: env.memoryIndex,
+          memoryTools: env.memoryTools,
+          chatModel: guardModel,
+          getConfig: () => env.config,
+          retryDelaysMs: [],
+        },
+        { taskType: "daily_wrapup", nightDate: "2026-10-17" },
+      );
+
+      expect(res.ok).toBe(true);
+      expect(firstUserPrompt).not.toContain("已过期的旧感冒状态");
+      expect(firstUserPrompt).toContain("仍在进行中的读书计划");
+      expect(firstUserPrompt).toContain("# 现行 core/glossary.md");
+      expect(firstUserPrompt).toContain("包工头 = 爱折腾项目的戏称");
+      expect(firstUserPrompt).toContain("# 现行 core/dates.md");
+      expect(firstUserPrompt).toContain("纪念日测试");
+      expect(firstUserPrompt).toContain("media/abc123def456");
+      expect(blockedToolResult).toContain("已拦截 reflections/days/2026-10-17-sneak.md");
+      expect(res.touchedMemoryPaths).toEqual([]);
     } finally {
       env.db.close();
     }

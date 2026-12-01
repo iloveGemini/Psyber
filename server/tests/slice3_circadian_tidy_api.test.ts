@@ -510,7 +510,9 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
     );
     expect(warnRes.ok).toBe(true);
     const warnDrainMsg = mockChat.requests[mockChat.requests.length - 2].messages[0];
-    expect(warnDrainMsg.role === "user" && warnDrainMsg.content).toContain("[附带了 1 张图片]");
+    expect(warnDrainMsg.role === "user" && warnDrainMsg.content).toContain(
+      `[附带了 1 张图片 (media/${"a".repeat(64)})]`,
+    );
     const warnBedtimeReq = mockChat.requests[mockChat.requests.length - 1];
     const warnBedtimeMsg = warnBedtimeReq.messages[warnBedtimeReq.messages.length - 1];
     expect(warnBedtimeMsg.role === "user" && warnBedtimeMsg.content).toContain("/ 8000 字");

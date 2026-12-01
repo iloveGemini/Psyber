@@ -18,10 +18,12 @@ import type {
   ChatToolDefinition,
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
+import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import { runMemoryGistPass } from "./gist_pass.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
+  buildCoreBudgetWatermark,
   computeFavoriteWatermarkHint,
   listMemorySubdirsSummary,
   renderMemoryRadarBlock,
@@ -606,13 +608,112 @@ function getBedtimeLastRunAt(db: Database, nowMs: number, timeZone: string): num
   return localDateStartMs(localDay(nowMs, timeZone), timeZone);
 }
 
-/** 读取现行 core/state.md 供高频整理轮进行短期状态对账（采用尾部保留防最新条目被截断） */
-async function buildCoreSummaryMaterial(memoryDir: string): Promise<string | null> {
-  const raw = await readOptional(path.join(memoryDir, "core/state.md"));
-  if (!raw) return null;
-  const body = stripFrontmatter(raw).trim();
-  if (!body) return null;
-  return `# 现行 core/state.md（短期状态对账）\n${tailSlice(body, 1500)}`;
+/**
+ * 读取现行 core/state.md（按 targetDay 过滤已过期条目）供整理轮对账；
+ * 在 daily_wrapup 时一并注入现行 core/glossary.md 与 core/dates.md 防重复登记暗语或纪念日。
+ */
+async function buildCoreSummaryMaterial(
+  memoryDir: string,
+  targetDay: string,
+  opts: { includeGlossaryAndDates?: boolean } = {},
+): Promise<string | null> {
+  const [stateRaw, glossaryRaw, datesRaw] = await Promise.all([
+    readOptional(path.join(memoryDir, "core/state.md")),
+    opts.includeGlossaryAndDates ? readOptional(path.join(memoryDir, "core/glossary.md")) : Promise.resolve(null),
+    opts.includeGlossaryAndDates ? readOptional(path.join(memoryDir, "core/dates.md")) : Promise.resolve(null),
+  ]);
+  const parts: string[] = [];
+  if (stateRaw) {
+    const filtered = filterActiveStateMarkdown(stateRaw, targetDay);
+    if (filtered) {
+      parts.push(`# 现行 core/state.md（按 ${targetDay} 过滤后，供短期状态对账）\n${tailSlice(filtered, 1500)}`);
+    }
+  }
+  if (glossaryRaw) {
+    const body = stripFrontmatter(glossaryRaw).trim();
+    if (body) {
+      parts.push(`# 现行 core/glossary.md（防重复记暗语）\n${tailSlice(body, 800)}`);
+    }
+  }
+  if (datesRaw) {
+    const body = stripFrontmatter(datesRaw).trim();
+    if (body) {
+      parts.push(`# 现行 core/dates.md（防重复记日子）\n${tailSlice(body, 800)}`);
+    }
+  }
+  return parts.length > 0 ? parts.join("\n\n") : null;
+}
+
+/**
+ * 整理轮各阶段的写入路径硬守卫（与 STAGE_RULES_BLOCKS / TASK_SPECIFIC_BLOCKS 职责白名单保持一致）：
+ * - daily_wrapup：仅允许 episodes/、threads/、entities/、favorite/、sensitive/、core/state.md、core/dates.md、core/glossary.md；
+ * - bedtime（无日反思）：放行看板/专卡/切片补链与纠偏，拦截 gists/（若 forbidGistIndexWrite）、reflections/ 与 core/{self,user,boundaries,mirror,open}.md；
+ * - bedtime（合并日反思）：仅拦截 gists/（交由独立纯净梗概轮写作），放行 reflections/、core/*、lessons/ 等反思产物。
+ */
+export function checkTidyStageWritePath(
+  rawPath: string,
+  opts: { taskType: TidyTaskType; includeDailyReflect?: boolean; forbidGistIndexWrite?: boolean },
+): { ok: true; rel: string } | { ok: false; reason: string } {
+  const norm = normalizeRelPath(rawPath);
+  if (!norm.ok || !norm.rel) {
+    return { ok: false, reason: norm.ok ? "path 不能为空" : norm.error };
+  }
+  const rel = norm.rel;
+  const lower = rel.toLowerCase();
+
+  if (opts.forbidGistIndexWrite && (GIST_PATH_RE.test(rel) || lower.startsWith("gists/"))) {
+    return {
+      ok: false,
+      reason: `时间梗概 ${rel} 将在随后的独立梗概轮单独写作，本步无需改动 gists/`,
+    };
+  }
+
+  if (opts.taskType === "daily_wrapup") {
+    if (GIST_PATH_RE.test(rel) || lower.startsWith("gists/")) {
+      return {
+        ok: false,
+        reason: `事实整理轮（daily_wrapup）不写时间梗概 gists/（由睡前独立梗概轮负责），已拦截 ${rel}`,
+      };
+    }
+    const allowed =
+      lower.startsWith("episodes/") ||
+      lower.startsWith("threads/") ||
+      lower.startsWith("entities/") ||
+      lower.startsWith("favorite/") ||
+      lower.startsWith("sensitive/") ||
+      lower === "core/state.md" ||
+      lower === "core/dates.md" ||
+      lower === "core/glossary.md";
+    if (!allowed) {
+      return {
+        ok: false,
+        reason: `事实整理轮（daily_wrapup）仅允许写入 episodes/、threads/、entities/、favorite/、sensitive/、core/state.md、core/dates.md 与 core/glossary.md（core/self|user|boundaries|mirror|open.md、reflections/ 与 lessons/ 留待反思轮修订），已拦截 ${rel}`,
+      };
+    }
+    return { ok: true, rel };
+  }
+
+  if (opts.taskType === "bedtime" && !opts.includeDailyReflect) {
+    const allowed =
+      lower.startsWith("episodes/") ||
+      lower.startsWith("threads/") ||
+      lower.startsWith("entities/") ||
+      lower.startsWith("favorite/") ||
+      lower.startsWith("sensitive/") ||
+      lower.startsWith("lessons/") ||
+      lower === "core/state.md" ||
+      lower === "core/dates.md" ||
+      lower === "core/glossary.md" ||
+      (!opts.forbidGistIndexWrite && (GIST_PATH_RE.test(rel) || lower.startsWith("gists/")));
+    if (!allowed) {
+      return {
+        ok: false,
+        reason: `本步为睡前看板对账与专卡核实（未触发深度日反思），不允许改动 ${rel}（reflections/ 与核心常驻画像仅在触发深度反思轮时修订）`,
+      };
+    }
+  }
+
+  return { ok: true, rel };
 }
 
 /** 执行单批整理写作轮（内部复用，严格校验沙箱路径后再记录内存回滚备份；支持会话尾部热写与独立冷写） */
@@ -663,6 +764,8 @@ async function executeSingleTidyPass(
       ? BEDTIME_HOUSEKEEPING_TASK_BLOCKS.withDailyReflect
       : TASK_SPECIFIC_BLOCKS[opts.taskType]);
 
+  const targetDay = opts.nightDate ?? localDay(clock.now(), clock.timeZone);
+
   const [selfMd, userMd, tidyPrompt, threadReg, entReg, lessonReg, subdirsSummary, coreMaterial, identity] = await Promise.all([
     hot || cont ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "self.md")),
     hot || cont ? Promise.resolve(null) : readOptional(path.join(memoryDir, "core", "user.md")),
@@ -676,7 +779,9 @@ async function executeSingleTidyPass(
     readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
     readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
     listMemorySubdirsSummary(memoryDir),
-    buildCoreSummaryMaterial(memoryDir),
+    buildCoreSummaryMaterial(memoryDir, targetDay, {
+      includeGlossaryAndDates: opts.taskType === "daily_wrapup",
+    }),
     readIdentityProfile(dataDir, clock.now(), clock.timeZone),
   ]);
   const radarCfgForHint = mergeRadarConfig(deps.getConfig?.()?.radar);
@@ -686,7 +791,6 @@ async function executeSingleTidyPass(
   });
   const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
 
-  const targetDay = opts.nightDate ?? localDay(clock.now(), clock.timeZone);
   let systemPrompt: string;
   let messages: ChatMessage[];
 
@@ -756,7 +860,9 @@ async function executeSingleTidyPass(
     sysSections.push(tidyPrompt!.body);
     systemPrompt = sysSections.join("\n\n");
 
-    const transcriptText = formatTidyTranscript(opts.batch, clock.timeZone, userLabel);
+    const transcriptText = formatTidyTranscript(opts.batch, clock.timeZone, userLabel, {
+      includeMediaHashes: true,
+    });
     const seqHint = batchSourceSeq ? `，seq ${batchSourceSeq[0]}..${batchSourceSeq[1]}` : "";
 
     const materialParts: string[] = [
@@ -978,24 +1084,26 @@ async function executeSingleTidyPass(
         } else if (tc.name === "read") {
           res = await memoryTools.read(p, { countAccess: false });
         } else if (tc.name === "write") {
-          const normCheck = normalizeRelPath(p);
-          if (opts.forbidGistIndexWrite && normCheck.ok && GIST_PATH_RE.test(normCheck.rel)) {
-            res = {
-              ok: false,
-              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需写入 gists/`,
-            };
+          const stageCheck = checkTidyStageWritePath(p, {
+            taskType: opts.taskType,
+            includeDailyReflect: opts.includeDailyReflect,
+            forbidGistIndexWrite: opts.forbidGistIndexWrite,
+          });
+          if (!stageCheck.ok) {
+            res = { ok: false, output: stageCheck.reason };
           } else {
             const safeRel = await recordBackupIfSafe(p);
             res = await memoryTools.write(p, String(tc.arguments.content ?? ""));
             if (res.ok && safeRel) touched.add(safeRel);
           }
         } else if (tc.name === "edit") {
-          const normCheck = normalizeRelPath(p);
-          if (opts.forbidGistIndexWrite && normCheck.ok && GIST_PATH_RE.test(normCheck.rel)) {
-            res = {
-              ok: false,
-              output: `时间梗概 ${normCheck.rel} 将在随后的独立梗概轮单独写作，本步无需编辑 gists/`,
-            };
+          const stageCheck = checkTidyStageWritePath(p, {
+            taskType: opts.taskType,
+            includeDailyReflect: opts.includeDailyReflect,
+            forbidGistIndexWrite: opts.forbidGistIndexWrite,
+          });
+          if (!stageCheck.ok) {
+            res = { ok: false, output: stageCheck.reason };
           } else {
             const safeRel = await recordBackupIfSafe(p);
             res = await memoryTools.edit(
@@ -1497,12 +1605,13 @@ export async function runMemoryTidyTask(
       if (radarRes && radarMeta) {
         radarMeta.findingsCount = radarRes.findings.length;
       }
-      const [reflectPrompt, openMd] = await Promise.all([
+      const [reflectPrompt, openMd, coreWatermark] = await Promise.all([
         readPrompt(deps.promptsDir, "reflect.md", {
           SHARED_SCHEMA_BLOCK: "",
           REFLECT_SCOPE_BLOCK: REFLECT_SCOPE_BLOCKS.daily,
         }),
         readOptional(path.join(memoryDir, "core", "open.md")),
+        buildCoreBudgetWatermark(memoryDir),
       ]);
       extraMaterials.push(`<daily_reflect_guide>\n${reflectPrompt.body}\n</daily_reflect_guide>`);
       extraMaterials.push(
@@ -1520,6 +1629,9 @@ export async function runMemoryTidyTask(
         if (openBody) {
           extraMaterials.push(`# 现行 core/open.md（未完挂念与待观察问号）\n${tailSlice(openBody, 1500)}`);
         }
+      }
+      if (coreWatermark) {
+        extraMaterials.push(coreWatermark);
       }
     }
   }

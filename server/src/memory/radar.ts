@@ -963,6 +963,134 @@ export function computeFavoriteWatermarkHint(
   return `收藏软水位提醒（绝不拦截写入）：当前 favorite/ ${segments.join("；")}。新增收藏请更克制（仅留半年后仍值得原样重读的高光原话/瞬间），可按需拆分子文件夹或将含金量不高的旧条目标为 status: archived。`;
 }
 
+const DEFAULT_LESSON_SOFT_MAX_CHARS = 800;
+
+async function readOptionalText(absPath: string): Promise<string | null> {
+  try {
+    const raw = await fs.readFile(absPath, "utf8");
+    return raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function isInactiveFrontmatterStatus(rawMarkdown: string): boolean {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(rawMarkdown);
+  if (!match) return false;
+  try {
+    const parsed = YAML.parse(match[1]);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const status = String((parsed as Record<string, unknown>).status ?? "")
+        .trim()
+        .toLowerCase();
+      return status === "archived" || status === "faded";
+    }
+  } catch {
+    // frontmatter 损坏时按活跃处理，不静默漏检
+  }
+  return false;
+}
+
+async function listOversizedLessonCards(
+  memoryDir: string,
+  softMaxChars: number,
+): Promise<Array<{ rel: string; chars: number }>> {
+  if (softMaxChars <= 0) return [];
+  const lessonsRoot = path.join(memoryDir, "lessons");
+  const found: Array<{ rel: string; chars: number }> = [];
+
+  const scanDir = async (absDir: string, relPrefix: string, depth: number): Promise<void> => {
+    let entries: Array<{ name: string; isDirectory: () => boolean; isFile: () => boolean }>;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const childAbs = path.join(absDir, entry.name);
+      const childRel = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        // lessons/ 最多允许 2 层子目录
+        if (depth < 2) {
+          await scanDir(childAbs, childRel, depth + 1);
+        }
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+      const raw = await readOptionalText(childAbs);
+      if (!raw || isInactiveFrontmatterStatus(raw)) continue;
+      const bodyLen = stripFrontmatter(raw).trim().length;
+      if (bodyLen > softMaxChars) {
+        found.push({ rel: childRel, chars: bodyLen });
+      }
+    }
+  };
+
+  await scanDir(lessonsRoot, "lessons", 0);
+  found.sort((a, b) => b.chars - a.chars || a.rel.localeCompare(b.rel));
+  return found;
+}
+
+/**
+ * 统计 core/ 常驻文件篇幅水位（及超长活跃 lessons/ 经验卡提示），供反思轮及时合并瘦身与拆卡：
+ * - 由 reflect.ts（独立日/周反思）、tidy.ts（bedtime 合并日反思）与 replay_runner.ts（MCP 搬家反思）共用；
+ * - 仅报客观字数与状态，绝不拦截写入。
+ */
+export async function buildCoreBudgetWatermark(
+  memoryDir: string,
+  opts: { lessonSoftMaxChars?: number } = {},
+): Promise<string | null> {
+  const targets: Array<{ rel: string; limit: number; label: string }> = [
+    { rel: "core/self.md", limit: 1800, label: "core/self.md" },
+    { rel: "core/user.md", limit: 1800, label: "core/user.md" },
+    { rel: "core/boundaries.md", limit: 1800, label: "core/boundaries.md" },
+    { rel: "core/glossary.md", limit: 600, label: "core/glossary.md" },
+  ];
+  const lines: string[] = [];
+  for (const t of targets) {
+    const raw = await readOptionalText(path.join(memoryDir, t.rel));
+    if (!raw) continue;
+    const len = stripFrontmatter(raw).trim().length;
+    const tag =
+      len > t.limit
+        ? " [已超上限，请合并旧阶段描述瘦身]"
+        : len >= Math.floor(t.limit * 0.85)
+          ? " [接近上限，建议瘦身]"
+          : "";
+    lines.push(`- ${t.label}: ${len} / ${t.limit} 字${tag}`);
+  }
+  const mirrorRaw = await readOptionalText(path.join(memoryDir, "core/mirror.md"));
+  if (mirrorRaw) {
+    const mBody = stripFrontmatter(mirrorRaw).trim();
+    const bullets = mBody.split(/\r?\n/).filter((l) => l.trim().startsWith("- "));
+    const over80 = bullets.filter(
+      (l) => l.trim().slice(2).replace(/（\[\[.*?\]\].*?）$/, "").length > 80,
+    ).length;
+    const mTag =
+      bullets.length > 10 || over80 > 0
+        ? " [条数偏多或单条超 80 字，请合并同类提醒并将场景化规则下沉至 lessons/]"
+        : "";
+    lines.push(
+      `- core/mirror.md: ${mBody.length} 字 / ${bullets.length} 条（单条须 ≤ 80 字，超限 ${over80} 条）${mTag}`,
+    );
+  }
+  const lessonLimit = opts.lessonSoftMaxChars ?? DEFAULT_LESSON_SOFT_MAX_CHARS;
+  const oversizedLessons = await listOversizedLessonCards(memoryDir, lessonLimit);
+  if (oversizedLessons.length > 0) {
+    const top = oversizedLessons
+      .slice(0, 5)
+      .map((item) => `${item.rel}（${item.chars} 字）`)
+      .join("、");
+    const more = oversizedLessons.length > 5 ? ` 等 ${oversizedLessons.length} 张` : "";
+    lines.push(
+      `- 偏长经验卡（单卡软上限 ${lessonLimit} 字，建议按具体触发场景拆分为 200–400 字小卡以提升召回精度）：${top}${more}`,
+    );
+  }
+  if (lines.length === 0) return null;
+  return `# 常驻核心区篇幅水位（供反思瘦身参考）\n${lines.join("\n")}`;
+}
+
 export function renderMemoryRadarBlock(
   findings: readonly RadarFinding[],
   opts: {

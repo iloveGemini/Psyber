@@ -100,7 +100,12 @@ function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.name.startsWith("mcp.")) return "外部 MCP";
   if (tool.name.startsWith("cinema.")) return "观影伴看";
   if (tool.name.startsWith("music_") || tool.tags.includes("music")) return "唱片与音乐";
+  if (tool.name === "schedule" || tool.tags.includes("schedule")) return "作息与唤醒";
   if (tool.tags.includes("memory")) return "记忆读写";
+  if (tool.name === "chat_history" || tool.name === "user_prompt_history" || tool.tags.includes("history")) {
+    return "历史回查";
+  }
+  if (tool.name === "view_media" || tool.tags.includes("media")) return "媒体与识图";
   if (tool.tags.includes("extension")) return "扩展调度";
   if (tool.tags.includes("customize") || tool.tags.includes("avatar")) return "个性与形象";
   if (tool.tags.includes("expression") || tool.tags.includes("door") || tool.tags.includes("mood")) {
