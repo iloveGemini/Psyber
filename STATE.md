@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（三通道记忆整理/反思对齐：共享 `core/` 与 `lessons/` 水位提醒、非周日顺延周反思周号锚定、切片防重材料与阶段写路径硬守卫）。
+> 最后更新：2026-12-01（修复 macOS 感知 `inCall` 误把 `CoreSpeech`/Siri 后台算作开会的问题，并完成三通道记忆整理/反思对齐）。
 
 ## 1. 当前阶段：全仓文档与代码对齐收口、Spec 08 Slice 1–3 与 Slice 5（全端可插拔音乐/白噪音迷你唱片胶囊）落地、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **macOS 桌面通话态误报修复（`app/`，2026-12-01）**：`app/macos/Runner/MainFlutterWindow.swift` 在 `isAnyProcessAudioInputRunning()` 排除 `com.apple.CoreSpeech`/Siri/听写/辅助声音识别/录屏及自身进程，并叠加 `hasAnyInputDeviceRunning(allowDuplex: true)` 物理输入设备运行态双重校验，消除“嘿 Siri”低功耗通道导致 `desk.call_started`/`desk.call_ended` 反复误报。
 - **平时 / 脚本回放 / MCP 回放三通道记忆整理与反思对齐（`docs/` + `server/`，2026-12-01）**：
   - 将 `buildCoreBudgetWatermark` 下沉至共享 `memory/radar.ts`（含 `core/*` 软上限及活跃 `lessons/` 单卡 `> 800` 字拆卡提醒），统一接入 `engine/reflect.ts`、`engine/tidy.ts`（`bedtime` 合并日反思）与 `engine/replay_runner.ts`；
   - `engine/reflect.ts` 修复非周日顺延补跑周反思时 `targetDay` 未锚定回上周周日导致跨周重号的问题；`engine/tidy.ts` 对齐 `daily_wrapup` 防重材料（按当日过滤 `core/state.md`、补注 `core/glossary.md`/`core/dates.md` 与 `includeMediaHashes: true`）并落地 `checkTidyStageWritePath` 阶段写路径硬守卫；`engine/replay_runner.ts` 补齐 `compact_checklist("wrapup")` 的 `felt`/`source_seq`/去加粗清单约束；同步更新 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md) 并补充 `tests/reflect_and_decision.test.ts`、`tests/replay_mcp.test.ts` 与 `tests/slice3_circadian_tidy_api.test.ts` 回归用例。

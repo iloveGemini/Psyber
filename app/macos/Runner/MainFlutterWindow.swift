@@ -960,14 +960,19 @@ private final class PsyberMacPerceptionController {
   }
 
   /// 通过 CoreAudio 只读硬件运行标志位判断是否有应用占用麦克风（零权限弹窗、不触碰音频流）。
-  /// - macOS 14.2+ 优先按进程级 `kAudioProcessPropertyIsRunningInput` 判断，避免 AirPods/USB 耳机等双工设备仅放歌时误报；
+  /// - macOS 14.2+ 优先按进程级 `kAudioProcessPropertyIsRunningInput` 判断，排除 CoreSpeech/Siri/听写/录屏等系统后台进程与自身进程，
+  ///   并叠加硬件运行态双重校验，同时避免 AirPods 放歌与“嘿 Siri”低功耗通道误报通话；
   /// - 旧系统回落到仅检测纯输入设备（不含输出流），同样避免听歌/看视频触发误报。
   private func isAnyAudioInputRunning() -> Bool {
     if #available(macOS 14.2, *) {
       if let processInputActive = isAnyProcessAudioInputRunning() {
-        return processInputActive
+        return processInputActive && hasAnyInputDeviceRunning(allowDuplex: true)
       }
     }
+    return hasAnyInputDeviceRunning(allowDuplex: false)
+  }
+
+  private func hasAnyInputDeviceRunning(allowDuplex: Bool) -> Bool {
 
     var devicesAddr = AudioObjectPropertyAddress(
       mSelector: kAudioHardwarePropertyDevices,
@@ -998,16 +1003,18 @@ private final class PsyberMacPerceptionController {
         continue
       }
 
-      // 跳过同时含输出流的双工设备，防止 Global 标志在仅播放音频时误报通话占用
-      var outputStreamsAddr = AudioObjectPropertyAddress(
-        mSelector: kAudioDevicePropertyStreams,
-        mScope: kAudioDevicePropertyScopeOutput,
-        mElement: 0
-      )
-      var outputStreamsSize: UInt32 = 0
-      if AudioObjectGetPropertyDataSize(devId, &outputStreamsAddr, 0, nil, &outputStreamsSize) == noErr,
-         outputStreamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) {
-        continue
+      if !allowDuplex {
+        // 旧系统无进程级查询时跳过同时含输出流的双工设备，防止 Global 标志在仅播放音频时误报通话占用
+        var outputStreamsAddr = AudioObjectPropertyAddress(
+          mSelector: kAudioDevicePropertyStreams,
+          mScope: kAudioDevicePropertyScopeOutput,
+          mElement: 0
+        )
+        var outputStreamsSize: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(devId, &outputStreamsAddr, 0, nil, &outputStreamsSize) == noErr,
+           outputStreamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) {
+          continue
+        }
       }
 
       var runningAddr = AudioObjectPropertyAddress(
@@ -1023,6 +1030,38 @@ private final class PsyberMacPerceptionController {
       }
     }
     return false
+  }
+
+  /// 忽略不会代表“通话/会议”的系统后台语音唤醒、听写、辅助声音识别、录屏进程及自身进程。
+  /// 保留 FaceTime / avconferenced / 微信 / Zoom / 腾讯会议 / 浏览器等真实通话应用。
+  private static func shouldIgnoreAudioInputProcess(pid: pid_t, bundleId: String) -> Bool {
+    if pid == getpid() {
+      return true
+    }
+    let lower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.isEmpty {
+      return false
+    }
+    let ignoredExact: Set<String> = [
+      "com.apple.corespeech",
+      "com.apple.heard",
+      "com.apple.screencaptureui",
+      "com.apple.replayd",
+      "com.apple.siri",
+    ]
+    if ignoredExact.contains(lower) {
+      return true
+    }
+    let ignoredPrefixes = [
+      "com.apple.corespeech.",
+      "com.apple.siri.",
+      "com.apple.assistant",
+      "com.apple.speech.",
+      "com.apple.accessibility.",
+      "com.apple.sounddetection",
+      "com.apple.voicecontrol",
+    ]
+    return ignoredPrefixes.contains { lower.hasPrefix($0) }
   }
 
   @available(macOS 14.2, *)
@@ -1051,13 +1090,40 @@ private final class PsyberMacPerceptionController {
       mScope: kAudioObjectPropertyScopeGlobal,
       mElement: 0
     )
+    var pidAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioProcessPropertyPID,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: 0
+    )
+    var bundleAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioProcessPropertyBundleID,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: 0
+    )
     for procId in processIds {
       var runningInput: UInt32 = 0
       var size = UInt32(MemoryLayout<UInt32>.size)
-      if AudioObjectGetPropertyData(procId, &inputAddr, 0, nil, &size, &runningInput) == noErr,
-         runningInput != 0 {
-        return true
+      guard AudioObjectGetPropertyData(procId, &inputAddr, 0, nil, &size, &runningInput) == noErr,
+            runningInput != 0 else {
+        continue
       }
+
+      var pid: pid_t = 0
+      var pidSize = UInt32(MemoryLayout<pid_t>.size)
+      _ = AudioObjectGetPropertyData(procId, &pidAddr, 0, nil, &pidSize, &pid)
+
+      var bundleIdRef: Unmanaged<CFString>?
+      var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+      var bundleId = ""
+      if AudioObjectGetPropertyData(procId, &bundleAddr, 0, nil, &bundleSize, &bundleIdRef) == noErr,
+         let cfStr = bundleIdRef?.takeRetainedValue() {
+        bundleId = cfStr as String
+      }
+
+      if Self.shouldIgnoreAudioInputProcess(pid: pid, bundleId: bundleId) {
+        continue
+      }
+      return true
     }
     return false
   }
