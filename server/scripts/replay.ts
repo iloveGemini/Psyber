@@ -22,12 +22,28 @@ import {
   commitMemoryPaths,
   getMemoryHeadCommit,
   initMemoryGitRepo,
+  listChangedMemoryPathsSince,
 } from "../src/core/git.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { redactSecrets } from "../src/core/redact.ts";
 import { ulid } from "../src/core/ulid.ts";
-import { runMemoryGistPass } from "../src/engine/gist_pass.ts";
-import { markReflectCursorCompleted, maybeRunReflectAfterBedtime } from "../src/engine/reflect.ts";
+import {
+  buildHistoricalContextLine,
+  buildLiteWeeklyGistSection,
+  findPendingLiteWeeklyWindow,
+  formatHistoricalDistanceNote,
+  runLiteReplayDayTask,
+} from "../src/engine/replay_lite.ts";
+import {
+  isReflectionCardPath,
+  isSubstantiveReflectPath,
+  isWeeklyReflectDue,
+  markReflectCursorCompleted,
+  maybeRunReflectAfterBedtime,
+  mostRecentSundayOnOrBefore,
+  readReflectCursor,
+  runMemoryReflectTask,
+} from "../src/engine/reflect.ts";
 import {
   effectiveEventChars,
   formatTidyTranscript,
@@ -39,6 +55,7 @@ import { DynamicDecisionClient } from "../src/llm/decision.ts";
 import { DynamicEmbeddingClient } from "../src/llm/embedding.ts";
 import { DynamicChatModel, resolveByokSlot } from "../src/llm/router.ts";
 import { applyGenesisMemory, readIdentityProfile } from "../src/memory/genesis.ts";
+import { buildHistoricalGistContinuity } from "../src/memory/gist.ts";
 import { MemoryIndex } from "../src/memory/index.ts";
 import { MemoryTools } from "../src/memory/tools.ts";
 import { EventStore } from "../src/store/events.ts";
@@ -1108,6 +1125,8 @@ async function main(): Promise<void> {
       clock.setTime(bedtimeAtMs);
       const weekday = localWeekday(clock.now(), clock.timeZone);
       const clockLabel = localDateTime(clock.now(), clock.timeZone);
+      const nowDay = localDay(Date.now(), opts.tz);
+      const distanceNote = formatHistoricalDistanceNote(day, nowDay);
       const useLiteToday =
         opts.mode === "lite" || (opts.mode === "auto" && day < liteCutoffDay);
       const decisionClient = opts.mock
@@ -1124,7 +1143,9 @@ async function main(): Promise<void> {
           });
 
       if (useLiteToday) {
-        console.log(`[${day} ${weekday}] 开始精简搬家（lite：免 ep-*.md 直出日梗概, VirtualClock = ${clockLabel}）...`);
+        console.log(
+          `[${day} ${weekday}] 开始精简搬家（lite：免 ep-*.md 直读原文写日梗概 + 顺手捞长期专卡, VirtualClock = ${clockLabel}）...`,
+        );
         const t0 = Date.now();
         const cursorId = events.getCursor("daily_wrapup") ?? "";
         const pendingRows = (
@@ -1156,10 +1177,10 @@ async function main(): Promise<void> {
 
         const identity = await readIdentityProfile(opts.dataDir, clock.now(), clock.timeZone);
         const userLabel = identity.userName ?? identity.userPronoun ?? "TA";
-        const fallbackTranscript = formatTidyTranscript(pendingRows, clock.timeZone, userLabel, {
+        const transcript = formatTidyTranscript(pendingRows, clock.timeZone, userLabel, {
           includeMediaHashes: true,
         });
-        const gistOutcome = await runMemoryGistPass(
+        const liteOutcome = await runLiteReplayDayTask(
           {
             dataDir: opts.dataDir,
             promptsDir: opts.promptsDir,
@@ -1169,11 +1190,11 @@ async function main(): Promise<void> {
             chatModel,
             getConfig: () => config,
           },
-          { targetDay: day, fallbackTranscript },
+          { targetDay: day, transcript, historicalDistanceNote: distanceNote },
         );
         const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
-        if (!gistOutcome.ok) {
-          console.error(`\n[${day}] 精简日梗概失败 (${elapsedSec}s): ${gistOutcome.error}`);
+        if (!liteOutcome.ok) {
+          console.error(`\n[${day}] 精简搬家日结失败 (${elapsedSec}s): ${liteOutcome.error}`);
           db.close();
           srcDb?.close();
           process.exit(1);
@@ -1191,7 +1212,7 @@ async function main(): Promise<void> {
         markReflectCursorCompleted(db, "daily", Date.now(), {
           targetDay: day,
           commitHash: headCommit,
-          committed: gistOutcome.committed,
+          committed: liteOutcome.committed,
         });
 
         tidiedSet.add(day);
@@ -1200,16 +1221,108 @@ async function main(): Promise<void> {
           ...(state.results[day] ?? { day, importedAt: new Date().toISOString(), importedEvents: 0, importedAttachments: 0 }),
           tidiedAt: new Date().toISOString(),
           processedEvents: pendingRows.length,
-          touchedMemoryPaths: gistOutcome.touchedMemoryPaths,
-          summary: gistOutcome.summary,
+          touchedMemoryPaths: liteOutcome.touchedMemoryPaths,
+          summary: liteOutcome.summary,
         };
         await saveReplayState(opts.dataDir, state);
         console.log(
-          `[${day}] 精简搬家成功 (${elapsedSec}s): 消化 ${pendingRows.length} 条 | 摘要: ${gistOutcome.summary} | 触碰 (${gistOutcome.touchedMemoryPaths.length}): ${gistOutcome.touchedMemoryPaths.join(", ") || "无"}`,
+          `[${day}] 精简搬家成功 (${elapsedSec}s): 消化 ${pendingRows.length} 条 | 摘要: ${liteOutcome.summary} | 触碰 (${liteOutcome.touchedMemoryPaths.length}): ${liteOutcome.touchedMemoryPaths.join(", ") || "无"}`,
         );
+
+        // 精简搬家周反思：免 gate / 免雷达，跨空白周精准扫描未反思周日梗概与新捞长期专卡
+        if (!opts.mock && isWeeklyReflectDue(db, day, clock.timeZone)) {
+          const memoryDir = path.join(opts.dataDir, "memory");
+          const lastSunday = mostRecentSundayOnOrBefore(day) ?? day;
+          while (true) {
+            const weeklyCursor = readReflectCursor(db, "weekly");
+            if (weeklyCursor.last_day && weeklyCursor.last_day >= lastSunday) break;
+            const liteWindow = await findPendingLiteWeeklyWindow(
+              memoryDir,
+              day,
+              weeklyCursor.last_day ?? null,
+            );
+            const allChanged = await listChangedMemoryPathsSince(
+              opts.dataDir,
+              weeklyCursor.last_commit ?? null,
+            );
+            const substantive = allChanged.filter(
+              (p) => isSubstantiveReflectPath(p) && !p.startsWith("sensitive/"),
+            );
+            const dailyRefs = allChanged.filter(isReflectionCardPath);
+
+            if (!liteWindow && substantive.length === 0) {
+              const curHead = await getMemoryHeadCommit(opts.dataDir);
+              markReflectCursorCompleted(db, "weekly", Date.now(), {
+                targetDay: lastSunday,
+                commitHash: curHead,
+                committed: false,
+              });
+              break;
+            }
+
+            const targetAnchor = liteWindow?.anchorSunday ?? lastSunday;
+            const extraMaterials = liteWindow
+              ? [
+                  buildLiteWeeklyGistSection({
+                    window: liteWindow,
+                    stepDay: day,
+                    memoryIndex,
+                    changedPaths: substantive,
+                  }),
+                ]
+              : undefined;
+
+            const r = await runMemoryReflectTask(
+              {
+                db,
+                dataDir: opts.dataDir,
+                promptsDir: opts.promptsDir,
+                clock,
+                memoryIndex,
+                memoryTools,
+                chatModel,
+                getConfig: () => config,
+              },
+              {
+                scope: "weekly",
+                targetDay: targetAnchor,
+                changedPaths: substantive,
+                dailyRefPaths: dailyRefs,
+                isHistoricalReplay: true,
+                historicalDistanceNote: distanceNote ?? undefined,
+                extraMaterials,
+              },
+            );
+            if (r.ok) {
+              const newHead = await getMemoryHeadCommit(opts.dataDir);
+              markReflectCursorCompleted(db, "weekly", Date.now(), {
+                targetDay: liteWindow?.nextCursorDay ?? lastSunday,
+                commitHash: newHead,
+                committed: r.committed,
+              });
+              console.log(
+                `  [${day}] 精简周反思完成（锚定 ${targetAnchor}）: ${r.summary} | 触碰 (${r.touchedMemoryPaths.length}): ${r.touchedMemoryPaths.join(", ") || "无"}`,
+              );
+              if (!liteWindow?.hasMoreWeeks) break;
+            } else {
+              console.warn(`  [${day}] 精简周反思失败: ${r.error}`);
+              break;
+            }
+          }
+        }
       } else {
         console.log(`[${day} ${weekday}] 开始静默整理 (VirtualClock = ${clockLabel})...`);
         const t0 = Date.now();
+        const fullExtraMaterials: string[] = [];
+        const histLine = buildHistoricalContextLine(day, distanceNote);
+        if (histLine) fullExtraMaterials.push(histLine);
+        const continuityBlock = await buildHistoricalGistContinuity(
+          path.join(opts.dataDir, "memory"),
+          day,
+          2_000,
+        );
+        if (continuityBlock) fullExtraMaterials.push(continuityBlock);
+
         const outcome = await runMemoryTidyTask(
           {
             db,
@@ -1224,7 +1337,14 @@ async function main(): Promise<void> {
             embedding,
             getConfig: () => config,
           },
-          { taskType: "bedtime", nightDate: day, maxSeq: dayMaxSeq },
+          {
+            taskType: "bedtime",
+            nightDate: day,
+            maxSeq: dayMaxSeq,
+            isHistoricalReplay: true,
+            historicalDistanceNote: distanceNote ?? undefined,
+            ...(fullExtraMaterials.length > 0 ? { extraMaterials: fullExtraMaterials } : {}),
+          },
         );
         const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
 
@@ -1258,36 +1378,40 @@ async function main(): Promise<void> {
         console.log(
           `[${day}] 整理成功 (${elapsedSec}s): 消化 ${outcome.processedEvents} 条 | 摘要: ${outcome.summary}${dailyRefTag}${radarTag} | 触碰卡片 (${outcome.touchedMemoryPaths.length}): ${outcome.touchedMemoryPaths.join(", ") || "无"}`,
         );
-      }
 
-      if (!opts.mock && decisionClient) {
-        // 日反思已合并在 bedtime 中完成（或精简模式跳过），此处在周日或跨过周日时补跑独立周反思
-        const refRes = await maybeRunReflectAfterBedtime(
-          {
-            db,
-            dataDir: opts.dataDir,
-            promptsDir: opts.promptsDir,
-            clock,
-            memoryIndex,
-            memoryTools,
-            chatModel,
-            decisionClient,
-            embedding,
-            getConfig: () => config,
-          },
-          { targetDay: day },
-        );
-        if (refRes.weekly) {
-          const r = refRes.weekly;
-          const scores = r.decisionScores ? ` scores=${JSON.stringify(r.decisionScores)}` : "";
-          if (!r.triggered) {
-            console.log(`  [${day}] 周反思跳过: ${r.skipReason ?? r.summary}${scores}`);
-          } else if (r.ok) {
-            console.log(
-              `  [${day}] 周反思完成: ${r.summary}${scores} | 触碰 (${r.touchedMemoryPaths.length}): ${r.touchedMemoryPaths.join(", ") || "无"}`,
-            );
-          } else {
-            console.warn(`  [${day}] 周反思失败: ${r.error}`);
+        if (!opts.mock && decisionClient) {
+          // 日反思已合并在 bedtime 中完成，此处在周日或跨过周日时补跑独立周反思
+          const refRes = await maybeRunReflectAfterBedtime(
+            {
+              db,
+              dataDir: opts.dataDir,
+              promptsDir: opts.promptsDir,
+              clock,
+              memoryIndex,
+              memoryTools,
+              chatModel,
+              decisionClient,
+              embedding,
+              getConfig: () => config,
+            },
+            {
+              targetDay: day,
+              isHistoricalReplay: true,
+              historicalDistanceNote: distanceNote ?? undefined,
+            },
+          );
+          if (refRes.weekly) {
+            const r = refRes.weekly;
+            const scores = r.decisionScores ? ` scores=${JSON.stringify(r.decisionScores)}` : "";
+            if (!r.triggered) {
+              console.log(`  [${day}] 周反思跳过: ${r.skipReason ?? r.summary}${scores}`);
+            } else if (r.ok) {
+              console.log(
+                `  [${day}] 周反思完成: ${r.summary}${scores} | 触碰 (${r.touchedMemoryPaths.length}): ${r.touchedMemoryPaths.join(", ") || "无"}`,
+              );
+            } else {
+              console.warn(`  [${day}] 周反思失败: ${r.error}`);
+            }
           }
         }
       }

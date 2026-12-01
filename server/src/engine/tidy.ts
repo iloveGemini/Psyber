@@ -1192,6 +1192,9 @@ export async function runMemoryTidyTask(
     nightDate?: string;
     maxSeq?: number | null;
     hotSession?: HotTidySessionContext | null;
+    isHistoricalReplay?: boolean;
+    historicalDistanceNote?: string;
+    extraMaterials?: string[];
     signal?: AbortSignal;
   },
 ): Promise<TidyTaskOutcome> {
@@ -1260,6 +1263,7 @@ export async function runMemoryTidyTask(
       const passRes = await executeSingleTidyPass(deps, {
         taskType: "daily_wrapup",
         batch,
+        extraMaterials: opts.extraMaterials,
         nightDate: opts.nightDate,
         signal: opts.signal,
       });
@@ -1348,6 +1352,7 @@ export async function runMemoryTidyTask(
       const drainRes = await executeSingleTidyPass(deps, {
         taskType: "daily_wrapup",
         batch,
+        extraMaterials: opts.extraMaterials,
         nightDate: opts.nightDate,
         signal: opts.signal,
       });
@@ -1475,6 +1480,8 @@ export async function runMemoryTidyTask(
           targetDay,
           changedPaths: gate.changedPaths,
           dailyRefPaths: gate.dailyRefPaths,
+          isHistoricalReplay: opts.isHistoricalReplay,
+          historicalDistanceNote: opts.historicalDistanceNote,
         }),
       );
       if (openMd) {

@@ -21,9 +21,11 @@ import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import {
   GIST_HARD_MAX_CHARS,
+  buildHistoricalGistContinuity,
   computePendingHigherGists,
   gistPathFor,
   isoWeekOf,
+  type GistEntry,
 } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
@@ -36,6 +38,16 @@ import {
 import { groupByLogicalNight } from "../mood/circadian.ts";
 import type { EventStore } from "../store/events.ts";
 import { buildGistPassInput } from "./gist_pass.ts";
+import {
+  buildHistoricalContextLine,
+  buildLiteDayRules,
+  buildLiteWeeklyGistSection,
+  buildPendingHigherGistsSection,
+  findPendingLiteWeeklyWindow,
+  formatHistoricalDistanceNote,
+} from "./replay_lite.ts";
+
+export { formatHistoricalDistanceNote };
 import {
   REFLECT_SCOPE_BLOCKS,
   buildReflectContextBlock,
@@ -105,6 +117,10 @@ export interface McpReplayActiveStep {
   includeDailyReflect?: boolean;
   /** 精简搬家周反思：免 gate 直接基于本周日梗概与新捞专卡做周反思与周梗概 */
   isLiteWeekly?: boolean;
+  /** 周反思实际锚定的目标周周日（YYYY-MM-DD；跨空白周补跑时锚定到真正有记录的已完结 ISO 周） */
+  weeklyAnchorDay?: string;
+  /** 周反思结算后应写入 reflect_weekly.last_day 的游标日（YYYY-MM-DD） */
+  weeklyCursorDay?: string;
   /** 只读记忆体检雷达渲染结果（已过滤 sensitive/） */
   radarBlock?: string | null;
   reflectChangedPaths?: string[];
@@ -238,25 +254,6 @@ async function readOptional(absPath: string): Promise<string | null> {
   }
 }
 
-/** 计算历史搬家日期与当前现实日期的相对距离文案（绝不剧透现实今天内容） */
-export function formatHistoricalDistanceNote(targetDay: string, nowDay: string): string | null {
-  const m1 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(targetDay);
-  const m2 = /^(\d{4})-(\d{2})-(\d{2})$/.exec(nowDay);
-  if (!m1 || !m2) return null;
-  const t1 = Date.UTC(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]), 12, 0, 0);
-  const t2 = Date.UTC(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]), 12, 0, 0);
-  const diffDays = Math.round((t2 - t1) / 86_400_000);
-  if (diffDays <= 0) return null;
-  if (diffDays < 14) return `距今 ${diffDays} 天前`;
-  if (diffDays < 45) return `距今约 ${Math.round(diffDays / 7)} 周前（${diffDays} 天前）`;
-  if (diffDays < 365) {
-    const months = (diffDays / 30).toFixed(1).replace(/\.0$/, "");
-    return `距今约 ${months} 个月前（${diffDays} 天前）`;
-  }
-  const years = (diffDays / 365).toFixed(1).replace(/\.0$/, "");
-  return `距今约 ${years} 年前（${diffDays} 天前）`;
-}
-
 function isLiteModeForDay(plan: McpReplayPlan | null, day: string): boolean {
   if (!plan) return false;
   if (plan.mode === "lite") return true;
@@ -281,9 +278,9 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
   if (phase === "lite_day") {
     return [
       "<compact_checklist>",
-      "- 精简搬家模式（免写 ep-*.md）：请勿写 episodes/ 情景切片（原文已入库，日后需要随时用 chat_history 查）。",
-      "- 必写日梗概：直接根据下方原文写 gists/days/YYYY-MM-DD.md（kind: note，第一人称连贯自然段，≤ 300 字，禁 [[短标题]]/标题/列表/加粗，高敏内容严格留白）；若提示有已过完待写的周/月梗概可顺手写出。",
-      "- 按需快捞长期资产：自行判断本段对话有没有经得起时间沉淀的干货，有就捞进 threads/、entities/、favorite/、sensitive/（必填 when_to_recall）、core/dates.md 或 core/glossary.md，没有就只交日梗概收工；不要把早已过期的临时状态写进 core/state.md。",
+      "- 精简搬家模式（跳过 episodes/ 情景切片，开放完整记忆工具 memory_glob/grep/read/search/write/edit）：请勿写 episodes/ep-*.md，也不要把过期的临时状态写进 core/state.md。",
+      "- 任务一（按需快捞长期资产）：对照下方 REGISTRY 与 <continuity> 自主判断——有经得起时间沉淀的跨天长线（threads/）、重要人物/宠物/项目实体（entities/）、值得半年后重读的原话（favorite/）、高敏私密记录（sensitive/，必填 when_to_recall）、重要纪念日（core/dates.md）或专属暗语（core/glossary.md）就先查旧档再顺手捞出；确实平淡无干货可略过。",
+      "- 任务二（必写日梗概）：根据下方原文写 gists/days/YYYY-MM-DD.md（kind: note，第一人称连贯自然段，≤ 300 字，禁 [[短标题]]/标题/列表/加粗，高敏内容严格留白）；若下方列出已过完待写的周/月梗概一并整篇提炼写出。",
       "</compact_checklist>",
     ].join("\n");
   }
@@ -695,10 +692,9 @@ export class McpReplayRunner {
         `replay_mode: ${plan.mode}${plan.mode === "auto" && plan.liteCutoffDay ? `（早于 ${plan.liteCutoffDay} 走精简搬家，之后走完整模式）` : ""}`,
       );
     }
-    if (distanceNote) {
-      headerLines.push(
-        `historical_context: 正在搬家回溯历史记录，当前处理的这一天是 ${step.day}（${distanceNote}）。请据此校准筛选阈值：过期的临时琐事不必写进 core/state.md，优先保留真正经得起时间沉淀的人、事、偏好与转折；严禁剧透或引用现实今天之后的任何事情。`,
-      );
+    const histLine = buildHistoricalContextLine(step.day, distanceNote);
+    if (histLine) {
+      headerLines.push(histLine);
     }
     if (step.phase === "bedtime" && step.includeDailyReflect) {
       headerLines.push(
@@ -765,29 +761,42 @@ export class McpReplayRunner {
     if (userMd) sections.push(`<user>\n${userMd}\n</user>`);
 
     if (step.phase === "wrapup") {
-      const [tidyPrompt, stateRaw, threadReg, entReg, lessonReg, subdirsSummary] = await Promise.all([
-        useCompactRules
-          ? Promise.resolve(null)
-          : readPrompt(this.deps.promptsDir, "tidy.md", {
-              STAGE_RULES_BLOCK: STAGE_RULES_BLOCKS.daily_wrapup,
-              TASK_SPECIFIC_BLOCK: TASK_SPECIFIC_BLOCKS.daily_wrapup,
-            }),
-        readOptional(path.join(memoryDir, "core", "state.md")),
-        readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
-        readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
-        readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
-        listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
-      ]);
+      const [tidyPrompt, continuityBlock, stateRaw, glossaryRaw, datesRaw, threadReg, entReg, lessonReg, subdirsSummary] =
+        await Promise.all([
+          useCompactRules
+            ? Promise.resolve(null)
+            : readPrompt(this.deps.promptsDir, "tidy.md", {
+                STAGE_RULES_BLOCK: STAGE_RULES_BLOCKS.daily_wrapup,
+                TASK_SPECIFIC_BLOCK: TASK_SPECIFIC_BLOCKS.daily_wrapup,
+              }),
+          buildHistoricalGistContinuity(memoryDir, step.day, 2_000),
+          readOptional(path.join(memoryDir, "core", "state.md")),
+          readOptional(path.join(memoryDir, "core", "glossary.md")),
+          readOptional(path.join(memoryDir, "core", "dates.md")),
+          readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
+          readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
+          readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
+          listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
+        ]);
       if (tidyPrompt) {
         sections.push(`<tidy_rules>\n${stripPromptCompletionSection(tidyPrompt.body)}\n</tidy_rules>`);
       } else if (useCompactRules) {
         sections.push(buildCompactChecklist("wrapup"));
       }
       sections.push(buildTidyContextBlock({ taskType: "daily_wrapup", targetDay: step.day }));
+      if (continuityBlock) sections.push(continuityBlock);
 
       const stateFiltered = stateRaw ? filterActiveStateMarkdown(stateRaw, step.day) : null;
       if (stateFiltered) {
         sections.push(`# 现行 core/state.md（按 ${step.day} 过滤后，供对账）\n${tailSlice(stateFiltered, 1500)}`);
+      }
+      if (glossaryRaw) {
+        const body = stripFrontmatter(glossaryRaw).trim();
+        if (body) sections.push(`# 现行 core/glossary.md（防重复记暗语）\n${tailSlice(body, 800)}`);
+      }
+      if (datesRaw) {
+        const body = stripFrontmatter(datesRaw).trim();
+        if (body) sections.push(`# 现行 core/dates.md（防重复记日子）\n${tailSlice(body, 800)}`);
       }
       if (subdirsSummary) sections.push(subdirsSummary);
       if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
@@ -803,15 +812,29 @@ export class McpReplayRunner {
         `# 待整理对话（共 ${rows.length} 条，约 ${step.charCount ?? 0} 字${seqRangeNote}）\n${transcriptText || "（本段无有效文本消息）"}`,
       );
     } else if (step.phase === "lite_day") {
-      const [gistPrompt, threadReg, entReg, subdirsSummary, pendingHigher] = await Promise.all([
-        useCompactRules ? Promise.resolve(null) : readPrompt(this.deps.promptsDir, "gist.md"),
+      const [
+        liteRules,
+        continuityBlock,
+        glossaryRaw,
+        datesRaw,
+        threadReg,
+        entReg,
+        subdirsSummary,
+        pendingHigher,
+      ] = await Promise.all([
+        useCompactRules
+          ? Promise.resolve(null)
+          : buildLiteDayRules(this.deps.promptsDir, { mcpToolNames: true }),
+        buildHistoricalGistContinuity(memoryDir, step.day, 2_000),
+        readOptional(path.join(memoryDir, "core", "glossary.md")),
+        readOptional(path.join(memoryDir, "core", "dates.md")),
         readOptional(path.join(memoryDir, "threads", "REGISTRY.yaml")),
         readOptional(path.join(memoryDir, "entities", "REGISTRY.yaml")),
         listMemorySubdirsSummary(memoryDir, ["favorite", "lessons"]),
         computePendingHigherGists(memoryDir, step.day),
       ]);
-      if (gistPrompt) {
-        sections.push(`<gist_rules>\n${stripPromptCompletionSection(gistPrompt.body)}\n</gist_rules>`);
+      if (liteRules) {
+        sections.push(`<lite_replay_rules>\n${liteRules}\n</lite_replay_rules>`);
       } else if (useCompactRules) {
         sections.push(buildCompactChecklist("lite_day"));
       }
@@ -821,27 +844,40 @@ export class McpReplayRunner {
       const isFinalPart = !step.totalParts || (step.partIndex ?? 1) >= step.totalParts;
       const liteTaskLines = [
         `# 精简搬家日结任务（${step.day}）`,
-        `- 本日为精简搬家模式：**跳过 episodes/ 情景切片（不写 ep-*.md）**，原始对话已完整入库，以后需要回溯细节随时可用 chat_history 检索。`,
+        `- 本日为精简搬家模式：**跳过 episodes/ 情景切片（不写 ep-*.md）**，原始对话已完整入库，以后需要回溯细节随时可用 chat_history 检索。可用全部记忆工具（\`memory_glob\` / \`memory_grep\` / \`memory_read\` / \`memory_search\` / \`memory_write\` / \`memory_edit\`）查旧档与落盘。`,
+        `- **任务一 · 按需快捞长期资产（免 gate 自主判断）**：对照下方 REGISTRY 与 \`<continuity>\`，先查已有档案避免重复，捞取真正经得起时间沉淀的内容——跨天长线（\`threads/\`）、重要人物/宠物/项目实体（\`entities/\`）、值得逐字留存的原话（\`favorite/\`）、高敏私密档案（\`sensitive/\`，必填 \`when_to_recall\`）、周期性纪念日（\`core/dates.md\`）与固化专属暗语（\`core/glossary.md\`）。确实平淡无干货可略过，切勿把早已过期的临时状态写进 \`core/state.md\`。`,
         isFinalPart
-          ? `- **必写日梗概**：直接根据下方原文写 \`${dayGistPath}\`（第一人称连贯自然段，硬上限 ${GIST_HARD_MAX_CHARS.day} 字，不用标题/列表/加粗，不挂 \`[[短标题]]\`，高敏内容严格留白）。`
-          : `- 本日对话较长分批处理，本批先快捞长期干货，等本日最后一批再落盘 \`${dayGistPath}\`。`,
-        `- **按需快捞长期资产（免 gate 自主判断）**：只捞真正经得起时间沉淀的内容——反复出现的跨天长线（\`threads/\`）、重要人物/宠物/项目实体（\`entities/\`）、值得逐字留存的原话（\`favorite/\`）、高敏私密档案（\`sensitive/\`，必填 \`when_to_recall\`）、周期性纪念日（\`core/dates.md\`）与固化专属暗语（\`core/glossary.md\`）。没值得捞的就只交日梗概收工，切勿把早已过期的临时状态写进 \`core/state.md\`。`,
+          ? `- **任务二 · 必写日梗概**：直接根据下方原文写 \`${dayGistPath}\`（第一人称连贯自然段，硬上限 ${GIST_HARD_MAX_CHARS.day} 字，不用标题/列表/加粗，不挂 \`[[短标题]]\`，高敏内容严格留白，\`kind: note\`）。`
+          : `- **任务二 · 分批说明**：本日对话较长分批处理，本批先快捞长期干货，等本日最后一批再落盘 \`${dayGistPath}\`。`,
       ];
       if (isFinalPart && pendingWeeks.length > 0) {
         liteTaskLines.push(
-          `- 已过完待写的周梗概（可顺手写出）：${pendingWeeks.map((w) => w.targetPath).join("、")}`,
+          `- 已过完待写的周梗概（结合下方下层梗概顺手写出）：${pendingWeeks.map((w) => w.targetPath).join("、")}`,
         );
       }
       if (isFinalPart && pendingMonths.length > 0) {
         liteTaskLines.push(
-          `- 已过完待写的月梗概（可顺手写出）：${pendingMonths.map((m) => m.targetPath).join("、")}`,
+          `- 已过完待写的月梗概（结合下方下层梗概顺手写出）：${pendingMonths.map((m) => m.targetPath).join("、")}`,
         );
       }
       sections.push(liteTaskLines.join("\n"));
+      if (continuityBlock) sections.push(continuityBlock);
       if (subdirsSummary) sections.push(subdirsSummary);
       if (favoriteWatermarkHint) sections.push(favoriteWatermarkHint);
       if (threadReg) sections.push(`# threads/REGISTRY.yaml\n${threadReg}`);
       if (entReg) sections.push(`# entities/REGISTRY.yaml\n${entReg}`);
+      if (glossaryRaw) {
+        const body = stripFrontmatter(glossaryRaw).trim();
+        if (body) sections.push(`# 现行 core/glossary.md（防重复记暗语）\n${tailSlice(body, 800)}`);
+      }
+      if (datesRaw) {
+        const body = stripFrontmatter(datesRaw).trim();
+        if (body) sections.push(`# 现行 core/dates.md（防重复记日子）\n${tailSlice(body, 800)}`);
+      }
+      if (isFinalPart) {
+        const higherSec = buildPendingHigherGistsSection(pendingHigher, dayGistPath);
+        if (higherSec) sections.push(higherSec);
+      }
 
       const rows = this.loadStepEvents(step);
       const transcriptText = formatTidyTranscript(rows, tz, userLabel, { includeMediaHashes: true });
@@ -1015,7 +1051,7 @@ export class McpReplayRunner {
           `<reflect_rules>\n${stripPromptCompletionSection(reflectPrompt.body)}\n</reflect_rules>`,
         );
       }
-      const weeklyAnchorDay = mostRecentSundayOnOrBefore(step.day) ?? step.day;
+      const weeklyAnchorDay = step.weeklyAnchorDay ?? mostRecentSundayOnOrBefore(step.day) ?? step.day;
       sections.push(
         buildReflectContextBlock({
           scope: "weekly",
@@ -1029,7 +1065,7 @@ export class McpReplayRunner {
       if (step.isLiteWeekly) {
         const weekKey = isoWeekOf(weeklyAnchorDay);
         const weekGistPath = gistPathFor("week", weekKey);
-        const weekGistSnippets: string[] = [];
+        const dayGists: GistEntry[] = [];
         for (let offset = -6; offset <= 0; offset++) {
           const d = addCalendarDays(weeklyAnchorDay, offset);
           const rel = gistPathFor("day", d);
@@ -1037,19 +1073,33 @@ export class McpReplayRunner {
           if (raw) {
             const body = stripFrontmatter(raw).trim();
             if (body) {
-              weekGistSnippets.push(`### ${d}（${rel}）\n${body}`);
+              dayGists.push({ span: "day", key: d, text: body });
             }
           }
         }
-        if (weekGistSnippets.length > 0) {
-          const deferredNote =
-            weeklyAnchorDay !== step.day
-              ? `（顺延补跑 ${weekKey}，对应 ${addCalendarDays(weeklyAnchorDay, -6)}..${weeklyAnchorDay}）`
-              : "";
+        let weekGistExists = false;
+        try {
+          await fs.access(path.join(memoryDir, weekGistPath));
+          weekGistExists = true;
+        } catch {
+          weekGistExists = false;
+        }
+        if (dayGists.length > 0) {
           sections.push(
-            `# 本周日梗概汇总（精简搬家直通${deferredNote}，共 ${weekGistSnippets.length} 份）\n` +
-              `基于以下 7 天日梗概与上方新捞专卡，直接提炼本周反思（\`reflections/weeks/${weekKey}-<slug>.md\`）与长期认知分流；若 \`${weekGistPath}\` 尚未落盘，请顺手写出本周周梗概（≤ ${GIST_HARD_MAX_CHARS.week} 字）。\n\n` +
-              weekGistSnippets.join("\n\n"),
+            buildLiteWeeklyGistSection({
+              window: {
+                weekKey,
+                anchorSunday: weeklyAnchorDay,
+                nextCursorDay: step.weeklyCursorDay ?? weeklyAnchorDay,
+                dayGists,
+                hasMoreWeeks: false,
+                weekGistPath,
+                weekGistExists,
+              },
+              stepDay: step.day,
+              memoryIndex: this.deps.memoryIndex,
+              changedPaths: step.reflectChangedPaths ?? [],
+            }),
           );
         }
       }
@@ -1432,7 +1482,7 @@ export class McpReplayRunner {
         });
       }
 
-      // 当日日结已结算，检查是否应触发周反思（精简模式免 gate/雷达直递 7 天日梗概；完整模式走 Git 实质变更硬闸 + 只读雷达）
+      // 当日日结已结算，检查是否应触发周反思（精简模式免 gate/雷达跨空白周精准扫描日梗概；完整模式走 Git 实质变更硬闸 + 只读雷达）
       const tz = this.deps.getConfig().timezone || this.deps.clock.timeZone;
       const weeklyCursor = readReflectCursor(this.deps.db, "weekly");
       if (weeklyCursor.last_day !== nextDay && isWeeklyReflectDue(this.deps.db, nextDay, tz)) {
@@ -1444,22 +1494,18 @@ export class McpReplayRunner {
           (p) => isSubstantiveReflectPath(p) && !p.startsWith("sensitive/"),
         );
         const dailyRefs = allChanged.filter(isReflectionCardPath);
-        let hasLiteWeekGists = false;
-        if (useLiteToday) {
-          const weeklyAnchorDay = mostRecentSundayOnOrBefore(nextDay) ?? nextDay;
-          const memoryDir = path.join(this.deps.dataDir, "memory");
-          for (let offset = -6; offset <= 0; offset++) {
-            const d = addCalendarDays(weeklyAnchorDay, offset);
-            try {
-              await fs.access(path.join(memoryDir, gistPathFor("day", d)));
-              hasLiteWeekGists = true;
-              break;
-            } catch {
-              // continue
-            }
-          }
-        }
-        if (substantive.length > 0 || (useLiteToday && hasLiteWeekGists)) {
+        const lastSunday = mostRecentSundayOnOrBefore(nextDay) ?? nextDay;
+        const liteWindow = useLiteToday
+          ? await findPendingLiteWeeklyWindow(
+              path.join(this.deps.dataDir, "memory"),
+              nextDay,
+              weeklyCursor.last_day ?? null,
+            )
+          : null;
+
+        if (substantive.length > 0 || (useLiteToday && liteWindow !== null)) {
+          const weeklyAnchorDay = liteWindow?.anchorSunday ?? lastSunday;
+          const weeklyCursorDay = liteWindow?.nextCursorDay ?? lastSunday;
           const weeklyRadar = useLiteToday
             ? null
             : await this.runSafeReplayRadar({
@@ -1479,6 +1525,8 @@ export class McpReplayRunner {
             baseCommit,
             touchedPaths: [],
             ...(useLiteToday ? { isLiteWeekly: true } : {}),
+            weeklyAnchorDay,
+            weeklyCursorDay,
             reflectChangedPaths: substantive,
             reflectDailyRefPaths: dailyRefs,
             ...(weeklyRadar?.renderedBlock ? { radarBlock: weeklyRadar.renderedBlock } : {}),
@@ -1491,13 +1539,11 @@ export class McpReplayRunner {
             outputToFile: opts.outputToFile ?? Boolean(plan.outputToFile),
           });
         }
-        if (baseCommit) {
-          markReflectCursorCompleted(this.deps.db, "weekly", this.deps.clock.now(), {
-            targetDay: nextDay,
-            commitHash: baseCommit,
-            committed: false,
-          });
-        }
+        markReflectCursorCompleted(this.deps.db, "weekly", this.deps.clock.now(), {
+          targetDay: lastSunday,
+          commitHash: baseCommit ?? null,
+          committed: false,
+        });
       }
 
       // 该日所有阶段已完成，切入下一天
@@ -1628,8 +1674,10 @@ export class McpReplayRunner {
       });
     } else if (step.phase === "reflect_weekly") {
       const headCommit = await getMemoryHeadCommit(this.deps.dataDir);
+      const resolvedWeeklyCursorDay =
+        step.weeklyCursorDay ?? mostRecentSundayOnOrBefore(step.day) ?? step.day;
       markReflectCursorCompleted(this.deps.db, "weekly", this.deps.clock.now(), {
-        targetDay: step.day,
+        targetDay: resolvedWeeklyCursorDay,
         commitHash: headCommit,
         committed,
       });

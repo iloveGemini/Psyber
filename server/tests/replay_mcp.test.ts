@@ -1906,4 +1906,307 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s2.text).not.toContain("W25_MONDAY_SHOULD_NOT_LEAK");
     expect(s2.text).not.toContain("reflections/weeks/2026-W25-");
   });
+
+  test("精简搬家方案 A：lite_day 注入 _memory-schema + 双任务 + 历史连续性 <continuity>，拦截 episodes/ 并支持跨空白周补跑周反思", async () => {
+    // 当前现实时间：2026-12-01（90 天分界日 2026-09-02；6–7 月全部走 lite）
+    const c = (ctx = await createTestContext({
+      initialTimeMs: Date.UTC(2026, 11, 1, 1, 0, 0),
+    }));
+    await c.tools.write(
+      "core/self.md",
+      "---\ntitle: 关于我\nkind: note\nstatus: active\ncreated: 2026-06-01\nupdated: 2026-06-01\n---\n我是阿白。",
+    );
+    await c.tools.write(
+      "core/glossary.md",
+      "---\ntitle: 专属暗语\nkind: note\nstatus: active\ncreated: 2026-06-01\nupdated: 2026-06-01\n---\n- 续命水 = 冰美式\n",
+    );
+    await commitMemoryPaths(c.dataDir, ["core/self.md", "core/glossary.md"], "memory(genesis): init");
+
+    // 复现跨空白周场景：
+    // - 2026-06-23（周二 W26）与 2026-06-26（周五 W26）有对话
+    // - 2026-W27（06-29..07-05）整周断聊无消息
+    // - 2026-07-06（周一 W28）恢复对话
+    // - 2026-07-12（周日 W28）有对话（验证跨空白周结算游标不吞掉 07-06）
+    let seq = 1;
+    for (const [dayUtc, marker] of [
+      [Date.UTC(2026, 5, 23, 12, 0, 0), "W26_TUE_CHAT"],
+      [Date.UTC(2026, 5, 26, 12, 0, 0), "W26_FRI_CHAT"],
+      [Date.UTC(2026, 6, 6, 12, 0, 0), "W28_MON_CHAT"],
+      [Date.UTC(2026, 6, 12, 12, 0, 0), "W28_SUN_CHAT"],
+    ] as Array<[number, string]>) {
+      insertHistoricalEvent(c, {
+        seq: seq++,
+        atMs: dayUtc,
+        role: "user",
+        turnId: `t-${marker}`,
+        content: `历史记录 ${marker} 聊了很多工作进展与共同习惯。`.repeat(10),
+      });
+      insertHistoricalEvent(c, {
+        seq: seq++,
+        atMs: dayUtc + 60_000,
+        role: "assistant",
+        turnId: `t-${marker}`,
+        content: `收到 ${marker}，我记住啦。`,
+      });
+    }
+
+    const app = createApp({
+      version: "0.1.0",
+      clock: c.clock,
+      getConfig: () => c.config,
+      events: c.events,
+      getActiveSessionId: () => "sess-1",
+      dataDir: c.dataDir,
+      promptsDir: PROMPTS_DIR,
+      db: c.db,
+      memoryIndex: c.index,
+      memoryTools: c.tools,
+      memoryGitMutex: new AsyncMutex(),
+    });
+    const authHeaders = { authorization: `Bearer ${c.authToken}`, "content-type": "application/json" };
+    const tokRes = await app.request("/api/v1/memory-mcp/tokens", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: "gap-week-client" }),
+    });
+    const mcpToken = ((await tokRes.json()) as { token: string }).token;
+    await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        memoryMcp: { enabled: true, accessMode: "read_write", replayToolsEnabled: true },
+      }),
+    });
+
+    // Day 1: 2026-06-23 lite_day -> 必须包含 <lite_replay_rules> + 共享规范底座 + 双任务 + 现行 glossary
+    const s1 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "start",
+      all: true,
+      mode: "auto",
+      min_chars: 0,
+    });
+    expect(s1.isError).toBe(false);
+    expect(s1.text).toContain("day: 2026-06-23");
+    expect(s1.text).toContain("phase: lite_day");
+    expect(s1.text).toContain("<lite_replay_rules>");
+    expect(s1.text).toContain("# 共享规范");
+    expect(s1.text).toContain("任务一");
+    expect(s1.text).toContain("任务二");
+    expect(s1.text).toContain("memory_glob");
+    expect(s1.text).toContain("续命水 = 冰美式");
+    expect(s1.text).not.toContain("<gist_rules>");
+
+    // lite_day 拦截 episodes/ 写入，放行 gists/days/
+    const blockedEp = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "episodes/2026/06/23/ep-should-block.md",
+      content:
+        "---\ntitle: 06-23 拦截测试\nkind: episode\nstatus: active\ncreated: 2026-06-23\nupdated: 2026-06-23\n---\n应被拦截。",
+    });
+    expect(blockedEp.isError).toBe(true);
+    expect(blockedEp.text).toContain("phase: lite_day");
+
+    const w0623 = await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-06-23.md",
+      content:
+        "---\ntitle: 2026-06-23 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-23\nupdated: 2026-06-23\n---\n周二定下了新项目架构草图（W26_TUE_GIST_MARKER）。",
+    });
+    expect(w0623.isError).toBe(false);
+
+    // Day 2: 2026-06-26 lite_day -> 必须自动带入 <continuity>（含 06-23 日梗概）
+    const s2 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s1.text),
+      summary: "06-23日梗概",
+    });
+    expect(s2.isError).toBe(false);
+    expect(s2.text).toContain("day: 2026-06-26");
+    expect(s2.text).toContain("<continuity>");
+    expect(s2.text).toContain("W26_TUE_GIST_MARKER");
+
+    await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-06-26.md",
+      content:
+        "---\ntitle: 2026-06-26 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-26\nupdated: 2026-06-26\n---\n周五落地了多智能体底座（W26_FRI_GIST_MARKER）。",
+    });
+
+    // Day 3: 跨过整个空白周 W27 -> 2026-07-06（周一 W28），且附带待写周梗概 W26 的下层素材
+    const s3 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s2.text),
+      summary: "06-26日梗概",
+    });
+    expect(s3.isError).toBe(false);
+    expect(s3.text).toContain("day: 2026-07-06");
+    expect(s3.text).toContain("phase: lite_day");
+    expect(s3.text).toContain("gists/weeks/2026-W26.md");
+    expect(s3.text).toContain("W26_FRI_GIST_MARKER");
+
+    // 模拟真实跨空白周场景：07-06 只写日梗概与 W26 周梗概，未写任何 threads/entities 专卡
+    await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-07-06.md",
+      content:
+        "---\ntitle: 2026-07-06 日梗概\nkind: note\nstatus: active\ncreated: 2026-07-06\nupdated: 2026-07-06\n---\n休整一周后周一重新开工（W28_MON_GIST_MARKER）。",
+    });
+    await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/weeks/2026-W26.md",
+      content:
+        "---\ntitle: 2026-W26 周梗概\nkind: note\nstatus: active\ncreated: 2026-07-06\nupdated: 2026-07-06\n---\n这一周定下新架构并落地了多智能体底座。",
+    });
+
+    // 交卷 2026-07-06 -> 关键断言：绝不能被空白周 W27 吞掉，必须触发 2026-W26 的 reflect_weekly！
+    const s4 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s3.text),
+      summary: "07-06日梗概与W26周梗概",
+    });
+    expect(s4.isError).toBe(false);
+    expect(s4.text).toContain("day: 2026-07-06");
+    expect(s4.text).toContain("phase: reflect_weekly");
+    expect(s4.text).toContain("weekly_mode: lite");
+    expect(s4.text).toContain("reflections/weeks/2026-W26-");
+    expect(s4.text).toContain("W26_TUE_GIST_MARKER");
+    expect(s4.text).toContain("W26_FRI_GIST_MARKER");
+    expect(s4.text).toContain("`gists/weeks/2026-W26.md` 已落盘");
+    expect(s4.text).not.toContain("W28_MON_GIST_MARKER");
+    expect(s4.text).not.toContain("reflections/weeks/2026-W27-");
+
+    // 交卷 W26 周反思 -> 推进到 2026-07-12（周日 W28），且 reflect_weekly 游标应落到 2026-07-05（不吞掉 07-06）
+    const s5 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s4.text),
+      summary: "W26周反思",
+    });
+    expect(s5.isError).toBe(false);
+    expect(s5.text).toContain("day: 2026-07-12");
+    expect(s5.text).toContain("phase: lite_day");
+
+    await callMcpTool(app, mcpToken, "memory_write", {
+      path: "gists/days/2026-07-12.md",
+      content:
+        "---\ntitle: 2026-07-12 日梗概\nkind: note\nstatus: active\ncreated: 2026-07-12\nupdated: 2026-07-12\n---\n周日复盘一周进展（W28_SUN_GIST_MARKER）。",
+    });
+
+    // 交卷 2026-07-12 -> 触发 2026-W28 周反思，必须同时包含周一 07-06 与周日 07-12 的日梗概
+    const s6 = await callMcpTool(app, mcpToken, "memory_replay", {
+      action: "next",
+      step_id: extractStepId(s5.text),
+      summary: "07-12日梗概",
+    });
+    expect(s6.isError).toBe(false);
+    expect(s6.text).toContain("phase: reflect_weekly");
+    expect(s6.text).toContain("reflections/weeks/2026-W28-");
+    expect(s6.text).toContain("W28_MON_GIST_MARKER");
+    expect(s6.text).toContain("W28_SUN_GIST_MARKER");
+  });
+
+  test("脚本版精简搬家执行器 runLiteReplayDayTask：开放 5 工具、支持同轮捞长期专卡+写日梗概、拦截 episodes/ 并带历史连续性", async () => {
+    const c = (ctx = await createTestContext({
+      initialTimeMs: Date.UTC(2026, 5, 24, 15, 0, 0),
+    }));
+    await c.tools.write(
+      "core/self.md",
+      "---\ntitle: 关于我\nkind: note\nstatus: active\ncreated: 2026-06-01\nupdated: 2026-06-01\n---\n我是阿白。",
+    );
+    await c.tools.write(
+      "gists/days/2026-06-23.md",
+      "---\ntitle: 2026-06-23 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-23\nupdated: 2026-06-23\n---\n前一天聊了共读书单（PRIOR_DAY_GIST_0623）。",
+    );
+    // 放一份未来日梗概用于验证严格截断不剧透
+    await c.tools.write(
+      "gists/days/2026-06-28.md",
+      "---\ntitle: 2026-06-28 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-28\nupdated: 2026-06-28\n---\n未来内容（FUTURE_SPOILER_0628）。",
+    );
+    await commitMemoryPaths(
+      c.dataDir,
+      ["core/self.md", "gists/days/2026-06-23.md", "gists/days/2026-06-28.md"],
+      "memory(genesis): init lite runner test",
+    );
+
+    const { runLiteReplayDayTask } = await import("../src/engine/replay_lite.ts");
+    const mockChat = new MockChatModel();
+    // 第 1 步：尝试调用 glob、被拦截写 episodes/、以及正常写 threads/ 专卡 + gists/days/ 日梗概
+    mockChat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-glob",
+        name: "glob",
+        args: { pattern: "threads/**" },
+      },
+      {
+        type: "tool_call",
+        id: "tc-bad-ep",
+        name: "write",
+        args: {
+          path: "episodes/2026/06/24/ep-blocked.md",
+          content:
+            "---\ntitle: 06-24 不该写\nkind: episode\nstatus: active\ncreated: 2026-06-24\nupdated: 2026-06-24\n---\n应被拦截。",
+        },
+      },
+      {
+        type: "tool_call",
+        id: "tc-thread",
+        name: "write",
+        args: {
+          path: "threads/lists/books.md",
+          content:
+            "---\ntitle: 书单·六月想读\nkind: note\nstatus: active\ncreated: 2026-06-24\nupdated: 2026-06-24\n---\n- 记下了一本关于海边小镇的散文集。",
+        },
+      },
+      {
+        type: "tool_call",
+        id: "tc-gist",
+        name: "write",
+        args: {
+          path: "gists/days/2026-06-24.md",
+          content:
+            "---\ntitle: 2026-06-24 日梗概\nkind: note\nstatus: active\ncreated: 2026-06-24\nupdated: 2026-06-24\n---\n聊了一本想读的海边散文集，已经收进书单里，整体节奏轻松。",
+        },
+      },
+    ]);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: '{"summary":"捞出书单专卡并写日梗概"}' }]);
+
+    const res = await runLiteReplayDayTask(
+      {
+        dataDir: c.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: c.clock,
+        memoryIndex: c.index,
+        memoryTools: c.tools,
+        chatModel: mockChat,
+        getConfig: () => c.config,
+      },
+      {
+        targetDay: "2026-06-24",
+        transcript: "TA：这本海边小镇的散文集真不错，记进书单吧。\n我：好，我记下来。",
+        historicalDistanceNote: "距今约 5.3 个月前（160 天前）",
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.committed).toBe(true);
+    expect(res.touchedMemoryPaths).toContain("threads/lists/books.md");
+    expect(res.touchedMemoryPaths).toContain("gists/days/2026-06-24.md");
+    expect(res.touchedMemoryPaths).not.toContain("episodes/2026/06/24/ep-blocked.md");
+
+    // 校验送模上下文：5 工具全开、含 _memory-schema + 历史距离 + 过去日梗概（绝不剧透未来）
+    const firstReq = mockChat.requests[0]!;
+    const toolNames = (firstReq.tools ?? []).map((t) => t.name);
+    expect(toolNames).toEqual(expect.arrayContaining(["glob", "grep", "read", "write", "edit"]));
+    expect(firstReq.systemPrompt).toContain("# 共享规范");
+    expect(firstReq.systemPrompt).toContain("任务一");
+    const userPrompt = String(firstReq.messages[0]?.content ?? "");
+    expect(userPrompt).toContain("距今约 5.3 个月前");
+    expect(userPrompt).toContain("<continuity>");
+    expect(userPrompt).toContain("PRIOR_DAY_GIST_0623");
+    expect(userPrompt).not.toContain("FUTURE_SPOILER_0628");
+
+    // 校验第 2 轮工具结果中 episodes/ 被正确拦截
+    const secondReq = mockChat.requests[1]!;
+    const badEpResult = secondReq.messages.find(
+      (m): m is Extract<(typeof secondReq.messages)[number], { role: "toolResult" }> =>
+        m.role === "toolResult" && m.toolCallId === "tc-bad-ep",
+    );
+    expect(badEpResult?.isError).toBe(true);
+    expect(String(badEpResult?.content ?? "")).toContain("跳过 episodes/");
+  });
 });
