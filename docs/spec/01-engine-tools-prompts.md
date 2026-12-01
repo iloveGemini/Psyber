@@ -293,10 +293,10 @@ export interface RegisteredTool {
   }
 }
 
-// 4. express
+// 4. express（情绪较重/低频的具身表达；轻量的表情贴纸改走正文内联 `[sticker:id]` 标签）
 {
   name: "express",
-  description: "发出具身身体语言、情绪出口或贴纸（通过界面光温微动或震动感知）",
+  description: "发出情绪较重的具身身体语言（触觉轻震、界面氛围光晕或气泡微动）；发表情贴纸请在正文直接写 [sticker:id]",
   parameters: {
     type: "object",
     properties: {
@@ -310,8 +310,7 @@ export interface RegisteredTool {
         },
         required: ["tone", "intensity"]
       },
-      motion: { type: "string", enum: ["shake", "breathe", "hesitate", "nod"], description: "气泡或窗口微动作" },
-      stickerId: { type: "string", description: "表情贴纸 ID" }
+      motion: { type: "string", enum: ["shake", "breathe", "hesitate", "nod"], description: "气泡或窗口微动作" }
     }
   }
 }

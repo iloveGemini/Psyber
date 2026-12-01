@@ -9,6 +9,7 @@ import type { EmbeddingClient } from "../core/embedding.ts";
 import { commitMemoryPaths, getMemoryHeadCommit } from "../core/git.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
 import type {
   ChatMessage,
   ChatModelClient,
@@ -366,7 +367,37 @@ export function formatTidyTranscriptLine(
 ): string {
   const prefixStamp = opts?.omitTimestamp ? "" : `[${localDateTime(e.created_at, timeZone)}] `;
   const attSuffix = formatTidyAttachmentSuffix(e.metadata, opts);
-  const safeContent = redactSecrets(e.content).text;
+  let safeContent = redactSecrets(e.content).text;
+  // 助手含内联贴纸 blocks（含纯贴纸回复）或旧版 expressions 贴纸时，保留自然贴纸语义，避免话单出现空行
+  if (e.role === "assistant" && e.metadata) {
+    try {
+      const parsedMeta = JSON.parse(e.metadata) as {
+        blocks?: unknown;
+        expressions?: Array<{ sticker?: { id?: unknown; label?: unknown } }>;
+      };
+      const blocks = parseMessageBlocks(parsedMeta.blocks);
+      if (blocks && blocks.some((b) => b.type !== "text")) {
+        safeContent = redactSecrets(renderBlocksReadable(blocks)).text;
+      } else if (!safeContent.trim() && Array.isArray(parsedMeta.expressions)) {
+        const stickerLabels = parsedMeta.expressions
+          .map((ex) => {
+            const label =
+              typeof ex?.sticker?.label === "string" && ex.sticker.label.trim()
+                ? ex.sticker.label.trim()
+                : typeof ex?.sticker?.id === "string" && ex.sticker.id.trim()
+                  ? ex.sticker.id.trim()
+                  : "";
+            return label ? `[贴纸: ${label}]` : "";
+          })
+          .filter(Boolean);
+        if (stickerLabels.length > 0) {
+          safeContent = stickerLabels.join(" ");
+        }
+      }
+    } catch {
+      // 忽略损坏 JSON
+    }
+  }
   if (e.role === "tool" || e.kind === "tool_result") {
     let toolName = "";
     let argsHint = "";

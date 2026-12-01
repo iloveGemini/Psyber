@@ -265,8 +265,9 @@ export function registerCoreTier1Tools(
     name: "express",
     tier: 1,
     security: "auto",
-    description: "发出具身身体语言、情绪出口或贴纸",
-    tags: ["expression", "haptic", "sticker"],
+    description:
+      "发出情绪较重的具身身体语言（触觉轻震、界面氛围光晕或气泡微动）；发表情贴纸请直接在正文写 [sticker:id]",
+    tags: ["expression", "haptic", "atmosphere", "motion"],
     parameters: {
       type: "object",
       properties: {
@@ -281,7 +282,6 @@ export function registerCoreTier1Tools(
           required: ["tone", "intensity"],
         },
         motion: { type: "string", enum: ["shake", "breathe", "hesitate", "nod"] },
-        stickerId: { type: "string" },
       },
     },
     execute: async (args, ctx) => {
@@ -301,24 +301,6 @@ export function registerCoreTier1Tools(
       }
 
       const payload = { ...normalized.payload };
-      if (payload.stickerId) {
-        const stickerRec = events.getSticker(payload.stickerId);
-        if (!stickerRec) {
-          const suggestions = events
-            .listStickers(5)
-            .map((s) => `${s.id}(${s.label})`)
-            .join("、");
-          const hint = suggestions ? `；可用贴纸参考：${suggestions}` : "；当前贴纸库为空";
-          return { ok: false, output: `未找到贴纸 ID "${payload.stickerId}"${hint}` };
-        }
-        events.incrementStickerUsage(stickerRec.id, "resident");
-        payload.sticker = {
-          id: stickerRec.id,
-          label: stickerRec.label,
-          url: `/api/v1/media/${stickerRec.mediaHash}`,
-        };
-      }
-
       ctx.expressionCount += 1;
       ctx.expressions.push(payload);
       ctx.onExpression?.(payload);

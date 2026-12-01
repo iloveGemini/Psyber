@@ -816,6 +816,45 @@ class CinemaTurnSnapshot {
 }
 
 @immutable
+class MessageBlock {
+  const MessageBlock.text(this.text)
+      : type = 'text',
+        sticker = null;
+
+  const MessageBlock.sticker(this.sticker)
+      : type = 'sticker',
+        text = '';
+
+  final String type;
+  final String text;
+  final StickerView? sticker;
+
+  bool get isText => type == 'text';
+  bool get isSticker => type == 'sticker' && sticker != null;
+
+  static MessageBlock? fromJson(Map<String, dynamic> json) {
+    final type = json['type'] as String? ?? '';
+    if (type == 'text') {
+      final text = json['text'] as String? ?? '';
+      if (text.isEmpty) return null;
+      return MessageBlock.text(text);
+    }
+    if (type == 'sticker') {
+      final id = json['id'] as String? ?? '';
+      if (id.isEmpty) return null;
+      return MessageBlock.sticker(
+        StickerView(
+          id: id,
+          label: json['label'] as String? ?? id,
+          url: json['url'] as String? ?? '',
+        ),
+      );
+    }
+    return null;
+  }
+}
+
+@immutable
 class TimelineItem {
   const TimelineItem({
     required this.id,
@@ -834,6 +873,7 @@ class TimelineItem {
     this.thinking,
     this.attachments = const <String>[],
     this.sticker,
+    this.blocks = const <MessageBlock>[],
     this.expressions = const <ExpressionPayload>[],
     this.shares = const <ShareCardItem>[],
     this.toolSummary = const <ToolSummaryItem>[],
@@ -872,6 +912,7 @@ class TimelineItem {
   final String? thinking;
   final List<String> attachments;
   final StickerView? sticker;
+  final List<MessageBlock> blocks;
   final List<ExpressionPayload> expressions;
   final List<ShareCardItem> shares;
   final List<ToolSummaryItem> toolSummary;
@@ -915,6 +956,16 @@ class TimelineItem {
     final meta = json['metadata'];
     final metaMap = meta is Map<String, dynamic> ? meta : const <String, dynamic>{};
     final rawSticker = json['sticker'];
+    final rawBlocks = json['blocks'] ?? metaMap['blocks'];
+    final blocks = <MessageBlock>[];
+    if (rawBlocks is List<dynamic>) {
+      for (final item in rawBlocks) {
+        if (item is Map<String, dynamic>) {
+          final parsed = MessageBlock.fromJson(item);
+          if (parsed != null) blocks.add(parsed);
+        }
+      }
+    }
     final rawExprs = json['expressions'] ?? metaMap['expressions'];
     final expressions = <ExpressionPayload>[];
     if (rawExprs is List<dynamic>) {
@@ -1032,6 +1083,7 @@ class TimelineItem {
       thinking: retracted ? null : (json['thinking'] as String?),
       attachments: retracted ? const <String>[] : attachments,
       sticker: retracted ? null : resolvedSticker,
+      blocks: retracted ? const <MessageBlock>[] : blocks,
       expressions: retracted ? const <ExpressionPayload>[] : expressions,
       shares: retracted ? const <ShareCardItem>[] : shares,
       toolSummary: retracted ? const <ToolSummaryItem>[] : toolSummary,
@@ -1090,6 +1142,7 @@ class TimelineItem {
       thinking: thinking,
       attachments: attachments,
       sticker: sticker,
+      blocks: blocks,
       expressions: expressions,
       shares: shares ?? this.shares,
       toolSummary: toolSummary,

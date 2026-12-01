@@ -77,20 +77,19 @@
 
 ---
 
-## 2. 具身表达通道（`express`）与贴纸包规范（`server/src/expression/`）
+## 2. 轻重分层具身表达（`[sticker:id]` 标签 + `express` 工具）与贴纸包规范（`server/src/expression/`）
 
-### 2.1 `express` 工具执行与节流护栏
+### 2.1 轻表达 `[sticker:id]` 流式标签与重表达 `express` 工具
 
-- **工具归属**：Tier 1 常驻工具，`security: "auto"`，参数同 `Spec 01` §4.2（`haptic`、`atmosphere`、`motion`、`stickerId`）；
-- **参数校验与夹逼**：
-  - 四个可选字段至少须提供一个，否则返回自救提示；
-  - `atmosphere.durationSec` 缺省 `15`，服务端硬夹逼至 `[3, 120]` 秒；
-  - `stickerId` 实时校验是否命中 SQLite `stickers` 表；未命中时拒绝本次贴纸发送并返回自救提示，附带最多 5 个近似或常用 `stickerId` 建议，绝不下发无效引用；
-- **单轮克制节流（防界面轰炸）**：
-  - 单轮主对话/唤醒最多允许生效 **3 次** `express` 调用；超过 3 次时不再广播 SSE，返回 `{ ok: true, throttled: true, message: "本轮表达次数已达上限，后续请用文字自然交流" }`，不抛异常中断推理；
-- **事件广播与历史回放**：
-  - 每次生效的 `express` 立即广播 SSE `turn.expression`（附带 `turnId`、`haptic?`、`atmosphere?`、`motion?`、`sticker?: { id, label, url }`），同时追加写入本轮助手消息的 `events.metadata.expressions[]` 数组，供历史时间线和重连后还原贴纸与轻氛围标记；
-  - 贴纸命中时异步递增 `stickers.use_count += 1`、`last_used_at = Clock.now()`。
+- **轻表达：正文内联 `[sticker:id]` 标签**（零额外工具往返，支持文前/文中/文末有序混排）：
+  - **流式解析与防误伤**：`DirectEngine` 在转发 `text_delta` 前通过 `StickerTagStreamParser` 逐字识别 `[sticker:<id>]`（严格匹配前缀 `[sticker:` 与合法 ID `^[a-z0-9][a-z0-9_-]{0,39}$`，对 Markdown 围栏/行内代码块内容原样跳过不解析）；普通方括号（如 `[1]`、`[参考]`）在下一字符立即放行。
+  - **查表校验与克制节流**：命中 SQLite `stickers` 表且本轮未满 **3 张**上限时，剥离原始标签、递增总计数（不污染用户独立常用计数 `user_use_count`）、实时广播 SSE `turn.expression { turnId, sticker }` 并按出场顺序写入 `metadata.blocks[]` 与 `metadata.expressions[]`；未命中或超限时静默剥离，绝不向用户气泡泄漏破损标签；整轮仅发贴纸时照常落盘为纯贴纸消息。
+  - **有序分段 `blocks`**：当助手回复含内联贴纸（或未来扩展的语音条）时，落盘 `metadata.blocks: Array<{ type: "text", text } | { type: "sticker", id, label, url }>`，`events.content` 保留剥离标签后的纯净正文供检索/通知使用；同会话历史回放时按 `blocks` 还原 `[sticker:id]`，保持模型上下文连贯。
+- **重表达：`express` 常驻工具**（情绪较重、低频、需显式回执的仪式感表达）：
+  - **工具归属**：Tier 1 常驻工具，`security: "auto"`，参数仅保留 `haptic`、`atmosphere`、`motion`（不再接收 `stickerId`）；
+  - **参数校验与夹逼**：三个可选字段至少须提供一个；`atmosphere.durationSec` 缺省 `15`，服务端硬夹逼至 `[3, 120]` 秒；
+  - **单轮克制节流（防界面轰炸）**：单轮主对话/唤醒最多允许生效 **3 次** `express` 调用；超过 3 次时不再广播 SSE，返回 `{ ok: true, throttled: true, message: "本轮表达次数已达上限，后续请用文字自然交流" }`，不抛异常中断推理；
+  - **事件广播与浅色字留痕**：每次生效的 `express` 立即广播 SSE `turn.expression` 并追加写入 `events.metadata.expressions[]`；客户端在触发物理震动/氛围晕染/气泡微动的同时，在消息旁展示一行极克制的浅灰拟人提示（如 `轻轻碰了碰屏幕 · 空气变暖了一会儿`），避免桌面端无震感或事后回看错过短时表达。
 
 ### 2.2 贴纸包存储、Static Prefix 缓存注入与用户常用统计
 

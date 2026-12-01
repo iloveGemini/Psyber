@@ -247,24 +247,15 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       onExpression: (p) => emittedExpressions.push(p),
     };
 
-    // express 贴纸校验：未知贴纸报错并带建议，合法贴纸附带 sticker 视图并递增 use_count
-    ctx.db
-      .query("INSERT INTO stickers (id, label, pack, media_hash, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run("cat-nod", "小猫点头", "default", "b".repeat(64), ctx.clock.now());
-    const badStickerCtx: ToolExecutionContext = {
+    // express 仅处理较重的触觉/氛围/微动，传入 stickerId 应提示改为正文 [sticker:id] 标签
+    const stickerViaTool = await registry.invoke("express", { stickerId: "cat-nod" }, {
       ...toolCtx,
       expressionCount: 0,
       expressions: [],
       onExpression: undefined,
-    };
-    const badSticker = await registry.invoke("express", { stickerId: "missing-id" }, badStickerCtx);
-    expect(badSticker.ok).toBe(false);
-    expect(badSticker.output).toContain("cat-nod");
-
-    const okSticker = await registry.invoke("express", { stickerId: "cat-nod" }, badStickerCtx);
-    expect(okSticker.ok).toBe(true);
-    expect(badStickerCtx.expressions[0].sticker?.url).toBe(`/api/v1/media/${"b".repeat(64)}`);
-    expect(ctx.events.getSticker("cat-nod")?.useCount).toBe(1);
+    });
+    expect(stickerViaTool.ok).toBe(false);
+    expect(stickerViaTool.output).toContain("[sticker:id]");
 
     // read 仅在主对话（mode="chat"）递增 access_count，wake 模式不累加
     await ctx.tools.write("episodes/2026/11/20/ep-read.md", "---\ntitle: 测试精读\n---\n正文\n");

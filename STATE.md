@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（修复本段对话容量统计与显示、`<stickers>` 迁入 Static Prefix 命中缓存与贴纸面板「常用」栏、系统任务提示词人称收口）。
+> 最后更新：2026-12-01（轻重分层具身表达 `[sticker:id]` 流式轻标签 + `blocks` 有序混排 + 浅色提示、`<stickers>` 头部缓存与贴纸面板「常用」栏、对话容量统计修复）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、对话容量与贴纸缓存/常用栏升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **轻重分层具身表达：`[sticker:id]` 流式轻标签、`blocks` 有序混排与短时具身浅色提示（`prompts/` + `docs/` + `server/` + `app/`，2026-12-01）**：
+  - **契约与工具瘦身**：更新 `prompts/main.md`（v17）、`prompts/README.md`、`docs/{API,ARCHITECTURE}.md` 与 Spec 01/03；`expression/express.ts` 与 `tools/core_tools.ts` 彻底移除 `express` 的 `stickerId` 参数，专注 `haptic`/`atmosphere`/`motion` 仪式感表达。
+  - **流式 `[sticker:id]` 解析与 `blocks` 落盘**：`expression/express.ts` 新增 `StickerTagStreamParser`（支持 CommonMark 嵌套围栏 info-string 校验与行内代码块跳过、普通方括号下字放行、严格校验合法 ID）与 `MessageBlock` 压缩/可读/回放工具；`engine/direct.ts` 在 `text_delta` 接入流式解析（单轮上限 3 张、未知 ID/超限静默剥离、纯贴纸正常落盘、`metadata.blocks` 按真实出场序保存、`TurnCheckpoint` 保留 `blocks`/`sawAnyStickerTag` 且恢复 `expressionCount` 排除贴纸、同会话历史回放还原 `[sticker:id]`）；`engine/tidy.ts` 与 `extensions/chat_history.ts` 同步复用 `renderBlocksReadable` 还原助手纯贴纸/混排语义；`api/app.ts` `toTimelineItem` 透出 `blocks`。
+  - **客户端有序混排与浅色留痕**：Flutter `models.dart`/`app_controller.dart` 支持流式与落盘 `MessageBlock` 混排；`expression_renderer.dart` 新增 `describeExpressionCues()`，`timeline_items.dart` 在流式与历史助手消息旁展示克制的浅灰拟人提示（预过滤空白块防占位闪烁、倒序取 `liveMotion` 防贴纸覆盖动效、非贴纸媒体与 `blocks` 共存不遮蔽）；更新/新增 `tests/{direct_engine,recall_and_tools}.test.ts` 与 `psyber_app_test.dart` 回归单测。
 - **`<stickers>` 迁入 Static Prefix 头部缓存与贴纸面板「常用」栏（`docs/` + `server/` + `app/`，2026-12-01）**：
   - **头部缓存注入**：`engine/direct.ts` 将 `<stickers>` 从每轮 Dynamic Tail 移至 Static Prefix（`<core>` 之后、`<continuity>` 之前），先按近期/高频预算挑出 ≤30 条 / ≤500 字子集再按 `pack ASC, id ASC` 固定排序，整段稳定命中 Prompt Cache，并预留 `notifyStickersUpdated()` 走 `<prefix_delta>` 盘中增量补丁；同步更新 Spec 01/03/04 与 `tests/direct_engine.test.ts`。
   - **用户独立常用统计与面板常用栏**：`core/db.ts` 迁移 v7 为 `stickers` 新增 `user_use_count`/`user_last_used_at`（与 Psyber `express` 计数隔离）；`store/events.ts` 扩展 `incrementStickerUsage(id, actor)` 与 `listStickers(limit, "catalog"|"recent")`；`api/admin_routes.ts` `GET /api/v1/stickers` 改按固定入库原序返回（上限 200）并透出用户频次；Flutter `models.dart` 与 `sticker_picker_sheet.dart` 在「全部」页顶部增加「常用」栏（最多 8 个，按用户频次/最近使用排序），各分类包与完整网格保持固定位置不跳动；补充 `psyber_app_test.dart` 回归单测。
@@ -86,5 +90,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 195 pass / 0 fail（40 文件，3,081 断言）。
-- **`app/`（2026-12-01）**：`flutter analyze` 零问题，`flutter test` 37 pass / 0 fail。
+- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 196 pass / 0 fail（40 文件，3,111 断言）。
+- **`app/`（2026-12-01）**：`flutter analyze` 零问题，`flutter test` 38 pass / 0 fail。

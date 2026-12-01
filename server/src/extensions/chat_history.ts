@@ -1,5 +1,6 @@
 import { addCalendarDays, localDateStartMs, localDateTime, type Clock } from "../core/clock.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 
@@ -87,17 +88,44 @@ function formatEventLine(
   const badge = tag ? ` · ${tag}` : "";
 
   // 严格守住双向撤回不对称性：用户撤回绝不暴露原文；自身撤回保留原文并标注；绝不输出 thinking
+  const blocks = parseMessageBlocks(ev.metadata?.blocks);
+  const hasRichBlocks = Boolean(blocks && blocks.some((b) => b.type !== "text"));
+  const resolvedText = hasRichBlocks
+    ? redactSecrets(renderBlocksReadable(blocks!)).text.trim()
+    : redactSecrets(ev.content).text.trim();
+
   let body: string;
   if (ev.status === "retracted") {
     if (ev.role === "user") {
       body = "（对方撤回了一条消息）";
     } else {
-      body = `${redactSecrets(ev.content).text}（我后来撤回了这条消息）`;
+      body = `${resolvedText}（我后来撤回了这条消息）`;
     }
   } else {
-    const textPart = redactSecrets(ev.content).text.trim();
-    const mediaPart = formatMediaMarkers(ev.metadata);
-    body = textPart && mediaPart ? `${textPart} ${mediaPart}` : textPart || mediaPart || "（空消息）";
+    let mediaPart = formatMediaMarkers(ev.metadata);
+    // 兼容旧版未带 blocks 但含 expressions[].sticker 的助手贴纸消息
+    if (!hasRichBlocks && ev.role === "assistant" && Array.isArray(ev.metadata?.expressions)) {
+      const exprStickers = (
+        ev.metadata.expressions as Array<{ sticker?: { id?: unknown; label?: unknown } }>
+      )
+        .map((ex) => {
+          const label =
+            typeof ex?.sticker?.label === "string" && ex.sticker.label.trim()
+              ? ex.sticker.label.trim()
+              : typeof ex?.sticker?.id === "string" && ex.sticker.id.trim()
+                ? ex.sticker.id.trim()
+                : "";
+          return label ? `[贴纸: ${label}]` : "";
+        })
+        .filter(Boolean);
+      if (exprStickers.length > 0) {
+        mediaPart = mediaPart ? `${mediaPart} ${exprStickers.join(" ")}` : exprStickers.join(" ");
+      }
+    }
+    body =
+      resolvedText && mediaPart
+        ? `${resolvedText} ${mediaPart}`
+        : resolvedText || mediaPart || "（空消息）";
   }
 
   return `[#${ev.seq} · ${time} · ${who}${kindSuffix}${badge}] ${body}`;

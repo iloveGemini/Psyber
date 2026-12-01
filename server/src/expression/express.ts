@@ -1,3 +1,9 @@
+export interface StickerPayload {
+  id: string;
+  label: string;
+  url: string;
+}
+
 export interface ExpressionPayload {
   haptic?: "light" | "medium" | "double" | "heartbeat";
   atmosphere?: {
@@ -6,9 +12,18 @@ export interface ExpressionPayload {
     durationSec?: number;
   };
   motion?: "shake" | "breathe" | "hesitate" | "nod";
-  stickerId?: string;
-  sticker?: { id: string; label: string; url: string };
+  /** 仅由正文流式 `[sticker:id]` 标签解析透出，供 SSE `turn.expression` 与历史兼容使用 */
+  sticker?: StickerPayload;
 }
+
+/** 助手消息的有序分段块（支持文前/文中/文末自然穿插贴纸，也为后续语音条穿插预留底座） */
+export type MessageBlock =
+  | { type: "text"; text: string }
+  | { type: "sticker"; id: string; label: string; url: string };
+
+export type StickerStreamPiece =
+  | { type: "text"; text: string }
+  | { type: "sticker_tag"; id: string };
 
 const VALID_HAPTICS = new Set(["light", "medium", "double", "heartbeat"]);
 const VALID_TONES = new Set(["warm", "cool", "dim", "bright", "neutral"]);
@@ -16,14 +31,24 @@ const VALID_INTENSITIES = new Set(["subtle", "noticeable"]);
 const VALID_MOTIONS = new Set(["shake", "breathe", "hesitate", "nod"]);
 
 export const MAX_EXPRESSIONS_PER_TURN = 3;
+export const MAX_STICKERS_PER_TURN = 3;
+export const STICKER_TAG_PREFIX = "[sticker:";
+export const STICKER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 /**
- * 校验并归一化 express 工具载荷，夹逼 durationSec 至 [3, 120] 秒（默认 15s）。
+ * 校验并归一化 express 工具载荷（专注较重的触觉/氛围/微动表达；贴纸统一走正文 `[sticker:id]` 标签）。
  */
 export function normalizeExpressionPayload(
   raw: Record<string, unknown>,
 ): { ok: true; payload: ExpressionPayload } | { ok: false; error: string } {
   const out: ExpressionPayload = {};
+
+  if (raw.stickerId !== undefined) {
+    return {
+      ok: false,
+      error: "贴纸无需调用 express 工具，请直接在回复正文合适的位置写 [sticker:id]",
+    };
+  }
 
   if (raw.haptic !== undefined) {
     if (typeof raw.haptic !== "string" || !VALID_HAPTICS.has(raw.haptic)) {
@@ -59,16 +84,304 @@ export function normalizeExpressionPayload(
     out.motion = raw.motion as ExpressionPayload["motion"];
   }
 
-  if (raw.stickerId !== undefined) {
-    if (typeof raw.stickerId !== "string" || !raw.stickerId.trim()) {
-      return { ok: false, error: "stickerId 必须是非空字符串" };
-    }
-    out.stickerId = raw.stickerId.trim();
-  }
-
-  if (!out.haptic && !out.atmosphere && !out.motion && !out.stickerId) {
-    return { ok: false, error: "express 至少需要提供 haptic、atmosphere、motion、stickerId 之一" };
+  if (!out.haptic && !out.atmosphere && !out.motion) {
+    return { ok: false, error: "express 至少需要提供 haptic、atmosphere、motion 之一" };
   }
 
   return { ok: true, payload: out };
+}
+
+/**
+ * 流式 `[sticker:id]` 轻标签解析器：
+ * - 遇到 `[` 仅在持续匹配 `[sticker:` 前缀时暂存，普通方括号（如 `[1]`、`[参考]`、`[SILENT]`）在下一字符立即放行；
+ * - 自动跳过 Markdown 围栏代码块（```）与行内反引号（`），避免技术讨论贴代码时误伤；
+ * - 合法 ID 发出 `{ type: "sticker_tag", id }`，不合法或未闭合内容原样作为文本透出。
+ */
+export class StickerTagStreamParser {
+  private atLineStart = true;
+  private fenceTicks = 0;
+  private closingFenceCandidate = false;
+  private inlineTicks = 0;
+  private pendingTicks = "";
+  private tagBuf = "";
+
+  reset(): void {
+    this.atLineStart = true;
+    this.fenceTicks = 0;
+    this.closingFenceCandidate = false;
+    this.inlineTicks = 0;
+    this.pendingTicks = "";
+    this.tagBuf = "";
+  }
+
+  push(chunk: string): StickerStreamPiece[] {
+    if (!chunk) return [];
+    const out: StickerStreamPiece[] = [];
+    let textAcc = "";
+
+    const emitText = (s: string) => {
+      if (!s) return;
+      textAcc += s;
+    };
+
+    const flushAcc = () => {
+      if (textAcc) {
+        out.push({ type: "text", text: textAcc });
+        textAcc = "";
+      }
+    };
+
+    const resolvePendingTicks = () => {
+      if (!this.pendingTicks) return;
+      const count = this.pendingTicks.length;
+      emitText(this.pendingTicks);
+      this.pendingTicks = "";
+      if (this.fenceTicks > 0) {
+        if (this.atLineStart && count >= this.fenceTicks) {
+          // CommonMark：闭合围栏行除可选空白外不得带 info string（如 ```ts），延至换行确认闭合
+          this.closingFenceCandidate = true;
+        } else {
+          this.closingFenceCandidate = false;
+        }
+      } else if (this.inlineTicks > 0) {
+        if (count === this.inlineTicks) {
+          this.inlineTicks = 0;
+        }
+      } else if (this.atLineStart && count >= 3) {
+        this.fenceTicks = count;
+      } else {
+        this.inlineTicks = count;
+      }
+      this.atLineStart = false;
+    };
+
+    const processCharOutsideTicks = (ch: string) => {
+      if (ch === "\n") {
+        if (this.closingFenceCandidate) {
+          this.fenceTicks = 0;
+          this.closingFenceCandidate = false;
+        }
+        if (this.tagBuf) {
+          emitText(this.tagBuf);
+          this.tagBuf = "";
+        }
+        emitText("\n");
+        this.atLineStart = true;
+        // 单行未闭合的反引号在换行后自动复位，防止孤立反引号导致后续整篇消息失灵
+        if (this.inlineTicks > 0) this.inlineTicks = 0;
+        return;
+      }
+
+      if (this.closingFenceCandidate) {
+        emitText(ch);
+        if (ch !== " " && ch !== "\t" && ch !== "\r") {
+          // 同行出现了 info string 或其他非空字符，不是合法闭合围栏
+          this.closingFenceCandidate = false;
+        }
+        return;
+      }
+
+      if (this.fenceTicks > 0 || this.inlineTicks > 0) {
+        emitText(ch);
+        if (ch !== " " && ch !== "\t") {
+          this.atLineStart = false;
+        }
+        return;
+      }
+
+      if (this.tagBuf.length > 0) {
+        if (this.tagBuf.length < STICKER_TAG_PREFIX.length) {
+          const next = this.tagBuf + ch;
+          if (STICKER_TAG_PREFIX.startsWith(next.toLowerCase())) {
+            this.tagBuf = next;
+            this.atLineStart = false;
+            return;
+          }
+          emitText(this.tagBuf);
+          this.tagBuf = "";
+          if (ch === "[") {
+            this.tagBuf = "[";
+            this.atLineStart = false;
+            return;
+          }
+          emitText(ch);
+          if (ch !== " " && ch !== "\t") this.atLineStart = false;
+          return;
+        }
+
+        // 已完整匹配 `[sticker:` 前缀，进入 ID 收集阶段
+        if (ch === "]") {
+          const rawId = this.tagBuf.slice(STICKER_TAG_PREFIX.length).trim().toLowerCase();
+          if (STICKER_ID_PATTERN.test(rawId)) {
+            flushAcc();
+            out.push({ type: "sticker_tag", id: rawId });
+            this.tagBuf = "";
+            this.atLineStart = false;
+            return;
+          }
+          emitText(this.tagBuf + "]");
+          this.tagBuf = "";
+          this.atLineStart = false;
+          return;
+        }
+
+        if (ch === "\r" || ch === "[" || this.tagBuf.length >= 52) {
+          emitText(this.tagBuf);
+          this.tagBuf = "";
+          if (ch === "[") {
+            this.tagBuf = "[";
+            this.atLineStart = false;
+            return;
+          }
+          emitText(ch);
+          this.atLineStart = false;
+          return;
+        }
+
+        this.tagBuf += ch;
+        this.atLineStart = false;
+        return;
+      }
+
+      if (ch === "[") {
+        this.tagBuf = "[";
+        this.atLineStart = false;
+        return;
+      }
+
+      emitText(ch);
+      if (ch !== " " && ch !== "\t") {
+        this.atLineStart = false;
+      }
+    };
+
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i]!;
+      if (ch === "`") {
+        if (this.tagBuf) {
+          emitText(this.tagBuf);
+          this.tagBuf = "";
+        }
+        this.pendingTicks += "`";
+        continue;
+      }
+      if (this.pendingTicks.length > 0) {
+        resolvePendingTicks();
+      }
+      processCharOutsideTicks(ch);
+    }
+
+    flushAcc();
+    return out;
+  }
+
+  flush(): StickerStreamPiece[] {
+    let rest = "";
+    if (this.pendingTicks) {
+      if (this.fenceTicks > 0 && this.atLineStart && this.pendingTicks.length >= this.fenceTicks) {
+        this.fenceTicks = 0;
+      }
+      rest += this.pendingTicks;
+      this.pendingTicks = "";
+    }
+    if (this.closingFenceCandidate) {
+      this.fenceTicks = 0;
+      this.closingFenceCandidate = false;
+    }
+    if (this.tagBuf) {
+      rest += this.tagBuf;
+      this.tagBuf = "";
+    }
+    return rest ? [{ type: "text", text: rest }] : [];
+  }
+}
+
+/** 合并相邻文本段并清理贴纸两侧多余空白，保留段内自然换行 */
+export function compactMessageBlocks(blocks: MessageBlock[]): MessageBlock[] {
+  const merged: MessageBlock[] = [];
+  for (const b of blocks) {
+    if (b.type === "text") {
+      const prev = merged[merged.length - 1];
+      if (prev && prev.type === "text") {
+        prev.text += b.text;
+      } else {
+        merged.push({ type: "text", text: b.text });
+      }
+    } else {
+      merged.push({ ...b });
+    }
+  }
+  const out: MessageBlock[] = [];
+  for (const b of merged) {
+    if (b.type === "text") {
+      const cleaned = b.text.replace(/[ \t]+\n/g, "\n").trim();
+      if (cleaned.length > 0) {
+        out.push({ type: "text", text: cleaned });
+      }
+    } else {
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+export function renderBlocksPlainText(blocks: MessageBlock[]): string {
+  return blocks
+    .filter((b): b is { type: "text"; text: string } => b.type === "text" && b.text.trim().length > 0)
+    .map((b) => b.text)
+    .join("\n\n");
+}
+
+/** 同会话历史回放时将有序分段还原为含 `[sticker:id]` 的自然助手正文 */
+export function renderBlocksForHistory(blocks: MessageBlock[]): string {
+  const parts: string[] = [];
+  for (const b of blocks) {
+    if (b.type === "text") {
+      const t = b.text.trim();
+      if (t) parts.push(t);
+    } else if (b.type === "sticker") {
+      parts.push(`[sticker:${b.id}]`);
+    }
+  }
+  return parts.join("\n");
+}
+
+/** 冷写整理与 chat_history 回查时将有序分段渲染为自然可读文本（含 `[贴纸: label]`） */
+export function renderBlocksReadable(blocks: MessageBlock[]): string {
+  const parts: string[] = [];
+  for (const b of blocks) {
+    if (b.type === "text") {
+      const t = b.text.trim();
+      if (t) parts.push(t);
+    } else if (b.type === "sticker") {
+      parts.push(`[贴纸: ${b.label || b.id}]`);
+    }
+  }
+  return parts.join(" ");
+}
+
+export function parseMessageBlocks(raw: unknown): MessageBlock[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: MessageBlock[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (obj.type === "text" && typeof obj.text === "string" && obj.text.length > 0) {
+      out.push({ type: "text", text: obj.text });
+    } else if (
+      obj.type === "sticker" &&
+      typeof obj.id === "string" &&
+      obj.id.trim().length > 0 &&
+      typeof obj.label === "string" &&
+      typeof obj.url === "string"
+    ) {
+      out.push({
+        type: "sticker",
+        id: obj.id.trim(),
+        label: obj.label,
+        url: obj.url,
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
