@@ -1,7 +1,12 @@
 import AVFoundation
+import CoreLocation
 import Flutter
+import Security
 import Speech
 import UIKit
+#if canImport(AppIntents)
+import AppIntents
+#endif
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -10,6 +15,8 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // 尽早挂载地理围栏代理：即使 App 被杀后由系统围栏唤醒，也可直接原生上报语义标签
+    PsyberIosPerceptionManager.shared.bootstrapOnLaunch()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -52,6 +59,14 @@ import UIKit
       voiceCtrl?.handle(call, result: result)
     }
     self.voiceController = voiceCtrl
+
+    let perceptionChannel = FlutterMethodChannel(
+      name: "psyber/perception",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    perceptionChannel.setMethodCallHandler { call, result in
+      PsyberIosPerceptionManager.shared.handle(call, result: result)
+    }
   }
 
   private func presentQrScanner(result: @escaping FlutterResult) {
@@ -783,3 +798,650 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
     }
   }
 }
+
+// MARK: - Spec 08 Slice 3: iOS 本地语义地理围栏、原生安全凭据桥与 AppIntent 快捷指令动作
+
+private struct PsyberLocalGeofence: Codable {
+  let id: String
+  let value: String
+  let label: String
+  let latitude: Double
+  let longitude: Double
+  let radiusMeters: Double
+}
+
+private enum PsyberPerceptionKeychain {
+  private static let service = "com.psyber.app.perception"
+  private static let account = "bearer_token"
+
+  static func saveToken(_ token: String?) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+    SecItemDelete(query as CFDictionary)
+    guard let token, !token.isEmpty, let data = token.data(using: .utf8) else { return }
+    var attrs = query
+    attrs[kSecValueData as String] = data
+    attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    SecItemAdd(attrs as CFDictionary, nil)
+  }
+
+  static func loadToken() -> String? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess, let data = item as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
+/// iOS 伴生余光原生管理器（CoreLocation 语义围栏 + 后台静默上报 + 时区同步）：
+/// - 经纬度永远仅存于本机 UserDefaults 与 CoreLocation，绝不上传至远程服务端；
+/// - 进出围栏时由系统唤醒并在后台仅上报纯语义标签（home / work / out 等）。
+private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDelegate {
+  static let shared = PsyberIosPerceptionManager()
+
+  private let defaults = UserDefaults.standard
+  private let kBaseUrl = "psyber.perception.baseUrl"
+  private let kPlaceEnabled = "psyber.perception.placeEnabled"
+  private let kAmbientEnabled = "psyber.perception.ambientEnabled"
+  private let kGeofences = "psyber.perception.geofences"
+  private let kLastTimezone = "psyber.perception.lastTimezone"
+
+  private lazy var locationManager: CLLocationManager = {
+    let mgr = CLLocationManager()
+    mgr.delegate = self
+    mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    return mgr
+  }()
+
+  private let maxGeofenceCount = 8
+
+  private var pendingMarkRequest: (
+    value: String,
+    label: String,
+    radiusMeters: Double,
+    result: FlutterResult
+  )?
+  private var pendingAuthContinuation: (() -> Void)?
+  private var pendingMarkTimeoutWork: DispatchWorkItem?
+
+  private override init() {
+    super.init()
+  }
+
+  func bootstrapOnLaunch() {
+    // 访问懒加载 locationManager，立即绑定 delegate 以承接系统后台围栏事件
+    _ = locationManager
+    reconcileMonitoredRegions()
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "getTimeZone":
+      result(TimeZone.current.identifier)
+
+    case "syncConnectionConfig":
+      guard let args = call.arguments as? [String: Any] else {
+        result(nil)
+        return
+      }
+      let baseUrl = (args["baseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let token = (args["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let placeEnabled = args["placeEnabled"] as? Bool ?? false
+      let ambientEnabled = args["ambientEnabled"] as? Bool ?? false
+
+      if let baseUrl, !baseUrl.isEmpty, let token, !token.isEmpty {
+        defaults.set(baseUrl, forKey: kBaseUrl)
+        PsyberPerceptionKeychain.saveToken(token)
+        defaults.set(placeEnabled, forKey: kPlaceEnabled)
+        defaults.set(ambientEnabled, forKey: kAmbientEnabled)
+      } else {
+        defaults.removeObject(forKey: kBaseUrl)
+        PsyberPerceptionKeychain.saveToken(nil)
+        defaults.set(false, forKey: kPlaceEnabled)
+        defaults.set(false, forKey: kAmbientEnabled)
+      }
+      reconcileMonitoredRegions()
+      result(true)
+
+    case "getGeofenceState":
+      result(buildGeofenceStatePayload())
+
+    case "markCurrentPlaceAsGeofence":
+      guard let args = call.arguments as? [String: Any] else {
+        result(["ok": false, "error": "参数无效"])
+        return
+      }
+      let value = (args["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let label = (args["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let radiusRaw = (args["radiusMeters"] as? NSNumber)?.doubleValue ?? 150.0
+      let radius = max(80.0, min(500.0, radiusRaw))
+      guard !value.isEmpty else {
+        result(["ok": false, "error": "缺少地点语义标识"])
+        return
+      }
+      markCurrentPlace(value: value, label: label.isEmpty ? value : label, radiusMeters: radius, result: result)
+
+    case "removeGeofence":
+      let id = (call.arguments as? [String: Any])?["id"] as? String ?? ""
+      removeGeofence(id: id)
+      result(buildGeofenceStatePayload())
+
+    case "clearGeofences":
+      saveGeofences([])
+      reconcileMonitoredRegions()
+      result(buildGeofenceStatePayload())
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  func currentConnection() -> (baseUrl: String, token: String)? {
+    guard let rawUrl = defaults.string(forKey: kBaseUrl)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawUrl.isEmpty,
+          let token = PsyberPerceptionKeychain.loadToken(),
+          !token.isEmpty else {
+      return nil
+    }
+    return (rawUrl, token)
+  }
+
+  private func authorizationStatusString() -> String {
+    let st = locationManager.authorizationStatus
+    switch st {
+    case .authorizedAlways:
+      return "always"
+    case .authorizedWhenInUse:
+      return "whenInUse"
+    case .denied, .restricted:
+      return "denied"
+    case .notDetermined:
+      return "notDetermined"
+    @unknown default:
+      return "notDetermined"
+    }
+  }
+
+  private func loadGeofences() -> [PsyberLocalGeofence] {
+    guard let data = defaults.data(forKey: kGeofences),
+          let list = try? JSONDecoder().decode([PsyberLocalGeofence].self, from: data) else {
+      return []
+    }
+    return list
+  }
+
+  private func saveGeofences(_ list: [PsyberLocalGeofence]) {
+    if let data = try? JSONEncoder().encode(list) {
+      defaults.set(data, forKey: kGeofences)
+    }
+  }
+
+  /// 返回给 Flutter UI 的围栏状态：绝不暴露裸经纬度，仅展示语义标签与半径。
+  private func buildGeofenceStatePayload() -> [String: Any] {
+    let fences = loadGeofences().map { f -> [String: Any] in
+      [
+        "id": f.id,
+        "value": f.value,
+        "label": f.label,
+        "radiusMeters": Int(f.radiusMeters.rounded()),
+      ]
+    }
+    return [
+      "authorization": authorizationStatusString(),
+      "monitoringSupported": CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self),
+      "geofences": fences,
+    ]
+  }
+
+  /// 增量同步系统地理围栏：只拆装变更或已删围栏，避免每次保存设置反复注销重建。
+  private func reconcileMonitoredRegions() {
+    guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
+    let placeEnabled = defaults.bool(forKey: kPlaceEnabled)
+    let hasConn = currentConnection() != nil
+    let auth = locationManager.authorizationStatus
+    let canMonitor = placeEnabled && hasConn && (auth == .authorizedAlways || auth == .authorizedWhenInUse)
+
+    var desiredById: [String: PsyberLocalGeofence] = [:]
+    if canMonitor {
+      // iOS 单 App 最多托管 20 个区域，限制最多 8 个语义地点避免越界
+      for fence in loadGeofences().prefix(maxGeofenceCount) {
+        desiredById[fence.id] = fence
+      }
+    }
+
+    var unchangedIds = Set<String>()
+    for region in locationManager.monitoredRegions where region.identifier.hasPrefix("psyber.place.") {
+      if let desired = desiredById[region.identifier],
+         let circular = region as? CLCircularRegion {
+        let clampedRadius = min(max(80.0, desired.radiusMeters), locationManager.maximumRegionMonitoringDistance)
+        let sameCenter = abs(circular.center.latitude - desired.latitude) < 1e-6
+          && abs(circular.center.longitude - desired.longitude) < 1e-6
+        let sameRadius = abs(circular.radius - clampedRadius) < 0.5
+        if sameCenter && sameRadius {
+          unchangedIds.insert(region.identifier)
+          continue
+        }
+      }
+      locationManager.stopMonitoring(for: region)
+    }
+
+    for (id, fence) in desiredById where !unchangedIds.contains(id) {
+      let center = CLLocationCoordinate2D(latitude: fence.latitude, longitude: fence.longitude)
+      let clampedRadius = min(max(80.0, fence.radiusMeters), locationManager.maximumRegionMonitoringDistance)
+      let region = CLCircularRegion(center: center, radius: clampedRadius, identifier: fence.id)
+      region.notifyOnEntry = true
+      region.notifyOnExit = true
+      locationManager.startMonitoring(for: region)
+    }
+  }
+
+  private func completePendingMark(_ payload: [String: Any]) {
+    pendingMarkTimeoutWork?.cancel()
+    pendingMarkTimeoutWork = nil
+    pendingAuthContinuation = nil
+    guard let pending = pendingMarkRequest else { return }
+    pendingMarkRequest = nil
+    pending.result(payload)
+  }
+
+  private func markCurrentPlace(
+    value: String,
+    label: String,
+    radiusMeters: Double,
+    result: @escaping FlutterResult
+  ) {
+    guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else {
+      result(["ok": false, "error": "当前设备不支持系统地理围栏"])
+      return
+    }
+    let normalizedVal = value.lowercased().replacingOccurrences(of: " ", with: "_")
+    let regionId = "psyber.place.\(normalizedVal)"
+    let existing = loadGeofences()
+    if !existing.contains(where: { $0.id == regionId }) && existing.count >= maxGeofenceCount {
+      result([
+        "ok": false,
+        "error": "最多支持 \(maxGeofenceCount) 个本地地理围栏，请先删除不常用的地点",
+        "state": buildGeofenceStatePayload(),
+      ])
+      return
+    }
+
+    let auth = locationManager.authorizationStatus
+    if auth == .denied || auth == .restricted {
+      result([
+        "ok": false,
+        "error": "定位权限已被关闭，请在 iPhone「设置 → 隐私与安全性 → 定位服务 → Psyber」中允许定位",
+        "state": buildGeofenceStatePayload(),
+      ])
+      return
+    }
+    if pendingMarkRequest != nil {
+      result(["ok": false, "error": "正在获取当前位置，请稍候"])
+      return
+    }
+    pendingMarkRequest = (value: value, label: label, radiusMeters: radiusMeters, result: result)
+
+    // 15 秒超时兜底，防止室内/弱 GPS 或权限弹窗异常时按钮永久卡死
+    let timeoutWork = DispatchWorkItem { [weak self] in
+      guard let self, self.pendingMarkRequest != nil else { return }
+      self.completePendingMark([
+        "ok": false,
+        "error": "获取当前位置超时，请确认已允许定位或在信号较好处重试",
+        "state": self.buildGeofenceStatePayload(),
+      ])
+    }
+    pendingMarkTimeoutWork = timeoutWork
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: timeoutWork)
+
+    if auth == .notDetermined {
+      pendingAuthContinuation = { [weak self] in
+        self?.locationManager.requestLocation()
+      }
+      locationManager.requestAlwaysAuthorization()
+      return
+    }
+    if auth == .authorizedWhenInUse {
+      // 温和升级到始终允许，以便关闭 App 后仍能收到系统围栏唤醒
+      locationManager.requestAlwaysAuthorization()
+    }
+    locationManager.requestLocation()
+  }
+
+  private func removeGeofence(id: String) {
+    guard !id.isEmpty else { return }
+    let next = loadGeofences().filter { $0.id != id }
+    saveGeofences(next)
+    reconcileMonitoredRegions()
+  }
+
+  // MARK: CLLocationManagerDelegate
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    let auth = manager.authorizationStatus
+    if auth == .authorizedAlways || auth == .authorizedWhenInUse {
+      reconcileMonitoredRegions()
+      if let cont = pendingAuthContinuation {
+        pendingAuthContinuation = nil
+        cont()
+      }
+    } else if auth == .denied || auth == .restricted {
+      completePendingMark([
+        "ok": false,
+        "error": "未获得定位权限，无法标记本地地理围栏",
+        "state": buildGeofenceStatePayload(),
+      ])
+    }
+  }
+
+  func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard let pending = pendingMarkRequest else { return }
+    guard let loc = locations.last else {
+      completePendingMark(["ok": false, "error": "暂未能获取当前位置，请稍后再试"])
+      return
+    }
+    let normalizedVal = pending.value.lowercased().replacingOccurrences(of: " ", with: "_")
+    let regionId = "psyber.place.\(normalizedVal)"
+    var list = loadGeofences().filter { $0.id != regionId }
+    if list.count >= maxGeofenceCount {
+      completePendingMark([
+        "ok": false,
+        "error": "最多支持 \(maxGeofenceCount) 个本地地理围栏，请先删除不常用的地点",
+        "state": buildGeofenceStatePayload(),
+      ])
+      return
+    }
+    list.append(
+      PsyberLocalGeofence(
+        id: regionId,
+        value: normalizedVal,
+        label: pending.label,
+        latitude: loc.coordinate.latitude,
+        longitude: loc.coordinate.longitude,
+        radiusMeters: pending.radiusMeters
+      )
+    )
+    saveGeofences(list)
+    reconcileMonitoredRegions()
+
+    // 标记成功后顺手用纯语义标签上报一次到达（绝不发送经纬度）
+    if defaults.bool(forKey: kPlaceEnabled) {
+      sendNativeReport(payload: [
+        "sensor": "place",
+        "value": normalizedVal,
+        "label": pending.label,
+        "source": "ios_geofence",
+      ])
+    }
+
+    completePendingMark([
+      "ok": true,
+      "state": buildGeofenceStatePayload(),
+    ])
+  }
+
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    guard pendingMarkRequest != nil else { return }
+    completePendingMark([
+      "ok": false,
+      "error": "定位失败：\(error.localizedDescription)",
+      "state": buildGeofenceStatePayload(),
+    ])
+  }
+
+  func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
+    guard defaults.bool(forKey: kPlaceEnabled),
+          let fence = loadGeofences().first(where: { $0.id == region.identifier }) else {
+      return
+    }
+    sendNativeReport(payload: [
+      "sensor": "place",
+      "value": fence.value,
+      "label": fence.label,
+      "source": "ios_geofence",
+    ])
+    maybeReportTimezoneOnWake()
+  }
+
+  func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
+    guard defaults.bool(forKey: kPlaceEnabled),
+          loadGeofences().contains(where: { $0.id == region.identifier }) else {
+      return
+    }
+    sendNativeReport(payload: [
+      "sensor": "place",
+      "value": "out",
+      "label": "外出",
+      "source": "ios_geofence",
+    ])
+    maybeReportTimezoneOnWake()
+  }
+
+  private func maybeReportTimezoneOnWake() {
+    guard defaults.bool(forKey: kAmbientEnabled) else { return }
+    let tz = TimeZone.current.identifier
+    if defaults.string(forKey: kLastTimezone) == tz { return }
+    sendNativeReport(payload: [
+      "sensor": "timezone",
+      "value": tz,
+      "source": "ios_geofence",
+    ]) { [weak self] ok, _ in
+      guard ok, let self else { return }
+      self.defaults.set(tz, forKey: self.kLastTimezone)
+    }
+  }
+
+  func sendNativeReport(
+    payload: [String: Any],
+    useBackgroundTask: Bool = true,
+    completion: ((Bool, String?) -> Void)? = nil
+  ) {
+    guard let conn = currentConnection() else {
+      completion?(false, "请先打开 Psyber 完成设备配对")
+      return
+    }
+    let cleanBase = conn.baseUrl.hasSuffix("/") ? String(conn.baseUrl.dropLast()) : conn.baseUrl
+    guard let url = URL(string: "\(cleanBase)/api/v1/perception/report"),
+          let body = try? JSONSerialization.data(withJSONObject: payload) else {
+      completion?(false, "服务端地址无效")
+      return
+    }
+
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = 8
+    req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = body
+
+    let startRequest: (@escaping () -> Void) -> Void = { onFinish in
+      URLSession.shared.dataTask(with: req) { data, response, error in
+        defer { onFinish() }
+        if let error {
+          completion?(false, error.localizedDescription)
+          return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (200..<300).contains(code) {
+          completion?(true, nil)
+          return
+        }
+        // 优先透出服务端返回的人话错误原因（如“手机专注态感知未开启”），而非只报状态码
+        if let data,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errObj = obj["error"] as? [String: Any],
+           let msg = errObj["message"] as? String,
+           !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          completion?(false, msg)
+          return
+        }
+        completion?(false, "服务端返回状态码 \(code)")
+      }.resume()
+    }
+
+    guard useBackgroundTask else {
+      startRequest {}
+      return
+    }
+
+    // UIApplication.beginBackgroundTask / endBackgroundTask 统一在主线程单次收口，避免跨线程数据竞争
+    let taskLock = NSLock()
+    var bgTask: UIBackgroundTaskIdentifier = .invalid
+    let endBgTaskOnce: () -> Void = {
+      taskLock.lock()
+      let id = bgTask
+      bgTask = .invalid
+      taskLock.unlock()
+      guard id != .invalid else { return }
+      DispatchQueue.main.async {
+        UIApplication.shared.endBackgroundTask(id)
+      }
+    }
+
+    let beginAndRun = {
+      let id = UIApplication.shared.beginBackgroundTask(withName: "psyber.perception.report") {
+        endBgTaskOnce()
+      }
+      taskLock.lock()
+      bgTask = id
+      taskLock.unlock()
+      startRequest(endBgTaskOnce)
+    }
+
+    if Thread.isMainThread {
+      beginAndRun()
+    } else {
+      DispatchQueue.main.async(execute: beginAndRun)
+    }
+  }
+}
+
+#if canImport(AppIntents)
+@available(iOS 16.0, *)
+enum PsyberQuickStatusEnum: String, AppEnum {
+  case focusWork
+  case focusDriving
+  case focusSleep
+  case focusPersonal
+  case focusDnd
+  case focusOff
+  case wokeUp
+  case bedtimeReady
+  case lowBattery
+  case placeHome
+  case placeWork
+  case placeOut
+
+  static var typeDisplayRepresentation: TypeDisplayRepresentation {
+    TypeDisplayRepresentation(name: "Psyber 状态")
+  }
+
+  static var caseDisplayRepresentations: [PsyberQuickStatusEnum: DisplayRepresentation] {
+    [
+      .focusWork: DisplayRepresentation(title: "开启工作专注"),
+      .focusDriving: DisplayRepresentation(title: "开启驾驶专注"),
+      .focusSleep: DisplayRepresentation(title: "开启睡眠专注"),
+      .focusPersonal: DisplayRepresentation(title: "开启个人专注"),
+      .focusDnd: DisplayRepresentation(title: "开启勿扰"),
+      .focusOff: DisplayRepresentation(title: "结束专注模式"),
+      .wokeUp: DisplayRepresentation(title: "刚起床（闹钟停）"),
+      .bedtimeReady: DisplayRepresentation(title: "准备休息（睡前插电）"),
+      .lowBattery: DisplayRepresentation(title: "手机电量偏低"),
+      .placeHome: DisplayRepresentation(title: "到家了"),
+      .placeWork: DisplayRepresentation(title: "到公司了"),
+      .placeOut: DisplayRepresentation(title: "外出了"),
+    ]
+  }
+
+  func toReportPayload(customLabel: String?) -> [String: Any] {
+    let trimmed = customLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let optLabel = (trimmed?.isEmpty == false) ? trimmed : nil
+    switch self {
+    case .focusWork:
+      return ["sensor": "phone", "value": "work", "source": "app_intent"]
+    case .focusDriving:
+      return ["sensor": "phone", "value": "driving", "source": "app_intent"]
+    case .focusSleep:
+      return ["sensor": "phone", "value": "sleep", "source": "app_intent"]
+    case .focusPersonal:
+      return ["sensor": "phone", "value": "personal", "source": "app_intent"]
+    case .focusDnd:
+      return ["sensor": "phone", "value": "dnd", "source": "app_intent"]
+    case .focusOff:
+      return ["sensor": "phone", "value": "off", "source": "app_intent"]
+    case .wokeUp:
+      return ["sensor": "routine", "value": "woke_up", "source": "app_intent"]
+    case .bedtimeReady:
+      return ["sensor": "routine", "value": "bedtime_ready", "source": "app_intent"]
+    case .lowBattery:
+      return ["sensor": "routine", "value": "low_battery", "source": "app_intent"]
+    case .placeHome:
+      var d: [String: Any] = ["sensor": "place", "value": "home", "source": "app_intent"]
+      if let optLabel { d["label"] = optLabel }
+      return d
+    case .placeWork:
+      var d: [String: Any] = ["sensor": "place", "value": "work", "source": "app_intent"]
+      if let optLabel { d["label"] = optLabel }
+      return d
+    case .placeOut:
+      var d: [String: Any] = ["sensor": "place", "value": "out", "source": "app_intent"]
+      if let optLabel { d["label"] = optLabel }
+      return d
+    }
+  }
+}
+
+/// iOS 16+ 原生快捷指令动作：直接复用已配对凭据静默上报状态，无需手写 URL、Header 或 JSON。
+@available(iOS 16.0, *)
+struct ReportPsyberStatusIntent: AppIntent {
+  static var title: LocalizedStringResource = "向 Psyber 汇报状态"
+  static var description = IntentDescription("复用 Psyber 已配对连接，静默上报专注模式、起床/睡前节律或语义地点。")
+  static var openAppWhenRun: Bool = false
+
+  @Parameter(title: "状态")
+  var status: PsyberQuickStatusEnum
+
+  @Parameter(title: "自定义地点标签（可选）")
+  var customLabel: String?
+
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    let payload = status.toReportPayload(customLabel: customLabel)
+    let outcome: (Bool, String?) = await withCheckedContinuation { continuation in
+      PsyberIosPerceptionManager.shared.sendNativeReport(
+        payload: payload,
+        useBackgroundTask: false
+      ) { ok, err in
+        continuation.resume(returning: (ok, err))
+      }
+    }
+    if outcome.0 {
+      return .result(dialog: "已向 Psyber 汇报状态")
+    }
+    return .result(dialog: "汇报未成功：\(outcome.1 ?? "请检查网络连接与感知开关")")
+  }
+}
+
+@available(iOS 16.0, *)
+struct PsyberShortcutsProvider: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: ReportPsyberStatusIntent(),
+      phrases: [
+        "向 \(.applicationName) 汇报状态",
+        "告诉 \(.applicationName) 我现在的状态",
+      ],
+      shortTitle: "汇报状态",
+      systemImageName: "sparkles"
+    )
+  }
+}
+#endif

@@ -10,6 +10,7 @@ import 'package:psyber_app/core/media/voice_bridge.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/network/api_client.dart';
 import 'package:psyber_app/core/network/lan_discovery.dart';
+import 'package:psyber_app/core/perception/perception_reporter.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
@@ -120,6 +121,7 @@ class FakePsyberApiClient implements PsyberApiClient {
   final List<Map<String, Object?>> resolvedApprovals = <Map<String, Object?>>[];
   PerceptionLedgerView perceptionLedger = const PerceptionLedgerView();
   final List<String> clearedPerceptionScopes = <String>[];
+  final List<Map<String, dynamic>> reportedPerceptions = <Map<String, dynamic>>[];
   List<McpPresetView> mcpPresets = const [
     McpPresetView(
       id: 'fetch',
@@ -287,9 +289,25 @@ class FakePsyberApiClient implements PsyberApiClient {
       final weather = rawPerception['weather'] is Map
           ? Map<String, dynamic>.from(rawPerception['weather'] as Map)
           : const <String, dynamic>{};
+      final music = rawPerception['music'] is Map
+          ? Map<String, dynamic>.from(rawPerception['music'] as Map)
+          : const <String, dynamic>{};
+      final routine = rawPerception['routine'] is Map
+          ? Map<String, dynamic>.from(rawPerception['routine'] as Map)
+          : const <String, dynamic>{};
+      final ambient = rawPerception['ambient'] is Map
+          ? Map<String, dynamic>.from(rawPerception['ambient'] as Map)
+          : const <String, dynamic>{};
+      final presence = rawPerception['presence'] is Map
+          ? Map<String, dynamic>.from(rawPerception['presence'] as Map)
+          : const <String, dynamic>{};
+      final calendarBusy = rawPerception['calendarBusy'] is Map
+          ? Map<String, dynamic>.from(rawPerception['calendarBusy'] as Map)
+          : const <String, dynamic>{};
       final nextPerception = PerceptionSettings(
         enabled: rawPerception['enabled'] as bool? ?? cur.enabled,
         deskEnabled: desk['enabled'] as bool? ?? cur.deskEnabled,
+        deskLocalFallback: desk['localFallback'] as bool? ?? cur.deskLocalFallback,
         deskPollIntervalSec:
             (desk['pollIntervalSec'] as num?)?.toInt() ?? cur.deskPollIntervalSec,
         deskIdleThresholdMin:
@@ -311,6 +329,17 @@ class FakePsyberApiClient implements PsyberApiClient {
         weatherTempSwingThresholdC:
             (weather['tempSwingThresholdC'] as num?)?.toInt() ??
                 cur.weatherTempSwingThresholdC,
+        musicEnabled: music['enabled'] as bool? ?? cur.musicEnabled,
+        musicIncludeTrackInfo:
+            music['includeTrackInfo'] as bool? ?? cur.musicIncludeTrackInfo,
+        routineEnabled: routine['enabled'] as bool? ?? cur.routineEnabled,
+        ambientEnabled: ambient['enabled'] as bool? ?? cur.ambientEnabled,
+        ambientRegion: (ambient['region'] as String?) ?? cur.ambientRegion,
+        ambientAutoSyncTimezone:
+            ambient['autoSyncTimezone'] as bool? ?? cur.ambientAutoSyncTimezone,
+        presenceEnabled: presence['enabled'] as bool? ?? cur.presenceEnabled,
+        calendarBusyEnabled:
+            calendarBusy['enabled'] as bool? ?? cur.calendarBusyEnabled,
         logEnabled: rawPerception['logEnabled'] as bool? ?? cur.logEnabled,
       );
       settings = SettingsSnapshot(
@@ -1079,6 +1108,14 @@ class FakePsyberApiClient implements PsyberApiClient {
     int limit = 50,
   }) async =>
       perceptionLedger;
+
+  @override
+  Future<void> reportPerception(
+    ConnectionProfile profile,
+    Map<String, dynamic> payload,
+  ) async {
+    reportedPerceptions.add(Map<String, dynamic>.from(payload));
+  }
 
   @override
   Future<int> clearPerceptionLedger(
@@ -3435,10 +3472,26 @@ void main() {
       final p2 = api.settingsPatches.last['perception'] as Map<String, dynamic>;
       expect((p2['desk'] as Map<String, dynamic>)['enabled'], isTrue);
 
-      await tester.ensureVisible(find.byKey(const Key('perception_weather_switch')));
+      final perceptionScrollable = find
+          .descendant(
+            of: find.byKey(const Key('perception_settings_section')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_weather_switch')),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('perception_weather_switch')));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const Key('perception_weather_city_field')));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_weather_save_btn')),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('perception_weather_city_field')), '杭州');
       await tester.tap(find.byKey(const Key('perception_weather_save_btn')));
       await tester.pumpAndSettle();
@@ -3447,13 +3500,16 @@ void main() {
       expect((p3['weather'] as Map<String, dynamic>)['city'], '杭州');
 
       // 3. 验证透明感知账本展示当前快照、触发器数量、近期记录，并验证按域抹除
-      await tester.ensureVisible(find.byKey(const Key('perception_ledger_card')));
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('perception_clear_mobile')),
+        300,
+        scrollable: perceptionScrollable,
+      );
       await tester.pumpAndSettle();
       expect(find.textContaining('位置：家'), findsOneWidget);
       expect(find.textContaining('到达：家'), findsOneWidget);
       expect(find.textContaining('已设条件触发器 1 条'), findsOneWidget);
 
-      await tester.ensureVisible(find.byKey(const Key('perception_clear_mobile')));
       await tester.tap(find.byKey(const Key('perception_clear_mobile')));
       await tester.pumpAndSettle();
       expect(api.clearedPerceptionScopes, ['mobile']);
@@ -4202,6 +4258,387 @@ void main() {
       expect(find.text('换了一个新头像'), findsOneWidget);
     },
   );
+
+  test(
+    'Spec 08 Slice 2：ClientPerceptionReporter 本地脱敏、inCall、音乐暂停 2 分钟防抖、时区与前后台在场感',
+    () async {
+      final api = FakePsyberApiClient();
+      const profile = ConnectionProfile(
+        baseUrl: 'https://remote.example.com',
+        token: 'tok-s08',
+        instanceId: 'inst-s08',
+        deviceId: 'dev-mac-1',
+        deviceName: 'MacBook Pro',
+      );
+      var settings = const PerceptionSettings(
+        enabled: true,
+        deskEnabled: true,
+        musicEnabled: true,
+        musicIncludeTrackInfo: true,
+        ambientEnabled: true,
+        presenceEnabled: true,
+      );
+      var sendAppName = false;
+      var now = DateTime.utc(2026, 12, 1, 10, 0, 0);
+      final bridge = _FakePerceptionBridge(
+        nextSample: const NativeDesktopPerceptionSample(
+          idleSec: 2,
+          locked: false,
+          appName: 'Cursor',
+          inCall: true,
+          music: NativeMusicSample(
+            state: 'playing',
+            title: '夜曲',
+            artist: '测试歌手',
+            source: 'apple_music',
+            updatedAtMs: 1000,
+          ),
+          timezone: 'Asia/Tokyo',
+        ),
+      );
+
+      final reporter = ClientPerceptionReporter(
+        api: api,
+        bridge: bridge,
+        getProfile: () => profile,
+        getSettings: () => settings,
+        getSendAppName: () => sendAppName,
+        getClientId: () async => 'cid_mac_01',
+        now: () => now,
+      );
+      addTearDown(reporter.dispose);
+
+      // 1) 默认本地脱敏：只发 category='coding'，不发 appName；同时上报 music 与 timezone
+      await reporter.pollOnce();
+      final desk1 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'desk');
+      expect(desk1['category'], 'coding');
+      expect(desk1.containsKey('appName'), isFalse);
+      expect(desk1['inCall'], isTrue);
+      expect(desk1['devicePlatform'], 'macos');
+
+      final music1 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'music');
+      expect(music1['value'], 'playing');
+      expect(music1['title'], '夜曲');
+      expect(music1['artist'], '测试歌手');
+
+      final tz1 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'timezone');
+      expect(tz1['value'], 'Asia/Tokyo');
+
+      // 2) 音乐暂停 1 分钟不刷 stopped；满 2 分钟才报 stopped；相同 timezone 不重复上报
+      api.reportedPerceptions.clear();
+      bridge.nextSample = const NativeDesktopPerceptionSample(
+        idleSec: 5,
+        locked: false,
+        appName: 'Obsidian',
+        inCall: false,
+        music: NativeMusicSample(state: 'paused', source: 'apple_music', updatedAtMs: 2000),
+        timezone: 'Asia/Tokyo',
+      );
+      now = now.add(const Duration(minutes: 1));
+      await reporter.pollOnce();
+      expect(api.reportedPerceptions.where((e) => e['sensor'] == 'music'), isEmpty);
+      expect(api.reportedPerceptions.where((e) => e['sensor'] == 'timezone'), isEmpty);
+
+      // 再推进 2 分钟：满防抖窗后报 stopped
+      api.reportedPerceptions.clear();
+      now = now.add(const Duration(minutes: 2));
+      await reporter.pollOnce();
+      final musicStop = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'music');
+      expect(musicStop['value'], 'stopped');
+
+      // 3) 关闭 musicIncludeTrackInfo + 开启 sendAppName，验证本地剥离歌名且桌面带 appName
+      api.reportedPerceptions.clear();
+      sendAppName = true;
+      settings = const PerceptionSettings(
+        enabled: true,
+        deskEnabled: true,
+        musicEnabled: true,
+        musicIncludeTrackInfo: false,
+        ambientEnabled: true,
+        presenceEnabled: true,
+      );
+      bridge.nextSample = const NativeDesktopPerceptionSample(
+        idleSec: 0,
+        locked: false,
+        appName: 'Obsidian',
+        music: NativeMusicSample(
+          state: 'playing',
+          title: '私密歌单',
+          artist: '歌手',
+          source: 'spotify',
+          updatedAtMs: 3000,
+        ),
+      );
+      await reporter.pollOnce();
+      final desk2 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'desk');
+      expect(desk2['appName'], 'Obsidian');
+      expect(desk2['category'], 'writing');
+      final music2 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'music');
+      expect(music2['value'], 'playing');
+      expect(music2.containsKey('title'), isFalse);
+
+      // 4) 前后台切换同步 presence（同态去重）
+      api.reportedPerceptions.clear();
+      await reporter.onForegroundChanged(false);
+      await reporter.onForegroundChanged(false);
+      await reporter.onForegroundChanged(true);
+      final presences = api.reportedPerceptions.where((e) => e['sensor'] == 'presence').toList();
+      expect(presences.map((e) => e['value']).toList(), ['background', 'active']);
+
+      // 5) 持续播放超过 60m 保活续报（防止服务端 2h 过期）；stop() 清空去重缓存后可重新上报
+      api.reportedPerceptions.clear();
+      now = now.add(const Duration(minutes: 61));
+      await reporter.pollOnce();
+      expect(
+        api.reportedPerceptions.where((e) => e['sensor'] == 'music' && e['value'] == 'playing').length,
+        1,
+      );
+
+      api.reportedPerceptions.clear();
+      reporter.stop();
+      reporter.syncConfiguration();
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        api.reportedPerceptions.any((e) => e['sensor'] == 'presence' && e['value'] == 'active'),
+        isTrue,
+      );
+
+      // 6) 单域上报异常隔离：desk 失败不阻断同轮 music 与 timezone 上报
+      final partialFailApi = _DeskFailPerceptionApiClient();
+      final partialBridge = _FakePerceptionBridge(
+        nextSample: const NativeDesktopPerceptionSample(
+          idleSec: 0,
+          locked: false,
+          appName: 'Xcode',
+          timezone: 'Asia/Tokyo',
+          music: NativeMusicSample(
+            state: 'playing',
+            title: '夜曲',
+            artist: '周杰伦',
+            source: 'apple_music',
+            updatedAtMs: 5000,
+          ),
+        ),
+      );
+      final partialReporter = ClientPerceptionReporter(
+        api: partialFailApi,
+        bridge: partialBridge,
+        getProfile: () => profile,
+        getSettings: () => const PerceptionSettings(
+          enabled: true,
+          deskEnabled: true,
+          musicEnabled: true,
+          ambientEnabled: true,
+        ),
+        getSendAppName: () => false,
+        getClientId: () async => 'cid_test_02',
+      );
+      await partialReporter.pollOnce();
+      expect(
+        partialFailApi.reportedPerceptions.any((e) => e['sensor'] == 'music' && e['value'] == 'playing'),
+        isTrue,
+      );
+      expect(
+        partialFailApi.reportedPerceptions.any((e) => e['sensor'] == 'timezone' && e['value'] == 'Asia/Tokyo'),
+        isTrue,
+      );
+      partialReporter.dispose();
+    },
+  );
+
+  testWidgets(
+    'Spec 08 Slice 3：iOS 本地语义地理围栏 UI 标记/删除、凭据同步与登出清空',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(430, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient()
+        ..settings = const SettingsSnapshot(
+          timezone: 'Asia/Shanghai',
+          perception: PerceptionSettings(
+            enabled: true,
+            placeEnabled: true,
+            ambientEnabled: true,
+          ),
+        );
+      final bridge = _FakePerceptionBridge(
+        iosGeofenceSupported: true,
+        desktopSamplingSupported: false,
+        platform: 'ios',
+        nextSample: const NativeDesktopPerceptionSample(
+          idleSec: 0,
+          locked: false,
+          timezone: 'Asia/Singapore',
+        ),
+      );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'https://remote.example.com',
+          token: 'tok-ios-1',
+          instanceId: 'inst-test-001',
+          deviceId: 'dev-ios-1',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(
+        api: api,
+        storage: storage,
+        perceptionBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1) 加载设置后，自动将已配对凭据和开关同步给 iOS 原生（含 AppIntent 与地理围栏）
+      expect(bridge.syncedIosConfigs, isNotEmpty);
+      expect(bridge.syncedIosConfigs.last['baseUrl'], 'https://remote.example.com');
+      expect(bridge.syncedIosConfigs.last['token'], 'tok-ios-1');
+      expect(bridge.syncedIosConfigs.last['placeEnabled'], isTrue);
+      expect(
+        api.reportedPerceptions.any((e) => e['sensor'] == 'timezone' && e['value'] == 'Asia/Singapore'),
+        isTrue,
+      );
+
+      // 2) 打开设置页 -> 余光感知，在手机本地地理围栏卡中点「把此处设为「家」」并验证删除
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('余光感知'));
+      await tester.tap(find.text('余光感知'));
+      await tester.pumpAndSettle();
+
+      final perceptionScrollable = find
+          .descendant(
+            of: find.byKey(const Key('perception_settings_section')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('ios_geofence_mark_home')),
+        120,
+        scrollable: perceptionScrollable,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('ios_geofence_mark_home')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('ios_geofence_chip_home')), findsOneWidget);
+      expect(find.textContaining('在家 · 半径 150m'), findsOneWidget);
+
+      // 删除该地理围栏
+      final deleteIcon = find.descendant(
+        of: find.byKey(const Key('ios_geofence_chip_home')),
+        matching: find.byType(Icon),
+      );
+      await tester.tap(deleteIcon);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('ios_geofence_chip_home')), findsNothing);
+
+      // 3) 登出时必须清空 iOS 原生 Keychain 凭据
+      await controller.disconnect(notifyServer: false);
+      await tester.pumpAndSettle();
+      expect(bridge.syncedIosConfigs.last['baseUrl'], isNull);
+      expect(bridge.syncedIosConfigs.last['token'], isNull);
+      expect(bridge.syncedIosConfigs.last['placeEnabled'], isFalse);
+    },
+  );
+}
+
+class _FakePerceptionBridge implements PerceptionPlatformBridge {
+  _FakePerceptionBridge({
+    this.nextSample,
+    this.desktopSamplingSupported = true,
+    this.iosGeofenceSupported = false,
+    this.platform = 'macos',
+  });
+
+  NativeDesktopPerceptionSample? nextSample;
+  final bool desktopSamplingSupported;
+  final bool iosGeofenceSupported;
+  final String platform;
+  final List<Map<String, Object?>> syncedIosConfigs = <Map<String, Object?>>[];
+  final List<IosGeofenceItem> _geofences = <IosGeofenceItem>[];
+  String authorization = 'whenInUse';
+
+  @override
+  bool get supportsDesktopSampling => desktopSamplingSupported;
+
+  @override
+  bool get supportsIosGeofence => iosGeofenceSupported;
+
+  @override
+  String get platformLabel => platform;
+
+  @override
+  Future<NativeDesktopPerceptionSample?> sampleDesktop() async => nextSample;
+
+  @override
+  Future<String?> getTimeZone() async => nextSample?.timezone;
+
+  @override
+  Future<void> syncIosNativeConfig({
+    required String? baseUrl,
+    required String? token,
+    required bool placeEnabled,
+    required bool ambientEnabled,
+  }) async {
+    syncedIosConfigs.add(<String, Object?>{
+      'baseUrl': baseUrl,
+      'token': token,
+      'placeEnabled': placeEnabled,
+      'ambientEnabled': ambientEnabled,
+    });
+  }
+
+  @override
+  Future<IosGeofenceState?> getIosGeofenceState() async => IosGeofenceState(
+        authorization: authorization,
+        monitoringSupported: true,
+        geofences: List<IosGeofenceItem>.from(_geofences),
+      );
+
+  @override
+  Future<IosGeofenceActionResult> markCurrentPlaceAsGeofence({
+    required String value,
+    required String label,
+    int radiusMeters = 150,
+  }) async {
+    final id = 'psyber.place.${value.toLowerCase()}';
+    _geofences.removeWhere((f) => f.id == id);
+    _geofences.add(
+      IosGeofenceItem(
+        id: id,
+        value: value.toLowerCase(),
+        label: label,
+        radiusMeters: radiusMeters,
+      ),
+    );
+    return IosGeofenceActionResult(
+      ok: true,
+      state: await getIosGeofenceState(),
+    );
+  }
+
+  @override
+  Future<IosGeofenceState?> removeIosGeofence(String id) async {
+    _geofences.removeWhere((f) => f.id == id);
+    return getIosGeofenceState();
+  }
+
+  @override
+  Future<IosGeofenceState?> clearIosGeofences() async {
+    _geofences.clear();
+    return getIosGeofenceState();
+  }
 }
 
 class _FakeVoiceBridge implements VoiceBridge {
@@ -4329,5 +4766,22 @@ class _PaginatedFakeApiClient extends FakePsyberApiClient {
       nextBefore: 'ev_2',
       latestEventSeq: latestItems.last.seq,
     );
+  }
+}
+
+class _DeskFailPerceptionApiClient extends FakePsyberApiClient {
+  @override
+  Future<void> reportPerception(
+    ConnectionProfile profile,
+    Map<String, dynamic> payload,
+  ) async {
+    if (payload['sensor'] == 'desk') {
+      throw const ApiException(
+        statusCode: 500,
+        code: 'TEMP_ERROR',
+        message: 'simulated desk failure',
+      );
+    }
+    return super.reportPerception(profile, payload);
   }
 }

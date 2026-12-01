@@ -54,6 +54,10 @@
 	<string>Psyber 需要使用麦克风录制语音消息。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Psyber 需要使用语音识别将您说的话转为文字，方便直接发送和记住对话内容。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Psyber 仅在您手动标记“家”或“公司”地理围栏时在本地记录一次位置，经纬度绝不会上传至服务端。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>开启后，即使关闭 App，系统进出您设定的“家/公司”地理围栏时也会在本地转换为纯语义标签（如 home/out）汇报给 Psyber，绝不上传 GPS 坐标。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

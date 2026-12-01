@@ -1839,6 +1839,7 @@ class PerceptionSettings {
   const PerceptionSettings({
     this.enabled = false,
     this.deskEnabled = false,
+    this.deskLocalFallback = true,
     this.deskPollIntervalSec = 60,
     this.deskIdleThresholdMin = 5,
     this.deskStreakGraceMin = 10,
@@ -1850,11 +1851,20 @@ class PerceptionSettings {
     this.weatherLongitude,
     this.weatherPollIntervalMin = 45,
     this.weatherTempSwingThresholdC = 6,
+    this.musicEnabled = false,
+    this.musicIncludeTrackInfo = true,
+    this.routineEnabled = false,
+    this.ambientEnabled = false,
+    this.ambientRegion = 'CN',
+    this.ambientAutoSyncTimezone = false,
+    this.presenceEnabled = false,
+    this.calendarBusyEnabled = false,
     this.logEnabled = true,
   });
 
   final bool enabled;
   final bool deskEnabled;
+  final bool deskLocalFallback;
   final int deskPollIntervalSec;
   final int deskIdleThresholdMin;
   final int deskStreakGraceMin;
@@ -1866,6 +1876,14 @@ class PerceptionSettings {
   final double? weatherLongitude;
   final int weatherPollIntervalMin;
   final int weatherTempSwingThresholdC;
+  final bool musicEnabled;
+  final bool musicIncludeTrackInfo;
+  final bool routineEnabled;
+  final bool ambientEnabled;
+  final String ambientRegion;
+  final bool ambientAutoSyncTimezone;
+  final bool presenceEnabled;
+  final bool calendarBusyEnabled;
   final bool logEnabled;
 
   int get activeSourceCount {
@@ -1875,6 +1893,11 @@ class PerceptionSettings {
     if (placeEnabled) count += 1;
     if (phoneEnabled) count += 1;
     if (weatherEnabled) count += 1;
+    if (musicEnabled) count += 1;
+    if (routineEnabled) count += 1;
+    if (ambientEnabled) count += 1;
+    if (presenceEnabled) count += 1;
+    if (calendarBusyEnabled) count += 1;
     return count;
   }
 
@@ -1891,9 +1914,26 @@ class PerceptionSettings {
     final weather = json['weather'] is Map
         ? Map<String, dynamic>.from(json['weather'] as Map)
         : const <String, dynamic>{};
+    final music = json['music'] is Map
+        ? Map<String, dynamic>.from(json['music'] as Map)
+        : const <String, dynamic>{};
+    final routine = json['routine'] is Map
+        ? Map<String, dynamic>.from(json['routine'] as Map)
+        : const <String, dynamic>{};
+    final ambient = json['ambient'] is Map
+        ? Map<String, dynamic>.from(json['ambient'] as Map)
+        : const <String, dynamic>{};
+    final presence = json['presence'] is Map
+        ? Map<String, dynamic>.from(json['presence'] as Map)
+        : const <String, dynamic>{};
+    final calendarBusy = json['calendarBusy'] is Map
+        ? Map<String, dynamic>.from(json['calendarBusy'] as Map)
+        : const <String, dynamic>{};
+    final rawRegion = (ambient['region'] as String? ?? 'CN').trim().toUpperCase();
     return PerceptionSettings(
       enabled: json['enabled'] == true,
       deskEnabled: desk['enabled'] == true,
+      deskLocalFallback: desk['localFallback'] != false,
       deskPollIntervalSec: (desk['pollIntervalSec'] as num?)?.toInt() ?? 60,
       deskIdleThresholdMin: (desk['idleThresholdMin'] as num?)?.toInt() ?? 5,
       deskStreakGraceMin: (desk['streakGraceMin'] as num?)?.toInt() ?? 10,
@@ -1905,6 +1945,14 @@ class PerceptionSettings {
       weatherLongitude: (weather['longitude'] as num?)?.toDouble(),
       weatherPollIntervalMin: (weather['pollIntervalMin'] as num?)?.toInt() ?? 45,
       weatherTempSwingThresholdC: (weather['tempSwingThresholdC'] as num?)?.toInt() ?? 6,
+      musicEnabled: music['enabled'] == true,
+      musicIncludeTrackInfo: music['includeTrackInfo'] != false,
+      routineEnabled: routine['enabled'] == true,
+      ambientEnabled: ambient['enabled'] == true,
+      ambientRegion: rawRegion == 'NONE' ? 'NONE' : 'CN',
+      ambientAutoSyncTimezone: ambient['autoSyncTimezone'] == true,
+      presenceEnabled: presence['enabled'] == true,
+      calendarBusyEnabled: calendarBusy['enabled'] == true,
       logEnabled: json['logEnabled'] != false,
     );
   }

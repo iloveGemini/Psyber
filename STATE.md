@@ -1,14 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（Spec 08 客户端感知下沉与双轨听歌建档 + Slice 1 服务端汇聚中心落地）。
+> 最后更新：2026-12-01（Spec 08 Slice 1–3 落地：服务端汇聚、macOS 桌面采样、iOS 语义地理围栏与原生 `AppIntent`）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、Spec 08 服务端感知汇聚升级、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、Spec 08 Slice 1–3 客户端感知下沉（服务端/macOS/iOS）落地、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
-- **客户端感知下沉与双轨听歌规程（Spec 08）建档 + Slice 1 服务端汇聚升级（`docs/` + `server/`，2026-12-01）**：
-  - **契约与规划**：新增 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md)（确立服务端只做汇聚大脑、贴身采集下沉至客户端并就地脱敏、iOS 内置地理围栏/时区/忙闲 + 原生 `AppIntent` 快捷指令动作、以及「桌面外部音乐余光 × 全端可插拔音源迷你唱片胶囊」双轨方案），同步登记 `docs/ROADMAP.md`、`docs/API.md` 与 Spec 03 §6.2。
+- **客户端感知下沉与双轨听歌规程（Spec 08）建档 + Slice 1–3 落地（`docs/` + `server/` + `app/`，2026-12-01）**：
+  - **契约与规划**：新增 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 并同步 `docs/ROADMAP.md`、`docs/API.md`、Spec 03 §6.2 与用户指南 [docs/howto/perception-shortcuts.md](docs/howto/perception-shortcuts.md)。
   - **服务端汇聚升级（Slice 1）**：`core/config.ts` 与 `api/admin_routes.ts` 扩展 `perception` 配置（`desk.localFallback`、默认全关的 `music`/`routine`/`ambient`/`presence`/`calendarBusy`）与分域账本擦除；新增 `perception/ambient.ts`（IANA 时区校验 + 中国法定节假日/调休表）；`perception/weather.ts` 顺手接入 Open-Meteo 日出日落与 US AQI 恶化 `aqi_bad` 边沿；`perception/hub.ts` 实现客户端 `desk` 优先同机防重仲裁、`inCall` 通话态、新域上报与 `calendar_busy` 明细硬拦截（`400 CALENDAR_DETAIL_NOT_ALLOWED`）、`tickCalendarBusy` 区间边沿与 `<perception>` 单行防抖渲染；`mood/schedule.ts`、`extensions/schedule.ts` 与 `index.ts` 同步扩展触发器事件与可选 `autoSyncTimezone` 同步；新增 `tests/perception_triggers.test.ts` 第 5 组端到端回归用例。
+  - **macOS 桌面采样 & iOS 内置地理围栏 + `AppIntent`（Slice 2 & 3）**：`app/macos/Runner/MainFlutterWindow.swift` 新增沙盒安全、零权限弹窗的 `psyber/perception` 通道（CoreGraphics 空闲/锁屏、AppKit 前台应用、CoreAudio/CoreMediaIO 通话占用、DistributedNotification 音乐两态与时区）；`app/ios/Runner/AppDelegate.swift` 与 `Info.plist` 新增 `PsyberIosPerceptionManager`（Keychain 安全凭据、后台 `CoreLocation` 语义地理围栏、坐标永不离机）与 iOS 16+ 原生 `ReportPsyberStatusIntent`（`AppIntent` 快捷指令下拉汇报动作）；`app/lib/core/perception/perception_reporter.dart`、`app_controller.dart` 与 `settings_panel.dart` 实现客户端就地脱敏、音乐暂停 2m 防抖、时区/在场感同步、iOS 一键标记“家/公司/自定义地点”围栏卡与全套新域账本 UI；补充 `psyber_app_test.dart` Slice 2 & 3 回归用例。
 - **Google Vertex AI（Express Key + 可选 GCP ADC）与「添加模型服务商」轻两步弹窗（`docs/` + `server/` + `app/`，2026-12-01）**：
   - **后端**：`core/config.ts`、`llm/client.ts`、`llm/router.ts` 与 `api/admin_routes.ts` 新增 `kind: "google-vertex"` 及可选 `vertexProject`/`vertexLocation`（有 Express API Key 时走 `@google/genai` 原生 Vertex `v1` Express 模式，无 Key 且配置 Project/Location 时自动透传 `env` 走本机 ADC/SA；支持 `GOOGLE_VERTEX_MODELS` 内置目录发现与 1M 默认窗口）；新增 `tests/llm_router.test.ts` 回归用例。
   - **客户端**：`models.dart` 补齐 `vertexProject`/`vertexLocation`；`settings_panel.dart` 将 `_AddProviderDialog` 重构为「轻两步弹窗」（第一步 3 组对称挑卡：OAuth 2 张 + 官方 API Key 2×2 含 Vertex AI + 自定义兼容 1 通栏；第二步按协议动态精简表单，官方默认自动建议唯一 ID 并折叠高级项/ADC 配置），详情页支持 Vertex Express Key 与可选 GCP ADC 编辑；补充 `psyber_app_test.dart` 回归用例。
@@ -95,11 +96,11 @@
 
 ### 下一步
 - 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。
-- 感知与周期门控后续：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 推进客户端侧切片（Slice 1 服务端已完成 → 下一步 Slice 2 macOS 桌面采样器 → Slice 3 iOS 地理围栏/时区/`AppIntent` → Slice 4 脱敏忙闲 → Slice 5 全端可插拔音源迷你唱片胶囊）；并按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」。
+- 感知与周期门控后续：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 推进剩余切片（Slice 1–3 已完成 → 下一步 Slice 4 本地脱敏日程忙闲 `EventKit` → Slice 5 全端可插拔音源迷你唱片胶囊）；并按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」。
 - 双人活动中心规划（待审阅拍板）：已起草 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.1，共享书影音游架子 + 双向进度防剧透 + 书房/本地放映厅/唱片角/轻游戏桌分期路线），确认 4 项待定项后启动 Phase 1。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
 - **`server/`（2026-12-01）**：`bun run typecheck` 零错误，`bun test` 202 pass / 0 fail（41 文件，3,212 断言）。
-- **`app/`（2026-12-01）**：修改的 3 个 Dart 文件已完成局部核对；因沙盒限制 Flutter SDK 缓存写入与 `~/.pub-cache` 读取，`flutter analyze && flutter test` 需在本机终端复验（基线 39 pass + 新增 1 组回归用例）。
+- **`app/`（2026-12-01）**：macOS 与 iOS `swiftc -parse` 均通过，`flutter analyze` 零告警，`flutter test` **42 pass / 0 fail**。

@@ -9,6 +9,7 @@ import '../models/models.dart';
 import '../network/api_client.dart';
 import '../network/lan_discovery.dart';
 import '../notifications/local_notifier.dart';
+import '../perception/perception_reporter.dart';
 import '../storage/session_storage.dart';
 
 enum ConnectionPhase {
@@ -74,6 +75,7 @@ class AppController {
     required SessionStorage storage,
     LocalNotificationSender? localNotifier,
     LanDiscoveryService? lanDiscovery,
+    PerceptionPlatformBridge? perceptionBridge,
     Future<LocalPairHint?> Function()? localPairHintLoader,
     Duration offlineHintDelay = const Duration(seconds: 5),
     List<Duration> reconnectBackoff = const [
@@ -88,12 +90,23 @@ class AppController {
         _lanDiscovery = lanDiscovery ?? const UdpLanDiscoveryService(),
         _localPairHintLoader = localPairHintLoader ?? readLocalDesktopPairHint,
         _offlineHintDelay = offlineHintDelay,
-        _reconnectBackoff = reconnectBackoff;
+        _reconnectBackoff = reconnectBackoff {
+    perceptionReporter = ClientPerceptionReporter(
+      api: _api,
+      bridge: perceptionBridge ?? MethodChannelPerceptionBridge(),
+      getProfile: () => profileNotifier.value,
+      getSettings: () => settingsNotifier.value?.perception ?? const PerceptionSettings(),
+      getSendAppName: () => clientDeskSendAppNameNotifier.value,
+      getClientId: () => _storage.loadOrCreateClientId(),
+      getIsForeground: () => isAppForegroundNotifier.value,
+    );
+  }
 
   final PsyberApiClient _api;
   final SessionStorage _storage;
   final LocalNotificationSender? _localNotifier;
   final LanDiscoveryService _lanDiscovery;
+  late final ClientPerceptionReporter perceptionReporter;
   final Future<LocalPairHint?> Function() _localPairHintLoader;
   final Duration _offlineHintDelay;
   final List<Duration> _reconnectBackoff;
@@ -172,6 +185,9 @@ class AppController {
   /// 语音条实时转写语言偏好（默认简体中文，可一键切换英文并持久化）。
   final ValueNotifier<String> voiceLocaleNotifier = ValueNotifier<String>('zh-CN');
 
+  /// 客户端本地隐私偏好：桌面采样上报时是否附带具体前台 App 名称（默认 false，仅发 7 粗分类）。
+  final ValueNotifier<bool> clientDeskSendAppNameNotifier = ValueNotifier<bool>(false);
+
   final Map<String, String> _liveTurnMotions = <String, String>{};
   final Map<String, DateTime> _liveMotionStartedAt = <String, DateTime>{};
   final Set<String> _consumedMotionTurnIds = <String>{};
@@ -181,6 +197,13 @@ class AppController {
   void setAppForeground(bool foreground) {
     if (isAppForegroundNotifier.value == foreground) return;
     isAppForegroundNotifier.value = foreground;
+    unawaited(perceptionReporter.onForegroundChanged(foreground));
+  }
+
+  void setClientDeskSendAppName(bool sendAppName) {
+    if (clientDeskSendAppNameNotifier.value == sendAppName) return;
+    clientDeskSendAppNameNotifier.value = sendAppName;
+    unawaited(_storage.saveClientDeskSendAppName(sendAppName));
   }
 
   void setVoiceLocale(String locale) {
@@ -276,8 +299,10 @@ class AppController {
     }
     final themePrefs = await _storage.loadThemePreferences();
     final savedVoiceLocale = await _storage.loadVoiceLocale();
+    final savedSendAppName = await _storage.loadClientDeskSendAppName();
     if (_disposed) return;
     voiceLocaleNotifier.value = savedVoiceLocale;
+    clientDeskSendAppNameNotifier.value = savedSendAppName;
     lightPaletteNotifier.value = themePrefs.lightPalette;
     darkPaletteNotifier.value = themePrefs.darkPalette;
     themeModeNotifier.value = themePrefs.themeMode;
@@ -471,7 +496,11 @@ class AppController {
     try {
       final snap = await _api.getSettings(profile);
       if (!_disposed) {
+        final wasEnabled = settingsNotifier.value?.perception.enabled ?? false;
         settingsNotifier.value = snap;
+        perceptionReporter.syncConfiguration(
+          triggerImmediate: snap.perception.enabled && !wasEnabled,
+        );
         if (snap.identity != null) {
           identityNotifier.value = snap.identity!;
         }
@@ -494,6 +523,9 @@ class AppController {
     final snap = await _api.updateSettings(profile, patch);
     if (_disposed) return snap;
     settingsNotifier.value = snap;
+    perceptionReporter.syncConfiguration(
+      triggerImmediate: patch.containsKey('perception') && snap.perception.enabled,
+    );
     turnErrorNotifier.value = null;
     if (patch.containsKey('llm')) {
       unawaited(refreshSnapshot());
@@ -549,6 +581,7 @@ class AppController {
     _liveMotionStartedAt.clear();
     _consumedMotionTurnIds.clear();
     _cancelSseAndTimers();
+    perceptionReporter.stop(clearIosCredentials: true);
     await _storage.clear();
     if (_disposed) return;
     profileNotifier.value = null;
@@ -2024,5 +2057,7 @@ class AppController {
     pendingApprovalNotifier.dispose();
     isAppForegroundNotifier.dispose();
     voiceLocaleNotifier.dispose();
+    clientDeskSendAppNameNotifier.dispose();
+    perceptionReporter.dispose();
   }
 }
