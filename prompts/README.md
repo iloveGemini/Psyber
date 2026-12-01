@@ -23,7 +23,7 @@
 
 | 提示词文件 | 逻辑槽位 / 轮次 | 载入位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v17）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南、记忆机制与 `[sticker:id]` / `express` / 作息工具） |
+| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v18）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南、记忆机制与 `[sticker:id]` / `express` / `set_mood` / `door` / `customize` / 作息工具） |
 | [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v17，系统第二人称派发、第一人称落笔）：指导 Psyber 调用记忆工具（冷写含 `write_episodes`）完成情景切片、长线/实体与看板对账 |
 | [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v3，系统第二人称派发、第一人称落笔）：仅携带 `<self>` + `gist.md`，完成日/周/月/年四层自然段压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
 | [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆规范底座（v4）：`[[短标题]]`、唯一短标题、按逻辑日落盘、最多 2 层自定义子目录、极薄 Frontmatter（含 `felt`/`source_seq`）与注册表/红线 |

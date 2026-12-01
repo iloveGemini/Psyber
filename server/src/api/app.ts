@@ -248,6 +248,8 @@ export interface AppDeps {
   oauthManager?: OAuthSessionManager;
   /** 可注入 OAuth 协议实现（供离线自动化测试使用） */
   oauthResolver?: OAuthAuthResolver;
+  /** 停机信号：触发时立即中止所有在途对话轮，避免与 db.close() 竞态 */
+  shutdownSignal?: AbortSignal;
 }
 
 /**
@@ -260,6 +262,17 @@ export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
   const requestDeviceIds = new WeakMap<Request, string>();
   const activeAborts = new Map<string, AbortController>();
+  if (deps.shutdownSignal) {
+    deps.shutdownSignal.addEventListener(
+      "abort",
+      () => {
+        for (const ac of activeAborts.values()) {
+          ac.abort();
+        }
+      },
+      { once: true },
+    );
+  }
   const retryOrigins = new Map<
     string,
     { userEventId: string; activityHint?: string; checkpoint?: TurnCheckpoint }
@@ -302,10 +315,12 @@ export function createApp(deps: AppDeps): Hono {
     restoreCandidateIdOnFailure?: string;
     resumeCheckpoint?: TurnCheckpoint;
   }) => {
-    if (!deps.engine) return;
+    if (!deps.engine || deps.shutdownSignal?.aborted) return;
     const ac = new AbortController();
     const activeTurnId = opts.turnId;
     activeAborts.set(activeTurnId, ac);
+    const onShutdown = () => ac.abort();
+    deps.shutdownSignal?.addEventListener("abort", onShutdown, { once: true });
     let persistedInTurn = false;
     const turnHadSecretInput =
       opts.liveUserText !== undefined && opts.liveUserText !== opts.userEvent.content;
@@ -340,6 +355,10 @@ export function createApp(deps: AppDeps): Hono {
             deps.sse?.emit("turn.expression", { turnId: activeTurnId, ...payload }),
           onDoorUpdated: (state, note) =>
             deps.sse?.emit("door.updated", { state, note, updatedAt: deps.clock.now() }),
+          onResidentStatusUpdated: (status) =>
+            deps.sse?.emit("resident_status.updated", { ...status }),
+          onAvatarsUpdated: (avatars) =>
+            deps.sse?.emit("avatars.updated", { ...avatars }),
           onDoorNotePersisted: (ev) =>
             deps.sse?.emit("message.created", { message: toTimelineItem(ev, deps.events) }),
           onDoorNotesRead: (upToId) =>
@@ -477,6 +496,7 @@ export function createApp(deps: AppDeps): Hono {
         }
       })
       .catch((err) => {
+        if (deps.shutdownSignal?.aborted) return;
         console.error("[psyber] Chat turn failed unexpectedly:", err);
         deps.sse?.emit("turn.error", {
           turnId: activeTurnId,
@@ -486,8 +506,9 @@ export function createApp(deps: AppDeps): Hono {
         });
       })
       .finally(() => {
+        deps.shutdownSignal?.removeEventListener("abort", onShutdown);
         activeAborts.delete(activeTurnId);
-        if (!persistedInTurn && opts.restoreCandidateIdOnFailure) {
+        if (!persistedInTurn && opts.restoreCandidateIdOnFailure && !deps.shutdownSignal?.aborted) {
           deps.events.restoreAssistantCandidate(opts.restoreCandidateIdOnFailure);
           deps.engine?.syncContextUsageFromStore();
         }
@@ -587,9 +608,13 @@ export function createApp(deps: AppDeps): Hono {
   app.get("/api/v1/door", (c) => {
     const cfg = deps.getConfig();
     const unreadDoorNotes = deps.events.countUnreadDoorNotes();
+    const moodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+    const moodUpdatedAt = cfg.residentStatus?.updatedAt ?? 0;
     return c.json({
       state: cfg.door.state,
-      note: cfg.door.note,
+      note: moodText,
+      moodText,
+      moodUpdatedAt,
       updatedAt: cfg.door.updatedAt,
       unreadDoorNotes,
     });

@@ -108,6 +108,8 @@ export interface TurnStreamCallbacks {
   onTextDelta?: (delta: string) => void;
   onExpression?: (payload: ExpressionPayload) => void;
   onDoorUpdated?: (state: DoorState, note: string | null) => void;
+  onResidentStatusUpdated?: (status: { moodText: string | null; updatedAt: number }) => void;
+  onAvatarsUpdated?: (avatars: { userUrl?: string; residentUrl?: string }) => void;
   onDoorNotePersisted?: (event: StoredEvent) => void;
   onDoorNotesRead?: (upToId: string) => void;
   onMessageRetracted?: (event: StoredEvent) => void;
@@ -137,7 +139,9 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   read: "翻开看了一篇记忆",
   write: "提笔写下一张记忆",
   edit: "修改了记忆片段",
+  set_mood: "更新了左上角个签",
   door: "调整了门锁状态",
+  customize: "调整了个人形象",
   tool_search: "翻找了工具箱",
   call_tool: "取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
@@ -161,7 +165,9 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   read: "趁你不在，翻看了旧笔记",
   write: "趁你不在，写了一笔新笔记",
   edit: "趁你不在，整理修改了笔记",
+  set_mood: "趁你不在，换了个签",
   door: "调整了门锁状态",
+  customize: "趁你不在，调整了个人形象",
   tool_search: "趁你不在，翻了翻工具箱",
   call_tool: "趁你不在，取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
@@ -221,7 +227,9 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
     if (
       name === "share" ||
       name === "express" ||
+      name === "set_mood" ||
       name === "door" ||
+      name === "customize" ||
       name === "leave_door_note" ||
       name === "retract_message" ||
       name === "tool_search"
@@ -1199,10 +1207,25 @@ export class DirectEngine {
 
     const userStatusParts: string[] = [];
     if (cfg.userStatus?.undisturbed) userStatusParts.push("开着勿扰");
-    if (cfg.userStatus?.moodText) userStatusParts.push(`心绪「${cfg.userStatus.moodText}」`);
+    if (cfg.userStatus?.moodText) {
+      const userWhen =
+        cfg.userStatus.updatedAt > 0
+          ? `（${vagueWhen(cfg.userStatus.updatedAt, nowMs, tz)}更新）`
+          : "";
+      userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
+    }
     if (userStatusParts.length > 0) {
       ctxBlocks.push(
         `<user_status>${userLabel}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
+      );
+    }
+
+    const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+    if (residentMoodText) {
+      const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
+      const resWhen = resUpdatedAt > 0 ? `（${vagueWhen(resUpdatedAt, nowMs, tz)}更新）` : "";
+      ctxBlocks.push(
+        `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
       );
     }
 
@@ -1628,6 +1651,22 @@ export class DirectEngine {
   }): Promise<RunTurnResult> {
     const turnId = opts.turnId ?? ulid(this.deps.clock.now());
 
+    // 停机或上游已取消时直接短路返回，避免在 DB 即将关闭前仍触发查库或拼接提示词
+    if (opts.signal?.aborted) {
+      return {
+        turnId,
+        sessionId: this.activeState.sessionId,
+        message: null,
+        text: "",
+        thinking: "",
+        recallCount: 0,
+        aborted: true,
+        silent: false,
+        rolledOver: false,
+        touchedMemoryPaths: [],
+      };
+    }
+
     // 若携带图片或短视频抽帧，立即与主模型并行起跑轻量 digest 摘要（绝不阻塞当轮首字；附言先脱敏再发往摘要模型）
     if (opts.userEventId && ((opts.attachments && opts.attachments.length > 0) || opts.videoClip)) {
       void this.scheduleAttachmentDigest({
@@ -1767,9 +1806,12 @@ export class DirectEngine {
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
       pendingDoorUpdates: [],
+      pendingSystemNotices: [],
       signal: opts.signal,
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
       onDoorUpdated: (s, n) => opts.callbacks?.onDoorUpdated?.(s, n),
+      onResidentStatusUpdated: (st) => opts.callbacks?.onResidentStatusUpdated?.(st),
+      onAvatarsUpdated: (av) => opts.callbacks?.onAvatarsUpdated?.(av),
       onDoorNotePersisted: (ev) => opts.callbacks?.onDoorNotePersisted?.(ev),
       onMessageRetracted: (ev) => opts.callbacks?.onMessageRetracted?.(ev),
       requestApproval: opts.callbacks?.onRequestApproval,
@@ -2321,7 +2363,7 @@ export class DirectEngine {
               tc.name === "call_tool" && typeof tc.arguments.name === "string"
                 ? tc.arguments.name.trim()
                 : tc.name;
-            if (tc.name === "express" || tc.name === "door" || innerCheck === "share") {
+            if (tc.name === "express" || innerCheck === "door" || innerCheck === "share") {
               flushWakeStart();
             }
             const innerName =
@@ -2414,19 +2456,34 @@ export class DirectEngine {
       }
 
       const flushPendingDoorUpdates = () => {
-        if (!toolCtx.pendingDoorUpdates || toolCtx.pendingDoorUpdates.length === 0) return;
-        for (const upd of toolCtx.pendingDoorUpdates) {
-          const { event: doorEv } = this.deps.events.append({
-            sessionId: turnSessionId,
-            turnId,
-            role: "system",
-            kind: "door.updated",
-            content: upd.content,
-            metadata: { from: upd.from, to: upd.to, note: upd.note },
-          });
-          opts.callbacks?.onSystemNoticePersisted?.(doorEv);
+        if (toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0) {
+          for (const upd of toolCtx.pendingDoorUpdates) {
+            const { event: doorEv } = this.deps.events.append({
+              sessionId: turnSessionId,
+              turnId,
+              role: "system",
+              kind: "door.updated",
+              content: upd.content,
+              metadata: { from: upd.from, to: upd.to, note: upd.note },
+            });
+            opts.callbacks?.onSystemNoticePersisted?.(doorEv);
+          }
+          toolCtx.pendingDoorUpdates.length = 0;
         }
-        toolCtx.pendingDoorUpdates.length = 0;
+        if (toolCtx.pendingSystemNotices && toolCtx.pendingSystemNotices.length > 0) {
+          for (const notice of toolCtx.pendingSystemNotices) {
+            const { event: noticeEv } = this.deps.events.append({
+              sessionId: turnSessionId,
+              turnId,
+              role: "system",
+              kind: notice.kind,
+              content: notice.content,
+              metadata: notice.metadata ?? null,
+            });
+            opts.callbacks?.onSystemNoticePersisted?.(noticeEv);
+          }
+          toolCtx.pendingSystemNotices.length = 0;
+        }
       };
 
       // 更新盘中 Static Prefix 文件的 <prefix_delta>（不回改本会话 Static Prefix 快照）
@@ -2729,6 +2786,20 @@ export class DirectEngine {
           opts.callbacks?.onSystemNoticePersisted?.(doorEv);
         }
         toolCtx.pendingDoorUpdates.length = 0;
+      }
+      if (toolCtx.pendingSystemNotices && toolCtx.pendingSystemNotices.length > 0) {
+        for (const notice of toolCtx.pendingSystemNotices) {
+          const { event: noticeEv } = this.deps.events.append({
+            sessionId: turnSessionId,
+            turnId,
+            role: "system",
+            kind: notice.kind,
+            content: notice.content,
+            metadata: notice.metadata ?? null,
+          });
+          opts.callbacks?.onSystemNoticePersisted?.(noticeEv);
+        }
+        toolCtx.pendingSystemNotices.length = 0;
       }
       const message = err instanceof Error ? err.message || "生成过程中发生未预期异常" : "生成过程中发生未预期异常";
       lastError = { code: "PROVIDER_ERROR", message, retryable: true };

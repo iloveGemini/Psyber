@@ -75,7 +75,7 @@ export interface TimelineItem {
   version: number;                       // 当前版本号（1-based）
   versionCount: number;                  // 同 groupId 下可切换版本总数（candidate + active）
   role: "user" | "assistant" | "system" | "task";
-  kind: "chat" | "door_note" | "wake" | "wake_trigger" | "silence" | "memory_task" | "activity_event" | "door.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
+  kind: "chat" | "door_note" | "wake" | "wake_trigger" | "silence" | "memory_task" | "activity_event" | "door.updated" | "mood.updated" | "avatar.updated" | "privacy.peeked" | "share.opened" | "perception.screen" | "request.decided" | "relationship.departed";
   activity: string | null;
   content: string;
   thinking?: string | null;              // 仅 assistant 折叠展示
@@ -158,6 +158,7 @@ export interface SanitizedSettings {
   avatars?: { userUrl?: string; residentUrl?: string };
   identity?: { residentName: string | null; residentPronoun: string | null; named: boolean; userName: string | null; userPronoun: string | null };
   userStatus?: { moodText?: string; undisturbed: boolean; updatedAt: number };
+  residentStatus?: { moodText: string | null; updatedAt: number };
   recallEvalNoticeResident?: boolean; // 可选：开启召回评测检视时是否坦诚告知Psyber
   recall: RecallConfig;
   radar: RadarConfig;
@@ -229,6 +230,7 @@ export interface SanitizedSettings {
 | `identity.updated` | `{ "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }` | `core/self.md` / `core/user.md` 名字或代词变更时同步广播 |
 | `avatars.updated` | `{ "userUrl"?: string, "residentUrl"?: string }` | 双人头像上传后即时刷新 |
 | `user_status.updated` | `{ "moodText": string \| null, "undisturbed": boolean, "updatedAt": number }` | 用户侧双人状态签（心绪与勿扰）多端实时同步 |
+| `resident_status.updated` | `{ "moodText": string \| null, "updatedAt": number }` | Psyber 左上角个签/心绪多端实时同步 |
 | `memory_mcp.updated` | `{ "enabled": boolean, "accessMode": "read_only"\|"read_write" }` | 对外记忆 MCP 出差互斥模式开关或读写模式热切换广播 |
 | `turn.start` | `{ "turnId": string, "mode": "chat"\|"wake", "label"?: string }` | **`wake` 模式在前 16 字符确认非 `[SILENT]`（或产生实质工具调用）前暂缓广播** |
 | `turn.tidy` | `{ "phase": "started"\|"done"\|"deferred"\|"error", "taskType": string, "mode": string, "reason"?: string, "sessionId"?: string, "message"?: string }` | 静默整理轮进度与错误广播 |

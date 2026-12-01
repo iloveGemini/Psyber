@@ -62,7 +62,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const mockChat = new MockChatModel();
     const { engine, registry } = buildEngine(ctx, mockChat);
 
-    // 验证 Tier 1 固定 9 个工具按功能分组固定顺序冻结（记忆 5 工具 → 表达与空间 → 扩展调度）
+    // 验证 Tier 1 固定 9 个工具按功能分组固定顺序冻结（记忆 5 工具 → 表达与个签 → 扩展调度）
     const tier1Names = registry.getTier1Definitions().map((t) => t.name);
     expect(tier1Names).toEqual([
       "glob",
@@ -71,7 +71,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       "write",
       "edit",
       "express",
-      "door",
+      "set_mood",
       "tool_search",
       "call_tool",
     ]);
@@ -469,8 +469,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       {
         type: "tool_call",
         id: "tc-s0-3",
-        name: "door",
-        args: { state: "quiet", note: "整理一下思绪" },
+        name: "call_tool",
+        args: { name: "door", arguments: { state: "quiet" } },
       },
     ]);
     // Step 1: thinking + final text
@@ -529,7 +529,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const doorIdx = hist.findIndex((e) => e.kind === "door.updated");
     expect(asstIdx).toBeGreaterThanOrEqual(0);
     expect(doorIdx).toBeGreaterThan(asstIdx);
-    expect(hist[doorIdx]!.content).toBe("把门虚掩上了（门牌：整理一下思绪）");
+    expect(hist[doorIdx]!.content).toBe("把门虚掩上了");
   });
 
   test("输出达到上限截断（stopReason=length）：无正文时报错不落空白消息，有部分正文时落盘并标 truncated", async () => {

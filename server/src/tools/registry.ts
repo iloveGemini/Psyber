@@ -2,7 +2,7 @@ import type { DoorState } from "../core/config.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { ExpressionPayload } from "../expression/express.ts";
 import type { ToolResult, ToolResultImage } from "../memory/tools.ts";
-import type { StoredEvent } from "../store/events.ts";
+import type { EventKind, StoredEvent } from "../store/events.ts";
 
 export type { ExpressionPayload, ToolResult, ToolResultImage };
 
@@ -44,6 +44,12 @@ export interface PendingDoorUpdate {
   content: string;
 }
 
+export interface PendingSystemNotice {
+  kind: EventKind;
+  content: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface ToolExecutionContext {
   turnId: string;
   sessionId: string;
@@ -53,9 +59,12 @@ export interface ToolExecutionContext {
   expressions: ExpressionPayload[];
   shares?: ShareCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
+  pendingSystemNotices?: PendingSystemNotice[];
   signal?: AbortSignal;
   onExpression?: (payload: ExpressionPayload) => void;
   onDoorUpdated?: (state: DoorState, note: string | null) => void;
+  onResidentStatusUpdated?: (status: { moodText: string | null; updatedAt: number }) => void;
+  onAvatarsUpdated?: (avatars: { userUrl?: string; residentUrl?: string }) => void;
   onDoorNotePersisted?: (event: StoredEvent) => void;
   onMessageRetracted?: (event: StoredEvent) => void;
   requestApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalResult>;
@@ -92,7 +101,10 @@ function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.name.startsWith("cinema.")) return "观影伴看";
   if (tool.tags.includes("memory")) return "记忆读写";
   if (tool.tags.includes("extension")) return "扩展调度";
-  if (tool.tags.includes("expression") || tool.tags.includes("door")) return "表达与边界";
+  if (tool.tags.includes("customize") || tool.tags.includes("avatar")) return "个性与形象";
+  if (tool.tags.includes("expression") || tool.tags.includes("door") || tool.tags.includes("mood")) {
+    return "表达与边界";
+  }
   if (tool.tags.includes("drawer") || tool.tags.includes("share") || tool.tags.includes("retract")) {
     return "社交与私密";
   }
@@ -101,7 +113,7 @@ function resolveToolCategory(tool: RegisteredTool): string {
   return "其他工具";
 }
 
-/** Tier 1 固定 9 工具的功能分组确定性顺序（记忆 5 工具 → 表达与空间 → 扩展调度），保护 Prompt Cache 零失效且同组 Schema 紧邻 */
+/** Tier 1 固定 9 工具的功能分组确定性顺序（记忆 5 工具 → 表达与个签 → 扩展调度），保护 Prompt Cache 零失效且同组 Schema 紧邻 */
 const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
   [
     "glob",
@@ -110,7 +122,7 @@ const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
     "write",
     "edit",
     "express",
-    "door",
+    "set_mood",
     "tool_search",
     "call_tool",
   ].map((name, idx) => [name, idx]),

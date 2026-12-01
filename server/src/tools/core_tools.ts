@@ -170,16 +170,72 @@ export function registerCoreTier1Tools(
   });
 
   registry.register({
-    name: "door",
+    name: "set_mood",
     tier: 1,
+    security: "auto",
+    description:
+      "更新我挂在界面左上角的个签/心绪短句（最多 60 字；传空字符串可清空）。平时聊天、独处或闹着玩时都可以随时改。",
+    tags: ["mood", "signature", "status", "个签", "签名", "心情", "状态"],
+    parameters: {
+      type: "object",
+      properties: {
+        text: {
+          type: "string",
+          description: "新的个签/心绪短句（≤ 60 字；传空字符串清空当前个签）",
+        },
+      },
+      required: ["text"],
+    },
+    execute: async (args, ctx) => {
+      const cfg = getConfig();
+      const raw = typeof args.text === "string" ? args.text.trim() : "";
+      const moodText = raw ? raw.slice(0, 60) : null;
+      const previousMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+      const updatedAt = clock.now();
+
+      cfg.residentStatus = { moodText, updatedAt };
+      // 同步清理旧版 door.note 避免新旧字段并存漂移
+      if (cfg.door.note !== null) {
+        cfg.door.note = null;
+      }
+      await saveConfig(cfg);
+
+      const content = moodText ? `把个签改成了「${moodText}」` : "清空了个签";
+      if (ctx.pendingSystemNotices) {
+        ctx.pendingSystemNotices.push({
+          kind: "mood.updated",
+          content,
+          metadata: { moodText, previousMoodText, updatedAt },
+        });
+      } else {
+        events.append({
+          sessionId: ctx.sessionId,
+          turnId: ctx.turnId,
+          role: "system",
+          kind: "mood.updated",
+          content,
+          metadata: { moodText, previousMoodText, updatedAt },
+        });
+      }
+      ctx.onResidentStatusUpdated?.({ moodText, updatedAt });
+      return {
+        ok: true,
+        output: moodText ? `已将左上角个签更新为：「${moodText}」` : "已清空左上角个签。",
+      };
+    },
+  });
+
+  registry.register({
+    name: "door",
+    tier: 3,
     security: "guarded",
-    description: "调整自己与外界的关系门状态及门牌便签（open / quiet / closed）",
-    tags: ["door", "boundary"],
+    description:
+      "调整自己与外界的关系门状态（open 开门 / quiet 虚掩 / closed 关门独处）。关门后对方发来的消息会变成门缝纸条，不立即打扰。",
+    tags: ["door", "boundary", "门", "关门", "开门", "虚掩", "独处"],
     parameters: {
       type: "object",
       properties: {
         state: { type: "string", enum: ["open", "quiet", "closed", "cooling_off", "departed"] },
-        note: { type: "string" },
         farewell: { type: "string" },
       },
       required: ["state"],
@@ -201,36 +257,33 @@ export function registerCoreTier1Tools(
       const cfg = getConfig();
       const from = cfg.door.state;
       const to = args.state as DoorState;
-      const note = typeof args.note === "string" ? args.note.trim() || null : null;
 
       cfg.door.state = to;
-      cfg.door.note = note;
       cfg.door.updatedAt = clock.now();
       await saveConfig(cfg);
 
       const actionLabel =
         from === to
-          ? "更新了门牌便签"
+          ? `门状态保持为 ${to}`
           : to === "open"
             ? "把门打开了"
             : to === "quiet"
               ? "把门虚掩上了"
               : "把门关上了";
-      const content = `${actionLabel}${note ? `（门牌：${note}）` : ""}`;
       if (ctx.pendingDoorUpdates) {
-        ctx.pendingDoorUpdates.push({ from, to, note, content });
+        ctx.pendingDoorUpdates.push({ from, to, note: null, content: actionLabel });
       } else {
         events.append({
           sessionId: ctx.sessionId,
           turnId: ctx.turnId,
           role: "system",
           kind: "door.updated",
-          content,
-          metadata: { from, to, note },
+          content: actionLabel,
+          metadata: { from, to },
         });
       }
-      ctx.onDoorUpdated?.(to, note);
-      return { ok: true, output: `已将门设为 ${to}${note ? `，门牌：${note}` : ""}` };
+      ctx.onDoorUpdated?.(to, null);
+      return { ok: true, output: `已将门设为 ${to}` };
     },
   });
 

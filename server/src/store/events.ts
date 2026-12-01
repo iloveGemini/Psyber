@@ -15,6 +15,8 @@ export type EventKind =
   | "memory_task"
   | "activity_event"
   | "door.updated"
+  | "mood.updated"
+  | "avatar.updated"
   | "privacy.peeked"
   | "share.opened"
   | "request.decided";

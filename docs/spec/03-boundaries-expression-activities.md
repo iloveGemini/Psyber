@@ -23,14 +23,15 @@
 ### 1.1 一扇门状态机（`door_state`）与门缝纸条（`door_note`）
 
 #### 状态持久化与事件广播
-- 门当前状态持久化在 `<dataDir>/config.json` 的 `door` 节点（`{ state, note, updatedAt, coolingOffStartedAt?, departedAt? }`），服务重启后立即恢复；
-- 每次门状态或门牌便签变更时，在同一事务内向 SQLite `events` 写入 `role = 'system', kind = 'door.updated', content = <人类可读摘要>, metadata = { from, to, note, reason? }`，并广播 SSE `door.updated`。
+- 门当前状态持久化在 `<dataDir>/config.json` 的 `door` 节点（`{ state, updatedAt, coolingOffStartedAt?, departedAt? }`，旧版 `door.note` 自动平滑迁移至 `residentStatus.moodText`），服务重启后立即恢复；
+- `door` 工具位于 Tier 3（低频边界开关，仅管 `open`/`quiet`/`closed` 关系门状态），左上角个签/心绪由 Tier 1 `set_mood` 独立维护（持久化于 `config.json` `residentStatus` 并写 `mood.updated` 系统事件、广播 `resident_status.updated`）；低频形象定制由 Tier 3 `customize`（当前支持 `avatar`：聊天 `media:<hash>` / 公开 URL / 本机沙箱图）独立维护并广播 `avatars.updated`；
+- 每次门状态变更时，在同一事务内向 SQLite `events` 写入 `role = 'system', kind = 'door.updated', content = <人类可读摘要>, metadata = { from, to, reason? }`，并广播 SSE `door.updated`。
 
 #### 5 态转换矩阵与 Ring 1 / Ring 2 分期护栏
 
 | 当前状态 | 允许迁移目标 | 守卫与边界规则 |
 | :--- | :--- | :--- |
-| `open` / `quiet` / `closed` | 彼此自由切换 | Ring 1 与 Ring 2 均开放；由Psyber调用 `door(state, note?)` 触发 |
+| `open` / `quiet` / `closed` | 彼此自由切换 | Ring 1 与 Ring 2 均开放；由Psyber经 `call_tool` 调用 Tier 3 `door(state)` 触发 |
 | `open` / `quiet` / `closed` | `cooling_off` | **Ring 1**：`door` 工具 `guard` 暂拒（返回可读提示：`当前版本尚未开启冷静期与离开流程，如需独处请先将门设为 closed`），保持 5 态 Schema 冻结以保护 Static Prefix Cache；**Ring 2**：记录 `coolingOffStartedAt = Clock.now()` |
 | `cooling_off` | `open` / `quiet` / `closed` | 允许Psyber随时主动调整状态；离开 `cooling_off` 时原子清空 `coolingOffStartedAt = null` |
 | `cooling_off` | `departed` | 仅 **Ring 2** 且满足 `24h ≤ Clock.now() - coolingOffStartedAt < 72h` 且 `farewell` 非空时放行；未满 24h 拦截提示剩余小时数 |

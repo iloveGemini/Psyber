@@ -153,20 +153,24 @@ class _DualStatusCardState extends State<DualStatusCard> {
           valueListenable: widget.controller.activeTurnNotifier,
           builder: (context, activeTurn, _) => ValueListenableBuilder<UserStatus>(
             valueListenable: widget.controller.userStatusNotifier,
-            builder: (context, userStatus, _) => ValueListenableBuilder<IdentityInfo>(
-              valueListenable: widget.controller.identityNotifier,
-              builder: (context, identity, _) {
-                final profile = widget.controller.profileNotifier.value;
-                final isReplying = activeTurn != null;
-                final doorLabel = _describeDoor(door, isReplying);
-                final residentName = identity.displayResidentName;
-                final userDisplay = identity.userName ?? '我';
-                final residentDotColor = door.state == DoorState.open
-                    ? colors.statusSuccess
-                    : (door.state == DoorState.departed
-                        ? colors.inkFaint
-                        : colors.thresholdAmber);
-                final residentNote = door.note?.trim();
+            builder: (context, userStatus, _) => ValueListenableBuilder<ResidentStatus>(
+              valueListenable: widget.controller.residentStatusNotifier,
+              builder: (context, residentStatus, _) => ValueListenableBuilder<IdentityInfo>(
+                valueListenable: widget.controller.identityNotifier,
+                builder: (context, identity, _) {
+                  final profile = widget.controller.profileNotifier.value;
+                  final isReplying = activeTurn != null;
+                  final doorLabel = _describeDoor(door, isReplying);
+                  final residentName = identity.displayResidentName;
+                  final userDisplay = identity.userName ?? '我';
+                  final residentDotColor = door.state == DoorState.open
+                      ? colors.statusSuccess
+                      : (door.state == DoorState.departed
+                          ? colors.inkFaint
+                          : colors.thresholdAmber);
+                  final residentNote = residentStatus.updatedAt > 0
+                      ? residentStatus.moodText?.trim()
+                      : (residentStatus.moodText?.trim() ?? door.note?.trim());
 
                 return Container(
                   key: const Key('dual_status_card'),
@@ -486,7 +490,8 @@ class _DualStatusCardState extends State<DualStatusCard> {
                 ],
               ),
             );
-              },
+                },
+              ),
             ),
           ),
         ),

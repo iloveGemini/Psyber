@@ -172,6 +172,10 @@ function sanitizeSettings(
       undisturbed: cfg.userStatus?.undisturbed === true,
       updatedAt: cfg.userStatus?.updatedAt ?? 0,
     },
+    residentStatus: {
+      moodText: cfg.residentStatus?.moodText ?? cfg.door.note ?? null,
+      updatedAt: cfg.residentStatus?.updatedAt ?? 0,
+    },
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     serviceDevice: cfg.serviceDevice ?? "",
     userPrompt: cfg.userPrompt ?? "",

@@ -1448,20 +1448,27 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                 builder: (context, activity, _) =>
                                     ValueListenableBuilder<IdentityInfo>(
                                   valueListenable: widget.controller.identityNotifier,
-                                  builder: (context, identity, _) => MobileFloatingHeader(
-                                    door: door,
-                                    showReconnectingHint: showHint,
-                                    settings: settings,
-                                    identity: identity,
-                                    profile: widget.controller.profileNotifier.value,
-                                    activeActivity: activity,
-                                    rightButtonKey: _rightActivityAnchorKey,
-                                    onOpenLeftDrawer: () =>
-                                        _scaffoldKey.currentState?.openDrawer(),
-                                    onOpenRightDrawer: () =>
-                                        _scaffoldKey.currentState?.openEndDrawer(),
-                                    onOpenRhythmSettings: () => _openSettings(
-                                      initialSection: SettingsSection.rhythmNotify,
+                                  builder: (context, identity, _) =>
+                                      ValueListenableBuilder<ResidentStatus>(
+                                    valueListenable:
+                                        widget.controller.residentStatusNotifier,
+                                    builder: (context, residentStatus, _) =>
+                                        MobileFloatingHeader(
+                                      door: door,
+                                      residentStatus: residentStatus,
+                                      showReconnectingHint: showHint,
+                                      settings: settings,
+                                      identity: identity,
+                                      profile: widget.controller.profileNotifier.value,
+                                      activeActivity: activity,
+                                      rightButtonKey: _rightActivityAnchorKey,
+                                      onOpenLeftDrawer: () =>
+                                          _scaffoldKey.currentState?.openDrawer(),
+                                      onOpenRightDrawer: () =>
+                                          _scaffoldKey.currentState?.openEndDrawer(),
+                                      onOpenRhythmSettings: () => _openSettings(
+                                        initialSection: SettingsSection.rhythmNotify,
+                                      ),
                                     ),
                                   ),
                                 ),

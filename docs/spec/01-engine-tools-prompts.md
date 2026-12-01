@@ -86,7 +86,7 @@ export interface ModelRef {
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ [Segment 1 · Static Prefix] —— 整会话快照锁定，严禁盘中回改              │
 │   · 请求参数 tools[]：固定 9 个 Tier 1 工具（按 TIER1_TOOL_ORDER 冻结： │
-│     glob, grep, read, write, edit, express, door, tool_search, call_tool）│
+│     glob, grep, read, write, edit, express, set_mood, tool_search, call_tool）│
 │   · 请求参数 system：                                                   │
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
@@ -105,7 +105,8 @@ export interface ModelRef {
 │   · <runtime_context>（置底！单轮多步循环内仅首发携带，工具结果不重复塞）   │
 │       ├─ <runtime> 模糊时段、星期、作息状态、门状态、未读纸条数及可选属性 │
 │       │            （urgent="true" / user_dnd="true" / eval_mode="true"）│
-│       ├─ <user_status> 用户手动心绪短句与勿扰标记（若有）                │
+│       ├─ <user_status> 用户手动心绪短句（含相对更新时间）与勿扰标记（若有）│
+│       ├─ <resident_status> Psyber 当前左上角个签（含相对更新时间，若有）  │
 │       ├─ <upcoming_dates> `core/dates.md` 未来 7 天命中周期日子（若有）  │
 │       ├─ <urgent_channel> 关门紧急通道一次性送达提示（若有）            │
 │       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
@@ -241,9 +242,9 @@ export interface RegisteredTool {
 
 ### 4.2 Tier 1 常驻 9 工具（功能分组固定冻结，100% 稳态 Cache）
 
-以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, door, tool_search, call_tool`）固定排序。各工具安全级别（`security`）：
-- **`auto`**：`express`、`glob`、`grep`、`read`、`tool_search`（只读或温和表达，直接放行）；
-- **`guarded`**：`door`（冷静期时间锁守卫，Ring 1 暂拒 `cooling_off`/`departed`）、`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁）；
+以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, set_mood, tool_search, call_tool`）固定排序；原 `door`（去除 `note`）与新增低频个人定制 `customize`（头像等）归入 Tier 3 扩展工具池。各工具安全级别（`security`）：
+- **`auto`**：`express`、`set_mood`、`glob`、`grep`、`read`、`tool_search`（只读或温和表达，直接放行）；
+- **`guarded`**：`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁），以及 Tier 3 `door`（冷静期时间锁守卫）与 `customize`（图片源/内网 SSRF/沙箱目录守卫）；
 - **动态继承**：`call_tool` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
 
 > 注：为控制 Static Prefix Token，代码中 `core_tools.ts` 的参数字段省略了子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留参数类型供契约查阅。
@@ -256,25 +257,23 @@ export interface RegisteredTool {
   parameters: {
     type: "object",
     properties: {
-      name: { type: "string", description: "工具唯一名称，如 cinema.seek, bash.exec" },
+      name: { type: "string", description: "工具唯一名称，如 door, customize, cinema.status" },
       arguments: { type: "object", description: "工具参数载荷" }
     },
     required: ["name", "arguments"]
   }
 }
 
-// 2. door
+// 2. set_mood
 {
-  name: "door",
-  description: "调整自己与外界的关系门状态及门牌便签（专注独处、虚掩或关门）",
+  name: "set_mood",
+  description: "更新挂在界面左上角的个签/心绪短句（最多 60 字；传空字符串清空），聊天、独处或闹着玩时都可以随时改",
   parameters: {
     type: "object",
     properties: {
-      state: { type: "string", enum: ["open", "quiet", "closed", "cooling_off", "departed"], description: "门状态" },
-      note: { type: "string", description: "门牌留给对方的简短便签（如：今天有点累，先睡啦）" },
-      farewell: { type: "string", description: "仅当 state 为 departed 时填写的告别信全文" }
+      text: { type: "string", description: "新的个签/心绪短句（≤ 60 字；空字符串清空）" }
     },
-    required: ["state"]
+    required: ["text"]
   }
 }
 
@@ -429,7 +428,7 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v16 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入 `self_profile`/`user_profile`/`user_name`/`user_pronoun`/`service_device`/`user_prompt`；含第一人称记忆机制、`episodes/`/`gists/`/`reflections/` 拆分、`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v18 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含 `[sticker:id]`/`express`/`set_mood`，Tier 3 含 `door`/`customize`/`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v16 | 静默整理轮（含第一人称视角约束、去项目代码细节与逐行时间戳、`felt`/`source_seq`、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v2 | 独立纯净时间梗概写作轮（日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v3 | 共享记忆规范底座（`[[短标题]]`、逻辑日落盘、最多 2 层自定义子目录、极薄 Frontmatter 与注册表红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |

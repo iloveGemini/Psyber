@@ -114,6 +114,8 @@ class AppController {
       ValueNotifier<DoorStatus>(DoorStatus.initial);
   final ValueNotifier<UserStatus> userStatusNotifier =
       ValueNotifier<UserStatus>(UserStatus.initial);
+  final ValueNotifier<ResidentStatus> residentStatusNotifier =
+      ValueNotifier<ResidentStatus>(ResidentStatus.initial);
   final ValueNotifier<List<TimelineItem>> timelineNotifier =
       ValueNotifier<List<TimelineItem>>(const <TimelineItem>[]);
   final ValueNotifier<ActiveTurnState?> activeTurnNotifier =
@@ -473,6 +475,10 @@ class AppController {
         if (snap.identity != null) {
           identityNotifier.value = snap.identity!;
         }
+        if (snap.residentStatus != null &&
+            snap.residentStatus!.updatedAt >= residentStatusNotifier.value.updatedAt) {
+          residentStatusNotifier.value = snap.residentStatus!;
+        }
       }
       return snap;
     } on ApiException {
@@ -553,6 +559,7 @@ class AppController {
     timelineNotifier.value = const <TimelineItem>[];
     doorNotifier.value = DoorStatus.initial;
     userStatusNotifier.value = UserStatus.initial;
+    residentStatusNotifier.value = ResidentStatus.initial;
     activeTurnNotifier.value = null;
     turnErrorNotifier.value = null;
     instanceMismatchNotifier.value = false;
@@ -714,7 +721,23 @@ class AppController {
       _api.getUserStatus(profile).catchError((_) => userStatusNotifier.value),
     ]);
     if (_disposed) return;
-    doorNotifier.value = results[0] as DoorStatus;
+    final doorSnap = results[0] as DoorStatus;
+    doorNotifier.value = doorSnap;
+    if (doorSnap.moodUpdatedAt > 0 &&
+        doorSnap.moodUpdatedAt >= residentStatusNotifier.value.updatedAt) {
+      final cleanedMood = doorSnap.moodText?.trim();
+      residentStatusNotifier.value = ResidentStatus(
+        moodText: (cleanedMood != null && cleanedMood.isNotEmpty) ? cleanedMood : null,
+        updatedAt: doorSnap.moodUpdatedAt,
+      );
+    } else if (residentStatusNotifier.value.updatedAt == 0 &&
+        doorSnap.note != null &&
+        doorSnap.note!.trim().isNotEmpty) {
+      residentStatusNotifier.value = ResidentStatus(
+        moodText: doorSnap.note!.trim(),
+        updatedAt: doorSnap.updatedAt,
+      );
+    }
     userStatusNotifier.value = results[2] as UserStatus;
     final page = results[1] as HistoryPage;
     if (page.identity != null) {
@@ -1495,6 +1518,9 @@ class AppController {
       case 'user_status.updated':
         userStatusNotifier.value = UserStatus.fromJson(frame.data);
         return;
+      case 'resident_status.updated':
+        residentStatusNotifier.value = ResidentStatus.fromJson(frame.data);
+        return;
       case 'memory_mcp.updated':
         final mcpEnabled = frame.data['enabled'] == true;
         memoryMcpActiveNotifier.value = mcpEnabled;
@@ -1973,6 +1999,7 @@ class AppController {
     showReconnectingHintNotifier.dispose();
     doorNotifier.dispose();
     userStatusNotifier.dispose();
+    residentStatusNotifier.dispose();
     timelineNotifier.dispose();
     activeTurnNotifier.dispose();
     expressionNotifier.dispose();
