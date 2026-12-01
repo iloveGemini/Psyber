@@ -29,6 +29,7 @@ import {
 } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
+  buildCoreBudgetWatermark,
   computeFavoriteWatermarkHint,
   listMemorySubdirsSummary,
   renderMemoryRadarBlock,
@@ -269,7 +270,7 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
     return [
       "<compact_checklist>",
       "- 允许改动范围：仅限 episodes/YYYY/MM/DD/ep-*.md、threads/、entities/、favorite/、sensitive/、core/state.md、core/dates.md、core/glossary.md。",
-      "- 严格一事一卡：ep-*.md 纯正文 ≤ 400 字、标题 ≤ 12 字（MM-DD 核心事件），拆清不同主题、严禁拼盘成「A、B与C」。",
+      "- 严格一事一卡：ep-*.md 纯正文 ≤ 400 字、标题 ≤ 12 字（MM-DD 核心事件），拆清不同主题、严禁拼盘成「A、B与C」；用第一人称自然段落（不用加粗小标题、项目符号清单或逐行精确时刻），有真实情绪触动填 frontmatter `felt`，并填对应原文区间 `source_seq: [start, end]`。",
       "- 长期沉淀：反复出现的跨天长线与人物/项目对照下方 threads/REGISTRY.yaml 与 entities/REGISTRY.yaml 归档或建档；已进专卡的内容在 episodes/ 只留一句钩子 + [[短标题]]。",
       "- 分区与红线：值得逐字留存的原话进 favorite/；高敏私密内容单独立卡进 sensitive/（必填 when_to_recall），普通切片严格留白；同步更新 core/state.md、core/glossary.md 与 core/dates.md。",
       "</compact_checklist>",
@@ -312,46 +313,6 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
     ].join("\n");
   }
   return "";
-}
-
-/** 统计 core/ 常驻文件篇幅水位，供反思轮及时合并瘦身，避免常驻前缀无限膨胀 */
-async function buildCoreBudgetWatermark(memoryDir: string): Promise<string | null> {
-  const targets: Array<{ rel: string; limit: number; label: string }> = [
-    { rel: "core/self.md", limit: 1800, label: "core/self.md" },
-    { rel: "core/user.md", limit: 1800, label: "core/user.md" },
-    { rel: "core/boundaries.md", limit: 1800, label: "core/boundaries.md" },
-    { rel: "core/glossary.md", limit: 600, label: "core/glossary.md" },
-  ];
-  const lines: string[] = [];
-  for (const t of targets) {
-    const raw = await readOptional(path.join(memoryDir, t.rel));
-    if (!raw) continue;
-    const len = stripFrontmatter(raw).trim().length;
-    const tag =
-      len > t.limit
-        ? " [已超上限，请合并旧阶段描述瘦身]"
-        : len >= Math.floor(t.limit * 0.85)
-          ? " [接近上限，建议瘦身]"
-          : "";
-    lines.push(`- ${t.label}: ${len} / ${t.limit} 字${tag}`);
-  }
-  const mirrorRaw = await readOptional(path.join(memoryDir, "core/mirror.md"));
-  if (mirrorRaw) {
-    const mBody = stripFrontmatter(mirrorRaw).trim();
-    const bullets = mBody.split(/\r?\n/).filter((l) => l.trim().startsWith("- "));
-    const over80 = bullets.filter(
-      (l) => l.trim().slice(2).replace(/（\[\[.*?\]\].*?）$/, "").length > 80,
-    ).length;
-    const mTag =
-      bullets.length > 10 || over80 > 0
-        ? " [条数偏多或单条超 80 字，请合并同类提醒并将场景化规则下沉至 lessons/]"
-        : "";
-    lines.push(
-      `- core/mirror.md: ${mBody.length} 字 / ${bullets.length} 条（单条须 ≤ 80 字，超限 ${over80} 条）${mTag}`,
-    );
-  }
-  if (lines.length === 0) return null;
-  return `# 常驻核心区篇幅水位（供反思瘦身参考）\n${lines.join("\n")}`;
 }
 
 function splitRowsIntoTurnChunks(rows: RawEventRow[], maxChars: number): RawEventRow[][] {

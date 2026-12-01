@@ -207,11 +207,11 @@ export interface ModelRef {
 
 静默整理轮按单队列串行消费 `events`（支持**热写**延续主会话上下文，或冷写按模型窗口动态计算 `computeColdTidyBudgetChars()` 字符预算，每批独立提交推进游标）：
 
-1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期，及 `bedtime` 的日梗概目标路径 `gists/days/YYYY-MM-DD.md` 与 8,000 字水位）；`formatTidyTranscript` 按粗时段与 `≥30m` 间隔分组（去除逐行精确时刻）渲染游标后 `status IN ('active', 'retracted')` 对话及图片/附件摘要提示；额外注入 `core/state.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`、`favorite/`/`lessons/` 现存子目录清单与 `favoriteWatermarkHint`。
-2. **获取 `MemoryWriteMutex` 并开启 `MemoryTx`**：仅记录 `memory/` 下触碰路径（`touchedMemoryPaths`）及其写前字节备份；主对话只读（`read`/`glob`/`grep`）无锁放行。
+1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期，及 `bedtime` 的日梗概目标路径 `gists/days/YYYY-MM-DD.md` 与 8,000 字水位）；`formatTidyTranscript` 按粗时段与 `≥30m` 间隔分组（去除逐行精确时刻，冷写与回放统一附 `media/<hash>` 及图片/附件摘要提示）渲染游标后 `status IN ('active', 'retracted')` 对话；额外注入按当日过滤后的 `core/state.md`、`daily_wrapup` 防重用 `core/glossary.md` 与 `core/dates.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`、`favorite/`/`lessons/` 现存子目录清单与 `favoriteWatermarkHint`。
+2. **获取 `MemoryWriteMutex` 并开启 `MemoryTx`**：仅记录 `memory/` 下触碰路径（`touchedMemoryPaths`）及其写前字节备份；主对话只读（`read`/`glob`/`grep`）无锁放行；`checkTidyStageWritePath` 按阶段白名单执行代码级路径守卫（`daily_wrapup` 拦截 `gists/`、`reflections/`、`lessons/` 与 `core/{self,user,boundaries,mirror,open}.md`；无日反思的 `bedtime` 拦截 `reflections/` 与核心常驻画像）。
 3. **两段式执行（`daily_wrapup` / `bedtime`）**：
-   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v16），冷写额外注入批量写卡工具 `write_episodes` 完成情景切片与专卡更新；
-   - **`bedtime` 拆分**：先排空当日未整理对话 → 若触发深度日反思或 `<memory_radar>` 扫出线索，先跑一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，禁写 `gists/`） → 最后进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅加载 `<self>` + `prompts/gist.md` v2 与 `read`/`write`/`edit` 3 工具，强制执行硬字数与格式门禁）。
+   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v17），冷写额外注入批量写卡工具 `write_episodes` 完成情景切片与专卡更新；
+   - **`bedtime` 拆分**：先排空当日未整理对话 → 若触发深度日反思或 `<memory_radar>` 扫出线索，先跑一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，禁写 `gists/`；触发日反思与独立日/周反思轮均注入共享 `buildCoreBudgetWatermark` 常驻核心区与偏长经验卡篇幅水位，且非周日顺延补跑周反思时统一将 `targetDay` 锚定回最近已完结周日防周号错位） → 最后进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅加载 `<self>` + `prompts/gist.md` v3 与 `read`/`write`/`edit` 3 工具，强制执行硬字数与格式门禁）。
 4. **精准提交与游标推进**：
    - 若写作/梗概轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
    - 正常完成且 `touchedMemoryPaths` 非空 → 仅执行 `git add -- <...touchedMemoryPaths>` 与 `git commit -m "memory(<task>): <summary>"`，随后在同一 SQLite 事务更新 `task_cursors`、刷新增量索引并释放锁。

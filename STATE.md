@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（Spec 08 Slice 5 落地：全端内置迷你唱片胶囊、原生声景/锁屏控制、可插拔本地+网易云音源与防回环 SSE）。
+> 最后更新：2026-12-01（三通道记忆整理/反思对齐：共享 `core/` 与 `lessons/` 水位提醒、非周日顺延周反思周号锚定、切片防重材料与阶段写路径硬守卫）。
 
 ## 1. 当前阶段：全仓文档与代码对齐收口、Spec 08 Slice 1–3 与 Slice 5（全端可插拔音乐/白噪音迷你唱片胶囊）落地、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **平时 / 脚本回放 / MCP 回放三通道记忆整理与反思对齐（`docs/` + `server/`，2026-12-01）**：
+  - 将 `buildCoreBudgetWatermark` 下沉至共享 `memory/radar.ts`（含 `core/*` 软上限及活跃 `lessons/` 单卡 `> 800` 字拆卡提醒），统一接入 `engine/reflect.ts`、`engine/tidy.ts`（`bedtime` 合并日反思）与 `engine/replay_runner.ts`；
+  - `engine/reflect.ts` 修复非周日顺延补跑周反思时 `targetDay` 未锚定回上周周日导致跨周重号的问题；`engine/tidy.ts` 对齐 `daily_wrapup` 防重材料（按当日过滤 `core/state.md`、补注 `core/glossary.md`/`core/dates.md` 与 `includeMediaHashes: true`）并落地 `checkTidyStageWritePath` 阶段写路径硬守卫；`engine/replay_runner.ts` 补齐 `compact_checklist("wrapup")` 的 `felt`/`source_seq`/去加粗清单约束；同步更新 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md) 并补充 `tests/reflect_and_decision.test.ts`、`tests/replay_mcp.test.ts` 与 `tests/slice3_circadian_tidy_api.test.ts` 回归用例。
 - **Spec 08 Slice 5 · 全端内置迷你唱片胶囊 + 可插拔音源（`docs/` + `server/` + `app/`，2026-12-01）**：
   - **契约与后端**：更新 `docs/API.md` 与 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md)；接入 `@neteasecloudmusicapienhanced/api`；`credentials.json`（`0600`）安全持久化 `neteaseCookie`；`extensions/music/` 落地 `MusicSourceProvider`、`LocalMusicProvider`（扫描 `<dataDir>/library/music/` 同名 `.lrc`/封面）、`NeteaseMusicProvider`（搜索/解析/歌词/歌单/日推/FM/心动/红心/扫码 `800-803`/热评）与 `MusicService`（SSE `music.updated` 含 `emitter` 防回环 + Tier 3 `music_*` 含防幻觉 ID 校验 + `<music>` Dynamic Tail 注入 + `PerceptionHub` 联动）；`api/music_routes.ts` 提供全套 `/api/v1/music/*` 与 HTTP `206` Range 本地流；新增 `tests/music_extension.test.ts`（5 组全离线用例）。
   - **原生音频 + 客户端胶囊与抽屉**：零第三方 Flutter 音频插件；iOS（`Info.plist` 加 `audio` 后台模式 + `AppDelegate.swift`）与 macOS（`MainFlutterWindow.swift`）新增 `psyber/music` 通道（`AVPlayer` 支持本地 Bearer Header 鉴权 + `AVAudioEngine` 实时合成雨声/微风/咖啡馆白噪音 + `MPNowPlayingInfoCenter`/`MPRemoteCommandCenter` 锁屏/控制中心联动）；Flutter 新增 `MusicController`（LRC 解析、启动禁自动出声、5s 进度上报、SSE `agent` 触发响应）、可拖拽 `MusicMiniCapsule` 与信纸风抽屉 `music_drawer_sheet.dart`（含 `QrCodeView` 扫码登录闭环）；补充 `psyber_app_test.dart` Slice 5 两组回归用例。
@@ -86,5 +89,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun run typecheck` 零错误，`bun test` 205 pass / 0 fail（42 文件，3,274 断言）。
+- **`server/`（2026-12-01）**：`bun run typecheck` 零错误；记忆整理/反思/搬家/运行时 12 份测试套件 **80/80 pass**（1,309 断言）。
 - **`app/`（2026-12-01）**：macOS 与 iOS `swiftc -parse` 均通过，`flutter analyze` 零告警，`flutter test` **45 pass / 0 fail**。

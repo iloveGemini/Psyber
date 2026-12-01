@@ -1165,6 +1165,9 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s3.text).toContain("低量顺延 1 天");
     expect(s3.text).toContain("第二天很短");
     expect(s3.text).toContain("周日正常对话");
+    expect(s3.text).toContain("不用加粗小标题");
+    expect(s3.text).toContain("felt");
+    expect(s3.text).toContain("source_seq");
 
     // 6. 写入一张实质卡片并推进到周反思：即使开启了 compact_rules，reflect_weekly 也必须完整下发 <reflect_rules>、<self>、<user>
     await callMcpTool(app, mcpToken, "memory_write", {

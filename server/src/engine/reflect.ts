@@ -21,6 +21,7 @@ import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { isoWeekOf } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
+  buildCoreBudgetWatermark,
   computeFavoriteWatermarkHint,
   listMemorySubdirsSummary,
   runMemoryRadar,
@@ -382,7 +383,7 @@ export async function runMemoryReflectTask(
   const memoryDir = path.join(dataDir, "memory");
   const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
 
-  const [selfMd, userMd, reflectPrompt, openMd, lessonReg, subdirsSummary] = await Promise.all([
+  const [selfMd, userMd, reflectPrompt, openMd, coreWatermark, lessonReg, subdirsSummary] = await Promise.all([
     readOptional(path.join(memoryDir, "core", "self.md")),
     readOptional(path.join(memoryDir, "core", "user.md")),
     readPrompt(promptsDir, "reflect.md", {
@@ -390,6 +391,7 @@ export async function runMemoryReflectTask(
       REFLECT_SCOPE_BLOCK: REFLECT_SCOPE_BLOCKS[opts.scope],
     }),
     readOptional(path.join(memoryDir, "core", "open.md")),
+    buildCoreBudgetWatermark(memoryDir),
     readOptional(path.join(memoryDir, "lessons", "REGISTRY.yaml")),
     listMemorySubdirsSummary(memoryDir),
   ]);
@@ -418,6 +420,9 @@ export async function runMemoryReflectTask(
     if (body) {
       materialParts.push(`# 现行 core/open.md（未完挂念与待观察问号）\n${tailSlice(body, 1500)}`);
     }
+  }
+  if (coreWatermark) {
+    materialParts.push(coreWatermark);
   }
   if (subdirsSummary) {
     materialParts.push(subdirsSummary);
@@ -896,11 +901,14 @@ export async function evaluateAndRunReflect(
   },
 ): Promise<ReflectTaskOutcome> {
   const { db, dataDir, clock } = deps;
-  const targetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
+  const rawTargetDay = opts.targetDay ?? localDay(clock.now(), clock.timeZone);
+  // 周反思在非周日顺延补跑时（如周日无对话、周一触发），反思上下文/周号/游标统一锚定至最近已完结周日，避免把上周反思标成新一周周号
+  const reflectTargetDay =
+    opts.scope === "weekly" ? (mostRecentSundayOnOrBefore(rawTargetDay) ?? rawTargetDay) : rawTargetDay;
   let weeklyRadarRes: MemoryRadarResult | null = null;
   const gate = await evaluateReflectGate(deps, {
     scope: opts.scope,
-    targetDay,
+    targetDay: reflectTargetDay,
     ...(opts.scope === "weekly" && deps.decisionClient
       ? {
           prepareRadarHint: async (changedPaths: string[]) => {
@@ -913,7 +921,7 @@ export async function evaluateAndRunReflect(
               decisionClient: deps.decisionClient,
               embedding: deps.embedding,
               scope: "weekly",
-              targetDay,
+              targetDay: rawTargetDay,
               newCardPaths: changedPaths,
               radarConfig: deps.getConfig?.()?.radar,
               episodeFadeDays: deps.getConfig?.()?.recall?.episodeFadeDays,
@@ -960,7 +968,7 @@ export async function evaluateAndRunReflect(
       decisionClient: deps.decisionClient,
       embedding: deps.embedding,
       scope: "weekly",
-      targetDay,
+      targetDay: rawTargetDay,
       newCardPaths: gate.changedPaths,
       radarConfig: deps.getConfig?.()?.radar,
       episodeFadeDays: deps.getConfig?.()?.recall?.episodeFadeDays,
@@ -980,7 +988,7 @@ export async function evaluateAndRunReflect(
 
   const outcome = await runMemoryReflectTask(deps, {
     scope: opts.scope,
-    targetDay,
+    targetDay: reflectTargetDay,
     changedPaths: gate.changedPaths,
     dailyRefPaths: gate.dailyRefPaths,
     decisionScores: gate.decisionScores,
@@ -993,10 +1001,8 @@ export async function evaluateAndRunReflect(
 
   if (outcome.ok) {
     const newHead = (await getMemoryHeadCommit(dataDir)) ?? gate.headCommit;
-    const cursorDay =
-      opts.scope === "weekly" ? (mostRecentSundayOnOrBefore(targetDay) ?? targetDay) : targetDay;
     markReflectCursorCompleted(db, opts.scope, clock.now(), {
-      targetDay: cursorDay,
+      targetDay: reflectTargetDay,
       commitHash: newHead,
       committed: outcome.committed,
     });

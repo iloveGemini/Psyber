@@ -5875,7 +5875,10 @@ class _AllToolsCatalogCard extends StatelessWidget {
                                           overflow: TextOverflow.ellipsis,
                                         ),
                                       ),
-                                      if (tool.security == 'confirm') ...[
+                                      if (tool.security == 'confirm' ||
+                                          (tool.security == 'guarded' &&
+                                              (tool.name == 'bash' ||
+                                                  tool.name.startsWith('fs_')))) ...[
                                         const SizedBox(width: 6),
                                         Container(
                                           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
@@ -5884,7 +5887,10 @@ class _AllToolsCatalogCard extends StatelessWidget {
                                             borderRadius: BorderRadius.circular(5),
                                             border: Border.all(color: colors.hairline),
                                           ),
-                                          child: Text('需审批', style: TextStyle(fontSize: 10, color: colors.inkQuiet)),
+                                          child: Text(
+                                            tool.security == 'confirm' ? '需审批' : '按需审批',
+                                            style: TextStyle(fontSize: 10, color: colors.inkQuiet),
+                                          ),
                                         ),
                                       ],
                                     ],
