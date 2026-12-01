@@ -11,6 +11,7 @@ import '../../core/media/image_picker.dart';
 import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/notifications/local_notifier.dart';
+import '../../core/perception/perception_reporter.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/qr_code_view.dart';
 import '../../shared/theme.dart';
@@ -593,6 +594,11 @@ class _SettingsPageState extends State<SettingsPage> {
           if (p.placeEnabled) '地点',
           if (p.phoneEnabled) '专注态',
           if (p.weatherEnabled) '天气',
+          if (p.musicEnabled) '音乐',
+          if (p.routineEnabled) '节律',
+          if (p.ambientEnabled) '环境',
+          if (p.presenceEnabled) '在场感',
+          if (p.calendarBusyEnabled) '忙闲',
         ];
         if (activeNames.isEmpty) return '已启用 · 尚未开启具体感知源';
         return '已开启 ${activeNames.length} 路 · ${activeNames.join(' / ')}';
@@ -6109,6 +6115,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   bool _hydrated = false;
   bool _enabled = false;
   bool _deskEnabled = false;
+  bool _deskLocalFallback = true;
   int _deskPollIntervalSec = 60;
   int _deskIdleThresholdMin = 5;
   int _deskStreakGraceMin = 10;
@@ -6117,6 +6124,14 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   bool _weatherEnabled = false;
   int _weatherPollIntervalMin = 45;
   int _weatherTempSwingThresholdC = 6;
+  bool _musicEnabled = false;
+  bool _musicIncludeTrackInfo = true;
+  bool _routineEnabled = false;
+  bool _ambientEnabled = false;
+  String _ambientRegion = 'CN';
+  bool _ambientAutoSyncTimezone = false;
+  bool _presenceEnabled = false;
+  bool _calendarBusyEnabled = false;
   bool _logEnabled = true;
 
   bool _saving = false;
@@ -6130,11 +6145,102 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   bool _shortcutHelpExpanded = false;
   String? _copiedHint;
 
+  IosGeofenceState? _geofenceState;
+  bool _geofenceBusy = false;
+  String? _geofenceFeedback;
+  String? _geofenceError;
+
   @override
   void initState() {
     super.initState();
     _syncFromSnap(widget.snap);
     unawaited(_loadLedger());
+    if (widget.controller.perceptionReporter.supportsIosGeofence) {
+      unawaited(_loadGeofenceState());
+    }
+  }
+
+  Future<void> _loadGeofenceState() async {
+    final st = await widget.controller.perceptionReporter.loadIosGeofenceState();
+    if (!mounted || st == null) return;
+    setState(() => _geofenceState = st);
+  }
+
+  Future<void> _markPlace(String value, String label) async {
+    if (_geofenceBusy) return;
+    setState(() {
+      _geofenceBusy = true;
+      _geofenceFeedback = null;
+      _geofenceError = null;
+    });
+    final res = await widget.controller.perceptionReporter.markCurrentPlaceAsGeofence(
+      value: value,
+      label: label,
+    );
+    if (!mounted) return;
+    setState(() {
+      _geofenceBusy = false;
+      if (res.state != null) _geofenceState = res.state;
+      if (res.ok) {
+        _geofenceFeedback = '已将当前位置在本地标记为「$label」（经纬度绝不上传）';
+      } else {
+        _geofenceError = res.error ?? '标记失败，请稍后重试';
+      }
+    });
+    if (res.ok) {
+      unawaited(_loadLedger());
+    }
+  }
+
+  Future<void> _promptCustomGeofence() async {
+    final labelCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义语义地点'),
+        content: TextField(
+          key: const Key('perception_custom_geofence_field'),
+          controller: labelCtrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '地点名称（如 健身房 / 父母家 / 书店）',
+            isDense: true,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('perception_custom_geofence_confirm'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('标记此处'),
+          ),
+        ],
+      ),
+    );
+    final label = labelCtrl.text.trim();
+    labelCtrl.dispose();
+    if (ok == true && label.isNotEmpty && mounted) {
+      await _markPlace(label, label);
+    }
+  }
+
+  Future<void> _removeGeofence(String id) async {
+    if (_geofenceBusy) return;
+    setState(() {
+      _geofenceBusy = true;
+      _geofenceFeedback = null;
+      _geofenceError = null;
+    });
+    final next = await widget.controller.perceptionReporter.removeIosGeofence(id);
+    if (!mounted) return;
+    setState(() {
+      _geofenceBusy = false;
+      if (next != null) _geofenceState = next;
+      _geofenceFeedback = '已移除该本地地理围栏';
+    });
   }
 
   @override
@@ -6154,6 +6260,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     }
     _enabled = p.enabled;
     _deskEnabled = p.deskEnabled;
+    _deskLocalFallback = p.deskLocalFallback;
     _deskPollIntervalSec = p.deskPollIntervalSec;
     _deskIdleThresholdMin = p.deskIdleThresholdMin;
     _deskStreakGraceMin = p.deskStreakGraceMin;
@@ -6162,6 +6269,14 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     _weatherEnabled = p.weatherEnabled;
     _weatherPollIntervalMin = p.weatherPollIntervalMin;
     _weatherTempSwingThresholdC = p.weatherTempSwingThresholdC;
+    _musicEnabled = p.musicEnabled;
+    _musicIncludeTrackInfo = p.musicIncludeTrackInfo;
+    _routineEnabled = p.routineEnabled;
+    _ambientEnabled = p.ambientEnabled;
+    _ambientRegion = p.ambientRegion;
+    _ambientAutoSyncTimezone = p.ambientAutoSyncTimezone;
+    _presenceEnabled = p.presenceEnabled;
+    _calendarBusyEnabled = p.calendarBusyEnabled;
     _logEnabled = p.logEnabled;
   }
 
@@ -6183,6 +6298,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
           'enabled': _enabled,
           'desk': {
             'enabled': _deskEnabled,
+            'localFallback': _deskLocalFallback,
             'pollIntervalSec': _deskPollIntervalSec,
             'idleThresholdMin': _deskIdleThresholdMin,
             'streakGraceMin': _deskStreakGraceMin,
@@ -6195,6 +6311,18 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
             'pollIntervalMin': _weatherPollIntervalMin,
             'tempSwingThresholdC': _weatherTempSwingThresholdC,
           },
+          'music': {
+            'enabled': _musicEnabled,
+            'includeTrackInfo': _musicIncludeTrackInfo,
+          },
+          'routine': {'enabled': _routineEnabled},
+          'ambient': {
+            'enabled': _ambientEnabled,
+            'region': _ambientRegion,
+            'autoSyncTimezone': _ambientAutoSyncTimezone,
+          },
+          'presence': {'enabled': _presenceEnabled},
+          'calendarBusy': {'enabled': _calendarBusyEnabled},
           'logEnabled': _logEnabled,
         },
       });
@@ -6303,6 +6431,11 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
         'place' => '位置',
         'phone' => '手机',
         'weather' => '天气',
+        'music' => '音乐',
+        'routine' => '节律',
+        'ambient' => '环境',
+        'presence' => '在场',
+        'calendar_busy' => '忙闲',
         _ => domain,
       };
 
@@ -6311,15 +6444,18 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     final snap = ledger.snapshot;
     final desk = snap['desk'];
     if (desk is Map) {
+      final inCall = desk['inCall'] == true;
       final state = desk['state'] as String? ?? '';
       final streakMin = (desk['activeStreakMin'] as num?)?.toInt() ?? 0;
       final domCat = desk['dominantCategory'] as String? ?? '';
       final idleSec = (desk['idleSec'] as num?)?.toInt() ?? 0;
-      final text = switch (state) {
-        'locked' => '已锁屏',
-        'idle' => '空闲约 ${(idleSec / 60).floor().clamp(1, 999)} 分钟',
-        _ => streakMin >= 5 ? '连续活跃约 $streakMin 分钟（$domCat）' : '活跃中（$domCat）',
-      };
+      final text = inCall
+          ? '正在通话/会议中'
+          : switch (state) {
+              'locked' => '已锁屏',
+              'idle' => '空闲约 ${(idleSec / 60).floor().clamp(1, 999)} 分钟',
+              _ => streakMin >= 5 ? '连续活跃约 $streakMin 分钟（$domCat）' : '活跃中（$domCat）',
+            };
       lines.add(('桌面', text));
     }
     final place = snap['place'];
@@ -6333,12 +6469,56 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
       final label = phone['label'] as String? ?? focus;
       lines.add(('手机', focus == 'off' ? '未开启专注' : label));
     }
+    final music = snap['music'];
+    if (music is Map) {
+      final state = music['state'] as String? ?? 'stopped';
+      final title = music['title'] as String?;
+      final artist = music['artist'] as String?;
+      if (state == 'playing') {
+        final track = (title != null && title.isNotEmpty)
+            ? (artist != null && artist.isNotEmpty ? '《$title》- $artist' : '《$title》')
+            : '正在听音乐';
+        lines.add(('音乐', track));
+      }
+    }
+    final routine = snap['routine'];
+    if (routine is Map) {
+      final sleep = routine['sleepSummary'];
+      if (sleep is Map && (sleep['label'] as String? ?? '').isNotEmpty) {
+        lines.add(('节律', sleep['label'] as String));
+      } else if (routine['wokeUpAt'] is num) {
+        lines.add(('节律', '已记录起床信号'));
+      }
+    }
+    final cal = snap['calendarBusy'];
+    if (cal is Map) {
+      if (cal['inBusy'] == true) {
+        lines.add(('忙闲', '忙碌中'));
+      } else if (cal['windows'] is List && (cal['windows'] as List).isNotEmpty) {
+        lines.add(('忙闲', '已同步 ${(cal['windows'] as List).length} 段脱敏忙闲'));
+      }
+    }
+    final ambient = snap['ambient'];
+    if (ambient is Map) {
+      final clientTz = ambient['clientTimezone'] as String? ?? '';
+      if (clientTz.isNotEmpty) lines.add(('时区', clientTz));
+    }
+    final presence = snap['presence'];
+    if (presence is Map) {
+      final platform = presence['platform'] as String? ?? '';
+      final state = presence['state'] as String? ?? '';
+      if (platform.isNotEmpty) {
+        lines.add(('当前端', '$platform · ${state == 'active' ? '活跃' : '后台'}'));
+      }
+    }
     final weather = snap['weather'];
     if (weather is Map) {
       final loc = weather['locationLabel'] as String? ?? '当地';
       final cond = weather['conditionLabel'] as String? ?? '';
       final temp = weather['temperatureC'];
-      lines.add(('天气', '$loc $cond ${temp ?? ''}°C'.trim()));
+      final aqi = weather['usAqi'];
+      final aqiSuffix = (aqi is num && aqi >= 150) ? ' · AQI ${aqi.toInt()}' : '';
+      lines.add(('天气', '$loc $cond ${temp ?? ''}°C$aqiSuffix'.trim()));
     }
     return lines;
   }
@@ -6415,8 +6595,8 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                   _QuietSwitchTile(
                     key: const Key('perception_desk_switch'),
                     contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                    title: '桌面忙闲（Mac 本机）',
-                    subtitle: '仅采样空闲时长、锁屏与前台应用粗分类，绝不读取窗口标题、网址或按键',
+                    title: '桌面忙闲与通话占用',
+                    subtitle: '桌面客户端本地采样空闲、锁屏、通话占用与粗分类，绝不读取窗口标题、网址或按键',
                     value: _deskEnabled,
                     onChanged: (v) {
                       setState(() => _deskEnabled = v);
@@ -6428,6 +6608,30 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       padding: const EdgeInsets.fromLTRB(8, 4, 4, 8),
                       child: Column(
                         children: [
+                          ValueListenableBuilder<bool>(
+                            valueListenable: widget.controller.clientDeskSendAppNameNotifier,
+                            builder: (context, sendAppName, _) => _QuietSwitchTile(
+                              key: const Key('perception_desk_local_redact_switch'),
+                              contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                              title: '客户端就地脱敏（不发送具体 App 名）',
+                              subtitle: '开启后仅把前台应用在本地归类为 7 种粗分类再发给服务端',
+                              value: !sendAppName,
+                              onChanged: (redact) {
+                                widget.controller.setClientDeskSendAppName(!redact);
+                              },
+                            ),
+                          ),
+                          _QuietSwitchTile(
+                            key: const Key('perception_desk_local_fallback_switch'),
+                            contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                            title: '无客户端上报时由服务端本机兜底',
+                            subtitle: '同机部署关窗不断感知；服务端部署在远程 Linux 时可关闭',
+                            value: _deskLocalFallback,
+                            onChanged: (v) {
+                              setState(() => _deskLocalFallback = v);
+                              unawaited(_savePerception());
+                            },
+                          ),
                           _buildStepperRow(
                             label: '空闲判定阈值',
                             valueText: '${_deskIdleThresholdMin}m',
@@ -6484,19 +6688,124 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                   _QuietSwitchTile(
                     key: const Key('perception_place_switch'),
                     contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                    title: '语义地点（iPhone 快捷指令）',
-                    subtitle: '仅收 home / work / out 等语义标签，服务端硬拦截任何经纬度 GPS 坐标',
+                    title: '语义地点（iOS 内置地理围栏 / 快捷指令）',
+                    subtitle: '仅收 home / work / out 等语义标签，坐标仅留手机本地，服务端硬拦截 GPS 经纬度',
                     value: _placeEnabled,
                     onChanged: (v) {
                       setState(() => _placeEnabled = v);
                       unawaited(_savePerception());
+                      if (v && widget.controller.perceptionReporter.supportsIosGeofence) {
+                        unawaited(_loadGeofenceState());
+                      }
                     },
                   ),
+                  if (_placeEnabled && widget.controller.perceptionReporter.supportsIosGeofence) ...[
+                    Container(
+                      key: const Key('ios_geofence_card'),
+                      margin: const EdgeInsets.fromLTRB(6, 4, 4, 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: colors.mineralCanvas,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            '手机本地地理围栏（无需配置定位快捷指令）',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              OutlinedButton(
+                                key: const Key('ios_geofence_mark_home'),
+                                onPressed: _geofenceBusy ? null : () => unawaited(_markPlace('home', '在家')),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text('把此处设为「家」', style: TextStyle(fontSize: 11.5)),
+                              ),
+                              OutlinedButton(
+                                key: const Key('ios_geofence_mark_work'),
+                                onPressed: _geofenceBusy ? null : () => unawaited(_markPlace('work', '公司')),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text('把此处设为「公司」', style: TextStyle(fontSize: 11.5)),
+                              ),
+                              OutlinedButton(
+                                key: const Key('ios_geofence_mark_custom'),
+                                onPressed: _geofenceBusy ? null : () => unawaited(_promptCustomGeofence()),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text('自定义地点', style: TextStyle(fontSize: 11.5)),
+                              ),
+                            ],
+                          ),
+                          if (_geofenceState != null && _geofenceState!.geofences.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final fence in _geofenceState!.geofences)
+                                  InputChip(
+                                    key: Key('ios_geofence_chip_${fence.value}'),
+                                    label: Text(
+                                      '${fence.label} · 半径 ${fence.radiusMeters}m',
+                                      style: TextStyle(fontSize: 11.5, color: colors.inkDeep),
+                                    ),
+                                    onDeleted: _geofenceBusy
+                                        ? null
+                                        : () => unawaited(_removeGeofence(fence.id)),
+                                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                              ],
+                            ),
+                          ],
+                          if (_geofenceState?.authorization == 'whenInUse') ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              '当前定位权限为「使用 App 期间」。如需关闭 App 后仍自动感应到家/离家，请在 iPhone 设置中改为「始终」。',
+                              style: TextStyle(fontSize: 11, color: colors.inkQuiet, height: 1.4),
+                            ),
+                          ],
+                          if (_geofenceError != null) ...[
+                            const SizedBox(height: 6),
+                            Text(_geofenceError!, style: TextStyle(fontSize: 11.5, color: colors.dangerInk)),
+                          ],
+                          if (_geofenceFeedback != null) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              _geofenceFeedback!,
+                              style: TextStyle(fontSize: 11.5, color: colors.statusSuccess),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
                   Divider(height: 12, color: colors.hairline),
                   _QuietSwitchTile(
                     key: const Key('perception_phone_switch'),
                     contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                    title: '手机专注态（iPhone 快捷指令）',
+                    title: '手机专注态（iOS 快捷指令动作）',
                     subtitle: '接收工作 / 驾驶 / 睡眠等专注模式开启与结束边沿',
                     value: _phoneEnabled,
                     onChanged: (v) {
@@ -6583,6 +6892,111 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       ),
                     ),
                   ],
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_music_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '音乐两态（正在听 / 停了）',
+                    subtitle: '桌面端余光读取 Apple Music / Spotify 播放状态（暂停满 2 分钟才报停，绝不刷屏）',
+                    value: _musicEnabled,
+                    onChanged: (v) {
+                      setState(() => _musicEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  if (_musicEnabled)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 0, 4, 6),
+                      child: _QuietSwitchTile(
+                        key: const Key('perception_music_track_info_switch'),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                        title: '附带歌名与歌手',
+                        subtitle: '关闭后仅保留“正在听音乐 / 停了”，不上传具体曲目名',
+                        value: _musicIncludeTrackInfo,
+                        onChanged: (v) {
+                          setState(() => _musicIncludeTrackInfo = v);
+                          unawaited(_savePerception());
+                        },
+                      ),
+                    ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_routine_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '生活节律边沿（起床 / 睡前 / 低电）',
+                    subtitle: '接收早晨闹钟停起床、深夜插电准备休息、低电量预警与昨晚睡眠粗档位',
+                    value: _routineEnabled,
+                    onChanged: (v) {
+                      setState(() => _routineEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_ambient_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '零隐私环境增强（时区 / 调休 / AQI 与日落）',
+                    subtitle: '不采集隐私内容：识别法定节假日与调休补班、同步客户端时区变化、补齐天气 AQI 与日落',
+                    value: _ambientEnabled,
+                    onChanged: (v) {
+                      setState(() => _ambientEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  if (_ambientEnabled)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 2, 4, 6),
+                      child: Column(
+                        children: [
+                          _QuietSwitchTile(
+                            key: const Key('perception_ambient_sync_tz_switch'),
+                            contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                            title: '跨时区自动同步睡眠窗',
+                            subtitle: '出差旅行时客户端上报新时区自动更新服务端时区，防止半夜误醒',
+                            value: _ambientAutoSyncTimezone,
+                            onChanged: (v) {
+                              setState(() => _ambientAutoSyncTimezone = v);
+                              unawaited(_savePerception());
+                            },
+                          ),
+                          _QuietSwitchTile(
+                            key: const Key('perception_ambient_cn_holiday_switch'),
+                            contentPadding: const EdgeInsets.symmetric(vertical: 2),
+                            title: '启用中国法定节假日与调休识别',
+                            subtitle: '周六调休补班或长假期间自动标注，避免周末/工作日错位',
+                            value: _ambientRegion == 'CN',
+                            onChanged: (v) {
+                              setState(() => _ambientRegion = v ? 'CN' : 'NONE');
+                              unawaited(_savePerception());
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_presence_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '多端在场感',
+                    subtitle: '记录当前活跃的是手机还是电脑（仅更新快照，不写入账本历史）',
+                    value: _presenceEnabled,
+                    onChanged: (v) {
+                      setState(() => _presenceEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
+                  Divider(height: 12, color: colors.hairline),
+                  _QuietSwitchTile(
+                    key: const Key('perception_calendar_busy_switch'),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                    title: '脱敏日程忙闲时段',
+                    subtitle: '仅接收纯忙闲时间块，服务端硬拦截任何标题、地点或参会人等日程明细',
+                    value: _calendarBusyEnabled,
+                    onChanged: (v) {
+                      setState(() => _calendarBusyEnabled = v);
+                      unawaited(_savePerception());
+                    },
+                  ),
                   Divider(height: 12, color: colors.hairline),
                   _QuietSwitchTile(
                     key: const Key('perception_log_switch'),
@@ -6693,17 +7107,50 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       ),
                       OutlinedButton(
                         key: const Key('perception_clear_mobile'),
-                        onPressed: _clearing ? null : () => unawaited(_clearScope('mobile', '位置与手机记录')),
+                        onPressed: _clearing ? null : () => unawaited(_clearScope('mobile', '位置/手机/节律记录')),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                           minimumSize: Size.zero,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         ),
                         child: Text(
-                          '清位置/手机 (${ledger.countOf('place') + ledger.countOf('phone')})',
+                          '清移动 (${ledger.countOf('place') + ledger.countOf('phone') + ledger.countOf('routine')})',
                           style: const TextStyle(fontSize: 11.5),
                         ),
                       ),
+                      if (ledger.countOf('music') > 0)
+                        OutlinedButton(
+                          key: const Key('perception_clear_music'),
+                          onPressed: _clearing ? null : () => unawaited(_clearScope('music', '音乐记录')),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: Text('清音乐 (${ledger.countOf('music')})', style: const TextStyle(fontSize: 11.5)),
+                        ),
+                      if (ledger.countOf('calendar_busy') > 0)
+                        OutlinedButton(
+                          key: const Key('perception_clear_calendar'),
+                          onPressed: _clearing ? null : () => unawaited(_clearScope('calendar_busy', '日程忙闲记录')),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: Text('清忙闲 (${ledger.countOf('calendar_busy')})', style: const TextStyle(fontSize: 11.5)),
+                        ),
+                      if (ledger.countOf('ambient') > 0)
+                        OutlinedButton(
+                          key: const Key('perception_clear_ambient'),
+                          onPressed: _clearing ? null : () => unawaited(_clearScope('ambient', '环境记录')),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: Text('清环境 (${ledger.countOf('ambient')})', style: const TextStyle(fontSize: 11.5)),
+                        ),
                       OutlinedButton(
                         key: const Key('perception_clear_weather'),
                         onPressed: _clearing ? null : () => unawaited(_clearScope('weather', '天气记录')),
@@ -6787,7 +7234,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        'iPhone 快捷指令上报端点与示例',
+                        'iPhone 快捷指令接入（原生动作 10 秒配完 / HTTP 备用）',
                         style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: colors.inkDeep),
                       ),
                     ],
@@ -6795,11 +7242,16 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                 ),
                 if (_shortcutHelpExpanded) ...[
                   const SizedBox(height: 8),
+                  Text(
+                    '推荐（iOS 16+）：打开快捷指令 → 自动化 → 选「专注模式开/关」「闹钟停止」或「充电器连接」→ 搜 Psyber 选择「向 Psyber 汇报状态」→ 下拉选状态即可，自动复用已配对连接，无需手填 URL 或 Token。',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkDeep, height: 1.45),
+                  ),
+                  const SizedBox(height: 6),
                   Row(
                     children: [
                       Expanded(
                         child: Text(
-                          'POST $reportEndpoint',
+                          'HTTP 备用：POST $reportEndpoint',
                           style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkQuiet),
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -6817,7 +7269,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                     ],
                   ),
                   Text(
-                    '请求头加 Authorization: Bearer <设备Token>，JSON 体如 {"sensor":"place","value":"home"} 或 {"sensor":"phone","value":"work"}（结束传 "off"）。完整图文步骤见 docs/howto/perception-shortcuts.md。',
+                    '手动 HTTP 时加头 Authorization: Bearer <设备Token>，JSON 如 {"sensor":"phone","value":"work"} 或 {"sensor":"routine","value":"woke_up"}。完整图文步骤见 docs/howto/perception-shortcuts.md。',
                     style: TextStyle(fontSize: 11.5, color: colors.inkQuiet, height: 1.45),
                   ),
                   if (_copiedHint != null) ...[

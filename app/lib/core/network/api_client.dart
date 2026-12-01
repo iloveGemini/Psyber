@@ -330,10 +330,16 @@ abstract class PsyberApiClient {
     int limit = 50,
   });
 
-  /// Ring 2：按域一键彻底擦除感知账本（desk / place / phone / weather / mobile / all）。
+  /// Ring 2：按域一键彻底擦除感知账本（desk / place / phone / weather / music / routine / ambient / presence / calendar_busy / mobile / all）。
   Future<int> clearPerceptionLedger(
     ConnectionProfile profile,
     String scope,
+  );
+
+  /// Ring 2：客户端主动上报已就地脱敏的伴生余光感知（POST /api/v1/perception/report）。
+  Future<void> reportPerception(
+    ConnectionProfile profile,
+    Map<String, dynamic> payload,
   );
 
   /// Ring 1.5/2：响应同步高风险工具审批卡。
@@ -1530,6 +1536,23 @@ class HttpPsyberApiClient implements PsyberApiClient {
       bearerToken: profile.token,
     );
     return (json['deletedCount'] as num?)?.toInt() ?? 0;
+  }
+
+  @override
+  Future<void> reportPerception(
+    ConnectionProfile profile,
+    Map<String, dynamic> payload,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/perception/report',
+    );
+    await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: payload,
+      timeout: const Duration(seconds: 8),
+    );
   }
 
   @override

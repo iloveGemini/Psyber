@@ -128,22 +128,23 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - **隐私挡位**：设置项 `perception.music.includeTrackInfo`（默认 `true`）允许用户切换「报歌名与歌手」或极简挡「仅报正在听音乐 / 停了」。
 
 ### 5.2 轨道 B：全端内置迷你唱片胶囊 + 可插拔音源（`MusicSourceProvider`）
-- **客户端体验（iOS / macOS / Android / Windows 统一）**：
-  - 聊天页可自由拖拽吸附边缘的**迷你悬浮唱片胶囊**（折叠态为转动的极简唱片图标 + 暂停/切歌轻按钮；展开态显示封面、同步 `.lrc` 歌词、当前播放列表、白噪音混音与「和 Psyber 一起听」状态）；
-  - 底层统一使用 Flutter `just_audio` + `audio_service`，原生支持锁屏封面控制与后台播放。
+- **客户端体验（iOS / macOS 原生零三方依赖）**：
+  - 聊天页可自由拖拽吸附边缘的**迷你悬浮唱片胶囊**（折叠态为转动的极简唱片图标 + 暂停/切歌/红心轻按钮 + 单行实时歌词；展开为暖纸**唱片抽屉**，包含封面、同步 LRC 滚动歌词、本地曲库、白噪音切换、网易云扫码登录、我的歌单、每日推荐、私人 FM 与搜歌）；
+  - 播放底层采用原生 `psyber/music` 通道（iOS / macOS 共用系统 `AVPlayer` + `AVAudioEngine` 程序合成雨声/微风/咖啡馆白噪音 + `MPNowPlayingInfoCenter` 锁屏封面与后台控播），零额外第三方插件依赖；
+  - 严格遵守**开窗不自动外放**：打开 App 仅恢复歌名/歌词元信息，只有用户点击播放或 Psyber 在线实时调 `music_play`（`emitter: "agent"`）时才响起。
 - **服务端与音源可插拔边界（绝不把第三方非官方 API 硬编码进核心）**：
   - 服务端新增统一音乐会话与音源适配抽象 `MusicSourceProvider`（位于 `server/src/extensions/music/`）：
     ```ts
     export interface MusicTrack {
-      id: string;
-      source: string;          // "local" | "ambient" | "netease" | ...
+      id: string;              // local:<hash> | netease:<id>
+      source: string;          // "local" | "netease"
       title: string;
-      artist?: string;
+      artist: string;
       album?: string;
       durationSec?: number;
       coverUrl?: string;
-      streamUrl: string;       // 经服务端鉴权代理或本地 Range 流
-      lrcText?: string;        // 可选同步歌词
+      streamUrl?: string;      // 本地 Range 流或解析后的 HTTPS 音频地址
+      lrcText?: string;        // 可选同步 LRC 歌词
     }
 
     export interface MusicSourceProvider {
@@ -151,19 +152,22 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
       readonly label: string;
       isAvailable(): Promise<boolean>;
       search(query: string, limit?: number): Promise<MusicTrack[]>;
-      listPlaylists?(): Promise<Array<{ id: string; name: string; trackCount: number }>>;
-      getPlaylistTracks?(playlistId: string): Promise<MusicTrack[]>;
+      listPlaylists?(): Promise<MusicPlaylistSummary[]>;
+      getPlaylistTracks?(playlistId: string, limit?: number): Promise<MusicTrack[]>;
       resolveTrack(trackId: string): Promise<MusicTrack | null>;
     }
     ```
   - **内置默认音源（开箱即用、零外部风险）**：
-    1. `local`：读取 `<dataDir>/library/music/` 本地音频（MP3/FLAC/M4A + 同名 `.lrc`）并提供 HTTP `Range` 流；
-    2. `ambient`：内置轻量白噪音/环境音循环（雨声 / 咖啡馆 / 微风 / 壁炉）；
-  - **可选外部音源插件（如网易云音乐适配）**：
-    - 通过 `config.json` 的 `music.providers.netease`（例如配置本地/自建桥接地址或启用独立扩展模块）按需挂载为 `MusicSourceProvider`；
-    - 协议与主播放器和 UI **100% 解耦**：客户端只认统一的 `/api/v1/music/*` 接口和 `MusicTrack` 结构；无论未来接网易云、Navidrome/Subsonic 还是其他个人曲库，Flutter 端一行 UI 都不用改；
-  - **与 Psyber 互动（Tier 2/3 工具，不破坏 Prompt Cache）**：
-    - `music.status` / `music.search` / `music.play` / `music.queue`（允许 Psyber 在“一起听”时看当前歌单与歌词，或顺手为你点一首歌放进队列；切歌/点歌通过 SSE `music.updated` 实时同步到所有在线客户端）。
+    1. `local`：读取 `<dataDir>/library/music/` 本地音频（MP3/FLAC/M4A/WAV + 同名 `.lrc`）并提供支持 `Range` 拖拽的鉴权流 `GET /api/v1/music/local/:id/stream`；
+    2. `noise`：客户端原生 `AVAudioEngine` 实时合成雨声（`rain`）/ 微风（`breeze`）/ 咖啡馆（`coffee`）三种氛围白噪音（零音频包体积、零网络依赖）；
+  - **可选外部音源插件（网易云音乐适配）**：
+    - 在 `server/src/extensions/music/netease_provider.ts` 按需封装 `@neteasecloudmusicapienhanced/api`（可通过 `config.json` `music.neteaseEnabled` 关闭，默认允许用户按需扫码启用）；
+    - Cookie 强制存于 `0600` 权限的 `<dataDir>/credentials.json`（`neteaseCookie`），绝不进 `config.json`、日志或 SSE；
+    - 协议与主播放器和 UI **100% 解耦**：客户端只认统一的 `/api/v1/music/*` 接口、SSE `music.updated` 与 `MusicTrack` 结构。
+  - **与 Psyber 互动（Tier 3 工具 + 3 句歌词窗，零破坏 Prompt Cache）**：
+    - Tier 3 注册 `music_search`、`music_play`、`music_playlist`、`music_comments`（仅在检索结果白名单内放行 ID，防止编造曲目）；
+    - 播放中在 Dynamic Tail 注入极薄 `<music>` 摘要（含曲名/白噪音模式与**前一句 / 当前句 / 下一句** 3 句实时歌词窗）；
+    - 播放状态切换自动联动 `PerceptionHub`（若开启 `perception.music.enabled`），无需客户端再重复上报内置播放状态。
 
 ---
 
@@ -219,10 +223,10 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
   - `perception/hub.ts` 落地：① 客户端 `desk` 优先级仲裁（防同机双采）+ `inCall` 通话态；② 新增 `music` / `routine` / `timezone` / `presence` / `calendar_busy` 上报与敏感字段硬拦截；③ 天气顺带拉取 Open-Meteo AQI 与日落时刻；④ 内置极简 `ambient` 法定节假日/调休模块；⑤ 更新 `<perception>` 防抖单行渲染与透明账本分域擦除；
   - `mood/schedule.ts` 扩展触发器事件枚举；
   - 补齐 `server/tests/perception_triggers.test.ts` 全离线回归用例并通过 `bun run typecheck && bun test`。
-- [ ] **Slice 2 · macOS 桌面端本地感知采样器（`app/`）**：
+- [x] **Slice 2 · macOS 桌面端本地感知采样器（`app/`）**：
   - `app/macos/Runner/MainFlutterWindow.swift` 新增 `psyber/perception` MethodChannel（零权限弹窗采 `idleSec`/`locked`/`appName`，系统音乐两态读取与麦克风/摄像头占用检测）；
   - `app/lib/core/perception/perception_reporter.dart` 实现周期低频采集、本地 7 粗分类脱敏（默认不发具体 App 名）、变化防抖上报与设置页开关/账本 UI 同步。
-- [ ] **Slice 3 · iOS 内置语义地理围栏 + 时区/在场感 + 原生 `AppIntent`（`app/`）**：
+- [x] **Slice 3 · iOS 内置语义地理围栏 + 时区/在场感 + 原生 `AppIntent`（`app/`）**：
   - `app/ios/Runner/` 新增 `CoreLocation` 围栏管理桥接与本地坐标持久化（仅在手机本地存圆心半径，上报只发 `home`/`work`/`out`）；
   - 新增 Swift `ReportPsyberStatusIntent`（iOS 16+ `AppIntent`）暴露「向 Psyber 汇报状态」给系统快捷指令；
   - 客户端接入自动时区检测、前后台 `presence` 上报、设置页「地点围栏管理」UI，并更新 [`docs/howto/perception-shortcuts.md`](../howto/perception-shortcuts.md)。

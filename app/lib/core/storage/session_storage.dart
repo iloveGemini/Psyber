@@ -78,6 +78,9 @@ abstract class SessionStorage {
   Future<void> saveThemePreferences(ThemePreferences prefs) async {}
   Future<String> loadVoiceLocale() async => 'zh-CN';
   Future<void> saveVoiceLocale(String locale) async {}
+  /// 客户端本地隐私偏好：桌面采样上报时是否附带具体前台 App 名称（默认 false，仅发 7 粗分类）
+  Future<bool> loadClientDeskSendAppName() async => false;
+  Future<void> saveClientDeskSendAppName(bool sendAppName) async {}
 }
 
 class MemorySessionStorage implements SessionStorage {
@@ -87,6 +90,7 @@ class MemorySessionStorage implements SessionStorage {
   String _draft = '';
   ThemePreferences _themePrefs = const ThemePreferences();
   String _voiceLocale = 'zh-CN';
+  bool _clientDeskSendAppName = false;
 
   MemorySessionStorage([ConnectionProfile? initial, String? clientId])
       : _clientId = clientId ?? _generateStableClientId() {
@@ -161,6 +165,14 @@ class MemorySessionStorage implements SessionStorage {
   @override
   Future<void> saveVoiceLocale(String locale) async {
     _voiceLocale = locale;
+  }
+
+  @override
+  Future<bool> loadClientDeskSendAppName() async => _clientDeskSendAppName;
+
+  @override
+  Future<void> saveClientDeskSendAppName(bool sendAppName) async {
+    _clientDeskSendAppName = sendAppName;
   }
 }
 
@@ -514,6 +526,40 @@ class FileSessionStorage implements SessionStorage {
       }
     } catch (_) {
       // 语音语言偏好写入失败静默忽略
+    }
+  }
+
+  File _deskSendAppNameFile(File sessionFile) =>
+      File('${sessionFile.parent.path}/client_desk_send_app_name.txt');
+
+  @override
+  Future<bool> loadClientDeskSendAppName() async {
+    try {
+      final f = _deskSendAppNameFile(await _getFile());
+      if (!await f.exists()) return false;
+      return (await f.readAsString()).trim().toLowerCase() == 'true';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<void> saveClientDeskSendAppName(bool sendAppName) async {
+    try {
+      final f = _deskSendAppNameFile(await _getFile());
+      await f.parent.create(recursive: true);
+      _tmpSeq += 1;
+      final tmp = File('${f.path}.tmp.${DateTime.now().microsecondsSinceEpoch}.$_tmpSeq');
+      try {
+        await tmp.writeAsString('${sendAppName ? 'true' : 'false'}\n', flush: true);
+        await tmp.rename(f.path);
+      } finally {
+        if (await tmp.exists()) {
+          await tmp.delete();
+        }
+      }
+    } catch (_) {
+      // 本地脱敏偏好写入失败静默忽略
     }
   }
 }

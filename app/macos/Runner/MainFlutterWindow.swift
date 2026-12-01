@@ -1,5 +1,7 @@
 import AVFoundation
 import Cocoa
+import CoreAudio
+import CoreMediaIO
 import FlutterMacOS
 import Speech
 import UserNotifications
@@ -8,6 +10,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var desktopMediaChannel: FlutterMethodChannel?
   private var localNotificationsChannel: FlutterMethodChannel?
   private var voiceController: PsyberVoiceController?
+  private var perceptionController: PsyberMacPerceptionController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -59,6 +62,20 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       voiceCtrl?.handle(call, result: result)
     }
     self.voiceController = voiceCtrl
+
+    let perceptionChannel = FlutterMethodChannel(
+      name: "psyber/perception",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let perceptionCtrl = PsyberMacPerceptionController(
+      isPsyberVoiceRecording: { [weak voiceCtrl] in
+        voiceCtrl?.isRecording ?? false
+      }
+    )
+    perceptionChannel.setMethodCallHandler { [weak perceptionCtrl] call, result in
+      perceptionCtrl?.handle(call, result: result)
+    }
+    self.perceptionController = perceptionCtrl
 
     super.awakeFromNib()
     self.title = "Psyber"
@@ -252,7 +269,7 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
 
-  private var isRecording = false
+  private(set) var isRecording = false
   private var recordingStartedAt: Date?
   private var lastUpdateEmitAt: TimeInterval = 0
   private var committedTranscript = ""
@@ -757,5 +774,310 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
     DispatchQueue.main.async { [weak self] in
       self?.stopPlayback(notify: true)
     }
+  }
+}
+
+/// macOS 伴生余光感知采集器（Spec 08 Slice 2）：
+/// - 全部基于沙盒安全的原生只读 Framework（CoreGraphics / AppKit / CoreAudio / CoreMediaIO / DistributedNotification）；
+/// - 零权限弹窗、绝不读取窗口标题/网址/输入内容/音视频流；
+/// - 仅向 Dart 侧提供原始粗状态，脱敏与防抖上报由 ClientPerceptionReporter 统一管控。
+private final class PsyberMacPerceptionController {
+  private let isPsyberVoiceRecording: () -> Bool
+  private var observers: [NSObjectProtocol] = []
+  private let stateLock = NSLock()
+
+  private var musicState: String = "stopped" // playing | paused | stopped
+  private var musicTitle: String?
+  private var musicArtist: String?
+  private var musicSource: String?
+  private var musicUpdatedAtMs: Int64 = 0
+
+  init(isPsyberVoiceRecording: @escaping () -> Bool) {
+    self.isPsyberVoiceRecording = isPsyberVoiceRecording
+    registerMusicObservers()
+  }
+
+  deinit {
+    let center = DistributedNotificationCenter.default()
+    for token in observers {
+      center.removeObserver(token)
+    }
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "sampleMacPerception":
+      collectSample(completion: result)
+    case "getTimeZone":
+      result(TimeZone.current.identifier)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func registerMusicObservers() {
+    let center = DistributedNotificationCenter.default()
+    let targets: [(Notification.Name, String)] = [
+      (Notification.Name("com.apple.Music.playerInfo"), "apple_music"),
+      (Notification.Name("com.apple.iTunes.playerInfo"), "apple_music"),
+      (Notification.Name("com.spotify.client.PlaybackStateChanged"), "spotify"),
+    ]
+    for (name, sourceName) in targets {
+      let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+        self?.handleMusicNotification(note, source: sourceName)
+      }
+      observers.append(token)
+    }
+  }
+
+  private func handleMusicNotification(_ note: Notification, source: String) {
+    guard let info = note.userInfo else { return }
+    let rawState = (info["Player State"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalizedState: String
+    switch rawState {
+    case "playing":
+      normalizedState = "playing"
+    case "paused":
+      normalizedState = "paused"
+    case "stopped":
+      normalizedState = "stopped"
+    default:
+      return
+    }
+    let title = (info["Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let artist = (info["Artist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+    stateLock.lock()
+    musicState = normalizedState
+    musicTitle = (title?.isEmpty == false) ? title : nil
+    musicArtist = (artist?.isEmpty == false) ? artist : nil
+    musicSource = source
+    musicUpdatedAtMs = nowMs
+    stateLock.unlock()
+  }
+
+  private func isMusicSourceAppRunning(_ source: String?, runningBundleIds: Set<String>) -> Bool {
+    guard let source else { return false }
+    switch source {
+    case "apple_music":
+      return runningBundleIds.contains("com.apple.Music") || runningBundleIds.contains("com.apple.iTunes")
+    case "spotify":
+      return runningBundleIds.contains("com.spotify.client")
+    default:
+      return true
+    }
+  }
+
+  private func collectSample(completion: @escaping FlutterResult) {
+    let idleRaw = CGEventSource.secondsSinceLastEventType(
+      .combinedSessionState,
+      eventType: CGEventType(rawValue: UInt32.max)!
+    )
+    let idleSec = (idleRaw.isFinite && idleRaw >= 0) ? Int(idleRaw.rounded(.down)) : 0
+
+    let frontApp = NSWorkspace.shared.frontmostApplication
+    let frontBundleId = frontApp?.bundleIdentifier ?? ""
+    var locked = frontBundleId == "com.apple.loginwindow"
+    if !locked, let sessionDict = CGSessionCopyCurrentDictionary() as? [String: Any] {
+      if let flag = sessionDict["CGSSessionScreenIsLocked"] as? Bool {
+        locked = flag
+      } else if let num = sessionDict["CGSSessionScreenIsLocked"] as? NSNumber {
+        locked = num.boolValue
+      }
+    }
+
+    let appName: String? = locked ? nil : frontApp?.localizedName
+    let tzId = TimeZone.current.identifier
+    let psyberRecording = isPsyberVoiceRecording()
+
+    // 若外部音乐 App 在播放中直接退出/强退，系统不一定补发 Stopped 通知；核对进程存活防状态卡死
+    let runningBundleIds = Set(
+      NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
+    )
+    stateLock.lock()
+    if musicState != "stopped",
+       !isMusicSourceAppRunning(musicSource, runningBundleIds: runningBundleIds) {
+      musicState = "stopped"
+      musicTitle = nil
+      musicArtist = nil
+      musicUpdatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+    }
+    let mState = musicState
+    let mTitle = musicTitle
+    let mArtist = musicArtist
+    let mSource = musicSource
+    let mUpdatedAtMs = musicUpdatedAtMs
+    stateLock.unlock()
+
+    // CoreAudio / CoreMediaIO 硬件状态查询放到后台队列，避免蓝牙切麦或连续互通相机唤醒时阻塞主线程
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      let micActive = !psyberRecording && (self?.isAnyAudioInputRunning() ?? false)
+      let camActive = self?.isAnyCameraRunning() ?? false
+      let inCall = micActive || camActive
+
+      var payload: [String: Any] = [
+        "idleSec": idleSec,
+        "locked": locked,
+        "inCall": inCall,
+        "timezone": tzId,
+      ]
+      if let appName, !appName.isEmpty {
+        payload["appName"] = appName
+      }
+      if mUpdatedAtMs > 0 {
+        var musicDict: [String: Any] = [
+          "state": mState,
+          "updatedAtMs": mUpdatedAtMs,
+        ]
+        if let mTitle { musicDict["title"] = mTitle }
+        if let mArtist { musicDict["artist"] = mArtist }
+        if let mSource { musicDict["source"] = mSource }
+        payload["music"] = musicDict
+      }
+      DispatchQueue.main.async {
+        completion(payload)
+      }
+    }
+  }
+
+  /// 通过 CoreAudio 只读硬件运行标志位判断是否有应用占用麦克风（零权限弹窗、不触碰音频流）。
+  /// - macOS 14.2+ 优先按进程级 `kAudioProcessPropertyIsRunningInput` 判断，避免 AirPods/USB 耳机等双工设备仅放歌时误报；
+  /// - 旧系统回落到仅检测纯输入设备（不含输出流），同样避免听歌/看视频触发误报。
+  private func isAnyAudioInputRunning() -> Bool {
+    if #available(macOS 14.2, *) {
+      if let processInputActive = isAnyProcessAudioInputRunning() {
+        return processInputActive
+      }
+    }
+
+    var devicesAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDevices,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: 0
+    )
+    var dataSize: UInt32 = 0
+    let sysObj = AudioObjectID(kAudioObjectSystemObject)
+    guard AudioObjectGetPropertyDataSize(sysObj, &devicesAddr, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else {
+      return false
+    }
+    let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+    var deviceIds = [AudioDeviceID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(sysObj, &devicesAddr, 0, nil, &dataSize, &deviceIds) == noErr else {
+      return false
+    }
+
+    for devId in deviceIds {
+      var inputStreamsAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: 0
+      )
+      var inputStreamsSize: UInt32 = 0
+      guard AudioObjectGetPropertyDataSize(devId, &inputStreamsAddr, 0, nil, &inputStreamsSize) == noErr,
+            inputStreamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) else {
+        continue
+      }
+
+      // 跳过同时含输出流的双工设备，防止 Global 标志在仅播放音频时误报通话占用
+      var outputStreamsAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreams,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: 0
+      )
+      var outputStreamsSize: UInt32 = 0
+      if AudioObjectGetPropertyDataSize(devId, &outputStreamsAddr, 0, nil, &outputStreamsSize) == noErr,
+         outputStreamsSize >= UInt32(MemoryLayout<AudioStreamID>.size) {
+        continue
+      }
+
+      var runningAddr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: 0
+      )
+      var running: UInt32 = 0
+      var runningSize = UInt32(MemoryLayout<UInt32>.size)
+      if AudioObjectGetPropertyData(devId, &runningAddr, 0, nil, &runningSize, &running) == noErr,
+         running != 0 {
+        return true
+      }
+    }
+    return false
+  }
+
+  @available(macOS 14.2, *)
+  private func isAnyProcessAudioInputRunning() -> Bool? {
+    var listAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyProcessObjectList,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: 0
+    )
+    var dataSize: UInt32 = 0
+    let sysObj = AudioObjectID(kAudioObjectSystemObject)
+    guard AudioObjectGetPropertyDataSize(sysObj, &listAddr, 0, nil, &dataSize) == noErr else {
+      return nil
+    }
+    if dataSize == 0 {
+      return false
+    }
+    let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+    var processIds = [AudioObjectID](repeating: 0, count: count)
+    guard AudioObjectGetPropertyData(sysObj, &listAddr, 0, nil, &dataSize, &processIds) == noErr else {
+      return nil
+    }
+
+    var inputAddr = AudioObjectPropertyAddress(
+      mSelector: kAudioProcessPropertyIsRunningInput,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: 0
+    )
+    for procId in processIds {
+      var runningInput: UInt32 = 0
+      var size = UInt32(MemoryLayout<UInt32>.size)
+      if AudioObjectGetPropertyData(procId, &inputAddr, 0, nil, &size, &runningInput) == noErr,
+         runningInput != 0 {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// 通过 CoreMediaIO 只读硬件运行标志位判断摄像头是否正在使用（零权限弹窗、不触碰画面）。
+  private func isAnyCameraRunning() -> Bool {
+    var devicesAddr = CMIOObjectPropertyAddress(
+      mSelector: CMIOObjectPropertySelector(kCMIOHardwarePropertyDevices),
+      mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+      mElement: CMIOObjectPropertyElement(0)
+    )
+    var dataSize: UInt32 = 0
+    let sysObj = CMIOObjectID(kCMIOObjectSystemObject)
+    guard CMIOObjectGetPropertyDataSize(sysObj, &devicesAddr, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else {
+      return false
+    }
+    let count = Int(dataSize) / MemoryLayout<CMIODeviceID>.size
+    var deviceIds = [CMIODeviceID](repeating: 0, count: count)
+    var dataUsed: UInt32 = 0
+    guard CMIOObjectGetPropertyData(sysObj, &devicesAddr, 0, nil, dataSize, &dataUsed, &deviceIds) == noErr else {
+      return false
+    }
+
+    for devId in deviceIds {
+      var runningAddr = CMIOObjectPropertyAddress(
+        mSelector: CMIOObjectPropertySelector(kCMIODevicePropertyDeviceIsRunningSomewhere),
+        mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+        mElement: CMIOObjectPropertyElement(0)
+      )
+      var running: UInt32 = 0
+      var used: UInt32 = 0
+      let size = UInt32(MemoryLayout<UInt32>.size)
+      if CMIOObjectGetPropertyData(devId, &runningAddr, 0, nil, size, &used, &running) == noErr,
+         running != 0 {
+        return true
+      }
+    }
+    return false
   }
 }
