@@ -145,8 +145,8 @@ export interface ExpressionPayload {
   };
   /** 消息气泡或画布的轻微身体语言动效 */
   motion?: "shake" | "breathe" | "hesitate" | "nod";
-  /** 发送表情贴纸（引用 stickers 仓内 ID） */
-  stickerId?: string;
+  /** 仅由流式 `[sticker:id]` 解析后通过 SSE/metadata 透出（`express` 工具不再接收 stickerId） */
+  sticker?: { id: string; label: string; url: string };
 }
 ```
 

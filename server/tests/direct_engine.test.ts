@@ -6,6 +6,9 @@ import { saveConfig } from "../src/core/config.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { DirectEngine } from "../src/engine/direct.ts";
 import { SseHub } from "../src/engine/sse.ts";
+import { formatTidyTranscriptLine } from "../src/engine/tidy.ts";
+import { StickerTagStreamParser } from "../src/expression/express.ts";
+import { registerChatHistoryTool } from "../src/extensions/chat_history.ts";
 import { ToolRegistry, registerCoreTier1Tools } from "../src/tools/registry.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -340,7 +343,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
     const req1 = mockChat.requests[0];
     // <stickers> 移至 Static Prefix（整段缓存稳定，严禁每轮重复塞入 Dynamic Tail）
-    const stickersMatch = /<stickers>[\s\S]*<\/stickers>/.exec(req1.systemPrompt);
+    const stickersMatch = /<stickers>\n[\s\S]*?\n<\/stickers>/.exec(req1.systemPrompt);
     expect(stickersMatch).not.toBeNull();
     expect(stickersMatch![0].length).toBeLessThanOrEqual(500);
     expect(stickersMatch![0]).toContain("stk-34");
@@ -706,5 +709,231 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const latestSys = mockChat.requests[mockChat.requests.length - 1]!.systemPrompt;
     const expectedDay = new Date(v6Entry.firstSentAt + 8 * 3600 * 1000).toISOString().slice(0, 10);
     expect(latestSys).toContain(`<user_prompt version="v6" updated="${expectedDay}">`);
+  });
+
+  test("流式 [sticker:id] 轻标签解析：逐字拆片、跳过代码块、上限 3 张、未知 ID 静默剥离、有序 blocks 落盘与历史回放还原", async () => {
+    // 1. 纯解析器单测：逐字符流式喂入，验证代码块保护与普通方括号零误伤
+    const parser = new StickerTagStreamParser();
+    const sample =
+      "参考 [1] 和 `[sticker:hi]` 都不变，\n```\n[sticker:laugh]\n```\n然后 [sticker:hi] 真正触发！";
+    const pieces: Array<{ type: string; text?: string; id?: string }> = [];
+    for (const ch of sample) {
+      pieces.push(...parser.push(ch));
+    }
+    pieces.push(...parser.flush());
+    const joinedText = pieces
+      .filter((p) => p.type === "text")
+      .map((p) => p.text)
+      .join("");
+    const tagIds = pieces.filter((p) => p.type === "sticker_tag").map((p) => p.id);
+    expect(tagIds).toEqual(["hi"]);
+    expect(joinedText).toContain("参考 [1]");
+    expect(joinedText).toContain("`[sticker:hi]`");
+    expect(joinedText).toContain("```\n[sticker:laugh]\n```");
+    expect(joinedText).toContain("然后  真正触发！");
+
+    // 2. 端到端 DirectEngine：文中穿插多张贴纸 + 未知贴纸 + 第 4 张超限截断 + 纯贴纸回复 + 历史回放
+    ctx = await createTestContext();
+    const stickers = [
+      ["hi", "嗨", "a".repeat(64)],
+      ["laugh", "哈哈笑死", "b".repeat(64)],
+      ["comfort", "抱抱", "c".repeat(64)],
+      ["wink", "wink", "d".repeat(64)],
+    ] as const;
+    for (const [id, label, hash] of stickers) {
+      ctx.db
+        .query("INSERT INTO stickers (id, label, pack, media_hash, created_at) VALUES (?, ?, ?, ?, ?)")
+        .run(id, label, "日常", hash, ctx.clock.now());
+    }
+
+    const mockChat = new MockChatModel();
+    const { engine, media } = buildEngine(ctx, mockChat);
+    const app = createApp({
+      version: "0.1.0",
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      getActiveSessionId: () => engine.getActiveSessionId(),
+      db: ctx.db,
+      engine,
+      media,
+    });
+
+    const streamedText: string[] = [];
+    const streamedExprs: Array<{ sticker?: { id: string; label: string; url: string } }> = [];
+    mockChat.queueStream(() => [
+      { type: "text_delta", delta: "先给你一个 " },
+      { type: "text_delta", delta: "[sti" },
+      { type: "text_delta", delta: "cker:hi] 哈哈哈 " },
+      { type: "text_delta", delta: "[sticker:nonexistent] " },
+      { type: "text_delta", delta: "[sticker:laugh]\n再来个 " },
+      { type: "text_delta", delta: "[sticker:comfort] 超限的 [sticker:wink] 收尾。" },
+    ]);
+
+    const r1 = await engine.runTurn({
+      mode: "chat",
+      userText: "讲个笑话",
+      callbacks: {
+        onTextDelta: (d) => streamedText.push(d),
+        onExpression: (e) => streamedExprs.push(e),
+      },
+    });
+
+    // 流式输出绝不泄漏原始标签（含未知 ID 与超限的第 4 张）
+    expect(streamedText.join("")).not.toContain("[sticker:");
+    expect(streamedExprs.map((e) => e.sticker?.id)).toEqual(["hi", "laugh", "comfort"]);
+    // 贴纸计数只涨总计，不污染用户独立 userUseCount
+    expect(ctx.events.getSticker("hi")?.useCount).toBe(1);
+    expect(ctx.events.getSticker("hi")?.userUseCount).toBe(0);
+    expect(ctx.events.getSticker("wink")?.useCount).toBe(0);
+
+    // 落盘结果带 blocks 有序混排，且 /chat/history 透出 blocks
+    const histRes = await app.request("/api/v1/chat/history", {
+      headers: { authorization: `Bearer ${ctx.authToken}` },
+    });
+    const histJson = (await histRes.json()) as {
+      items: Array<{
+        id: string;
+        content: string;
+        blocks?: Array<{ type: string; text?: string; id?: string; label?: string }>;
+      }>;
+    };
+    const item1 = histJson.items.find((it) => it.id === r1.message?.id);
+    expect(item1?.content).not.toContain("[sticker:");
+    expect(item1?.blocks?.map((b) => (b.type === "sticker" ? `sticker:${b.id}` : `text:${b.text}`))).toEqual([
+      "text:先给你一个",
+      "sticker:hi",
+      "text:哈哈哈",
+      "sticker:laugh",
+      "text:再来个",
+      "sticker:comfort",
+      "text:超限的  收尾。",
+    ]);
+
+    // 第二轮纯贴纸回复正常落盘，且首轮助手消息在历史回放中还原为 [sticker:id]
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "[sticker:wink]" }]);
+    const r2 = await engine.runTurn({ mode: "chat", userText: "再发个表情" });
+    const req2 = mockChat.requests[1]!;
+    const prevAssistant = req2.messages.find((m) => m.role === "assistant");
+    expect(prevAssistant && prevAssistant.role === "assistant" && prevAssistant.content).toContain("[sticker:hi]");
+    expect(prevAssistant && prevAssistant.role === "assistant" && prevAssistant.content).toContain("[sticker:comfort]");
+    expect(r2.message?.content).toBe("");
+    expect(r2.message?.metadata?.blocks).toEqual([
+      { type: "sticker", id: "wink", label: "wink", url: `/api/v1/media/${"d".repeat(64)}` },
+    ]);
+
+    // 3. 审查回归：嵌套围栏代码块（带 info string 如 ```ts）绝不提前闭合
+    const nestedParser = new StickerTagStreamParser();
+    const nestedSample =
+      "````markdown\n```ts\n[sticker:hi]\n```\n````\n外面 [sticker:laugh]";
+    const nestedPieces = [...nestedParser.push(nestedSample), ...nestedParser.flush()];
+    expect(nestedPieces.filter((p) => p.type === "sticker_tag").map((p) => p.id)).toEqual(["laugh"]);
+    expect(
+      nestedPieces
+        .filter((p) => p.type === "text")
+        .map((p) => p.text)
+        .join(""),
+    ).toContain("[sticker:hi]");
+
+    // 4. 审查回归：冷写整理 formatTidyTranscriptLine 与 chat_history 正确渲染助手纯贴纸与混排 blocks
+    const tidyLinePure = formatTidyTranscriptLine(
+      {
+        id: r2.message!.id,
+        seq: r2.message!.seq,
+        turn_id: r2.message!.turnId,
+        status: r2.message!.status,
+        role: r2.message!.role,
+        kind: r2.message!.kind,
+        content: r2.message!.content,
+        metadata: JSON.stringify(r2.message!.metadata),
+        created_at: r2.message!.createdAt,
+      },
+      ctx.clock.timeZone,
+      "用户",
+    );
+    expect(tidyLinePure).toContain("我: [贴纸: wink]");
+    const tidyLineMixed = formatTidyTranscriptLine(
+      {
+        id: r1.message!.id,
+        seq: r1.message!.seq,
+        turn_id: r1.message!.turnId,
+        status: r1.message!.status,
+        role: r1.message!.role,
+        kind: r1.message!.kind,
+        content: r1.message!.content,
+        metadata: JSON.stringify(r1.message!.metadata),
+        created_at: r1.message!.createdAt,
+      },
+      ctx.clock.timeZone,
+      "用户",
+    );
+    expect(tidyLineMixed).toContain("先给你一个 [贴纸: 嗨]");
+
+    const chatHistReg = new ToolRegistry();
+    registerChatHistoryTool(chatHistReg, { events: ctx.events, clock: ctx.clock });
+    const histToolRes = await chatHistReg.invoke(
+      "chat_history",
+      { around_seq: r2.message!.seq, limit: 6 },
+      {
+        turnId: "t-ch",
+        sessionId: engine.getActiveSessionId(),
+        mode: "chat",
+        touchedMemoryPaths: new Set(),
+        expressionCount: 0,
+        expressions: [],
+        shares: [],
+      },
+    );
+    expect(histToolRes.ok).toBe(true);
+    expect(histToolRes.output).toContain("[贴纸: wink]");
+    expect(histToolRes.output).not.toContain("（空消息）");
+
+    // 5. 审查回归：TurnCheckpoint 断点续跑保留前序贴纸 blocks、按序回放回调、且贴纸绝不扣减 express 额度
+    mockChat.queueStream(() => [
+      { type: "text_delta", delta: "先发个贴纸 [sticker:hi]" },
+      { type: "tool_call", id: "tc-expr-1", name: "express", args: { haptic: "light" } },
+    ]);
+    mockChat.queueStream(() => [
+      { type: "error", code: "AUTH_EXPIRED", message: "expired mid-turn", retryable: false },
+    ]);
+    const failedTurn = await engine.runTurn({ mode: "chat", userText: "测断点续跑" });
+    expect(failedTurn.error?.code).toBe("AUTH_EXPIRED");
+    expect(failedTurn.checkpoint?.blocks).toEqual([
+      { type: "text", text: "先发个贴纸 " },
+      { type: "sticker", id: "hi", label: "嗨", url: `/api/v1/media/${"a".repeat(64)}` },
+    ]);
+
+    // 续跑阶段再连续调用 2 次 express（总共 3 次非贴纸 express，验证贴纸未扣减 express 额度）并再发文字与贴纸
+    const replayedEvents: string[] = [];
+    mockChat.queueStream(() => [
+      { type: "tool_call", id: "tc-expr-2", name: "express", args: { motion: "nod" } },
+      { type: "tool_call", id: "tc-expr-3", name: "express", args: { haptic: "double" } },
+    ]);
+    mockChat.queueStream(() => [
+      { type: "text_delta", delta: "续跑成功 [sticker:comfort]" },
+    ]);
+    const resumedTurn = await engine.runTurn({
+      mode: "chat",
+      userText: "测断点续跑",
+      resumeCheckpoint: failedTurn.checkpoint,
+      callbacks: {
+        onTextDelta: (d) => replayedEvents.push(`text:${d}`),
+        onExpression: (e) =>
+          replayedEvents.push(
+            e.sticker ? `sticker:${e.sticker.id}` : `expr:${e.haptic ?? e.motion ?? "other"}`,
+          ),
+      },
+    });
+    expect(resumedTurn.error).toBeUndefined();
+    // 校验续跑回调先回放了前序非贴纸 express 与前序 text -> sticker:hi，再接续跑结果
+    expect(replayedEvents.slice(0, 3)).toEqual(["expr:light", "text:先发个贴纸 ", "sticker:hi"]);
+    expect(replayedEvents).toContain("expr:nod");
+    expect(replayedEvents).toContain("expr:double");
+    expect(resumedTurn.message?.metadata?.blocks).toEqual([
+      { type: "text", text: "先发个贴纸" },
+      { type: "sticker", id: "hi", label: "嗨", url: `/api/v1/media/${"a".repeat(64)}` },
+      { type: "text", text: "续跑成功" },
+      { type: "sticker", id: "comfort", label: "抱抱", url: `/api/v1/media/${"c".repeat(64)}` },
+    ]);
   });
 });

@@ -580,29 +580,33 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
         : null;
     const double stickerExtent = 112;
 
-    Widget buildStickerWidget({required double bottomGap}) {
+    Widget buildSingleSticker(StickerView sticker, {double bottomGap = 0}) {
       return Padding(
         padding: EdgeInsets.only(bottom: bottomGap),
-        child: profile != null && item.sticker!.url.isNotEmpty
+        child: profile != null && sticker.url.isNotEmpty
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(10),
                 child: Image.network(
-                  profile.resolveMediaUrl(item.sticker!.url),
+                  profile.resolveMediaUrl(sticker.url),
                   headers: {'Authorization': 'Bearer ${profile.token}'},
                   width: stickerExtent,
                   height: stickerExtent,
                   fit: BoxFit.contain,
                   errorBuilder: (_, __, ___) => Text(
-                    '[贴纸：${item.sticker!.label}]',
+                    '[贴纸：${sticker.label}]',
                     style: TextStyle(fontSize: 13, color: colors.inkQuiet),
                   ),
                 ),
               )
             : Text(
-                '[贴纸：${item.sticker!.label}]',
+                '[贴纸：${sticker.label}]',
                 style: TextStyle(fontSize: 13, color: colors.inkQuiet),
               ),
       );
+    }
+
+    Widget buildStickerWidget({required double bottomGap}) {
+      return buildSingleSticker(item.sticker!, bottomGap: bottomGap);
     }
 
     Widget buildDigestStatusIndicator() {
@@ -984,11 +988,40 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     screenshotUrl: st.screenshotUrl,
                     profile: profile,
                   ),
-                if (item.sticker != null)
-                  buildStickerWidget(bottomGap: (item.content.isNotEmpty || hasVoice) ? 6 : 0),
+                if (!isUser && !item.retracted) ...[
+                  Builder(
+                    builder: (context) {
+                      final cue = describeExpressionCues(item.expressions);
+                      if (cue == null) return const SizedBox.shrink();
+                      final hasContentAfter = item.blocks.isNotEmpty ||
+                          item.sticker != null ||
+                          item.content.isNotEmpty ||
+                          hasVoice ||
+                          item.shares.isNotEmpty;
+                      return Padding(
+                        key: Key('expression_cue_${item.id}'),
+                        padding: EdgeInsets.only(bottom: hasContentAfter ? 5 : 0),
+                        child: Text(
+                          cue,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: colors.inkFaint,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
                 if (item.videoClip != null || item.attachments.isNotEmpty)
                   buildAttachmentsWidget(
-                    bottomGap: (item.content.isNotEmpty || hasVoice) ? 6 : 0,
+                    bottomGap: (item.blocks.isNotEmpty ||
+                            item.sticker != null ||
+                            item.content.isNotEmpty ||
+                            hasVoice)
+                        ? 6
+                        : 0,
                   ),
                 if (hasVoice && profile != null) ...[
                   VoiceTile(
@@ -1001,38 +1034,77 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                             : colors.inkDeep,
                     bridge: widget.voiceBridge,
                   ),
-                  if (item.content.isNotEmpty) const SizedBox(height: 6),
+                  if (item.blocks.isNotEmpty || item.content.isNotEmpty || item.sticker != null)
+                    const SizedBox(height: 6),
                 ],
-                if (item.content.isNotEmpty)
-                  RichMessageText(
-                    text: item.content,
-                    selectable: MediaQuery.sizeOf(context).width >= 720,
-                    baseStyle: (isUser && !item.isDoorNote && !item.urgent)
-                        // 用户气泡用主题 userText（实心强调色上的反白字）
-                        ? TextStyle(
-                            fontSize: 15,
-                            height: 1.62,
-                            color: colors.userText,
-                          )
-                        // 纸卡片/紧急卡片/阅读主题保留衬线体；默认主题住户消息用清爽无衬线
-                        : (item.isDoorNote || isUrgentCard || colors.useReadingChrome)
-                            ? PsyberTheme.editorialSerif.copyWith(
-                                fontSize: 15.5,
-                                height: 1.74,
-                                letterSpacing: 0.2,
-                                color: item.isDoorNote
-                                    ? paperCardInk
-                                    : isUrgentCard
-                                        ? urgentCardInk
-                                        : colors.inkDeep,
-                              )
-                            : TextStyle(
-                                fontSize: 15.5,
-                                height: 1.72,
-                                letterSpacing: 0.15,
-                                color: colors.inkDeep,
-                              ),
-                  ),
+                if (!isUser && item.blocks.isNotEmpty) ...[
+                  for (var i = 0; i < item.blocks.length; i++)
+                    if (item.blocks[i].isSticker)
+                      buildSingleSticker(
+                        item.blocks[i].sticker!,
+                        bottomGap: i < item.blocks.length - 1 ? 8 : 0,
+                      )
+                    else if (item.blocks[i].text.isNotEmpty)
+                      Padding(
+                        padding: EdgeInsets.only(
+                          bottom: i < item.blocks.length - 1 ? 8 : 0,
+                        ),
+                        child: RichMessageText(
+                          text: item.blocks[i].text,
+                          selectable: MediaQuery.sizeOf(context).width >= 720,
+                          baseStyle: (item.isDoorNote || isUrgentCard || colors.useReadingChrome)
+                              ? PsyberTheme.editorialSerif.copyWith(
+                                  fontSize: 15.5,
+                                  height: 1.74,
+                                  letterSpacing: 0.2,
+                                  color: item.isDoorNote
+                                      ? paperCardInk
+                                      : isUrgentCard
+                                          ? urgentCardInk
+                                          : colors.inkDeep,
+                                )
+                              : TextStyle(
+                                  fontSize: 15.5,
+                                  height: 1.72,
+                                  letterSpacing: 0.15,
+                                  color: colors.inkDeep,
+                                ),
+                        ),
+                      ),
+                ] else ...[
+                  if (item.sticker != null)
+                    buildStickerWidget(bottomGap: item.content.isNotEmpty ? 6 : 0),
+                  if (item.content.isNotEmpty)
+                    RichMessageText(
+                      text: item.content,
+                      selectable: MediaQuery.sizeOf(context).width >= 720,
+                      baseStyle: (isUser && !item.isDoorNote && !item.urgent)
+                          // 用户气泡用主题 userText（实心强调色上的反白字）
+                          ? TextStyle(
+                              fontSize: 15,
+                              height: 1.62,
+                              color: colors.userText,
+                            )
+                          // 纸卡片/紧急卡片/阅读主题保留衬线体；默认主题住户消息用清爽无衬线
+                          : (item.isDoorNote || isUrgentCard || colors.useReadingChrome)
+                              ? PsyberTheme.editorialSerif.copyWith(
+                                  fontSize: 15.5,
+                                  height: 1.74,
+                                  letterSpacing: 0.2,
+                                  color: item.isDoorNote
+                                      ? paperCardInk
+                                      : isUrgentCard
+                                          ? urgentCardInk
+                                          : colors.inkDeep,
+                                )
+                              : TextStyle(
+                                  fontSize: 15.5,
+                                  height: 1.72,
+                                  letterSpacing: 0.15,
+                                  color: colors.inkDeep,
+                                ),
+                    ),
+                ],
                 for (final share in item.shares)
                   ShareCard(
                     share: share,
@@ -1436,7 +1508,64 @@ class StreamingAssistantBubble extends StatelessWidget {
         active.tools.any((t) => !t.isScreen) ||
         active.journalSteps.isNotEmpty;
     final liveSticker = active.latestExpression?.sticker;
-    final hasVisibleBody = active.text.isNotEmpty || liveSticker != null;
+    final liveExpressions = active.expressions.isNotEmpty
+        ? active.expressions
+        : (active.latestExpression != null
+            ? <ExpressionPayload>[active.latestExpression!]
+            : const <ExpressionPayload>[]);
+    String? liveMotion;
+    for (var i = liveExpressions.length - 1; i >= 0; i--) {
+      final m = liveExpressions[i].motion;
+      if (m != null && m.isNotEmpty) {
+        liveMotion = m;
+        break;
+      }
+    }
+    final liveCue = describeExpressionCues(liveExpressions);
+    final visibleBlocks = active.blocks
+        .where((b) => b.isSticker || b.text.trim().isNotEmpty)
+        .toList(growable: false);
+    final hasLiveBlocks = visibleBlocks.isNotEmpty;
+    final hasVisibleBody =
+        hasLiveBlocks || active.text.trim().isNotEmpty || liveSticker != null || liveCue != null;
+    final textBaseStyle = colors.useReadingChrome
+        ? PsyberTheme.editorialSerif.copyWith(
+            fontSize: 15.5,
+            height: 1.74,
+            letterSpacing: 0.2,
+            color: colors.inkDeep,
+          )
+        : TextStyle(
+            fontSize: 15.5,
+            height: 1.72,
+            letterSpacing: 0.15,
+            color: colors.inkDeep,
+          );
+
+    Widget buildStreamingSticker(StickerView sticker, {double bottomGap = 0}) {
+      return Padding(
+        padding: EdgeInsets.only(bottom: bottomGap),
+        child: profile != null && sticker.url.isNotEmpty
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.network(
+                  profile!.resolveMediaUrl(sticker.url),
+                  headers: {'Authorization': 'Bearer ${profile!.token}'},
+                  width: 112,
+                  height: 112,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => Text(
+                    '[贴纸：${sticker.label}]',
+                    style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                  ),
+                ),
+              )
+            : Text(
+                '[贴纸：${sticker.label}]',
+                style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+              ),
+      );
+    }
 
     return Center(
       child: ConstrainedBox(
@@ -1446,7 +1575,7 @@ class StreamingAssistantBubble extends StatelessWidget {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: PsyberTheme.readingMaxWidth),
             child: MotionBubbleWrapper(
-              motion: hasVisibleBody ? active.latestExpression?.motion : null,
+              motion: hasVisibleBody ? liveMotion : null,
               active: isForeground,
               onStarted: onMotionStarted,
               child: Container(
@@ -1470,49 +1599,53 @@ class StreamingAssistantBubble extends StatelessWidget {
                         screenshotUrl: st.screenshotUrl,
                         isRunning: st.status == 'running',
                       ),
-                    if (liveSticker != null)
+                    if (liveCue != null)
                       Padding(
+                        key: const Key('streaming_expression_cue'),
                         padding: EdgeInsets.only(
-                          bottom: active.text.isNotEmpty ? 6 : 0,
+                          bottom: (hasLiveBlocks || active.text.trim().isNotEmpty || liveSticker != null)
+                              ? 5
+                              : 0,
                         ),
-                        child: profile != null && liveSticker.url.isNotEmpty
-                            ? ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Image.network(
-                                  profile!.resolveMediaUrl(liveSticker.url),
-                                  headers: {'Authorization': 'Bearer ${profile!.token}'},
-                                  width: 112,
-                                  height: 112,
-                                  fit: BoxFit.contain,
-                                  errorBuilder: (_, __, ___) => Text(
-                                    '[贴纸：${liveSticker.label}]',
-                                    style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-                                  ),
-                                ),
-                              )
-                            : Text(
-                                '[贴纸：${liveSticker.label}]',
-                                style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-                              ),
+                        child: Text(
+                          liveCue,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: colors.inkFaint,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
                       ),
-                    if (active.text.isNotEmpty)
-                      RichMessageText(
-                        text: active.text,
-                        baseStyle: colors.useReadingChrome
-                            ? PsyberTheme.editorialSerif.copyWith(
-                                fontSize: 15.5,
-                                height: 1.74,
-                                letterSpacing: 0.2,
-                                color: colors.inkDeep,
-                              )
-                            : TextStyle(
-                                fontSize: 15.5,
-                                height: 1.72,
-                                letterSpacing: 0.15,
-                                color: colors.inkDeep,
-                              ),
-                      )
-                    else if (liveSticker == null && !hasJournal && screenTools.isEmpty)
+                    if (hasLiveBlocks) ...[
+                      for (var i = 0; i < visibleBlocks.length; i++)
+                        if (visibleBlocks[i].isSticker)
+                          buildStreamingSticker(
+                            visibleBlocks[i].sticker!,
+                            bottomGap: i < visibleBlocks.length - 1 ? 8 : 0,
+                          )
+                        else
+                          Padding(
+                            padding: EdgeInsets.only(
+                              bottom: i < visibleBlocks.length - 1 ? 8 : 0,
+                            ),
+                            child: RichMessageText(
+                              text: visibleBlocks[i].text.trim(),
+                              baseStyle: textBaseStyle,
+                            ),
+                          ),
+                    ] else if (active.text.trim().isNotEmpty || liveSticker != null) ...[
+                      if (liveSticker != null)
+                        buildStreamingSticker(
+                          liveSticker,
+                          bottomGap: active.text.trim().isNotEmpty ? 6 : 0,
+                        ),
+                      if (active.text.trim().isNotEmpty)
+                        RichMessageText(
+                          text: active.text.trim(),
+                          baseStyle: textBaseStyle,
+                        ),
+                    ] else if (!hasVisibleBody && !hasJournal && screenTools.isEmpty)
                       Row(
                         key: const Key('streaming_replying_placeholder'),
                         mainAxisSize: MainAxisSize.min,

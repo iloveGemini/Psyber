@@ -11,6 +11,7 @@ import { ulid } from "../core/ulid.ts";
 import { formatCoarseWakePhrase, type DirectEngine, type TurnCheckpoint } from "../engine/direct.ts";
 import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
+import { parseMessageBlocks } from "../expression/express.ts";
 import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
@@ -138,6 +139,7 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
       : undefined;
   const urgent = meta.urgent === true ? true : undefined;
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
+  const blocks = parseMessageBlocks(meta.blocks);
   const openedAt = typeof meta.openedAt === "number" ? meta.openedAt : undefined;
   let readByResident: boolean | undefined;
   if (ev.role === "user" && ev.kind === "door_note") {
@@ -174,6 +176,7 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(cinemaSnapshot !== undefined ? { cinemaSnapshot } : {}),
     ...(urgent ? { urgent: true } : {}),
     ...(shares !== undefined ? { shares } : {}),
+    ...(blocks !== undefined ? { blocks } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
     ...(readByResident !== undefined ? { readByResident } : {}),
     ...(resolvedSticker ? { sticker: resolvedSticker } : {}),

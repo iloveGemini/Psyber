@@ -12,6 +12,7 @@ import 'package:psyber_app/core/network/api_client.dart';
 import 'package:psyber_app/core/network/lan_discovery.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
+import 'package:psyber_app/expression/expression_renderer.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
 import 'package:psyber_app/main.dart';
@@ -3882,6 +3883,90 @@ void main() {
     expect(find.byKey(const Key('sticker_option_hi')), findsOneWidget);
     expect(find.byKey(const Key('sticker_option_comfort')), findsOneWidget);
     expect(find.byKey(const Key('sticker_option_laugh')), findsNothing);
+  });
+
+  testWidgets('助手消息按 blocks 有序穿插贴纸与文字，短时具身表达展示浅色拟人提示', (tester) async {
+    final api = FakePsyberApiClient()
+      ..history = [
+        TimelineItem.fromJson(const <String, dynamic>{
+          'id': 'ev_blocks_1',
+          'seq': 1,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_blocks_1',
+          'role': 'assistant',
+          'kind': 'chat',
+          'content': '先抱抱你\n\n别太累了',
+          'createdAt': 1795046400000,
+          'blocks': [
+            {'type': 'text', 'text': '先抱抱你'},
+            {'type': 'sticker', 'id': 'comfort', 'label': '抱抱', 'url': ''},
+            {'type': 'text', 'text': '别太累了'},
+          ],
+          'expressions': [
+            {
+              'haptic': 'light',
+              'atmosphere': {'tone': 'warm', 'intensity': 'subtle', 'durationSec': 15},
+            },
+          ],
+        }),
+      ];
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 落盘消息展示浅色具身提示 + 按 text -> sticker -> text 顺序排列
+    expect(find.byKey(const Key('expression_cue_ev_blocks_1')), findsOneWidget);
+    expect(find.text('轻轻碰了碰屏幕 · 空气变暖了一会儿'), findsOneWidget);
+    final firstY = tester.getTopLeft(find.text('先抱抱你')).dy;
+    final stickerY = tester.getTopLeft(find.text('[贴纸：抱抱]')).dy;
+    final secondY = tester.getTopLeft(find.text('别太累了')).dy;
+    expect(firstY, lessThan(stickerY));
+    expect(stickerY, lessThan(secondY));
+
+    // 流式阶段：仅收到空白分片时保持「正在回复…」占位；发贴纸后不覆盖早先的 express motion
+    api.emitSse('turn.start', {'turnId': 'turn_live_1', 'mode': 'chat'});
+    api.emitSse('turn.text', {'turnId': 'turn_live_1', 'delta': '   \n'});
+    await tester.pump();
+    expect(find.byKey(const Key('streaming_replying_placeholder')), findsOneWidget);
+
+    api.emitSse('turn.expression', {'turnId': 'turn_live_1', 'motion': 'nod'});
+    api.emitSse('turn.text', {'turnId': 'turn_live_1', 'delta': '第一段话'});
+    api.emitSse('turn.expression', {
+      'turnId': 'turn_live_1',
+      'sticker': {'id': 'laugh', 'label': '哈哈笑死', 'url': ''},
+    });
+    api.emitSse('turn.text', {'turnId': 'turn_live_1', 'delta': '第二段话'});
+    await tester.pump();
+
+    expect(find.byKey(const Key('streaming_expression_cue')), findsOneWidget);
+    expect(find.text('点了点头'), findsOneWidget);
+    final streamingMotion = tester.widget<MotionBubbleWrapper>(
+      find.ancestor(
+        of: find.byKey(const Key('streaming_bubble')),
+        matching: find.byType(MotionBubbleWrapper),
+      ),
+    );
+    expect(streamingMotion.motion, 'nod');
+    final live1Y = tester.getTopLeft(find.text('第一段话')).dy;
+    final liveStickerY = tester.getTopLeft(find.text('[贴纸：哈哈笑死]')).dy;
+    final live2Y = tester.getTopLeft(find.text('第二段话')).dy;
+    expect(live1Y, lessThan(liveStickerY));
+    expect(liveStickerY, lessThan(live2Y));
   });
 }
 

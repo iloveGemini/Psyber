@@ -25,7 +25,9 @@ class ActiveTurnState {
     required this.mode,
     this.thinking = '',
     this.text = '',
+    this.blocks = const <MessageBlock>[],
     this.latestExpression,
+    this.expressions = const <ExpressionPayload>[],
     this.tools = const <ToolProgressItem>[],
     this.journalSteps = const <TurnJournalStep>[],
   });
@@ -34,14 +36,18 @@ class ActiveTurnState {
   final String mode;
   final String thinking;
   final String text;
+  final List<MessageBlock> blocks;
   final ExpressionPayload? latestExpression;
+  final List<ExpressionPayload> expressions;
   final List<ToolProgressItem> tools;
   final List<TurnJournalStep> journalSteps;
 
   ActiveTurnState copyWith({
     String? thinking,
     String? text,
+    List<MessageBlock>? blocks,
     ExpressionPayload? latestExpression,
+    List<ExpressionPayload>? expressions,
     List<ToolProgressItem>? tools,
     List<TurnJournalStep>? journalSteps,
   }) {
@@ -50,7 +56,9 @@ class ActiveTurnState {
       mode: mode,
       thinking: thinking ?? this.thinking,
       text: text ?? this.text,
+      blocks: blocks ?? this.blocks,
       latestExpression: latestExpression ?? this.latestExpression,
+      expressions: expressions ?? this.expressions,
       tools: tools ?? this.tools,
       journalSteps: journalSteps ?? this.journalSteps,
     );
@@ -1605,8 +1613,17 @@ class AppController {
         if (delta.isNotEmpty) {
           final current = _ensureActiveTurn(frame.data['turnId'] as String?);
           if (current != null) {
+            final nextBlocks = List<MessageBlock>.from(current.blocks);
+            if (nextBlocks.isNotEmpty && nextBlocks.last.isText) {
+              nextBlocks[nextBlocks.length - 1] = MessageBlock.text(
+                nextBlocks.last.text + delta,
+              );
+            } else {
+              nextBlocks.add(MessageBlock.text(delta));
+            }
             activeTurnNotifier.value = current.copyWith(
               text: current.text + delta,
+              blocks: List<MessageBlock>.unmodifiable(nextBlocks),
             );
           }
         }
@@ -1624,7 +1641,20 @@ class AppController {
           _liveTurnMotions[exprTurnId] = payload.motion!;
         }
         if (current != null) {
-          activeTurnNotifier.value = current.copyWith(latestExpression: payload);
+          final nextExprs = List<ExpressionPayload>.unmodifiable(
+            <ExpressionPayload>[...current.expressions, payload],
+          );
+          var nextBlocks = current.blocks;
+          if (payload.sticker != null) {
+            nextBlocks = List<MessageBlock>.unmodifiable(
+              <MessageBlock>[...current.blocks, MessageBlock.sticker(payload.sticker!)],
+            );
+          }
+          activeTurnNotifier.value = current.copyWith(
+            latestExpression: payload,
+            expressions: nextExprs,
+            blocks: nextBlocks,
+          );
         }
         return;
       case 'turn.error':

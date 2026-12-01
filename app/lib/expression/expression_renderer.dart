@@ -49,6 +49,51 @@ double atmosphereOpacityForIntensity(String intensity) {
   return intensity == 'noticeable' ? 0.14 : 0.06;
 }
 
+/// 将短时具身表达（震动 / 氛围 / 微动）转为克制的浅色拟人提示短语，
+/// 避免桌面端无物理震感或事后回看时错过那一瞬的表达。仅贴纸时返回 null。
+String? describeExpressionCues(List<ExpressionPayload> expressions) {
+  if (expressions.isEmpty) return null;
+  final cues = <String>[];
+  void addOnce(String? text) {
+    if (text == null || text.isEmpty || cues.contains(text)) return;
+    cues.add(text);
+  }
+
+  for (final expr in expressions) {
+    switch (expr.haptic) {
+      case 'light':
+        addOnce('轻轻碰了碰屏幕');
+      case 'medium':
+        addOnce('敲了一下');
+      case 'double':
+        addOnce('轻敲了两下');
+      case 'heartbeat':
+        addOnce('像心跳一样轻震了两下');
+    }
+    switch (expr.atmosphere?.tone) {
+      case 'warm':
+        addOnce('空气变暖了一会儿');
+      case 'cool':
+        addOnce('空气安静微凉了一会儿');
+      case 'dim':
+        addOnce('灯光调暗了一会儿');
+      case 'bright':
+        addOnce('光线亮起来了一会儿');
+    }
+    switch (expr.motion) {
+      case 'breathe':
+        addOnce('轻吸了一口气');
+      case 'hesitate':
+        addOnce('停顿了一下');
+      case 'nod':
+        addOnce('点了点头');
+      case 'shake':
+        addOnce('轻晃了一下');
+    }
+  }
+  return cues.isEmpty ? null : cues.join(' · ');
+}
+
 /// 聊天背景纸感画布色温叠加层：600ms 缓入、按 durationSec 到期后 1200ms 缓出。
 class AtmosphereOverlay extends StatefulWidget {
   const AtmosphereOverlay({

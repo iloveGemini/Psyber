@@ -61,7 +61,7 @@
   - `door.updated` — 门状态与门牌便签变更
   - `turn.start` — 新一轮开始（`mode: "chat" | "wake"`；`wake` 模式在前 16 字符确认非 `[SILENT]` 前暂缓广播）
   - `turn.thinking` — 流式思考增量（`wake` 模式下随 `turn.start` 一并暂缓）
-  - `turn.expression` — 具身身体语言事件（`haptic` / `atmosphere` / `motion` / `stickerId`）
+  - `turn.expression` — 具身身体语言事件（`haptic` / `atmosphere` / `motion` 来自 `express` 工具，`sticker` 来自正文流式 `[sticker:id]` 标签）
   - `turn.text` — 流式正文增量（`delta`）
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）

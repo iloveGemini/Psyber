@@ -42,6 +42,16 @@ import type {
   ToolExecutionContext,
   ToolRegistry,
 } from "../tools/registry.ts";
+import {
+  compactMessageBlocks,
+  MAX_STICKERS_PER_TURN,
+  parseMessageBlocks,
+  renderBlocksForHistory,
+  renderBlocksPlainText,
+  StickerTagStreamParser,
+  type MessageBlock,
+  type StickerStreamPiece,
+} from "../expression/express.ts";
 import { digestEventAttachments, isDigestSlotConfigured } from "./digest.ts";
 import type { HotTidySessionContext } from "./tidy.ts";
 
@@ -285,6 +295,8 @@ export interface TurnCheckpoint {
   toolProgress: ToolProgressEvent[];
   journalSteps?: JournalStepRecord[];
   pendingToolSteps?: PendingToolStepRecord[];
+  blocks?: MessageBlock[];
+  sawAnyStickerTag?: boolean;
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
   touchedMemoryPaths: string[];
@@ -1103,14 +1115,17 @@ export class DirectEngine {
         }
       } else if (ev.role === "assistant" && (ev.kind === "chat" || ev.kind === "wake" || ev.kind === "door_note")) {
         pendingToolCallIds.clear();
-        // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话
+        // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话；含内联贴纸分段时还原 [sticker:id]
         const isSilentWake = ev.kind === "wake" && ev.metadata?.silent === true;
+        const parsedBlocks = parseMessageBlocks(ev.metadata?.blocks);
         const rawBody =
           isSilentWake
             ? "[SILENT]"
             : typeof ev.metadata?.finalStepText === "string"
               ? ev.metadata.finalStepText
-              : ev.content;
+              : parsedBlocks && parsedBlocks.some((b) => b.type !== "text")
+                ? renderBlocksForHistory(parsedBlocks)
+                : ev.content;
         const baseContent =
           ev.kind === "door_note" ? `[我留在门缝下的纸条] ${rawBody}` : rawBody;
         const content =
@@ -1747,7 +1762,8 @@ export class DirectEngine {
       sessionId: turnSessionId,
       mode: opts.mode,
       touchedMemoryPaths: new Set<string>(cp?.touchedMemoryPaths ?? []),
-      expressionCount: cp?.expressions.length ?? 0,
+      // 仅统计 express 工具调用次数（排除内联贴纸），避免断点续跑错误扣减 express 额度
+      expressionCount: cp ? cp.expressions.filter((e) => !e.sticker).length : 0,
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
       pendingDoorUpdates: [],
@@ -1757,6 +1773,64 @@ export class DirectEngine {
       onDoorNotePersisted: (ev) => opts.callbacks?.onDoorNotePersisted?.(ev),
       onMessageRetracted: (ev) => opts.callbacks?.onMessageRetracted?.(ev),
       requestApproval: opts.callbacks?.onRequestApproval,
+    };
+
+    // 流式正文 `[sticker:id]` 轻标签解析状态（支持跨 chunk 缓冲、跳过代码块、单轮最多 3 张、有序混排落盘）
+    const stickerParser = new StickerTagStreamParser();
+    const turnBlocks: MessageBlock[] = cp?.blocks
+      ? cp.blocks.map((b) => ({ ...b }))
+      : cp?.fullText
+        ? [{ type: "text", text: cp.fullText }]
+        : [];
+    let inlineStickerCount = toolCtx.expressions.filter((e) => Boolean(e.sticker)).length;
+    let sawAnyStickerTag = cp?.sawAnyStickerTag ?? false;
+    let visibleFullText = cp?.fullText ?? "";
+    let rawFullText = cp?.blocks ? renderBlocksForHistory(cp.blocks) : (cp?.fullText ?? "");
+
+    const appendTextBlock = (text: string) => {
+      if (!text) return;
+      const last = turnBlocks[turnBlocks.length - 1];
+      if (last && last.type === "text") {
+        last.text += text;
+      } else {
+        turnBlocks.push({ type: "text", text });
+      }
+    };
+
+    const emitParsedPieces = (pieces: StickerStreamPiece[], forwardToCallbacks: boolean) => {
+      for (const piece of pieces) {
+        if (piece.type === "text") {
+          if (!piece.text) continue;
+          visibleFullText += piece.text;
+          appendTextBlock(piece.text);
+          if (forwardToCallbacks) {
+            opts.callbacks?.onTextDelta?.(piece.text);
+          }
+          continue;
+        }
+        sawAnyStickerTag = true;
+        if (inlineStickerCount >= MAX_STICKERS_PER_TURN) {
+          continue;
+        }
+        const stickerRec = this.deps.events.getSticker(piece.id);
+        if (!stickerRec) {
+          // 轻标签未命中贴纸库时静默剥离，绝不向用户气泡泄漏 `[sticker:xxx]`
+          continue;
+        }
+        inlineStickerCount += 1;
+        this.deps.events.incrementStickerUsage(stickerRec.id, "resident");
+        const sticker = {
+          id: stickerRec.id,
+          label: stickerRec.label,
+          url: `/api/v1/media/${stickerRec.mediaHash}`,
+        };
+        turnBlocks.push({ type: "sticker", ...sticker });
+        const payload: ExpressionPayload = { sticker };
+        toolCtx.expressions.push(payload);
+        if (forwardToCallbacks) {
+          opts.callbacks?.onExpression?.(payload);
+        }
+      }
     };
 
     // wake 模式在前 16 字符确认非 [SILENT]（或产生实质工具调用）前暂缓广播
@@ -1772,8 +1846,9 @@ export class DirectEngine {
       }
       pendingThinkingChunks.length = 0;
       if (pendingText) {
-        opts.callbacks?.onTextDelta?.(pendingText);
+        const toProcess = pendingText;
         pendingText = "";
+        emitParsedPieces(stickerParser.push(toProcess), true);
       }
     };
 
@@ -1793,7 +1868,23 @@ export class DirectEngine {
         for (const tp of cp.toolProgress) {
           opts.callbacks?.onToolProgress?.({ ...tp, turnId });
         }
-        if (cp.fullText) {
+        // 回放前序非贴纸具身表达（震动/氛围/微动），再按 blocks 顺序补推文字与贴纸，保证断点重试界面无丢失
+        for (const expr of cp.expressions) {
+          if (!expr.sticker) {
+            opts.callbacks?.onExpression?.(expr);
+          }
+        }
+        if (cp.blocks && cp.blocks.length > 0) {
+          for (const b of cp.blocks) {
+            if (b.type === "text") {
+              if (b.text) opts.callbacks?.onTextDelta?.(b.text);
+            } else if (b.type === "sticker") {
+              opts.callbacks?.onExpression?.({
+                sticker: { id: b.id, label: b.label, url: b.url },
+              });
+            }
+          }
+        } else if (cp.fullText) {
           opts.callbacks?.onTextDelta?.(cp.fullText);
         }
       }
@@ -1859,11 +1950,12 @@ export class DirectEngine {
     };
     maybeBroadcastModelSwitch(activeModelId);
 
-    let fullText = cp?.fullText ?? "";
     let fullThinking = cp?.fullThinking ?? "";
     let lastStepText = "";
     let hadToolStepsInTurn = (cp?.completedToolSteps ?? 0) > 0;
-    let committedText = fullText;
+    let committedText = visibleFullText;
+    let committedBlocks: MessageBlock[] = turnBlocks.map((b) => ({ ...b }));
+    let committedSawAnyStickerTag = sawAnyStickerTag;
     let committedThinking = fullThinking;
     let completedToolSteps = cp?.completedToolSteps ?? 0;
     let aborted = false;
@@ -1953,6 +2045,10 @@ export class DirectEngine {
             output: redactSecrets(tr.output).text,
           })),
         })),
+        blocks: committedBlocks.map((b) =>
+          b.type === "text" ? { type: "text" as const, text: redactSecrets(b.text).text } : { ...b },
+        ),
+        sawAnyStickerTag: committedSawAnyStickerTag,
         expressions: [...toolCtx.expressions],
         shares: (toolCtx.shares ?? []).map((sh) => ({
           ...sh,
@@ -2033,9 +2129,9 @@ export class DirectEngine {
               markUserPromptSentOnce();
               producedOutputInAttempt = true;
               stepText += chunk.delta;
-              fullText += chunk.delta;
+              rawFullText += chunk.delta;
               if (streamStarted) {
-                opts.callbacks?.onTextDelta?.(chunk.delta);
+                emitParsedPieces(stickerParser.push(chunk.delta), true);
               } else {
                 pendingText += chunk.delta;
                 const trimmed = pendingText.trimStart();
@@ -2103,6 +2199,11 @@ export class DirectEngine {
               break;
             }
           }
+
+          if (streamStarted) {
+            emitParsedPieces(stickerParser.flush(), true);
+          }
+          stickerParser.reset();
 
           if (opts.signal?.aborted) {
             aborted = true;
@@ -2185,7 +2286,8 @@ export class DirectEngine {
 
         if (stepStopReason === "length" && stepToolCalls.length === 0) {
           if (
-            fullText.trim().length === 0 &&
+            visibleFullText.trim().length === 0 &&
+            rawFullText.trim().length === 0 &&
             toolCtx.expressions.length === 0 &&
             (toolCtx.shares?.length ?? 0) === 0
           ) {
@@ -2299,7 +2401,9 @@ export class DirectEngine {
             })),
           });
 
-          committedText = fullText;
+          committedText = visibleFullText;
+          committedBlocks = turnBlocks.map((b) => ({ ...b }));
+          committedSawAnyStickerTag = sawAnyStickerTag;
           committedThinking = fullThinking;
           completedToolSteps = step + 1;
           continue;
@@ -2360,8 +2464,8 @@ export class DirectEngine {
         opts.mode === "wake" &&
         !lastError &&
         !aborted &&
-        (fullText.trim() === "[SILENT]" ||
-          (fullText.trim() === "" && toolCtx.expressions.length === 0 && shareCount === 0));
+        (rawFullText.trim() === "[SILENT]" ||
+          (rawFullText.trim() === "" && toolCtx.expressions.length === 0 && shareCount === 0));
 
       // Spec 01 §2.2：只要交互/唤醒轮正常完成（含 wake [SILENT]），推进 door_notes_read 游标
       if (!lastError && !aborted && injectedDoorNoteMaxId) {
@@ -2480,17 +2584,26 @@ export class DirectEngine {
       if (
         !lastError &&
         !streamStarted &&
-        (fullText.trim().length > 0 || toolCtx.expressions.length > 0 || shareCount > 0)
+        (rawFullText.trim().length > 0 || toolCtx.expressions.length > 0 || shareCount > 0)
       ) {
         flushWakeStart();
+        emitParsedPieces(stickerParser.flush(), true);
       }
+
+      const compactedBlocks = compactMessageBlocks(turnBlocks);
+      const hasNonTextBlocks = compactedBlocks.some((b) => b.type !== "text");
+      const finalVisibleText = hasNonTextBlocks
+        ? renderBlocksPlainText(compactedBlocks)
+        : sawAnyStickerTag
+          ? visibleFullText.trim()
+          : visibleFullText;
 
       // Spec 02 §2.2：仅在非静默完成（产生了回复/表达/分享/工具调用）时推进 events_notice 游标
       if (
         !lastError &&
         !aborted &&
         injectedNoticeMaxId &&
-        (fullText.trim().length > 0 ||
+        (finalVisibleText.trim().length > 0 ||
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
           recordedToolCalls.length > 0)
@@ -2501,7 +2614,7 @@ export class DirectEngine {
       let persisted: StoredEvent | null = null;
       if (
         !lastError &&
-        (fullText.length > 0 ||
+        (finalVisibleText.length > 0 ||
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
           recordedToolCalls.length > 0 ||
@@ -2519,9 +2632,10 @@ export class DirectEngine {
           const wakeCategories = categorizeWakeTools(toolSummary.map((t) => t.name));
           if (wakeCategories.length > 0) metadata.wakeCategories = wakeCategories;
         }
-        if (hadToolStepsInTurn && lastStepText !== fullText) {
+        if (hadToolStepsInTurn && lastStepText !== rawFullText) {
           metadata.finalStepText = lastStepText;
         }
+        if (hasNonTextBlocks) metadata.blocks = compactedBlocks;
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;
         if (shareCount > 0 && toolCtx.shares) metadata.shares = toolCtx.shares;
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
@@ -2540,7 +2654,7 @@ export class DirectEngine {
           version: opts.version ?? 1,
           role: "assistant",
           kind: opts.mode === "wake" ? "wake" : "chat",
-          content: fullText,
+          content: finalVisibleText,
           thinking: fullThinking || null,
           metadata: Object.keys(metadata).length > 0 ? metadata : null,
         });
@@ -2591,7 +2705,7 @@ export class DirectEngine {
         turnId,
         sessionId: turnSessionId,
         message: persisted,
-        text: fullText,
+        text: finalVisibleText,
         thinking: fullThinking,
         recallCount,
         aborted,
@@ -2623,7 +2737,7 @@ export class DirectEngine {
         turnId,
         sessionId: turnSessionId,
         message: null,
-        text: fullText,
+        text: visibleFullText,
         thinking: fullThinking,
         recallCount,
         aborted,
