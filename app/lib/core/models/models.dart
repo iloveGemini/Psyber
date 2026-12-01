@@ -248,6 +248,8 @@ class DoorStatus {
     required this.note,
     required this.updatedAt,
     required this.unreadDoorNotes,
+    this.moodText,
+    this.moodUpdatedAt = 0,
     this.coolingOffStartedAt,
     this.departedAt,
     this.farewell,
@@ -262,6 +264,8 @@ class DoorStatus {
 
   final DoorState state;
   final String? note;
+  final String? moodText;
+  final int moodUpdatedAt;
   final int updatedAt;
   final int unreadDoorNotes;
   final int? coolingOffStartedAt;
@@ -269,9 +273,12 @@ class DoorStatus {
   final String? farewell;
 
   factory DoorStatus.fromJson(Map<String, dynamic> json) {
+    final rawMood = json['moodText'] as String?;
     return DoorStatus(
       state: DoorState.fromWire(json['state'] as String?),
       note: json['note'] as String?,
+      moodText: rawMood != null && rawMood.trim().isNotEmpty ? rawMood.trim() : null,
+      moodUpdatedAt: (json['moodUpdatedAt'] as num?)?.toInt() ?? 0,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
       unreadDoorNotes: (json['unreadDoorNotes'] as num?)?.toInt() ?? 0,
       coolingOffStartedAt: (json['coolingOffStartedAt'] as num?)?.toInt(),
@@ -284,6 +291,9 @@ class DoorStatus {
     DoorState? state,
     String? note,
     bool clearNote = false,
+    String? moodText,
+    bool clearMoodText = false,
+    int? moodUpdatedAt,
     int? updatedAt,
     int? unreadDoorNotes,
     int? coolingOffStartedAt,
@@ -293,6 +303,8 @@ class DoorStatus {
     return DoorStatus(
       state: state ?? this.state,
       note: clearNote ? null : (note ?? this.note),
+      moodText: clearMoodText ? null : (moodText ?? this.moodText),
+      moodUpdatedAt: moodUpdatedAt ?? this.moodUpdatedAt,
       updatedAt: updatedAt ?? this.updatedAt,
       unreadDoorNotes: unreadDoorNotes ?? this.unreadDoorNotes,
       coolingOffStartedAt: coolingOffStartedAt ?? this.coolingOffStartedAt,
@@ -710,6 +722,38 @@ class UserStatus {
   }
 }
 
+@immutable
+class ResidentStatus {
+  const ResidentStatus({
+    this.moodText,
+    this.updatedAt = 0,
+  });
+
+  static const ResidentStatus initial = ResidentStatus();
+
+  final String? moodText;
+  final int updatedAt;
+
+  ResidentStatus copyWith({
+    String? moodText,
+    bool clearMood = false,
+    int? updatedAt,
+  }) {
+    return ResidentStatus(
+      moodText: clearMood ? null : (moodText ?? this.moodText),
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  factory ResidentStatus.fromJson(Map<String, dynamic> json) {
+    final rawMood = json['moodText'] as String?;
+    return ResidentStatus(
+      moodText: rawMood != null && rawMood.trim().isNotEmpty ? rawMood.trim() : null,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 /// 伴看当轮实际送给 AI 的画面与台词快照（挂在用户消息上供透明查看）。
 @immutable
 class CinemaTurnSnapshot {
@@ -948,6 +992,8 @@ class TimelineItem {
   bool get isSystemNotice =>
       role == 'system' ||
       kind == 'door.updated' ||
+      kind == 'mood.updated' ||
+      kind == 'avatar.updated' ||
       kind == 'privacy.peeked' ||
       kind == 'relationship.departed' ||
       kind == 'activity_event';
@@ -2025,6 +2071,7 @@ class SettingsSnapshot {
     this.soloContextLimit,
     this.userAvatarUrl,
     this.residentAvatarUrl,
+    this.residentStatus,
     this.identity,
     this.circadian = const CircadianSettings(),
     this.residentSchedule,
@@ -2069,6 +2116,7 @@ class SettingsSnapshot {
   final int? soloContextLimit;
   final String? userAvatarUrl;
   final String? residentAvatarUrl;
+  final ResidentStatus? residentStatus;
   final IdentityInfo? identity;
   final CircadianSettings circadian;
   final ResidentScheduleView? residentSchedule;
@@ -2117,6 +2165,7 @@ class SettingsSnapshot {
       soloContextLimit: soloContextLimit,
       userAvatarUrl: userAvatarUrl ?? this.userAvatarUrl,
       residentAvatarUrl: residentAvatarUrl ?? this.residentAvatarUrl,
+      residentStatus: residentStatus,
       identity: identity,
       circadian: circadian,
       residentSchedule: residentSchedule,
@@ -2249,6 +2298,9 @@ class SettingsSnapshot {
       soloContextLimit: (rawLimits['solo'] as num?)?.toInt(),
       userAvatarUrl: rawAvatars['userUrl'] as String?,
       residentAvatarUrl: rawAvatars['residentUrl'] as String?,
+      residentStatus: json['residentStatus'] is Map<String, dynamic>
+          ? ResidentStatus.fromJson(json['residentStatus'] as Map<String, dynamic>)
+          : null,
       identity: rawIdentity is Map<String, dynamic>
           ? IdentityInfo.fromJson(rawIdentity)
           : null,

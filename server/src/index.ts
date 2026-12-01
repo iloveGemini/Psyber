@@ -58,6 +58,7 @@ import {
   type CinemaRelaySummarizer,
 } from "./extensions/cinema.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
+import { registerCustomizeTool } from "./extensions/customize.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
@@ -298,6 +299,15 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     getConfig: () => config,
     saveConfig: (cfg) => saveConfig(dataDir, cfg),
     drawer,
+  });
+  registerCustomizeTool(registry, {
+    dataDir,
+    media,
+    events,
+    clock,
+    getConfig: () => config,
+    saveConfig: (cfg) => saveConfig(dataDir, cfg),
+    fetchImpl: opts.fetchImpl,
   });
   registerBashTool(registry, {
     dataDir,
@@ -1064,6 +1074,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             body: note ? `门牌：${note}` : `当前门状态：${state}`,
           });
         },
+        onResidentStatusUpdated: (status) => {
+          sse.emit("resident_status.updated", { ...status });
+        },
+        onAvatarsUpdated: (avatars) => {
+          sse.emit("avatars.updated", { ...avatars });
+        },
         onDoorNotePersisted: (ev) => {
           sse.emit("message.created", { message: toTimelineItem(ev, events) });
         },
@@ -1651,8 +1667,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
+  const shutdownAc = new AbortController();
   const app = createApp({
     version,
+    shutdownSignal: shutdownAc.signal,
     clock,
     getConfig: () => config,
     events,
@@ -1716,6 +1734,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       while (pendingPromises.size > 0) {
         await Promise.allSettled(Array.from(pendingPromises));
       }
+      await engine.waitForTurnIdle();
       await engine.waitForPendingDigests();
       return true;
     })();
@@ -1734,6 +1753,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const stop = async (stopOpts?: { waitTimeoutMs?: number }): Promise<void> => {
     stopped = true;
+    shutdownAc.abort();
     perception.stop();
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);

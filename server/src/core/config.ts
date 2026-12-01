@@ -1105,6 +1105,14 @@ export interface UserStatusConfig {
   updatedAt: number;
 }
 
+/** Psyber 主动挂在左上角的个签/心绪短句（与 UserStatusConfig 对称，独立于门状态机） */
+export interface ResidentStatusConfig {
+  /** Psyber 个签/心绪短句（最多 60 字），默认 null */
+  moodText: string | null;
+  /** 最近一次个签更新时间戳（Unix 毫秒） */
+  updatedAt: number;
+}
+
 export interface PsyberConfig {
   /** 实例唯一 UUID，用于多地址防串连校验与抽屉域分离；首次初始化生成，不可静默重置 */
   instanceId: string;
@@ -1114,13 +1122,15 @@ export interface PsyberConfig {
   door: {
     /** 当前门状态，默认 "open"；设为 "closed" 时发消息落盘为 door_note 且不唤醒 AI */
     state: DoorState;
-    /** 门牌留给对方的简短便签，默认 null */
+    /** 历史兼容字段（新个签统一存 residentStatus.moodText） */
     note: string | null;
     /** 最近一次门状态变更时间戳（Unix 毫秒） */
     updatedAt: number;
   };
   /** 用户侧双人状态签（心绪短句与勿扰开关） */
   userStatus?: UserStatusConfig;
+  /** Psyber 侧左上角个签/心绪短句 */
+  residentStatus?: ResidentStatusConfig;
   /** 开启召回评测检视时是否坦诚告知Psyber（可选透明化开关，默认 false） */
   recallEvalNoticeResident?: boolean;
   /** 已配对客户端设备列表（仅存 token 哈希） */
@@ -1316,6 +1326,22 @@ export async function loadOrCreateConfig(
             typeof cfg.userStatus.updatedAt === "number" ? cfg.userStatus.updatedAt : nowMs,
         }
       : undefined,
+    // 平滑兼容旧版 door.note：若尚未写入 residentStatus 且旧配置带有非空门牌便签，自动迁为初始个签
+    residentStatus: cfg.residentStatus
+      ? {
+          moodText:
+            typeof cfg.residentStatus.moodText === "string" && cfg.residentStatus.moodText.trim()
+              ? cfg.residentStatus.moodText.trim().slice(0, 60)
+              : null,
+          updatedAt:
+            typeof cfg.residentStatus.updatedAt === "number" ? cfg.residentStatus.updatedAt : nowMs,
+        }
+      : typeof cfg.door?.note === "string" && cfg.door.note.trim()
+        ? {
+            moodText: cfg.door.note.trim().slice(0, 60),
+            updatedAt: typeof cfg.door.updatedAt === "number" ? cfg.door.updatedAt : nowMs,
+          }
+        : undefined,
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     avatars: cfg.avatars
       ? {

@@ -7,6 +7,7 @@ export type Ring1SseEventName =
   | "identity.updated"
   | "avatars.updated"
   | "user_status.updated"
+  | "resident_status.updated"
   | "memory_mcp.updated"
   | "activity.updated"
   | "share.opened"

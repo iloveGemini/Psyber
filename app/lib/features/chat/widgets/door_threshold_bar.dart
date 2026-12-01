@@ -14,6 +14,7 @@ class MobileFloatingHeader extends StatelessWidget {
   const MobileFloatingHeader({
     super.key,
     required this.door,
+    this.residentStatus,
     required this.showReconnectingHint,
     required this.settings,
     required this.identity,
@@ -26,6 +27,7 @@ class MobileFloatingHeader extends StatelessWidget {
   });
 
   final DoorStatus door;
+  final ResidentStatus? residentStatus;
   final bool showReconnectingHint;
   final SettingsSnapshot? settings;
   final IdentityInfo identity;
@@ -68,7 +70,10 @@ class MobileFloatingHeader extends StatelessWidget {
 
   void _showDoorDetailDialog(BuildContext context) {
     final colors = context.colors;
-    final hasNote = door.note != null && door.note!.trim().isNotEmpty;
+    final effectiveNote = (residentStatus != null && residentStatus!.updatedAt > 0)
+        ? residentStatus!.moodText?.trim()
+        : (residentStatus?.moodText?.trim() ?? door.note?.trim());
+    final hasNote = effectiveNote != null && effectiveNote.isNotEmpty;
     final circadian = settings?.circadian;
     final subject = identity.residentSubject;
 
@@ -121,7 +126,7 @@ class MobileFloatingHeader extends StatelessWidget {
                   const SizedBox(height: 12),
                   if (hasNote) ...[
                     Text(
-                      '门牌便签：${door.note!}',
+                      '门牌便签：$effectiveNote',
                       style: PsyberTheme.editorialSerif.copyWith(
                         fontSize: 13.5,
                         color: colors.inkDeep,

@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（轻重分层具身表达 `[sticker:id]` 流式轻标签 + `blocks` 有序混排 + 浅色提示、`<stickers>` 头部缓存与贴纸面板「常用」栏、对话容量统计修复）。
+> 最后更新：2026-12-01（`set_mood` / `door` / `customize` 工具分层拆分、`<user_status>`/`<resident_status>` 相对时间注入与客户端实时同步）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **个签（`set_mood`）、门态（`door`）与低频个性化（`customize`）工具分层拆分（`prompts/` + `docs/` + `server/` + `app/`，2026-12-01）**：
+  - **提示词与契约同步**：更新 `prompts/main.md`（v18）、`prompts/README.md`、`docs/{ARCHITECTURE,API}.md` 与 Spec 01/03/04；固定 9 工具 Tier 1 以 `set_mood` 替换 `door`，`door` 去掉 `note` 迁至 Tier 3 专注开关门边界，新增 Tier 3 `customize` 收纳低频个人形象设置（当前支持 `avatar`，预留音色等扩展位）。
+  - **后端落盘、安全校验与相对时间注入**：`core/config.ts` 新增 `residentStatus` 并自动迁移旧版 `door.note`；`tools/core_tools.ts` 实现 `set_mood`（≤60 字 / `""` 清空，写 `mood.updated` 系统提示并推 `resident_status.updated` SSE）与 Tier 3 `door`；新增 `extensions/customize.ts` 支持 `media:<hash>`、公开 `http(s)://`（复用 SSRF 防护 + 图片魔数 + 5 MB 上限）与 `desk/`/`allowedDirs` 本地图片（`pinned: true` 落盘，写 `avatar.updated` 并推 `avatars.updated`）；`engine/direct.ts` 在 `<user_status>` 与新增 `<resident_status>` 中注入 `vagueWhen` 相对更新时间；新增 `tests/mood_and_customize.test.ts`。
+  - **客户端实时同步**：Flutter `models.dart`/`app_controller.dart`/`dual_status_card.dart` 新增 `ResidentStatus`、`residentStatusNotifier` 与 `resident_status.updated` SSE 监听，并将 `mood.updated`/`avatar.updated` 纳入 `isSystemNotice` 系统提示；补充 `psyber_app_test.dart` 回归用例。
 - **轻重分层具身表达：`[sticker:id]` 流式轻标签、`blocks` 有序混排与短时具身浅色提示（`prompts/` + `docs/` + `server/` + `app/`，2026-12-01）**：
   - **契约与工具瘦身**：更新 `prompts/main.md`（v17）、`prompts/README.md`、`docs/{API,ARCHITECTURE}.md` 与 Spec 01/03；`expression/express.ts` 与 `tools/core_tools.ts` 彻底移除 `express` 的 `stickerId` 参数，专注 `haptic`/`atmosphere`/`motion` 仪式感表达。
   - **流式 `[sticker:id]` 解析与 `blocks` 落盘**：`expression/express.ts` 新增 `StickerTagStreamParser`（支持 CommonMark 嵌套围栏 info-string 校验与行内代码块跳过、普通方括号下字放行、严格校验合法 ID）与 `MessageBlock` 压缩/可读/回放工具；`engine/direct.ts` 在 `text_delta` 接入流式解析（单轮上限 3 张、未知 ID/超限静默剥离、纯贴纸正常落盘、`metadata.blocks` 按真实出场序保存、`TurnCheckpoint` 保留 `blocks`/`sawAnyStickerTag` 且恢复 `expressionCount` 排除贴纸、同会话历史回放还原 `[sticker:id]`）；`engine/tidy.ts` 与 `extensions/chat_history.ts` 同步复用 `renderBlocksReadable` 还原助手纯贴纸/混排语义；`api/app.ts` `toTimelineItem` 透出 `blocks`。
@@ -90,5 +94,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 196 pass / 0 fail（40 文件，3,111 断言）。
-- **`app/`（2026-12-01）**：`flutter analyze` 零问题，`flutter test` 38 pass / 0 fail。
+- **`server/`（2026-12-01）**：`bun run typecheck` 零错误，`bun test` 199 pass / 0 fail（41 文件，3,143 断言）。
+- **`app/`（2026-12-01）**：修改的 4 个 Dart 文件已完成语法与局部类型自检；因沙盒限制 Flutter SDK 缓存写入与 `~/.pub-cache` 读取，`flutter analyze && flutter test` 需在本机终端复验（基线 38 pass + 新增 1 组回归用例）。

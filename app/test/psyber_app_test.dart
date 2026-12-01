@@ -3968,6 +3968,125 @@ void main() {
     expect(live1Y, lessThan(liveStickerY));
     expect(liveStickerY, lessThan(live2Y));
   });
+
+  testWidgets(
+    'resident_status.updated 实时刷新左上角个签气泡，mood.updated 与 avatar.updated 渲染为系统提示',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient()
+        ..door = const DoorStatus(
+          state: DoorState.open,
+          note: '旧门牌便签',
+          moodText: '旧门牌便签',
+          moodUpdatedAt: 1795046700000,
+          updatedAt: 1795046700000,
+          unreadDoorNotes: 0,
+        );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 初始从 /door 快照加载已有门牌个签
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('dual_status_card')),
+          matching: find.text('旧门牌便签'),
+        ),
+        findsOneWidget,
+      );
+
+      // SSE resident_status.updated 实时刷新双人状态卡中的 Psyber 个签气泡
+      api.emitSse('resident_status.updated', {
+        'moodText': '刚泡了杯乌龙茶',
+        'updatedAt': 1795046800000,
+      });
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('dual_status_card')),
+          matching: find.text('刚泡了杯乌龙茶'),
+        ),
+        findsOneWidget,
+      );
+
+      // 清空个签后即使 door.note 仍为旧值，也应直接回退为安静占位而不回落旧 door.note
+      api.emitSse('resident_status.updated', {
+        'moodText': null,
+        'updatedAt': 1795046805000,
+      });
+      await tester.pump();
+      expect(find.text('在屋里安静待着…'), findsOneWidget);
+      expect(find.text('旧门牌便签'), findsNothing);
+
+      // 重连 refreshSnapshot 应按服务端最新 moodUpdatedAt 同步并覆盖个签
+      api.door = const DoorStatus(
+        state: DoorState.open,
+        note: '断网期间换的签名',
+        moodText: '断网期间换的签名',
+        moodUpdatedAt: 1795046900000,
+        updatedAt: 1795046700000,
+        unreadDoorNotes: 0,
+      );
+      await controller.refreshSnapshot();
+      await tester.pump();
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('dual_status_card')),
+          matching: find.text('断网期间换的签名'),
+        ),
+        findsOneWidget,
+      );
+
+      // mood.updated 与 avatar.updated 均识别为系统提示并展示在时间线
+      api.emitSse('message.created', {
+        'message': {
+          'id': 'ev_mood_1',
+          'seq': 1,
+          'sessionId': 'sess_1',
+          'role': 'system',
+          'kind': 'mood.updated',
+          'content': '把个签改成了「刚泡了杯乌龙茶」',
+          'createdAt': 1795046801000,
+        },
+      });
+      api.emitSse('message.created', {
+        'message': {
+          'id': 'ev_avatar_1',
+          'seq': 2,
+          'sessionId': 'sess_1',
+          'role': 'system',
+          'kind': 'avatar.updated',
+          'content': '换了一个新头像',
+          'createdAt': 1795046802000,
+        },
+      });
+      await tester.pumpAndSettle();
+
+      expect(controller.timelineNotifier.value[0].isSystemNotice, isTrue);
+      expect(controller.timelineNotifier.value[1].isSystemNotice, isTrue);
+      expect(find.text('把个签改成了「刚泡了杯乌龙茶」'), findsOneWidget);
+      expect(find.text('换了一个新头像'), findsOneWidget);
+    },
+  );
 }
 
 class _FakeVoiceBridge implements VoiceBridge {

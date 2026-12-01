@@ -114,15 +114,15 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 | 层级 | 暴露方式 | 包含工具 | Prompt Cache 影响 |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）+ `tool_search` + `call_tool` | **零变动，100% 稳态缓存** |
+| **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `set_mood`（左上角个签/心情）+ `tool_search` + `call_tool` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `call_tool` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 
 每个注册工具必须声明安全级别：
-- **`auto`**（Ring 1）：只读或温和表达工具（`glob`/`grep`/`read`、`express`、`tool_search`、`share`），直接执行。
-- **`guarded`**（Ring 1）：经由服务端确定性守卫校验后放行（`write`/`edit` 路径沙箱与 `REGISTRY.yaml` 校验、`door` 状态守卫、`retract_message` 原文精确引用守卫；Ring 2 `bash` 遵循**「拦 `rm` 不拦删除」**——日常文件删除重定向至系统废纸篓 100% 可逆免频繁弹窗，且守卫严禁通过命令行绕路调用 `screencapture` 偷截屏或读取 RP 幕后区）。
+- **`auto`**（Ring 1）：只读或温和表达工具（`glob`/`grep`/`read`、`express`、`set_mood`、`tool_search`、`share`），直接执行。
+- **`guarded`**（Ring 1）：经由服务端确定性守卫校验后放行（`write`/`edit` 路径沙箱与 `REGISTRY.yaml` 校验、`door` 状态守卫、`customize` 来源与内网/沙箱守卫、`retract_message` 原文精确引用守卫；Ring 2 `bash` 遵循**「拦 `rm` 不拦删除」**——日常文件删除重定向至系统废纸篓 100% 可逆免频繁弹窗，且守卫严禁通过命令行绕路调用 `screencapture` 偷截屏或读取 RP 幕后区）。
 - **`confirm` 与异步申请卡**（Ring 2）：同步高风险命令挂起工具循环并推送 120s 实时审批卡；高敏健康数据（详细睡眠分期/心率）或未授权目录访问采用**不阻塞主线的异步申请卡（`ask_user`）**，支持用户选「同意 / 今天都允许 / 不了」。
 
 ---
