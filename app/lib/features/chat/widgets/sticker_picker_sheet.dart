@@ -27,7 +27,91 @@ class StickerPickerDialog extends StatefulWidget {
 }
 
 class _StickerPickerDialogState extends State<StickerPickerDialog> {
+  static const int _maxFrequentCount = 8;
+
   String _selectedPack = '全部';
+
+  List<StickerView> _buildFrequentItems(List<StickerView> items) {
+    final used = <(int, StickerView)>[];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].userUseCount > 0) {
+        used.add((i, items[i]));
+      }
+    }
+    if (used.isEmpty) return const <StickerView>[];
+    used.sort((a, b) {
+      final countCmp = b.$2.userUseCount.compareTo(a.$2.userUseCount);
+      if (countCmp != 0) return countCmp;
+      final lastCmp = (b.$2.userLastUsedAt ?? 0).compareTo(a.$2.userLastUsedAt ?? 0);
+      if (lastCmp != 0) return lastCmp;
+      return a.$1.compareTo(b.$1);
+    });
+    return used.take(_maxFrequentCount).map((e) => e.$2).toList(growable: false);
+  }
+
+  Widget _buildStickerTile(
+    BuildContext context,
+    StickerView sticker, {
+    required Key tileKey,
+  }) {
+    final colors = context.colors;
+    final hasImage = widget.profile != null && sticker.url.isNotEmpty;
+    return InkWell(
+      key: tileKey,
+      borderRadius: BorderRadius.circular(12),
+      onTap: () {
+        Navigator.of(context).pop();
+        widget.onSelect(sticker);
+      },
+      child: Container(
+        padding: const EdgeInsets.all(6),
+        decoration: BoxDecoration(
+          color: colors.mineralCanvas,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colors.hairline),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Expanded(
+              child: hasImage
+                  ? ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.network(
+                        widget.profile!.resolveMediaUrl(sticker.url),
+                        headers: {
+                          'Authorization': 'Bearer ${widget.profile!.token}',
+                        },
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(
+                          PhosphorIconsLight.smiley,
+                          size: 28,
+                          color: colors.inkQuiet,
+                        ),
+                      ),
+                    )
+                  : Icon(
+                      PhosphorIconsLight.smiley,
+                      size: 28,
+                      color: colors.inkQuiet,
+                    ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              sticker.label,
+              style: TextStyle(
+                fontSize: 11,
+                color: colors.inkQuiet,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -109,6 +193,16 @@ class _StickerPickerDialogState extends State<StickerPickerDialog> {
                     final filtered = _selectedPack == '全部'
                         ? items
                         : items.where((e) => e.pack == _selectedPack).toList(growable: false);
+                    final frequentItems = _selectedPack == '全部'
+                        ? _buildFrequentItems(items)
+                        : const <StickerView>[];
+
+                    const gridDelegate = SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 4,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                      childAspectRatio: 0.86,
+                    );
 
                     return Column(
                       mainAxisSize: MainAxisSize.min,
@@ -153,76 +247,67 @@ class _StickerPickerDialogState extends State<StickerPickerDialog> {
                           const SizedBox(height: 10),
                         ],
                         Flexible(
-                          child: GridView.builder(
+                          child: CustomScrollView(
                             shrinkWrap: true,
-                            itemCount: filtered.length,
-                            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 4,
-                              crossAxisSpacing: 8,
-                              mainAxisSpacing: 8,
-                              childAspectRatio: 0.86,
-                            ),
-                            itemBuilder: (context, index) {
-                              final sticker = filtered[index];
-                              final hasImage =
-                                  widget.profile != null && sticker.url.isNotEmpty;
-                              return InkWell(
-                                key: Key('sticker_option_${sticker.id}'),
-                                borderRadius: BorderRadius.circular(12),
-                                onTap: () {
-                                  Navigator.of(context).pop();
-                                  widget.onSelect(sticker);
-                                },
-                                child: Container(
-                                  padding: const EdgeInsets.all(6),
-                                  decoration: BoxDecoration(
-                                    color: colors.mineralCanvas,
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: colors.hairline),
-                                  ),
-                                  child: Column(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      Expanded(
-                                        child: hasImage
-                                            ? ClipRRect(
-                                                borderRadius: BorderRadius.circular(8),
-                                                child: Image.network(
-                                                  widget.profile!.resolveMediaUrl(sticker.url),
-                                                  headers: {
-                                                    'Authorization':
-                                                        'Bearer ${widget.profile!.token}',
-                                                  },
-                                                  fit: BoxFit.contain,
-                                                  errorBuilder: (_, __, ___) => Icon(
-                                                    PhosphorIconsLight.smiley,
-                                                    size: 28,
-                                                    color: colors.inkQuiet,
-                                                  ),
-                                                ),
-                                              )
-                                            : Icon(
-                                                PhosphorIconsLight.smiley,
-                                                size: 28,
-                                                color: colors.inkQuiet,
-                                              ),
+                            slivers: [
+                              if (frequentItems.isNotEmpty) ...[
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    key: const Key('sticker_frequent_section'),
+                                    padding: const EdgeInsets.only(bottom: 6),
+                                    child: Text(
+                                      '常用',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: colors.inkQuiet,
                                       ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        sticker.label,
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: colors.inkQuiet,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        textAlign: TextAlign.center,
-                                      ),
-                                    ],
+                                    ),
                                   ),
                                 ),
-                              );
-                            },
+                                SliverGrid(
+                                  delegate: SliverChildBuilderDelegate(
+                                    (context, index) {
+                                      final sticker = frequentItems[index];
+                                      return _buildStickerTile(
+                                        context,
+                                        sticker,
+                                        tileKey: Key('sticker_frequent_option_${sticker.id}'),
+                                      );
+                                    },
+                                    childCount: frequentItems.length,
+                                  ),
+                                  gridDelegate: gridDelegate,
+                                ),
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(top: 12, bottom: 6),
+                                    child: Text(
+                                      '全部贴纸',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: colors.inkQuiet,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              SliverGrid(
+                                delegate: SliverChildBuilderDelegate(
+                                  (context, index) {
+                                    final sticker = filtered[index];
+                                    return _buildStickerTile(
+                                      context,
+                                      sticker,
+                                      tileKey: Key('sticker_option_${sticker.id}'),
+                                    );
+                                  },
+                                  childCount: filtered.length,
+                                ),
+                                gridDelegate: gridDelegate,
+                              ),
+                            ],
                           ),
                         ),
                       ],

@@ -239,4 +239,20 @@ export function runMigrations(db: Database, nowMs: number): void {
     db.exec(MIGRATION_006_EVENT_FTS);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (6, ?)").run(nowMs);
   }
+  const v7 = db.query("SELECT 1 FROM _migrations WHERE version = 7").get();
+  if (!v7) {
+    const hasUserUseCount = db
+      .query("SELECT 1 FROM pragma_table_info('stickers') WHERE name = 'user_use_count'")
+      .get();
+    if (!hasUserUseCount) {
+      db.exec("ALTER TABLE stickers ADD COLUMN user_use_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    const hasUserLastUsedAt = db
+      .query("SELECT 1 FROM pragma_table_info('stickers') WHERE name = 'user_last_used_at'")
+      .get();
+    if (!hasUserLastUsedAt) {
+      db.exec("ALTER TABLE stickers ADD COLUMN user_last_used_at INTEGER;");
+    }
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (7, ?)").run(nowMs);
+  }
 }

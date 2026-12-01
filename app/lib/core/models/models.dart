@@ -310,6 +310,8 @@ class StickerView {
     required this.url,
     this.pack = 'default',
     this.useCount = 0,
+    this.userUseCount = 0,
+    this.userLastUsedAt,
   });
 
   final String id;
@@ -317,6 +319,8 @@ class StickerView {
   final String url;
   final String pack;
   final int useCount;
+  final int userUseCount;
+  final int? userLastUsedAt;
 
   factory StickerView.fromJson(Map<String, dynamic> json) {
     return StickerView(
@@ -325,6 +329,8 @@ class StickerView {
       url: json['url'] as String? ?? '',
       pack: json['pack'] as String? ?? 'default',
       useCount: (json['useCount'] as num?)?.toInt() ?? 0,
+      userUseCount: (json['userUseCount'] as num?)?.toInt() ?? 0,
+      userLastUsedAt: (json['userLastUsedAt'] as num?)?.toInt(),
     );
   }
 }

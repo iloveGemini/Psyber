@@ -273,6 +273,18 @@ class _ContextSessionFooter extends StatelessWidget {
   final AppController controller;
   final bool isSidebar;
 
+  static String _formatCompactTokens(int tokens) {
+    if (tokens >= 1000000) {
+      final v = tokens / 1000000;
+      return '${v >= 10 ? v.toStringAsFixed(0) : v.toStringAsFixed(1)}M';
+    }
+    if (tokens >= 1000) {
+      final v = tokens / 1000;
+      return '${v >= 100 ? v.toStringAsFixed(0) : v.toStringAsFixed(1)}k';
+    }
+    return '$tokens';
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -285,6 +297,14 @@ class _ContextSessionFooter extends StatelessWidget {
           final ratio = (usage?.ratio ?? 0.0).clamp(0.0, 1.0);
           final percent = (ratio * 100).round();
           final hasUsage = usage != null && usage.usedTokens > 0;
+          final percentLabel = !hasUsage
+              ? null
+              : (percent == 0 ? '<1%' : '$percent%');
+          final tooltipMessage = usage == null
+              ? '本段对话上下文容量'
+              : hasUsage
+                  ? '本段对话已用 ${_formatCompactTokens(usage.usedTokens)} / 上限 ${_formatCompactTokens(usage.limitTokens)} tokens（睡前整理或达上限后会自动存记忆换新段）'
+                  : '新一段对话尚未开始（单段上限 ${_formatCompactTokens(usage.limitTokens)} tokens）';
           final barColor = ratio >= 0.8
               ? colors.thresholdAmber
               : colors.accent;
@@ -293,37 +313,47 @@ class _ContextSessionFooter extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                children: [
-                  Text(
-                    '本段对话',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.inkQuiet,
-                      fontWeight: FontWeight.w500,
+              Tooltip(
+                message: tooltipMessage,
+                waitDuration: const Duration(milliseconds: 350),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '本段对话',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: colors.inkQuiet,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (percentLabel != null)
+                          Text(
+                            percentLabel,
+                            style: PsyberTheme.monoStyle.copyWith(
+                              fontSize: 11,
+                              color: ratio >= 0.8
+                                  ? colors.thresholdAmber
+                                  : colors.inkQuiet,
+                            ),
+                          ),
+                      ],
                     ),
-                  ),
-                  const Spacer(),
-                  if (hasUsage)
-                    Text(
-                      '$percent%',
-                      style: PsyberTheme.monoStyle.copyWith(
-                        fontSize: 11,
-                        color: ratio >= 0.8
-                            ? colors.thresholdAmber
-                            : colors.inkQuiet,
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(2),
+                      child: LinearProgressIndicator(
+                        value: ratio,
+                        minHeight: 3,
+                        backgroundColor: colors.hairline,
+                        valueColor: AlwaysStoppedAnimation<Color>(barColor),
                       ),
                     ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(2),
-                child: LinearProgressIndicator(
-                  value: ratio,
-                  minHeight: 3,
-                  backgroundColor: colors.hairline,
-                  valueColor: AlwaysStoppedAnimation<Color>(barColor),
+                  ],
                 ),
               ),
               const SizedBox(height: 8),

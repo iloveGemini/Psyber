@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（系统任务与触发提示词统一第二人称「你」精简收口、精简搬家 `auto`/`lite` 双任务升级、历史连续性 `<continuity>` 与跨空白周周反思修复）。
+> 最后更新：2026-12-01（修复本段对话容量统计与显示、`<stickers>` 迁入 Static Prefix 命中缓存与贴纸面板「常用」栏、系统任务提示词人称收口）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、对话容量与贴纸缓存/常用栏升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **`<stickers>` 迁入 Static Prefix 头部缓存与贴纸面板「常用」栏（`docs/` + `server/` + `app/`，2026-12-01）**：
+  - **头部缓存注入**：`engine/direct.ts` 将 `<stickers>` 从每轮 Dynamic Tail 移至 Static Prefix（`<core>` 之后、`<continuity>` 之前），先按近期/高频预算挑出 ≤30 条 / ≤500 字子集再按 `pack ASC, id ASC` 固定排序，整段稳定命中 Prompt Cache，并预留 `notifyStickersUpdated()` 走 `<prefix_delta>` 盘中增量补丁；同步更新 Spec 01/03/04 与 `tests/direct_engine.test.ts`。
+  - **用户独立常用统计与面板常用栏**：`core/db.ts` 迁移 v7 为 `stickers` 新增 `user_use_count`/`user_last_used_at`（与 Psyber `express` 计数隔离）；`store/events.ts` 扩展 `incrementStickerUsage(id, actor)` 与 `listStickers(limit, "catalog"|"recent")`；`api/admin_routes.ts` `GET /api/v1/stickers` 改按固定入库原序返回（上限 200）并透出用户频次；Flutter `models.dart` 与 `sticker_picker_sheet.dart` 在「全部」页顶部增加「常用」栏（最多 8 个，按用户频次/最近使用排序），各分类包与完整网格保持固定位置不跳动；补充 `psyber_app_test.dart` 回归单测。
+- **本段对话容量统计与前端显示修复（`server/` + `app/`，2026-12-01）**：`llm/router.ts` 新增 `resolveConfiguredSlotContextWindow`，使 `DynamicChatModel.contextWindow` 在冷启动首轮前与设置切模型/改 `modelOverrides.contextWindow` 后立即反映真实窗口（不再回落硬编码 `200k`），并将 `contextWindow`/`maxTokens` 覆盖纳入客户端缓存签名；`store/events.ts` `getLatestSessionUsageTokens` 改为向上回溯最近 20 条活跃助手事件，避免末尾中断/无 `usage` 消息导致重启归零；`engine/direct.ts` 兼容 `totalTokens=0` 回退分项求和、防止 `0` 覆盖正水位并新增 `syncContextUsageFromStore`；`api/app.ts` 删消息与切版本同步刷新容量；Flutter `app_controller.dart` 在删消息/切版本/改 `llm` 设置后刷新快照，`app_drawers.dart` 对极小非零占比显示 `<1%` 并补充 `Tooltip`（已用 / 上限 tokens 与新段说明）；补充 `tests/session_rollover_and_continuity.test.ts` 回归用例。
 - **系统任务与触发提示词统一第二人称「你」精简收口（`prompts/` + `server/` + `AGENTS.md`，2026-12-01）**：将 `tidy.md`（v17）、`gist.md`（v3）、`reflect.md`（v8）、`revision.md`（v4）、`wake.md`（v4）、`genesis.md`（v8）及 `_memory-schema.md`（v4，`favorite/` 放宽为收藏内容）统一改为系统第二人称派发（保留 `main.md` 身份/脊柱与记忆落盘正文第一人称），精简多余文风说教并保留 `gists/` 硬门禁与第一人称视角约束；同步 `reflect.ts`/`tidy.ts`/`replay_lite.ts` 动态任务注入块、`prompts/README.md`、`AGENTS.md` 与 `tests/gist_p0_layers_and_gates.test.ts`。
 - **精简搬家（`auto`/`lite`）双任务升级、跨空白周周反思与历史连续性修复（`server/`，2026-12-01）**：
   - **共享精简搬家模块与连续性底座**：`memory/gist.ts` 新增严格按历史日截断的 `buildHistoricalGistContinuity`（绝不剧透未来）；新增 `engine/replay_lite.ts` 统一 `buildLiteDayRules`（合并 `_memory-schema.md` 底座与双任务第一人称清单：按需快捞长期专卡 + 必写日梗概，开放全部 5 工具）、`findPendingLiteWeeklyWindow`（扫描上次周反思后全部未反思已完结 ISO 周，修复跨空白断聊周吞周反思与游标越界吞周一的问题）、`buildLiteWeeklyGistSection` 与脚本版执行器 `runLiteReplayDayTask`。
@@ -82,5 +86,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 194 pass / 0 fail（40 文件，3,058 断言）。
-- **`app/`（2026-11-30）**：`flutter analyze` 零问题，`flutter test` 36 pass / 0 fail（本次仅改后端）。
+- **`server/`（2026-12-01）**：`bun x tsc --noEmit` 零错误，`bun test` 195 pass / 0 fail（40 文件，3,081 断言）。
+- **`app/`（2026-12-01）**：`flutter analyze` 零问题，`flutter test` 37 pass / 0 fail。

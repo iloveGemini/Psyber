@@ -483,9 +483,10 @@ export class DirectEngine {
         };
         deps.events.setActiveSessionState(this.activeState);
       } else {
-        // 严格信任持久化状态：哪怕 fresh===true（刚换段尚未发言就重启），也绝不复活已收尾旧段
+        // 严格信任持久化状态：哪怕 fresh===true（刚换段尚未发言就重启），也绝不复活已收尾旧段；
+        // 但若异常停机导致 fresh 未翻回 false 而该段已有消息，仍从数据库恢复真实 Token 水位。
         this.activeState = persisted;
-        if (!persisted.fresh) {
+        if (!persisted.fresh || deps.events.hasMessagesInSession(persisted.sessionId)) {
           this.lastUsedTokens = deps.events.getLatestSessionUsageTokens(persisted.sessionId);
         }
       }
@@ -792,6 +793,15 @@ export class DirectEngine {
     };
   }
 
+  /** 删消息或切换助手版本后，按当前活跃会话数据库记录重新同步 Token 水位 */
+  syncContextUsageFromStore(): ContextUsageSnapshot {
+    this.lastUsedTokens =
+      this.activeState.fresh && !this.deps.events.hasMessagesInSession(this.activeState.sessionId)
+        ? 0
+        : this.deps.events.getLatestSessionUsageTokens(this.activeState.sessionId);
+    return this.getContextUsage();
+  }
+
   /** 手动「存记忆换段」：在互斥锁保护下先同步完成旧段整理，成功后再切新 session_id */
   manualRollover(): Promise<RolloverResult> {
     return this.turnMutex.runExclusive(async () => {
@@ -874,12 +884,27 @@ export class DirectEngine {
     if (coreParts.length > 0) {
       sections.push(`<core>\n${coreParts.join("\n\n")}\n</core>`);
     }
+    const stickersBlock = this.buildStickersBlock();
+    if (stickersBlock) {
+      sections.push(stickersBlock);
+    }
     if (this.activeState.continuity) {
       sections.push(this.activeState.continuity);
     }
 
     this.staticPrefixSnapshot = sections.join("\n\n");
     return this.staticPrefixSnapshot;
+  }
+
+  /** 盘中贴纸库变更时通过 <prefix_delta> 增量同步，不破坏当前段 Static Prefix 缓存 */
+  notifyStickersUpdated(): void {
+    if (!this.staticPrefixSnapshot) return;
+    const block = this.buildStickersBlock();
+    if (block) {
+      this.prefixDelta.set("stickers", block);
+    } else {
+      this.prefixDelta.delete("stickers");
+    }
   }
 
   /** 判断是否仍处于创世未定名状态（core/self.md 显式空 name: "" 或旧版 named: false） */
@@ -967,24 +992,29 @@ export class DirectEngine {
     return base.trim() ? `${base}\n${note}` : note;
   }
 
-  /** 按近期使用排序拼装 <stickers> 清单（严格 ≤ 30 条 / ≤ 500 字符） */
+  /**
+   * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 30 条 / ≤ 500 字符）：
+   * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 30 时如预置 28 张全量纳入）；
+   * - 再对入选子集按 pack ASC, id ASC 固定排序输出，保证整段及跨段字节级稳定命中 Prompt Cache。
+   */
   private buildStickersBlock(): string | null {
-    const stickers = this.deps.events.listStickers(STICKER_INJECT_LIMIT);
+    const stickers = this.deps.events.listStickers(STICKER_INJECT_LIMIT, "recent");
     if (stickers.length === 0) return null;
     const prefix = "<stickers>\n";
     const suffix = "\n</stickers>";
     const maxBodyChars = STICKER_INJECT_MAX_CHARS - prefix.length - suffix.length;
-    const lines: string[] = [];
+    const selected: Array<{ pack: string; id: string; line: string }> = [];
     let bodyLen = 0;
     for (const s of stickers) {
       const line = `- ${s.id}: ${s.label}`;
-      const nextLen = lines.length === 0 ? line.length : bodyLen + 1 + line.length;
+      const nextLen = selected.length === 0 ? line.length : bodyLen + 1 + line.length;
       if (nextLen > maxBodyChars) break;
-      lines.push(line);
+      selected.push({ pack: s.pack, id: s.id, line });
       bodyLen = nextLen;
     }
-    if (lines.length === 0) return null;
-    return `${prefix}${lines.join("\n")}${suffix}`;
+    if (selected.length === 0) return null;
+    selected.sort((a, b) => a.pack.localeCompare(b.pack) || a.id.localeCompare(b.id));
+    return `${prefix}${selected.map((s) => s.line).join("\n")}${suffix}`;
   }
 
   /** 构造 Segment 2：完整回放当前 sessionId 内的历史轮次（含唤醒触发、工具调用与工具结果、沉默痕，保 Prompt Cache 且不断链；剥除历史 thinking） */
@@ -1215,11 +1245,6 @@ export class DirectEngine {
         return `- 系统事实（${when}）：${ev.content}`;
       });
       ctxBlocks.push(`<events_notice>\n${noticeLines.join("\n")}\n</events_notice>`);
-    }
-
-    const stickersBlock = this.buildStickersBlock();
-    if (stickersBlock) {
-      ctxBlocks.push(stickersBlock);
     }
 
     // 注入未读门缝纸条（按 seq ASC，单轮最多 10 条 / 2000 字符）
@@ -2030,19 +2055,34 @@ export class DirectEngine {
             } else if (chunk.type === "usage") {
               markUserPromptSentOnce();
               if (chunk.stopReason) stepStopReason = chunk.stopReason;
-              this.lastUsedTokens = chunk.totalTokens;
+              const fallbackSum =
+                (Number.isFinite(chunk.inputTokens) ? chunk.inputTokens : 0) +
+                (Number.isFinite(chunk.outputTokens) ? chunk.outputTokens : 0) +
+                (typeof chunk.cacheReadTokens === "number" && Number.isFinite(chunk.cacheReadTokens)
+                  ? chunk.cacheReadTokens
+                  : 0) +
+                (typeof chunk.cacheWriteTokens === "number" && Number.isFinite(chunk.cacheWriteTokens)
+                  ? chunk.cacheWriteTokens
+                  : 0);
+              const resolvedTotalTokens =
+                Number.isFinite(chunk.totalTokens) && chunk.totalTokens > 0
+                  ? Math.floor(chunk.totalTokens)
+                  : Math.max(0, Math.floor(fallbackSum));
+              if (resolvedTotalTokens > 0) {
+                this.lastUsedTokens = resolvedTotalTokens;
+              }
               lastUsage = {
                 ...(activeModelId ? { model: activeModelId } : {}),
                 inputTokens: chunk.inputTokens,
                 outputTokens: chunk.outputTokens,
-                totalTokens: chunk.totalTokens,
+                totalTokens: resolvedTotalTokens,
                 ...(chunk.cacheReadTokens !== undefined ? { cacheReadTokens: chunk.cacheReadTokens } : {}),
                 ...(chunk.cacheWriteTokens !== undefined ? { cacheWriteTokens: chunk.cacheWriteTokens } : {}),
                 ...(chunk.estimatedCostUsd !== undefined ? { estimatedCostUsd: chunk.estimatedCostUsd } : {}),
               };
               // 按当前实际生效模型的窗口实时算阈值（修复 DynamicChatModel 首轮与降级后窗口偏差）
               const effectiveLimit = this.computeEffectiveRolloverLimit(opts.mode);
-              if (chunk.totalTokens >= effectiveLimit) {
+              if (resolvedTotalTokens >= effectiveLimit) {
                 thresholdReached = true;
               }
             } else if (chunk.type === "error") {

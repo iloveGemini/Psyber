@@ -883,12 +883,82 @@ export interface DynamicChatModelDeps {
  * - 主模型在尚未产生输出前遇到 429 / 5xx 可重试错误时，按 slots.fallbacks 顺序自动无缝降级到备用模型；
  * - 按配置签名缓存底层 PiAiChatClient，配置不变时零重复构建开销。
  */
+let cachedBuiltinModelsRegistry: ReturnType<typeof createModels> | null = null;
+
+function getBuiltinModelsRegistry(): ReturnType<typeof createModels> {
+  if (!cachedBuiltinModelsRegistry) {
+    const m = createModels();
+    m.setProvider(anthropicProvider());
+    m.setProvider(openaiProvider());
+    m.setProvider(googleProvider());
+    m.setProvider(openrouterProvider());
+    cachedBuiltinModelsRegistry = m;
+  }
+  return cachedBuiltinModelsRegistry;
+}
+
+/**
+ * 同步解析指定槽位当前主模型的上下文窗口大小（不依赖凭证加载或首轮请求）：
+ * - 优先使用 provider.modelOverrides[model].contextWindow；
+ * - 其次查 @earendil-works/pi-ai 内置目录与 ModelCatalogService；
+ * - 兜底按协议默认窗口返回，避免冷启动首轮前或设置切模型后容量条分母错位。
+ */
+export function resolveConfiguredSlotContextWindow(
+  config: PsyberConfig,
+  slot: LlmSlotName,
+  catalog: ModelCatalogService = defaultCatalog,
+): number {
+  const slots = config.llm?.slots;
+  const ref =
+    slot === "digest"
+      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+      : slot === "memory_task"
+        ? (slots?.memory_task ?? slots?.chat)
+        : slots?.chat;
+  if (!ref?.provider || !ref?.model) return 200_000;
+  const providerCfg = config.llm?.providers?.[ref.provider];
+  if (!providerCfg) return 200_000;
+
+  const override = providerCfg.modelOverrides?.[ref.model];
+  if (typeof override?.contextWindow === "number" && Number.isFinite(override.contextWindow) && override.contextWindow > 0) {
+    return Math.floor(override.contextWindow);
+  }
+
+  if (
+    providerCfg.kind === "anthropic" ||
+    providerCfg.kind === "openai" ||
+    providerCfg.kind === "google" ||
+    providerCfg.kind === "openrouter"
+  ) {
+    const builtin = getBuiltinModelsRegistry().getModel(providerCfg.kind, ref.model);
+    if (builtin?.contextWindow && builtin.contextWindow > 0) {
+      return builtin.contextWindow;
+    }
+  }
+
+  const meta = catalog.lookup(ref.model, {
+    providerHint:
+      providerCfg.kind === "openai-compat" || providerCfg.kind === "openrouter"
+        ? undefined
+        : providerCfg.kind,
+    override,
+  });
+  if (meta?.contextWindow && meta.contextWindow > 0) {
+    return meta.contextWindow;
+  }
+
+  if (providerCfg.kind === "anthropic") return 200_000;
+  if (providerCfg.kind === "google") return 1_000_000;
+  return 128_000;
+}
+
 export class DynamicChatModel implements ChatModelClient {
   private readonly slot: LlmSlotName;
   private readonly clientFactory: (resolved: ResolvedByokSlot) => ChatModelClient;
   private readonly clientCache = new Map<string, ChatModelClient>();
   private activeClient: ChatModelClient | null = null;
   private activeModelId: string | undefined;
+  private activeSlotSignature: string | null = null;
 
   constructor(private readonly deps: DynamicChatModelDeps) {
     this.slot = deps.slot ?? "chat";
@@ -896,8 +966,33 @@ export class DynamicChatModel implements ChatModelClient {
       deps.clientFactory ?? ((resolved) => buildPiAiChatClient(resolved, deps.catalog));
   }
 
+  private currentPrimarySlotSignature(): string {
+    const cfg = this.deps.getConfig();
+    const slots = cfg.llm?.slots;
+    const ref =
+      this.slot === "digest"
+        ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+        : this.slot === "memory_task"
+          ? (slots?.memory_task ?? slots?.chat)
+          : slots?.chat;
+    if (!ref?.provider || !ref?.model) return "";
+    const p = cfg.llm?.providers?.[ref.provider];
+    const ovCtx = p?.modelOverrides?.[ref.model]?.contextWindow ?? "";
+    return `${ref.provider}|${p?.kind ?? ""}|${ref.model}|${ovCtx}`;
+  }
+
   get contextWindow(): number {
-    return this.activeClient?.contextWindow ?? 200_000;
+    // 仅当 activeClient 与当前主槽位配置一致（或刚发生同配置降级）时优先取 activeClient.contextWindow；
+    // 冷启动首轮前或用户在设置里改了模型/窗口覆盖后，直接按最新配置实时计算，避免回落成硬编码 200k。
+    const currentSig = this.currentPrimarySlotSignature();
+    if (this.activeClient && this.activeSlotSignature === currentSig) {
+      return this.activeClient.contextWindow;
+    }
+    return resolveConfiguredSlotContextWindow(
+      this.deps.getConfig(),
+      this.slot,
+      this.deps.catalog ?? defaultCatalog,
+    );
   }
 
   get modelId(): string | undefined {
@@ -920,6 +1015,8 @@ export class DynamicChatModel implements ChatModelClient {
       s.modelId,
       s.apiKey,
       String(s.maxTokens ?? ""),
+      String(s.metadataOverride?.contextWindow ?? ""),
+      String(s.metadataOverride?.maxTokens ?? ""),
     ].join("|");
     let client = this.clientCache.get(signature);
     if (!client) {
@@ -968,6 +1065,7 @@ export class DynamicChatModel implements ChatModelClient {
       const client = this.getOrCreateClient(candidate);
       this.activeClient = client;
       this.activeModelId = candidate.modelId;
+      this.activeSlotSignature = this.currentPrimarySlotSignature();
 
       let producedOutput = false;
       let retryableFail: Extract<ChatStreamChunk, { type: "error" }> | null = null;

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { hashBearerToken } from "../src/api/app.ts";
+import { DynamicChatModel } from "../src/llm/router.ts";
 import type { SseFrame } from "../src/engine/sse.ts";
 import { bootPsyberRuntime, type PsyberRuntime } from "../src/index.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -823,5 +824,143 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
     expect(tidyFrames.some((f) => f.data.phase === "deferred")).toBe(true);
 
     unsub();
+  });
+
+  test("上下文容量恢复：跳过末尾无 usage 中断消息、兼容 totalTokens=0 回退求和、删除消息回滚水位、首轮前与切配置同步读取真实 contextWindow", async () => {
+    const dataDir = await makeTempDir();
+    const clock = new VirtualClock(0, "Asia/Shanghai");
+    clock.jumpToWallClock(2026, 11, 24, 10, 0, 0);
+
+    const chat1 = new MockChatModel(100_000);
+    const rt1 = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: chat1,
+      startHeartbeatTimer: false,
+    });
+    activeRuntimes.push(rt1);
+    const token = await attachAuthDevice(rt1, "tok-usage-fix");
+
+    const sess = rt1.engine.getActiveSessionId();
+    // 第 1 轮：模拟供应商 totalTokens=0 但有分项 input/output/cacheRead
+    const u1 = rt1.events.append({
+      sessionId: sess,
+      role: "user",
+      kind: "chat",
+      content: "第一句",
+    });
+    chat1.queueStream(() => [
+      { type: "text_delta", delta: "收到第一句。" },
+      {
+        type: "usage",
+        inputTokens: 1200,
+        outputTokens: 300,
+        cacheReadTokens: 500,
+        totalTokens: 0,
+      },
+    ]);
+    await rt1.engine.runTurn({ mode: "chat", userText: u1.event.content, userEventId: u1.event.id });
+    expect(rt1.engine.getContextUsage().usedTokens).toBe(2000);
+
+    // 第 2 轮：正常增长至 5000
+    const u2 = rt1.events.append({
+      sessionId: sess,
+      role: "user",
+      kind: "chat",
+      content: "第二句",
+    });
+    chat1.queueStream(() => [
+      { type: "text_delta", delta: "收到第二句。" },
+      { type: "usage", inputTokens: 4500, outputTokens: 500, totalTokens: 5000 },
+    ]);
+    const r2 = await rt1.engine.runTurn({
+      mode: "chat",
+      userText: u2.event.content,
+      userEventId: u2.event.id,
+    });
+    expect(rt1.engine.getContextUsage().usedTokens).toBe(5000);
+
+    // 末尾插入一条被中断、无 usage 字段的助手消息（模拟 aborted 半截回复）
+    rt1.events.append({
+      sessionId: sess,
+      role: "assistant",
+      kind: "chat",
+      content: "半截话",
+      metadata: { aborted: true },
+    });
+
+    await rt1.stop();
+    activeRuntimes.pop();
+
+    // 重启后必须跳过末尾无 usage 的中断消息，恢复为 5000 而非归零
+    clock.jumpToWallClock(2026, 11, 24, 10, 5, 0);
+    const chat2 = new MockChatModel(100_000);
+    const rt2 = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: chat2,
+      startHeartbeatTimer: false,
+    });
+    activeRuntimes.push(rt2);
+    expect(rt2.engine.getActiveSessionId()).toBe(sess);
+    expect(rt2.engine.getContextUsage().usedTokens).toBe(5000);
+
+    // 删除第二轮用户消息（级联清理 r2 与后续中断消息）后，上下文水位应回落至第一轮的 2000
+    const delRes = await rt2.app.request(`/api/v1/chat/messages/${u2.event.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delRes.status).toBe(200);
+    const delJson = (await delRes.json()) as { contextUsage?: { usedTokens: number } };
+    expect(delJson.contextUsage?.usedTokens).toBe(2000);
+    expect(rt2.engine.getContextUsage().usedTokens).toBe(2000);
+
+    // 编辑当前最后一条用户消息 u1（弃用第一轮助手回复）时，容量水位同步归零
+    chat2.queueStream(() => [{ type: "text_delta", delta: "收到修改后的第一句。" }]);
+    const editRes = await rt2.app.request(`/api/v1/chat/messages/${u1.event.id}/edit`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "修改后的第一句" }),
+    });
+    expect(editRes.status).toBe(202);
+    const editJson = (await editRes.json()) as { contextUsage?: { usedTokens: number } };
+    expect(editJson.contextUsage?.usedTokens).toBe(0);
+    await rt2.engine.waitForTurnIdle();
+
+    // DynamicChatModel 首轮前应直接按配置解析真实窗口，修改 modelOverrides / 切模型后即时生效
+    let cfg: typeof rt2.config = {
+      ...rt2.config,
+      llm: {
+        providers: {
+          google: { kind: "google", authMode: "api_key" },
+          custom: {
+            kind: "openai-compat",
+            authMode: "api_key",
+            baseUrl: "https://example.invalid/v1",
+            modelOverrides: { "my-model": { contextWindow: 64_000 } },
+          },
+        },
+        slots: {
+          chat: { provider: "google", model: "gemini-2.5-pro" },
+        },
+        thinking: { enabled: true },
+      },
+    };
+    const dyn = new DynamicChatModel({
+      dataDir,
+      getConfig: () => cfg,
+      slot: "chat",
+    });
+    // 未发任何请求前，应识别 Gemini 的 ~1M 上下文窗口而非硬编码 200k
+    expect(dyn.contextWindow).toBeGreaterThanOrEqual(1_000_000);
+    // 切换至带 contextWindow 覆盖的自定义模型后，立刻反映 64_000
+    cfg = {
+      ...cfg,
+      llm: {
+        ...cfg.llm!,
+        slots: { chat: { provider: "custom", model: "my-model" } },
+      },
+    };
+    expect(dyn.contextWindow).toBe(64_000);
   });
 });
