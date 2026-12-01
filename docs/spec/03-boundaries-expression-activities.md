@@ -292,6 +292,7 @@ export interface McpServerConfig {
    - **凑过来看一眼（`look_at_screen` 显式工具 · 待后续）**：默认关闭；开启后截屏原图仅进当轮多模态上下文并**即用即删不落盘进记忆**，同时写入 `events (kind='perception.screen')` 与感知账本，聊天流独立渲染带理由与缩略图的 `ScreenCard`（永不折叠进工具聚合卡）；
    - **开口问（`ask_user` 异步申请卡 · 待后续）**：详细睡眠分期/心率或未授权本机目录，绝不后台静默读取；Psyber发起带理由的异步申请，用户通过 `POST /api/v1/requests/:id/decide` 选择 `approve`（仅本次）/ `allow_today`（今天都允许）/ `decline`（不了），结果写入 `request.decided` 并作为新消息触达Psyber。
 3. **透明感知账本（`GET /api/v1/perception/ledger` · `DELETE /api/v1/perception/ledger/:scope`）**：独立存储于 SQLite `perception_events` 表（不混入 `events` 或 `memory/`），集中展示当前余光快照、近期状态变化与开关状态，支持按域（`desk` / `place` / `phone` / `weather` / `mobile` / `all`）一键彻底擦除（擦除权永久归用户）。
+   > 远程部署下的客户端采样下沉、同机防重仲裁、iOS 内置地理围栏与原生 `AppIntent`、新增低隐私感知域（`music`/`routine`/`ambient`/`presence`/`calendar_busy`）以及双轨听歌规程，详见 [`08-client-perception-and-music.md`](08-client-perception-and-music.md)。
 
 ### 6.3 音乐伴听与 RP 同窗舞台
 - **音乐（`music`）**：遵循两态边沿感知，客户端提供可自由拖拽定位的迷你悬浮唱片/氛围白噪音胶囊（内置雨声/咖啡馆/微风等白噪音与同步歌词）。

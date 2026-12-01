@@ -100,9 +100,9 @@
 | `GET /api/v1/mcp/presets` / `POST /api/v1/mcp/:id/reconnect` | Ring 1.5 | 读取内置开源 MCP 生态预设清单、手动重连指定外部 MCP 服务器 |
 | `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | Ring 1.5 | 读取或更新用户侧双人状态签（手动心绪短句 + 勿扰开关，勿扰态抑制非紧急 `wake`） |
 | `POST /api/v1/avatars/:who` | Ring 1.5 | 上传用户或Psyber头像（`:who` 为 `user` 或 `resident`，SHA-256 落盘 `media/`） |
-| `POST /api/v1/perception/report` | Ring 2 | 外部设备/快捷指令上报语义感知（`sensor: "place" \| "phone" \| "desk"`，严格校验 `perception` 采集上限开关，严禁传原始 GPS 坐标，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
+| `POST /api/v1/perception/report` | Ring 2 | 外部设备/客户端/快捷指令上报脱敏语义感知（现行支持 `place` / `phone` / `desk`，Spec 08 扩展 `music` / `routine` / `timezone` / `presence` / `calendar_busy`；严格校验 `perception` 采集上限开关，硬拦截原始 GPS 坐标与日历明细字段，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
 | `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（支持 `?limit=N`，列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
-| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（`desk` / `place` / `phone` / `weather` / `mobile` / `all`；擦除权永久归用户） |
+| `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `mobile` / `all`，Spec 08 扩展 `music` / `routine` / `ambient` / `calendar_busy`；擦除权永久归用户） |
 
 ---
 

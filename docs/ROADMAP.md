@@ -20,6 +20,8 @@
 - [x] `docs/spec/04-api-and-flutter.md` — 全量路由精确 JSON Schema 与 SSE 载荷契约
 - [x] `docs/spec/05-testing-and-ops.md` — 虚拟时钟 `Clock`、离线测试矩阵、`VACUUM INTO` 热备、CLI 脚本与启动流程
 - [ ] `docs/spec/06-pulse-and-wake-gate.md`（v0.1 规划中）— 30 分钟周期脉冲 + Decision Gate + Psyber 自主决策（待落地 Slice 1 & 2）
+- [ ] `docs/spec/07-activity-hub.md`（v0.1 规划草案）— 双人活动中心与沉浸体验规程（书影音游共享架子 + 双向进度防剧透 + 书房 / 本地放映厅 / 唱片角 / 轻游戏桌）
+- [ ] `docs/spec/08-client-perception-and-music.md`（v0.1 执行规程）— 远程部署客户端感知下沉（桌面本地采样/音乐两态/通话占用 + iOS 语义地理围栏/时区/脱敏忙闲/原生 `AppIntent`）与全端可插拔音源迷你唱片胶囊
 
 ---
 
@@ -44,6 +46,8 @@
 - **✅ 已落地**：`bash`（废纸篓可逆免审 + `confirm` 审批）、`fs_*`/`web_fetch`/`chat_history`/`memory_history`/`user_prompt_history`、异步语音条（`VoiceTile` + Apple 原生 STT 录播）、伴生余光感知（macOS 桌面/地理/专注/天气剧变 + `schedule.triggers[]` + 透明感知账本 UI）、`core/dates.md` 周期日子动态注入、历史记忆搬家（`replay` 脚本 + MCP `memory_replay`）。
 - **⏳ 待装入**：
   - [ ] `docs/spec/06-pulse-and-wake-gate.md`（30m 周期脉冲 + Decision Gate + `GET /api/v1/pulse`）；
+  - [ ] `docs/spec/07-activity-hub.md`（双人活动中心：书影音游共享架子、EPUB/TXT 书房、本地放映厅、悬浮唱片角与异步轻游戏桌）；
+  - [ ] `docs/spec/08-client-perception-and-music.md`（客户端感知下沉 + iOS 地理围栏/`AppIntent` + 扩展余光域 + 全端可插拔音源迷你唱片胶囊）；
   - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、`ask_user`（异步健康/目录申请卡 `/api/v1/requests*`）；
   - [ ] 轻量生图/生视频执行器（`image_gen`）、语音回复朗读 TTS / 云端 STT、桌面置顶浮窗 `Float`、APNs/FCM 原生推送；
   - [ ] 三段式关系离开（`door` 开放 `cooling_off` 24–72h 时间锁 → `departed` + `DEPARTED.md`）、`music` 悬浮白噪唱片胶囊、`rp` 同窗舞台、Flutter 记忆星图视图。

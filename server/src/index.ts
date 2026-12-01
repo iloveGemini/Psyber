@@ -393,6 +393,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   registry.setDisabledTools(config.disabledTools ?? []);
 
   let onPerceptionSignalsHook: (signals: PerceptionSignalEvent[]) => Promise<void> = async () => {};
+  let onPerceptionTimezoneChangedHook: (tz: string) => Promise<void> = async () => {};
   const perception = new PerceptionHub({
     db,
     dataDir,
@@ -402,6 +403,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     deskSampler: opts.deskSampler,
     fetchImpl: opts.fetchImpl,
     onSignals: (signals) => onPerceptionSignalsHook(signals),
+    onTimezoneChanged: (tz) => onPerceptionTimezoneChangedHook(tz),
   });
   const notifications = new NotificationHub({
     clock,
@@ -1591,6 +1593,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }, waitMs);
   };
   onScheduleUpdatedHook = rescheduleAlarmTimer;
+  onPerceptionTimezoneChangedHook = async (newTz: string): Promise<void> => {
+    if (stopped || config.timezone === newTz) return;
+    config.timezone = newTz;
+    await saveConfig(dataDir, config);
+    rescheduleAlarmTimer();
+  };
 
   const rescheduleHeartbeatTimer = (): void => {
     if (heartbeatTimer !== null) {

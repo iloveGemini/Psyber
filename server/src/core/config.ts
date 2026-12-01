@@ -889,10 +889,12 @@ export function mergeCinemaConfig(
   };
 }
 
-/** 伴生余光感知：桌面忙闲采集配置（仅 macOS 空闲/锁屏/前台应用名，绝不抓窗口标题或按键） */
+/** 伴生余光感知：桌面忙闲采集配置（仅 macOS/桌面端空闲/锁屏/前台应用分类，绝不抓窗口标题或按键） */
 export interface PerceptionDeskConfig {
   /** 是否开启桌面忙闲感知（默认 false；关闭时停止本机采样并拒收桌面端上报） */
   enabled: boolean;
+  /** 本机无桌面客户端上报时，是否允许服务端兜底轮询本机 macOS 桌面（默认 true；远程部署可关闭） */
+  localFallback: boolean;
   /** 本机 macOS 自动轮询间隔（单位：秒，默认 60，范围 15..600；调小更灵敏，调大更省子进程开销） */
   pollIntervalSec: number;
   /** 键鼠无操作超过多少分钟判定为 idle 空闲（单位：分钟，默认 5，范围 1..60；调小更敏感，调大容忍看片/读长文） */
@@ -903,7 +905,7 @@ export interface PerceptionDeskConfig {
 
 /** 伴生余光感知：语义地点（仅收 home/work/out 等语义标签，硬拦截 GPS 坐标） */
 export interface PerceptionPlaceConfig {
-  /** 是否允许接收外部上报（如 iPhone 快捷指令）的语义地点（默认 false） */
+  /** 是否允许接收外部上报（如 iOS 地理围栏 / 快捷指令）的语义地点（默认 false） */
   enabled: boolean;
 }
 
@@ -929,6 +931,42 @@ export interface PerceptionWeatherConfig {
   tempSwingThresholdC: number;
 }
 
+/** 伴生余光感知：音乐播放两态边沿（外部 App 余光或内置唱片胶囊同步，暂停不刷屏） */
+export interface PerceptionMusicConfig {
+  /** 是否开启音乐两态感知（默认 false） */
+  enabled: boolean;
+  /** 是否在快照与对话余光中保留歌名与歌手（默认 true；关闭后仅保留“正在听音乐 / 停了”） */
+  includeTrackInfo: boolean;
+}
+
+/** 伴生余光感知：生活节律边沿（起床 / 睡前插电 / 外出低电 / 昨晚睡眠粗档位） */
+export interface PerceptionRoutineConfig {
+  /** 是否允许接收生活节律边沿上报（默认 false） */
+  enabled: boolean;
+}
+
+/** 伴生余光感知：零隐私环境增强（客户端时区同步、地区法定节假日/调休、天气日落与 AQI 边沿） */
+export interface PerceptionAmbientConfig {
+  /** 是否开启零隐私环境增强（默认 false） */
+  enabled: boolean;
+  /** 节假日与调休规则地区（默认 "CN"；设为 "NONE" 关闭） */
+  region: "CN" | "NONE";
+  /** 客户端上报新 IANA 时区时是否自动同步至 config.timezone 并重排睡眠窗（默认 false） */
+  autoSyncTimezone: boolean;
+}
+
+/** 伴生余光感知：多端客户端在场感（前后台与活跃平台，仅更新快照不刷账本） */
+export interface PerceptionPresenceConfig {
+  /** 是否开启多端在场感（默认 false） */
+  enabled: boolean;
+}
+
+/** 伴生余光感知：客户端本地脱敏后的日程忙闲时间块（严禁包含日程标题/地点/参会人） */
+export interface PerceptionCalendarBusyConfig {
+  /** 是否允许接收客户端本地脱敏后的忙闲时间块（默认 false） */
+  enabled: boolean;
+}
+
 /**
  * 伴生余光感知总配置（落盘于 <dataDir>/config.json 的 perception 节点）。
  * 严守 NG-6：默认全部关闭，由用户显式划定采集上限；系统绝不内置管家式自动提醒规则。
@@ -940,6 +978,11 @@ export interface PerceptionConfig {
   place: PerceptionPlaceConfig;
   phone: PerceptionPhoneConfig;
   weather: PerceptionWeatherConfig;
+  music: PerceptionMusicConfig;
+  routine: PerceptionRoutineConfig;
+  ambient: PerceptionAmbientConfig;
+  presence: PerceptionPresenceConfig;
+  calendarBusy: PerceptionCalendarBusyConfig;
   /** 是否向 <dataDir>/logs/perception.jsonl 追加结构化调试日志（默认 true，超 2MB 自动轮转） */
   logEnabled: boolean;
 }
@@ -948,6 +991,7 @@ export const DEFAULT_PERCEPTION_CONFIG: PerceptionConfig = {
   enabled: false,
   desk: {
     enabled: false,
+    localFallback: true,
     pollIntervalSec: 60,
     idleThresholdMin: 5,
     streakGraceMin: 10,
@@ -962,6 +1006,24 @@ export const DEFAULT_PERCEPTION_CONFIG: PerceptionConfig = {
     enabled: false,
     pollIntervalMin: 45,
     tempSwingThresholdC: 6,
+  },
+  music: {
+    enabled: false,
+    includeTrackInfo: true,
+  },
+  routine: {
+    enabled: false,
+  },
+  ambient: {
+    enabled: false,
+    region: "CN",
+    autoSyncTimezone: false,
+  },
+  presence: {
+    enabled: false,
+  },
+  calendarBusy: {
+    enabled: false,
   },
   logEnabled: true,
 };
@@ -984,6 +1046,36 @@ export function mergePerceptionConfig(
   const pWeather = isPlainRecord(p?.weather)
     ? (p!.weather as Partial<PerceptionWeatherConfig>)
     : undefined;
+  const bMusic = isPlainRecord(b?.music) ? (b!.music as Partial<PerceptionMusicConfig>) : undefined;
+  const pMusic = isPlainRecord(p?.music) ? (p!.music as Partial<PerceptionMusicConfig>) : undefined;
+  const bRoutine = isPlainRecord(b?.routine)
+    ? (b!.routine as Partial<PerceptionRoutineConfig>)
+    : undefined;
+  const pRoutine = isPlainRecord(p?.routine)
+    ? (p!.routine as Partial<PerceptionRoutineConfig>)
+    : undefined;
+  const bAmbient = isPlainRecord(b?.ambient)
+    ? (b!.ambient as Partial<PerceptionAmbientConfig>)
+    : undefined;
+  const pAmbient = isPlainRecord(p?.ambient)
+    ? (p!.ambient as Partial<PerceptionAmbientConfig>)
+    : undefined;
+  const bPresence = isPlainRecord(b?.presence)
+    ? (b!.presence as Partial<PerceptionPresenceConfig>)
+    : undefined;
+  const pPresence = isPlainRecord(p?.presence)
+    ? (p!.presence as Partial<PerceptionPresenceConfig>)
+    : undefined;
+  const bCalendarBusy = isPlainRecord(b?.calendarBusy)
+    ? (b!.calendarBusy as Partial<PerceptionCalendarBusyConfig>)
+    : undefined;
+  const pCalendarBusy = isPlainRecord(p?.calendarBusy)
+    ? (p!.calendarBusy as Partial<PerceptionCalendarBusyConfig>)
+    : undefined;
+
+  const rawRegion = pAmbient?.region ?? bAmbient?.region;
+  const region: PerceptionAmbientConfig["region"] =
+    rawRegion === "NONE" ? "NONE" : DEFAULT_PERCEPTION_CONFIG.ambient.region;
 
   const rawCity =
     pWeather?.city !== undefined
@@ -1013,6 +1105,11 @@ export function mergePerceptionConfig(
     enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_PERCEPTION_CONFIG.enabled),
     desk: {
       enabled: pickBool(bDesk?.enabled, pDesk?.enabled, DEFAULT_PERCEPTION_CONFIG.desk.enabled),
+      localFallback: pickBool(
+        bDesk?.localFallback,
+        pDesk?.localFallback,
+        DEFAULT_PERCEPTION_CONFIG.desk.localFallback,
+      ),
       pollIntervalSec: Math.max(
         15,
         Math.min(
@@ -1090,6 +1187,48 @@ export function mergePerceptionConfig(
             DEFAULT_PERCEPTION_CONFIG.weather.tempSwingThresholdC,
           ),
         ),
+      ),
+    },
+    music: {
+      enabled: pickBool(bMusic?.enabled, pMusic?.enabled, DEFAULT_PERCEPTION_CONFIG.music.enabled),
+      includeTrackInfo: pickBool(
+        bMusic?.includeTrackInfo,
+        pMusic?.includeTrackInfo,
+        DEFAULT_PERCEPTION_CONFIG.music.includeTrackInfo,
+      ),
+    },
+    routine: {
+      enabled: pickBool(
+        bRoutine?.enabled,
+        pRoutine?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.routine.enabled,
+      ),
+    },
+    ambient: {
+      enabled: pickBool(
+        bAmbient?.enabled,
+        pAmbient?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.ambient.enabled,
+      ),
+      region,
+      autoSyncTimezone: pickBool(
+        bAmbient?.autoSyncTimezone,
+        pAmbient?.autoSyncTimezone,
+        DEFAULT_PERCEPTION_CONFIG.ambient.autoSyncTimezone,
+      ),
+    },
+    presence: {
+      enabled: pickBool(
+        bPresence?.enabled,
+        pPresence?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.presence.enabled,
+      ),
+    },
+    calendarBusy: {
+      enabled: pickBool(
+        bCalendarBusy?.enabled,
+        pCalendarBusy?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.calendarBusy.enabled,
       ),
     },
     logEnabled: pickBool(b?.logEnabled, p?.logEnabled, DEFAULT_PERCEPTION_CONFIG.logEnabled),
