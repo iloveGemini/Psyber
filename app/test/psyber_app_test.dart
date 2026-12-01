@@ -417,6 +417,49 @@ class FakePsyberApiClient implements PsyberApiClient {
         cinema: nextCinema,
       );
     }
+    final rawLlm = patch['llm'];
+    if (rawLlm is Map<String, dynamic>) {
+      final rawProviders = rawLlm['providers'];
+      if (rawProviders is Map<String, dynamic>) {
+        final nextProviders = Map<String, ProviderSettingsView>.from(settings.providers);
+        final rawCreds = patch['credentials'];
+        final credsMap = rawCreds is Map<String, dynamic> ? rawCreds : const <String, dynamic>{};
+        for (final entry in rawProviders.entries) {
+          if (entry.value is! Map<String, dynamic>) continue;
+          final pMap = entry.value as Map<String, dynamic>;
+          final credEntry = credsMap[entry.key];
+          final hasKey = credEntry is Map<String, dynamic> &&
+              ((credEntry['apiKey'] as String?)?.trim().isNotEmpty == true);
+          final kind = pMap['kind'] as String? ?? 'openai';
+          final vProj = (pMap['vertexProject'] as String?)?.trim();
+          final vLoc = (pMap['vertexLocation'] as String?)?.trim();
+          final hasAdc = kind == 'google-vertex' &&
+              vProj != null &&
+              vProj.isNotEmpty &&
+              vLoc != null &&
+              vLoc.isNotEmpty;
+          final prev = nextProviders[entry.key];
+          final configured = hasKey || hasAdc || (prev?.authStatus == 'configured');
+          nextProviders[entry.key] = ProviderSettingsView.fromJson(entry.key, {...pMap, 'authStatus': configured ? 'configured' : 'unset'});
+        }
+        settings = SettingsSnapshot(
+          timezone: settings.timezone,
+          providers: nextProviders,
+          chatSlot: settings.chatSlot,
+          thinkingEnabled: settings.thinkingEnabled,
+          thinkingLevel: settings.thinkingLevel,
+          circadian: settings.circadian,
+          residentSchedule: settings.residentSchedule,
+          perception: settings.perception,
+          desktopNotifyEnabled: settings.desktopNotifyEnabled,
+          webhookEnabled: settings.webhookEnabled,
+          webhookUrl: settings.webhookUrl,
+          devices: settings.devices,
+          mcpServers: settings.mcpServers,
+          cinema: settings.cinema,
+        );
+      }
+    }
     final revokeIds = patch['revokeDeviceIds'];
     if (revokeIds is List<dynamic> && revokeIds.isNotEmpty) {
       revokeCount += 1;
@@ -3769,6 +3812,78 @@ void main() {
       await tester.pumpAndSettle();
       expect(api.disconnectedOAuthProviders, ['openai']);
       expect(find.text('官方账号授权已断开'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    '添加服务商轻两步弹窗支持分组挑卡与 Google Vertex AI（Express Key + 高级 ADC 配置）',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_modelProviders')));
+      await tester.pumpAndSettle();
+
+      // Step 1: 展示三组分栏卡片（OAuth 2 张 + 官方 4 张 + 自定义兼容 1 张）
+      await tester.tap(find.byKey(const Key('add_provider_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('add_provider_oauth_openai')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_oauth_openrouter')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_preset_anthropic')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_preset_google')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_preset_google_vertex')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_preset_openai_compat')), findsOneWidget);
+
+      // Step 2: 选择 Google Vertex AI，默认折叠高级项；填写 Express Key 并展开高级填 GCP Project/Location
+      await tester.tap(find.byKey(const Key('add_provider_preset_google_vertex')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('add_provider_back_button')), findsOneWidget);
+      expect(find.byKey(const Key('add_provider_vertex_project_field')), findsNothing);
+
+      await tester.enterText(find.byKey(const Key('add_provider_api_key_field')), 'AQ.demo-express');
+      await tester.enterText(find.byKey(const Key('add_provider_model_field')), 'gemini-2.5-flash');
+      await tester.tap(find.byKey(const Key('add_provider_advanced_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('add_provider_vertex_project_field')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('add_provider_vertex_project_field')), 'demo-gcp-proj');
+      await tester.enterText(find.byKey(const Key('add_provider_vertex_location_field')), 'global');
+      await tester.tap(find.byKey(const Key('add_provider_save_button')));
+      await tester.pumpAndSettle();
+
+      // 保存后自动选中新建的 vertex 服务商并回显 google-vertex 详情与 GCP 字段
+      expect(find.byKey(const Key('provider_item_vertex')), findsOneWidget);
+      expect(find.text('google-vertex'), findsOneWidget);
+      expect(find.byKey(const Key('provider_vertex_project_vertex')), findsOneWidget);
+      final lastLlm = api.settingsPatches.last['llm'] as Map<String, dynamic>;
+      final savedVertex = (lastLlm['providers'] as Map<String, dynamic>)['vertex'] as Map<String, dynamic>;
+      expect(savedVertex['kind'], 'google-vertex');
+      expect(savedVertex['vertexProject'], 'demo-gcp-proj');
+      expect(savedVertex['vertexLocation'], 'global');
     },
   );
 

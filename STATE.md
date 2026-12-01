@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（`set_mood` / `door` / `customize` 工具分层拆分、`<user_status>`/`<resident_status>` 相对时间注入与客户端实时同步）。
+> 最后更新：2026-12-01（接入 Google Vertex AI Express/ADC 与模型服务商轻两步添加弹窗）。
 
-## 1. 当前阶段：全仓文档与代码对齐收口、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
+## 1. 当前阶段：全仓文档与代码对齐收口、Vertex AI 与服务商添加 UI 优化、个签/门态/头像工具分层、轻重分层具身表达与贴纸/容量升级、系统任务提示词人称收口、精简搬家 `auto`/`lite` 闭环修复、`tool`/`wake_trigger`/`silent` 全量落库与同会话级联删改重摇、官方白名单 OAuth 与核心记忆/隐私护栏已落地
 
 ### 已完成
+- **Google Vertex AI（Express Key + 可选 GCP ADC）与「添加模型服务商」轻两步弹窗（`docs/` + `server/` + `app/`，2026-12-01）**：
+  - **后端**：`core/config.ts`、`llm/client.ts`、`llm/router.ts` 与 `api/admin_routes.ts` 新增 `kind: "google-vertex"` 及可选 `vertexProject`/`vertexLocation`（有 Express API Key 时走 `@google/genai` 原生 Vertex `v1` Express 模式，无 Key 且配置 Project/Location 时自动透传 `env` 走本机 ADC/SA；支持 `GOOGLE_VERTEX_MODELS` 内置目录发现与 1M 默认窗口）；新增 `tests/llm_router.test.ts` 回归用例。
+  - **客户端**：`models.dart` 补齐 `vertexProject`/`vertexLocation`；`settings_panel.dart` 将 `_AddProviderDialog` 重构为「轻两步弹窗」（第一步 3 组对称挑卡：OAuth 2 张 + 官方 API Key 2×2 含 Vertex AI + 自定义兼容 1 通栏；第二步按协议动态精简表单，官方默认自动建议唯一 ID 并折叠高级项/ADC 配置），详情页支持 Vertex Express Key 与可选 GCP ADC 编辑；补充 `psyber_app_test.dart` 回归用例。
 - **个签（`set_mood`）、门态（`door`）与低频个性化（`customize`）工具分层拆分（`prompts/` + `docs/` + `server/` + `app/`，2026-12-01）**：
   - **提示词与契约同步**：更新 `prompts/main.md`（v18）、`prompts/README.md`、`docs/{ARCHITECTURE,API}.md` 与 Spec 01/03/04；固定 9 工具 Tier 1 以 `set_mood` 替换 `door`，`door` 去掉 `note` 迁至 Tier 3 专注开关门边界，新增 Tier 3 `customize` 收纳低频个人形象设置（当前支持 `avatar`，预留音色等扩展位）。
   - **后端落盘、安全校验与相对时间注入**：`core/config.ts` 新增 `residentStatus` 并自动迁移旧版 `door.note`；`tools/core_tools.ts` 实现 `set_mood`（≤60 字 / `""` 清空，写 `mood.updated` 系统提示并推 `resident_status.updated` SSE）与 Tier 3 `door`；新增 `extensions/customize.ts` 支持 `media:<hash>`、公开 `http(s)://`（复用 SSRF 防护 + 图片魔数 + 5 MB 上限）与 `desk/`/`allowedDirs` 本地图片（`pinned: true` 落盘，写 `avatar.updated` 并推 `avatars.updated`）；`engine/direct.ts` 在 `<user_status>` 与新增 `<resident_status>` 中注入 `vagueWhen` 相对更新时间；新增 `tests/mood_and_customize.test.ts`。
@@ -90,9 +93,10 @@
 ### 下一步
 - 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。
 - 感知与周期门控后续：按 [docs/spec/06-pulse-and-wake-gate.md](docs/spec/06-pulse-and-wake-gate.md) 落地「30m 周期 + Decision Gate + Psyber 自主决策」（`shadow`/`active` 模式与 `pulse.jsonl` 日志）。
+- 双人活动中心规划（待审阅拍板）：已起草 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.1，共享书影音游架子 + 双向进度防剧透 + 书房/本地放映厅/唱片角/轻游戏桌分期路线），确认 4 项待定项后启动 Phase 1。
 - 随内置 `browser`（Ring 2）一起落地安全凭证储存库（复用 `0600` `credentials.json`，域名强绑定 + 盲填工具，AI 读不到密码但能用）。
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun run typecheck` 零错误，`bun test` 199 pass / 0 fail（41 文件，3,143 断言）。
-- **`app/`（2026-12-01）**：修改的 4 个 Dart 文件已完成语法与局部类型自检；因沙盒限制 Flutter SDK 缓存写入与 `~/.pub-cache` 读取，`flutter analyze && flutter test` 需在本机终端复验（基线 38 pass + 新增 1 组回归用例）。
+- **`server/`（2026-12-01）**：`bun run typecheck` 零错误，`bun test` 200 pass / 0 fail（41 文件，3,158 断言）。
+- **`app/`（2026-12-01）**：修改的 3 个 Dart 文件已完成局部核对；因沙盒限制 Flutter SDK 缓存写入与 `~/.pub-cache` 读取，`flutter analyze && flutter test` 需在本机终端复验（基线 39 pass + 新增 1 组回归用例）。

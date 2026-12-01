@@ -1383,6 +1383,8 @@ class ProviderSettingsView {
     required this.authMode,
     required this.authStatus,
     this.baseUrl,
+    this.vertexProject,
+    this.vertexLocation,
     this.models = const <String>[],
     this.modelOverrides = const <String, ModelMetadataOverrideView>{},
   });
@@ -1392,6 +1394,8 @@ class ProviderSettingsView {
   final String authMode;
   final String authStatus;
   final String? baseUrl;
+  final String? vertexProject;
+  final String? vertexLocation;
   final List<String> models;
   final Map<String, ModelMetadataOverrideView> modelOverrides;
 
@@ -1414,6 +1418,8 @@ class ProviderSettingsView {
       authMode: json['authMode'] as String? ?? 'api_key',
       authStatus: json['authStatus'] as String? ?? 'unset',
       baseUrl: json['baseUrl'] as String?,
+      vertexProject: json['vertexProject'] as String?,
+      vertexLocation: json['vertexLocation'] as String?,
       models: rawModels is List<dynamic>
           ? rawModels.whereType<String>().toList(growable: false)
           : const <String>[],

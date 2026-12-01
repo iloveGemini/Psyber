@@ -8,6 +8,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { googleVertexProvider } from "@earendil-works/pi-ai/providers/google-vertex";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 
@@ -36,7 +37,7 @@ import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
 export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker";
 
-export type ProviderKind = "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
+export type ProviderKind = "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
 
 export interface ResolvedByokSlot {
   providerId: string;
@@ -45,6 +46,8 @@ export interface ResolvedByokSlot {
   modelId: string;
   apiKey: string;
   baseUrl?: string;
+  vertexProject?: string;
+  vertexLocation?: string;
   temperature?: number;
   maxTokens?: number;
   metadataOverride?: ModelMetadataOverride;
@@ -140,13 +143,18 @@ function resolveModelRef(
     authMode === "oauth"
       ? (creds.oauth?.[providerId]?.access?.trim() ?? "")
       : (creds.apiKeys[providerId]?.trim() ?? "");
-  if (!apiKey) {
+  const vertexProject = providerCfg.vertexProject?.trim() || undefined;
+  const vertexLocation = providerCfg.vertexLocation?.trim() || undefined;
+  const hasVertexAdc = providerCfg.kind === "google-vertex" && Boolean(vertexProject && vertexLocation);
+  if (!apiKey && !hasVertexAdc) {
     return {
       ok: false,
       reason:
         authMode === "oauth"
           ? `尚未完成 ${providerId} 的官方账号授权，请先在设置中登录`
-          : `尚未配置 ${providerId} 的 API Key，请先在 Genesis 或设置中填入凭证`,
+          : providerCfg.kind === "google-vertex"
+            ? `尚未配置 ${providerId} 的 Vertex Express API Key（或 GCP Project / Location），请先在设置中填入凭证`
+            : `尚未配置 ${providerId} 的 API Key，请先在 Genesis 或设置中填入凭证`,
     };
   }
 
@@ -168,6 +176,8 @@ function resolveModelRef(
       modelId: trimmedModelId,
       apiKey,
       baseUrl,
+      ...(vertexProject ? { vertexProject } : {}),
+      ...(vertexLocation ? { vertexLocation } : {}),
       temperature: ref.temperature,
       maxTokens: ref.maxTokens,
       metadataOverride: providerCfg.modelOverrides?.[trimmedModelId],
@@ -262,7 +272,9 @@ function buildFallbackModel(
     providerHint:
       resolved.kind === "openai-compat" || resolved.kind === "openrouter"
         ? undefined
-        : resolved.kind,
+        : resolved.kind === "google-vertex"
+          ? "google"
+          : resolved.kind,
     override: resolved.metadataOverride,
   });
   const defaultMaxTokens =
@@ -319,6 +331,20 @@ function buildFallbackModel(
       maxTokens: defaultMaxTokens,
     };
   }
+  if (resolved.kind === "google-vertex") {
+    return {
+      id: resolved.modelId,
+      name: meta?.name ?? resolved.modelId,
+      api: "google-vertex",
+      provider: "google-vertex",
+      baseUrl: resolved.baseUrl ?? "",
+      reasoning: meta?.reasoning ?? true,
+      input: resolvedInput,
+      cost: resolvedCost,
+      contextWindow: meta?.contextWindow ?? 1_000_000,
+      maxTokens: defaultMaxTokens,
+    };
+  }
   if (resolved.kind === "openrouter") {
     return {
       id: resolved.modelId,
@@ -348,7 +374,7 @@ function buildFallbackModel(
 }
 
 /**
- * 基于 @earendil-works/pi-ai 构建可执行的流式模型客户端（支持 anthropic / openai / google / openrouter / openai-compat）。
+ * 基于 @earendil-works/pi-ai 构建可执行的流式模型客户端（支持 anthropic / openai / google / google-vertex / openrouter / openai-compat）。
  */
 export function buildPiAiChatClient(
   resolved: ResolvedByokSlot,
@@ -381,6 +407,10 @@ export function buildPiAiChatClient(
     models.setProvider(googleProvider());
     const builtin = models.getModel("google", resolved.modelId);
     model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
+  } else if (resolved.kind === "google-vertex") {
+    models.setProvider(googleVertexProvider());
+    const builtin = models.getModel("google-vertex", resolved.modelId);
+    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
   } else if (resolved.kind === "openrouter") {
     models.setProvider(openrouterProvider());
     const builtin = models.getModel("openrouter", resolved.modelId);
@@ -401,7 +431,15 @@ export function buildPiAiChatClient(
     );
   }
 
-  return new PiAiChatClient(models, model, resolved.apiKey);
+  const providerEnv =
+    resolved.kind === "google-vertex" && (resolved.vertexProject || resolved.vertexLocation)
+      ? {
+          ...(resolved.vertexProject ? { GOOGLE_CLOUD_PROJECT: resolved.vertexProject } : {}),
+          ...(resolved.vertexLocation ? { GOOGLE_CLOUD_LOCATION: resolved.vertexLocation } : {}),
+        }
+      : undefined;
+
+  return new PiAiChatClient(models, model, resolved.apiKey || undefined, providerEnv);
 }
 
 async function resolveFreshSlotApiKey(
@@ -451,7 +489,9 @@ export async function discoverProviderModels(
     const meta = catalog.lookup(modelId, {
       providerHint:
         pCfg && pCfg.kind !== "openai-compat" && pCfg.kind !== "openrouter"
-          ? pCfg.kind
+          ? pCfg.kind === "google-vertex"
+            ? "google"
+            : pCfg.kind
           : undefined,
       override: pCfg?.modelOverrides?.[modelId],
     });
@@ -509,6 +549,7 @@ export async function discoverProviderModels(
       p.kind === "anthropic" ||
       p.kind === "openai" ||
       p.kind === "google" ||
+      p.kind === "google-vertex" ||
       p.kind === "openrouter"
     ) {
       const apiKey = await resolveProviderToken(providerId, p.kind, p.authMode);
@@ -637,6 +678,7 @@ export async function discoverProviderModels(
       if (p.kind === "anthropic") models.setProvider(anthropicProvider());
       else if (p.kind === "openai") models.setProvider(openaiProvider());
       else if (p.kind === "openrouter") models.setProvider(openrouterProvider());
+      else if (p.kind === "google-vertex") models.setProvider(googleVertexProvider());
       else models.setProvider(googleProvider());
 
       const list = models.getModels(p.kind);
@@ -891,6 +933,7 @@ function getBuiltinModelsRegistry(): ReturnType<typeof createModels> {
     m.setProvider(anthropicProvider());
     m.setProvider(openaiProvider());
     m.setProvider(googleProvider());
+    m.setProvider(googleVertexProvider());
     m.setProvider(openrouterProvider());
     cachedBuiltinModelsRegistry = m;
   }
@@ -928,6 +971,7 @@ export function resolveConfiguredSlotContextWindow(
     providerCfg.kind === "anthropic" ||
     providerCfg.kind === "openai" ||
     providerCfg.kind === "google" ||
+    providerCfg.kind === "google-vertex" ||
     providerCfg.kind === "openrouter"
   ) {
     const builtin = getBuiltinModelsRegistry().getModel(providerCfg.kind, ref.model);
@@ -940,7 +984,9 @@ export function resolveConfiguredSlotContextWindow(
     providerHint:
       providerCfg.kind === "openai-compat" || providerCfg.kind === "openrouter"
         ? undefined
-        : providerCfg.kind,
+        : providerCfg.kind === "google-vertex"
+          ? "google"
+          : providerCfg.kind,
     override,
   });
   if (meta?.contextWindow && meta.contextWindow > 0) {
@@ -948,7 +994,7 @@ export function resolveConfiguredSlotContextWindow(
   }
 
   if (providerCfg.kind === "anthropic") return 200_000;
-  if (providerCfg.kind === "google") return 1_000_000;
+  if (providerCfg.kind === "google" || providerCfg.kind === "google-vertex") return 1_000_000;
   return 128_000;
 }
 
@@ -1012,6 +1058,8 @@ export class DynamicChatModel implements ChatModelClient {
       s.kind,
       s.authMode ?? "api_key",
       s.baseUrl ?? "",
+      s.vertexProject ?? "",
+      s.vertexLocation ?? "",
       s.modelId,
       s.apiKey,
       String(s.maxTokens ?? ""),

@@ -9,7 +9,9 @@ import {
   DEFAULT_FALLBACK_MAX_TOKENS,
   DynamicChatModel,
   buildPiAiChatClient,
+  discoverProviderModels,
   resolveByokSlot,
+  resolveConfiguredSlotContextWindow,
   type ResolvedByokSlot,
 } from "../src/llm/router.ts";
 
@@ -197,5 +199,77 @@ describe("BYOK 动态模型路由（llm/router.ts）", () => {
       maxTokens: 32_768,
     });
     expect(customCompat.maxTokens).toBe(32_768);
+  });
+
+  test("google-vertex 同时支持 Express API Key 与 GCP ADC（Project + Location），并可发现内置模型与 1M 上下文", async () => {
+    const config = makeBaseConfig();
+    config.llm = {
+      providers: {
+        "vertex-express": {
+          kind: "google-vertex",
+          authMode: "api_key",
+        },
+        "vertex-adc": {
+          kind: "google-vertex",
+          authMode: "api_key",
+          vertexProject: "my-gcp-project",
+          vertexLocation: "us-central1",
+        },
+        "vertex-unset": {
+          kind: "google-vertex",
+          authMode: "api_key",
+        },
+      },
+      slots: {
+        chat: { provider: "vertex-express", model: "gemini-2.5-flash" },
+      },
+      thinking: { enabled: true },
+    };
+
+    const creds = {
+      apiKeys: {
+        "vertex-express": "AQ.demo-vertex-express-key",
+      },
+      channelTokens: {},
+    };
+
+    // 1. Express API Key 模式无需 project/location 即可解析并离线构建客户端
+    const expressSlot = resolveByokSlot(config, creds, "chat");
+    expect(expressSlot.ok).toBe(true);
+    if (expressSlot.ok) {
+      expect(expressSlot.slot.kind).toBe("google-vertex");
+      expect(expressSlot.slot.apiKey).toBe("AQ.demo-vertex-express-key");
+      const client = buildPiAiChatClient(expressSlot.slot);
+      expect(client.contextWindow).toBeGreaterThanOrEqual(1_000_000);
+      expect(client.modelId).toBe("gemini-2.5-flash");
+    }
+
+    // 2. ADC 模式无 API Key 只要配置了 vertexProject + vertexLocation 也可解析
+    config.llm.slots.chat = { provider: "vertex-adc", model: "gemini-2.5-pro" };
+    const adcSlot = resolveByokSlot(config, creds, "chat");
+    expect(adcSlot.ok).toBe(true);
+    if (adcSlot.ok) {
+      expect(adcSlot.slot.apiKey).toBe("");
+      expect(adcSlot.slot.vertexProject).toBe("my-gcp-project");
+      expect(adcSlot.slot.vertexLocation).toBe("us-central1");
+      const client = buildPiAiChatClient(adcSlot.slot);
+      expect(client.contextWindow).toBeGreaterThanOrEqual(1_000_000);
+    }
+
+    // 3. 既无 Express Key 也无 Project/Location 时返回明确提示
+    config.llm.slots.chat = { provider: "vertex-unset", model: "gemini-2.5-flash" };
+    const unsetSlot = resolveByokSlot(config, creds, "chat");
+    expect(unsetSlot.ok).toBe(false);
+    if (!unsetSlot.ok) {
+      expect(unsetSlot.reason).toContain("Vertex Express API Key");
+    }
+
+    // 4. 同步解析上下文窗口与内置模型目录发现
+    config.llm.slots.chat = { provider: "vertex-express", model: "gemini-2.5-flash" };
+    expect(resolveConfiguredSlotContextWindow(config, "chat")).toBeGreaterThanOrEqual(1_000_000);
+
+    const discovered = await discoverProviderModels(config, creds, "vertex-express");
+    expect(discovered.length).toBeGreaterThan(0);
+    expect(discovered.some((m) => m.id.includes("gemini-2.5"))).toBe(true);
   });
 });
