@@ -5,7 +5,11 @@ import CoreMediaIO
 import FlutterMacOS
 import MediaPlayer
 import Speech
+import SwiftUI
 import UserNotifications
+#if canImport(Translation)
+import Translation
+#endif
 
 class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCenterDelegate {
   private var desktopMediaChannel: FlutterMethodChannel?
@@ -13,6 +17,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var voiceController: PsyberVoiceController?
   private var perceptionController: PsyberMacPerceptionController?
   private var musicController: PsyberMacMusicPlayerController?
+  private var translationController: PsyberMacTranslationController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -90,6 +95,16 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       perceptionCtrl?.handle(call, result: result)
     }
     self.perceptionController = perceptionCtrl
+
+    let translationChannel = FlutterMethodChannel(
+      name: "psyber/translation",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let translationCtrl = PsyberMacTranslationController(window: self)
+    translationChannel.setMethodCallHandler { [weak translationCtrl] call, result in
+      translationCtrl?.handle(call, result: result)
+    }
+    self.translationController = translationCtrl
 
     super.awakeFromNib()
     self.title = "Psyber"
@@ -1653,3 +1668,173 @@ final class PsyberMacMusicPlayerController {
     }
   }
 }
+
+// MARK: - Apple 原生离线翻译桥接（macOS 15+ Translation 框架，零第三方依赖）
+
+private final class PsyberMacTranslationController {
+  private weak var window: NSWindow?
+  private var backendStorage: AnyObject?
+
+  init(window: NSWindow) {
+    self.window = window
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "isSupported":
+      #if canImport(Translation)
+      if #available(macOS 15.0, *) {
+        result(true)
+        return
+      }
+      #endif
+      result(false)
+    case "translate":
+      guard let args = call.arguments as? [String: Any],
+            let text = args["text"] as? String else {
+        result(FlutterError(code: "INVALID_ARGS", message: "缺少待翻译文本", details: nil))
+        return
+      }
+      let target = ((args["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+      let targetLocale = (target?.isEmpty == false) ? target! : "zh-Hans"
+      #if canImport(Translation)
+      if #available(macOS 15.0, *) {
+        DispatchQueue.main.async { [weak self] in
+          guard let self else {
+            result(FlutterError(code: "CANCELLED", message: "翻译已取消", details: nil))
+            return
+          }
+          let backend: PsyberMacTranslationBackend
+          if let existing = self.backendStorage as? PsyberMacTranslationBackend {
+            backend = existing
+          } else {
+            backend = PsyberMacTranslationBackend(window: self.window)
+            self.backendStorage = backend
+          }
+          backend.translate(text: text, targetLocale: targetLocale, result: result)
+        }
+        return
+      }
+      #endif
+      result(FlutterError(code: "UNSUPPORTED_OS", message: "需要 macOS 15 及以上系统才支持苹果原生翻译", details: nil))
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
+#if canImport(Translation)
+@available(macOS 15.0, *)
+private final class PsyberNonInteractiveHostingView<Content: View>: NSHostingView<Content> {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@available(macOS 15.0, *)
+@MainActor
+private final class PsyberMacTranslationCoordinator: ObservableObject {
+  @Published var configuration: TranslationSession.Configuration?
+  private var pendingText: String?
+  private var pendingResult: FlutterResult?
+  private var currentTargetId: String?
+
+  func start(text: String, targetLocale: String, result: @escaping FlutterResult) {
+    if let prev = pendingResult {
+      pendingResult = nil
+      pendingText = nil
+      prev(FlutterError(code: "CANCELLED", message: "已发起新的翻译请求", details: nil))
+    }
+    pendingText = text
+    pendingResult = result
+
+    let targetLang = Locale.Language(identifier: targetLocale)
+    if configuration != nil && currentTargetId == targetLocale {
+      configuration?.invalidate()
+    } else {
+      currentTargetId = targetLocale
+      configuration = TranslationSession.Configuration(source: nil, target: targetLang)
+    }
+  }
+
+  func performTranslation(session: TranslationSession) async {
+    guard let text = pendingText, let completion = pendingResult else { return }
+    pendingText = nil
+    pendingResult = nil
+
+    let lines = text.components(separatedBy: "\n")
+    var requests: [TranslationSession.Request] = []
+    for (idx, line) in lines.enumerated() {
+      if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        requests.append(TranslationSession.Request(sourceText: line, clientIdentifier: String(idx)))
+      }
+    }
+    if requests.isEmpty {
+      completion(text)
+      return
+    }
+
+    do {
+      let responses = try await session.translations(from: requests)
+      var outputLines = lines
+      for resp in responses {
+        if let idStr = resp.clientIdentifier, let idx = Int(idStr), idx < outputLines.count {
+          outputLines[idx] = resp.targetText
+        }
+      }
+      completion(outputLines.joined(separator: "\n"))
+    } catch is CancellationError {
+      completion(FlutterError(code: "CANCELLED", message: "已取消翻译", details: nil))
+    } catch {
+      let nsErr = error as NSError
+      let lower = nsErr.localizedDescription.lowercased()
+      let code: String
+      if lower.contains("cancel") {
+        code = "CANCELLED"
+      } else if lower.contains("same") || lower.contains("unsupported") || lower.contains("language") {
+        code = "UNSUPPORTED_LANGUAGE"
+      } else {
+        code = "TRANSLATION_ERROR"
+      }
+      completion(FlutterError(code: code, message: nsErr.localizedDescription, details: nil))
+    }
+  }
+}
+
+@available(macOS 15.0, *)
+private struct PsyberMacTranslationHostView: View {
+  @ObservedObject var coordinator: PsyberMacTranslationCoordinator
+
+  var body: some View {
+    Color.clear
+      .frame(width: 1, height: 1)
+      .translationTask(coordinator.configuration) { session in
+        await coordinator.performTranslation(session: session)
+      }
+  }
+}
+
+@available(macOS 15.0, *)
+@MainActor
+private final class PsyberMacTranslationBackend {
+  private weak var window: NSWindow?
+  private let coordinator = PsyberMacTranslationCoordinator()
+  private var hostView: NSView?
+
+  init(window: NSWindow?) {
+    self.window = window
+  }
+
+  private func ensureMounted() {
+    guard hostView == nil, let contentView = window?.contentView else { return }
+    let hv = PsyberNonInteractiveHostingView(rootView: PsyberMacTranslationHostView(coordinator: coordinator))
+    hv.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
+    hv.alphaValue = 0.01
+    contentView.addSubview(hv)
+    hostView = hv
+  }
+
+  func translate(text: String, targetLocale: String, result: @escaping FlutterResult) {
+    ensureMounted()
+    coordinator.start(text: text, targetLocale: targetLocale, result: result)
+  }
+}
+#endif
