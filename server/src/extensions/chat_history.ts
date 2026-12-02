@@ -69,6 +69,17 @@ function formatMediaMarkers(metadata: Record<string, unknown> | null): string {
   if (digest && tags.length > 0) {
     tags.push(`摘要：${redactSecrets(digest).text}`);
   }
+  const cinemaDigest = typeof metadata.cinemaDigest === "string" ? metadata.cinemaDigest.trim() : "";
+  if (cinemaDigest) {
+    const snap = metadata.cinemaSnapshot as { progress?: unknown } | undefined;
+    const prog =
+      snap && typeof snap.progress === "string" ? snap.progress.split("/")[0]?.trim() ?? "" : "";
+    tags.push(
+      prog
+        ? `[伴看 ${prog} · 剧情摘要：${redactSecrets(cinemaDigest).text}]`
+        : `[伴看剧情摘要：${redactSecrets(cinemaDigest).text}]`,
+    );
+  }
   return tags.join(" ");
 }
 

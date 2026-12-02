@@ -212,7 +212,8 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
   - 观影活跃期间，用户每次发送消息时 `DirectEngine` 自动请求 `<bridgeUrl>/pull?clear=1`（超时默认 `2500ms`，异常自动降级不阻塞聊天），将 `<video_cowatch_context>` 图文时间轴注入 Dynamic Tail，并经 `<bridgeUrl>/api/grid.jpg` 拉取最新 2×2 四宫格作为**仅当轮可见的临时多模态图片块**（绝不落盘 base64 进 `events`，下一轮自动回收保护 Prompt Cache），同时自动同步剧名切换与进度到 `activity_sessions`；
   - **第 1 层 · 防溢出静默接力（默认开启 `cinema.relayEnabled=true`）**：观影活跃期间，后端定时轻探 `<bridgeUrl>/health`（间隔 `cinema.relayPollIntervalSec`，默认 `20s`）；当非暂停态且 `subtitles_buffered >= cinema.relayThreshold`（默认 `75`，提前于 `cowatch` 的 `maxlen=100` 队列上限）时，静默调用 `/pull?clear=1` 仅收割清洗后的文本时间轴存入当前会话接力缓冲（不落盘旧大图，不刷新 `last_heartbeat_at` 以防破坏防误结束巡检；切剧或结束伴看自动清空）。若累计字符超过 `cinema.relayMaxChars`（默认 `3600`），配齐 `digest` 槽位时后台自动将较早分段压缩为客观前情提要，未配时按预算滚动保留最新段；用户下次发言时与最新台词及四宫格一并注入 `<cowatch_relay>` 后清空；
   - **第 2 层 · 伴看主动搭话（可选开关 `cinema.proactiveCommentEnabled=false`）**：开启后，仅在后台刚收割到新剧情段落、且满足全部护栏（门为 `open`、非勿扰/睡眠窗/自设 `dnd`、距上次用户发言及上次伴看主动搭话均 ≥ `cinema.proactiveCooldownMin` 默认 `5` 分钟、且连续未回伴看主动搭话 `< 1`）时，触发一次带 `[SILENT]` 协议的 `wake` 轮并附带接力文本与当轮最新四宫格图；仅当真正开口落盘（非 `[SILENT]`）后才按水位线确认已消费对应接力段，若选择沉默或调用失败则完整保留接力缓冲不丢剧情；
-  - 配套只读/控制路由：`GET /api/v1/activities/cinema/grid`（带鉴权代理四宫格缩略图供跨端 Flutter 预览）、`GET /api/v1/activities/cinema/windows`、`POST /api/v1/activities/cinema/window`、`POST /api/v1/activities/cinema/mode`。
+  - **当轮剧情片段摘要（`cinemaDigest`）**：观影期间用户每轮发言若拉取到新画面或新台词/前情接力（跳过 `reusedGrid = true` 且无新内容的纯闲聊轮），且显式配置了 `llm.slots.digest` 槽位时，由 `DirectEngine` 与主模型**并行**调用多模态 `digest` 模型，结合当轮 2×2 四宫格、本轮消费台词/前情接力、用户发言与**已确认角色表**，生成 2–4 句客观剧情片段摘要回填至 `events.metadata.cinemaDigest`（绝不写主观情绪，绝不阻塞主回复）；后续轮次回放历史时以 `[伴看 <进度> · 剧情摘要：...]` 替代原先剥离的大图与原台词并锁入 `historyUserContentCache` 保护 Prompt Cache，同时同步供 `tidy` 与 `chat_history` 回溯；
+  - 配套只读/控制路由：`GET /api/v1/activities/cinema/grid`（带鉴权代理四宫格缩略图供跨端 Flutter 预览）、`GET /api/v1/activities/cinema/windows`、`POST /api/v1/activities/cinema/window`、`POST /api/v1/activities/cinema/mode`、`GET /api/v1/activities/cinema/characters`、`DELETE /api/v1/activities/cinema/characters/:name`、`GET /api/v1/activities/cinema/avatar`、`GET /api/v1/activities/cinema/proposals/:id/preview`、`POST /api/v1/activities/cinema/proposals/:id/decide`。
 
 #### 抽帧控量与上下文预算护栏（由 `cowatch` 自控采样，服务端控体积与注入）
 - **采样节流由 `cowatch` 自控**：抽帧频率、静音/暂停去重与环形帧缓存均由本地采集端 `cowatch` 自主控制，服务端 `/pull` 按需拉取最新 2×2 四宫格而不缓存旧大图；若外部调用手动推流端点 `POST /api/v1/activities/cinema/frame`，服务端不再做额外 15 秒时间节流；
@@ -228,8 +229,8 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
 
 #### 观影专属 Tier 2 工具（观影活跃时在 Dynamic Tail 暴露，经 `call_tool` 执行）
 - **`cinema.status`**（`security: "auto"`）：返回当前片名、集数、精确进度、播放/暂停态、内容模式与采集源状态；
-- **`cinema.save_character`**（`security: "auto"`）：登记或更新当前剧集的角色定妆小抄（桥接本地采集源时支持指定 `panel_progress` 或 `from_panel` `1~4` 自动抠取人脸定妆照，防脸盲与换装认错人）；
-- **`cinema.rename_character`**（`security: "auto"`）：将前期外观暂代称呼归并为真实姓名并自动保留别名与迁移定妆照；
+- **`cinema.save_character`**（`security: "auto"`）：登记或更新当前剧集的角色档案。为防止自动抠图张冠李戴污染角色表与摘要模型：对**已存在角色仅更新文字字段（无新抠图 `from_panel=0` 且无 `panel_progress`）**时直接放行写入；对**新建角色或涉及抠图换剧照**时，先调 `cowatch` `/api/characters/preview_crop` 仅生成临时预览人脸图，进入待确认提案队列并广播 SSE `cinema.proposals.updated`（绝不阻塞当前对话回复），待用户点「确认 / 编辑后确认 / 认错了」后才正式写入或丢弃；
+- **`cinema.rename_character`**（`security: "auto"`）：将前期外观暂代称呼归并为真实姓名时同样进入待确认提案队列（附原角色头像预览），经用户确认或编辑真名后再调用 `cowatch` 正式重命名与迁移头像；
 - **`cinema.get_frame_at`**（`security: "auto"`，参数 `{ progress?, seconds_ago?, count? }`）：按进度时间或相对秒数回看本地环形缓存中的历史关键帧，并以当轮临时图片块返回模型（跨轮自动回收）；
 - **`cinema.switch_window` / `cinema.set_mode`**（`security: "auto"`）：列出/切换当前伴看锁定的播放器窗口（传 `0` 恢复自动识别）或切换 `auto` / `drama` / `variety` 内容模式。
 

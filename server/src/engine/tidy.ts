@@ -237,6 +237,8 @@ export function formatTidyAttachmentSuffix(
       attachments?: unknown;
       videoClip?: { durationSec?: unknown; frameHashes?: unknown };
       attachmentDigest?: unknown;
+      cinemaDigest?: unknown;
+      cinemaSnapshot?: { title?: unknown; progress?: unknown };
     };
     const attachments = Array.isArray(parsed.attachments)
       ? parsed.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -251,18 +253,33 @@ export function formatTidyAttachmentSuffix(
       typeof parsed.attachmentDigest === "string" && parsed.attachmentDigest.trim().length > 0
         ? redactSecrets(parsed.attachmentDigest.trim()).text
         : null;
-    if (attachments.length === 0 && videoDuration === null && !digest) return "";
-    const hashHint =
-      opts?.includeMediaHashes && attachments.length > 0
-        ? ` (${attachments.map((h) => `media/${h}`).join(", ")})`
-        : "";
-    const label =
-      videoDuration !== null
-        ? `附带了约 ${videoDuration} 秒短视频`
-        : attachments.length > 0
-          ? `附带了 ${attachments.length} 张图片${hashHint}`
-          : "附带了媒体附件";
-    return digest ? ` [${label} · 摘要：${digest}]` : ` [${label}]`;
+    const cinemaDigest =
+      typeof parsed.cinemaDigest === "string" && parsed.cinemaDigest.trim().length > 0
+        ? redactSecrets(parsed.cinemaDigest.trim()).text
+        : null;
+    const parts: string[] = [];
+    if (attachments.length > 0 || videoDuration !== null || digest) {
+      const hashHint =
+        opts?.includeMediaHashes && attachments.length > 0
+          ? ` (${attachments.map((h) => `media/${h}`).join(", ")})`
+          : "";
+      const label =
+        videoDuration !== null
+          ? `附带了约 ${videoDuration} 秒短视频`
+          : attachments.length > 0
+            ? `附带了 ${attachments.length} 张图片${hashHint}`
+            : "附带了媒体附件";
+      parts.push(digest ? `[${label} · 摘要：${digest}]` : `[${label}]`);
+    }
+    if (cinemaDigest) {
+      const prog =
+        parsed.cinemaSnapshot && typeof parsed.cinemaSnapshot.progress === "string"
+          ? parsed.cinemaSnapshot.progress.split("/")[0]?.trim() ?? ""
+          : "";
+      const cinemaLabel = prog ? `伴看 ${prog}` : "伴看剧情";
+      parts.push(`[${cinemaLabel} · 摘要：${cinemaDigest}]`);
+    }
+    return parts.length > 0 ? ` ${parts.join(" ")}` : "";
   } catch {
     return "";
   }

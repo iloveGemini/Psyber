@@ -52,7 +52,13 @@ import {
   type MessageBlock,
   type StickerStreamPiece,
 } from "../expression/express.ts";
-import { digestEventAttachments, isDigestSlotConfigured } from "./digest.ts";
+import {
+  digestCinemaTurnEvent,
+  digestEventAttachments,
+  isDigestSlotConfigured,
+  shouldDigestCinemaSnapshot,
+  type CinemaDigestSnapshotInput,
+} from "./digest.ts";
 import type { HotTidySessionContext } from "./tidy.ts";
 
 const STATIC_PREFIX_PATHS = new Set([
@@ -445,6 +451,8 @@ export interface DirectEngineDeps {
   onAttachmentDigestUpdated?: (event: StoredEvent) => void;
   /** 伴看观影快照回填用户消息后的回调（供 SSE 推送 message.updated） */
   onCinemaSnapshotUpdated?: (event: StoredEvent) => void;
+  /** 伴看当轮剧情摘要状态变更回调（pending / done / failed，供 SSE 推送 message.updated） */
+  onCinemaDigestUpdated?: (event: StoredEvent) => void;
   /** 429/5xx 指数退避延迟（默认 [1000, 3000] ms，离线测试可传 [0, 0]） */
   retryDelaysMs?: number[];
   /**
@@ -1023,25 +1031,48 @@ export class DirectEngine {
       ev.metadata.attachmentDigest.trim().length > 0
         ? ev.metadata.attachmentDigest.trim()
         : null;
+    const cinemaDigest =
+      ev.metadata &&
+      typeof ev.metadata.cinemaDigest === "string" &&
+      ev.metadata.cinemaDigest.trim().length > 0
+        ? ev.metadata.cinemaDigest.trim()
+        : null;
 
-    if (attachments.length === 0 && !videoClip && !digest) return base;
-
-    const allRefs = Array.from(new Set([...attachments, ...videoFrames])).map(
-      (h) => `media:${h.trim().toLowerCase()}`,
-    );
-    let head: string;
-    if (videoClip) {
-      const sec = Math.max(1, Math.round(videoClip.durationSec));
-      head = allRefs.length > 0 ? `附带了约 ${sec} 秒短视频（${allRefs.join(", ")}）` : `附带了约 ${sec} 秒短视频`;
-    } else if (attachments.length === 1) {
-      head = `图片 ${allRefs[0]}`;
-    } else if (attachments.length > 1) {
-      head = `附带了 ${attachments.length} 张图片（${allRefs.join(", ")}）`;
-    } else {
-      head = "附带了媒体附件";
+    const notes: string[] = [];
+    if (attachments.length > 0 || videoClip || digest) {
+      const allRefs = Array.from(new Set([...attachments, ...videoFrames])).map(
+        (h) => `media:${h.trim().toLowerCase()}`,
+      );
+      let head: string;
+      if (videoClip) {
+        const sec = Math.max(1, Math.round(videoClip.durationSec));
+        head = allRefs.length > 0 ? `附带了约 ${sec} 秒短视频（${allRefs.join(", ")}）` : `附带了约 ${sec} 秒短视频`;
+      } else if (attachments.length === 1) {
+        head = `图片 ${allRefs[0]}`;
+      } else if (attachments.length > 1) {
+        head = `附带了 ${attachments.length} 张图片（${allRefs.join(", ")}）`;
+      } else {
+        head = "附带了媒体附件";
+      }
+      notes.push(digest ? `[${head} · 摘要：${digest}]` : `[${head}]`);
     }
-    const note = digest ? `[${head} · 摘要：${digest}]` : `[${head}]`;
-    return base.trim() ? `${base}\n${note}` : note;
+
+    if (cinemaDigest) {
+      const rawSnap = ev.metadata?.cinemaSnapshot;
+      const snapProgress =
+        rawSnap &&
+        typeof rawSnap === "object" &&
+        !Array.isArray(rawSnap) &&
+        typeof (rawSnap as { progress?: unknown }).progress === "string"
+          ? ((rawSnap as { progress: string }).progress.split("/")[0]?.trim() ?? "")
+          : "";
+      const cinemaHead = snapProgress ? `伴看 ${snapProgress}` : "伴看剧情";
+      notes.push(`[${cinemaHead} · 剧情摘要：${cinemaDigest}]`);
+    }
+
+    if (notes.length === 0) return base;
+    const suffix = notes.join("\n");
+    return base.trim() ? `${base}\n${suffix}` : suffix;
   }
 
   /**
@@ -1584,6 +1615,12 @@ export class DirectEngine {
     return Boolean(this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig()));
   }
 
+  /** 当前是否具备可运行的伴看剧情摘要槽位（支持纯台词，不强依赖 media 仓） */
+  canRunCinemaDigest(): boolean {
+    if (!this.deps.digestModel) return false;
+    return Boolean(this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig()));
+  }
+
   scheduleAttachmentDigest(opts: {
     eventId: string;
     attachments?: string[];
@@ -1617,6 +1654,45 @@ export class DirectEngine {
       onStateChanged: (ev) => this.deps.onAttachmentDigestUpdated?.(ev),
     }).finally(() => {
       this.digestInFlight.delete(opts.eventId);
+      this.pendingDigests.delete(job);
+    });
+    this.pendingDigests.add(job);
+    return job;
+  }
+
+  /**
+   * 并行触发当轮伴看剧情摘要（不阻塞主对话首字；与 scheduleAttachmentDigest 共用去重与停机等待集合）：
+   * - 仅当配置了 llm.slots.digest（或测试 forceDigestModel）且本轮包含新画面或新台词/接力时运行；
+   * - 跳过纯复用旧图无新台词的闲聊轮次；结果回填 events.metadata.cinemaDigest 供后续历史回放与睡前整理使用。
+   */
+  scheduleCinemaDigest(opts: {
+    eventId: string;
+    snapshot: CinemaDigestSnapshotInput;
+    userText?: string;
+    force?: boolean;
+  }): Promise<string | null> | null {
+    const digestModel = this.deps.digestModel;
+    if (!digestModel) return null;
+    if (!this.deps.forceDigestModel && !isDigestSlotConfigured(this.deps.getConfig())) {
+      return null;
+    }
+    if (!shouldDigestCinemaSnapshot(opts.snapshot)) return null;
+    const dedupeKey = `cinema:${opts.eventId}`;
+    if (this.digestInFlight.has(dedupeKey)) return null;
+
+    this.digestInFlight.add(dedupeKey);
+    const job = digestCinemaTurnEvent({
+      eventId: opts.eventId,
+      events: this.deps.events,
+      digestModel,
+      media: this.deps.media,
+      snapshot: opts.snapshot,
+      userText: opts.userText,
+      timeoutMs: this.deps.digestTimeoutMs,
+      force: opts.force,
+      onStateChanged: (ev) => this.deps.onCinemaDigestUpdated?.(ev),
+    }).finally(() => {
+      this.digestInFlight.delete(dedupeKey);
       this.pendingDigests.delete(job);
     });
     this.pendingDigests.add(job);
@@ -1814,13 +1890,22 @@ export class DirectEngine {
         opts.userEventId &&
         dynamic.activitySnapshot
       ) {
+        const digestSnapshot = dynamic.activitySnapshot as CinemaDigestSnapshotInput;
+        const { verifiedCharacters: _omitForPersist, ...persistedSnapshot } =
+          dynamic.activitySnapshot as Record<string, unknown>;
         const updatedUserEv = this.deps.events.setCinemaSnapshot(
           opts.userEventId,
-          dynamic.activitySnapshot,
+          persistedSnapshot,
         );
         if (updatedUserEv) {
           this.deps.onCinemaSnapshotUpdated?.(updatedUserEv);
         }
+        // 与主模型并行生成当轮伴看剧情摘要（仅含新图或新台词时触发，绝不阻塞主对话）
+        void this.scheduleCinemaDigest({
+          eventId: opts.userEventId,
+          snapshot: digestSnapshot,
+          userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+        });
       }
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;

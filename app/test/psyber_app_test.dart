@@ -14,6 +14,7 @@ import 'package:psyber_app/core/network/lan_discovery.dart';
 import 'package:psyber_app/core/perception/perception_reporter.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
+import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
@@ -691,12 +692,19 @@ class FakePsyberApiClient implements PsyberApiClient {
     history.removeWhere((e) => e.id == messageId);
   }
 
+  final List<String> retriedCinemaDigestIds = <String>[];
+
   @override
   Future<void> retryAttachmentDigest(
     ConnectionProfile profile,
-    String messageId,
-  ) async {
-    retriedDigestIds.add(messageId);
+    String messageId, {
+    String? kind,
+  }) async {
+    if (kind == 'cinema') {
+      retriedCinemaDigestIds.add(messageId);
+    } else {
+      retriedDigestIds.add(messageId);
+    }
   }
 
   @override
@@ -892,6 +900,11 @@ class FakePsyberApiClient implements PsyberApiClient {
   @override
   Future<void> setCinemaMode(ConnectionProfile profile, String mode) async {}
 
+  List<CinemaCharacterItem> cinemaCharacters = <CinemaCharacterItem>[];
+  List<CinemaCharacterProposal> cinemaProposals = <CinemaCharacterProposal>[];
+  final List<Map<String, dynamic>> decidedCinemaProposals = <Map<String, dynamic>>[];
+  final List<String> deletedCinemaCharacters = <String>[];
+
   @override
   Future<void> endCinemaActivity(
     ConnectionProfile profile, {
@@ -899,6 +912,66 @@ class FakePsyberApiClient implements PsyberApiClient {
   }) async {
     if (sessionId != null) endedCinemaIds.add(sessionId);
     activeActivity = null;
+    cinemaProposals = <CinemaCharacterProposal>[];
+  }
+
+  @override
+  Future<CinemaCharactersSnapshot> listCinemaCharacters(
+    ConnectionProfile profile, {
+    String? drama,
+  }) async {
+    return CinemaCharactersSnapshot(
+      drama: drama ?? activeActivity?.title ?? '',
+      characters: List<CinemaCharacterItem>.from(cinemaCharacters),
+      proposals: List<CinemaCharacterProposal>.from(cinemaProposals),
+    );
+  }
+
+  @override
+  Future<void> deleteCinemaCharacter(
+    ConnectionProfile profile,
+    String name, {
+    String? drama,
+  }) async {
+    deletedCinemaCharacters.add(name);
+    cinemaCharacters = cinemaCharacters.where((c) => c.name != name).toList();
+  }
+
+  @override
+  Future<List<CinemaCharacterProposal>> decideCinemaProposal(
+    ConnectionProfile profile,
+    String proposalId, {
+    required String action,
+    String? name,
+    String? aliases,
+    String? visualTraits,
+    String? currentOutfit,
+    String? speechRelations,
+  }) async {
+    decidedCinemaProposals.add(<String, dynamic>{
+      'id': proposalId,
+      'action': action,
+      if (name != null) 'name': name,
+      if (aliases != null) 'aliases': aliases,
+      if (visualTraits != null) 'visualTraits': visualTraits,
+      if (currentOutfit != null) 'currentOutfit': currentOutfit,
+      if (speechRelations != null) 'speechRelations': speechRelations,
+    });
+    cinemaProposals = cinemaProposals.where((p) => p.id != proposalId).toList();
+    if (action != 'reject' && name != null && name.isNotEmpty) {
+      cinemaCharacters = [
+        ...cinemaCharacters.where((c) => c.name != name),
+        CinemaCharacterItem(
+          name: name,
+          drama: activeActivity?.title ?? '',
+          aliases: aliases ?? '',
+          visualTraits: visualTraits ?? '',
+          currentOutfit: currentOutfit ?? '',
+          speechRelations: speechRelations ?? '',
+        ),
+      ];
+    }
+    return List<CinemaCharacterProposal>.from(cinemaProposals);
   }
 
   @override
@@ -2190,7 +2263,11 @@ void main() {
     expect(find.byType(TurnJournalCard), findsOneWidget);
     expect(find.byType(ScreenToolCard), findsOneWidget);
     expect(find.byKey(const Key('model_switch_gpt-4o')), findsOneWidget);
-    expect(find.text('思考过程 · 翻看记忆库'), findsOneWidget);
+    final expectedFinishedPhrase = TurnJournalCard.pickPhrase(
+      '先翻翻之前提到的口味',
+      isStreaming: false,
+    );
+    expect(find.text('$expectedFinishedPhrase · 翻看记忆库'), findsOneWidget);
     expect(find.text('看一眼屏幕'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('thinking_toggle')));
@@ -2791,7 +2868,12 @@ void main() {
       id: '3',
     );
     await tester.pump();
-    expect(find.text('正在思考…'), findsOneWidget);
+    final expectedStreamingPhrase = TurnJournalCard.pickPhrase(
+      '先查一下旧笔记',
+      isStreaming: true,
+    );
+    expect(find.text(expectedStreamingPhrase), findsOneWidget);
+    expect(find.byKey(const Key('thinking_stream_ticker')), findsOneWidget);
 
     // 2. 模拟短暂重连：activeTurnId 仍在服务端运行，重连不应清空已收到的流式思考链与工具进度
     await controller.connectAndSync();
@@ -5283,6 +5365,335 @@ void main() {
       'threshold': 0.75,
     });
   });
+
+  testWidgets('伴看角色变更待确认提案（确认 / 编辑改名 / 认错了）与当轮剧情摘要展示', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakePsyberApiClient()
+      ..history = [
+        TimelineItem(
+          id: 'u-cinema-1',
+          seq: 1,
+          sessionId: 'sess-cinema-1',
+          role: 'user',
+          kind: 'chat',
+          content: '哈哈他这反应太好笑了',
+          createdAt: now,
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act-1',
+            title: '长夜迷案',
+            progress: '05:12 / 45:00',
+            bridgeConnected: true,
+            subtitlesCount: 2,
+            capturedAt: now,
+          ),
+          cinemaDigest: '林探长推门撞见男主慌忙把信塞进袖口。',
+          cinemaDigestStatus: 'done',
+        ),
+      ];
+    api.activeActivity = ActivitySessionView(
+      id: 'act-1',
+      slug: 'cinema',
+      title: '长夜迷案',
+      topicHint: '长夜迷案',
+      status: 'active',
+      startedAt: now,
+      lastHeartbeatAt: now,
+      metadata: const {'progress': '05:12 / 45:00', 'bridgeConnected': true},
+    );
+    api.cinemaProposals = const [
+      CinemaCharacterProposal(
+        id: 'prop-1',
+        kind: 'create',
+        drama: '长夜迷案',
+        name: '红衣神秘女',
+        visualTraits: '红风衣、长发',
+        sourceProgress: '05:10',
+      ),
+      CinemaCharacterProposal(
+        id: 'prop-2',
+        kind: 'update_still',
+        drama: '长夜迷案',
+        name: '林探长',
+        sourceProgress: '05:12',
+      ),
+    ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:4310',
+        token: 'tok-cinema',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    await controller.initialize();
+
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. 观影快照弹窗展示本轮剧情摘要（且支持打开状态下实时响应 SSE 更新）
+    await tester.tap(find.byKey(const Key('cinema_snapshot_card_u-cinema-1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_snapshot_detail_digest')), findsOneWidget);
+    expect(find.textContaining('林探长推门撞见男主慌忙把信塞进袖口'), findsOneWidget);
+    api.emitSse(
+      'message.updated',
+      <String, dynamic>{
+        'action': 'cinema_digest',
+        'messageId': 'u-cinema-1',
+        'message': <String, dynamic>{
+          'id': 'u-cinema-1',
+          'seq': 1,
+          'sessionId': 'sess-cinema-1',
+          'role': 'user',
+          'kind': 'chat',
+          'content': '哈哈他这反应太好笑了',
+          'createdAt': now,
+          'cinemaSnapshot': <String, dynamic>{
+            'sessionId': 'act-1',
+            'title': '长夜迷案',
+            'progress': '05:12 / 45:00',
+            'bridgeConnected': true,
+            'subtitlesCount': 2,
+            'capturedAt': now,
+          },
+          'cinemaDigest': '林探长步步紧逼，男主强装镇定把信压在桌下。',
+          'cinemaDigestStatus': 'done',
+        },
+      },
+      id: 'ev-digest-live',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('林探长步步紧逼，男主强装镇定把信压在桌下'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 1b. 观影胶囊旁摘要状态小图标：done 状态轻点直接查看「本轮剧情摘要」弹窗并可点「重新生成」切到 pending
+    expect(find.byKey(const Key('cinema_digest_status_done_u-cinema-1')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('cinema_digest_status_done_u-cinema-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('本轮剧情摘要'), findsOneWidget);
+    expect(find.textContaining('林探长步步紧逼，男主强装镇定把信压在桌下'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('cinema_digest_dialog_retry_u-cinema-1')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(api.retriedCinemaDigestIds, ['u-cinema-1']);
+    expect(find.byKey(const Key('cinema_digest_status_pending_u-cinema-1')), findsOneWidget);
+
+    // 模拟摘要失败 → 展示 failed 图标，轻点重新生成后再切回 done（消除无限转圈动画）
+    api.emitSse(
+      'message.updated',
+      <String, dynamic>{
+        'action': 'cinema_digest',
+        'messageId': 'u-cinema-1',
+        'message': <String, dynamic>{
+          'id': 'u-cinema-1',
+          'seq': 1,
+          'sessionId': 'sess-cinema-1',
+          'role': 'user',
+          'kind': 'chat',
+          'content': '哈哈他这反应太好笑了',
+          'createdAt': now,
+          'cinemaSnapshot': <String, dynamic>{
+            'sessionId': 'act-1',
+            'title': '长夜迷案',
+            'progress': '05:12 / 45:00',
+            'bridgeConnected': true,
+            'subtitlesCount': 2,
+            'capturedAt': now,
+          },
+          'cinemaDigestStatus': 'failed',
+        },
+      },
+      id: 'ev-digest-failed',
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_digest_status_failed_u-cinema-1')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('cinema_digest_status_failed_u-cinema-1')));
+    await tester.pump();
+    expect(api.retriedCinemaDigestIds, ['u-cinema-1', 'u-cinema-1']);
+    api.emitSse(
+      'message.updated',
+      <String, dynamic>{
+        'action': 'cinema_digest',
+        'messageId': 'u-cinema-1',
+        'message': <String, dynamic>{
+          'id': 'u-cinema-1',
+          'seq': 1,
+          'sessionId': 'sess-cinema-1',
+          'role': 'user',
+          'kind': 'chat',
+          'content': '哈哈他这反应太好笑了',
+          'createdAt': now,
+          'cinemaSnapshot': <String, dynamic>{
+            'sessionId': 'act-1',
+            'title': '长夜迷案',
+            'progress': '05:12 / 45:00',
+            'bridgeConnected': true,
+            'subtitlesCount': 2,
+            'capturedAt': now,
+          },
+          'cinemaDigest': '林探长步步紧逼，男主强装镇定把信压在桌下。',
+          'cinemaDigestStatus': 'done',
+        },
+      },
+      id: 'ev-digest-done-2',
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_digest_status_done_u-cinema-1')), findsOneWidget);
+
+    // 2. 伴看横幅出现「2 个角色待确认」按钮，点开弹窗进行「编辑后确认」与「认错了」
+    expect(find.byKey(const Key('cinema_banner_proposals_button')), findsOneWidget);
+    expect(find.text('2 个角色待确认'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('cinema_banner_proposals_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('cinema_proposal_card_prop-1')), findsOneWidget);
+    expect(find.byKey(const Key('cinema_proposal_card_prop-2')), findsOneWidget);
+    expect(find.text('《长夜迷案》'), findsNWidgets(2));
+
+    // 点击编辑改名为「沈微」并保存确认
+    await tester.tap(find.byKey(const Key('cinema_proposal_edit_prop-1')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('cinema_proposal_edit_name_prop-1')), '沈微');
+    await tester.tap(find.byKey(const Key('cinema_proposal_edit_submit_prop-1')));
+    await tester.pumpAndSettle();
+
+    expect(api.decidedCinemaProposals.first['action'], 'edit_and_approve');
+    expect(api.decidedCinemaProposals.first['name'], '沈微');
+    expect(find.byKey(const Key('cinema_proposal_card_prop-1')), findsNothing);
+
+    // 对第二条提案点「认错了」丢弃
+    await tester.tap(find.byKey(const Key('cinema_proposal_reject_prop-2')));
+    await tester.pumpAndSettle();
+
+    expect(api.decidedCinemaProposals.last['id'], 'prop-2');
+    expect(api.decidedCinemaProposals.last['action'], 'reject');
+    expect(find.text('当前没有待确认的角色变更。'), findsOneWidget);
+  });
+
+  testWidgets('TurnJournalCard 温和随机台词、流式单行思绪预览与苹果原生原地翻译切换', (tester) async {
+    // 1. 稳定哈希：同文本台词一致，不同文本产生温和变化
+    final p1 = TurnJournalCard.pickPhrase('Let me think about tea.', isStreaming: false);
+    final p1Again = TurnJournalCard.pickPhrase('Let me think about tea.', isStreaming: false);
+    expect(p1, p1Again);
+    expect(TurnJournalCard.finishedThinkPhrases, contains(p1));
+    final varied = <String>{
+      for (var i = 0; i < 12; i++)
+        TurnJournalCard.pickPhrase('sample seed #$i', isStreaming: false),
+    };
+    expect(varied.length, greaterThan(1));
+    expect(
+      TurnJournalCard.extractLatestSnippet('First line\n\nSecond line\n   '),
+      'Second line',
+    );
+
+    // 2. 注入假原生翻译桥：测试流式单行预览 + 纯思考弹层原地翻译/原文切换与缓存
+    final fakeTranslation = _FakeTranslationBridge(
+      responses: const {
+        'First line\nSecond line': '第一行译文\n第二行译文',
+        'Check memory first': '先翻一下记忆',
+      },
+    );
+    NativeTranslationBridge.debugOverride = fakeTranslation;
+    addTearDown(() {
+      NativeTranslationBridge.debugOverride = null;
+    });
+
+    final api = FakePsyberApiClient()
+      ..history = [
+        const TimelineItem(
+          id: 'ev_tr_pure',
+          seq: 1,
+          sessionId: 'sess_1',
+          role: 'assistant',
+          kind: 'chat',
+          content: '今天喝点热茶吧。',
+          thinking: 'First line\nSecond line',
+          createdAt: 1795046401000,
+        ),
+      ];
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 打开纯思考弹层，点击「翻译」原地切换为译文，再切回「原文」
+    await tester.tap(find.byKey(const Key('thinking_toggle')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('First line'), findsOneWidget);
+    expect(find.byKey(const Key('thinking_translate_button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('thinking_translate_button')));
+    await tester.pumpAndSettle();
+    expect(fakeTranslation.callCount, 1);
+    expect(find.byKey(const Key('thinking_translated_badge')), findsOneWidget);
+    expect(find.textContaining('第一行译文'), findsOneWidget);
+    expect(find.text('原文'), findsOneWidget);
+
+    // 切回原文再切回译文：命中内存缓存不再重复调桥
+    await tester.tap(find.byKey(const Key('thinking_translate_button')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('First line'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('thinking_translate_button')));
+    await tester.pumpAndSettle();
+    expect(fakeTranslation.callCount, 1);
+    expect(find.textContaining('第一行译文'), findsOneWidget);
+
+    // 关掉弹层，测试流式阶段的单行思绪预览
+    Navigator.of(tester.element(find.byKey(const Key('thinking_body')))).pop();
+    await tester.pumpAndSettle();
+
+    api.emitSse('turn.start', {'turnId': 'turn_stream_preview', 'mode': 'chat'});
+    api.emitSse('turn.thinking', {
+      'turnId': 'turn_stream_preview',
+      'delta': 'Line A\nChecking latest thought',
+    });
+    await tester.pump();
+    expect(find.byKey(const Key('thinking_stream_ticker')), findsOneWidget);
+    expect(find.textContaining('Checking latest thought'), findsOneWidget);
+  });
+}
+
+class _FakeTranslationBridge implements TranslationBridge {
+  _FakeTranslationBridge({this.responses = const <String, String>{}});
+
+  final Map<String, String> responses;
+  int callCount = 0;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<String> translate(String text, {String targetLocale = 'zh-Hans'}) async {
+    callCount += 1;
+    return responses[text] ?? '译：$text';
+  }
 }
 
 class _FakePerceptionBridge implements PerceptionPlatformBridge {

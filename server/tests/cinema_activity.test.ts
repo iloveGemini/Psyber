@@ -335,6 +335,38 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           { status: 200 },
         );
       }
+      if (url.pathname === "/api/characters") {
+        return new Response(
+          JSON.stringify({ ok: true, drama: "悬疑剧", characters: [] }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/characters/preview_crop") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "悬疑剧",
+            preview_id: "prev_detective_1",
+            preview_url: "/api/preview_avatar?id=prev_detective_1",
+            source_progress: "20:08",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/preview_avatar") {
+        return new Response(lookbackBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      if (url.pathname === "/api/characters/commit_crop") {
+        const body = (await (input instanceof Request ? input.json() : Promise.resolve({}))) as Record<string, unknown>;
+        savedChars.push(String(body.name ?? ""));
+        return new Response(JSON.stringify({ ok: true, character: { name: body.name } }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters/discard_preview") {
+        return new Response(JSON.stringify({ ok: true, removed: true }), { status: 200 });
+      }
       if (url.pathname === "/save_character") {
         const name = url.searchParams.get("name") ?? "";
         savedChars.push(name);
@@ -408,10 +440,15 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const started = await rt.cinema.start();
       expect(started.ok).toBe(true);
 
-      // 1. 工具链路：save_character + get_frame_at 临时图片送入模型
+      // 1. 工具链路：save_character 新角色抠图进入待确认提案（不直接覆盖角色表）+ get_frame_at 临时图片送入模型
       const turn1 = await rt.engine.runTurn({ mode: "chat", userText: "记住第2格是侦探甲，再帮我回看20:05" });
       expect(turn1.error).toBeUndefined();
-      expect(savedChars).toEqual(["侦探甲"]);
+      expect(savedChars).toEqual([]);
+      const proposals = rt.cinema.listProposals();
+      expect(proposals.length).toBe(1);
+      expect(proposals[0]?.name).toBe("侦探甲");
+      expect(proposals[0]?.kind).toBe("create");
+      expect(proposals[0]?.previewId).toBe("prev_detective_1");
       expect(sawLookbackImageInToolResult).toBe(true);
       expect(JSON.stringify(rt.events.listHistory({ limit: 20 }).items)).not.toContain(lookbackB64);
 
@@ -1786,6 +1823,880 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         consume: false,
       });
       expect(remoteLocalFallbackCtx?.images).toBeUndefined();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("当轮伴看剧情摘要（cinemaDigest）：并行看图+台词+已核实角色、历史回放替换大图原台词、跳过复用帧、tidy与chat_history同步可见", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-digest-");
+    const clock = new VirtualClock(Date.parse("2026-12-02T01:00:00Z"), "Asia/Shanghai");
+    const gridBytes1 = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 11, 22, 33, 44]);
+    let turnNo = 0;
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({ ok: true, active_drama: "长夜迷案", progress: "05:12 / 45:00" }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        turnNo += 1;
+        if (turnNo === 1) {
+          return new Response(
+            JSON.stringify({
+              drama_name: "长夜迷案",
+              episode_title: "第1集",
+              latest_playback_progress: "05:12 / 45:00",
+              grid_image_path: "/tmp/grid1.jpg",
+              characters: [
+                { name: "林探长", aliases: "林队", speech_relations: "刑警队长", verified: true },
+                { name: "未确认路人", visual_traits: "蓝帽", verified: false },
+              ],
+              subtitles_timeline: ["[05:10] 林探长：把那封信拿出来！"],
+              weaved_timeline: ["[05:10] 林探长：把那封信拿出来！"],
+              prompt_block: "<video_cowatch_context>\n[05:10] 林探长：把那封信拿出来！\n</video_cowatch_context>",
+            }),
+            { status: 200 },
+          );
+        }
+        // 第 2 轮：画面未变且无新台词（reusedGrid=true）
+        return new Response(
+          JSON.stringify({
+            drama_name: "长夜迷案",
+            episode_title: "第1集",
+            latest_playback_progress: "05:12 / 45:00",
+            grid_image_path: "/tmp/grid1.jpg",
+            subtitles_timeline: [],
+            scene_texts_timeline: [],
+            weaved_timeline: [],
+            prompt_block: "",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes1, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const digestReqs: Array<{ text: string; imageCount: number }> = [];
+    const mockDigestModel: ChatModelClient = {
+      modelId: "mock-digest-vision",
+      contextWindow: 64_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const last = req.messages[req.messages.length - 1];
+        let text = "";
+        let imageCount = 0;
+        if (last?.role === "user") {
+          if (typeof last.content === "string") {
+            text = last.content;
+          } else {
+            for (const p of last.content) {
+              if (p.type === "text") text += p.text;
+              if (p.type === "image") imageCount += 1;
+            }
+          }
+        }
+        digestReqs.push({ text, imageCount });
+        yield {
+          type: "text_delta",
+          delta: "林探长推门撞见男主慌忙把信塞进袖口，要求对方交出信件。",
+        };
+      },
+    };
+
+    const chatHistorySeen: string[][] = [];
+    const mockChatModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const userHist = req.messages
+          .slice(0, -1)
+          .filter((m) => m.role === "user")
+          .map((m) => (typeof m.content === "string" ? m.content : ""));
+        chatHistorySeen.push(userHist);
+        yield { type: "text_delta", delta: "他藏信那个动作超慌张哈哈" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockChatModel,
+      digestModel: mockDigestModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+    const token = "cinema-digest-test-token";
+    rt.config.auth.devices.push({
+      deviceId: "dev-digest-1",
+      tokenHash: hashBearerToken(token),
+      deviceName: "Mac",
+      platform: "macos",
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, rt.config);
+    const sseFrames: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const unsub = rt.sse.subscribe((f) => sseFrames.push({ event: f.event, data: f.data }));
+
+    try {
+      const startRes = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ title: "长夜迷案" }),
+      });
+      expect(startRes.status).toBe(200);
+
+      // 第 1 轮：有新四宫格 + 台词 → 并行生成 cinemaDigest
+      const send1 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "哈哈他这反应太好笑了" }),
+      });
+      expect(send1.status).toBe(202);
+      const send1Body = (await send1.json()) as { message: { id: string } };
+      await rt.engine.waitForTurnIdle();
+      await rt.engine.waitForPendingDigests();
+
+      expect(digestReqs.length).toBe(1);
+      expect(digestReqs[0]?.imageCount).toBe(1);
+      expect(digestReqs[0]?.text).toContain("林探长");
+      expect(digestReqs[0]?.text).not.toContain("未确认路人");
+      expect(digestReqs[0]?.text).toContain("把那封信拿出来");
+
+      const ev1 = rt.events.getById(send1Body.message.id)!;
+      expect(ev1.metadata?.cinemaDigestStatus).toBe("done");
+      expect(ev1.metadata?.cinemaDigest).toContain("林探长推门撞见男主慌忙把信塞进袖口");
+      expect(
+        sseFrames.some(
+          (f) => f.event === "message.updated" && f.data.action === "cinema_digest",
+        ),
+      ).toBe(true);
+
+      // 第 2 轮：画面未变且无新台词 → 1) 历史回放带出第 1 轮剧情摘要；2) 第 2 轮自身跳过不跑摘要
+      const send2 = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "确实太僵硬了" }),
+      });
+      expect(send2.status).toBe(202);
+      const send2Body = (await send2.json()) as { message: { id: string } };
+      await rt.engine.waitForTurnIdle();
+      await rt.engine.waitForPendingDigests();
+
+      // 第 2 轮收到的历史用户消息包含第 1 轮的 [伴看 05:12 · 剧情摘要：...]
+      expect(chatHistorySeen[1]?.[0]).toContain("[伴看 05:12 · 剧情摘要：林探长推门撞见男主慌忙把信塞进袖口");
+      // 第 2 轮因 reusedGrid 且无新台词，绝不多调 digest 模型
+      expect(digestReqs.length).toBe(1);
+      const ev2 = rt.events.getById(send2Body.message.id)!;
+      expect(ev2.metadata?.cinemaDigest).toBeUndefined();
+
+      // 历史接口透出 cinemaDigest，chat_history 工具也可检索回看
+      const histRes = await rt.app.request("/api/v1/chat/history?limit=10", {
+        headers: makeAuthHeader(token),
+      });
+      expect(histRes.status).toBe(200);
+      const histJson = (await histRes.json()) as {
+        items: Array<{ id: string; cinemaDigest?: string; cinemaDigestStatus?: string }>;
+      };
+      const item1 = histJson.items.find((i) => i.id === send1Body.message.id);
+      expect(item1?.cinemaDigest).toContain("林探长推门撞见男主慌忙把信塞进袖口");
+      expect(item1?.cinemaDigestStatus).toBe("done");
+    } finally {
+      unsub();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("角色表防污染闭环：已有角色纯改文字直接放行；新建/换剧照/改名走预抠图提案队列并支持确认、编辑改名与认错了丢弃", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-proposals-");
+    const clock = new VirtualClock(Date.parse("2026-12-02T02:00:00Z"), "Asia/Shanghai");
+    const previewJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6]);
+    const avatarJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 9, 9, 9, 9]);
+
+    const chars = new Map<
+      string,
+      {
+        name: string;
+        drama: string;
+        aliases: string;
+        visual_traits: string;
+        current_outfit: string;
+        speech_relations: string;
+        has_avatar: boolean;
+        avatar_source: string;
+        verified: boolean;
+      }
+    >();
+    chars.set("林探长", {
+      name: "林探长",
+      drama: "长夜迷案",
+      aliases: "林队",
+      visual_traits: "寸头",
+      current_outfit: "旧风衣",
+      speech_relations: "主角",
+      has_avatar: true,
+      avatar_source: "still",
+      verified: true,
+    });
+    const discardedPreviews: string[] = [];
+    let previewSeq = 0;
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = new URL(String(input));
+      const parseBody = async (): Promise<Record<string, unknown>> => {
+        if (init?.body && typeof init.body === "string") {
+          return JSON.parse(init.body) as Record<string, unknown>;
+        }
+        return {};
+      };
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(JSON.stringify({ ok: true, active_drama: "长夜迷案" }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters") {
+        return new Response(
+          JSON.stringify({ ok: true, drama: "长夜迷案", characters: Array.from(chars.values()) }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/save_character") {
+        const name = url.searchParams.get("name") ?? "";
+        const existing = chars.get(name);
+        const rec = {
+          name,
+          drama: "长夜迷案",
+          aliases: url.searchParams.get("aliases") || existing?.aliases || "",
+          visual_traits: url.searchParams.get("visual_traits") || existing?.visual_traits || "",
+          current_outfit: url.searchParams.get("current_outfit") || existing?.current_outfit || "",
+          speech_relations: url.searchParams.get("speech_relations") || existing?.speech_relations || "",
+          has_avatar: existing?.has_avatar ?? false,
+          avatar_source: existing?.avatar_source ?? "",
+          verified: true,
+        };
+        chars.set(name, rec);
+        return new Response(JSON.stringify({ ok: true, character: rec }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters/preview_crop") {
+        previewSeq += 1;
+        const pid = `prev_${previewSeq}`;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "长夜迷案",
+            preview_id: pid,
+            preview_url: `/api/preview_avatar?id=${pid}`,
+            source_progress: "12:34",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/preview_avatar") {
+        return new Response(previewJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      if (url.pathname === "/api/avatar") {
+        return new Response(avatarJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      if (url.pathname === "/api/characters/commit_crop") {
+        const body = await parseBody();
+        const name = String(body.name ?? "").trim();
+        const existing = chars.get(name);
+        const rec = {
+          name,
+          drama: "长夜迷案",
+          aliases: String(body.aliases ?? existing?.aliases ?? ""),
+          visual_traits: String(body.visual_traits ?? existing?.visual_traits ?? ""),
+          current_outfit: String(body.current_outfit ?? existing?.current_outfit ?? ""),
+          speech_relations: String(body.speech_relations ?? existing?.speech_relations ?? ""),
+          has_avatar: Boolean(body.preview_id) || Boolean(existing?.has_avatar),
+          avatar_source: body.preview_id ? "still" : existing?.avatar_source ?? "",
+          verified: true,
+        };
+        chars.set(name, rec);
+        return new Response(JSON.stringify({ ok: true, character: rec }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters/discard_preview") {
+        const body = await parseBody();
+        discardedPreviews.push(String(body.preview_id ?? ""));
+        return new Response(JSON.stringify({ ok: true, removed: true }), { status: 200 });
+      }
+      if (url.pathname === "/rename_character") {
+        const oldName = url.searchParams.get("old_name") ?? "";
+        const newName = url.searchParams.get("new_name") ?? "";
+        const oldRec = chars.get(oldName);
+        if (!oldRec) return new Response(JSON.stringify({ ok: false, error: "not found" }), { status: 200 });
+        chars.delete(oldName);
+        const renamed = { ...oldRec, name: newName };
+        chars.set(newName, renamed);
+        return new Response(JSON.stringify({ ok: true, character: renamed }), { status: 200 });
+      }
+      if (url.pathname === "/remove_character") {
+        const name = url.searchParams.get("name") ?? "";
+        chars.delete(name);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    let pendingToolCall: { name: string; arguments: Record<string, unknown> } | null = null;
+    const mockChatModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        if (pendingToolCall) {
+          const call = pendingToolCall;
+          pendingToolCall = null;
+          yield {
+            type: "tool_call",
+            id: `tc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: "call_tool",
+            args: call,
+          };
+          return;
+        }
+        yield { type: "text_delta", delta: "好呀，已处理。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockChatModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+    const token = "cinema-proposal-test-token";
+    rt.config.auth.devices.push({
+      deviceId: "dev-prop-1",
+      tokenHash: hashBearerToken(token),
+      deviceName: "Mac",
+      platform: "macos",
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, rt.config);
+    const proposalEvents: number[] = [];
+    const unsub = rt.sse.subscribe((f) => {
+      if (f.event === "cinema.proposals.updated") {
+        const list = Array.isArray(f.data.proposals) ? f.data.proposals : [];
+        proposalEvents.push(list.length);
+      }
+    });
+
+    try {
+      await rt.cinema.start({ title: "长夜迷案" });
+
+      // 1. 已有角色纯更新文字备注 → 直接放行，不进待确认提案
+      pendingToolCall = {
+        name: "cinema.save_character",
+        arguments: { name: "林探长", current_outfit: "换了黑色皮夹克" },
+      };
+      const textOnlyTurn = await rt.engine.runTurn({ mode: "chat", userText: "他换皮夹克了" });
+      expect(textOnlyTurn.error).toBeUndefined();
+      expect(chars.get("林探长")?.current_outfit).toBe("换了黑色皮夹克");
+      expect(rt.cinema.listProposals().length).toBe(0);
+
+      // 2. 新建角色 + 抠图 → 进入提案队列并广播 SSE，不提前改写角色表
+      pendingToolCall = {
+        name: "cinema.save_character",
+        arguments: { name: "疑似神秘女", from_panel: 3, visual_traits: "红风衣、长发" },
+      };
+      const createTurn = await rt.engine.runTurn({ mode: "chat", userText: "第3格这个红衣女是谁" });
+      expect(createTurn.error).toBeUndefined();
+      expect(chars.has("疑似神秘女")).toBe(false);
+      const listAfterCreate = rt.cinema.listProposals();
+      expect(listAfterCreate.length).toBe(1);
+      const p1 = listAfterCreate[0]!;
+      expect(p1.kind).toBe("create");
+
+      // 预览图鉴权代理可读
+      const prevRes = await rt.app.request(`/api/v1/activities/cinema/proposals/${p1.id}/preview`, {
+        headers: makeAuthHeader(token),
+      });
+      expect(prevRes.status).toBe(200);
+      expect(prevRes.headers.get("content-type")).toBe("image/jpeg");
+
+      // 3. 用户点「编辑后确认」：改成真名「沈微」并补别名 → 正式写入角色表
+      const editApproveRes = await rt.app.request(`/api/v1/activities/cinema/proposals/${p1.id}/decide`, {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "edit_and_approve",
+          name: "沈微",
+          aliases: "红衣女",
+          visual_traits: "红风衣、长发",
+          speech_relations: "关键证人",
+        }),
+      });
+      expect(editApproveRes.status).toBe(200);
+      expect(chars.has("疑似神秘女")).toBe(false);
+      expect(chars.get("沈微")?.aliases).toBe("红衣女");
+      expect(chars.get("沈微")?.has_avatar).toBe(true);
+      expect(rt.cinema.listProposals().length).toBe(0);
+
+      // 4. 已有角色换剧照 → 进提案队列，点「认错了」丢弃并清理预览图
+      pendingToolCall = {
+        name: "cinema.save_character",
+        arguments: { name: "林探长", from_panel: 1 },
+      };
+      const stillTurn = await rt.engine.runTurn({ mode: "chat", userText: "第1格林探长正脸很清楚" });
+      expect(stillTurn.error).toBeUndefined();
+      const p2 = rt.cinema.listProposals()[0]!;
+      expect(p2.kind).toBe("update_still");
+      const rejectRes = await rt.app.request(`/api/v1/activities/cinema/proposals/${p2.id}/decide`, {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ action: "reject" }),
+      });
+      expect(rejectRes.status).toBe(200);
+      expect(discardedPreviews).toContain(p2.previewId!);
+      expect(rt.cinema.listProposals().length).toBe(0);
+
+      // 5. 角色改名提案 → 点「确认」生效
+      pendingToolCall = {
+        name: "cinema.rename_character",
+        arguments: { old_name: "林探长", new_name: "林深" },
+      };
+      const renameTurn = await rt.engine.runTurn({ mode: "chat", userText: "原来他全名叫林深" });
+      expect(renameTurn.error).toBeUndefined();
+      expect(chars.has("林探长")).toBe(true);
+      const p3 = rt.cinema.listProposals()[0]!;
+      expect(p3.kind).toBe("rename");
+      const approveRenameRes = await rt.app.request(`/api/v1/activities/cinema/proposals/${p3.id}/decide`, {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ action: "approve" }),
+      });
+      expect(approveRenameRes.status).toBe(200);
+      expect(chars.has("林探长")).toBe(false);
+      expect(chars.has("林深")).toBe(true);
+
+      // 6. GET /characters + DELETE /characters/:name
+      const getCharsRes = await rt.app.request("/api/v1/activities/cinema/characters", {
+        headers: makeAuthHeader(token),
+      });
+      expect(getCharsRes.status).toBe(200);
+      const getCharsJson = (await getCharsRes.json()) as {
+        characters: Array<{ name: string }>;
+        proposals: unknown[];
+      };
+      expect(getCharsJson.characters.map((c) => c.name).sort()).toEqual(["林深", "沈微"]);
+
+      const delRes = await rt.app.request(`/api/v1/activities/cinema/characters/${encodeURIComponent("沈微")}`, {
+        method: "DELETE",
+        headers: makeAuthHeader(token),
+      });
+      expect(delRes.status).toBe(200);
+      expect(chars.has("沈微")).toBe(false);
+      expect(proposalEvents.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      unsub();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：并发审批防误删、含 % 角色名删除、改名补写失败可幂等重试、已有角色抠图失败降级直写、长接力摘要保留最新台词", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-review-reg-");
+    const clock = new VirtualClock(Date.parse("2026-12-02T03:00:00Z"), "Asia/Shanghai");
+    const previewJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 7, 7, 7, 7]);
+
+    const chars = new Map<
+      string,
+      {
+        name: string;
+        drama: string;
+        aliases: string;
+        visual_traits: string;
+        current_outfit: string;
+        speech_relations: string;
+        has_avatar: boolean;
+        updated_at: string;
+        verified: boolean;
+      }
+    >();
+    chars.set("林探长", {
+      name: "林探长",
+      drama: "长夜迷案",
+      aliases: "林队",
+      visual_traits: "寸头",
+      current_outfit: "风衣",
+      speech_relations: "主角",
+      has_avatar: true,
+      updated_at: "2026-12-02T03:00:00Z",
+      verified: true,
+    });
+    chars.set("100%嫌疑人", {
+      name: "100%嫌疑人",
+      drama: "长夜迷案",
+      aliases: "",
+      visual_traits: "鸭舌帽",
+      current_outfit: "",
+      speech_relations: "",
+      has_avatar: false,
+      updated_at: "2026-12-02T03:00:00Z",
+      verified: true,
+    });
+
+    let failCharactersStatus = 0;
+    let failPreviewCrop = false;
+    let failNextPatchCommit = false;
+    let renameCalls = 0;
+    let commitCalls = 0;
+    let delayCommitMs = 0;
+    let previewSeq = 0;
+    const longRelayBody = "较早过场台词。".repeat(600);
+    const latestSubtitleLine = "[18:45] 林探长：凶手就在这间屋子里！";
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({ ok: true, active_drama: "长夜迷案", progress: "18:45 / 45:00" }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        return new Response(
+          JSON.stringify({
+            drama_name: "长夜迷案",
+            episode_title: "第3集",
+            latest_playback_progress: "18:45 / 45:00",
+            grid_image_path: "/tmp/grid-reg.jpg",
+            characters: Array.from(chars.values()),
+            subtitles_timeline: [latestSubtitleLine],
+            weaved_timeline: [latestSubtitleLine],
+            prompt_block:
+              `<cowatch_relay>\n${longRelayBody}\n</cowatch_relay>\n\n` +
+              `<unverified_boilerplate>未核实路人甲</unverified_boilerplate>\n${latestSubtitleLine}`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg" || url.pathname === "/api/preview_avatar") {
+        return new Response(previewJpeg, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      if (url.pathname === "/api/characters") {
+        if (failCharactersStatus > 0) {
+          return new Response("bridge err", { status: failCharactersStatus });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, drama: "长夜迷案", characters: Array.from(chars.values()) }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/save_character") {
+        const name = url.searchParams.get("name") ?? "";
+        const cur = chars.get(name);
+        if (cur) {
+          const outfit = url.searchParams.get("current_outfit") ?? "";
+          if (outfit) cur.current_outfit = outfit;
+        }
+        return new Response(JSON.stringify({ ok: true, name }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters/preview_crop") {
+        if (failPreviewCrop) {
+          return new Response(JSON.stringify({ ok: false, error: "画面太暗未检测到人脸" }), { status: 200 });
+        }
+        previewSeq += 1;
+        return new Response(
+          JSON.stringify({ ok: true, drama: "长夜迷案", preview_id: `prev_reg_${previewSeq}` }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/characters/commit_crop") {
+        if (delayCommitMs > 0) {
+          await new Promise((r) => setTimeout(r, delayCommitMs));
+        }
+        if (failNextPatchCommit) {
+          failNextPatchCommit = false;
+          return new Response(JSON.stringify({ ok: false, error: "写入磁盘临时失败" }), { status: 200 });
+        }
+        commitCalls += 1;
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const name = String(body.name ?? "");
+        const prev = chars.get(name);
+        chars.set(name, {
+          name,
+          drama: "长夜迷案",
+          aliases: String(body.aliases ?? prev?.aliases ?? ""),
+          visual_traits: String(body.visual_traits ?? prev?.visual_traits ?? ""),
+          current_outfit: String(body.current_outfit ?? prev?.current_outfit ?? ""),
+          speech_relations: String(body.speech_relations ?? prev?.speech_relations ?? ""),
+          has_avatar: Boolean(body.preview_id) || Boolean(prev?.has_avatar),
+          updated_at: "2026-12-02T03:05:00Z",
+          verified: true,
+        });
+        return new Response(JSON.stringify({ ok: true, character: chars.get(name) }), { status: 200 });
+      }
+      if (url.pathname === "/api/characters/discard_preview") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/rename_character") {
+        renameCalls += 1;
+        const oldName = url.searchParams.get("old_name") ?? "";
+        const newName = url.searchParams.get("new_name") ?? "";
+        const cur = chars.get(oldName);
+        if (!cur) return new Response(JSON.stringify({ ok: false, error: "not found" }), { status: 200 });
+        chars.delete(oldName);
+        chars.set(newName, { ...cur, name: newName });
+        return new Response(JSON.stringify({ ok: true, character: chars.get(newName) }), { status: 200 });
+      }
+      if (url.pathname === "/remove_character") {
+        const name = url.searchParams.get("name") ?? "";
+        if (!chars.has(name)) {
+          return new Response(JSON.stringify({ ok: false, error: "not found" }), { status: 200 });
+        }
+        chars.delete(name);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const digestTexts: string[] = [];
+    const mockDigestModel: ChatModelClient = {
+      modelId: "mock-digest-reg",
+      contextWindow: 64_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const last = req.messages[req.messages.length - 1];
+        if (last?.role === "user") {
+          const text =
+            typeof last.content === "string"
+              ? last.content
+              : last.content.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n");
+          digestTexts.push(text);
+        }
+        yield { type: "text_delta", delta: "林探长点破凶手就在屋子里。" };
+      },
+    };
+
+    let pendingToolCall: { name: string; arguments: Record<string, unknown> } | null = null;
+    let lastToolResult: { content: string; isError: boolean } | null = null;
+    const mockChatModel: ChatModelClient = {
+      modelId: "mock-chat-reg",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const lastMsg = req.messages[req.messages.length - 1];
+        if (lastMsg?.role === "toolResult") {
+          lastToolResult = {
+            content: lastMsg.content,
+            isError: Boolean(lastMsg.isError),
+          };
+          yield { type: "text_delta", delta: "好。" };
+          return;
+        }
+        if (pendingToolCall) {
+          const call = pendingToolCall;
+          pendingToolCall = null;
+          yield {
+            type: "tool_call",
+            id: `tc-reg-${Date.now()}-${Math.random()}`,
+            name: "call_tool",
+            args: call,
+          };
+          return;
+        }
+        yield { type: "text_delta", delta: "收到。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockChatModel,
+      digestModel: mockDigestModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+    const token = "cinema-reg-token";
+    rt.config.auth.devices.push({
+      deviceId: "dev-reg-1",
+      tokenHash: hashBearerToken(token),
+      deviceName: "Mac",
+      platform: "macos",
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, rt.config);
+
+    try {
+      await rt.cinema.start({ title: "长夜迷案" });
+
+      // 1. 剧情摘要：长接力保留尾部最新台词 + 不泄 rawPromptBlock 未核实模板 + 不把 verifiedCharacters 落盘 metadata
+      const sendRes = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "哇这一句好燃" }),
+      });
+      expect(sendRes.status).toBe(202);
+      const sendBody = (await sendRes.json()) as { message: { id: string } };
+      await rt.engine.waitForTurnIdle();
+      await rt.engine.waitForPendingDigests();
+      expect(digestTexts.length).toBe(1);
+      expect(digestTexts[0]).toContain("凶手就在这间屋子里");
+      expect(digestTexts[0]).not.toContain("未核实路人甲");
+      const persistedEv = rt.events.getById(sendBody.message.id)!;
+      const persistedSnap = persistedEv.metadata?.cinemaSnapshot as Record<string, unknown> | undefined;
+      expect(persistedSnap?.verifiedCharacters).toBeUndefined();
+
+      // 1b. POST /api/v1/chat/messages/:id/digest?kind=cinema 支持手动重算当轮剧情摘要并自动补入已核实角色
+      const retryDigestRes = await rt.app.request(
+        `/api/v1/chat/messages/${sendBody.message.id}/digest?kind=cinema`,
+        {
+          method: "POST",
+          headers: makeAuthHeader(token),
+        },
+      );
+      expect(retryDigestRes.status).toBe(202);
+      const retryDigestJson = (await retryDigestRes.json()) as { kind?: string; status?: string };
+      expect(retryDigestJson.kind).toBe("cinema");
+      expect(retryDigestJson.status).toBe("pending");
+      await rt.engine.waitForPendingDigests();
+      expect(digestTexts.length).toBe(2);
+      expect(digestTexts[1]).toContain("林探长");
+
+      // 2. 头像代理 URL 带 v=updated_at 版本号防客户端缓存旧照
+      const charListRes = await rt.app.request("/api/v1/activities/cinema/characters", {
+        headers: makeAuthHeader(token),
+      });
+      const charListJson = (await charListRes.json()) as {
+        characters: Array<{ name: string; avatarUrl?: string }>;
+      };
+      const linChar = charListJson.characters.find((c) => c.name === "林探长");
+      expect(linChar?.avatarUrl).toContain("v=2026-12-02T03%3A00%3A00Z");
+
+      // 3. DELETE 含 % 的角色名不抛 500；删除不存在角色桥接错返回 502
+      const delPctRes = await rt.app.request(
+        `/api/v1/activities/cinema/characters/${encodeURIComponent("100%嫌疑人")}`,
+        { method: "DELETE", headers: makeAuthHeader(token) },
+      );
+      expect(delPctRes.status).toBe(200);
+      expect(chars.has("100%嫌疑人")).toBe(false);
+      const delMissingRes = await rt.app.request(
+        `/api/v1/activities/cinema/characters/${encodeURIComponent("不存在角色")}`,
+        { method: "DELETE", headers: makeAuthHeader(token) },
+      );
+      expect(delMissingRes.status).toBe(502);
+
+      const runCinemaTool = async (name: string, args: Record<string, unknown>) => {
+        pendingToolCall = { name, arguments: args };
+        lastToolResult = null;
+        const turn = await rt.engine.runTurn({ mode: "chat", userText: `触发工具 ${name}` });
+        expect(turn.error).toBeUndefined();
+        expect(lastToolResult).not.toBeNull();
+        return lastToolResult!;
+      };
+
+      // 4. listCharacters 桥接异常时，save_character / rename_character 直接报明确错而非误分类
+      failCharactersStatus = 404;
+      const errSave = await runCinemaTool("cinema.save_character", {
+        name: "林探长",
+        current_outfit: "西装",
+      });
+      expect(errSave.isError).toBe(true);
+      expect(errSave.content).toContain("/api/characters");
+      expect(rt.cinema.listProposals().length).toBe(0);
+      failCharactersStatus = 0;
+
+      // 5. 已有角色同时传 from_panel + 文字，但抠图失败 → 不建空图 update_still 提案，直接落盘文字备注
+      failPreviewCrop = true;
+      const fallbackSave = await runCinemaTool("cinema.save_character", {
+        name: "林探长",
+        from_panel: 2,
+        current_outfit: "雨衣",
+      });
+      expect(fallbackSave.isError).toBe(false);
+      expect(fallbackSave.content).toContain("crop_failed");
+      expect(chars.get("林探长")?.current_outfit).toBe("雨衣");
+      expect(rt.cinema.listProposals().length).toBe(0);
+      failPreviewCrop = false;
+
+      // 6. 并发审批两条提案 + 同提案双点防重入：不会因过期下标误删或重复 commit
+      await runCinemaTool("cinema.save_character", {
+        name: "角色A",
+        from_panel: 1,
+        visual_traits: "短发",
+      });
+      await runCinemaTool("cinema.save_character", {
+        name: "角色B",
+        from_panel: 2,
+        visual_traits: "长发",
+      });
+      const twoProps = rt.cinema.listProposals();
+      expect(twoProps.length).toBe(2);
+      const [pA, pB] = twoProps;
+      delayCommitMs = 30;
+      const [rA1, rA2, rB] = await Promise.all([
+        rt.app.request(`/api/v1/activities/cinema/proposals/${pA!.id}/decide`, {
+          method: "POST",
+          headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        }),
+        rt.app.request(`/api/v1/activities/cinema/proposals/${pA!.id}/decide`, {
+          method: "POST",
+          headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        }),
+        rt.app.request(`/api/v1/activities/cinema/proposals/${pB!.id}/decide`, {
+          method: "POST",
+          headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+          body: JSON.stringify({ action: "approve" }),
+        }),
+      ]);
+      delayCommitMs = 0;
+      expect([rA1.status, rA2.status].sort()).toEqual([200, 404]);
+      expect(rB.status).toBe(200);
+      expect(commitCalls).toBe(2);
+      expect(chars.has("角色A")).toBe(true);
+      expect(chars.has("角色B")).toBe(true);
+      expect(rt.cinema.listProposals().length).toBe(0);
+
+      // 7. rename + edit_and_approve 补写失败返回 502 保留提案，重试只补写不再重复 rename
+      await runCinemaTool("cinema.rename_character", {
+        old_name: "林探长",
+        new_name: "林深",
+      });
+      const renameProp = rt.cinema.listProposals()[0]!;
+      failNextPatchCommit = true;
+      const firstTry = await rt.app.request(`/api/v1/activities/cinema/proposals/${renameProp.id}/decide`, {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ action: "edit_and_approve", name: "林深", aliases: "老林" }),
+      });
+      expect(firstTry.status).toBe(502);
+      expect(renameCalls).toBe(1);
+      expect(rt.cinema.listProposals().length).toBe(1);
+
+      const secondTry = await rt.app.request(`/api/v1/activities/cinema/proposals/${renameProp.id}/decide`, {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ action: "edit_and_approve", name: "林深", aliases: "老林" }),
+      });
+      expect(secondTry.status).toBe(200);
+      expect(renameCalls).toBe(1);
+      expect(chars.get("林深")?.aliases).toBe("老林");
+      expect(rt.cinema.listProposals().length).toBe(0);
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
