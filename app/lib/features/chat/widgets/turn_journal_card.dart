@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/models/models.dart';
+import '../../../core/translation/translation_bridge.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
 
@@ -33,8 +36,8 @@ class ModelSwitchDivider extends StatelessWidget {
 }
 
 /// 同轮「思考 + 多步工具调用」极简摘要行 + 竖向时间线详情层：
-/// - 行内仅保留单行摘要（`⏱ 摘要 >`），不撑开主聊天流；
-/// - 点击后：移动端拉起圆角 BottomSheet，桌面端弹出轻弹层；
+/// - 行内保留温和随机台词（按思考开头稳定哈希，同一条不乱跳），流式阶段旁附单行实时思绪预览；
+/// - 点击后：移动端拉起圆角 BottomSheet，桌面端弹出轻弹层，支持苹果原生离线翻译原地切换原文/译文；
 ///   - 纯思考（无工具步骤）：直接展开并以 RichMessageText 渲染 Markdown；
 ///   - 多步思考/工具动作：默认折叠各步思考正文，点击按手风琴模式在固定最大高度（220px）的可滚动划窗中展开；
 /// - 隐私敏感工具（look_at_screen）永不收入此卡，由下方 ScreenToolCard 独立展示。
@@ -46,13 +49,60 @@ class TurnJournalCard extends StatefulWidget {
     this.summaryTools = const <ToolSummaryItem>[],
     this.journalSteps = const <TurnJournalStep>[],
     this.isStreaming = false,
+    this.translationBridge,
   });
+
+  /// 温和自然的流式思考台词（不强立人设，契合手账陪伴基调）。
+  static const List<String> streamingThinkPhrases = <String>[
+    '正在想…',
+    '捋一下思路…',
+    '先琢磨一下…',
+    '整理下头绪…',
+    '打个腹稿…',
+    '稍微想一下…',
+  ];
+
+  /// 温和自然的思考完成台词（同一段思考按开头稳定哈希选取，刷新不闪烁）。
+  static const List<String> finishedThinkPhrases = <String>[
+    '想了一会儿',
+    '捋了一遍思路',
+    '刚才琢磨了下',
+    '转了几个念头',
+    '打了个腹稿',
+    '心里过了一遍',
+    '整理了下思绪',
+    '稍微想了想',
+  ];
+
+  /// 与 Roxy 一致的稳定字符串哈希：让每段思考都有自己的台词，但重绘或重载时不跳变。
+  static String pickPhrase(String seed, {required bool isStreaming}) {
+    final phrases = isStreaming ? streamingThinkPhrases : finishedThinkPhrases;
+    final trimmed = seed.trim();
+    final key = trimmed.length > 32 ? trimmed.substring(0, 32) : trimmed;
+    var hash = 0;
+    for (var i = 0; i < key.length; i++) {
+      hash = ((hash << 5) - hash + key.codeUnitAt(i)) & 0x7fffffff;
+    }
+    return phrases[hash % phrases.length];
+  }
+
+  /// 提取思考正文中最新的单行片段（过滤空行，取末尾正在想的那一句）。
+  static String extractLatestSnippet(String thinking) {
+    if (thinking.trim().isEmpty) return '';
+    final lines = thinking.split('\n');
+    for (var i = lines.length - 1; i >= 0; i--) {
+      final line = lines[i].trim();
+      if (line.isNotEmpty) return line;
+    }
+    return '';
+  }
 
   final String thinking;
   final List<ToolProgressItem> progressTools;
   final List<ToolSummaryItem> summaryTools;
   final List<TurnJournalStep> journalSteps;
   final bool isStreaming;
+  final TranslationBridge? translationBridge;
 
   @override
   State<TurnJournalCard> createState() => _TurnJournalCardState();
@@ -61,13 +111,23 @@ class TurnJournalCard extends StatefulWidget {
 class _TurnJournalCardState extends State<TurnJournalCard> {
   DateTime? _streamStartedAt;
   int? _elapsedSec;
+  String? _lockedStreamingPhrase;
+  final ScrollController _tickerScrollController = ScrollController();
+  String _lastTickerSnippet = '';
 
   @override
   void initState() {
     super.initState();
     if (widget.isStreaming) {
       _streamStartedAt = DateTime.now();
+      _maybeLockStreamingPhrase();
     }
+  }
+
+  @override
+  void dispose() {
+    _tickerScrollController.dispose();
+    super.dispose();
   }
 
   @override
@@ -76,10 +136,44 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     if (!oldWidget.isStreaming && widget.isStreaming) {
       _streamStartedAt = DateTime.now();
       _elapsedSec = null;
+      _lockedStreamingPhrase = null;
+      _maybeLockStreamingPhrase();
     } else if (oldWidget.isStreaming && !widget.isStreaming && _streamStartedAt != null) {
       final secs = DateTime.now().difference(_streamStartedAt!).inSeconds;
       _elapsedSec = secs > 0 ? secs : 1;
+    } else if (widget.isStreaming) {
+      _maybeLockStreamingPhrase();
     }
+  }
+
+  String _effectiveThinkingText() {
+    final direct = widget.thinking.trim();
+    if (direct.isNotEmpty) return direct;
+    for (var i = widget.journalSteps.length - 1; i >= 0; i--) {
+      final stepText = widget.journalSteps[i].thinking.trim();
+      if (stepText.isNotEmpty) return stepText;
+    }
+    return '';
+  }
+
+  void _maybeLockStreamingPhrase() {
+    if (_lockedStreamingPhrase != null) return;
+    final text = _effectiveThinkingText();
+    if (text.isNotEmpty) {
+      _lockedStreamingPhrase = TurnJournalCard.pickPhrase(text, isStreaming: true);
+    }
+  }
+
+  void _scheduleTickerScrollToEnd(String snippet) {
+    if (snippet == _lastTickerSnippet) return;
+    _lastTickerSnippet = snippet;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_tickerScrollController.hasClients) return;
+      final maxExtent = _tickerScrollController.position.maxScrollExtent;
+      if (maxExtent > 0) {
+        _tickerScrollController.jumpTo(maxExtent);
+      }
+    });
   }
 
   List<_JournalToolStep> _collectAllTools() {
@@ -191,18 +285,31 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     return nodes;
   }
 
-  String _inlineSummaryText(List<_JournalToolStep> tools, bool hasThinking) {
+  String _inlineSummaryText(
+    List<_JournalToolStep> tools,
+    bool hasThinking,
+    String effectiveThinking,
+  ) {
     if (widget.isStreaming) {
       final running = tools.where((t) => t.status == 'running').toList(growable: false);
       if (running.isNotEmpty) {
         return '正在${running.last.label}…';
       }
-      return hasThinking ? '正在思考…' : '翻看手账…';
+      if (hasThinking) {
+        return _lockedStreamingPhrase ??
+            TurnJournalCard.pickPhrase(effectiveThinking, isStreaming: true);
+      }
+      return '翻看手账…';
     }
 
+    final finishedPhrase = hasThinking
+        ? TurnJournalCard.pickPhrase(effectiveThinking, isStreaming: false)
+        : '';
     final timePrefix = (_elapsedSec != null && _elapsedSec! > 0)
-        ? '思考了 $_elapsedSec 秒'
-        : (hasThinking ? '思考过程' : '');
+        ? (finishedPhrase.isNotEmpty
+            ? '$finishedPhrase · ${_elapsedSec!}s'
+            : '思考了 $_elapsedSec 秒')
+        : finishedPhrase;
 
     if (tools.isEmpty) {
       return timePrefix.isNotEmpty ? timePrefix : '思考过程';
@@ -213,9 +320,17 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     return '$timePrefix · $toolPart';
   }
 
-  String _sheetTitle(List<_JournalToolStep> tools, bool hasThinking) {
+  String _sheetTitle(
+    List<_JournalToolStep> tools,
+    bool hasThinking,
+    String effectiveThinking,
+  ) {
     if (widget.isStreaming) {
-      return hasThinking ? '正在思考…' : '执行步骤';
+      if (hasThinking) {
+        return _lockedStreamingPhrase ??
+            TurnJournalCard.pickPhrase(effectiveThinking, isStreaming: true);
+      }
+      return '执行步骤';
     }
     if (_elapsedSec != null && _elapsedSec! > 0) {
       return '思考了 $_elapsedSec 秒';
@@ -226,7 +341,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     if (tools.isNotEmpty) {
       return '执行步骤（${tools.length} 步）';
     }
-    return '思考过程';
+    return TurnJournalCard.pickPhrase(effectiveThinking, isStreaming: false);
   }
 
   void _openDetailModal(
@@ -234,6 +349,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     required String title,
     required List<_TimelineNode> nodes,
   }) {
+    final bridge = widget.translationBridge ?? NativeTranslationBridge.instance;
     final isWide = MediaQuery.sizeOf(context).width >= 720;
     if (isWide) {
       showDialog<void>(
@@ -254,6 +370,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
                 title: title,
                 nodes: nodes,
                 showDragHandle: false,
+                translationBridge: bridge,
                 onClose: () => Navigator.of(dialogCtx).pop(),
               ),
             ),
@@ -283,6 +400,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
               title: title,
               nodes: nodes,
               showDragHandle: true,
+              translationBridge: bridge,
               onClose: () => Navigator.of(sheetCtx).pop(),
             ),
           ),
@@ -295,16 +413,25 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
   Widget build(BuildContext context) {
     final renderedSteps = _collectRenderedSteps();
     final allTools = _collectAllTools();
+    final effectiveThinking = _effectiveThinkingText();
     final hasThinking = renderedSteps.any((s) => s.thinking.isNotEmpty) ||
-        widget.thinking.trim().isNotEmpty;
+        effectiveThinking.isNotEmpty;
     if (!hasThinking && allTools.isEmpty && renderedSteps.isEmpty) {
       return const SizedBox.shrink();
     }
 
     final colors = context.colors;
     final nodes = _buildTimelineNodes(renderedSteps);
-    final summaryText = _inlineSummaryText(allTools, hasThinking);
-    final title = _sheetTitle(allTools, hasThinking);
+    final summaryText = _inlineSummaryText(allTools, hasThinking, effectiveThinking);
+    final title = _sheetTitle(allTools, hasThinking, effectiveThinking);
+    final hasRunningTool =
+        widget.isStreaming && allTools.any((t) => t.status == 'running');
+    final latestSnippet = (widget.isStreaming && hasThinking && !hasRunningTool)
+        ? TurnJournalCard.extractLatestSnippet(effectiveThinking)
+        : '';
+    if (latestSnippet.isNotEmpty) {
+      _scheduleTickerScrollToEnd(latestSnippet);
+    }
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -326,6 +453,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
               ),
               const SizedBox(width: 6),
               Flexible(
+                flex: latestSnippet.isNotEmpty ? 0 : 1,
                 child: Text(
                   summaryText,
                   style: TextStyle(
@@ -337,6 +465,30 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (latestSnippet.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Flexible(
+                  child: IgnorePointer(
+                    child: SingleChildScrollView(
+                      key: const Key('thinking_stream_ticker'),
+                      controller: _tickerScrollController,
+                      scrollDirection: Axis.horizontal,
+                      physics: const NeverScrollableScrollPhysics(),
+                      child: Text(
+                        '“$latestSnippet”',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: PsyberTheme.editorialSerif.copyWith(
+                          fontSize: 11.5,
+                          fontStyle: FontStyle.italic,
+                          color: colors.inkFaint,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(width: 4),
               Icon(
                 PhosphorIconsLight.caretRight,
@@ -356,12 +508,14 @@ class _JournalDetailContent extends StatefulWidget {
     required this.title,
     required this.nodes,
     required this.showDragHandle,
+    required this.translationBridge,
     required this.onClose,
   });
 
   final String title;
   final List<_TimelineNode> nodes;
   final bool showDragHandle;
+  final TranslationBridge translationBridge;
   final VoidCallback onClose;
 
   @override
@@ -371,17 +525,144 @@ class _JournalDetailContent extends StatefulWidget {
 class _JournalDetailContentState extends State<_JournalDetailContent> {
   int? _expandedIndex;
 
+  // 按节点下标记录本地翻译态，支持原地无缝切换「译文 / 原文」。
+  final Map<int, String> _translatedBodies = <int, String>{};
+  final Set<int> _showingTranslated = <int>{};
+  final Set<int> _translatingIndices = <int>{};
+  final Map<int, String> _translationErrors = <int, String>{};
+
   bool get _isPureThinking =>
       widget.nodes.length == 1 &&
       (widget.nodes.first.title == null || widget.nodes.first.title!.isEmpty) &&
       widget.nodes.first.body != null &&
       widget.nodes.first.body!.isNotEmpty;
 
+  Future<void> _toggleTranslateNode(int index, String sourceText) async {
+    if (_translatingIndices.contains(index)) return;
+
+    // 已在展示译文 -> 切回原文
+    if (_showingTranslated.contains(index)) {
+      setState(() {
+        _showingTranslated.remove(index);
+        _translationErrors.remove(index);
+      });
+      return;
+    }
+
+    // 已有译文缓存 -> 秒切回译文
+    if (_translatedBodies.containsKey(index)) {
+      setState(() {
+        _showingTranslated.add(index);
+        _translationErrors.remove(index);
+      });
+      return;
+    }
+
+    setState(() {
+      _translatingIndices.add(index);
+      _translationErrors.remove(index);
+    });
+
+    try {
+      final translated = await widget.translationBridge.translate(sourceText);
+      if (!mounted) return;
+      setState(() {
+        _translatingIndices.remove(index);
+        _translatedBodies[index] = translated;
+        _showingTranslated.add(index);
+      });
+    } on TranslationFailure catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _translatingIndices.remove(index);
+        _translationErrors[index] = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _translatingIndices.remove(index);
+        _translationErrors[index] = '系统翻译暂时不可用，请稍后再试';
+      });
+    }
+  }
+
+  Widget _buildTranslateChip({
+    required Key key,
+    required bool isTranslating,
+    required bool isShowingTranslated,
+    required VoidCallback onTap,
+    bool compact = false,
+  }) {
+    final colors = context.colors;
+    return Material(
+      color: isShowingTranslated
+          ? colors.accent.withValues(alpha: 0.12)
+          : colors.mineralCanvas,
+      shape: StadiumBorder(
+        side: BorderSide(
+          color: isShowingTranslated
+              ? colors.accent.withValues(alpha: 0.45)
+              : colors.hairline,
+        ),
+      ),
+      child: InkWell(
+        key: key,
+        customBorder: const StadiumBorder(),
+        onTap: isTranslating ? null : onTap,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 8 : 10,
+            vertical: compact ? 3 : 5,
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isTranslating)
+                SizedBox(
+                  width: compact ? 11 : 12,
+                  height: compact ? 11 : 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.5,
+                    color: colors.inkQuiet,
+                  ),
+                )
+              else
+                Icon(
+                  PhosphorIconsLight.translate,
+                  size: compact ? 12.5 : 13.5,
+                  color: isShowingTranslated ? colors.accent : colors.inkQuiet,
+                ),
+              const SizedBox(width: 4),
+              Text(
+                isTranslating
+                    ? '翻译中'
+                    : (isShowingTranslated ? '原文' : '翻译'),
+                style: TextStyle(
+                  fontSize: compact ? 11.5 : 12,
+                  fontWeight: FontWeight.w500,
+                  color: isShowingTranslated ? colors.accent : colors.inkDeep,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final firstBodyIndex =
         widget.nodes.indexWhere((n) => n.body != null && n.body!.isNotEmpty);
+    final pureShowingTranslated = _isPureThinking && _showingTranslated.contains(0);
+    final pureTranslating = _isPureThinking && _translatingIndices.contains(0);
+    final pureError = _isPureThinking ? _translationErrors[0] : null;
+    final pureText = _isPureThinking
+        ? (pureShowingTranslated
+            ? (_translatedBodies[0] ?? widget.nodes.first.body!)
+            : widget.nodes.first.body!)
+        : '';
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -435,23 +716,64 @@ class _JournalDetailContentState extends State<_JournalDetailContent> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              const SizedBox(width: 32),
+              if (_isPureThinking)
+                _buildTranslateChip(
+                  key: const Key('thinking_translate_button'),
+                  isTranslating: pureTranslating,
+                  isShowingTranslated: pureShowingTranslated,
+                  onTap: () => unawaited(
+                    _toggleTranslateNode(0, widget.nodes.first.body!),
+                  ),
+                )
+              else
+                const SizedBox(width: 32),
             ],
           ),
         ),
         Divider(height: 1, color: colors.hairline.withValues(alpha: 0.7)),
+        if (pureError != null)
+          Container(
+            key: const Key('thinking_translate_error'),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: colors.mineralCanvas,
+            child: Text(
+              pureError,
+              style: TextStyle(
+                fontSize: 12,
+                color: colors.inkQuiet,
+                height: 1.4,
+              ),
+            ),
+          ),
         Flexible(
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
             child: _isPureThinking
-                ? RichMessageText(
-                    key: const Key('thinking_body'),
-                    text: widget.nodes.first.body!,
-                    baseStyle: TextStyle(
-                      fontSize: 13.5,
-                      height: 1.68,
-                      color: colors.inkDeep,
-                    ),
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (pureShowingTranslated)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Text(
+                            '已由 Apple 本地翻译',
+                            key: const Key('thinking_translated_badge'),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.inkFaint,
+                            ),
+                          ),
+                        ),
+                      RichMessageText(
+                        key: const Key('thinking_body'),
+                        text: pureText,
+                        baseStyle: TextStyle(
+                          fontSize: 13.5,
+                          height: 1.68,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                    ],
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -466,6 +788,19 @@ class _JournalDetailContentState extends State<_JournalDetailContent> {
                               _expandedIndex = (_expandedIndex == i) ? null : i;
                             });
                           },
+                          translatedBody: _translatedBodies[i],
+                          showingTranslated: _showingTranslated.contains(i),
+                          translating: _translatingIndices.contains(i),
+                          translationError: _translationErrors[i],
+                          onToggleTranslate: (widget.nodes[i].body != null &&
+                                  widget.nodes[i].body!.isNotEmpty)
+                              ? () => unawaited(
+                                    _toggleTranslateNode(i, widget.nodes[i].body!),
+                                  )
+                              : null,
+                          translateButtonKey: i == firstBodyIndex
+                              ? const Key('thinking_translate_button')
+                              : Key('thinking_translate_button_$i'),
                           bodyKey: i == firstBodyIndex
                               ? const Key('thinking_body')
                               : Key('thinking_body_$i'),
@@ -485,6 +820,12 @@ class _TimelineStepRow extends StatelessWidget {
     required this.isLast,
     required this.expanded,
     required this.onToggleExpand,
+    this.translatedBody,
+    this.showingTranslated = false,
+    this.translating = false,
+    this.translationError,
+    this.onToggleTranslate,
+    this.translateButtonKey,
     this.bodyKey,
   });
 
@@ -492,6 +833,12 @@ class _TimelineStepRow extends StatelessWidget {
   final bool isLast;
   final bool expanded;
   final VoidCallback onToggleExpand;
+  final String? translatedBody;
+  final bool showingTranslated;
+  final bool translating;
+  final String? translationError;
+  final VoidCallback? onToggleTranslate;
+  final Key? translateButtonKey;
   final Key? bodyKey;
 
   @override
@@ -499,6 +846,9 @@ class _TimelineStepRow extends StatelessWidget {
     final colors = context.colors;
     final hasTitle = node.title != null && node.title!.isNotEmpty;
     final hasBody = node.body != null && node.body!.isNotEmpty;
+    final displayBody = (showingTranslated && translatedBody != null)
+        ? translatedBody!
+        : (node.body ?? '');
     final dotColor = switch (node.status) {
       'error' => colors.dangerInk,
       'running' => colors.accent,
@@ -543,120 +893,200 @@ class _TimelineStepRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                  if (hasTitle)
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            node.title!,
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              height: 1.45,
-                              fontWeight: FontWeight.w500,
-                              color: colors.inkDeep,
+                    if (hasTitle)
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              node.title!,
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                height: 1.45,
+                                fontWeight: FontWeight.w500,
+                                color: colors.inkDeep,
+                              ),
                             ),
                           ),
-                        ),
-                        if (node.status == 'running' || node.status == 'error') ...[
-                          const SizedBox(width: 6),
-                          Text(
-                            node.status == 'running' ? '进行中' : '未成',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: node.status == 'error'
-                                  ? colors.dangerInk
-                                  : colors.inkQuiet,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  if (hasBody) ...[
-                    if (hasTitle) const SizedBox(height: 4),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: onToggleExpand,
-                      child: Padding(
-                        padding: hasTitle
-                            ? const EdgeInsets.symmetric(vertical: 2)
-                            : EdgeInsets.zero,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
+                          if (node.status == 'running' || node.status == 'error') ...[
+                            const SizedBox(width: 6),
                             Text(
-                              expanded
-                                  ? '收起思考'
-                                  : (hasTitle ? '查看思考' : '思考片段'),
-                              style: hasTitle
-                                  ? TextStyle(
-                                      fontSize: 12.5,
-                                      color: colors.inkQuiet,
-                                      fontWeight: FontWeight.w500,
-                                    )
-                                  : TextStyle(
-                                      fontSize: 14.5,
-                                      height: 1.45,
-                                      fontWeight: FontWeight.w500,
-                                      color: colors.inkDeep,
-                                    ),
-                            ),
-                            SizedBox(width: hasTitle ? 3 : 5),
-                            Icon(
-                              expanded
-                                  ? PhosphorIconsLight.caretUp
-                                  : PhosphorIconsLight.caretDown,
-                              size: hasTitle ? 12.5 : 14,
-                              color: hasTitle ? colors.inkFaint : colors.inkQuiet,
+                              node.status == 'running' ? '进行中' : '未成',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: node.status == 'error'
+                                    ? colors.dangerInk
+                                    : colors.inkQuiet,
+                              ),
                             ),
                           ],
-                        ),
+                        ],
                       ),
-                    ),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 160),
-                      curve: Curves.easeOutCubic,
-                      alignment: Alignment.topCenter,
-                      child: expanded
-                          ? Container(
-                              key: bodyKey,
-                              width: double.infinity,
-                              margin: const EdgeInsets.only(top: 6),
-                              constraints: const BoxConstraints(maxHeight: 220),
-                              decoration: BoxDecoration(
-                                color: colors.mineralCanvas,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: colors.hairline.withValues(alpha: 0.85),
+                    if (hasBody) ...[
+                      if (hasTitle) const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: onToggleExpand,
+                            child: Padding(
+                              padding: hasTitle
+                                  ? const EdgeInsets.symmetric(vertical: 2)
+                                  : EdgeInsets.zero,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    expanded
+                                        ? '收起思考'
+                                        : (hasTitle ? '查看思考' : '思考片段'),
+                                    style: hasTitle
+                                        ? TextStyle(
+                                            fontSize: 12.5,
+                                            color: colors.inkQuiet,
+                                            fontWeight: FontWeight.w500,
+                                          )
+                                        : TextStyle(
+                                            fontSize: 14.5,
+                                            height: 1.45,
+                                            fontWeight: FontWeight.w500,
+                                            color: colors.inkDeep,
+                                          ),
+                                  ),
+                                  SizedBox(width: hasTitle ? 3 : 5),
+                                  Icon(
+                                    expanded
+                                        ? PhosphorIconsLight.caretUp
+                                        : PhosphorIconsLight.caretDown,
+                                    size: hasTitle ? 12.5 : 14,
+                                    color: hasTitle ? colors.inkFaint : colors.inkQuiet,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (expanded && onToggleTranslate != null) ...[
+                            const Spacer(),
+                            InkWell(
+                              key: translateButtonKey,
+                              borderRadius: BorderRadius.circular(999),
+                              onTap: translating ? null : onToggleTranslate,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (translating)
+                                      SizedBox(
+                                        width: 11,
+                                        height: 11,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 1.5,
+                                          color: colors.inkQuiet,
+                                        ),
+                                      )
+                                    else
+                                      Icon(
+                                        PhosphorIconsLight.translate,
+                                        size: 12.5,
+                                        color: showingTranslated
+                                            ? colors.accent
+                                            : colors.inkQuiet,
+                                      ),
+                                    const SizedBox(width: 3),
+                                    Text(
+                                      translating
+                                          ? '翻译中'
+                                          : (showingTranslated ? '原文' : '翻译'),
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: showingTranslated
+                                            ? colors.accent
+                                            : colors.inkQuiet,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              child: SingleChildScrollView(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                child: RichMessageText(
-                                  text: node.body!,
-                                  baseStyle: TextStyle(
-                                    fontSize: 13,
-                                    height: 1.62,
-                                    color: colors.inkDeep,
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (expanded && translationError != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            translationError!,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.inkQuiet,
+                            ),
+                          ),
+                        ),
+                      AnimatedSize(
+                        duration: const Duration(milliseconds: 160),
+                        curve: Curves.easeOutCubic,
+                        alignment: Alignment.topCenter,
+                        child: expanded
+                            ? Container(
+                                key: bodyKey,
+                                width: double.infinity,
+                                margin: const EdgeInsets.only(top: 6),
+                                constraints: const BoxConstraints(maxHeight: 220),
+                                decoration: BoxDecoration(
+                                  color: colors.mineralCanvas,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: colors.hairline.withValues(alpha: 0.85),
                                   ),
                                 ),
-                              ),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 10,
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      if (showingTranslated)
+                                        Padding(
+                                          padding: const EdgeInsets.only(bottom: 6),
+                                          child: Text(
+                                            '已由 Apple 本地翻译',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: colors.inkFaint,
+                                            ),
+                                          ),
+                                        ),
+                                      RichMessageText(
+                                        text: displayBody,
+                                        baseStyle: TextStyle(
+                                          fontSize: 13,
+                                          height: 1.62,
+                                          color: colors.inkDeep,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ],
-      );
+            ),
+          ],
+        ),
+      ],
+    );
   }
 }
 
