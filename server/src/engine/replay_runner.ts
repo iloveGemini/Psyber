@@ -85,7 +85,7 @@ const MAX_DAYS_PER_PLAN = 365;
 const REPLAY_STATE_FILENAME = "replay_state.json";
 const REPLAY_STEP_TMP_REL = path.join(".tmp", "replay_step.md");
 const ELIGIBLE_CHAT_WHERE =
-  "status IN ('active', 'retracted') AND role IN ('user', 'assistant', 'tool') AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')";
+  "status IN ('active', 'retracted') AND role IN ('user', 'assistant', 'tool') AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')";
 
 export type McpReplayMode = "full" | "lite" | "auto";
 export type McpReplayPhase = "wrapup" | "bedtime" | "gist" | "lite_day" | "reflect_weekly";

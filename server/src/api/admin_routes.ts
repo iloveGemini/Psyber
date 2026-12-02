@@ -900,6 +900,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     );
     const circadian = cfg.circadian ?? DEFAULT_CIRCADIAN_CONFIG;
 
+    const serverUrls = deps.getPairUrls?.() ?? [];
     return c.json({
       initialized: Boolean(cfg.genesisCompleted),
       named: identity.named,
@@ -910,6 +911,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       hasChatProvider,
       timezone: cfg.timezone,
       sleepWindow: { start: circadian.sleepStart, end: circadian.sleepEnd },
+      ...(serverUrls.length > 0 ? { serverUrls } : {}),
     });
   });
 

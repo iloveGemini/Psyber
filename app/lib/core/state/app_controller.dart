@@ -383,21 +383,25 @@ class AppController {
 
   Future<LocalPairHint?> loadLocalDesktopPairHint() => _localPairHintLoader();
 
-  /// 首次通过一次性配对码绑定后端并落盘长期 Token + instanceId。
+  /// 首次通过一次性配对码绑定后端并落盘长期 Token + instanceId（支持顺手记录同实例多候选地址）。
   Future<void> pairAndConnect({
     required String baseUrl,
     required String code,
     required String deviceName,
     required String platform,
+    List<String> backupUrls = const <String>[],
   }) async {
     final clientId = await _storage.loadOrCreateClientId();
-    final profile = await _api.pair(
+    var profile = await _api.pair(
       baseUrl: baseUrl,
       code: code,
       deviceName: deviceName,
       platform: platform,
       clientId: clientId,
     );
+    if (backupUrls.isNotEmpty) {
+      profile = profile.withMergedBackupUrls(backupUrls);
+    }
     _manuallyDisconnected = false;
     await _storage.save(profile);
     if (_disposed) return;
@@ -458,6 +462,7 @@ class AppController {
       code: parsed.code,
       deviceName: deviceName,
       platform: platform,
+      backupUrls: parsed.urls,
     );
   }
 
@@ -627,10 +632,132 @@ class AppController {
     _lastStreamSeq = null;
   }
 
+  String? _loopbackCandidateFor(String rawUrl) {
+    try {
+      final uri = Uri.parse(rawUrl.trim());
+      if (uri.scheme != 'http' && uri.scheme != 'https') return null;
+      final port = uri.hasPort
+          ? uri.port
+          : (uri.scheme == 'https' ? 443 : 80);
+      return '${uri.scheme}://127.0.0.1:$port';
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 并发竞速探测一组候选地址，返回首个可达且 instanceId 严格匹配的节点（不因死 IP 超时拖慢切换）。
+  Future<({String url, HealthInfo health})?> _raceProbeUrls(
+    List<String> urls,
+    String expectedInstanceId,
+  ) async {
+    if (urls.isEmpty || _disposed || _isPaused) return null;
+    final completer = Completer<({String url, HealthInfo health})?>();
+    var remaining = urls.length;
+    for (final cand in urls) {
+      unawaited(() async {
+        try {
+          final h = await _api.checkHealth(cand);
+          if (!_disposed &&
+              !_isPaused &&
+              h.instanceId == expectedInstanceId &&
+              !completer.isCompleted) {
+            completer.complete((url: cand, health: h));
+            return;
+          }
+        } catch (_) {
+          // 单地址失败静默跳过，等待其余候选竞速
+        } finally {
+          remaining -= 1;
+          if (remaining == 0 && !completer.isCompleted) {
+            completer.complete(null);
+          }
+        }
+      }());
+    }
+    return completer.future;
+  }
+
+  /// 当原地址因切换 Wi-Fi / 出门切 Tailscale / 局域网 IP 漂移不可达时，按 instanceId 严格校验并自动追回可用地址：
+  /// 1) 桌面端加入同端口 127.0.0.1 与 local_pair.json，并与已记忆的 backupUrls（如家里局域网 IP + Tailscale 100.x）并发竞速；
+  /// 2) 若仍未命中，通过局域网 UDP 自动发现匹配同一 instanceId 的新局域网 IP；
+  /// 3) 切换后把原主地址保留进 backupUrls，实现在家 Wi-Fi ↔ 出门 Tailscale 双向无感切回；严禁切到异实例。
+  Future<({ConnectionProfile profile, HealthInfo health})?> _tryRecoverBaseUrl(
+    ConnectionProfile profile,
+  ) async {
+    if (profile.instanceId.isEmpty || _disposed || _isPaused) return null;
+    final currentNorm = HttpPsyberApiClient.normalizeBaseUrl(profile.baseUrl);
+    final candidates = <String>[];
+    final seen = <String>{currentNorm};
+
+    void addCandidate(String? raw) {
+      if (raw == null || raw.trim().isEmpty) return;
+      final norm = HttpPsyberApiClient.normalizeBaseUrl(raw);
+      if (seen.add(norm)) {
+        candidates.add(norm);
+      }
+    }
+
+    if (_isDesktopPlatform && !isLoopbackUrl(profile.baseUrl)) {
+      addCandidate(_loopbackCandidateFor(profile.baseUrl));
+      try {
+        final hint = await _localPairHintLoader();
+        if (hint != null && hint.instanceId == profile.instanceId) {
+          addCandidate(hint.baseUrl);
+        }
+      } catch (_) {
+        // 沙盒内读不到 local_pair.json 时静默跳过
+      }
+    }
+    for (final backup in profile.backupUrls) {
+      addCandidate(backup);
+    }
+
+    Future<({ConnectionProfile profile, HealthInfo health})?> commitHit(
+      ({String url, HealthInfo health})? hit, {
+      Iterable<String> extraCandidates = const <String>[],
+    }) async {
+      if (hit == null || _disposed || _isPaused) return null;
+      final recovered = profile.switchedToBaseUrl(
+        hit.url,
+        extraCandidates: extraCandidates,
+      );
+      await _storage.save(recovered);
+      if (_disposed) return null;
+      profileNotifier.value = recovered;
+      return (profile: recovered, health: hit.health);
+    }
+
+    final fastHit = await _raceProbeUrls(candidates, profile.instanceId);
+    if (fastHit != null || _disposed || _isPaused) {
+      return commitHit(fastHit);
+    }
+
+    // 局域网 UDP 自动发现追回同实例新 IP（兼容手机与 Mac 换 Wi-Fi 场景）
+    try {
+      final servers = await _lanDiscovery.discover();
+      if (_disposed || _isPaused) return null;
+      final lanCandidates = <String>[];
+      for (final s in servers) {
+        if (s.instanceId != profile.instanceId) continue;
+        for (final u in s.urls) {
+          final norm = HttpPsyberApiClient.normalizeBaseUrl(u);
+          if (seen.add(norm)) {
+            lanCandidates.add(norm);
+          }
+        }
+      }
+      final lanHit = await _raceProbeUrls(lanCandidates, profile.instanceId);
+      return await commitHit(lanHit, extraCandidates: lanCandidates);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 建连并按契约拉取 /genesis、/chat/history、/door 与 /settings 补齐状态。
   Future<void> connectAndSync() async {
-    final profile = profileNotifier.value;
-    if (profile == null || _disposed || _isPaused) return;
+    final initialProfile = profileNotifier.value;
+    if (initialProfile == null || _disposed || _isPaused) return;
+    var profile = initialProfile;
 
     _cancelSseAndTimers();
     connectionNotifier.value = ConnectionPhase.connecting;
@@ -649,7 +776,19 @@ class AppController {
     }
 
     try {
-      final health = await _api.checkHealth(profile.baseUrl);
+      HealthInfo health;
+      try {
+        health = await _api.checkHealth(profile.baseUrl);
+      } on CanceledException {
+        rethrow;
+      } catch (err) {
+        final recovered = await _tryRecoverBaseUrl(profile);
+        if (recovered == null) {
+          Error.throwWithStackTrace(err, StackTrace.current);
+        }
+        profile = recovered.profile;
+        health = recovered.health;
+      }
       if (_disposed || _isPaused) return;
       if (profile.instanceId.isNotEmpty &&
           health.instanceId.isNotEmpty &&
@@ -663,7 +802,7 @@ class AppController {
             deviceId: cached.deviceId,
             instanceId: cached.instanceId,
             deviceName: cached.deviceName,
-          );
+          ).withMergedBackupUrls(cached.backupUrls);
           resetInMemorySessionState();
           await _storage.save(switched);
           if (_disposed) return;
@@ -705,6 +844,17 @@ class AppController {
       if (_disposed || _isPaused) return;
       genesisNotifier.value = genesis;
       identityNotifier.value = genesis.toIdentityInfo();
+
+      // 服务端在鉴权后的 /genesis 下发当前所有可达地址（局域网 IP + Tailscale 100.x）：
+      // 已配对设备无需重扫码，连上一次就自动记下双路候选地址。
+      if (genesis.serverUrls.isNotEmpty) {
+        final mergedProfile = profile.withMergedBackupUrls(genesis.serverUrls);
+        if (!identical(mergedProfile, profile)) {
+          profile = mergedProfile;
+          profileNotifier.value = profile;
+          unawaited(_storage.save(profile));
+        }
+      }
 
       await refreshSnapshot();
       if (_disposed || _isPaused) return;

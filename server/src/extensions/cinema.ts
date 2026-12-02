@@ -158,16 +158,6 @@ export interface CinemaBridgeStatus {
   error?: string;
 }
 
-export interface CinemaRelaySegment {
-  seq: number;
-  dramaName: string;
-  episodeTitle?: string;
-  progress?: string;
-  capturedAt: number;
-  entryCount: number;
-  text: string;
-}
-
 export interface CinemaRelayHarvestResult {
   action: "idle" | "skipped_paused" | "below_threshold" | "unreachable" | "harvested";
   sessionId?: string;
@@ -176,16 +166,20 @@ export interface CinemaRelayHarvestResult {
   isPaused?: boolean;
   bufferedBefore?: number;
   watermarkSeq?: number;
+  eventId?: string;
   segmentsCount?: number;
   totalChars?: number;
+  summarized?: boolean;
   compressed?: boolean;
 }
 
-export type CinemaRelaySummarizer = (opts: {
+export type CinemaRelayDigester = (opts: {
   title: string;
-  existingSummary: string;
-  segmentsText: string;
-  maxChars: number;
+  episodeTitle?: string;
+  progress?: string;
+  timelineText: string;
+  verifiedCharacters?: string[];
+  inlineImage?: { data: string; mimeType: string };
   signal?: AbortSignal;
 }) => Promise<string | null>;
 
@@ -262,8 +256,8 @@ export interface CinemaActivityPluginDeps {
   startPollIntervalMs?: number;
   /** 停止自管子进程时等待 SIGTERM 的宽限期（毫秒，默认 2500） */
   killGraceMs?: number;
-  /** 可选：超过 relayMaxChars 预算时压缩较早接力台词段落的客观摘要器（由 index.ts 绑定 digest 槽位） */
-  summarizeRelayText?: CinemaRelaySummarizer;
+  /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词） */
+  digestRelaySegment?: CinemaRelayDigester;
   onSessionUpdated?: (session: ActivitySessionView | null) => void;
   onProposalsUpdated?: (proposals: CinemaCharacterProposal[]) => void;
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
@@ -517,6 +511,39 @@ function extractRelayTimelineText(pack: CinemaPullPack): { text: string; entryCo
   };
 }
 
+function extractVerifiedCharacters(characters?: unknown[]): string[] {
+  if (!Array.isArray(characters)) return [];
+  return characters
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+    .filter((c) => c.verified !== false && typeof c.name === "string" && c.name.trim().length > 0)
+    .map((c) => {
+      const n = String(c.name).trim();
+      const al = typeof c.aliases === "string" && c.aliases.trim() ? `（又称：${c.aliases.trim()}）` : "";
+      const rel =
+        typeof c.speech_relations === "string" && c.speech_relations.trim()
+          ? ` - ${c.speech_relations.trim().slice(0, 60)}`
+          : typeof c.visual_traits === "string" && c.visual_traits.trim()
+            ? ` - ${c.visual_traits.trim().slice(0, 60)}`
+            : "";
+      return `- ${n}${al}${rel}`;
+    })
+    .slice(0, 20);
+}
+
+function trimRelayFallbackText(text: string, maxChars: number): { text: string; trimmed: boolean } {
+  const clean = text.trim();
+  const limit = Math.max(200, maxChars);
+  if (clean.length <= limit) return { text: clean, trimmed: false };
+  const lines = clean.split("\n");
+  let acc = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cand = acc ? `${lines[i]}\n${acc}` : lines[i]!;
+    if (cand.length > limit) break;
+    acc = cand;
+  }
+  return { text: acc || clean.slice(-limit), trimmed: true };
+}
+
 /**
  * 内置观影伴看插件（Spec 03 §4.3）：
  * - 持久化观影会话到 SQLite `activity_sessions`（支持单活跃活动互斥、重启恢复与防误结束巡检）；
@@ -546,10 +573,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private relaySessionId: string | null = null;
   private relayDramaName = "";
   private relaySeq = 0;
-  private relayDigestSummary = "";
-  private relayDigestUpToSeq = 0;
-  private relaySegments: CinemaRelaySegment[] = [];
-  private droppedRelaySegmentsCount = 0;
+  /** 自上次对话/主动搭话确认以来已落库的新接力段计数（仅用于 Layer 2 主动搭话水位与快照统计，不存正文） */
+  private pendingRelaySegments: Array<{ seq: number; chars: number }> = [];
   private characterProposals: CinemaCharacterProposal[] = [];
 
   constructor(private readonly deps: CinemaActivityPluginDeps) {
@@ -1142,10 +1167,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private resetRelayState(sessionId: string | null = null, dramaName = ""): void {
     this.relaySessionId = sessionId;
     this.relayDramaName = dramaName.trim();
-    this.relayDigestSummary = "";
-    this.relayDigestUpToSeq = 0;
-    this.relaySegments = [];
-    this.droppedRelaySegmentsCount = 0;
+    this.pendingRelaySegments = [];
   }
 
   private syncRelaySessionAndDrama(sessionId: string, dramaName?: string): void {
@@ -1164,131 +1186,21 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
   }
 
-  private renderRelayBlock(): {
-    block: string;
-    segmentsCount: number;
-    totalChars: number;
-    watermarkSeq: number;
-  } {
-    const parts: string[] = [];
-    if (this.relayDigestSummary.trim()) {
-      parts.push(`[较早前情提要]\n${this.relayDigestSummary.trim()}`);
-    }
-    if (this.droppedRelaySegmentsCount > 0) {
-      parts.push(`[更早 ${this.droppedRelaySegmentsCount} 段台词已因上下文预算省略]`);
-    }
-    for (let i = 0; i < this.relaySegments.length; i++) {
-      const seg = this.relaySegments[i]!;
-      const metaBits = [
-        seg.episodeTitle || seg.dramaName,
-        seg.progress ? `进度 ${seg.progress}` : "",
-      ].filter(Boolean);
-      const header = `[前情接力 #${i + 1}${metaBits.length > 0 ? ` · ${metaBits.join(" · ")}` : ""}]`;
-      parts.push(`${header}\n${seg.text}`);
-    }
-    const segmentsCount = this.relaySegments.length + (this.relayDigestSummary.trim() ? 1 : 0);
-    const watermarkSeq =
-      this.relaySegments.length > 0
-        ? this.relaySegments[this.relaySegments.length - 1]!.seq
-        : this.relayDigestUpToSeq;
-    if (parts.length === 0) {
-      return { block: "", segmentsCount: 0, totalChars: 0, watermarkSeq: 0 };
-    }
-    const body = parts.join("\n\n");
-    const block =
-      `<cowatch_relay note="对方未发言期间后台防溢出自动收拢的前情台词/剧情脉络，按时间顺序排列">\n` +
-      `${body}\n` +
-      `</cowatch_relay>`;
-    return {
-      block,
-      segmentsCount,
-      totalChars: body.length,
-      watermarkSeq,
-    };
-  }
-
   getRelayStats(): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
-    const r = this.renderRelayBlock();
-    return {
-      segmentsCount: r.segmentsCount,
-      totalChars: r.totalChars,
-      watermarkSeq: r.watermarkSeq,
-    };
-  }
-
-  private async compactRelayIfNeeded(
-    title: string,
-    maxChars: number,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    const before = this.renderRelayBlock();
-    if (before.totalChars <= maxChars) return false;
-
-    let compressed = false;
-    if (this.deps.summarizeRelayText && this.relaySegments.length > 0) {
-      // 保留最新一段原汁原味（若单段本身不超预算的 70%），其余较早段落压成客观前情提要
-      const newest = this.relaySegments[this.relaySegments.length - 1]!;
-      const keepNewestRaw =
-        this.relaySegments.length > 1 && newest.text.length <= Math.floor(maxChars * 0.7);
-      const toCompress = keepNewestRaw
-        ? this.relaySegments.slice(0, -1)
-        : [...this.relaySegments];
-      const segmentsText = toCompress
-        .map((seg, idx) => `[段 ${idx + 1}${seg.progress ? ` · ${seg.progress}` : ""}]\n${seg.text}`)
-        .join("\n\n");
-      const summaryBudget = Math.max(300, Math.floor(maxChars * 0.45));
-      try {
-        const summarized = await this.deps.summarizeRelayText({
-          title,
-          existingSummary: this.relayDigestSummary,
-          segmentsText,
-          maxChars: summaryBudget,
-          signal,
-        });
-        if (summarized && summarized.trim()) {
-          this.relayDigestSummary = summarized.trim().slice(0, Math.floor(maxChars * 0.6));
-          this.relayDigestUpToSeq = toCompress[toCompress.length - 1]!.seq;
-          this.relaySegments = keepNewestRaw ? [newest] : [];
-          compressed = true;
-        }
-      } catch {
-        // 摘要失败时安全退回确定性字符预算裁剪
-      }
-    }
-
-    // 确定性兜底：确保最终字符数严格受控在 maxChars 内
-    while (this.relaySegments.length > 1 && this.renderRelayBlock().totalChars > maxChars) {
-      this.relaySegments.shift();
-      this.droppedRelaySegmentsCount += 1;
-      compressed = true;
-    }
-    if (this.renderRelayBlock().totalChars > maxChars) {
-      if (this.relayDigestSummary.length > Math.floor(maxChars * 0.5)) {
-        this.relayDigestSummary = this.relayDigestSummary.slice(-Math.floor(maxChars * 0.5));
-        compressed = true;
-      }
-      if (this.relaySegments.length === 1 && this.renderRelayBlock().totalChars > maxChars) {
-        const seg = this.relaySegments[0]!;
-        const allow = Math.max(200, maxChars - this.relayDigestSummary.length - 140);
-        const lines = seg.text.split("\n");
-        let acc = "";
-        for (let i = lines.length - 1; i >= 0; i--) {
-          const cand = acc ? `${lines[i]}\n${acc}` : lines[i]!;
-          if (cand.length > allow) break;
-          acc = cand;
-        }
-        seg.text = acc || seg.text.slice(-allow);
-        compressed = true;
-      }
-    }
-    return compressed;
+    const segmentsCount = this.pendingRelaySegments.length;
+    const totalChars = this.pendingRelaySegments.reduce((sum, s) => sum + s.chars, 0);
+    const watermarkSeq =
+      segmentsCount > 0 ? this.pendingRelaySegments[segmentsCount - 1]!.seq : 0;
+    return { segmentsCount, totalChars, watermarkSeq };
   }
 
   /**
-   * 第 1 层防溢出静默接力：
-   * - 轻探 /health，当非暂停态且 subtitles_buffered >= relayThreshold 时提前 /pull?clear=1 收割纯文字时间轴；
-   * - 绝不刷新 lastHeartbeatAt（防止自动播片导致防误结束巡检永远不触发）；
-   * - 超字符预算时优先调用可选 digest 摘要压缩较早段落，未配置时确定性按预算滚动保留最新内容。
+   * 第 1 层防溢出静默接力（方案 B：即时摘要 + 持久化落库）：
+   * - 轻探 /health，当非暂停态且 subtitles_buffered >= relayThreshold 时提前 /pull?clear=1 收割时间轴；
+   * - 即时调用可选 digest 槽位（复用伴看单轮剧情摘要提示词 + 已核实角色表 + 当时四宫格）压成 260 字内客观剧情摘要；
+   *   未配置 digest 或失败时降级为按 relayMaxChars 确定性裁剪的纯文字时间轴；
+   * - 直接作为不可变 `cinema_relay` 事件写入 SQLite `events`（自然按序进入 Segment 2 历史、睡前整理与检索，前端时间线隐藏不刷屏）；
+   * - 绝不刷新 lastHeartbeatAt（防止自动播片导致防误结束巡检永远不触发）。
    */
   async harvestRelayIfNeeded(signal?: AbortSignal): Promise<CinemaRelayHarvestResult> {
     return this.relayMutex.runExclusive(async () => {
@@ -1354,20 +1266,65 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         };
       }
 
+      const nextTitle = dramaName || episodeTitle || active.title;
+      const verifiedCharacters = extractVerifiedCharacters(pack.characters);
+      let inlineImage: { data: string; mimeType: string } | undefined;
+      const gridPath = (pack.grid_image_path || "").trim();
+      if (this.deps.digestRelaySegment && gridPath) {
+        const fetched = await this.fetchBridgeImage("/api/grid.jpg", gridPath, signal).catch(() => null);
+        if (fetched) {
+          inlineImage = { data: fetched.image.data, mimeType: fetched.image.mimeType };
+        }
+      }
+
+      let summarized = false;
+      let persistedContent = "";
+      let trimmed = false;
+      if (this.deps.digestRelaySegment) {
+        try {
+          const digested = await this.deps.digestRelaySegment({
+            title: nextTitle,
+            ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+            ...(progress ? { progress } : {}),
+            timelineText: text,
+            ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
+            ...(inlineImage ? { inlineImage } : {}),
+            signal,
+          });
+          if (digested && digested.trim()) {
+            persistedContent = digested.trim();
+            summarized = true;
+          }
+        } catch {
+          // 摘要失败时安全退回确定性字符预算裁剪后的原文落库
+        }
+      }
+      if (!summarized) {
+        const fallback = trimRelayFallbackText(text, cfg.relayMaxChars);
+        persistedContent = fallback.text;
+        trimmed = fallback.trimmed;
+      }
+
       const nowMs = this.deps.clock.now();
-      const seq = ++this.relaySeq;
-      this.relaySegments.push({
-        seq,
-        dramaName: dramaName || active.title,
-        ...(episodeTitle ? { episodeTitle } : {}),
-        ...(progress ? { progress } : {}),
-        capturedAt: nowMs,
-        entryCount,
-        text,
+      const { event: relayEvent } = this.deps.events.append({
+        sessionId: this.deps.getActiveSessionId(),
+        role: "user",
+        kind: "cinema_relay",
+        activity: this.slug,
+        content: persistedContent,
+        metadata: {
+          activitySessionId: active.id,
+          title: nextTitle,
+          ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+          ...(progress ? { progress } : {}),
+          summarized,
+          entryCount,
+          capturedAt: nowMs,
+        },
       });
 
-      const nextTitle = dramaName || episodeTitle || active.title;
-      const compressed = await this.compactRelayIfNeeded(nextTitle, cfg.relayMaxChars, signal);
+      const seq = ++this.relaySeq;
+      this.pendingRelaySegments.push({ seq, chars: persistedContent.length });
       const stats = this.getRelayStats();
       const nextTopic = dramaName ? normalizeTopicHint(dramaName) : active.topicHint;
       const changedVisually =
@@ -1400,26 +1357,23 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         isPaused: packIsPaused,
         bufferedBefore: buffered,
         watermarkSeq: seq,
+        eventId: relayEvent.id,
         segmentsCount: stats.segmentsCount,
         totalChars: stats.totalChars,
-        compressed,
+        summarized,
+        compressed: summarized || trimmed,
       };
     });
   }
 
   /**
-   * 第 2 层伴看主动搭话真正开口落盘后，按水位线确认已消费对应接力段落；
-   * 若模型输出 [SILENT] 或轮次失败，绝不调用此方法，确保接力剧情完整留给用户下次发言。
+   * 第 2 层伴看主动搭话真正开口落盘后，按水位线确认未读计数；
+   * 已落库的 `cinema_relay` 事件永久保留在 `events` 中（不删除、防 wake 轮次失忆）。
    */
   async acknowledgeRelayUpTo(watermarkSeq: number): Promise<void> {
     if (!Number.isFinite(watermarkSeq) || watermarkSeq <= 0) return;
     await this.relayMutex.runExclusive(async () => {
-      if (this.relayDigestUpToSeq <= watermarkSeq) {
-        this.relayDigestSummary = "";
-        this.relayDigestUpToSeq = 0;
-        this.droppedRelaySegmentsCount = 0;
-      }
-      this.relaySegments = this.relaySegments.filter((s) => s.seq > watermarkSeq);
+      this.pendingRelaySegments = this.pendingRelaySegments.filter((s) => s.seq > watermarkSeq);
       const active = this.getActiveSession();
       if (active && this.relaySessionId === active.id) {
         const stats = this.getRelayStats();
@@ -2143,7 +2097,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       let bridgeNote = "";
       let effectiveSession = active;
       let snapshot: CinemaTurnSnapshot | undefined;
-      let relayBlock = "";
       let relaySegmentsCount = 0;
 
       const bridgeBase = this.getBridgeBaseUrl();
@@ -2166,10 +2119,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const posSec = parseProgressToSec(progress);
           this.syncRelaySessionAndDrama(active.id, dramaName);
 
-          const relayRendered = this.renderRelayBlock();
-          relayBlock = relayRendered.block;
-          relaySegmentsCount = relayRendered.segmentsCount;
-          if (opts.consume && relayBlock) {
+          relaySegmentsCount = this.pendingRelaySegments.length;
+          if (opts.consume && relaySegmentsCount > 0) {
             this.resetRelayState(active.id, dramaName || this.relayDramaName);
           }
 
@@ -2207,8 +2158,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                   if (
                     this.lastSentGridHash === saved.hash &&
                     subtitlesTimeline.length === 0 &&
-                    sceneTextsTimeline.length === 0 &&
-                    !relayBlock
+                    sceneTextsTimeline.length === 0
                   ) {
                     reusedGrid = true;
                   }
@@ -2254,25 +2204,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           });
           if (updated) effectiveSession = updated;
 
-          const verifiedCharacters: string[] = Array.isArray(pack.characters)
-            ? pack.characters
-                .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
-                .filter((c) => c.verified !== false && typeof c.name === "string" && c.name.trim().length > 0)
-                .map((c) => {
-                  const n = String(c.name).trim();
-                  const al = typeof c.aliases === "string" && c.aliases.trim() ? `（又称：${c.aliases.trim()}）` : "";
-                  const rel =
-                    typeof c.speech_relations === "string" && c.speech_relations.trim()
-                      ? ` - ${c.speech_relations.trim().slice(0, 60)}`
-                      : typeof c.visual_traits === "string" && c.visual_traits.trim()
-                        ? ` - ${c.visual_traits.trim().slice(0, 60)}`
-                        : "";
-                  return `- ${n}${al}${rel}`;
-                })
-                .slice(0, 20)
-            : [];
+          const verifiedCharacters = extractVerifiedCharacters(pack.characters);
 
-          const combinedRawPrompt = [relayBlock, cowatchPromptBlock].filter(Boolean).join("\n\n");
           snapshot = {
             sessionId: effectiveSession.id,
             title: nextTitle,
@@ -2290,14 +2223,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             sceneTextsCount: sceneTextsTimeline.length,
             ...(relaySegmentsCount > 0 ? { relaySegmentsCount } : {}),
             ...(weavedTimeline.length > 0 ? { weavedTimeline } : {}),
-            ...(combinedRawPrompt ? { rawPromptBlock: combinedRawPrompt.slice(0, 12000) } : {}),
+            ...(cowatchPromptBlock ? { rawPromptBlock: cowatchPromptBlock.slice(0, 12000) } : {}),
             capturedAt: nowMs,
           };
         } else {
-          const relayRendered = this.renderRelayBlock();
-          relayBlock = relayRendered.block;
-          relaySegmentsCount = relayRendered.segmentsCount;
-          if (opts.consume && relayBlock) {
+          relaySegmentsCount = this.pendingRelaySegments.length;
+          if (opts.consume && relaySegmentsCount > 0) {
             this.resetRelayState(active.id, this.relayDramaName);
           }
           const postRelayStats = this.getRelayStats();
@@ -2326,15 +2257,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             bridgeConnected: false,
             bridgeNote,
             ...(relaySegmentsCount > 0 ? { relaySegmentsCount } : {}),
-            ...(relayBlock ? { rawPromptBlock: relayBlock.slice(0, 12000) } : {}),
             capturedAt: nowMs,
           };
         }
       } else if (opts.mode === "chat") {
-        const relayRendered = this.renderRelayBlock();
-        relayBlock = relayRendered.block;
-        relaySegmentsCount = relayRendered.segmentsCount;
-        if (opts.consume && relayBlock) {
+        relaySegmentsCount = this.pendingRelaySegments.length;
+        if (opts.consume && relaySegmentsCount > 0) {
           this.resetRelayState(active.id, this.relayDramaName);
         }
         const postRelayStats = this.getRelayStats();
@@ -2368,13 +2296,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           ...(latestHash ? { gridMediaHash: latestHash, gridMediaUrl: `/api/v1/media/${latestHash}` } : {}),
           ...(latestSub ? { subtitlesCount: 1, weavedTimeline: [latestSub] } : {}),
           ...(relaySegmentsCount > 0 ? { relaySegmentsCount } : {}),
-          ...(relayBlock ? { rawPromptBlock: relayBlock.slice(0, 12000) } : {}),
           capturedAt: nowMs,
         };
       } else if (opts.mode === "wake") {
-        // 第 2 层伴看主动搭话（wake 模式）：只读注入已收割的接力前情与当轮临时四宫格，绝不提前清空接力缓冲
-        // 若本轮输出 [SILENT] 或失败，接力内容将完整保留给用户下次发言
-        relayBlock = this.renderRelayBlock().block;
+        // 第 2 层伴看主动搭话（wake 模式）：前情接力已作为 cinema_relay 持久化进入历史消息，此处仅附当轮临时四宫格
         if (bridgeBase && active.metadata.bridgeConnected !== false) {
           const fetched = await this.fetchBridgeImage("/api/grid.jpg", undefined, opts.signal);
           if (fetched) {
@@ -2409,12 +2334,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (images.length > 0) {
         lines.push("- 本轮已随消息附上最新 2×2 四宫格画面（#1左上→#2右上→#3左下→#4右下，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）。");
       }
-      if (relayBlock) {
-        lines.push("", relayBlock);
-      }
       if (cowatchPromptBlock) {
         lines.push("", cowatchPromptBlock);
-      } else if (!relayBlock && typeof effectiveSession.metadata.latestSubtitle === "string" && effectiveSession.metadata.latestSubtitle) {
+      } else if (typeof effectiveSession.metadata.latestSubtitle === "string" && effectiveSession.metadata.latestSubtitle) {
         lines.push("", `近期字幕：${effectiveSession.metadata.latestSubtitle}`);
       }
       lines.push("</active_activity>");
