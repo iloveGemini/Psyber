@@ -36,6 +36,7 @@ import { MediaStore } from "./core/media.ts";
 import { AsyncMutex } from "./core/mutex.ts";
 import { stripFrontmatter } from "./core/prompts.ts";
 import { ulid } from "./core/ulid.ts";
+import { generateCinemaRelayDigest, isDigestSlotConfigured } from "./engine/digest.ts";
 import { DirectEngine, type RolloverReason } from "./engine/direct.ts";
 import {
   evaluateAndRunReflect,
@@ -56,8 +57,8 @@ import { registerBashTool } from "./extensions/bash.ts";
 import {
   CinemaActivityPlugin,
   type CinemaProcessSpawner,
+  type CinemaRelayDigester,
   type CinemaRelayHarvestResult,
-  type CinemaRelaySummarizer,
 } from "./extensions/cinema.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerCustomizeTool } from "./extensions/customize.ts";
@@ -385,7 +386,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   }
 
   const sse = new SseHub();
-  let summarizeCinemaRelayHook: CinemaRelaySummarizer | undefined;
+  let digestCinemaRelayHook: CinemaRelayDigester | undefined;
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   const cinema = new CinemaActivityPlugin({
     db,
@@ -399,8 +400,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     spawnProcess: opts.cinemaProcessSpawner,
     startPollIntervalMs: opts.cinemaStartPollIntervalMs,
     killGraceMs: opts.cinemaKillGraceMs,
-    summarizeRelayText: (o) =>
-      summarizeCinemaRelayHook ? summarizeCinemaRelayHook(o) : Promise.resolve(null),
+    digestRelaySegment: (o) =>
+      digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
     onSessionUpdated: (session) => {
       onCinemaSessionChangedHook(session);
       sse.emit("activity.updated", { session });
@@ -504,45 +505,27 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           slot: "digest",
           catalog: modelCatalog,
         }));
-  summarizeCinemaRelayHook = async ({ title, existingSummary, segmentsText, maxChars, signal }) => {
-    const hasExplicitDigest = Boolean(opts.digestModel || config.llm?.slots?.digest?.model);
+  digestCinemaRelayHook = async (o) => {
+    const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
     if (!digestModel || !hasExplicitDigest) return null;
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 12_000);
-    timer.unref?.();
-    const onAbort = () => ac.abort();
-    if (signal) {
-      if (signal.aborted) ac.abort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-    }
-    try {
-      const userParts: string[] = [`当前观看：《${title}》`];
-      if (existingSummary.trim()) {
-        userParts.push(`已有较早前情提要：\n${existingSummary.trim()}`);
-      }
-      userParts.push(`新增台词与画面时间轴：\n${segmentsText}`);
-      userParts.push(`请整合为按时间顺序的客观前情提要（控制在 ${maxChars} 字以内）。`);
-      let out = "";
-      for await (const chunk of digestModel.stream({
-        systemPrompt:
-          "你是客观剧情时间轴压缩器。仅基于提供的伴看台词与字卡压缩出简明客观的前情提要，保留关键事件、人物、冲突与进度时间；绝不使用第一人称，绝不编造未出现的剧情或剧透。",
-        messages: [{ role: "user", content: userParts.join("\n\n"), timestamp: clock.now() }],
-        tools: [],
-        maxTokens: 700,
-        signal: ac.signal,
-      })) {
-        if (chunk.type === "text_delta") {
-          out += chunk.delta;
-        }
-      }
-      const trimmed = out.trim();
-      return trimmed ? trimmed.slice(0, maxChars) : null;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    }
+    return generateCinemaRelayDigest({
+      digestModel,
+      title: o.title,
+      episodeTitle: o.episodeTitle,
+      progress: o.progress,
+      timelineText: o.timelineText,
+      verifiedCharacters: o.verifiedCharacters,
+      ...(o.inlineImage
+        ? {
+            inlineImage: {
+              type: "image",
+              data: o.inlineImage.data,
+              mimeType: o.inlineImage.mimeType,
+            },
+          }
+        : {}),
+      signal: o.signal,
+    });
   };
   const decisionClient: DecisionClient =
     opts.decisionClient ??
@@ -1726,7 +1709,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
               `SELECT MAX(seq) AS max_seq FROM events
                WHERE status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant', 'tool')
-                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                  AND created_at <= ?`,
             )
             .get(decision.sleepEndMs) as { max_seq: number | null } | null;

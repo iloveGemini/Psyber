@@ -1,11 +1,13 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-02（升级思考过程 UI 为温和随机台词 + 流式单行思绪预览，并接入 Apple 原生离线翻译原地切换原文/译文）。
+> 最后更新：2026-12-02（落地多候选地址并发竞速自愈与内网直连绕代理、伴看后台接力 `cinema_relay` 独立事件落库重构及代码审查修复）。
 
-## 1. 当前阶段：思考过程温和随机台词与 Apple 原生原地翻译、观影伴看当轮剧情摘要与角色变更预抠图待确认闭环、Spec 06 周期脉冲唤醒门控、Spec 08 Slice 1–3 & 5 与官方白名单 OAuth 已落地
+## 1. 当前阶段：多端点并发竞速自愈、伴看后台接力独立事件落库（`cinema_relay`）、思考过程温和台词与原生翻译、观影伴看剧情摘要与角色预抠图确认、Spec 06/08 与官方 OAuth 已落地
 
 ### 已完成
+- **伴看后台防溢出接力独立事件落库（`cinema_relay`，`server/` + `app/`，2026-12-02）**：`extensions/cinema.ts` 将后台防溢出收拢由内存 `<cowatch_relay>` 拼接改为即时摘要（经 `engine/digest.ts` `generateCinemaRelayDigest` 看图+台词+已核实角色，未配置或失败时按预算确定性裁剪）并直接作为不可变 `kind='cinema_relay'` 事件落库 SQLite `events`；`engine/direct.ts`、`engine/tidy.ts`、`engine/replay_runner.ts` 与 `extensions/chat_history.ts` 统一经 `formatCinemaRelayContent` 纳入历史回放、睡前整理、历史搬家与 FTS 检索；`store/events.ts` 与 Flutter `models.dart`/`chat_page.dart` 对聊天时间线隐藏 `cinema_relay` 不刷屏；审查修复 `shouldDigestCinemaSnapshot` 与 `reusedGrid` 判定，移除对 `relaySegmentsCount` 的旧依赖防离线误报摘要失败或重复摘要旧图；同步更新 `tests/cinema_activity.test.ts`（11/11，350 断言）。
+- **客户端换 Wi-Fi / 局域网 ↔ Tailscale 双路无感切换与代理 `HTTP 502` 修复（`server/` + `app/`，2026-12-02）**：`server/src/api/discovery.ts` `getLanUrls` 确定性排序常规局域网 IP 优先、Tailscale（`100.64–127.x`）随后，`admin_routes.ts` 鉴权 `GET /api/v1/genesis` 下发 `serverUrls`；Flutter `api_client.dart` 新增 `isDirectLocalOrLanHost` 对回环/私网/`*.local`/Tailscale/IPv6 ULA 强制 `DIRECT` 绕代理（审查修复严格匹配 `^(fe80:|f[cd][0-9a-f]{2}:)` 防误伤 `fc`/`fd` 公网域名）；`models.dart` 为 `ConnectionProfile` 新增持久化 `backupUrls` 与双向保留切换（`withMergedBackupUrls` 优先保留服务端最新下发地址），`app_controller.dart` 在二维码配对、切换缓存实例及每次 `getGenesis` 自动维护多地址，断连时经 `_raceProbeUrls` 并发竞速 `127.0.0.1`/已记 `backupUrls`/局域网 UDP 发现并严格校验同 `instanceId` 无缝切回（免重配对）；补充 `psyber_app_test.dart` 双向切换回归用例。
 - **思考过程温和随机台词、流式单行思绪预览与 Apple 原生本地翻译（`app/`，2026-12-02）**：
   - **温和台词与流式预览**：`features/chat/widgets/turn_journal_card.dart` 新增流式/完成两组温和中性台词（按思考开头稳定哈希，流式期间锁定防跳变、完成后同一条刷新不闪烁），流式阶段在台词旁附带单行自动右滚的实时思绪预览，同时保留现有移动端底部抽屉 / 桌面端弹窗详情层。
   - **Apple 原生原地翻译（零第三方插件）**：新增 `core/translation/translation_bridge.dart`（含内存 LRU 缓存与人话错误映射）；macOS 15+（`MainFlutterWindow.swift`）与 iOS 18+ 真机（`AppDelegate.swift`）注册 `psyber/translation` 通道，通过不可交互 1×1 SwiftUI 宿主挂载 `.translationTask` 调用 `TranslationSession` 按行批量离线翻译（保留 Markdown 段落换行）；纯思考弹层顶栏与多步时间线各步展开区均支持一键原地切换「翻译 / 原文」；更新并补充 `test/psyber_app_test.dart` 回归用例（沙盒环境无 Homebrew Flutter 写锁权限，需在用户终端执行 `flutter analyze && flutter test` 实跑确认）。
@@ -83,8 +85,7 @@
   - 契约、配置与存储：更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §4.3 与 [docs/API.md](docs/API.md) §3；`core/config.ts` 新增 `cinema` 配置（`bridgeUrl` 默认 `http://127.0.0.1:18765`、`timeoutMs=2500`、`syncPauseResume=true`）与 `/settings` 校验；`core/db.ts` 新增迁移 v3 `activity_sessions` 表；`core/media.ts` 扩展 `cinema_frame` 来源与 `pinned` 控制；`engine/sse.ts` 新增 `activity.updated` 事件类型。
   - 插件、工具与零延迟注入：新增 `server/src/extensions/cinema.ts`（`CinemaActivityPlugin`），负责单活跃会话持久化、开/关联动采集源 `/resume` & `/pause`、心跳 30m `stale`/4h 软结束防误结束巡检，并注册 6 个 Tier 2 观影工具（`cinema.status` / `save_character` / `rename_character` / `get_frame_at` 临时带图 / `switch_window` / `set_mode`，不污染 Tier 1 Static Prefix）；`engine/direct.ts` 接入 `activityProvider`，聊天前自动拉取 `/pull?clear=1` 与 `/api/grid.jpg` 注入 Dynamic Tail `<active_activity>` 与当轮临时四宫格图（跨轮不落盘 base64，采集离线自动降级）；`api/app.ts` 挂载 `/api/v1/activities*` 路由与 `/cinema/grid` 鉴权代理并自动标记消息 `activity='cinema'`；新增 `server/tests/cinema_activity.test.ts`（2 组全离线集成用例）。
   - Flutter 伴看交互：`models.dart` / `api_client.dart` / `app_controller.dart` 新增 `CinemaBridgeInfo` / `CinemaWindowItem` 与启停/选窗口/切模式接口；`app_drawers.dart`（`ActivityCardBody`）补齐采集探测状态、一键「开始一起看」、选窗口弹窗与影视/综艺切换；`activity_banner_slot.dart` 兼容 `progress` 文本、暂停态与采集掉线提示。
-- **外部 MCP 图片块透传（`docs/spec/` + `server/`，2026-11-28）**：
-  - `extensions/mcp.ts` 升级 `formatMcpCallResult` 支持标准 `image` 内容块与 `resource` 嵌入图片 blob（支持 JPEG/PNG/WebP/GIF、`image/jpg` 与 `data:` URI 归一、单次上限 4 张与 3.5 MB 单图拦截、音频/非图二进制占位防 base64 泄漏进文本），经 `tools/registry.ts` 透传为当轮临时 `ToolResult.images` 送入模型，跨轮自动回收不落盘 SQLite；同步更新 `docs/spec/03-boundaries-expression-activities.md` §5.2 与 `tests/mcp_bridge.test.ts`（新增单测 + 端到端集成用例）。
+- **外部 MCP 图片块透传（`docs/spec/` + `server/`，2026-11-28）**：`extensions/mcp.ts` 支持标准 `image`/嵌入图片 blob 透传为当轮临时 `ToolResult.images`（上限 4 张/3.5MB，跨轮不落盘），同步 Spec 03 §5.2 与 `tests/mcp_bridge.test.ts`。
 - **P1 高敏私密隔离区与记忆补齐（`docs/` + `prompts/` + `server/`，2026-11-27）**：升级七大记忆目录与 `sensitive/` 物理隔离（高门槛召回、禁外发外部 Embedding、MCP 硬屏蔽）；落地 `memory/dates.ts`（7 天窗口注入 `<upcoming_dates>`）、`core/glossary.md` 常驻前缀与 `tests/memory_p1_zones.test.ts`（97 断言）。
 - **前期阶段基座（2026-11-21–27，详情见 `git log`）**：完成 P0 源头隐私过滤（`redact.ts`/`audit:secrets`）、对外可开关记忆 MCP 两阶段（`POST/DELETE /mcp` + 单工具 `memory_replay`）、`digest` 并行附件摘要 + `view_media`、异步语音条与 Apple 原生实时 STT 录播、快脑体检雷达、1 跳双链召回与全量安全配对体系。
 
@@ -97,5 +98,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-02）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts` **11/11 pass**（324 断言）、`tests/direct_engine.test.ts` **11/11 pass**（162 断言）；全量 `bun test` 沙盒内 218/219 pass（仅 `music_extension.test.ts` 的 `~/...` 写目录用例受沙盒权限限制）。
-- **`app/`（2026-12-02）**：`flutter analyze` 零告警，`flutter test` **48 pass / 0 fail**（含伴看角色提案、快照摘要 SSE 实时更新与思考翻译回归用例）。
+- **`server/`（2026-12-02）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts` **11/11 pass**（350 断言）；全量 `bun test` **219/219 pass**（43 文件、3559 断言）。
+- **`app/`（2026-12-02）**：前期 `flutter analyze` 零告警、`flutter test` **49 pass / 0 fail**；本轮审查小修（`api_client.dart`/`models.dart`/`app_controller.dart`）待本机终端补跑 `flutter analyze && flutter test`。

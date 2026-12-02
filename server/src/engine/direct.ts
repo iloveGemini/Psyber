@@ -55,6 +55,7 @@ import {
 import {
   digestCinemaTurnEvent,
   digestEventAttachments,
+  formatCinemaRelayContent,
   isDigestSlotConfigured,
   shouldDigestCinemaSnapshot,
   type CinemaDigestSnapshotInput,
@@ -658,7 +659,7 @@ export class DirectEngine {
                 `SELECT 1 AS hit FROM events
                  WHERE status IN ('active', 'retracted')
                    AND role IN ('user', 'assistant', 'tool')
-                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                    AND id > ?
                    AND seq <= ?
                    AND session_id != ?
@@ -670,7 +671,7 @@ export class DirectEngine {
                 `SELECT 1 AS hit FROM events
                  WHERE status IN ('active', 'retracted')
                    AND role IN ('user', 'assistant', 'tool')
-                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                    AND id > ?
                    AND session_id != ?
                  LIMIT 1`,
@@ -995,8 +996,11 @@ export class DirectEngine {
     return trimmed ? `[语音 ${sec}秒] ${text}` : `[发来一条约 ${sec} 秒的语音，未能识别出文字]`;
   }
 
-  /** 渲染历史事件中的用户消息（含贴纸、语音条、media:<hash> 引用与附件文字摘要，避免重复塞入历史 base64） */
+  /** 渲染历史事件中的用户消息（含贴纸、语音条、media:<hash> 引用、伴看前情接力与附件文字摘要，避免重复塞入历史 base64） */
   private formatHistoryUserContent(ev: StoredEvent): string {
+    if (ev.kind === "cinema_relay") {
+      return formatCinemaRelayContent(ev.content, ev.metadata);
+    }
     const stickerId =
       ev.metadata && typeof ev.metadata.stickerId === "string" ? ev.metadata.stickerId : null;
     const rawVoice = ev.metadata?.voiceClip;
@@ -1118,6 +1122,19 @@ export class DirectEngine {
         history.push({
           role: "user",
           content: `[系统唤醒] ${ev.content}`,
+          timestamp: ev.createdAt,
+        });
+      } else if (ev.role === "user" && ev.kind === "cinema_relay") {
+        pendingToolCallIds.clear();
+        const cacheKey = `${ev.id}:${ev.status}`;
+        let content = this.historyUserContentCache.get(cacheKey);
+        if (content === undefined) {
+          content = this.formatHistoryUserContent(ev);
+          this.historyUserContentCache.set(cacheKey, content);
+        }
+        history.push({
+          role: "user",
+          content,
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {

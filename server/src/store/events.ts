@@ -10,6 +10,7 @@ export type EventKind =
   | "door_note"
   | "wake"
   | "wake_trigger"
+  | "cinema_relay"
   | "tool_step"
   | "tool_result"
   | "memory_task"
@@ -244,7 +245,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -255,7 +256,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -343,7 +344,12 @@ export class EventStore {
       for (const t of targets) {
         delStmt.run(t.id);
         this.deleteEventFts(t.seq);
-        if (t.role !== "tool" && t.kind !== "tool_step" && t.kind !== "tool_result") {
+        if (
+          t.role !== "tool" &&
+          t.kind !== "tool_step" &&
+          t.kind !== "tool_result" &&
+          t.kind !== "cinema_relay"
+        ) {
           visibleDeletedIds.push(t.id);
         }
       }
@@ -542,7 +548,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant', 'tool')
-                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result')
+                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay')
                  AND seq < ?
                ORDER BY seq ASC`,
             )
@@ -552,7 +558,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE session_id = ? AND status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant', 'tool')
-                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result')
+                 AND kind IN ('chat', 'door_note', 'wake', 'wake_trigger', 'tool_step', 'tool_result', 'cinema_relay')
                ORDER BY seq ASC`,
             )
             .all(sessionId)
@@ -585,7 +591,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'door_note', 'wake')
+                 AND kind IN ('chat', 'door_note', 'wake', 'cinema_relay')
                  AND seq <= ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -596,7 +602,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'door_note', 'wake')
+                 AND kind IN ('chat', 'door_note', 'wake', 'cinema_relay')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -936,7 +942,7 @@ export class EventStore {
         `SELECT created_at FROM events
          WHERE status IN ('active', 'retracted')
            AND role IN ('user', 'assistant', 'tool')
-           AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+           AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
            AND id > ?
          ORDER BY seq ASC
          LIMIT 1`,
@@ -1258,7 +1264,13 @@ export class EventStore {
         kind: EventKind;
       }>;
       const discardedAssistantIds = trailingRows
-        .filter((r) => r.role !== "tool" && r.kind !== "tool_step" && r.kind !== "tool_result")
+        .filter(
+          (r) =>
+            r.role !== "tool" &&
+            r.kind !== "tool_step" &&
+            r.kind !== "tool_result" &&
+            r.kind !== "cinema_relay",
+        )
         .map((r) => r.id);
       if (trailingRows.length > 0) {
         this.db
@@ -1431,7 +1443,13 @@ export class EventStore {
         kind: EventKind;
       }>;
       const discardedAfterIds = trailingRows
-        .filter((r) => r.role !== "tool" && r.kind !== "tool_step" && r.kind !== "tool_result")
+        .filter(
+          (r) =>
+            r.role !== "tool" &&
+            r.kind !== "tool_step" &&
+            r.kind !== "tool_result" &&
+            r.kind !== "cinema_relay",
+        )
         .map((r) => r.id);
       if (trailingRows.length > 0) {
         this.db
@@ -1815,7 +1833,7 @@ export class EventStore {
   private isSearchableChatEvent(role: EventRole, kind: EventKind): boolean {
     return (
       (role === "user" || role === "assistant") &&
-      (kind === "chat" || kind === "wake" || kind === "door_note")
+      (kind === "chat" || kind === "wake" || kind === "door_note" || kind === "cinema_relay")
     );
   }
 
@@ -1848,7 +1866,7 @@ export class EventStore {
           `SELECT seq, content FROM events
            WHERE status = 'active'
              AND role IN ('user', 'assistant')
-             AND kind IN ('chat', 'wake', 'door_note')
+             AND kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
            ORDER BY seq ASC`,
         )
         .all() as Array<{ seq: number; content: string }>;
@@ -1891,7 +1909,7 @@ export class EventStore {
             `SELECT e.seq, e.content FROM events e
              WHERE e.status = 'active'
                AND e.role IN ('user', 'assistant')
-               AND e.kind IN ('chat', 'wake', 'door_note')
+               AND e.kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
                AND NOT EXISTS (SELECT 1 FROM event_fts f WHERE f.rowid = e.seq)
              ORDER BY e.seq ASC`,
           )
@@ -1902,7 +1920,7 @@ export class EventStore {
              WHERE seq > ?
                AND status = 'active'
                AND role IN ('user', 'assistant')
-               AND kind IN ('chat', 'wake', 'door_note')
+               AND kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
              ORDER BY seq ASC`,
           )
           .all(syncedSeq) as Array<{ seq: number; content: string }>);
@@ -1957,7 +1975,7 @@ export class EventStore {
     const whereParts: string[] = [
       "e.status = 'active'",
       "e.role IN ('user', 'assistant')",
-      "e.kind IN ('chat', 'wake', 'door_note')",
+      "e.kind IN ('chat', 'wake', 'door_note', 'cinema_relay')",
     ];
     const baseParams: Array<string | number> = [];
     if (roleFilter) {
@@ -2062,7 +2080,7 @@ export class EventStore {
          WHERE seq = ?
            AND status IN ('active', 'retracted')
            AND role IN ('user', 'assistant')
-           AND kind IN ('chat', 'wake', 'door_note')
+           AND kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
          LIMIT 1`,
       )
       .get(targetSeq);
@@ -2075,7 +2093,7 @@ export class EventStore {
         `SELECT * FROM events
          WHERE status IN ('active', 'retracted')
            AND role IN ('user', 'assistant')
-           AND kind IN ('chat', 'wake', 'door_note')
+           AND kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
            AND seq <= ?
          ORDER BY seq DESC
          LIMIT ?`,
@@ -2088,7 +2106,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant')
-                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND kind IN ('chat', 'wake', 'door_note', 'cinema_relay')
                  AND seq > ?
                ORDER BY seq ASC
                LIMIT ?`,

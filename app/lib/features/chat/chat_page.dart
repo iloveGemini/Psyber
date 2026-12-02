@@ -991,7 +991,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                   prevModel != item.model;
 
                                               Widget entry;
-                                              if (item.isShareOpened) {
+                                              if (item.isShareOpened || item.isCinemaRelay) {
                                                 entry = const SizedBox.shrink();
                                               } else if (item.isWakeTrigger) {
                                                 entry = WakeTriggerRow(

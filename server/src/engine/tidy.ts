@@ -20,6 +20,7 @@ import type {
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
+import { formatCinemaRelayContent } from "./digest.ts";
 import { runMemoryGistPass } from "./gist_pass.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
@@ -453,6 +454,20 @@ export function formatTidyTranscriptLine(
   }
   if (e.kind === "wake_trigger") {
     return `${prefixStamp}[系统唤醒] ${safeContent}`;
+  }
+  if (e.kind === "cinema_relay") {
+    let parsedMeta: Record<string, unknown> | null = null;
+    if (e.metadata) {
+      try {
+        const raw = JSON.parse(e.metadata) as unknown;
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          parsedMeta = raw as Record<string, unknown>;
+        }
+      } catch {
+        // 忽略损坏 JSON
+      }
+    }
+    return `${prefixStamp}${formatCinemaRelayContent(safeContent, parsedMeta)}`;
   }
   if (e.status === "retracted") {
     if (e.role === "user") {
@@ -1268,7 +1283,7 @@ function queryNextPendingBatch(
              FROM events
              WHERE status IN ('active', 'retracted')
                AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                AND id > ?
                AND seq <= ?
              ORDER BY seq ASC`,
@@ -1280,7 +1295,7 @@ function queryNextPendingBatch(
              FROM events
              WHERE status IN ('active', 'retracted')
                AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                AND id > ?
              ORDER BY seq ASC`,
           )
@@ -1321,7 +1336,7 @@ function queryAllPendingEvents(
              FROM events
              WHERE status IN ('active', 'retracted')
                AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                AND id > ?
                AND seq <= ?
              ORDER BY seq ASC`,
@@ -1333,7 +1348,7 @@ function queryAllPendingEvents(
              FROM events
              WHERE status IN ('active', 'retracted')
                AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result')
+               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
                AND id > ?
              ORDER BY seq ASC`,
           )

@@ -459,9 +459,50 @@ abstract class PsyberApiClient {
   });
 }
 
+/// 判断目标主机是否属于本机回环、局域网私网或 Tailscale 内网：
+/// 这些地址强制直连（DIRECT），绝不经由系统代理转发，避免换 Wi-Fi 或代理规则误拦导致 HTTP 502。
+bool isDirectLocalOrLanHost(String rawHost) {
+  final host = rawHost.trim().toLowerCase().replaceAll('[', '').replaceAll(']', '');
+  if (host.isEmpty) return false;
+  if (host == 'localhost' || host == '::1' || host.endsWith('.local')) {
+    return true;
+  }
+  final ipv4 = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(host);
+  if (ipv4 != null) {
+    final a = int.tryParse(ipv4.group(1)!) ?? -1;
+    final b = int.tryParse(ipv4.group(2)!) ?? -1;
+    final c = int.tryParse(ipv4.group(3)!) ?? -1;
+    final d = int.tryParse(ipv4.group(4)!) ?? -1;
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
+      return false;
+    }
+    if (a == 127) return true; // 127.0.0.0/8 loopback
+    if (a == 10) return true; // 10.0.0.0/8 RFC1918
+    if (a == 192 && b == 168) return true; // 192.168.0.0/16 RFC1918
+    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a == 169 && b == 254) return true; // 169.254.0.0/16 link-local
+    if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / CGNAT
+  }
+  if (RegExp(r'^(fe80:|f[cd][0-9a-f]{2}:)').hasMatch(host)) {
+    return true;
+  }
+  return false;
+}
+
+HttpClient _defaultPsyberHttpClientFactory() {
+  final client = HttpClient();
+  client.findProxy = (Uri uri) {
+    if (isDirectLocalOrLanHost(uri.host)) {
+      return 'DIRECT';
+    }
+    return HttpClient.findProxyFromEnvironment(uri);
+  };
+  return client;
+}
+
 class HttpPsyberApiClient implements PsyberApiClient {
   HttpPsyberApiClient({HttpClient Function()? clientFactory})
-      : _clientFactory = clientFactory ?? HttpClient.new;
+      : _clientFactory = clientFactory ?? _defaultPsyberHttpClientFactory;
 
   final HttpClient Function() _clientFactory;
 

@@ -160,8 +160,13 @@ class FakePsyberApiClient implements PsyberApiClient {
     _streamController = null;
   }
 
+  Future<HealthInfo> Function(String baseUrl)? checkHealthHandler;
+
   @override
   Future<HealthInfo> checkHealth(String baseUrl) async {
+    if (checkHealthHandler != null) {
+      return checkHealthHandler!(baseUrl);
+    }
     return const HealthInfo(
       ok: true,
       version: '0.1.0',
@@ -5582,6 +5587,205 @@ void main() {
     expect(api.decidedCinemaProposals.last['action'], 'reject');
     expect(find.text('当前没有待确认的角色变更。'), findsOneWidget);
   });
+
+  testWidgets('换 Wi-Fi 局域网 IP 失效（502）时：直连绕代理判别 + 桌面端自动回落 127.0.0.1 + 局域网发现自动追回同 instanceId', (tester) async {
+    // 1. 本机与局域网私网强制直连判别
+    expect(isDirectLocalOrLanHost('127.0.0.1'), isTrue);
+    expect(isDirectLocalOrLanHost('localhost'), isTrue);
+    expect(isDirectLocalOrLanHost('::1'), isTrue);
+    expect(isDirectLocalOrLanHost('192.168.31.88'), isTrue);
+    expect(isDirectLocalOrLanHost('10.0.0.12'), isTrue);
+    expect(isDirectLocalOrLanHost('172.16.4.9'), isTrue);
+    expect(isDirectLocalOrLanHost('100.88.1.2'), isTrue);
+    expect(isDirectLocalOrLanHost('my-mac.local'), isTrue);
+        expect(isDirectLocalOrLanHost('fe80::1'), isTrue);
+    expect(isDirectLocalOrLanHost('fc00::1'), isTrue);
+    expect(isDirectLocalOrLanHost('fd12:3456::1'), isTrue);
+    expect(isDirectLocalOrLanHost('fc.example.com'), isFalse);
+    expect(isDirectLocalOrLanHost('fd-home.mydomain.com'), isFalse);
+
+    final fullStale = ConnectionProfile(
+      baseUrl: 'http://192.168.1.10:3721',
+      token: 'demo-token',
+      deviceId: 'dev-m',
+      instanceId: 'inst-m',
+      deviceName: 'Mac',
+      backupUrls: List<String>.generate(8, (i) => 'http://192.168.1.${20 + i}:3721'),
+    );
+    final mergedFresh = fullStale.withMergedBackupUrls(const <String>[
+      'http://100.88.12.34:3721',
+      'http://192.168.2.99:3721',
+    ]);
+    expect(mergedFresh.backupUrls.length, 8);
+    expect(mergedFresh.backupUrls[0], 'http://100.88.12.34:3721');
+    expect(mergedFresh.backupUrls[1], 'http://192.168.2.99:3721');
+    expect(isDirectLocalOrLanHost('api.openai.com'), isFalse);
+    expect(isDirectLocalOrLanHost('8.8.8.8'), isFalse);
+
+    // 2. macOS 桌面端：旧 Wi-Fi 局域网 IP 返回 502 时，自动探测 127.0.0.1:3721 校验同 instanceId 并无缝自愈
+    final apiDesktop = FakePsyberApiClient()
+      ..checkHealthHandler = (String url) async {
+        if (url.contains('192.168.1.23')) {
+          throw const ApiException(statusCode: 502, code: 'HTTP_502', message: '请求失败（HTTP 502）');
+        }
+        if (url == 'http://127.0.0.1:3721') {
+          return const HealthInfo(
+            ok: true,
+            version: '0.1.0',
+            instanceId: 'inst-test-001',
+            serverTimeMs: 1795046400000,
+          );
+        }
+        throw const ApiException(statusCode: 503, code: 'UNREACHABLE', message: 'unreachable');
+      };
+    final storageDesktop = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://192.168.1.23:3721',
+        token: 'tok-wifi-mac',
+        deviceId: 'dev-mac-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final desktopCtrl = AppController(
+      api: apiDesktop,
+      storage: storageDesktop,
+      lanDiscovery: const _FakeLanDiscoveryService(<DiscoveredServer>[]),
+      localPairHintLoader: () async => null,
+    );
+    addTearDown(() async {
+      await apiDesktop.closeStream();
+      desktopCtrl.dispose();
+    });
+    await desktopCtrl.initialize();
+    await desktopCtrl.connectAndSync();
+
+    expect(desktopCtrl.connectionNotifier.value, ConnectionPhase.connected);
+    expect(desktopCtrl.profileNotifier.value?.baseUrl, 'http://127.0.0.1:3721');
+    expect((await storageDesktop.load())?.baseUrl, 'http://127.0.0.1:3721');
+
+    // 3. 仅局域网可达（无 127.0.0.1）：通过 UDP 自动发现追回同 instanceId 的新局域网 IP，且绝不切到异实例
+    final apiLan = FakePsyberApiClient()
+      ..checkHealthHandler = (String url) async {
+        if (url == 'http://192.168.31.88:3721') {
+          return const HealthInfo(
+            ok: true,
+            version: '0.1.0',
+            instanceId: 'inst-test-001',
+            serverTimeMs: 1795046400000,
+          );
+        }
+        throw const ApiException(statusCode: 502, code: 'HTTP_502', message: '请求失败（HTTP 502）');
+      };
+    final storageLan = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://192.168.1.23:3721',
+        token: 'tok-wifi-lan',
+        deviceId: 'dev-lan-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'iPhone',
+      ),
+    );
+    final lanCtrl = AppController(
+      api: apiLan,
+      storage: storageLan,
+      lanDiscovery: const _FakeLanDiscoveryService(<DiscoveredServer>[
+        DiscoveredServer(
+          instanceId: 'inst-other-999',
+          urls: <String>['http://192.168.31.99:3721'],
+          hostname: 'OtherMac',
+          version: '0.1.0',
+        ),
+        DiscoveredServer(
+          instanceId: 'inst-test-001',
+          urls: <String>['http://192.168.31.88:3721'],
+          hostname: 'MyMac',
+          version: '0.1.0',
+        ),
+      ]),
+      localPairHintLoader: () async => null,
+    );
+    addTearDown(() async {
+      await apiLan.closeStream();
+      lanCtrl.dispose();
+    });
+    await lanCtrl.initialize();
+    await lanCtrl.connectAndSync();
+
+    expect(lanCtrl.connectionNotifier.value, ConnectionPhase.connected);
+    expect(lanCtrl.profileNotifier.value?.baseUrl, 'http://192.168.31.88:3721');
+    expect((await storageLan.load())?.baseUrl, 'http://192.168.31.88:3721');
+
+    // 4. 在家 Wi-Fi ↔ 出门 Tailscale 双向无感切换（零重配对）：
+    //    在家连上时经 /genesis 自动学到 Tailscale 地址，出门自动切 Tailscale，回家自动切回局域网
+    var atHome = true;
+    final apiDual = FakePsyberApiClient()
+      ..genesis = const GenesisStatus(
+        initialized: true,
+        named: true,
+        hasChatProvider: true,
+        timezone: 'Asia/Shanghai',
+        sleepStart: '23:30',
+        sleepEnd: '07:30',
+        serverUrls: <String>[
+          'http://192.168.1.23:3721',
+          'http://100.88.12.34:3721',
+        ],
+      )
+      ..checkHealthHandler = (String url) async {
+        final ok = atHome
+            ? url == 'http://192.168.1.23:3721'
+            : url == 'http://100.88.12.34:3721';
+        if (ok) {
+          return const HealthInfo(
+            ok: true,
+            version: '0.1.0',
+            instanceId: 'inst-test-001',
+            serverTimeMs: 1795046400000,
+          );
+        }
+        throw const ApiException(statusCode: 503, code: 'UNREACHABLE', message: 'unreachable');
+      };
+    final storageDual = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://192.168.1.23:3721',
+        token: 'tok-dual-1',
+        deviceId: 'dev-iphone-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'iPhone',
+      ),
+    );
+    final dualCtrl = AppController(
+      api: apiDual,
+      storage: storageDual,
+      lanDiscovery: const _FakeLanDiscoveryService(<DiscoveredServer>[]),
+      localPairHintLoader: () async => null,
+    );
+    addTearDown(() async {
+      await apiDual.closeStream();
+      dualCtrl.dispose();
+    });
+
+    // 在家首次连接：自动记住 Tailscale 备选地址
+    await dualCtrl.initialize();
+    await dualCtrl.connectAndSync();
+    expect(dualCtrl.profileNotifier.value?.baseUrl, 'http://192.168.1.23:3721');
+    expect(dualCtrl.profileNotifier.value?.backupUrls, contains('http://100.88.12.34:3721'));
+
+    // 出门切 5G + Tailscale：自动竞速切到 100.88.12.34，并保留家里局域网地址为备选
+    atHome = false;
+    await dualCtrl.connectAndSync();
+    expect(dualCtrl.connectionNotifier.value, ConnectionPhase.connected);
+    expect(dualCtrl.profileNotifier.value?.baseUrl, 'http://100.88.12.34:3721');
+    expect(dualCtrl.profileNotifier.value?.backupUrls, contains('http://192.168.1.23:3721'));
+
+    // 回家关 Tailscale 连 Wi-Fi：自动切回 192.168.1.23，并继续保留 Tailscale 为备选
+    atHome = true;
+    await dualCtrl.connectAndSync();
+    expect(dualCtrl.connectionNotifier.value, ConnectionPhase.connected);
+    expect(dualCtrl.profileNotifier.value?.baseUrl, 'http://192.168.1.23:3721');
+    expect(dualCtrl.profileNotifier.value?.backupUrls, contains('http://100.88.12.34:3721'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('TurnJournalCard 温和随机台词、流式单行思绪预览与苹果原生原地翻译切换', (tester) async {
     // 1. 稳定哈希：同文本台词一致，不同文本产生温和变化

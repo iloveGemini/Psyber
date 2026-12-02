@@ -22,12 +22,22 @@ export interface DiscoveryAnnouncePacket {
   urls: string[];
 }
 
+function isTailscaleCgnatIpv4(addr: string): boolean {
+  const parts = addr.split(".");
+  if (parts.length !== 4) return false;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
 /**
- * 枚举本机非回环局域网 IPv4 地址并拼装候选服务 URL，供扫码二维码与局域网发现复用。
+ * 枚举本机非回环局域网与 Tailscale IPv4 地址并拼装候选服务 URL，供扫码二维码、局域网发现与客户端多地址自愈复用。
+ * 优先排序常规局域网 IP，其次 Tailscale 内网（100.64.0.0/10），确保在家优先直连、出门自动切 Tailscale。
  */
 export function getLanUrls(port: number, protocol: "http" | "https" = "http"): string[] {
   const nets = os.networkInterfaces();
-  const urls: string[] = [];
+  const lanUrls: string[] = [];
+  const tailscaleUrls: string[] = [];
   const seen = new Set<string>();
   for (const entries of Object.values(nets)) {
     if (!entries) continue;
@@ -35,13 +45,16 @@ export function getLanUrls(port: number, protocol: "http" | "https" = "http"): s
       if (info.family !== "IPv4" || info.internal) continue;
       if (info.address.startsWith("169.254.")) continue;
       const url = `${protocol}://${info.address}:${port}`;
-      if (!seen.has(url)) {
-        seen.add(url);
-        urls.push(url);
+      if (seen.has(url)) continue;
+      seen.add(url);
+      if (isTailscaleCgnatIpv4(info.address)) {
+        tailscaleUrls.push(url);
+      } else {
+        lanUrls.push(url);
       }
     }
   }
-  return urls;
+  return [...lanUrls, ...tailscaleUrls];
 }
 
 export interface LanDiscoveryResponderOptions {

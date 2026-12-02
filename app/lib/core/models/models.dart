@@ -38,6 +38,7 @@ class ConnectionProfile {
     required this.deviceId,
     required this.instanceId,
     required this.deviceName,
+    this.backupUrls = const <String>[],
   });
 
   final String baseUrl;
@@ -46,13 +47,102 @@ class ConnectionProfile {
   final String instanceId;
   final String deviceName;
 
-  factory ConnectionProfile.fromJson(Map<String, dynamic> json) {
+  /// 同一实例的其他候选可达地址（如家里局域网 IP + Tailscale 100.x.y.z），用于内外网切换无感自愈。
+  final List<String> backupUrls;
+
+  static String _normUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.endsWith('/')) {
+      return trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  static List<String> _mergeBackupList({
+    required String activeUrl,
+    required Iterable<String> primary,
+    Iterable<String> secondary = const <String>[],
+  }) {
+    final activeNorm = _normUrl(activeUrl);
+    final seen = <String>{if (activeNorm.isNotEmpty) activeNorm};
+    final out = <String>[];
+    void addAll(Iterable<String> list) {
+      for (final item in list) {
+        final norm = _normUrl(item);
+        if (norm.isEmpty || !seen.add(norm)) continue;
+        out.add(norm);
+        if (out.length >= 8) break;
+      }
+    }
+
+    addAll(primary);
+    if (out.length < 8) {
+      addAll(secondary);
+    }
+    return List<String>.unmodifiable(out);
+  }
+
+  /// 将新学到的候选地址（如服务端下发的局域网 + Tailscale 地址）合并进 backupUrls；无变化返回自身。
+  ConnectionProfile withMergedBackupUrls(Iterable<String> incoming) {
+    final merged = _mergeBackupList(
+      activeUrl: baseUrl,
+      primary: incoming,
+      secondary: backupUrls,
+    );
+    if (merged.length == backupUrls.length) {
+      var same = true;
+      for (var i = 0; i < merged.length; i++) {
+        if (merged[i] != backupUrls[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return this;
+    }
     return ConnectionProfile(
-      baseUrl: (json['baseUrl'] as String? ?? '').trim(),
+      baseUrl: baseUrl,
+      token: token,
+      deviceId: deviceId,
+      instanceId: instanceId,
+      deviceName: deviceName,
+      backupUrls: merged,
+    );
+  }
+
+  /// 切换到新的可达主地址，并将旧主地址保留进 backupUrls（便于回家/出门双向无感切回）。
+  ConnectionProfile switchedToBaseUrl(
+    String nextBaseUrl, {
+    Iterable<String> extraCandidates = const <String>[],
+  }) {
+    final nextNorm = _normUrl(nextBaseUrl);
+    final merged = _mergeBackupList(
+      activeUrl: nextNorm,
+      primary: <String>[baseUrl, ...backupUrls],
+      secondary: extraCandidates,
+    );
+    return ConnectionProfile(
+      baseUrl: nextNorm,
+      token: token,
+      deviceId: deviceId,
+      instanceId: instanceId,
+      deviceName: deviceName,
+      backupUrls: merged,
+    );
+  }
+
+  factory ConnectionProfile.fromJson(Map<String, dynamic> json) {
+    final baseUrl = (json['baseUrl'] as String? ?? '').trim();
+    final rawBackups = json['backupUrls'];
+    final parsedBackups = rawBackups is List<dynamic>
+        ? rawBackups.whereType<String>()
+        : const <String>[];
+    return ConnectionProfile(
+      baseUrl: baseUrl,
       token: (json['token'] as String? ?? '').trim(),
       deviceId: (json['deviceId'] as String? ?? '').trim(),
       instanceId: (json['instanceId'] as String? ?? '').trim(),
       deviceName: (json['deviceName'] as String? ?? 'Psyber Client').trim(),
+      backupUrls: _mergeBackupList(activeUrl: baseUrl, primary: parsedBackups),
     );
   }
 
@@ -62,6 +152,7 @@ class ConnectionProfile {
         'deviceId': deviceId,
         'instanceId': instanceId,
         'deviceName': deviceName,
+        if (backupUrls.isNotEmpty) 'backupUrls': backupUrls,
       };
 
   String resolveMediaUrl(String relativePath) {
@@ -136,6 +227,7 @@ class GenesisStatus {
     this.residentPronoun,
     this.userName,
     this.userPronoun,
+    this.serverUrls = const <String>[],
   });
 
   static const GenesisStatus completedDefault = GenesisStatus(
@@ -157,6 +249,7 @@ class GenesisStatus {
   final String? residentPronoun;
   final String? userName;
   final String? userPronoun;
+  final List<String> serverUrls;
 
   IdentityInfo toIdentityInfo() => IdentityInfo(
         residentName: residentName,
@@ -186,6 +279,13 @@ class GenesisStatus {
       residentPronoun: clean(json['residentPronoun']),
       userName: clean(json['userName']),
       userPronoun: clean(json['userPronoun']),
+      serverUrls: (json['serverUrls'] is List<dynamic>)
+          ? (json['serverUrls'] as List<dynamic>)
+              .whereType<String>()
+              .map((u) => u.trim())
+              .where((u) => u.isNotEmpty)
+              .toList(growable: false)
+          : const <String>[],
     );
   }
 }
@@ -985,8 +1085,9 @@ class TimelineItem {
   final int createdAt;
 
   bool get isWakeTrigger => kind == 'wake_trigger';
+  bool get isCinemaRelay => kind == 'cinema_relay';
   bool get isSilentWake => kind == 'wake' && silent;
-  bool get isUser => role == 'user' && !isWakeTrigger;
+  bool get isUser => role == 'user' && !isWakeTrigger && !isCinemaRelay;
   bool get isAssistant => role == 'assistant';
   bool get isDoorNote => kind == 'door_note';
   bool get isOpened => openedAt != null;

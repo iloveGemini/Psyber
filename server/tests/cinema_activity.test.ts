@@ -5,6 +5,7 @@ import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, saveConfig } from "../src/core/config.ts";
+import { shouldDigestCinemaSnapshot } from "../src/engine/digest.ts";
 import type { CinemaManagedProcess, CinemaProcessSpawner } from "../src/extensions/cinema.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
@@ -1104,7 +1105,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     }
   });
 
-  test("第 1 层静默防溢出接力：达水位自动 /pull?clear=1 暂存、不刷新心跳、超长触发 digest 压缩与切剧清空、用户发言合入 <cowatch_relay>", async () => {
+  test("第 1 层静默防溢出接力：达水位自动 /pull?clear=1 经 digest 摘要落库 cinema_relay、不刷新心跳、前端隐藏而历史/检索可见、切剧重置计数", async () => {
     const dataDir = await makeTempDir("psyber-cinema-relay-l1-");
     const clock = new VirtualClock(Date.parse("2026-11-29T06:00:00Z"), "Asia/Shanghai"); // 14:00
     const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 21, 22, 23, 24]);
@@ -1116,7 +1117,9 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     let pullSeq = 0;
     const pullCalls: string[] = [];
     const seenChatUserTexts: string[] = [];
+    const seenChatHistories: string[][] = [];
     const digestPrompts: string[] = [];
+    const digestImageCounts: number[] = [];
 
     const mockFetch: typeof fetch = (async (input) => {
       const url = new URL(String(input));
@@ -1153,6 +1156,10 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
             latest_playback_progress: progress,
             is_paused: false,
             grid_image_path: "/tmp/grid_relay.jpg",
+            characters: [
+              { name: "林探长", aliases: "林队", speech_relations: "刑警队长", verified: true },
+              { name: "未确认路人", visual_traits: "黑帽", verified: false },
+            ],
             weaved_timeline: [
               `[10:0${pullSeq}] 「第${pullSeq}段台词：${pad}」`,
               `[10:1${pullSeq}] [📜] 「第${pullSeq}段场景字卡」`,
@@ -1175,6 +1182,18 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       modelId: "mock-chat-relay-l1",
       contextWindow: 100_000,
       async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const priorUsers = req.messages
+          .slice(0, -1)
+          .filter((m) => m.role === "user")
+          .map((m) =>
+            typeof m.content === "string"
+              ? m.content
+              : m.content
+                  .filter((p) => p.type === "text")
+                  .map((p) => (p.type === "text" ? p.text : ""))
+                  .join("\n"),
+          );
+        seenChatHistories.push(priorUsers);
         const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
         if (lastUser && typeof lastUser.content === "string") {
           seenChatUserTexts.push(lastUser.content);
@@ -1194,9 +1213,28 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       modelId: "mock-digest-relay-l1",
       contextWindow: 100_000,
       async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
-        const txt = req.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+        let imgCount = 0;
+        const txt = req.messages
+          .map((m) => {
+            if (typeof m.content === "string") return m.content;
+            if (Array.isArray(m.content)) {
+              return m.content
+                .map((p) => {
+                  if (p.type === "image") {
+                    imgCount += 1;
+                    return "";
+                  }
+                  return p.type === "text" ? p.text : "";
+                })
+                .join("\n");
+            }
+            return "";
+          })
+          .join("\n");
         digestPrompts.push(txt);
-        yield { type: "text_delta", delta: "前情压缩提要：主角在档案室发现线索并开始追查。" };
+        digestImageCounts.push(imgCount);
+        const idx = digestPrompts.length;
+        yield { type: "text_delta", delta: `第${idx}段前情摘要：林探长在档案室发现线索并开始追查。` };
       },
     };
 
@@ -1245,29 +1283,51 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(t2.relay.action).toBe("skipped_paused");
       expect(pullCalls).toHaveLength(0);
 
-      // 4. 恢复播放且达到水位 -> 静默 /pull?clear=1 暂存，但绝不推进 lastHeartbeatAt（保护防误结束机制）
+      // 4. 恢复播放且达到水位 -> 静默 /pull?clear=1 经 digest 模型看图+台词+已核实角色生成摘要并落库 cinema_relay，绝不推进 lastHeartbeatAt
       isPaused = false;
       clock.advance(5 * 60_000);
       progress = "15:00 / 45:00";
       const t3 = await rt.tickCinemaRelay();
       expect(t3.relay.action).toBe("harvested");
+      expect(t3.relay.summarized).toBe(true);
+      expect(typeof t3.relay.eventId).toBe("string");
       expect(t3.proactiveWake).toBe("disabled");
       expect(pullCalls).toEqual(["/pull?clear=1"]);
       expect(rt.cinema.getActiveSession()!.lastHeartbeatAt).toBe(initialHeartbeat);
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+      expect(digestPrompts).toHaveLength(1);
+      expect(digestImageCounts[0]).toBe(1);
+      expect(digestPrompts[0]).toContain("林探长");
+      expect(digestPrompts[0]).not.toContain("未确认路人");
 
-      // 5. 连续多次达水位超过 relayMaxChars -> 触发 digest 槽位压缩较早段落
+      const relayEv1 = rt.events.getById(t3.relay.eventId!);
+      expect(relayEv1?.kind).toBe("cinema_relay");
+      expect(relayEv1?.role).toBe("user");
+      expect(relayEv1?.activity).toBe("cinema");
+      expect(relayEv1?.metadata?.summarized).toBe(true);
+      expect(relayEv1?.metadata?.title).toBe("接力测试剧");
+
+      // 前端聊天时间线对 cinema_relay 隐藏（仅有开启伴看的 activity_event）
+      const hiddenHistRes = await rt.app.request("/api/v1/chat/history?limit=20", {
+        headers: makeAuthHeader(token),
+      });
+      expect(hiddenHistRes.status).toBe(200);
+      const hiddenHistJson = (await hiddenHistRes.json()) as { items: Array<{ kind: string }> };
+      expect(hiddenHistJson.items.every((i) => i.kind !== "cinema_relay")).toBe(true);
+
+      // 5. 连续多次达水位 -> 每段独立经 digest 摘要落库，互不挤压
       for (const p of ["20:00 / 45:00", "25:00 / 45:00", "30:00 / 45:00"]) {
         subtitlesBuffered = 75;
         progress = p;
         clock.advance(60_000);
         const tick = await rt.tickCinemaRelay();
         expect(tick.relay.action).toBe("harvested");
+        expect(tick.relay.summarized).toBe(true);
       }
-      expect(digestPrompts.length).toBeGreaterThanOrEqual(1);
-      expect(rt.cinema.getRelayStats().totalChars).toBeLessThanOrEqual(900);
+      expect(digestPrompts).toHaveLength(4);
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
 
-      // 6. 用户终于发言 -> <cowatch_relay> 拼在 <video_cowatch_context> 前面注入，随后清空前情缓冲
+      // 6. 用户终于发言 -> 前情摘要按时间顺序出现在 Segment 2 历史消息中，不再重复拼入 Dynamic Tail 的 <cowatch_relay>
       const sendRes = await rt.app.request("/api/v1/chat/messages", {
         method: "POST",
         headers: { ...makeAuthHeader(token), "content-type": "application/json" },
@@ -1275,19 +1335,33 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       });
       expect(sendRes.status).toBe(202);
       await rt.engine.waitForTurnIdle();
+      await rt.engine.waitForPendingDigests();
 
       expect(seenChatUserTexts).toHaveLength(1);
       const injected = seenChatUserTexts[0]!;
-      expect(injected).toContain("<cowatch_relay ");
-      expect(injected).toContain("前情压缩提要：主角在档案室发现线索并开始追查。");
+      expect(injected).not.toContain("<cowatch_relay");
       expect(injected).toContain("<video_cowatch_context>");
-      expect(injected.indexOf("<cowatch_relay ")).toBeLessThan(
-        injected.indexOf("<video_cowatch_context>"),
+      expect(seenChatHistories[0]).toHaveLength(4);
+      expect(seenChatHistories[0]?.[0]).toContain(
+        "[伴看前情 · 《接力测试剧》 15:00 · 剧情摘要：第1段前情摘要：林探长在档案室发现线索并开始追查。]",
+      );
+      expect(seenChatHistories[0]?.[3]).toContain(
+        "[伴看前情 · 《接力测试剧》 30:00 · 剧情摘要：第4段前情摘要：林探长在档案室发现线索并开始追查。]",
       );
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
       expect(rt.cinema.getRelayStats().totalChars).toBe(0);
 
-      // 7. 再次暂存一段后切剧 -> 自动清空旧剧缓冲，不串剧
+      // 前端历史仍隐藏 cinema_relay（不含任何 cinema_relay），但 chat_history FTS 可检索到
+      const histAfterRes = await rt.app.request("/api/v1/chat/history?limit=20", {
+        headers: makeAuthHeader(token),
+      });
+      const histAfterJson = (await histAfterRes.json()) as { items: Array<{ kind: string }> };
+      expect(histAfterJson.items.filter((i) => i.kind === "chat")).toHaveLength(2);
+      expect(histAfterJson.items.every((i) => i.kind !== "cinema_relay")).toBe(true);
+      const ftsHits = rt.events.searchChatHistory({ query: "档案室发现线索", limit: 10 });
+      expect(ftsHits.hits.some((h) => h.event.kind === "cinema_relay")).toBe(true);
+
+      // 7. 再次收拢一段后切剧 -> 自动重置未消费前情计数，新落库事件带新剧名
       subtitlesBuffered = 80;
       progress = "35:00 / 45:00";
       const tBeforeSwitch = await rt.tickCinemaRelay();
@@ -1300,9 +1374,11 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const tAfterSwitch = await rt.tickCinemaRelay();
       expect(tAfterSwitch.relay.action).toBe("harvested");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
+      const newDramaEv = rt.events.getById(tAfterSwitch.relay.eventId!);
+      expect(newDramaEv?.metadata?.title).toBe("另一部新剧");
       const ctx = await rt.cinema.getActiveTurnContext({ mode: "wake", consume: false });
       expect(ctx?.promptBlock).toContain("另一部新剧");
-      expect(ctx?.promptBlock).not.toContain("第5段台词");
+      expect(ctx?.promptBlock).not.toContain("<cowatch_relay");
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -1320,6 +1396,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     let pullIdx = 0;
     let nextWakeReply = "[SILENT]";
     const wakePrompts: string[] = [];
+    const wakeHistories: string[][] = [];
     const wakeImageCounts: number[] = [];
 
     const mockFetch: typeof fetch = (async (input) => {
@@ -1383,6 +1460,18 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
                 : m.content.some((p) => p.type === "text" && p.text.includes("刚收拢了一段新剧情"))),
           );
         if (isWake) {
+          const priorUsers = req.messages
+            .slice(0, -1)
+            .filter((m) => m.role === "user")
+            .map((m) =>
+              typeof m.content === "string"
+                ? m.content
+                : m.content
+                    .filter((p) => p.type === "text")
+                    .map((p) => (p.type === "text" ? p.text : ""))
+                    .join("\n"),
+            );
+          wakeHistories.push(priorUsers);
           const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
           if (lastUser && Array.isArray(lastUser.content)) {
             wakePrompts.push(
@@ -1491,8 +1580,9 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(silentTick.relay.action).toBe("harvested");
       expect(silentTick.proactiveWake).toBe("silent");
       expect(wakePrompts).toHaveLength(1);
-      expect(wakePrompts[0]).toContain("<cowatch_relay ");
-      expect(wakePrompts[0]).toContain("反转台词#1");
+      expect(wakePrompts[0]).not.toContain("<cowatch_relay ");
+      expect(wakeHistories[0]?.join("\n")).toContain("[伴看前情 · 《搭话测试剧》");
+      expect(wakeHistories[0]?.join("\n")).toContain("反转台词#1");
       expect(wakeImageCounts[0]).toBe(1); // 临时带当前四宫格图
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(3);
 
@@ -1505,7 +1595,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(cooldownTick.blockReason).toBe("cooldown");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
 
-      // 6. 过冷却期后模型真正开口 -> 按水位线清空已消费前情，并计入连续未回上限
+      // 6. 过冷却期后模型真正开口 -> 按水位线清空未消费计数，但已落库的 cinema_relay 仍留在历史中防失忆
       clock.advance(6 * 60_000);
       nextWakeReply = "这段反转也太突然了吧，主角居然早有准备。";
       subtitlesBuffered = 80;
@@ -1514,6 +1604,10 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(repliedTick.relay.action).toBe("harvested");
       expect(repliedTick.proactiveWake).toBe("replied");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
+      const persistedRelays = rt.events
+        .listRecentMessages(20)
+        .filter((e) => e.kind === "cinema_relay");
+      expect(persistedRelays.length).toBeGreaterThanOrEqual(5);
 
       // 7. 用户尚未回复时，再过冷却期也受 unanswered_cap 保护不刷屏
       clock.advance(10 * 60_000);
@@ -1751,7 +1845,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(pullCallCount).toBe(pullsBeforeRetry);
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(1);
 
-      // 4. 存在 <cowatch_relay> 且当次 /pull 字幕为空、四宫格未变 -> reusedGrid 必须为 false，rawPromptBlock 包含 <cowatch_relay
+      // 4. 存在已落库的前情接力段且当次 /pull 字幕为空、四宫格未变 -> 前情已独立落库 cinema_relay，本轮画面仍标记 reusedGrid=true（避免重复摘要旧图）且不再拼入 rawPromptBlock
       pullSubtitles = [];
       const send2 = await rt.app.request("/api/v1/chat/messages", {
         method: "POST",
@@ -1765,9 +1859,19 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         string,
         unknown
       >;
-      expect(snap2.reusedGrid).toBeUndefined();
+      expect(snap2.reusedGrid).toBe(true);
+      // 仅有 relaySegmentsCount、无新图无新字幕时不应触发单轮 cinemaDigest（避免离线无图误报 failed 或重复摘要旧图）
+      expect(shouldDigestCinemaSnapshot({ relaySegmentsCount: 1 })).toBe(false);
+      expect(
+        shouldDigestCinemaSnapshot({
+          gridMediaHash: String(snap2.gridMediaHash ?? ""),
+          reusedGrid: true,
+          relaySegmentsCount: 1,
+        }),
+      ).toBe(false);
       expect(snap2.relaySegmentsCount).toBe(1);
-      expect(String(snap2.rawPromptBlock ?? "")).toContain("<cowatch_relay ");
+      expect(String(snap2.rawPromptBlock ?? "")).not.toContain("<cowatch_relay ");
+      expect(rt.events.getById(harvestBeforeReroll.relay.eventId!)?.kind).toBe("cinema_relay");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(0);
 
       // 5. /health 无 is_paused 而 /pull 返回 is_paused=true -> 二次兜底拦截主动搭话（video_paused）

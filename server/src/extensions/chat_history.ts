@@ -1,5 +1,6 @@
 import { addCalendarDays, localDateStartMs, localDateTime, type Clock } from "../core/clock.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { formatCinemaRelayContent } from "../engine/digest.ts";
 import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -89,6 +90,11 @@ function formatEventLine(
   tag?: string,
 ): string {
   const time = localDateTime(ev.createdAt, timeZone);
+  if (ev.kind === "cinema_relay") {
+    const badge = tag ? ` · ${tag}` : "";
+    const relayText = formatCinemaRelayContent(ev.content, ev.metadata) || "（空伴看前情）";
+    return `[#${ev.seq} · ${time} · 伴看前情${badge}] ${relayText}`;
+  }
   const who = ev.role === "user" ? "对方" : "我";
   const kindSuffix =
     ev.kind === "door_note"

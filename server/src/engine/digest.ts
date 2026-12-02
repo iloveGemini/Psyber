@@ -220,11 +220,9 @@ export interface GenerateCinemaDigestOptions {
 export function shouldDigestCinemaSnapshot(snapshot: CinemaDigestSnapshotInput): boolean {
   const subs = typeof snapshot.subtitlesCount === "number" ? snapshot.subtitlesCount : 0;
   const scenes = typeof snapshot.sceneTextsCount === "number" ? snapshot.sceneTextsCount : 0;
-  const relay = typeof snapshot.relaySegmentsCount === "number" ? snapshot.relaySegmentsCount : 0;
   const hasTimeline =
     subs > 0 ||
     scenes > 0 ||
-    relay > 0 ||
     (Array.isArray(snapshot.weavedTimeline) && snapshot.weavedTimeline.length > 0);
   const hasFreshGrid = Boolean(snapshot.gridMediaHash && !snapshot.reusedGrid);
   if (snapshot.reusedGrid && !hasTimeline) return false;
@@ -414,3 +412,144 @@ export async function digestCinemaTurnEvent(
   if (doneEv) opts.onStateChanged?.(doneEv);
   return digest;
 }
+
+export interface GenerateCinemaRelayDigestOptions {
+  digestModel: ChatModelClient;
+  title?: string;
+  episodeTitle?: string;
+  progress?: string;
+  timelineText: string;
+  verifiedCharacters?: string[];
+  inlineImage?: ChatImageContent;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * 后台防溢出收拢（cinema_relay）的客观剧情摘要器：
+ * - 复用与当轮伴看剧情摘要相同的提示词、长度上限与已核实角色白名单约束；
+ * - 支持附带当刻 2×2 四宫格画面（可选）与台词/字卡时间轴，失败或超时静默返回 null。
+ */
+export async function generateCinemaRelayDigest(
+  opts: GenerateCinemaRelayDigestOptions,
+): Promise<string | null> {
+  const rawTimeline = opts.timelineText.trim();
+  if (!rawTimeline && !opts.inlineImage) return null;
+
+  const timelineText =
+    rawTimeline.length <= 4200
+      ? rawTimeline
+      : `${rawTimeline.slice(0, 900)}\n…（中段较早台词略）…\n${rawTimeline.slice(rawTimeline.length - 3200)}`;
+
+  const metaParts: string[] = [];
+  const title = (opts.title ?? "").trim();
+  const episode = (opts.episodeTitle ?? "").trim();
+  const progress = (opts.progress ?? "").trim();
+  if (title) metaParts.push(`剧目：《${title}》`);
+  if (episode && episode !== title) metaParts.push(`分集：${episode}`);
+  if (progress) metaParts.push(`当前进度：${progress}`);
+
+  const textParts: string[] = [];
+  if (metaParts.length > 0) textParts.push(metaParts.join(" · "));
+  if (Array.isArray(opts.verifiedCharacters) && opts.verifiedCharacters.length > 0) {
+    textParts.push(`已核实角色名单：\n${opts.verifiedCharacters.slice(0, 20).join("\n")}`);
+  } else {
+    textParts.push("已核实角色名单：（暂无，请仅按画面外貌或字幕称呼人物）");
+  }
+  if (timelineText) {
+    textParts.push(`后台防溢出收拢的伴看台词与时间轴：\n${timelineText}`);
+  }
+  textParts.push("请客观概括这一段演到的剧情与画面要点（2–4 句，≤ 220 字）。");
+
+  const userContent = opts.inlineImage
+    ? [{ type: "text" as const, text: textParts.join("\n\n") }, opts.inlineImage]
+    : textParts.join("\n\n");
+
+  const { signal, cleanup } = withTimeoutSignal(
+    opts.signal,
+    opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+  );
+  try {
+    let text = "";
+    for await (const chunk of opts.digestModel.stream({
+      systemPrompt: CINEMA_DIGEST_SYSTEM_PROMPT,
+      messages: [
+        {
+          role: "user",
+          content: userContent,
+          timestamp: Date.now(),
+        },
+      ],
+      tools: [],
+      maxTokens: 384,
+      thinkingLevel: "off",
+      signal,
+    })) {
+      if (signal.aborted) return null;
+      if (chunk.type === "error") return null;
+      if (chunk.type === "text_delta") {
+        text += chunk.delta;
+      }
+    }
+    const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
+    if (!cleaned) return null;
+    return cleaned.length > MAX_CINEMA_DIGEST_CHARS
+      ? `${cleaned.slice(0, MAX_CINEMA_DIGEST_CHARS - 1)}…`
+      : cleaned;
+  } catch {
+    return null;
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * 统一渲染落库的 `cinema_relay` 事件（供 DirectEngine 历史回放、tidy 话单与 chat_history 共用）：
+ * - 已走 digest 摘要时输出紧凑单行 `[伴看前情 · 《剧名》 15:00 · 剧情摘要：...]`；
+ * - 未配置 digest 或摘要失败降级存原台词时输出 `[伴看前情 · 《剧名》 15:00]\n...`。
+ */
+export function formatCinemaRelayContent(
+  content: string,
+  metadata?: Record<string, unknown> | null,
+): string {
+  const safeContent = redactSecrets(content).text.trim();
+  const meta = metadata && typeof metadata === "object" ? metadata : null;
+  const dramaName =
+    meta && typeof meta.dramaName === "string" && meta.dramaName.trim()
+      ? meta.dramaName.trim()
+      : meta && typeof meta.title === "string" && meta.title.trim()
+        ? meta.title.trim()
+        : "";
+  const episodeTitle =
+    meta && typeof meta.episodeTitle === "string" && meta.episodeTitle.trim()
+      ? meta.episodeTitle.trim()
+      : "";
+  const rawProgress =
+    meta && typeof meta.progress === "string" && meta.progress.trim()
+      ? meta.progress.split("/")[0]?.trim() ?? ""
+      : "";
+  const digest =
+    meta && typeof meta.cinemaDigest === "string" && meta.cinemaDigest.trim()
+      ? redactSecrets(meta.cinemaDigest.trim()).text
+      : meta?.summarized === true
+        ? safeContent
+        : "";
+
+  const labelBits: string[] = [];
+  if (dramaName) {
+    labelBits.push(`《${dramaName}》`);
+  } else if (episodeTitle) {
+    labelBits.push(episodeTitle);
+  }
+  if (rawProgress) {
+    labelBits.push(rawProgress);
+  }
+  const head = labelBits.length > 0 ? `伴看前情 · ${labelBits.join(" ")}` : "伴看前情";
+
+  if (digest) {
+    return `[${head} · 剧情摘要：${digest}]`;
+  }
+  if (!safeContent) return "";
+  return `[${head}]\n${safeContent}`;
+}
+
