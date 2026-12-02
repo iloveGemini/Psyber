@@ -10,6 +10,7 @@ export type Ring1SseEventName =
   | "resident_status.updated"
   | "memory_mcp.updated"
   | "activity.updated"
+  | "cinema.proposals.updated"
   | "music.updated"
   | "share.opened"
   | "turn.start"

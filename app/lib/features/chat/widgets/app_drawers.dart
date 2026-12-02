@@ -9,6 +9,7 @@ import '../../../core/media/image_picker.dart';
 import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../shared/theme.dart';
+import '../../activities/cinema_character_proposals.dart';
 import '../../music/music_drawer_sheet.dart';
 import '../../settings/drawer_modal.dart';
 import '../../settings/settings_panel.dart';
@@ -553,6 +554,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
   void initState() {
     super.initState();
     unawaited(widget.controller.refreshCinemaBridgeStatus());
+    unawaited(widget.controller.refreshCinemaCharacters());
   }
 
   Future<void> _handleStart() async {
@@ -599,6 +601,21 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
       }
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _handleDeleteCharacter(CinemaCharacterItem character) async {
+    if (_busy) return;
+    setState(() => _error = null);
+    try {
+      await widget.controller.deleteCinemaCharacter(
+        character.name,
+        drama: character.drama,
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '移除角色「${character.name}」失败：$e');
+      }
     }
   }
 
@@ -935,6 +952,104 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                               ),
                             ),
                         ],
+                      ),
+                      ValueListenableBuilder<List<CinemaCharacterProposal>>(
+                        valueListenable: widget.controller.cinemaProposalsNotifier,
+                        builder: (context, proposals, _) {
+                          if (proposals.isEmpty) return const SizedBox.shrink();
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const SizedBox(height: 12),
+                              Divider(height: 1, color: colors.hairline),
+                              const SizedBox(height: 10),
+                              Text(
+                                '待确认角色（${proposals.length}）',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: colors.inkDeep,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              for (int i = 0; i < proposals.length; i++) ...[
+                                if (i > 0) const SizedBox(height: 8),
+                                CinemaProposalCard(
+                                  proposal: proposals[i],
+                                  controller: widget.controller,
+                                  compact: true,
+                                ),
+                              ],
+                            ],
+                          );
+                        },
+                      ),
+                      ValueListenableBuilder<List<CinemaCharacterItem>>(
+                        valueListenable: widget.controller.cinemaCharactersNotifier,
+                        builder: (context, chars, _) {
+                          if (chars.isEmpty) return const SizedBox.shrink();
+                          final profile = widget.controller.profileNotifier.value;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const SizedBox(height: 12),
+                              Divider(height: 1, color: colors.hairline),
+                              const SizedBox(height: 10),
+                              Text(
+                                '当前剧集角色（${chars.length}）',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: colors.inkDeep,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: [
+                                  for (final c in chars)
+                                    InputChip(
+                                      key: Key('cinema_char_chip_${c.name}'),
+                                      visualDensity: VisualDensity.compact,
+                                      avatar: (c.hasAvatar &&
+                                              c.avatarUrl != null &&
+                                              c.avatarUrl!.isNotEmpty &&
+                                              profile != null)
+                                          ? ClipOval(
+                                              child: Image.network(
+                                                profile.resolveMediaUrl(c.avatarUrl!),
+                                                headers: {
+                                                  'Authorization': 'Bearer ${profile.token}',
+                                                },
+                                                width: 22,
+                                                height: 22,
+                                                fit: BoxFit.cover,
+                                                errorBuilder: (_, __, ___) => Icon(
+                                                  PhosphorIconsLight.user,
+                                                  size: 13,
+                                                  color: colors.inkFaint,
+                                                ),
+                                              ),
+                                            )
+                                          : null,
+                                      label: Text(
+                                        c.aliases.isNotEmpty
+                                            ? '${c.name}（${c.aliases.split(RegExp(r'[、,，/]')).first}）'
+                                            : c.name,
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      deleteIcon: const Icon(PhosphorIconsLight.x, size: 13),
+                                      deleteButtonTooltipMessage: '移除角色',
+                                      onDeleted: _busy
+                                          ? null
+                                          : () => unawaited(_handleDeleteCharacter(c)),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),

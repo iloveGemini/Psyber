@@ -1,11 +1,17 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-01（落地 Spec 06 周期脉冲唤醒门控与自主 `schedule.triggers` 自留提示升级，及 macOS `inCall` 误报修复与三通道记忆整理对齐）。
+> 最后更新：2026-12-02（升级思考过程 UI 为温和随机台词 + 流式单行思绪预览，并接入 Apple 原生离线翻译原地切换原文/译文）。
 
-## 1. 当前阶段：Spec 06 周期脉冲唤醒门控与自主触发器自留提示、Spec 08 Slice 1–3 & 5（全端可插拔音乐/白噪音迷你唱片胶囊）、三通道记忆整理对齐、Vertex AI 与服务商添加 UI、个签/门态/头像分层、轻重分层具身表达与官方白名单 OAuth 已落地
+## 1. 当前阶段：思考过程温和随机台词与 Apple 原生原地翻译、观影伴看当轮剧情摘要与角色变更预抠图待确认闭环、Spec 06 周期脉冲唤醒门控、Spec 08 Slice 1–3 & 5 与官方白名单 OAuth 已落地
 
 ### 已完成
+- **思考过程温和随机台词、流式单行思绪预览与 Apple 原生本地翻译（`app/`，2026-12-02）**：
+  - **温和台词与流式预览**：`features/chat/widgets/turn_journal_card.dart` 新增流式/完成两组温和中性台词（按思考开头稳定哈希，流式期间锁定防跳变、完成后同一条刷新不闪烁），流式阶段在台词旁附带单行自动右滚的实时思绪预览，同时保留现有移动端底部抽屉 / 桌面端弹窗详情层。
+  - **Apple 原生原地翻译（零第三方插件）**：新增 `core/translation/translation_bridge.dart`（含内存 LRU 缓存与人话错误映射）；macOS 15+（`MainFlutterWindow.swift`）与 iOS 18+ 真机（`AppDelegate.swift`）注册 `psyber/translation` 通道，通过不可交互 1×1 SwiftUI 宿主挂载 `.translationTask` 调用 `TranslationSession` 按行批量离线翻译（保留 Markdown 段落换行）；纯思考弹层顶栏与多步时间线各步展开区均支持一键原地切换「翻译 / 原文」；更新并补充 `test/psyber_app_test.dart` 回归用例（沙盒环境无 Homebrew Flutter 写锁权限，需在用户终端执行 `flutter analyze && flutter test` 实跑确认）。
+- **观影伴看当轮剧情摘要（`cinemaDigest`）与角色变更预抠图待确认闭环（`docs/` + `server/` + `app/` + `screen-share`，2026-12-02）**：
+  - **当轮剧情摘要**：`store/events.ts`、`engine/digest.ts` 与 `engine/direct.ts` 复用 `attachmentDigest` 并行机制，仅当本轮拉取到新四宫格或新台词/前情接力（跳过 `reusedGrid` 纯闲聊轮）时，由多模态 `digest` 槽位结合画面、台词、用户发言与**已核实角色表**并行生成 2–4 句客观片段摘要落盘 `metadata.cinemaDigest` 并推 `message.updated`；下轮回放历史拼入 `[伴看 <进度> · 剧情摘要：...]` 替代大图原台词并锁入 `historyUserContentCache` 保 Prompt Cache，同步供 `tidy.ts` 与 `chat_history.ts` 回溯。
+  - **角色表防污染闭环**：`~/workspace/screen-share`（`cowatch`）`character_book.py`/`engine.py`/`http_server.py` 新增 `verified`/`avatar_source` 与 `/api/characters`、`/api/characters/preview_crop`、`/api/preview_avatar`、`/api/characters/commit_crop`、`/api/characters/discard_preview`；Psyber `extensions/cinema.ts` 对已有角色纯改文字备注直接放行，对新建角色/抠剧照/改名改走预抠图待确认提案队列（`proposalMutex` 防并发误删与幂等改名重试、切剧/停机清理预览图、桥接异常直报、已有角色抠图失败降级直写、头像 URL 带 `v=` 防缓存）并广播 `cinema.proposals.updated` SSE（不阻塞聊天）；`api/app.ts` 新增 `/api/v1/activities/cinema/{characters,avatar,proposals/:id/preview,proposals/:id/decide}` 并扩展 `POST /chat/messages/:id/digest?kind=cinema` 支持手动重算剧情摘要；Flutter 新增 `cinema_character_proposals.dart`，支持顶栏「N 个角色待确认」徽章、伴看抽屉角色管理、提案卡剧名标注与「确认 / 编辑 / 认错了」，以及观影胶囊旁对齐图片摘要的三态小图标（转圈/对勾直看/失败重生成）与快照弹窗实时刷新摘要；同步 `docs/API.md`、`docs/spec/03-boundaries-expression-activities.md`、`docs/spec/04-api-and-flutter.md`、`tests/cinema_activity.test.ts`（11/11）与 `psyber_app_test.dart`。
 - **Spec 06 · 周期脉冲唤醒门控（Slice 1 & 2）与自主 `schedule.triggers` 自留提示升级（`docs/` + `prompts/` + `server/` + `app/`，2026-12-01）**：
   - **提示词与自设触发器引导**：新增 `prompts/wake-gate.md`（v2，`worth_reaching_out` 双边 `noul` 判据，明确新处境变化/未读纸条优先于旧对话常规收尾）；升级 `prompts/main.md`（v20）、`prompts/wake.md`（v5）与 Tier 3 `extensions/schedule.ts`（动态列出当前已开启感知源对应的可监听事件，并引导 Psyber 在 `triggers[].note` 写清为何唤醒及醒后打算，或写「醒来看看再说」）；`index.ts` 将触发器/闹钟的 `note` 以「当时留给自己的提示」交还 Psyber。
   - **两层脉冲门控、调试接口与设置页 UI**：`core/config.ts` 新增 `pulse` 配置（`mode` 默认 `"off"`，可选 `"shadow"`/`"active"`、`intervalMin`/`minCooldownMin`/`threshold`/`timeoutMs`/`logEnabled`）；新增纯 `mood/ -> core/` 模块 `server/src/mood/pulse.ts`（第 1 层 0-Token 硬门禁含关门未读纸条白名单 + 客观 5 维 `<pulse_snapshot>` 脱敏渲染 + 第 2 层 `DecisionClient` 门控与超时/未配平滑退回 + `logs/pulse.jsonl` 2MB 轮转）；`index.ts` 接入 `shadow`/`active` 完整生命周期与 `todayWakes`/主动未回追踪；`admin_routes.ts` 接入 `/settings` 校验与只读 `GET /api/v1/pulse`；Flutter `models.dart` 与 `settings_panel.dart` 在「作息与通知」新增三态模式切换与快捷参数（巡检间隔/最小冷却/放行门槛）并放宽只读触发器 `note` 至 2 行显示；同步 `docs/API.md`、`docs/spec/06-pulse-and-wake-gate.md` 并新增 `tests/pulse_wake_gate.test.ts`（6 组 / 85 断言）与 `psyber_app_test.dart` 回归用例。
@@ -79,13 +85,11 @@
   - Flutter 伴看交互：`models.dart` / `api_client.dart` / `app_controller.dart` 新增 `CinemaBridgeInfo` / `CinemaWindowItem` 与启停/选窗口/切模式接口；`app_drawers.dart`（`ActivityCardBody`）补齐采集探测状态、一键「开始一起看」、选窗口弹窗与影视/综艺切换；`activity_banner_slot.dart` 兼容 `progress` 文本、暂停态与采集掉线提示。
 - **外部 MCP 图片块透传（`docs/spec/` + `server/`，2026-11-28）**：
   - `extensions/mcp.ts` 升级 `formatMcpCallResult` 支持标准 `image` 内容块与 `resource` 嵌入图片 blob（支持 JPEG/PNG/WebP/GIF、`image/jpg` 与 `data:` URI 归一、单次上限 4 张与 3.5 MB 单图拦截、音频/非图二进制占位防 base64 泄漏进文本），经 `tools/registry.ts` 透传为当轮临时 `ToolResult.images` 送入模型，跨轮自动回收不落盘 SQLite；同步更新 `docs/spec/03-boundaries-expression-activities.md` §5.2 与 `tests/mcp_bridge.test.ts`（新增单测 + 端到端集成用例）。
-- **P1 高敏私密隔离区与记忆补齐（`docs/` + `prompts/` + `server/`，2026-11-27）**：
-  - 契约与提示词：更新 [docs/MEMORY.md](docs/MEMORY.md)（升级为七大目录）、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md) §5 与 [docs/spec/02-memory-execution.md](docs/spec/02-memory-execution.md) §1.1；升级 `prompts/main.md`（v10）、`prompts/tidy.md`（v13）与 `prompts/reflect.md`（v4），补齐 `sensitive/` 留白约定、`core/dates.md`、`core/glossary.md`、`threads/lists/` 免“双次成林”与 `workspace/` 边界。
-  - `memory/sensitive/` 物理隔离与高门槛召回：`frontmatter.ts` 与 `memory/tools.ts` 大小写归一化识别 `sensitive`/`private` 分区并支持 `excludeSpaces` 防 macOS APFS 大小写与多级 `./` 绕过；`core/config.ts` 与 `api/admin_routes.ts` 新增 `recall.sensitive` 配置（`allowExternalEmbedding=false`、`rerankThreshold=0.55`、`ftsMinScore=0.45`）；`memory/recall.ts` 默认不外发 `sensitive/` 到外部 Embedding、未配 Embedding 全卡直扫亦先经本地 FTS5 过滤绝不把未命中高敏卡标题外发给云端决策模型，统一小语料库（`<10` 卡）混合/纯向量 FTS 豁免，高门槛精排并标注 `[敏感记录·按需轻声对待]`、严禁 1 跳双链带出；`memory/radar.ts` 与 `memory/recall_eval.ts` 默认排除 `sensitive/`；`api/memory_mcp.ts` 与 `core/git.ts`（`excludePaths`）在全部对外 MCP 工具中硬屏蔽 `sensitive/`，并在 `memory_replay` 搬家步骤放行 `core/{dates,glossary}.md`。
-  - 周期日子与专属暗语：新增 `server/src/memory/dates.ts`（宽容解析 `MM-DD`/`YYYY-MM-DD` 与 `celebrate`/`gentle`/`milestone`/`deadline`，支持跨年 7 天窗口、闰日折算与周年计算）；`engine/direct.ts` 与 `api/memory_mcp.ts` 将 `core/glossary.md` 纳入常驻前缀/上下文，并每日动态抽取 `core/dates.md` 7 天内命中条目注入 `<upcoming_dates>`；新增 `server/tests/memory_p1_zones.test.ts`（4 组全离线集成用例，97 断言）。
+- **P1 高敏私密隔离区与记忆补齐（`docs/` + `prompts/` + `server/`，2026-11-27）**：升级七大记忆目录与 `sensitive/` 物理隔离（高门槛召回、禁外发外部 Embedding、MCP 硬屏蔽）；落地 `memory/dates.ts`（7 天窗口注入 `<upcoming_dates>`）、`core/glossary.md` 常驻前缀与 `tests/memory_p1_zones.test.ts`（97 断言）。
 - **前期阶段基座（2026-11-21–27，详情见 `git log`）**：完成 P0 源头隐私过滤（`redact.ts`/`audit:secrets`）、对外可开关记忆 MCP 两阶段（`POST/DELETE /mcp` + 单工具 `memory_replay`）、`digest` 并行附件摘要 + `view_media`、异步语音条与 Apple 原生实时 STT 录播、快脑体检雷达、1 跳双链召回与全量安全配对体系。
 
 ### 下一步
+- 伴看演员表导入（下一轮讨论）：讨论如何轻巧筛选主演并批量导入角色初始头像（避免整张演职员长图把导演/全部配角一并塞入顶部参考栏）。
 - 梗概新规则真实试跑：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 bedtime（强制软水位触发月梗概滚动）对比效果；Agent 沙箱内调用 `memory_task` 槽位报 `403 Region not supported`，需在部署者终端执行。
 - 感知与脉冲后续：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 完成剩余 **Slice 4**（客户端本地脱敏日程忙闲 `EventKit`）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
 - 双人活动中心规划（待审阅拍板）：已起草 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.1，共享书影音游架子 + 双向进度防剧透 + 书房/本地放映厅/唱片角/轻游戏桌分期路线），确认 4 项待定项后启动 Phase 1。
@@ -93,5 +97,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-01）**：`bun run typecheck` 零错误；脉冲门控、感知触发器、作息闹钟、运行时、引擎与设置 7 份核心套件 **41/41 pass**（638 断言），含新增 `tests/pulse_wake_gate.test.ts`（8/8 pass，117 断言）与多日只读对照脚本 `scripts/dryrun_pulse.ts`（`bun run pulse:dryrun`）。
-- **`app/`（2026-12-01）**：`flutter analyze` 零告警，`flutter test` **46 pass / 0 fail**（含新增 Spec 06 设置页开关回归用例）。
+- **`server/`（2026-12-02）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts` **11/11 pass**（324 断言）、`tests/direct_engine.test.ts` **11/11 pass**（162 断言）；全量 `bun test` 沙盒内 218/219 pass（仅 `music_extension.test.ts` 的 `~/...` 写目录用例受沙盒权限限制）。
+- **`app/`（2026-12-02）**：`flutter analyze` 零告警，`flutter test` **48 pass / 0 fail**（含伴看角色提案、快照摘要 SSE 实时更新与思考翻译回归用例）。

@@ -14,11 +14,15 @@ class ActivityBannerSlot extends StatelessWidget {
     required this.session,
     required this.profile,
     required this.onEndActivity,
+    this.pendingProposalsCount = 0,
+    this.onOpenProposals,
   });
 
   final ActivitySessionView session;
   final ConnectionProfile? profile;
   final Future<void> Function() onEndActivity;
+  final int pendingProposalsCount;
+  final VoidCallback? onOpenProposals;
 
   String _formatPosition(num? sec) {
     if (sec == null) return '';
@@ -119,6 +123,23 @@ class ActivityBannerSlot extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (pendingProposalsCount > 0 && onOpenProposals != null) ...[
+                  FilledButton.tonalIcon(
+                    key: const Key('cinema_banner_proposals_button'),
+                    onPressed: onOpenProposals,
+                    icon: const Icon(PhosphorIconsLight.userFocus, size: 13.5),
+                    label: Text(
+                      '$pendingProposalsCount 个角色待确认',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 TextButton(
                   key: const Key('end_activity_button'),
                   onPressed: () => unawaited(onEndActivity()),

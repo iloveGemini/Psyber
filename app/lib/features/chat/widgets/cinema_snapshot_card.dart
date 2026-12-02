@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -14,11 +15,19 @@ class CinemaSnapshotCard extends StatelessWidget {
     required this.messageId,
     required this.snapshot,
     this.profile,
+    this.cinemaDigest,
+    this.cinemaDigestStatus,
+    this.timelineListenable,
+    this.onRetryDigest,
   });
 
   final String messageId;
   final CinemaTurnSnapshot snapshot;
   final ConnectionProfile? profile;
+  final String? cinemaDigest;
+  final String? cinemaDigestStatus;
+  final ValueListenable<List<TimelineItem>>? timelineListenable;
+  final VoidCallback? onRetryDigest;
 
   String _compactProgress() {
     final raw = snapshot.progress?.trim() ?? '';
@@ -49,6 +58,180 @@ class CinemaSnapshotCard extends StatelessWidget {
     return parts.join(' · ');
   }
 
+  Widget _buildDetailContent({ScrollController? scrollController}) {
+    final listenable = timelineListenable;
+    if (listenable == null) {
+      return _CinemaSnapshotDetailContent(
+        snapshot: snapshot,
+        profile: profile,
+        cinemaDigest: cinemaDigest,
+        cinemaDigestStatus: cinemaDigestStatus,
+        onRetryDigest: onRetryDigest,
+        scrollController: scrollController,
+      );
+    }
+    return ValueListenableBuilder<List<TimelineItem>>(
+      valueListenable: listenable,
+      builder: (_, items, __) {
+        TimelineItem? liveItem;
+        for (final it in items) {
+          if (it.id == messageId) {
+            liveItem = it;
+            break;
+          }
+        }
+        return _CinemaSnapshotDetailContent(
+          snapshot: liveItem?.cinemaSnapshot ?? snapshot,
+          profile: profile,
+          cinemaDigest: liveItem?.cinemaDigest ?? cinemaDigest,
+          cinemaDigestStatus: liveItem?.cinemaDigestStatus ?? cinemaDigestStatus,
+          onRetryDigest: onRetryDigest,
+          scrollController: scrollController,
+        );
+      },
+    );
+  }
+
+  Widget? _buildDigestStatusIndicator(BuildContext context) {
+    final status = cinemaDigestStatus;
+    if (status == null) return null;
+    final colors = context.colors;
+    final mutedColor = colors.inkFaint;
+
+    if (status == 'pending') {
+      return Tooltip(
+        message: '正在记下本轮剧情摘要…',
+        child: SizedBox(
+          key: Key('cinema_digest_status_pending_$messageId'),
+          width: 18,
+          height: 18,
+          child: Center(
+            child: SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.5,
+                color: mutedColor,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (status == 'done') {
+      final digestText = (cinemaDigest ?? '').trim();
+      return Tooltip(
+        message: digestText.isNotEmpty
+            ? '已记剧情摘要：$digestText\n（轻点查看）'
+            : '已生成本轮剧情摘要',
+        child: InkWell(
+          key: Key('cinema_digest_status_done_$messageId'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: digestText.isEmpty
+              ? null
+              : () => unawaited(
+                    showDialog<void>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        backgroundColor: colors.letterSurface,
+                        title: Text(
+                          '本轮剧情摘要',
+                          style: PsyberTheme.editorialSerif.copyWith(
+                            fontSize: 16,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                        content: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 380),
+                          child: SelectableText(
+                            digestText,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              height: 1.6,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                        ),
+                        actions: [
+                          if (onRetryDigest != null)
+                            TextButton(
+                              key: Key('cinema_digest_dialog_retry_$messageId'),
+                              onPressed: () {
+                                Navigator.of(ctx).pop();
+                                onRetryDigest!();
+                              },
+                              child: Text(
+                                '重新生成',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: colors.inkQuiet,
+                                ),
+                              ),
+                            ),
+                          TextButton(
+                            onPressed: () => Navigator.of(ctx).pop(),
+                            child: const Text('关闭', style: TextStyle(fontSize: 12.5)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: Icon(
+              PhosphorIconsLight.check,
+              size: 13,
+              color: mutedColor,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (status == 'failed') {
+      return Tooltip(
+        message: onRetryDigest != null ? '剧情摘要生成失败，轻点重新生成' : '剧情摘要生成失败',
+        child: InkWell(
+          key: Key('cinema_digest_status_failed_$messageId'),
+          borderRadius: BorderRadius.circular(10),
+          onTap: onRetryDigest,
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: Icon(
+              PhosphorIconsLight.warningCircle,
+              size: 13.5,
+              color: mutedColor,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return null;
+  }
+
+  Widget _wrapWithDigestIndicator(BuildContext context, Widget capsule) {
+    final badge = _buildDigestStatusIndicator(context);
+    if (badge == null) {
+      return Align(alignment: Alignment.centerRight, child: capsule);
+    }
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          badge,
+          const SizedBox(width: 5),
+          Flexible(child: capsule),
+        ],
+      ),
+    );
+  }
+
   void _openDetail(BuildContext context) {
     final colors = context.colors;
     final isWide = MediaQuery.sizeOf(context).width >= 720;
@@ -65,10 +248,7 @@ class CinemaSnapshotCard extends StatelessWidget {
             insetPadding: const EdgeInsets.symmetric(horizontal: 28, vertical: 28),
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560, maxHeight: 680),
-              child: _CinemaSnapshotDetailContent(
-                snapshot: snapshot,
-                profile: profile,
-              ),
+              child: _buildDetailContent(),
             ),
           ),
         ),
@@ -90,11 +270,8 @@ class CinemaSnapshotCard extends StatelessWidget {
           initialChildSize: 0.72,
           minChildSize: 0.45,
           maxChildSize: 0.92,
-          builder: (_, scrollController) => _CinemaSnapshotDetailContent(
-            snapshot: snapshot,
-            profile: profile,
-            scrollController: scrollController,
-          ),
+          builder: (_, scrollController) =>
+              _buildDetailContent(scrollController: scrollController),
         ),
       ),
     );
@@ -110,9 +287,9 @@ class CinemaSnapshotCard extends StatelessWidget {
       final reuseLabel = shortProg.isNotEmpty
           ? '沿用 $shortProg 画面'
           : '沿用上一帧画面';
-      return Align(
-        alignment: Alignment.centerRight,
-        child: Material(
+      return _wrapWithDigestIndicator(
+        context,
+        Material(
           color: Colors.transparent,
           child: InkWell(
             key: Key('cinema_snapshot_reused_$messageId'),
@@ -161,9 +338,9 @@ class CinemaSnapshotCard extends StatelessWidget {
         : snapshot.title;
     final subtitleText = _buildSummarySubtitle();
 
-    return Align(
-      alignment: Alignment.centerRight,
-      child: ConstrainedBox(
+    return _wrapWithDigestIndicator(
+      context,
+      ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 320),
         child: Material(
           color: Colors.transparent,
@@ -280,11 +457,17 @@ class _CinemaSnapshotDetailContent extends StatefulWidget {
   const _CinemaSnapshotDetailContent({
     required this.snapshot,
     this.profile,
+    this.cinemaDigest,
+    this.cinemaDigestStatus,
+    this.onRetryDigest,
     this.scrollController,
   });
 
   final CinemaTurnSnapshot snapshot;
   final ConnectionProfile? profile;
+  final String? cinemaDigest;
+  final String? cinemaDigestStatus;
+  final VoidCallback? onRetryDigest;
   final ScrollController? scrollController;
 
   @override
@@ -471,6 +654,90 @@ class _CinemaSnapshotDetailContentState
                     ),
                 ],
               ),
+              if (widget.cinemaDigest != null && widget.cinemaDigest!.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('cinema_snapshot_detail_digest'),
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: colors.celadonWash,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: colors.accentBorder),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '本轮剧情摘要（供回顾上下文）',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: colors.accent,
+                              ),
+                            ),
+                          ),
+                          if (widget.onRetryDigest != null)
+                            TextButton(
+                              onPressed: widget.onRetryDigest,
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: Text(
+                                '重新生成',
+                                style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        widget.cinemaDigest!,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.45,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ] else if (widget.cinemaDigestStatus == 'pending') ...[
+                const SizedBox(height: 8),
+                Text(
+                  '正在后台整理本轮剧情摘要…',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                ),
+              ] else if (widget.cinemaDigestStatus == 'failed') ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Text(
+                      '本轮剧情摘要生成失败',
+                      style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                    ),
+                    if (widget.onRetryDigest != null) ...[
+                      const SizedBox(width: 8),
+                      TextButton(
+                        onPressed: widget.onRetryDigest,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          '重新生成',
+                          style: TextStyle(fontSize: 11.5, color: colors.accent),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
               if (snap.bridgeNote != null && snap.bridgeNote!.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Container(

@@ -730,6 +730,42 @@ export class EventStore {
     return tx();
   }
 
+  /** 更新用户事件的当轮伴看剧情摘要状态与正文（pending / done / failed） */
+  setCinemaDigestState(
+    eventId: string,
+    state: { status: "pending" | "done" | "failed"; digest?: string | null },
+  ): StoredEvent | null {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT * FROM events WHERE id = ? AND status != 'deleted'")
+        .get(eventId) as EventRow | null;
+      if (!row) return null;
+      let meta: Record<string, unknown> = {};
+      if (row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed as Record<string, unknown>;
+          }
+        } catch {
+          meta = {};
+        }
+      }
+      meta.cinemaDigestStatus = state.status;
+      if (typeof state.digest === "string" && state.digest.trim().length > 0) {
+        meta.cinemaDigest = redactSecrets(state.digest.trim()).text;
+      } else if (state.digest === null) {
+        delete meta.cinemaDigest;
+      }
+      this.db
+        .query("UPDATE events SET metadata = ? WHERE id = ?")
+        .run(JSON.stringify(meta), eventId);
+      const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow;
+      return mapRow(updated);
+    });
+    return tx();
+  }
+
   /** 冷启动续接原会话或删改回退时恢复最近一次带有效 usage 的助手回复总 Token 占用 */
   getLatestSessionUsageTokens(sessionId: string): number {
     const rows = this.db

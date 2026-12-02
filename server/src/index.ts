@@ -405,6 +405,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       onCinemaSessionChangedHook(session);
       sse.emit("activity.updated", { session });
     },
+    onProposalsUpdated: (proposals) => {
+      sse.emit("cinema.proposals.updated", { proposals });
+    },
   });
   cinema.registerTools(registry);
 
@@ -1127,6 +1130,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onCinemaSnapshotUpdated: (ev) => {
       sse.emit("message.updated", {
         action: "cinema_snapshot",
+        messageId: ev.id,
+        message: toTimelineItem(ev, events),
+      });
+    },
+    onCinemaDigestUpdated: (ev) => {
+      sse.emit("message.updated", {
+        action: "cinema_digest",
         messageId: ev.id,
         message: toTimelineItem(ev, events),
       });

@@ -15,6 +15,7 @@ import '../../../expression/expression_renderer.dart';
 import '../../../shared/paper_grain.dart';
 import '../../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
+import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
 import '../music/music_drawer_sheet.dart';
 import '../music/music_mini_capsule.dart';
 import '../settings/settings_panel.dart';
@@ -664,10 +665,24 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   valueListenable: widget.controller.activeActivityNotifier,
                   builder: (context, activity, _) {
                     if (activity == null) return const SizedBox.shrink();
-                    return ActivityBannerSlot(
-                      session: activity,
-                      profile: widget.controller.profileNotifier.value,
-                      onEndActivity: widget.controller.endActiveCinema,
+                    return ValueListenableBuilder<List<CinemaCharacterProposal>>(
+                      valueListenable: widget.controller.cinemaProposalsNotifier,
+                      builder: (context, proposals, _) {
+                        return ActivityBannerSlot(
+                          session: activity,
+                          profile: widget.controller.profileNotifier.value,
+                          onEndActivity: widget.controller.endActiveCinema,
+                          pendingProposalsCount: proposals.length,
+                          onOpenProposals: proposals.isEmpty
+                              ? null
+                              : () => unawaited(
+                                    showCinemaProposalsDialog(
+                                      context,
+                                      widget.controller,
+                                    ),
+                                  ),
+                        );
+                      },
                     );
                   },
                 ),

@@ -161,8 +161,12 @@ abstract class PsyberApiClient {
   /// Ring 1.5：双向社交撤回（用户撤回自己的消息，Psyber 仅见占位不知原文）。
   Future<TimelineItem> retractMessage(ConnectionProfile profile, String messageId);
 
-  /// Ring 1.5：重新触发图片/短视频附件摘要生成。
-  Future<void> retryAttachmentDigest(ConnectionProfile profile, String messageId);
+  /// Ring 1.5：重新触发图片/短视频附件摘要或伴看剧情摘要生成（kind 可选 'attachment' | 'cinema'）。
+  Future<void> retryAttachmentDigest(
+    ConnectionProfile profile,
+    String messageId, {
+    String? kind,
+  });
 
   /// Ring 1.5：首次点开 Psyber 分享卡上报拆阅回执。
   Future<int?> openShare(ConnectionProfile profile, String shareId);
@@ -244,6 +248,31 @@ abstract class PsyberApiClient {
   Future<void> endCinemaActivity(
     ConnectionProfile profile, {
     String? sessionId,
+  });
+
+  /// Ring 1.5：拉取当前剧集已确认角色表与待确认角色提案。
+  Future<CinemaCharactersSnapshot> listCinemaCharacters(
+    ConnectionProfile profile, {
+    String? drama,
+  });
+
+  /// Ring 1.5：手动删除当前剧集指定角色。
+  Future<void> deleteCinemaCharacter(
+    ConnectionProfile profile,
+    String name, {
+    String? drama,
+  });
+
+  /// Ring 1.5：审批伴看角色变更提案（approve / edit_and_approve / reject）。
+  Future<List<CinemaCharacterProposal>> decideCinemaProposal(
+    ConnectionProfile profile,
+    String proposalId, {
+    required String action,
+    String? name,
+    String? aliases,
+    String? visualTraits,
+    String? currentOutfit,
+    String? speechRelations,
   });
 
   /// Ring 1.5：读取上锁抽屉清单。
@@ -932,16 +961,22 @@ class HttpPsyberApiClient implements PsyberApiClient {
   @override
   Future<void> retryAttachmentDigest(
     ConnectionProfile profile,
-    String messageId,
-  ) async {
+    String messageId, {
+    String? kind,
+  }) async {
+    final query = (kind != null && kind.trim().isNotEmpty)
+        ? '?kind=${Uri.encodeQueryComponent(kind.trim())}'
+        : '';
     final uri = Uri.parse(
-      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/chat/messages/$messageId/digest',
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/chat/messages/$messageId/digest$query',
     );
     await _requestJson(
       method: 'POST',
       uri: uri,
       bearerToken: profile.token,
-      body: const <String, dynamic>{},
+      body: (kind != null && kind.trim().isNotEmpty)
+          ? <String, dynamic>{'kind': kind.trim()}
+          : const <String, dynamic>{},
     );
   }
 
@@ -1295,6 +1330,91 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'reason': 'user_ended',
       },
     );
+  }
+
+  @override
+  Future<CinemaCharactersSnapshot> listCinemaCharacters(
+    ConnectionProfile profile, {
+    String? drama,
+  }) async {
+    final query = (drama != null && drama.trim().isNotEmpty)
+        ? '?drama=${Uri.encodeQueryComponent(drama.trim())}'
+        : '';
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/characters$query',
+    );
+    try {
+      final json = await _requestJson(
+        method: 'GET',
+        uri: uri,
+        bearerToken: profile.token,
+      );
+      return CinemaCharactersSnapshot.fromJson(json);
+    } on ApiException catch (e) {
+      if (e.isEndpointUnavailable) {
+        return const CinemaCharactersSnapshot(
+          drama: '',
+          characters: <CinemaCharacterItem>[],
+          proposals: <CinemaCharacterProposal>[],
+        );
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> deleteCinemaCharacter(
+    ConnectionProfile profile,
+    String name, {
+    String? drama,
+  }) async {
+    final query = (drama != null && drama.trim().isNotEmpty)
+        ? '?drama=${Uri.encodeQueryComponent(drama.trim())}'
+        : '';
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/characters/${Uri.encodeComponent(name)}$query',
+    );
+    await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+  }
+
+  @override
+  Future<List<CinemaCharacterProposal>> decideCinemaProposal(
+    ConnectionProfile profile,
+    String proposalId, {
+    required String action,
+    String? name,
+    String? aliases,
+    String? visualTraits,
+    String? currentOutfit,
+    String? speechRelations,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/proposals/${Uri.encodeComponent(proposalId)}/decide',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'action': action,
+        if (name != null) 'name': name,
+        if (aliases != null) 'aliases': aliases,
+        if (visualTraits != null) 'visual_traits': visualTraits,
+        if (currentOutfit != null) 'current_outfit': currentOutfit,
+        if (speechRelations != null) 'speech_relations': speechRelations,
+      },
+    );
+    final raw = json['proposals'];
+    if (raw is! List<dynamic>) return const <CinemaCharacterProposal>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(CinemaCharacterProposal.fromJson)
+        .where((p) => p.id.isNotEmpty)
+        .toList(growable: false);
   }
 
   @override

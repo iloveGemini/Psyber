@@ -8,6 +8,7 @@ import type { EmbeddingClient } from "../core/embedding.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { ulid } from "../core/ulid.ts";
+import { shouldDigestCinemaSnapshot, type CinemaDigestSnapshotInput } from "../engine/digest.ts";
 import { formatCoarseWakePhrase, type DirectEngine, type TurnCheckpoint } from "../engine/direct.ts";
 import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
@@ -139,6 +140,19 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     meta.cinemaSnapshot && typeof meta.cinemaSnapshot === "object" && !Array.isArray(meta.cinemaSnapshot)
       ? meta.cinemaSnapshot
       : undefined;
+  const cinemaDigest =
+    typeof meta.cinemaDigest === "string" && meta.cinemaDigest.trim().length > 0
+      ? meta.cinemaDigest.trim()
+      : undefined;
+  const rawCinemaDigestStatus = meta.cinemaDigestStatus;
+  const cinemaDigestStatus =
+    rawCinemaDigestStatus === "pending" ||
+    rawCinemaDigestStatus === "done" ||
+    rawCinemaDigestStatus === "failed"
+      ? rawCinemaDigestStatus
+      : cinemaDigest
+        ? "done"
+        : undefined;
   const urgent = meta.urgent === true ? true : undefined;
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
   const blocks = parseMessageBlocks(meta.blocks);
@@ -176,6 +190,8 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(attachmentDigest !== undefined ? { attachmentDigest } : {}),
     ...(attachmentDigestStatus !== undefined ? { attachmentDigestStatus } : {}),
     ...(cinemaSnapshot !== undefined ? { cinemaSnapshot } : {}),
+    ...(cinemaDigest !== undefined ? { cinemaDigest } : {}),
+    ...(cinemaDigestStatus !== undefined ? { cinemaDigestStatus } : {}),
     ...(urgent ? { urgent: true } : {}),
     ...(shares !== undefined ? { shares } : {}),
     ...(blocks !== undefined ? { blocks } : {}),
@@ -979,17 +995,26 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
-  app.post("/api/v1/chat/messages/:id/digest", (c) => {
+  app.post("/api/v1/chat/messages/:id/digest", async (c) => {
     const id = c.req.param("id");
     if (!VALID_ULID_OR_ID_RE.test(id)) {
       return c.json({ error: { code: "INVALID_ID", message: "非法消息 ID" } }, 400);
     }
-    if (!deps.engine || !deps.engine.canRunAttachmentDigest()) {
-      return c.json(
-        { error: { code: "DIGEST_NOT_CONFIGURED", message: "尚未配置附件摘要模型槽位" } },
-        409,
-      );
+    const queryKind = (c.req.query("kind") ?? "").trim().toLowerCase();
+    let bodyKind = "";
+    try {
+      const parsed = (await c.req.json()) as { kind?: unknown };
+      if (parsed && typeof parsed.kind === "string") {
+        bodyKind = parsed.kind.trim().toLowerCase();
+      }
+    } catch {
+      // 允许空请求体或无 JSON 体
     }
+    const requestedKind = queryKind || bodyKind;
+    if (requestedKind && requestedKind !== "attachment" && requestedKind !== "cinema") {
+      return c.json({ error: { code: "INVALID_KIND", message: "kind 须为 attachment 或 cinema" } }, 400);
+    }
+
     const target = deps.events.getById(id);
     if (!target || target.status === "deleted" || target.role !== "user") {
       return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的用户消息" } }, 404);
@@ -1010,7 +1035,70 @@ export function createApp(deps: AppDeps): Hono {
             frameHashes: (rawVc as { frameHashes: string[] }).frameHashes,
           }
         : undefined;
-    if (attachments.length === 0 && !videoClip) {
+    const rawCinemaSnap = meta.cinemaSnapshot;
+    const cinemaSnapshot =
+      rawCinemaSnap && typeof rawCinemaSnap === "object" && !Array.isArray(rawCinemaSnap)
+        ? (rawCinemaSnap as CinemaDigestSnapshotInput)
+        : undefined;
+
+    const hasMedia = attachments.length > 0 || Boolean(videoClip);
+    const runCinema =
+      requestedKind === "cinema" || (!requestedKind && !hasMedia && Boolean(cinemaSnapshot));
+
+    if (runCinema) {
+      if (!deps.engine || !deps.engine.canRunCinemaDigest()) {
+        return c.json(
+          { error: { code: "DIGEST_NOT_CONFIGURED", message: "尚未配置摘要模型槽位" } },
+          409,
+        );
+      }
+      if (!cinemaSnapshot || !shouldDigestCinemaSnapshot(cinemaSnapshot)) {
+        return c.json(
+          { error: { code: "NO_CINEMA_DIGEST_SOURCE", message: "该消息不含可摘要的新观影画面或台词" } },
+          400,
+        );
+      }
+      let enrichedSnapshot: CinemaDigestSnapshotInput = { ...cinemaSnapshot };
+      if (deps.cinema && (!enrichedSnapshot.verifiedCharacters || enrichedSnapshot.verifiedCharacters.length === 0)) {
+        try {
+          const listed = await deps.cinema.listCharacters(enrichedSnapshot.title, c.req.raw.signal);
+          if (listed.bridgeOk && listed.characters.length > 0) {
+            const verified = listed.characters
+              .filter((ch) => ch.verified)
+              .slice(0, 20)
+              .map((ch) => {
+                const al = ch.aliases ? `（又称：${ch.aliases}）` : "";
+                const rel = ch.speechRelations
+                  ? ` - ${ch.speechRelations.slice(0, 60)}`
+                  : ch.visualTraits
+                    ? ` - ${ch.visualTraits.slice(0, 60)}`
+                    : "";
+                return `- ${ch.name}${al}${rel}`;
+              });
+            if (verified.length > 0) {
+              enrichedSnapshot = { ...enrichedSnapshot, verifiedCharacters: verified };
+            }
+          }
+        } catch {
+          // 采集桥不可达时退回仅按快照原内容摘要
+        }
+      }
+      void deps.engine.scheduleCinemaDigest({
+        eventId: target.id,
+        snapshot: enrichedSnapshot,
+        userText: target.content,
+        force: true,
+      });
+      return c.json({ ok: true, messageId: target.id, kind: "cinema", status: "pending" }, 202);
+    }
+
+    if (!deps.engine || !deps.engine.canRunAttachmentDigest()) {
+      return c.json(
+        { error: { code: "DIGEST_NOT_CONFIGURED", message: "尚未配置附件摘要模型槽位" } },
+        409,
+      );
+    }
+    if (!hasMedia) {
       return c.json(
         { error: { code: "NO_MEDIA_ATTACHMENTS", message: "该消息不含图片或短视频附件" } },
         400,
@@ -1023,7 +1111,7 @@ export function createApp(deps: AppDeps): Hono {
       userText: target.content,
       force: true,
     });
-    return c.json({ ok: true, messageId: target.id, status: "pending" }, 202);
+    return c.json({ ok: true, messageId: target.id, kind: "attachment", status: "pending" }, 202);
   });
 
   app.post("/api/v1/chat/messages/:id/retract", (c) => {
@@ -1558,6 +1646,7 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({
         activeSession,
         spaces: [],
+        cinemaProposals: cinema.listProposals(),
         ...(bridge ? { cinema: bridge } : {}),
       });
     });
@@ -1756,6 +1845,112 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: { code: "BRIDGE_ERROR", message: res.error || "切换模式失败" } }, 502);
       }
       return c.json({ ok: true, ...(res.data ?? {}) });
+    });
+
+    app.get("/api/v1/activities/cinema/characters", async (c) => {
+      const drama = c.req.query("drama") ?? undefined;
+      const result = await cinema.listCharacters(drama, c.req.raw.signal);
+      return c.json({
+        drama: result.drama,
+        characters: result.characters,
+        proposals: result.proposals,
+      });
+    });
+
+    app.delete("/api/v1/activities/cinema/characters/:name", async (c) => {
+      const name = (c.req.param("name") ?? "").trim();
+      const drama = c.req.query("drama") ?? undefined;
+      if (!name) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "角色名不能为空" } }, 400);
+      }
+      const res = await cinema.removeCharacter(name, drama, c.req.raw.signal);
+      if (!res.ok) {
+        return c.json({ error: { code: "BRIDGE_ERROR", message: res.error || "删除角色失败" } }, 502);
+      }
+      return c.json({ ok: true });
+    });
+
+    app.get("/api/v1/activities/cinema/avatar", async (c) => {
+      const name = (c.req.query("name") ?? "").trim();
+      const drama = c.req.query("drama") ?? undefined;
+      if (!name) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "缺少参数 name" } }, 400);
+      }
+      const img = await cinema.proxyCharacterAvatar(name, drama, c.req.raw.signal);
+      if (!img) {
+        return c.json({ error: { code: "AVATAR_UNAVAILABLE", message: "未找到该角色定妆照" } }, 404);
+      }
+      return new Response(new Uint8Array(img.bytes), {
+        status: 200,
+        headers: {
+          "content-type": img.mimeType,
+          "cache-control": "no-store",
+        },
+      });
+    });
+
+    app.get("/api/v1/activities/cinema/proposals/:id/preview", async (c) => {
+      const id = (c.req.param("id") ?? "").trim();
+      const img = await cinema.getProposalPreviewImage(id, c.req.raw.signal);
+      if (!img) {
+        return c.json({ error: { code: "PREVIEW_UNAVAILABLE", message: "未找到提案预览头像" } }, 404);
+      }
+      return new Response(new Uint8Array(img.bytes), {
+        status: 200,
+        headers: {
+          "content-type": img.mimeType,
+          "cache-control": "no-store",
+        },
+      });
+    });
+
+    app.post("/api/v1/activities/cinema/proposals/:id/decide", async (c) => {
+      const id = (c.req.param("id") ?? "").trim();
+      let body: {
+        action?: string;
+        name?: string;
+        aliases?: string;
+        visual_traits?: string;
+        current_outfit?: string;
+        speech_relations?: string;
+      };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      if (
+        body.action !== "approve" &&
+        body.action !== "edit_and_approve" &&
+        body.action !== "reject"
+      ) {
+        return c.json(
+          { error: { code: "INVALID_ACTION", message: "action 须为 approve / edit_and_approve / reject" } },
+          400,
+        );
+      }
+      const res = await cinema.decideProposal(
+        id,
+        {
+          action: body.action,
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...(typeof body.aliases === "string" ? { aliases: body.aliases } : {}),
+          ...(typeof body.visual_traits === "string" ? { visual_traits: body.visual_traits } : {}),
+          ...(typeof body.current_outfit === "string" ? { current_outfit: body.current_outfit } : {}),
+          ...(typeof body.speech_relations === "string" ? { speech_relations: body.speech_relations } : {}),
+        },
+        c.req.raw.signal,
+      );
+      if (!res.ok) {
+        const status = res.code === "NOT_FOUND" ? 404 : res.code === "INVALID_ARGUMENT" ? 400 : 502;
+        return c.json({ error: { code: res.code, message: res.error } }, status);
+      }
+      return c.json({
+        ok: true,
+        proposal: res.proposal,
+        ...(res.character ? { character: res.character } : {}),
+        proposals: res.proposals,
+      });
     });
   }
 

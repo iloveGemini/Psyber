@@ -928,6 +928,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     messageId: item.id,
                     snapshot: item.cinemaSnapshot!,
                     profile: profile,
+                    cinemaDigest: item.cinemaDigest,
+                    cinemaDigestStatus: item.cinemaDigestStatus,
+                    timelineListenable: widget.controller.timelineNotifier,
+                    onRetryDigest: () => unawaited(
+                      widget.controller.retryCinemaDigest(item.id),
+                    ),
                   ),
                 ),
             ],

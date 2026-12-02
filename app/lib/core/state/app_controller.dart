@@ -165,6 +165,10 @@ class AppController {
       ValueNotifier<ActivitySessionView?>(null);
   final ValueNotifier<CinemaBridgeInfo?> cinemaBridgeNotifier =
       ValueNotifier<CinemaBridgeInfo?>(null);
+  final ValueNotifier<List<CinemaCharacterItem>> cinemaCharactersNotifier =
+      ValueNotifier<List<CinemaCharacterItem>>(const <CinemaCharacterItem>[]);
+  final ValueNotifier<List<CinemaCharacterProposal>> cinemaProposalsNotifier =
+      ValueNotifier<List<CinemaCharacterProposal>>(const <CinemaCharacterProposal>[]);
 
   /// NG-4：召回评测浮条默认关闭，仅在用户主动开启评测模式后呈现。
   final ValueNotifier<bool> recallEvalModeNotifier = ValueNotifier<bool>(false);
@@ -614,6 +618,8 @@ class AppController {
     settingsNotifier.value = null;
     activeActivityNotifier.value = null;
     cinemaBridgeNotifier.value = null;
+    cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+    cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
     pendingApprovalNotifier.value = null;
     _hasLoadedOlder = false;
     _hasMoreHistory = false;
@@ -749,8 +755,14 @@ class AppController {
     try {
       final session = await _api.getActiveActivity(profile);
       if (_disposed) return;
-      activeActivityNotifier.value =
-          (session != null && !session.isEnded) ? session : null;
+      final active = (session != null && !session.isEnded) ? session : null;
+      activeActivityNotifier.value = active;
+      if (active != null && active.slug == 'cinema') {
+        unawaited(refreshCinemaCharacters());
+      } else {
+        cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+        cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+      }
     } catch (_) {
       // Ring 1 后端未挂载 /activities 或网络抖动时静默忽略
     }
@@ -1095,6 +1107,34 @@ class AppController {
     }
   }
 
+  /// 重新触发指定消息的伴看当轮剧情摘要生成（失败点击提醒图标或主动重生成）。
+  Future<void> retryCinemaDigest(String messageId) async {
+    final profile = profileNotifier.value;
+    if (profile == null || messageId.isEmpty) return;
+    _setLocalCinemaDigestStatus(messageId, 'pending');
+    try {
+      await _api.retryAttachmentDigest(profile, messageId, kind: 'cinema');
+    } catch (_) {
+      if (!_disposed) {
+        _setLocalCinemaDigestStatus(messageId, 'failed');
+      }
+    }
+  }
+
+  void _setLocalCinemaDigestStatus(String messageId, String status) {
+    var changed = false;
+    final next = timelineNotifier.value.map((item) {
+      if (item.id != messageId || item.cinemaDigestStatus == status) {
+        return item;
+      }
+      changed = true;
+      return item.copyWith(cinemaDigestStatus: status);
+    }).toList(growable: false);
+    if (changed) {
+      timelineNotifier.value = List<TimelineItem>.unmodifiable(next);
+    }
+  }
+
   Future<void> openShare(String shareId) async {
     final profile = profileNotifier.value;
     if (profile == null || shareId.isEmpty) return;
@@ -1181,6 +1221,57 @@ class AppController {
     }
   }
 
+  Future<CinemaCharactersSnapshot?> refreshCinemaCharacters({String? drama}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    try {
+      final snap = await _api.listCinemaCharacters(profile, drama: drama);
+      if (!_disposed) {
+        cinemaCharactersNotifier.value = snap.characters;
+        cinemaProposalsNotifier.value = snap.proposals;
+      }
+      return snap;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> decideCinemaProposal(
+    String proposalId, {
+    required String action,
+    String? name,
+    String? aliases,
+    String? visualTraits,
+    String? currentOutfit,
+    String? speechRelations,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    final remaining = await _api.decideCinemaProposal(
+      profile,
+      proposalId,
+      action: action,
+      name: name,
+      aliases: aliases,
+      visualTraits: visualTraits,
+      currentOutfit: currentOutfit,
+      speechRelations: speechRelations,
+    );
+    if (!_disposed) {
+      cinemaProposalsNotifier.value = remaining;
+      unawaited(refreshCinemaCharacters());
+    }
+  }
+
+  Future<void> deleteCinemaCharacter(String name, {String? drama}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteCinemaCharacter(profile, name, drama: drama);
+    if (!_disposed) {
+      unawaited(refreshCinemaCharacters(drama: drama));
+    }
+  }
+
   Future<CinemaStartResult?> startCinemaActivity({String? title}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1192,6 +1283,7 @@ class AppController {
       } else {
         unawaited(refreshCinemaBridgeStatus());
       }
+      unawaited(refreshCinemaCharacters());
     }
     return result;
   }
@@ -1207,6 +1299,7 @@ class AppController {
     if (profile == null) return;
     await _api.selectCinemaWindow(profile, windowId);
     await refreshCinemaBridgeStatus();
+    unawaited(refreshCinemaCharacters());
   }
 
   Future<void> setCinemaMode(String mode) async {
@@ -1223,6 +1316,8 @@ class AppController {
     await _api.endCinemaActivity(profile, sessionId: session.id);
     if (!_disposed) {
       activeActivityNotifier.value = null;
+      cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+      cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
       unawaited(refreshCinemaBridgeStatus());
     }
   }
@@ -1828,8 +1923,24 @@ class AppController {
         if (rawSession is Map<String, dynamic>) {
           final parsed = ActivitySessionView.fromJson(rawSession);
           activeActivityNotifier.value = parsed.isEnded ? null : parsed;
+          if (parsed.isEnded) {
+            cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+            cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          }
         } else {
           activeActivityNotifier.value = null;
+          cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+          cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+        }
+        return;
+      case 'cinema.proposals.updated':
+        final rawProposals = frame.data['proposals'];
+        if (rawProposals is List<dynamic>) {
+          cinemaProposalsNotifier.value = rawProposals
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCharacterProposal.fromJson)
+              .where((p) => p.id.isNotEmpty)
+              .toList(growable: false);
         }
         return;
       case 'music.updated':
@@ -2071,6 +2182,8 @@ class AppController {
     settingsNotifier.dispose();
     activeActivityNotifier.dispose();
     cinemaBridgeNotifier.dispose();
+    cinemaCharactersNotifier.dispose();
+    cinemaProposalsNotifier.dispose();
     recallEvalModeNotifier.dispose();
     themeModeNotifier.dispose();
     lightPaletteNotifier.dispose();

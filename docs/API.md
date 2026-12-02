@@ -46,7 +46,7 @@
 | `POST /api/v1/chat/messages/:id/version` | Ring 1.5 | 切换当前会话同一 `group_id` 的历史版本（旧会话返 `409 SESSION_LOCKED`） |
 | `POST /api/v1/chat/messages/:id/retract` | Ring 1.5 | 双向社交撤回（用户撤回自己的消息，置 `status='retracted'`，Psyber仅见占位不知原文；与静默 `DELETE` 严格区分） |
 | `POST /api/v1/chat/wrap-up` | Ring 1.5 | 用户手动触发「存记忆换段」：先同步完成旧会话 `daily_wrapup` 整理再切新 `session_id`（前端显示「正在收拢这段记忆…」） |
-| `POST /api/v1/chat/messages/:id/digest` | Ring 1.5 | 手动重算或重试失败的图片/短视频附件摘要（返 `202` `{ ok, messageId, status: "pending" }`；未配置 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`） |
+| `POST /api/v1/chat/messages/:id/digest` | Ring 1.5 | 手动重算或重试失败的图片/短视频附件摘要或伴看剧情摘要（支持可选 `?kind=attachment\|cinema`，省略时有媒体优先算附件、否则有伴看快照则算剧情摘要；返 `202` `{ ok, messageId, kind, status: "pending" }`；未配置 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`） |
 | `POST /api/v1/door-notes/:id/open` | **Ring 1** | 标记对方或Psyber门缝纸条已拆阅，写入 `openedAt` 并广播 `door_note.opened` |
 | `POST /api/v1/shares/:id/open` | Ring 1.5 | 用户首次点开Psyber递出的折叠分享卡（`ShareCard`）时上报拆阅回执，写入 `share.opened` 并告知Psyber |
 | `POST /api/v1/turns/:turnId/approval` | Ring 2 | 响应同步高风险工具审批（`bash` / `browser` / 外部 MCP 120s 实时确认卡） |
@@ -66,7 +66,7 @@
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 
@@ -117,6 +117,9 @@
 - `POST /api/v1/activities/cinema/end` — 结束观影（若采集进程由服务端本次自动拉起且 `cinema.stopOnEnd` 为 `true`，执行 `SIGTERM` 优雅关闭；否则按 `syncPauseResume` 联动 `/pause` 休眠且绝不误杀外部手动启动进程），触发活动收尾回调
 - `GET /api/v1/activities/cinema/grid` — 带 Bearer 鉴权代理本地采集源的最新 2×2 四宫格缩略图（供跨端 Flutter 顶栏预览）
 - `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口、切换 `auto` / `drama` / `variety` 内容模式
+- `GET /api/v1/activities/cinema/characters` / `DELETE /api/v1/activities/cinema/characters/:name` — 查询当前剧集已确认角色表与待确认角色变更提案列表，或手动移除指定角色
+- `GET /api/v1/activities/cinema/avatar` / `GET /api/v1/activities/cinema/proposals/:id/preview` — 带 Bearer 鉴权代理角色正式定妆照与待确认预抠人脸图
+- `POST /api/v1/activities/cinema/proposals/:id/decide` — 审批角色变更提案（`action: "approve" | "edit_and_approve" | "reject"`，编辑确认支持改名/别名/外貌/装扮/关系后转正，变更广播 `cinema.proposals.updated` SSE）
 
 ---
 

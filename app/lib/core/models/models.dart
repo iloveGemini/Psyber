@@ -928,6 +928,8 @@ class TimelineItem {
     this.attachmentDigest,
     this.attachmentDigestStatus,
     this.cinemaSnapshot,
+    this.cinemaDigest,
+    this.cinemaDigestStatus,
     this.recallCount,
     this.aborted = false,
     this.retracted = false,
@@ -967,6 +969,8 @@ class TimelineItem {
   final String? attachmentDigest;
   final String? attachmentDigestStatus;
   final CinemaTurnSnapshot? cinemaSnapshot;
+  final String? cinemaDigest;
+  final String? cinemaDigestStatus;
   final int? recallCount;
   final bool aborted;
   final bool retracted;
@@ -1082,6 +1086,17 @@ class TimelineItem {
                 Map<String, dynamic>.from(rawCinemaSnap),
               )
             : null);
+    final rawCinemaDigest = json['cinemaDigest'] ?? metaMap['cinemaDigest'];
+    final cinemaDigest = rawCinemaDigest is String && rawCinemaDigest.trim().isNotEmpty
+        ? rawCinemaDigest.trim()
+        : null;
+    final rawCinemaDigestStatus =
+        json['cinemaDigestStatus'] ?? metaMap['cinemaDigestStatus'];
+    final cinemaDigestStatus = (rawCinemaDigestStatus == 'pending' ||
+            rawCinemaDigestStatus == 'done' ||
+            rawCinemaDigestStatus == 'failed')
+        ? rawCinemaDigestStatus as String
+        : (cinemaDigest != null ? 'done' : null);
     final retracted = json['retracted'] == true || json['status'] == 'retracted';
     final retractedBy = (json['retractedBy'] ?? metaMap['retractedBy']) as String?;
     final urgent = json['urgent'] == true || metaMap['urgent'] == true;
@@ -1148,6 +1163,8 @@ class TimelineItem {
       attachmentDigest: retracted ? null : attachmentDigest,
       attachmentDigestStatus: retracted ? null : attachmentDigestStatus,
       cinemaSnapshot: retracted ? null : cinemaSnapshot,
+      cinemaDigest: retracted ? null : cinemaDigest,
+      cinemaDigestStatus: retracted ? null : cinemaDigestStatus,
       recallCount: rawRecall is num ? rawRecall.toInt() : null,
       aborted: json['aborted'] == true || metaMap['aborted'] == true,
       retracted: retracted,
@@ -1171,6 +1188,8 @@ class TimelineItem {
     String? attachmentDigest,
     String? attachmentDigestStatus,
     CinemaTurnSnapshot? cinemaSnapshot,
+    String? cinemaDigest,
+    String? cinemaDigestStatus,
   }) {
     return TimelineItem(
       id: id,
@@ -1200,6 +1219,8 @@ class TimelineItem {
       attachmentDigestStatus:
           attachmentDigestStatus ?? this.attachmentDigestStatus,
       cinemaSnapshot: cinemaSnapshot ?? this.cinemaSnapshot,
+      cinemaDigest: cinemaDigest ?? this.cinemaDigest,
+      cinemaDigestStatus: cinemaDigestStatus ?? this.cinemaDigestStatus,
       recallCount: recallCount,
       aborted: aborted,
       retracted: retracted,
@@ -3011,6 +3032,154 @@ class CinemaWindowItem {
       windowId: (json['window_id'] as num?)?.toInt() ?? 0,
       owner: json['owner'] as String? ?? '',
       title: json['title'] as String? ?? '',
+    );
+  }
+}
+
+/// 观影伴看当前剧集已核实角色档案。
+@immutable
+class CinemaCharacterItem {
+  const CinemaCharacterItem({
+    required this.name,
+    required this.drama,
+    this.aliases = '',
+    this.visualTraits = '',
+    this.currentOutfit = '',
+    this.speechRelations = '',
+    this.hasAvatar = false,
+    this.avatarUrl,
+    this.avatarSource = '',
+    this.verified = true,
+  });
+
+  final String name;
+  final String drama;
+  final String aliases;
+  final String visualTraits;
+  final String currentOutfit;
+  final String speechRelations;
+  final bool hasAvatar;
+  final String? avatarUrl;
+  final String avatarSource;
+  final bool verified;
+
+  factory CinemaCharacterItem.fromJson(Map<String, dynamic> json) {
+    return CinemaCharacterItem(
+      name: (json['name'] as String? ?? '').trim(),
+      drama: (json['drama'] as String? ?? '').trim(),
+      aliases: (json['aliases'] as String? ?? '').trim(),
+      visualTraits: (json['visualTraits'] as String? ?? json['visual_traits'] as String? ?? '').trim(),
+      currentOutfit: (json['currentOutfit'] as String? ?? json['current_outfit'] as String? ?? '').trim(),
+      speechRelations: (json['speechRelations'] as String? ?? json['speech_relations'] as String? ?? '').trim(),
+      hasAvatar: json['hasAvatar'] == true || json['has_avatar'] == true,
+      avatarUrl: (json['avatarUrl'] as String?)?.trim(),
+      avatarSource: (json['avatarSource'] as String? ?? json['avatar_source'] as String? ?? '').trim(),
+      verified: json['verified'] != false,
+    );
+  }
+}
+
+/// 观影伴看待确认角色变更提案（create / update_still / rename）。
+@immutable
+class CinemaCharacterProposal {
+  const CinemaCharacterProposal({
+    required this.id,
+    required this.kind,
+    required this.drama,
+    required this.name,
+    this.oldName,
+    this.aliases = '',
+    this.visualTraits = '',
+    this.currentOutfit = '',
+    this.speechRelations = '',
+    this.previewUrl,
+    this.hasExistingAvatar = false,
+    this.existingAvatarUrl,
+    this.sourceProgress,
+    this.fromPanel,
+    this.createdAt = 0,
+  });
+
+  final String id;
+  final String kind; // create | update_still | rename
+  final String drama;
+  final String name;
+  final String? oldName;
+  final String aliases;
+  final String visualTraits;
+  final String currentOutfit;
+  final String speechRelations;
+  final String? previewUrl;
+  final bool hasExistingAvatar;
+  final String? existingAvatarUrl;
+  final String? sourceProgress;
+  final int? fromPanel;
+  final int createdAt;
+
+  String get kindLabel {
+    switch (kind) {
+      case 'update_still':
+        return '更新剧照';
+      case 'rename':
+        return '角色改名';
+      default:
+        return '新角色';
+    }
+  }
+
+  factory CinemaCharacterProposal.fromJson(Map<String, dynamic> json) {
+    return CinemaCharacterProposal(
+      id: (json['id'] as String? ?? '').trim(),
+      kind: (json['kind'] as String? ?? 'create').trim(),
+      drama: (json['drama'] as String? ?? '').trim(),
+      name: (json['name'] as String? ?? '').trim(),
+      oldName: (json['oldName'] as String?)?.trim(),
+      aliases: (json['aliases'] as String? ?? '').trim(),
+      visualTraits: (json['visualTraits'] as String? ?? '').trim(),
+      currentOutfit: (json['currentOutfit'] as String? ?? '').trim(),
+      speechRelations: (json['speechRelations'] as String? ?? '').trim(),
+      previewUrl: (json['previewUrl'] as String?)?.trim(),
+      hasExistingAvatar: json['hasExistingAvatar'] == true,
+      existingAvatarUrl: (json['existingAvatarUrl'] as String?)?.trim(),
+      sourceProgress: (json['sourceProgress'] as String?)?.trim(),
+      fromPanel: (json['fromPanel'] as num?)?.toInt(),
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 观影角色表与待确认提案快照。
+@immutable
+class CinemaCharactersSnapshot {
+  const CinemaCharactersSnapshot({
+    required this.drama,
+    required this.characters,
+    required this.proposals,
+  });
+
+  final String drama;
+  final List<CinemaCharacterItem> characters;
+  final List<CinemaCharacterProposal> proposals;
+
+  factory CinemaCharactersSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawChars = json['characters'];
+    final rawProps = json['proposals'];
+    return CinemaCharactersSnapshot(
+      drama: (json['drama'] as String? ?? '').trim(),
+      characters: rawChars is List<dynamic>
+          ? rawChars
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCharacterItem.fromJson)
+              .where((c) => c.name.isNotEmpty)
+              .toList(growable: false)
+          : const <CinemaCharacterItem>[],
+      proposals: rawProps is List<dynamic>
+          ? rawProps
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCharacterProposal.fromJson)
+              .where((p) => p.id.isNotEmpty)
+              .toList(growable: false)
+          : const <CinemaCharacterProposal>[],
     );
   }
 }
