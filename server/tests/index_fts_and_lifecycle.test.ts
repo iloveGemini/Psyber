@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { vagueWhen } from "../src/core/clock.ts";
-import { filterActiveStateMarkdown } from "../src/memory/frontmatter.ts";
+import { gapHint, vagueMomentWhen, vagueWhen } from "../src/core/clock.ts";
+import { filterActiveStateMarkdown, splitStateMarkdown } from "../src/memory/frontmatter.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 
 let ctx: TestContext | null = null;
@@ -101,6 +101,29 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(filtered!).not.toContain("右脚踝扭伤");
     expect(filtered!).toContain("在上海出差");
     expect(filterActiveStateMarkdown(stateMd, "2026-12-01")).toBeNull();
+
+    // splitStateMarkdown：长期主线与短期状态拆层分流，并过滤过期短期条目（含缩进子行与变体标题）
+    const splitMd = [
+      "## 进行中的长线",
+      "- **Psyber 磨合**：日常打磨中（[[项目·Psyber]]）。",
+      "",
+      "## 近期短期状态",
+      "- [至 2026-11-25] 已过期旧待办",
+      "  - 过期条目的缩进子说明应随主条目一并过滤",
+      "- [至 2026-11-30] 这周在上海出差",
+      "  - 未过期条目的缩进子说明应保留",
+    ].join("\n");
+    const parts = splitStateMarkdown(splitMd, "2026-11-28");
+    expect(parts.longTerm).toContain("进行中的长线");
+    expect(parts.longTerm).not.toContain("上海出差");
+    expect(parts.shortTerm).toContain("上海出差");
+    expect(parts.shortTerm).toContain("未过期条目的缩进子说明应保留");
+    expect(parts.shortTerm).not.toContain("已过期旧待办");
+    expect(parts.shortTerm).not.toContain("过期条目的缩进子说明应随主条目一并过滤");
+    expect(splitStateMarkdown(splitMd, "2026-12-01").shortTerm).toBeNull();
+    const filteredWithSub = filterActiveStateMarkdown(splitMd, "2026-11-28");
+    expect(filteredWithSub).not.toContain("过期条目的缩进子说明应随主条目一并过滤");
+    expect(filteredWithSub).toContain("未过期条目的缩进子说明应保留");
   });
 
   test("Psyber主动改为 resolved 后立即退出召回与默认 grep", async () => {
@@ -131,14 +154,31 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(grepAll.output).toContain("episodes/2026/11/20/ep-cold.md");
   });
 
-  test("vagueWhen 按本地日历日渲染自然模糊时间", () => {
+  test("vagueWhen 与对齐 Psyche 的 vagueMomentWhen / gapHint 按本地时区渲染自然模糊时间", () => {
     const tz = "Asia/Shanghai";
-    const now = Date.UTC(2026, 10, 20, 4, 0, 0); // 2026-11-20 12:00
+    const now = Date.UTC(2026, 10, 20, 4, 0, 0); // 2026-11-20 12:00 Asia/Shanghai
     expect(vagueWhen(now - 10 * 60_000, now, tz)).toBe("刚才");
     expect(vagueWhen(now - 2 * 3_600_000, now, tz)).toBe("今天早些时候");
     expect(vagueWhen(now - 24 * 3_600_000, now, tz)).toBe("昨天");
     expect(vagueWhen(now - 4 * 86_400_000, now, tz)).toBe("前几天");
     expect(vagueWhen(now - 35 * 86_400_000, now, tz)).toBe("上个月");
+
+    // 对齐 Psyche：01:30 凌晨消息在早上 07:36 应标「今天凌晨」，前一天 22:00 标「昨天晚上」
+    const morning = Date.UTC(2026, 11, 2, 23, 36, 0); // 2026-12-03 07:36 Asia/Shanghai
+    const lateNight = Date.UTC(2026, 11, 2, 17, 30, 0); // 2026-12-03 01:30 Asia/Shanghai
+    const lastEvening = Date.UTC(2026, 11, 2, 14, 0, 0); // 2026-12-02 22:00 Asia/Shanghai
+    expect(vagueMomentWhen(lateNight, morning, tz)).toBe("今天凌晨");
+    expect(vagueMomentWhen(lastEvening, morning, tz)).toBe("昨天晚上");
+    expect(vagueMomentWhen(morning - 10 * 60_000, morning, tz, { recentAsJustNow: true })).toBe("刚才");
+    // 跨午夜 1 小时内（23:55 -> 次日 00:15）recentAsJustNow 仍应返回「刚才」而非「昨天深夜」
+    const afterMidnight = Date.UTC(2026, 11, 2, 16, 15, 0); // 2026-12-03 00:15 Asia/Shanghai
+    const beforeMidnight = Date.UTC(2026, 11, 2, 15, 55, 0); // 2026-12-02 23:55 Asia/Shanghai
+    expect(vagueMomentWhen(beforeMidnight, afterMidnight, tz, { recentAsJustNow: true })).toBe("刚才");
+    expect(gapHint(5 * 60_000)).toBeNull();
+    expect(gapHint(20 * 60_000)).toBe("（过了一会儿）");
+    expect(gapHint(45 * 60_000)).toBe("（过了半个多小时）");
+    expect(gapHint(3 * 3_600_000)).toBe("（隔了约 3 小时）");
+    expect(gapHint(23 * 3_600_000 + 40 * 60_000)).toBe("（隔了约 1 天）");
   });
 
   test("历史 episode 卡片事后编辑重索引时不被 mtime 覆盖 updated_at，且 glob 与召回按发生日期展示", async () => {

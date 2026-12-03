@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-03（落地 `memory_schema`、`read`/`fs_read` 按行分页、本机授权目录 UI、HTTP MCP 认证头与 `prompt_debug`，并完成工作区代码审查全部修复与全量验证）。
+> 最后更新：2026-12-03（完成 `core/state.md` 拆层保缓存、精确 `<runtime>` 时间与 Psyche 口径时间感、用户贴纸语义旁注、`memory/gist.ts` 单向依赖解耦与审查全项修复）。
 
-## 1. 当前阶段：记忆规范按需查阅（`memory_schema`）、按行分段读档、本机授权目录与 HTTP MCP 认证头 UI、Prompt 调试落盘及审查修复已落地
+## 1. 当前阶段：`core/state.md` 拆层保缓存、时间感对齐与工作区代码审查全项修复已落地
 
 ### 已完成
+- **`core/state.md` 拆层保缓存、时间感升级与工作区审查全项修复（`docs/` + `server/`，2026-12-03）**：
+  - **上下文与时间感**：`memory/frontmatter.ts` 新增 `splitStateMarkdown`（兼容 `近期/短期/临时/待办` 变体标题并联动过滤过期条目的缩进子行），`engine/direct.ts` 将长期主线留顶部 Static Prefix、易变短期状态每轮实时注入尾部 `<short_term_state>`，盘中清空长期主线时经 `<prefix_delta>` 显式告知防旧长线残留；`<runtime time>` 改为 `localDateTime`（`YYYY-MM-DD HH:mm`）；`core/clock.ts` 新增 `timeSlotOfDay`/`vagueMomentWhen`（修复跨午夜 1h 内 `recentAsJustNow` 错标「昨天深夜」）/`gapHint`（23.5h 顺滑过渡到天）并删除零调用死代码 `vagueTimeOfDay`；`llm/prompt_debug.ts` 日志时间改为本地带偏移格式。
+  - **架构解耦与贴纸语义兼得**：`memory/gist.ts` 移除对 `expression/express.ts` 的反向依赖，改由 `formatAssistantEvent` 回调由 `direct.ts` 注入以严守 `memory -> store -> core` 单向依赖，并同步给 `buildContinuityBlock` 与 `buildHistoricalGistContinuity` 的周/天梗概补相对时间标签；`direct.ts` 用户贴纸统一为 `[sticker:id]`，对未落入当前 `<stickers>` 稳定快照的贴纸自动旁注 `（贴纸：<label>）` 兼顾语义理解与直接复用；同步 `docs/MEMORY.md`、Spec 01/03 并补全回归用例。
 - **工作区新能力收口与代码审查全项修复（`prompts/` + `docs/` + `server/` + `app/`，2026-12-03）**：
   - **后端修复与加固**：① `extensions/memory_schema.ts` 修复无自定义子目录时 `listMemorySubdirsSummary` 返回 `null` 触发的 `TS18047` 与运行时 `TypeError`；② `engine/tidy.ts`、`engine/reflect.ts`、`engine/gist_pass.ts` 补齐 `memoryTools.read` 的 `offset`/`limit` 透传，避免 200 行分页后超长卡翻页死循环；③ `memory/tools.ts` `sliceTextByLines` 在单行超长截断且后续仍有行时补齐截断提示；④ `api/admin_routes.ts` 在 `PATCH /settings` 更新 `mcpServers` 时自动保留同 ID 已有 `headers`/`env`/`cwd`/`autoAllowTools`/`includeTools`/`excludeTools`，杜绝前端增删或开关其他 MCP 时静默清空 HTTP MCP `Authorization` 头；⑤ `llm/prompt_debug.ts` 收紧落盘目录/文件权限至 `0700`/`0600` 并脱敏 Decision URL 敏感 query 与 wire 载荷；补充 `tests/prompt_debug.test.ts` 与 `tests/{memory_schema,mcp_bridge}.test.ts` 回归用例。
   - **客户端与文档对齐**：`models.dart` 为 `McpPresetView` 补齐 `autoAllowTools`；`settings_panel.dart` 为 `_AllowedDirsCard` 增加 `snap == null` 空态防护防误清空，并为工具与设备主 `ListView` 增设 `Key('settings_tools_devices_list')`；修复 `app/test/psyber_app_test.dart` 3 处视口/滚动定位回归并新增授权目录与 HTTP MCP `Authorization` 用例；同步 `prompts/README.md`、`docs/spec/01-engine-tools-prompts.md` 与 `docs/ARCHITECTURE.md`。
@@ -109,5 +112,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **228/228 pass**（`3645` 断言，覆盖 `memory_schema.test.ts`、`mcp_bridge.test.ts`、`prompt_debug.test.ts` 新增回归用例）。
+- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **229/229 pass**（`3681` 断言，覆盖 `direct_engine.test.ts`、`index_fts_and_lifecycle.test.ts`、`prompt_debug.test.ts` 新增回归用例）；`server/src/memory/` 单向依赖检查通过。
 - **`app/`（2026-12-03）**：`flutter analyze` 零问题；全量 `flutter test` **53/53 pass**（覆盖 3 项设置页视口/滚动修复及本机授权目录与 HTTP MCP `Authorization` 新增回归用例）。

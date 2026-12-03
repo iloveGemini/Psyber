@@ -139,8 +139,100 @@ function normalizeTag(tag: string): string {
   return tag.normalize("NFKC").trim();
 }
 
+export interface SplitStateMarkdown {
+  /** 稳定的长期主线（## 进行中的长线 等非短期区块），适合放顶部 Static Prefix */
+  longTerm: string | null;
+  /** 易变的短期状态与待办（## 短期状态与待办，已按 today 过滤过期项），适合放尾部 <runtime_context> */
+  shortTerm: string | null;
+}
+
+const SHORT_TERM_HEADING_RE = /^##\s*(?:近期)?(?:短期|临时|待办)/;
+const EXPIRES_MARKER_RE = /\[(?:至|until:?)\s*(\d{4}-\d{2}-\d{2})\]/i;
+
+function leadingIndentWidth(line: string): number {
+  const m = /^[ \t]*/.exec(line);
+  if (!m) return 0;
+  let width = 0;
+  for (const ch of m[0]) {
+    width += ch === "\t" ? 2 : 1;
+  }
+  return width;
+}
+
 /**
- * 过滤 core/state.md 中已过期的 `[至 YYYY-MM-DD]` 条目（硬护栏，防止过时短期状态继续注入常驻前缀）。
+ * 将 core/state.md 拆分为「长期主线」与「短期状态与待办」两部分，并过滤已过期的 `[至 YYYY-MM-DD]` 条目（含其缩进子行）：
+ * - 长期部分放顶部 Static Prefix，保跨轮/跨段缓存稳定；
+ * - 短期部分每轮实时注入尾部 <runtime_context>，盘中更新或跨午夜过期立刻生效且不破坏前缀缓存。
+ */
+export function splitStateMarkdown(markdown: string, today: string): SplitStateMarkdown {
+  const { body } = splitFrontmatter(markdown);
+  const lines = body.split(/\r?\n/);
+
+  const longLines: string[] = [];
+  const shortLines: string[] = [];
+  let currentBucket: "preamble" | "long" | "short" = "preamble";
+  let skippingExpiredIndent: number | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^##\s+/.test(trimmed)) {
+      skippingExpiredIndent = null;
+      if (SHORT_TERM_HEADING_RE.test(trimmed)) {
+        currentBucket = "short";
+        shortLines.push(line);
+      } else {
+        currentBucket = "long";
+        longLines.push(line);
+      }
+      continue;
+    }
+
+    if (skippingExpiredIndent !== null) {
+      if (trimmed.length === 0) {
+        skippingExpiredIndent = null;
+      } else if (leadingIndentWidth(line) > skippingExpiredIndent) {
+        continue;
+      } else {
+        skippingExpiredIndent = null;
+      }
+    }
+
+    const expMatch = EXPIRES_MARKER_RE.exec(line);
+    if (expMatch && expMatch[1]! < today) {
+      skippingExpiredIndent = leadingIndentWidth(line);
+      continue;
+    }
+
+    if (currentBucket === "short") {
+      shortLines.push(line);
+    } else if (currentBucket === "long") {
+      longLines.push(line);
+    } else {
+      // 兼容无 ## 二级标题的旧版平铺 state.md：带 [至 YYYY-MM-DD] 的归短期，其余归长期
+      if (expMatch) {
+        shortLines.push(line);
+      } else if (trimmed && !trimmed.startsWith("#")) {
+        longLines.push(line);
+      }
+    }
+  }
+
+  const finalize = (bucketLines: string[]): string | null => {
+    const hasContent = bucketLines.some((l) => {
+      const t = l.trim();
+      return t.length > 0 && !t.startsWith("#");
+    });
+    return hasContent ? bucketLines.join("\n").trim() : null;
+  };
+
+  return {
+    longTerm: finalize(longLines),
+    shortTerm: finalize(shortLines),
+  };
+}
+
+/**
+ * 过滤 core/state.md 中已过期的 `[至 YYYY-MM-DD]` 条目（含其缩进子行，硬护栏，防止过时短期状态继续注入）。
  * 若过滤后已无有效正文行，返回 null。
  */
 export function filterActiveStateMarkdown(markdown: string, today: string): string | null {
@@ -148,14 +240,28 @@ export function filterActiveStateMarkdown(markdown: string, today: string): stri
   const lines = body.split(/\r?\n/);
   const kept: string[] = [];
   let hasContentLine = false;
+  let skippingExpiredIndent: number | null = null;
 
   for (const line of lines) {
-    const expMatch = /\[(?:至|until:?)\s*(\d{4}-\d{2}-\d{2})\]/i.exec(line);
+    const trimmed = line.trim();
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      skippingExpiredIndent = null;
+    } else if (skippingExpiredIndent !== null) {
+      if (trimmed.length === 0) {
+        skippingExpiredIndent = null;
+      } else if (leadingIndentWidth(line) > skippingExpiredIndent) {
+        continue;
+      } else {
+        skippingExpiredIndent = null;
+      }
+    }
+
+    const expMatch = EXPIRES_MARKER_RE.exec(line);
     if (expMatch && expMatch[1]! < today) {
+      skippingExpiredIndent = leadingIndentWidth(line);
       continue;
     }
     kept.push(line);
-    const trimmed = line.trim();
     if (trimmed && !trimmed.startsWith("#")) {
       hasContentLine = true;
     }

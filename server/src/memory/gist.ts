@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import YAML from "yaml";
-import { localDay, vagueWhen } from "../core/clock.ts";
+import { calendarDayDiff, gapHint, localDay, vagueMomentWhen } from "../core/clock.ts";
 import { stripFrontmatter } from "../core/prompts.ts";
 import type { StoredEvent } from "../store/events.ts";
 import { extractCardFelt } from "./frontmatter.ts";
@@ -155,6 +155,35 @@ export function lastDayOfMonth(monthKey: string): string {
   const y = Number(yStr);
   const m = Number(mStr);
   return dayOfUtcMs(Date.UTC(y, m, 0));
+}
+
+/** 为 <continuity> 的【天】/【最近的经历】标注自然模糊时间（昨天 / 前天 / 前几天 / 上周 / ...） */
+export function vagueDayLabel(dayStr: string, todayStr: string): string {
+  const deltaDays = calendarDayDiff(dayStr, todayStr);
+  if (deltaDays <= 0) return "今天";
+  if (deltaDays === 1) return "昨天";
+  if (deltaDays === 2) return "前天";
+  if (deltaDays <= 6) return "前几天";
+  if (deltaDays <= 13) return "上周";
+  if (deltaDays <= 25) return "半个月前";
+  if (deltaDays <= 45) return "上个月";
+  if (deltaDays <= 180) return "几个月前";
+  if (deltaDays <= 400) {
+    return dayStr.slice(0, 4) !== todayStr.slice(0, 4) ? "去年" : "大半年以前";
+  }
+  return "很久以前";
+}
+
+/** 为 <continuity> 的【周】标注自然模糊时间（本周 / 上周 / 上上周 / 几周前） */
+export function vagueWeekLabel(weekKey: string, todayStr: string): string | null {
+  const curWeek = isoWeekOf(todayStr);
+  const weekDiff = Math.round((mondayUtcMsOfWeek(curWeek) - mondayUtcMsOfWeek(weekKey)) / (7 * 86_400_000));
+  if (weekDiff <= 0) return "本周";
+  if (weekDiff === 1) return "上周";
+  if (weekDiff === 2) return "上上周";
+  if (weekDiff <= 4) return "几周前";
+  if (weekDiff <= 8) return "一两个月前";
+  return null;
 }
 
 function clipText(text: string, maxChars: number): string {
@@ -511,6 +540,8 @@ export interface BuildContinuityOptions {
   tailEvents?: StoredEvent[];
   /** 将用户事件格式化为自然文本（贴纸/图片标记） */
   formatUserEvent?: (ev: StoredEvent) => string;
+  /** 将助手事件格式化为自然文本（含内联贴纸 blocks 还原，由外圈 engine 注入以守单向依赖） */
+  formatAssistantEvent?: (ev: StoredEvent) => string;
   /** 自传梗概总字符硬上限（默认 8000 字） */
   gistCharBudget?: number;
   /** 未入日梗概的近期 episodes/ 正文总字符上限（默认 1800） */
@@ -615,7 +646,8 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
       const prefix = ev.kind === "door_note" ? `${userLabel}（门缝纸条）：` : `${userLabel}：`;
       rawTailItems.push({ at: ev.createdAt, line: `${prefix}${trimmed}` });
     } else if (ev.role === "assistant") {
-      const base = ev.content.trim();
+      const rendered = opts.formatAssistantEvent ? opts.formatAssistantEvent(ev) : ev.content;
+      const base = rendered.trim();
       if (!base && ev.status !== "retracted") continue;
       const text =
         ev.status === "retracted"
@@ -638,13 +670,19 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
 
   const tailLines: string[] = [];
   let lastWhenLabel = "";
+  let prevAt: number | null = null;
   for (const item of keptTail) {
-    const label = vagueWhen(item.at, opts.nowMs, opts.timeZone);
+    if (prevAt !== null) {
+      const gap = gapHint(item.at - prevAt);
+      if (gap) tailLines.push(gap);
+    }
+    const label = vagueMomentWhen(item.at, opts.nowMs, opts.timeZone);
     if (label && label !== lastWhenLabel) {
-      tailLines.push(`（${label}）`);
+      tailLines.push(`── ${label} ──`);
       lastWhenLabel = label;
     }
     tailLines.push(item.line);
+    prevAt = item.at;
   }
 
   const sections: string[] = [];
@@ -655,10 +693,19 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
     sections.push(`【月】\n${months.map((g) => `${g.key}：${g.text}`).join("\n")}`);
   }
   if (weeks.length > 0) {
-    sections.push(`【周】\n${weeks.map((g) => `${g.key}：${g.text}`).join("\n")}`);
+    sections.push(
+      `【周】\n${weeks
+        .map((g) => {
+          const rel = vagueWeekLabel(g.key, today);
+          return `${g.key}${rel ? `（${rel}）` : ""}：${g.text}`;
+        })
+        .join("\n")}`,
+    );
   }
   if (days.length > 0) {
-    sections.push(`【天】\n${days.map((g) => `${shortDay(g.key)}：${g.text}`).join("\n")}`);
+    sections.push(
+      `【天】\n${days.map((g) => `${shortDay(g.key)}（${vagueDayLabel(g.key, today)}）：${g.text}`).join("\n")}`,
+    );
   }
   if (dailyKept.length > 0) {
     const dailyLines: string[] = [];
@@ -668,7 +715,7 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
     let lastCardDay = "";
     for (const item of dailyKept) {
       if (item.day !== lastCardDay) {
-        dailyLines.push(`${shortDay(item.day)}${item.day === today ? "（今天）" : ""}`);
+        dailyLines.push(`${shortDay(item.day)}（${vagueDayLabel(item.day, today)}）`);
         lastCardDay = item.day;
       }
       dailyLines.push(item.body);
@@ -723,10 +770,19 @@ export async function buildHistoricalGistContinuity(
     sections.push(`【月】\n${months.map((g) => `${g.key}：${g.text}`).join("\n")}`);
   }
   if (weeks.length > 0) {
-    sections.push(`【周】\n${weeks.map((g) => `${g.key}：${g.text}`).join("\n")}`);
+    sections.push(
+      `【周】\n${weeks
+        .map((g) => {
+          const rel = vagueWeekLabel(g.key, upToDay);
+          return `${g.key}${rel ? `（${rel}）` : ""}：${g.text}`;
+        })
+        .join("\n")}`,
+    );
   }
   if (days.length > 0) {
-    sections.push(`【天】\n${days.map((g) => `${shortDay(g.key)}：${g.text}`).join("\n")}`);
+    sections.push(
+      `【天】\n${days.map((g) => `${shortDay(g.key)}（${vagueDayLabel(g.key, upToDay)}）：${g.text}`).join("\n")}`,
+    );
   }
   if (sections.length === 0) return null;
 

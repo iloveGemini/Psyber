@@ -139,8 +139,9 @@ describe("P0: 独立时间梗概轮、四层(日→周→月→年)压缩与硬�
       timeZone: "Asia/Shanghai",
     });
     expect(block).toContain("【月】\n2026-10：十月完成地基搭建。");
-    expect(block).toContain("【周】\n2026-W47：第四十七周稳步推进新框架。");
-    expect(block).toContain("【天】\n11-25：周三晚上聊了搬家计划。");
+    expect(block).toContain("【周】\n2026-W47（上周）：第四十七周稳步推进新框架。");
+    expect(block).toContain("【天】\n11-25（前几天）：周三晚上聊了搬家计划。");
+    expect(block).toContain("11-28（昨天）：周六一口气追完剧还定了名字。");
     expect(block).not.toContain("已被W47周梗概覆盖");
 
     // 2026-11-29（周日）：W48 刚好结束 -> computePendingHigherGists 产出 W48 待写周梗概，且只喂 W48 的日梗概

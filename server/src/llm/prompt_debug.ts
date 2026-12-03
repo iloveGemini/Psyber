@@ -83,6 +83,15 @@ function formatTimestampForFilename(date: Date): string {
   ].join("T");
 }
 
+function formatLocalIsoTimestamp(date: Date): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  const tzOffset = `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}${tzOffset}`;
+}
+
 function sanitizeFilenameSegment(raw: string): string {
   return (
     raw
@@ -103,7 +112,7 @@ function formatUserContent(content: ChatUserContent): string {
 }
 
 function formatMessageSection(msg: ChatMessage, index: number): string {
-  const ts = msg.timestamp ? new Date(msg.timestamp).toISOString() : "n/a";
+  const ts = msg.timestamp ? formatLocalIsoTimestamp(new Date(msg.timestamp)) : "n/a";
   if (msg.role === "user") {
     return `### [${index + 1}] user (${ts})\n\n${formatUserContent(msg.content)}`;
   }
@@ -203,7 +212,7 @@ export function formatChatPromptMarkdown(
   const lines: string[] = [
     `# LLM Prompt Debug #${String(seq).padStart(4, "0")}`,
     "",
-    `- **Time**: ${now.toISOString()}`,
+    `- **Time**: ${formatLocalIsoTimestamp(now)}`,
     `- **Model**: \`${meta.provider}/${meta.modelId}\`${meta.api ? ` (api=\`${meta.api}\`)` : ""}`,
     `- **Session**: \`${request.sessionId ?? "none"}\``,
     `- **Params**: temperature=${request.temperature ?? "default"}, maxTokens=${request.maxTokens ?? "default"}, thinking=${request.thinkingLevel ?? "default"}`,
@@ -373,7 +382,7 @@ export function debugLogDecisionPrompt(
     const markdown = [
       `# Decision Prompt Debug #${seqStr}`,
       "",
-      `- **Time**: ${now.toISOString()}`,
+      `- **Time**: ${formatLocalIsoTimestamp(now)}`,
       `- **Model**: \`${meta.modelId}\``,
       `- **Endpoint**: \`${safeUrl}\``,
       `- **Stats**: input=${payload.input.length} chars, questions=${qCount}`,

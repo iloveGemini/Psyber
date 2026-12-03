@@ -90,7 +90,8 @@ export interface ModelRef {
 │   · 请求参数 system：                                                   │
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
-│     2. <core> `memory/core/{boundaries,mirror,open,state,glossary}.md`   │
+│     2. <core> `memory/core/{boundaries,mirror,open,glossary}.md` 与     │
+│        `core/state.md` 长期主线（短期状态拆至 Dynamic Tail 保缓存）      │
 │     3. <stickers> 可用贴纸稳定快照（id + 语义，≤30 条 / ≤500 字，进缓存） │
 │     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
@@ -103,8 +104,9 @@ export interface ModelRef {
 │   · 用户原始输入正文（置顶！纯自然原话，不包任何人工 tag）               │
 │   · 贴纸 / 图片 / 语音条多模态或语义标注块                               │
 │   · <runtime_context>（置底！单轮多步循环内仅首发携带，工具结果不重复塞）   │
-│       ├─ <runtime> 模糊时段、星期、作息状态、门状态、未读纸条数及可选属性 │
-│       │            （urgent="true" / user_dnd="true" / eval_mode="true"）│
+│       ├─ <runtime> 本地时间（YYYY-MM-DD HH:mm）、星期、作息、门态、纸条数 │
+│       │            及可选属性（urgent / user_dnd / eval_mode）           │
+│       ├─ <short_term_state> `core/state.md` 短期状态与待办（实时过滤过期）│
 │       ├─ <user_status> 用户手动心绪短句（含相对更新时间）与勿扰标记（若有）│
 │       ├─ <resident_status> Psyber 当前左上角个签（含相对更新时间，若有）  │
 │       ├─ <upcoming_dates> `core/dates.md` 未来 7 天命中周期日子（若有）  │
@@ -136,7 +138,7 @@ export interface ModelRef {
      今天下班路上碰到一只三花猫，特别黏人，拍给你看！
      
      <runtime_context>
-     <runtime time="傍晚" weekday="周四" circadian="清醒" door="open" notes="0" />
+     <runtime time="2026-10-22 18:15" weekday="周四" circadian="清醒" door="open" notes="0" />
      <recalled_memories>
      - episodes/2026/10/15/ep-cat.md (kind: episode): 上个月在小区车库也喂过一只流浪猫。
      </recalled_memories>

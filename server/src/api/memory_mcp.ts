@@ -388,8 +388,8 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       { rel: "core/boundaries.md", label: "相处边界 (core/boundaries.md)" },
       { rel: "core/mirror.md", label: "全局自省 (core/mirror.md)" },
       { rel: "core/open.md", label: "未完挂念 (core/open.md)" },
-      { rel: "core/state.md", label: "近期状态 (core/state.md)" },
       { rel: "core/glossary.md", label: "专属暗语 (core/glossary.md)" },
+      { rel: "core/state.md", label: "近期状态 (core/state.md)" },
     ];
 
     const sections: string[] = [];

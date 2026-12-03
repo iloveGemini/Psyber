@@ -97,7 +97,7 @@
 - **Ring 1 静态目录与 `stickers` 表衔接**：Ring 1 暂不开 `POST /api/v1/stickers` 动态上传，服务启动时扫描内置贴纸包与 `<dataDir>/stickers/`（读取 `manifest.json` 与图片文件，落盘 `media/` 且 `pinned = 1`）同步写入 SQLite `stickers` 表（若目录为空则跳过），确保 `express` 与 `POST /chat/messages` 的 `stickerId` 同源校验在 Ring 1 与 Ring 1.5 保持同一代码路径；
 - **二进制复用 `media/` 仓**：Ring 1.5 起通过 `POST /api/v1/stickers` 上传的贴纸统一走 `server/src/core/media.ts` 按 SHA-256 去重落盘（`origin = 'sticker'`, `pinned = 1` 永不自动淘汰），对外复用 `GET /api/v1/media/:hash` 的 `ETag` 与 `Cache-Control: immutable`；
 - **上传限制**：仅允许 `image/png`、`image/webp`、`image/gif`，单文件 `≤ 2 MB`；`id` 匹配 `^[a-z0-9][a-z0-9_-]{0,39}$`，`label` 非空且 `≤ 20` 字符（供模型理解贴纸语义），`pack` 可选（默认 `"default"`）；
-- **用户侧贴纸同源校验与独立频次**：用户通过 `POST /api/v1/chat/messages` 附带 `stickerId` 时，服务端执行同源校验（查 `stickers` 表，未命中返回 `400 INVALID_STICKER`）；落盘于 `events.metadata.stickerId` 并同步递增总计（`use_count` / `last_used_at`）与用户独立计数（`user_use_count` / `user_last_used_at`，与 Psyber 自身 `express` 计数隔离，供前端贴纸面板「常用」栏排序）；拼装对话上下文时渲染为 `[贴纸: <label>]` 供模型自然理解；
+- **用户侧贴纸同源校验与独立频次**：用户通过 `POST /api/v1/chat/messages` 附带 `stickerId` 时，服务端执行同源校验（查 `stickers` 表，未命中返回 `400 INVALID_STICKER`）；落盘于 `events.metadata.stickerId` 并同步递增总计（`use_count` / `last_used_at`）与用户独立计数（`user_use_count` / `user_last_used_at`，与 Psyber 自身 `express` 计数隔离，供前端贴纸面板「常用」栏排序）；拼装对话上下文时统一渲染为 `[sticker:<id>]`（若该贴纸未落入当前 `<stickers>` 稳定快照，则在旁注明 `（贴纸：<label>）`，兼顾语义理解与直接复用）；
 - **Static Prefix `<stickers>` 稳定快照预算**：会话建立冻结 Static Prefix 时（`<core>` 之后、`<continuity>` 之前），先按近期/常用度选出最多 **30 个**贴纸，再在块内按 `pack ASC, id ASC` 固定排序输出（单行格式 `- <id>: <label>`，总预算 `≤ 500` 字符），整段会话稳定命中 Prompt Cache Breakpoint #1，不再每轮于 Dynamic Tail 重复发送；若盘中新增贴纸，仅通过 `<prefix_delta>` 增量补入直至下次换段合并。
 
 ---
