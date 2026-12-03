@@ -428,7 +428,7 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v18 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含 `[sticker:id]`/`express`/`set_mood`，Tier 3 含 `door`/`customize`/`chat_history`/`user_prompt_history`/`memory_history`/`schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v21 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含 1-indexed 按行分页 `read` / `[sticker:id]` / `express` / `set_mood`，Tier 3 含 `door` / `customize` / `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v16 | 静默整理轮（含第一人称视角约束、去项目代码细节与逐行时间戳、`felt`/`source_seq`、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v2 | 独立纯净时间梗概写作轮（日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v3 | 共享记忆规范底座（`[[短标题]]`、逻辑日落盘、最多 2 层自定义子目录、极薄 Frontmatter 与注册表红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |

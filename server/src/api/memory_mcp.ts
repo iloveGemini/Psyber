@@ -139,13 +139,13 @@ const MCP_MEMORY_TOOL_DEFS: McpToolDefinition[] = [
   {
     name: "memory_read",
     readOnly: true,
-    description: "精读单张记忆卡片正文（支持相对 memory/ 路径或 [[短标题]]，支持分段读取）。",
+    description: "精读单张记忆卡片正文（支持相对 memory/ 路径或 [[短标题]]，支持按行分段读取）。",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "相对 memory/ 的路径或 [[短标题]]" },
-        offset: { type: "integer", description: "可选字符起始偏移（默认 0）" },
-        limit: { type: "integer", description: "可选最多读取字符数（默认 8000）" },
+        offset: { type: "integer", description: "可选：起始行号（从 1 开始，默认 1）" },
+        limit: { type: "integer", description: "可选：最多读取行数（默认 200，上限 1000）" },
       },
       required: ["path"],
     },

@@ -562,6 +562,8 @@ export async function runMemoryGistPass(
         const p = String(tc.arguments.path ?? "");
         if (tc.name === "read") {
           res = await memoryTools.read(p, {
+            offset: typeof tc.arguments.offset === "number" ? tc.arguments.offset : undefined,
+            limit: typeof tc.arguments.limit === "number" ? tc.arguments.limit : undefined,
             countAccess: false,
             excludeSpaces: new Set(["sensitive"]),
           });

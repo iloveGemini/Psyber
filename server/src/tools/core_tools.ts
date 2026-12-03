@@ -49,13 +49,13 @@ export const MEMORY_5_TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "read",
-    description: "精读某篇记忆卡片正文（支持相对路径或 [[短标题]]）",
+    description: "精读某篇记忆卡片正文（支持相对路径或 [[短标题]]，按行分段读取）",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string" },
-        offset: { type: "integer" },
-        limit: { type: "integer" },
+        path: { type: "string", description: "相对 memory/ 的路径或 [[短标题]]" },
+        offset: { type: "integer", description: "可选：起始行号（从 1 开始，默认 1）" },
+        limit: { type: "integer", description: "可选：最多读取行数（默认 200，上限 1000）" },
       },
       required: ["path"],
     },
@@ -174,7 +174,7 @@ export function registerCoreTier1Tools(
     tier: 1,
     security: "auto",
     description:
-      "更新我挂在界面左上角的个签/心绪短句（最多 60 字；传空字符串可清空）。平时聊天、独处或闹着玩时都可以随时改。",
+      "更新个签/心绪短句（最多 60 字；传空字符串可清空）。平时聊天、独处或闹着玩时都可以随时改。",
     tags: ["mood", "signature", "status", "个签", "签名", "心情", "状态"],
     parameters: {
       type: "object",
@@ -230,7 +230,7 @@ export function registerCoreTier1Tools(
     tier: 3,
     security: "guarded",
     description:
-      "调整自己与外界的关系门状态（open 开门 / quiet 虚掩 / closed 关门独处）。关门后对方发来的消息会变成门缝纸条，不立即打扰。",
+      "调整自己与外界的关系门状态（open 开门 / quiet 虚掩 / closed 关门独处）。关门后对方发来的消息会变成门缝留言纸条，无需即时回应，将在下次唤醒时递出。",
     tags: ["door", "boundary", "门", "关门", "开门", "虚掩", "独处"],
     parameters: {
       type: "object",
@@ -319,7 +319,7 @@ export function registerCoreTier1Tools(
     tier: 1,
     security: "auto",
     description:
-      "发出情绪较重的具身身体语言（触觉轻震、界面氛围光晕或气泡微动）；发表情贴纸请直接在正文写 [sticker:id]",
+      "用UI动效（触觉轻震、界面氛围光晕或气泡微动）表达情绪或态度",
     tags: ["expression", "haptic", "atmosphere", "motion"],
     parameters: {
       type: "object",
@@ -402,14 +402,14 @@ export function registerCoreTier1Tools(
     name: "read",
     tier: 1,
     security: "auto",
-    description: "精读某篇记忆卡片正文（支持相对路径或 [[短标题]]）",
+    description: "精读某篇记忆卡片正文（支持相对路径或 [[短标题]]，按行分段读取）",
     tags: ["memory", "read"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string" },
-        offset: { type: "integer" },
-        limit: { type: "integer" },
+        path: { type: "string", description: "相对 memory/ 的路径或 [[短标题]]" },
+        offset: { type: "integer", description: "可选：起始行号（从 1 开始，默认 1）" },
+        limit: { type: "integer", description: "可选：最多读取行数（默认 200，上限 1000）" },
       },
       required: ["path"],
     },
@@ -473,7 +473,7 @@ export function registerCoreTier1Tools(
     tier: 3,
     security: "guarded",
     description:
-      "撤回我之前发过的一条消息。聊天画面里会变成「撤回了一条消息」而看不到原文，但我自己的记忆里仍会保留原话。必须精准引用要撤回那句中的一段原文。",
+      "撤回之前发过的一条消息。聊天画面里会变成「撤回了一条消息」而看不到原文，但自己的记忆里仍会保留原话。必须精准引用要撤回那句中的一段原文。",
     tags: ["retract", "social", "撤回", "收回"],
     parameters: {
       type: "object",

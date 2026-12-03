@@ -12,6 +12,7 @@ import type {
 
 import type { ThinkingLevel } from "../core/config.ts";
 import type { ToolDefinition } from "../tools/registry.ts";
+import { debugLogChatPrompt } from "./prompt_debug.ts";
 
 export type LlmErrorCode =
   | "AUTH_EXPIRED"
@@ -234,6 +235,15 @@ export class PiAiChatClient implements ChatModelClient {
 
     let lastThinkingSignature: string | undefined;
 
+    const promptDebug = debugLogChatPrompt(
+      {
+        provider: String(this.model.provider),
+        modelId: this.model.id,
+        api: String(this.model.api),
+      },
+      request,
+    );
+
     try {
       const eventStream = this.models.streamSimple(this.model, context, {
         ...(this.apiKey ? { apiKey: this.apiKey } : {}),
@@ -242,6 +252,7 @@ export class PiAiChatClient implements ChatModelClient {
         temperature: request.temperature,
         maxTokens: request.maxTokens,
         ...(reasoning ? { reasoning } : {}),
+        ...(promptDebug.wireHook ? { onPayload: promptDebug.wireHook } : {}),
         cacheRetention: "short",
         signal: request.signal,
       });

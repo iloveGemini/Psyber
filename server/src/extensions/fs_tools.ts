@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PsyberConfig } from "../core/config.ts";
+import { sliceTextByLines } from "../memory/tools.ts";
 import type { ToolExecutionContext, ToolRegistry } from "../tools/registry.ts";
 import {
   buildBashPolicy,
@@ -14,8 +15,9 @@ import {
   type BashPolicy,
 } from "./bash.ts";
 
-export const DEFAULT_FS_READ_LIMIT = 8_000;
-export const MAX_FS_READ_LIMIT = 32_000;
+export const DEFAULT_FS_READ_LINES = 200;
+export const MAX_FS_READ_LINES = 1_000;
+export const MAX_FS_READ_CHARS = 16_000;
 export const MAX_FS_READ_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const MAX_FS_WRITE_CHARS = 512 * 1024; // 512 KiB
 
@@ -177,8 +179,8 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
       type: "object",
       properties: {
         path: { type: "string", description: "目标文件路径（支持 ~/ 或相对 desk/）" },
-        offset: { type: "integer", description: "可选：起始字符偏移量（默认 0）" },
-        limit: { type: "integer", description: "可选：最多读取字符数（默认 8000，上限 32000）" },
+        offset: { type: "integer", description: "可选：起始行号（从 1 开始，默认 1）" },
+        limit: { type: "integer", description: "可选：最多读取行数（默认 200，上限 1000）" },
       },
       required: ["path"],
     },
@@ -227,20 +229,14 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
       }
 
       const content = rawBytes.toString("utf8");
-      const offset =
-        typeof args.offset === "number" && Number.isFinite(args.offset)
-          ? Math.max(0, Math.floor(args.offset))
-          : 0;
-      const limit =
-        typeof args.limit === "number" && Number.isFinite(args.limit)
-          ? Math.max(1, Math.min(MAX_FS_READ_LIMIT, Math.floor(args.limit)))
-          : DEFAULT_FS_READ_LIMIT;
-
-      const slice = content.slice(offset, offset + limit);
-      const remaining = content.length - (offset + slice.length);
-      const suffix =
-        remaining > 0 ? `\n[文件后续还有 ${remaining} 字符，可传 offset=${offset + slice.length} 继续读取]` : "";
-      return { ok: true, output: slice + suffix };
+      const sliced = sliceTextByLines(content, {
+        offset: typeof args.offset === "number" ? args.offset : undefined,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+        defaultLimitLines: DEFAULT_FS_READ_LINES,
+        maxLimitLines: MAX_FS_READ_LINES,
+        maxChars: MAX_FS_READ_CHARS,
+      });
+      return { ok: true, output: sliced.text };
     },
   });
 

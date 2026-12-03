@@ -1602,6 +1602,42 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       };
     }
     if (validatedMcpServers !== null) {
+      const prevById = new Map((cfg.mcpServers ?? []).map((s) => [s.id, s]));
+      const rawById = new Map<string, Record<string, unknown>>();
+      if (Array.isArray(body.mcpServers)) {
+        for (const item of body.mcpServers) {
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            const rec = item as unknown as Record<string, unknown>;
+            const id = typeof rec.id === "string" ? rec.id.trim() : "";
+            if (id) rawById.set(id, rec);
+          }
+        }
+      }
+      // GET /settings 脱敏后的 McpServerStatusView 不下发 headers/env/cwd/includeTools/excludeTools；
+      // 客户端增删或切换开关时回传 toConfigJson() 会省略这些字段，须自动保留同 ID 原值防止认证头与环境变量被静默清空。
+      validatedMcpServers = validatedMcpServers.map((next) => {
+        const prev = prevById.get(next.id);
+        if (!prev) return next;
+        const raw = rawById.get(next.id) ?? {};
+        const merged: McpServerConfig = { ...next };
+        if (merged.transport === "streamable_http" && prev.transport === "streamable_http") {
+          if (raw.headers === undefined && prev.headers) merged.headers = prev.headers;
+        }
+        if (merged.transport === "stdio" && prev.transport === "stdio") {
+          if (raw.env === undefined && prev.env) merged.env = prev.env;
+          if (raw.cwd === undefined && prev.cwd) merged.cwd = prev.cwd;
+        }
+        if (raw.autoAllowTools === undefined && prev.autoAllowTools) {
+          merged.autoAllowTools = prev.autoAllowTools;
+        }
+        if (raw.includeTools === undefined && prev.includeTools) {
+          merged.includeTools = prev.includeTools;
+        }
+        if (raw.excludeTools === undefined && prev.excludeTools) {
+          merged.excludeTools = prev.excludeTools;
+        }
+        return merged;
+      });
       cfg.mcpServers = validatedMcpServers;
     }
     if (body.memoryMcp && typeof body.memoryMcp === "object" && !Array.isArray(body.memoryMcp)) {

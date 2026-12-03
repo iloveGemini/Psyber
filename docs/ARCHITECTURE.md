@@ -116,7 +116,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 | :--- | :--- | :--- | :--- |
 | **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `set_mood`（左上角个签/心情）+ `tool_search` + `call_tool` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `call_tool` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 

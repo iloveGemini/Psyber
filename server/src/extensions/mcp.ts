@@ -79,15 +79,6 @@ export const MCP_PRESETS: McpPreset[] = [
     trustLevel: "confirm",
   },
   {
-    id: "filesystem",
-    label: "本机只读目录 (Filesystem)",
-    description: "授权 Psyber 按需查看指定文件夹内的文档（请将路径改为允许访问的目录）",
-    transport: "stdio",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/folder"],
-    trustLevel: "confirm",
-  },
-  {
     id: "tavily",
     label: "Tavily 联网搜索",
     description: "通过 Streamable HTTP 接入 Tavily 实时网页检索（只读搜索默认免审批）",
