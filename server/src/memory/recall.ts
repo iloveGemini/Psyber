@@ -1113,7 +1113,8 @@ export async function recallMemories(opts: {
     if (remainingBudget < 160) return null;
     const body = await readCardBody(cand.row.path);
     if (body === null) return null;
-    const whenLabel = vagueWhen(cand.row.updated_at, nowMs, clock.timeZone);
+    const whenMs = cand.row.kind === "episode" ? cand.row.created_at : cand.row.updated_at;
+    const whenLabel = vagueWhen(whenMs, nowMs, clock.timeZone);
     const trackLabel =
       cand.track === "same_activity"
         ? "同活动"

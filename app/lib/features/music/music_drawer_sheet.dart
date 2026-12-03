@@ -96,7 +96,17 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
   MusicQrView? _qr;
   String _qrStatusText = '';
   bool _qrBusy = false;
+  bool _savingQuality = false;
   Timer? _qrPollTimer;
+
+  static const List<(String, String, String)> _neteaseQualityOptions = [
+    ('standard', '标准', '128k · 起播最快'),
+    ('exhigh', '极高', '320k · 默认均衡'),
+    ('lossless', '无损', 'FLAC · 需 VIP'),
+    ('hires', 'Hi-Res', '高解析 · 需 VIP'),
+    ('jyeffect', '高清臻音', 'Spatial Audio · 需 VIP'),
+    ('jymaster', '超清母带', '母带级 · 需 VIP'),
+  ];
 
   MusicController get _music => widget.appController.musicController;
   ConnectionProfile? get _profile => widget.appController.profileNotifier.value;
@@ -348,6 +358,39 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
     };
   }
 
+  String _qualityLabel(String slug) {
+    for (final opt in _neteaseQualityOptions) {
+      if (opt.$1 == slug) return opt.$2;
+    }
+    return switch (slug) {
+      'higher' => '较高',
+      'sky' => '沉浸环绕',
+      _ => '极高',
+    };
+  }
+
+  Future<void> _selectNeteaseQuality(String quality) async {
+    if (_savingQuality || quality == _music.neteaseQuality) return;
+    setState(() => _savingQuality = true);
+    try {
+      final saved = await widget.appController.patchSettings({
+        'music': {'neteaseQuality': quality},
+      });
+      if (!mounted) return;
+      if (saved != null) {
+        await _music.updateNeteaseQuality(quality);
+      } else {
+        _music.reportError('保存音质档位失败，请检查网络连接');
+      }
+    } catch (err) {
+      if (mounted) {
+        _music.reportError('切换音质失败：${_formatBriefError(err)}');
+      }
+    } finally {
+      if (mounted) setState(() => _savingQuality = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -509,6 +552,56 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                   ],
                 ),
               ),
+              if (!isNoise && track != null && track.source == 'netease')
+                PopupMenuButton<String>(
+                  key: const Key('music_quality_quick_menu'),
+                  tooltip: '切换网易云音质',
+                  enabled: !_savingQuality,
+                  onSelected: (q) => unawaited(_selectNeteaseQuality(q)),
+                  itemBuilder: (ctx) => [
+                    for (final opt in _neteaseQualityOptions)
+                      PopupMenuItem<String>(
+                        value: opt.$1,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              opt.$1 == _music.neteaseQuality
+                                  ? PhosphorIconsFill.checkCircle
+                                  : PhosphorIconsLight.circle,
+                              size: 14,
+                              color: opt.$1 == _music.neteaseQuality
+                                  ? colors.accent
+                                  : colors.inkFaint,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(opt.$2, style: const TextStyle(fontSize: 13)),
+                            const SizedBox(width: 6),
+                            Text(
+                              opt.$3,
+                              style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: colors.inkDeep.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: Text(
+                      _qualityLabel(_music.neteaseQuality),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ),
+                ),
               if (!isNoise &&
                   track != null &&
                   track.source == 'netease' &&
@@ -932,84 +1025,154 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
             ),
           );
         }
-        if (auth.isLoggedIn) {
-          return Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: colors.mineralCanvas,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: colors.hairline),
-            ),
-            child: Row(
-              children: [
-                Icon(PhosphorIconsLight.userCircle, size: 32, color: colors.inkDeep),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        auth.nickname ?? '已登录网易云账号',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: colors.inkDeep,
-                        ),
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildQualitySelectorCard(colors),
+            const SizedBox(height: 10),
+            if (auth.isLoggedIn)
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: colors.hairline),
+                ),
+                child: Row(
+                  children: [
+                    Icon(PhosphorIconsLight.userCircle, size: 32, color: colors.inkDeep),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            auth.nickname ?? '已登录网易云账号',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                          Text(
+                            'Cookie 仅存在你自己的服务端 credentials.json（0600 权限）',
+                            style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                          ),
+                        ],
                       ),
-                      Text(
-                        'Cookie 仅存在你自己的服务端 credentials.json（0600 权限）',
-                        style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
-                      ),
+                    ),
+                    OutlinedButton(
+                      key: const Key('music_netease_logout'),
+                      onPressed: _music.logoutNetease,
+                      child: const Text('退出登录', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: colors.hairline),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Text(
+                      '扫码登录仅在你的 Psyber 服务端 credentials.json（0600 权限）保存网易云 Cookie，用于解锁个人歌单、红心、日推与心动模式。',
+                      style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.5),
+                    ),
+                    const SizedBox(height: 12),
+                    if (_qr != null && _qr!.qrUrl.isNotEmpty) ...[
+                      QrCodeView(data: _qr!.qrUrl, size: 168),
+                      const SizedBox(height: 8),
                     ],
-                  ),
+                    if (_qrStatusText.isNotEmpty) ...[
+                      Text(
+                        _qrStatusText,
+                        style: TextStyle(fontSize: 12, color: colors.accent),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    FilledButton.icon(
+                      key: const Key('music_netease_qr_btn'),
+                      style: FilledButton.styleFrom(backgroundColor: colors.inkDeep),
+                      onPressed: _qrBusy ? null : _startQrLogin,
+                      icon: const Icon(PhosphorIconsLight.qrCode, size: 16),
+                      label: Text(_qr != null ? '刷新二维码' : '生成网易云扫码二维码'),
+                    ),
+                  ],
                 ),
-                OutlinedButton(
-                  key: const Key('music_netease_logout'),
-                  onPressed: _music.logoutNetease,
-                  child: const Text('退出登录', style: TextStyle(fontSize: 12)),
-                ),
-              ],
-            ),
-          );
-        }
-
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: colors.mineralCanvas,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: colors.hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Text(
-                '扫码登录仅在你的 Psyber 服务端 credentials.json（0600 权限）保存网易云 Cookie，用于解锁个人歌单、红心、日推与心动模式。',
-                style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.5),
               ),
-              const SizedBox(height: 12),
-              if (_qr != null && _qr!.qrUrl.isNotEmpty) ...[
-                QrCodeView(data: _qr!.qrUrl, size: 168),
-                const SizedBox(height: 8),
-              ],
-              if (_qrStatusText.isNotEmpty) ...[
-                Text(
-                  _qrStatusText,
-                  style: TextStyle(fontSize: 12, color: colors.accent),
-                ),
-                const SizedBox(height: 8),
-              ],
-              FilledButton.icon(
-                key: const Key('music_netease_qr_btn'),
-                style: FilledButton.styleFrom(backgroundColor: colors.inkDeep),
-                onPressed: _qrBusy ? null : _startQrLogin,
-                icon: const Icon(PhosphorIconsLight.qrCode, size: 16),
-                label: Text(_qr != null ? '刷新二维码' : '生成网易云扫码二维码'),
-              ),
-            ],
-          ),
+          ],
         );
     }
+  }
+
+  Widget _buildQualitySelectorCard(PsyberColors colors) {
+    final current = _music.neteaseQuality;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(PhosphorIconsLight.sliders, size: 15, color: colors.inkDeep),
+              const SizedBox(width: 6),
+              Text(
+                '音质档位',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: colors.inkDeep,
+                ),
+              ),
+              const Spacer(),
+              if (_savingQuality)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 1.5),
+                )
+              else
+                Text(
+                  _qualityLabel(current),
+                  style: TextStyle(fontSize: 11.5, color: colors.accent),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final opt in _neteaseQualityOptions)
+                ChoiceChip(
+                  key: Key('music_quality_${opt.$1}'),
+                  label: Text(opt.$2, style: const TextStyle(fontSize: 11.5)),
+                  selected: current == opt.$1,
+                  onSelected: _savingQuality
+                      ? null
+                      : (_) => unawaited(_selectNeteaseQuality(opt.$1)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '默认极高（320k）；无损 / 高清臻音 / 超清母带需网易云 VIP，单曲不支持时会自动回落极高音质。',
+            style: TextStyle(fontSize: 11, color: colors.inkFaint, height: 1.4),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildTrackList(

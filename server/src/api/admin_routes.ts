@@ -5,6 +5,8 @@ import {
   DEFAULT_CIRCADIAN_CONFIG,
   DEFAULT_NOTIFICATIONS_CONFIG,
   DEFAULT_RECALL_CONFIG,
+  isNeteaseAudioQuality,
+  NETEASE_AUDIO_QUALITIES,
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
@@ -1363,6 +1365,20 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           400,
         );
       }
+      if (
+        body.music.neteaseQuality !== undefined &&
+        !isNeteaseAudioQuality(body.music.neteaseQuality)
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_SETTINGS",
+              message: `music.neteaseQuality 须为 ${NETEASE_AUDIO_QUALITIES.join(" / ")} 之一`,
+            },
+          },
+          400,
+        );
+      }
       if (body.music.localDirs !== undefined) {
         if (!Array.isArray(body.music.localDirs)) {
           return c.json(
@@ -1524,14 +1540,14 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       const rawLevel = body.llm.thinking?.level;
       if (
         rawLevel !== undefined &&
-        rawLevel !== "auto" &&
         rawLevel !== "off" &&
         rawLevel !== "low" &&
         rawLevel !== "medium" &&
-        rawLevel !== "high"
+        rawLevel !== "high" &&
+        rawLevel !== "xhigh"
       ) {
         return c.json(
-          { error: { code: "INVALID_SETTINGS", message: "llm.thinking.level 须为 auto/off/low/medium/high" } },
+          { error: { code: "INVALID_SETTINGS", message: "llm.thinking.level 须为 off/low/medium/high/xhigh" } },
           400,
         );
       }
@@ -1561,6 +1577,22 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         if (v === null) {
           delete nextSlots[k];
         }
+      }
+      if (Array.isArray(nextSlots.chatCandidates)) {
+        const seen = new Set<string>();
+        const cleaned: Array<{ provider: string; model: string }> = [];
+        for (const item of nextSlots.chatCandidates) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const provider = typeof rec.provider === "string" ? rec.provider.trim() : "";
+          const model = typeof rec.model === "string" ? rec.model.trim() : "";
+          if (!provider || !model) continue;
+          const key = `${provider}::${model}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push({ provider, model });
+        }
+        nextSlots.chatCandidates = cleaned;
       }
       cfg.llm = {
         providers: nextProviders,

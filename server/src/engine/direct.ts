@@ -524,6 +524,7 @@ export class DirectEngine {
   private lastAssistantModel: string | null = null;
   private activeChatWaiters = 0;
   private yieldableTidyAbort: AbortController | null = null;
+  private activeTurn: { turnId: string; mode: "chat" | "wake" } | null = null;
 
   constructor(private readonly deps: DirectEngineDeps) {
     const nowMs = deps.clock.now();
@@ -813,6 +814,11 @@ export class DirectEngine {
 
   isRolloverInProgress(): boolean {
     return this.rolloverInProgress;
+  }
+
+  /** 返回当前已进入前台可见态的在途轮次（chat 立即可见，wake 在确认非 [SILENT] 推流后可见） */
+  getActiveTurn(): { turnId: string; mode: "chat" | "wake" } | null {
+    return this.activeTurn ? { ...this.activeTurn } : null;
   }
 
   /** 等待当前正在执行的对话轮或换段锁释放（用于开启记忆 MCP 出差模式前的安全交接） */
@@ -1442,7 +1448,8 @@ export class DirectEngine {
         recallCount = hits.length;
         if (hits.length > 0) {
           const lines = hits.map(
-            (h) => `- ${h.path}（${vagueWhen(h.updatedAt, nowMs, tz)} · kind: ${h.kind}）：${h.title}`,
+            (h) =>
+              `- ${h.path}（${vagueWhen(h.kind === "episode" ? h.createdAt : h.updatedAt, nowMs, tz)} · kind: ${h.kind}）：${h.title}`,
           );
           ctxBlocks.push(
             `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考">\n${lines.join("\n")}\n</recalled_memories>`,
@@ -2021,6 +2028,7 @@ export class DirectEngine {
     const flushWakeStart = () => {
       if (streamStarted) return;
       streamStarted = true;
+      this.activeTurn = { turnId, mode: opts.mode };
       opts.callbacks?.onTurnStart?.({ turnId, mode: opts.mode });
       for (const item of pendingThinkingChunks) {
         opts.callbacks?.onThinkingDelta?.(item.delta, item.step);
@@ -2034,6 +2042,7 @@ export class DirectEngine {
     };
 
     if (streamStarted) {
+      this.activeTurn = { turnId, mode: opts.mode };
       opts.callbacks?.onTurnStart?.({ turnId, mode: opts.mode });
       if (cp) {
         // 断点续跑：先向客户端补推前序已完成步骤的思考链、工具手账进度与前缀正文
@@ -2957,6 +2966,10 @@ export class DirectEngine {
         error: lastError,
         checkpoint: buildCheckpoint(),
       };
+    } finally {
+      if (this.activeTurn?.turnId === turnId) {
+        this.activeTurn = null;
+      }
     }
   }
 }

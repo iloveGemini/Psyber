@@ -1,11 +1,19 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-02（落地多候选地址并发竞速自愈与内网直连绕代理、伴看后台接力 `cinema_relay` 独立事件落库重构及代码审查修复）。
+> 最后更新：2026-12-03（完成工作区代码审查 4 项修复与回归用例；此前已完成重开客户端忙碌态恢复、网易云并发解析与音质可选及 iOS 四项修复）。
 
-## 1. 当前阶段：多端点并发竞速自愈、伴看后台接力独立事件落库（`cinema_relay`）、思考过程温和台词与原生翻译、观影伴看剧情摘要与角色预抠图确认、Spec 06/08 与官方 OAuth 已落地
+## 1. 当前阶段：重开客户端回复忙碌态恢复、网易云并发解析与音质档位可选、iOS 体验与感知/播放器四项修复、多端点并发竞速自愈、伴看后台接力独立事件落库（`cinema_relay`）、思考过程温和台词与原生翻译、观影伴看剧情摘要与角色预抠图确认、Spec 06/08 与官方 OAuth 已落地
 
 ### 已完成
+- **工作区代码审查 4 项修复（`server/` + `app/`，2026-12-03）**：① `app/ios/Runner/AppDelegate.swift` 修复 `PsyberIosPerceptionManager` 定位反解时区在 `ambient` 未开或缓存/节流/报错分支下 `pendingTimezoneCallbacks` 悬空挂死，并补充 `PsyberIosMediaController` 清理超 5 分钟的 `psyber_video_*` 临时视频文件防磁盘泄漏；② `server/src/engine/direct.ts`、`server/src/api/app.ts` 与 `app/lib/core/state/app_controller.dart` 补齐非静默 `wake` 轮次的 `activeTurnId` 透出（`[SILENT]` 仍保持隐藏）并在快照刷新时保护未落盘的流式 `wake` 气泡不被误清；③ `app/lib/core/music/music_controller.dart` 在播放中切换网易云音质重载后同步回推服务端最新 `isPlaying` 与 `currentTrack` 状态；补充 `tests/events_and_api.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
+- **修复关闭重开客户端丢失回复忙碌态（`docs/` + `server/` + `app/`，2026-12-03）**：`server/src/api/app.ts` 在 `GET /api/v1/chat/history` 读取历史与 `activeTurnId` 前记录并返回 `latestStreamSeq`（同步更新 `docs/spec/04-api-and-flutter.md` 与 `tests/events_and_api.test.ts`）；Flutter `models.dart` 解析 `latestStreamSeq`，`app_controller.dart` 在 `refreshSnapshot()` 中依据 `activeTurnId` 自动恢复/切换 `activeTurnNotifier`（并排除已落库助手回复防误挂），同时在冷启动时用 `latestStreamSeq` 初始化 `_lastStreamSeq` 衔接首次 SSE 补帧以防快照与建连间隙漏收 `turn.done`；补充 `app/test/psyber_app_test.dart` 回归用例。
+- **网易云曲目并发解析与音质档位可选（`server/` + `app/`，2026-12-02）**：`server/src/extensions/music/netease_provider.ts` 将 `resolveTrack` 改为 `Promise.all` 并发拉取音频直链、歌词与曲目详情，并按 `music.neteaseQuality`（默认 `exhigh`，可选 `standard`/`higher`/`exhigh`/`lossless`/`hires`/`jyeffect`(高清臻音)/`sky`/`jymaster`）请求 `song_url_v1`，高档位无直链时自动平滑回落 `exhigh`→`song_url`；`core/config.ts`、`admin_routes.ts`、`extensions/music/service.ts` 完成配置持久化、校验与 `/api/v1/music/state` 透出；Flutter `models.dart`、`music_controller.dart`、`music_drawer_sheet.dart` 在「网易云」页与当前播放卡片新增 6 档音质选择与切档无缝重载。
+- **定位时区感知、iOS 气泡宽度、iOS 媒体选择与内置播放器止血（`server/` + `app/`，2026-12-02）**：
+  - **时区感知改由地理定位反解**：`app/ios/Runner/AppDelegate.swift` 将 `getTimeZone`、`maybeReportTimezoneOnWake` 与 `SignificantLocationChanges` 改为本机 `CoreLocation` + `CLGeocoder` 反解 `placemark.timeZone`（30m / 20km 节流，经纬度永不离机），不再读取系统手动时区设置；`perception_reporter.dart` 停止桌面端上报系统时区，消除 macOS/iOS 时区来回覆盖与出差不改系统时区失效问题，同步更新设置页说明与回归用例。
+  - **iOS 气泡宽度收窄**：`timeline_items.dart` 在窄屏（`<720px`）将用户气泡上限由固定 `540px` 改为屏宽 `74%`、门缝纸条改为 `82%`，避免铺满屏幕。
+  - **iOS `+` 号原生相册选图与短视频抽帧**：`AppDelegate.swift` 新增 `psyber/media` 通道（`PHPickerViewController` 免相册权限弹窗，HEIC 自动转 JPEG，短视频 `AVAssetImageGenerator` 本地抽帧并清理临时文件）；`image_picker.dart`/`desktop_media.dart`/`chat_page.dart` 打通 iOS 选图与短视频抽帧发送。
+  - **内置播放器关闭与僵尸注入修复**：`music_mini_capsule.dart` 增加一键关闭按钮（`music_capsule_close`）；`music_controller.dart` 修正 `hasCapsuleContent` 在 `silent` 态隐藏、`stopAllPlayback` 清空 `currentTrack` 并在原生中断/报错/队列播完时同步 `isPlaying: false`；`server/src/extensions/music/service.ts` 在 `silent` 清空 `currentTrack` 并为 `getContextLine()` 增加 10 分钟活跃播放超时兜底；`server/src/index.ts` 确保 `built_in` 停止时同步清除 `PerceptionHub` 播放态；补充 `tests/music_extension.test.ts` 回归用例。
 - **伴看后台防溢出接力独立事件落库（`cinema_relay`，`server/` + `app/`，2026-12-02）**：`extensions/cinema.ts` 将后台防溢出收拢由内存 `<cowatch_relay>` 拼接改为即时摘要（经 `engine/digest.ts` `generateCinemaRelayDigest` 看图+台词+已核实角色，未配置或失败时按预算确定性裁剪）并直接作为不可变 `kind='cinema_relay'` 事件落库 SQLite `events`；`engine/direct.ts`、`engine/tidy.ts`、`engine/replay_runner.ts` 与 `extensions/chat_history.ts` 统一经 `formatCinemaRelayContent` 纳入历史回放、睡前整理、历史搬家与 FTS 检索；`store/events.ts` 与 Flutter `models.dart`/`chat_page.dart` 对聊天时间线隐藏 `cinema_relay` 不刷屏；审查修复 `shouldDigestCinemaSnapshot` 与 `reusedGrid` 判定，移除对 `relaySegmentsCount` 的旧依赖防离线误报摘要失败或重复摘要旧图；同步更新 `tests/cinema_activity.test.ts`（11/11，350 断言）。
 - **客户端换 Wi-Fi / 局域网 ↔ Tailscale 双路无感切换与代理 `HTTP 502` 修复（`server/` + `app/`，2026-12-02）**：`server/src/api/discovery.ts` `getLanUrls` 确定性排序常规局域网 IP 优先、Tailscale（`100.64–127.x`）随后，`admin_routes.ts` 鉴权 `GET /api/v1/genesis` 下发 `serverUrls`；Flutter `api_client.dart` 新增 `isDirectLocalOrLanHost` 对回环/私网/`*.local`/Tailscale/IPv6 ULA 强制 `DIRECT` 绕代理（审查修复严格匹配 `^(fe80:|f[cd][0-9a-f]{2}:)` 防误伤 `fc`/`fd` 公网域名）；`models.dart` 为 `ConnectionProfile` 新增持久化 `backupUrls` 与双向保留切换（`withMergedBackupUrls` 优先保留服务端最新下发地址），`app_controller.dart` 在二维码配对、切换缓存实例及每次 `getGenesis` 自动维护多地址，断连时经 `_raceProbeUrls` 并发竞速 `127.0.0.1`/已记 `backupUrls`/局域网 UDP 发现并严格校验同 `instanceId` 无缝切回（免重配对）；补充 `psyber_app_test.dart` 双向切换回归用例。
 - **思考过程温和随机台词、流式单行思绪预览与 Apple 原生本地翻译（`app/`，2026-12-02）**：
@@ -98,5 +106,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-02）**：`bun run typecheck` 零错误；`tests/cinema_activity.test.ts` **11/11 pass**（350 断言）；全量 `bun test` **219/219 pass**（43 文件、3559 断言）。
-- **`app/`（2026-12-02）**：前期 `flutter analyze` 零告警、`flutter test` **49 pass / 0 fail**；本轮审查小修（`api_client.dart`/`models.dart`/`app_controller.dart`）待本机终端补跑 `flutter analyze && flutter test`。
+- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **221/221 pass**（`3583` 断言，覆盖 `events_and_api.test.ts` 3/3 含非静默/`[SILENT]` `wake` 的 `activeTurnId` 回归用例）。
+- **`app/`（2026-12-03）**：完成 iOS 定位时区回调/临时视频清理、`wake` 流式态保活与网易云切音质状态回推修复及 `psyber_app_test.dart` 回归用例；本机实跑 `flutter test` 全量通过。

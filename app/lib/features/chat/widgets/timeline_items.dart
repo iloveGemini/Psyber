@@ -1323,11 +1323,21 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   children: [
                     ConstrainedBox(
                       constraints: BoxConstraints(
-                        maxWidth: isUser
-                            ? 540
-                            : (item.isDoorNote
-                                ? 580
-                                : PsyberTheme.readingMaxWidth),
+                        maxWidth: () {
+                          final screenWidth = MediaQuery.sizeOf(context).width;
+                          final isCompact = screenWidth < 720;
+                          if (isUser) {
+                            return isCompact
+                                ? (screenWidth * 0.74).clamp(200.0, 540.0)
+                                : 540.0;
+                          }
+                          if (item.isDoorNote) {
+                            return isCompact
+                                ? (screenWidth * 0.82).clamp(220.0, 580.0)
+                                : 580.0;
+                          }
+                          return PsyberTheme.readingMaxWidth;
+                        }(),
                       ),
                       child: ValueListenableBuilder<bool>(
                         valueListenable: widget.controller.isAppForegroundNotifier,

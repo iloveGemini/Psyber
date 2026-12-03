@@ -228,7 +228,6 @@ export class PiAiChatClient implements ChatModelClient {
     const reasoning =
       request.thinkingLevel &&
       request.thinkingLevel !== "off" &&
-      request.thinkingLevel !== "auto" &&
       this.model.reasoning
         ? request.thinkingLevel
         : undefined;

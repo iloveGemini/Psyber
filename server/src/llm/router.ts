@@ -104,17 +104,18 @@ export function withTimeoutSignal(
 
 /** 归一化思考深度档位（兼容旧版 thinking.enabled 布尔字段） */
 export function resolveEffectiveThinkingLevel(config: PsyberConfig): ThinkingLevel {
-  const level = config.llm?.thinking?.level;
+  const level = config.llm?.thinking?.level as string | undefined;
   if (
-    level === "auto" ||
     level === "off" ||
     level === "low" ||
     level === "medium" ||
-    level === "high"
+    level === "high" ||
+    level === "xhigh"
   ) {
     return level;
   }
-  return config.llm?.thinking?.enabled === false ? "off" : "auto";
+  if (level === "auto") return "medium";
+  return config.llm?.thinking?.enabled === false ? "off" : "medium";
 }
 
 function resolveModelRef(
@@ -508,7 +509,7 @@ export async function discoverProviderModels(
       toolCall: meta?.toolCall ?? base?.toolCall ?? true,
       ...(meta?.cost ? { cost: meta.cost } : {}),
       source: meta?.source ?? base?.source ?? "fallback",
-      thinkingLevels: reasoning ? ["auto", "off", "low", "medium", "high"] : ["off"],
+      thinkingLevels: reasoning ? ["off", "low", "medium", "high", "xhigh"] : ["off"],
     };
   };
 
@@ -767,6 +768,7 @@ export async function discoverProviderModels(
   const slots = config.llm?.slots;
   const configuredRefs: ModelRef[] = [
     ...(slots?.chat ? [slots.chat] : []),
+    ...(slots?.chatCandidates ?? []),
     ...(slots?.fallbacks ?? []),
     ...(slots?.memory_task ? [slots.memory_task] : []),
     ...(slots?.digest ? [slots.digest] : []),

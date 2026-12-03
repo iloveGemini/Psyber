@@ -555,7 +555,8 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       } catch {
         excerpt = "（正文读取失败）";
       }
-      const when = vagueWhen(item.row.updated_at, nowMs, tz);
+      const whenMs = item.row.kind === "episode" ? item.row.created_at : item.row.updated_at;
+      const when = vagueWhen(whenMs, nowMs, tz);
       const recallHint = item.row.when_to_recall ? ` | 何时想起：${item.row.when_to_recall}` : "";
       blocks.push(
         `[${i + 1}] [[${item.row.title}]] (${item.row.path})\n` +

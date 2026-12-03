@@ -282,48 +282,70 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     if (!rawId || !/^\d+$/.test(rawId)) return null;
     const cookie = await this.readCookie();
     const ncm = this.getClient();
+    const preferredQuality = this.deps.getMusicConfig().neteaseQuality || "exhigh";
 
-    let rawUrl = "";
-    try {
-      const urlRes = await ncm.song_url_v1({ id: rawId, level: "exhigh", cookie });
-      rawUrl = urlRes.body?.data?.[0]?.url || "";
-    } catch {
-      // 回落旧版 song_url
-    }
-    if (!rawUrl) {
+    const fetchStreamUrl = async (): Promise<string | undefined> => {
+      let rawUrl = "";
       try {
-        const fb = await ncm.song_url({ id: rawId, br: 320000, cookie });
-        rawUrl = fb.body?.data?.[0]?.url || "";
+        const urlRes = await ncm.song_url_v1({ id: rawId, level: preferredQuality, cookie });
+        rawUrl = urlRes.body?.data?.[0]?.url || "";
       } catch {
-        // 下方统一抛错
+        // 请求失败时尝试下方回落
       }
-    }
-    const streamUrl = forceHttps(rawUrl);
+      if (!rawUrl && preferredQuality !== "exhigh") {
+        try {
+          const exhighRes = await ncm.song_url_v1({ id: rawId, level: "exhigh", cookie });
+          rawUrl = exhighRes.body?.data?.[0]?.url || "";
+        } catch {
+          // 继续回落旧版 song_url
+        }
+      }
+      if (!rawUrl) {
+        try {
+          const fb = await ncm.song_url({ id: rawId, br: 320000, cookie });
+          rawUrl = fb.body?.data?.[0]?.url || "";
+        } catch {
+          // 下方统一抛错
+        }
+      }
+      return forceHttps(rawUrl);
+    };
+
+    const fetchLyrics = async (): Promise<string | undefined> => {
+      try {
+        const lyricRes = await ncm.lyric_new({ id: rawId, cookie });
+        return lyricRes.body?.lrc?.lyric || undefined;
+      } catch {
+        // 歌词失败不阻塞播放
+        return undefined;
+      }
+    };
+
+    const fetchMeta = async (): Promise<MusicTrack | null | undefined> => {
+      if (metaHint) return metaHint;
+      if (!ncm.song_detail) return null;
+      try {
+        const detail = await ncm.song_detail({ ids: rawId, cookie });
+        const first = detail.body?.songs?.[0];
+        return first ? normalizeTrack(first) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // 音频直链、歌词与曲目详情并发拉取，显著缩短切歌/起播等待耗时
+    const [streamUrl, lrcText, resolvedMeta] = await Promise.all([
+      fetchStreamUrl(),
+      fetchLyrics(),
+      fetchMeta(),
+    ]);
+
     if (!streamUrl) {
       throw new MusicError(
         "TRACK_UNAVAILABLE",
         "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片抽屉扫码登录网易云账号）",
         404,
       );
-    }
-
-    let lrcText: string | undefined;
-    try {
-      const lyricRes = await ncm.lyric_new({ id: rawId, cookie });
-      lrcText = lyricRes.body?.lrc?.lyric || undefined;
-    } catch {
-      // 歌词失败不阻塞播放
-    }
-
-    let resolvedMeta = metaHint;
-    if (!resolvedMeta && ncm.song_detail) {
-      try {
-        const detail = await ncm.song_detail({ ids: rawId, cookie });
-        const first = detail.body?.songs?.[0];
-        if (first) resolvedMeta = normalizeTrack(first);
-      } catch {
-        // ignore
-      }
     }
 
     return {

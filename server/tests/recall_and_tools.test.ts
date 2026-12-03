@@ -1022,7 +1022,8 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
         .query("SELECT COUNT(*) AS cnt FROM card_embeddings WHERE model_key = 'mock:flaky-batch'")
         .get() as { cnt: number }
     ).cnt;
-    missingFileHandled = savedEmbCount === 16;
+    // ep-deleted.md（2026-11-20）排在 2026-11-18 批量卡之前，首块 16 张切片里跳过该缺失文件后落库 15 张，第 2 块限流失败不影响首块检查点
+    missingFileHandled = savedEmbCount === 15;
     expect(missingFileHandled).toBe(true);
 
     // 6) candidatePoolLimit 不得挤掉 daily_recent；且 reranker/gate 失败时 applyRuleFallback 守住 0.35 向量门槛
@@ -1158,8 +1159,14 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
             for (const k of Object.keys(req.questions)) {
               if (k === "needs_memory") continue;
               const block = req.input.split("\n\n").find((b) => b.includes(`[${k}]`));
-              // ep-v1-old 给 0.29（近阈值但 < 0.30），其余给 0.02
-              answers[k] = { noul: block?.includes("ep-v1-old.md") ? 0.29 : 0.02 };
+              // ep-v1-old 给 0.29（近阈值但 < 0.30），promise 给 0.01 避免因排序被选成锚点，验证通过 1 跳双链翻出
+              answers[k] = {
+                noul: block?.includes("ep-v1-old.md")
+                  ? 0.29
+                  : block?.includes("2026-11-20-promise.md")
+                    ? 0.01
+                    : 0.02,
+              };
             }
             return { answers, backend: "mock" };
           }

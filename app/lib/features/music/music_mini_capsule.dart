@@ -94,7 +94,7 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
     // 兼顾带灵动岛的 iPhone（顶部安全区 ~59pt）与桌面端顶栏按钮避让
     final minTop = topSafe > 52.0 ? topSafe : 52.0;
     final defaultTopBase = topSafe > 56.0 ? topSafe : 56.0;
-    const capsuleWidth = 252.0;
+    const capsuleWidth = 272.0;
     const capsuleHeight = 52.0;
     const margin = 12.0;
 
@@ -254,6 +254,18 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
                       ),
                       onPressed: () => ctrl.playNext(),
                     ),
+                  IconButton(
+                    key: const Key('music_capsule_close'),
+                    tooltip: '关闭播放器',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 24, height: 28),
+                    icon: Icon(
+                      PhosphorIconsLight.x,
+                      size: 14,
+                      color: colors.inkQuiet,
+                    ),
+                    onPressed: () => ctrl.stopAllPlayback(),
+                  ),
                 ],
               ),
             ),

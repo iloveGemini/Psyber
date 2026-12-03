@@ -226,6 +226,7 @@ class MusicController extends ChangeNotifier {
   MusicOverviewView get overview => _overview;
   MusicPlaybackStateView get state => _overview.state;
   bool get enabled => _overview.enabled;
+  String get neteaseQuality => _overview.neteaseQuality;
   bool get isPlaying => _localPlaying;
   double get positionSec => _localPositionSec;
   double get durationSec => _localDurationSec;
@@ -249,9 +250,10 @@ class MusicController extends ChangeNotifier {
   }
 
   bool get hasCapsuleContent =>
-      state.currentTrack != null ||
-      (state.soundTrackMode == 'noise' && _localPlaying) ||
-      _localPlaying;
+      state.soundTrackMode != 'silent' &&
+      (state.currentTrack != null ||
+          (state.soundTrackMode == 'noise' && _localPlaying) ||
+          _localPlaying);
 
   void clearError() {
     if (_errorMessage == null) return;
@@ -279,6 +281,7 @@ class MusicController extends ChangeNotifier {
         state: fetched.state.copyWith(isPlaying: false),
         sources: fetched.sources,
         neteaseAuth: fetched.neteaseAuth,
+        neteaseQuality: fetched.neteaseQuality,
         localTrackCount: fetched.localTrackCount,
       );
       _syncLyricsAndTimingFromState(_overview.state);
@@ -308,6 +311,7 @@ class MusicController extends ChangeNotifier {
         state: fetched.state.copyWith(isPlaying: _localPlaying),
         sources: fetched.sources,
         neteaseAuth: fetched.neteaseAuth,
+        neteaseQuality: fetched.neteaseQuality,
         localTrackCount: fetched.localTrackCount,
       );
       if (fetched.neteaseAuth.isLoggedIn) {
@@ -339,6 +343,7 @@ class MusicController extends ChangeNotifier {
       state: nextState,
       sources: _overview.sources,
       neteaseAuth: _overview.neteaseAuth,
+      neteaseQuality: _overview.neteaseQuality,
       localTrackCount: _overview.localTrackCount,
     );
     _syncLyricsAndTimingFromState(nextState);
@@ -398,12 +403,55 @@ class MusicController extends ChangeNotifier {
       state: _overview.state,
       sources: _overview.sources,
       neteaseAuth: auth,
+      neteaseQuality: _overview.neteaseQuality,
       localTrackCount: _overview.localTrackCount,
     );
     notifyListeners();
     final profile = _getProfile();
     if (auth.isLoggedIn && profile != null) {
       unawaited(_refreshLikes(profile));
+    }
+  }
+
+  /// 更新当前网易云音质档位；若正在播放网易云曲目则按新档位无缝重载音频流。
+  Future<void> updateNeteaseQuality(String quality) async {
+    final clean = quality.trim();
+    if (clean.isEmpty || _disposed) return;
+    final changed = clean != _overview.neteaseQuality;
+    _overview = MusicOverviewView(
+      enabled: _overview.enabled,
+      state: _overview.state,
+      sources: _overview.sources,
+      neteaseAuth: _overview.neteaseAuth,
+      neteaseQuality: clean,
+      localTrackCount: _overview.localTrackCount,
+    );
+    notifyListeners();
+    if (!changed) return;
+    final profile = _getProfile();
+    final cur = state.currentTrack;
+    if (profile != null &&
+        state.soundTrackMode == 'music' &&
+        cur != null &&
+        cur.source == 'netease') {
+      final stripped = cur.copyWith(clearStreamUrl: true);
+      _patchLocalState(currentTrack: stripped);
+      if (_localPlaying) {
+        final started = await _startTrackPlayback(
+          profile,
+          stripped,
+          positionSec: _localPositionSec,
+        );
+        if (started == null || _disposed) return;
+        await _pushStatePatch(profile, {
+          'soundTrackMode': 'music',
+          'isPlaying': started,
+          'currentTrack': (_overview.state.currentTrack ?? stripped).toJson(),
+        });
+      } else {
+        _loadedTrackAudioId = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -549,13 +597,37 @@ class MusicController extends ChangeNotifier {
     _busy = false;
     _localPlaying = false;
     _loadedTrackAudioId = null;
-    _patchLocalState(soundTrackMode: 'silent', isPlaying: false);
+    _overview = MusicOverviewView(
+      enabled: _overview.enabled,
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'silent',
+        activeNoiseTrack: state.activeNoiseTrack,
+        isPlaying: false,
+        currentTrack: null,
+        queue: state.queue,
+        playMode: state.playMode,
+        positionSec: 0,
+        durationSec: 0,
+        reason: null,
+        emitter: 'client',
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+      sources: _overview.sources,
+      neteaseAuth: _overview.neteaseAuth,
+      neteaseQuality: _overview.neteaseQuality,
+      localTrackCount: _overview.localTrackCount,
+    );
+    _lyrics = const <LrcLine>[];
+    _lyricsTrackId = '';
+    _localPositionSec = 0;
+    _localDurationSec = 0;
     notifyListeners();
     await _bridge.stop();
     if (profile != null) {
       await _pushStatePatch(profile, {
         'soundTrackMode': 'silent',
         'isPlaying': false,
+        'currentTrack': null,
       });
     }
   }
@@ -567,6 +639,10 @@ class MusicController extends ChangeNotifier {
         _localPlaying = false;
         _patchLocalState(isPlaying: false);
         notifyListeners();
+        final profile = _getProfile();
+        if (profile != null) {
+          unawaited(_pushStatePatch(profile, {'isPlaying': false}));
+        }
       }
       return;
     }
@@ -803,6 +879,7 @@ class MusicController extends ChangeNotifier {
       state: next,
       sources: _overview.sources,
       neteaseAuth: _overview.neteaseAuth,
+      neteaseQuality: _overview.neteaseQuality,
       localTrackCount: _overview.localTrackCount,
     );
   }
@@ -852,6 +929,13 @@ class MusicController extends ChangeNotifier {
           _localPlaying = playing;
           _patchLocalState(isPlaying: playing);
           notifyListeners();
+          // 系统中断（如拔耳机、语音录制接管）自动暂停时同步给服务端，避免感知悬空在 playing
+          if (!playing && state.soundTrackMode != 'silent') {
+            final profile = _getProfile();
+            if (profile != null) {
+              unawaited(_pushStatePatch(profile, {'isPlaying': false, 'positionSec': _localPositionSec}));
+            }
+          }
         }
         break;
       case 'ended':
@@ -881,6 +965,10 @@ class MusicController extends ChangeNotifier {
         _localPlaying = false;
         _patchLocalState(isPlaying: false);
         notifyListeners();
+        final profile = _getProfile();
+        if (profile != null) {
+          unawaited(_pushStatePatch(profile, {'isPlaying': false}));
+        }
         break;
     }
   }

@@ -215,7 +215,8 @@ class MethodChannelPerceptionBridge implements PerceptionPlatformBridge {
 
   @override
   Future<String?> getTimeZone() async {
-    if (!supportsDesktopSampling && !supportsIosGeofence) return null;
+    // 仅从 iOS 实际地理位置反解所在时区，不再读取桌面或手机系统手动设置的时区
+    if (!supportsIosGeofence) return null;
     try {
       final tz = await _channel.invokeMethod<String>('getTimeZone');
       final trimmed = tz?.trim() ?? '';
@@ -493,7 +494,7 @@ class ClientPerceptionReporter {
     }
 
     final needsDesktopLoop = _bridge.supportsDesktopSampling &&
-        (settings.deskEnabled || settings.musicEnabled || settings.ambientEnabled);
+        (settings.deskEnabled || settings.musicEnabled);
 
     if (!needsDesktopLoop) {
       _timer?.cancel();
@@ -585,13 +586,8 @@ class ClientPerceptionReporter {
           // 静默降级
         }
       }
-      if (settings.ambientEnabled && sample.timezone != null) {
-        try {
-          await _reportTimezoneIfChanged(profile, sample.timezone!);
-        } catch (_) {
-          // 静默降级
-        }
-      }
+      // 桌面端不再上报系统时区设置（出差时用户很少手改系统时区，且易与手机时区来回打架）；
+      // 跨时区感知统一由 iOS 本地定位反解实际所在时区。
     } catch (_) {
       // 采样异常时静默降级
     } finally {
@@ -624,7 +620,7 @@ class ClientPerceptionReporter {
       }
     }
 
-    if (foreground && settings.ambientEnabled) {
+    if (foreground && settings.ambientEnabled && _bridge.supportsIosGeofence) {
       try {
         final tz = await _bridge.getTimeZone();
         if (tz != null && tz.isNotEmpty) {
@@ -734,7 +730,7 @@ class ClientPerceptionReporter {
     await _api.reportPerception(profile, <String, dynamic>{
       'sensor': 'timezone',
       'value': tz,
-      'source': 'client:${_bridge.platformLabel}',
+      'source': _bridge.supportsIosGeofence ? 'ios_location' : 'client:${_bridge.platformLabel}',
     });
     _lastReportedTimezone = tz;
   }

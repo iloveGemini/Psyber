@@ -30,12 +30,18 @@ class DesktopClipboardResult {
   final List<String> filePaths;
 }
 
-/// 零第三方依赖的桌面端媒体桥接（macOS 剪贴板粘贴图片、拖拽文件、短视频本地抽帧）。
+/// 零第三方依赖的原生媒体桥接（macOS 剪贴板粘贴/拖拽/抽帧；iOS 支持短视频本地抽帧）。
 class DesktopMediaBridge {
   static const MethodChannel _channel = MethodChannel('psyber/desktop_media');
+  static const MethodChannel _iosMediaChannel = MethodChannel('psyber/media');
 
   static bool get isSupported =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+
+  static bool get supportsVideoFrameExtraction =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.iOS);
 
   static void listenDropEvents({
     required void Function(bool active) onDragStateChanged,
@@ -96,9 +102,12 @@ class DesktopMediaBridge {
     String path, {
     int maxFrames = 4,
   }) async {
-    if (!isSupported) return null;
+    if (!supportsVideoFrameExtraction) return null;
+    final ch = defaultTargetPlatform == TargetPlatform.iOS
+        ? _iosMediaChannel
+        : _channel;
     try {
-      final res = await _channel.invokeMethod<dynamic>('extractVideoFrames', {
+      final res = await ch.invokeMethod<dynamic>('extractVideoFrames', {
         'path': path,
         'maxFrames': maxFrames,
       });

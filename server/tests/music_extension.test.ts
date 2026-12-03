@@ -521,6 +521,29 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
         (e) => e.domain === "music" && e.eventType === "music.stopped",
       ).length;
       expect(stoppedCount2).toBe(1);
+
+      // 6) 客户端失联导致 isPlaying 悬空超过 10 分钟后自动停止注入 <music>；切 silent 清空曲目并同步停止感知
+      await runtime.music.updateState(
+        {
+          soundTrackMode: "music",
+          isPlaying: true,
+          currentTrack: resolvedByBareId,
+        },
+        { emitter: "client" },
+      );
+      expect(runtime.music.getContextLine()).toContain("《晴天》");
+      clock.advance(11 * 60_000);
+      expect(runtime.music.getContextLine()).toBeNull();
+
+      const stoppedState = await runtime.music.updateState(
+        { soundTrackMode: "silent", isPlaying: false },
+        { emitter: "client" },
+      );
+      expect(stoppedState.soundTrackMode).toBe("silent");
+      expect(stoppedState.isPlaying).toBe(false);
+      expect(stoppedState.currentTrack).toBeNull();
+      expect(runtime.music.getContextLine()).toBeNull();
+      expect(runtime.perception.getSnapshot().music?.state).toBe("stopped");
     } finally {
       await runtime.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

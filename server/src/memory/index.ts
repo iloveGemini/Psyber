@@ -33,6 +33,7 @@ export interface FtsSearchHit {
   kind: string;
   status: string;
   rank: number;
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -688,7 +689,7 @@ export class MemoryIndex {
 
     const rows = this.db
       .query(
-        `SELECT c.path, c.title, c.space, c.kind, c.status, c.expires_at, c.updated_at,
+        `SELECT c.path, c.title, c.space, c.kind, c.status, c.expires_at, c.created_at, c.updated_at,
                 bm25(card_fts, 0.0, 2.0, 2.0, 1.0) AS rank
          FROM card_fts f
          JOIN card_index c ON c.path = f.path
@@ -705,6 +706,7 @@ export class MemoryIndex {
       kind: string;
       status: string;
       expires_at: number | null;
+      created_at: number;
       updated_at: number;
       rank: number;
     }>;
@@ -719,6 +721,7 @@ export class MemoryIndex {
         kind: r.kind,
         status: effectiveStatus(r, nowMs),
         rank: r.rank,
+        createdAt: r.created_at,
         updatedAt: r.updated_at,
       }));
   }

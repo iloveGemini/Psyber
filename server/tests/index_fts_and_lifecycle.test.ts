@@ -140,4 +140,39 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(vagueWhen(now - 4 * 86_400_000, now, tz)).toBe("前几天");
     expect(vagueWhen(now - 35 * 86_400_000, now, tz)).toBe("上个月");
   });
+
+  test("历史 episode 卡片事后编辑重索引时不被 mtime 覆盖 updated_at，且 glob 与召回按发生日期展示", async () => {
+    ctx = await createTestContext({
+      initialTimeMs: Date.UTC(2026, 11, 2, 14, 0, 0), // 2026-12-02 22:00 Asia/Shanghai
+    });
+
+    const epPath = "episodes/2026/10/12/ep-commute-bugs.md";
+    const epMd = [
+      "---",
+      "title: 10-12 工位修障与下班交接",
+      "kind: episode",
+      "status: active",
+      "created: 2026-10-12",
+      "updated: 2026-10-12",
+      "---",
+      "下午去工位修了三个 bug。",
+    ].join("\n");
+
+    expect((await ctx.tools.write(epPath, epMd)).ok).toBe(true);
+    // 模拟次日（非 trustFrontmatterDates）对旧 episode 补双链/修字
+    expect(
+      (await ctx.tools.edit(epPath, "修了三个 bug。", "修了三个 bug（见 [[项目·Vesper]]）。")).ok,
+    ).toBe(true);
+
+    const row = ctx.index.getRow(epPath);
+    expect(row).not.toBeNull();
+    // updated_at 必须保持 2026-10-12，不得被当前 mtime 拉成今天/昨天
+    expect(row!.updated_at).toBe(row!.created_at);
+
+    const globRes = await ctx.tools.glob("episodes/2026/10/12/*.md");
+    expect(globRes.ok).toBe(true);
+    expect(globRes.output).toContain("几个月前");
+    expect(globRes.output).not.toContain("今天");
+    expect(globRes.output).not.toContain("昨天");
+  });
 });

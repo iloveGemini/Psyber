@@ -5410,6 +5410,9 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
         }
       }
       addSlot(snap.chatSlot);
+      for (final c in snap.chatCandidates) {
+        addSlot(c);
+      }
       addSlot(snap.memoryTaskSlot);
       addSlot(snap.digestSlot);
       addSlot(snap.decisionSlot);
@@ -5430,6 +5433,112 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
         'slots': {slotKey: value?.toJson()},
       },
     });
+  }
+
+  Future<void> _setChatCandidates(List<ModelSlotView> next) async {
+    await widget.controller.patchSettings({
+      'llm': {
+        'slots': {
+          'chatCandidates': [for (final s in next) s.toJson()],
+        },
+      },
+    });
+  }
+
+  Future<void> _openAddChatCandidateDialog(
+    List<ModelSlotView> current,
+    List<ModelSlotView> allCandidates,
+  ) async {
+    final existingKeys = {for (final s in current) '${s.provider}::${s.model}'};
+    final pickable = allCandidates
+        .where((s) => !existingKeys.contains('${s.provider}::${s.model}'))
+        .toList(growable: false);
+    final colors = context.colors;
+    final picked = await showDialog<ModelSlotView>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: colors.letterSurface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: colors.hairline),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 380),
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '添加聊天快捷切换模型',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '仅添加到此处的模型会出现在聊天框的快捷模型下拉菜单中。',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+                const SizedBox(height: 10),
+                if (pickable.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      '所有已登记模型都已加入，可先在「模型服务商」中添加更多模型。',
+                      style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                    ),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 260),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final s in pickable)
+                            ListTile(
+                              key: Key('pick_chat_candidate_${s.provider}_${s.model}'),
+                              dense: true,
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                              title: Text(
+                                s.model,
+                                style: PsyberTheme.monoStyle.copyWith(
+                                  fontSize: 12.5,
+                                  color: colors.inkDeep,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                s.provider,
+                                style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                              ),
+                              onTap: () => Navigator.of(ctx).pop(s),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('取消'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (picked != null && mounted) {
+      await _setChatCandidates([...current, picked]);
+    }
   }
 
   Future<void> _syncCatalog() async {
@@ -5461,12 +5570,12 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
     final candidates = _availableCandidates(snap);
 
     String thinkingText(String level) => switch (level) {
-          'auto' => '自动',
           'off' => '关闭',
           'low' => '轻度',
           'medium' => '标准',
           'high' => '深度',
-          _ => '自动',
+          'xhigh' => '极深',
+          _ => '标准',
         };
 
     Widget buildSlotRow({
@@ -5593,7 +5702,7 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                               const SizedBox(width: 4),
                               Expanded(
                                 child: Text(
-                                  '参数 · 思考 ${thinkingText(snap?.thinkingLevel ?? 'auto')} · 上下文 $ctxText${fbCount > 0 ? ' · 备用 $fbCount 个' : ''}',
+                                  '参数 · 思考 ${thinkingText(snap?.thinkingLevel ?? 'medium')} · 上下文 $ctxText${fbCount > 0 ? ' · 备用 $fbCount 个' : ''}',
                                   style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
                                   overflow: TextOverflow.ellipsis,
                                 ),
@@ -5607,11 +5716,11 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                         Row(
                           children: [
                             for (final entry in const [
-                              ('auto', '自动'),
                               ('off', '关闭'),
                               ('low', '轻度'),
                               ('medium', '标准'),
                               ('high', '深度'),
+                              ('xhigh', '极深'),
                             ])
                               Expanded(
                                 child: Padding(
@@ -5633,12 +5742,12 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                                       padding: const EdgeInsets.symmetric(vertical: 6),
                                       alignment: Alignment.center,
                                       decoration: BoxDecoration(
-                                        color: (snap?.thinkingLevel ?? 'auto') == entry.$1
+                                        color: (snap?.thinkingLevel ?? 'medium') == entry.$1
                                             ? colors.accentSoft
                                             : colors.mineralCanvas,
                                         borderRadius: BorderRadius.circular(8),
                                         border: Border.all(
-                                          color: (snap?.thinkingLevel ?? 'auto') == entry.$1
+                                          color: (snap?.thinkingLevel ?? 'medium') == entry.$1
                                               ? colors.accentBorder
                                               : colors.hairline,
                                         ),
@@ -5647,7 +5756,7 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                                         entry.$2,
                                         style: TextStyle(
                                           fontSize: 11.5,
-                                          fontWeight: (snap?.thinkingLevel ?? 'auto') == entry.$1
+                                          fontWeight: (snap?.thinkingLevel ?? 'medium') == entry.$1
                                               ? FontWeight.w600
                                               : FontWeight.w400,
                                           color: colors.inkDeep,
@@ -5660,6 +5769,102 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                           ],
                         ),
                       ],
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '聊天快捷切换 · 仅此处选中的模型会出现在聊天框下拉菜单',
+                              style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          InkWell(
+                            key: const Key('add_chat_candidate_button'),
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => unawaited(
+                              _openAddChatCandidateDialog(
+                                snap?.chatCandidates ?? const <ModelSlotView>[],
+                                candidates,
+                              ),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(PhosphorIconsLight.plus, size: 12, color: colors.accent),
+                                  const SizedBox(width: 3),
+                                  Text(
+                                    '添加',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: colors.accent,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      if (snap == null || snap.chatCandidates.isEmpty)
+                        Text(
+                          '暂未添加，聊天框仅显示当前主对话模型',
+                          style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                        )
+                      else
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final c in snap.chatCandidates)
+                              Container(
+                                key: Key('chat_candidate_chip_${c.provider}_${c.model}'),
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: colors.mineralCanvas,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: colors.hairline),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      '${c.provider}/${c.model}',
+                                      style: PsyberTheme.monoStyle.copyWith(
+                                        fontSize: 11,
+                                        color: colors.inkDeep,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    GestureDetector(
+                                      key: Key('remove_chat_candidate_${c.provider}_${c.model}'),
+                                      onTap: () => unawaited(
+                                        _setChatCandidates(
+                                          snap.chatCandidates
+                                              .where(
+                                                (item) =>
+                                                    item.provider != c.provider ||
+                                                    item.model != c.model,
+                                              )
+                                              .toList(growable: false),
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        PhosphorIconsLight.x,
+                                        size: 11.5,
+                                        color: colors.inkFaint,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
+                        ),
                     ],
                   ),
                 ),
@@ -7151,7 +7356,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                     key: const Key('perception_ambient_switch'),
                     contentPadding: const EdgeInsets.symmetric(vertical: 4),
                     title: '零隐私环境增强（时区 / 调休 / AQI 与日落）',
-                    subtitle: '不采集隐私内容：识别法定节假日与调休补班、同步客户端时区变化、补齐天气 AQI 与日落',
+                    subtitle: '不采集隐私内容：识别法定节假日与调休补班、按手机实际地理位置识别所在时区（坐标不离机）、补齐天气 AQI 与日落',
                     value: _ambientEnabled,
                     onChanged: (v) {
                       setState(() => _ambientEnabled = v);
@@ -7167,7 +7372,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                             key: const Key('perception_ambient_sync_tz_switch'),
                             contentPadding: const EdgeInsets.symmetric(vertical: 2),
                             title: '跨时区自动同步睡眠窗',
-                            subtitle: '出差旅行时客户端上报新时区自动更新服务端时区，防止半夜误醒',
+                            subtitle: '出差旅行到达新时区时按手机定位自动更新服务端时区（不读系统手动时区设置），防止半夜误醒',
                             value: _ambientAutoSyncTimezone,
                             onChanged: (v) {
                               setState(() => _ambientAutoSyncTimezone = v);

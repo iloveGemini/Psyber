@@ -2,10 +2,12 @@ import AVFoundation
 import CoreLocation
 import Flutter
 import MediaPlayer
+import PhotosUI
 import Security
 import Speech
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 #if canImport(AppIntents)
 import AppIntents
 #endif
@@ -18,6 +20,7 @@ import Translation
   private var voiceController: PsyberVoiceController?
   private var musicController: PsyberMusicPlayerController?
   private var translationController: PsyberIosTranslationController?
+  private var mediaController: PsyberIosMediaController?
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -96,6 +99,18 @@ import Translation
       translationCtrl?.handle(call, result: result)
     }
     self.translationController = translationCtrl
+
+    let mediaChannel = FlutterMethodChannel(
+      name: "psyber/media",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    let mediaCtrl = PsyberIosMediaController { [weak self] in
+      self?.topViewController()
+    }
+    mediaChannel.setMethodCallHandler { [weak mediaCtrl] call, result in
+      mediaCtrl?.handle(call, result: result)
+    }
+    self.mediaController = mediaCtrl
   }
 
   private func presentQrScanner(result: @escaping FlutterResult) {
@@ -888,6 +903,7 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
   private let kAmbientEnabled = "psyber.perception.ambientEnabled"
   private let kGeofences = "psyber.perception.geofences"
   private let kLastTimezone = "psyber.perception.lastTimezone"
+  private let kLastLocationTimezone = "psyber.perception.lastLocationTimezone"
 
   private lazy var locationManager: CLLocationManager = {
     let mgr = CLLocationManager()
@@ -895,6 +911,11 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
     mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters
     return mgr
   }()
+  private let geocoder = CLGeocoder()
+  private var lastGeocodeAt: Date?
+  private var lastGeocodedLocation: CLLocation?
+  private var isGeocodingTimezone = false
+  private var pendingTimezoneCallbacks: [(String?) -> Void] = []
 
   private let maxGeofenceCount = 8
 
@@ -920,7 +941,10 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "getTimeZone":
-      result(TimeZone.current.identifier)
+      // 仅按当前实际地理位置反解 IANA 时区，不再读取系统手动设置的时区
+      resolveLocationTimeZone(forceRefresh: false) { tz in
+        result(tz)
+      }
 
     case "syncConnectionConfig":
       guard let args = call.arguments as? [String: Any] else {
@@ -1036,13 +1060,25 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
     ]
   }
 
-  /// 增量同步系统地理围栏：只拆装变更或已删围栏，避免每次保存设置反复注销重建。
+  /// 增量同步系统地理围栏与低功耗跨城定位监听：只拆装变更或已删围栏，避免每次保存设置反复注销重建。
   private func reconcileMonitoredRegions() {
-    guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
     let placeEnabled = defaults.bool(forKey: kPlaceEnabled)
+    let ambientEnabled = defaults.bool(forKey: kAmbientEnabled)
     let hasConn = currentConnection() != nil
     let auth = locationManager.authorizationStatus
-    let canMonitor = placeEnabled && hasConn && (auth == .authorizedAlways || auth == .authorizedWhenInUse)
+    let hasLocationAuth = auth == .authorizedAlways || auth == .authorizedWhenInUse
+
+    // 开启环境感知且已授权定位时，启用低功耗 SignificantLocationChanges 监听跨城/出差换时区
+    if CLLocationManager.significantLocationChangeMonitoringAvailable() {
+      if ambientEnabled && hasConn && hasLocationAuth {
+        locationManager.startMonitoringSignificantLocationChanges()
+      } else {
+        locationManager.stopMonitoringSignificantLocationChanges()
+      }
+    }
+
+    guard CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else { return }
+    let canMonitor = placeEnabled && hasConn && hasLocationAuth
 
     var desiredById: [String: PsyberLocalGeofence] = [:]
     if canMonitor {
@@ -1177,11 +1213,21 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
   }
 
   func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard let pending = pendingMarkRequest else { return }
     guard let loc = locations.last else {
-      completePendingMark(["ok": false, "error": "暂未能获取当前位置，请稍后再试"])
+      if pendingMarkRequest != nil {
+        completePendingMark(["ok": false, "error": "暂未能获取当前位置，请稍后再试"])
+      }
       return
     }
+
+    // 无论来自跨城 SignificantLocationChanges 还是前台刷新，都在本地反解地理时区（经纬度绝不离机）
+    if defaults.bool(forKey: kAmbientEnabled) {
+      reverseGeocodeAndMaybeReportTimeZone(location: loc, force: false)
+    } else if !pendingTimezoneCallbacks.isEmpty {
+      reverseGeocodeTimeZone(location: loc, completion: nil)
+    }
+
+    guard let pending = pendingMarkRequest else { return }
     let normalizedVal = pending.value.lowercased().replacingOccurrences(of: " ", with: "_")
     let regionId = "psyber.place.\(normalizedVal)"
     var list = loadGeofences().filter { $0.id != regionId }
@@ -1223,6 +1269,7 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
   }
 
   func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    flushPendingTimezoneCallbacks(defaults.string(forKey: kLastLocationTimezone))
     guard pendingMarkRequest != nil else { return }
     completePendingMark([
       "ok": false,
@@ -1259,17 +1306,112 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
     maybeReportTimezoneOnWake()
   }
 
+  /// 在本机通过 CoreLocation + CLGeocoder 反解当前物理位置的 IANA 时区（不读系统手动时区，坐标不离机）。
+  private func resolveLocationTimeZone(forceRefresh: Bool, completion: @escaping (String?) -> Void) {
+    let auth = locationManager.authorizationStatus
+    guard auth == .authorizedAlways || auth == .authorizedWhenInUse else {
+      completion(nil)
+      return
+    }
+    let cached = defaults.string(forKey: kLastLocationTimezone)
+    if !forceRefresh,
+       let cached, !cached.isEmpty,
+       let lastAt = lastGeocodeAt,
+       Date().timeIntervalSince(lastAt) < 1800 {
+      completion(cached)
+      return
+    }
+    if let loc = locationManager.location,
+       abs(loc.timestamp.timeIntervalSinceNow) < 1800 {
+      reverseGeocodeTimeZone(location: loc, completion: completion)
+      return
+    }
+    pendingTimezoneCallbacks.append(completion)
+    if pendingTimezoneCallbacks.count == 1 {
+      locationManager.requestLocation()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+        guard let self else { return }
+        self.flushPendingTimezoneCallbacks(self.defaults.string(forKey: self.kLastLocationTimezone))
+      }
+    }
+  }
+
+  private func flushPendingTimezoneCallbacks(_ tz: String?) {
+    guard !pendingTimezoneCallbacks.isEmpty else { return }
+    let cbs = pendingTimezoneCallbacks
+    pendingTimezoneCallbacks.removeAll()
+    cbs.forEach { $0(tz) }
+  }
+
+  private func reverseGeocodeTimeZone(location: CLLocation, completion: ((String?) -> Void)?) {
+    if isGeocodingTimezone {
+      if let completion { pendingTimezoneCallbacks.append(completion) }
+      return
+    }
+    if let lastLoc = lastGeocodedLocation,
+       let lastAt = lastGeocodeAt,
+       let cached = defaults.string(forKey: kLastLocationTimezone),
+       !cached.isEmpty,
+       location.distance(from: lastLoc) < 20_000,
+       Date().timeIntervalSince(lastAt) < 1800 {
+      completion?(cached)
+      flushPendingTimezoneCallbacks(cached)
+      return
+    }
+    isGeocodingTimezone = true
+    if let completion { pendingTimezoneCallbacks.append(completion) }
+    geocoder.reverseGeocodeLocation(location) { [weak self] placemarks, _ in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.isGeocodingTimezone = false
+        let resolvedTz = placemarks?.first?.timeZone?.identifier
+        if let resolvedTz, !resolvedTz.isEmpty {
+          self.lastGeocodeAt = Date()
+          self.lastGeocodedLocation = location
+          self.defaults.set(resolvedTz, forKey: self.kLastLocationTimezone)
+        }
+        let finalTz = (resolvedTz?.isEmpty == false) ? resolvedTz : self.defaults.string(forKey: self.kLastLocationTimezone)
+        self.flushPendingTimezoneCallbacks(finalTz)
+      }
+    }
+  }
+
+  private func reverseGeocodeAndMaybeReportTimeZone(location: CLLocation, force: Bool) {
+    if !force,
+       let lastLoc = lastGeocodedLocation,
+       let lastAt = lastGeocodeAt,
+       location.distance(from: lastLoc) < 20_000,
+       Date().timeIntervalSince(lastAt) < 1800 {
+      flushPendingTimezoneCallbacks(defaults.string(forKey: kLastLocationTimezone))
+      return
+    }
+    reverseGeocodeTimeZone(location: location) { [weak self] tz in
+      guard let self, let tz, !tz.isEmpty else { return }
+      if self.defaults.string(forKey: self.kLastTimezone) == tz { return }
+      self.sendNativeReport(payload: [
+        "sensor": "timezone",
+        "value": tz,
+        "source": "ios_location",
+      ]) { [weak self] ok, _ in
+        guard ok, let self else { return }
+        self.defaults.set(tz, forKey: self.kLastTimezone)
+      }
+    }
+  }
+
   private func maybeReportTimezoneOnWake() {
     guard defaults.bool(forKey: kAmbientEnabled) else { return }
-    let tz = TimeZone.current.identifier
-    if defaults.string(forKey: kLastTimezone) == tz { return }
-    sendNativeReport(payload: [
-      "sensor": "timezone",
-      "value": tz,
-      "source": "ios_geofence",
-    ]) { [weak self] ok, _ in
-      guard ok, let self else { return }
-      self.defaults.set(tz, forKey: self.kLastTimezone)
+    resolveLocationTimeZone(forceRefresh: false) { [weak self] tz in
+      guard let self, let tz, !tz.isEmpty else { return }
+      if self.defaults.string(forKey: self.kLastTimezone) == tz { return }
+      self.sendNativeReport(payload: [
+        "sensor": "timezone",
+        "value": tz,
+        "source": "ios_location",
+      ]) { [weak self] ok, _ in
+        guard ok, let self else { return }
+        self.defaults.set(tz, forKey: self.kLastTimezone)
+      }
     }
   }
 
@@ -2185,3 +2327,244 @@ private final class PsyberIosTranslationBackend {
   }
 }
 #endif
+
+// MARK: - iOS 原生相册图片与短视频选择 + 本地视频抽帧（零第三方插件）
+
+private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+  private let topViewControllerProvider: () -> UIViewController?
+  private var pendingPickResult: FlutterResult?
+
+  init(topViewControllerProvider: @escaping () -> UIViewController?) {
+    self.topViewControllerProvider = topViewControllerProvider
+    super.init()
+    cleanupStaleTempVideos()
+  }
+
+  private func cleanupStaleTempVideos(olderThanSec: TimeInterval = 300) {
+    DispatchQueue.global(qos: .utility).async {
+      let fm = FileManager.default
+      let tmpDir = fm.temporaryDirectory
+      guard let urls = try? fm.contentsOfDirectory(
+        at: tmpDir,
+        includingPropertiesForKeys: [.contentModificationDateKey],
+        options: [.skipsHiddenFiles]
+      ) else { return }
+      let cutoff = Date().addingTimeInterval(-olderThanSec)
+      for url in urls where url.lastPathComponent.hasPrefix("psyber_video_") {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        if mtime < cutoff {
+          try? fm.removeItem(at: url)
+        }
+      }
+    }
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "pickMedia":
+      cleanupStaleTempVideos()
+      DispatchQueue.main.async { [weak self] in
+        self?.presentMediaPicker(result: result)
+      }
+    case "extractVideoFrames":
+      guard let args = call.arguments as? [String: Any],
+            let path = args["path"] as? String,
+            !path.isEmpty else {
+        result(nil)
+        return
+      }
+      let maxFrames = max(1, min(6, (args["maxFrames"] as? NSNumber)?.intValue ?? 4))
+      extractVideoFrames(path: path, maxFrames: maxFrames, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func finishPick(_ value: Any?) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let cb = self.pendingPickResult else { return }
+      self.pendingPickResult = nil
+      cb(value)
+    }
+  }
+
+  private func presentMediaPicker(result: @escaping FlutterResult) {
+    if pendingPickResult != nil {
+      result(nil)
+      return
+    }
+    guard let rootVc = topViewControllerProvider() else {
+      result(nil)
+      return
+    }
+    pendingPickResult = result
+    var config = PHPickerConfiguration(photoLibrary: .shared())
+    config.selectionLimit = 1
+    config.filter = .any(of: [.images, .videos])
+    config.preferredAssetRepresentationMode = .current
+    let picker = PHPickerViewController(configuration: config)
+    picker.delegate = self
+    picker.presentationController?.delegate = self
+    rootVc.present(picker, animated: true)
+  }
+
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    finishPick(nil)
+  }
+
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    picker.dismiss(animated: true)
+    guard let first = results.first else {
+      finishPick(nil)
+      return
+    }
+    let provider = first.itemProvider
+
+    if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+      provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { [weak self] url, _ in
+        guard let self, let srcUrl = url else {
+          self?.finishPick(nil)
+          return
+        }
+        let ext = srcUrl.pathExtension.isEmpty ? "mov" : srcUrl.pathExtension.lowercased()
+        let baseName = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filename = (baseName?.isEmpty == false) ? "\(baseName!).\(ext)" : "video.\(ext)"
+        let dstUrl = FileManager.default.temporaryDirectory
+          .appendingPathComponent("psyber_video_\(UUID().uuidString).\(ext)")
+        do {
+          if FileManager.default.fileExists(atPath: dstUrl.path) {
+            try FileManager.default.removeItem(at: dstUrl)
+          }
+          try FileManager.default.copyItem(at: srcUrl, to: dstUrl)
+          let mimeType = (ext == "mp4" || ext == "m4v") ? "video/mp4" : "video/quicktime"
+          self.finishPick([
+            "type": "video",
+            "localPath": dstUrl.path,
+            "filename": filename,
+            "mimeType": mimeType,
+          ])
+        } catch {
+          self.finishPick(nil)
+        }
+      }
+      return
+    }
+
+    if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+      let suggestedBase = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawName = (suggestedBase?.isEmpty == false) ? suggestedBase! : "photo"
+      provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] data, _ in
+        guard let self else { return }
+        if let data, !data.isEmpty {
+          let (outData, outExt, outMime) = self.normalizeImageData(data)
+          let filename = rawName.lowercased().hasSuffix(".\(outExt)") ? rawName : "\(rawName).\(outExt)"
+          self.finishPick([
+            "type": "image",
+            "bytes": FlutterStandardTypedData(bytes: outData),
+            "filename": filename,
+            "mimeType": outMime,
+          ])
+          return
+        }
+        if provider.canLoadObject(ofClass: UIImage.self) {
+          provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
+            guard let self,
+                  let img = obj as? UIImage,
+                  let jpeg = img.jpegData(compressionQuality: 0.88) else {
+              self?.finishPick(nil)
+              return
+            }
+            self.finishPick([
+              "type": "image",
+              "bytes": FlutterStandardTypedData(bytes: jpeg),
+              "filename": "\(rawName).jpg",
+              "mimeType": "image/jpeg",
+            ])
+          }
+        } else {
+          self.finishPick(nil)
+        }
+      }
+      return
+    }
+
+    finishPick(nil)
+  }
+
+  /// 保留常见 Web 图片格式原字节，将 HEIC/HEIF 等苹果专有格式转为 JPEG 以兼容后端与多模态模型。
+  private func normalizeImageData(_ data: Data) -> (Data, String, String) {
+    let bytes = [UInt8](data.prefix(12))
+    if bytes.count >= 4, bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+      return (data, "png", "image/png")
+    }
+    if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+      return (data, "jpg", "image/jpeg")
+    }
+    if bytes.count >= 4, bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 {
+      return (data, "gif", "image/gif")
+    }
+    if bytes.count >= 12,
+       bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+       bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+      return (data, "webp", "image/webp")
+    }
+    if let img = UIImage(data: data), let jpeg = img.jpegData(compressionQuality: 0.88) {
+      return (jpeg, "jpg", "image/jpeg")
+    }
+    return (data, "jpg", "image/jpeg")
+  }
+
+  private func extractVideoFrames(path: String, maxFrames: Int, result: @escaping FlutterResult) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let url = URL(fileURLWithPath: path)
+      let asset = AVURLAsset(url: url)
+      let durationSec = CMTimeGetSeconds(asset.duration)
+      let validDuration = (durationSec.isFinite && durationSec > 0) ? durationSec : 0.0
+
+      let generator = AVAssetImageGenerator(asset: asset)
+      generator.appliesPreferredTrackTransform = true
+      generator.maximumSize = CGSize(width: 960, height: 960)
+      generator.requestedTimeToleranceBefore = CMTime(seconds: 0.3, preferredTimescale: 600)
+      generator.requestedTimeToleranceAfter = CMTime(seconds: 0.3, preferredTimescale: 600)
+
+      var sampleTimes: [CMTime] = []
+      if validDuration <= 0.2 {
+        sampleTimes = [.zero]
+      } else {
+        let count = max(1, min(maxFrames, Int(ceil(validDuration))))
+        for i in 0..<count {
+          let ratio = count == 1 ? 0.25 : Double(i) / Double(count - 1)
+          let sec = max(0.0, min(validDuration - 0.05, validDuration * (0.08 + 0.84 * ratio)))
+          sampleTimes.append(CMTime(seconds: sec, preferredTimescale: 600))
+        }
+      }
+
+      var frames: [FlutterStandardTypedData] = []
+      for t in sampleTimes {
+        if let cgImage = try? generator.copyCGImage(at: t, actualTime: nil) {
+          let uiImage = UIImage(cgImage: cgImage)
+          if let jpeg = uiImage.jpegData(compressionQuality: 0.78) {
+            frames.append(FlutterStandardTypedData(bytes: jpeg))
+          }
+        }
+      }
+
+      // 清理本控制器生成的临时视频副本
+      let tmpPrefix = FileManager.default.temporaryDirectory.path
+      if path.hasPrefix(tmpPrefix) && url.lastPathComponent.hasPrefix("psyber_video_") {
+        try? FileManager.default.removeItem(at: url)
+      }
+
+      DispatchQueue.main.async {
+        if frames.isEmpty {
+          result(nil)
+        } else {
+          result([
+            "durationSec": validDuration,
+            "frames": frames,
+          ])
+        }
+      }
+    }
+  }
+}

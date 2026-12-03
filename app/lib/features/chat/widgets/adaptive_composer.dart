@@ -145,11 +145,11 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   bool get _isVoiceActive => _voiceMode != _VoiceCaptureMode.idle;
 
   static const _thinkingOptions = <(String, String)>[
-    ('auto', '自动'),
     ('off', '关闭'),
     ('low', '轻度'),
     ('medium', '标准'),
     ('high', '深度'),
+    ('xhigh', '极深'),
   ];
 
   bool get _isDesktopOrWeb {
@@ -527,10 +527,10 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   }
 
   String _thinkingLabel(String level) => switch (level) {
-        'auto' => '自动',
         'off' => '关闭',
         'low' => '轻度',
         'high' => '深度',
+        'xhigh' => '极深',
         _ => '标准',
       };
 

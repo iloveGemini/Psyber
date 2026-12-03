@@ -558,7 +558,7 @@ export const DEFAULT_NOTIFICATIONS_CONFIG: NotificationsConfig = {
   desktop: { enabled: true },
 };
 
-export type ThinkingLevel = "auto" | "off" | "low" | "medium" | "high";
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 
 export interface ModelRef {
   provider: string;
@@ -601,6 +601,8 @@ export interface LlmConfig {
   providers: Record<string, LlmProviderConfig>;
   slots: {
     chat?: ModelRef;
+    /** 聊天框下拉快捷切换池：仅收录用户主动加入的常用对话模型（区别于自动降级链 fallbacks） */
+    chatCandidates?: ModelRef[];
     fallbacks?: ModelRef[];
     memory_task?: ModelRef;
     digest?: ModelRef;
@@ -1309,12 +1311,35 @@ export function mergePerceptionConfig(
   };
 }
 
+/** 网易云音乐支持请求的音质档位（对应 song_url_v1 的 level 参数） */
+export const NETEASE_AUDIO_QUALITIES = [
+  "standard",
+  "higher",
+  "exhigh",
+  "lossless",
+  "hires",
+  "jyeffect",
+  "sky",
+  "jymaster",
+] as const;
+
+export type NeteaseAudioQuality = (typeof NETEASE_AUDIO_QUALITIES)[number];
+
+export function isNeteaseAudioQuality(raw: unknown): raw is NeteaseAudioQuality {
+  return (
+    typeof raw === "string" &&
+    (NETEASE_AUDIO_QUALITIES as readonly string[]).includes(raw)
+  );
+}
+
 /** 唱片角音乐扩展配置（落盘于 <dataDir>/config.json 的 music 节点，绝不含 Cookie 等敏感凭证） */
 export interface MusicConfig {
   /** 是否开启内置唱片角接口与音源（默认 true） */
   enabled: boolean;
   /** 是否挂载可选网易云音乐音源适配（默认 true；关闭后仅使用本地曲库与内置氛围白噪音） */
   neteaseEnabled: boolean;
+  /** 网易云音乐请求音质档位（默认 "exhigh" 极高 320k；可选 standard/higher/exhigh/lossless/hires/jyeffect(高清臻音)/sky/jymaster；档位越高音质越好但文件更大、起播缓冲略慢且高档位需 VIP，单曲不支持时自动回落 exhigh） */
+  neteaseQuality: NeteaseAudioQuality;
   /** 可选额外只读本地曲库目录（默认扫描 <dataDir>/library/music/） */
   localDirs?: string[];
 }
@@ -1322,6 +1347,7 @@ export interface MusicConfig {
 export const DEFAULT_MUSIC_CONFIG: MusicConfig = {
   enabled: true,
   neteaseEnabled: true,
+  neteaseQuality: "exhigh",
 };
 
 export function mergeMusicConfig(
@@ -1337,6 +1363,11 @@ export function mergeMusicConfig(
         .map((d) => d.trim().slice(0, 512))
         .slice(0, 12)
     : undefined;
+  const neteaseQuality: NeteaseAudioQuality = isNeteaseAudioQuality(p?.neteaseQuality)
+    ? p.neteaseQuality
+    : isNeteaseAudioQuality(b?.neteaseQuality)
+      ? b.neteaseQuality
+      : DEFAULT_MUSIC_CONFIG.neteaseQuality;
   return {
     enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_MUSIC_CONFIG.enabled),
     neteaseEnabled: pickBool(
@@ -1344,6 +1375,7 @@ export function mergeMusicConfig(
       p?.neteaseEnabled,
       DEFAULT_MUSIC_CONFIG.neteaseEnabled,
     ),
+    neteaseQuality,
     ...(localDirs && localDirs.length > 0 ? { localDirs } : {}),
   };
 }

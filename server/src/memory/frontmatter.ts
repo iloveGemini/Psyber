@@ -234,12 +234,21 @@ export function parseCardMarkdown(
     mtimeDateStr;
   const createdAt = localDateStartMs(createdDateStr, timeZone);
 
-  // updated_at：同日保留精确 mtime，非 import 且内容变化时取 max 防改旧卡忘改日期
-  let updatedAt = fileMtimeMs;
+  // updated_at：同日保留精确 mtime；episode 历史切片不因事后补链/修字被 mtime 拉成今天；
+  // 非 import 且非 episode 的活卡内容变化时取 max 防改旧卡忘改日期
+  let updatedAt =
+    kind === "episode"
+      ? createdDateStr === mtimeDateStr
+        ? fileMtimeMs
+        : createdAt
+      : fileMtimeMs;
   if (typeof raw.updated === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.updated.trim())) {
     const updStr = raw.updated.trim();
     const parsedUpd = updStr === mtimeDateStr ? fileMtimeMs : localDateStartMs(updStr, timeZone);
-    updatedAt = contentChanged && raw.source !== "import" ? Math.max(parsedUpd, fileMtimeMs) : parsedUpd;
+    updatedAt =
+      contentChanged && raw.source !== "import" && kind !== "episode"
+        ? Math.max(parsedUpd, fileMtimeMs)
+        : parsedUpd;
   }
 
   // 兼容短期 state 卡 TTL 与 expires_at（按日历日加减，免疫夏令时偏移）
