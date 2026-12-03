@@ -577,4 +577,99 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("PATCH /settings 增删或开关其他 MCP 时，自动保留已有服务器的 headers / env / autoAllowTools 不被清空", async () => {
+    const dataDir = await makeTempDir("psyber-mcp-preserve-");
+    const clock = new VirtualClock(Date.parse("2026-12-03T02:00:00Z"), "Asia/Shanghai");
+    const observedHeaders: Array<Record<string, string> | undefined> = [];
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      mcpClientFactory: (cfg) => {
+        if (cfg.id === "authed_http") {
+          observedHeaders.push(cfg.headers);
+        }
+        return {
+          async initialize() {},
+          async listTools() {
+            return [{ name: "ping", description: "ping" }];
+          },
+          async callTool() {
+            return { content: [{ type: "text", text: "pong" }] };
+          },
+          async close() {},
+        };
+      },
+    });
+
+    try {
+      const token = "psb_mcp_preserve_1";
+      rt.config.auth.devices.push({
+        deviceId: "dev-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      // 1. 首次添加带 Authorization 占位符与 autoAllowTools 的 HTTP MCP
+      const res1 = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          mcpServers: [
+            {
+              id: "authed_http",
+              enabled: true,
+              transport: "streamable_http",
+              url: "https://mcp.example.test/v1",
+              headers: { Authorization: "Bearer ${cred:authed_http_auth}" },
+              autoAllowTools: ["ping"],
+              trustLevel: "confirm",
+            },
+          ],
+          mcpSecrets: { authed_http_auth: "secret-tok-123" },
+        }),
+      });
+      expect(res1.status).toBe(200);
+      expect(observedHeaders.at(-1)).toEqual({ Authorization: "Bearer ${cred:authed_http_auth}" });
+
+      // 2. 模拟客户端添加第二个 MCP：回传现有 authed_http 的 toConfigJson()（不含 headers / autoAllowTools）
+      const res2 = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          mcpServers: [
+            {
+              id: "authed_http",
+              enabled: true,
+              transport: "streamable_http",
+              url: "https://mcp.example.test/v1",
+              trustLevel: "confirm",
+            },
+            {
+              id: "second_http",
+              enabled: true,
+              transport: "streamable_http",
+              url: "https://second.example.test/v1",
+              trustLevel: "confirm",
+            },
+          ],
+        }),
+      });
+      expect(res2.status).toBe(200);
+
+      const savedAuthed = rt.config.mcpServers?.find((s) => s.id === "authed_http");
+      expect(savedAuthed?.headers).toEqual({ Authorization: "Bearer ${cred:authed_http_auth}" });
+      expect(savedAuthed?.autoAllowTools).toEqual(["ping"]);
+      expect(observedHeaders.at(-1)).toEqual({ Authorization: "Bearer ${cred:authed_http_auth}" });
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

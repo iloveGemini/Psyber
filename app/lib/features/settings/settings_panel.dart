@@ -1969,11 +1969,15 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
     final currentDeviceId = widget.controller.profileNotifier.value?.deviceId ?? '';
 
     return ListView(
+      key: const Key('settings_tools_devices_list'),
       padding: const EdgeInsets.all(20),
       children: [
         const _SectionLabel('Psyber 能力与工具'),
         _AllToolsCatalogCard(controller: widget.controller, snap: snap),
         const SizedBox(height: 10),
+        const _SectionLabel('本机授权目录（文件与终端）'),
+        _AllowedDirsCard(controller: widget.controller, snap: snap),
+        const SizedBox(height: 18),
         const _SectionLabel('外部工具扩展（MCP）'),
         _buildMcpServersSection(context, snap),
         const SizedBox(height: 18),
@@ -2726,10 +2730,12 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
   late final TextEditingController _cmdCtrl;
   late final TextEditingController _argsCtrl;
   late final TextEditingController _urlCtrl;
+  late final TextEditingController _authCtrl;
   late final TextEditingController _secretValCtrl;
   late String _transport;
   late String _trustLevel;
   late final String _secretKey;
+  bool _obscureAuth = true;
   String? _errText;
   bool _saving = false;
 
@@ -2742,6 +2748,7 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
     _cmdCtrl = TextEditingController(text: preset?.command ?? '');
     _argsCtrl = TextEditingController(text: (preset?.args ?? const <String>[]).join(' '));
     _urlCtrl = TextEditingController(text: preset?.url ?? '');
+    _authCtrl = TextEditingController();
     _secretValCtrl = TextEditingController();
     _transport = preset?.transport ?? 'stdio';
     _trustLevel = preset?.trustLevel ?? 'confirm';
@@ -2755,6 +2762,7 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
     _cmdCtrl.dispose();
     _argsCtrl.dispose();
     _urlCtrl.dispose();
+    _authCtrl.dispose();
     _secretValCtrl.dispose();
     super.dispose();
   }
@@ -2781,6 +2789,21 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
       final preset = widget.preset;
       final existing =
           widget.controller.settingsNotifier.value?.mcpServers ?? const <McpServerView>[];
+      final headers = <String, String>{
+        if (preset != null && preset.headers.isNotEmpty) ...preset.headers,
+      };
+      final secrets = <String, String>{};
+      if (_secretKey.isNotEmpty && _secretValCtrl.text.trim().isNotEmpty) {
+        secrets[_secretKey] = _secretValCtrl.text.trim();
+      }
+      final rawAuth = _authCtrl.text.trim();
+      if (_transport == 'streamable_http' && _secretKey.isEmpty && rawAuth.isNotEmpty) {
+        final authSecretKey = '${id}_auth';
+        final hasScheme = RegExp(r'^[A-Za-z][A-Za-z0-9_-]*\s+\S').hasMatch(rawAuth);
+        headers['Authorization'] =
+            hasScheme ? '\${cred:$authSecretKey}' : 'Bearer \${cred:$authSecretKey}';
+        secrets[authSecretKey] = rawAuth;
+      }
       final nextList = [
         for (final s in existing)
           if (s.id != id) s.toConfigJson(),
@@ -2794,13 +2817,15 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
             'args': _argsCtrl.text.trim().split(RegExp(r'\s+')),
           if (preset != null && preset.env.isNotEmpty) 'env': preset.env,
           if (_transport == 'streamable_http') 'url': _urlCtrl.text.trim(),
-          if (preset != null && preset.headers.isNotEmpty) 'headers': preset.headers,
+          if (headers.isNotEmpty) 'headers': headers,
+          if (preset != null && preset.autoAllowTools.isNotEmpty)
+            'autoAllowTools': preset.autoAllowTools,
           'trustLevel': _trustLevel,
         },
       ];
       final patch = <String, dynamic>{'mcpServers': nextList};
-      if (_secretKey.isNotEmpty && _secretValCtrl.text.trim().isNotEmpty) {
-        patch['mcpSecrets'] = {_secretKey: _secretValCtrl.text.trim()};
+      if (secrets.isNotEmpty) {
+        patch['mcpSecrets'] = secrets;
       }
       await widget.controller.patchSettings(patch);
       if (mounted) Navigator.of(context).pop();
@@ -2908,6 +2933,26 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
                     hintText: 'https://.../mcp/',
                   ),
                 ),
+                if (_secretKey.isEmpty) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const Key('mcp_auth_field'),
+                    controller: _authCtrl,
+                    obscureText: _obscureAuth,
+                    style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                    decoration: InputDecoration(
+                      labelText: 'Authorization（可选）',
+                      hintText: '填 Token 自动补 Bearer，或填完整请求头值',
+                      suffixIcon: IconButton(
+                        icon: Icon(
+                          _obscureAuth ? PhosphorIconsLight.eyeSlash : PhosphorIconsLight.eye,
+                          size: 16,
+                        ),
+                        onPressed: () => setState(() => _obscureAuth = !_obscureAuth),
+                      ),
+                    ),
+                  ),
+                ],
               ],
               if (_secretKey.isNotEmpty) ...[
                 const SizedBox(height: 10),
@@ -6197,6 +6242,252 @@ class _UsageSectionState extends State<_UsageSection> {
           ],
         ],
       ],
+    );
+  }
+}
+
+/// 本机授权目录配置卡片：管理 bash / fs_read / fs_write / fs_edit 共用的 allowedDirs 白名单。
+class _AllowedDirsCard extends StatefulWidget {
+  const _AllowedDirsCard({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_AllowedDirsCard> createState() => _AllowedDirsCardState();
+}
+
+class _AllowedDirsCardState extends State<_AllowedDirsCard> {
+  final _dirCtrl = TextEditingController();
+  bool _saving = false;
+  String? _error;
+  String? _feedback;
+
+  @override
+  void dispose() {
+    _dirCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveDirs(List<String> nextDirs, {String? successMsg}) async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+      _feedback = null;
+    });
+    try {
+      await widget.controller.patchSettings({
+        'bash': {'allowedDirs': nextDirs},
+      });
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _feedback = successMsg;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = '保存授权目录失败，请检查网络连接';
+      });
+    }
+  }
+
+  Future<void> _handleAdd() async {
+    final snap = widget.snap;
+    if (snap == null) return;
+    final raw = _dirCtrl.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _error = '请输入文件夹路径（须以 / 或 ~/ 开头）';
+        _feedback = null;
+      });
+      return;
+    }
+    final current = snap.bash.allowedDirs;
+    if (current.contains(raw)) {
+      setState(() {
+        _error = '该目录已在授权列表中';
+        _feedback = null;
+      });
+      return;
+    }
+    await _saveDirs([...current, raw], successMsg: '已添加授权目录');
+    if (mounted && _error == null) {
+      _dirCtrl.clear();
+    }
+  }
+
+  Future<void> _handleRemove(String dir) async {
+    final snap = widget.snap;
+    if (snap == null) return;
+    final next = snap.bash.allowedDirs.where((d) => d != dir).toList(growable: false);
+    await _saveDirs(next, successMsg: '已移除授权目录');
+  }
+
+  Future<void> _copyDeskDir(String deskDir) async {
+    await Clipboard.setData(ClipboardData(text: deskDir));
+    if (!mounted) return;
+    setState(() {
+      _error = null;
+      _feedback = '已复制默认书桌路径';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final bash = widget.snap?.bash ?? const BashSettings();
+    final dirs = bash.allowedDirs;
+    final deskDir = bash.deskDir;
+
+    return _SurfaceBox(
+      child: Padding(
+        key: const Key('allowed_dirs_section'),
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '授权目录内 fs_read、bash 只读命令与可逆 trash 免审批；写入与编辑仍需确认。敏感目录（memory/、private/、~/.ssh 等）始终硬拦截。',
+              style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.45),
+            ),
+            if (deskDir != null && deskDir.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: colors.hairline),
+                ),
+                child: Row(
+                  children: [
+                    Icon(PhosphorIconsLight.folderSimple, size: 15, color: colors.inkQuiet),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        deskDir,
+                        key: const Key('allowed_dir_desk_path'),
+                        style: PsyberTheme.monoStyle.copyWith(fontSize: 12, color: colors.inkDeep),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: colors.celadonWash,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      child: Text(
+                        '默认书桌',
+                        style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      icon: Icon(PhosphorIconsLight.copy, size: 14, color: colors.inkQuiet),
+                      tooltip: '复制路径',
+                      constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                      padding: EdgeInsets.zero,
+                      onPressed: () => unawaited(_copyDeskDir(deskDir)),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (dirs.isEmpty) ...[
+              const SizedBox(height: 10),
+              Text(
+                '尚未添加额外授权目录，目前仅默认书桌目录免审。',
+                style: TextStyle(fontSize: 12, color: colors.inkFaint),
+              ),
+            ] else ...[
+              const SizedBox(height: 10),
+              for (var i = 0; i < dirs.length; i++) ...[
+                if (i > 0) Divider(height: 1, color: colors.hairline),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Row(
+                    children: [
+                      Icon(PhosphorIconsLight.folderSimple, size: 15, color: colors.inkQuiet),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          dirs[i],
+                          key: Key('allowed_dir_item_$i'),
+                          style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5, color: colors.inkDeep),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      IconButton(
+                        key: Key('allowed_dir_delete_$i'),
+                        icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+                        tooltip: '移除授权目录',
+                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                        padding: EdgeInsets.zero,
+                        onPressed: _saving ? null : () => unawaited(_handleRemove(dirs[i])),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const Key('allowed_dir_input'),
+                    controller: _dirCtrl,
+                    enabled: !_saving && widget.snap != null,
+                    style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5),
+                    decoration: const InputDecoration(
+                      hintText: '~/Documents/notes 或 /Users/...',
+                      isDense: true,
+                    ),
+                    onSubmitted: (_) => unawaited(_handleAdd()),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  key: const Key('allowed_dir_add_button'),
+                  onPressed: (_saving || widget.snap == null) ? null : () => unawaited(_handleAdd()),
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  ),
+                  child: Text(_saving ? '保存中…' : '添加', style: const TextStyle(fontSize: 12.5)),
+                ),
+              ],
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                key: const Key('allowed_dir_error'),
+                style: TextStyle(fontSize: 12, color: colors.dangerInk),
+              ),
+            ],
+            if (_feedback != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _feedback!,
+                key: const Key('allowed_dir_feedback'),
+                style: TextStyle(fontSize: 12, color: colors.statusSuccess),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

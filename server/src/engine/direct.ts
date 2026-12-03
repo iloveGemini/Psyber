@@ -160,6 +160,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   view_media: "重新查看了历史图片",
   chat_history: "翻查了过去的聊天记录",
   memory_history: "回溯了笔记的改动记录",
+  memory_schema: "翻看了记忆写卡规范",
   user_prompt_history: "翻看了自定义提示词历史",
   schedule: "查看或调整了作息安排",
   web_fetch: "去网页上查了资料",
@@ -199,6 +200,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   view_media: "趁你不在，查看了一张历史图片",
   chat_history: "趁你不在，翻查了过去的聊天记录",
   memory_history: "趁你不在，回溯了笔记改动记录",
+  memory_schema: "趁你不在，翻看了记忆写卡规范",
   user_prompt_history: "趁你不在，翻看了自定义提示词历史",
   schedule: "趁你不在，调整了自己的作息",
   web_fetch: "趁你不在，去网页上查了资料",
@@ -275,7 +277,8 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       name === "read" ||
       name === "write" ||
       name === "edit" ||
-      name === "memory_history"
+      name === "memory_history" ||
+      name === "memory_schema"
     ) {
       add("memory");
     } else if (name === "drawer_read" || name === "drawer_write") {

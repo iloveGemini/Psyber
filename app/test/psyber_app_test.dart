@@ -427,7 +427,39 @@ class FakePsyberApiClient implements PsyberApiClient {
         webhookEnabled: settings.webhookEnabled,
         webhookUrl: settings.webhookUrl,
         devices: settings.devices,
+        bash: settings.bash,
         mcpServers: nextMcp,
+      );
+    }
+    final rawBash = patch['bash'];
+    if (rawBash is Map<String, dynamic>) {
+      final rawDirs = rawBash['allowedDirs'];
+      final nextBash = BashSettings(
+        allowedDirs: rawDirs is List<dynamic>
+            ? rawDirs.whereType<String>().map((d) => d.trim()).where((d) => d.isNotEmpty).toList(growable: false)
+            : settings.bash.allowedDirs,
+        deskDir: settings.bash.deskDir,
+        timeoutMs: (rawBash['timeoutMs'] as num?)?.toInt() ?? settings.bash.timeoutMs,
+        maxOutputChars: (rawBash['maxOutputChars'] as num?)?.toInt() ?? settings.bash.maxOutputChars,
+      );
+      settings = SettingsSnapshot(
+        timezone: settings.timezone,
+        providers: settings.providers,
+        chatSlot: settings.chatSlot,
+        thinkingEnabled: settings.thinkingEnabled,
+        thinkingLevel: settings.thinkingLevel,
+        userAvatarUrl: settings.userAvatarUrl,
+        residentAvatarUrl: settings.residentAvatarUrl,
+        circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
+        desktopNotifyEnabled: settings.desktopNotifyEnabled,
+        webhookEnabled: settings.webhookEnabled,
+        webhookUrl: settings.webhookUrl,
+        devices: settings.devices,
+        bash: nextBash,
+        mcpServers: settings.mcpServers,
+        cinema: settings.cinema,
       );
     }
     final rawCinema = patch['cinema'];
@@ -1692,6 +1724,18 @@ void main() {
     expect(find.byKey(const Key('settings_mobile_page')), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings_mobile_item_toolsDevices')));
     await tester.pumpAndSettle();
+    final toolsListScrollable = find
+        .descendant(
+          of: find.byKey(const Key('settings_tools_devices_list')),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('recall_eval_switch')),
+      200,
+      scrollable: toolsListScrollable,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('recall_eval_switch')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('close_settings_button')));
@@ -2739,6 +2783,18 @@ void main() {
       expect(find.byKey(const Key('paper_grain_overlay')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+      await tester.pumpAndSettle();
+      final toolsListScrollable = find
+          .descendant(
+            of: find.byKey(const Key('settings_tools_devices_list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('recall_eval_switch')),
+        200,
+        scrollable: toolsListScrollable,
+      );
       await tester.pumpAndSettle();
       final switches = tester.widgetList<CupertinoSwitch>(find.byType(CupertinoSwitch));
       expect(switches, isNotEmpty);
@@ -4128,10 +4184,10 @@ void main() {
       await tester.pumpAndSettle();
       final toolsScrollable = find
           .descendant(
-            of: find.byType(SettingsPanelContent),
+            of: find.byKey(const Key('settings_tools_devices_list')),
             matching: find.byType(Scrollable),
           )
-          .last;
+          .first;
       await tester.scrollUntilVisible(
         find.byKey(const Key('cinema_edit_config_button')),
         200,
@@ -6089,6 +6145,118 @@ void main() {
     expect(find.byKey(const Key('thinking_stream_ticker')), findsOneWidget);
     expect(find.textContaining('Checking latest thought'), findsOneWidget);
   });
+
+  testWidgets(
+    '设置页本机授权目录增删校验与 HTTP MCP Authorization 凭证注入',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient()
+        ..settings = const SettingsSnapshot(
+          timezone: 'Asia/Shanghai',
+          providers: <String, ProviderSettingsView>{},
+          bash: BashSettings(
+            deskDir: '/Users/demo/.psyber/desk',
+            allowedDirs: <String>['/Users/demo/Notes'],
+          ),
+        );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'psb_tok_tools',
+          deviceId: 'dev_tools',
+          instanceId: 'inst_tools',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+      await tester.pumpAndSettle();
+
+      // 1. 本机授权目录：展示默认书桌与已有目录，拦截重复并支持增删
+      expect(find.byKey(const Key('allowed_dir_desk_path')), findsOneWidget);
+      expect(find.text('/Users/demo/Notes'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const Key('allowed_dir_input')), '/Users/demo/Notes');
+      await tester.tap(find.byKey(const Key('allowed_dir_add_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('该目录已在授权列表中'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const Key('allowed_dir_input')), '~/Documents/books');
+      await tester.tap(find.byKey(const Key('allowed_dir_add_button')));
+      await tester.pumpAndSettle();
+      expect(
+        (api.settingsPatches.last['bash'] as Map<String, dynamic>)['allowedDirs'],
+        ['/Users/demo/Notes', '~/Documents/books'],
+      );
+      expect(find.text('~/Documents/books'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('allowed_dir_delete_0')));
+      await tester.pumpAndSettle();
+      expect(
+        (api.settingsPatches.last['bash'] as Map<String, dynamic>)['allowedDirs'],
+        ['~/Documents/books'],
+      );
+
+      // 2. 自定义添加 HTTP MCP：纯 Token 自动补 Bearer 并走 ${cred:<id>_auth}
+      final toolsScrollable = find
+          .descendant(
+            of: find.byKey(const Key('settings_tools_devices_list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('mcp_add_custom_button')),
+        200,
+        scrollable: toolsScrollable,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('mcp_add_custom_button')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byKey(const Key('mcp_id_field')), 'remote-docs');
+      await tester.tap(find.text('本地子进程 (stdio)'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('远程 HTTP (streamable_http)').last);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('mcp_url_field')),
+        'https://mcp.example.test/mcp/',
+      );
+      await tester.enterText(find.byKey(const Key('mcp_auth_field')), 'tok_plain_123');
+      await tester.tap(find.byKey(const Key('mcp_save_button')));
+      await tester.pumpAndSettle();
+
+      final patch = api.settingsPatches.last;
+      final savedServers = patch['mcpServers'] as List<dynamic>;
+      final added = savedServers.last as Map<String, dynamic>;
+      expect(added['id'], 'remote-docs');
+      expect(
+        (added['headers'] as Map<String, dynamic>)['Authorization'],
+        'Bearer \${cred:remote-docs_auth}',
+      );
+      expect(
+        (patch['mcpSecrets'] as Map<String, dynamic>)['remote-docs_auth'],
+        'tok_plain_123',
+      );
+    },
+  );
 }
 
 class _FakeTranslationBridge implements TranslationBridge {

@@ -594,7 +594,11 @@ export async function runMemoryReflectTask(
             Boolean(tc.arguments.include_archived),
           );
         } else if (tc.name === "read") {
-          res = await memoryTools.read(p, { countAccess: false });
+          res = await memoryTools.read(p, {
+            offset: typeof tc.arguments.offset === "number" ? tc.arguments.offset : undefined,
+            limit: typeof tc.arguments.limit === "number" ? tc.arguments.limit : undefined,
+            countAccess: false,
+          });
         } else if (tc.name === "write") {
           const safeRel = await recordBackupIfSafe(p);
           res = await memoryTools.write(p, String(tc.arguments.content ?? ""));

@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-03（完成工作区代码审查 4 项修复与回归用例；此前已完成重开客户端忙碌态恢复、网易云并发解析与音质可选及 iOS 四项修复）。
+> 最后更新：2026-12-03（落地 `memory_schema`、`read`/`fs_read` 按行分页、本机授权目录 UI、HTTP MCP 认证头与 `prompt_debug`，并完成工作区代码审查全部修复与全量验证）。
 
-## 1. 当前阶段：重开客户端回复忙碌态恢复、网易云并发解析与音质档位可选、iOS 体验与感知/播放器四项修复、多端点并发竞速自愈、伴看后台接力独立事件落库（`cinema_relay`）、思考过程温和台词与原生翻译、观影伴看剧情摘要与角色预抠图确认、Spec 06/08 与官方 OAuth 已落地
+## 1. 当前阶段：记忆规范按需查阅（`memory_schema`）、按行分段读档、本机授权目录与 HTTP MCP 认证头 UI、Prompt 调试落盘及审查修复已落地
 
 ### 已完成
+- **工作区新能力收口与代码审查全项修复（`prompts/` + `docs/` + `server/` + `app/`，2026-12-03）**：
+  - **后端修复与加固**：① `extensions/memory_schema.ts` 修复无自定义子目录时 `listMemorySubdirsSummary` 返回 `null` 触发的 `TS18047` 与运行时 `TypeError`；② `engine/tidy.ts`、`engine/reflect.ts`、`engine/gist_pass.ts` 补齐 `memoryTools.read` 的 `offset`/`limit` 透传，避免 200 行分页后超长卡翻页死循环；③ `memory/tools.ts` `sliceTextByLines` 在单行超长截断且后续仍有行时补齐截断提示；④ `api/admin_routes.ts` 在 `PATCH /settings` 更新 `mcpServers` 时自动保留同 ID 已有 `headers`/`env`/`cwd`/`autoAllowTools`/`includeTools`/`excludeTools`，杜绝前端增删或开关其他 MCP 时静默清空 HTTP MCP `Authorization` 头；⑤ `llm/prompt_debug.ts` 收紧落盘目录/文件权限至 `0700`/`0600` 并脱敏 Decision URL 敏感 query 与 wire 载荷；补充 `tests/prompt_debug.test.ts` 与 `tests/{memory_schema,mcp_bridge}.test.ts` 回归用例。
+  - **客户端与文档对齐**：`models.dart` 为 `McpPresetView` 补齐 `autoAllowTools`；`settings_panel.dart` 为 `_AllowedDirsCard` 增加 `snap == null` 空态防护防误清空，并为工具与设备主 `ListView` 增设 `Key('settings_tools_devices_list')`；修复 `app/test/psyber_app_test.dart` 3 处视口/滚动定位回归并新增授权目录与 HTTP MCP `Authorization` 用例；同步 `prompts/README.md`、`docs/spec/01-engine-tools-prompts.md` 与 `docs/ARCHITECTURE.md`。
 - **工作区代码审查 4 项修复（`server/` + `app/`，2026-12-03）**：① `app/ios/Runner/AppDelegate.swift` 修复 `PsyberIosPerceptionManager` 定位反解时区在 `ambient` 未开或缓存/节流/报错分支下 `pendingTimezoneCallbacks` 悬空挂死，并补充 `PsyberIosMediaController` 清理超 5 分钟的 `psyber_video_*` 临时视频文件防磁盘泄漏；② `server/src/engine/direct.ts`、`server/src/api/app.ts` 与 `app/lib/core/state/app_controller.dart` 补齐非静默 `wake` 轮次的 `activeTurnId` 透出（`[SILENT]` 仍保持隐藏）并在快照刷新时保护未落盘的流式 `wake` 气泡不被误清；③ `app/lib/core/music/music_controller.dart` 在播放中切换网易云音质重载后同步回推服务端最新 `isPlaying` 与 `currentTrack` 状态；补充 `tests/events_and_api.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
 - **修复关闭重开客户端丢失回复忙碌态（`docs/` + `server/` + `app/`，2026-12-03）**：`server/src/api/app.ts` 在 `GET /api/v1/chat/history` 读取历史与 `activeTurnId` 前记录并返回 `latestStreamSeq`（同步更新 `docs/spec/04-api-and-flutter.md` 与 `tests/events_and_api.test.ts`）；Flutter `models.dart` 解析 `latestStreamSeq`，`app_controller.dart` 在 `refreshSnapshot()` 中依据 `activeTurnId` 自动恢复/切换 `activeTurnNotifier`（并排除已落库助手回复防误挂），同时在冷启动时用 `latestStreamSeq` 初始化 `_lastStreamSeq` 衔接首次 SSE 补帧以防快照与建连间隙漏收 `turn.done`；补充 `app/test/psyber_app_test.dart` 回归用例。
 - **网易云曲目并发解析与音质档位可选（`server/` + `app/`，2026-12-02）**：`server/src/extensions/music/netease_provider.ts` 将 `resolveTrack` 改为 `Promise.all` 并发拉取音频直链、歌词与曲目详情，并按 `music.neteaseQuality`（默认 `exhigh`，可选 `standard`/`higher`/`exhigh`/`lossless`/`hires`/`jyeffect`(高清臻音)/`sky`/`jymaster`）请求 `song_url_v1`，高档位无直链时自动平滑回落 `exhigh`→`song_url`；`core/config.ts`、`admin_routes.ts`、`extensions/music/service.ts` 完成配置持久化、校验与 `/api/v1/music/state` 透出；Flutter `models.dart`、`music_controller.dart`、`music_drawer_sheet.dart` 在「网易云」页与当前播放卡片新增 6 档音质选择与切档无缝重载。
@@ -106,5 +109,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **221/221 pass**（`3583` 断言，覆盖 `events_and_api.test.ts` 3/3 含非静默/`[SILENT]` `wake` 的 `activeTurnId` 回归用例）。
-- **`app/`（2026-12-03）**：完成 iOS 定位时区回调/临时视频清理、`wake` 流式态保活与网易云切音质状态回推修复及 `psyber_app_test.dart` 回归用例；本机实跑 `flutter test` 全量通过。
+- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **228/228 pass**（`3645` 断言，覆盖 `memory_schema.test.ts`、`mcp_bridge.test.ts`、`prompt_debug.test.ts` 新增回归用例）。
+- **`app/`（2026-12-03）**：`flutter analyze` 零问题；全量 `flutter test` **53/53 pass**（覆盖 3 项设置页视口/滚动修复及本机授权目录与 HTTP MCP `Authorization` 新增回归用例）。

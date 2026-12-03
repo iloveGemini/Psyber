@@ -2302,6 +2302,7 @@ class SettingsSnapshot {
     this.ntfyTopic = '',
     this.hasNtfyToken = false,
     this.devices = const <PairedDeviceView>[],
+    this.bash = const BashSettings(),
     this.mcpServers = const <McpServerView>[],
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
@@ -2350,6 +2351,7 @@ class SettingsSnapshot {
   final String ntfyTopic;
   final bool hasNtfyToken;
   final List<PairedDeviceView> devices;
+  final BashSettings bash;
   final List<McpServerView> mcpServers;
   final CinemaSettings cinema;
   final MusicSettings music;
@@ -2402,6 +2404,7 @@ class SettingsSnapshot {
       ntfyTopic: ntfyTopic,
       hasNtfyToken: hasNtfyToken,
       devices: devices,
+      bash: bash,
       mcpServers: mcpServers,
       cinema: cinema,
       music: music,
@@ -2560,6 +2563,9 @@ class SettingsSnapshot {
       ntfyTopic: ntfyMap['topic'] as String? ?? '',
       hasNtfyToken: rawNotif['hasNtfyToken'] == true,
       devices: devices,
+      bash: json['bash'] is Map<String, dynamic>
+          ? BashSettings.fromJson(json['bash'] as Map<String, dynamic>)
+          : const BashSettings(),
       mcpServers: (json['mcpServers'] is List<dynamic>)
           ? (json['mcpServers'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()
@@ -2594,6 +2600,38 @@ class SettingsSnapshot {
               .map(UserPromptHistoryItem.fromJson)
               .toList(growable: false)
           : const <UserPromptHistoryItem>[],
+    );
+  }
+}
+
+@immutable
+class BashSettings {
+  const BashSettings({
+    this.allowedDirs = const <String>[],
+    this.deskDir,
+    this.timeoutMs = 30000,
+    this.maxOutputChars = 8000,
+  });
+
+  final List<String> allowedDirs;
+  final String? deskDir;
+  final int timeoutMs;
+  final int maxOutputChars;
+
+  factory BashSettings.fromJson(Map<String, dynamic> json) {
+    final rawDirs = json['allowedDirs'];
+    final rawDesk = (json['deskDir'] as String?)?.trim();
+    return BashSettings(
+      allowedDirs: rawDirs is List<dynamic>
+          ? rawDirs
+              .whereType<String>()
+              .map((d) => d.trim())
+              .where((d) => d.isNotEmpty)
+              .toList(growable: false)
+          : const <String>[],
+      deskDir: (rawDesk != null && rawDesk.isNotEmpty) ? rawDesk : null,
+      timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 30000,
+      maxOutputChars: (json['maxOutputChars'] as num?)?.toInt() ?? 8000,
     );
   }
 }
@@ -2680,6 +2718,7 @@ class McpPresetView {
     this.url,
     this.headers = const <String, String>{},
     this.trustLevel = 'confirm',
+    this.autoAllowTools = const <String>[],
     this.secretKeys = const <String>[],
   });
 
@@ -2693,6 +2732,7 @@ class McpPresetView {
   final String? url;
   final Map<String, String> headers;
   final String trustLevel;
+  final List<String> autoAllowTools;
   final List<String> secretKeys;
 
   factory McpPresetView.fromJson(Map<String, dynamic> json) {
@@ -2705,6 +2745,7 @@ class McpPresetView {
     }
 
     final rawArgs = json['args'];
+    final rawAutoAllow = json['autoAllowTools'];
     final rawSecrets = json['secretKeys'];
     return McpPresetView(
       id: json['id'] as String? ?? '',
@@ -2719,6 +2760,9 @@ class McpPresetView {
       url: json['url'] as String?,
       headers: parseMap(json['headers']),
       trustLevel: json['trustLevel'] as String? ?? 'confirm',
+      autoAllowTools: rawAutoAllow is List<dynamic>
+          ? rawAutoAllow.whereType<String>().toList(growable: false)
+          : const <String>[],
       secretKeys: rawSecrets is List<dynamic>
           ? rawSecrets.whereType<String>().toList(growable: false)
           : const <String>[],

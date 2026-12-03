@@ -10,6 +10,7 @@ import {
 } from "../core/decision.ts";
 import type { ModelCatalogService } from "./catalog.ts";
 import type { ChatModelClient } from "./client.ts";
+import { debugLogDecisionPrompt } from "./prompt_debug.ts";
 import {
   buildPiAiChatClient,
   resolveByokSlot,
@@ -141,18 +142,21 @@ export class GeminiDecisionClient implements DecisionClient {
       if (signal.aborted) {
         throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
       }
+      const bodyPayload = {
+        model: this.modelId,
+        // 防止 slice 截断 emoji 产生孤立 UTF-16 代理项导致严格 JSON 解析报 HTTP 400
+        input: sanitizeUnicode(req.input),
+        questions: questionsPayload,
+      };
+      debugLogDecisionPrompt({ modelId: this.modelId, url }, bodyPayload);
+
       const res = await this.fetchImpl(url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "x-goog-api-key": this.apiKey,
         },
-        body: JSON.stringify({
-          model: this.modelId,
-          // 防止 slice 截断 emoji 产生孤立 UTF-16 代理项导致严格 JSON 解析报 HTTP 400
-          input: sanitizeUnicode(req.input),
-          questions: questionsPayload,
-        }),
+        body: JSON.stringify(bodyPayload),
         signal,
       });
 

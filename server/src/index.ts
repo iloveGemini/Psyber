@@ -64,6 +64,7 @@ import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerCustomizeTool } from "./extensions/customize.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
+import { registerMemorySchemaTool } from "./extensions/memory_schema.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
 import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
@@ -337,6 +338,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     getConfig: () => config,
   });
   registerMemoryHistoryTool(registry, {
+    dataDir,
+  });
+  registerMemorySchemaTool(registry, {
+    promptsDir,
     dataDir,
   });
   registerChatHistoryTool(registry, {

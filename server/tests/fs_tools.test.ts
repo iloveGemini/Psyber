@@ -57,15 +57,24 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
       expect(writeRes.ok).toBe(true);
       expect(approvalCalls).toBe(0);
 
-      // 2. desk 内免审读取与分页
+      // 2. desk 内免审读取与按行分页（1-indexed，offset=0 宽容归一为 1）
       const readSlice = await registry.invoke(
         "fs_read",
-        { path: "notes/todo.txt", offset: 0, limit: 5 },
+        { path: "notes/todo.txt", offset: 1, limit: 2 },
         ctx,
       );
       expect(readSlice.ok).toBe(true);
-      expect(readSlice.output).toContain("line1");
-      expect(readSlice.output).toContain("offset=5");
+      expect(readSlice.output).toContain("line1\nline2");
+      expect(readSlice.output).toContain("offset=3");
+
+      const readZeroOffset = await registry.invoke(
+        "fs_read",
+        { path: "notes/todo.txt", offset: 0, limit: 1 },
+        ctx,
+      );
+      expect(readZeroOffset.ok).toBe(true);
+      expect(readZeroOffset.output).toContain("line1");
+      expect(readZeroOffset.output).toContain("offset=2");
 
       // 3. fs_edit 重复片段拦截
       const dupEdit = await registry.invoke(
