@@ -10,14 +10,15 @@ import { AsyncMutex } from "../core/mutex.ts";
 import { readPrompt, renderPromptVariables } from "../core/prompts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
-import type {
-  ChatImageContent,
-  ChatMessage,
-  ChatModelClient,
-  ChatStopReason,
-  ChatToolCall,
-  ChatUserContent,
-  LlmErrorCode,
+import {
+  ThinkingBlockAccumulator,
+  type ChatImageContent,
+  type ChatMessage,
+  type ChatModelClient,
+  type ChatStopReason,
+  type ChatToolCall,
+  type ChatUserContent,
+  type LlmErrorCode,
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { renderUpcomingDatesBlock } from "../memory/dates.ts";
@@ -306,6 +307,8 @@ export interface PendingToolStepRecord {
   step: number;
   content: string;
   thinking: string | null;
+  model?: string;
+  provider?: string;
   toolCalls: ChatToolCall[];
   toolResults: Array<{
     toolCallId: string;
@@ -1238,14 +1241,27 @@ export class DirectEngine {
                   tc.arguments && typeof tc.arguments === "object" && !Array.isArray(tc.arguments)
                     ? tc.arguments
                     : {},
+                ...(typeof tc.thoughtSignature === "string" && tc.thoughtSignature
+                  ? { thoughtSignature: tc.thoughtSignature }
+                  : {}),
               }))
           : [];
         if (toolCalls.length > 0) {
           for (const tc of toolCalls) pendingToolCallIds.add(tc.id);
+          const stepModel =
+            typeof ev.metadata?.model === "string" && ev.metadata.model.trim()
+              ? ev.metadata.model.trim()
+              : undefined;
+          const stepProvider =
+            typeof ev.metadata?.provider === "string" && ev.metadata.provider.trim()
+              ? ev.metadata.provider.trim()
+              : undefined;
           history.push({
             role: "assistant",
             content: ev.content,
             toolCalls,
+            ...(stepModel ? { model: stepModel } : {}),
+            ...(stepProvider ? { provider: stepProvider } : {}),
             timestamp: ev.createdAt,
           });
         }
@@ -2195,6 +2211,7 @@ export class DirectEngine {
     const effectiveThinkingLevel = resolveEffectiveThinkingLevel(cfgForTurn);
     const effectiveThinkingBudget = cfgForTurn.llm?.thinking?.budgetTokens;
     let activeModelId = this.deps.chatModel.modelId;
+    let activeProviderId = this.deps.chatModel.providerId;
     let modelSwitchBroadcasted = false;
     const maybeBroadcastModelSwitch = (modelId: string | undefined, reason?: string) => {
       if (
@@ -2253,6 +2270,14 @@ export class DirectEngine {
           ...msg,
           content: redactSecrets(msg.content).text,
           ...(msg.thinking ? { thinking: redactSecrets(msg.thinking).text } : {}),
+          ...(msg.thinkingBlocks
+            ? {
+                thinkingBlocks: msg.thinkingBlocks.map((tb) => ({
+                  ...tb,
+                  thinking: redactSecrets(tb.thinking).text,
+                })),
+              }
+            : {}),
           ...(msg.toolCalls
             ? {
                 toolCalls: msg.toolCalls.map((tc) => ({
@@ -2336,7 +2361,7 @@ export class DirectEngine {
         const isWrapUpStep = step === MAX_TOOL_STEPS;
         let stepText = "";
         let stepThinking = "";
-        let stepThinkingSig: string | undefined;
+        const stepThinkingAcc = new ThinkingBlockAccumulator();
         let stepStopReason: ChatStopReason | undefined;
         const stepToolCalls: ChatToolCall[] = [];
         let retryStepAfterOverflow = false;
@@ -2346,6 +2371,7 @@ export class DirectEngine {
           let retryableFailure: { code: LlmErrorCode; message: string; retryable: boolean } | undefined;
           let overflowFailure: { code: LlmErrorCode; message: string; retryable: boolean } | undefined;
           let producedOutputInAttempt = false;
+          stepThinkingAcc.reset();
           stepStopReason = undefined;
 
           for await (const chunk of this.deps.chatModel.stream({
@@ -2362,12 +2388,15 @@ export class DirectEngine {
               break;
             }
             const latestModelId = this.deps.chatModel.modelId;
+            const latestProviderId = this.deps.chatModel.providerId;
+            if (latestProviderId) activeProviderId = latestProviderId;
             if (latestModelId && latestModelId !== activeModelId) {
               activeModelId = latestModelId;
               maybeBroadcastModelSwitch(activeModelId, "fallback");
             }
             if (chunk.type === "thinking_delta") {
               markUserPromptSentOnce();
+              stepThinkingAcc.push(chunk);
               if (chunk.delta.length > 0) {
                 producedOutputInAttempt = true;
                 if (stepThinking.length === 0 && fullThinking.length > 0) {
@@ -2377,9 +2406,6 @@ export class DirectEngine {
                 fullThinking += chunk.delta;
                 const js = ensureJournalStep(step);
                 js.thinking = (js.thinking ?? "") + chunk.delta;
-              }
-              if (chunk.signature) stepThinkingSig = chunk.signature;
-              if (chunk.delta.length > 0) {
                 if (streamStarted) {
                   opts.callbacks?.onThinkingDelta?.(chunk.delta, step);
                 } else {
@@ -2407,7 +2433,12 @@ export class DirectEngine {
               markUserPromptSentOnce();
               producedOutputInAttempt = true;
               if (!isWrapUpStep) {
-                stepToolCalls.push({ id: chunk.id, name: chunk.name, arguments: chunk.args });
+                stepToolCalls.push({
+                  id: chunk.id,
+                  name: chunk.name,
+                  arguments: chunk.args,
+                  ...(chunk.thoughtSignature ? { thoughtSignature: chunk.thoughtSignature } : {}),
+                });
               }
             } else if (chunk.type === "usage") {
               markUserPromptSentOnce();
@@ -2564,15 +2595,16 @@ export class DirectEngine {
           truncated = true;
         }
 
-        // 单轮多步工具循环：完整保留本步 thinking + signature 发回模型，并将工具调用与返回原样落库
+        // 单轮多步工具循环：完整保留本步 thinking + signature（含多思考块与模型元信息）发回模型，并将工具调用与返回原样落库
         if (!isWrapUpStep && stepToolCalls.length > 0) {
           hadToolStepsInTurn = true;
           messages.push({
             role: "assistant",
             content: stepText,
-            thinking: stepThinking || undefined,
-            thinkingSignature: stepThinkingSig,
+            ...stepThinkingAcc.toAssistantFields(),
             toolCalls: stepToolCalls,
+            ...(activeModelId ? { model: activeModelId } : {}),
+            ...(activeProviderId ? { provider: activeProviderId } : {}),
             timestamp: this.deps.clock.now(),
           });
 
@@ -2652,6 +2684,8 @@ export class DirectEngine {
             step,
             content: stepText,
             thinking: stepThinking || null,
+            ...(activeModelId ? { model: activeModelId } : {}),
+            ...(activeProviderId ? { provider: activeProviderId } : {}),
             toolCalls: stepToolCalls,
             toolResults: stepToolResults.map((item) => ({
               toolCallId: item.tc.id,
@@ -2788,6 +2822,8 @@ export class DirectEngine {
             thinking: stepRec.thinking,
             metadata: {
               step: stepRec.step,
+              ...(stepRec.model ? { model: stepRec.model } : {}),
+              ...(stepRec.provider ? { provider: stepRec.provider } : {}),
               toolCalls: stepRec.toolCalls,
             },
           });

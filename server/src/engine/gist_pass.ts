@@ -5,11 +5,12 @@ import { localDay, weekdayOfDay } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
-import type {
-  ChatMessage,
-  ChatModelClient,
-  ChatStopReason,
-  ChatToolCall,
+import {
+  ThinkingBlockAccumulator,
+  type ChatMessage,
+  type ChatModelClient,
+  type ChatStopReason,
+  type ChatToolCall,
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import {
@@ -448,15 +449,13 @@ export async function runMemoryGistPass(
         break;
       }
       let stepText = "";
-      let stepThinking = "";
-      let stepThinkingSig: string | undefined;
+      const stepThinkingAcc = new ThinkingBlockAccumulator();
       let stepStopReason: ChatStopReason | undefined;
       const stepToolCalls: ChatToolCall[] = [];
 
       for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
         stepText = "";
-        stepThinking = "";
-        stepThinkingSig = undefined;
+        stepThinkingAcc.reset();
         stepStopReason = undefined;
         stepToolCalls.length = 0;
         let attemptError: { code: string; message: string; retryable?: boolean } | null = null;
@@ -481,12 +480,16 @@ export async function runMemoryGistPass(
               break;
             }
             if (chunk.type === "thinking_delta") {
-              if (chunk.delta.length > 0) stepThinking += chunk.delta;
-              if (chunk.signature) stepThinkingSig = chunk.signature;
+              stepThinkingAcc.push(chunk);
             } else if (chunk.type === "text_delta") {
               stepText += chunk.delta;
             } else if (chunk.type === "tool_call") {
-              stepToolCalls.push({ id: chunk.id, name: chunk.name, arguments: chunk.args });
+              stepToolCalls.push({
+                id: chunk.id,
+                name: chunk.name,
+                arguments: chunk.args,
+                ...(chunk.thoughtSignature ? { thoughtSignature: chunk.thoughtSignature } : {}),
+              });
             } else if (chunk.type === "usage") {
               if (chunk.stopReason) stepStopReason = chunk.stopReason;
             }
@@ -534,7 +537,7 @@ export async function runMemoryGistPass(
       if (
         stepToolCalls.length === 0 &&
         stepText.trim().length === 0 &&
-        stepThinking.trim().length > 0
+        stepThinkingAcc.hasAny()
       ) {
         failedReason = "EMPTY_OUTPUT: 梗概写作轮仅输出思考过程、未产出正文或工具调用，已回滚本次改动";
         break;
@@ -547,9 +550,10 @@ export async function runMemoryGistPass(
       messages.push({
         role: "assistant",
         content: stepText,
-        thinking: stepThinking || undefined,
-        thinkingSignature: stepThinkingSig,
+        ...stepThinkingAcc.toAssistantFields(),
         toolCalls: stepToolCalls,
+        ...(chatModel.modelId ? { model: chatModel.modelId } : {}),
+        ...(chatModel.providerId ? { provider: chatModel.providerId } : {}),
         timestamp: clock.now(),
       });
 

@@ -10,12 +10,13 @@ import { commitMemoryPaths, getMemoryHeadCommit } from "../core/git.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
-import type {
-  ChatMessage,
-  ChatModelClient,
-  ChatStopReason,
-  ChatToolCall,
-  ChatToolDefinition,
+import {
+  ThinkingBlockAccumulator,
+  type ChatMessage,
+  type ChatModelClient,
+  type ChatStopReason,
+  type ChatToolCall,
+  type ChatToolDefinition,
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
@@ -975,16 +976,14 @@ async function executeSingleTidyPass(
         break;
       }
       let stepText = "";
-      let stepThinking = "";
-      let stepThinkingSig: string | undefined;
+      const stepThinkingAcc = new ThinkingBlockAccumulator();
       let stepStopReason: ChatStopReason | undefined;
       const stepToolCalls: ChatToolCall[] = [];
 
       // 单步瞬时错误（503/high demand/429/网络抖动）原地退避重试，保留已完成的工具轮次与工作区文件
       for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
         stepText = "";
-        stepThinking = "";
-        stepThinkingSig = undefined;
+        stepThinkingAcc.reset();
         stepStopReason = undefined;
         stepToolCalls.length = 0;
         let attemptError: { code: string; message: string; retryable?: boolean } | null = null;
@@ -1013,12 +1012,16 @@ async function executeSingleTidyPass(
               break;
             }
             if (chunk.type === "thinking_delta") {
-              if (chunk.delta.length > 0) stepThinking += chunk.delta;
-              if (chunk.signature) stepThinkingSig = chunk.signature;
+              stepThinkingAcc.push(chunk);
             } else if (chunk.type === "text_delta") {
               stepText += chunk.delta;
             } else if (chunk.type === "tool_call") {
-              stepToolCalls.push({ id: chunk.id, name: chunk.name, arguments: chunk.args });
+              stepToolCalls.push({
+                id: chunk.id,
+                name: chunk.name,
+                arguments: chunk.args,
+                ...(chunk.thoughtSignature ? { thoughtSignature: chunk.thoughtSignature } : {}),
+              });
             } else if (chunk.type === "usage") {
               if (chunk.stopReason) stepStopReason = chunk.stopReason;
             }
@@ -1067,7 +1070,7 @@ async function executeSingleTidyPass(
       if (
         stepToolCalls.length === 0 &&
         stepText.trim().length === 0 &&
-        stepThinking.trim().length > 0
+        stepThinkingAcc.hasAny()
       ) {
         failedReason =
           "EMPTY_OUTPUT: 模型仅输出思考过程、未产出正文或工具调用，已回滚本次整理且未推进游标";
@@ -1077,8 +1080,9 @@ async function executeSingleTidyPass(
         messages.push({
           role: "assistant",
           content: stepText || '{"summary": "完成本轮整理"}',
-          thinking: stepThinking || undefined,
-          thinkingSignature: stepThinkingSig,
+          ...stepThinkingAcc.toAssistantFields(),
+          ...(activeModel.modelId ? { model: activeModel.modelId } : {}),
+          ...(activeModel.providerId ? { provider: activeModel.providerId } : {}),
           timestamp: clock.now(),
         });
         break;
@@ -1087,9 +1091,10 @@ async function executeSingleTidyPass(
       messages.push({
         role: "assistant",
         content: stepText,
-        thinking: stepThinking || undefined,
-        thinkingSignature: stepThinkingSig,
+        ...stepThinkingAcc.toAssistantFields(),
         toolCalls: stepToolCalls,
+        ...(activeModel.modelId ? { model: activeModel.modelId } : {}),
+        ...(activeModel.providerId ? { provider: activeModel.providerId } : {}),
         timestamp: clock.now(),
       });
 
