@@ -328,7 +328,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Future<void> _handlePickedOrDroppedFile(PickedImage picked) async {
     if (picked.isVideo) {
       final path = picked.localPath;
-      if (path == null || path.isEmpty || !DesktopMediaBridge.isSupported) {
+      if (path == null || path.isEmpty || !DesktopMediaBridge.supportsVideoFrameExtraction) {
         widget.controller.turnErrorNotifier.value =
             '当前平台暂不支持自动抽帧短视频，请优先发送截图或图片';
         return;
@@ -1350,22 +1350,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                   final modelLabel = (slot != null && slot.model.isNotEmpty)
                                       ? '${slot.provider} · ${slot.model}'
                                       : null;
-                                  final availableSlots = <ModelSlotView>[];
-                                  if (settingsSnap != null) {
-                                    for (final entry in settingsSnap.providers.entries) {
-                                      for (final m in entry.value.models) {
-                                        final trimmed = m.trim();
-                                        if (trimmed.isNotEmpty) {
-                                          availableSlots.add(
-                                            ModelSlotView(
-                                              provider: entry.key,
-                                              model: trimmed,
-                                            ),
-                                          );
-                                        }
-                                      }
-                                    }
-                                  }
+                                  final availableSlots =
+                                      settingsSnap?.chatCandidates ?? const <ModelSlotView>[];
                                   return ValueListenableBuilder<String>(
                                     valueListenable:
                                         widget.controller.voiceLocaleNotifier,
@@ -1384,7 +1370,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                       isReplying: activeTurn != null,
                                       isDraggingFiles: _isDraggingFiles,
                                       thinkingLevel:
-                                          settingsSnap?.thinkingLevel ?? 'auto',
+                                          settingsSnap?.thinkingLevel ?? 'medium',
                                       currentModelLabel: modelLabel,
                                       currentChatSlot: slot,
                                       availableModelSlots: availableSlots,

@@ -411,7 +411,8 @@ export class MemoryTools {
       if (excludeSpaces && excludeSpaces.has(row.space)) continue;
       if (re.test(row.path)) {
         const st = effectiveStatus(row, nowMs);
-        matchedLines.push(`${row.path} [status=${st} | ${vagueWhen(row.updated_at, nowMs, this.clock.timeZone)}]`);
+        const whenMs = row.kind === "episode" ? row.created_at : row.updated_at;
+        matchedLines.push(`${row.path} [status=${st} | ${vagueWhen(whenMs, nowMs, this.clock.timeZone)}]`);
       }
     }
 

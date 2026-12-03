@@ -1,5 +1,10 @@
 import type { Clock } from "../../core/clock.ts";
-import { mergeMusicConfig, type MusicConfig, type PsyberConfig } from "../../core/config.ts";
+import {
+  mergeMusicConfig,
+  type MusicConfig,
+  type NeteaseAudioQuality,
+  type PsyberConfig,
+} from "../../core/config.ts";
 import type { ToolRegistry } from "../../tools/registry.ts";
 import { LocalMusicProvider, type LocalTrackFile } from "./local_provider.ts";
 import { getLyricWindow } from "./lyrics.ts";
@@ -17,6 +22,10 @@ import {
 } from "./types.ts";
 
 const CURSOR_MUSIC_STATE = "music:state";
+/** 正在播放曲目时客户端每 5 秒上报一次进度，超过 10 分钟未刷新视作失联/已停，避免僵尸注入 */
+const MUSIC_TRACK_PLAYING_STALE_MS = 10 * 60_000;
+/** 白噪音无 5 秒进度上报，单次上限 2 小时防遗忘常驻 */
+const MUSIC_NOISE_PLAYING_STALE_MS = 2 * 3600_000;
 
 const NOISE_LABELS: Record<MusicNoiseTrack, string> = {
   rain: "壁炉与细雨",
@@ -229,6 +238,7 @@ export class MusicService {
     state: MusicPlaybackState;
     sources: Array<{ slug: string; label: string; available: boolean }>;
     neteaseAuth: NeteaseAuthStatus;
+    neteaseQuality: NeteaseAudioQuality;
     localTrackCount: number;
   }> {
     const cfg = this.getMusicConfig();
@@ -245,6 +255,7 @@ export class MusicService {
         { slug: "netease", label: this.netease.label, available: neteaseAvail },
       ],
       neteaseAuth,
+      neteaseQuality: cfg.neteaseQuality,
       localTrackCount: localCount,
     };
   }
@@ -333,6 +344,19 @@ export class MusicService {
         patch.durationSec !== undefined ? nextDuration : (nextTrack.durationSec ?? 0);
     }
 
+    let finalReason = nextReason;
+    if (nextMode === "silent") {
+      nextPlaying = false;
+      if (patch.currentTrack === undefined) {
+        nextTrack = null;
+        nextPosition = 0;
+        nextDuration = 0;
+      }
+      if (patch.reason === undefined) {
+        finalReason = null;
+      }
+    }
+
     if (nextTrack) {
       this.knownTracks.set(nextTrack.id, nextTrack);
     }
@@ -347,7 +371,7 @@ export class MusicService {
       playMode: nextPlayMode,
       positionSec: nextPosition,
       durationSec: nextDuration,
-      reason: nextReason,
+      reason: finalReason,
       emitter: opts.emitter,
       updatedAt: nowMs,
     };
@@ -474,7 +498,8 @@ export class MusicService {
   }
 
   /**
-   * 渲染注入 Dynamic Tail 的极薄 <music> 单行摘要与三句实时歌词窗（仅在播放中或刚暂停 5 分钟内注入）。
+   * 渲染注入 Dynamic Tail 的极薄 <music> 单行摘要与三句实时歌词窗（仅在活跃播放中或刚暂停 5 分钟内注入；
+   * 若客户端异常退出导致 isPlaying 悬空超过保活窗则自动失效，绝不僵尸常驻）。
    */
   getContextLine(): string | null {
     if (!this.getMusicConfig().enabled) return null;
@@ -484,12 +509,13 @@ export class MusicService {
     if (!s.isPlaying && nowMs - s.updatedAt > 5 * 60_000) return null;
 
     if (s.soundTrackMode === "noise") {
-      if (!s.isPlaying) return null;
+      if (!s.isPlaying || nowMs - s.updatedAt > MUSIC_NOISE_PLAYING_STALE_MS) return null;
       const label = NOISE_LABELS[s.activeNoiseTrack] ?? s.activeNoiseTrack;
       return `<music>唱片角正在播放氛围白噪：${label}</music>`;
     }
 
     if (!s.currentTrack) return null;
+    if (s.isPlaying && nowMs - s.updatedAt > MUSIC_TRACK_PLAYING_STALE_MS) return null;
     const statusText = s.isPlaying ? "正在播放" : "刚暂停";
     const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
     const lyricParts: string[] = [];

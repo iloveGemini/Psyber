@@ -459,14 +459,20 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           source: "built_in",
         })
         .catch(() => {});
-    } else if (prev.soundTrackMode === "music" && prev.isPlaying) {
-      await perception
-        .ingestReport({
-          sensor: "music",
-          value: "stopped",
-          source: "built_in",
-        })
-        .catch(() => {});
+    } else {
+      const curMusicSnap = perception.getSnapshot().music;
+      const builtInWasPlaying =
+        (prev.soundTrackMode === "music" && prev.isPlaying) ||
+        (curMusicSnap?.state === "playing" && curMusicSnap.source === "built_in");
+      if (builtInWasPlaying) {
+        await perception
+          .ingestReport({
+            sensor: "music",
+            value: "stopped",
+            source: "built_in",
+          })
+          .catch(() => {});
+      }
     }
   };
   const notifications = new NotificationHub({

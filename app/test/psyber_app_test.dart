@@ -566,6 +566,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<DoorStatus> getDoor(ConnectionProfile profile) async => door;
 
   String? activeTurnId;
+  int? latestStreamSeq;
+  String? lastOpenedEventId;
 
   @override
   Future<HistoryPage> getHistory(
@@ -579,6 +581,7 @@ class FakePsyberApiClient implements PsyberApiClient {
       hasMore: false,
       latestEventSeq: history.isEmpty ? 0 : history.last.seq,
       activeTurnId: activeTurnId,
+      latestStreamSeq: latestStreamSeq,
     );
   }
 
@@ -1462,6 +1465,7 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? lastEventId,
   }) {
     streamOpenCount += 1;
+    lastOpenedEventId = lastEventId;
     _streamController = StreamController<SseEventFrame>.broadcast(sync: true);
     return _streamController!.stream;
   }
@@ -2928,6 +2932,210 @@ void main() {
     expect(controller.activeTurnNotifier.value, isNull);
     expect(find.text('我查到了，内容在这里。'), findsOneWidget);
     expect(find.byKey(const Key('streaming_bubble')), findsNothing);
+  });
+
+  testWidgets('冷启动重开客户端时，若服务端仍在回复中则立即恢复发送按钮忙碌态并衔接 SSE 序号', (tester) async {
+    final api = FakePsyberApiClient()
+      ..activeTurnId = 'turn_reopened_busy'
+      ..latestStreamSeq = 42
+      ..history.add(
+        const TimelineItem(
+          id: 'ev_u_reopen',
+          seq: 1,
+          sessionId: 'sess_1',
+          turnId: 'turn_reopened_busy',
+          role: 'user',
+          kind: 'chat',
+          content: '帮我查一下今天的天气',
+          createdAt: 1795046400000,
+        ),
+      );
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-reopen-busy',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. 刚重开客户端即应恢复忙碌态：发送键切为停止生成按钮，时间线展示「正在回复…」且 SSE 携带快照序号续传
+    expect(controller.activeTurnNotifier.value?.turnId, 'turn_reopened_busy');
+    expect(api.lastOpenedEventId, '42');
+    expect(find.byKey(const Key('chat_stop_button')), findsOneWidget);
+    expect(find.byKey(const Key('streaming_replying_placeholder')), findsOneWidget);
+
+    // 2. 服务端落盘并推送 message.created + turn.done，自动退出忙碌态且保留回复内容
+    api.activeTurnId = null;
+    api.history.add(
+      const TimelineItem(
+        id: 'ev_a_reopen',
+        seq: 2,
+        sessionId: 'sess_1',
+        turnId: 'turn_reopened_busy',
+        role: 'assistant',
+        kind: 'chat',
+        content: '今天晴转多云。',
+        createdAt: 1795046405000,
+      ),
+    );
+    api.emitSse(
+      'message.created',
+      {
+        'message': {
+          'id': 'ev_a_reopen',
+          'seq': 2,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_reopened_busy',
+          'role': 'assistant',
+          'kind': 'chat',
+          'content': '今天晴转多云。',
+          'createdAt': 1795046405000,
+        },
+      },
+      id: '43',
+    );
+    api.emitSse('turn.done', {'turnId': 'turn_reopened_busy', 'mode': 'chat'}, id: '44');
+    await tester.pumpAndSettle();
+
+    expect(controller.activeTurnNotifier.value, isNull);
+    expect(find.byKey(const Key('chat_stop_button')), findsNothing);
+    expect(find.text('今天晴转多云。'), findsOneWidget);
+  });
+
+  test('主动唤醒流式回复期间若快照暂未带回 activeTurnId，不误清空正在流式的 wake 气泡', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-wake-keep',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    api.emitSse('turn.start', {'turnId': 'turn_wake_live', 'mode': 'wake'}, id: '1');
+    api.emitSse('turn.text', {'turnId': 'turn_wake_live', 'delta': '早安，刚醒来想起你。'}, id: '2');
+    expect(controller.activeTurnNotifier.value?.turnId, 'turn_wake_live');
+    expect(controller.activeTurnNotifier.value?.mode, 'wake');
+
+    // 即使快照返回 activeTurnId=null 且历史中尚未落盘该回复，也不得误清进行中的 wake 流式态
+    api.activeTurnId = null;
+    await controller.refreshSnapshot();
+    expect(controller.activeTurnNotifier.value?.turnId, 'turn_wake_live');
+    expect(controller.activeTurnNotifier.value?.text, '早安，刚醒来想起你。');
+
+    // 一旦该 wake 回复已落盘进历史，快照刷新应正常收起流式态
+    api.history.add(
+      const TimelineItem(
+        id: 'ev_wake_done',
+        seq: 1,
+        sessionId: 'sess_1',
+        turnId: 'turn_wake_live',
+        role: 'assistant',
+        kind: 'wake',
+        content: '早安，刚醒来想起你。',
+        createdAt: 1795046410000,
+      ),
+    );
+    await controller.refreshSnapshot();
+    expect(controller.activeTurnNotifier.value, isNull);
+  });
+
+  test('网易云播放中切换音质档位重载成功后回推最新状态，解析失败时回推 isPlaying: false', () async {
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      neteaseQuality: 'exhigh',
+      neteaseAuth: NeteaseAuthStatusView(
+        enabled: true,
+        isLoggedIn: true,
+        nickname: '测试听众',
+        userId: 1001,
+      ),
+    );
+    var nextStreamUrl = 'http://localhost:3100/stream/exhigh.mp3';
+    api.musicParseOverride = (trackId) async => MusicTrackView(
+          id: trackId,
+          source: 'netease',
+          externalId: '888',
+          title: '测试曲目',
+          artist: '测试乐队',
+          streamUrl: nextStreamUrl,
+          lrcText: '',
+        );
+    final bridge = _FakeMusicBridge();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3100',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      lanDiscovery: const _FakeLanDiscoveryService(<DiscoveredServer>[]),
+      musicBridge: bridge,
+    );
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    await Future<void>.delayed(Duration.zero);
+    await controller.musicController.playTrack(
+      const MusicTrackView(
+        id: 'netease:888',
+        source: 'netease',
+        externalId: '888',
+        title: '测试曲目',
+        artist: '测试乐队',
+      ),
+    );
+    expect(controller.musicController.isPlaying, isTrue);
+    api.musicStatePatches.clear();
+
+    // 1. 切换至 hires 成功重载：原生收到新直链且向服务端回推 isPlaying: true 与新 streamUrl
+    nextStreamUrl = 'http://localhost:3100/stream/hires.flac';
+    await controller.musicController.updateNeteaseQuality('hires');
+    expect(bridge.playCalls.last['url'], 'http://localhost:3100/stream/hires.flac');
+    expect(api.musicStatePatches, isNotEmpty);
+    expect(api.musicStatePatches.last['isPlaying'], isTrue);
+    expect(
+      api.musicOverview.state.currentTrack?.streamUrl,
+      'http://localhost:3100/stream/hires.flac',
+    );
+
+    // 2. 再切换至 lossless 若解析无可用直链：本地停播并向服务端回推 isPlaying: false
+    api.musicStatePatches.clear();
+    nextStreamUrl = '';
+    await controller.musicController.updateNeteaseQuality('lossless');
+    expect(controller.musicController.isPlaying, isFalse);
+    expect(api.musicStatePatches, isNotEmpty);
+    expect(api.musicStatePatches.last['isPlaying'], isFalse);
   });
 
   test('日间与夜间独立色板可持久化保存与恢复', () async {
@@ -4618,7 +4826,7 @@ void main() {
       );
       addTearDown(reporter.dispose);
 
-      // 1) 默认本地脱敏：只发 category='coding'，不发 appName；同时上报 music 与 timezone
+      // 1) 默认本地脱敏：只发 category='coding'，不发 appName；同时上报 music，桌面端不再上报系统时区
       await reporter.pollOnce();
       final desk1 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'desk');
       expect(desk1['category'], 'coding');
@@ -4631,10 +4839,9 @@ void main() {
       expect(music1['title'], '夜曲');
       expect(music1['artist'], '测试歌手');
 
-      final tz1 = api.reportedPerceptions.firstWhere((e) => e['sensor'] == 'timezone');
-      expect(tz1['value'], 'Asia/Tokyo');
+      expect(api.reportedPerceptions.where((e) => e['sensor'] == 'timezone'), isEmpty);
 
-      // 2) 音乐暂停 1 分钟不刷 stopped；满 2 分钟才报 stopped；相同 timezone 不重复上报
+      // 2) 音乐暂停 1 分钟不刷 stopped；满 2 分钟才报 stopped；桌面端持续不报系统 timezone
       api.reportedPerceptions.clear();
       bridge.nextSample = const NativeDesktopPerceptionSample(
         idleSec: 5,
@@ -4713,7 +4920,7 @@ void main() {
         isTrue,
       );
 
-      // 6) 单域上报异常隔离：desk 失败不阻断同轮 music 与 timezone 上报
+      // 6) 单域上报异常隔离：desk 失败不阻断同轮 music 上报（桌面端不报系统 timezone）
       final partialFailApi = _DeskFailPerceptionApiClient();
       final partialBridge = _FakePerceptionBridge(
         nextSample: const NativeDesktopPerceptionSample(
@@ -4749,8 +4956,8 @@ void main() {
         isTrue,
       );
       expect(
-        partialFailApi.reportedPerceptions.any((e) => e['sensor'] == 'timezone' && e['value'] == 'Asia/Tokyo'),
-        isTrue,
+        partialFailApi.reportedPerceptions.where((e) => e['sensor'] == 'timezone'),
+        isEmpty,
       );
       partialReporter.dispose();
     },

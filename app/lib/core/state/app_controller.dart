@@ -989,16 +989,37 @@ class AppController {
         }
       }
     }
+    if (_lastStreamSeq == null && page.latestStreamSeq != null) {
+      _lastStreamSeq = '${page.latestStreamSeq}';
+    }
+    final serverActiveTurnId = page.activeTurnId;
+    final hasServerActiveTurn =
+        serverActiveTurnId != null && serverActiveTurnId.isNotEmpty;
+    final serverTurnCompletedInHistory = hasServerActiveTurn &&
+        page.items.any(
+          (e) => e.isAssistant && e.turnId == serverActiveTurnId,
+        );
     final active = activeTurnNotifier.value;
     if (active != null) {
       final completedInHistory = page.items.any(
         (e) => e.isAssistant && e.turnId == active.turnId,
       );
       final stillRunningOnServer =
-          page.activeTurnId != null && page.activeTurnId == active.turnId;
-      if (completedInHistory || !stillRunningOnServer) {
-        activeTurnNotifier.value = null;
+          hasServerActiveTurn && serverActiveTurnId == active.turnId;
+      final keepRunningWake =
+          active.mode == 'wake' && !completedInHistory && !hasServerActiveTurn;
+      if (completedInHistory || (!stillRunningOnServer && !keepRunningWake)) {
+        activeTurnNotifier.value =
+            (hasServerActiveTurn && !serverTurnCompletedInHistory)
+                ? ActiveTurnState(turnId: serverActiveTurnId, mode: 'chat')
+                : null;
       }
+    } else if (hasServerActiveTurn && !serverTurnCompletedInHistory) {
+      // 重开客户端或切回前台时，服务端若仍有在途回复轮次，立即恢复忙碌态与停止按钮
+      activeTurnNotifier.value = ActiveTurnState(
+        turnId: serverActiveTurnId,
+        mode: 'chat',
+      );
     }
   }
 

@@ -648,12 +648,15 @@ export function createApp(deps: AppDeps): Hono {
     const beforeId = c.req.query("before") ?? undefined;
     const rawLimit = c.req.query("limit");
     const limit = rawLimit ? Number(rawLimit) : 50;
+    // 在读取历史与在途轮次前先拍下 SSE 序号，确保客户端冷启动建连时能补回快照与建连间隙里的 turn.done / message.created，避免忙碌态卡死
+    const latestStreamSeq = deps.sse?.latestStreamSeq;
     const page = deps.events.listHistory({
       beforeId,
       limit: Number.isFinite(limit) ? limit : 50,
     });
     const contextUsage = deps.engine?.getContextUsage();
-    const activeTurnId = activeAborts.keys().next().value ?? null;
+    const activeTurnId =
+      activeAborts.keys().next().value ?? deps.engine?.getActiveTurn()?.turnId ?? null;
     const rolloverInProgress = deps.engine?.isRolloverInProgress() ?? false;
     const identity = deps.dataDir
       ? await readIdentityProfile(deps.dataDir, deps.clock.now(), deps.getConfig().timezone)
@@ -663,6 +666,7 @@ export function createApp(deps: AppDeps): Hono {
       items: page.items.map((ev) => toTimelineItem(ev, deps.events)),
       activeSessionId: deps.getActiveSessionId(),
       activeTurnId,
+      ...(latestStreamSeq !== undefined ? { latestStreamSeq } : {}),
       rolloverInProgress,
       ...(identity ? { identity } : {}),
       ...(contextUsage ? { contextUsage } : {}),

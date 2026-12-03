@@ -2,21 +2,28 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createApp } from "../src/api/app.ts";
+import { saveConfig } from "../src/core/config.ts";
+import { DirectEngine } from "../src/engine/direct.ts";
 import { SseHub, type SseFrame } from "../src/engine/sse.ts";
 import { syncStaticStickers } from "../src/expression/stickers.ts";
+import { ToolRegistry, registerCoreTier1Tools } from "../src/tools/registry.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
+import { MockChatModel } from "./mocks/chat_model.ts";
+
+const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
 
 let ctx: TestContext | null = null;
 
-function buildApp(c: TestContext, sse?: SseHub) {
+function buildApp(c: TestContext, sse?: SseHub, engine?: DirectEngine) {
   return createApp({
     version: "0.1.0",
     clock: c.clock,
     getConfig: () => c.config,
     events: c.events,
-    getActiveSessionId: () => "sess-1",
+    getActiveSessionId: () => engine?.getActiveSessionId() ?? "sess-1",
     db: c.db,
     sse,
+    engine,
   });
 }
 
@@ -49,7 +56,8 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
 
   test("POST /api/v1/chat/messages 幂等、校验 stickerId、关门 door_note 游标计数与软删", async () => {
     ctx = await createTestContext();
-    const app = buildApp(ctx);
+    const hub = new SseHub();
+    const app = buildApp(ctx, hub);
     const authHeaders = {
       authorization: `Bearer ${ctx.authToken}`,
       "content-type": "application/json",
@@ -185,6 +193,7 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
       headers: { authorization: `Bearer ${ctx.authToken}` },
     });
     const histJson = (await histRes.json()) as {
+      latestStreamSeq?: number;
       items: Array<{
         id: string;
         content: string;
@@ -192,9 +201,108 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
         sticker?: { id: string; label: string; url: string };
       }>;
     };
+    expect(histJson.latestStreamSeq).toBe(hub.latestStreamSeq);
     expect(histJson.items.length).toBe(1);
     expect(histJson.items[0].sticker?.id).toBe("wave-hi");
     expect(histJson.items[0].sticker?.label).toBe("挥手打招呼");
     expect(histJson.items[0].sticker?.url).toContain("/api/v1/media/");
+  });
+
+  test("GET /api/v1/chat/history 对在途非静默 wake 透出 activeTurnId，对 [SILENT] 唤醒与完成后返回 null", async () => {
+    ctx = await createTestContext();
+    const mockChat = new MockChatModel();
+    const registry = new ToolRegistry();
+    registerCoreTier1Tools(registry, {
+      memoryTools: ctx.tools,
+      events: ctx.events,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      saveConfig: (cfg) => saveConfig(ctx!.dataDir, cfg),
+    });
+    const engine = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry,
+      chatModel: mockChat,
+      db: ctx.db,
+      retryDelaysMs: [0, 0],
+    });
+    const sse = new SseHub();
+    const app = buildApp(ctx, sse, engine);
+    const authHeaders = { authorization: `Bearer ${ctx.authToken}` };
+
+    // 1. 非静默 wake：一旦进入流式输出（flushWakeStart 后），/chat/history 必须返回该 wake 的 turnId
+    let enteredVisibleWake!: () => void;
+    const visibleWakeReady = new Promise<void>((resolve) => {
+      enteredVisibleWake = resolve;
+    });
+    let releaseVisibleWake!: () => void;
+    const visibleWakeGate = new Promise<void>((resolve) => {
+      releaseVisibleWake = resolve;
+    });
+    mockChat.queueStream(async function* () {
+      yield { type: "text_delta", delta: "早安，外面出太阳了。" };
+      enteredVisibleWake();
+      await visibleWakeGate;
+      yield { type: "text_delta", delta: "今天打算怎么安排？" };
+    });
+
+    const wakePromise = engine.runTurn({
+      mode: "wake",
+      turnId: "turn-wake-visible",
+      wakeReason: "早晨自主唤醒",
+    });
+    await visibleWakeReady;
+
+    expect(engine.getActiveTurn()).toEqual({ turnId: "turn-wake-visible", mode: "wake" });
+    const duringWakeRes = await app.request("/api/v1/chat/history", { headers: authHeaders });
+    const duringWakeJson = (await duringWakeRes.json()) as { activeTurnId: string | null };
+    expect(duringWakeJson.activeTurnId).toBe("turn-wake-visible");
+
+    releaseVisibleWake();
+    const wakeResult = await wakePromise;
+    expect(wakeResult.silent).toBe(false);
+    expect(engine.getActiveTurn()).toBeNull();
+
+    const afterWakeRes = await app.request("/api/v1/chat/history", { headers: authHeaders });
+    const afterWakeJson = (await afterWakeRes.json()) as { activeTurnId: string | null };
+    expect(afterWakeJson.activeTurnId).toBeNull();
+
+    // 2. [SILENT] 静默唤醒在判默期间绝不向 /chat/history 暴露 activeTurnId
+    let enteredSilentWake!: () => void;
+    const silentWakeReady = new Promise<void>((resolve) => {
+      enteredSilentWake = resolve;
+    });
+    let releaseSilentWake!: () => void;
+    const silentWakeGate = new Promise<void>((resolve) => {
+      releaseSilentWake = resolve;
+    });
+    mockChat.queueStream(async function* () {
+      yield { type: "thinking_delta", delta: "看一眼就不打扰了。" };
+      yield { type: "text_delta", delta: "[SIL" };
+      enteredSilentWake();
+      await silentWakeGate;
+      yield { type: "text_delta", delta: "ENT]" };
+    });
+
+    const silentPromise = engine.runTurn({
+      mode: "wake",
+      turnId: "turn-wake-silent",
+      wakeReason: "静默巡检",
+    });
+    await silentWakeReady;
+
+    expect(engine.getActiveTurn()).toBeNull();
+    const duringSilentRes = await app.request("/api/v1/chat/history", { headers: authHeaders });
+    const duringSilentJson = (await duringSilentRes.json()) as { activeTurnId: string | null };
+    expect(duringSilentJson.activeTurnId).toBeNull();
+
+    releaseSilentWake();
+    const silentResult = await silentPromise;
+    expect(silentResult.silent).toBe(true);
   });
 });

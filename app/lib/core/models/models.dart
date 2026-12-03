@@ -1347,6 +1347,7 @@ class HistoryPage {
     this.nextBefore,
     this.activeSessionId,
     this.activeTurnId,
+    this.latestStreamSeq,
     this.rolloverInProgress = false,
     this.identity,
     this.contextUsage,
@@ -1358,6 +1359,7 @@ class HistoryPage {
   final int latestEventSeq;
   final String? activeSessionId;
   final String? activeTurnId;
+  final int? latestStreamSeq;
   final bool rolloverInProgress;
   final IdentityInfo? identity;
   final ContextUsageInfo? contextUsage;
@@ -1381,6 +1383,7 @@ class HistoryPage {
       latestEventSeq: (json['latestEventSeq'] as num?)?.toInt() ?? 0,
       activeSessionId: json['activeSessionId'] as String?,
       activeTurnId: json['activeTurnId'] as String?,
+      latestStreamSeq: (json['latestStreamSeq'] as num?)?.toInt(),
       rolloverInProgress: json['rolloverInProgress'] == true,
       identity: rawIdentity is Map<String, dynamic>
           ? IdentityInfo.fromJson(rawIdentity)
@@ -2267,6 +2270,7 @@ class SettingsSnapshot {
     this.timezone = 'Asia/Shanghai',
     this.providers = const <String, ProviderSettingsView>{},
     this.chatSlot,
+    this.chatCandidates = const <ModelSlotView>[],
     this.fallbackSlots = const <ModelSlotView>[],
     this.memoryTaskSlot,
     this.digestSlot,
@@ -2314,6 +2318,7 @@ class SettingsSnapshot {
   final String timezone;
   final Map<String, ProviderSettingsView> providers;
   final ModelSlotView? chatSlot;
+  final List<ModelSlotView> chatCandidates;
   final List<ModelSlotView> fallbackSlots;
   final ModelSlotView? memoryTaskSlot;
   final ModelSlotView? digestSlot;
@@ -2365,6 +2370,7 @@ class SettingsSnapshot {
       timezone: timezone,
       providers: providers,
       chatSlot: chatSlot,
+      chatCandidates: chatCandidates,
       fallbackSlots: fallbackSlots,
       memoryTaskSlot: memoryTaskSlot,
       digestSlot: digestSlot,
@@ -2433,6 +2439,18 @@ class SettingsSnapshot {
       final raw = slots[key];
       return raw is Map<String, dynamic> ? ModelSlotView.fromJson(raw) : null;
     }
+    final rawChatCandidates = slots['chatCandidates'];
+    final chatCandidates = <ModelSlotView>[];
+    if (rawChatCandidates is List<dynamic>) {
+      for (final c in rawChatCandidates) {
+        if (c is Map<String, dynamic>) {
+          final parsed = ModelSlotView.fromJson(c);
+          if (parsed.provider.isNotEmpty && parsed.model.isNotEmpty) {
+            chatCandidates.add(parsed);
+          }
+        }
+      }
+    }
     final rawFallbacks = slots['fallbacks'];
     final fallbackSlots = <ModelSlotView>[];
     if (rawFallbacks is List<dynamic>) {
@@ -2447,13 +2465,13 @@ class SettingsSnapshot {
         : const <String, dynamic>{};
     final thinkingEnabled = thinking['enabled'] != false;
     final rawLevel = thinking['level'] as String?;
-    final thinkingLevel = (rawLevel == 'auto' ||
-            rawLevel == 'off' ||
+    final thinkingLevel = (rawLevel == 'off' ||
             rawLevel == 'low' ||
             rawLevel == 'medium' ||
-            rawLevel == 'high')
+            rawLevel == 'high' ||
+            rawLevel == 'xhigh')
         ? rawLevel!
-        : (thinkingEnabled ? 'auto' : 'off');
+        : (thinkingEnabled ? 'medium' : 'off');
     final rawLimits = llm['contextLimits'] is Map<String, dynamic>
         ? llm['contextLimits'] as Map<String, dynamic>
         : const <String, dynamic>{};
@@ -2500,6 +2518,7 @@ class SettingsSnapshot {
       timezone: json['timezone'] as String? ?? 'Asia/Shanghai',
       providers: providers,
       chatSlot: parseSlot('chat'),
+      chatCandidates: chatCandidates,
       fallbackSlots: fallbackSlots,
       memoryTaskSlot: parseSlot('memory_task'),
       digestSlot: parseSlot('digest'),
@@ -3392,17 +3411,21 @@ class MusicSettings {
   const MusicSettings({
     this.enabled = true,
     this.neteaseEnabled = true,
+    this.neteaseQuality = 'exhigh',
     this.localEnabled = true,
   });
 
   final bool enabled;
   final bool neteaseEnabled;
+  final String neteaseQuality;
   final bool localEnabled;
 
   factory MusicSettings.fromJson(Map<String, dynamic> json) {
+    final rawQuality = (json['neteaseQuality'] as String?)?.trim();
     return MusicSettings(
       enabled: json['enabled'] != false,
       neteaseEnabled: json['neteaseEnabled'] != false,
+      neteaseQuality: (rawQuality != null && rawQuality.isNotEmpty) ? rawQuality : 'exhigh',
       localEnabled: json['localEnabled'] != false,
     );
   }
@@ -3468,6 +3491,7 @@ class MusicTrackView {
 
   MusicTrackView copyWith({
     String? streamUrl,
+    bool clearStreamUrl = false,
     String? lrcText,
     bool? liked,
     double? durationSec,
@@ -3481,7 +3505,7 @@ class MusicTrackView {
       album: album,
       durationSec: durationSec ?? this.durationSec,
       coverUrl: coverUrl,
-      streamUrl: streamUrl ?? this.streamUrl,
+      streamUrl: clearStreamUrl ? null : (streamUrl ?? this.streamUrl),
       lrcText: lrcText ?? this.lrcText,
       liked: liked ?? this.liked,
     );
@@ -3665,6 +3689,7 @@ class MusicOverviewView {
     this.state = const MusicPlaybackStateView(),
     this.sources = const <MusicSourceInfoView>[],
     this.neteaseAuth = const NeteaseAuthStatusView(),
+    this.neteaseQuality = 'exhigh',
     this.localTrackCount = 0,
   });
 
@@ -3672,6 +3697,7 @@ class MusicOverviewView {
   final MusicPlaybackStateView state;
   final List<MusicSourceInfoView> sources;
   final NeteaseAuthStatusView neteaseAuth;
+  final String neteaseQuality;
   final int localTrackCount;
 
   factory MusicOverviewView.fromJson(Map<String, dynamic> json) {
@@ -3682,6 +3708,7 @@ class MusicOverviewView {
             .map(MusicSourceInfoView.fromJson)
             .toList(growable: false)
         : const <MusicSourceInfoView>[];
+    final rawQuality = (json['neteaseQuality'] as String?)?.trim();
     return MusicOverviewView(
       enabled: json['enabled'] != false,
       state: json['state'] is Map<String, dynamic>
@@ -3691,6 +3718,7 @@ class MusicOverviewView {
       neteaseAuth: json['neteaseAuth'] is Map<String, dynamic>
           ? NeteaseAuthStatusView.fromJson(json['neteaseAuth'] as Map<String, dynamic>)
           : const NeteaseAuthStatusView(),
+      neteaseQuality: (rawQuality != null && rawQuality.isNotEmpty) ? rawQuality : 'exhigh',
       localTrackCount: (json['localTrackCount'] as num?)?.toInt() ?? 0,
     );
   }
