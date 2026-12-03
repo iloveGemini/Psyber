@@ -1054,6 +1054,10 @@ export class DynamicChatModel implements ChatModelClient {
     return this.activeModelId ?? this.activeClient?.modelId ?? slotRef?.model;
   }
 
+  get providerId(): string | undefined {
+    return this.activeClient?.providerId;
+  }
+
   private getOrCreateClient(s: ResolvedByokSlot): ChatModelClient {
     const signature = [
       s.providerId,

@@ -263,6 +263,8 @@ const DEFAULT_SKIP_JSON_KEYS = new Set([
   "frameHashes",
   "sha256",
   "model",
+  "thoughtSignature",
+  "thinkingSignature",
 ]);
 
 /**

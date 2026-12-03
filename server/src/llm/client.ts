@@ -26,6 +26,7 @@ export interface ChatToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  thoughtSignature?: string;
 }
 
 export interface ChatTextContent {
@@ -41,6 +42,12 @@ export interface ChatImageContent {
 
 export type ChatUserContent = string | Array<ChatTextContent | ChatImageContent>;
 
+export interface ChatThinkingBlock {
+  thinking: string;
+  signature?: string;
+  redacted?: boolean;
+}
+
 export type ChatMessage =
   | { role: "user"; content: ChatUserContent; timestamp: number }
   | {
@@ -48,7 +55,11 @@ export type ChatMessage =
       content: string;
       thinking?: string;
       thinkingSignature?: string;
+      thinkingRedacted?: boolean;
+      thinkingBlocks?: ChatThinkingBlock[];
       toolCalls?: ChatToolCall[];
+      model?: string;
+      provider?: string;
       timestamp: number;
     }
   | {
@@ -70,9 +81,15 @@ export type ChatStopReason =
   | "aborted";
 
 export type ChatStreamChunk =
-  | { type: "thinking_delta"; delta: string; signature?: string }
+  | {
+      type: "thinking_delta";
+      delta: string;
+      blockIndex?: number;
+      signature?: string;
+      redacted?: boolean;
+    }
   | { type: "text_delta"; delta: string }
-  | { type: "tool_call"; id: string; name: string; args: Record<string, unknown> }
+  | { type: "tool_call"; id: string; name: string; args: Record<string, unknown>; thoughtSignature?: string }
   | {
       type: "usage";
       inputTokens: number;
@@ -103,7 +120,118 @@ export interface ChatStreamRequest {
 export interface ChatModelClient {
   readonly contextWindow: number;
   readonly modelId?: string;
+  readonly providerId?: string;
   stream(request: ChatStreamRequest): AsyncIterable<ChatStreamChunk>;
+}
+
+/**
+ * 按 blockIndex 隔离累加单步内的多个思考块（如 Claude thinking + redacted_thinking 混排或 OpenAI 多 reasoning 项），
+ * 避免多块被压扁为单字段导致签名错位或 redacted 标记串染。
+ */
+export class ThinkingBlockAccumulator {
+  private readonly blocks = new Map<number, ChatThinkingBlock>();
+  private readonly order: number[] = [];
+  private nextSyntheticIndex = -1;
+  private activeSyntheticIndex: number | null = null;
+
+  reset(): void {
+    this.blocks.clear();
+    this.order.length = 0;
+    this.nextSyntheticIndex = -1;
+    this.activeSyntheticIndex = null;
+  }
+
+  push(chunk: Extract<ChatStreamChunk, { type: "thinking_delta" }>): void {
+    let key: number;
+    if (typeof chunk.blockIndex === "number") {
+      key = chunk.blockIndex;
+      this.activeSyntheticIndex = null;
+    } else {
+      const current =
+        this.activeSyntheticIndex !== null ? this.blocks.get(this.activeSyntheticIndex) : undefined;
+      const redactedChanged =
+        current !== undefined &&
+        chunk.redacted !== undefined &&
+        Boolean(current.redacted) !== Boolean(chunk.redacted);
+      const distinctSignature =
+        current !== undefined &&
+        Boolean(chunk.signature) &&
+        Boolean(current.signature) &&
+        current.signature !== chunk.signature;
+      if (!current || redactedChanged || distinctSignature) {
+        key = this.nextSyntheticIndex--;
+        this.activeSyntheticIndex = key;
+      } else {
+        key = this.activeSyntheticIndex!;
+      }
+    }
+
+    let block = this.blocks.get(key);
+    if (!block) {
+      block = { thinking: "" };
+      this.blocks.set(key, block);
+      this.order.push(key);
+    }
+    if (chunk.delta.length > 0) block.thinking += chunk.delta;
+    if (chunk.signature) block.signature = chunk.signature;
+    if (chunk.redacted) block.redacted = true;
+  }
+
+  hasAny(): boolean {
+    for (const key of this.order) {
+      const b = this.blocks.get(key);
+      if (b && (b.thinking.trim().length > 0 || Boolean(b.signature) || Boolean(b.redacted))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getPlainText(): string {
+    const parts: string[] = [];
+    for (const key of this.order) {
+      const b = this.blocks.get(key);
+      if (b && b.thinking.length > 0) parts.push(b.thinking);
+    }
+    return parts.join("\n\n");
+  }
+
+  toAssistantFields(): {
+    thinking?: string;
+    thinkingSignature?: string;
+    thinkingRedacted?: boolean;
+    thinkingBlocks?: ChatThinkingBlock[];
+  } {
+    const list: ChatThinkingBlock[] = [];
+    for (const key of this.order) {
+      const b = this.blocks.get(key);
+      if (!b) continue;
+      if (b.thinking.length > 0 || b.signature || b.redacted) {
+        list.push({
+          thinking: b.thinking,
+          ...(b.signature ? { signature: b.signature } : {}),
+          ...(b.redacted ? { redacted: true } : {}),
+        });
+      }
+    }
+    if (list.length === 0) return {};
+    if (list.length === 1) {
+      const only = list[0]!;
+      return {
+        ...(only.thinking ? { thinking: only.thinking } : {}),
+        ...(only.signature ? { thinkingSignature: only.signature } : {}),
+        ...(only.redacted ? { thinkingRedacted: true } : {}),
+      };
+    }
+    const plain = list
+      .map((b) => b.thinking)
+      .filter((t) => t.length > 0)
+      .join("\n\n");
+    return {
+      ...(plain ? { thinking: plain } : {}),
+      thinkingBlocks: list,
+    };
+  }
 }
 
 export function classifyLlmError(message: string): { code: LlmErrorCode; retryable: boolean } {
@@ -132,18 +260,30 @@ export function classifyLlmError(message: string): { code: LlmErrorCode; retryab
   return { code: "PROVIDER_ERROR", retryable: true };
 }
 
-function toPiAiMessages(messages: ChatMessage[], model: Model<Api>): Message[] {
+export function toPiAiMessages(messages: ChatMessage[], model: Model<Api>): Message[] {
   const out: Message[] = [];
   for (const msg of messages) {
     if (msg.role === "user") {
       out.push({ role: "user", content: msg.content, timestamp: msg.timestamp });
     } else if (msg.role === "assistant") {
       const blocks: AssistantMessage["content"] = [];
-      if (msg.thinking) {
+      if (msg.thinkingBlocks && msg.thinkingBlocks.length > 0) {
+        for (const tb of msg.thinkingBlocks) {
+          if (tb.thinking || tb.signature || tb.redacted) {
+            blocks.push({
+              type: "thinking",
+              thinking: tb.thinking ?? "",
+              ...(tb.signature ? { thinkingSignature: tb.signature } : {}),
+              ...(tb.redacted ? { redacted: true } : {}),
+            });
+          }
+        }
+      } else if (msg.thinking || msg.thinkingSignature) {
         blocks.push({
           type: "thinking",
-          thinking: msg.thinking,
-          thinkingSignature: msg.thinkingSignature,
+          thinking: msg.thinking ?? "",
+          ...(msg.thinkingSignature ? { thinkingSignature: msg.thinkingSignature } : {}),
+          ...(msg.thinkingRedacted ? { redacted: true } : {}),
         });
       }
       if (msg.content) {
@@ -156,15 +296,18 @@ function toPiAiMessages(messages: ChatMessage[], model: Model<Api>): Message[] {
             id: tc.id,
             name: tc.name,
             arguments: tc.arguments as JsonObject,
+            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
           });
         }
       }
+      const msgProvider = msg.provider?.trim() || model.provider;
+      const msgModelId = msg.model?.trim() || model.id;
       out.push({
         role: "assistant",
         content: blocks,
         api: model.api,
-        provider: model.provider,
-        model: model.id,
+        provider: msgProvider,
+        model: msgModelId,
         usage: {
           input: 0,
           output: 0,
@@ -201,6 +344,7 @@ export class PiAiChatClient implements ChatModelClient {
   readonly contextWindow: number;
   readonly maxTokens: number;
   readonly modelId: string;
+  readonly providerId: string;
 
   constructor(
     private readonly models: Models,
@@ -211,6 +355,7 @@ export class PiAiChatClient implements ChatModelClient {
     this.contextWindow = model.contextWindow || 200_000;
     this.maxTokens = model.maxTokens || 16_384;
     this.modelId = model.id;
+    this.providerId = String(model.provider);
   }
 
   async *stream(request: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
@@ -233,7 +378,7 @@ export class PiAiChatClient implements ChatModelClient {
         ? request.thinkingLevel
         : undefined;
 
-    let lastThinkingSignature: string | undefined;
+    const lastSigByIndex = new Map<number, string>();
 
     const promptDebug = debugLogChatPrompt(
       {
@@ -263,15 +408,31 @@ export class PiAiChatClient implements ChatModelClient {
         if (ev.type === "thinking_delta") {
           const block = ev.partial.content[ev.contentIndex];
           const sig = block && block.type === "thinking" ? block.thinkingSignature : undefined;
-          if (sig) lastThinkingSignature = sig;
-          yield { type: "thinking_delta", delta: ev.delta, signature: sig ?? lastThinkingSignature };
+          const redacted = block && block.type === "thinking" ? block.redacted : undefined;
+          if (sig) lastSigByIndex.set(ev.contentIndex, sig);
+          const effectiveSig = sig ?? lastSigByIndex.get(ev.contentIndex);
+          yield {
+            type: "thinking_delta",
+            delta: ev.delta,
+            blockIndex: ev.contentIndex,
+            ...(effectiveSig ? { signature: effectiveSig } : {}),
+            ...(redacted ? { redacted: true } : {}),
+          };
         } else if (ev.type === "thinking_end") {
-          // Anthropic signature_delta 与 OpenAI reasoning_details 仅在 thinking_end 时定稿，补发纯签名供多步工具回传
+          // Anthropic signature_delta / redacted_thinking 与 OpenAI reasoning_details 仅在 thinking_end 时定稿，按 contentIndex 隔离补发纯签名
           const block = ev.partial.content[ev.contentIndex];
           const sig = block && block.type === "thinking" ? block.thinkingSignature : undefined;
-          if (sig && sig !== lastThinkingSignature) {
-            lastThinkingSignature = sig;
-            yield { type: "thinking_delta", delta: "", signature: sig };
+          const redacted = block && block.type === "thinking" ? block.redacted : undefined;
+          const prevSig = lastSigByIndex.get(ev.contentIndex);
+          if ((sig && sig !== prevSig) || redacted) {
+            if (sig) lastSigByIndex.set(ev.contentIndex, sig);
+            yield {
+              type: "thinking_delta",
+              delta: "",
+              blockIndex: ev.contentIndex,
+              ...(sig ? { signature: sig } : {}),
+              ...(redacted ? { redacted: true } : {}),
+            };
           }
         } else if (ev.type === "text_delta") {
           yield { type: "text_delta", delta: ev.delta };
@@ -282,6 +443,7 @@ export class PiAiChatClient implements ChatModelClient {
             id: tc.id,
             name: tc.name,
             args: (tc.arguments ?? {}) as Record<string, unknown>,
+            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
           };
         } else if (ev.type === "done") {
           const u = ev.message.usage;
