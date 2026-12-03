@@ -98,7 +98,7 @@ source: live                      # live | import
 
 | 目录 / 类型 | 衰减策略 | 消费方式 |
 | :--- | :--- | :--- |
-| `core/*` | 永不腐烂 | `self`/`user`/`boundaries`/`mirror`/`open`/`state`/`glossary` 常驻系统前缀（`core/state.md` 注入时按 `[至 YYYY-MM-DD]` 自动过滤已过期条目）；`core/dates.md` 不全文常驻，每日动态筛选「今天 + 未来 7 天」注入 `<upcoming_dates>`（区分喜庆 `celebrate` / 敏感忌日 `gentle` / 里程碑 `milestone` / 一次性 `deadline`） |
+| `core/*` | 永不腐烂 | `self`/`user`/`boundaries`/`mirror`/`open`/`glossary` 与 `core/state.md` 长期主线常驻顶部系统前缀；`core/state.md` 的短期状态与待办每轮按 `[至 YYYY-MM-DD]` 过滤过期项后动态注入尾部 `<short_term_state>` 保缓存；`core/dates.md` 不全文常驻，每日动态筛选「今天 + 未来 7 天」注入 `<upcoming_dates>`（区分喜庆 `celebrate` / 敏感忌日 `gentle` / 里程碑 `milestone` / 一次性 `deadline`） |
 | `gists/{days,weeks,months,years}/*.md` | 永不腐烂 | 专供 `<continuity>` 时间骨架，不进入日常 FTS5/向量检索池 |
 | `episodes/YYYY/MM/DD/ep-*.md` | 索引层 90 天软淡出（`recall.episodeFadeDays`，`0` 禁用） | 参与全局检索与近 72h 闲聊补挂；未标 `pinned: true`、超 90 天无更新/未被召回且无 `core/`/`favorite/`/`lessons/` 入链时自动退出召回/1 跳/搜索（绝不改盘，仍可 `read`，被访问或新增保护入链后自动恢复） |
 | `reflections/{days,weeks,months,years}/*.md` | 慢衰减 / 可追溯 | 不参与自动召回，供长期复盘与追溯心路 |

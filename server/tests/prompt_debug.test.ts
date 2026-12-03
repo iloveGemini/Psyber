@@ -78,6 +78,8 @@ describe("LLM Prompt Debug 日志工具（prompt_debug.ts）", () => {
       expect(md).toContain("sys prompt");
       expect(md).toContain("[image: image/png, 4 chars base64]");
       expect(md).toContain("- `read`");
+      expect(md).toMatch(/- \*\*Time\*\*: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}/);
+      expect(md).toMatch(/### \[1\] user \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}\)/);
 
       if (process.platform !== "win32") {
         const st = await fs.stat(chatRes.filePath!);

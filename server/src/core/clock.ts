@@ -184,22 +184,70 @@ const WEEKDAY_ZH: Record<string, string> = {
   Sat: "周六",
 };
 
-/** 按实例时区返回模糊时段短语（供 <runtime time="..." /> 注入） */
-export function vagueTimeOfDay(epochMs: number, timeZone: string): string {
+/** 按 Psyche 口径切分自然日内时段（按自然日零点切，不跨零点回拨） */
+const TIME_SLOTS: ReadonlyArray<[number, string]> = [
+  [5, "凌晨"],
+  [8, "早上"],
+  [11, "上午"],
+  [13, "中午"],
+  [17, "下午"],
+  [19, "傍晚"],
+  [23, "晚上"],
+  [24, "深夜"],
+];
+
+function localHour(epochMs: number, timeZone: string): number {
   const hourStr = new Intl.DateTimeFormat("en-US", {
     timeZone,
     hour: "2-digit",
     hourCycle: "h23",
   }).format(new Date(epochMs));
-  const hour = Number(hourStr);
-  if (hour < 5) return "凌晨";
-  if (hour < 8) return "清晨";
-  if (hour < 12) return "上午";
-  if (hour < 14) return "中午";
-  if (hour < 17) return "下午";
-  if (hour < 20) return "傍晚";
-  if (hour < 23) return "晚上";
-  return "深夜";
+  return Number(hourStr) % 24;
+}
+
+export function timeSlotOfDay(epochMs: number, timeZone: string): string {
+  const hour = localHour(epochMs, timeZone);
+  return (TIME_SLOTS.find(([end]) => hour < end) ?? TIME_SLOTS[TIME_SLOTS.length - 1]!)[1];
+}
+
+/**
+ * 带时段的模糊时间（对齐 Psyche core/time.ts，仅用于有精确时分秒的事件，如消息原话、状态更新时间、门缝纸条等）：
+ * - 今天凌晨 / 今天早上 / 昨天晚上 / 前天下午 / 10-21（周三）晚上 / 10-13 / 2025-10-13
+ * - 传 recentAsJustNow=true 时，1 小时内返回「刚才」（适合状态栏/分享回执等短时提示）
+ */
+export function vagueMomentWhen(
+  targetMs: number,
+  nowMs: number,
+  timeZone: string,
+  opts?: { recentAsJustNow?: boolean },
+): string {
+  if (targetMs >= nowMs) return "刚才";
+  const targetDay = localDay(targetMs, timeZone);
+  const nowDay = localDay(nowMs, timeZone);
+  const deltaDays = Math.max(0, calendarDayDiff(targetDay, nowDay));
+
+  if (opts?.recentAsJustNow && nowMs - targetMs < 3_600_000) {
+    return "刚才";
+  }
+
+  const slot = timeSlotOfDay(targetMs, timeZone);
+  if (deltaDays === 0) return `今天${slot}`;
+  if (deltaDays === 1) return `昨天${slot}`;
+  if (deltaDays === 2) return `前天${slot}`;
+  if (deltaDays <= 6) {
+    return `${targetDay.slice(5)}（${weekdayOfDay(targetDay)}）${slot}`;
+  }
+  return targetDay.slice(0, 4) === nowDay.slice(0, 4) ? targetDay.slice(5) : targetDay;
+}
+
+/** 相邻两条消息之间的体感停顿提示（对齐 Psyche core/time.ts；不到 10 分钟不插行） */
+export function gapHint(deltaMs: number): string | null {
+  const MIN = 60_000;
+  if (deltaMs < 10 * MIN) return null;
+  if (deltaMs < 30 * MIN) return "（过了一会儿）";
+  if (deltaMs < 60 * MIN) return "（过了半个多小时）";
+  if (deltaMs < 23.5 * 60 * MIN) return `（隔了约 ${Math.max(1, Math.round(deltaMs / (60 * MIN)))} 小时）`;
+  return `（隔了约 ${Math.max(1, Math.round(deltaMs / (24 * 60 * MIN)))} 天）`;
 }
 
 /** 按实例时区返回中文星期短语（供 <runtime weekday="..." /> 注入） */

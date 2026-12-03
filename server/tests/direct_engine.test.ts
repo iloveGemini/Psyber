@@ -363,7 +363,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       const imgPart = u1.content[1];
       expect(textPart.type).toBe("text");
       if (textPart.type === "text") {
-        expect(textPart.text).toContain("[贴纸: 贴纸表情名字很长编号34]");
+        expect(textPart.text).toContain("[sticker:stk-34]");
         expect(textPart.text).toContain("你看这张照片");
         expect(textPart.text).toContain('circadian="临近睡前"');
         expect(textPart.text).not.toContain("<stickers>");
@@ -413,16 +413,21 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(listBody.items[34]?.userUseCount).toBe(1);
     expect(listBody.items[0]?.userUseCount).toBe(0);
 
-    // 23:45 -> 夜间静默窗；第二轮 Static Prefix 字节级不变命中缓存，历史保留 [贴纸: ...] 与 [图片 media:<hash>]
+    // 23:45 -> 夜间静默窗；第二轮 Static Prefix 字节级不变命中缓存，且发一张未进入 <stickers> 快照的贴纸 stk-01 时应旁注中文语义
     ctx.clock.jumpToWallClock(2026, 11, 20, 23, 45, 0);
+    expect(stickersMatch![0]).not.toContain("stk-01");
     mockChat.queueStream(() => [{ type: "text_delta", delta: "晚安。" }]);
-    await engine.runTurn({ mode: "chat", userText: "准备睡了" });
+    await engine.runTurn({ mode: "chat", userText: "准备睡了", stickerId: "stk-01" });
     const req2 = mockChat.requests[1];
     expect(req2.systemPrompt).toBe(req1.systemPrompt);
     const prevUser = req2.messages.find((m) => m.role === "user");
-    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain("[贴纸: 贴纸表情名字很长编号34]");
+    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain("[sticker:stk-34]");
+    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).not.toContain("（贴纸：贴纸表情名字很长编号34）");
     expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain(`[图片 media:${saved.hash}]`);
     const curUser = req2.messages[req2.messages.length - 1];
+    expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain(
+      "[sticker:stk-01]（贴纸：贴纸表情名字很长编号1）",
+    );
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain('circadian="夜间静默窗"');
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).not.toContain("<stickers>");
   });
@@ -935,5 +940,87 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       { type: "text", text: "续跑成功" },
       { type: "sticker", id: "comfort", label: "抱抱", url: `/api/v1/media/${"c".repeat(64)}` },
     ]);
+  });
+
+  test("core/state.md 拆层保缓存：长期主线进 Static Prefix、短期进 <short_term_state>，盘中清空长期主线走 <prefix_delta>", async () => {
+    ctx = await createTestContext();
+    ctx.clock.jumpToWallClock(2026, 11, 20, 14, 0, 0);
+    await fs.writeFile(
+      path.join(ctx.dataDir, "memory/core/state.md"),
+      [
+        "## 进行中的长线",
+        "- **论文投稿**：正在补实验（[[项目·论文]]）。",
+        "",
+        "## 短期状态与待办",
+        "- [至 2026-11-22] 这周末约了看展",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const mockChat = new MockChatModel();
+    const { engine } = buildEngine(ctx, mockChat);
+
+    // 第 1 轮：仅更新短期状态（保留长期主线不变）
+    mockChat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-state-short",
+        name: "edit",
+        args: {
+          path: "core/state.md",
+          old_string: "- [至 2026-11-22] 这周末约了看展",
+          new_string: "- [至 2026-11-23] 看展改到下周一",
+        },
+      },
+    ]);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "好，记下改期了。" }]);
+    await engine.runTurn({ mode: "chat", userText: "看展改到下周一了" });
+
+    const req1 = mockChat.requests[0];
+    expect(req1.systemPrompt).toContain("论文投稿");
+    expect(req1.systemPrompt).not.toContain("这周末约了看展");
+    const u1Text = typeof req1.messages[0]?.content === "string" ? req1.messages[0].content : "";
+    expect(u1Text).toContain("<short_term_state>");
+    expect(u1Text).toContain("这周末约了看展");
+    expect(u1Text).toContain('time="2026-11-20 14:00"');
+
+    // 第 2 轮：短期变更实时反映在 <short_term_state> 且不触发 <prefix_delta>；同时清空长期主线
+    mockChat.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-state-clear-long",
+        name: "edit",
+        args: {
+          path: "core/state.md",
+          old_string: "## 进行中的长线\n- **论文投稿**：正在补实验（[[项目·论文]]）。\n\n",
+          new_string: "",
+        },
+      },
+    ]);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "恭喜投稿收尾！" }]);
+    await engine.runTurn({ mode: "chat", userText: "论文已经投稿完结啦" });
+
+    const req2 = mockChat.requests[2];
+    expect(req2.systemPrompt).toBe(req1.systemPrompt);
+    const u2Text =
+      typeof req2.messages[req2.messages.length - 1]?.content === "string"
+        ? (req2.messages[req2.messages.length - 1]!.content as string)
+        : "";
+    expect(u2Text).toContain("看展改到下周一");
+    expect(u2Text).not.toContain("<prefix_delta>");
+
+    // 第 3 轮：长期主线被清空后，<prefix_delta> 必须显式告知，不能让顶部旧长线静默残留
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "现在轻松多了。" }]);
+    await engine.runTurn({ mode: "chat", userText: "终于可以歇两天" });
+
+    const req3 = mockChat.requests[4];
+    expect(req3.systemPrompt).toBe(req1.systemPrompt);
+    const u3Text =
+      typeof req3.messages[req3.messages.length - 1]?.content === "string"
+        ? (req3.messages[req3.messages.length - 1]!.content as string)
+        : "";
+    expect(u3Text).toContain("<prefix_delta>");
+    expect(u3Text).toContain("### core/state.md");
+    expect(u3Text).toContain("当前已无进行中的长线");
   });
 });

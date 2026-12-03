@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
-import { localDay, localWeekday, vagueTimeOfDay, vagueWhen } from "../core/clock.ts";
+import { localDateTime, localDay, localWeekday, vagueMomentWhen, vagueWhen } from "../core/clock.ts";
 import { detectServiceDevice, type DoorState, type PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
 import type { MediaStore } from "../core/media.ts";
@@ -21,7 +21,7 @@ import type {
 } from "../llm/client.ts";
 import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
 import { renderUpcomingDatesBlock } from "../memory/dates.ts";
-import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
+import { splitStateMarkdown } from "../memory/frontmatter.ts";
 import {
   parseSelfIdentity,
   readIdentityProfile,
@@ -515,6 +515,8 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export class DirectEngine {
   private activeState: ActiveSessionRecord;
   private staticPrefixSnapshot: string | null = null;
+  private initialStateLongTerm: string | null = null;
+  private injectedStickerIds = new Set<string>();
   private readonly prefixDelta = new Map<string, string>();
   /** 当前会话已渲染过的历史用户消息前缀锁（防异步 digest 晚到中途改写历史击穿 Prompt Cache） */
   private readonly historyUserContentCache = new Map<string, string>();
@@ -621,7 +623,7 @@ export class DirectEngine {
           carryOverUntilSeq: latest.seq,
           continuity: null,
         };
-        this.staticPrefixSnapshot = null;
+        this.resetStaticPrefixCache();
         this.deps.events.setActiveSessionState(this.activeState);
         return true;
       }
@@ -762,7 +764,7 @@ export class DirectEngine {
                 carryOverUntilSeq: latest.seq,
                 continuity: null,
               };
-              this.staticPrefixSnapshot = null;
+              this.resetStaticPrefixCache();
               this.deps.events.setActiveSessionState(this.activeState);
               rolledOver = true;
             } else {
@@ -791,6 +793,7 @@ export class DirectEngine {
       typeof this.activeState.carryOverUntilSeq === "number"
         ? this.deps.events.listRecentMessages(40, this.activeState.carryOverUntilSeq)
         : [];
+    const knownStickerIds = this.getKnownStickerIds();
     const continuity = await buildContinuityBlock({
       dataDir: this.deps.dataDir,
       memoryIndex: this.deps.memoryIndex,
@@ -798,7 +801,8 @@ export class DirectEngine {
       timeZone: this.deps.clock.timeZone,
       lastBedtimeNightDate: this.deps.events.getBedtimeNightDate(),
       tailEvents,
-      formatUserEvent: (ev) => this.formatHistoryUserContent(ev),
+      formatUserEvent: (ev) => this.formatHistoryUserContent(ev, knownStickerIds),
+      formatAssistantEvent: (ev) => this.formatContinuityAssistantContent(ev),
     });
 
     this.activeState = {
@@ -807,7 +811,7 @@ export class DirectEngine {
       continuity,
     };
     this.needsLegacyContinuity = false;
-    this.staticPrefixSnapshot = null;
+    this.resetStaticPrefixCache();
     this.deps.events.setActiveSessionState(this.activeState);
   }
 
@@ -829,10 +833,16 @@ export class DirectEngine {
     return this.turnMutex.runExclusive(async () => {});
   }
 
+  private resetStaticPrefixCache(): void {
+    this.staticPrefixSnapshot = null;
+    this.initialStateLongTerm = null;
+    this.injectedStickerIds.clear();
+  }
+
   /** 主动失效当前会话静态前缀缓存（用于关闭记忆 MCP 出差模式后重新读入最新记忆） */
   invalidateStaticPrefix(): Promise<void> {
     return this.turnMutex.runExclusive(async () => {
-      this.staticPrefixSnapshot = null;
+      this.resetStaticPrefixCache();
       if (this.activeState.fresh && !this.deps.events.hasMessagesInSession(this.activeState.sessionId)) {
         this.activeState = {
           ...this.activeState,
@@ -934,17 +944,24 @@ export class DirectEngine {
     });
 
     const coreParts: string[] = [];
+    this.initialStateLongTerm = null;
     for (const f of [
       "core/boundaries.md",
       "core/mirror.md",
       "core/open.md",
-      "core/state.md",
       "core/glossary.md",
+      "core/state.md",
     ]) {
       const raw = await readOptionalMemoryFile(this.deps.dataDir, f);
       if (!raw) continue;
-      const text = f === "core/state.md" ? filterActiveStateMarkdown(raw, today) : raw;
-      if (text) coreParts.push(`### ${f}\n${text}`);
+      if (f === "core/state.md") {
+        // state.md 拆层：仅稳定长期主线进顶部 Static Prefix，易变短期状态每轮进尾部 <runtime_context> 保缓存
+        const longTerm = splitStateMarkdown(raw, today).longTerm;
+        this.initialStateLongTerm = longTerm;
+        if (longTerm) coreParts.push(`### ${f}\n${longTerm}`);
+        continue;
+      }
+      coreParts.push(`### ${f}\n${raw}`);
     }
 
     const sections: string[] = [];
@@ -954,9 +971,10 @@ export class DirectEngine {
     if (coreParts.length > 0) {
       sections.push(`<core>\n${coreParts.join("\n\n")}\n</core>`);
     }
-    const stickersBlock = this.buildStickersBlock();
-    if (stickersBlock) {
-      sections.push(stickersBlock);
+    const stickersSnap = this.computeStickersSnapshot();
+    this.injectedStickerIds = stickersSnap.ids;
+    if (stickersSnap.block) {
+      sections.push(stickersSnap.block);
     }
     if (this.activeState.continuity) {
       sections.push(this.activeState.continuity);
@@ -969,9 +987,10 @@ export class DirectEngine {
   /** 盘中贴纸库变更时通过 <prefix_delta> 增量同步，不破坏当前段 Static Prefix 缓存 */
   notifyStickersUpdated(): void {
     if (!this.staticPrefixSnapshot) return;
-    const block = this.buildStickersBlock();
-    if (block) {
-      this.prefixDelta.set("stickers", block);
+    const stickersSnap = this.computeStickersSnapshot();
+    this.injectedStickerIds = stickersSnap.ids;
+    if (stickersSnap.block) {
+      this.prefixDelta.set("stickers", stickersSnap.block);
     } else {
       this.prefixDelta.delete("stickers");
     }
@@ -984,14 +1003,44 @@ export class DirectEngine {
     return !parseSelfIdentity(selfMd, this.deps.clock.now(), this.deps.clock.timeZone).named;
   }
 
-  /** 将用户消息与贴纸元数据渲染为自然文本（Spec 03 §2.2：[贴纸: <label>]） */
-  private formatUserTextWithSticker(text: string, stickerId?: string | null): string {
+  private getKnownStickerIds(): ReadonlySet<string> {
+    if (this.staticPrefixSnapshot !== null) {
+      return this.injectedStickerIds;
+    }
+    return this.computeStickersSnapshot().ids;
+  }
+
+  /**
+   * 将用户消息与贴纸元数据渲染为与助手一致的 [sticker:id] 标签：
+   * - 已在当前 <stickers> 快照中的贴纸仅输出 [sticker:id]；
+   * - 不在快照中时在旁注明（贴纸：<label>），既确保模型看懂语义，又让它能直接复用该 [sticker:id] 表情。
+   */
+  private formatUserTextWithSticker(
+    text: string,
+    stickerId?: string | null,
+    knownStickerIds?: ReadonlySet<string>,
+  ): string {
     const trimmed = text.trim();
     const sid = typeof stickerId === "string" ? stickerId.trim() : "";
     if (!sid) return text;
-    const sticker = this.deps.events.getSticker(sid);
-    const marker = `[贴纸: ${sticker?.label ?? sid}]`;
+    const known = knownStickerIds ?? this.getKnownStickerIds();
+    let marker = `[sticker:${sid}]`;
+    if (!known.has(sid)) {
+      const sticker = this.deps.events.getSticker(sid);
+      const label = sticker?.label?.trim();
+      if (label) {
+        marker = `[sticker:${sid}]（贴纸：${label}）`;
+      }
+    }
     return trimmed ? `${marker}\n${text}` : marker;
+  }
+
+  /** 还原上一段末尾 <continuity> 中的助手消息文本（含内联贴纸 blocks -> [sticker:id]） */
+  private formatContinuityAssistantContent(ev: StoredEvent): string {
+    const parsedBlocks = parseMessageBlocks(ev.metadata?.blocks);
+    return parsedBlocks && parsedBlocks.some((b) => b.type !== "text")
+      ? renderBlocksForHistory(parsedBlocks)
+      : ev.content;
   }
 
   /** 将用户语音条元数据与转写正文格式化为自然语义标记 */
@@ -1006,7 +1055,7 @@ export class DirectEngine {
   }
 
   /** 渲染历史事件中的用户消息（含贴纸、语音条、media:<hash> 引用、伴看前情接力与附件文字摘要，避免重复塞入历史 base64） */
-  private formatHistoryUserContent(ev: StoredEvent): string {
+  private formatHistoryUserContent(ev: StoredEvent, knownStickerIds?: ReadonlySet<string>): string {
     if (ev.kind === "cinema_relay") {
       return formatCinemaRelayContent(ev.content, ev.metadata);
     }
@@ -1022,7 +1071,7 @@ export class DirectEngine {
         ? (rawVoice as { mediaHash: string; durationSec: number; mimeType?: string })
         : null;
     const withVoice = this.formatUserTextWithVoice(ev.content, voiceClip);
-    const base = this.formatUserTextWithSticker(withVoice, stickerId);
+    const base = this.formatUserTextWithSticker(withVoice, stickerId, knownStickerIds);
     const attachments =
       ev.metadata && Array.isArray(ev.metadata.attachments)
         ? ev.metadata.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -1091,11 +1140,12 @@ export class DirectEngine {
   /**
    * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 30 条 / ≤ 500 字符）：
    * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 30 时如预置 28 张全量纳入）；
-   * - 再对入选子集按 pack ASC, id ASC 固定排序输出，保证整段及跨段字节级稳定命中 Prompt Cache。
+   * - 再对入选子集按 pack ASC, id ASC 固定排序输出，保证整段及跨段字节级稳定命中 Prompt Cache；
+   * - 同时返回入选 ID 集合，用于判断用户发来的贴纸是否需要在上下文旁注中文语义。
    */
-  private buildStickersBlock(): string | null {
+  private computeStickersSnapshot(): { block: string | null; ids: Set<string> } {
     const stickers = this.deps.events.listStickers(STICKER_INJECT_LIMIT, "recent");
-    if (stickers.length === 0) return null;
+    if (stickers.length === 0) return { block: null, ids: new Set() };
     const prefix = "<stickers>\n";
     const suffix = "\n</stickers>";
     const maxBodyChars = STICKER_INJECT_MAX_CHARS - prefix.length - suffix.length;
@@ -1108,9 +1158,12 @@ export class DirectEngine {
       selected.push({ pack: s.pack, id: s.id, line });
       bodyLen = nextLen;
     }
-    if (selected.length === 0) return null;
+    if (selected.length === 0) return { block: null, ids: new Set() };
     selected.sort((a, b) => a.pack.localeCompare(b.pack) || a.id.localeCompare(b.id));
-    return `${prefix}${selected.map((s) => s.line).join("\n")}${suffix}`;
+    return {
+      block: `${prefix}${selected.map((s) => s.line).join("\n")}${suffix}`,
+      ids: new Set(selected.map((s) => s.id)),
+    };
   }
 
   /** 构造 Segment 2：完整回放当前 sessionId 内的历史轮次（含唤醒触发、工具调用与工具结果、沉默痕，保 Prompt Cache 且不断链；剥除历史 thinking） */
@@ -1268,7 +1321,7 @@ export class DirectEngine {
     const userLabel = opts.userLabel;
 
     const runtimeAttrs = [
-      `time="${vagueTimeOfDay(nowMs, tz)}"`,
+      `time="${localDateTime(nowMs, tz)}"`,
       `weekday="${localWeekday(nowMs, tz)}"`,
       `circadian="${circadianLabel}"`,
       `door="${cfg.door.state}"`,
@@ -1277,12 +1330,22 @@ export class DirectEngine {
       ...(cfg.userStatus?.undisturbed ? [`user_dnd="true"`] : []),
       ...(cfg.recallEvalNoticeResident ? [`eval_mode="true"`] : []),
     ].join(" ");
+    const today = localDay(nowMs, tz);
     const ctxBlocks: string[] = [`<runtime ${runtimeAttrs} />`];
+
+    // 动态注入 core/state.md 中的「短期状态与待办」（按今日过滤过期项；不进 Static Prefix 避免频繁改写破坏缓存）
+    const rawCoreState = await readOptionalMemoryFile(this.deps.dataDir, "core/state.md");
+    if (rawCoreState) {
+      const shortTerm = splitStateMarkdown(rawCoreState, today).shortTerm;
+      if (shortTerm) {
+        ctxBlocks.push(`<short_term_state>\n${shortTerm}\n</short_term_state>`);
+      }
+    }
 
     // 每日动态注入 core/dates.md 中「今天 + 未来 7 天」命中的纪念日/生日/忌日/里程碑（不全文常驻浪费 Token）
     const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
     if (rawCoreDates) {
-      const upcomingDatesBlock = renderUpcomingDatesBlock(rawCoreDates, localDay(nowMs, tz), 7);
+      const upcomingDatesBlock = renderUpcomingDatesBlock(rawCoreDates, today, 7);
       if (upcomingDatesBlock) {
         ctxBlocks.push(upcomingDatesBlock);
       }
@@ -1299,7 +1362,7 @@ export class DirectEngine {
     if (cfg.userStatus?.moodText) {
       const userWhen =
         cfg.userStatus.updatedAt > 0
-          ? `（${vagueWhen(cfg.userStatus.updatedAt, nowMs, tz)}更新）`
+          ? `（${vagueMomentWhen(cfg.userStatus.updatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
           : "";
       userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
     }
@@ -1312,7 +1375,10 @@ export class DirectEngine {
     const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
     if (residentMoodText) {
       const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
-      const resWhen = resUpdatedAt > 0 ? `（${vagueWhen(resUpdatedAt, nowMs, tz)}更新）` : "";
+      const resWhen =
+        resUpdatedAt > 0
+          ? `（${vagueMomentWhen(resUpdatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
+          : "";
       ctxBlocks.push(
         `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
       );
@@ -1353,8 +1419,10 @@ export class DirectEngine {
     const recentShares = this.deps.events.listRecentShares(nowMs - 7 * 24 * 3600_000, 5);
     if (recentShares.length > 0) {
       const shareParts = recentShares.map((s) => {
-        const readStatus = s.openedAt ? `已点开看（${vagueWhen(s.openedAt, nowMs, tz)}）` : "还没打开";
-        return `《${s.title}》（${vagueWhen(s.createdAt, nowMs, tz)}分享；${readStatus}）`;
+        const readStatus = s.openedAt
+          ? `已点开看（${vagueMomentWhen(s.openedAt, nowMs, tz, { recentAsJustNow: true })}）`
+          : "还没打开";
+        return `《${s.title}》（${vagueMomentWhen(s.createdAt, nowMs, tz, { recentAsJustNow: true })}分享；${readStatus}）`;
       });
       ctxBlocks.push(`<shared_items>我最近分享给${userLabel}的：${shareParts.join("；")}</shared_items>`);
     }
@@ -1365,7 +1433,7 @@ export class DirectEngine {
     if (unnoticedEvents.length > 0) {
       injectedNoticeMaxId = unnoticedEvents[unnoticedEvents.length - 1]!.id;
       const noticeLines = unnoticedEvents.map((ev) => {
-        const when = vagueWhen(ev.createdAt, nowMs, tz);
+        const when = vagueMomentWhen(ev.createdAt, nowMs, tz, { recentAsJustNow: true });
         const meta = ev.metadata ?? {};
         const title = typeof meta.title === "string" ? meta.title : "";
         if (ev.kind === "privacy.peeked") {
@@ -1389,7 +1457,7 @@ export class DirectEngine {
       if (unread.length > 0) {
         injectedDoorNoteMaxId = unread[unread.length - 1].id;
         const lines = unread.map(
-          (n) => `- [${vagueWhen(n.createdAt, nowMs, tz)} · 门缝纸条] ${n.content}`,
+          (n) => `- [${vagueMomentWhen(n.createdAt, nowMs, tz, { recentAsJustNow: true })} · 门缝纸条] ${n.content}`,
         );
         if (remainingCount > 0) {
           lines.push(`另有 ${remainingCount} 条更新的未读门缝纸条将在后续轮次续读`);
@@ -1608,7 +1676,7 @@ export class DirectEngine {
       continuity: null,
     };
     this.deps.events.setActiveSessionState(this.activeState);
-    this.staticPrefixSnapshot = null;
+    this.resetStaticPrefixCache();
     this.prefixDelta.clear();
     this.historyUserContentCache.clear();
     this.lastUsedTokens = 0;
@@ -2643,9 +2711,17 @@ export class DirectEngine {
         for (const rel of toolCtx.touchedMemoryPaths) {
           if (STATIC_PREFIX_PATHS.has(rel)) {
             const raw = await readOptionalMemoryFile(this.deps.dataDir, rel);
-            const latest =
-              raw && rel === "core/state.md" ? filterActiveStateMarkdown(raw, today) : raw;
-            if (latest) this.prefixDelta.set(rel, latest);
+            if (rel === "core/state.md") {
+              // 短期状态每轮已在 <runtime_context> 实时读取，仅长期主线变化（含清空）时才进 <prefix_delta>
+              const latestLongTerm = raw ? splitStateMarkdown(raw, today).longTerm : null;
+              if (latestLongTerm !== this.initialStateLongTerm) {
+                this.prefixDelta.set(rel, latestLongTerm ?? "（当前已无进行中的长线）");
+              } else {
+                this.prefixDelta.delete(rel);
+              }
+              continue;
+            }
+            if (raw) this.prefixDelta.set(rel, raw);
             else this.prefixDelta.delete(rel);
           }
         }
