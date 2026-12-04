@@ -624,9 +624,9 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
       _busy = true;
       _error = null;
     });
-    List<CinemaWindowItem> windows = const [];
+    CinemaWindowList initialData = const CinemaWindowList();
     try {
-      windows = await widget.controller.listCinemaWindows();
+      initialData = await widget.controller.listCinemaWindows();
     } catch (e) {
       if (mounted) setState(() => _error = '获取窗口列表失败：$e');
       if (mounted) setState(() => _busy = false);
@@ -637,53 +637,10 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
 
     final selected = await showDialog<int>(
       context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          title: const Text('选择伴看视频窗口', style: TextStyle(fontSize: 16)),
-          content: SizedBox(
-            width: 340,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                ListTile(
-                  dense: true,
-                  leading: const Icon(PhosphorIconsLight.magicWand, size: 18),
-                  title: const Text('自动识别播放器窗口', style: TextStyle(fontSize: 13.5)),
-                  onTap: () => Navigator.of(ctx).pop(0),
-                ),
-                const Divider(height: 1),
-                if (windows.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 16),
-                    child: Text(
-                      '暂未检测到打开的视频窗口，请确认本地采集服务（cowatch serve）已运行。',
-                      style: TextStyle(fontSize: 12.5),
-                    ),
-                  )
-                else
-                  for (final w in windows)
-                    ListTile(
-                      dense: true,
-                      title: Text(
-                        w.title.isEmpty ? w.owner : w.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                      subtitle: Text(w.owner, style: const TextStyle(fontSize: 11.5)),
-                      onTap: () => Navigator.of(ctx).pop(w.windowId),
-                    ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('取消'),
-            ),
-          ],
-        );
-      },
+      builder: (ctx) => _CinemaWindowPickerDialog(
+        initialData: initialData,
+        onRefresh: widget.controller.listCinemaWindows,
+      ),
     );
     if (selected == null || !mounted) return;
     setState(() {
@@ -754,7 +711,19 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                         : (canAutoStart ? '自动拉起' : '待启动'));
                 final activeProgress = (activity?.metadata['progress'] as String?)?.trim();
                 final mode =
-                    (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'auto';
+                    (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'drama';
+                final rawOverride =
+                    (activity?.metadata['contentModeOverride'] as String?) ??
+                        bridge?.contentModeOverride ??
+                        'auto';
+                final modeOverride = (rawOverride == 'drama' || rawOverride == 'variety')
+                    ? rawOverride
+                    : 'auto';
+                final modeButtonLabel = switch (modeOverride) {
+                  'variety' => '综艺模式',
+                  'drama' => '影视模式',
+                  _ => mode == 'variety' ? '自动·综艺' : '自动·影视',
+                };
 
                 String subtitle;
                 if (isActive) {
@@ -879,79 +848,167 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                         ],
                       ),
                       const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          if (bridgeReachable || isActive)
-                            TextButton.icon(
-                              onPressed: _busy ? null : _showWindowPicker,
-                              icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
-                              label: const Text('选窗口', style: TextStyle(fontSize: 12)),
-                              style: TextButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                minimumSize: Size.zero,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 4,
+                          runSpacing: 6,
+                          children: [
+                            if (bridgeReachable || isActive)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton.icon(
+                                    onPressed: _busy ? null : _showWindowPicker,
+                                    icon: const Icon(PhosphorIconsLight.appWindow, size: 14),
+                                    label: const Text('选窗口', style: TextStyle(fontSize: 12)),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 4,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
+                                  if (isActive) ...[
+                                    const SizedBox(width: 2),
+                                    PopupMenuButton<String>(
+                                      key: const Key('cinema_mode_menu_button'),
+                                      enabled: !_busy,
+                                      tooltip: '切换内容识别模式（自动 / 影视 / 综艺）',
+                                      padding: EdgeInsets.zero,
+                                      onSelected: (next) async {
+                                        setState(() {
+                                          _busy = true;
+                                          _error = null;
+                                        });
+                                        try {
+                                          await widget.controller.setCinemaMode(next);
+                                        } catch (e) {
+                                          if (mounted) setState(() => _error = '切换模式失败：$e');
+                                        } finally {
+                                          if (mounted) setState(() => _busy = false);
+                                        }
+                                      },
+                                      itemBuilder: (_) => <PopupMenuEntry<String>>[
+                                        PopupMenuItem<String>(
+                                          value: 'auto',
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                modeOverride == 'auto'
+                                                    ? PhosphorIconsLight.check
+                                                    : PhosphorIconsLight.magicWand,
+                                                size: 15,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Text(
+                                                '自动识别（当前：${mode == 'variety' ? '综艺' : '影视'}）',
+                                                style: const TextStyle(fontSize: 13),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          value: 'drama',
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                modeOverride == 'drama'
+                                                    ? PhosphorIconsLight.check
+                                                    : PhosphorIconsLight.filmStrip,
+                                                size: 15,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              const Text('锁定影视模式', style: TextStyle(fontSize: 13)),
+                                            ],
+                                          ),
+                                        ),
+                                        PopupMenuItem<String>(
+                                          value: 'variety',
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                modeOverride == 'variety'
+                                                    ? PhosphorIconsLight.check
+                                                    : PhosphorIconsLight.sparkle,
+                                                size: 15,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              const Text('锁定综艺模式', style: TextStyle(fontSize: 13)),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 4,
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              modeButtonLabel,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                color: _busy ? colors.inkFaint : colors.accent,
+                                                fontWeight: FontWeight.w500,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 2),
+                                            Icon(
+                                              PhosphorIconsLight.caretDown,
+                                              size: 12,
+                                              color: _busy ? colors.inkFaint : colors.accent,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              )
+                            else
+                              const SizedBox.shrink(),
+                            if (isActive)
+                              FilledButton(
+                                key: const Key('end_activity_button'),
+                                onPressed: _busy ? null : _handleEnd,
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
+                              )
+                            else
+                              FilledButton(
+                                key: const Key('start_activity_button'),
+                                onPressed: _busy ? null : _handleStart,
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                child: Text(
+                                  _busy
+                                      ? (!bridgeReachable && canAutoStart ? '拉起并开启…' : '开启中…')
+                                      : '开始一起看',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
                               ),
-                            ),
-                          if (isActive) ...[
-                            const SizedBox(width: 4),
-                            TextButton(
-                              onPressed: _busy
-                                  ? null
-                                  : () async {
-                                      final next = mode == 'variety' ? 'drama' : 'variety';
-                                      setState(() => _busy = true);
-                                      try {
-                                        await widget.controller.setCinemaMode(next);
-                                      } catch (e) {
-                                        if (mounted) setState(() => _error = '切换模式失败：$e');
-                                      } finally {
-                                        if (mounted) setState(() => _busy = false);
-                                      }
-                                    },
-                              style: TextButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                minimumSize: Size.zero,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              child: Text(
-                                mode == 'variety' ? '综艺模式' : '影视模式',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ),
                           ],
-                          const Spacer(),
-                          if (isActive)
-                            FilledButton(
-                              key: const Key('end_activity_button'),
-                              onPressed: _busy ? null : _handleEnd,
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 6,
-                                ),
-                                minimumSize: Size.zero,
-                              ),
-                              child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
-                            )
-                          else
-                            FilledButton(
-                              key: const Key('start_activity_button'),
-                              onPressed: _busy ? null : _handleStart,
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 6,
-                                ),
-                                minimumSize: Size.zero,
-                              ),
-                              child: Text(
-                                _busy
-                                    ? (!bridgeReachable && canAutoStart ? '拉起并开启…' : '开启中…')
-                                    : '开始一起看',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
                       ValueListenableBuilder<List<CinemaCharacterProposal>>(
                         valueListenable: widget.controller.cinemaProposalsNotifier,
@@ -1339,6 +1396,209 @@ class _MusicQuickEntryCard extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// 伴看视频窗口选择器：打开期间每 3 秒静默自动刷新列表，支持手动刷新与当前窗口/自动模式高亮。
+class _CinemaWindowPickerDialog extends StatefulWidget {
+  const _CinemaWindowPickerDialog({
+    required this.initialData,
+    required this.onRefresh,
+  });
+
+  final CinemaWindowList initialData;
+  final Future<CinemaWindowList> Function() onRefresh;
+
+  @override
+  State<_CinemaWindowPickerDialog> createState() => _CinemaWindowPickerDialogState();
+}
+
+class _CinemaWindowPickerDialogState extends State<_CinemaWindowPickerDialog> {
+  late CinemaWindowList _data;
+  bool _manualRefreshing = false;
+  Future<void>? _inFlightRefresh;
+  String? _error;
+  Timer? _autoRefreshTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _data = widget.initialData;
+    _autoRefreshTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => unawaited(_refresh(silent: true)),
+    );
+  }
+
+  @override
+  void dispose() {
+    _autoRefreshTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh({bool silent = false}) async {
+    if (!mounted) return;
+    if (silent && _inFlightRefresh != null) return;
+    if (_manualRefreshing) return;
+
+    if (!silent) {
+      setState(() {
+        _manualRefreshing = true;
+        _error = null;
+      });
+      // 若此时恰好有静默刷新在途，先等它结束再补拉一次最新列表，避免用户点击刷新被静默吞掉
+      final pending = _inFlightRefresh;
+      if (pending != null) {
+        try {
+          await pending;
+        } catch (_) {}
+        if (!mounted) return;
+      }
+    }
+
+    Future<void> run() async {
+      try {
+        final next = await widget.onRefresh();
+        if (!mounted) return;
+        setState(() {
+          _data = next;
+          _error = null;
+          if (!silent) _manualRefreshing = false;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          if (!silent) {
+            _error = '刷新窗口列表失败：$e';
+            _manualRefreshing = false;
+          }
+        });
+      }
+    }
+
+    final future = run();
+    _inFlightRefresh = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final windows = _data.windows;
+    final isAutoMode = _data.isAutoMode;
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          const Expanded(
+            child: Text('选择伴看视频窗口', style: TextStyle(fontSize: 16)),
+          ),
+          IconButton(
+            key: const Key('cinema_window_refresh_button'),
+            tooltip: '刷新窗口列表',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+            onPressed: _manualRefreshing ? null : () => unawaited(_refresh()),
+            icon: _manualRefreshing
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 1.8),
+                  )
+                : const Icon(PhosphorIconsLight.arrowsClockwise, size: 17),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 340,
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(
+              key: const Key('cinema_window_auto_tile'),
+              dense: true,
+              leading: Icon(
+                PhosphorIconsLight.magicWand,
+                size: 18,
+                color: isAutoMode ? colors.accent : null,
+              ),
+              title: Text(
+                '自动识别播放器窗口',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: isAutoMode ? FontWeight.w600 : null,
+                  color: isAutoMode ? colors.accent : null,
+                ),
+              ),
+              trailing: isAutoMode
+                  ? Icon(
+                      PhosphorIconsLight.check,
+                      key: const Key('cinema_window_auto_check'),
+                      size: 16,
+                      color: colors.accent,
+                    )
+                  : null,
+              onTap: () => Navigator.of(context).pop(0),
+            ),
+            const Divider(height: 1),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 4),
+                child: Text(
+                  _error!,
+                  style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
+                ),
+              ),
+            if (windows.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Text(
+                  '暂未检测到打开的视频窗口，打开播放器后列表会自动刷新。',
+                  style: TextStyle(fontSize: 12.5),
+                ),
+              )
+            else
+              for (final w in windows)
+                ListTile(
+                  key: Key('cinema_window_item_${w.windowId}'),
+                  dense: true,
+                  title: Text(
+                    w.title.isEmpty ? w.owner : w.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: w.isActive ? FontWeight.w600 : null,
+                      color: w.isActive ? colors.accent : null,
+                    ),
+                  ),
+                  subtitle: Text(w.owner, style: const TextStyle(fontSize: 11.5)),
+                  trailing: w.isActive
+                      ? Icon(
+                          PhosphorIconsLight.check,
+                          key: Key('cinema_window_check_${w.windowId}'),
+                          size: 16,
+                          color: colors.accent,
+                        )
+                      : null,
+                  onTap: () => Navigator.of(context).pop(w.windowId),
+                ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+      ],
     );
   }
 }

@@ -208,6 +208,7 @@ export interface SanitizedSettings {
 - `POST /api/v1/activities/cinema/start`：`{ "title"?: string, "source"?: string, "season"?: number, "episode"?: number, "durationSec"?: number, "topicHint"?: string }` → `200`: `{ "session": ActivitySessionView, "bridge": CinemaBridgeStatus }`（已有活跃活动返 `409 ACTIVITY_ALREADY_ACTIVE`；`START_ABORTED` 返 `503`）
 - `POST /api/v1/activities/cinema/frame`：`{ "sessionId"?: string, "positionSec": number, "playbackState": "playing"\|"paused", "frameBase64"?: string, "mediaHash"?: string, "subtitle"?: string, "characters"?: Array<{ "name": string, "aliases"?: string, "outfit"?: string, "relation"?: string }> }` → `200`: `{ "accepted": true, "frameSaved": boolean, "mediaHash"?: string, "sessionStatus": string, "session": ActivitySessionView }`（单帧/四宫格解码超 `512 KB` 返 `413 PAYLOAD_TOO_LARGE`；由 `cowatch` 自控采样）
 - `POST /api/v1/activities/cinema/end`：`{ "sessionId"?: string, "reason"?: "user_ended"\|"finished"\|"timeout" }` → `200`: `{ "ok": true, "sessionId": string, "endedAt": number }`
+- `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode`：`GET /windows` 返回 `{ "windows": CinemaBridgeWindow[], "activeWindowId": number \| null, "selectionMode": "auto" \| "manual" \| null }`；`POST /window` 接收 `{ "windowId": number }`（`0` 切回自动识别并广播最新会话状态）；`POST /mode` 接收 `{ "mode": "auto" \| "drama" \| "variety" }` 并更新 `contentMode` / `contentModeOverride`
 
 ---
 

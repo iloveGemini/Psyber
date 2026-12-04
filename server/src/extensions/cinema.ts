@@ -268,6 +268,7 @@ const AUTO_END_AFTER_MS = 4 * 60 * 60_000; // 4 小时无互动自动软结束
 const SLEEP_AUTO_END_AFTER_MS = 60 * 60_000; // 睡眠静默窗内 1 小时无互动软结束
 const DEFAULT_START_POLL_INTERVAL_MS = 200;
 const DEFAULT_KILL_GRACE_MS = 2500;
+const LAZY_AUTO_RECOVER_COOLDOWN_MS = 30_000;
 
 export function normalizeTopicHint(title: string, season?: number): string {
   const base = `${title ?? ""}${typeof season === "number" && Number.isFinite(season) ? ` s${season}` : ""}`
@@ -576,6 +577,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   /** 自上次对话/主动搭话确认以来已落库的新接力段计数（仅用于 Layer 2 主动搭话水位与快照统计，不存正文） */
   private pendingRelaySegments: Array<{ seq: number; chars: number }> = [];
   private characterProposals: CinemaCharacterProposal[] = [];
+  private lastLazyAutoRecoverAttemptMs = 0;
 
   constructor(private readonly deps: CinemaActivityPluginDeps) {
     this.fetchImpl = deps.fetchImpl ?? fetch;
@@ -1211,13 +1213,25 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const base = this.getBridgeBaseUrl();
       if (!base) return { action: "idle" };
 
-      const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
+      let healthRes = await this.bridgeJson<CinemaBridgeHealth>(
         "GET",
         "/health",
         undefined,
         signal,
         Math.min(cfg.timeoutMs, 1500),
       );
+      if (!healthRes.ok || !healthRes.data) {
+        const recovered = await this.maybeAutoRecoverBridge(signal);
+        if (recovered) {
+          healthRes = await this.bridgeJson<CinemaBridgeHealth>(
+            "GET",
+            "/health",
+            undefined,
+            signal,
+            Math.min(cfg.timeoutMs, 1500),
+          );
+        }
+      }
       if (!healthRes.ok || !healthRes.data) {
         return { action: "unreachable" };
       }
@@ -1642,6 +1656,156 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     });
   }
 
+  private syncBridgeHealthIntoSession(
+    active: ActivitySessionView,
+    bridge: CinemaBridgeStatus,
+    opts: {
+      forceBroadcast?: boolean;
+      updateLatestFrameUrl?: boolean;
+      refreshHeartbeat?: boolean;
+      overrideDrama?: string;
+    } = {},
+  ): ActivitySessionView | null {
+    const nowMs = this.deps.clock.now();
+    const health = bridge.health;
+    const detectedDrama = (opts.overrideDrama || health?.active_drama || "").trim();
+    const detectedEp = (health?.episode_title || "").trim();
+    const progress = (health?.progress || "").trim();
+    const posSec = parseProgressToSec(progress);
+    const contentMode = (health?.content_mode || "").trim();
+    const contentModeOverride = (health?.content_mode_override || "").trim();
+    const isPaused = typeof health?.is_paused === "boolean" ? health.is_paused : undefined;
+    const nextTitle = detectedDrama || detectedEp || active.title;
+    const nextTopic = detectedDrama ? normalizeTopicHint(detectedDrama) : active.topicHint;
+
+    if (detectedDrama) {
+      this.syncRelaySessionAndDrama(active.id, detectedDrama);
+    }
+
+    const metaPatch: Record<string, unknown> = {
+      bridgeUrl: bridge.bridgeUrl,
+      bridgeConnected: bridge.reachable,
+      ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
+      ...(detectedDrama ? { dramaName: detectedDrama } : {}),
+      ...(bridge.reachable
+        ? {
+            episodeTitle: detectedEp || undefined,
+            progress: progress || undefined,
+            positionSec: posSec,
+          }
+        : {
+            ...(detectedEp ? { episodeTitle: detectedEp } : {}),
+            ...(progress ? { progress } : {}),
+            ...(posSec !== undefined ? { positionSec: posSec } : {}),
+          }),
+      ...(isPaused !== undefined
+        ? { playbackState: isPaused ? "paused" : "playing", isPaused }
+        : {}),
+      ...(contentMode ? { contentMode } : {}),
+      ...(contentModeOverride ? { contentModeOverride } : {}),
+      ...(bridge.reachable && opts.updateLatestFrameUrl
+        ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` }
+        : {}),
+    };
+
+    const changedVisually =
+      Boolean(opts.forceBroadcast) ||
+      nextTitle !== active.title ||
+      active.metadata.bridgeConnected !== bridge.reachable ||
+      ((bridge.reachable || progress.length > 0) && progress !== String(active.metadata.progress ?? "")) ||
+      (contentMode.length > 0 && contentMode !== String(active.metadata.contentMode ?? "")) ||
+      (contentModeOverride.length > 0 &&
+        contentModeOverride !== String(active.metadata.contentModeOverride ?? ""));
+
+    return this.updateSessionMetadata(active.id, {
+      title: nextTitle,
+      topicHint: nextTopic,
+      ...(opts.refreshHeartbeat ? { status: "active" as const, heartbeatAt: nowMs } : { heartbeatAt: active.lastHeartbeatAt }),
+      metaPatch,
+      broadcast: changedVisually,
+    });
+  }
+
+  /** 启动或重连采集服务后同步 `/resume`、刷新健康快照并按需回写活跃会话元数据 */
+  private async recoverAndSyncBridge(
+    opts: { onlyWhenReachable: boolean; requireActiveSession: boolean },
+    signal?: AbortSignal,
+  ): Promise<{
+    recovered: boolean;
+    bridge?: CinemaBridgeStatus;
+    session?: ActivitySessionView | null;
+  }> {
+    if (this.shuttingDown || signal?.aborted) return { recovered: false };
+    const cfg = this.getCinemaConfig();
+    const base = this.getBridgeBaseUrl();
+    let bridge = await this.ensureBridgeStarted(signal);
+    if (this.shuttingDown || signal?.aborted) return { recovered: false };
+    if (opts.onlyWhenReachable && !bridge.reachable) {
+      return { recovered: false, bridge };
+    }
+    if (bridge.reachable && cfg.syncPauseResume && base) {
+      await this.bridgeJson("POST", "/resume", undefined, signal).catch(() => {});
+      if (this.shuttingDown || signal?.aborted) return { recovered: false };
+      bridge = await this.probeBridgeStatus(signal);
+    }
+    if (opts.onlyWhenReachable && !bridge.reachable) {
+      return { recovered: false, bridge };
+    }
+    const latestActive = this.getActiveSession();
+    if (!latestActive) {
+      return {
+        recovered: !opts.requireActiveSession && bridge.reachable,
+        bridge,
+        session: null,
+      };
+    }
+    if (bridge.reachable) {
+      this.lastSentGridHash = null;
+    }
+    const session = this.syncBridgeHealthIntoSession(latestActive, bridge, {
+      forceBroadcast: true,
+      updateLatestFrameUrl: bridge.reachable,
+      refreshHeartbeat: false,
+    });
+    return { recovered: bridge.reachable, bridge, session };
+  }
+
+  /** 服务端重启恢复：若库中仍有未结束的活跃伴看会话，自动拉起并重连本地采集服务，免用户手动关开 */
+  async recoverOnBoot(signal?: AbortSignal): Promise<{
+    recovered: boolean;
+    bridge?: CinemaBridgeStatus;
+    session?: ActivitySessionView | null;
+  }> {
+    if (this.shuttingDown || signal?.aborted) return { recovered: false };
+    const active = this.getActiveSession();
+    if (!active) return { recovered: false };
+    return this.recoverAndSyncBridge(
+      { onlyWhenReachable: false, requireActiveSession: true },
+      signal,
+    );
+  }
+
+  /** 运行期懒自愈：发消息或后台接力时发现采集服务离线，带冷却自动重拉一次 */
+  private async maybeAutoRecoverBridge(signal?: AbortSignal): Promise<boolean> {
+    if (this.shuttingDown || signal?.aborted) return false;
+    const cfg = this.getCinemaConfig();
+    const base = this.getBridgeBaseUrl();
+    if (!this.canAutoStart(cfg, base)) return false;
+    const nowMs = this.deps.clock.now();
+    if (
+      this.lastLazyAutoRecoverAttemptMs > 0 &&
+      nowMs - this.lastLazyAutoRecoverAttemptMs < LAZY_AUTO_RECOVER_COOLDOWN_MS
+    ) {
+      return false;
+    }
+    this.lastLazyAutoRecoverAttemptMs = nowMs;
+    const res = await this.recoverAndSyncBridge(
+      { onlyWhenReachable: true, requireActiveSession: false },
+      signal,
+    );
+    return res.recovered;
+  }
+
   async listBridgeWindows(signal?: AbortSignal): Promise<CinemaBridgeWindow[]> {
     const res = await this.bridgeJson<{ windows?: unknown }>("GET", "/windows", undefined, signal);
     if (!res.ok || !Array.isArray(res.data?.windows)) return [];
@@ -1655,6 +1819,34 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...(typeof w.height === "number" ? { height: w.height } : {}),
       }))
       .filter((w) => Number.isFinite(w.window_id) && w.window_id > 0);
+  }
+
+  async listBridgeWindowsWithState(signal?: AbortSignal): Promise<{
+    windows: CinemaBridgeWindow[];
+    activeWindowId: number | null;
+    selectionMode: "auto" | "manual" | null;
+  }> {
+    const [windows, stateRes] = await Promise.all([
+      this.listBridgeWindows(signal),
+      this.bridgeJson<{
+        active_window?: { window_id?: unknown; selection_mode?: unknown } | null;
+      }>("GET", "/api/state", undefined, signal, Math.min(this.getCinemaConfig().timeoutMs, 1500)).catch(
+        () => ({ ok: false as const, error: "state unavailable" }),
+      ),
+    ]);
+    let activeWindowId: number | null = null;
+    let selectionMode: "auto" | "manual" | null = null;
+    if (stateRes.ok && stateRes.data?.active_window && typeof stateRes.data.active_window === "object") {
+      const rawWid = Number(stateRes.data.active_window.window_id ?? 0);
+      if (Number.isFinite(rawWid) && rawWid > 0) {
+        activeWindowId = rawWid;
+      }
+      const rawMode = String(stateRes.data.active_window.selection_mode ?? "").trim().toLowerCase();
+      if (rawMode === "auto" || rawMode === "manual") {
+        selectionMode = rawMode;
+      }
+    }
+    return { windows, activeWindowId, selectionMode };
   }
 
   async selectBridgeWindow(
@@ -1673,15 +1865,27 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!res.ok) return { ok: false, error: res.error };
     const success = res.data.success !== false;
     if (success) {
+      this.lastSentGridHash = null;
       const drama = typeof res.data.active_drama === "string" ? res.data.active_drama.trim() : "";
       const active = this.getActiveSession();
-      if (active && drama && drama !== active.title) {
-        this.updateSessionMetadata(active.id, {
-          title: drama,
-          topicHint: normalizeTopicHint(drama),
-          metaPatch: { dramaName: drama },
-          broadcast: true,
-        });
+      if (active) {
+        const bridge = await this.probeBridgeStatus(signal);
+        if (bridge.reachable) {
+          this.syncBridgeHealthIntoSession(active, bridge, {
+            forceBroadcast: true,
+            updateLatestFrameUrl: true,
+            refreshHeartbeat: true,
+            overrideDrama: drama || undefined,
+          });
+        } else if (drama) {
+          this.syncRelaySessionAndDrama(active.id, drama);
+          this.updateSessionMetadata(active.id, {
+            title: drama,
+            topicHint: normalizeTopicHint(drama),
+            metaPatch: { dramaName: drama },
+            broadcast: true,
+          });
+        }
       }
     }
     return { ok: success, data: res.data, ...(success ? {} : { error: String(res.data.error ?? "切换窗口失败") }) };
@@ -1866,6 +2070,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       ...(bridge.health?.progress ? { progress: bridge.health.progress } : {}),
       ...(posSec !== undefined ? { positionSec: posSec } : {}),
       ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
+      ...(bridge.health?.content_mode_override
+        ? { contentModeOverride: bridge.health.content_mode_override }
+        : {}),
       bridgeUrl: bridge.bridgeUrl,
       bridgeConnected: bridge.reachable,
       ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
@@ -2101,12 +2308,23 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
       const bridgeBase = this.getBridgeBaseUrl();
       if (bridgeBase && opts.mode === "chat") {
-        const pullRes = await this.bridgeJson<CinemaPullPack>(
+        let pullRes = await this.bridgeJson<CinemaPullPack>(
           "GET",
           "/pull",
           { clear: opts.consume ? "1" : "0" },
           opts.signal,
         );
+        if (!pullRes.ok || !pullRes.data) {
+          const recovered = await this.maybeAutoRecoverBridge(opts.signal);
+          if (recovered) {
+            pullRes = await this.bridgeJson<CinemaPullPack>(
+              "GET",
+              "/pull",
+              { clear: opts.consume ? "1" : "0" },
+              opts.signal,
+            );
+          }
+        }
         if (pullRes.ok && pullRes.data) {
           const pack = pullRes.data;
           cowatchPromptBlock = (pack.prompt_block || pack.roxy_prompt_block || "").trim();

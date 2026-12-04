@@ -2806,4 +2806,293 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("伴看重启自愈、选窗全量同步（含当前窗口高亮）与内容模式三态透传", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-cinema-recover-"));
+    const clock = new VirtualClock(Date.parse("2026-08-20T14:00:00Z"));
+
+    let bridgeAlive = false;
+    let spawnCount = 0;
+    let resumeCount = 0;
+    let activeWindowId = 201;
+    let selectionMode: "auto" | "manual" = "auto";
+    let activeDrama = "漫长的季节";
+    let episodeTitle = "漫长的季节 第1集";
+    let progress = "08:15 / 50:00";
+    let contentMode: "drama" | "variety" = "drama";
+    let contentModeOverride: "auto" | "drama" | "variety" = "auto";
+
+    const spawner: CinemaProcessSpawner = () => {
+      spawnCount += 1;
+      let resolveExit!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExit = resolve;
+      });
+      setTimeout(() => {
+        bridgeAlive = true;
+      }, 15);
+      return {
+        pid: 41000 + spawnCount,
+        exited,
+        kill() {
+          bridgeAlive = false;
+          resolveExit(0);
+        },
+      };
+    };
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(urlStr);
+      if (!bridgeAlive) {
+        throw new Error("ECONNREFUSED");
+      }
+      if (u.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            is_paused: false,
+            active_drama: activeDrama,
+            episode_title: episodeTitle,
+            progress,
+            content_mode: contentMode,
+            content_mode_override: contentModeOverride,
+            subtitles_buffered: 3,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/resume") {
+        resumeCount += 1;
+        return new Response(JSON.stringify({ ok: true, cowatch: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.pathname === "/windows") {
+        return new Response(
+          JSON.stringify({
+            windows: [
+              { window_id: 201, owner: "IINA", title: "漫长的季节 第1集" },
+              { window_id: 202, owner: "Chrome", title: "花儿与少年 第3期" },
+              { window_id: 203, owner: "mpv", title: "测试电影" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/api/state") {
+        return new Response(
+          JSON.stringify({
+            active_window: {
+              window_id: activeWindowId,
+              selection_mode: selectionMode,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/select_window") {
+        const wid = Number(u.searchParams.get("id") || "0");
+        activeWindowId = wid;
+        selectionMode = "manual";
+        if (wid === 202) {
+          activeDrama = "花儿与少年";
+          episodeTitle = "花儿与少年 第3期";
+          progress = "12:40 / 80:00";
+          contentMode = contentModeOverride === "auto" ? "variety" : contentModeOverride;
+        } else if (wid === 203) {
+          activeDrama = "测试电影";
+          episodeTitle = "";
+          progress = "";
+          contentMode = contentModeOverride === "auto" ? "drama" : contentModeOverride;
+        }
+        return new Response(
+          JSON.stringify({ success: true, active_drama: activeDrama }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/set_mode") {
+        const m = (u.searchParams.get("mode") || "auto") as "auto" | "drama" | "variety";
+        contentModeOverride = m;
+        contentMode = m === "auto" ? (activeDrama === "花儿与少年" ? "variety" : "drama") : m;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            content_mode: contentMode,
+            content_mode_override: contentModeOverride,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/pull") {
+        return new Response(
+          JSON.stringify({
+            drama_name: activeDrama,
+            episode_title: episodeTitle,
+            latest_playback_progress: progress,
+            is_paused: false,
+            content_mode: contentMode,
+            subtitles_timeline: ["[12:40] 欢迎来到花儿与少年"],
+            weaved_timeline: ["[12:40] 欢迎来到花儿与少年"],
+            prompt_block: "正在观看：花儿与少年 第3期",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const mockModel: ChatModelClient = {
+      modelId: "mock-chat",
+      contextWindow: 100_000,
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+
+    const token = "psb_cinema_recover_1";
+    const rt1 = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawner,
+      cinemaStartPollIntervalMs: 10,
+      cinemaKillGraceMs: 40,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      rt1.config.auth.devices.push({
+        deviceId: "dev-recover-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt1.config);
+
+      // 1. 开启伴看：自动拉起采集服务并记录 contentModeOverride = "auto"
+      const startRes = await rt1.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(startRes.status).toBe(200);
+      const startedJson = (await startRes.json()) as {
+        session: { title: string; metadata: Record<string, unknown> };
+      };
+      expect(startedJson.session.title).toBe("漫长的季节");
+      expect(startedJson.session.metadata.contentMode).toBe("drama");
+      expect(startedJson.session.metadata.contentModeOverride).toBe("auto");
+      expect(spawnCount).toBe(1);
+      expect(resumeCount).toBe(1);
+    } finally {
+      // 模拟服务器重启：stop() 会杀掉自管 cowatch，但 SQLite 活跃会话保留
+      await rt1.stop();
+    }
+    expect(bridgeAlive).toBe(false);
+
+    // 2. 重启后自动恢复：无需重新开关伴看，boot 时自动重拉 cowatch + /resume
+    const rt2 = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawner,
+      cinemaStartPollIntervalMs: 10,
+      cinemaKillGraceMs: 40,
+      startHeartbeatTimer: false,
+    });
+    try {
+      await rt2.waitForIdle(2000);
+      expect(spawnCount).toBe(2);
+      expect(resumeCount).toBe(2);
+      expect(bridgeAlive).toBe(true);
+      const recoveredSession = rt2.cinema.getActiveSession();
+      expect(recoveredSession?.metadata.bridgeConnected).toBe(true);
+      expect(recoveredSession?.metadata.contentModeOverride).toBe("auto");
+
+      // 3. 窗口列表返回当前激活窗口与选择模式
+      const winRes = await rt2.app.request("/api/v1/activities/cinema/windows", {
+        headers: makeAuthHeader(token),
+      });
+      expect(winRes.status).toBe(200);
+      const winJson = (await winRes.json()) as {
+        windows: Array<{ window_id: number }>;
+        activeWindowId: number | null;
+        selectionMode: string | null;
+      };
+      expect(winJson.windows.length).toBe(3);
+      expect(winJson.activeWindowId).toBe(201);
+      expect(winJson.selectionMode).toBe("auto");
+
+      // 4. 切窗到综艺窗口：自动同步新剧名、进度、自动识别出的 variety 模式与最新帧 URL
+      const selRes = await rt2.app.request("/api/v1/activities/cinema/window", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ windowId: 202 }),
+      });
+      expect(selRes.status).toBe(200);
+      const afterWin = rt2.cinema.getActiveSession();
+      expect(afterWin?.title).toBe("花儿与少年");
+      expect(afterWin?.metadata.episodeTitle).toBe("花儿与少年 第3期");
+      expect(afterWin?.metadata.progress).toBe("12:40 / 80:00");
+      expect(afterWin?.metadata.contentMode).toBe("variety");
+      expect(afterWin?.metadata.contentModeOverride).toBe("auto");
+
+      // 4b. 切到无集数与进度的电影窗口：不得残留上一窗口的 episodeTitle / progress
+      const selMovieRes = await rt2.app.request("/api/v1/activities/cinema/window", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ windowId: 203 }),
+      });
+      expect(selMovieRes.status).toBe(200);
+      const afterMovieWin = rt2.cinema.getActiveSession();
+      expect(afterMovieWin?.title).toBe("测试电影");
+      expect(afterMovieWin?.metadata.episodeTitle).toBeUndefined();
+      expect(afterMovieWin?.metadata.progress).toBeUndefined();
+      expect(afterMovieWin?.metadata.positionSec).toBeUndefined();
+
+      // 再切回窗口 202 验证以下模式切换测试不受影响
+      await rt2.app.request("/api/v1/activities/cinema/window", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ windowId: 202 }),
+      });
+
+      // 5. 手动锁 drama 后再切回 auto，应恢复自动识别为 variety
+      const lockRes = await rt2.app.request("/api/v1/activities/cinema/mode", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ mode: "drama" }),
+      });
+      expect(lockRes.status).toBe(200);
+      expect(rt2.cinema.getActiveSession()?.metadata.contentMode).toBe("drama");
+      expect(rt2.cinema.getActiveSession()?.metadata.contentModeOverride).toBe("drama");
+
+      const autoRes = await rt2.app.request("/api/v1/activities/cinema/mode", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ mode: "auto" }),
+      });
+      expect(autoRes.status).toBe(200);
+      expect(rt2.cinema.getActiveSession()?.metadata.contentMode).toBe("variety");
+      expect(rt2.cinema.getActiveSession()?.metadata.contentModeOverride).toBe("auto");
+
+      // 6. 运行期采集意外掉线：getActiveTurnContext 懒自愈重拉并成功拉取
+      bridgeAlive = false;
+      clock.advance(35_000);
+      const ctx = await rt2.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      expect(spawnCount).toBe(3);
+      expect(ctx?.snapshot?.bridgeConnected).toBe(true);
+      expect(ctx?.snapshot?.title).toBe("花儿与少年");
+    } finally {
+      await rt2.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

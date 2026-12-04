@@ -235,8 +235,8 @@ abstract class PsyberApiClient {
     String? title,
   });
 
-  /// Ring 1.5：列出本地可伴看视频窗口。
-  Future<List<CinemaWindowItem>> listCinemaWindows(ConnectionProfile profile);
+  /// Ring 1.5：列出本地可伴看视频窗口及当前激活窗口状态。
+  Future<CinemaWindowList> listCinemaWindows(ConnectionProfile profile);
 
   /// Ring 1.5：切换伴看锁定窗口（windowId=0 恢复自动识别）。
   Future<void> selectCinemaWindow(ConnectionProfile profile, int windowId);
@@ -1310,7 +1310,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<CinemaWindowItem>> listCinemaWindows(ConnectionProfile profile) async {
+  Future<CinemaWindowList> listCinemaWindows(ConnectionProfile profile) async {
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/windows',
     );
@@ -1319,13 +1319,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
     );
-    final raw = json['windows'];
-    if (raw is! List<dynamic>) return const <CinemaWindowItem>[];
-    return raw
-        .whereType<Map<String, dynamic>>()
-        .map(CinemaWindowItem.fromJson)
-        .where((w) => w.windowId > 0)
-        .toList(growable: false);
+    return CinemaWindowList.fromJson(json);
   }
 
   @override

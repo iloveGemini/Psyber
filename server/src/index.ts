@@ -2084,6 +2084,15 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   };
   rescheduleHeartbeatTimer();
 
+  // 启动时若库里仍有未结束的活跃伴看会话，异步自动拉起/重连本地采集服务（不阻塞 HTTP 启动，出差模式跳过）
+  if (!isMemoryMcpActive() && cinema.getActiveSession()) {
+    void trackBackground(
+      cinema.recoverOnBoot(shutdownAc.signal).catch((err) => {
+        console.error("[psyber] Cinema boot recovery failed:", err);
+      }),
+    );
+  }
+
   // 若此前因关机错过了睡眠窗 bedtime，白天开机时按真实未结算日期异步补跑（不阻塞前台第一轮对话，也不对空日子误跑；出差模式暂停）
   if (opts.catchUpMissedBedtime !== false && !isMemoryMcpActive()) {
     const sleepStatus = getSleepWindowStatus(clock.now(), config.timezone, config.circadian);
@@ -2116,6 +2125,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       mcp.connectAllAsync(config.mcpServers ?? []);
     }
     rescheduleHeartbeatTimer();
+    if (cinema.getActiveSession()) {
+      void trackBackground(
+        cinema.recoverOnBoot(shutdownAc.signal).catch((err) => {
+          console.error("[psyber] Cinema recovery after MCP exit failed:", err);
+        }),
+      );
+    }
     sse.emit("memory_mcp.updated", {
       enabled: false,
       accessMode: config.memoryMcp?.accessMode ?? "read_only",

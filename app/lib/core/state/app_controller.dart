@@ -1459,9 +1459,9 @@ class AppController {
     return result;
   }
 
-  Future<List<CinemaWindowItem>> listCinemaWindows() async {
+  Future<CinemaWindowList> listCinemaWindows() async {
     final profile = profileNotifier.value;
-    if (profile == null) return const <CinemaWindowItem>[];
+    if (profile == null) return const CinemaWindowList();
     return _api.listCinemaWindows(profile);
   }
 
@@ -1469,7 +1469,10 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return;
     await _api.selectCinemaWindow(profile, windowId);
-    await refreshCinemaBridgeStatus();
+    await Future.wait<void>([
+      refreshCinemaBridgeStatus(),
+      _refreshActivitySlot(profile),
+    ]);
     unawaited(refreshCinemaCharacters());
   }
 
@@ -1477,7 +1480,10 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return;
     await _api.setCinemaMode(profile, mode);
-    await refreshCinemaBridgeStatus();
+    await Future.wait<void>([
+      refreshCinemaBridgeStatus(),
+      _refreshActivitySlot(profile),
+    ]);
   }
 
   Future<void> endActiveCinema() async {
@@ -2097,6 +2103,8 @@ class AppController {
           if (parsed.isEnded) {
             cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
             cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          } else if (parsed.slug == 'cinema') {
+            unawaited(refreshCinemaBridgeStatus());
           }
         } else {
           activeActivityNotifier.value = null;

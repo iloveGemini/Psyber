@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-04（修复 iOS ATS 冲突导致快捷指令/原生上报走 Tailscale HTTP 被拒，并为 iOS 原生上报补齐局域网 ↔ Tailscale 多地址自动回退与私网绕代理直连）。
+> 最后更新：2026-12-04（伴看采集自愈、窗口态高亮、三态内容模式与全栈回归验证）。
 
-## 1. 当前阶段：iOS 快捷指令 ATS 修复与多地址原生回退已落地
+## 1. 当前阶段：伴看采集自愈与窗口/模式增强已落地
 
 ### 已完成
+- **伴看采集自愈、窗口态高亮与三态内容模式（`docs/` + `server/` + `app/`，2026-12-04）**：
+  - **重启/运行期自动拉起与元数据清理**：`extensions/cinema.ts` 新增共享恢复流程 `recoverAndSyncBridge`（`recoverOnBoot` 启动/退出 MCP 后自动重拉并同步 `/resume`，`maybeAutoRecoverBridge` 遇采集掉线带 30s 冷却懒自愈），`syncBridgeHealthIntoSession` 在采集可达时清空上一窗口残留的 `episodeTitle`/`progress`/`positionSec`；`index.ts` 启动与退出出差模式时异步触发恢复；
+  - **窗口态列表与三态模式菜单**：`cinema.ts` 新增 `listBridgeWindowsWithState` 聚合 `/windows` 与 `/api/state`，`api/app.ts` `GET /api/v1/activities/cinema/windows` 透出 `activeWindowId` 与 `selectionMode`，切窗即时同步会话元数据；Flutter `models.dart`（新增 `CinemaWindowList` 保留空列表下的 `isAutoMode` 判定及 `contentModeOverride`）、`api_client.dart`、`app_controller.dart` 与 `app_drawers.dart` 落地 3 秒静默自动刷新 + 手动刷新 `_CinemaWindowPickerDialog` 及「自动·影视/综艺 / 影视模式 / 综艺模式」三态菜单；同步 `docs/API.md`、`docs/spec/04-api-and-flutter.md`，补充 `tests/cinema_activity.test.ts` 切窗清元数据校验与 `app/test/psyber_app_test.dart` 回归用例。
 - **iOS 快捷指令与地理围栏 ATS 修复及双路自动回退（`app/`，2026-12-04）**：
   - 移除 `app/ios/Runner/Info.plist` 中与 `NSAllowsArbitraryLoads` 互斥的 `NSAllowsLocalNetworking`（iOS 10+ 同写会导致前者被忽略，拦截 Tailscale `100.64.0.0/10` 等非 RFC1918 明文 HTTP）；
   - `perception_reporter.dart` 同步 `profile.backupUrls` 至 iOS 原生（登出同步清空）；`app/ios/Runner/AppDelegate.swift` 的 `PsyberIosPerceptionManager` 持久化 `backupUrls`、对局域网/回环/Tailscale 启用无代理 `directLocalSession` 避免系统代理 502，并在 `sendNativeReport` 网络不可达/超时/502–504 时串行回退备选地址、命中 2xx 后自动将可达地址提为首选（业务 4xx 立即透出人话错误，不重复上报）；更新 `app/test/psyber_app_test.dart` 回归用例。
