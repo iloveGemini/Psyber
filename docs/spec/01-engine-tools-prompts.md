@@ -431,16 +431,17 @@ export interface RegisteredTool {
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
 | `prompts/main.md` | v21 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含 1-indexed 按行分页 `read` / `[sticker:id]` / `express` / `set_mood`，Tier 3 含 `door` / `customize` / `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
-| `prompts/tidy.md` | v16 | 静默整理轮（含第一人称视角约束、去项目代码细节与逐行时间戳、`felt`/`source_seq`、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
-| `prompts/gist.md` | v2 | 独立纯净时间梗概写作轮（日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
-| `prompts/_memory-schema.md` | v3 | 共享记忆规范底座（`[[短标题]]`、逻辑日落盘、最多 2 层自定义子目录、极薄 Frontmatter 与注册表红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
-| `prompts/reflect.md` | v7 | 每日睡前合流反思与周日独立反思（含 `<memory_radar>` 线索核实、`lessons/REGISTRY.yaml` 阶段性复核、收藏软水位提醒与 `reflections/` 沉淀） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
+| `prompts/tidy.md` | v18 | 静默整理轮（系统第二人称派发、第一人称落笔；含去项目代码细节与逐行时间戳、`felt`/`source_seq`、`threads/` 跨天连续线索归拢、`sensitive/` 隔离、`core/{dates,glossary}.md`、`<memory_radar>` 线索核实与任务块） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
+| `prompts/gist.md` | v3 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，隔离 Schema/注册表/雷达污染） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
+| `prompts/_memory-schema.md` | v4 | 共享记忆规范底座（`[[短标题]]`、逻辑日落盘、最多 2 层自定义子目录、`favorite/` 收藏内容、极薄 Frontmatter 与注册表红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
+| `prompts/reflect.md` | v9 | 每日睡前合流反思与周日独立反思（系统第二人称派发；含 `<memory_radar>` 线索核实、`lessons/REGISTRY.yaml` 阶段性复核、收藏软水位提醒、跨天连续线索归拢进 `threads/` 与 `reflections/` 沉淀） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
 | `prompts/review.md` | v4 | C2.7 写后独立复核轮（Ring 1.5 规划未接入） | memory_task 复核轮（无历史只读，当前不调用） |
-| `prompts/revision.md` | v3 | C2.7 Psyber 复核修订轮（Ring 1.5 规划未接入） | memory_task 修订轮（延续写作轮会话，当前不调用） |
-| `prompts/genesis.md` | v7 | 创世中性开局 | Dynamic Tail（`core/self.md` `name` 为空时拼入） |
-| `prompts/wake.md` | v3 | 主动唤醒（含 `[SILENT]` 沉默协议） | Dynamic Tail（`wake` 模式拼入） |
+| `prompts/revision.md` | v4 | C2.7 Psyber 复核修订轮（Ring 1.5 规划未接入，系统第二人称派发） | memory_task 修订轮（延续写作轮会话，当前不调用） |
+| `prompts/genesis.md` | v8 | 创世中性开局（系统第二人称触发） | Dynamic Tail（`core/self.md` `name` 为空时拼入） |
+| `prompts/wake.md` | v5 | 主动唤醒（系统第二人称触发；承接自留提示与 `[SILENT]` 沉默协议） | Dynamic Tail（`wake` 模式拼入） |
 | `prompts/recall-gate.md` | v3 | 召回门控、精排与 1 跳双链早停指令（含双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |
-| `prompts/memory-radar.md` | v2 | 睡前整理与周反思前置只读体检雷达指令（含 `promote` 与看板巡检双边判据） | `decision` 分类器槽位（产出 `<memory_radar>` 只读线索清单） |
+| `prompts/memory-radar.md` | v3 | 睡前整理与周反思前置只读体检雷达指令（含 `promote` 跨天规律与连续线索归拢判据及看板巡检双边判据） | `decision` 分类器槽位（产出 `<memory_radar>` 只读线索清单） |
+| `prompts/wake-gate.md` | v2 | 周期脉冲主动唤醒门控指令（Spec 06，`worth_reaching_out` 双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |
 
 ### 5.1 条件模式触发与退出协议
 

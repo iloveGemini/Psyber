@@ -19,6 +19,7 @@ class CinemaSnapshotCard extends StatelessWidget {
     this.cinemaDigestStatus,
     this.timelineListenable,
     this.onRetryDigest,
+    this.alignment = Alignment.centerRight,
   });
 
   final String messageId;
@@ -28,6 +29,7 @@ class CinemaSnapshotCard extends StatelessWidget {
   final String? cinemaDigestStatus;
   final ValueListenable<List<TimelineItem>>? timelineListenable;
   final VoidCallback? onRetryDigest;
+  final AlignmentGeometry alignment;
 
   String _compactProgress() {
     final raw = snapshot.progress?.trim() ?? '';
@@ -48,6 +50,11 @@ class CinemaSnapshotCard extends StatelessWidget {
     }
     if (snapshot.sceneTextsCount > 0) {
       parts.add('${snapshot.sceneTextsCount} 条字卡');
+    }
+    if (snapshot.subtitlesCount == 0 &&
+        snapshot.sceneTextsCount == 0 &&
+        snapshot.relaySegmentsCount > 0) {
+      parts.add('${snapshot.relaySegmentsCount} 段新剧情');
     }
     if (snapshot.isPaused) {
       parts.add('已暂停');
@@ -216,18 +223,26 @@ class CinemaSnapshotCard extends StatelessWidget {
   Widget _wrapWithDigestIndicator(BuildContext context, Widget capsule) {
     final badge = _buildDigestStatusIndicator(context);
     if (badge == null) {
-      return Align(alignment: Alignment.centerRight, child: capsule);
+      return Align(alignment: alignment, child: capsule);
     }
+    final isLeft = alignment == Alignment.centerLeft ||
+        alignment == AlignmentDirectional.centerStart;
     return Align(
-      alignment: Alignment.centerRight,
+      alignment: alignment,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          badge,
-          const SizedBox(width: 5),
-          Flexible(child: capsule),
-        ],
+        children: isLeft
+            ? [
+                Flexible(child: capsule),
+                const SizedBox(width: 5),
+                badge,
+              ]
+            : [
+                badge,
+                const SizedBox(width: 5),
+                Flexible(child: capsule),
+              ],
       ),
     );
   }

@@ -72,7 +72,7 @@ memory/
 
 ### 2.3 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml` 与 `lessons/REGISTRY.yaml` 契约
 
-- **`threads/REGISTRY.yaml`**：召回引擎与整理任务数据驱动读取本文件，遵循「双次成林」「先查后建」「写前 YAML 校验」三条铁律；`card_style` 为一句话写作约定，作品/连载类默认 `decay: none`。
+- **`threads/REGISTRY.yaml`**：召回引擎与整理任务数据驱动读取本文件，遵循「明显会跨天延续或确认已有同类连续记录即可注册新 `space`」「先查后建」「写前 YAML 校验」三条原则；`card_style` 为一句话写作约定，作品/连载类默认 `decay: none`。
 - **`entities/REGISTRY.yaml`**：类别自由生长（`people`/`places`/`orgs`/`projects`……），同时满足「有实质联系、有具体内容、不同日期/会话出现两次以上或被亲口嘱咐记住」才建档。
 - **`lessons/REGISTRY.yaml`**：极薄分类索引与宽松写前校验（仅校验合法 YAML 与 `categories` 映射及每项非空 `title`，可选 `decay: none | slow | short` 与 `description`）；不强制要求先建注册表才能写卡，显式标为 `short`（≥30 天）或 `slow`（≥90 天）的阶段性经验分类会在周反思只读雷达中提示久未活跃复核，缺省按 `none` 永不淡出。
 - **`favorite/` 与 `sensitive/` 目录管理**：不配 `REGISTRY.yaml`，以磁盘真实目录为唯一真相，支持根目录平铺及最多 2 层自定义子文件夹（整理与反思轮由系统自动扫描现存子目录名供参考）；`favorite/` 另配可配置软水位提醒（`radar.favoriteMaxTotal` 默认 100、`radar.favoriteMaxPerFolder` 默认 30，`0` 禁用），超线绝不拒写，仅客观提示精选整理。

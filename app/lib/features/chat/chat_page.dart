@@ -994,10 +994,23 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                               if (item.isShareOpened || item.isCinemaRelay) {
                                                 entry = const SizedBox.shrink();
                                               } else if (item.isWakeTrigger) {
-                                                entry = WakeTriggerRow(
-                                                  key: Key('wake_trigger_${item.id}'),
-                                                  item: item,
-                                                );
+                                                if (item.isCinemaWakeTrigger) {
+                                                  if (item.cinemaSnapshot != null) {
+                                                    entry = WakeCinemaSnapshotRow(
+                                                      key: Key('wake_trigger_${item.id}'),
+                                                      item: item,
+                                                      profile: widget.controller.profileNotifier.value,
+                                                      timelineListenable: widget.controller.timelineNotifier,
+                                                    );
+                                                  } else {
+                                                    entry = const SizedBox.shrink();
+                                                  }
+                                                } else {
+                                                  entry = WakeTriggerRow(
+                                                    key: Key('wake_trigger_${item.id}'),
+                                                    item: item,
+                                                  );
+                                                }
                                               } else if (item.retracted) {
                                                 entry = RetractedMessageRow(
                                                   item: item,

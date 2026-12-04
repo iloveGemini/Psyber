@@ -271,7 +271,7 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
       "<compact_checklist>",
       "- 允许改动范围：仅限 episodes/YYYY/MM/DD/ep-*.md、threads/、entities/、favorite/、sensitive/、core/state.md、core/dates.md、core/glossary.md。",
       "- 严格一事一卡：ep-*.md 纯正文 ≤ 400 字、标题 ≤ 12 字（MM-DD 核心事件），拆清不同主题、严禁拼盘成「A、B与C」；用第一人称自然段落（不用加粗小标题、项目符号清单或逐行精确时刻），有真实情绪触动填 frontmatter `felt`，并填对应原文区间 `source_seq: [start, end]`。",
-      "- 长期沉淀：反复出现的跨天长线与人物/项目对照下方 threads/REGISTRY.yaml 与 entities/REGISTRY.yaml 归档或建档；已进专卡的内容在 episodes/ 只留一句钩子 + [[短标题]]。",
+      "- 长期沉淀：凡每次攒一点、跨天拎出来是一条独立连续线的事（不限领域与生活习惯）及常提实体，对照下方 threads/REGISTRY.yaml 与 entities/REGISTRY.yaml 归档或注册新 space；已进专卡的内容在 episodes/ 只留一句钩子 + [[短标题]]。",
       "- 分区与红线：值得逐字留存的原话进 favorite/；高敏私密内容单独立卡进 sensitive/（必填 when_to_recall），普通切片严格留白；同步更新 core/state.md、core/glossary.md 与 core/dates.md。",
       "</compact_checklist>",
     ].join("\n");
@@ -280,7 +280,7 @@ function buildCompactChecklist(phase: McpReplayPhase, includeDailyReflect?: bool
     return [
       "<compact_checklist>",
       "- 精简搬家模式（跳过 episodes/ 情景切片，开放完整记忆工具 memory_glob/grep/read/search/write/edit）：请勿写 episodes/ep-*.md，也不要把过期的临时状态写进 core/state.md。",
-      "- 任务一（按需快捞长期资产）：对照下方 REGISTRY 与 <continuity> 自主判断——有经得起时间沉淀的跨天长线（threads/）、重要人物/宠物/项目实体（entities/）、值得半年后重读的原话（favorite/）、高敏私密记录（sensitive/，必填 when_to_recall）、重要纪念日（core/dates.md）或专属暗语（core/glossary.md）就先查旧档再顺手捞出；确实平淡无干货可略过。",
+      "- 任务一（按需快捞长期资产）：对照下方 REGISTRY 与 <continuity> 自主判断——有经得起时间沉淀的跨天连续线索（threads/，凡每次攒一点、跨天成一条独立脉络的事，不限领域，按需注册新 space）、重要人物/宠物/项目实体（entities/）、值得半年后重读的原话（favorite/）、高敏私密记录（sensitive/，必填 when_to_recall）、重要纪念日（core/dates.md）或专属暗语（core/glossary.md）就先查旧档再顺手捞出；确实平淡无干货可略过。",
       "- 任务二（必写日梗概）：根据下方原文写 gists/days/YYYY-MM-DD.md（kind: note，第一人称连贯自然段，≤ 300 字，禁 [[短标题]]/标题/列表/加粗，高敏内容严格留白）；若下方列出已过完待写的周/月梗概一并整篇提炼写出。",
       "</compact_checklist>",
     ].join("\n");
@@ -806,7 +806,7 @@ export class McpReplayRunner {
       const liteTaskLines = [
         `# 精简搬家日结任务（${step.day}）`,
         `- 本日为精简搬家模式：**跳过 episodes/ 情景切片（不写 ep-*.md）**，原始对话已完整入库，以后需要回溯细节随时可用 chat_history 检索。可用全部记忆工具（\`memory_glob\` / \`memory_grep\` / \`memory_read\` / \`memory_search\` / \`memory_write\` / \`memory_edit\`）查旧档与落盘。`,
-        `- **任务一 · 按需快捞长期资产（免 gate 自主判断）**：对照下方 REGISTRY 与 \`<continuity>\`，先查已有档案避免重复，捞取真正经得起时间沉淀的内容——跨天长线（\`threads/\`）、重要人物/宠物/项目实体（\`entities/\`）、值得逐字留存的原话（\`favorite/\`）、高敏私密档案（\`sensitive/\`，必填 \`when_to_recall\`）、周期性纪念日（\`core/dates.md\`）与固化专属暗语（\`core/glossary.md\`）。确实平淡无干货可略过，切勿把早已过期的临时状态写进 \`core/state.md\`。`,
+        `- **任务一 · 按需快捞长期资产（免 gate 自主判断）**：对照下方 REGISTRY 与 \`<continuity>\`，先查已有档案避免重复，捞取真正经得起时间沉淀的内容——跨天连续线索（\`threads/\`，凡每次攒一点、跨天成一条独立脉络的事，不限领域，按需注册新 \`space\`）、重要人物/宠物/项目实体（\`entities/\`）、值得逐字留存的原话（\`favorite/\`）、高敏私密档案（\`sensitive/\`，必填 \`when_to_recall\`）、周期性纪念日（\`core/dates.md\`）与固化专属暗语（\`core/glossary.md\`）。确实平淡无干货可略过，切勿把早已过期的临时状态写进 \`core/state.md\`。`,
         isFinalPart
           ? `- **任务二 · 必写日梗概**：直接根据下方原文写 \`${dayGistPath}\`（第一人称连贯自然段，硬上限 ${GIST_HARD_MAX_CHARS.day} 字，不用标题/列表/加粗，不挂 \`[[短标题]]\`，高敏内容严格留白，\`kind: note\`）。`
           : `- **任务二 · 分批说明**：本日对话较长分批处理，本批先快捞长期干货，等本日最后一批再落盘 \`${dayGistPath}\`。`,

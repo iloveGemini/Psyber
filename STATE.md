@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-04（修复消息链路 4 项问题 + 伴看采集自愈、窗口态高亮、三态内容模式与相关回归验证）。
+> 最后更新：2026-12-04（伴看唤醒快照卡与工作区代码审查全项修复 + `threads/` 跨天连续线索口径与 Spec 同步）。
 
-## 1. 当前阶段：消息链路 4 项修复与伴看增强全栈验证已落地
+## 1. 当前阶段：伴看唤醒快照卡与 `threads/` 整理口径审查收口
 
 ### 已完成
+- **伴看唤醒快照卡、`threads/` 跨天连续线索口径升级与代码审查修复（`docs/` + `prompts/` + `server/` + `app/`，2026-12-04）**：
+  - **伴看主动搭话唤醒卡与防串味加固**：`extensions/cinema.ts` 与 `engine/direct.ts` 透传 `wakeReason`，仅对伴看主动搭话（`一起看《`）落盘 `cinema_frame` 并将快照写入 `wake_trigger.metadata.cinemaSnapshot`（含 `TurnCheckpoint` 恢复，闹钟/纸条/脉冲等非伴看唤醒不生成伴看卡）；`pendingRelaySegments` 增加 20 段 / 24,000 字正文上限裁剪防挂机内存增长，并通过 `buildRecentRelayTimeline` 优先保留最新 80 行及对应 `📍 进度` 锚点；Flutter `models.dart`/`chat_page.dart`/`cinema_snapshot_card.dart`/`silence_line.dart` 新增左对齐 `WakeCinemaSnapshotRow`（含沉默轮展示与旧版无快照隐藏，非伴看唤醒始终走 `WakeTriggerRow`）。
+  - **`threads/` 连续线索归档口径与规范同步**：升级 `prompts/tidy.md`（v18）、`prompts/reflect.md`（v9）、`prompts/memory-radar.md`（v3），同步 `prompts/README.md`、`docs/spec/01-engine-tools-prompts.md` §5 版本表、`docs/MEMORY.md`、`memory/radar.ts` 兜底判据及 `tidy.ts`/`reflect.ts`/`replay_lite.ts`/`replay_runner.ts`，放宽跨天连续线索注册 `threads/REGISTRY.yaml` 与雷达 `promote` 归拢引导；补充 `tests/cinema_activity.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
 - **伴看采集自愈、窗口态高亮与三态内容模式（`docs/` + `server/` + `app/`，2026-12-04）**：
   - **重启/运行期自动拉起与元数据清理**：`extensions/cinema.ts` 新增共享恢复流程 `recoverAndSyncBridge`（`recoverOnBoot` 启动/退出 MCP 后自动重拉并同步 `/resume`，`maybeAutoRecoverBridge` 遇采集掉线带 30s 冷却懒自愈），`syncBridgeHealthIntoSession` 在采集可达时清空上一窗口残留的 `episodeTitle`/`progress`/`positionSec`；`index.ts` 启动与退出出差模式时异步触发恢复；
   - **窗口态列表与三态模式菜单**：`cinema.ts` 新增 `listBridgeWindowsWithState` 聚合 `/windows` 与 `/api/state`，`api/app.ts` `GET /api/v1/activities/cinema/windows` 透出 `activeWindowId` 与 `selectionMode`，切窗即时同步会话元数据；Flutter `models.dart`（新增 `CinemaWindowList` 保留空列表下的 `isAutoMode` 判定及 `contentModeOverride`）、`api_client.dart`、`app_controller.dart`（含 `refreshSnapshot` 恢复 `activeTurn` 时清空旧 `turnFailureNotifier`）与 `app_drawers.dart` 落地 3 秒静默自动刷新 + 手动刷新 `_CinemaWindowPickerDialog` 及「自动·影视/综艺 / 影视模式 / 综艺模式」三态菜单；同步 `docs/API.md`、`docs/spec/04-api-and-flutter.md`，补充 `tests/cinema_activity.test.ts` 切窗清元数据校验与 `app/test/psyber_app_test.dart` 2 组回归用例（`flutter analyze` 0 问题，`57/57` 全过；后端 `239/239` 全过）。
@@ -123,5 +126,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **229/229 pass**（`3681` 断言，覆盖 `direct_engine.test.ts`、`index_fts_and_lifecycle.test.ts`、`prompt_debug.test.ts` 新增回归用例）；`server/src/memory/` 单向依赖检查通过。
-- **`app/`（2026-12-04）**：`plutil -lint app/ios/Runner/Info.plist` 通过；`swiftc -typecheck`（iPhoneOS SDK，arm64-apple-ios16.0）零错误；`flutter analyze` 零问题；全量 `flutter test` **53/53 pass**（覆盖 iOS 原生 `backupUrls` 透传与登出清空回归）。
+- **`server/`（2026-12-04）**：`bun run typecheck` 零错误；全量 `bun test` **241/241 pass**（`3895` 断言，含伴看唤醒快照防串味与最新 80 行裁剪回归用例）。
+- **`app/`（2026-12-04）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **58/58 pass**（覆盖伴看唤醒左对齐卡、沉默轮、旧版隐藏及普通唤醒防劫持回归）。

@@ -1609,6 +1609,38 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         .filter((e) => e.kind === "cinema_relay");
       expect(persistedRelays.length).toBeGreaterThanOrEqual(5);
 
+      // 6b. 校验 [SILENT] 唤醒与开口唤醒均将当轮伴看快照落库到 wake_trigger.metadata.cinemaSnapshot，并经历史接口透出
+      const histAfterWakeRes = await rt.app.request("/api/v1/chat/history?limit=30", {
+        headers: makeAuthHeader(token),
+      });
+      expect(histAfterWakeRes.status).toBe(200);
+      const histAfterWakeJson = (await histAfterWakeRes.json()) as {
+        items: Array<{
+          kind: string;
+          silent?: boolean;
+          cinemaSnapshot?: {
+            title?: string;
+            progress?: string;
+            bridgeConnected?: boolean;
+            gridMediaHash?: string;
+            gridMediaUrl?: string;
+            relaySegmentsCount?: number;
+            weavedTimeline?: string[];
+          };
+        }>;
+      };
+      const wakeTriggers = histAfterWakeJson.items.filter((i) => i.kind === "wake_trigger");
+      expect(wakeTriggers.length).toBe(2);
+      for (const wt of wakeTriggers) {
+        expect(wt.cinemaSnapshot).toBeDefined();
+        expect(wt.cinemaSnapshot?.title).toBe("搭话测试剧");
+        expect(wt.cinemaSnapshot?.bridgeConnected).toBe(true);
+        expect(typeof wt.cinemaSnapshot?.gridMediaHash).toBe("string");
+        expect(wt.cinemaSnapshot?.gridMediaUrl).toBe(`/api/v1/media/${wt.cinemaSnapshot?.gridMediaHash}`);
+        expect((wt.cinemaSnapshot?.relaySegmentsCount ?? 0)).toBeGreaterThanOrEqual(1);
+        expect(wt.cinemaSnapshot?.weavedTimeline?.some((l) => l.includes("反转台词"))).toBe(true);
+      }
+
       // 7. 用户尚未回复时，再过冷却期也受 unanswered_cap 保护不刷屏
       clock.advance(10 * 60_000);
       subtitlesBuffered = 80;
@@ -3092,6 +3124,177 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(ctx?.snapshot?.title).toBe("花儿与少年");
     } finally {
       await rt2.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：伴看期间非伴看唤醒不落盘伴看卡，多段积压保留最新 80 行且裁剪旧段内存正文", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-wake-guard-");
+    const clock = new VirtualClock(Date.parse("2026-12-04T07:00:00Z"), "Asia/Shanghai"); // 15:00
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 11, 22, 33, 44, 55, 66]);
+
+    let harvestIndex = 0;
+    const fetchMock: typeof fetch = (async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/resume") || url.endsWith("/pause")) {
+        return new Response(JSON.stringify({ ok: true, cowatch: url.endsWith("/resume") }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            cowatch: true,
+            active_drama: "悬疑大剧",
+            progress: `${String(harvestIndex + 1).padStart(2, "0")}:00 / 45:00`,
+            is_paused: false,
+            subtitles_buffered: 80,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/pull")) {
+        harvestIndex += 1;
+        const prog = `${String(harvestIndex).padStart(2, "0")}:00 / 45:00`;
+        const lines = Array.from(
+          { length: 6 },
+          (_, j) => `[${String(harvestIndex).padStart(2, "0")}:${String(j * 10).padStart(2, "0")}] 第${harvestIndex}段台词-${j + 1}`,
+        );
+        return new Response(
+          JSON.stringify({
+            drama_name: "悬疑大剧",
+            latest_playback_progress: prog,
+            is_paused: false,
+            weaved_timeline: lines,
+            subtitles_timeline: lines,
+            prompt_block: lines.join("\n"),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/grid.jpg")) {
+        return new Response(gridBytes, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-wake-guard",
+      contextWindow: 128_000,
+      async *stream(_req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "到点了，先提醒你一下。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: fetchMock,
+      cinemaAllowAutoSpawn: false,
+      chatModel,
+    });
+    try {
+      const token = "cinema-wake-guard-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-wake-guard",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        bridgeUrl: "http://127.0.0.1:9777",
+        relayEnabled: true,
+        relayThreshold: 30,
+        proactiveCommentEnabled: false,
+      };
+      await saveConfig(dataDir, rt.config);
+      await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ title: "悬疑大剧" }),
+      });
+
+      // 1. 连续积压 25 段接力（共 150 行 > 80 行且 > 20 段内容上限）
+      for (let i = 0; i < 25; i++) {
+        const res = await rt.cinema.harvestRelayIfNeeded();
+        expect(res.action).toBe("harvested");
+      }
+      expect(rt.cinema.getRelayStats().segmentsCount).toBe(25);
+      // 校验旧段正文已裁剪释放，内存仅保留最近 20 段正文
+      const internalSegments = (
+        rt.cinema as unknown as { pendingRelaySegments: Array<{ content?: string }> }
+      ).pendingRelaySegments;
+      expect(internalSegments.length).toBe(25);
+      expect(internalSegments.filter((s) => typeof s.content === "string").length).toBeLessThanOrEqual(20);
+      expect(internalSegments[0]?.content).toBeUndefined();
+      expect(internalSegments[24]?.content).toContain("第25段台词-6");
+
+      // 2. 伴看期间发生「非伴看唤醒」（一次性闹钟）：不落盘 cinemaSnapshot，也不向媒体仓多存 cinema_frame
+      const mediaBefore = rt.db
+        .query("SELECT COUNT(*) AS cnt FROM media_assets WHERE origin = 'cinema_frame'")
+        .get() as { cnt: number };
+      const alarmRes = await rt.engine.runTurn({
+        mode: "wake",
+        wakeReason: "一次性闹钟到点：记得吃药",
+      });
+      expect(alarmRes.error).toBeUndefined();
+      const mediaAfterAlarm = rt.db
+        .query("SELECT COUNT(*) AS cnt FROM media_assets WHERE origin = 'cinema_frame'")
+        .get() as { cnt: number };
+      expect(mediaAfterAlarm.cnt).toBe(mediaBefore.cnt);
+
+      const histAfterAlarm = (await (
+        await rt.app.request("/api/v1/chat/history?limit=20", {
+          headers: makeAuthHeader(token),
+        })
+      ).json()) as {
+        items: Array<{ kind: string; wakePhrase?: string; cinemaSnapshot?: unknown }>;
+      };
+      const alarmTrigger = histAfterAlarm.items.find((i) => i.kind === "wake_trigger");
+      expect(alarmTrigger).toBeDefined();
+      expect(alarmTrigger?.wakePhrase).toBe("闹钟响了");
+      expect(alarmTrigger?.cinemaSnapshot).toBeUndefined();
+
+      // 3. 伴看主动搭话唤醒：落盘 cinemaSnapshot 且 weavedTimeline 保住最新第 25 段（而非最老第 1 段）
+      const cinemaWakeRes = await rt.engine.runTurn({
+        mode: "wake",
+        wakeReason: "一起看《悬疑大剧》（进度：25:00 / 45:00），对方有一会儿没发言，刚收拢了一段新剧情与台词",
+      });
+      expect(cinemaWakeRes.error).toBeUndefined();
+      const histAfterCinemaWake = (await (
+        await rt.app.request("/api/v1/chat/history?limit=20", {
+          headers: makeAuthHeader(token),
+        })
+      ).json()) as {
+        items: Array<{
+          kind: string;
+          wakePhrase?: string;
+          cinemaSnapshot?: {
+            relaySegmentsCount?: number;
+            weavedTimeline?: string[];
+            gridMediaHash?: string;
+          };
+        }>;
+      };
+      const cinemaTrigger = histAfterCinemaWake.items.find(
+        (i) => i.kind === "wake_trigger" && i.wakePhrase === "一起看视频时醒的",
+      );
+      expect(cinemaTrigger?.cinemaSnapshot).toBeDefined();
+      expect(cinemaTrigger?.cinemaSnapshot?.relaySegmentsCount).toBe(25);
+      expect(typeof cinemaTrigger?.cinemaSnapshot?.gridMediaHash).toBe("string");
+      const tl = cinemaTrigger?.cinemaSnapshot?.weavedTimeline ?? [];
+      expect(tl.length).toBeLessThanOrEqual(80);
+      expect(tl.some((l) => l.includes("📍 25:00 / 45:00"))).toBe(true);
+      expect(tl.some((l) => l.includes("第25段台词-6"))).toBe(true);
+      expect(tl.some((l) => l.includes("第1段台词-1"))).toBe(false);
+    } finally {
+      await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });

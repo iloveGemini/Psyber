@@ -376,6 +376,7 @@ export interface TurnCheckpoint {
   recallCount: number;
   completedToolSteps: number;
   rolledOver: boolean;
+  wakeCinemaSnapshot?: Record<string, unknown>;
 }
 
 export interface RunTurnResult {
@@ -429,6 +430,8 @@ export interface ActiveActivityProvider {
   getActiveTurnContext(opts: {
     mode: "chat" | "wake";
     consume: boolean;
+    /** 仅 wake 模式传入：用于区分是否由本活动触发的主动搭话，避免闹钟/纸条/脉冲唤醒误生成伴看卡 */
+    wakeReason?: string;
     replaySnapshot?: object;
     signal?: AbortSignal;
   }): Promise<ActiveActivityTurnContext | null>;
@@ -1594,6 +1597,7 @@ export class DirectEngine {
             .getActiveTurnContext({
               mode: opts.mode,
               consume: opts.mode === "chat" && !opts.replayActivitySnapshot,
+              ...(opts.mode === "wake" && opts.wakeReason ? { wakeReason: opts.wakeReason } : {}),
               ...(opts.replayActivitySnapshot ? { replaySnapshot: opts.replayActivitySnapshot } : {}),
               signal: opts.signal,
             })
@@ -2112,6 +2116,7 @@ export class DirectEngine {
     let injectedNoticeMaxId: string | null;
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
+    let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
 
     const identity = await readIdentityProfile(
       this.deps.dataDir,
@@ -2209,6 +2214,14 @@ export class DirectEngine {
           snapshot: digestSnapshot,
           userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
         });
+      } else if (
+        opts.mode === "wake" &&
+        dynamic.activitySnapshot &&
+        formatCoarseWakePhrase(opts.wakeReason) === "一起看视频时醒的"
+      ) {
+        const { verifiedCharacters: _omitForPersist, ...persistedSnapshot } =
+          dynamic.activitySnapshot as Record<string, unknown>;
+        wakeCinemaSnapshot = persistedSnapshot;
       }
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
@@ -2608,6 +2621,7 @@ export class DirectEngine {
         recallCount,
         completedToolSteps,
         rolledOver: thresholdReached,
+        ...(wakeCinemaSnapshot ? { wakeCinemaSnapshot } : {}),
       };
     };
 
@@ -3075,16 +3089,20 @@ export class DirectEngine {
         auditEventsFlushed = true;
         if (opts.mode === "wake") {
           const wakeReasonText = opts.wakeReason ?? "定时心跳";
+          const wakeMeta: Record<string, unknown> = {
+            wakeReason: wakeReasonText,
+            wakePhrase: formatCoarseWakePhrase(wakeReasonText),
+          };
+          if (wakeCinemaSnapshot) {
+            wakeMeta.cinemaSnapshot = wakeCinemaSnapshot;
+          }
           const { event: wakeTriggerEv } = this.deps.events.append({
             sessionId: turnSessionId,
             turnId,
             role: "user",
             kind: "wake_trigger",
             content: wakeReasonText,
-            metadata: {
-              wakeReason: wakeReasonText,
-              wakePhrase: formatCoarseWakePhrase(wakeReasonText),
-            },
+            metadata: wakeMeta,
           });
           opts.callbacks?.onWakeTriggerPersisted?.(wakeTriggerEv);
         }

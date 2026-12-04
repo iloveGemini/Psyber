@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../../core/models/models.dart';
 import '../../../shared/theme.dart';
+import 'cinema_snapshot_card.dart';
 
 const List<String> _replySilencePhrases = [
   '这次只是安静看了看，没有开口',
@@ -90,6 +92,42 @@ class WakeTriggerRow extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 伴看唤醒轮的观影快照卡：直接展示当轮送给 AI 的伴看卡，不再显示文字唤醒提示。
+class WakeCinemaSnapshotRow extends StatelessWidget {
+  const WakeCinemaSnapshotRow({
+    super.key,
+    required this.item,
+    this.profile,
+    this.timelineListenable,
+  });
+
+  final TimelineItem item;
+  final ConnectionProfile? profile;
+  final ValueListenable<List<TimelineItem>>? timelineListenable;
+
+  @override
+  Widget build(BuildContext context) {
+    final snapshot = item.cinemaSnapshot;
+    if (snapshot == null) return const SizedBox.shrink();
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: PsyberTheme.readingMaxWidth),
+        child: Padding(
+          key: Key('wake_trigger_row_${item.id}'),
+          padding: const EdgeInsets.only(top: 10, bottom: 4, left: 4, right: 4),
+          child: CinemaSnapshotCard(
+            messageId: item.id,
+            snapshot: snapshot,
+            profile: profile,
+            timelineListenable: timelineListenable,
+            alignment: Alignment.centerLeft,
           ),
         ),
       ),
