@@ -545,6 +545,47 @@ function trimRelayFallbackText(text: string, maxChars: number): { text: string; 
   return { text: acc || clean.slice(-limit), trimmed: true };
 }
 
+const MAX_PENDING_RELAY_CONTENT_SEGMENTS = 20;
+const MAX_PENDING_RELAY_CONTENT_CHARS = 24_000;
+
+function isCinemaProactiveWakeReason(wakeReason?: string | null): boolean {
+  return Boolean(wakeReason && wakeReason.includes("一起看《"));
+}
+
+/** 从最新接力段往前拼装最多 maxLines 行时间轴（保持时间正序，且优先保住最新段与对应进度锚点） */
+function buildRecentRelayTimeline(
+  segments: ReadonlyArray<{ progress?: string; content?: string }>,
+  maxLines = 80,
+): string[] {
+  const blocks: string[][] = [];
+  let remaining = maxLines;
+  for (let i = segments.length - 1; i >= 0 && remaining > 0; i--) {
+    const seg = segments[i]!;
+    if (!seg.content) continue;
+    const bodyLines = seg.content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (bodyLines.length === 0) continue;
+    const header = seg.progress ? `📍 ${seg.progress}` : null;
+    const fullBlock = header ? [header, ...bodyLines] : bodyLines;
+    if (fullBlock.length <= remaining) {
+      blocks.push(fullBlock);
+      remaining -= fullBlock.length;
+    } else if (header) {
+      if (remaining >= 2) {
+        blocks.push([header, ...bodyLines.slice(-(remaining - 1))]);
+      }
+      remaining = 0;
+    } else {
+      blocks.push(bodyLines.slice(-remaining));
+      remaining = 0;
+    }
+  }
+  blocks.reverse();
+  return blocks.flat();
+}
+
 /**
  * 内置观影伴看插件（Spec 03 §4.3）：
  * - 持久化观影会话到 SQLite `activity_sessions`（支持单活跃活动互斥、重启恢复与防误结束巡检）；
@@ -574,8 +615,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private relaySessionId: string | null = null;
   private relayDramaName = "";
   private relaySeq = 0;
-  /** 自上次对话/主动搭话确认以来已落库的新接力段计数（仅用于 Layer 2 主动搭话水位与快照统计，不存正文） */
-  private pendingRelaySegments: Array<{ seq: number; chars: number }> = [];
+  /** 自上次对话/主动搭话确认以来已落库的新接力段计数与近期摘要（用于 Layer 2 主动搭话水位与伴看卡展示；旧段正文自动裁剪防挂机内存增长） */
+  private pendingRelaySegments: Array<{ seq: number; chars: number; progress?: string; content?: string }> = [];
   private characterProposals: CinemaCharacterProposal[] = [];
   private lastLazyAutoRecoverAttemptMs = 0;
 
@@ -1172,6 +1213,34 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     this.pendingRelaySegments = [];
   }
 
+  /** 仅保留最近若干段在总字符预算内的正文供伴看唤醒卡展示，更早段落释放 content 但保留 seq/chars 统计 */
+  private prunePendingRelayContent(): void {
+    let keptSegments = 0;
+    let keptChars = 0;
+    for (let i = this.pendingRelaySegments.length - 1; i >= 0; i--) {
+      const seg = this.pendingRelaySegments[i]!;
+      if (!seg.content) continue;
+      const isNewest = keptSegments === 0;
+      if (isNewest) {
+        if (seg.content.length > MAX_PENDING_RELAY_CONTENT_CHARS) {
+          seg.content = seg.content.slice(-MAX_PENDING_RELAY_CONTENT_CHARS);
+        }
+        keptSegments = 1;
+        keptChars = seg.content.length;
+        continue;
+      }
+      if (
+        keptSegments >= MAX_PENDING_RELAY_CONTENT_SEGMENTS ||
+        keptChars + seg.content.length > MAX_PENDING_RELAY_CONTENT_CHARS
+      ) {
+        seg.content = undefined;
+      } else {
+        keptSegments += 1;
+        keptChars += seg.content.length;
+      }
+    }
+  }
+
   private syncRelaySessionAndDrama(sessionId: string, dramaName?: string): void {
     const cleanDrama = (dramaName ?? "").trim();
     if (this.relaySessionId !== sessionId) {
@@ -1338,7 +1407,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       });
 
       const seq = ++this.relaySeq;
-      this.pendingRelaySegments.push({ seq, chars: persistedContent.length });
+      this.pendingRelaySegments.push({
+        seq,
+        chars: persistedContent.length,
+        ...(progress ? { progress } : {}),
+        content: persistedContent,
+      });
+      this.prunePendingRelayContent();
       const stats = this.getRelayStats();
       const nextTopic = dramaName ? normalizeTopicHint(dramaName) : active.topicHint;
       const changedVisually =
@@ -2225,6 +2300,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   async getActiveTurnContext(opts: {
     mode: "chat" | "wake";
     consume: boolean;
+    wakeReason?: string;
     replaySnapshot?: object;
     signal?: AbortSignal;
   }): Promise<ActiveActivityTurnContext | null> {
@@ -2517,12 +2593,67 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           capturedAt: nowMs,
         };
       } else if (opts.mode === "wake") {
-        // 第 2 层伴看主动搭话（wake 模式）：前情接力已作为 cinema_relay 持久化进入历史消息，此处仅附当轮临时四宫格
+        // 第 2 层伴看主动搭话（wake 模式）：前情接力已作为 cinema_relay 持久化进入历史消息，此处附当轮临时四宫格；
+        // 仅由伴看主动搭话触发的唤醒才落盘四宫格媒体并生成伴看快照，避免闹钟/纸条/脉冲唤醒被错认成伴看卡
+        const isCinemaWake = isCinemaProactiveWakeReason(opts.wakeReason);
+        relaySegmentsCount = this.pendingRelaySegments.length;
+        let gridMediaHash: string | undefined;
+        let gridMediaUrl: string | undefined;
         if (bridgeBase && active.metadata.bridgeConnected !== false) {
           const fetched = await this.fetchBridgeImage("/api/grid.jpg", undefined, opts.signal);
           if (fetched) {
             images.push(fetched.image);
+            if (isCinemaWake && this.deps.media) {
+              try {
+                const saved = await this.deps.media.save({
+                  bytes: fetched.bytes,
+                  mimeType: fetched.image.mimeType,
+                  origin: "cinema_frame",
+                  nowMs,
+                  activitySessionId: active.id,
+                  pinned: false,
+                });
+                gridMediaHash = saved.hash;
+                gridMediaUrl = saved.url;
+              } catch {
+                // 媒体仓存图失败不阻断伴看主链路
+              }
+            }
           }
+        }
+        if (isCinemaWake) {
+          const episodeTitle =
+            typeof effectiveSession.metadata.episodeTitle === "string"
+              ? effectiveSession.metadata.episodeTitle.trim()
+              : "";
+          const progress =
+            typeof effectiveSession.metadata.progress === "string"
+              ? effectiveSession.metadata.progress.trim()
+              : "";
+          const contentMode =
+            typeof effectiveSession.metadata.contentMode === "string"
+              ? effectiveSession.metadata.contentMode.trim()
+              : "";
+          const charactersCount =
+            typeof effectiveSession.metadata.charactersCount === "number" &&
+            Number.isFinite(effectiveSession.metadata.charactersCount)
+              ? effectiveSession.metadata.charactersCount
+              : undefined;
+          const weavedTimeline = buildRecentRelayTimeline(this.pendingRelaySegments, 80);
+          snapshot = {
+            sessionId: effectiveSession.id,
+            title: effectiveSession.title,
+            ...(episodeTitle && episodeTitle !== effectiveSession.title ? { episodeTitle } : {}),
+            ...(progress ? { progress } : {}),
+            ...(contentMode ? { contentMode } : {}),
+            bridgeConnected: effectiveSession.metadata.bridgeConnected !== false,
+            ...(gridMediaHash ? { gridMediaHash } : {}),
+            ...(gridMediaUrl ? { gridMediaUrl } : {}),
+            ...(charactersCount !== undefined ? { charactersCount } : {}),
+            ...(relaySegmentsCount > 0 ? { relaySegmentsCount } : {}),
+            ...(weavedTimeline.length > 0 ? { weavedTimeline } : {}),
+            capturedAt: nowMs,
+          };
         }
       }
 

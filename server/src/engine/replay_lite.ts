@@ -220,7 +220,7 @@ export async function buildLiteDayRules(
     "",
     "## 任务一：顺手快捞经得起时间沉淀的长期资产（自主判断，按需落盘）",
     "- 对照下方 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、现存子目录及 `<continuity>`，自主判断本段历史对话里有没有值得长期留档的干货：",
-    "  - **长期线索（`threads/<space>/<topic>.md`）**：反复出现或影响长远的跨天主线、项目、约定或清单（同步维护 `threads/REGISTRY.yaml`；零碎但长期有用的个人偏好/心愿可直接入 `threads/lists/`）；单卡上限 1,000 字（共创原创作品 `kind: work` 可保留完整正文）。",
+    "  - **长期线索（`threads/<space>/<topic>.md`）**：凡每次只攒下或推进一点、跨天拎出来是一条独立连续脉络的事（不限领域、职业或生活习惯），明显会跨天延续或已有同类记录即可在 `threads/REGISTRY.yaml` 注册新 `space` 并建卡（支持总览/进度卡与独立专卡；零碎但长期有用的个人偏好/心愿可直接入 `threads/lists/`）；单卡上限 1,000 字（共创原创作品 `kind: work` 可保留完整正文）。",
     "  - **实体档案（`entities/<category>/<slug>.md`）**：有实质联系的重要人物、宠物或长期项目实体（同步维护 `entities/REGISTRY.yaml`），只留稳定画像与关键节点。",
     "  - **收藏内容（`favorite/[<子目录>/]YYYY-MM-DD-<slug>.md`）**：真正值得半年后原样重读的高光原话、片段或定格瞬间（原话逐字保留并注明说话人，附件记 `[照片](media/<hash>)`）。",
     "  - **高敏私密区（`sensitive/[<子目录>/]<slug>.md`）**：亲密互动与习惯、创伤脆弱经历、身心健康病史、敏感家庭或财务隐痛单独立卡（frontmatter **必填** `when_to_recall`），日梗概里严格留白。",

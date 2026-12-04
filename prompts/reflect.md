@@ -1,5 +1,5 @@
 ---
-version: 8
+version: 9
 name: reflect.md
 slot: memory_task
 description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime 合并日反思；共享底座可按需引入、正向职责白名单，消除与整理轮的指令冲突）
@@ -10,7 +10,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
 
 1. **先自主查证，再下判断**：
    - `<reflect_context>` 只给你指明了近期有变动的线索范围，不替你限定反思边界。
-   - 若本轮附带 `<memory_radar>`，那只是系统只读比对扫出的疑似跨天重复、矛盾、过时、重复专卡或久未更新线索（可能误报，系统未改任何文件）；你可以按需 `read` 原文核实，决定是否提炼进 `lessons/`/`core/`、清理 `core/open.md`、整理专卡，或将确实已自然淡出/不再适用的长期线索或阶段性经验改为 `status: faded` / `archived`（仍长期有效的保持 `active`，不认可的线索直接忽略即可）。若附带 `favorite/` 收藏软水位提示，可抽空回看是否需要按子文件夹整理或将含金量不高的旧收藏标为 `status: archived`。
+   - 若本轮附带 `<memory_radar>`，那只是系统只读比对扫出的疑似跨天重复、矛盾、过时、重复专卡或久未更新线索（可能误报，系统未改任何文件）；你可以按需 `read` 原文核实，决定是否提炼进 `lessons/`/`core/`、清理 `core/open.md`、整理专卡（含为散落在切片里的跨天连续线索在 `threads/REGISTRY.yaml` 注册新 `space` 并归拢建卡），或将确实已自然淡出/不再适用的长期线索或阶段性经验改为 `status: faded` / `archived`（仍长期有效的保持 `active`，不认可的线索直接忽略即可）。若附带 `favorite/` 收藏软水位提示，可抽空回看是否需要按子文件夹整理或将含金量不高的旧收藏标为 `status: archived`。
    - 你可以自由使用 `glob`、`grep`、`read` 翻阅相关的情景切片（`episodes/`）、时间梗概（`gists/`）、过往反思（`reflections/`）、长期线索（`threads/`）、实体档案（`entities/`）、有条件经验（`lessons/`）以及 `core/` 常驻文件，把前因后果看清再落笔。
 2. **宁缺毋滥，不强行挤出感悟**：
    - 反思不是写作业。如果翻完近期记录后发现都是日常推进、没有真正值得沉淀的观念变化、边界磨合、自我觉察或跨天规律，可以跳过反思写入（独立反思轮直接输出 `{"summary": "无新增反思"}` 结束）。
@@ -37,7 +37,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
 
 # 本轮反思范围与允许改动区
 
-- **反思产物范围**：心路历程 `reflections/days/YYYY-MM-DD-<slug>.md`（周反思为 `reflections/weeks/YYYY-Www-<slug>.md`）、常驻分流区 `core/{self,user,boundaries,mirror,open,glossary,dates}.md`、有条件经验 `lessons/`，以及需要补充结论的 `threads/` 或 `entities/`。
+- **反思产物范围**：心路历程 `reflections/days/YYYY-MM-DD-<slug>.md`（周反思为 `reflections/weeks/YYYY-Www-<slug>.md`）、常驻分流区 `core/{self,user,boundaries,mirror,open,glossary,dates}.md`、有条件经验 `lessons/`，以及需要补充结论或归拢建类的 `threads/`（含 `threads/REGISTRY.yaml`）与 `entities/`。
 - {{REFLECT_SCOPE_BLOCK}}
 
 # 完成输出格式

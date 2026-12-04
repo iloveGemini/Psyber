@@ -1085,6 +1085,9 @@ class TimelineItem {
   final int createdAt;
 
   bool get isWakeTrigger => kind == 'wake_trigger';
+  bool get isCinemaWakeTrigger =>
+      isWakeTrigger &&
+      (content.contains('一起看《') || wakePhrase == '一起看视频时醒的');
   bool get isCinemaRelay => kind == 'cinema_relay';
   bool get isSilentWake => kind == 'wake' && silent;
   bool get isUser => role == 'user' && !isWakeTrigger && !isCinemaRelay;

@@ -6642,6 +6642,154 @@ void main() {
     expect(controller.activeTurnNotifier.value?.turnId, 'turn_recovered_1');
     expect(controller.turnFailureNotifier.value, isNull);
   });
+
+  testWidgets('伴看唤醒轮显示左对齐伴看卡（含沉默轮）且隐藏旧版无快照伴看唤醒字样，普通唤醒保留原样', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakePsyberApiClient()
+      ..history = [
+        // 1. 历史遗留无 cinemaSnapshot 的伴看 wake_trigger -> 彻底隐藏
+        TimelineItem(
+          id: 'wt_cinema_legacy',
+          seq: 1,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'wake_trigger',
+          content: '一起看《测试悬疑剧》（进度 05:00），刚收拢了一段新剧情与台词',
+          wakePhrase: '一起看视频时醒的',
+          createdAt: now - 30000,
+        ),
+        // 2. 非伴看普通 wake_trigger（即便历史意外带了 cinemaSnapshot）-> 仍照常渲染 WakeTriggerRow
+        TimelineItem(
+          id: 'wt_normal',
+          seq: 2,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'wake_trigger',
+          content: '一次性闹钟到点',
+          wakePhrase: '闹钟响了',
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act_1',
+            title: '测试悬疑剧',
+            bridgeConnected: true,
+            capturedAt: now - 20000,
+          ),
+          createdAt: now - 20000,
+        ),
+        // 3. 新版伴看唤醒（开口回复）-> 左对齐伴看卡，无「一起看视频时醒的」
+        TimelineItem(
+          id: 'wt_cinema_spoken',
+          seq: 3,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'wake_trigger',
+          content: '一起看《测试悬疑剧》（进度 12:03），刚收拢了一段新剧情与台词',
+          wakePhrase: '一起看视频时醒的',
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act_1',
+            title: '测试悬疑剧',
+            progress: '12:03 / 45:00',
+            bridgeConnected: true,
+            gridMediaHash: 'hash_grid_1',
+            gridMediaUrl: '/api/v1/media/hash_grid_1',
+            relaySegmentsCount: 2,
+            weavedTimeline: const ['📍 12:03 / 45:00', '主角发现了藏在书架后的钥匙。'],
+            capturedAt: now - 10000,
+          ),
+          createdAt: now - 10000,
+        ),
+        TimelineItem(
+          id: 'asst_cinema_spoken',
+          seq: 4,
+          sessionId: 'sess_1',
+          role: 'assistant',
+          kind: 'wake',
+          content: '他居然这么快就找到钥匙了。',
+          ownTime: true,
+          createdAt: now - 9000,
+        ),
+        // 4. 新版伴看唤醒（沉默轮 [SILENT]）-> 照样显示伴看卡 + 下方沉默行
+        TimelineItem(
+          id: 'wt_cinema_silent',
+          seq: 5,
+          sessionId: 'sess_1',
+          role: 'user',
+          kind: 'wake_trigger',
+          content: '一起看《测试悬疑剧》（进度 18:20），刚收拢了一段新剧情与台词',
+          wakePhrase: '一起看视频时醒的',
+          cinemaSnapshot: CinemaTurnSnapshot(
+            sessionId: 'act_1',
+            title: '测试悬疑剧',
+            progress: '18:20 / 45:00',
+            bridgeConnected: true,
+            relaySegmentsCount: 1,
+            weavedTimeline: const ['📍 18:20 / 45:00', '一段安静的过场戏。'],
+            capturedAt: now - 5000,
+          ),
+          createdAt: now - 5000,
+        ),
+        TimelineItem(
+          id: 'asst_cinema_silent',
+          seq: 6,
+          sessionId: 'sess_1',
+          role: 'assistant',
+          kind: 'wake',
+          content: '[SILENT]',
+          silent: true,
+          ownTime: true,
+          createdAt: now - 4000,
+        ),
+      ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 旧版无快照伴看唤醒被隐藏，且页面不出现「一起看视频时醒的」
+    expect(find.byKey(const Key('wake_trigger_row_wt_cinema_legacy')), findsNothing);
+    expect(find.text('一起看视频时醒的'), findsNothing);
+
+    // 普通唤醒保留文字提示，绝不被伴看卡劫持
+    expect(find.byKey(const Key('wake_trigger_row_wt_normal')), findsOneWidget);
+    expect(find.byKey(const Key('cinema_snapshot_card_wt_normal')), findsNothing);
+    expect(find.text('闹钟响了'), findsOneWidget);
+
+    // 开口伴看唤醒：显示伴看卡（左对齐）+ 下方助手消息
+    expect(find.byKey(const Key('cinema_snapshot_card_wt_cinema_spoken')), findsOneWidget);
+    expect(find.text('12:03 · 测试悬疑剧'), findsOneWidget);
+    expect(find.text('四宫格 · 2 段新剧情'), findsOneWidget);
+    expect(find.text('他居然这么快就找到钥匙了。'), findsOneWidget);
+
+    // 沉默伴看唤醒：显示伴看卡 + 下方沉默行
+    expect(find.byKey(const Key('cinema_snapshot_card_wt_cinema_silent')), findsOneWidget);
+    expect(find.text('18:20 · 测试悬疑剧'), findsOneWidget);
+    expect(find.text('1 段新剧情'), findsOneWidget);
+    expect(find.byKey(const Key('silence_item_asst_cinema_silent')), findsOneWidget);
+
+    // 校验唤醒伴看卡左对齐（位于阅读列左侧而非右侧）
+    final cardRect = tester.getRect(find.byKey(const Key('cinema_snapshot_card_wt_cinema_spoken')));
+    final rowRect = tester.getRect(find.byKey(const Key('wake_trigger_row_wt_cinema_spoken')));
+    expect((cardRect.left - rowRect.left).abs(), lessThan(12.0));
+  });
 }
 
 class _FakeTranslationBridge implements TranslationBridge {

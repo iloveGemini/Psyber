@@ -179,7 +179,7 @@ export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup: [
     "# 各归档区写法与篇幅约束",
     "- **情景切片（`episodes/YYYY/MM/DD/ep-<slug>.md`）**：严格**一事一卡（建议 150–350 字，软上限 400 字，宁短勿水）**——一两句话能说清的小事就写一两句；同一天聊了多个不相关主题时拆成多张短卡（有 `write_episodes` 工具时可一次批量交卷），不要把多件事揉成大拼盘。写自然第一人称段落，**不用加粗小标题或项目符号清单**，项目代码细节留在 git/`desk/`；当时有真实情绪触动的可顺手填在 frontmatter 的 `felt` 字段里。已有专卡的用一句钩子 + `[[短标题]]` 指过去。", 
-    "- **长期线索（`threads/<space-slug>/<topic-slug>.md`）**：同样坚持**一事/一篇一卡（上限 1,000 字，不设下限；双方共创并值得完整留存的原创作品 `kind: work` 可保留完整正文）**；账本或持续演进类单卡把**最新余额/当前状态放在文件最顶部**，早期已结清流水可定期折叠为简短阶段小结。新建目录前先对照 `threads/REGISTRY.yaml`，语义相近直接复用；新活动类别至少在不同日期/会话出现 2 次才注册（**特例豁免**：`threads/lists/` 可直接收纳零碎但长期有用的个人偏好、心愿与随手记）。",
+    "- **长期线索（`threads/<space-slug>/<topic-slug>.md`）**：凡是**每次只攒下或推进一点，但跨天拎出来是一条独立连续脉络的事**（不限领域、职业或生活习惯，只要顺着时间串起来看才有完整来龙去脉），都归入 `threads/`。坚持**一事/一主题一卡（上限 1,000 字，不设下限；双方共创并值得完整留存的原创作品 `kind: work` 可保留完整正文）**，同一类别下可按需维护**总览/进度卡 + 独立专卡**；持续演进或追踪类单卡把**当前最新状态放在文件最顶部**，早期已结清过程可定期折叠为简短阶段小结。新建目录前先对照 `threads/REGISTRY.yaml`，语义相近直接复用；**明显会跨天延续、或确认此前已有同类连续记录时，即可在 `threads/REGISTRY.yaml` 注册新 `space` 并建卡**（不局限于已有分类，别因为注册表里暂时只有某几类就把其他连续线索全塞进 `episodes/`；`threads/lists/` 可直接收纳零碎但长期有用的个人偏好、心愿与随手记）。",
     "- **实体档案（`entities/<category>/<entity-slug>.md`）**：只保留**稳定画像、当前阶段与关键里程碑索引**（单卡软上限 ~2,000 字）；按日过程留在 `episodes/` 并用 `[[MM-DD ...]]` 挂短链。新建前先对照 `entities/REGISTRY.yaml`，须满足「有实质联系、有具体内容、不同日期/会话出现两次以上（或被亲口嘱咐记住）」才建档。",
     "- **收藏内容（`favorite/`，平铺或最多 2 层子文件夹）**：严格精选值得半年后仍原样重读的高光原话、片段或定格瞬间（日常小梗留 `episodes/` 或 `core/glossary.md`，防无脑囤粮；新建文件夹前先看现存子目录并优先复用），一事一卡，原话逐字保留并注明说话人（附件记 `[照片](media/<hash>)`），附一句为什么想留着。",
     "- **高敏私密区（`sensitive/`，平铺或最多 2 层子文件夹）**：双方共享、需要记住但高度私密的内容（亲密互动与习惯、个人创伤与脆弱经历、身体/心理健康病史、敏感家庭或财务隐痛）统一单独立卡收进 `sensitive/`（可按主题建子文件夹如 `sensitive/health/`、`sensitive/intimacy/`），frontmatter **必填** `when_to_recall`。",
@@ -216,7 +216,7 @@ export const BEDTIME_HOUSEKEEPING_TASK_BLOCKS = {
 
 export const TASK_SPECIFIC_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup:
-    "本步聚焦事实整理与归档，**允许改动范围仅限**：`episodes/YYYY/MM/DD/ep-*.md`、`threads/`（含 `threads/lists/` 与 `REGISTRY.yaml`）、`entities/`（含 `REGISTRY.yaml`）、`favorite/`、`sensitive/`、`core/state.md`、`core/dates.md`、`core/glossary.md`。具体执行：① 按一事一卡记录值得留存的情景切片；② 同步刷新 `core/state.md` 短期状态与活跃长线进度；③ 逐字收藏重要原话/附件到 `favorite/`，高敏私密内容单独立卡到 `sensitive/`；④ 对照注册表归档或注册反复出现的跨天长线与实体。",
+    "本步聚焦事实整理与归档，**允许改动范围仅限**：`episodes/YYYY/MM/DD/ep-*.md`、`threads/`（含 `threads/lists/` 与 `REGISTRY.yaml`）、`entities/`（含 `REGISTRY.yaml`）、`favorite/`、`sensitive/`、`core/state.md`、`core/dates.md`、`core/glossary.md`。具体执行：① 按一事一卡记录值得留存的情景切片；② 同步刷新 `core/state.md` 短期状态与活跃长线进度；③ 逐字收藏重要原话/附件到 `favorite/`，高敏私密内容单独立卡到 `sensitive/`；④ 对照注册表归档或注册跨天连续、独立成线的长期线索（不限领域）与实体。",
   bedtime: BEDTIME_HOUSEKEEPING_TASK_BLOCKS.plain,
 };
 
