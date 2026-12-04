@@ -5050,6 +5050,7 @@ void main() {
       final storage = MemorySessionStorage(
         const ConnectionProfile(
           baseUrl: 'https://remote.example.com',
+          backupUrls: <String>['http://192.168.1.88:3721', 'http://100.88.1.2:3721'],
           token: 'tok-ios-1',
           instanceId: 'inst-test-001',
           deviceId: 'dev-ios-1',
@@ -5070,9 +5071,13 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1) 加载设置后，自动将已配对凭据和开关同步给 iOS 原生（含 AppIntent 与地理围栏）
+      // 1) 加载设置后，自动将已配对凭据、备选地址和开关同步给 iOS 原生（含 AppIntent 与地理围栏）
       expect(bridge.syncedIosConfigs, isNotEmpty);
       expect(bridge.syncedIosConfigs.last['baseUrl'], 'https://remote.example.com');
+      expect(
+        bridge.syncedIosConfigs.last['backupUrls'],
+        <String>['http://192.168.1.88:3721', 'http://100.88.1.2:3721'],
+      );
       expect(bridge.syncedIosConfigs.last['token'], 'tok-ios-1');
       expect(bridge.syncedIosConfigs.last['placeEnabled'], isTrue);
       expect(
@@ -5116,10 +5121,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('ios_geofence_chip_home')), findsNothing);
 
-      // 3) 登出时必须清空 iOS 原生 Keychain 凭据
+      // 3) 登出时必须清空 iOS 原生 Keychain 凭据与备选地址
       await controller.disconnect(notifyServer: false);
       await tester.pumpAndSettle();
       expect(bridge.syncedIosConfigs.last['baseUrl'], isNull);
+      expect(bridge.syncedIosConfigs.last['backupUrls'], isEmpty);
       expect(bridge.syncedIosConfigs.last['token'], isNull);
       expect(bridge.syncedIosConfigs.last['placeEnabled'], isFalse);
     },
@@ -6309,12 +6315,14 @@ class _FakePerceptionBridge implements PerceptionPlatformBridge {
   @override
   Future<void> syncIosNativeConfig({
     required String? baseUrl,
+    List<String> backupUrls = const <String>[],
     required String? token,
     required bool placeEnabled,
     required bool ambientEnabled,
   }) async {
     syncedIosConfigs.add(<String, Object?>{
       'baseUrl': baseUrl,
+      'backupUrls': backupUrls,
       'token': token,
       'placeEnabled': placeEnabled,
       'ambientEnabled': ambientEnabled,

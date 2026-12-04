@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-03（完成 `core/state.md` 拆层保缓存、精确 `<runtime>` 时间与 Psyche 口径时间感、用户贴纸语义旁注、`memory/gist.ts` 单向依赖解耦与审查全项修复）。
+> 最后更新：2026-12-04（修复 iOS ATS 冲突导致快捷指令/原生上报走 Tailscale HTTP 被拒，并为 iOS 原生上报补齐局域网 ↔ Tailscale 多地址自动回退与私网绕代理直连）。
 
-## 1. 当前阶段：`core/state.md` 拆层保缓存、时间感对齐与工作区代码审查全项修复已落地
+## 1. 当前阶段：iOS 快捷指令 ATS 修复与多地址原生回退已落地
 
 ### 已完成
+- **iOS 快捷指令与地理围栏 ATS 修复及双路自动回退（`app/`，2026-12-04）**：
+  - 移除 `app/ios/Runner/Info.plist` 中与 `NSAllowsArbitraryLoads` 互斥的 `NSAllowsLocalNetworking`（iOS 10+ 同写会导致前者被忽略，拦截 Tailscale `100.64.0.0/10` 等非 RFC1918 明文 HTTP）；
+  - `perception_reporter.dart` 同步 `profile.backupUrls` 至 iOS 原生（登出同步清空）；`app/ios/Runner/AppDelegate.swift` 的 `PsyberIosPerceptionManager` 持久化 `backupUrls`、对局域网/回环/Tailscale 启用无代理 `directLocalSession` 避免系统代理 502，并在 `sendNativeReport` 网络不可达/超时/502–504 时串行回退备选地址、命中 2xx 后自动将可达地址提为首选（业务 4xx 立即透出人话错误，不重复上报）；更新 `app/test/psyber_app_test.dart` 回归用例。
 - **`core/state.md` 拆层保缓存、时间感升级与工作区审查全项修复（`docs/` + `server/`，2026-12-03）**：
   - **上下文与时间感**：`memory/frontmatter.ts` 新增 `splitStateMarkdown`（兼容 `近期/短期/临时/待办` 变体标题并联动过滤过期条目的缩进子行），`engine/direct.ts` 将长期主线留顶部 Static Prefix、易变短期状态每轮实时注入尾部 `<short_term_state>`，盘中清空长期主线时经 `<prefix_delta>` 显式告知防旧长线残留；`<runtime time>` 改为 `localDateTime`（`YYYY-MM-DD HH:mm`）；`core/clock.ts` 新增 `timeSlotOfDay`/`vagueMomentWhen`（修复跨午夜 1h 内 `recentAsJustNow` 错标「昨天深夜」）/`gapHint`（23.5h 顺滑过渡到天）并删除零调用死代码 `vagueTimeOfDay`；`llm/prompt_debug.ts` 日志时间改为本地带偏移格式。
   - **架构解耦与贴纸语义兼得**：`memory/gist.ts` 移除对 `expression/express.ts` 的反向依赖，改由 `formatAssistantEvent` 回调由 `direct.ts` 注入以严守 `memory -> store -> core` 单向依赖，并同步给 `buildContinuityBlock` 与 `buildHistoricalGistContinuity` 的周/天梗概补相对时间标签；`direct.ts` 用户贴纸统一为 `[sticker:id]`，对未落入当前 `<stickers>` 稳定快照的贴纸自动旁注 `（贴纸：<label>）` 兼顾语义理解与直接复用；同步 `docs/MEMORY.md`、Spec 01/03 并补全回归用例。
@@ -113,4 +116,4 @@
 
 ## 2. 验证结果
 - **`server/`（2026-12-03）**：`bun run typecheck` 零错误；全量 `bun test` **229/229 pass**（`3681` 断言，覆盖 `direct_engine.test.ts`、`index_fts_and_lifecycle.test.ts`、`prompt_debug.test.ts` 新增回归用例）；`server/src/memory/` 单向依赖检查通过。
-- **`app/`（2026-12-03）**：`flutter analyze` 零问题；全量 `flutter test` **53/53 pass**（覆盖 3 项设置页视口/滚动修复及本机授权目录与 HTTP MCP `Authorization` 新增回归用例）。
+- **`app/`（2026-12-04）**：`plutil -lint app/ios/Runner/Info.plist` 通过；`swiftc -typecheck`（iPhoneOS SDK，arm64-apple-ios16.0）零错误；`flutter analyze` 零问题；全量 `flutter test` **53/53 pass**（覆盖 iOS 原生 `backupUrls` 透传与登出清空回归）。

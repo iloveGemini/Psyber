@@ -163,6 +163,7 @@ abstract class PerceptionPlatformBridge {
   Future<String?> getTimeZone();
   Future<void> syncIosNativeConfig({
     required String? baseUrl,
+    List<String> backupUrls = const <String>[],
     required String? token,
     required bool placeEnabled,
     required bool ambientEnabled,
@@ -229,6 +230,7 @@ class MethodChannelPerceptionBridge implements PerceptionPlatformBridge {
   @override
   Future<void> syncIosNativeConfig({
     required String? baseUrl,
+    List<String> backupUrls = const <String>[],
     required String? token,
     required bool placeEnabled,
     required bool ambientEnabled,
@@ -237,6 +239,7 @@ class MethodChannelPerceptionBridge implements PerceptionPlatformBridge {
     try {
       await _channel.invokeMethod<dynamic>('syncConnectionConfig', <String, dynamic>{
         'baseUrl': baseUrl,
+        'backupUrls': backupUrls,
         'token': token,
         'placeEnabled': placeEnabled,
         'ambientEnabled': ambientEnabled,
@@ -461,6 +464,7 @@ class ClientPerceptionReporter {
       unawaited(
         _bridge.syncIosNativeConfig(
           baseUrl: profile?.baseUrl,
+          backupUrls: profile?.backupUrls ?? const <String>[],
           token: profile?.token,
           placeEnabled: profile != null && settings.enabled && settings.placeEnabled,
           ambientEnabled: profile != null && settings.enabled && settings.ambientEnabled,
@@ -535,6 +539,7 @@ class ClientPerceptionReporter {
       unawaited(
         _bridge.syncIosNativeConfig(
           baseUrl: null,
+          backupUrls: const <String>[],
           token: null,
           placeEnabled: false,
           ambientEnabled: false,
