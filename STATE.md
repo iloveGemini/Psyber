@@ -1,14 +1,19 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-04（伴看采集自愈、窗口态高亮、三态内容模式与全栈回归验证）。
+> 最后更新：2026-12-04（修复消息链路 4 项问题 + 伴看采集自愈、窗口态高亮、三态内容模式与相关回归验证）。
 
-## 1. 当前阶段：伴看采集自愈与窗口/模式增强已落地
+## 1. 当前阶段：消息链路 4 项修复与伴看增强全栈验证已落地
 
 ### 已完成
 - **伴看采集自愈、窗口态高亮与三态内容模式（`docs/` + `server/` + `app/`，2026-12-04）**：
   - **重启/运行期自动拉起与元数据清理**：`extensions/cinema.ts` 新增共享恢复流程 `recoverAndSyncBridge`（`recoverOnBoot` 启动/退出 MCP 后自动重拉并同步 `/resume`，`maybeAutoRecoverBridge` 遇采集掉线带 30s 冷却懒自愈），`syncBridgeHealthIntoSession` 在采集可达时清空上一窗口残留的 `episodeTitle`/`progress`/`positionSec`；`index.ts` 启动与退出出差模式时异步触发恢复；
-  - **窗口态列表与三态模式菜单**：`cinema.ts` 新增 `listBridgeWindowsWithState` 聚合 `/windows` 与 `/api/state`，`api/app.ts` `GET /api/v1/activities/cinema/windows` 透出 `activeWindowId` 与 `selectionMode`，切窗即时同步会话元数据；Flutter `models.dart`（新增 `CinemaWindowList` 保留空列表下的 `isAutoMode` 判定及 `contentModeOverride`）、`api_client.dart`、`app_controller.dart` 与 `app_drawers.dart` 落地 3 秒静默自动刷新 + 手动刷新 `_CinemaWindowPickerDialog` 及「自动·影视/综艺 / 影视模式 / 综艺模式」三态菜单；同步 `docs/API.md`、`docs/spec/04-api-and-flutter.md`，补充 `tests/cinema_activity.test.ts` 切窗清元数据校验与 `app/test/psyber_app_test.dart` 回归用例。
+  - **窗口态列表与三态模式菜单**：`cinema.ts` 新增 `listBridgeWindowsWithState` 聚合 `/windows` 与 `/api/state`，`api/app.ts` `GET /api/v1/activities/cinema/windows` 透出 `activeWindowId` 与 `selectionMode`，切窗即时同步会话元数据；Flutter `models.dart`（新增 `CinemaWindowList` 保留空列表下的 `isAutoMode` 判定及 `contentModeOverride`）、`api_client.dart`、`app_controller.dart`（含 `refreshSnapshot` 恢复 `activeTurn` 时清空旧 `turnFailureNotifier`）与 `app_drawers.dart` 落地 3 秒静默自动刷新 + 手动刷新 `_CinemaWindowPickerDialog` 及「自动·影视/综艺 / 影视模式 / 综艺模式」三态菜单；同步 `docs/API.md`、`docs/spec/04-api-and-flutter.md`，补充 `tests/cinema_activity.test.ts` 切窗清元数据校验与 `app/test/psyber_app_test.dart` 2 组回归用例（`flutter analyze` 0 问题，`57/57` 全过；后端 `239/239` 全过）。
+- **消息链路 4 项修复与全量深度审查收口（`docs/` + `server/` + `app/`，2026-12-04）**：
+  - **未编辑消息重试/重摇复用召回**：`memory/recall.ts` 新增 `cloneTurnRecallTraces`，`engine/direct.ts` 按 `userEventId` 缓存同段召回结果（`turnRecallCache`，换段清空），API 报错重试与 `reroll` 直接复用并克隆 `recall_traces` 到新 `turnId`（零重复调用 Embedding/Reranker/Decision），显式 `activityHint` 持久化至 `metadata.activityHint` 确保 `reroll` 命中缓存且清理同消息旧重试条目；
+  - **唤醒/忙碌排队消息保序与游标对齐**：`store/events.ts` 新增 `moveEventToTail` 与 `listSessionMessages(..., excludeEventIds)`；`direct.ts` 追踪 `queuedUserEventIds`，拿锁时校验用户消息仍为 `active`（排队期间被删直接短路）再顺延至尾部并推 `message.updated(action: "reorder")`；`tidy.ts`/`direct.ts`/`index.ts` 统一将整理游标与 `onBedtimeCompleted` 改为 `resolveEventCursorSeq` 按 `seq` 比较，并在换段/后台整理时排除仍在排队的用户消息，杜绝旧 ULID 漏整理；Flutter `app_controller.dart` 检测 `seq` 变化即时重排；
+  - **多步唤醒轮中途打开实时同步**：`direct.ts` 在 `wake` 进入实质工具步时立即 `flushWakeStart()` 并维护脱敏 `getActiveTurnSnapshot()`；`api/app.ts` 在 `GET /api/v1/chat/history` 零 `await` 间隙同步返回 `activeTurn` + `latestStreamSeq`；`index.ts` 通过 `onAssistantPersisted` 对非静默唤醒即时推 `message.created`；Flutter `models.dart`/`app_controller.dart` 还原 `activeTurn`、推进 `_lastStreamSeq` 防重帧、同轮 `turn.start` 保留已还原态，并在断线重连后若新版服务端返回 `latestStreamSeq` 且无在途轮时及时清理卡死的 `wake` 忙碌态；
+  - **单轮多步/首步断流与重试互斥**：`llm/client.ts` 仅在调用方 `AbortSignal` 真实中止时才吞 `reason="aborted"`；`direct.ts` 对首步或工具步后静默/仅思考无 `stopReason` 断流及工具步后 `length` 无正文截断统一判可重试 `PROVIDER_ERROR` 且报错轮绝不提前写 `door.updated`/`mood.updated`；`api/app.ts` 延后至检查点入库与 `activeAborts` 释放后再推 `turn.error`，将 `activeAborts`/`getActiveTurn()`/`isUserEventQueued()` 提至 `POST /turns/:turnId/retry` 公共前置守卫防并发双发与唤醒撞车，`executeTurn` 拿锁后二次校验检查点有效性，且 `reroll` 重试严格校验原回复仍 `active` 且后无新对话；同步 `docs/API.md`、Spec 01/04；后端 `bun run typecheck` 通过、`bun test` **240/240**（3,836 断言，含 `tests/message_flow_fixes.test.ts` 6/6 / 96 断言），前端 `flutter analyze`（改动文件）0 问题、`flutter test` **57/57** 全绿。
 - **iOS 快捷指令与地理围栏 ATS 修复及双路自动回退（`app/`，2026-12-04）**：
   - 移除 `app/ios/Runner/Info.plist` 中与 `NSAllowsArbitraryLoads` 互斥的 `NSAllowsLocalNetworking`（iOS 10+ 同写会导致前者被忽略，拦截 Tailscale `100.64.0.0/10` 等非 RFC1918 明文 HTTP）；
   - `perception_reporter.dart` 同步 `profile.backupUrls` 至 iOS 原生（登出同步清空）；`app/ios/Runner/AppDelegate.swift` 的 `PsyberIosPerceptionManager` 持久化 `backupUrls`、对局域网/回环/Tailscale 启用无代理 `directLocalSession` 避免系统代理 502，并在 `sendNativeReport` 网络不可达/超时/502–504 时串行回退备选地址、命中 2xx 后自动将可达地址提为首选（业务 4xx 立即透出人话错误，不重复上报）；更新 `app/test/psyber_app_test.dart` 回归用例。

@@ -13,58 +13,13 @@ import '../notifications/local_notifier.dart';
 import '../perception/perception_reporter.dart';
 import '../storage/session_storage.dart';
 
+export '../models/models.dart' show ActiveTurnState;
+
 enum ConnectionPhase {
   unpaired,
   connecting,
   connected,
   reconnecting,
-}
-
-@immutable
-class ActiveTurnState {
-  const ActiveTurnState({
-    required this.turnId,
-    required this.mode,
-    this.thinking = '',
-    this.text = '',
-    this.blocks = const <MessageBlock>[],
-    this.latestExpression,
-    this.expressions = const <ExpressionPayload>[],
-    this.tools = const <ToolProgressItem>[],
-    this.journalSteps = const <TurnJournalStep>[],
-  });
-
-  final String turnId;
-  final String mode;
-  final String thinking;
-  final String text;
-  final List<MessageBlock> blocks;
-  final ExpressionPayload? latestExpression;
-  final List<ExpressionPayload> expressions;
-  final List<ToolProgressItem> tools;
-  final List<TurnJournalStep> journalSteps;
-
-  ActiveTurnState copyWith({
-    String? thinking,
-    String? text,
-    List<MessageBlock>? blocks,
-    ExpressionPayload? latestExpression,
-    List<ExpressionPayload>? expressions,
-    List<ToolProgressItem>? tools,
-    List<TurnJournalStep>? journalSteps,
-  }) {
-    return ActiveTurnState(
-      turnId: turnId,
-      mode: mode,
-      thinking: thinking ?? this.thinking,
-      text: text ?? this.text,
-      blocks: blocks ?? this.blocks,
-      latestExpression: latestExpression ?? this.latestExpression,
-      expressions: expressions ?? this.expressions,
-      tools: tools ?? this.tools,
-      journalSteps: journalSteps ?? this.journalSteps,
-    );
-  }
 }
 
 /// 客户端状态协调器：
@@ -989,10 +944,19 @@ class AppController {
         }
       }
     }
+    void advanceLastStreamSeq(int? seq) {
+      if (seq == null) return;
+      final current = _lastStreamSeq != null ? int.tryParse(_lastStreamSeq!) : null;
+      if (current == null || seq > current) {
+        _lastStreamSeq = '$seq';
+      }
+    }
+
     if (_lastStreamSeq == null && page.latestStreamSeq != null) {
       _lastStreamSeq = '${page.latestStreamSeq}';
     }
-    final serverActiveTurnId = page.activeTurnId;
+    final serverActiveTurn = page.activeTurn;
+    final serverActiveTurnId = serverActiveTurn?.turnId ?? page.activeTurnId;
     final hasServerActiveTurn =
         serverActiveTurnId != null && serverActiveTurnId.isNotEmpty;
     final serverTurnCompletedInHistory = hasServerActiveTurn &&
@@ -1006,20 +970,43 @@ class AppController {
       );
       final stillRunningOnServer =
           hasServerActiveTurn && serverActiveTurnId == active.turnId;
+      // 仅在仍保持实时 SSE 连接或旧版服务端未返回 latestStreamSeq 时保留无 activeTurnId 的流式 wake 气泡；
+      // 若在断线重连/冷启动（_sseSub == null）时新版服务端已明确返回 latestStreamSeq 且无在途轮，说明该 wake 已异常终止或结束，应及时清理忙碌态。
       final keepRunningWake =
-          active.mode == 'wake' && !completedInHistory && !hasServerActiveTurn;
+          active.mode == 'wake' &&
+          !completedInHistory &&
+          !hasServerActiveTurn &&
+          (_sseSub != null || page.latestStreamSeq == null);
       if (completedInHistory || (!stillRunningOnServer && !keepRunningWake)) {
-        activeTurnNotifier.value =
-            (hasServerActiveTurn && !serverTurnCompletedInHistory)
-                ? ActiveTurnState(turnId: serverActiveTurnId, mode: 'chat')
-                : null;
+        if (hasServerActiveTurn && !serverTurnCompletedInHistory) {
+          turnFailureNotifier.value = null;
+          activeTurnNotifier.value = serverActiveTurn ??
+              ActiveTurnState(turnId: serverActiveTurnId, mode: 'chat');
+          if (serverActiveTurn != null) {
+            advanceLastStreamSeq(page.latestStreamSeq);
+          }
+        } else {
+          activeTurnNotifier.value = null;
+        }
+      } else if (stillRunningOnServer &&
+          serverActiveTurn != null &&
+          (_sseSub == null || (!active.hasLiveContent && serverActiveTurn.hasLiveContent))) {
+        // 断线重连或占位态恢复：用服务端在途快照直接补齐截至 latestStreamSeq 的思考、工具与正文，并推进游标防重复帧
+        turnFailureNotifier.value = null;
+        activeTurnNotifier.value = serverActiveTurn;
+        advanceLastStreamSeq(page.latestStreamSeq);
       }
     } else if (hasServerActiveTurn && !serverTurnCompletedInHistory) {
-      // 重开客户端或切回前台时，服务端若仍有在途回复轮次，立即恢复忙碌态与停止按钮
-      activeTurnNotifier.value = ActiveTurnState(
-        turnId: serverActiveTurnId,
-        mode: 'chat',
-      );
+      // 重开客户端或中途打开时，若服务端有在途轮次（含多步唤醒轮），立即还原完整实时快照并衔接 SSE 序号
+      turnFailureNotifier.value = null;
+      activeTurnNotifier.value = serverActiveTurn ??
+          ActiveTurnState(
+            turnId: serverActiveTurnId,
+            mode: 'chat',
+          );
+      if (serverActiveTurn != null) {
+        advanceLastStreamSeq(page.latestStreamSeq);
+      }
     }
   }
 
@@ -1867,10 +1854,21 @@ class AppController {
       case 'turn.start':
         final turnId = frame.data['turnId'] as String? ?? '';
         final mode = frame.data['mode'] as String? ?? 'chat';
+        if (turnId.isNotEmpty &&
+            timelineNotifier.value.any(
+              (e) => e.isAssistant && e.turnId == turnId,
+            )) {
+          return;
+        }
         turnErrorNotifier.value = null;
         turnFailureNotifier.value = null;
         turnSilenceNotifier.value = null;
-        activeTurnNotifier.value = ActiveTurnState(turnId: turnId, mode: mode);
+        final existingActive = activeTurnNotifier.value;
+        if (existingActive != null && existingActive.turnId == turnId) {
+          activeTurnNotifier.value = existingActive.copyWith(mode: mode);
+        } else {
+          activeTurnNotifier.value = ActiveTurnState(turnId: turnId, mode: mode);
+        }
         return;
       case 'turn.thinking':
         final delta = frame.data['delta'] as String? ?? '';
@@ -2019,12 +2017,18 @@ class AppController {
         activeTurnNotifier.value = null;
         return;
       case 'turn.silence':
-        turnSilenceNotifier.value = TurnSilenceNotice(
-          turnId: frame.data['turnId'] as String? ?? 'silence',
-          ownTime: frame.data['ownTime'] == true,
-          createdAt: DateTime.now().millisecondsSinceEpoch,
-        );
+        final silenceTurnId = frame.data['turnId'] as String? ?? 'silence';
         activeTurnNotifier.value = null;
+        final alreadyPersistedSilent = timelineNotifier.value.any(
+          (e) => e.isSilentWake && e.turnId == silenceTurnId,
+        );
+        if (!alreadyPersistedSilent) {
+          turnSilenceNotifier.value = TurnSilenceNotice(
+            turnId: silenceTurnId,
+            ownTime: frame.data['ownTime'] == true,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+          );
+        }
         return;
       case 'turn.model_switched':
         final nextModel = frame.data['model'] as String?;
@@ -2177,7 +2181,11 @@ class AppController {
     final list = List<TimelineItem>.from(timelineNotifier.value);
     final idx = list.indexWhere((e) => e.id == item.id);
     if (idx >= 0) {
+      final seqChanged = list[idx].seq != item.seq;
       list[idx] = item;
+      if (seqChanged) {
+        list.sort((a, b) => a.seq.compareTo(b.seq));
+      }
     } else {
       list.add(item);
       list.sort((a, b) => a.seq.compareTo(b.seq));

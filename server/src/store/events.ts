@@ -119,6 +119,18 @@ function mapRow(row: EventRow): StoredEvent {
 /**
  * 只追加原始事件账本：事务内保证 clientMessageId 幂等与 seq 单调递增，并提供游标与贴纸查询。
  */
+export function resolveEventCursorSeq(
+  db: Database,
+  cursorId?: string | null,
+): number | null {
+  const trimmed = cursorId?.trim() ?? "";
+  if (!trimmed) return 0;
+  const row = db
+    .query("SELECT seq FROM events WHERE id = ?")
+    .get(trimmed) as { seq: number } | null;
+  return row ? row.seq : null;
+}
+
 export class EventStore {
   constructor(
     private readonly db: Database,
@@ -184,6 +196,11 @@ export class EventStore {
   getById(id: string): StoredEvent | null {
     const row = this.db.query("SELECT * FROM events WHERE id = ?").get(id) as EventRow | null;
     return row ? mapRow(row) : null;
+  }
+
+  /** 将游标 eventId 反查为对应 seq（空游标返回 0；库中查无此 ID 返回 null 供调用方回退 id 比较） */
+  resolveEventSeq(cursorId?: string | null): number | null {
+    return resolveEventCursorSeq(this.db, cursorId);
   }
 
   /** 查找指定 turnId 对应的活跃用户消息（供原地无痕重试使用） */
@@ -539,7 +556,7 @@ export class EventStore {
   /** 完整查询指定会话内的对话消息（按 seq ASC，不再用全局 limit 截断击穿缓存） */
   listSessionMessages(
     sessionId: string,
-    opts: { excludeEventId?: string; beforeSeq?: number } = {},
+    opts: { excludeEventId?: string; excludeEventIds?: ReadonlySet<string>; beforeSeq?: number } = {},
   ): StoredEvent[] {
     const rows = (
       opts.beforeSeq !== undefined
@@ -564,7 +581,11 @@ export class EventStore {
             .all(sessionId)
     ) as EventRow[];
     const mapped = rows.map(mapRow);
-    return opts.excludeEventId ? mapped.filter((e) => e.id !== opts.excludeEventId) : mapped;
+    const excludeIds = opts.excludeEventIds;
+    if (!opts.excludeEventId && (!excludeIds || excludeIds.size === 0)) {
+      return mapped;
+    }
+    return mapped.filter((e) => e.id !== opts.excludeEventId && !excludeIds?.has(e.id));
   }
 
   /** 查询指定会话最近 N 条活跃或已撤回对话消息（按 seq ASC 返回） */
@@ -663,6 +684,54 @@ export class EventStore {
   /** 将排队等待换段期间已落盘的用户事件重绑至换段后的新 sessionId，避免跨段错位 */
   rebindEventSessionId(eventId: string, newSessionId: string): void {
     this.db.query("UPDATE events SET session_id = ? WHERE id = ?").run(newSessionId, eventId);
+  }
+
+  /**
+   * 将唤醒轮/忙碌轮排队期间提前落盘的用户事件顺延到最新 seq 尾部：
+   * 保证时间线与后续模型回放严格呈现「在途轮回复 → 排队用户消息 → 本轮真实回复」，并同步迁移 event_fts rowid。
+   */
+  moveEventToTail(eventId: string): { moved: boolean; event: StoredEvent | null } {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT * FROM events WHERE id = ? AND status = 'active'")
+        .get(eventId) as EventRow | null;
+      if (!row) {
+        return { moved: false, event: null as StoredEvent | null };
+      }
+      const latest = this.db
+        .query("SELECT COALESCE(MAX(seq), 0) AS max_seq, COALESCE(MAX(created_at), 0) AS max_ts FROM events")
+        .get() as { max_seq: number; max_ts: number };
+      if (row.seq >= latest.max_seq) {
+        return { moved: false, event: mapRow(row) };
+      }
+      const nextSeq = latest.max_seq + 1;
+      const nextCreatedAt = Math.max(row.created_at, latest.max_ts);
+      this.db
+        .query("UPDATE events SET seq = ?, created_at = ? WHERE id = ?")
+        .run(nextSeq, nextCreatedAt, eventId);
+      if (this.isSearchableChatEvent(row.role, row.kind)) {
+        this.deleteEventFts(row.seq);
+        this.upsertEventFts(nextSeq, row.content);
+      }
+      const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow;
+      return { moved: true, event: mapRow(updated) };
+    });
+    return tx();
+  }
+
+  /** 判断指定 seq 之后是否存在活跃/已撤回的对话轮事件（忽略偶发系统提示，用于安全判定断点续跑资格） */
+  hasActiveConversationEventAfter(seq: number): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 AS hit FROM events
+         WHERE seq > ?
+           AND status IN ('active', 'retracted')
+           AND role IN ('user', 'assistant')
+           AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger')
+         LIMIT 1`,
+      )
+      .get(seq) as { hit: number } | null;
+    return row !== null;
   }
 
   /** 更新用户事件的附件摘要状态与正文（pending / done / failed） */
@@ -937,17 +1006,32 @@ export class EventStore {
 
   getOldestPendingWrapupMs(): number | null {
     const cursor = this.getCursor("daily_wrapup") ?? "";
-    const row = this.db
-      .query(
-        `SELECT created_at FROM events
-         WHERE status IN ('active', 'retracted')
-           AND role IN ('user', 'assistant', 'tool')
-           AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-           AND id > ?
-         ORDER BY seq ASC
-         LIMIT 1`,
-      )
-      .get(cursor) as { created_at: number } | null;
+    const cursorSeq = this.resolveEventSeq(cursor);
+    const row = (
+      cursorSeq !== null
+        ? this.db
+            .query(
+              `SELECT created_at FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND seq > ?
+               ORDER BY seq ASC
+               LIMIT 1`,
+            )
+            .get(cursorSeq)
+        : this.db
+            .query(
+              `SELECT created_at FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND id > ?
+               ORDER BY seq ASC
+               LIMIT 1`,
+            )
+            .get(cursor)
+    ) as { created_at: number } | null;
     return row ? row.created_at : null;
   }
 
@@ -1514,6 +1598,41 @@ export class EventStore {
     if (this.isSearchableChatEvent(row.role, row.kind)) {
       this.upsertEventFts(row.seq, row.content);
     }
+  }
+
+  /** 在 Reroll 失败后原地重试时，将已临时恢复的旧版本助手回复及其同轮工具记录重新降回 candidate */
+  demoteAssistantToCandidate(previousId: string, opts?: { activeSessionId?: string }): boolean {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT seq, session_id, turn_id, role, kind FROM events WHERE id = ? AND status = 'active'")
+        .get(previousId) as {
+        seq: number;
+        session_id: string;
+        turn_id: string | null;
+        role: EventRole;
+        kind: EventKind;
+      } | null;
+      if (!row) return false;
+      if (opts?.activeSessionId && row.session_id !== opts.activeSessionId) return false;
+      this.db
+        .query("UPDATE events SET status = 'candidate' WHERE id = ? AND status = 'active'")
+        .run(previousId);
+      if (row.turn_id) {
+        this.db
+          .query(
+            `UPDATE events SET status = 'candidate'
+             WHERE session_id = ? AND turn_id = ?
+               AND kind IN ('tool_step', 'tool_result')
+               AND status = 'active'`,
+          )
+          .run(row.session_id, row.turn_id);
+      }
+      if (this.isSearchableChatEvent(row.role, row.kind)) {
+        this.deleteEventFts(row.seq);
+      }
+      return true;
+    });
+    return tx();
   }
 
   /**
