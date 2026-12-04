@@ -36,7 +36,7 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连可直接拉取补齐） |
+| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`、`activeTurnId`、可选在途实时快照 `activeTurn` 与 `latestStreamSeq`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连或中途打开客户端可直接无损衔接） |
 | `POST /api/v1/chat/messages` | **Ring 1** | 发送用户消息（携带 `clientMessageId` 幂等键防重发，可附 `attachments`、`stickerId`、`videoClip`、`voiceClip: { mediaHash, durationSec, mimeType? }`、Ring 1.5 可选 `urgent: true` 仅于 `closed` 态一次性紧急直达或穿透 Psyber 勿扰 `except: { urgent: true }`）；门为 `closed` 且非紧急时自动作为「门缝纸条」落盘不唤醒回复；命中 Psyber 自主勿扰（`schedule.dnd`）且未放行时仍按普通 `chat` 消息落盘并返回 `deferredByDnd: true`、`turnId: null`，待出勿扰时段后自动唤醒合并回复（不扣唤醒额度）；上下文达阈值时先同步整理旧会话再切新会话 |
 | `DELETE /api/v1/chat/messages/:id` | **Ring 1** | 静默软删当前活跃会话内的消息并**级联软删同会话后续消息与关联工具行**（返回 `deletedIds`；已换段的旧会话返回 `409 SESSION_LOCKED`；绝不告知Psyber，不污染后续记忆整理） |
 | `POST /api/v1/turns/:turnId/abort` | **Ring 1** | 主动中止正在生成的对话轮或工具循环（保留已落盘的部分内容） |
@@ -66,7 +66,7 @@
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 

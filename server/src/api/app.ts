@@ -292,9 +292,20 @@ export function createApp(deps: AppDeps): Hono {
       { once: true },
     );
   }
+  interface RerollRetryContext {
+    groupId: string;
+    version: number;
+    historyBeforeSeq: number;
+    restoreCandidateIdOnFailure: string;
+  }
   const retryOrigins = new Map<
     string,
-    { userEventId: string; activityHint?: string; checkpoint?: TurnCheckpoint }
+    {
+      userEventId: string;
+      activityHint?: string;
+      checkpoint?: TurnCheckpoint;
+      rerollContext?: RerollRetryContext;
+    }
   >();
   // Spec 01 §4.3：scope: "session" 仅对当前 sessionId 有效，换段后自动清空失效
   let approvedSessionId = "";
@@ -341,6 +352,14 @@ export function createApp(deps: AppDeps): Hono {
     const onShutdown = () => ac.abort();
     deps.shutdownSignal?.addEventListener("abort", onShutdown, { once: true });
     let persistedInTurn = false;
+    let deferredTurnError: {
+      turnId: string;
+      code: string;
+      message: string;
+      retryable: boolean;
+    } | null = null;
+    let resultCheckpoint: TurnCheckpoint | undefined;
+    let resultHadError = false;
     const turnHadSecretInput =
       opts.liveUserText !== undefined && opts.liveUserText !== opts.userEvent.content;
     void deps.engine
@@ -362,6 +381,11 @@ export function createApp(deps: AppDeps): Hono {
         signal: ac.signal,
         callbacks: {
           onTurnStart: (info) => deps.sse?.emit("turn.start", info),
+          onUserMessageReordered: (ev) =>
+            deps.sse?.emit("message.updated", {
+              action: "reorder",
+              message: toTimelineItem(ev, deps.events),
+            }),
           onThinkingDelta: (delta, step) =>
             deps.sse?.emit("turn.thinking", {
               turnId: activeTurnId,
@@ -502,34 +526,42 @@ export function createApp(deps: AppDeps): Hono {
             if (turnHadSecretInput) {
               deps.sse?.purgeTurnStreamFrames(activeTurnId);
             }
-            deps.sse?.emit("turn.error", err);
+            // 先暂存错误，待 checkpoint 落入 retryOrigins 且 activeAborts 释放后再广播 turn.error，杜绝客户端立即点重试竞态
+            deferredTurnError = err;
           },
         },
       })
       .then((result) => {
-        if (result.error && result.checkpoint) {
-          const origin = retryOrigins.get(activeTurnId);
-          if (origin) {
-            origin.checkpoint = result.checkpoint;
-          }
+        if (result.error) {
+          resultHadError = true;
+          resultCheckpoint = result.checkpoint;
         }
       })
       .catch((err) => {
         if (deps.shutdownSignal?.aborted) return;
         console.error("[psyber] Chat turn failed unexpectedly:", err);
-        deps.sse?.emit("turn.error", {
+        deferredTurnError = {
           turnId: activeTurnId,
           code: "PROVIDER_ERROR",
           message: err instanceof Error ? err.message || "生成回复时发生意外异常" : "生成回复时发生意外异常",
           retryable: true,
-        });
+        };
       })
       .finally(() => {
         deps.shutdownSignal?.removeEventListener("abort", onShutdown);
+        if (resultHadError && resultCheckpoint) {
+          const origin = retryOrigins.get(activeTurnId);
+          if (origin) {
+            origin.checkpoint = resultCheckpoint;
+          }
+        }
         activeAborts.delete(activeTurnId);
         if (!persistedInTurn && opts.restoreCandidateIdOnFailure && !deps.shutdownSignal?.aborted) {
           deps.events.restoreAssistantCandidate(opts.restoreCandidateIdOnFailure);
           deps.engine?.syncContextUsageFromStore();
+        }
+        if (deferredTurnError && !deps.shutdownSignal?.aborted) {
+          deps.sse?.emit("turn.error", deferredTurnError);
         }
       });
   };
@@ -648,15 +680,19 @@ export function createApp(deps: AppDeps): Hono {
     const beforeId = c.req.query("before") ?? undefined;
     const rawLimit = c.req.query("limit");
     const limit = rawLimit ? Number(rawLimit) : 50;
-    // 在读取历史与在途轮次前先拍下 SSE 序号，确保客户端冷启动建连时能补回快照与建连间隙里的 turn.done / message.created，避免忙碌态卡死
+    // 在读取历史与在途轮次前同步拍下 SSE 序号与在途实时快照（零 await 间隙），确保中途打开/重连客户端无损衔接且不重复帧
     const latestStreamSeq = deps.sse?.latestStreamSeq;
     const page = deps.events.listHistory({
       beforeId,
       limit: Number.isFinite(limit) ? limit : 50,
     });
     const contextUsage = deps.engine?.getContextUsage();
+    const activeTurn = deps.engine?.getActiveTurnSnapshot() ?? null;
     const activeTurnId =
-      activeAborts.keys().next().value ?? deps.engine?.getActiveTurn()?.turnId ?? null;
+      activeTurn?.turnId ??
+      deps.engine?.getActiveTurn()?.turnId ??
+      activeAborts.keys().next().value ??
+      null;
     const rolloverInProgress = deps.engine?.isRolloverInProgress() ?? false;
     const identity = deps.dataDir
       ? await readIdentityProfile(deps.dataDir, deps.clock.now(), deps.getConfig().timezone)
@@ -666,6 +702,7 @@ export function createApp(deps: AppDeps): Hono {
       items: page.items.map((ev) => toTimelineItem(ev, deps.events)),
       activeSessionId: deps.getActiveSessionId(),
       activeTurnId,
+      ...(activeTurn ? { activeTurn } : {}),
       ...(latestStreamSeq !== undefined ? { latestStreamSeq } : {}),
       rolloverInProgress,
       ...(identity ? { identity } : {}),
@@ -768,12 +805,17 @@ export function createApp(deps: AppDeps): Hono {
     const kind = deliverAsDoorNote ? "door_note" : "chat";
     const turnId = deliverAsDoorNote || deferredByDnd ? null : ulid(deps.clock.now());
 
+    const explicitActivityHint =
+      typeof body.activityHint === "string" && body.activityHint.trim()
+        ? body.activityHint.trim()
+        : undefined;
     const metadata: Record<string, unknown> = {};
     if (hasAttachments) metadata.attachments = attachments;
     if (hasSticker) metadata.stickerId = stickerId;
     if (videoClip) metadata.videoClip = videoClip;
     if (voiceClip) metadata.voiceClip = voiceClip;
     if (isUrgentEffective) metadata.urgent = true;
+    if (explicitActivityHint) metadata.activityHint = explicitActivityHint;
 
     const activeActivity = deps.cinema?.getActiveSession() ?? null;
     const { event, deduplicated } = deps.events.append({
@@ -902,6 +944,12 @@ export function createApp(deps: AppDeps): Hono {
         409,
       );
     }
+    if (activeAborts.size > 0 || Boolean(deps.engine?.getActiveTurn())) {
+      return c.json(
+        { error: { code: "TURN_IN_PROGRESS", message: "当前已有正在生成的回复，请稍后再重试" } },
+        409,
+      );
+    }
 
     const mapped = retryOrigins.get(turnId);
     const origUser = mapped
@@ -913,7 +961,44 @@ export function createApp(deps: AppDeps): Hono {
         409,
       );
     }
-    if (
+    if (deps.engine?.isUserEventQueued(origUser.id)) {
+      return c.json(
+        { error: { code: "TURN_IN_PROGRESS", message: "该消息已在生成队列中，请稍候" } },
+        409,
+      );
+    }
+    const rerollCtx = mapped?.rerollContext;
+    if (rerollCtx) {
+      const activeSessionId = deps.getActiveSessionId();
+      if (origUser.sessionId !== activeSessionId) {
+        return c.json(
+          { error: { code: "TURN_NOT_RETRYABLE", message: "该轮对话所在会话已结束，无法重试" } },
+          409,
+        );
+      }
+      const prevAssistant = deps.events.getById(rerollCtx.restoreCandidateIdOnFailure);
+      if (
+        !prevAssistant ||
+        prevAssistant.status !== "active" ||
+        prevAssistant.sessionId !== activeSessionId ||
+        deps.events.hasActiveConversationEventAfter(prevAssistant.seq)
+      ) {
+        return c.json(
+          { error: { code: "TURN_NOT_RETRYABLE", message: "该轮对话时间线已变更，无法继续重试" } },
+          409,
+        );
+      }
+      const demoted = deps.events.demoteAssistantToCandidate(
+        rerollCtx.restoreCandidateIdOnFailure,
+        { activeSessionId },
+      );
+      if (!demoted) {
+        return c.json(
+          { error: { code: "TURN_NOT_RETRYABLE", message: "该轮对话状态已变更，无法继续重试" } },
+          409,
+        );
+      }
+    } else if (
       deps.events.hasAssistantReplyForTurn(origUser.turnId ?? turnId, origUser.id)
     ) {
       return c.json(
@@ -942,14 +1027,20 @@ export function createApp(deps: AppDeps): Hono {
         : undefined;
 
     const voiceClip = parseVoiceClip(meta.voiceClip);
-    const latestItems = deps.events.listHistory({ limit: 1 }).items;
-    const isLatestTimelineEvent =
-      latestItems.length > 0 && latestItems[latestItems.length - 1]!.id === origUser.id;
-    const resumeCheckpoint = isLatestTimelineEvent ? mapped?.checkpoint : undefined;
+    const resolvedActivityHint =
+      mapped?.activityHint ??
+      (typeof meta.activityHint === "string" && meta.activityHint.trim()
+        ? meta.activityHint.trim()
+        : undefined) ??
+      origUser.activity ??
+      undefined;
+    const canResumeCheckpoint = !deps.events.hasActiveConversationEventAfter(origUser.seq);
+    const resumeCheckpoint = canResumeCheckpoint ? mapped?.checkpoint : undefined;
 
     retryOrigins.set(newTurnId, {
       userEventId: origUser.id,
-      activityHint: mapped?.activityHint ?? origUser.activity ?? undefined,
+      activityHint: resolvedActivityHint,
+      ...(rerollCtx ? { rerollContext: rerollCtx } : {}),
     });
     retryOrigins.delete(turnId);
 
@@ -960,7 +1051,15 @@ export function createApp(deps: AppDeps): Hono {
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
       videoClip,
       voiceClip,
-      activityHint: mapped?.activityHint ?? origUser.activity ?? undefined,
+      activityHint: resolvedActivityHint,
+      ...(rerollCtx
+        ? {
+            groupId: rerollCtx.groupId,
+            version: rerollCtx.version,
+            historyBeforeSeq: rerollCtx.historyBeforeSeq,
+            restoreCandidateIdOnFailure: rerollCtx.restoreCandidateIdOnFailure,
+          }
+        : {}),
       resumeCheckpoint,
     });
 
@@ -1285,9 +1384,27 @@ export function createApp(deps: AppDeps): Hono {
       : undefined;
     const stickerId = typeof meta.stickerId === "string" ? meta.stickerId : undefined;
     const voiceClip = parseVoiceClip(meta.voiceClip);
+    const resolvedActivityHint =
+      (typeof meta.activityHint === "string" && meta.activityHint.trim()
+        ? meta.activityHint.trim()
+        : undefined) ??
+      prep.userEvent.activity ??
+      undefined;
+    // 清理同 userEventId 的旧重试条目与检查点，避免连续 reroll 后旧 turnId 滞留
+    for (const [oldTurnId, origin] of retryOrigins.entries()) {
+      if (origin.userEventId === prep.userEvent.id) {
+        retryOrigins.delete(oldTurnId);
+      }
+    }
     retryOrigins.set(newTurnId, {
       userEventId: prep.userEvent.id,
-      activityHint: prep.userEvent.activity ?? undefined,
+      activityHint: resolvedActivityHint,
+      rerollContext: {
+        groupId: prep.groupId,
+        version: prep.nextVersion,
+        historyBeforeSeq: prep.userEvent.seq,
+        restoreCandidateIdOnFailure: prep.previousAssistantEvent.id,
+      },
     });
 
     dispatchChatTurn({
@@ -1296,7 +1413,7 @@ export function createApp(deps: AppDeps): Hono {
       stickerId,
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
       voiceClip,
-      activityHint: prep.userEvent.activity ?? undefined,
+      activityHint: resolvedActivityHint,
       groupId: prep.groupId,
       version: prep.nextVersion,
       historyBeforeSeq: prep.userEvent.seq,

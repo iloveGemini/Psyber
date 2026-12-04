@@ -762,6 +762,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     oldSessionId: string;
     reason: RolloverReason;
     cutoffSeq: number | null;
+    excludeEventIds?: ReadonlySet<string>;
     hotSession?: HotTidySessionContext | null;
   }): Promise<{ ok: boolean; error?: string }> => {
     if (stopped) return { ok: false, error: "服务正在停机" };
@@ -792,6 +793,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         {
           taskType: "daily_wrapup",
           maxSeq: ctx.cutoffSeq,
+          excludeEventIds: ctx.excludeEventIds,
           hotSession: useHot ? ctx.hotSession : null,
         },
       );
@@ -991,7 +993,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
                 getConfig: () => config,
                 ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
               },
-              { taskType, nightDate: targetNight, maxSeq },
+              {
+                taskType,
+                nightDate: targetNight,
+                maxSeq,
+                excludeEventIds: engineRef?.getQueuedUserEventIds(),
+              },
             );
           });
           if (finalOutcome) {
@@ -1244,6 +1251,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
         onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
         onWakeTriggerPersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
+        onAssistantPersisted: (ev) => {
+          // 非静默唤醒在落盘瞬间即推送 message.created（早于 turn.done 与可能耗时较长的 75% 换段整理），沉默痕仍于 turn.silence 后推送
+          if (!(ev.kind === "wake" && ev.metadata?.silent === true)) {
+            sse.emit("message.created", { message: toTimelineItem(ev, events) });
+          }
+        },
         onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
         onDoorUpdated: (state, note) => {
@@ -1293,7 +1306,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           lastProactiveUnanswered = true;
         }
       }
-      sse.emit("message.created", { message: toTimelineItem(wakeRes.message, events) });
       const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
       await notifications.notify(
         {

@@ -1401,6 +1401,64 @@ export async function recallMemories(opts: {
   };
 }
 
+export function cloneTurnRecallTraces(
+  db: Database,
+  sourceTurnId: string,
+  targetTurnId: string,
+  nowMs: number,
+): number {
+  if (!sourceTurnId || !targetTurnId || sourceTurnId === targetTurnId) return 0;
+  const rows = db
+    .query(
+      `SELECT session_id, query, activity_hint, card_path, track,
+              sem_score, kw_score, rerank_score, final_score
+       FROM recall_traces
+       WHERE turn_id = ?
+       ORDER BY id ASC`,
+    )
+    .all(sourceTurnId) as Array<{
+    session_id: string;
+    query: string;
+    activity_hint: string | null;
+    card_path: string;
+    track: string;
+    sem_score: number;
+    kw_score: number;
+    rerank_score: number | null;
+    final_score: number;
+  }>;
+  if (rows.length === 0) return 0;
+  const existing = db
+    .query("SELECT 1 FROM recall_traces WHERE turn_id = ? LIMIT 1")
+    .get(targetTurnId);
+  if (existing) return rows.length;
+  const insert = db.query(
+    `INSERT INTO recall_traces (
+      turn_id, session_id, query, activity_hint, card_path,
+      track, sem_score, kw_score, rerank_score, final_score, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const tx = db.transaction(() => {
+    for (const r of rows) {
+      insert.run(
+        targetTurnId,
+        r.session_id,
+        r.query,
+        r.activity_hint,
+        r.card_path,
+        r.track,
+        r.sem_score,
+        r.kw_score,
+        r.rerank_score,
+        r.final_score,
+        nowMs,
+      );
+    }
+  });
+  tx();
+  return rows.length;
+}
+
 export function getTurnRecallTraces(db: Database, turnId: string): Array<{
   cardPath: string;
   title: string;

@@ -32,11 +32,13 @@ import { buildContinuityBlock } from "../memory/gist.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import type { DecisionClient } from "../core/decision.ts";
 import type { RerankerClient } from "../core/reranker.ts";
-import { recallMemories, type EmbeddingClient } from "../memory/recall.ts";
+import { cloneTurnRecallTraces, recallMemories, type EmbeddingClient } from "../memory/recall.ts";
 import { renderCircadianState } from "../mood/circadian.ts";
 import type { ActiveSessionRecord, EventStore, StoredEvent } from "../store/events.ts";
 import type {
   ExpressionPayload,
+  PendingDoorUpdate,
+  PendingSystemNotice,
   ShareCardRecord,
   ToolApprovalRequest,
   ToolApprovalResult,
@@ -109,8 +111,26 @@ export interface ContextUsageSnapshot {
   ratio: number;
 }
 
+export interface ActiveTurnJournalStepSnapshot {
+  step: number;
+  thinking?: string;
+  tools: ToolProgressEvent[];
+}
+
+export interface ActiveTurnSnapshot {
+  turnId: string;
+  mode: "chat" | "wake";
+  thinking: string;
+  text: string;
+  blocks: MessageBlock[];
+  expressions: ExpressionPayload[];
+  tools: ToolProgressEvent[];
+  journalSteps: ActiveTurnJournalStepSnapshot[];
+}
+
 export interface TurnStreamCallbacks {
   onTurnStart?: (info: { turnId: string; mode: "chat" | "wake" }) => void;
+  onUserMessageReordered?: (event: StoredEvent) => void;
   onThinkingDelta?: (delta: string, step?: number) => void;
   onToolProgress?: (info: ToolProgressEvent) => void;
   onTextDelta?: (delta: string) => void;
@@ -348,6 +368,8 @@ export interface TurnCheckpoint {
   sawAnyStickerTag?: boolean;
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
+  pendingDoorUpdates?: PendingDoorUpdate[];
+  pendingSystemNotices?: PendingSystemNotice[];
   touchedMemoryPaths: string[];
   injectedDoorNoteMaxId: string | null;
   injectedNoticeMaxId: string | null;
@@ -470,6 +492,8 @@ export interface DirectEngineDeps {
     oldSessionId: string;
     reason: RolloverReason;
     cutoffSeq: number | null;
+    /** 仍在排队等待执行的用户事件 ID（整理旧段时须跳过，避免未回复消息被提前算进旧段） */
+    excludeEventIds?: ReadonlySet<string>;
     /** 非溢出换段且当前会话有充足余量时提供，用于会话尾部热写命中 Prompt Cache */
     hotSession?: HotTidySessionContext | null;
   }) => Promise<{ ok: boolean; error?: string }>;
@@ -523,6 +547,20 @@ export class DirectEngine {
   private readonly prefixDelta = new Map<string, string>();
   /** 当前会话已渲染过的历史用户消息前缀锁（防异步 digest 晚到中途改写历史击穿 Prompt Cache） */
   private readonly historyUserContentCache = new Map<string, string>();
+  /** 未编辑用户消息的召回结果缓存（API 报错重试 / reroll 复用，避免重复调用 Embedding/Reranker/Decision） */
+  private readonly turnRecallCache = new Map<
+    string,
+    {
+      sessionId: string;
+      query: string;
+      activityHint: string;
+      sourceTurnId: string;
+      recallCount: number;
+      renderedBlock: string | null;
+    }
+  >();
+  /** 已落盘但仍在等待 turnMutex 的排队用户消息 ID（防止正在执行的早先轮次或相邻轮次提前读到未开跑的消息） */
+  private readonly queuedUserEventIds = new Set<string>();
   private readonly digestInFlight = new Set<string>();
   private readonly pendingDigests = new Set<Promise<unknown>>();
   private readonly turnMutex = new AsyncMutex();
@@ -533,6 +571,7 @@ export class DirectEngine {
   private activeChatWaiters = 0;
   private yieldableTidyAbort: AbortController | null = null;
   private activeTurn: { turnId: string; mode: "chat" | "wake" } | null = null;
+  private activeTurnSnapshotProvider: (() => ActiveTurnSnapshot) | null = null;
 
   constructor(private readonly deps: DirectEngineDeps) {
     const nowMs = deps.clock.now();
@@ -599,6 +638,18 @@ export class DirectEngine {
     deps.events.setActiveSessionState(this.activeState);
   }
 
+  private isEventAfterCursor(
+    latest: { id: string; seq: number },
+    cutoffId?: string | null,
+  ): boolean {
+    if (!cutoffId) return false;
+    const cutoffSeq = this.deps.events.resolveEventSeq(cutoffId);
+    if (cutoffSeq !== null) {
+      return latest.seq > cutoffSeq;
+    }
+    return latest.id > cutoffId;
+  }
+
   /**
    * 晚间或开机补跑的 bedtime 完成后调用（调用方必须在释放 tidyMutex 后调用，保证锁单向零死锁）：
    * - 按数据库真实事件校验：若期间用户已发来晚于本次已消化游标的新对话，不中途打断；
@@ -613,7 +664,7 @@ export class DirectEngine {
         digestedUpToEventId ??
         this.deps.events.getCursor("bedtime") ??
         this.deps.events.getCursor("daily_wrapup");
-      if (cutoffId && latest.id > cutoffId) {
+      if (this.isEventAfterCursor(latest, cutoffId)) {
         return false;
       }
 
@@ -657,35 +708,62 @@ export class DirectEngine {
       return null;
     }
 
-    // 若游标之后存在早于本会话的未整理旧事件，必须走冷写分批避免漏整理
+    // 若游标之后存在早于本会话的未整理旧事件，必须走冷写分批避免漏整理（按游标反查 seq，兼容 moveEventToTail）
     if (this.deps.db) {
       const cursorId = this.deps.events.getCursor("daily_wrapup") ?? "";
+      const cursorSeq = this.deps.events.resolveEventSeq(cursorId);
       const maxSeq = opts?.maxSeq;
+      const hasMaxSeq = typeof maxSeq === "number" && Number.isFinite(maxSeq);
       const foreignRow = (
-        typeof maxSeq === "number" && Number.isFinite(maxSeq)
-          ? this.deps.db
-              .query(
-                `SELECT 1 AS hit FROM events
-                 WHERE status IN ('active', 'retracted')
-                   AND role IN ('user', 'assistant', 'tool')
-                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-                   AND id > ?
-                   AND seq <= ?
-                   AND session_id != ?
-                 LIMIT 1`,
-              )
-              .get(cursorId, maxSeq, sessionId)
-          : this.deps.db
-              .query(
-                `SELECT 1 AS hit FROM events
-                 WHERE status IN ('active', 'retracted')
-                   AND role IN ('user', 'assistant', 'tool')
-                   AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-                   AND id > ?
-                   AND session_id != ?
-                 LIMIT 1`,
-              )
-              .get(cursorId, sessionId)
+        cursorSeq !== null
+          ? hasMaxSeq
+            ? this.deps.db
+                .query(
+                  `SELECT 1 AS hit FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                     AND seq > ?
+                     AND seq <= ?
+                     AND session_id != ?
+                   LIMIT 1`,
+                )
+                .get(cursorSeq, maxSeq, sessionId)
+            : this.deps.db
+                .query(
+                  `SELECT 1 AS hit FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                     AND seq > ?
+                     AND session_id != ?
+                   LIMIT 1`,
+                )
+                .get(cursorSeq, sessionId)
+          : hasMaxSeq
+            ? this.deps.db
+                .query(
+                  `SELECT 1 AS hit FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                     AND id > ?
+                     AND seq <= ?
+                     AND session_id != ?
+                   LIMIT 1`,
+                )
+                .get(cursorId, maxSeq, sessionId)
+            : this.deps.db
+                .query(
+                  `SELECT 1 AS hit FROM events
+                   WHERE status IN ('active', 'retracted')
+                     AND role IN ('user', 'assistant', 'tool')
+                     AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                     AND id > ?
+                     AND session_id != ?
+                   LIMIT 1`,
+                )
+                .get(cursorId, sessionId)
       ) as { hit: number } | null;
       if (foreignRow?.hit) return null;
     }
@@ -757,7 +835,7 @@ export class DirectEngine {
             out.digestedUpToEventId ??
             this.deps.events.getCursor("bedtime") ??
             this.deps.events.getCursor("daily_wrapup");
-          if (latest && (!cutoffId || latest.id <= cutoffId)) {
+          if (latest && !this.isEventAfterCursor(latest, cutoffId)) {
             if (
               this.activeState.fresh &&
               !this.deps.events.hasMessagesInSession(this.activeState.sessionId)
@@ -826,9 +904,25 @@ export class DirectEngine {
     return this.rolloverInProgress;
   }
 
-  /** 返回当前已进入前台可见态的在途轮次（chat 立即可见，wake 在确认非 [SILENT] 推流后可见） */
+  /** 返回当前已进入前台可见态的在途轮次（chat 立即可见，wake 在确认非 [SILENT] 或进入工具调用后可见） */
   getActiveTurn(): { turnId: string; mode: "chat" | "wake" } | null {
     return this.activeTurn ? { ...this.activeTurn } : null;
+  }
+
+  /** 返回当前在途可见轮次的实时脱敏快照（供中途打开或重连客户端立即还原思考、工具进度与已生成正文） */
+  getActiveTurnSnapshot(): ActiveTurnSnapshot | null {
+    if (!this.activeTurn || !this.activeTurnSnapshotProvider) return null;
+    return this.activeTurnSnapshotProvider();
+  }
+
+  /** 判断指定用户事件是否已在等待 turnMutex 队列中 */
+  isUserEventQueued(userEventId: string): boolean {
+    return this.queuedUserEventIds.has(userEventId);
+  }
+
+  /** 返回当前排队等待执行的用户事件 ID 快照（供后台整理轮跳过未回复消息） */
+  getQueuedUserEventIds(): ReadonlySet<string> {
+    return new Set(this.queuedUserEventIds);
   }
 
   /** 等待当前正在执行的对话轮或换段锁释放（用于开启记忆 MCP 出差模式前的安全交接） */
@@ -1178,6 +1272,7 @@ export class DirectEngine {
     const history: ChatMessage[] = [];
     const sessionEvents = this.deps.events.listSessionMessages(this.activeState.sessionId, {
       excludeEventId,
+      excludeEventIds: this.queuedUserEventIds,
       beforeSeq,
     });
     const pendingToolCallIds = new Set<string>();
@@ -1308,6 +1403,7 @@ export class DirectEngine {
   private async buildDynamicUserMessage(opts: {
     mode: "chat" | "wake";
     turnId: string;
+    userEventId?: string;
     userText: string;
     userLabel: string;
     recentTurns?: Array<{ role: "user" | "assistant"; content: string }>;
@@ -1506,10 +1602,26 @@ export class DirectEngine {
     const effectiveActivityHint = opts.activityHint ?? activeActivityCtx?.activityHint;
 
     // Ring 1 极简 3 步召回注入（chat 模式且非空文本输入；查询先脱敏，绝不把明文凭证写入 recall_traces 或发往外部向量/决策接口）
+    // 同一未编辑用户消息在 API 报错重试或 reroll 时直接复用首轮召回结果，避免重复调用 Embedding / Reranker / Decision
     const recallQuery = redactSecrets(opts.userText).text.trim();
     let recallCount = 0;
     if (opts.mode === "chat" && recallQuery.length > 0) {
-      if (this.deps.db) {
+      const normalizedHint = effectiveActivityHint ?? "";
+      const cachedRecall = opts.userEventId ? this.turnRecallCache.get(opts.userEventId) : undefined;
+      if (
+        cachedRecall &&
+        cachedRecall.sessionId === this.activeState.sessionId &&
+        cachedRecall.query === recallQuery &&
+        cachedRecall.activityHint === normalizedHint
+      ) {
+        recallCount = cachedRecall.recallCount;
+        if (cachedRecall.renderedBlock) {
+          ctxBlocks.push(cachedRecall.renderedBlock);
+        }
+        if (this.deps.db && cachedRecall.recallCount > 0) {
+          cloneTurnRecallTraces(this.deps.db, cachedRecall.sourceTurnId, opts.turnId, nowMs);
+        }
+      } else if (this.deps.db) {
         const recalled = await recallMemories({
           db: this.deps.db,
           dataDir: this.deps.dataDir,
@@ -1530,17 +1642,45 @@ export class DirectEngine {
         if (recalled.renderedBlock) {
           ctxBlocks.push(recalled.renderedBlock);
         }
+        if (opts.userEventId && !recalled.timedOut) {
+          if (this.turnRecallCache.size >= 32) {
+            const oldestKey = this.turnRecallCache.keys().next().value;
+            if (oldestKey !== undefined) this.turnRecallCache.delete(oldestKey);
+          }
+          this.turnRecallCache.set(opts.userEventId, {
+            sessionId: this.activeState.sessionId,
+            query: recallQuery,
+            activityHint: normalizedHint,
+            sourceTurnId: opts.turnId,
+            recallCount,
+            renderedBlock: recalled.renderedBlock,
+          });
+        }
       } else {
         const hits = this.deps.memoryIndex.searchFts(recallQuery, 5);
         recallCount = hits.length;
+        let renderedBlock: string | null = null;
         if (hits.length > 0) {
           const lines = hits.map(
             (h) =>
               `- ${h.path}（${vagueWhen(h.kind === "episode" ? h.createdAt : h.updatedAt, nowMs, tz)} · kind: ${h.kind}）：${h.title}`,
           );
-          ctxBlocks.push(
-            `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考">\n${lines.join("\n")}\n</recalled_memories>`,
-          );
+          renderedBlock = `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考">\n${lines.join("\n")}\n</recalled_memories>`;
+          ctxBlocks.push(renderedBlock);
+        }
+        if (opts.userEventId) {
+          if (this.turnRecallCache.size >= 32) {
+            const oldestKey = this.turnRecallCache.keys().next().value;
+            if (oldestKey !== undefined) this.turnRecallCache.delete(oldestKey);
+          }
+          this.turnRecallCache.set(opts.userEventId, {
+            sessionId: this.activeState.sessionId,
+            query: recallQuery,
+            activityHint: normalizedHint,
+            sourceTurnId: opts.turnId,
+            recallCount,
+            renderedBlock,
+          });
         }
       }
     }
@@ -1646,6 +1786,9 @@ export class DirectEngine {
           oldSessionId,
           reason: opts.reason,
           cutoffSeq,
+          ...(this.queuedUserEventIds.size > 0
+            ? { excludeEventIds: new Set(this.queuedUserEventIds) }
+            : {}),
           hotSession,
         });
         if (!wrapRes.ok) {
@@ -1695,6 +1838,7 @@ export class DirectEngine {
     this.resetStaticPrefixCache();
     this.prefixDelta.clear();
     this.historyUserContentCache.clear();
+    this.turnRecallCache.clear();
     this.lastUsedTokens = 0;
     this.needsLegacyContinuity = false;
     this.rolloverInProgress = false;
@@ -1839,8 +1983,18 @@ export class DirectEngine {
     signal?: AbortSignal;
     callbacks?: TurnStreamCallbacks;
   }): Promise<RunTurnResult> {
+    const queuedUserId =
+      opts.mode === "chat" &&
+      opts.userEventId &&
+      !opts.groupId &&
+      opts.historyBeforeSeq === undefined
+        ? opts.userEventId
+        : null;
     if (opts.mode === "chat") {
       this.activeChatWaiters += 1;
+      if (queuedUserId) {
+        this.queuedUserEventIds.add(queuedUserId);
+      }
       if (this.yieldableTidyAbort && !this.yieldableTidyAbort.signal.aborted) {
         this.yieldableTidyAbort.abort();
       }
@@ -1848,6 +2002,9 @@ export class DirectEngine {
     return this.turnMutex
       .runExclusive(() => this.executeTurn(opts))
       .finally(() => {
+        if (queuedUserId) {
+          this.queuedUserEventIds.delete(queuedUserId);
+        }
         if (opts.mode === "chat") {
           this.activeChatWaiters = Math.max(0, this.activeChatWaiters - 1);
         }
@@ -1891,6 +2048,43 @@ export class DirectEngine {
       };
     }
 
+    // 已取得 turnMutex 进入本轮执行：从“等待中排队集合”移出；若排队期间对应用户消息已被软删或弃用，直接短路退出避免生成孤立回复
+    let checkpointInvalidatedByNewerConversation = false;
+    if (opts.userEventId) {
+      this.queuedUserEventIds.delete(opts.userEventId);
+      const storedUser = this.deps.events.getById(opts.userEventId);
+      if (!storedUser || storedUser.status !== "active") {
+        return {
+          turnId,
+          sessionId: this.activeState.sessionId,
+          message: null,
+          text: "",
+          thinking: "",
+          recallCount: 0,
+          aborted: true,
+          silent: false,
+          rolledOver: false,
+          touchedMemoryPaths: [],
+        };
+      }
+      // 在顺延 seq 之前复核：若排队等待锁期间已插入新对话/唤醒轮，旧检查点不再包含最新历史，必须失效重算
+      if (opts.resumeCheckpoint && this.deps.events.hasActiveConversationEventAfter(storedUser.seq)) {
+        checkpointInvalidatedByNewerConversation = true;
+      }
+      // 若该用户消息是在上一轮同步换段或唤醒/忙碌轮期间排队落盘的，重绑到新 sessionId 并将 seq 顺延至最新尾部（绝不排在旧回复之前）
+      if (!opts.groupId) {
+        if (storedUser.sessionId !== this.activeState.sessionId) {
+          this.deps.events.rebindEventSessionId(storedUser.id, this.activeState.sessionId);
+        }
+        if (opts.mode === "chat" && opts.historyBeforeSeq === undefined) {
+          const reordered = this.deps.events.moveEventToTail(opts.userEventId);
+          if (reordered.moved && reordered.event) {
+            opts.callbacks?.onUserMessageReordered?.(reordered.event);
+          }
+        }
+      }
+    }
+
     // 若携带图片或短视频抽帧，立即与主模型并行起跑轻量 digest 摘要（绝不阻塞当轮首字；附言先脱敏再发往摘要模型）
     if (opts.userEventId && ((opts.attachments && opts.attachments.length > 0) || opts.videoClip)) {
       void this.scheduleAttachmentDigest({
@@ -1901,17 +2095,11 @@ export class DirectEngine {
       });
     }
 
-    // 若该用户消息是在上一轮同步换段期间排队落盘的，重绑到换段后的新 sessionId（绝不跨段错位）
-    if (opts.userEventId && !opts.groupId) {
-      const storedUser = this.deps.events.getById(opts.userEventId);
-      if (storedUser && storedUser.sessionId !== this.activeState.sessionId) {
-        this.deps.events.rebindEventSessionId(storedUser.id, this.activeState.sessionId);
-      }
-    }
-
     let turnSessionId = this.activeState.sessionId;
     const cp =
-      opts.resumeCheckpoint && opts.resumeCheckpoint.sessionId === turnSessionId
+      !checkpointInvalidatedByNewerConversation &&
+      opts.resumeCheckpoint &&
+      opts.resumeCheckpoint.sessionId === turnSessionId
         ? opts.resumeCheckpoint
         : undefined;
     const tier1Tools = this.deps.registry.getTier1Definitions();
@@ -1947,6 +2135,9 @@ export class DirectEngine {
       injectedDoorNoteMaxId = cp.injectedDoorNoteMaxId;
       injectedNoticeMaxId = cp.injectedNoticeMaxId;
       recallCount = cp.recallCount;
+      if (cp.recallCount > 0 && this.deps.db && cp.turnId !== turnId) {
+        cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
+      }
     } else {
       await this.ensureContinuityFrozen();
       systemPrompt = await this.getOrBuildStaticPrefix();
@@ -1980,6 +2171,7 @@ export class DirectEngine {
       const dynamic = await this.buildDynamicUserMessage({
         mode: opts.mode,
         turnId,
+        userEventId: opts.userEventId,
         userText: opts.userText ?? "",
         userLabel,
         recentTurns,
@@ -2038,8 +2230,13 @@ export class DirectEngine {
       expressionCount: cp ? cp.expressions.filter((e) => !e.sticker).length : 0,
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
-      pendingDoorUpdates: [],
-      pendingSystemNotices: [],
+      pendingDoorUpdates: cp?.pendingDoorUpdates ? cp.pendingDoorUpdates.map((u) => ({ ...u })) : [],
+      pendingSystemNotices: cp?.pendingSystemNotices
+        ? cp.pendingSystemNotices.map((n) => ({
+            ...n,
+            ...(n.metadata ? { metadata: { ...n.metadata } } : {}),
+          }))
+        : [],
       signal: opts.signal,
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
       onDoorUpdated: (s, n) => opts.callbacks?.onDoorUpdated?.(s, n),
@@ -2108,6 +2305,94 @@ export class DirectEngine {
       }
     };
 
+    const retryDelays = this.deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    const recordedToolCalls: Array<{
+      id: string;
+      name: string;
+      arguments: Record<string, unknown>;
+      ok: boolean;
+      output: string;
+    }> = cp ? [...cp.recordedToolCalls] : [];
+    const toolSummary: Array<{
+      name: string;
+      label: string;
+      ok: boolean;
+      kind: "general" | "screen";
+    }> = cp ? [...cp.toolSummary] : [];
+    const toolProgress: ToolProgressEvent[] = cp ? cp.toolProgress.map((tp) => ({ ...tp, turnId })) : [];
+    const liveToolProgress: ToolProgressEvent[] = toolProgress.map((tp) => ({ ...tp }));
+    const upsertLiveToolProgress = (entry: ToolProgressEvent) => {
+      const idx = liveToolProgress.findIndex((t) => t.callId === entry.callId);
+      if (idx >= 0) {
+        liveToolProgress[idx] = { ...entry };
+      } else {
+        liveToolProgress.push({ ...entry });
+      }
+    };
+    const journalSteps: JournalStepRecord[] = cp?.journalSteps
+      ? cp.journalSteps.map((s) => ({
+          step: s.step,
+          ...(s.thinking ? { thinking: s.thinking } : {}),
+          tools: [...s.tools],
+        }))
+      : [];
+    const pendingToolSteps: PendingToolStepRecord[] = cp?.pendingToolSteps
+      ? cp.pendingToolSteps.map((s) => ({
+          step: s.step,
+          content: s.content,
+          thinking: s.thinking,
+          ...(s.model ? { model: s.model } : {}),
+          ...(s.provider ? { provider: s.provider } : {}),
+          toolCalls: s.toolCalls.map((tc) => ({ ...tc, arguments: { ...tc.arguments } })),
+          toolResults: s.toolResults.map((tr) => ({ ...tr, arguments: { ...tr.arguments } })),
+        }))
+      : [];
+    const ensureJournalStep = (stepNum: number): JournalStepRecord => {
+      let existing = journalSteps.find((s) => s.step === stepNum);
+      if (!existing) {
+        existing = { step: stepNum, tools: [] };
+        journalSteps.push(existing);
+      }
+      return existing;
+    };
+
+    let fullThinking = cp?.fullThinking ?? "";
+    const buildLiveActiveTurnSnapshot = (): ActiveTurnSnapshot => {
+      const stepMap = new Map<number, ActiveTurnJournalStepSnapshot>();
+      for (const js of journalSteps) {
+        stepMap.set(js.step, {
+          step: js.step,
+          ...(js.thinking ? { thinking: redactSecrets(js.thinking).text } : {}),
+          tools: [],
+        });
+      }
+      for (const tp of liveToolProgress) {
+        if (tp.kind === "screen") continue;
+        const stepNum = tp.step ?? 0;
+        let entry = stepMap.get(stepNum);
+        if (!entry) {
+          entry = { step: stepNum, tools: [] };
+          stepMap.set(stepNum, entry);
+        }
+        entry.tools.push({ ...tp });
+      }
+      const orderedSteps = Array.from(stepMap.values())
+        .sort((a, b) => a.step - b.step)
+        .filter((s) => (s.thinking && s.thinking.length > 0) || s.tools.length > 0);
+      return {
+        turnId,
+        mode: opts.mode,
+        thinking: redactSecrets(fullThinking).text,
+        text: redactSecrets(visibleFullText).text,
+        blocks: turnBlocks.map((b) =>
+          b.type === "text" ? { type: "text" as const, text: redactSecrets(b.text).text } : { ...b },
+        ),
+        expressions: toolCtx.expressions.map((e) => ({ ...e })),
+        tools: liveToolProgress.map((t) => ({ ...t })),
+        journalSteps: orderedSteps,
+      };
+    };
+
     // wake 模式在前 16 字符确认非 [SILENT]（或产生实质工具调用）前暂缓广播
     let streamStarted = opts.mode !== "wake" || Boolean(cp);
     const pendingThinkingChunks: Array<{ delta: string; step: number }> = [];
@@ -2116,6 +2401,7 @@ export class DirectEngine {
       if (streamStarted) return;
       streamStarted = true;
       this.activeTurn = { turnId, mode: opts.mode };
+      this.activeTurnSnapshotProvider = buildLiveActiveTurnSnapshot;
       opts.callbacks?.onTurnStart?.({ turnId, mode: opts.mode });
       for (const item of pendingThinkingChunks) {
         opts.callbacks?.onThinkingDelta?.(item.delta, item.step);
@@ -2130,6 +2416,7 @@ export class DirectEngine {
 
     if (streamStarted) {
       this.activeTurn = { turnId, mode: opts.mode };
+      this.activeTurnSnapshotProvider = buildLiveActiveTurnSnapshot;
       opts.callbacks?.onTurnStart?.({ turnId, mode: opts.mode });
       if (cp) {
         // 断点续跑：先向客户端补推前序已完成步骤的思考链、工具手账进度与前缀正文
@@ -2167,46 +2454,6 @@ export class DirectEngine {
       }
     }
 
-    const retryDelays = this.deps.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
-    const recordedToolCalls: Array<{
-      id: string;
-      name: string;
-      arguments: Record<string, unknown>;
-      ok: boolean;
-      output: string;
-    }> = cp ? [...cp.recordedToolCalls] : [];
-    const toolSummary: Array<{
-      name: string;
-      label: string;
-      ok: boolean;
-      kind: "general" | "screen";
-    }> = cp ? [...cp.toolSummary] : [];
-    const toolProgress: ToolProgressEvent[] = cp ? [...cp.toolProgress] : [];
-    const journalSteps: JournalStepRecord[] = cp?.journalSteps
-      ? cp.journalSteps.map((s) => ({
-          step: s.step,
-          ...(s.thinking ? { thinking: s.thinking } : {}),
-          tools: [...s.tools],
-        }))
-      : [];
-    const pendingToolSteps: PendingToolStepRecord[] = cp?.pendingToolSteps
-      ? cp.pendingToolSteps.map((s) => ({
-          step: s.step,
-          content: s.content,
-          thinking: s.thinking,
-          toolCalls: s.toolCalls.map((tc) => ({ ...tc, arguments: { ...tc.arguments } })),
-          toolResults: s.toolResults.map((tr) => ({ ...tr, arguments: { ...tr.arguments } })),
-        }))
-      : [];
-    const ensureJournalStep = (stepNum: number): JournalStepRecord => {
-      let existing = journalSteps.find((s) => s.step === stepNum);
-      if (!existing) {
-        existing = { step: stepNum, tools: [] };
-        journalSteps.push(existing);
-      }
-      return existing;
-    };
-
     const cfgForTurn = this.deps.getConfig();
     const effectiveThinkingLevel = resolveEffectiveThinkingLevel(cfgForTurn);
     const effectiveThinkingBudget = cfgForTurn.llm?.thinking?.budgetTokens;
@@ -2228,7 +2475,6 @@ export class DirectEngine {
     };
     maybeBroadcastModelSwitch(activeModelId);
 
-    let fullThinking = cp?.fullThinking ?? "";
     let lastStepText = "";
     let hadToolStepsInTurn = (cp?.completedToolSteps ?? 0) > 0;
     let committedText = visibleFullText;
@@ -2312,15 +2558,19 @@ export class DirectEngine {
         })),
         toolSummary: [...toolSummary],
         toolProgress: [...toolProgress],
-        journalSteps: journalSteps.map((s) => ({
-          step: s.step,
-          ...(s.thinking ? { thinking: redactSecrets(s.thinking).text } : {}),
-          tools: [...s.tools],
-        })),
+        journalSteps: journalSteps
+          .filter((s) => s.step < completedToolSteps)
+          .map((s) => ({
+            step: s.step,
+            ...(s.thinking ? { thinking: redactSecrets(s.thinking).text } : {}),
+            tools: [...s.tools],
+          })),
         pendingToolSteps: pendingToolSteps.map((s) => ({
           step: s.step,
           content: redactSecrets(s.content).text,
           thinking: s.thinking ? redactSecrets(s.thinking).text : null,
+          ...(s.model ? { model: s.model } : {}),
+          ...(s.provider ? { provider: s.provider } : {}),
           toolCalls: s.toolCalls.map((tc) => ({
             ...tc,
             arguments: redactUnknownJson(tc.arguments).value,
@@ -2341,6 +2591,17 @@ export class DirectEngine {
           title: redactSecrets(sh.title).text,
           content: redactSecrets(sh.content).text,
         })),
+        ...(toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0
+          ? { pendingDoorUpdates: toolCtx.pendingDoorUpdates.map((u) => ({ ...u })) }
+          : {}),
+        ...(toolCtx.pendingSystemNotices && toolCtx.pendingSystemNotices.length > 0
+          ? {
+              pendingSystemNotices: toolCtx.pendingSystemNotices.map((n) => ({
+                ...n,
+                ...(n.metadata ? { metadata: { ...n.metadata } } : {}),
+              })),
+            }
+          : {}),
         touchedMemoryPaths: Array.from(toolCtx.touchedMemoryPaths),
         injectedDoorNoteMaxId,
         injectedNoticeMaxId,
@@ -2576,13 +2837,32 @@ export class DirectEngine {
 
         if (lastError || aborted) break;
 
+        // 无论首步还是工具步后，只要模型流意外静默断开（无正文、无新工具调用、无正常 stopReason，即使此前吐出过半截 thinking），均转判可重试错误而非误落盘半成品或静默吞错
+        if (
+          stepToolCalls.length === 0 &&
+          stepText.length === 0 &&
+          !stepStopReason
+        ) {
+          lastError = {
+            code: "PROVIDER_ERROR",
+            message:
+              completedToolSteps > 0
+                ? "模型在工具调用后中断返回，未能完成回复，请重试"
+                : "模型中断返回，未能生成回复正文，请重试",
+            retryable: true,
+          };
+          opts.callbacks?.onTurnError?.({ turnId, ...lastError });
+          break;
+        }
+
         if (stepStopReason === "length" && stepToolCalls.length === 0) {
-          if (
+          const emptyWholeTurn =
             visibleFullText.trim().length === 0 &&
             rawFullText.trim().length === 0 &&
             toolCtx.expressions.length === 0 &&
-            (toolCtx.shares?.length ?? 0) === 0
-          ) {
+            (toolCtx.shares?.length ?? 0) === 0;
+          const emptyPostToolStep = completedToolSteps > 0 && stepText.trim().length === 0;
+          if (emptyWholeTurn || emptyPostToolStep) {
             lastError = {
               code: "PROVIDER_ERROR",
               message:
@@ -2597,6 +2877,8 @@ export class DirectEngine {
 
         // 单轮多步工具循环：完整保留本步 thinking + signature（含多思考块与模型元信息）发回模型，并将工具调用与返回原样落库
         if (!isWrapUpStep && stepToolCalls.length > 0) {
+          // 唤醒轮一旦进入实质工具调用即刻转入前台可见态，先补推 turn.start 与前序思考再广播 turn.tool，确保中途打开客户端能实时衔接多步进度
+          flushWakeStart();
           hadToolStepsInTurn = true;
           messages.push({
             role: "assistant",
@@ -2610,13 +2892,6 @@ export class DirectEngine {
 
           const stepToolResults: Array<{ tc: ChatToolCall; ok: boolean; output: string }> = [];
           for (const tc of stepToolCalls) {
-            const innerCheck =
-              tc.name === "call_tool" && typeof tc.arguments.name === "string"
-                ? tc.arguments.name.trim()
-                : tc.name;
-            if (tc.name === "express" || innerCheck === "door" || innerCheck === "share") {
-              flushWakeStart();
-            }
             const innerName =
               tc.name === "call_tool" && typeof tc.arguments.name === "string"
                 ? tc.arguments.name.trim()
@@ -2626,7 +2901,7 @@ export class DirectEngine {
               innerName === "look_at_screen" ? "screen" : "general";
             const toolLabel = formatToolActionLabel(innerName, opts.mode);
             if (!isEmbodiedOnly) {
-              opts.callbacks?.onToolProgress?.({
+              const runningProgress: ToolProgressEvent = {
                 turnId,
                 callId: tc.id,
                 name: innerName,
@@ -2634,7 +2909,9 @@ export class DirectEngine {
                 kind: toolKind,
                 status: "running",
                 step,
-              });
+              };
+              upsertLiveToolProgress(runningProgress);
+              opts.callbacks?.onToolProgress?.(runningProgress);
             }
 
             const result = await this.deps.registry.invoke(tc.name, tc.arguments, toolCtx);
@@ -2664,6 +2941,7 @@ export class DirectEngine {
                 status: result.ok ? "done" : "error",
                 step,
               };
+              upsertLiveToolProgress(doneProgress);
               toolProgress.push(doneProgress);
               opts.callbacks?.onToolProgress?.(doneProgress);
             }
@@ -2991,8 +3269,13 @@ export class DirectEngine {
         }
       }
 
-      // 门状态系统提示必须在当轮助手消息落盘之后写入，保证时间线时序为「思考/操作/回复 → 门状态变更」
-      flushPendingDoorUpdates();
+      const errorCheckpoint = lastError ? buildCheckpoint() : undefined;
+
+      // 门状态/个签系统提示仅在本轮未报错落盘后写入，保证时间线时序为「思考/操作/回复 → 门状态变更」；
+      // 报错轮若存在断点检查点，暂存待重试成功后再落盘；无检查点的首步报错也不提前写出孤立系统提示。
+      if (!lastError) {
+        flushPendingDoorUpdates();
+      }
 
       if (!lastError && thresholdReached) {
         const cutoffSeq =
@@ -3033,37 +3316,10 @@ export class DirectEngine {
         rolledOver,
         touchedMemoryPaths: touched,
         error: lastError,
-        ...(lastError ? { checkpoint: buildCheckpoint() } : {}),
+        ...(errorCheckpoint ? { checkpoint: errorCheckpoint } : {}),
       };
     } catch (err) {
-      if (toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0) {
-        for (const upd of toolCtx.pendingDoorUpdates) {
-          const { event: doorEv } = this.deps.events.append({
-            sessionId: turnSessionId,
-            turnId,
-            role: "system",
-            kind: "door.updated",
-            content: upd.content,
-            metadata: { from: upd.from, to: upd.to, note: upd.note },
-          });
-          opts.callbacks?.onSystemNoticePersisted?.(doorEv);
-        }
-        toolCtx.pendingDoorUpdates.length = 0;
-      }
-      if (toolCtx.pendingSystemNotices && toolCtx.pendingSystemNotices.length > 0) {
-        for (const notice of toolCtx.pendingSystemNotices) {
-          const { event: noticeEv } = this.deps.events.append({
-            sessionId: turnSessionId,
-            turnId,
-            role: "system",
-            kind: notice.kind,
-            content: notice.content,
-            metadata: notice.metadata ?? null,
-          });
-          opts.callbacks?.onSystemNoticePersisted?.(noticeEv);
-        }
-        toolCtx.pendingSystemNotices.length = 0;
-      }
+      const errorCheckpoint = buildCheckpoint();
       const message = err instanceof Error ? err.message || "生成过程中发生未预期异常" : "生成过程中发生未预期异常";
       lastError = { code: "PROVIDER_ERROR", message, retryable: true };
       opts.callbacks?.onTurnError?.({ turnId, ...lastError });
@@ -3079,11 +3335,12 @@ export class DirectEngine {
         rolledOver,
         touchedMemoryPaths: Array.from(toolCtx.touchedMemoryPaths),
         error: lastError,
-        checkpoint: buildCheckpoint(),
+        checkpoint: errorCheckpoint,
       };
     } finally {
       if (this.activeTurn?.turnId === turnId) {
         this.activeTurn = null;
+        this.activeTurnSnapshotProvider = null;
       }
     }
   }

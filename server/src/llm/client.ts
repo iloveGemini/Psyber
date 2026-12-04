@@ -459,7 +459,8 @@ export class PiAiChatClient implements ChatModelClient {
             stopReason,
           };
         } else if (ev.type === "error") {
-          if (ev.reason === "aborted") return;
+          // 仅当确实由调用方 AbortSignal 触发中止时才静默退出；上游/网络异常引发的 aborted 必须透出错误避免误落盘未完成步骤
+          if (ev.reason === "aborted" && request.signal?.aborted) return;
           const errMsg = ev.error?.errorMessage || "模型调用失败";
           const { code, retryable } = classifyLlmError(errMsg);
           yield { type: "error", code, message: errMsg, retryable };

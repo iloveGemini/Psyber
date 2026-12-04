@@ -39,7 +39,7 @@ import {
   normalizeRelPath,
   type MemoryTools,
 } from "../memory/tools.ts";
-import type { EventStore } from "../store/events.ts";
+import { resolveEventCursorSeq, type EventStore } from "../store/events.ts";
 import {
   MEMORY_5_TOOL_DEFINITIONS,
   WRITE_EPISODES_TOOL_DEFINITION,
@@ -1278,38 +1278,78 @@ async function executeSingleTidyPass(
   };
 }
 
+function queryPendingEventRows(
+  db: Database,
+  cursorId: string,
+  maxSeq?: number | null,
+  excludeEventIds?: ReadonlySet<string>,
+): RawEventRow[] {
+  // 优先按 cursorId 反查实际 seq 后以 seq > cursorSeq 查询，避免排队消息 moveEventToTail 后旧 ULID 导致漏整理
+  const cursorSeq = resolveEventCursorSeq(db, cursorId);
+  const hasMaxSeq = typeof maxSeq === "number" && Number.isFinite(maxSeq);
+  const rows = (
+    cursorSeq !== null
+      ? hasMaxSeq
+        ? db
+            .query(
+              `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+               FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND seq > ?
+                 AND seq <= ?
+               ORDER BY seq ASC`,
+            )
+            .all(cursorSeq, maxSeq)
+        : db
+            .query(
+              `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+               FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND seq > ?
+               ORDER BY seq ASC`,
+            )
+            .all(cursorSeq)
+      : hasMaxSeq
+        ? db
+            .query(
+              `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+               FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND id > ?
+                 AND seq <= ?
+               ORDER BY seq ASC`,
+            )
+            .all(cursorId, maxSeq)
+        : db
+            .query(
+              `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
+               FROM events
+               WHERE status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant', 'tool')
+                 AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
+                 AND id > ?
+               ORDER BY seq ASC`,
+            )
+            .all(cursorId)
+  ) as RawEventRow[];
+  if (!excludeEventIds || excludeEventIds.size === 0) return rows;
+  return rows.filter((r) => !excludeEventIds.has(r.id));
+}
+
 function queryNextPendingBatch(
   db: Database,
   cursorId: string,
   maxSeq?: number | null,
   budgetChars = MIN_COLD_TIDY_BUDGET_CHARS,
+  excludeEventIds?: ReadonlySet<string>,
 ): RawEventRow[] {
-  const allPending = (
-    typeof maxSeq === "number" && Number.isFinite(maxSeq)
-      ? db
-          .query(
-            `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
-             FROM events
-             WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-               AND id > ?
-               AND seq <= ?
-             ORDER BY seq ASC`,
-          )
-          .all(cursorId, maxSeq)
-      : db
-          .query(
-            `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
-             FROM events
-             WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-               AND id > ?
-             ORDER BY seq ASC`,
-          )
-          .all(cursorId)
-  ) as RawEventRow[];
+  const allPending = queryPendingEventRows(db, cursorId, maxSeq, excludeEventIds);
 
   const batch: RawEventRow[] = [];
   let chars = 0;
@@ -1336,33 +1376,9 @@ function queryAllPendingEvents(
   db: Database,
   cursorId: string,
   maxSeq?: number | null,
+  excludeEventIds?: ReadonlySet<string>,
 ): RawEventRow[] {
-  return (
-    typeof maxSeq === "number" && Number.isFinite(maxSeq)
-      ? db
-          .query(
-            `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
-             FROM events
-             WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-               AND id > ?
-               AND seq <= ?
-             ORDER BY seq ASC`,
-          )
-          .all(cursorId, maxSeq)
-      : db
-          .query(
-            `SELECT id, seq, turn_id, status, role, kind, content, metadata, created_at
-             FROM events
-             WHERE status IN ('active', 'retracted')
-               AND role IN ('user', 'assistant', 'tool')
-               AND kind IN ('chat', 'wake', 'door_note', 'wake_trigger', 'tool_result', 'cinema_relay')
-               AND id > ?
-             ORDER BY seq ASC`,
-          )
-          .all(cursorId)
-  ) as RawEventRow[];
+  return queryPendingEventRows(db, cursorId, maxSeq, excludeEventIds);
 }
 
 export async function runMemoryTidyTask(
@@ -1371,6 +1387,7 @@ export async function runMemoryTidyTask(
     taskType: TidyTaskType;
     nightDate?: string;
     maxSeq?: number | null;
+    excludeEventIds?: ReadonlySet<string>;
     hotSession?: HotTidySessionContext | null;
     isHistoricalReplay?: boolean;
     historicalDistanceNote?: string;
@@ -1390,7 +1407,7 @@ export async function runMemoryTidyTask(
     // 优先尝试会话尾部热写（吃满 KV Cache）；仅在 CONTEXT_OVERFLOW 时自动降级回 10k 分批冷写
     if (activeHotSession) {
       const cursorId = deps.events.getCursor("daily_wrapup") ?? "";
-      const allPending = queryAllPendingEvents(deps.db, cursorId, opts.maxSeq);
+      const allPending = queryAllPendingEvents(deps.db, cursorId, opts.maxSeq, opts.excludeEventIds);
       if (allPending.length === 0) {
         return {
           ok: true,
@@ -1438,7 +1455,13 @@ export async function runMemoryTidyTask(
     let coldBudgetChars = computeColdTidyBudgetChars(deps.chatModel, deps.getConfig?.());
     while (true) {
       const cursorId = deps.events.getCursor("daily_wrapup") ?? "";
-      const batch = queryNextPendingBatch(deps.db, cursorId, opts.maxSeq, coldBudgetChars);
+      const batch = queryNextPendingBatch(
+        deps.db,
+        cursorId,
+        opts.maxSeq,
+        coldBudgetChars,
+        opts.excludeEventIds,
+      );
       if (batch.length === 0) break;
       const passRes = await executeSingleTidyPass(deps, {
         taskType: "daily_wrapup",
@@ -1496,7 +1519,7 @@ export async function runMemoryTidyTask(
 
   if (activeHotSession) {
     const cursorId = deps.events.getCursor("daily_wrapup") ?? "";
-    const allPending = queryAllPendingEvents(deps.db, cursorId, opts.maxSeq);
+    const allPending = queryAllPendingEvents(deps.db, cursorId, opts.maxSeq, opts.excludeEventIds);
     if (allPending.length > 0) {
       const hotDrain = await executeSingleTidyPass(deps, {
         taskType: "daily_wrapup",
@@ -1527,7 +1550,13 @@ export async function runMemoryTidyTask(
     let coldPassCount = 0;
     while (true) {
       const cursorId = deps.events.getCursor("daily_wrapup") ?? "";
-      const batch = queryNextPendingBatch(deps.db, cursorId, opts.maxSeq, coldBudgetChars);
+      const batch = queryNextPendingBatch(
+        deps.db,
+        cursorId,
+        opts.maxSeq,
+        coldBudgetChars,
+        opts.excludeEventIds,
+      );
       if (batch.length === 0) break;
       const drainRes = await executeSingleTidyPass(deps, {
         taskType: "daily_wrapup",

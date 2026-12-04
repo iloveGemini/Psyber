@@ -598,6 +598,7 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<DoorStatus> getDoor(ConnectionProfile profile) async => door;
 
   String? activeTurnId;
+  ActiveTurnState? activeTurn;
   int? latestStreamSeq;
   String? lastOpenedEventId;
 
@@ -613,6 +614,7 @@ class FakePsyberApiClient implements PsyberApiClient {
       hasMore: false,
       latestEventSeq: history.isEmpty ? 0 : history.last.seq,
       activeTurnId: activeTurnId,
+      activeTurn: activeTurn,
       latestStreamSeq: latestStreamSeq,
     );
   }
@@ -3124,13 +3126,20 @@ void main() {
     expect(controller.activeTurnNotifier.value?.turnId, 'turn_wake_live');
     expect(controller.activeTurnNotifier.value?.mode, 'wake');
 
-    // 即使快照返回 activeTurnId=null 且历史中尚未落盘该回复，也不得误清进行中的 wake 流式态
+    // 即使快照返回 activeTurnId=null 且历史中尚未落盘该回复，在实时 SSE 在线时也不得误清进行中的 wake 流式态
     api.activeTurnId = null;
     await controller.refreshSnapshot();
     expect(controller.activeTurnNotifier.value?.turnId, 'turn_wake_live');
     expect(controller.activeTurnNotifier.value?.text, '早安，刚醒来想起你。');
 
-    // 一旦该 wake 回复已落盘进历史，快照刷新应正常收起流式态
+    // 若断线重连（_sseSub 为空）且服务端已返回 latestStreamSeq 同时明确无在途轮次，说明该 wake 已异常终止，应及时清理忙碌态
+    api.latestStreamSeq = 12;
+    await controller.connectAndSync();
+    expect(controller.activeTurnNotifier.value, isNull);
+
+    // 重新进入流式 wake 后，一旦该 wake 回复已落盘进历史，快照刷新应正常收起流式态
+    api.emitSse('turn.start', {'turnId': 'turn_wake_live', 'mode': 'wake'}, id: '13');
+    api.emitSse('turn.text', {'turnId': 'turn_wake_live', 'delta': '早安，刚醒来想起你。'}, id: '14');
     api.history.add(
       const TimelineItem(
         id: 'ev_wake_done',
@@ -3145,6 +3154,194 @@ void main() {
     );
     await controller.refreshSnapshot();
     expect(controller.activeTurnNotifier.value, isNull);
+  });
+
+  test('多步唤醒轮启动后中途打开客户端：按 activeTurn 快照立即还原多步进度并无缝接收后续实时流', () async {
+    final parsedPage = HistoryPage.fromJson({
+      'items': const <Object>[],
+      'hasMore': false,
+      'latestEventSeq': 10,
+      'activeTurnId': 'turn_wake_mid_open',
+      'latestStreamSeq': 88,
+      'activeTurn': {
+        'turnId': 'turn_wake_mid_open',
+        'mode': 'wake',
+        'thinking': '先翻翻近期状态。\n\n准备打招呼。',
+        'text': '早安，刚看了笔记',
+        'blocks': [
+          {'type': 'text', 'text': '早安，刚看了笔记'},
+        ],
+        'expressions': const <Object>[],
+        'tools': [
+          {
+            'turnId': 'turn_wake_mid_open',
+            'callId': 'tc_mid_1',
+            'name': 'read',
+            'label': '趁你不在，翻看了旧笔记',
+            'kind': 'general',
+            'status': 'done',
+            'step': 0,
+          },
+        ],
+        'journalSteps': [
+          {
+            'step': 0,
+            'thinking': '先翻翻近期状态。',
+            'tools': [
+              {
+                'turnId': 'turn_wake_mid_open',
+                'callId': 'tc_mid_1',
+                'name': 'read',
+                'label': '趁你不在，翻看了旧笔记',
+                'kind': 'general',
+                'status': 'done',
+                'step': 0,
+              },
+            ],
+          },
+          {
+            'step': 1,
+            'thinking': '准备打招呼。',
+            'tools': const <Object>[],
+          },
+        ],
+      },
+    });
+    expect(parsedPage.activeTurn, isNotNull);
+    expect(parsedPage.activeTurn!.mode, 'wake');
+    expect(parsedPage.activeTurn!.tools.length, 1);
+    expect(parsedPage.activeTurn!.journalSteps.length, 2);
+
+    final api = FakePsyberApiClient()
+      ..activeTurnId = parsedPage.activeTurnId
+      ..activeTurn = parsedPage.activeTurn
+      ..latestStreamSeq = parsedPage.latestStreamSeq;
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-wake-mid',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+
+    // 1. 刚打开客户端即完整还原多步工具与前缀正文，且 SSE 从 88 续传
+    expect(api.lastOpenedEventId, '88');
+    expect(controller.activeTurnNotifier.value?.turnId, 'turn_wake_mid_open');
+    expect(controller.activeTurnNotifier.value?.mode, 'wake');
+    expect(controller.activeTurnNotifier.value?.tools.length, 1);
+    expect(controller.activeTurnNotifier.value?.text, '早安，刚看了笔记');
+
+    // 2. 即使同轮再收到 turn.start 也不清空已还原的工具与正文，后续 turn.text 实时续拼
+    api.emitSse('turn.start', {'turnId': 'turn_wake_mid_open', 'mode': 'wake'}, id: '89');
+    api.emitSse('turn.text', {'turnId': 'turn_wake_mid_open', 'delta': '，记得带伞。'}, id: '90');
+    expect(controller.activeTurnNotifier.value?.tools.length, 1);
+    expect(controller.activeTurnNotifier.value?.text, '早安，刚看了笔记，记得带伞。');
+  });
+
+  test('唤醒或忙碌排队期间收到 message.updated(reorder) 时，客户端按新 seq 即时重排用户消息到回复轮之前', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-reorder',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+
+    // 模拟排队用户消息先以 seq=10 入列，随后唤醒轮以 seq=11/12 落盘
+    api.emitSse(
+      'message.created',
+      {
+        'message': {
+          'id': 'ev_user_queued',
+          'seq': 10,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_u1',
+          'role': 'user',
+          'kind': 'chat',
+          'content': '早安呀',
+          'createdAt': 1795046400000,
+        },
+      },
+      id: '1',
+    );
+    api.emitSse(
+      'message.created',
+      {
+        'message': {
+          'id': 'ev_wake_trigger',
+          'seq': 11,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_w1',
+          'role': 'user',
+          'kind': 'wake_trigger',
+          'content': '早晨唤醒',
+          'wakePhrase': '自己醒来了一会儿',
+          'createdAt': 1795046401000,
+        },
+      },
+      id: '2',
+    );
+    api.emitSse(
+      'message.created',
+      {
+        'message': {
+          'id': 'ev_wake_reply',
+          'seq': 12,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_w1',
+          'role': 'assistant',
+          'kind': 'wake',
+          'content': '刚醒来晒晒太阳',
+          'createdAt': 1795046402000,
+        },
+      },
+      id: '3',
+    );
+
+    // 服务端开跑排队轮时下发 reorder，将 ev_user_queued 顺延至 seq=13
+    api.emitSse(
+      'message.updated',
+      {
+        'action': 'reorder',
+        'message': {
+          'id': 'ev_user_queued',
+          'seq': 13,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_u1',
+          'role': 'user',
+          'kind': 'chat',
+          'content': '早安呀',
+          'createdAt': 1795046402000,
+        },
+      },
+      id: '4',
+    );
+
+    expect(
+      controller.timelineNotifier.value.map((e) => '${e.id}:${e.seq}').toList(),
+      ['ev_wake_trigger:11', 'ev_wake_reply:12', 'ev_user_queued:13'],
+    );
   });
 
   test('网易云播放中切换音质档位重载成功后回推最新状态，解析失败时回推 isPlaying: false', () async {
@@ -6409,6 +6606,42 @@ void main() {
       expect(api.selectedCinemaWindows, [201]);
     },
   );
+
+  test('refreshSnapshot 恢复在途 activeTurn 时清空旧 turnFailureNotifier 避免错误条残留', () async {
+    final api = FakePsyberApiClient()
+      ..activeTurnId = 'turn_recovered_1'
+      ..activeTurn = const ActiveTurnState(
+        turnId: 'turn_recovered_1',
+        mode: 'wake',
+        text: '刚醒来给你回消息',
+      );
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-clear-fail',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    controller.turnFailureNotifier.value = const TurnFailureState(
+      turnId: 'turn_old_failed',
+      code: 'PROVIDER_ERROR',
+      message: '旧报错',
+      retryable: true,
+    );
+
+    await controller.refreshSnapshot();
+    expect(controller.activeTurnNotifier.value?.turnId, 'turn_recovered_1');
+    expect(controller.turnFailureNotifier.value, isNull);
+  });
 }
 
 class _FakeTranslationBridge implements TranslationBridge {

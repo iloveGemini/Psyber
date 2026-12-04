@@ -1339,6 +1339,132 @@ class TimelineItem {
 }
 
 @immutable
+class ActiveTurnState {
+  const ActiveTurnState({
+    required this.turnId,
+    required this.mode,
+    this.thinking = '',
+    this.text = '',
+    this.blocks = const <MessageBlock>[],
+    this.latestExpression,
+    this.expressions = const <ExpressionPayload>[],
+    this.tools = const <ToolProgressItem>[],
+    this.journalSteps = const <TurnJournalStep>[],
+  });
+
+  final String turnId;
+  final String mode;
+  final String thinking;
+  final String text;
+  final List<MessageBlock> blocks;
+  final ExpressionPayload? latestExpression;
+  final List<ExpressionPayload> expressions;
+  final List<ToolProgressItem> tools;
+  final List<TurnJournalStep> journalSteps;
+
+  bool get hasLiveContent =>
+      thinking.isNotEmpty ||
+      text.isNotEmpty ||
+      blocks.isNotEmpty ||
+      expressions.isNotEmpty ||
+      tools.isNotEmpty ||
+      journalSteps.isNotEmpty;
+
+  factory ActiveTurnState.fromJson(Map<String, dynamic> json) {
+    final blocks = <MessageBlock>[];
+    final rawBlocks = json['blocks'];
+    if (rawBlocks is List<dynamic>) {
+      for (final entry in rawBlocks) {
+        if (entry is Map<String, dynamic>) {
+          final parsed = MessageBlock.fromJson(entry);
+          if (parsed != null) blocks.add(parsed);
+        }
+      }
+    }
+    final expressions = <ExpressionPayload>[];
+    final rawExpressions = json['expressions'];
+    if (rawExpressions is List<dynamic>) {
+      for (final entry in rawExpressions) {
+        if (entry is Map<String, dynamic>) {
+          expressions.add(ExpressionPayload.fromJson(entry));
+        }
+      }
+    }
+    final tools = <ToolProgressItem>[];
+    final rawTools = json['tools'];
+    if (rawTools is List<dynamic>) {
+      for (final entry in rawTools) {
+        if (entry is Map<String, dynamic>) {
+          tools.add(ToolProgressItem.fromJson(entry));
+        }
+      }
+    }
+    final journalSteps = <TurnJournalStep>[];
+    final rawSteps = json['journalSteps'];
+    if (rawSteps is List<dynamic>) {
+      for (final entry in rawSteps) {
+        if (entry is Map<String, dynamic>) {
+          final stepNum = (entry['step'] as num?)?.toInt() ?? journalSteps.length;
+          final stepThinking = entry['thinking'] as String? ?? '';
+          final stepTools = <ToolProgressItem>[];
+          final rawStepTools = entry['tools'];
+          if (rawStepTools is List<dynamic>) {
+            for (final t in rawStepTools) {
+              if (t is Map<String, dynamic>) {
+                stepTools.add(ToolProgressItem.fromJson(t));
+              }
+            }
+          }
+          if (stepThinking.isNotEmpty || stepTools.isNotEmpty) {
+            journalSteps.add(
+              TurnJournalStep(
+                step: stepNum,
+                thinking: stepThinking,
+                progressTools: List<ToolProgressItem>.unmodifiable(stepTools),
+              ),
+            );
+          }
+        }
+      }
+    }
+    return ActiveTurnState(
+      turnId: json['turnId'] as String? ?? '',
+      mode: json['mode'] as String? ?? 'chat',
+      thinking: json['thinking'] as String? ?? '',
+      text: json['text'] as String? ?? '',
+      blocks: List<MessageBlock>.unmodifiable(blocks),
+      latestExpression: expressions.isNotEmpty ? expressions.last : null,
+      expressions: List<ExpressionPayload>.unmodifiable(expressions),
+      tools: List<ToolProgressItem>.unmodifiable(tools),
+      journalSteps: List<TurnJournalStep>.unmodifiable(journalSteps),
+    );
+  }
+
+  ActiveTurnState copyWith({
+    String? mode,
+    String? thinking,
+    String? text,
+    List<MessageBlock>? blocks,
+    ExpressionPayload? latestExpression,
+    List<ExpressionPayload>? expressions,
+    List<ToolProgressItem>? tools,
+    List<TurnJournalStep>? journalSteps,
+  }) {
+    return ActiveTurnState(
+      turnId: turnId,
+      mode: mode ?? this.mode,
+      thinking: thinking ?? this.thinking,
+      text: text ?? this.text,
+      blocks: blocks ?? this.blocks,
+      latestExpression: latestExpression ?? this.latestExpression,
+      expressions: expressions ?? this.expressions,
+      tools: tools ?? this.tools,
+      journalSteps: journalSteps ?? this.journalSteps,
+    );
+  }
+}
+
+@immutable
 class HistoryPage {
   const HistoryPage({
     required this.items,
@@ -1347,6 +1473,7 @@ class HistoryPage {
     this.nextBefore,
     this.activeSessionId,
     this.activeTurnId,
+    this.activeTurn,
     this.latestStreamSeq,
     this.rolloverInProgress = false,
     this.identity,
@@ -1359,6 +1486,7 @@ class HistoryPage {
   final int latestEventSeq;
   final String? activeSessionId;
   final String? activeTurnId;
+  final ActiveTurnState? activeTurn;
   final int? latestStreamSeq;
   final bool rolloverInProgress;
   final IdentityInfo? identity;
@@ -1376,13 +1504,22 @@ class HistoryPage {
     }
     final rawUsage = json['contextUsage'];
     final rawIdentity = json['identity'];
+    final rawActiveTurn = json['activeTurn'];
+    final parsedActiveTurn = rawActiveTurn is Map<String, dynamic>
+        ? ActiveTurnState.fromJson(rawActiveTurn)
+        : null;
+    final validActiveTurn =
+        parsedActiveTurn != null && parsedActiveTurn.turnId.isNotEmpty
+            ? parsedActiveTurn
+            : null;
     return HistoryPage(
       items: items,
       hasMore: json['hasMore'] == true,
       nextBefore: json['nextBefore'] as String?,
       latestEventSeq: (json['latestEventSeq'] as num?)?.toInt() ?? 0,
       activeSessionId: json['activeSessionId'] as String?,
-      activeTurnId: json['activeTurnId'] as String?,
+      activeTurnId: json['activeTurnId'] as String? ?? validActiveTurn?.turnId,
+      activeTurn: validActiveTurn,
       latestStreamSeq: (json['latestStreamSeq'] as num?)?.toInt(),
       rolloverInProgress: json['rolloverInProgress'] == true,
       identity: rawIdentity is Map<String, dynamic>
