@@ -927,18 +927,49 @@ class FakePsyberApiClient implements PsyberApiClient {
     return CinemaStartResult(session: session, bridge: bridge);
   }
 
-  @override
-  Future<List<CinemaWindowItem>> listCinemaWindows(ConnectionProfile profile) async {
-    return const [
+  CinemaWindowList cinemaWindowList = const CinemaWindowList(
+    windows: [
       CinemaWindowItem(windowId: 101, owner: 'IINA', title: '测试剧集 第1集'),
-    ];
+    ],
+  );
+  Future<CinemaWindowList> Function()? cinemaWindowsLoader;
+  final List<int> selectedCinemaWindows = <int>[];
+  final List<String> selectedCinemaModes = <String>[];
+
+  @override
+  Future<CinemaWindowList> listCinemaWindows(ConnectionProfile profile) async {
+    if (cinemaWindowsLoader != null) {
+      return cinemaWindowsLoader!();
+    }
+    return cinemaWindowList;
   }
 
   @override
-  Future<void> selectCinemaWindow(ConnectionProfile profile, int windowId) async {}
+  Future<void> selectCinemaWindow(ConnectionProfile profile, int windowId) async {
+    selectedCinemaWindows.add(windowId);
+  }
 
   @override
-  Future<void> setCinemaMode(ConnectionProfile profile, String mode) async {}
+  Future<void> setCinemaMode(ConnectionProfile profile, String mode) async {
+    selectedCinemaModes.add(mode);
+    if (activeActivity != null) {
+      final resolvedMode = mode == 'auto' ? 'drama' : mode;
+      activeActivity = ActivitySessionView(
+        id: activeActivity!.id,
+        slug: activeActivity!.slug,
+        title: activeActivity!.title,
+        topicHint: activeActivity!.topicHint,
+        status: activeActivity!.status,
+        startedAt: activeActivity!.startedAt,
+        lastHeartbeatAt: activeActivity!.lastHeartbeatAt,
+        metadata: <String, dynamic>{
+          ...activeActivity!.metadata,
+          'contentMode': resolvedMode,
+          'contentModeOverride': mode,
+        },
+      );
+    }
+  }
 
   List<CinemaCharacterItem> cinemaCharacters = <CinemaCharacterItem>[];
   List<CinemaCharacterProposal> cinemaProposals = <CinemaCharacterProposal>[];
@@ -6261,6 +6292,121 @@ void main() {
         (patch['mcpSecrets'] as Map<String, dynamic>)['remote-docs_auth'],
         'tok_plain_123',
       );
+    },
+  );
+
+  testWidgets(
+    '伴看窗口选择器支持空列表保留 auto 勾选、3 秒自动刷新、手动刷新与三态内容模式切换',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      var listCalls = 0;
+      final api = FakePsyberApiClient()
+        ..cinemaBridgeInfo = const CinemaBridgeInfo(
+          bridgeUrl: 'http://127.0.0.1:18765',
+          configured: true,
+          reachable: true,
+          autoStart: true,
+          canAutoStart: true,
+          contentMode: 'drama',
+          contentModeOverride: 'auto',
+        )
+        ..activeActivity = const ActivitySessionView(
+          id: 'act_cine_ui_1',
+          slug: 'cinema',
+          title: '漫长的季节',
+          topicHint: '漫长的季节',
+          status: 'active',
+          startedAt: 1795046400000,
+          lastHeartbeatAt: 1795046400000,
+          metadata: <String, dynamic>{
+            'bridgeConnected': true,
+            'contentMode': 'drama',
+            'contentModeOverride': 'auto',
+          },
+        );
+      api.cinemaWindowsLoader = () async {
+        listCalls += 1;
+        if (listCalls == 1) {
+          return CinemaWindowList.fromJson(const <String, dynamic>{
+            'windows': <Object>[],
+            'activeWindowId': null,
+            'selectionMode': 'auto',
+          });
+        }
+        return CinemaWindowList.fromJson(const <String, dynamic>{
+          'windows': <Object>[
+            {'window_id': 201, 'owner': 'IINA', 'title': '漫长的季节 第1集'},
+            {'window_id': 202, 'owner': 'Chrome', 'title': '花儿与少年 第3期'},
+          ],
+          'activeWindowId': 202,
+          'selectionMode': 'manual',
+        });
+      };
+
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('right_drawer_button')));
+      await tester.pumpAndSettle();
+
+      // 1. 验证三态模式菜单：初始自动识别为影视，切锁定综艺后再切回自动
+      expect(find.text('自动·影视'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('cinema_mode_menu_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('锁定综艺模式'));
+      await tester.pumpAndSettle();
+      expect(api.selectedCinemaModes, ['variety']);
+      expect(find.text('综艺模式'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('cinema_mode_menu_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('自动识别'));
+      await tester.pumpAndSettle();
+      expect(api.selectedCinemaModes, ['variety', 'auto']);
+      expect(find.text('自动·影视'), findsOneWidget);
+
+      // 2. 打开选窗口弹窗：即便初始列表为空，selectionMode=auto 仍勾选「自动识别播放器窗口」
+      await tester.tap(find.text('选窗口'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cinema_window_auto_check')), findsOneWidget);
+      expect(find.textContaining('暂未检测到打开的视频窗口'), findsOneWidget);
+
+      // 3. 3 秒定时静默刷新触发后，列表出现新窗口并高亮当前 activeWindowId=202
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      expect(listCalls, greaterThanOrEqualTo(2));
+      expect(find.byKey(const Key('cinema_window_auto_check')), findsNothing);
+      expect(find.byKey(const Key('cinema_window_check_202')), findsOneWidget);
+
+      // 4. 手动刷新按钮可正常触发，并可点选目标窗口
+      final callsBeforeManual = listCalls;
+      await tester.tap(find.byKey(const Key('cinema_window_refresh_button')));
+      await tester.pumpAndSettle();
+      expect(listCalls, greaterThan(callsBeforeManual));
+
+      await tester.tap(find.byKey(const Key('cinema_window_item_201')));
+      await tester.pumpAndSettle();
+      expect(api.selectedCinemaWindows, [201]);
     },
   );
 }

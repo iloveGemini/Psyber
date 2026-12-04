@@ -112,11 +112,11 @@
 ## 3. 观影扩展子路由（Ring 1.5 首个 `ActivityPlugin`: `cinema`）
 
 挂载于 `/api/v1/activities/cinema/*`，完全隔离在扩展模块内：
-- `POST /api/v1/activities/cinema/start` — 开启观影会话（当 `cinema.bridgeUrl` 指向本机回环地址且 `/health` 不可达、并开启 `cinema.autoStart` 时，自动拉起本地采集命令如 `cowatch serve` 并轮询等待就绪后再执行 `/resume` 补全剧名/集数/进度；若命令行缺失或超时则安全降级纯文字伴看并附可读 `bridge.error`），激活 `activityHint: "cinema"`
+- `POST /api/v1/activities/cinema/start` — 开启观影会话（当 `cinema.bridgeUrl` 指向本机回环地址且 `/health` 不可达、并开启 `cinema.autoStart` 时，自动拉起本地采集命令如 `cowatch serve` 并轮询等待就绪后再执行 `/resume` 补全剧名/集数/进度；服务端重启或运行期掉线时亦支持按需自动重拉恢复；若命令行缺失或超时则安全降级纯文字伴看并附可读 `bridge.error`），激活 `activityHint: "cinema"`
 - `POST /api/v1/activities/cinema/frame` — 手动上报当前进度、可选字幕、单帧或 **2×2 四宫格分镜图**（存 `media/` 返回 hash；注：推流采样间隔由采集端 `cowatch` 自控，服务端仅校验 `≤ 512 KB` 单图体积并原样落盘）及可选角色定妆小抄同步
 - `POST /api/v1/activities/cinema/end` — 结束观影（若采集进程由服务端本次自动拉起且 `cinema.stopOnEnd` 为 `true`，执行 `SIGTERM` 优雅关闭；否则按 `syncPauseResume` 联动 `/pause` 休眠且绝不误杀外部手动启动进程），触发活动收尾回调
 - `GET /api/v1/activities/cinema/grid` — 带 Bearer 鉴权代理本地采集源的最新 2×2 四宫格缩略图（供跨端 Flutter 顶栏预览）
-- `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口、切换 `auto` / `drama` / `variety` 内容模式
+- `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口（`GET /windows` 返回 `{ windows, activeWindowId, selectionMode }`，标注当前激活窗口与 `"auto" | "manual"` 模式）、切换 `auto` / `drama` / `variety` 内容模式（会话与状态同步透出 `contentModeOverride`）
 - `GET /api/v1/activities/cinema/characters` / `DELETE /api/v1/activities/cinema/characters/:name` — 查询当前剧集已确认角色表与待确认角色变更提案列表，或手动移除指定角色
 - `GET /api/v1/activities/cinema/avatar` / `GET /api/v1/activities/cinema/proposals/:id/preview` — 带 Bearer 鉴权代理角色正式定妆照与待确认预抠人脸图
 - `POST /api/v1/activities/cinema/proposals/:id/decide` — 审批角色变更提案（`action: "approve" | "edit_and_approve" | "reject"`，编辑确认支持改名/别名/外貌/装扮/关系后转正，变更广播 `cinema.proposals.updated` SSE）

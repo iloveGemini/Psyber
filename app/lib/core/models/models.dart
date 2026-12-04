@@ -3123,6 +3123,7 @@ class CinemaBridgeInfo {
     this.episodeTitle,
     this.progress,
     this.contentMode,
+    this.contentModeOverride,
   });
 
   final String bridgeUrl;
@@ -3141,6 +3142,7 @@ class CinemaBridgeInfo {
   final String? episodeTitle;
   final String? progress;
   final String? contentMode;
+  final String? contentModeOverride;
 
   factory CinemaBridgeInfo.fromJson(Map<String, dynamic> json) {
     final rawHealth = json['health'];
@@ -3162,6 +3164,7 @@ class CinemaBridgeInfo {
       episodeTitle: (health['episode_title'] as String?)?.trim(),
       progress: (health['progress'] as String?)?.trim(),
       contentMode: (health['content_mode'] as String?)?.trim(),
+      contentModeOverride: (health['content_mode_override'] as String?)?.trim(),
     );
   }
 }
@@ -3178,6 +3181,48 @@ class CinemaStartResult {
   final CinemaBridgeInfo? bridge;
 }
 
+/// 本地可伴看视频窗口列表及当前选中状态。
+@immutable
+class CinemaWindowList {
+  const CinemaWindowList({
+    this.windows = const <CinemaWindowItem>[],
+    this.activeWindowId,
+    this.selectionMode,
+  });
+
+  final List<CinemaWindowItem> windows;
+  final int? activeWindowId;
+  final String? selectionMode;
+
+  bool get isAutoMode => selectionMode == 'auto';
+
+  factory CinemaWindowList.fromJson(Map<String, dynamic> json) {
+    final activeWindowId = (json['activeWindowId'] as num?)?.toInt();
+    final rawMode = (json['selectionMode'] as String?)?.trim();
+    final selectionMode =
+        (rawMode != null && rawMode.isNotEmpty) ? rawMode : null;
+    final raw = json['windows'];
+    final windows = raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(
+              (w) => CinemaWindowItem.fromJson(
+                w,
+                activeWindowId: activeWindowId,
+                selectionMode: selectionMode,
+              ),
+            )
+            .where((w) => w.windowId > 0)
+            .toList(growable: false)
+        : const <CinemaWindowItem>[];
+    return CinemaWindowList(
+      windows: List<CinemaWindowItem>.unmodifiable(windows),
+      activeWindowId: activeWindowId,
+      selectionMode: selectionMode,
+    );
+  }
+}
+
 /// 本地可伴看视频窗口条目。
 @immutable
 class CinemaWindowItem {
@@ -3185,17 +3230,28 @@ class CinemaWindowItem {
     required this.windowId,
     required this.owner,
     required this.title,
+    this.isActive = false,
+    this.selectionMode,
   });
 
   final int windowId;
   final String owner;
   final String title;
+  final bool isActive;
+  final String? selectionMode;
 
-  factory CinemaWindowItem.fromJson(Map<String, dynamic> json) {
+  factory CinemaWindowItem.fromJson(
+    Map<String, dynamic> json, {
+    int? activeWindowId,
+    String? selectionMode,
+  }) {
+    final wid = (json['window_id'] as num?)?.toInt() ?? 0;
     return CinemaWindowItem(
-      windowId: (json['window_id'] as num?)?.toInt() ?? 0,
+      windowId: wid,
       owner: json['owner'] as String? ?? '',
       title: json['title'] as String? ?? '',
+      isActive: activeWindowId != null && wid > 0 && wid == activeWindowId,
+      selectionMode: selectionMode,
     );
   }
 }

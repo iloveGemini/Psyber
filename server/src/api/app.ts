@@ -1813,8 +1813,8 @@ export function createApp(deps: AppDeps): Hono {
     });
 
     app.get("/api/v1/activities/cinema/windows", async (c) => {
-      const windows = await cinema.listBridgeWindows();
-      return c.json({ windows });
+      const result = await cinema.listBridgeWindowsWithState(c.req.raw.signal);
+      return c.json(result);
     });
 
     app.post("/api/v1/activities/cinema/window", async (c) => {
