@@ -899,11 +899,20 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
 
   private let defaults = UserDefaults.standard
   private let kBaseUrl = "psyber.perception.baseUrl"
+  private let kBackupUrls = "psyber.perception.backupUrls"
   private let kPlaceEnabled = "psyber.perception.placeEnabled"
   private let kAmbientEnabled = "psyber.perception.ambientEnabled"
   private let kGeofences = "psyber.perception.geofences"
   private let kLastTimezone = "psyber.perception.lastTimezone"
   private let kLastLocationTimezone = "psyber.perception.lastLocationTimezone"
+
+  // 局域网 / Tailscale 等私网直连专用会话：绕开系统 HTTP 代理，避免开启代理软件时返回 502
+  private lazy var directLocalSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.connectionProxyDictionary = [:]
+    cfg.waitsForConnectivity = false
+    return URLSession(configuration: cfg)
+  }()
 
   private lazy var locationManager: CLLocationManager = {
     let mgr = CLLocationManager()
@@ -951,18 +960,22 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
         result(nil)
         return
       }
-      let baseUrl = (args["baseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let baseUrl = normalizeBaseUrl(args["baseUrl"] as? String ?? "")
+      let rawBackups = args["backupUrls"] as? [String] ?? []
       let token = (args["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
       let placeEnabled = args["placeEnabled"] as? Bool ?? false
       let ambientEnabled = args["ambientEnabled"] as? Bool ?? false
 
-      if let baseUrl, !baseUrl.isEmpty, let token, !token.isEmpty {
+      if let baseUrl, let token, !token.isEmpty {
+        let dedupedBackups = deduplicateUrls(rawBackups, excluding: baseUrl)
         defaults.set(baseUrl, forKey: kBaseUrl)
+        defaults.set(dedupedBackups, forKey: kBackupUrls)
         PsyberPerceptionKeychain.saveToken(token)
         defaults.set(placeEnabled, forKey: kPlaceEnabled)
         defaults.set(ambientEnabled, forKey: kAmbientEnabled)
       } else {
         defaults.removeObject(forKey: kBaseUrl)
+        defaults.removeObject(forKey: kBackupUrls)
         PsyberPerceptionKeychain.saveToken(nil)
         defaults.set(false, forKey: kPlaceEnabled)
         defaults.set(false, forKey: kAmbientEnabled)
@@ -1003,14 +1016,98 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
     }
   }
 
-  func currentConnection() -> (baseUrl: String, token: String)? {
-    guard let rawUrl = defaults.string(forKey: kBaseUrl)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !rawUrl.isEmpty,
-          let token = PsyberPerceptionKeychain.loadToken(),
+  private func normalizeBaseUrl(_ raw: String) -> String? {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix("/") {
+      trimmed.removeLast()
+    }
+    guard let parsed = URL(string: trimmed),
+          let scheme = parsed.scheme?.lowercased(),
+          scheme == "http" || scheme == "https",
+          let host = parsed.host,
+          !host.isEmpty else {
+      return nil
+    }
+    return trimmed
+  }
+
+  private func deduplicateUrls(_ rawList: [String], excluding primary: String? = nil, limit: Int = 8) -> [String] {
+    var seen = Set<String>()
+    if let primary {
+      seen.insert(primary)
+    }
+    var out: [String] = []
+    for raw in rawList {
+      guard let clean = normalizeBaseUrl(raw), !seen.contains(clean) else { continue }
+      seen.insert(clean)
+      out.append(clean)
+      if out.count >= limit { break }
+    }
+    return out
+  }
+
+  /// 与 Flutter 端 `isDirectLocalOrLanHost` 保持同口径：局域网 / 回环 / Tailscale(100.64.0.0/10) 直连绕代理。
+  private func isDirectLocalOrLanHost(_ rawHost: String) -> Bool {
+    let host = rawHost
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+      .replacingOccurrences(of: "[", with: "")
+      .replacingOccurrences(of: "]", with: "")
+    guard !host.isEmpty else { return false }
+    if host == "localhost" || host == "::1" || host.hasSuffix(".local") {
+      return true
+    }
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    if parts.count == 4,
+       let a = Int(parts[0]), let b = Int(parts[1]), let c = Int(parts[2]), let d = Int(parts[3]),
+       (0...255).contains(a), (0...255).contains(b), (0...255).contains(c), (0...255).contains(d) {
+      if a == 127 { return true } // 127.0.0.0/8 loopback
+      if a == 10 { return true } // 10.0.0.0/8 RFC1918
+      if a == 192 && b == 168 { return true } // 192.168.0.0/16 RFC1918
+      if a == 172 && (16...31).contains(b) { return true } // 172.16.0.0/12 RFC1918
+      if a == 169 && b == 254 { return true } // 169.254.0.0/16 link-local
+      if a == 100 && (64...127).contains(b) { return true } // 100.64.0.0/10 Tailscale / CGNAT
+    }
+    if host.hasPrefix("fe80:") { return true }
+    if host.count >= 5,
+       host.hasPrefix("fc") || host.hasPrefix("fd") {
+      let idx4 = host.index(host.startIndex, offsetBy: 4)
+      if host[idx4] == ":" {
+        let hexPrefix = host[host.startIndex..<idx4]
+        if hexPrefix.allSatisfy({ $0.isHexDigit }) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private func promoteWorkingBaseUrl(_ workingUrl: String) {
+    guard let cleanWorking = normalizeBaseUrl(workingUrl) else { return }
+    let currentPrimary = normalizeBaseUrl(defaults.string(forKey: kBaseUrl) ?? "")
+    if currentPrimary == cleanWorking { return }
+    var nextBackups: [String] = []
+    if let currentPrimary {
+      nextBackups.append(currentPrimary)
+    }
+    nextBackups.append(contentsOf: defaults.stringArray(forKey: kBackupUrls) ?? [])
+    defaults.set(cleanWorking, forKey: kBaseUrl)
+    defaults.set(deduplicateUrls(nextBackups, excluding: cleanWorking), forKey: kBackupUrls)
+  }
+
+  func currentConnection() -> (urls: [String], token: String)? {
+    guard let token = PsyberPerceptionKeychain.loadToken(),
           !token.isEmpty else {
       return nil
     }
-    return (rawUrl, token)
+    var rawCandidates: [String] = []
+    if let primary = defaults.string(forKey: kBaseUrl) {
+      rawCandidates.append(primary)
+    }
+    rawCandidates.append(contentsOf: defaults.stringArray(forKey: kBackupUrls) ?? [])
+    let urls = deduplicateUrls(rawCandidates, excluding: nil, limit: 9)
+    guard !urls.isEmpty else { return nil }
+    return (urls, token)
   }
 
   private func authorizationStatusString() -> String {
@@ -1424,43 +1521,26 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
       completion?(false, "请先打开 Psyber 完成设备配对")
       return
     }
-    let cleanBase = conn.baseUrl.hasSuffix("/") ? String(conn.baseUrl.dropLast()) : conn.baseUrl
-    guard let url = URL(string: "\(cleanBase)/api/v1/perception/report"),
-          let body = try? JSONSerialization.data(withJSONObject: payload) else {
-      completion?(false, "服务端地址无效")
+    guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+      completion?(false, "上报数据编码失败")
       return
     }
 
-    var req = URLRequest(url: url)
-    req.httpMethod = "POST"
-    req.timeoutInterval = 8
-    req.setValue("Bearer \(conn.token)", forHTTPHeaderField: "Authorization")
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = body
-
-    let startRequest: (@escaping () -> Void) -> Void = { onFinish in
-      URLSession.shared.dataTask(with: req) { data, response, error in
-        defer { onFinish() }
-        if let error {
-          completion?(false, error.localizedDescription)
-          return
-        }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if (200..<300).contains(code) {
-          completion?(true, nil)
-          return
-        }
-        // 优先透出服务端返回的人话错误原因（如“手机专注态感知未开启”），而非只报状态码
-        if let data,
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let errObj = obj["error"] as? [String: Any],
-           let msg = errObj["message"] as? String,
-           !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-          completion?(false, msg)
-          return
-        }
-        completion?(false, "服务端返回状态码 \(code)")
-      }.resume()
+    let startRequest: (@escaping () -> Void) -> Void = { [weak self] onFinish in
+      guard let self else {
+        onFinish()
+        completion?(false, "原生服务不可用")
+        return
+      }
+      self.attemptNativeReport(
+        urls: conn.urls,
+        index: 0,
+        token: conn.token,
+        body: body,
+        lastError: nil,
+        onFinish: onFinish,
+        completion: completion
+      )
     }
 
     guard useBackgroundTask else {
@@ -1497,6 +1577,110 @@ private final class PsyberIosPerceptionManager: NSObject, CLLocationManagerDeleg
     } else {
       DispatchQueue.main.async(execute: beginAndRun)
     }
+  }
+
+  /// 按序尝试主地址与备选地址（如在家局域网 IP ↔ 出门 Tailscale 100.x）：
+  /// - 串行尝试防双发重复上报；
+  /// - 仅在网络不可达/超时/代理 502-504 时回退下一地址，服务端明确业务 4xx 立刻透出人话错误；
+  /// - 备选地址成功时将其提为首选，下次同网络环境可毫秒级直达。
+  private func attemptNativeReport(
+    urls: [String],
+    index: Int,
+    token: String,
+    body: Data,
+    lastError: String?,
+    onFinish: @escaping () -> Void,
+    completion: ((Bool, String?) -> Void)?
+  ) {
+    guard index < urls.count else {
+      onFinish()
+      completion?(false, lastError ?? "无法连接 Psyber 服务端，请检查网络")
+      return
+    }
+    let candidate = urls[index]
+    guard let url = URL(string: "\(candidate)/api/v1/perception/report") else {
+      attemptNativeReport(
+        urls: urls,
+        index: index + 1,
+        token: token,
+        body: body,
+        lastError: lastError ?? "服务端地址无效",
+        onFinish: onFinish,
+        completion: completion
+      )
+      return
+    }
+
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.timeoutInterval = urls.count > 1 ? 3.5 : 8.0
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = body
+
+    let session = isDirectLocalOrLanHost(url.host ?? "") ? directLocalSession : URLSession.shared
+    session.dataTask(with: req) { [weak self] data, response, error in
+      guard let self else {
+        onFinish()
+        completion?(false, error?.localizedDescription ?? "请求中断")
+        return
+      }
+      if let error {
+        let msg = error.localizedDescription
+        if index + 1 < urls.count {
+          self.attemptNativeReport(
+            urls: urls,
+            index: index + 1,
+            token: token,
+            body: body,
+            lastError: msg,
+            onFinish: onFinish,
+            completion: completion
+          )
+          return
+        }
+        onFinish()
+        completion?(false, msg)
+        return
+      }
+
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code) {
+        if index > 0 {
+          self.promoteWorkingBaseUrl(candidate)
+        }
+        onFinish()
+        completion?(true, nil)
+        return
+      }
+
+      // 优先透出服务端返回的人话错误原因（如“手机专注态感知未开启”），说明已直达服务端，不再白试备选地址
+      if let data,
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let errObj = obj["error"] as? [String: Any],
+         let msg = errObj["message"] as? String,
+         !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        onFinish()
+        completion?(false, msg)
+        return
+      }
+
+      let statusMsg = "服务端返回状态码 \(code)"
+      if (code == 502 || code == 503 || code == 504) && index + 1 < urls.count {
+        self.attemptNativeReport(
+          urls: urls,
+          index: index + 1,
+          token: token,
+          body: body,
+          lastError: statusMsg,
+          onFinish: onFinish,
+          completion: completion
+        )
+        return
+      }
+      onFinish()
+      completion?(false, statusMsg)
+    }.resume()
   }
 }
 

@@ -41,9 +41,8 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<!-- 仅保留 NSAllowsArbitraryLoads：在 iOS 10+ 中若同时声明 NSAllowsLocalNetworking，系统会忽略 NSAllowsArbitraryLoads，导致 Tailscale (100.64.0.0/10) 等非 RFC1918 自部署 HTTP 被 ATS 拦截 -->
 		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
