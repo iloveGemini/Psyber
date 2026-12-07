@@ -521,10 +521,22 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     final screenTools = item.toolSummary
         .where((t) => t.isScreen)
         .toList(growable: false);
+    // 服务端 journalSteps 保留 cinema.get_frame_at 以便无图/报错时自然回落进手账卡；
+    // 正在调取或已携带预览图时由 isStandaloneCard 提拔为上方独立回看胶囊。
+    final lookbackFrames = item.isAssistant
+        ? item.toolSummary
+            .where((t) => t.isCinemaFrame && t.hasPreviewImage)
+            .toList(growable: false)
+        : const <ToolSummaryItem>[];
     final hasJournal = item.isAssistant &&
-        ((item.thinking?.isNotEmpty ?? false) ||
-            item.toolSummary.any((t) => !t.isScreen) ||
-            item.journalSteps.isNotEmpty);
+        ((item.thinking?.trim().isNotEmpty ?? false) ||
+            item.toolSummary.any((t) => !t.isStandaloneCard) ||
+            item.journalSteps.any(
+              (s) =>
+                  s.thinking.trim().isNotEmpty ||
+                  s.summaryTools.any((t) => !t.isStandaloneCard) ||
+                  s.progressTools.any((t) => !t.isStandaloneCard),
+            ));
     final hasVoice = item.voiceClip != null;
     final hasMedia =
         item.sticker != null || item.attachments.isNotEmpty || item.videoClip != null || hasVoice;
@@ -941,7 +953,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
         : Container(
             padding: item.isDoorNote
                 ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
-                : (!hasText && !hasJournal && screenTools.isEmpty && hasMedia)
+                : (!hasText && !hasJournal && screenTools.isEmpty && lookbackFrames.isEmpty && hasMedia)
                     ? const EdgeInsets.symmetric(vertical: 2)
                     : const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
             decoration: bubbleDecoration,
@@ -993,6 +1005,23 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     reason: st.reason,
                     screenshotUrl: st.screenshotUrl,
                     profile: profile,
+                  ),
+                if (lookbackFrames.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (var i = 0; i < lookbackFrames.length; i++)
+                          CinemaLookbackFrameCard(
+                            key: Key('cinema_lookback_${item.id}_$i'),
+                            label: lookbackFrames[i].label,
+                            previewImageUrl: lookbackFrames[i].previewImageUrl,
+                            profile: profile,
+                          ),
+                      ],
+                    ),
                   ),
                 if (!isUser && !item.retracted) ...[
                   Builder(
@@ -1520,9 +1549,17 @@ class StreamingAssistantBubble extends StatelessWidget {
     final colors = context.colors;
     final screenTools =
         active.tools.where((t) => t.isScreen).toList(growable: false);
-    final hasJournal = active.thinking.isNotEmpty ||
-        active.tools.any((t) => !t.isScreen) ||
-        active.journalSteps.isNotEmpty;
+    final lookbackFrames = active.tools
+        .where((t) => t.isCinemaFrame && (t.status == 'running' || t.hasPreviewImage))
+        .toList(growable: false);
+    final hasJournal = active.thinking.trim().isNotEmpty ||
+        active.tools.any((t) => !t.isStandaloneCard) ||
+        active.journalSteps.any(
+          (s) =>
+              s.thinking.trim().isNotEmpty ||
+              s.progressTools.any((t) => !t.isStandaloneCard) ||
+              s.summaryTools.any((t) => !t.isStandaloneCard),
+        );
     final liveSticker = active.latestExpression?.sticker;
     final liveExpressions = active.expressions.isNotEmpty
         ? active.expressions
@@ -1615,6 +1652,24 @@ class StreamingAssistantBubble extends StatelessWidget {
                         screenshotUrl: st.screenshotUrl,
                         isRunning: st.status == 'running',
                       ),
+                    if (lookbackFrames.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final lf in lookbackFrames)
+                              CinemaLookbackFrameCard(
+                                key: Key('streaming_cinema_lookback_${lf.callId}'),
+                                label: lf.label,
+                                previewImageUrl: lf.previewImageUrl,
+                                profile: profile,
+                                isRunning: lf.status == 'running',
+                              ),
+                          ],
+                        ),
+                      ),
                     if (liveCue != null)
                       Padding(
                         key: const Key('streaming_expression_cue'),
@@ -1661,7 +1716,7 @@ class StreamingAssistantBubble extends StatelessWidget {
                           text: active.text.trim(),
                           baseStyle: textBaseStyle,
                         ),
-                    ] else if (!hasVisibleBody && !hasJournal && screenTools.isEmpty)
+                    ] else if (!hasVisibleBody && !hasJournal && screenTools.isEmpty && lookbackFrames.isEmpty)
                       Row(
                         key: const Key('streaming_replying_placeholder'),
                         mainAxisSize: MainAxisSize.min,

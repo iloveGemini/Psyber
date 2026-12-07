@@ -31,6 +31,10 @@ export interface ToolResult {
   output: string;
   /** 可选临时图片块（仅当轮多步工具循环内送给模型，跨轮不落盘 base64） */
   images?: ToolResultImage[];
+  /** 可选前端展示用媒体预览地址（如 cinema.get_frame_at 存入媒体仓后的 /api/v1/media/<hash>） */
+  previewImageUrl?: string;
+  /** 可选前端展示用精简标签（如「回看 12:03 画面」），覆盖默认通用工具文案 */
+  previewLabel?: string;
 }
 
 export const DEFAULT_MEMORY_READ_LINES = 200;

@@ -441,8 +441,15 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       const started = await rt.cinema.start();
       expect(started.ok).toBe(true);
 
-      // 1. 工具链路：save_character 新角色抠图进入待确认提案（不直接覆盖角色表）+ get_frame_at 临时图片送入模型
-      const turn1 = await rt.engine.runTurn({ mode: "chat", userText: "记住第2格是侦探甲，再帮我回看20:05" });
+      // 1. 工具链路：save_character 新角色抠图进入待确认提案（不直接覆盖角色表）+ get_frame_at 临时图片送入模型并落媒体仓供前端回看胶囊渲染
+      const toolProgressEvents: Array<{ name?: string; label?: string; status?: string; previewImageUrl?: string }> = [];
+      const turn1 = await rt.engine.runTurn({
+        mode: "chat",
+        userText: "记住第2格是侦探甲，再帮我回看20:05",
+        callbacks: {
+          onToolProgress: (ev) => toolProgressEvents.push(ev),
+        },
+      });
       expect(turn1.error).toBeUndefined();
       expect(savedChars).toEqual([]);
       const proposals = rt.cinema.listProposals();
@@ -452,6 +459,28 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(proposals[0]?.previewId).toBe("prev_detective_1");
       expect(sawLookbackImageInToolResult).toBe(true);
       expect(JSON.stringify(rt.events.listHistory({ limit: 20 }).items)).not.toContain(lookbackB64);
+
+      const frameRunningEv = toolProgressEvents.find(
+        (e) => e.name === "cinema.get_frame_at" && e.status === "running",
+      );
+      expect(frameRunningEv?.label).toBe("回看 20:05 画面");
+      const frameDoneEv = toolProgressEvents.find(
+        (e) => e.name === "cinema.get_frame_at" && e.status === "done",
+      );
+      expect(frameDoneEv?.label).toBe("回看 20:05 画面");
+      expect(frameDoneEv?.previewImageUrl).toMatch(/^\/api\/v1\/media\/[a-f0-9]+$/);
+      const persistedToolSummary = (turn1.message?.metadata?.toolSummary ?? []) as Array<{
+        name?: string;
+        label?: string;
+        previewImageUrl?: string;
+      }>;
+      const persistedFrameTool = persistedToolSummary.find((t) => t.name === "cinema.get_frame_at");
+      expect(persistedFrameTool?.label).toBe("回看 20:05 画面");
+      expect(persistedFrameTool?.previewImageUrl).toBe(frameDoneEv?.previewImageUrl);
+      const savedHash = frameDoneEv!.previewImageUrl!.replace("/api/v1/media/", "");
+      const mediaAsset = await rt.media.readForLlm(savedHash);
+      expect(mediaAsset?.mimeType).toBe("image/jpeg");
+      expect(mediaAsset?.base64).toBe(lookbackB64);
 
       // 2. 采集服务宕机：安全降级不阻塞主对话
       bridgeOffline = true;
@@ -3293,6 +3322,188 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(tl.some((l) => l.includes("📍 25:00 / 45:00"))).toBe(true);
       expect(tl.some((l) => l.includes("第25段台词-6"))).toBe(true);
       expect(tl.some((l) => l.includes("第1段台词-1"))).toBe(false);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：/health 暂停或低缓冲即时同步集数/暂停态/模式不刷新心跳，且 get_frame_at base64 严格验魔数", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-review-fix-");
+    const clock = new VirtualClock(Date.parse("2026-12-07T01:00:00Z"), "Asia/Shanghai");
+    const validJpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+    const validJpegDataUri = `data:image/jpeg;base64,${Buffer.from(validJpegBytes).toString("base64")}`;
+
+    let healthPayload: Record<string, unknown> = {
+      status: "ok",
+      cowatch: true,
+      active_drama: "悬疑大剧",
+      episode_title: "第1集",
+      progress: "05:00 / 45:00",
+      is_paused: true,
+      content_mode: "drama",
+      content_mode_override: "auto",
+      subtitles_buffered: 5,
+    };
+    let frameAtMode: "valid_b64" | "invalid_b64" = "valid_b64";
+
+    const fetchMock: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(JSON.stringify(healthPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/frame_at") {
+        if (frameAtMode === "valid_b64") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              summary: "已回看 04:50",
+              image_base64: validJpegDataUri,
+              image_mime: "image/jpeg",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            summary: "仅文本摘要",
+            image_base64: Buffer.from("not-a-valid-image").toString("base64"),
+            image_mime: "image/jpeg",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    let stepIdx = 0;
+    const chatModel: ChatModelClient = {
+      modelId: "mock-review-fix",
+      contextWindow: 128_000,
+      async *stream(_req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        stepIdx += 1;
+        if (stepIdx === 1 || stepIdx === 3) {
+          yield {
+            type: "tool_call",
+            id: `tc_lb_${stepIdx}`,
+            name: "call_tool",
+            args: { name: "cinema.get_frame_at", arguments: { seconds_ago: 15 } },
+          };
+          return;
+        }
+        yield { type: "text_delta", delta: "看到了。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: fetchMock,
+      cinemaAllowAutoSpawn: false,
+      chatModel,
+    });
+    try {
+      const token = "cinema-review-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-review",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        bridgeUrl: "http://127.0.0.1:9788",
+        relayEnabled: true,
+        relayThreshold: 30,
+        proactiveCommentEnabled: false,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ title: "悬疑大剧" }),
+      });
+      const initialHeartbeat = rt.cinema.getActiveSession()!.lastHeartbeatAt;
+
+      const sseEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+      const unsub = rt.sse.subscribe((frame) => {
+        sseEvents.push({ event: frame.event, data: (frame.data ?? {}) as Record<string, unknown> });
+      });
+
+      // 1. 暂停态且仅 episode_title 变化（剧名、进度不变）：立即同步并推 SSE，且不刷新 lastHeartbeatAt
+      clock.advance(60_000);
+      healthPayload = {
+        ...healthPayload,
+        episode_title: "第2集",
+      };
+      const pausedRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(pausedRes.action).toBe("skipped_paused");
+      const afterPaused = rt.cinema.getActiveSession()!;
+      expect(afterPaused.metadata.episodeTitle).toBe("第2集");
+      expect(afterPaused.metadata.isPaused).toBe(true);
+      expect(afterPaused.lastHeartbeatAt).toBe(initialHeartbeat);
+      expect(sseEvents.filter((e) => e.event === "activity.updated").length).toBe(1);
+
+      // 无视觉变化重复轮询：不重复广播 SSE
+      const pausedAgain = await rt.cinema.harvestRelayIfNeeded();
+      expect(pausedAgain.action).toBe("skipped_paused");
+      expect(sseEvents.filter((e) => e.event === "activity.updated").length).toBe(1);
+
+      // 2. 切为播放且低缓冲（< relayThreshold）并改模式：同样即时同步 SSE 且不刷新心跳
+      clock.advance(60_000);
+      healthPayload = {
+        ...healthPayload,
+        is_paused: false,
+        progress: "06:10 / 45:00",
+        content_mode: "variety",
+        content_mode_override: "variety",
+      };
+      const lowRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(lowRes.action).toBe("below_threshold");
+      const afterLow = rt.cinema.getActiveSession()!;
+      expect(afterLow.metadata.isPaused).toBe(false);
+      expect(afterLow.metadata.progress).toBe("06:10 / 45:00");
+      expect(afterLow.metadata.contentMode).toBe("variety");
+      expect(afterLow.metadata.contentModeOverride).toBe("variety");
+      expect(afterLow.lastHeartbeatAt).toBe(initialHeartbeat);
+      expect(sseEvents.filter((e) => e.event === "activity.updated").length).toBe(2);
+      unsub();
+
+      // 3. cinema.get_frame_at: 合法 JPEG data URI 正常入媒体仓；非法文本 base64 不落盘垃圾文件
+      const turnValid = await rt.engine.runTurn({ mode: "chat", userText: "回看15秒前" });
+      const validSummary = (turnValid.message?.metadata?.toolSummary ?? []) as Array<{
+        name?: string;
+        previewImageUrl?: string;
+      }>;
+      expect(validSummary.find((t) => t.name === "cinema.get_frame_at")?.previewImageUrl).toMatch(
+        /^\/api\/v1\/media\/[a-f0-9]+$/,
+      );
+
+      const countBeforeInvalid = rt.db
+        .query("SELECT COUNT(*) AS cnt FROM media_assets WHERE origin = 'cinema_frame'")
+        .get() as { cnt: number };
+      frameAtMode = "invalid_b64";
+      const turnInvalid = await rt.engine.runTurn({ mode: "chat", userText: "再回看一次" });
+      const invalidSummary = (turnInvalid.message?.metadata?.toolSummary ?? []) as Array<{
+        name?: string;
+        previewImageUrl?: string;
+      }>;
+      expect(invalidSummary.find((t) => t.name === "cinema.get_frame_at")?.previewImageUrl).toBeUndefined();
+      const countAfterInvalid = rt.db
+        .query("SELECT COUNT(*) AS cnt FROM media_assets WHERE origin = 'cinema_frame'")
+        .get() as { cnt: number };
+      expect(countAfterInvalid.cnt).toBe(countBeforeInvalid.cnt);
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

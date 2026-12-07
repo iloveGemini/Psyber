@@ -1257,6 +1257,71 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
   }
 
+  private syncRelayBridgeMetadata(
+    session: ActivitySessionView,
+    fields: {
+      dramaName: string;
+      episodeTitle: string;
+      progress: string;
+      isPaused?: boolean;
+      contentMode?: string;
+      contentModeOverride?: string;
+      onlyUpdateIfChanged: boolean;
+    },
+  ): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
+    if (fields.dramaName) {
+      this.syncRelaySessionAndDrama(session.id, fields.dramaName);
+    }
+    const stats = this.getRelayStats();
+    const latest = this.getActiveSession();
+    if (!latest || latest.id !== session.id) return stats;
+
+    const posSec = parseProgressToSec(fields.progress);
+    const nextTitle = fields.dramaName || fields.episodeTitle || latest.title;
+    const nextTopic = fields.dramaName ? normalizeTopicHint(fields.dramaName) : latest.topicHint;
+    const contentMode = (fields.contentMode ?? "").trim();
+    const contentModeOverride = (fields.contentModeOverride ?? "").trim();
+
+    const changedVisually =
+      nextTitle !== latest.title ||
+      latest.metadata.bridgeConnected !== true ||
+      (fields.episodeTitle.length > 0 &&
+        fields.episodeTitle !== String(latest.metadata.episodeTitle ?? "")) ||
+      (fields.progress.length > 0 && fields.progress !== String(latest.metadata.progress ?? "")) ||
+      (fields.isPaused !== undefined && fields.isPaused !== Boolean(latest.metadata.isPaused)) ||
+      (contentMode.length > 0 && contentMode !== String(latest.metadata.contentMode ?? "")) ||
+      (contentModeOverride.length > 0 &&
+        contentModeOverride !== String(latest.metadata.contentModeOverride ?? "")) ||
+      stats.segmentsCount !== Number(latest.metadata.relaySegmentsCount ?? 0);
+
+    if (fields.onlyUpdateIfChanged && !changedVisually) {
+      return stats;
+    }
+
+    // 注意：故意保留原 latest.lastHeartbeatAt，避免无人看管自动连播阻断防误结束巡检
+    this.updateSessionMetadata(latest.id, {
+      title: nextTitle,
+      topicHint: nextTopic,
+      heartbeatAt: latest.lastHeartbeatAt,
+      metaPatch: {
+        bridgeConnected: true,
+        ...(fields.dramaName ? { dramaName: fields.dramaName } : {}),
+        ...(fields.episodeTitle ? { episodeTitle: fields.episodeTitle } : {}),
+        ...(fields.progress ? { progress: fields.progress } : {}),
+        ...(posSec !== undefined ? { positionSec: posSec } : {}),
+        ...(fields.isPaused !== undefined
+          ? { playbackState: fields.isPaused ? "paused" : "playing", isPaused: fields.isPaused }
+          : {}),
+        ...(contentMode ? { contentMode } : {}),
+        ...(contentModeOverride ? { contentModeOverride } : {}),
+        relaySegmentsCount: stats.segmentsCount,
+        relayChars: stats.totalChars,
+      },
+      broadcast: changedVisually,
+    });
+    return stats;
+  }
+
   getRelayStats(): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
     const segmentsCount = this.pendingRelaySegments.length;
     const totalChars = this.pendingRelaySegments.reduce((sum, s) => sum + s.chars, 0);
@@ -1304,22 +1369,45 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (!healthRes.ok || !healthRes.data) {
         return { action: "unreachable" };
       }
-      if (healthRes.data.cowatch === false || healthRes.data.is_paused === true) {
+      const health = healthRes.data;
+      const healthDrama = (health.active_drama || "").trim();
+      const healthEp = (health.episode_title || "").trim();
+      const healthProgress = (health.progress || "").trim();
+      const healthMode = (health.content_mode || "").trim();
+      const healthModeOverride = (health.content_mode_override || "").trim();
+      const healthPaused = typeof health.is_paused === "boolean" ? health.is_paused : undefined;
+
+      // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
+      const syncHealthMetadata = () => {
+        const current = this.getActiveSession();
+        if (!current || current.id !== active.id) return;
+        this.syncRelayBridgeMetadata(current, {
+          dramaName: healthDrama,
+          episodeTitle: healthEp,
+          progress: healthProgress,
+          isPaused: healthPaused,
+          contentMode: healthMode,
+          contentModeOverride: healthModeOverride,
+          onlyUpdateIfChanged: true,
+        });
+      };
+
+      if (health.cowatch === false || health.is_paused === true) {
+        syncHealthMetadata();
         return { action: "skipped_paused" };
       }
       const buffered =
-        typeof healthRes.data.subtitles_buffered === "number" &&
-        Number.isFinite(healthRes.data.subtitles_buffered)
-          ? healthRes.data.subtitles_buffered
+        typeof health.subtitles_buffered === "number" &&
+        Number.isFinite(health.subtitles_buffered)
+          ? health.subtitles_buffered
           : 0;
       if (buffered < cfg.relayThreshold) {
+        syncHealthMetadata();
         return {
           action: "below_threshold",
           sessionId: active.id,
-          title:
-            (healthRes.data.active_drama || healthRes.data.episode_title || active.title).trim() ||
-            active.title,
-          progress: (healthRes.data.progress || "").trim() || undefined,
+          title: (healthDrama || healthEp || active.title).trim() || active.title,
+          progress: healthProgress || undefined,
           isPaused: false,
           bufferedBefore: buffered,
         };
@@ -1334,11 +1422,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const dramaName = (pack.drama_name || healthRes.data.active_drama || "").trim();
       const episodeTitle = (pack.episode_title || healthRes.data.episode_title || "").trim();
       const progress = (pack.latest_playback_progress || healthRes.data.progress || "").trim();
-      const posSec = parseProgressToSec(progress);
       this.syncRelaySessionAndDrama(active.id, dramaName);
 
       const { text, entryCount } = extractRelayTimelineText(pack);
       if (!text) {
+        syncHealthMetadata();
         return {
           action: "below_threshold",
           sessionId: active.id,
@@ -1414,28 +1502,14 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         content: persistedContent,
       });
       this.prunePendingRelayContent();
-      const stats = this.getRelayStats();
-      const nextTopic = dramaName ? normalizeTopicHint(dramaName) : active.topicHint;
-      const changedVisually =
-        nextTitle !== active.title ||
-        progress !== String(active.metadata.progress ?? "") ||
-        stats.segmentsCount !== Number(active.metadata.relaySegmentsCount ?? 0);
-
-      // 注意：故意保留原 active.lastHeartbeatAt，避免无人看管自动连播阻断防误结束巡检
-      this.updateSessionMetadata(active.id, {
-        title: nextTitle,
-        topicHint: nextTopic,
-        heartbeatAt: active.lastHeartbeatAt,
-        metaPatch: {
-          bridgeConnected: true,
-          ...(dramaName ? { dramaName } : {}),
-          ...(episodeTitle ? { episodeTitle } : {}),
-          ...(progress ? { progress } : {}),
-          ...(posSec !== undefined ? { positionSec: posSec } : {}),
-          relaySegmentsCount: stats.segmentsCount,
-          relayChars: stats.totalChars,
-        },
-        broadcast: changedVisually,
+      const stats = this.syncRelayBridgeMetadata(active, {
+        dramaName,
+        episodeTitle,
+        progress,
+        isPaused: packIsPaused,
+        contentMode: healthMode,
+        contentModeOverride: healthModeOverride,
+        onlyUpdateIfChanged: false,
       });
 
       return {
@@ -3128,12 +3202,28 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
         const frameBridgeBase = this.getBridgeBaseUrl();
         const images: ToolResultImage[] = [];
+        let frameBytes: Uint8Array | undefined;
+        let frameMime: string | undefined;
         if (typeof res.data.image_base64 === "string" && res.data.image_base64.trim()) {
-          images.push({
-            type: "image",
-            data: res.data.image_base64.trim(),
-            mimeType: typeof res.data.image_mime === "string" ? res.data.image_mime : "image/jpeg",
-          });
+          const cleanB64 = res.data.image_base64
+            .trim()
+            .replace(/^data:[^;,]+;base64,/i, "")
+            .replace(/\s+/g, "");
+          const decoded = new Uint8Array(Buffer.from(cleanB64, "base64"));
+          const strictMime = detectImageMimeStrict(decoded);
+          if (
+            strictMime &&
+            decoded.byteLength > 0 &&
+            decoded.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES
+          ) {
+            images.push({
+              type: "image",
+              data: cleanB64,
+              mimeType: strictMime,
+            });
+            frameBytes = decoded;
+            frameMime = strictMime;
+          }
         } else if (
           this.allowLocalFileFallback &&
           frameBridgeBase &&
@@ -3150,16 +3240,43 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                 data: Buffer.from(buf).toString("base64"),
                 mimeType: strictMime,
               });
+              frameBytes = buf;
+              frameMime = strictMime;
             }
           } catch {
             // 文件不可读时仍返回文字摘要
           }
         }
 
+        let previewImageUrl: string | undefined;
+        if (frameBytes && frameMime && this.deps.media) {
+          try {
+            const saved = await this.deps.media.save({
+              bytes: frameBytes,
+              mimeType: frameMime,
+              origin: "cinema_frame",
+              nowMs: this.deps.clock.now(),
+              activitySessionId: this.getActiveSession()?.id,
+              pinned: false,
+            });
+            previewImageUrl = saved.url;
+          } catch {
+            // 媒体仓存图失败不阻断回看主链路
+          }
+        }
+
+        const previewLabel = progress
+          ? `回看 ${progress} 画面`
+          : secondsAgo > 0
+            ? `回看 ${secondsAgo} 秒前画面`
+            : "回看了刚才的画面";
+
         return {
           ok: true,
           output: res.data.summary || "已找到对应时刻的历史关键帧（图片仅本轮可见）。",
           ...(images.length > 0 ? { images } : {}),
+          ...(previewImageUrl ? { previewImageUrl } : {}),
+          previewLabel,
         };
       },
     });

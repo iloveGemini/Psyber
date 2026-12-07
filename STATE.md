@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-04（伴看唤醒快照卡与工作区代码审查全项修复 + `threads/` 跨天连续线索口径与 Spec 同步）。
+> 最后更新：2026-12-07（伴看历史帧回看胶囊、`cinema` `/health` 即时元数据同步与工作区审查全项修复）。
 
-## 1. 当前阶段：伴看唤醒快照卡与 `threads/` 整理口径审查收口
+## 1. 当前阶段：伴看回看胶囊与 `/health` 状态同步审查收口
 
 ### 已完成
+- **伴看历史帧回看胶囊、`/health` 即时同步与代码审查修复（`docs/` + `server/` + `app/`，2026-12-07）**：
+  - **回看胶囊与大图灯箱**：`memory/tools.ts` `ToolResult` 新增可选 `previewImageUrl`/`previewLabel`；`extensions/cinema.ts` `cinema.get_frame_at` 对 `image_base64`（含 `data:` URI）与 `image_path` 统一用 `detectImageMimeStrict` 严验图片魔数并入 `media/`（`origin: "cinema_frame"`, `pinned: false`）；`engine/direct.ts` 在 `running`/`done` 工具进度、断点检查点与 `toolSummary`/`journalSteps` 透出精准回看文案及 `previewImageUrl`；Flutter `models.dart`、`cinema_snapshot_card.dart`（抽共享 `_openCinemaMediaLightbox` 并区分可点大图与无连接回退副标题）、`timeline_items.dart` 与 `turn_journal_card.dart` 落地独立 `CinemaLookbackFrameCard`（不折叠进手账卡，报错或无图时平滑退回手账）；同步更新 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)。
+  - **伴看 `/health` 即时状态同步**：`extensions/cinema.ts` 抽出共享 `syncRelayBridgeMetadata`，在暂停态、低缓冲态及 `/pull` 收割分支统一同步剧名/集数/进度/暂停态/内容模式并推 SSE（保留原 `lastHeartbeatAt` 防误延后巡检）；补充 `tests/cinema_activity.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
 - **伴看唤醒快照卡、`threads/` 跨天连续线索口径升级与代码审查修复（`docs/` + `prompts/` + `server/` + `app/`，2026-12-04）**：
   - **伴看主动搭话唤醒卡与防串味加固**：`extensions/cinema.ts` 与 `engine/direct.ts` 透传 `wakeReason`，仅对伴看主动搭话（`一起看《`）落盘 `cinema_frame` 并将快照写入 `wake_trigger.metadata.cinemaSnapshot`（含 `TurnCheckpoint` 恢复，闹钟/纸条/脉冲等非伴看唤醒不生成伴看卡）；`pendingRelaySegments` 增加 20 段 / 24,000 字正文上限裁剪防挂机内存增长，并通过 `buildRecentRelayTimeline` 优先保留最新 80 行及对应 `📍 进度` 锚点；Flutter `models.dart`/`chat_page.dart`/`cinema_snapshot_card.dart`/`silence_line.dart` 新增左对齐 `WakeCinemaSnapshotRow`（含沉默轮展示与旧版无快照隐藏，非伴看唤醒始终走 `WakeTriggerRow`）。
   - **`threads/` 连续线索归档口径与规范同步**：升级 `prompts/tidy.md`（v18）、`prompts/reflect.md`（v9）、`prompts/memory-radar.md`（v3），同步 `prompts/README.md`、`docs/spec/01-engine-tools-prompts.md` §5 版本表、`docs/MEMORY.md`、`memory/radar.ts` 兜底判据及 `tidy.ts`/`reflect.ts`/`replay_lite.ts`/`replay_runner.ts`，放宽跨天连续线索注册 `threads/REGISTRY.yaml` 与雷达 `promote` 归拢引导；补充 `tests/cinema_activity.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
@@ -126,5 +129,5 @@
 - 低优先级 UI 与按需拓展：按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md) 收口 Flutter 细节（`serviceDevice` 编辑、`memoryMcp` 开关/令牌管理 UI、`recallFeedback`/视觉细节）；语音下一期补 TTS/可选云端 STT；Ring 1.5 尾项（多端点竞速、GFS 备份、`cinema.bookmark`/24h 未晋升淘汰、`activity_digest` 独立专题轮与 `perception.logEnabled` 页面编辑）。
 
 ## 2. 验证结果
-- **`server/`（2026-12-04）**：`bun run typecheck` 零错误；全量 `bun test` **241/241 pass**（`3895` 断言，含伴看唤醒快照防串味与最新 80 行裁剪回归用例）。
-- **`app/`（2026-12-04）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **58/58 pass**（覆盖伴看唤醒左对齐卡、沉默轮、旧版隐藏及普通唤醒防劫持回归）。
+- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **242/242 pass**（`3919` 断言，含 `/health` 暂停/低缓冲即时同步与 `get_frame_at` 魔数校验回归用例）。
+- **`app/`（2026-12-07）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **59/59 pass**（覆盖 `cinema.get_frame_at` 胶囊、灯箱及无图/无连接回退）。

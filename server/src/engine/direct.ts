@@ -90,6 +90,7 @@ export interface ToolProgressEvent {
   kind: "general" | "screen";
   status: "running" | "done" | "error";
   step?: number;
+  previewImageUrl?: string;
 }
 
 export interface JournalStepTool {
@@ -97,6 +98,7 @@ export interface JournalStepTool {
   label: string;
   ok: boolean;
   kind: "general" | "screen";
+  previewImageUrl?: string;
 }
 
 export interface JournalStepRecord {
@@ -360,6 +362,7 @@ export interface TurnCheckpoint {
     label: string;
     ok: boolean;
     kind: "general" | "screen";
+    previewImageUrl?: string;
   }>;
   toolProgress: ToolProgressEvent[];
   journalSteps?: JournalStepRecord[];
@@ -2331,6 +2334,7 @@ export class DirectEngine {
       label: string;
       ok: boolean;
       kind: "general" | "screen";
+      previewImageUrl?: string;
     }> = cp ? [...cp.toolSummary] : [];
     const toolProgress: ToolProgressEvent[] = cp ? cp.toolProgress.map((tp) => ({ ...tp, turnId })) : [];
     const liveToolProgress: ToolProgressEvent[] = toolProgress.map((tp) => ({ ...tp }));
@@ -2910,10 +2914,29 @@ export class DirectEngine {
               tc.name === "call_tool" && typeof tc.arguments.name === "string"
                 ? tc.arguments.name.trim()
                 : tc.name;
+            const innerArgs =
+              tc.name === "call_tool" &&
+              tc.arguments.arguments &&
+              typeof tc.arguments.arguments === "object" &&
+              !Array.isArray(tc.arguments.arguments)
+                ? (tc.arguments.arguments as Record<string, unknown>)
+                : tc.arguments;
             const isEmbodiedOnly = tc.name === "express";
             const toolKind: "general" | "screen" =
               innerName === "look_at_screen" ? "screen" : "general";
-            const toolLabel = formatToolActionLabel(innerName, opts.mode);
+            let toolLabel = formatToolActionLabel(innerName, opts.mode);
+            if (innerName === "cinema.get_frame_at") {
+              const prog = typeof innerArgs.progress === "string" ? innerArgs.progress.trim() : "";
+              const secAgo =
+                typeof innerArgs.seconds_ago === "number" && Number.isFinite(innerArgs.seconds_ago)
+                  ? Math.max(0, Math.floor(innerArgs.seconds_ago))
+                  : 0;
+              if (prog) {
+                toolLabel = `回看 ${prog} 画面`;
+              } else if (secAgo > 0) {
+                toolLabel = `回看 ${secAgo} 秒前画面`;
+              }
+            }
             if (!isEmbodiedOnly) {
               const runningProgress: ToolProgressEvent = {
                 turnId,
@@ -2938,11 +2961,22 @@ export class DirectEngine {
               output: result.output,
             });
             if (!isEmbodiedOnly) {
+              const finalLabel =
+                typeof result.previewLabel === "string" && result.previewLabel.trim()
+                  ? result.previewLabel.trim()
+                  : toolLabel;
+              const previewImageUrl =
+                result.ok &&
+                typeof result.previewImageUrl === "string" &&
+                result.previewImageUrl.trim()
+                  ? result.previewImageUrl.trim()
+                  : undefined;
               const summaryEntry: JournalStepTool = {
                 name: innerName,
-                label: toolLabel,
+                label: finalLabel,
                 ok: result.ok,
                 kind: toolKind,
+                ...(previewImageUrl ? { previewImageUrl } : {}),
               };
               toolSummary.push(summaryEntry);
               ensureJournalStep(step).tools.push(summaryEntry);
@@ -2950,10 +2984,11 @@ export class DirectEngine {
                 turnId,
                 callId: tc.id,
                 name: innerName,
-                label: toolLabel,
+                label: finalLabel,
                 kind: toolKind,
                 status: result.ok ? "done" : "error",
                 step,
+                ...(previewImageUrl ? { previewImageUrl } : {}),
               };
               upsertLiveToolProgress(doneProgress);
               toolProgress.push(doneProgress);
