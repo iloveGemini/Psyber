@@ -597,6 +597,7 @@ export async function buildContinuityBlock(opts: BuildContinuityOptions): Promis
     .filter((r) => {
       if (r.space !== "episodes") return false;
       if (r.status !== "active" && r.status !== "disputed") return false;
+      if (r.warmth === "cold") return false;
       const cardDay = localDay(Math.max(r.created_at, r.updated_at), opts.timeZone);
       return !lastGistDay || cardDay > lastGistDay;
     });

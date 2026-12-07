@@ -126,7 +126,7 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect(filteredWithSub).toContain("未过期条目的缩进子说明应保留");
   });
 
-  test("Psyber主动改为 resolved 后立即退出召回与默认 grep", async () => {
+  test("历史 resolved 按冷态退出常规热召回但保留在默认 grep；标为 obsolete 后彻底退出召回与默认 grep", async () => {
     ctx = await createTestContext();
 
     const md = [
@@ -142,10 +142,21 @@ describe("T04+T06: CJK 2-gram FTS5 检索、lessons/ 召回与短期状态过期
     expect((await ctx.tools.write("episodes/2026/11/20/ep-cold.md", md)).ok).toBe(true);
     expect(ctx.index.searchFts("感冒").length).toBe(1);
 
+    // 1. 历史 resolved：兼容视为有效冷态，退出常规热 FTS5 但仍保留在默认 grep 与点名通道中
     expect(
       (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: active", "status: resolved")).ok,
     ).toBe(true);
     expect(ctx.index.searchFts("感冒").length).toBe(0);
+    expect(ctx.index.searchFts("感冒", 5, { includeCold: true }).length).toBe(1);
+
+    const grepCold = await ctx.tools.grep("流鼻涕");
+    expect(grepCold.output).toContain("episodes/2026/11/20/ep-cold.md");
+
+    // 2. 改为 status: obsolete：内容本身废止，彻底退出全部 FTS5（含 includeCold）与默认 grep
+    expect(
+      (await ctx.tools.edit("episodes/2026/11/20/ep-cold.md", "status: resolved", "status: obsolete")).ok,
+    ).toBe(true);
+    expect(ctx.index.searchFts("感冒", 5, { includeCold: true }).length).toBe(0);
 
     const grepDefault = await ctx.tools.grep("流鼻涕");
     expect(grepDefault.output).toContain("未找到");

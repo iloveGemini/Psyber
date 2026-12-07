@@ -7,10 +7,14 @@ import { AsyncMutex } from "../core/mutex.ts";
 import { detectSecrets, formatMemorySecretBlockError } from "../core/redact.ts";
 import {
   VALID_CARD_STATUSES,
+  VALID_CARD_WARMTHS,
   effectiveStatus,
+  effectiveWarmth,
   inferSpace,
+  isObsoleteStatus,
   parseCardMarkdown,
   type CardStatus,
+  type CardWarmth,
 } from "./frontmatter.ts";
 import {
   GIST_HARD_MAX_CHARS,
@@ -153,7 +157,8 @@ export { GIST_PATH_RE };
 export const REFLECTION_CARD_PATH_RE =
   /^reflections\/(?:days\/\d{4}-\d{2}-\d{2}|weeks\/\d{4}-W\d{2}|months\/\d{4}-\d{2}|years\/\d{4})-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
 const EPISODE_CARD_PATH_RE = /^episodes\/\d{4}\/\d{2}\/\d{2}\/ep-[a-zA-Z0-9][a-zA-Z0-9_-]*\.md$/;
-const LIVING_DIR_PATH_RE = /^(threads|entities)\/[a-z0-9][a-z0-9_-]{0,31}\/[^/]+\.md$/;
+const ENTITIES_DIR_PATH_RE = /^entities\/[a-z0-9][a-z0-9_-]{0,31}\/[^/]+\.md$/;
+const THREAD_SPACE_SEG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const REGISTRY_FILES = [
   "threads/REGISTRY.yaml",
   "entities/REGISTRY.yaml",
@@ -193,10 +198,30 @@ export function isAllowedWritePath(rel: string): boolean {
   if (GIST_PATH_RE.test(rel)) return true;
   if (REFLECTION_CARD_PATH_RE.test(rel)) return true;
   if (EPISODE_CARD_PATH_RE.test(rel)) return true;
-  if (LIVING_DIR_PATH_RE.test(rel)) return true;
+  if (ENTITIES_DIR_PATH_RE.test(rel)) return true;
 
   const parts = rel.split("/");
   const last = parts[parts.length - 1] ?? "";
+  // threads/<space-slug>/[<可选1层自定义子目录>/]<topic>.md（保留一级 space 对接 REGISTRY.yaml，内部放开自由组织）
+  if (
+    parts[0] === "threads" &&
+    (parts.length === 3 || parts.length === 4) &&
+    THREAD_SPACE_SEG_RE.test(parts[1] ?? "") &&
+    last.endsWith(".md") &&
+    last.slice(0, -3).trim().length > 0 &&
+    parts
+      .slice(2)
+      .every(
+        (seg) =>
+          seg.length > 0 &&
+          seg === seg.trim() &&
+          !seg.startsWith(".") &&
+          !/[\r\n\t]/.test(seg),
+      )
+  ) {
+    return true;
+  }
+
   // favorite / lessons / sensitive 支持平铺（2 段）及最多 2 层自定义子文件夹（3~4 段），不强卡英文 slug，只拦截隐藏点目录、空白/控制字符与非法文件名
   if (
     parts.length >= 2 &&
@@ -406,7 +431,17 @@ export class MemoryTools {
     const rawStatus = parsed.rawFrontmatter.status;
     if (typeof rawStatus === "string" && !VALID_CARD_STATUSES.has(rawStatus.trim() as CardStatus)) {
       return {
-        error: `非法 status 取值 "${rawStatus}"，合法值为: active | resolved | disputed | faded | archived`,
+        error: `非法 status 取值 "${rawStatus}"，合法值为: active | disputed | obsolete（兼容历史值: faded | resolved | archived）`,
+        note: "",
+      };
+    }
+    const rawWarmth = parsed.rawFrontmatter.warmth;
+    if (
+      rawWarmth !== undefined &&
+      (typeof rawWarmth !== "string" || !VALID_CARD_WARMTHS.has(rawWarmth.trim() as CardWarmth))
+    ) {
+      return {
+        error: `非法 warmth 取值 "${String(rawWarmth)}"，合法值为: warm | cold`,
         note: "",
       };
     }
@@ -460,12 +495,9 @@ export class MemoryTools {
       const hasRawTitle =
         typeof parsed.rawFrontmatter.title === "string" &&
         parsed.rawFrontmatter.title.trim().length > 0;
-      const hasRawKind =
-        typeof parsed.rawFrontmatter.kind === "string" &&
-        parsed.rawFrontmatter.kind.trim().length > 0;
-      if (!hasRawTitle || !hasRawKind) {
+      if (!hasRawTitle) {
         notes.push(
-          "提醒：卡片缺少规范 YAML Frontmatter（至少包含 title 与 kind），可调用 memory_schema 查看完整写卡规范并用 edit 补全",
+          "提醒：卡片缺少规范 YAML Frontmatter（至少包含 title），可调用 memory_schema 查看完整写卡规范并用 edit 补全",
         );
       } else if (
         (rel.startsWith("sensitive/") || rel.startsWith("lessons/")) &&
@@ -506,7 +538,7 @@ export class MemoryTools {
     if (!rel || !isAllowedWritePath(rel)) {
       return {
         ok: false,
-        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、{threads,entities,lessons}/REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md、threads/entities 一级子目录 .md，或 favorite/lessons/sensitive 下平铺及最多 2 层子目录的 .md 文件）`,
+        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、{threads,entities,lessons}/REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md、threads/<space>/[<子目录>/]<topic>.md、entities/<category>/<slug>.md，或 favorite/lessons/sensitive 下平铺及最多 2 层子目录的 .md 文件）`,
       };
     }
     const abs = path.join(this.memoryDir, rel);
@@ -534,8 +566,10 @@ export class MemoryTools {
       if (excludeSpaces && excludeSpaces.has(row.space)) continue;
       if (re.test(row.path)) {
         const st = effectiveStatus(row, nowMs);
-        const whenMs = row.kind === "episode" ? row.created_at : row.updated_at;
-        matchedLines.push(`${row.path} [status=${st} | ${vagueWhen(whenMs, nowMs, this.clock.timeZone)}]`);
+        const wm = effectiveWarmth(row, nowMs);
+        const whenMs = row.space === "episodes" ? row.created_at : row.updated_at;
+        const warmthTag = wm === "cold" && !isObsoleteStatus(st) ? " | cold" : "";
+        matchedLines.push(`${row.path} [status=${st}${warmthTag} | ${vagueWhen(whenMs, nowMs, this.clock.timeZone)}]`);
       }
     }
 
@@ -592,7 +626,8 @@ export class MemoryTools {
       if (excludeSpaces && excludeSpaces.has(row.space)) continue;
       if (prefix && row.path !== prefix && !row.path.startsWith(prefix + "/")) continue;
       const st = effectiveStatus(row, nowMs);
-      if (!includeArchived && (st === "resolved" || st === "archived")) continue;
+      // 默认跳过已废止（obsolete）卡片；有效冷卡（warmth: cold 与历史 faded/resolved/archived）仍保留在字面精查范围内
+      if (!includeArchived && isObsoleteStatus(st)) continue;
       candidatePaths.push(row.path);
     }
 
@@ -770,12 +805,18 @@ export class MemoryTools {
     const row = this.index.getRow(resolvedRel);
     let prefix = resolvedViaTitle ? `[路径: ${resolvedRel}]\n` : "";
     if (row) {
-      const st = effectiveStatus(row, this.clock.now());
-      if (st === "faded") {
+      const nowMs = this.clock.now();
+      const st = effectiveStatus(row, nowMs);
+      const wm = effectiveWarmth(row, nowMs);
+      if (isObsoleteStatus(st)) {
+        prefix += "[内容状态: obsolete（已废止/仅作史料，勿作为当前行动指南）]\n";
+      } else if (st === "faded") {
         prefix +=
           row.kind === "state"
             ? "[索引状态: faded（已过短期 TTL）]\n"
             : "[索引状态: faded（已自然淡出）]\n";
+      } else if (wm === "cold") {
+        prefix += "[冷记忆·按需点名浮现]\n";
       }
       if (opts.countAccess && sliced.startLine === 1) {
         this.index.incrementAccess(resolvedRel);

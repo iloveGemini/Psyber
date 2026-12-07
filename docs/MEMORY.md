@@ -1,6 +1,6 @@
 # Psyber 记忆系统契约（MEMORY）
 
-> **版本**：v1.0（2026-11-30，四层时间梗概 `gists/{days,weeks,months,years}/*.md` 恢复并独立为纯净写作轮 `gist_pass`；新增 `favorite/`、`lessons/`、`sensitive/` 最多 2 层自定义子目录、`lessons/REGISTRY.yaml`、`write_episodes` 批量写卡与 `userPrompt` 配置层注入）
+> **版本**：v1.1（2026-12-07，精简必填 `kind` 并放宽 `threads/` 2 层子目录与自由分类；解耦内容有效性 `status: active|disputed|obsolete` 与记忆冷热 `warmth: warm|cold`，历史 `faded`/`resolved`/`archived` 与 90 天软淡出 `episodes/` 统一归入冷态支持点名秒捞；升级端到端 Markdown 结构化 Chunk 分块检索）
 > **核心理念**：记忆不是通用客观知识库，而是**为人与 AI 的真实互动服务的活代码库**；`memory/` 中的一切皆由 AI 自己记录、双方相处演化而来。
 
 ## 1. 双层真相切分与配置层隔离
@@ -72,7 +72,7 @@ memory/
 
 ### 2.3 `threads/REGISTRY.yaml`、`entities/REGISTRY.yaml` 与 `lessons/REGISTRY.yaml` 契约
 
-- **`threads/REGISTRY.yaml`**：召回引擎与整理任务数据驱动读取本文件，遵循「明显会跨天延续或确认已有同类连续记录即可注册新 `space`」「先查后建」「写前 YAML 校验」三条原则；`card_style` 为一句话写作约定，作品/连载类默认 `decay: none`。
+- **`threads/REGISTRY.yaml`**：召回引擎与整理任务数据驱动读取本文件，遵循「先查后建」「写前 YAML 校验」原则；`card_style` 是 Psyber 为该 `space` 定下的建卡粒度与总览/专卡分工约定，可随双方相处习惯与反馈随时演进，长期不淡出类型默认 `decay: none`。
 - **`entities/REGISTRY.yaml`**：类别自由生长（`people`/`places`/`orgs`/`projects`……），同时满足「有实质联系、有具体内容、不同日期/会话出现两次以上或被亲口嘱咐记住」才建档。
 - **`lessons/REGISTRY.yaml`**：极薄分类索引与宽松写前校验（仅校验合法 YAML 与 `categories` 映射及每项非空 `title`，可选 `decay: none | slow | short` 与 `description`）；不强制要求先建注册表才能写卡，显式标为 `short`（≥30 天）或 `slow`（≥90 天）的阶段性经验分类会在周反思只读雷达中提示久未活跃复核，缺省按 `none` 永不淡出。
 - **`favorite/` 与 `sensitive/` 目录管理**：不配 `REGISTRY.yaml`，以磁盘真实目录为唯一真相，支持根目录平铺及最多 2 层自定义子文件夹（整理与反思轮由系统自动扫描现存子目录名供参考）；`favorite/` 另配可配置软水位提醒（`radar.favoriteMaxTotal` 默认 100、`radar.favoriteMaxPerFolder` 默认 30，`0` 禁用），超线绝不拒写，仅客观提示精选整理。
@@ -82,34 +82,35 @@ memory/
 ```yaml
 ---
 title: 深夜聊天不瞎猜时间           # 简短标题（缺省取文件名）
-kind: lesson                      # episode | reflection | lesson | work | serial | note
-status: active                    # active | resolved | disputed | faded | archived（faded=自然淡出，archived=主动完结/封存）
-pinned: true                      # 可选布尔：仅极少数需长期保活不被软淡出的情景切片 ep-*.md 使用
+status: active                    # 内容有效性：active | disputed | obsolete（仅被推翻/不再作数才标 obsolete；历史 faded/resolved/archived 兼容视作有效+冷态）
+warmth: warm                      # 可选记忆冷热：warm（默认） | cold（有效但已完结/暂告段落，平时隐身、点名秒捞）
+kind: movie                       # 可选：固定目录已由路径决定，无需填写；仅 threads/ 可按需自由设定简短分类词
+pinned: true                      # 可选布尔：仅极少数需长期保持热态、免于 90 天自动降温的 ep-*.md 使用
 felt: "一句话记录当时的真实感受"    # 可选单行字符串：仅 ep-*.md 使用，供近期上下文与梗概写作透出
 source_seq: [101, 118]            # 可选二元正整数区间：仅 ep-*.md 使用，标记对应原始对话序号血缘
 created: 2026-10-12
 updated: 2026-10-13
 when_to_recall: "半夜聊天、看到日期跳转或想关心对方困不困时"  # lessons/ 与 sensitive/ 必填，其他可选
 date_kind: ordinary               # ordinary | celebrate | gentle | deadline
-tags: [深夜, 时间]                 # 可选
+tags: [深夜, 时间]                 # 可选自由标签
 source: live                      # live | import
 ---
 ```
 
-| 目录 / 类型 | 衰减策略 | 消费方式 |
+| 目录 / 类型 | 衰减与冷热策略 | 消费方式 |
 | :--- | :--- | :--- |
-| `core/*` | 永不腐烂 | `self`/`user`/`boundaries`/`mirror`/`open`/`glossary` 与 `core/state.md` 长期主线常驻顶部系统前缀；`core/state.md` 的短期状态与待办每轮按 `[至 YYYY-MM-DD]` 过滤过期项后动态注入尾部 `<short_term_state>` 保缓存；`core/dates.md` 不全文常驻，每日动态筛选「今天 + 未来 7 天」注入 `<upcoming_dates>`（区分喜庆 `celebrate` / 敏感忌日 `gentle` / 里程碑 `milestone` / 一次性 `deadline`） |
-| `gists/{days,weeks,months,years}/*.md` | 永不腐烂 | 专供 `<continuity>` 时间骨架，不进入日常 FTS5/向量检索池 |
-| `episodes/YYYY/MM/DD/ep-*.md` | 索引层 90 天软淡出（`recall.episodeFadeDays`，`0` 禁用） | 参与全局检索与近 72h 闲聊补挂；未标 `pinned: true`、超 90 天无更新/未被召回且无 `core/`/`favorite/`/`lessons/` 入链时自动退出召回/1 跳/搜索（绝不改盘，仍可 `read`，被访问或新增保护入链后自动恢复） |
+| `core/*` | 永不降温 | `self`/`user`/`boundaries`/`mirror`/`open`/`glossary` 与 `core/state.md` 长期主线常驻顶部系统前缀；`core/state.md` 的短期状态与待办每轮按 `[至 YYYY-MM-DD]` 过滤过期项后动态注入尾部 `<short_term_state>` 保缓存；`core/dates.md` 不全文常驻，每日动态筛选「今天 + 未来 7 天」注入 `<upcoming_dates>`（区分喜庆 `celebrate` / 敏感忌日 `gentle` / 里程碑 `milestone` / 一次性 `deadline`） |
+| `gists/{days,weeks,months,years}/*.md` | 永不降温 | 专供 `<continuity>` 时间骨架，不进入日常 FTS5/向量检索池 |
+| `episodes/YYYY/MM/DD/ep-*.md` | 索引层 90 天自动降温（`recall.episodeFadeDays`，`0` 禁用） | 参与全局检索与近 72h 闲聊补挂；未标 `pinned: true`、超 90 天无更新/未被召回且无 `core/`/`favorite/`/`lessons/` 有效入链时自动降为冷态（绝不改盘，平时泛聊/1 跳自动跳过；点名或高匹配追问时仍可精准捞出并自然回温） |
 | `reflections/{days,weeks,months,years}/*.md` | 慢衰减 / 可追溯 | 不参与自动召回，供长期复盘与追溯心路 |
-| `threads/*` · `lessons/*` · `entities/*` · `favorite/*` | `entities`/`favorite` 永不腐烂；`threads` 按 `REGISTRY.yaml` `decay`、`lessons` 仅对 `lessons/REGISTRY.yaml` 显式标注 `short`/`slow` 的阶段性分类经周反思只读雷达提示 | 按触发词、链接 `read` 或语义/FTS5 检索按需浮现；周反思纯本地扫描久未活跃的 `threads/` 与阶段性 `lessons/`（`short` ≥ 30d、`slow` ≥ 90d，豁免 `decay: none`/`thread:lists`/`kind: work`）送入 `<memory_radar>` 的 `[久未更新 / 可考虑淡出]` 由 Psyber 自主决定是否标为 `status: faded` / `archived`；`favorite/` 超软水位时仅作精选整理提醒，绝不拦截写入 |
-| `sensitive/*` | 永不腐烂 | **高敏物理隔离区**：明文 Markdown 存于本机；**对外 `memory_mcp` 全工具默认硬屏蔽（大小写与多级 `./` 规范化防绕过）**；默认不发往外部 Embedding 接口与快脑体检雷达（`recall.sensitive.allowExternalEmbedding = false`），未配 Embedding 走全卡直扫时亦先经本地 FTS5 过滤绝不把未命中高敏卡标题外发给云端决策模型；仅走本地 FTS5 命中 + 高门槛精排（默认 `0.55`）按需浮现，严禁被近 72h 闲聊补挂与 1 跳双链自动带出；召回评测默认排除 |
+| `threads/*` · `lessons/*` · `entities/*` · `favorite/*` | `entities`/`favorite` 永不自动降温；`threads` 按 `REGISTRY.yaml` `decay`、`lessons` 仅对 `lessons/REGISTRY.yaml` 显式标注 `short`/`slow` 的阶段性分类经周反思只读雷达提示 | 按触发词、链接 `read` 或语义/FTS5 检索按需浮现；周反思纯本地扫描久未活跃的热态 `threads/` 与阶段性 `lessons/`（`short` ≥ 30d、`slow` ≥ 90d，豁免 `decay: none`/`thread:lists`）送入 `<memory_radar>` 由 Psyber 自主决定是否标为 `warmth: cold`（有效降温）或 `status: obsolete`（旧规废止）；`favorite/` 超软水位时仅作精选整理提醒，绝不拦截写入 |
+| `sensitive/*` | 永不自动降温 | **高敏物理隔离区**：明文 Markdown 存于本机；**对外 `memory_mcp` 全工具默认硬屏蔽（大小写与多级 `./` 规范化防绕过）**；默认不发往外部 Embedding 接口与快脑体检雷达（`recall.sensitive.allowExternalEmbedding = false`），未配 Embedding 走全卡直扫时亦先经本地 FTS5 过滤绝不把未命中高敏卡标题外发给云端决策模型；仅走本地 FTS5 命中 + 高门槛精排（默认 `0.55`）按需浮现，严禁被近 72h 闲聊补挂与 1 跳双链自动带出；召回评测默认排除 |
 
 ## 4. 原生 5 文件工具沙箱（Tier 1 常驻核心）
 
 `glob` / `grep` / `read` / `write` / `edit` 严格锁定在 `<dataDir>/memory/`：
 - `core/self.md` 与 `core/user.md` 禁止 `write` 整篇覆写，必须 `edit` 局部修订；
-- `episodes/` 写路径校验允许 `episodes/YYYY/MM/DD/ep-*.md`，时间梗概允许 `gists/{days,weeks,months,years}/*.md`，反思允许 `reflections/{days,weeks,months,years}/*.md`；
+- `episodes/` 写路径校验允许 `episodes/YYYY/MM/DD/ep-*.md`，时间梗概允许 `gists/{days,weeks,months,years}/*.md`，反思允许 `reflections/{days,weeks,months,years}/*.md`；`threads/` 支持 `threads/<space-slug>/<topic>.md` 及 `space` 下最多 1 层自定义子目录（`threads/<space-slug>/<subdir>/<topic>.md`）；
 - `favorite/`、`lessons/`、`sensitive/` 支持根目录平铺及最多 2 层自定义子文件夹（支持中英文文件夹名，拦截隐藏点目录、空白/控制字符与越界路径）；
 - `threads/REGISTRY.yaml` 与 `entities/REGISTRY.yaml` 写前严格校验 YAML Schema，`lessons/REGISTRY.yaml` 写前执行宽松 YAML 结构校验；
 - 上锁抽屉（`private/`）继续由独立的 `drawer_read` / `drawer_write` 工具物理隔离。
@@ -124,8 +125,9 @@ source: live                      # live | import
    - **每日门控（`reflect_daily`）**：`bedtime` 完成后，对比 `memory/` 自上次日反思 commit 到 `HEAD` 的 Git 变更（忽略 `gists/`、`reflections/`、`core/state.md`）。无实质变更则 0 Token 跳过；有实质变更时交由决策槽位（`llm.slots.decision`，原生支持 Google `gemini-decision-1` 的 `POST /v1beta/decisions`，未配时自动降级至 `digest` / `memory_task` / `chat`）判断是否值得启动反思。
    - **周日门控（`reflect_weekly`）**：仅周日 `bedtime` 后额外对比自上周反思 commit 至今的 Git 变更（连同本周已写过的日反思 `reflections/days/*.md` 摘要一起送入决策模型），若新增内容已被日反思充分吸收且无跨天新规律则直接跳过。
    - **自主探索与分流**：反思一旦启动，AI 自主通过 `glob`/`grep`/`read` 扩大查证范围，心路历程写入 `reflections/{days,weeks}/*.md`，成果按作用范围分流至 `core/{self,user,boundaries,mirror,open}.md`、`lessons/`、`threads/` 或 `entities/`。
-3. **极简 3 步召回 + 向量/全卡路由、Decision 联合门控精排与 1 跳双链早停扩展**：
+3. **极简 3 步召回 + 长卡结构化 Chunk 分块、冷卡点名直击、Decision 联合门控精排与 1 跳双链早停扩展**：
    - ① 过空档短路后，拼装「当前一句 + 最近 N 轮对话」作为查询窗口与 `<resident_context>` 常驻摘要；
-   - ② 开启 `recall.gate.enabled` 且 `llm.slots.decision` 可用时：若配置了 `llm.slots.embedding`，优先走**纯向量 Top-15 粗筛（1200 字正文语义，关闭 FTS 混合）+ 单次 `DecisionClient.decide` 联合门控与正文摘要精排**；未配置 `embedding` 且活跃卡 ≤250 张时走全卡目录直扫，超限回落 FTS5 候选池精排；超时或异常平滑降级为规则 + FTS 门槛；
-   - ③ **轻量 1 跳双链扩展 + 证据充分性早停**：若门控放行且 Top-5 尚有空位，从派生表 `card_links` 查锚点卡的双向 `[[短标题]]`/相对路径邻卡（无邻卡则 0 额外调用直接结束）；有邻卡时在严格预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient`（足够接话则早停）与邻卡增量价值 `hop_neighbor_relevance`，按预算追加 `linked_hop` 轨道卡片；
-   - ④ 2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断。
+   - ② **端到端长卡 Chunk 分块**：短卡（≤ 1,000 字）单块缓存零膨胀；长卡（> 1,000 字）按 Markdown `##`/`###` 小节与段落分块（~700 字/块，带 ~100 字重叠与小节标题头，按 `chunk_hash` 增量缓存至 `card_embeddings`）。粗筛按卡归并取最高分块，精排直接把命中片段（配简短导语）送给裁判，最终注入超预算时优先聚焦展示导语 + 命中片段；
+   - ③ **冷热分层（热卡常规召回 + 冷卡点名秒捞 + `obsolete` 彻底隔离）**：`status: obsolete` 彻底退出所有自动召回；有效冷卡（显式 `warmth: cold`、历史 `faded`/`resolved`/`archived` 及 >90 天软淡出 `episodes/`）跳过 `daily_recent`、`same_activity` 与 1 跳联想，但当本轮对话**标题直呼**或跨过更高精准语义/FTS 门槛时，进入独立点名通道并附 `[冷记忆]` 提示经精排确认后精准捞出；
+   - ④ **轻量 1 跳双链扩展 + 证据充分性早停**：若门控放行且 Top-5 尚有空位，从派生表 `card_links` 查锚点卡的双向 `[[短标题]]`/相对路径热态邻卡（排除冷卡与 `sensitive/`；无邻卡则 0 额外调用直接结束）；有邻卡时在严格预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient` 与 `hop_neighbor_relevance`；
+   - ⑤ 2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断。

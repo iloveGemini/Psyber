@@ -78,7 +78,7 @@ export const MEMORY_5_TOOL_DEFINITIONS: ToolDefinition[] = [
 export const WRITE_EPISODES_TOOL_DEFINITION: ToolDefinition = {
   name: "write_episodes",
   description:
-    "一次批量写入多张原子情景切片（episodes/YYYY/MM/DD/ep-<slug>.md），自动补全 YAML frontmatter、felt 感受字段与 source_seq 原话序号血缘，鼓励一事一卡（每条 150–350 字自然段，拒绝拼盘与工单清单）。",
+    "一次批量写入多张情景切片（episodes/YYYY/MM/DD/ep-<slug>.md），自动补全 YAML frontmatter、felt 感受字段与 source_seq 原话序号血缘，方便按独立主题拆卡。",
   parameters: {
     type: "object",
     properties: {
@@ -98,11 +98,11 @@ export const WRITE_EPISODES_TOOL_DEFINITION: ToolDefinition = {
             },
             title: {
               type: "string",
-              description: "必填：全局唯一短标题（≤ 12 字，如 11-29 晚间散步）",
+              description: "必填：简短且全局唯一的标题（如 11-29 晚间散步），方便用 [[短标题]] 互链",
             },
             text: {
               type: "string",
-              description: "必填：第一人称自然段正文（不写项目代码细节、不用列表与加粗小标题）",
+              description: "必填：第一人称正文（聚焦这件事本身，项目代码细节留在项目或 desk/）",
             },
             felt: {
               type: "string",

@@ -2,11 +2,18 @@ import path from "node:path";
 import YAML from "yaml";
 import { addCalendarDays, localDateStartMs, localDay } from "../core/clock.ts";
 
-export type CardKind = "episode" | "reflection" | "lesson" | "state" | "work" | "serial" | "note";
-export type CardStatus = "active" | "resolved" | "disputed" | "faded" | "archived";
+export type CardKind = string;
+/**
+ * 内容有效性状态（回答「里面写的东西现在还作不作数」）：
+ * - 新标准值：active（有效）| disputed（有分歧/待确认）| obsolete（已废止/被推翻，仅作史料，彻底退出自动召回）
+ * - 历史兼容值：resolved | faded | archived（统一视作「内容仍有效 + 冷态 warmth=cold」，保住旧档案点名秒捞能力）
+ */
+export type CardStatus = "active" | "disputed" | "obsolete" | "resolved" | "faded" | "archived";
+/** 记忆冷热（回答「平时泛聊该不该抢注意力预算」）：warm=常规活跃，cold=平时隐身、点名秒捞 */
+export type CardWarmth = "warm" | "cold";
 export type DateKind = "ordinary" | "celebrate" | "gentle" | "deadline";
 
-export const VALID_CARD_KINDS = new Set<CardKind>([
+export const VALID_CARD_KINDS = new Set<string>([
   "episode",
   "reflection",
   "lesson",
@@ -14,14 +21,19 @@ export const VALID_CARD_KINDS = new Set<CardKind>([
   "work",
   "serial",
   "note",
+  "entity",
+  "favorite",
+  "sensitive",
 ]);
 export const VALID_CARD_STATUSES = new Set<CardStatus>([
   "active",
-  "resolved",
   "disputed",
+  "obsolete",
+  "resolved",
   "faded",
   "archived",
 ]);
+export const VALID_CARD_WARMTHS = new Set<CardWarmth>(["warm", "cold"]);
 export const VALID_DATE_KINDS = new Set<DateKind>(["ordinary", "celebrate", "gentle", "deadline"]);
 
 export interface ParsedCard {
@@ -30,6 +42,7 @@ export interface ParsedCard {
   title: string;
   kind: CardKind;
   status: CardStatus;
+  warmth: CardWarmth;
   tags: string[];
   whenToRecall: string | null;
   dateKind: DateKind;
@@ -95,8 +108,28 @@ function defaultKindForSpace(space: string, _relPath: string): CardKind {
   if (space === "reflections") return "reflection";
   if (space === "gists") return "note";
   if (space === "lessons") return "lesson";
-  if (space.startsWith("thread:")) return "work";
+  if (space.startsWith("entity:")) return "entity";
+  if (space === "favorite") return "favorite";
+  if (space === "sensitive") return "sensitive";
+  if (space.startsWith("thread:")) return "note";
   return "note";
+}
+
+function resolveCardKind(space: string, relPath: string, rawKindInput: unknown): CardKind {
+  const rawKind = typeof rawKindInput === "string" ? rawKindInput.trim() : "";
+  // 历史短期 state 卡兼容保留（含旧版 episodes/ 下显式标 kind: state 的卡片）
+  if (rawKind === "state" && space !== "reflections" && space !== "gists") {
+    return "state";
+  }
+  // threads/ 放开让写记忆的人自由定义简短分类词（不限枚举），不写则缺省为 note
+  if (space.startsWith("thread:")) {
+    if (rawKind && !/[\r\n\t]/.test(rawKind)) {
+      return rawKind.slice(0, 32);
+    }
+    return "note";
+  }
+  // 其余固定目录一律由目录决定语义，不再强依赖 frontmatter 重复声明 kind
+  return defaultKindForSpace(space, relPath);
 }
 
 function splitFrontmatter(markdown: string): { yamlText: string | null; body: string } {
@@ -301,13 +334,19 @@ export function parseCardMarkdown(
     extractFirstHeading(body) ||
     fallbackTitleFromPath(relPath);
 
-  const rawKind = typeof raw.kind === "string" ? (raw.kind.trim() as CardKind) : null;
-  const kind: CardKind =
-    rawKind && VALID_CARD_KINDS.has(rawKind) ? rawKind : defaultKindForSpace(space, relPath);
+  const kind: CardKind = resolveCardKind(space, relPath, raw.kind);
 
   const rawStatus = typeof raw.status === "string" ? (raw.status.trim() as CardStatus) : null;
   const status: CardStatus =
     rawStatus && VALID_CARD_STATUSES.has(rawStatus) ? rawStatus : "active";
+
+  const rawWarmth = typeof raw.warmth === "string" ? (raw.warmth.trim() as CardWarmth) : null;
+  const warmth: CardWarmth =
+    rawWarmth && VALID_CARD_WARMTHS.has(rawWarmth)
+      ? rawWarmth
+      : isLegacyColdStatus(status)
+        ? "cold"
+        : "warm";
 
   const rawDateKind =
     typeof raw.date_kind === "string" ? (raw.date_kind.trim() as DateKind) : null;
@@ -394,6 +433,7 @@ export function parseCardMarkdown(
     title,
     kind,
     status,
+    warmth,
     tags,
     whenToRecall,
     dateKind,
@@ -407,6 +447,21 @@ export function parseCardMarkdown(
     body,
     rawFrontmatter: raw,
   };
+}
+
+/** 仅显式标为 obsolete 的卡片属于内容已废止（仅作史料，彻底退出所有自动召回） */
+export function isObsoleteStatus(status: string): boolean {
+  return status === "obsolete";
+}
+
+/** 历史旧值 faded / resolved / archived 统一按「内容仍有效 + 冷态」兼容处理 */
+export function isLegacyColdStatus(status: string): boolean {
+  return status === "faded" || status === "resolved" || status === "archived";
+}
+
+/** 判断卡片内容本身是否仍然有效（active / disputed 以及兼容的旧冷态均为有效，仅 obsolete 废止） */
+export function isCardContentValid(status: string): boolean {
+  return !isObsoleteStatus(status);
 }
 
 /**
@@ -425,4 +480,37 @@ export function effectiveStatus(
     return "faded";
   }
   return row.status as CardStatus;
+}
+
+/**
+ * 计算卡片的运行时记忆冷热（warm | cold）：
+ * - 显式 warmth: cold、历史 faded/resolved/archived、到期 state 卡、以及超 90 天未活跃无保护入链的 episodes/ 统一归入 cold；
+ * - 冷卡平时泛聊/同空间顺带/1 跳自动跳过，但点名或高匹配追问时仍可精准捞出。
+ */
+export function effectiveWarmth(
+  row: { space: string; kind: string; status: string; warmth?: string | null; expires_at: number | null },
+  nowMs: number,
+  isSoftColdEpisode = false,
+): CardWarmth {
+  if (isSoftColdEpisode) return "cold";
+  if (row.warmth === "cold") return "cold";
+  const st = effectiveStatus(row, nowMs);
+  if (isLegacyColdStatus(st)) return "cold";
+  return "warm";
+}
+
+/**
+ * 提取适合「点名直呼」匹配的核心标题词：
+ * - 去除常见日期前缀（如 2026-07-01 / 07-01 ）与分类前缀（如 线索· / 作品· / 经验· / 剧集· / 实体· / 原话·）
+ * - 去除书名号/引号，规范化小写；过短（<2 字符）返回 null 防止泛词误撞
+ */
+export function extractDirectMatchTitle(rawTitle: string): string | null {
+  let s = rawTitle.normalize("NFKC").trim();
+  if (!s) return null;
+  s = s.replace(/^(?:\d{4}-)?\d{2}-\d{2}\s+/, "");
+  s = s.replace(/^(?:线索|作品|经验|剧集|电影|动画|综艺|书单|项目|实体|人物|原话|收藏|反思|记录)[·:：\-]\s*/, "");
+  s = s.replace(/^[《「『"“'‘【\[]+|[》」』"”'’】\]]+$/g, "").trim();
+  const lowered = s.toLowerCase();
+  if (Array.from(lowered).length < 2) return null;
+  return lowered;
 }

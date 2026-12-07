@@ -598,6 +598,23 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
       return "recall.sensitive.ftsMinScore 须在 0..1 之间";
     }
   }
+  if (patch.cold !== undefined) {
+    if (!patch.cold || typeof patch.cold !== "object" || Array.isArray(patch.cold)) {
+      return "recall.cold 须为对象";
+    }
+    if (patch.cold.embedMinScore !== undefined && !isNumInRange(patch.cold.embedMinScore, 0, 1)) {
+      return "recall.cold.embedMinScore 须在 0..1 之间";
+    }
+    if (patch.cold.ftsMinScore !== undefined && !isNumInRange(patch.cold.ftsMinScore, 0, 1)) {
+      return "recall.cold.ftsMinScore 须在 0..1 之间";
+    }
+    if (patch.cold.rerankThreshold !== undefined && !isNumInRange(patch.cold.rerankThreshold, 0, 1)) {
+      return "recall.cold.rerankThreshold 须在 0..1 之间";
+    }
+    if (patch.cold.maxCandidates !== undefined && !isNumInRange(patch.cold.maxCandidates, 0, 20)) {
+      return "recall.cold.maxCandidates 须在 0..20 之间";
+    }
+  }
   if (patch.episodeFadeDays !== undefined && !isNumInRange(patch.episodeFadeDays, 0, 3650)) {
     return "recall.episodeFadeDays 须在 0..3650 之间";
   }

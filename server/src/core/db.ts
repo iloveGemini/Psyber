@@ -255,4 +255,54 @@ export function runMigrations(db: Database, nowMs: number): void {
     }
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (7, ?)").run(nowMs);
   }
+  const v8 = db.query("SELECT 1 FROM _migrations WHERE version = 8").get();
+  if (!v8) {
+    // 1. card_index 新增记忆冷热列 warmth（warm | cold），与内容有效性 status 解耦
+    const hasWarmth = db
+      .query("SELECT 1 FROM pragma_table_info('card_index') WHERE name = 'warmth'")
+      .get();
+    if (!hasWarmth) {
+      db.exec("ALTER TABLE card_index ADD COLUMN warmth TEXT NOT NULL DEFAULT 'warm';");
+    }
+    // 2. card_embeddings 为纯派生向量缓存表，升级为支持长卡分块（chunk_index + chunk_hash + heading + char_start/end）
+    const hasChunkIndex = db
+      .query("SELECT 1 FROM pragma_table_info('card_embeddings') WHERE name = 'chunk_index'")
+      .get();
+    if (!hasChunkIndex) {
+      db.exec(`
+        DROP TABLE IF EXISTS card_embeddings;
+        CREATE TABLE card_embeddings (
+          path         TEXT NOT NULL,
+          model_key    TEXT NOT NULL,
+          chunk_index  INTEGER NOT NULL DEFAULT 0,
+          total_chunks INTEGER NOT NULL DEFAULT 1,
+          content_hash TEXT NOT NULL,
+          chunk_hash   TEXT NOT NULL,
+          heading      TEXT NOT NULL DEFAULT '',
+          char_start   INTEGER NOT NULL DEFAULT 0,
+          char_end     INTEGER NOT NULL DEFAULT 0,
+          dim          INTEGER NOT NULL,
+          vec          BLOB NOT NULL,
+          updated_at   INTEGER NOT NULL,
+          PRIMARY KEY (path, model_key, chunk_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_card_embeddings_model_path ON card_embeddings(model_key, path);
+      `);
+    }
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (8, ?)").run(nowMs);
+  }
+  const v9 = db.query("SELECT 1 FROM _migrations WHERE version = 9").get();
+  if (!v9) {
+    const hasTotalChunks = db
+      .query("SELECT 1 FROM pragma_table_info('card_embeddings') WHERE name = 'total_chunks'")
+      .get();
+    if (!hasTotalChunks) {
+      // 给已升级过 v8 的库补齐 total_chunks 并清空旧派生行，防止不完整缓存误命中快路径
+      db.exec(`
+        ALTER TABLE card_embeddings ADD COLUMN total_chunks INTEGER NOT NULL DEFAULT 1;
+        DELETE FROM card_embeddings;
+      `);
+    }
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (9, ?)").run(nowMs);
+  }
 }
