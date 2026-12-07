@@ -497,47 +497,11 @@ class _CinemaSnapshotDetailContentState
   void _openFullscreenGrid(BuildContext context, String mediaPath) {
     final profile = widget.profile;
     if (profile == null) return;
-    unawaited(
-      showDialog<void>(
-        context: context,
-        builder: (ctx) => Dialog(
-          backgroundColor: const Color(0xE61E201E),
-          insetPadding: const EdgeInsets.all(20),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: InteractiveViewer(
-                  minScale: 0.6,
-                  maxScale: 4.5,
-                  child: Center(
-                    child: Image.network(
-                      profile.resolveMediaUrl(mediaPath),
-                      headers: {'Authorization': 'Bearer ${profile.token}'},
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => const Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Text(
-                          '四宫格快照已过期或无法读取',
-                          style: TextStyle(fontSize: 13, color: Colors.white70),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 12,
-                right: 12,
-                child: IconButton(
-                  style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                  icon: const Icon(PhosphorIconsLight.x, color: Colors.white),
-                  onPressed: () => Navigator.of(ctx).pop(),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    _openCinemaMediaLightbox(
+      context,
+      profile: profile,
+      mediaPath: mediaPath,
+      errorMessage: '四宫格快照已过期或无法读取',
     );
   }
 
@@ -961,6 +925,216 @@ class _CinemaSnapshotDetailContentState
           ),
         ),
       ],
+    );
+  }
+}
+
+void _openCinemaMediaLightbox(
+  BuildContext context, {
+  required ConnectionProfile profile,
+  required String mediaPath,
+  String? title,
+  required String errorMessage,
+}) {
+  final cleanTitle = title?.trim() ?? '';
+  unawaited(
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xE61E201E),
+        insetPadding: const EdgeInsets.all(20),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: InteractiveViewer(
+                minScale: 0.6,
+                maxScale: 4.5,
+                child: Center(
+                  child: Image.network(
+                    profile.resolveMediaUrl(mediaPath),
+                    headers: {'Authorization': 'Bearer ${profile.token}'},
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        errorMessage,
+                        style: const TextStyle(fontSize: 13, color: Colors.white70),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (cleanTitle.isNotEmpty)
+              Positioned(
+                top: 14,
+                left: 16,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    cleanTitle,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.white,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            Positioned(
+              top: 12,
+              right: 12,
+              child: IconButton(
+                style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                icon: const Icon(PhosphorIconsLight.x, color: Colors.white),
+                onPressed: () => Navigator.of(ctx).pop(),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// 伴看历史帧回看胶囊：当 Psyber 调用 `cinema.get_frame_at` 回看历史画面时，
+/// 独立呈现在助手回复气泡上方，点击弹出全屏灯箱查看大图。
+class CinemaLookbackFrameCard extends StatelessWidget {
+  const CinemaLookbackFrameCard({
+    super.key,
+    required this.label,
+    this.previewImageUrl,
+    this.profile,
+    this.isRunning = false,
+  });
+
+  final String label;
+  final String? previewImageUrl;
+  final ConnectionProfile? profile;
+  final bool isRunning;
+
+  void _openLightbox(BuildContext context, String mediaPath) {
+    final activeProfile = profile;
+    if (activeProfile == null) return;
+    final title = label.trim().isNotEmpty ? label.trim() : '回看历史画面';
+    _openCinemaMediaLightbox(
+      context,
+      profile: activeProfile,
+      mediaPath: mediaPath,
+      title: title,
+      errorMessage: '回看画面已过期或无法读取',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final mediaPath = previewImageUrl?.trim() ?? '';
+    final hasImage = mediaPath.isNotEmpty;
+    final canOpenLightbox = !isRunning && hasImage && profile != null;
+    final displayTitle = label.trim().isNotEmpty ? label.trim() : '回看了刚才的画面';
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 320),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: canOpenLightbox ? () => _openLightbox(context, mediaPath) : null,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(8, 6.5, 9, 6.5),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isRunning)
+                  Container(
+                    width: 34,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: colors.mineralCanvas,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: colors.hairline, width: 0.5),
+                    ),
+                    alignment: Alignment.center,
+                    child: SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  )
+                else if (hasImage && profile != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: Image.network(
+                      profile!.resolveMediaUrl(mediaPath),
+                      headers: {'Authorization': 'Bearer ${profile!.token}'},
+                      width: 54,
+                      height: 32,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) =>
+                          const _ThumbFallback(connected: true),
+                    ),
+                  )
+                else
+                  const _ThumbFallback(connected: true),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: colors.inkDeep,
+                          height: 1.25,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        isRunning
+                            ? '正在调取历史帧…'
+                            : (canOpenLightbox ? '回看历史帧 · 点看大图' : '回看历史帧'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: colors.inkQuiet,
+                          height: 1.2,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (canOpenLightbox) ...[
+                  const SizedBox(width: 6),
+                  Icon(
+                    PhosphorIconsLight.caretRight,
+                    size: 13,
+                    color: colors.inkFaint,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -88,8 +88,8 @@ export interface TimelineItem {
   sticker?: { id: string; label: string; url: string } | null;
   expressions?: ExpressionPayload[];     // 历史具身表达记录
   shares?: Array<{ id: string; title: string; content: string; openedAt?: number }>; // Ring 1.5 折叠分享卡
-  toolSummary?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen" }>;
-  journalSteps?: Array<{ step: number; thinking?: string; tools?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen" }> }>;
+  toolSummary?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen"; previewImageUrl?: string }>;
+  journalSteps?: Array<{ step: number; thinking?: string; tools?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen"; previewImageUrl?: string }> }>;
   model?: string;
   usage?: { model?: string; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number; estimatedCostUsd?: number };
   retracted?: boolean;                   // Ring 1.5 双向社交撤回标记（为 true 时界面隐藏正文与思考）
@@ -237,7 +237,7 @@ export interface SanitizedSettings {
 | `turn.tidy` | `{ "phase": "started"\|"done"\|"deferred"\|"error", "taskType": string, "mode": string, "reason"?: string, "sessionId"?: string, "message"?: string }` | 静默整理轮进度与错误广播 |
 | `turn.thinking` | `{ "turnId": string, "delta": string, "step"?: number }` | `wake` 模式下随 `turn.start` 一并暂缓；`step` 区分单轮多步思考归属 |
 | `turn.expression` | `{ "turnId": string, "haptic"?: string, "atmosphere"?: object, "motion"?: string, "sticker"?: { "id": string, "label": string, "url": string } }` | 客户端 Expression Renderer 实时消费 |
-| `turn.tool` | `{ "turnId": string, "callId": string, "name": string, "label": string, "kind"?: "general"\|"screen", "status": "running"\|"done"\|"error", "step"?: number, "screenshotUrl"?: string, "reason"?: string }` | 前端同轮手账按 `step` 聚合工具进度（`kind === 'screen'` 永不折叠，独立渲染 `ScreenCard`） |
+| `turn.tool` | `{ "turnId": string, "callId": string, "name": string, "label": string, "kind"?: "general"\|"screen", "status": "running"\|"done"\|"error", "step"?: number, "screenshotUrl"?: string, "previewImageUrl"?: string, "reason"?: string }` | 前端同轮手账按 `step` 聚合工具进度（`kind === 'screen'` 独立渲染 `ScreenCard`；`cinema.get_frame_at` 携带 `previewImageUrl` 或处于 `running` 时独立渲染可点看大图的回看胶囊，不折叠进手账卡） |
 | `turn.rollover` | `{ "phase": "wrapping"\|"done"\|"error", "reason": "threshold"\|"overflow"\|"manual"\|"bedtime", "oldSessionId"?: string, "newSessionId"?: string, "contextUsage"?: ContextUsageSnapshot, "message"?: string }` | 同步收尾换段状态；`phase === "wrapping"` 时前端展示「正在收拢这段记忆…」轻提示 |
 | `turn.silence` | `{ "turnId": string, "ownTime": boolean }` | 独处/唤醒轮Psyber主动选择沉默时的极轻呼吸痕（与 `turn.error` 视觉语域严格隔离，Ring 1.5） |
 | `turn.model_switched` | `{ "turnId": string, "model": string, "reason"?: string }` | 相对上一条助手回复发生模型切换时广播，仅于切换点渲染 `ModelSwitchDivider`（Ring 1.5） |

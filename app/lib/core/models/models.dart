@@ -509,6 +509,7 @@ class ToolSummaryItem {
     required this.ok,
     this.kind = 'general',
     this.screenshotUrl,
+    this.previewImageUrl,
     this.reason,
   });
 
@@ -517,9 +518,13 @@ class ToolSummaryItem {
   final bool ok;
   final String kind;
   final String? screenshotUrl;
+  final String? previewImageUrl;
   final String? reason;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
+  bool get isCinemaFrame => name == 'cinema.get_frame_at';
+  bool get hasPreviewImage => (previewImageUrl?.trim().isNotEmpty ?? false);
+  bool get isStandaloneCard => isScreen || (isCinemaFrame && hasPreviewImage);
 
   factory ToolSummaryItem.fromJson(Map<String, dynamic> json) {
     return ToolSummaryItem(
@@ -528,6 +533,7 @@ class ToolSummaryItem {
       ok: json['ok'] != false,
       kind: json['kind'] as String? ?? 'general',
       screenshotUrl: json['screenshotUrl'] as String?,
+      previewImageUrl: json['previewImageUrl'] as String?,
       reason: json['reason'] as String?,
     );
   }
@@ -543,6 +549,7 @@ class ToolProgressItem {
     this.kind = 'general',
     this.step,
     this.screenshotUrl,
+    this.previewImageUrl,
     this.reason,
   });
 
@@ -553,9 +560,14 @@ class ToolProgressItem {
   final String kind;
   final int? step;
   final String? screenshotUrl;
+  final String? previewImageUrl;
   final String? reason;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
+  bool get isCinemaFrame => name == 'cinema.get_frame_at';
+  bool get hasPreviewImage => (previewImageUrl?.trim().isNotEmpty ?? false);
+  bool get isStandaloneCard =>
+      isScreen || (isCinemaFrame && (status == 'running' || hasPreviewImage));
 
   factory ToolProgressItem.fromJson(Map<String, dynamic> json) {
     return ToolProgressItem(
@@ -566,6 +578,7 @@ class ToolProgressItem {
       kind: json['kind'] as String? ?? 'general',
       step: (json['step'] as num?)?.toInt(),
       screenshotUrl: json['screenshotUrl'] as String?,
+      previewImageUrl: json['previewImageUrl'] as String?,
       reason: json['reason'] as String?,
     );
   }

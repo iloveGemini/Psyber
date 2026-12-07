@@ -16,6 +16,7 @@ import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
+import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
 import 'package:psyber_app/main.dart';
@@ -6789,6 +6790,120 @@ void main() {
     final cardRect = tester.getRect(find.byKey(const Key('cinema_snapshot_card_wt_cinema_spoken')));
     final rowRect = tester.getRect(find.byKey(const Key('wake_trigger_row_wt_cinema_spoken')));
     expect((cardRect.left - rowRect.left).abs(), lessThan(12.0));
+  });
+
+  testWidgets('cinema.get_frame_at 在流式与落盘助手回复上方渲染独立回看胶囊，点击弹出灯箱', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakePsyberApiClient()
+      ..history = [
+        TimelineItem(
+          id: 'asst_lookback_1',
+          seq: 1,
+          sessionId: 'sess_1',
+          role: 'assistant',
+          kind: 'chat',
+          content: '你看他手里拿的其实是半张地图。',
+          toolSummary: const [
+            ToolSummaryItem(
+              name: 'cinema.get_frame_at',
+              label: '回看 12:03 画面',
+              ok: true,
+              previewImageUrl: '/api/v1/media/lookback_hash_1',
+            ),
+          ],
+          createdAt: now - 5000,
+        ),
+      ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. 持久化助手回复上方展示独立回看胶囊，位于回复正文之上，且不重复出现在 TurnJournalCard
+    final persistedCard = find.byKey(const Key('cinema_lookback_asst_lookback_1_0'));
+    final replyText = find.text('你看他手里拿的其实是半张地图。');
+    expect(persistedCard, findsOneWidget);
+    expect(find.byType(TurnJournalCard), findsNothing);
+    expect(replyText, findsOneWidget);
+    expect(find.text('回看 12:03 画面'), findsOneWidget);
+    expect(find.text('回看历史帧 · 点看大图'), findsOneWidget);
+    expect(tester.getTopLeft(persistedCard).dy, lessThan(tester.getTopLeft(replyText).dy));
+
+    // 2. 点击回看胶囊弹出全屏灯箱（顶部带回看标题）
+    await tester.tap(persistedCard);
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    expect(find.text('回看 12:03 画面'), findsNWidgets(2));
+    await tester.tap(find.byType(IconButton).last);
+    await tester.pumpAndSettle();
+
+    // 3. 流式阶段：running 显示调取中，done 带 previewImageUrl 后立即展示回看胶囊，且不重复渲染 TurnJournalCard
+    api.emitSse('turn.start', {'turnId': 'turn_lb_live', 'mode': 'chat'});
+    api.emitSse('turn.tool', {
+      'turnId': 'turn_lb_live',
+      'callId': 'tc_lb_1',
+      'name': 'cinema.get_frame_at',
+      'label': '回看 30 秒前画面',
+      'kind': 'general',
+      'status': 'running',
+      'step': 0,
+    });
+    await tester.pump();
+    expect(find.byKey(const Key('streaming_cinema_lookback_tc_lb_1')), findsOneWidget);
+    expect(find.byType(TurnJournalCard), findsNothing);
+    expect(find.text('正在调取历史帧…'), findsOneWidget);
+
+    api.emitSse('turn.tool', {
+      'turnId': 'turn_lb_live',
+      'callId': 'tc_lb_1',
+      'name': 'cinema.get_frame_at',
+      'label': '回看 30 秒前画面',
+      'kind': 'general',
+      'status': 'done',
+      'step': 0,
+      'previewImageUrl': '/api/v1/media/lookback_hash_2',
+    });
+    api.emitSse('turn.text', {'turnId': 'turn_lb_live', 'delta': '刚才那一幕门确实没关严。'});
+    await tester.pump();
+    expect(find.byKey(const Key('streaming_cinema_lookback_tc_lb_1')), findsOneWidget);
+    expect(find.byType(TurnJournalCard), findsNothing);
+    expect(find.text('回看 30 秒前画面'), findsOneWidget);
+    expect(find.text('刚才那一幕门确实没关严。'), findsOneWidget);
+
+    // 4. 无连接档案或无图回退态不显示「点看大图」提示
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: const Scaffold(
+          body: CinemaLookbackFrameCard(
+            label: '回看 12:03 画面',
+            previewImageUrl: '/api/v1/media/lookback_hash_1',
+          ),
+        ),
+      ),
+    );
+    expect(find.text('回看历史帧'), findsOneWidget);
+    expect(find.text('回看历史帧 · 点看大图'), findsNothing);
   });
 }
 

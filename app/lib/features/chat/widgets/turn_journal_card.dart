@@ -179,7 +179,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
   List<_JournalToolStep> _collectAllTools() {
     final steps = <_JournalToolStep>[];
     for (final t in widget.progressTools) {
-      if (t.isScreen) continue;
+      if (t.isStandaloneCard) continue;
       steps.add(
         _JournalToolStep(
           label: t.label.isNotEmpty ? t.label : t.name,
@@ -189,7 +189,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
     }
     if (steps.isEmpty) {
       for (final s in widget.summaryTools) {
-        if (s.isScreen) continue;
+        if (s.isStandaloneCard) continue;
         steps.add(
           _JournalToolStep(
             label: s.label.isNotEmpty ? s.label : s.name,
@@ -207,7 +207,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
       for (final js in widget.journalSteps) {
         final tools = <_JournalToolStep>[];
         for (final t in js.progressTools) {
-          if (t.isScreen) continue;
+          if (t.isStandaloneCard) continue;
           tools.add(
             _JournalToolStep(
               label: t.label.isNotEmpty ? t.label : t.name,
@@ -217,7 +217,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
         }
         if (tools.isEmpty) {
           for (final s in js.summaryTools) {
-            if (s.isScreen) continue;
+            if (s.isStandaloneCard) continue;
             tools.add(
               _JournalToolStep(
                 label: s.label.isNotEmpty ? s.label : s.name,
