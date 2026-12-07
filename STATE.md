@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-07（伴看历史帧回看胶囊、`cinema` `/health` 即时元数据同步与工作区审查全项修复）。
+> 最后更新：2026-12-07（iOS 免费个人签名无线自动续签脚本与 `launchd` 定时配置）。
 
-## 1. 当前阶段：伴看回看胶囊与 `/health` 状态同步审查收口
+## 1. 当前阶段：iOS 无线自动续签脚本落地
 
 ### 已完成
+- **iOS 免费个人签名无线自动续签与 `launchd` 定时任务（`app/` + `docs/`，2026-12-07）**：
+  - 新增 [`app/scripts/ios_resign.sh`](app/scripts/ios_resign.sh)、[`app/scripts/ios_resign_schedule.sh`](app/scripts/ios_resign_schedule.sh) 与匿名配置模板 [`app/scripts/ios_resign.env.example`](app/scripts/ios_resign.env.example)（`.gitignore` 忽略本地 `app/scripts/ios_resign.env`）：支持 `devicectl` 自动选设备与在线探测（离线保留待续签状态不空耗编译）、`flutter build ios --config-only` + `xcodebuild -allowProvisioningUpdates` 增量续签编译、`embedded.mobileprovision` 到期解析、无线覆盖安装、并发锁、macOS 系统通知与 `launchd`（每 4 小时巡检、满 5 天触发）一键启停；新增用户指南 [`docs/howto/ios-auto-resign.md`](docs/howto/ios-auto-resign.md) 并同步 [`README.md`](README.md)。
+  - **验证**：`bash -n` 语法检查、`ios_resign_schedule.sh install --dry-run` 生成 plist 经 `plutil -lint` 通过，离线 mock `xcrun`/`flutter`/`xcodebuild` 端到端验证（`--list-devices`、离线跳过、在线续签落盘、5 天防重跳过、`--force`、`-status`）全过。
 - **伴看历史帧回看胶囊、`/health` 即时同步与代码审查修复（`docs/` + `server/` + `app/`，2026-12-07）**：
   - **回看胶囊与大图灯箱**：`memory/tools.ts` `ToolResult` 新增可选 `previewImageUrl`/`previewLabel`；`extensions/cinema.ts` `cinema.get_frame_at` 对 `image_base64`（含 `data:` URI）与 `image_path` 统一用 `detectImageMimeStrict` 严验图片魔数并入 `media/`（`origin: "cinema_frame"`, `pinned: false`）；`engine/direct.ts` 在 `running`/`done` 工具进度、断点检查点与 `toolSummary`/`journalSteps` 透出精准回看文案及 `previewImageUrl`；Flutter `models.dart`、`cinema_snapshot_card.dart`（抽共享 `_openCinemaMediaLightbox` 并区分可点大图与无连接回退副标题）、`timeline_items.dart` 与 `turn_journal_card.dart` 落地独立 `CinemaLookbackFrameCard`（不折叠进手账卡，报错或无图时平滑退回手账）；同步更新 [docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)。
   - **伴看 `/health` 即时状态同步**：`extensions/cinema.ts` 抽出共享 `syncRelayBridgeMetadata`，在暂停态、低缓冲态及 `/pull` 收割分支统一同步剧名/集数/进度/暂停态/内容模式并推 SSE（保留原 `lastHeartbeatAt` 防误延后巡检）；补充 `tests/cinema_activity.test.ts` 与 `app/test/psyber_app_test.dart` 回归用例。
