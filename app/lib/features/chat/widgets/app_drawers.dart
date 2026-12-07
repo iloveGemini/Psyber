@@ -81,32 +81,40 @@ class LeftArchivePanelContent extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.symmetric(vertical: 8),
             children: [
-              ListTile(
-                key: const Key('open_shelf_entry'),
-                leading: Icon(
-                  PhosphorIconsLight.filmSlate,
-                  size: 18,
-                  color: colors.accent,
-                ),
-                title: const Text(
-                  '架子',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                ),
-                subtitle: Text(
-                  '影视档案、双人进度与防剧透批注',
-                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                ),
-                onTap: () {
-                  final navigator = Navigator.of(context);
-                  if (!isSidebar) {
-                    navigator.pop();
+              ValueListenableBuilder<SettingsSnapshot?>(
+                valueListenable: controller.settingsNotifier,
+                builder: (context, settings, _) {
+                  if (settings != null && !settings.hubEnabled) {
+                    return const SizedBox.shrink();
                   }
-                  unawaited(
-                    navigator.push<void>(
-                      MaterialPageRoute<void>(
-                        builder: (_) => ShelfPage(controller: controller),
-                      ),
+                  return ListTile(
+                    key: const Key('open_shelf_entry'),
+                    leading: Icon(
+                      PhosphorIconsLight.filmSlate,
+                      size: 18,
+                      color: colors.accent,
                     ),
+                    title: const Text(
+                      '架子',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                    ),
+                    subtitle: Text(
+                      '影视档案、双人进度与防剧透批注',
+                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                    ),
+                    onTap: () {
+                      final navigator = Navigator.of(context);
+                      if (!isSidebar) {
+                        navigator.pop();
+                      }
+                      unawaited(
+                        navigator.push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (_) => ShelfPage(controller: controller),
+                          ),
+                        ),
+                      );
+                    },
                   );
                 },
               ),

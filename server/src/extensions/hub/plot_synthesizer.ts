@@ -118,9 +118,9 @@ export function collectCinemaSessionPlotGroups(
       }
     }
 
-    // 若未用 seq 边界，按 activitySessionId 过滤
-    if (!startRow || !endRow) {
-      if (meta.activitySessionId && meta.activitySessionId !== opts.activitySessionId) {
+    // 若未用 seq 边界，严格要求带相同 activitySessionId，防止历史其他场次事件混入
+    if (!startRow || !endRow || endRow.seq < startRow.seq) {
+      if (meta.activitySessionId !== opts.activitySessionId) {
         continue;
       }
     }

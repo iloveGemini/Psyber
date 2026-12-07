@@ -355,8 +355,21 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       final cr = creatorCtrl.text.trim();
       if (cr != (item.creator ?? '')) patch['creator'] = cr.isEmpty ? null : cr;
       final yrStr = yearCtrl.text.trim();
-      final yr = yrStr.isEmpty ? null : int.tryParse(yrStr);
-      if (yr != item.year) patch['year'] = yr;
+      if (yrStr.isNotEmpty) {
+        final parsedYr = int.tryParse(yrStr);
+        if (parsedYr == null || parsedYr < 1880 || parsedYr > 2100) {
+          _toast('年份格式无效（请填 1880–2100 的四位数字，或留空）');
+          titleCtrl.dispose();
+          subtitleCtrl.dispose();
+          creatorCtrl.dispose();
+          yearCtrl.dispose();
+          overviewCtrl.dispose();
+          return;
+        }
+        if (parsedYr != item.year) patch['year'] = parsedYr;
+      } else if (item.year != null) {
+        patch['year'] = null;
+      }
       final ov = overviewCtrl.text.trim();
       if (ov != (item.overview ?? '')) patch['overview'] = ov.isEmpty ? null : ov;
 
@@ -1101,8 +1114,14 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                           padding: EdgeInsets.zero,
                           icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.inkQuiet),
                           onPressed: () async {
-                            await widget.controller.deleteHubNote(widget.itemId, note.id);
-                            await _load(silent: true);
+                            try {
+                              await widget.controller.deleteHubNote(widget.itemId, note.id);
+                              await _load(silent: true);
+                            } on ApiException catch (e) {
+                              if (mounted) _toast(e.message);
+                            } catch (_) {
+                              if (mounted) _toast('删除批注失败');
+                            }
                           },
                         ),
                       ],

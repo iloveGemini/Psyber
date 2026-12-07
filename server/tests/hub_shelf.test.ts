@@ -529,4 +529,224 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       await cleanup();
     }
   });
+
+  test("审查回归：编辑批注锚点与清空进度重算防剧透、剧集90%不误标done、TMDB并发与切类清理、hub.enabled联动与脱敏校验", async () => {
+    let releaseSlowAuto!: () => void;
+    const slowAutoGate = new Promise<void>((resolve) => {
+      releaseSlowAuto = resolve;
+    });
+
+    const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("query=trigger-error")) {
+        throw new Error(`connect failed for ${url}`);
+      }
+      if (url.includes("/search/multi")) {
+        // 模拟很慢的自动建档请求，验证会被手动换匹配中止/取代
+        await new Promise<void>((resolve, reject) => {
+          if (init?.signal?.aborted) return reject(new Error("aborted"));
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          void slowAutoGate.then(resolve);
+        });
+        return new Response(
+          JSON.stringify({
+            results: [{ id: 101, media_type: "tv", name: "旧剧集" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/tv/101")) {
+        return new Response(
+          JSON.stringify({
+            id: 101,
+            name: "测试剧集",
+            number_of_seasons: 2,
+            number_of_episodes: 24,
+            episode_run_time: [45],
+            genres: [{ name: "剧情" }],
+            credits: { cast: [{ name: "甲" }], crew: [] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/movie/202")) {
+        return new Response(
+          JSON.stringify({
+            id: 202,
+            title: "测试电影",
+            runtime: 120,
+            genres: [{ name: "科幻" }],
+            credits: { cast: [{ name: "乙" }], crew: [] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      await rt.hub.setTmdbApiKey("v3-secret-key-xyz");
+
+      // 1. 编辑批注 anchorLabel 时同步重算 anchor_order（S1E01 -> S1E08 -> null）
+      const item1 = rt.hub.createItem({ title: "测试剧集", autoEnrich: false }).item;
+      rt.hub.upsertParticipant(item1.id, "resident", { status: "doing", season: 1, episode: 2 });
+      const n1 = rt.hub.addNote(item1.id, "user", { body: "先占个位", anchorLabel: "S1E01" });
+      expect(rt.hub.getItemDetail(item1.id, "resident").notes[0]!.locked).toBe(false);
+
+      rt.hub.updateNote(item1.id, n1.id, "user", { anchorLabel: "S1E08" });
+      const afterMoveForward = rt.hub.getItemDetail(item1.id, "resident").notes[0]!;
+      expect(afterMoveForward.anchorOrder).toBe(encodeScreenProgress(1, 8, 0));
+      expect(afterMoveForward.locked).toBe(true);
+      expect(afterMoveForward.body).toBeNull();
+
+      rt.hub.updateNote(item1.id, n1.id, "user", { anchorLabel: null });
+      const afterClearAnchor = rt.hub.getItemDetail(item1.id, "resident").notes[0]!;
+      expect(afterClearAnchor.anchorOrder).toBe(0);
+      expect(afterClearAnchor.locked).toBe(false);
+
+      // 2. 清空或改小个人进度文本时，progress_value 同步归零/回退并重新触发防剧透
+      rt.hub.upsertParticipant(item1.id, "user", { status: "doing", season: 1, episode: 5 });
+      rt.hub.addNote(item1.id, "resident", { body: "第 4 集大反转", season: 1, episode: 4 });
+      expect(rt.hub.getItemDetail(item1.id, "user").notes[1]!.locked).toBe(false);
+
+      // 清空进度标签回退为想看
+      await rt.app.request(`/api/v1/hub/items/${item1.id}/participants/user`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ status: "want", progressLabel: null }),
+      });
+      const afterReset = rt.hub.getItemDetail(item1.id, "user");
+      expect(afterReset.participants.user?.progressValue).toBe(0);
+      expect(afterReset.notes[1]!.locked).toBe(true);
+
+      // 3. 剧集伴看缺集号快照播到 95% 绝不误标整部剧为 done；明确为 movie 时 95% 才标 done
+      await rt.hub.enrichItem(item1.id, { tmdbId: 101, mediaType: "tv" });
+      expect(rt.hub.getItemById(item1.id)!.meta.mediaType).toBe("tv");
+      expect(rt.hub.getItemById(item1.id)!.meta.seasons).toBe(2);
+      rt.hub.syncCinemaSession({
+        id: "sess-tv-no-ep",
+        slug: "cinema",
+        title: "测试剧集",
+        topicHint: "测试剧集",
+        status: "active",
+        startEventId: "e1",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "测试剧集", progress: "43:00 / 45:00" },
+      });
+      expect(rt.hub.getParticipant(item1.id, "user")?.status).toBe("doing");
+
+      // 4. 剧集改配电影时清理旧 seasons/episodes，且电影播到 95% 自动标 done
+      await rt.hub.enrichItem(item1.id, { tmdbId: 202, mediaType: "movie" });
+      const switched = rt.hub.getItemById(item1.id)!;
+      expect(switched.meta.mediaType).toBe("movie");
+      expect(switched.meta.seasons).toBeUndefined();
+      expect(switched.meta.episodes).toBeUndefined();
+      expect(switched.meta.runtimeMin).toBe(120);
+
+      rt.hub.syncCinemaSession({
+        id: "sess-movie-done",
+        slug: "cinema",
+        title: "测试电影",
+        topicHint: "测试电影",
+        status: "active",
+        startEventId: "e2",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "测试电影", progress: "01:55:00 / 02:00:00" },
+      });
+      expect(rt.hub.getParticipant(item1.id, "user")?.status).toBe("done");
+
+      // 5. 并发竞态：慢 autoEnrich 启动后立即手动指定电影匹配，释放慢请求后绝不倒挂覆盖
+      const raceItem = rt.hub.createItem({ title: "并发片", autoEnrich: true }).item;
+      const manual = await rt.hub.enrichItem(raceItem.id, { tmdbId: 202, mediaType: "movie" });
+      expect(manual?.externalRef).toBe("tmdb:movie/202");
+      releaseSlowAuto?.();
+      await rt.hub.flushBackgroundTasks();
+      expect(rt.hub.getItemById(raceItem.id)?.externalRef).toBe("tmdb:movie/202");
+
+      // 6. tmdbId <= 0 拦截 + TMDB 搜索异常绝不泄露 v3 api_key
+      const badIdRes = await rt.app.request(`/api/v1/hub/items/${item1.id}/enrich`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ tmdbId: -5, mediaType: "movie" }),
+      });
+      expect(badIdRes.status).toBe(400);
+
+      const errSearchRes = await rt.app.request("/api/v1/hub/tmdb/search?q=trigger-error", {
+        headers: authHeaders,
+      });
+      expect(errSearchRes.status).toBe(502);
+      const errBody = JSON.stringify(await errSearchRes.json());
+      expect(errBody).not.toContain("v3-secret-key-xyz");
+      expect(errBody).toContain("[REDACTED]");
+
+      // 7. 分集剧情兜底查询严格要求 activitySessionId，绝不串入历史其他场次无 ID 事件
+      const orphanSid = rt.engine.getActiveSessionId();
+      const { event: orphanEv } = rt.events.append({
+        sessionId: orphanSid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "另一场次的聊天",
+      });
+      rt.events.setCinemaDigestState(orphanEv.id, {
+        status: "done",
+        digest: "不应混入的旧场次剧情",
+      });
+      rt.hub.syncCinemaSession({
+        id: "sess-isolated",
+        slug: "cinema",
+        title: "测试电影",
+        topicHint: "测试电影",
+        status: "active",
+        startEventId: "non-existent-start",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "测试电影" },
+      });
+      const synthCount = await rt.hub.synthesizeSessionPlots({
+        sessionId: "sess-isolated",
+        slug: "cinema",
+        title: "测试电影",
+        topicHint: "测试电影",
+        sinceEventId: "non-existent-start",
+        untilEventId: "non-existent-end",
+        reason: "user_ended",
+      });
+      expect(synthCount).toBe(0);
+
+      // 8. hub.enabled = false 经 PATCH /settings 实时注销 hub.* 工具并拦截 REST 路由
+      const disableRes = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({ hub: { enabled: false } }),
+      });
+      expect(disableRes.status).toBe(200);
+      const settingsOff = (await (
+        await rt.app.request("/api/v1/settings", { headers: authHeaders })
+      ).json()) as { tools: Array<{ name: string }>; hub: { enabled: boolean } };
+      expect(settingsOff.hub.enabled).toBe(false);
+      expect(settingsOff.tools.some((t) => t.name.startsWith("hub."))).toBe(false);
+
+      const blockedRes = await rt.app.request("/api/v1/hub/items", { headers: authHeaders });
+      expect(blockedRes.status).toBe(403);
+
+      // 恢复开启 -> 工具重新注册，接口恢复可用
+      await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({ hub: { enabled: true } }),
+      });
+      const settingsOn = (await (
+        await rt.app.request("/api/v1/settings", { headers: authHeaders })
+      ).json()) as { tools: Array<{ name: string }> };
+      expect(settingsOn.tools.filter((t) => t.name.startsWith("hub.")).length).toBe(5);
+      const okAgainRes = await rt.app.request("/api/v1/hub/items", { headers: authHeaders });
+      expect(okAgainRes.status).toBe(200);
+    } finally {
+      await cleanup();
+    }
+  });
 });

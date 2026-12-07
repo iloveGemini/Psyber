@@ -450,33 +450,36 @@ class _ShelfPageState extends State<ShelfPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    TextField(
-                      controller: _searchCtrl,
-                      decoration: InputDecoration(
-                        hintText: '搜片名、导演或类型…',
-                        prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
-                        suffixIcon: _searchCtrl.text.isNotEmpty
-                            ? IconButton(
-                                icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
-                                onPressed: () {
-                                  _searchCtrl.clear();
-                                  unawaited(_loadItems());
-                                },
-                              )
-                            : null,
-                        isDense: true,
-                        filled: true,
-                        fillColor: colors.letterSurface,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.hairline),
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _searchCtrl,
+                      builder: (context, searchVal, _) => TextField(
+                        controller: _searchCtrl,
+                        decoration: InputDecoration(
+                          hintText: '搜片名、导演或类型…',
+                          prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
+                          suffixIcon: searchVal.text.isNotEmpty
+                              ? IconButton(
+                                  icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    unawaited(_loadItems());
+                                  },
+                                )
+                              : null,
+                          isDense: true,
+                          filled: true,
+                          fillColor: colors.letterSurface,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: colors.hairline),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            borderSide: BorderSide(color: colors.hairline),
+                          ),
                         ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.hairline),
-                        ),
+                        onSubmitted: (_) => unawaited(_loadItems()),
                       ),
-                      onSubmitted: (_) => unawaited(_loadItems()),
                     ),
                     const SizedBox(height: 10),
                     SingleChildScrollView(

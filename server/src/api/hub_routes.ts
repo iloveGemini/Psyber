@@ -39,6 +39,17 @@ async function parseJsonObject(c: { req: { json: () => Promise<unknown> } }): Pr
 }
 
 export function registerHubRoutes(app: Hono, hub: HubService): void {
+  // hub.enabled = false 时统一拦截所有 /api/v1/hub/* 请求（契约 Spec 07 §7.1）
+  app.use("/api/v1/hub/*", async (c, next) => {
+    if (!hub.isEnabled()) {
+      return c.json(
+        { error: { code: "HUB_DISABLED", message: "架子功能已在设置中关闭" } },
+        403,
+      );
+    }
+    return next();
+  });
+
   // ── 列表 ──
   app.get("/api/v1/hub/items", (c) => {
     try {
@@ -69,6 +80,13 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
     }
     try {
+      let tmdbId: number | undefined;
+      if (body.tmdbId !== undefined && body.tmdbId !== null) {
+        if (typeof body.tmdbId !== "number" || !Number.isInteger(body.tmdbId) || body.tmdbId <= 0) {
+          return c.json({ error: { code: "INVALID_TMDB_ID", message: "tmdbId 须为正整数" } }, 400);
+        }
+        tmdbId = body.tmdbId;
+      }
       const created = hub.createItem({
         kind: (typeof body.kind === "string" ? body.kind : "screen") as HubItemKind,
         title: typeof body.title === "string" ? body.title : "",
@@ -81,7 +99,7 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         memoryThreadPath: typeof body.memoryThreadPath === "string" ? body.memoryThreadPath : undefined,
         createdBy: "user",
         status: isValidParticipantStatus(body.status) ? body.status : undefined,
-        tmdbId: typeof body.tmdbId === "number" ? body.tmdbId : undefined,
+        tmdbId,
         mediaType: body.mediaType === "tv" || body.mediaType === "movie" ? body.mediaType : undefined,
         autoEnrich: typeof body.autoEnrich === "boolean" ? body.autoEnrich : true,
       });
@@ -149,8 +167,13 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   app.post("/api/v1/hub/items/:id/enrich", async (c) => {
     const body = (await parseJsonObject(c)) ?? {};
     try {
-      const tmdbId =
-        typeof body.tmdbId === "number" && Number.isFinite(body.tmdbId) ? Math.floor(body.tmdbId) : undefined;
+      let tmdbId: number | undefined;
+      if (body.tmdbId !== undefined && body.tmdbId !== null) {
+        if (typeof body.tmdbId !== "number" || !Number.isInteger(body.tmdbId) || body.tmdbId <= 0) {
+          return c.json({ error: { code: "INVALID_TMDB_ID", message: "tmdbId 须为正整数" } }, 400);
+        }
+        tmdbId = body.tmdbId;
+      }
       const mediaType = body.mediaType === "tv" || body.mediaType === "movie" ? body.mediaType : undefined;
       const item = await hub.enrichItem(c.req.param("id"), {
         tmdbId,
