@@ -1257,4 +1257,148 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("回归：place/phone 中文别名 match.value 归一化、旧规则兼容与外出不重复发 place.entered/left", async () => {
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 7, 11, 0, 0), tz); // 19:00
+
+    // 1) 新写入规则把中文别名归一化为标准语义值
+    const parsed = parseResidentSchedule(
+      {
+        triggers: [
+          { id: "left-home", on: "place.left", match: { value: "在家" }, note: "出门了" },
+          { id: "enter-home", on: "place.entered", match: { value: "家里" }, note: "回家了" },
+          { id: "phone-work", on: "phone.focus_started", match: { value: "工作" }, note: "进入工作专注" },
+        ],
+      },
+      clock.now(),
+      tz,
+    );
+    expect(parsed.triggers?.map((t) => t.match?.value)).toEqual(["home", "home", "work"]);
+
+    // 2) 模拟修复前已落盘到 SQLite 的中文 match.value 旧规则，不重写也能命中标准英文信号
+    const legacyRecord: ResidentScheduleRecord = {
+      schedule: {
+        daily: [],
+        alarms: [],
+        dnd: [],
+        triggers: [
+          { id: "legacy-left", on: "place.left", match: { value: "在家" }, cooldownMin: 240, note: "旧规则出门" },
+          { id: "legacy-enter", on: "place.entered", match: { value: "在家" }, cooldownMin: 240, note: "旧规则回家" },
+        ],
+      },
+      why: "旧规则",
+      updatedAt: clock.now(),
+    };
+    expect(
+      evaluateMatchingTriggers({
+        record: legacyRecord,
+        firedKeys: {},
+        signal: { eventType: "place.left", summary: "离开了「在家」", value: "home", at: clock.now() },
+        nowMs: clock.now(),
+        timeZone: tz,
+      })[0]?.matched,
+    ).toBe(true);
+    expect(
+      evaluateMatchingTriggers({
+        record: legacyRecord,
+        firedKeys: {},
+        signal: { eventType: "place.entered", summary: "到达「在家」", value: "home", at: clock.now() },
+        nowMs: clock.now(),
+        timeZone: tz,
+      })[0]?.matched,
+    ).toBe(true);
+
+    // 3) Runtime 验证：home -> out 仅产 place.left；out -> home 仅产 place.entered；首次 out 提示 "外出了"
+    const dataDir = path.join(os.tmpdir(), `psyber-place-dedup-${crypto.randomUUID()}`);
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    try {
+      const token = "psyber-place-dedup-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-place-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Test iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ perception: { enabled: true, place: { enabled: true } } }),
+      });
+
+      // 首次直接报 out -> "外出了"（不是 "到达「外出」"）
+      const initOut = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "out" }),
+      });
+      const initOutJson = (await initOut.json()) as { events: Array<{ eventType: string; summary: string }> };
+      expect(initOutJson.events.map((e) => [e.eventType, e.summary])).toEqual([["place.entered", "外出了"]]);
+
+      // out -> home：不发 "离开了「外出」"，只发 "到达「在家」"
+      clock.advance(5 * 60_000);
+      const arriveHome = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      const arriveHomeJson = (await arriveHome.json()) as {
+        events: Array<{ eventType: string; summary: string }>;
+      };
+      expect(arriveHomeJson.events.map((e) => [e.eventType, e.summary])).toEqual([
+        ["place.entered", "到达「在家」"],
+      ]);
+
+      // home -> out：只发 "离开了「在家」"，不再重复发 "到达「外出」"，且快照与余光仍显示「外出」
+      clock.advance(5 * 60_000);
+      const leaveHome = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "out" }),
+      });
+      const leaveHomeJson = (await leaveHome.json()) as {
+        events: Array<{ eventType: string; summary: string }>;
+      };
+      expect(leaveHomeJson.events.map((e) => [e.eventType, e.summary])).toEqual([
+        ["place.left", "离开了「在家」"],
+      ]);
+      expect(runtime.perception.getSnapshot().place?.value).toBe("out");
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain("位置：外出");
+
+      // work -> home（跨具体地点直跳）仍正常发两条
+      clock.advance(5 * 60_000);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "work" }),
+      });
+      clock.advance(5 * 60_000);
+      const workToHome = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "place", value: "home" }),
+      });
+      const workToHomeJson = (await workToHome.json()) as {
+        events: Array<{ eventType: string; summary: string }>;
+      };
+      expect(workToHomeJson.events.map((e) => [e.eventType, e.summary])).toEqual([
+        ["place.left", "离开了「公司」"],
+        ["place.entered", "到达「在家」"],
+      ]);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

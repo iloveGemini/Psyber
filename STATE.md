@@ -1,11 +1,13 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-07（「架子」Phase 1a 影视共享架子、TMDB 客观建档、`cinema` 分集剧情归档与 7 项审查缺陷全量收口，后端 253/253、客户端 61/61 全绿）。
+> 最后更新：2026-12-07（修复 `place` 触发器中英文 `match.value` 失配与出门/回家重复/生硬感知描述，后端 254/254、客户端 61/61 全绿）。
 
 ## 1. 当前阶段：「架子」Phase 1a（影视 + TMDB + `cinema` 归档）落地与记忆系统升级收口
 
 ### 已完成
+- **位置感知与触发器对齐修复（`server/`，2026-12-07）**：
+  - 新增 `server/src/core/perception_aliases.ts` 抽离位置/手机专注态语义别名映射，打通 `mood/schedule.ts` 解析与求值时的中文别名归一化（修复已有 `match.value: "在家"` 无法命中 `"home"` 信号的 `value_mismatch`）；同步修复 `perception/hub.ts` 在具体地点切 `"out"` 时仅发 `place.left`（不重复发 `到达「外出」`）、离开 `"out"`/`"transit"` 时不发 `离开了「外出」`，并将无前值的 `"out"`/`"transit"` 改为 `"外出了"`/`"在路上了"`；补齐 `tests/perception_triggers.test.ts` 回归用例。
 - **「架子」Phase 1a：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（`docs/` + `server/` + `app/`，2026-12-07）**：
   - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.2 §7.1）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v10 建表 `hub_items` / `hub_participants` / `hub_notes` / `hub_plot_entries` / `hub_activity_links`；`core/config.ts` 新增 `hub` 节点（`enabled`/`tmdb`/`plotDelaySec`）；`core/credentials.ts` 新增 `tmdbApiKey`（`0600 credentials.json`，绝不进 `config.json`）；`core/media.ts` 扩展 `hub_cover`；`engine/sse.ts` 新增 `hub.updated`。
   - **客观建档与 `cinema` 归档**：新增 `server/src/extensions/hub/`（`types.ts`/`tmdb.ts`/`plot_synthesizer.ts`/`service.ts`/`tools.ts`）与 `server/src/api/hub_routes.ts`；支持 TMDB v3/v4 自动建档与海报落盘 `media/`（含并发序号中止防晚到覆盖与剧/影切换清理旧类型字段）、User 手改字段进 `locked_fields` 永不覆盖、对称双向进度防剧透（编辑批注锚点与清空进度同步重算防剧透坐标；批注留拆阅回执，分集剧情单次提前展开）；接入 `CinemaActivityPlugin` 的 `onSessionUpdated` / `onActivityEnded`，自动按片名建档、单调推进双方进度（仅明确 `movie` 达 90% 标 `done`，剧集缺集号不误标），伴看结束后由无记忆 `digest` 槽位仅按实录合成分集剧情（幂等、兜底严格按 `activitySessionId` 隔离）；注册 5 个 Tier 3 `hub.*` 工具并随 `hub.enabled` 实时联控路由/工具/侧栏；新增 `server/tests/hub_shelf.test.ts`（5 组 113 断言）。
@@ -31,5 +33,5 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **253/253 pass**（49 个文件，**4,135** 断言全绿，含 `hub_shelf.test.ts` 113 断言）。
+- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **254/254 pass**（49 个文件，**4,144** 断言全绿，含 `perception_triggers.test.ts` 位置别名与去重回归）。
 - **`app/`（2026-12-07）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **61/61 pass**（含「架子」列表/详情/防剧透剧情与批注拆阅回归用例）。

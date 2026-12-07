@@ -8,6 +8,11 @@ import {
   type PerceptionConfig,
   type PsyberConfig,
 } from "../core/config.ts";
+import {
+  TRANSIENT_PLACE_VALUES,
+  normalizePhoneFocus as normalizePhoneFocusAlias,
+  normalizeSemanticPlace as normalizeSemanticPlaceAlias,
+} from "../core/perception_aliases.ts";
 import { ulid } from "../core/ulid.ts";
 import { isValidIanaTimeZone, resolveAmbientDayStatus } from "./ambient.ts";
 import {
@@ -97,41 +102,6 @@ const PLATFORM_LABELS: Record<string, string> = {
   web: "网页",
 };
 
-const PLACE_ALIASES: Record<string, { value: string; label: string }> = {
-  home: { value: "home", label: "在家" },
-  家: { value: "home", label: "在家" },
-  在家: { value: "home", label: "在家" },
-  work: { value: "work", label: "公司" },
-  office: { value: "work", label: "公司" },
-  公司: { value: "work", label: "公司" },
-  办公室: { value: "work", label: "公司" },
-  out: { value: "out", label: "外出" },
-  outside: { value: "out", label: "外出" },
-  外出: { value: "out", label: "外出" },
-  外面: { value: "out", label: "外出" },
-  transit: { value: "transit", label: "路上" },
-  commute: { value: "transit", label: "路上" },
-  路上: { value: "transit", label: "路上" },
-  通勤: { value: "transit", label: "路上" },
-};
-
-const PHONE_FOCUS_ALIASES: Record<string, { value: string; label: string }> = {
-  off: { value: "off", label: "未开启专注" },
-  none: { value: "off", label: "未开启专注" },
-  关闭: { value: "off", label: "未开启专注" },
-  work: { value: "work", label: "工作专注" },
-  工作: { value: "work", label: "工作专注" },
-  driving: { value: "driving", label: "驾驶专注" },
-  驾驶: { value: "driving", label: "驾驶专注" },
-  开车: { value: "driving", label: "驾驶专注" },
-  sleep: { value: "sleep", label: "睡眠专注" },
-  睡眠: { value: "sleep", label: "睡眠专注" },
-  personal: { value: "personal", label: "个人专注" },
-  个人: { value: "personal", label: "个人专注" },
-  dnd: { value: "dnd", label: "勿扰" },
-  勿扰: { value: "dnd", label: "勿扰" },
-};
-
 const VALID_DESK_CATEGORIES = new Set<DeskAppCategory>([
   "coding",
   "meeting",
@@ -161,41 +131,19 @@ export interface PerceptionHubDeps {
 }
 
 function normalizeSemanticPlace(raw: string, customLabel?: string): { value: string; label: string } {
-  const cleaned = raw.trim().slice(0, 32);
-  if (!cleaned) {
+  const res = normalizeSemanticPlaceAlias(raw, customLabel);
+  if (!res) {
     throw new PerceptionError("INVALID_VALUE", "place 上报缺少地点 value（如 home / work / out）");
   }
-  const hit = PLACE_ALIASES[cleaned.toLowerCase()] ?? PLACE_ALIASES[cleaned];
-  if (hit) {
-    return {
-      value: hit.value,
-      label: customLabel?.trim().slice(0, 24) || hit.label,
-    };
-  }
-  const normalized = cleaned.toLowerCase().replace(/\s+/g, "_");
-  return {
-    value: normalized,
-    label: customLabel?.trim().slice(0, 24) || cleaned,
-  };
+  return res;
 }
 
 function normalizePhoneFocus(raw: string, customLabel?: string): { value: string; label: string } {
-  const cleaned = raw.trim().slice(0, 32);
-  if (!cleaned) {
+  const res = normalizePhoneFocusAlias(raw, customLabel);
+  if (!res) {
     throw new PerceptionError("INVALID_VALUE", "phone 上报缺少专注态 value（如 work / driving / off）");
   }
-  const hit = PHONE_FOCUS_ALIASES[cleaned.toLowerCase()] ?? PHONE_FOCUS_ALIASES[cleaned];
-  if (hit) {
-    return {
-      value: hit.value,
-      label: customLabel?.trim().slice(0, 24) || hit.label,
-    };
-  }
-  const normalized = cleaned.toLowerCase().replace(/\s+/g, "_");
-  return {
-    value: normalized,
-    label: customLabel?.trim().slice(0, 24) || cleaned,
-  };
+  return res;
 }
 
 function pickDominantCategory(
@@ -825,7 +773,8 @@ export class PerceptionHub {
       this.persistSnapshot();
 
       const signals: PerceptionSignalEvent[] = [];
-      if (prev) {
+      const emittedLeftConcrete = Boolean(prev && !TRANSIENT_PLACE_VALUES.has(prev.value));
+      if (emittedLeftConcrete && prev) {
         signals.push({
           id: ulid(nowMs),
           domain: "place",
@@ -837,16 +786,21 @@ export class PerceptionHub {
           at: nowMs,
         });
       }
-      signals.push({
-        id: ulid(nowMs + 1),
-        domain: "place",
-        eventType: "place.entered",
-        summary: `到达「${label}」`,
-        value,
-        previousValue: prev?.value ?? null,
-        source,
-        at: nowMs,
-      });
+      // 离开具体地点进入 "out"（外出）时，place.left 已完整表达出门，不再重复发一条 "到达「外出」"
+      if (!(value === "out" && emittedLeftConcrete)) {
+        const enteredSummary =
+          value === "out" ? "外出了" : value === "transit" ? "在路上了" : `到达「${label}」`;
+        signals.push({
+          id: ulid(nowMs + 1),
+          domain: "place",
+          eventType: "place.entered",
+          summary: enteredSummary,
+          value,
+          previousValue: prev?.value ?? null,
+          source,
+          at: nowMs,
+        });
+      }
 
       for (const sig of signals) {
         this.recordLedgerEvent(sig);

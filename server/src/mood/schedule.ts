@@ -1,4 +1,5 @@
 import { addCalendarDays, fromWallClock, localDateTime, localDay } from "../core/clock.ts";
+import { normalizeTriggerMatchValue } from "../core/perception_aliases.ts";
 
 export class ScheduleError extends Error {}
 
@@ -485,7 +486,7 @@ export function parseResidentSchedule(
           if (typeof m.value !== "string" || !m.value.trim()) {
             throw new ScheduleError(`${label}的 match.value 应为非空字符串`);
           }
-          parsedMatch.value = m.value.trim().slice(0, 32).toLowerCase();
+          parsedMatch.value = normalizeTriggerMatchValue(on, m.value);
         }
         if (m.minMinutes !== undefined) {
           if (
@@ -729,8 +730,10 @@ export function evaluateMatchingTriggers(opts: {
     const m = rule.match;
     if (m) {
       if (m.value !== undefined) {
-        const sigVal = signal.value?.trim().toLowerCase() ?? "";
-        if (sigVal !== m.value) {
+        // 运行时也归一化，确保修复前已落盘的中文 match.value（如 "在家"）无需重写即可命中 "home"
+        const expectedVal = normalizeTriggerMatchValue(rule.on, m.value);
+        const sigVal = signal.value ? normalizeTriggerMatchValue(rule.on, signal.value) : "";
+        if (sigVal !== expectedVal) {
           decisions.push({ rule, firedKey: key, matched: false, skipReason: "value_mismatch" });
           continue;
         }
