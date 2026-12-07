@@ -324,26 +324,27 @@ export interface DynamicDecisionClientDeps {
   catalog?: ModelCatalogService;
   fetchImpl?: typeof fetch;
   chatClientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
+  /** 可选单次决策超时（毫秒，默认 15_000） */
+  timeoutMs?: number;
 }
 
 /**
  * 动态决策模型客户端：
  * - 热读取 `llm.slots.decision`（若未配则平滑降级至 `digest` → `memory_task` → `chat`）；
  * - 若命中 `google` + `gemini-decision-*`，自动走原生 `GeminiDecisionClient`（`/v1beta/decisions`）；
- * - 否则走 `LlmFallbackDecisionClient`（关闭思考链的极简 JSON 分类）。
+ * - 否则走 `LlmFallbackDecisionClient`（关闭思考链的极简 JSON 分类）；
+ * - 运行时容错：当显式配置的 `decision` 槽位超时或报错（且调用方自身未中止 `req.signal`）时，
+ *   若额外配置了不同的 `digest` 轻量槽位，自动降级至 `digest` 兜底（绝不回落至昂贵 `chat` 槽位）。
  */
 export class DynamicDecisionClient implements DecisionClient {
   constructor(private readonly deps: DynamicDecisionClientDeps) {}
 
-  async decide(req: DecisionRequest): Promise<DecisionResponse> {
-    const config = this.deps.getConfig();
-    const creds = await loadCredentials(this.deps.dataDir);
-    const resolved = resolveByokSlot(config, creds, "decision");
-    if (!resolved.ok) {
-      throw new Error(resolved.reason);
-    }
-
-    const slot = resolved.slot;
+  private async runOnSlot(
+    slot: ResolvedByokSlot,
+    req: DecisionRequest,
+    fallbackLabelPrefix = "llm-fallback",
+  ): Promise<DecisionResponse> {
+    const timeoutMs = this.deps.timeoutMs ?? DEFAULT_DECISION_TIMEOUT_MS;
     // gemini-decision-* 仅支持 /v1beta/decisions 协议（不支持 generateContent），无论挂在官方 google 还是本地代理均走原生客户端
     if (isGeminiDecisionModel(slot.modelId)) {
       const nativeClient = new GeminiDecisionClient({
@@ -351,17 +352,82 @@ export class DynamicDecisionClient implements DecisionClient {
         modelId: slot.modelId,
         baseUrl: slot.baseUrl,
         fetchImpl: this.deps.fetchImpl,
+        timeoutMs,
       });
       return nativeClient.decide(req);
     }
 
-    const chatClient = (
-      this.deps.chatClientFactory ?? ((s) => buildPiAiChatClient(s, this.deps.catalog))
-    )(slot);
-    const fallbackClient = new LlmFallbackDecisionClient(
-      chatClient,
-      `llm-fallback:${slot.providerId}/${slot.modelId}`,
+    const { signal, cleanup } = withTimeoutSignal(req.signal, timeoutMs);
+    try {
+      const chatClient = (
+        this.deps.chatClientFactory ?? ((s) => buildPiAiChatClient(s, this.deps.catalog))
+      )(slot);
+      const fallbackClient = new LlmFallbackDecisionClient(
+        chatClient,
+        `${fallbackLabelPrefix}:${slot.providerId}/${slot.modelId}`,
+      );
+      return await fallbackClient.decide({ ...req, signal });
+    } finally {
+      cleanup();
+    }
+  }
+
+  async decide(req: DecisionRequest): Promise<DecisionResponse> {
+    if (req.signal?.aborted) {
+      throw req.signal.reason instanceof Error ? req.signal.reason : new Error("Aborted");
+    }
+
+    const config = this.deps.getConfig();
+    const creds = await loadCredentials(this.deps.dataDir);
+    const hasExplicitDecision = Boolean(
+      config.llm?.slots?.decision?.provider?.trim() && config.llm?.slots?.decision?.model?.trim(),
     );
-    return fallbackClient.decide(req);
+    const hasExplicitDigest = Boolean(
+      config.llm?.slots?.digest?.provider?.trim() && config.llm?.slots?.digest?.model?.trim(),
+    );
+
+    const resolveDigestFallback = (primarySlot?: ResolvedByokSlot): ResolvedByokSlot | null => {
+      if (!hasExplicitDecision || !hasExplicitDigest) return null;
+      const digestResolved = resolveByokSlot(config, creds, "digest");
+      if (!digestResolved.ok) return null;
+      if (
+        primarySlot &&
+        digestResolved.slot.providerId === primarySlot.providerId &&
+        digestResolved.slot.modelId === primarySlot.modelId
+      ) {
+        return null;
+      }
+      return digestResolved.slot;
+    };
+
+    const resolved = resolveByokSlot(config, creds, "decision");
+    if (!resolved.ok) {
+      const digestSlot = resolveDigestFallback();
+      if (digestSlot) {
+        console.warn(
+          `[psyber] decision slot unavailable (${resolved.reason}), falling back to digest (${digestSlot.providerId}/${digestSlot.modelId})`,
+        );
+        return this.runOnSlot(digestSlot, req, "digest-fallback");
+      }
+      throw new Error(resolved.reason);
+    }
+
+    try {
+      return await this.runOnSlot(resolved.slot, req, "llm-fallback");
+    } catch (primaryErr) {
+      // 调用方自身信号已中止（如 recall 3s 门控超时或停机）时立即尊重中止，不再追加兜底请求
+      if (req.signal?.aborted) {
+        throw primaryErr;
+      }
+      const digestSlot = resolveDigestFallback(resolved.slot);
+      if (!digestSlot) {
+        throw primaryErr;
+      }
+      const errMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      console.warn(
+        `[psyber] decision slot (${resolved.slot.providerId}/${resolved.slot.modelId}) failed, falling back to digest (${digestSlot.providerId}/${digestSlot.modelId}): ${errMsg}`,
+      );
+      return this.runOnSlot(digestSlot, req, "digest-fallback");
+    }
   }
 }

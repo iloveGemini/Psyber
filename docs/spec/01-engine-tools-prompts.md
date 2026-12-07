@@ -72,6 +72,7 @@ export interface ModelRef {
 | `chat`（主对话） | 输出达到上限截断（`stopReason === "length"`） | 若未产出任何正文、表达或分享（或工具步骤之后的续跑步未产出任何正文），不落盘空白/未完成步骤，保留断点检查点并推 `turn.error { code: "PROVIDER_ERROR", retryable: true }` 提示调大 `maxTokens` 或降低思考深度；若已流式输出部分正文则正常落盘并标 `metadata.truncated = true` |
 | `memory_task`（写作轮） | 写作阶段模型错误 / 超时 / 输出截断（`stopReason === "length"`）或仅输出思考无正文与工具调用 | **严格回滚本次未提交的磁盘改动，不推进 `task_cursors`**，记录告警日志，等待下次触发重试 |
 | `memory_task`（Ring 1.5 复核） | 复核/修订调用超时、报错或 JSON 不可解析 | **非阻塞降级**：仅记录告警日志，**绝不回滚阶段 A 已落盘的合法卡片**，正常提交阶段 A 改动并推进游标 |
+| `decision`（门控/精排/体检雷达） | 显式配置的 `decision` 槽位超时或接口报错（且调用方自身未中止 `signal`） | 若显式配置了不同的 `digest` 轻量槽位，自动降级至 `digest`（`digest-fallback:<provider>/<model>`）完成分类（绝不回落至昂贵 `chat` 槽位）；未配置 `digest` 或调用方自身超时中止时按各调用点平滑降级 |
 | `embedding` / `reranker` | 未配置 / 超时（`embedding > 2500ms`、`reranker > 3000ms`）/ 报错 | Ring 1 静默降级为 SQLite FTS5 2-gram 字面检索或规则/Decision 精排兜底，绝不阻塞主对话 |
 
 ---
