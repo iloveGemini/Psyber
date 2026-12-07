@@ -14,6 +14,7 @@ import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import { parseMessageBlocks } from "../expression/express.ts";
 import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
+import type { HubService } from "../extensions/hub/service.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
@@ -31,6 +32,7 @@ import type { PerceptionHub } from "../perception/hub.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { registerAdminRoutes } from "./admin_routes.ts";
+import { registerHubRoutes } from "./hub_routes.ts";
 import { registerMemoryMcpRoutes } from "./memory_mcp.ts";
 import { registerMusicRoutes } from "./music_routes.ts";
 import { hashBearerToken, type PairingManager } from "./pairing.ts";
@@ -227,6 +229,7 @@ export interface AppDeps {
   mcp?: McpManager;
   cinema?: CinemaActivityPlugin;
   music?: MusicService;
+  hub?: HubService;
   perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
@@ -2077,6 +2080,9 @@ export function createApp(deps: AppDeps): Hono {
 
   if (deps.music) {
     registerMusicRoutes(app, deps.music);
+  }
+  if (deps.hub) {
+    registerHubRoutes(app, deps.hub);
   }
 
   if (deps.dataDir && deps.db && deps.memoryIndex && deps.memoryTools) {

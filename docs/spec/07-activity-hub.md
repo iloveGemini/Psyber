@@ -1,6 +1,6 @@
 # Spec 07 · 双人活动中心与沉浸体验规程（Activity Hub）
 
-> **版本**：v0.1（2026-12-01 规划草案，待审阅拍板后分阶段实施）
+> **版本**：v0.2（2026-12-07 拍板：界面名「架子」放左侧边栏；首片 **Phase 1a 只做影视 + `cinema` 归档 + TMDB 建档**，见 §7.1；其余仍为规划）
 > **地位**：Ring 2 独立扩展规划文档，先推演全局自洽、再按切片落地，绝不破坏既有陪伴主链路。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C2.2–C2.3, C3.1–C3.3, C4.1, C6.1–C6.2, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2–§4 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §4/§6.3 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)
 > **规划模块**：`server/src/extensions/hub/`、`server/src/api/hub_routes.ts`、`app/lib/features/hub/`
@@ -259,13 +259,13 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | Tier 3 | `hub.list` | `auto` | 按类型（书/影视/音乐/游戏）、参与者、状态查看共享架子 |
 | Tier 3 | `hub.get` | `auto` | 查看单部作品详情、双人进度与**已解锁可见批注**（自动屏蔽超前剧透！） |
 | Tier 3 | `hub.upsert_item` | `guarded` | 新增或补充作品档案、将作品安利进对方「想看」、软链 `memory/threads/` |
-| Tier 3 | `hub.update_progress` | `guarded` | 更新 Psyber 自己的状态（想看/在看/看过）、进度与简短感想 |
-| Tier 3 | `hub.add_note` | `guarded` | 为作品添加第一人称摘录、批注或阶段短评（自动附进度防剧透锚点） |
+| Tier 3 | `hub.update_progress` | `auto` | 更新 Psyber 自己的状态（想看/在看/看过）、进度与简短感想（仅限 `actor='resident'` 免审，避免异步独处卡死） |
+| Tier 3 | `hub.add_note` | `auto` | 为作品添加第一人称摘录、批注或阶段短评（自动附进度防剧透锚点；仅限 `actor='resident'` 免审） |
 | Tier 3 | `hub.open_note` | `auto` | 显式拆开对方某条剧透折叠批注（记录拆阅回执） |
 | Tier 2 / 独处 | `hub.book_toc` / `hub.book_read_chapter` | `auto` | 查书目录、按单次字数预算读取指定章节 |
 | Tier 2 / 独处 | `hub.screen_segments` / `hub.screen_watch_segment` | `auto` | 查本地影片分段、取当段字幕 + 临时 2×2 四宫格图 |
 | Tier 2 / 独处 | `hub.music_preview` | `auto` | 获取歌词/元信息，及可选 30–45 秒临时音频试听片段 |
-| Tier 2 / 独处 | `hub.game_state` / `hub.game_move` | `guarded` | 获取当前棋盘并提交走法（经服务端裁判校验合法性） |
+| Tier 2 / 独处 | `hub.game_state` / `hub.game_move` | `auto` | 获取当前棋盘并提交走法（经服务端裁判校验合法性；仅限 `actor='resident'` 落子免审） |
 
 ### 6.2 Dynamic Tail 极薄注入（日常零噪音）
 - **常规聊天时**：仅当存在 `doing` 态作品、未拆阅的新批注/安利、或轮到 Psyber 落子的异步棋局时，在 Dynamic Tail 附加至多 3 行客观摘要（预算 `≤ 200` 字），不替 Psyber 下判断：
@@ -290,7 +290,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `hub.enabled` | 布尔 | `true` | 是否启用活动中心与对应工具；关闭后隐藏入口且不注入 `<activity_hub>` |
 | `hub.libraryDirs` | 路径数组 | `[]` | 额外挂载的本机只读书库/片库/曲库目录（默认只读 `<dataDir>/library/`） |
 | `hub.spoilerGuardDefault` | 布尔 | `true` | 新增带进度锚点的批注时是否默认防剧透折叠；关闭则双方实时明文可见 |
-| `hub.soloSlot` | 槽位名 | `"memory_task"` | Psyber 独处看书/看片/下棋使用的模型槽位（未配时回落 `chat`）；选高性价比模型更省额度 |
+| `hub.soloSlot` | 槽位名 | `"chat"` | Psyber 独处看书/看片/下棋写批注必须使用主脑模型，严禁小模型代写第一人称观感（客观元数据补全另走后台无记忆任务槽位）；靠 `soloDailyRunsBudget` 控成本 |
 | `hub.soloMaxChaptersPerRun` | 章 | `1` | 单次独处最多连续读几章；调大推进更快但单次上下文更长、更费额度 |
 | `hub.soloMaxCharsPerRun` | 字符 | `8000` | 单次独处喂给模型的最大正文字符数；调小更省钱，调大单次阅读连贯性更强 |
 | `hub.soloDailyRunsBudget` | 次/天 | `3` | 每日独处文化消费次数上限（`0` 禁用自动独处，仅允许聊天触发）；调大更活跃但也增加日常开销 |
@@ -311,11 +311,72 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 
 ---
 
-## 8. 开工前待拍板的 4 个细节
+### 7.1 Phase 1a 落地契约（2026-12-07 拍板 · 只做影视 `screen`）
 
-在正式写入契约（`CAPABILITIES.md` / `API.md`）并动工 Phase 1 之前，确认以下 4 点即可定稿：
+**目标**：用现有 `cinema` 一起看剧时，架子上自动出现这部作品（TMDB 客观资料 + 海报），看完自动记进度、自动生成按集的客观剧情；User 与 Psyber 各自只写「一句话 + 批注」。**不做**：书/音乐/游戏、阅读器/播放器、`<activity_hub>` Dynamic Tail 注入、独处自主看片（均留后续 Phase）。
 
-1. **命名与入口位置**：界面里更喜欢叫它「**活动中心**」「**书影音游**」「**书架**」还是「**一起的架子**」？入口放在左侧边栏（与设置、上锁抽屉同级）是否顺手？
-2. **第一批优先顺序**：先按 **Phase 1（共享架子 + `cinema` 归档）→ Phase 2（沉浸书房）** 推进，还是你日常更高频的是「本地电影 / 听歌 / 小游戏」，希望调换 Phase 2 和 Phase 3 的顺序？
-3. **电子书与影片的跨端来源**：计划采用双轨并行——既支持在任意客户端（含 iPhone）直接**上传导入**存进 `<dataDir>/library/`，也支持在服务端本机**挂载只读文件夹**免拷贝，这样是否覆盖你的使用场景？
-4. **作品封面与简介怎么填**：一期先走「**手动填写 + 自动提本地文件封面（EPUB 封面 / MP3 专辑图 / 视频首帧）+ Psyber 用现有 `web_fetch` 顺手查资料补全**」零外部 API Key 依赖方案，够用吗？还是希望额外接入 TMDB / OpenLibrary 这类专门的元数据接口？
+**字段归属（一字段一主人）**：
+
+| 层 | 字段 | 谁写 |
+| :--- | :--- | :--- |
+| 作品资料 | `title` / `subtitle`（原名）/ `creator`（主创/导演）/ `year` / `overview` / `cover_media_hash` / `tags_json`（类型）/ `meta_json.cast`（主演 ≤ 8）/ 季数集数片长 | **TMDB 确定性接口**（无 LLM）；User 手改过的字段进 `locked_fields_json`，以后补全永不覆盖 |
+| 分集剧情 | `hub_plot_entries` | **digest 槽位**（无记忆）只把本场伴看已落盘的逐轮 `cinemaDigest` 与已摘要的 `cinema_relay` 按集合并成客观梗概；digest 不可用时退化为逐条原文拼接；**绝不凭模型印象补写未看过的剧情** |
+| 个人记录 | `hub_participants`（状态、进度、`stance`、`impression` 一句话）+ `hub_notes`（批注/摘录） | User 走 REST；Psyber 走 `hub.*` 工具（仅能写 `actor='resident'`） |
+
+> 评价收敛：`review` 不再单列，长心得统一写 `hub_notes(note_type='note')`；状态卡只留 `stance` + `impression`。
+
+**数据表（SQLite 迁移 `v10`，现有迁移已到 v9）**：沿用 §5 的 `hub_items` / `hub_participants` / `hub_notes`，并作如下调整；`hub_book_chapters` / `hub_game_matches` 推迟到对应 Phase。
+- `hub_items` 增列：`overview TEXT`、`match_key TEXT`（归一化片名，用于 `cinema` 自动匹配，带索引）、`locked_fields_json TEXT DEFAULT '[]'`、`enrich_status TEXT DEFAULT 'none'`（`none`/`pending`/`done`/`not_found`/`failed`/`no_key`）、`enriched_at INTEGER`；`external_ref` 形如 `tmdb:tv/1399`；本期 `kind` 只接受 `'screen'`。
+- 新表 `hub_plot_entries(id, item_id, anchor_order, anchor_label, body, source, activity_session_id, created_at)`，`UNIQUE(activity_session_id, anchor_label)` 保证同一场同一集只合成一次（幂等）。
+- 新表 `hub_activity_links(activity_session_id PK, item_id, plot_status, created_at, updated_at)`，记录哪场伴看归档到哪部作品。
+
+**影视进度坐标**：`progress_value = season × 1,000,000 + episode × 10,000 + min(秒, 9999)`；电影 `season = episode = 0`。`progress_label` 如 `S1E03 23:40` / `第 3 集 23:40` / `01:12:05`。自动同步只**单调推进**（取最大值），手动编辑可任意改。
+
+**防剧透（服务端过滤，两个方向对称）**：对查看者 V，另一方的 `spoiler_guard=1` 批注与所有剧情条目，若 `anchor_order > V.progress_value` 且 V 状态非 `done`，则正文不下发，只给 `locked: true` + 位置标签；`POST .../notes/:id/open`（User）或 `hub.open_note`（Psyber）显式拆阅，拆对方批注时写 `opened_by_other_at` 回执；剧情条目用 `POST .../plots/:id/reveal` 单次取正文，不留回执。自己写的永远可见。
+
+**TMDB 建档**：
+- 凭证：`credentials.json`（`0600`）新增 `tmdbApiKey`；`eyJ` 开头视为 v4 Read Access Token 走 `Authorization: Bearer`，否则按 v3 `api_key` 查询参数。绝不写进 `config.json` 或日志。
+- 调用：`/search/multi`（只取 `tv`/`movie`，片名归一化完全相同优先，否则取第一条）→ `/{tv|movie}/{id}?append_to_response=credits`；海报下载存 `media/`（`origin='hub_cover'`，`pinned`），客户端不直连 TMDB 图床。
+- 降级：无 Key → `enrich_status='no_key'`；查无 → `not_found`；网络失败/超时 → `failed`（可手动重试）。三者都只保留片名，不让 LLM 补。
+
+**`cinema` 联动**（`index.ts` 接 `CinemaActivityPlugin` 已有的 `onSessionUpdated` / `onActivityEnded` 钩子，伴看主流程零改动）：
+1. 会话标题不再是占位「一起看视频」时，按 `match_key` 找作品，没有就新建（`created_by='user'`）并异步 TMDB 补全；写 `hub_activity_links`；标题中途变成另一部作品则改链。
+2. 会话进度变化时，把 User 与 Psyber 的参与记录都推到当前集与秒数（`status='doing'`、`mode='together'`）；电影且已知片长时进度 ≥ 90% 自动标 `done`。
+3. 会话结束后延迟 `hub.plotDelaySec` 秒（等逐轮 digest 落盘），收集本场 `[startEvent, endEvent]` 区间内的 `cinemaDigest` 与 `summarized=true` 的 `cinema_relay`，按集分组合成 `hub_plot_entries`，`anchor_order` 取该组最大进度。
+
+**接口**（全部走现有 Token 鉴权，变更广播 SSE `hub.updated { itemId }`）：
+
+| 端点 | 作用 |
+| :--- | :--- |
+| `GET /api/v1/hub/items?kind=screen&status=&actor=` | 架子列表（含双方状态卡摘要） |
+| `POST /api/v1/hub/items` | 手动新建作品（默认自动 TMDB 补全） |
+| `GET /api/v1/hub/items/:id` | 详情：资料 + 双方参与记录 + 按 User 视角过滤的批注与剧情 |
+| `PATCH /api/v1/hub/items/:id` | 手改客观字段（自动加入 `locked_fields`） |
+| `DELETE /api/v1/hub/items/:id` | 删除作品（级联） |
+| `POST /api/v1/hub/items/:id/enrich` | 重新补全；可带 `{ tmdbId, mediaType }` 指定候选 |
+| `GET /api/v1/hub/tmdb/search?q=` | 候选搜索（供手动挑选） |
+| `PUT /api/v1/hub/items/:id/participants/user` | User 更新自己的状态/进度/`stance`/`impression` |
+| `POST /api/v1/hub/items/:id/notes` · `PATCH/DELETE .../notes/:noteId` | User 写/改/删自己的批注 |
+| `POST .../notes/:noteId/open` · `POST .../plots/:plotId/reveal` | 拆阅防剧透内容 |
+| `GET/PUT /api/v1/hub/tmdb-key` | 查询是否已配置 / 设置或清除 TMDB Key（`PUT {key: null}` 清除；GET 只回 `configured`） |
+
+**Psyber 工具（全部 Tier 3，Prompt Cache 不动）**：`hub.list`、`hub.get`（按 Psyber 进度过滤剧透）、`hub.update_progress`（只改自己）、`hub.add_note`（只写自己）、`hub.open_note`。
+
+**参数（`config.json` `hub` 节点）**：
+
+| 参数 | 单位 | 默认 | 调大 / 调小 |
+| :--- | :--- | :--- | :--- |
+| `hub.enabled` | 布尔 | `true` | 关闭后不建档、不注册工具、隐藏入口 |
+| `hub.tmdb.language` | BCP47 | `zh-CN` | 资料语言 |
+| `hub.tmdb.baseUrl` | URL | `https://api.themoviedb.org/3` | 自建反代时改这里 |
+| `hub.tmdb.imageBaseUrl` | URL | `https://image.tmdb.org/t/p/w500` | 换尺寸（`w342` 更省流量、`original` 更清晰） |
+| `hub.tmdb.timeoutMs` | 毫秒 | `8000` | 网络差时调大；调小失败更快 |
+| `hub.plotDelaySec` | 秒 | `90` | 伴看结束后等多久再合成剧情；调小可能漏掉还没写完的逐轮摘要，调大归档更晚 |
+
+## 8. 已拍板事项（2026-12-07）
+
+1. **命名与入口**：界面叫「**架子**」，入口放左侧边栏。
+2. **顺序**：先 Phase 1a（只做影视 + `cinema` 归档），测通后再按书 → 本地影音 → 游戏逐类加。
+3. **客观资料来源**：只接 **TMDB**（不做维基/豆瓣多源）；无 Key 或查不到时只留片名，不让 LLM 凭印象补全。
+4. **分集剧情**：digest 只基于伴看实录合并；双方都能看，超过各自进度自动折叠。
+5. **跨端资源来源**（上传 + 只读挂载）留到 Phase 2 再定。

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../features/hub/hub_models.dart';
 import '../models/models.dart';
 
 class ApiException implements Exception {
@@ -450,6 +451,106 @@ abstract class PsyberApiClient {
 
   /// Slice 5：退出网易云音乐登录。
   Future<NeteaseAuthStatusView> logoutMusicNetease(ConnectionProfile profile);
+
+  /// 架子 Phase 1a（Spec 07 §7.1）：列出影视作品。
+  Future<List<HubItemSummary>> listHubItems(
+    ConnectionProfile profile, {
+    String? status,
+    String? actor,
+    String? query,
+  });
+
+  /// 架子：手动新建影视作品。
+  Future<HubItemSummary> createHubItem(
+    ConnectionProfile profile, {
+    required String title,
+    String? status,
+    int? tmdbId,
+    String? mediaType,
+    bool autoEnrich = true,
+  });
+
+  /// 架子：获取作品详情（按 User 视角防剧透）。
+  Future<HubItemDetail> getHubItemDetail(ConnectionProfile profile, String itemId);
+
+  /// 架子：手改客观资料（自动锁定改动字段）。
+  Future<HubItemRecord> patchHubItem(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  );
+
+  /// 架子：删除作品。
+  Future<void> deleteHubItem(ConnectionProfile profile, String itemId);
+
+  /// 架子：重新触发 TMDB 补全（可指定候选）。
+  Future<HubItemRecord?> enrichHubItem(
+    ConnectionProfile profile,
+    String itemId, {
+    int? tmdbId,
+    String? mediaType,
+  });
+
+  /// 架子：TMDB 候选搜索。
+  Future<List<TmdbSearchCandidate>> searchHubTmdb(
+    ConnectionProfile profile,
+    String query,
+  );
+
+  /// 架子：查询 TMDB Key 是否已配置。
+  Future<bool> getHubTmdbKeyConfigured(ConnectionProfile profile);
+
+  /// 架子：写入或清除 TMDB Key（null 表示清除）。
+  Future<bool> setHubTmdbKey(ConnectionProfile profile, String? key);
+
+  /// 架子：更新 User 自己的状态、进度、态度与一句话。
+  Future<HubParticipantRecord> updateHubUserParticipant(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  );
+
+  /// 架子：User 新增批注/摘录。
+  Future<HubNoteView> addHubNote(
+    ConnectionProfile profile,
+    String itemId, {
+    required String body,
+    String noteType = 'note',
+    String? quoteText,
+    int? season,
+    int? episode,
+    String? anchorLabel,
+    bool? spoilerGuard,
+  });
+
+  /// 架子：User 修改自己的批注。
+  Future<HubNoteView> updateHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+    Map<String, Object?> patch,
+  );
+
+  /// 架子：User 删除自己的批注。
+  Future<void> deleteHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+  );
+
+  /// 架子：显式拆阅对方一条防剧透折叠批注（留拆阅回执）。
+  Future<HubNoteView> openHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+  );
+
+  /// 架子：单次提前展开一条防剧透分集剧情。
+  Future<HubPlotEntryView> revealHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  );
 
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
   Stream<SseEventFrame> openEventStream(
@@ -2042,6 +2143,309 @@ class HttpPsyberApiClient implements PsyberApiClient {
     return raw is Map<String, dynamic>
         ? NeteaseAuthStatusView.fromJson(raw)
         : const NeteaseAuthStatusView();
+  }
+
+  @override
+  Future<List<HubItemSummary>> listHubItems(
+    ConnectionProfile profile, {
+    String? status,
+    String? actor,
+    String? query,
+  }) async {
+    final qp = <String, String>{
+      'kind': 'screen',
+      if (status != null && status.isNotEmpty) 'status': status,
+      if (actor != null && actor.isNotEmpty) 'actor': actor,
+      if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+    };
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items')
+        .replace(queryParameters: qp);
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    if (raw is! List<dynamic>) return const <HubItemSummary>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(HubItemSummary.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<HubItemSummary> createHubItem(
+    ConnectionProfile profile, {
+    required String title,
+    String? status,
+    int? tmdbId,
+    String? mediaType,
+    bool autoEnrich = true,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'kind': 'screen',
+        'title': title.trim(),
+        if (status != null && status.isNotEmpty) 'status': status,
+        if (tmdbId != null) 'tmdbId': tmdbId,
+        if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+        'autoEnrich': autoEnrich,
+      },
+    );
+    return HubItemSummary.fromJson(json);
+  }
+
+  @override
+  Future<HubItemDetail> getHubItemDetail(
+    ConnectionProfile profile,
+    String itemId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return HubItemDetail.fromJson(json);
+  }
+
+  @override
+  Future<HubItemRecord> patchHubItem(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}',
+    );
+    final json = await _requestJson(
+      method: 'PATCH',
+      uri: uri,
+      bearerToken: profile.token,
+      body: patch,
+    );
+    final raw = json['item'];
+    return HubItemRecord.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteHubItem(ConnectionProfile profile, String itemId) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}',
+    );
+    await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+  }
+
+  @override
+  Future<HubItemRecord?> enrichHubItem(
+    ConnectionProfile profile,
+    String itemId, {
+    int? tmdbId,
+    String? mediaType,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/enrich',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (tmdbId != null) 'tmdbId': tmdbId,
+        if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+      },
+    );
+    final raw = json['item'];
+    return raw is Map<String, dynamic> ? HubItemRecord.fromJson(raw) : null;
+  }
+
+  @override
+  Future<List<TmdbSearchCandidate>> searchHubTmdb(
+    ConnectionProfile profile,
+    String query,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/tmdb/search')
+        .replace(queryParameters: <String, String>{'q': query.trim()});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['candidates'];
+    if (raw is! List<dynamic>) return const <TmdbSearchCandidate>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(TmdbSearchCandidate.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<bool> getHubTmdbKeyConfigured(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/tmdb-key');
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return json['configured'] == true;
+  }
+
+  @override
+  Future<bool> setHubTmdbKey(ConnectionProfile profile, String? key) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/tmdb-key');
+    final json = await _requestJson(
+      method: 'PUT',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{'key': key},
+    );
+    return json['configured'] == true;
+  }
+
+  @override
+  Future<HubParticipantRecord> updateHubUserParticipant(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/participants/user',
+    );
+    final json = await _requestJson(
+      method: 'PUT',
+      uri: uri,
+      bearerToken: profile.token,
+      body: patch,
+    );
+    final raw = json['participant'];
+    return HubParticipantRecord.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubNoteView> addHubNote(
+    ConnectionProfile profile,
+    String itemId, {
+    required String body,
+    String noteType = 'note',
+    String? quoteText,
+    int? season,
+    int? episode,
+    String? anchorLabel,
+    bool? spoilerGuard,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/notes',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'body': body,
+        'noteType': noteType,
+        if (quoteText != null && quoteText.trim().isNotEmpty) 'quoteText': quoteText.trim(),
+        if (season != null) 'season': season,
+        if (episode != null) 'episode': episode,
+        if (anchorLabel != null && anchorLabel.trim().isNotEmpty) 'anchorLabel': anchorLabel.trim(),
+        if (spoilerGuard != null) 'spoilerGuard': spoilerGuard,
+      },
+    );
+    final raw = json['note'];
+    return HubNoteView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubNoteView> updateHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+    Map<String, Object?> patch,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/notes/${Uri.encodeComponent(noteId)}',
+    );
+    final json = await _requestJson(
+      method: 'PATCH',
+      uri: uri,
+      bearerToken: profile.token,
+      body: patch,
+    );
+    final raw = json['note'];
+    return HubNoteView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/notes/${Uri.encodeComponent(noteId)}',
+    );
+    await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+  }
+
+  @override
+  Future<HubNoteView> openHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/notes/${Uri.encodeComponent(noteId)}/open',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['note'];
+    return HubNoteView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubPlotEntryView> revealHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/plots/${Uri.encodeComponent(plotId)}/reveal',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['plot'];
+    return HubPlotEntryView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
   }
 
   @override

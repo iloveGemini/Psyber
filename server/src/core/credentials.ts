@@ -23,6 +23,8 @@ export interface StoredCredentials {
   mcpSecrets?: Record<string, string>;
   /** 可选网易云音乐 Cookie（仅存 0600 权限的 credentials.json，绝不进 config.json 或日志） */
   neteaseCookie?: string;
+  /** 可选 TMDB API Key 或 v4 Read Access Token（架子影视建档用；仅存 0600 credentials.json） */
+  tmdbApiKey?: string;
 }
 
 const EMPTY_CREDENTIALS: StoredCredentials = {
@@ -68,8 +70,13 @@ export async function loadCredentials(dataDir: string): Promise<StoredCredential
       typeof parsed.neteaseCookie === "string" && parsed.neteaseCookie.trim()
         ? parsed.neteaseCookie.trim()
         : undefined;
+    const tmdbApiKey =
+      typeof parsed.tmdbApiKey === "string" && parsed.tmdbApiKey.trim()
+        ? parsed.tmdbApiKey.trim()
+        : undefined;
     return {
       apiKeys: parsed.apiKeys && typeof parsed.apiKeys === "object" ? { ...parsed.apiKeys } : {},
+      ...(tmdbApiKey ? { tmdbApiKey } : {}),
       oauth: sanitizeOAuthMap(parsed.oauth),
       ...(oauthDeviceId ? { oauthDeviceId } : {}),
       ...(neteaseCookie ? { neteaseCookie } : {}),
@@ -112,6 +119,9 @@ export async function saveCredentials(dataDir: string, creds: StoredCredentials)
   }
   if (typeof creds.neteaseCookie === "string" && creds.neteaseCookie.trim()) {
     payload.neteaseCookie = creds.neteaseCookie.trim();
+  }
+  if (typeof creds.tmdbApiKey === "string" && creds.tmdbApiKey.trim()) {
+    payload.tmdbApiKey = creds.tmdbApiKey.trim();
   }
   const content = JSON.stringify(payload, null, 2) + "\n";
 

@@ -1,0 +1,1190 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
+
+import '../../core/network/api_client.dart';
+import '../../core/state/app_controller.dart';
+import '../../shared/theme.dart';
+import 'hub_models.dart';
+
+/// 「架子」影视作品详情页（Spec 07 §7.1）：
+/// - 作品客观资料（TMDB 补全 + 手改即锁定不覆盖 + 手动换 TMDB 匹配）
+/// - 双人状态卡（我可改状态/进度/态度/一句话；Psyber 只读由它自己写）
+/// - 已归档分集剧情（来自 cinema 伴看实录 digest，超进度折叠防剧透，支持单次提前看）
+/// - 双人批注与摘录（对称防剧透折叠，拆阅记录回执）
+class ShelfDetailPage extends StatefulWidget {
+  const ShelfDetailPage({
+    super.key,
+    required this.controller,
+    required this.itemId,
+    this.initialTitle,
+  });
+
+  final AppController controller;
+  final String itemId;
+  final String? initialTitle;
+
+  @override
+  State<ShelfDetailPage> createState() => _ShelfDetailPageState();
+}
+
+class _ShelfDetailPageState extends State<ShelfDetailPage> {
+  bool _loading = true;
+  bool _busyAction = false;
+  String? _error;
+  HubItemDetail? _detail;
+
+  /// 本地单次提前展开的剧情正文缓存（按 Spec 07 §7.1 不落库回执）
+  final Map<String, HubPlotEntryView> _revealedPlots = <String, HubPlotEntryView>{};
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    widget.controller.hubRevisionNotifier.removeListener(_onHubUpdated);
+    super.dispose();
+  }
+
+  void _onHubUpdated() {
+    if (!mounted) return;
+    unawaited(_load(silent: true));
+  }
+
+  Future<void> _load({bool silent = false}) async {
+    if (!silent) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      final d = await widget.controller.getHubItemDetail(widget.itemId);
+      if (!mounted) return;
+      setState(() {
+        _detail = d;
+        _loading = false;
+        _error = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '读取作品详情失败';
+      });
+    }
+  }
+
+  String _residentName() {
+    final name = widget.controller.identityNotifier.value.residentName?.trim();
+    return (name != null && name.isNotEmpty)
+        ? name
+        : widget.controller.identityNotifier.value.residentSubject;
+  }
+
+  String? _resolveCoverUrl(HubItemRecord item) {
+    final raw = item.coverUrl;
+    final profile = widget.controller.profileNotifier.value;
+    if (raw == null || raw.isEmpty || profile == null) return null;
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    return '${HttpPsyberApiClient.normalizeBaseUrl(profile.baseUrl)}$raw';
+  }
+
+  void _toast(String msg) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
+  Future<void> _runEnrich({int? tmdbId, String? mediaType}) async {
+    setState(() => _busyAction = true);
+    try {
+      final updated = await widget.controller.enrichHubItem(
+        widget.itemId,
+        tmdbId: tmdbId,
+        mediaType: mediaType,
+      );
+      await _load(silent: true);
+      if (!mounted) return;
+      final status = updated?.enrichStatus ?? '';
+      if (status == 'done') {
+        _toast('已更新 TMDB 资料（手改过的字段未覆盖）');
+      } else if (status == 'no_key') {
+        _toast('尚未配置 TMDB API Key，请在架子右上角填入');
+      } else if (status == 'not_found') {
+        _toast('TMDB 未查到同名作品，可点「换匹配」手动搜');
+      } else {
+        _toast('TMDB 补全失败，请稍后重试');
+      }
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Future<void> _openTmdbPicker() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final queryCtrl = TextEditingController(text: detail.item.title);
+    List<TmdbSearchCandidate> results = const <TmdbSearchCandidate>[];
+    String? searchErr;
+    bool searching = false;
+
+    final picked = await showDialog<TmdbSearchCandidate>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final colors = ctx.colors;
+          Future<void> doSearch() async {
+            final q = queryCtrl.text.trim();
+            if (q.isEmpty) return;
+            setDialogState(() {
+              searching = true;
+              searchErr = null;
+            });
+            try {
+              final list = await widget.controller.searchHubTmdb(q);
+              setDialogState(() {
+                results = list;
+                searching = false;
+                if (list.isEmpty) searchErr = '未找到匹配候选';
+              });
+            } on ApiException catch (e) {
+              setDialogState(() {
+                searching = false;
+                searchErr = e.message;
+              });
+            } catch (_) {
+              setDialogState(() {
+                searching = false;
+                searchErr = '搜索失败';
+              });
+            }
+          }
+
+          return AlertDialog(
+            backgroundColor: colors.letterSurface,
+            title: Text(
+              '选择 TMDB 匹配',
+              style: TextStyle(fontSize: 16, color: colors.inkDeep),
+            ),
+            content: SizedBox(
+              width: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: queryCtrl,
+                          decoration: const InputDecoration(
+                            hintText: '片名或英文原名',
+                            isDense: true,
+                          ),
+                          onSubmitted: (_) => unawaited(doSearch()),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: searching ? null : () => unawaited(doSearch()),
+                        child: Text(searching ? '搜索中' : '搜索'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (searchErr != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        searchErr!,
+                        style: TextStyle(fontSize: 12.5, color: colors.dangerInk),
+                      ),
+                    ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 280),
+                    child: results.isEmpty
+                        ? Center(
+                            child: Text(
+                              '输入片名并点「搜索」挑一条准确条目',
+                              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                            ),
+                          )
+                        : ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: results.length,
+                            separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                            itemBuilder: (_, idx) {
+                              final c = results[idx];
+                              final kindTag = c.mediaType == 'tv' ? '剧集' : '电影';
+                              return ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                title: Text(
+                                  '${c.title}${c.year != null ? '（${c.year}）' : ''}',
+                                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                                ),
+                                subtitle: Text(
+                                  '$kindTag${c.originalTitle != null ? ' · ${c.originalTitle}' : ''}'
+                                  '${c.overview != null ? '\n${c.overview}' : ''}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                                ),
+                                onTap: () => Navigator.of(ctx).pop(c),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('取消'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    queryCtrl.dispose();
+    if (picked != null && mounted) {
+      await _runEnrich(tmdbId: picked.tmdbId, mediaType: picked.mediaType);
+    }
+  }
+
+  Future<void> _openEditObjectiveDialog() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final item = detail.item;
+    final titleCtrl = TextEditingController(text: item.title);
+    final subtitleCtrl = TextEditingController(text: item.subtitle ?? '');
+    final creatorCtrl = TextEditingController(text: item.creator ?? '');
+    final yearCtrl = TextEditingController(text: item.year?.toString() ?? '');
+    final overviewCtrl = TextEditingController(text: item.overview ?? '');
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final colors = ctx.colors;
+        return AlertDialog(
+          backgroundColor: colors.letterSurface,
+          title: Text('编辑作品资料', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '你手改过的字段会自动锁定，以后 TMDB 补全不会覆盖。',
+                    style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: '片名', isDense: true),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: subtitleCtrl,
+                    decoration: const InputDecoration(labelText: '原名 / 副标题', isDense: true),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: creatorCtrl,
+                          decoration: const InputDecoration(labelText: '导演 / 主创', isDense: true),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: yearCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: '年份', isDense: true),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: overviewCtrl,
+                    minLines: 3,
+                    maxLines: 6,
+                    decoration: const InputDecoration(labelText: '无剧透简介', isDense: true),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+          ],
+        );
+      },
+    );
+
+    if (saved == true && mounted) {
+      final patch = <String, Object?>{};
+      final t = titleCtrl.text.trim();
+      if (t.isNotEmpty && t != item.title) patch['title'] = t;
+      final sub = subtitleCtrl.text.trim();
+      if (sub != (item.subtitle ?? '')) patch['subtitle'] = sub.isEmpty ? null : sub;
+      final cr = creatorCtrl.text.trim();
+      if (cr != (item.creator ?? '')) patch['creator'] = cr.isEmpty ? null : cr;
+      final yrStr = yearCtrl.text.trim();
+      final yr = yrStr.isEmpty ? null : int.tryParse(yrStr);
+      if (yr != item.year) patch['year'] = yr;
+      final ov = overviewCtrl.text.trim();
+      if (ov != (item.overview ?? '')) patch['overview'] = ov.isEmpty ? null : ov;
+
+      if (patch.isNotEmpty) {
+        try {
+          await widget.controller.patchHubItem(widget.itemId, patch);
+          await _load(silent: true);
+          if (mounted) _toast('已保存并锁定修改字段');
+        } on ApiException catch (e) {
+          if (mounted) _toast(e.message);
+        }
+      }
+    }
+    titleCtrl.dispose();
+    subtitleCtrl.dispose();
+    creatorCtrl.dispose();
+    yearCtrl.dispose();
+    overviewCtrl.dispose();
+  }
+
+  Future<void> _openEditUserStatusDialog() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final cur = detail.userParticipant;
+    String status = cur?.status ?? 'doing';
+    String? stance = cur?.stance;
+    final progressCtrl = TextEditingController(text: cur?.progressLabel ?? '');
+    final impressionCtrl = TextEditingController(text: cur?.impression ?? '');
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final colors = ctx.colors;
+          return AlertDialog(
+            backgroundColor: colors.letterSurface,
+            title: Text('更新我的观看记录', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+            content: SizedBox(
+              width: 420,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('状态', style: TextStyle(fontSize: 12.5, color: colors.inkQuiet)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: hubParticipantStatuses.map((s) {
+                        final selected = status == s;
+                        return ChoiceChip(
+                          label: Text(hubStatusLabel(s)),
+                          selected: selected,
+                          onSelected: (_) => setDialogState(() => status = s),
+                        );
+                      }).toList(growable: false),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: progressCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '当前进度（选填）',
+                        hintText: '例如 S1E04 23:40 或 第 5 集',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text('态度（选填）', style: TextStyle(fontSize: 12.5, color: colors.inkQuiet)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: hubStances.map((st) {
+                        final selected = stance == st;
+                        return ChoiceChip(
+                          label: Text(hubStanceLabel(st)),
+                          selected: selected,
+                          onSelected: (_) =>
+                              setDialogState(() => stance = selected ? null : st),
+                        );
+                      }).toList(growable: false),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: impressionCtrl,
+                      minLines: 2,
+                      maxLines: 4,
+                      decoration: const InputDecoration(
+                        labelText: '一句话感想（选填）',
+                        hintText: '随手记一句整体感受，长心得写到下面批注里',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (saved == true && mounted) {
+      try {
+        await widget.controller.updateHubUserParticipant(widget.itemId, <String, Object?>{
+          'status': status,
+          'progressLabel': progressCtrl.text.trim().isEmpty ? null : progressCtrl.text.trim(),
+          'stance': stance,
+          'impression': impressionCtrl.text.trim().isEmpty ? null : impressionCtrl.text.trim(),
+        });
+        await _load(silent: true);
+        if (mounted) _toast('已更新我的记录');
+      } on ApiException catch (e) {
+        if (mounted) _toast(e.message);
+      }
+    }
+    progressCtrl.dispose();
+    impressionCtrl.dispose();
+  }
+
+  Future<void> _openAddOrEditNoteDialog({HubNoteView? existing}) async {
+    final bodyCtrl = TextEditingController(text: existing?.body ?? '');
+    final quoteCtrl = TextEditingController(text: existing?.quoteText ?? '');
+    final anchorCtrl = TextEditingController(
+      text: existing?.anchorLabel ?? _detail?.userParticipant?.progressLabel ?? '',
+    );
+    bool spoilerGuard = existing?.spoilerGuard ?? true;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final colors = ctx.colors;
+          return AlertDialog(
+            backgroundColor: colors.letterSurface,
+            title: Text(
+              existing == null ? '写一条批注 / 心得' : '编辑批注',
+              style: TextStyle(fontSize: 16, color: colors.inkDeep),
+            ),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: anchorCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '位置锚点（选填，用于防剧透比对）',
+                        hintText: '例如 S1E03 / 第 5 集 / 结局',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: quoteCtrl,
+                      minLines: 1,
+                      maxLines: 3,
+                      decoration: const InputDecoration(
+                        labelText: '台词摘录（选填）',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: bodyCtrl,
+                      minLines: 3,
+                      maxLines: 8,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        labelText: '你的想法或心得',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: Text(
+                        '对进度落后的${_residentName()}折叠防剧透',
+                        style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                      ),
+                      value: spoilerGuard,
+                      onChanged: (v) => setDialogState(() => spoilerGuard = v),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+              FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('保存')),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (saved == true && mounted) {
+      final body = bodyCtrl.text.trim();
+      if (body.isNotEmpty) {
+        try {
+          if (existing == null) {
+            await widget.controller.addHubNote(
+              widget.itemId,
+              body: body,
+              noteType: quoteCtrl.text.trim().isNotEmpty ? 'excerpt' : 'note',
+              quoteText: quoteCtrl.text.trim().isEmpty ? null : quoteCtrl.text.trim(),
+              anchorLabel: anchorCtrl.text.trim().isEmpty ? null : anchorCtrl.text.trim(),
+              spoilerGuard: spoilerGuard,
+            );
+          } else {
+            await widget.controller.updateHubNote(widget.itemId, existing.id, <String, Object?>{
+              'body': body,
+              'quoteText': quoteCtrl.text.trim().isEmpty ? null : quoteCtrl.text.trim(),
+              'anchorLabel': anchorCtrl.text.trim().isEmpty ? null : anchorCtrl.text.trim(),
+              'spoilerGuard': spoilerGuard,
+            });
+          }
+          await _load(silent: true);
+        } on ApiException catch (e) {
+          if (mounted) _toast(e.message);
+        }
+      }
+    }
+    bodyCtrl.dispose();
+    quoteCtrl.dispose();
+    anchorCtrl.dispose();
+  }
+
+  Future<void> _openSpoilerNote(HubNoteView note) async {
+    try {
+      await widget.controller.openHubNote(widget.itemId, note.id);
+      await _load(silent: true);
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    }
+  }
+
+  Future<void> _revealPlot(HubPlotEntryView plot) async {
+    try {
+      final revealed = await widget.controller.revealHubPlot(widget.itemId, plot.id);
+      if (!mounted || revealed == null) return;
+      setState(() {
+        _revealedPlots[plot.id] = revealed;
+      });
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    }
+  }
+
+  Future<void> _confirmDeleteItem() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: ctx.colors.letterSurface,
+        title: const Text('从架子上移除'),
+        content: Text('确定删除《${detail.item.title}》吗？它的双方进度、批注与已归档分集剧情会一并删除。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: ctx.colors.dangerInk),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      try {
+        await widget.controller.deleteHubItem(widget.itemId);
+        if (mounted) Navigator.of(context).pop(true);
+      } on ApiException catch (e) {
+        if (mounted) _toast(e.message);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final detail = _detail;
+    final titleText = detail?.item.title ?? widget.initialTitle ?? '作品详情';
+
+    return Scaffold(
+      backgroundColor: colors.mineralCanvas,
+      appBar: AppBar(
+        backgroundColor: colors.mineralCanvas,
+        surfaceTintColor: Colors.transparent,
+        title: Text(
+          titleText,
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: colors.inkDeep),
+        ),
+        actions: [
+          if (detail != null) ...[
+            IconButton(
+              tooltip: '重拉 TMDB 资料',
+              onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
+              icon: Icon(PhosphorIconsLight.arrowsClockwise, size: 19, color: colors.inkQuiet),
+            ),
+            PopupMenuButton<String>(
+              icon: Icon(PhosphorIconsLight.dotsThreeVertical, size: 20, color: colors.inkQuiet),
+              onSelected: (value) {
+                if (value == 'edit') unawaited(_openEditObjectiveDialog());
+                if (value == 'tmdb') unawaited(_openTmdbPicker());
+                if (value == 'delete') unawaited(_confirmDeleteItem());
+              },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'edit', child: Text('编辑客观资料')),
+                PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
+                PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
+              ],
+            ),
+          ],
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+          : _error != null || detail == null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_error ?? '未找到作品', style: TextStyle(color: colors.inkQuiet)),
+                      const SizedBox(height: 8),
+                      TextButton(onPressed: () => unawaited(_load()), child: const Text('重试')),
+                    ],
+                  ),
+                )
+              : Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 820),
+                    child: RefreshIndicator(
+                      onRefresh: () => _load(silent: true),
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
+                        children: [
+                          _buildObjectiveCard(detail),
+                          const SizedBox(height: 16),
+                          _buildDualStatusSection(detail),
+                          const SizedBox(height: 18),
+                          _buildPlotsSection(detail),
+                          const SizedBox(height: 18),
+                          _buildNotesSection(detail),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+    );
+  }
+
+  Widget _buildObjectiveCard(HubItemDetail detail) {
+    final colors = context.colors;
+    final item = detail.item;
+    final coverUrl = _resolveCoverUrl(item);
+    final token = widget.controller.profileNotifier.value?.token;
+    final enrichLabel = hubEnrichStatusLabel(item.enrichStatus);
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 86,
+            height: 124,
+            decoration: BoxDecoration(
+              color: colors.celadonWash,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: colors.hairline),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: coverUrl != null && token != null
+                ? Image.network(
+                    coverUrl,
+                    headers: {'Authorization': 'Bearer $token'},
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) =>
+                        Icon(PhosphorIconsLight.filmSlate, size: 28, color: colors.inkFaint),
+                  )
+                : Icon(PhosphorIconsLight.filmSlate, size: 28, color: colors.inkFaint),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.title,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
+                  ),
+                ),
+                if (item.subtitle != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    item.subtitle!,
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    if (item.year != null) _tagChip('${item.year}'),
+                    if (item.mediaType == 'tv')
+                      _tagChip(
+                        item.episodes != null ? '剧集 · 共 ${item.episodes} 集' : '剧集',
+                      ),
+                    if (item.mediaType == 'movie')
+                      _tagChip(
+                        item.runtimeMin != null ? '电影 · ${item.runtimeMin} 分钟' : '电影',
+                      ),
+                    for (final tag in item.tags.take(4)) _tagChip(tag),
+                    if (enrichLabel.isNotEmpty && item.enrichStatus != 'done')
+                      _tagChip(enrichLabel, amber: true),
+                  ],
+                ),
+                if (item.creator != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '主创 / 导演：${item.creator}',
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                ],
+                if (item.cast.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '主演：${item.cast.join(' / ')}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                ],
+                if (item.overview != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    item.overview!,
+                    style: TextStyle(fontSize: 13, height: 1.5, color: colors.inkDeep),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDualStatusSection(HubItemDetail detail) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth >= 560;
+        final userCard = _buildParticipantCard(
+          label: '我',
+          participant: detail.userParticipant,
+          editable: true,
+        );
+        final residentCard = _buildParticipantCard(
+          label: _residentName(),
+          participant: detail.residentParticipant,
+          editable: false,
+        );
+        if (wide) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: userCard),
+              const SizedBox(width: 12),
+              Expanded(child: residentCard),
+            ],
+          );
+        }
+        return Column(
+          children: [
+            userCard,
+            const SizedBox(height: 10),
+            residentCard,
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildParticipantCard({
+    required String label,
+    required HubParticipantRecord? participant,
+    required bool editable,
+  }) {
+    final colors = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: colors.inkDeep,
+                ),
+              ),
+              const SizedBox(width: 8),
+              _tagChip(
+                hubStatusLabel(participant?.status),
+                accent: participant?.status == 'doing' || participant?.status == 'done',
+              ),
+              if (participant?.stance != null) ...[
+                const SizedBox(width: 6),
+                _tagChip(hubStanceLabel(participant!.stance), amber: true),
+              ],
+              const Spacer(),
+              if (editable)
+                TextButton.icon(
+                  key: const Key('edit_user_status_button'),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => unawaited(_openEditUserStatusDialog()),
+                  icon: Icon(PhosphorIconsLight.pencilSimple, size: 14, color: colors.accent),
+                  label: Text('编辑', style: TextStyle(fontSize: 12, color: colors.accent)),
+                ),
+            ],
+          ),
+          if (participant?.progressLabel != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              '进度：${participant!.progressLabel}',
+              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            participant?.impression ??
+                (editable ? '点右上角「编辑」记下你的状态和一句话感想' : '还没有写感想'),
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.45,
+              color: participant?.impression != null ? colors.inkDeep : colors.inkFaint,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPlotsSection(HubItemDetail detail) {
+    final colors = context.colors;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '伴看分集剧情（${detail.plots.length}）',
+          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
+        ),
+        const SizedBox(height: 8),
+        if (detail.plots.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Text(
+              '用观影伴看（cinema）一起看完后，会自动把这一场演到的剧情按集合成在这里。',
+              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+            ),
+          )
+        else
+          ...detail.plots.map((raw) {
+            final plot = _revealedPlots[raw.id] ?? raw;
+            return Container(
+              key: Key('hub_plot_${plot.id}'),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: plot.locked ? colors.slipPaper : colors.letterSurface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: plot.locked ? colors.hairlineWarm : colors.hairline,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      _tagChip(plot.anchorLabel.isEmpty ? '正片' : plot.anchorLabel, accent: true),
+                      const SizedBox(width: 6),
+                      Text(
+                        plot.source == 'cinema_digest' ? '伴看摘要' : '伴看实录',
+                        style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  if (plot.locked)
+                    Row(
+                      children: [
+                        Icon(PhosphorIconsLight.eyeSlash, size: 15, color: colors.thresholdAmber),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '超出你当前进度，已自动防剧透折叠',
+                            style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                          ),
+                        ),
+                        TextButton(
+                          key: Key('reveal_plot_${plot.id}'),
+                          onPressed: () => unawaited(_revealPlot(plot)),
+                          child: const Text('提前看'),
+                        ),
+                      ],
+                    )
+                  else
+                    Text(
+                      plot.body ?? '',
+                      style: TextStyle(fontSize: 13.5, height: 1.55, color: colors.inkDeep),
+                    ),
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  Widget _buildNotesSection(HubItemDetail detail) {
+    final colors = context.colors;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '双人批注与摘录（${detail.notes.length}）',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
+            ),
+            const Spacer(),
+            FilledButton.tonalIcon(
+              key: const Key('add_hub_note_button'),
+              onPressed: () => unawaited(_openAddOrEditNoteDialog()),
+              icon: const Icon(PhosphorIconsLight.plus, size: 15),
+              label: const Text('写批注'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (detail.notes.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Text(
+              '还没有批注。可以记下喜欢的台词、追剧心得，带进度的批注会自动防剧透。',
+              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+            ),
+          )
+        else
+          ...detail.notes.map((note) {
+            final isMine = note.actor == 'user';
+            final authorLabel = isMine ? '我' : _residentName();
+            return Container(
+              key: Key('hub_note_${note.id}'),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: note.locked ? colors.slipPaper : colors.letterSurface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: note.locked ? colors.hairlineWarm : colors.hairline,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        authorLabel,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                      if (note.anchorLabel != null) ...[
+                        const SizedBox(width: 6),
+                        _tagChip(note.anchorLabel!),
+                      ],
+                      if (note.openedByOtherAt != null) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          isMine ? '${_residentName()}已拆阅' : '已拆阅',
+                          style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                        ),
+                      ],
+                      const Spacer(),
+                      if (isMine) ...[
+                        IconButton(
+                          tooltip: '编辑',
+                          constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                          padding: EdgeInsets.zero,
+                          icon: Icon(PhosphorIconsLight.pencilSimple, size: 15, color: colors.inkQuiet),
+                          onPressed: () => unawaited(_openAddOrEditNoteDialog(existing: note)),
+                        ),
+                        IconButton(
+                          tooltip: '删除',
+                          constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                          padding: EdgeInsets.zero,
+                          icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.inkQuiet),
+                          onPressed: () async {
+                            await widget.controller.deleteHubNote(widget.itemId, note.id);
+                            await _load(silent: true);
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  if (note.locked)
+                    Row(
+                      children: [
+                        Icon(PhosphorIconsLight.lockSimple, size: 15, color: colors.thresholdAmber),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '$authorLabel在${note.anchorLabel ?? '后面进度'}留了一条批注 · 追到这里自动展开',
+                            style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                          ),
+                        ),
+                        TextButton(
+                          key: Key('open_note_${note.id}'),
+                          onPressed: () => unawaited(_openSpoilerNote(note)),
+                          child: const Text('拆开看'),
+                        ),
+                      ],
+                    )
+                  else ...[
+                    if (note.quoteText != null) ...[
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                        decoration: BoxDecoration(
+                          color: colors.celadonWash,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border(
+                            left: BorderSide(color: colors.accent, width: 2.5),
+                          ),
+                        ),
+                        child: Text(
+                          note.quoteText!,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontStyle: FontStyle.italic,
+                            color: colors.inkQuiet,
+                          ),
+                        ),
+                      ),
+                    ],
+                    Text(
+                      note.body ?? '',
+                      style: TextStyle(fontSize: 13.5, height: 1.5, color: colors.inkDeep),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  Widget _tagChip(String text, {bool accent = false, bool amber = false}) {
+    final colors = context.colors;
+    final bg = amber
+        ? colors.thresholdAmberSoft
+        : accent
+            ? colors.accentSoft
+            : colors.celadonWash;
+    final fg = amber
+        ? colors.thresholdAmber
+        : accent
+            ? colors.accent
+            : colors.inkQuiet;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: fg),
+      ),
+    );
+  }
+}

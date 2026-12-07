@@ -99,6 +99,7 @@ export interface ToolCatalogItem {
 function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.name.startsWith("mcp.")) return "外部 MCP";
   if (tool.name.startsWith("cinema.")) return "观影伴看";
+  if (tool.name.startsWith("hub.")) return "架子";
   if (tool.name.startsWith("music_") || tool.tags.includes("music")) return "唱片与音乐";
   if (tool.name === "schedule" || tool.tags.includes("schedule")) return "作息与唤醒";
   if (tool.tags.includes("memory")) return "记忆读写";

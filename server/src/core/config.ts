@@ -881,6 +881,82 @@ export interface CinemaConfig {
   proactiveCooldownMin: number;
 }
 
+/**
+ * 「架子」（Activity Hub）配置（集中维护于 <dataDir>/config.json 的 hub 节点）。
+ * TMDB Key 是密钥，只存 0600 credentials.json（tmdbApiKey），绝不放这里。
+ */
+export interface HubConfig {
+  /** 是否启用架子（默认 true；关闭后不自动建档、不注册 hub.* 工具） */
+  enabled: boolean;
+  tmdb: {
+    /** TMDB API 基地址（默认官方 v3；自建反代时改这里） */
+    baseUrl: string;
+    /** 海报图床前缀（默认 w500；w342 更省流量，original 更清晰） */
+    imageBaseUrl: string;
+    /** 资料语言（默认 zh-CN） */
+    language: string;
+    /** 单次 TMDB 请求超时（单位：毫秒，默认 8000，范围 1000..30000；网络差调大，调小失败更快） */
+    timeoutMs: number;
+  };
+  /** 伴看结束后等多久再合成分集剧情（单位：秒，默认 90，范围 0..1800；调小可能漏掉还没写完的逐轮摘要，调大归档更晚） */
+  plotDelaySec: number;
+}
+
+export const DEFAULT_HUB_CONFIG: HubConfig = {
+  enabled: true,
+  tmdb: {
+    baseUrl: "https://api.themoviedb.org/3",
+    imageBaseUrl: "https://image.tmdb.org/t/p/w500",
+    language: "zh-CN",
+    timeoutMs: 8000,
+  },
+  plotDelaySec: 90,
+};
+
+export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubConfig>): HubConfig {
+  const b = isPlainRecord(base) ? (base as Partial<HubConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<HubConfig>) : undefined;
+  const bt = isPlainRecord(b?.tmdb) ? (b!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
+  const pt = isPlainRecord(p?.tmdb) ? (p!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
+  const str = (a: unknown, c: unknown, d: string) =>
+    typeof c === "string" && c.trim()
+      ? c.trim()
+      : typeof a === "string" && a.trim()
+        ? a.trim()
+        : d;
+  return {
+    enabled:
+      typeof p?.enabled === "boolean"
+        ? p.enabled
+        : typeof b?.enabled === "boolean"
+          ? b.enabled
+          : DEFAULT_HUB_CONFIG.enabled,
+    tmdb: {
+      baseUrl: str(bt?.baseUrl, pt?.baseUrl, DEFAULT_HUB_CONFIG.tmdb.baseUrl).replace(/\/+$/, ""),
+      imageBaseUrl: str(
+        bt?.imageBaseUrl,
+        pt?.imageBaseUrl,
+        DEFAULT_HUB_CONFIG.tmdb.imageBaseUrl,
+      ).replace(/\/+$/, ""),
+      language: str(bt?.language, pt?.language, DEFAULT_HUB_CONFIG.tmdb.language),
+      timeoutMs: Math.max(
+        1000,
+        Math.min(
+          30_000,
+          Math.floor(pickFinite(bt?.timeoutMs, pt?.timeoutMs, DEFAULT_HUB_CONFIG.tmdb.timeoutMs)),
+        ),
+      ),
+    },
+    plotDelaySec: Math.max(
+      0,
+      Math.min(
+        1800,
+        Math.floor(pickFinite(b?.plotDelaySec, p?.plotDelaySec, DEFAULT_HUB_CONFIG.plotDelaySec)),
+      ),
+    ),
+  };
+}
+
 export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   bridgeUrl: "http://127.0.0.1:18765",
   timeoutMs: 2500,
@@ -1499,6 +1575,8 @@ export interface PsyberConfig {
   perception?: PerceptionConfig;
   /** 内置唱片角与可插拔音源配置（默认开启本地曲库/白噪与可选网易云适配） */
   music?: MusicConfig;
+  /** 「架子」共享书影音档案配置（Spec 07 §7.1；Phase 1a 只启用影视 + TMDB 建档） */
+  hub?: HubConfig;
   /** 运行 Psyber 自建服务的设备名称（如 "Mac mini" / "家里服务器"；留空时按运行平台自动识别，注入 main.md 的 {{service_device}}） */
   serviceDevice?: string;
   /** 用户自定义补充提示词（留空时不注入；非空时自动注入 main.md 的 {{user_prompt}}） */
@@ -1623,6 +1701,7 @@ export async function loadOrCreateConfig(
       cinema: mergeCinemaConfig(),
       perception: mergePerceptionConfig(),
       music: mergeMusicConfig(),
+      hub: mergeHubConfig(),
       genesisCompleted: false,
     };
     await saveConfig(dataDir, cfg);
@@ -1702,6 +1781,7 @@ export async function loadOrCreateConfig(
     cinema: mergeCinemaConfig(cfg.cinema),
     perception: mergePerceptionConfig(cfg.perception),
     music: mergeMusicConfig(cfg.music),
+    hub: mergeHubConfig(cfg.hub),
     bash: cfg.bash
       ? {
           ...(Array.isArray(cfg.bash.allowedDirs)

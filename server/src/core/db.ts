@@ -182,6 +182,99 @@ CREATE INDEX IF NOT EXISTS idx_perception_domain_at ON perception_events(domain,
 CREATE INDEX IF NOT EXISTS idx_perception_created_at ON perception_events(created_at DESC);
 `;
 
+const MIGRATION_010_HUB = `
+-- 「架子」共享作品总档（Spec 07 §7.1；客观资料由 TMDB 确定性接口填，locked_fields_json 记 User 手改过、不可自动覆盖的字段）
+CREATE TABLE IF NOT EXISTS hub_items (
+  id                 TEXT PRIMARY KEY,
+  kind               TEXT NOT NULL,
+  title              TEXT NOT NULL,
+  subtitle           TEXT,
+  creator            TEXT,
+  year               INTEGER,
+  overview           TEXT,
+  cover_media_hash   TEXT,
+  tags_json          TEXT NOT NULL DEFAULT '[]',
+  local_path         TEXT,
+  external_ref       TEXT,
+  memory_thread_path TEXT,
+  meta_json          TEXT NOT NULL DEFAULT '{}',
+  match_key          TEXT NOT NULL DEFAULT '',
+  locked_fields_json TEXT NOT NULL DEFAULT '[]',
+  enrich_status      TEXT NOT NULL DEFAULT 'none',
+  enriched_at        INTEGER,
+  created_by         TEXT NOT NULL,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hub_items_kind_updated ON hub_items(kind, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_hub_items_match ON hub_items(kind, match_key);
+
+-- 双人独立状态与进度（progress_value 是防剧透比较的单调坐标）
+CREATE TABLE IF NOT EXISTS hub_participants (
+  item_id             TEXT NOT NULL,
+  actor               TEXT NOT NULL,
+  status              TEXT NOT NULL,
+  mode                TEXT NOT NULL DEFAULT 'solo',
+  progress_unit       TEXT,
+  progress_value      INTEGER NOT NULL DEFAULT 0,
+  progress_max        INTEGER,
+  progress_label      TEXT,
+  stance              TEXT,
+  impression          TEXT,
+  recommended_by      TEXT,
+  recommendation_note TEXT,
+  started_at          INTEGER,
+  finished_at         INTEGER,
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (item_id, actor),
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hub_part_actor_status ON hub_participants(actor, status, updated_at DESC);
+
+-- 摘录 / 批注（各写各的，按进度双向防剧透）
+CREATE TABLE IF NOT EXISTS hub_notes (
+  id                 TEXT PRIMARY KEY,
+  item_id            TEXT NOT NULL,
+  actor              TEXT NOT NULL,
+  note_type          TEXT NOT NULL,
+  anchor_order       INTEGER NOT NULL DEFAULT 0,
+  anchor_label       TEXT,
+  quote_text         TEXT,
+  body               TEXT NOT NULL,
+  spoiler_guard      INTEGER NOT NULL DEFAULT 1,
+  opened_by_other_at INTEGER,
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hub_notes_item_anchor ON hub_notes(item_id, anchor_order, created_at);
+
+-- 分集客观剧情（只来自伴看实录的 digest 合并；同一场同一集幂等）
+CREATE TABLE IF NOT EXISTS hub_plot_entries (
+  id                  TEXT PRIMARY KEY,
+  item_id             TEXT NOT NULL,
+  anchor_order        INTEGER NOT NULL DEFAULT 0,
+  anchor_label        TEXT NOT NULL DEFAULT '',
+  body                TEXT NOT NULL,
+  source              TEXT NOT NULL,
+  activity_session_id TEXT,
+  created_at          INTEGER NOT NULL,
+  UNIQUE (activity_session_id, anchor_label),
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hub_plot_item_anchor ON hub_plot_entries(item_id, anchor_order);
+
+-- 哪场伴看归档到哪部作品
+CREATE TABLE IF NOT EXISTS hub_activity_links (
+  activity_session_id TEXT PRIMARY KEY,
+  item_id             TEXT NOT NULL,
+  plot_status         TEXT NOT NULL DEFAULT 'none',
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+`;
+
 const MIGRATION_006_EVENT_FTS = `
 -- 12. 对话原件可重建 FTS5 派生索引（rowid 绑定 events.seq，供 chat_history 模糊检索，随时可从 events 重建）
 CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
@@ -304,5 +397,10 @@ export function runMigrations(db: Database, nowMs: number): void {
       `);
     }
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (9, ?)").run(nowMs);
+  }
+  const v10 = db.query("SELECT 1 FROM _migrations WHERE version = 10").get();
+  if (!v10) {
+    db.exec(MIGRATION_010_HUB);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (10, ?)").run(nowMs);
   }
 }

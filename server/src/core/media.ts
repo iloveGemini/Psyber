@@ -69,7 +69,7 @@ export class MediaStore {
   async save(opts: {
     bytes: Uint8Array;
     mimeType: string;
-    origin: "user_upload" | "creative" | "sticker" | "cinema_frame";
+    origin: "user_upload" | "creative" | "sticker" | "cinema_frame" | "hub_cover";
     nowMs: number;
     activitySessionId?: string | null;
     pinned?: boolean;

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../../features/hub/hub_models.dart';
 import '../../shared/theme.dart';
 import '../models/models.dart';
 import '../music/music_controller.dart';
@@ -124,6 +125,9 @@ class AppController {
       ValueNotifier<List<CinemaCharacterItem>>(const <CinemaCharacterItem>[]);
   final ValueNotifier<List<CinemaCharacterProposal>> cinemaProposalsNotifier =
       ValueNotifier<List<CinemaCharacterProposal>>(const <CinemaCharacterProposal>[]);
+
+  /// 架子（Activity Hub）实时变更版本号（收到 hub.updated SSE 时自增，触发已打开的架子页自动刷新）。
+  final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
 
   /// NG-4：召回评测浮条默认关闭，仅在用户主动开启评测模式后呈现。
   final ValueNotifier<bool> recallEvalModeNotifier = ValueNotifier<bool>(false);
@@ -1498,6 +1502,153 @@ class AppController {
     return _api.openDrawerEntry(profile, id);
   }
 
+  // ── 架子（Activity Hub Phase 1a · 影视） ────────────────────────────────
+
+  Future<List<HubItemSummary>> listHubItems({
+    String? status,
+    String? actor,
+    String? query,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <HubItemSummary>[];
+    return _api.listHubItems(profile, status: status, actor: actor, query: query);
+  }
+
+  Future<HubItemSummary?> createHubItem({
+    required String title,
+    String? status,
+    int? tmdbId,
+    String? mediaType,
+    bool autoEnrich = true,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.createHubItem(
+      profile,
+      title: title,
+      status: status,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      autoEnrich: autoEnrich,
+    );
+  }
+
+  Future<HubItemDetail?> getHubItemDetail(String itemId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getHubItemDetail(profile, itemId);
+  }
+
+  Future<HubItemRecord?> patchHubItem(
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.patchHubItem(profile, itemId, patch);
+  }
+
+  Future<void> deleteHubItem(String itemId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteHubItem(profile, itemId);
+  }
+
+  Future<HubItemRecord?> enrichHubItem(
+    String itemId, {
+    int? tmdbId,
+    String? mediaType,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.enrichHubItem(
+      profile,
+      itemId,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+    );
+  }
+
+  Future<List<TmdbSearchCandidate>> searchHubTmdb(String query) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <TmdbSearchCandidate>[];
+    return _api.searchHubTmdb(profile, query);
+  }
+
+  Future<bool> getHubTmdbKeyConfigured() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return false;
+    return _api.getHubTmdbKeyConfigured(profile);
+  }
+
+  Future<bool> setHubTmdbKey(String? key) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return false;
+    return _api.setHubTmdbKey(profile, key);
+  }
+
+  Future<HubParticipantRecord?> updateHubUserParticipant(
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.updateHubUserParticipant(profile, itemId, patch);
+  }
+
+  Future<HubNoteView?> addHubNote(
+    String itemId, {
+    required String body,
+    String noteType = 'note',
+    String? quoteText,
+    int? season,
+    int? episode,
+    String? anchorLabel,
+    bool? spoilerGuard,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.addHubNote(
+      profile,
+      itemId,
+      body: body,
+      noteType: noteType,
+      quoteText: quoteText,
+      season: season,
+      episode: episode,
+      anchorLabel: anchorLabel,
+      spoilerGuard: spoilerGuard,
+    );
+  }
+
+  Future<HubNoteView?> updateHubNote(
+    String itemId,
+    String noteId,
+    Map<String, Object?> patch,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.updateHubNote(profile, itemId, noteId, patch);
+  }
+
+  Future<void> deleteHubNote(String itemId, String noteId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteHubNote(profile, itemId, noteId);
+  }
+
+  Future<HubNoteView?> openHubNote(String itemId, String noteId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.openHubNote(profile, itemId, noteId);
+  }
+
+  Future<HubPlotEntryView?> revealHubPlot(String itemId, String plotId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.revealHubPlot(profile, itemId, plotId);
+  }
+
   Future<UsageStatsSnapshot?> loadUsageStats({int? days}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -2136,6 +2287,9 @@ class AppController {
           );
         }
         return;
+      case 'hub.updated':
+        hubRevisionNotifier.value = hubRevisionNotifier.value + 1;
+        return;
       case 'sync.reset':
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
@@ -2371,6 +2525,7 @@ class AppController {
     cinemaBridgeNotifier.dispose();
     cinemaCharactersNotifier.dispose();
     cinemaProposalsNotifier.dispose();
+    hubRevisionNotifier.dispose();
     recallEvalModeNotifier.dispose();
     themeModeNotifier.dispose();
     lightPaletteNotifier.dispose();

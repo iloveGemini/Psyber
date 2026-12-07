@@ -56,10 +56,18 @@ import { syncStaticStickers } from "./expression/stickers.ts";
 import { registerBashTool } from "./extensions/bash.ts";
 import {
   CinemaActivityPlugin,
+  type ActivitySessionView,
+  type CinemaEndedSummary,
   type CinemaProcessSpawner,
   type CinemaRelayDigester,
   type CinemaRelayHarvestResult,
 } from "./extensions/cinema.ts";
+import {
+  createDigestPlotSynthesizer,
+  type HubPlotSynthesizerFn,
+} from "./extensions/hub/plot_synthesizer.ts";
+import { HubService } from "./extensions/hub/service.ts";
+import { registerHubTools } from "./extensions/hub/tools.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerCustomizeTool } from "./extensions/customize.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
@@ -212,6 +220,7 @@ export interface PsyberRuntime {
   mcp: McpManager;
   cinema: CinemaActivityPlugin;
   music: MusicService;
+  hub: HubService;
   perception: PerceptionHub;
   pairing: PairingManager;
   sse: SseHub;
@@ -393,6 +402,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const sse = new SseHub();
   let digestCinemaRelayHook: CinemaRelayDigester | undefined;
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
+  let onCinemaSessionHubSyncHook: (session: ActivitySessionView | null) => void = () => {};
+  let onCinemaEndedHubHook: (summary: CinemaEndedSummary) => void = () => {};
   const cinema = new CinemaActivityPlugin({
     db,
     events,
@@ -409,13 +420,39 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
     onSessionUpdated: (session) => {
       onCinemaSessionChangedHook(session);
+      onCinemaSessionHubSyncHook(session);
       sse.emit("activity.updated", { session });
+    },
+    onActivityEnded: (summary) => {
+      onCinemaEndedHubHook(summary);
     },
     onProposalsUpdated: (proposals) => {
       sse.emit("cinema.proposals.updated", { proposals });
     },
   });
   cinema.registerTools(registry);
+
+  let hubPlotSynthesizerHook: HubPlotSynthesizerFn | undefined;
+  const hub = new HubService({
+    db,
+    dataDir,
+    clock,
+    media,
+    getConfig: () => config,
+    fetchImpl: opts.fetchImpl,
+    synthesizePlot: (input) =>
+      hubPlotSynthesizerHook ? hubPlotSynthesizerHook(input) : Promise.resolve(null),
+    onUpdated: (itemId) => {
+      sse.emit("hub.updated", { itemId });
+    },
+  });
+  registerHubTools(registry, hub);
+  onCinemaSessionHubSyncHook = (session) => {
+    hub.syncCinemaSession(session);
+  };
+  onCinemaEndedHubHook = (summary) => {
+    hub.onCinemaSessionEnded(summary);
+  };
 
   let onMusicStateUpdatedHook: (
     state: ReturnType<MusicService["getState"]>,
@@ -537,6 +574,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         : {}),
       signal: o.signal,
     });
+  };
+  hubPlotSynthesizerHook = async (input) => {
+    const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
+    if (!digestModel || !hasExplicitDigest) return null;
+    return createDigestPlotSynthesizer(digestModel)(input);
   };
   const decisionClient: DecisionClient =
     opts.decisionClient ??
@@ -2188,6 +2230,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     mcp,
     cinema,
     music,
+    hub,
     perception,
     toolRegistry: registry,
     modelCatalog,
@@ -2253,6 +2296,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const stop = async (stopOpts?: { waitTimeoutMs?: number }): Promise<void> => {
     stopped = true;
     shutdownAc.abort();
+    hub.stop();
     perception.stop();
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
@@ -2307,6 +2351,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     mcp,
     cinema,
     music,
+    hub,
     perception,
     pairing,
     sse,
