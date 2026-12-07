@@ -138,12 +138,13 @@ Psyber/
 │   │   ├── expression/   # 具身表达渲染器（光温遮罩、触觉与微动效）
 │   │   ├── features/     # 配对页、创世引导页、活动卡、时间线与设置面板
 │   │   └── shared/       # 温暖柔和的主题系统与通用组件
+│   ├── scripts/          # iOS 免费个人签名无线自动续签与 launchd 定时脚本
 │   └── test/             # 离线 Widget 与状态单元测试
 ├── prompts/              # Psyber第一人称提示词原稿
 ├── stickers/             # 内置静态表情贴纸包（28 张 PNG + manifest.json）
 ├── memory_template/      # 新实例记忆模板（core/self.md、core/user.md）
 ├── docs/                 # 系统架构、能力总纲、记忆模型与执行契约
-│   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知）
+│   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知、iOS 自动续签）
 │   └── spec/             # 详细工程执行规程（Spec 01–06）
 └── STATE.md              # 进展追踪与开发交接
 ```
@@ -176,4 +177,5 @@ flutter test
 3. [`docs/API.md`](docs/API.md) — 面向 Flutter 的精简 REST + SSE 接口契约
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — 当前规划阶段（P0 → P1 执行规程）与后续 Ring 0/1/2 分期路线
 5. [`docs/howto/memory-migration.md`](docs/howto/memory-migration.md) — 面向用户的历史记忆搬家指南（`replay` 脚本与对外 MCP `memory_replay` 双方案）
-6. [`STATE.md`](STATE.md) — 当前进度与交接备忘
+6. [`docs/howto/ios-auto-resign.md`](docs/howto/ios-auto-resign.md) — iOS 免费个人签名 7 天无线自动续签与 `launchd` 定时配置指南
+7. [`STATE.md`](STATE.md) — 当前进度与交接备忘
