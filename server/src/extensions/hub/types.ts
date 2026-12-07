@@ -1,0 +1,382 @@
+export type HubItemKind = "screen"; // Phase 1a 只启用影视；后续 Phase 扩展 book | music | game
+export type HubActor = "user" | "resident";
+export type HubParticipantStatus = "want" | "doing" | "done" | "paused" | "dropped";
+export type HubParticipantMode = "solo" | "together";
+export type HubStance = "loved" | "liked" | "mixed" | "meh";
+export type HubNoteType = "excerpt" | "note";
+export type HubEnrichStatus = "none" | "pending" | "done" | "not_found" | "failed" | "no_key";
+export type HubPlotSource = "cinema_digest" | "cinema_concat";
+export type HubActivityPlotStatus = "none" | "scheduled" | "done" | "empty" | "failed";
+
+/** 客观字段名（User 手改后会进入 locked_fields_json，TMDB 补全永不覆盖） */
+export type HubEditableObjectiveField =
+  | "title"
+  | "subtitle"
+  | "creator"
+  | "year"
+  | "overview"
+  | "tags"
+  | "cover_media_hash"
+  | "external_ref";
+
+export const HUB_PARTICIPANT_STATUSES: readonly HubParticipantStatus[] = [
+  "want",
+  "doing",
+  "done",
+  "paused",
+  "dropped",
+] as const;
+
+export const HUB_STANCES: readonly HubStance[] = ["loved", "liked", "mixed", "meh"] as const;
+
+export const HUB_NOTE_TYPES: readonly HubNoteType[] = ["excerpt", "note"] as const;
+
+export interface HubScreenMeta {
+  mediaType?: "tv" | "movie";
+  tmdbId?: number;
+  cast?: string[];
+  seasons?: number;
+  episodes?: number;
+  runtimeMin?: number;
+  verifiedCharacters?: string[];
+  [key: string]: unknown;
+}
+
+export interface HubItemRecord {
+  id: string;
+  kind: HubItemKind;
+  title: string;
+  subtitle: string | null;
+  creator: string | null;
+  year: number | null;
+  overview: string | null;
+  coverMediaHash: string | null;
+  coverUrl: string | null;
+  tags: string[];
+  localPath: string | null;
+  externalRef: string | null;
+  memoryThreadPath: string | null;
+  meta: HubScreenMeta;
+  matchKey: string;
+  lockedFields: string[];
+  enrichStatus: HubEnrichStatus;
+  enrichedAt: number | null;
+  createdBy: HubActor;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HubParticipantRecord {
+  itemId: string;
+  actor: HubActor;
+  status: HubParticipantStatus;
+  mode: HubParticipantMode;
+  progressUnit: string | null;
+  progressValue: number;
+  progressMax: number | null;
+  progressLabel: string | null;
+  stance: HubStance | null;
+  impression: string | null;
+  recommendedBy: HubActor | null;
+  recommendationNote: string | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  updatedAt: number;
+}
+
+export interface HubNoteRecord {
+  id: string;
+  itemId: string;
+  actor: HubActor;
+  noteType: HubNoteType;
+  anchorOrder: number;
+  anchorLabel: string | null;
+  quoteText: string | null;
+  body: string;
+  spoilerGuard: boolean;
+  openedByOtherAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 经服务端按查看者视角过滤防剧透后的批注视图 */
+export interface HubNoteView {
+  id: string;
+  itemId: string;
+  actor: HubActor;
+  noteType: HubNoteType;
+  anchorOrder: number;
+  anchorLabel: string | null;
+  spoilerGuard: boolean;
+  locked: boolean;
+  quoteText: string | null;
+  body: string | null;
+  openedByOtherAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface HubPlotEntryRecord {
+  id: string;
+  itemId: string;
+  anchorOrder: number;
+  anchorLabel: string;
+  body: string;
+  source: HubPlotSource;
+  activitySessionId: string | null;
+  createdAt: number;
+}
+
+/** 经服务端按查看者视角过滤防剧透后的分集剧情视图 */
+export interface HubPlotEntryView {
+  id: string;
+  itemId: string;
+  anchorOrder: number;
+  anchorLabel: string;
+  source: HubPlotSource;
+  activitySessionId: string | null;
+  locked: boolean;
+  body: string | null;
+  createdAt: number;
+}
+
+export interface HubItemSummary {
+  item: HubItemRecord;
+  participants: {
+    user: HubParticipantRecord | null;
+    resident: HubParticipantRecord | null;
+  };
+  noteCount: number;
+  plotCount: number;
+}
+
+export interface HubItemDetail {
+  item: HubItemRecord;
+  participants: {
+    user: HubParticipantRecord | null;
+    resident: HubParticipantRecord | null;
+  };
+  notes: HubNoteView[];
+  plots: HubPlotEntryView[];
+}
+
+export interface TmdbSearchCandidate {
+  tmdbId: number;
+  mediaType: "tv" | "movie";
+  title: string;
+  originalTitle: string | null;
+  year: number | null;
+  overview: string | null;
+  posterUrl: string | null;
+}
+
+export class HubError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly status: 400 | 403 | 404 | 409 | 502 = 400,
+  ) {
+    super(message);
+    this.name = "HubError";
+  }
+}
+
+export function isValidParticipantStatus(v: unknown): v is HubParticipantStatus {
+  return typeof v === "string" && (HUB_PARTICIPANT_STATUSES as readonly string[]).includes(v);
+}
+
+export function isValidStance(v: unknown): v is HubStance {
+  return typeof v === "string" && (HUB_STANCES as readonly string[]).includes(v);
+}
+
+export function isValidNoteType(v: unknown): v is HubNoteType {
+  return typeof v === "string" && (HUB_NOTE_TYPES as readonly string[]).includes(v);
+}
+
+/** 占位伴看标题（未识别出具体剧名时绝不据此建档） */
+const PLACEHOLDER_TITLES = new Set(["一起看视频", "一起看", "视频", "未命名"]);
+
+export function isPlaceholderCinemaTitle(raw?: string | null): boolean {
+  const t = (raw ?? "").trim();
+  if (!t) return true;
+  return PLACEHOLDER_TITLES.has(t);
+}
+
+/**
+ * 归一化作品匹配键：去书名号/引号、转小写、剥除标点与空格，仅保留字母数字与 CJK。
+ * 保证《权力的游戏》与「权力的游戏」稳定命中同一作品。
+ */
+export function normalizeMatchKey(title: string): string {
+  return (title ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[《》「」『』【】[\]()（）"'`·•.,:;!?！？，。：；\-—_/\s]+/g, "")
+    .trim();
+}
+
+/**
+ * 影视单调进度坐标：
+ * progress_value = season * 1_000_000 + episode * 10_000 + clamp(sec, 0..9999)
+ * 电影 season=0, episode=0。
+ */
+export function encodeScreenProgress(season: number, episode: number, sec: number): number {
+  const s = Number.isFinite(season) ? Math.max(0, Math.floor(season)) : 0;
+  const e = Number.isFinite(episode) ? Math.max(0, Math.floor(episode)) : 0;
+  const t = Number.isFinite(sec) ? Math.max(0, Math.min(9999, Math.floor(sec))) : 0;
+  return s * 1_000_000 + e * 10_000 + t;
+}
+
+export function formatSecToClock(sec?: number | null): string {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return "";
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function parseClockToSec(raw?: string | null): number | undefined {
+  if (!raw) return undefined;
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return undefined;
+  if (m[3] !== undefined) {
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  }
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export interface ParsedScreenProgress {
+  season: number;
+  episode: number;
+  sec: number;
+  durationSec?: number;
+  progressValue: number;
+  progressLabel: string;
+  episodeGroupLabel: string;
+}
+
+/**
+ * 从 cinema 会话/快照的 season、episode、episodeTitle、progress（如 "23:40 / 45:00"）提取标准化影视进度。
+ */
+export function parseScreenProgress(input: {
+  title?: string;
+  season?: number;
+  episode?: number;
+  episodeTitle?: string;
+  progress?: string;
+  positionSec?: number;
+  durationSec?: number;
+}): ParsedScreenProgress {
+  const combinedHint = `${input.episodeTitle ?? ""} ${input.progress ?? ""}`.trim();
+  let season =
+    typeof input.season === "number" && Number.isFinite(input.season) && input.season >= 0
+      ? Math.floor(input.season)
+      : 0;
+  let episode =
+    typeof input.episode === "number" && Number.isFinite(input.episode) && input.episode >= 0
+      ? Math.floor(input.episode)
+      : 0;
+
+  const seMatch = combinedHint.match(/\bS(\d{1,2})\s*E(\d{1,4})\b/i);
+  if (seMatch) {
+    if (season === 0) season = Number(seMatch[1]);
+    if (episode === 0) episode = Number(seMatch[2]);
+  } else {
+    if (season === 0) {
+      const sCn = combinedHint.match(/第\s*(\d{1,2})\s*季/);
+      if (sCn) season = Number(sCn[1]);
+    }
+    if (episode === 0) {
+      const eCn = combinedHint.match(/第\s*(\d{1,4})\s*[集话期]/);
+      const eEn = combinedHint.match(/\b(?:EP?|Episode)\s*\.?\s*(\d{1,4})\b/i);
+      if (eCn) episode = Number(eCn[1]);
+      else if (eEn) episode = Number(eEn[1]);
+    }
+  }
+
+  let sec =
+    typeof input.positionSec === "number" && Number.isFinite(input.positionSec) && input.positionSec >= 0
+      ? Math.floor(input.positionSec)
+      : 0;
+  let durationSec =
+    typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
+      ? Math.floor(input.durationSec)
+      : undefined;
+
+  if (input.progress) {
+    const parts = input.progress.split("/").map((p) => p.trim());
+    const curMatch = parts[0]?.match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
+    if (curMatch && sec === 0) {
+      const parsed = parseClockToSec(curMatch[1]);
+      if (parsed !== undefined) sec = parsed;
+    }
+    if (parts[1] && durationSec === undefined) {
+      const durMatch = parts[1].match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
+      if (durMatch) {
+        const parsed = parseClockToSec(durMatch[1]);
+        if (parsed !== undefined && parsed > 0) durationSec = parsed;
+      }
+    }
+  }
+
+  const progressValue = encodeScreenProgress(season, episode, sec);
+  const timeStr = sec > 0 ? formatSecToClock(sec) : "";
+
+  let episodeGroupLabel = "正片";
+  if (season > 0 && episode > 0) {
+    episodeGroupLabel = `S${season}E${String(episode).padStart(2, "0")}`;
+  } else if (episode > 0) {
+    episodeGroupLabel = `第 ${episode} 集`;
+  } else if (
+    input.episodeTitle &&
+    input.episodeTitle.trim() &&
+    input.episodeTitle.trim() !== (input.title ?? "").trim()
+  ) {
+    episodeGroupLabel = input.episodeTitle.trim().slice(0, 40);
+  }
+
+  let progressLabel = "";
+  if (season > 0 && episode > 0) {
+    progressLabel = timeStr
+      ? `S${season}E${String(episode).padStart(2, "0")} ${timeStr}`
+      : `S${season}E${String(episode).padStart(2, "0")}`;
+  } else if (episode > 0) {
+    progressLabel = timeStr ? `第 ${episode} 集 ${timeStr}` : `第 ${episode} 集`;
+  } else if (timeStr) {
+    progressLabel = timeStr;
+  } else if (episodeGroupLabel !== "正片") {
+    progressLabel = episodeGroupLabel;
+  }
+
+  return {
+    season,
+    episode,
+    sec,
+    ...(durationSec !== undefined ? { durationSec } : {}),
+    progressValue,
+    progressLabel,
+    episodeGroupLabel,
+  };
+}
+
+/**
+ * 双向防剧透判定（User 与 Psyber 完全对称）：
+ * - 自己写的批注永不锁定；
+ * - 未开启 spoilerGuard 时不锁定；
+ * - 查看者已是 done 状态时不锁定；
+ * - 其余情况：当 anchorOrder > viewer.progressValue 时锁定。
+ */
+export function isSpoilerLocked(opts: {
+  viewer: Pick<HubParticipantRecord, "status" | "progressValue"> | null;
+  anchorOrder: number;
+  spoilerGuard: boolean;
+  isOwn: boolean;
+}): boolean {
+  if (opts.isOwn) return false;
+  if (!opts.spoilerGuard) return false;
+  if (opts.viewer?.status === "done") return false;
+  const viewerProgress = opts.viewer?.progressValue ?? 0;
+  return opts.anchorOrder > viewerProgress;
+}

@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-07（记忆系统三项升级 + 代码审查全项收口，后端 248/248 全绿）。
+> 最后更新：2026-12-07（「架子」Phase 1a 影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档全链路落地，后端 252/252、客户端 61/61 全绿）。
 
-## 1. 当前阶段：记忆系统 Schema 减负、冷热解耦、长卡分块检索与审查收口
+## 1. 当前阶段：「架子」Phase 1a（影视 + TMDB + `cinema` 归档）落地与记忆系统升级收口
 
 ### 已完成
+- **「架子」Phase 1a：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（`docs/` + `server/` + `app/`，2026-12-07）**：
+  - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.2 §7.1）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v10 建表 `hub_items` / `hub_participants` / `hub_notes` / `hub_plot_entries` / `hub_activity_links`；`core/config.ts` 新增 `hub` 节点（`enabled`/`tmdb`/`plotDelaySec`）；`core/credentials.ts` 新增 `tmdbApiKey`（`0600 credentials.json`，绝不进 `config.json`）；`core/media.ts` 扩展 `hub_cover`；`engine/sse.ts` 新增 `hub.updated`。
+  - **客观建档与 `cinema` 归档**：新增 `server/src/extensions/hub/`（`types.ts`/`tmdb.ts`/`plot_synthesizer.ts`/`service.ts`/`tools.ts`）与 `server/src/api/hub_routes.ts`；支持 TMDB v3/v4 自动建档与海报落盘 `media/`、User 手改字段进 `locked_fields` 永不覆盖、对称双向进度防剧透（批注留拆阅回执，分集剧情单次提前展开）；接入 `CinemaActivityPlugin` 的 `onSessionUpdated` / `onActivityEnded`，自动按片名建档、单调推进双方进度，伴看结束后由无记忆 `digest` 槽位仅按实录合成分集剧情（幂等，无槽位降级拼接）；注册 5 个 Tier 3 `hub.*` 工具（零侵入 Tier 1 Static Prefix）；新增 `server/tests/hub_shelf.test.ts`（4 组 83 断言）。
+  - **Flutter「架子」页面**：左侧边栏新增「架子」入口，落地 `app/lib/features/hub/`（`hub_models.dart`/`shelf_page.dart`/`shelf_detail_page.dart`），支持影视列表筛选/搜索、TMDB Key 配置、手动新建与 TMDB 候选挑选、手改客观资料、双人状态卡、防剧透折叠分集剧情与双人批注拆阅，并实时响应 `hub.updated` SSE；补齐 `app/test/psyber_app_test.dart` 回归用例。
 - **记忆系统三项升级与审查全项修复（`prompts/` + `docs/` + `server/`，2026-12-07）**：
   - **契约与提示词同步**：升级 [`prompts/_memory-schema.md`](prompts/_memory-schema.md)（v6）、[`prompts/tidy.md`](prompts/tidy.md)（v20）、[`prompts/reflect.md`](prompts/reflect.md)（v10）、[`prompts/gist.md`](prompts/gist.md)（v4）、[`prompts/recall-gate.md`](prompts/recall-gate.md)（v4），对齐 [`prompts/README.md`](prompts/README.md)、[`docs/MEMORY.md`](docs/MEMORY.md)（v1.1）与 Spec 01/02。
   - **`kind` 精简与 `threads/` 放开**：`memory/frontmatter.ts` 改为由固定目录推导 `kind`（`threads/` 省略默认 `note`、填写放开自由分类词）；`memory/tools.ts` 移除缺 `kind` 提醒并放宽 `threads/<space>/[<子目录>/]<topic>.md` 最多 2 层；`memory/radar.ts` 移除 `kind === "work"` 硬豁免改由 `decay: none` 与冷热控制。
@@ -23,9 +27,9 @@
 - **伴看演员表导入（下一轮讨论）**：讨论如何轻巧筛选主演并批量导入角色初始头像（避免整张演职员长图把配角全部塞进参考栏）。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
 - **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 完成剩余 **Slice 4**（客户端本地脱敏日程忙闲 `EventKit`）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
-- **双人活动中心规划（待审阅拍板）**：已起草 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.1），确认 4 项待定项后启动 Phase 1。
+- **「架子」后续分期**：按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 实测 Phase 1a（影视 + TMDB + `cinema` 归档）顺手后，再逐步扩展书（EPUB/TXT 书房）、本地影音与轻游戏。
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **248/248 pass**（48 个文件，**4,022** 断言全绿）。
-- **`app/`（2026-12-07）**：`flutter analyze` 零问题；全量 `flutter test` **60/60 pass**（覆盖伴看 `hasWindow` 提示、回看胶囊/灯箱及无图回退）。
+- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **252/252 pass**（49 个文件，**4,105** 断言全绿，含 `hub_shelf.test.ts` 83 断言）。
+- **`app/`（2026-12-07）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **61/61 pass**（含「架子」列表/详情/防剧透剧情与批注拆阅回归用例）。

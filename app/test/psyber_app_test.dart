@@ -17,6 +17,8 @@ import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
 import 'package:psyber_app/features/activities/activity_banner_slot.dart';
+import 'package:psyber_app/features/hub/hub_models.dart';
+import 'package:psyber_app/features/hub/shelf_page.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
@@ -1523,6 +1525,215 @@ class FakePsyberApiClient implements PsyberApiClient {
       localTrackCount: musicOverview.localTrackCount,
     );
     return auth;
+  }
+
+  // ── 架子（Activity Hub Phase 1a）桩实现 ──
+  bool hubTmdbKeyConfigured = false;
+  List<HubItemSummary> hubItems = <HubItemSummary>[];
+  Map<String, HubItemDetail> hubDetails = <String, HubItemDetail>{};
+  int hubOpenNoteCalls = 0;
+  int hubRevealPlotCalls = 0;
+
+  @override
+  Future<List<HubItemSummary>> listHubItems(
+    ConnectionProfile profile, {
+    String? status,
+    String? actor,
+    String? query,
+  }) async {
+    return List<HubItemSummary>.from(hubItems);
+  }
+
+  @override
+  Future<HubItemSummary> createHubItem(
+    ConnectionProfile profile, {
+    required String title,
+    String? status,
+    int? tmdbId,
+    String? mediaType,
+    bool autoEnrich = true,
+  }) async {
+    final id = 'hub_${hubItems.length + 1}';
+    final summary = HubItemSummary(
+      item: HubItemRecord(id: id, kind: 'screen', title: title),
+      userParticipant: status != null
+          ? HubParticipantRecord(itemId: id, actor: 'user', status: status)
+          : null,
+    );
+    hubItems.insert(0, summary);
+    hubDetails[id] = HubItemDetail(
+      item: summary.item,
+      userParticipant: summary.userParticipant,
+    );
+    return summary;
+  }
+
+  @override
+  Future<HubItemDetail> getHubItemDetail(ConnectionProfile profile, String itemId) async {
+    return hubDetails[itemId] ??
+        HubItemDetail(item: HubItemRecord(id: itemId, kind: 'screen', title: '测试剧'));
+  }
+
+  @override
+  Future<HubItemRecord> patchHubItem(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    final existing = hubDetails[itemId]?.item ??
+        HubItemRecord(id: itemId, kind: 'screen', title: '测试剧');
+    return existing;
+  }
+
+  @override
+  Future<void> deleteHubItem(ConnectionProfile profile, String itemId) async {
+    hubItems.removeWhere((e) => e.item.id == itemId);
+    hubDetails.remove(itemId);
+  }
+
+  @override
+  Future<HubItemRecord?> enrichHubItem(
+    ConnectionProfile profile,
+    String itemId, {
+    int? tmdbId,
+    String? mediaType,
+  }) async {
+    return hubDetails[itemId]?.item;
+  }
+
+  @override
+  Future<List<TmdbSearchCandidate>> searchHubTmdb(
+    ConnectionProfile profile,
+    String query,
+  ) async {
+    return const <TmdbSearchCandidate>[];
+  }
+
+  @override
+  Future<bool> getHubTmdbKeyConfigured(ConnectionProfile profile) async {
+    return hubTmdbKeyConfigured;
+  }
+
+  @override
+  Future<bool> setHubTmdbKey(ConnectionProfile profile, String? key) async {
+    hubTmdbKeyConfigured = key != null && key.trim().isNotEmpty;
+    return hubTmdbKeyConfigured;
+  }
+
+  @override
+  Future<HubParticipantRecord> updateHubUserParticipant(
+    ConnectionProfile profile,
+    String itemId,
+    Map<String, Object?> patch,
+  ) async {
+    return HubParticipantRecord(
+      itemId: itemId,
+      actor: 'user',
+      status: (patch['status'] ?? 'doing').toString(),
+      progressLabel: patch['progressLabel'] as String?,
+      stance: patch['stance'] as String?,
+      impression: patch['impression'] as String?,
+    );
+  }
+
+  @override
+  Future<HubNoteView> addHubNote(
+    ConnectionProfile profile,
+    String itemId, {
+    required String body,
+    String noteType = 'note',
+    String? quoteText,
+    int? season,
+    int? episode,
+    String? anchorLabel,
+    bool? spoilerGuard,
+  }) async {
+    return HubNoteView(
+      id: 'note_new',
+      itemId: itemId,
+      actor: 'user',
+      noteType: noteType,
+      body: body,
+      quoteText: quoteText,
+      anchorLabel: anchorLabel,
+      spoilerGuard: spoilerGuard ?? true,
+    );
+  }
+
+  @override
+  Future<HubNoteView> updateHubNote(
+    ConnectionProfile profile,
+    String itemId,
+    String noteId,
+    Map<String, Object?> patch,
+  ) async {
+    return HubNoteView(
+      id: noteId,
+      itemId: itemId,
+      actor: 'user',
+      noteType: 'note',
+      body: (patch['body'] ?? '').toString(),
+    );
+  }
+
+  @override
+  Future<void> deleteHubNote(ConnectionProfile profile, String itemId, String noteId) async {}
+
+  @override
+  Future<HubNoteView> openHubNote(ConnectionProfile profile, String itemId, String noteId) async {
+    hubOpenNoteCalls += 1;
+    final detail = hubDetails[itemId];
+    if (detail != null) {
+      final updatedNotes = detail.notes.map((n) {
+        if (n.id != noteId) return n;
+        return HubNoteView(
+          id: n.id,
+          itemId: n.itemId,
+          actor: n.actor,
+          noteType: n.noteType,
+          anchorOrder: n.anchorOrder,
+          anchorLabel: n.anchorLabel,
+          spoilerGuard: n.spoilerGuard,
+          locked: false,
+          body: '拆阅后的剧透批注正文',
+          openedByOtherAt: 1796000000000,
+        );
+      }).toList(growable: false);
+      hubDetails[itemId] = HubItemDetail(
+        item: detail.item,
+        userParticipant: detail.userParticipant,
+        residentParticipant: detail.residentParticipant,
+        notes: updatedNotes,
+        plots: detail.plots,
+      );
+      return updatedNotes.firstWhere((n) => n.id == noteId);
+    }
+    return HubNoteView(
+      id: noteId,
+      itemId: itemId,
+      actor: 'resident',
+      noteType: 'note',
+      locked: false,
+      body: '拆阅后的剧透批注正文',
+    );
+  }
+
+  @override
+  Future<HubPlotEntryView> revealHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    hubRevealPlotCalls += 1;
+    return HubPlotEntryView(
+      id: plotId,
+      itemId: itemId,
+      anchorOrder: 1030000,
+      anchorLabel: 'S1E03',
+      source: 'cinema_digest',
+      locked: false,
+      body: '提前展开的 S1E03 客观剧情梗概。',
+    );
   }
 
   @override
@@ -6970,6 +7181,120 @@ void main() {
     await tester.tap(find.byKey(const Key('cinema_snapshot_window_lost_ev_win_lost')));
     await tester.pumpAndSettle();
     expect(find.text('伴看采集暂未检测到视频窗口，本轮画面与台词未更新。'), findsOneWidget);
+  });
+
+  testWidgets('架子页展示影视列表、进入详情并拆阅防剧透分集剧情与对方批注', (tester) async {
+    final api = FakePsyberApiClient();
+    const item = HubItemRecord(
+      id: 'item_1',
+      kind: 'screen',
+      title: '白夜追凶',
+      year: 2017,
+      creator: '王伟',
+      tags: <String>['悬疑', '犯罪'],
+      overview: '一场灭门惨案牵出双胞胎兄弟日夜交替查案的故事。',
+      enrichStatus: 'done',
+    );
+    const userPart = HubParticipantRecord(
+      itemId: 'item_1',
+      actor: 'user',
+      status: 'doing',
+      progressValue: 1020000,
+      progressLabel: 'S1E02',
+    );
+    const residentPart = HubParticipantRecord(
+      itemId: 'item_1',
+      actor: 'resident',
+      status: 'doing',
+      progressValue: 1031500,
+      progressLabel: 'S1E03 25:00',
+      stance: 'loved',
+      impression: '节奏太紧凑了',
+    );
+    api.hubItems = <HubItemSummary>[
+      const HubItemSummary(
+        item: item,
+        userParticipant: userPart,
+        residentParticipant: residentPart,
+        noteCount: 1,
+        plotCount: 1,
+      ),
+    ];
+    api.hubDetails['item_1'] = const HubItemDetail(
+      item: item,
+      userParticipant: userPart,
+      residentParticipant: residentPart,
+      plots: <HubPlotEntryView>[
+        HubPlotEntryView(
+          id: 'plot_1',
+          itemId: 'item_1',
+          anchorOrder: 1031500,
+          anchorLabel: 'S1E03',
+          source: 'cinema_digest',
+          locked: true,
+        ),
+      ],
+      notes: <HubNoteView>[
+        HubNoteView(
+          id: 'note_1',
+          itemId: 'item_1',
+          actor: 'resident',
+          noteType: 'note',
+          anchorOrder: 1031500,
+          anchorLabel: 'S1E03',
+          spoilerGuard: true,
+          locked: true,
+        ),
+      ],
+    );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok',
+        instanceId: 'inst_hub',
+        deviceId: 'dev_hub',
+        deviceName: 'Test Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    await controller.initialize();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: ShelfPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('架子'), findsOneWidget);
+    expect(find.text('白夜追凶'), findsOneWidget);
+    expect(find.text('剧情 1'), findsOneWidget);
+    expect(find.text('批注 1'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('hub_item_card_item_1')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('超出你当前进度，已自动防剧透折叠'), findsOneWidget);
+    expect(find.text('提前展开的 S1E03 客观剧情梗概。'), findsNothing);
+    expect(find.text('拆阅后的剧透批注正文'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('reveal_plot_plot_1')));
+    await tester.pumpAndSettle();
+    expect(api.hubRevealPlotCalls, 1);
+    expect(find.text('提前展开的 S1E03 客观剧情梗概。'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('open_note_note_1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('open_note_note_1')));
+    await tester.pumpAndSettle();
+    expect(api.hubOpenNoteCalls, 1);
+    expect(find.text('拆阅后的剧透批注正文'), findsOneWidget);
   });
 }
 

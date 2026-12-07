@@ -9,6 +9,7 @@ import {
   NETEASE_AUDIO_QUALITIES,
   mergeCinemaConfig,
   mergeCircadianConfig,
+  mergeHubConfig,
   mergeMemoryMcpConfig,
   mergeMusicConfig,
   mergePerceptionConfig,
@@ -19,6 +20,7 @@ import {
   type BashToolConfig,
   type CinemaConfig,
   type CircadianConfig,
+  type HubConfig,
   type LlmConfig,
   type McpServerConfig,
   type MemoryMcpAccessMode,
@@ -220,6 +222,7 @@ function sanitizeSettings(
     cinema: mergeCinemaConfig(cfg.cinema),
     perception: mergePerceptionConfig(cfg.perception),
     music: mergeMusicConfig(cfg.music),
+    hub: mergeHubConfig(cfg.hub),
     tools: deps.toolRegistry?.listAllTools() ?? [],
     disabledTools: cfg.disabledTools ?? [],
     system: {
@@ -1119,6 +1122,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       cinema?: Partial<CinemaConfig>;
       perception?: Partial<PerceptionConfig>;
       music?: Partial<MusicConfig>;
+      hub?: Partial<HubConfig>;
       mcpServers?: McpServerConfig[];
       mcpSecrets?: Record<string, string>;
       memoryMcp?: Partial<MemoryMcpConfig>;
@@ -1669,6 +1673,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.music && typeof body.music === "object" && !Array.isArray(body.music)) {
       cfg.music = mergeMusicConfig(cfg.music, body.music);
+    }
+    if (body.hub && typeof body.hub === "object" && !Array.isArray(body.hub)) {
+      cfg.hub = mergeHubConfig(cfg.hub, body.hub);
     }
     if (Array.isArray(body.disabledTools)) {
       const sanitizedDisabled = body.disabledTools

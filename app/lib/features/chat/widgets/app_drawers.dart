@@ -10,6 +10,7 @@ import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../shared/theme.dart';
 import '../../activities/cinema_character_proposals.dart';
+import '../../hub/shelf_page.dart';
 import '../../music/music_drawer_sheet.dart';
 import '../../settings/drawer_modal.dart';
 import '../../settings/settings_panel.dart';
@@ -80,6 +81,35 @@ class LeftArchivePanelContent extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.symmetric(vertical: 8),
             children: [
+              ListTile(
+                key: const Key('open_shelf_entry'),
+                leading: Icon(
+                  PhosphorIconsLight.filmSlate,
+                  size: 18,
+                  color: colors.accent,
+                ),
+                title: const Text(
+                  '架子',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+                subtitle: Text(
+                  '影视档案、双人进度与防剧透批注',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+                onTap: () {
+                  final navigator = Navigator.of(context);
+                  if (!isSidebar) {
+                    navigator.pop();
+                  }
+                  unawaited(
+                    navigator.push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ShelfPage(controller: controller),
+                      ),
+                    ),
+                  );
+                },
+              ),
               ValueListenableBuilder<IdentityInfo>(
                 valueListenable: controller.identityNotifier,
                 builder: (context, identity, _) => ListTile(
