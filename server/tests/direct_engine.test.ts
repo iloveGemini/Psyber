@@ -290,8 +290,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
   test("多模态图片附件透传、用户贴纸渲染、<stickers> 预算注入与动态 circadian 联动", async () => {
     ctx = await createTestContext();
-    // 预置 35 张贴纸以验证 <= 30 条 / <= 500 字符上限
-    for (let i = 0; i < 35; i++) {
+    // 预置 38 张贴纸以验证 <= 32 条 / <= 560 字符上限
+    for (let i = 0; i < 38; i++) {
       ctx.db
         .query(
           "INSERT INTO stickers (id, label, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -334,7 +334,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       body: JSON.stringify({
         clientMessageId: "cmsg-mm-1",
         content: "你看这张照片",
-        stickerId: "stk-34",
+        stickerId: "stk-37",
         attachments: [saved.hash],
       }),
     });
@@ -345,12 +345,12 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     // <stickers> 移至 Static Prefix（整段缓存稳定，严禁每轮重复塞入 Dynamic Tail）
     const stickersMatch = /<stickers>\n[\s\S]*?\n<\/stickers>/.exec(req1.systemPrompt);
     expect(stickersMatch).not.toBeNull();
-    expect(stickersMatch![0].length).toBeLessThanOrEqual(500);
-    expect(stickersMatch![0]).toContain("stk-34");
+    expect(stickersMatch![0].length).toBeLessThanOrEqual(560);
+    expect(stickersMatch![0]).toContain("stk-37");
     const stickerLines = stickersMatch![0]
       .split("\n")
       .filter((l) => l.startsWith("- "));
-    expect(stickerLines.length).toBeLessThanOrEqual(30);
+    expect(stickerLines.length).toBeLessThanOrEqual(32);
     // 块内按 pack ASC, id ASC 稳定排序（本测同 pack 应严格升序）
     const sortedLines = [...stickerLines].sort((a, b) => a.localeCompare(b));
     expect(stickerLines).toEqual(sortedLines);
@@ -363,7 +363,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       const imgPart = u1.content[1];
       expect(textPart.type).toBe("text");
       if (textPart.type === "text") {
-        expect(textPart.text).toContain("[sticker:stk-34]");
+        expect(textPart.text).toContain("[sticker:stk-37]");
         expect(textPart.text).toContain("你看这张照片");
         expect(textPart.text).toContain('circadian="临近睡前"');
         expect(textPart.text).not.toContain("<stickers>");
@@ -385,14 +385,14 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       body: JSON.stringify({
         clientMessageId: "cmsg-mm-1",
         content: "你看这张照片",
-        stickerId: "stk-34",
+        stickerId: "stk-37",
         attachments: [saved.hash],
       }),
     });
     expect(dupRes.status).toBe(202);
 
     // 用户发送贴纸后递增 userUseCount/userLastUsedAt，而 Psyber 侧计数不污染 userUseCount
-    const usedByUser = ctx.events.getSticker("stk-34");
+    const usedByUser = ctx.events.getSticker("stk-37");
     expect(usedByUser?.userUseCount).toBe(1);
     expect(usedByUser?.userLastUsedAt).not.toBeNull();
     ctx.events.incrementStickerUsage("stk-00", "resident");
@@ -409,8 +409,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       items: Array<{ id: string; userUseCount: number; userLastUsedAt: number | null }>;
     };
     expect(listBody.items[0]?.id).toBe("stk-00");
-    expect(listBody.items[34]?.id).toBe("stk-34");
-    expect(listBody.items[34]?.userUseCount).toBe(1);
+    expect(listBody.items[37]?.id).toBe("stk-37");
+    expect(listBody.items[37]?.userUseCount).toBe(1);
     expect(listBody.items[0]?.userUseCount).toBe(0);
 
     // 23:45 -> 夜间静默窗；第二轮 Static Prefix 字节级不变命中缓存，且发一张未进入 <stickers> 快照的贴纸 stk-01 时应旁注中文语义
@@ -421,8 +421,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const req2 = mockChat.requests[1];
     expect(req2.systemPrompt).toBe(req1.systemPrompt);
     const prevUser = req2.messages.find((m) => m.role === "user");
-    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain("[sticker:stk-34]");
-    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).not.toContain("（贴纸：贴纸表情名字很长编号34）");
+    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain("[sticker:stk-37]");
+    expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).not.toContain("（贴纸：贴纸表情名字很长编号37）");
     expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain(`[图片 media:${saved.hash}]`);
     const curUser = req2.messages[req2.messages.length - 1];
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain(
