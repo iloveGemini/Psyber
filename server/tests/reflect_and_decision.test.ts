@@ -1338,4 +1338,139 @@ describe("GeminiDecisionClient, DynamicDecisionClient & router decision slot", (
     expect(seenMaxTokens).toBeGreaterThanOrEqual(1500);
     expect(decRes.answers.c59?.noul).toBeCloseTo(0.91, 2);
   });
+
+  test("DynamicDecisionClient falls back to digest on runtime failure/timeout, respects caller abort, and never falls back to chat", async () => {
+    const dataDir = await makeTempDir("psyber-decision-fallback-");
+    await initDataDir(dataDir);
+    const config = await loadOrCreateConfig(dataDir, Date.now());
+    config.llm = {
+      providers: {
+        google: { kind: "google", authMode: "api_key" },
+        proxy: { kind: "google", authMode: "api_key", baseUrl: "http://127.0.0.1:7860/v1beta" },
+      },
+      slots: {
+        chat: { provider: "proxy", model: "gemini-chat" },
+        decision: { provider: "google", model: "gemini-decision-1" },
+        digest: { provider: "proxy", model: "gemini-flash-lite" },
+      },
+      thinking: { enabled: false },
+    };
+    await saveConfig(dataDir, config);
+    await saveCredentials(dataDir, {
+      apiKeys: { google: "g-key", proxy: "p-key" },
+      channelTokens: {},
+    });
+
+    // 1. Primary gemini-decision-1 fails (network error / internal timeout) -> automatically falls back to digest
+    const fallbackCalls: string[] = [];
+    const failingFetch = (async () => {
+      throw new Error("network unreachable");
+    }) as unknown as typeof fetch;
+
+    const dynamic = new DynamicDecisionClient({
+      dataDir,
+      getConfig: () => config,
+      fetchImpl: failingFetch,
+      chatClientFactory: (slot) => {
+        fallbackCalls.push(`${slot.providerId}/${slot.modelId}`);
+        return new ScriptedChatModel(() => [
+          { type: "text_delta", delta: '{"answers": {"has_pattern": {"noul": 0.82}}}' },
+        ]);
+      },
+    });
+
+    const res = await dynamic.decide({
+      input: "weekly changes",
+      questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+    });
+    expect(res.backend).toBe("digest-fallback:proxy/gemini-flash-lite");
+    expect(res.answers.has_pattern?.noul).toBeCloseTo(0.82, 4);
+    expect(fallbackCalls).toEqual(["proxy/gemini-flash-lite"]);
+
+    // 2. Internal timeout on primary (caller signal NOT aborted) -> falls back to digest
+    fallbackCalls.length = 0;
+    const hangingFetch = ((_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal?.reason ?? new Error("aborted"));
+        });
+      })) as unknown as typeof fetch;
+    const dynamicTimeout = new DynamicDecisionClient({
+      dataDir,
+      getConfig: () => config,
+      fetchImpl: hangingFetch,
+      timeoutMs: 40,
+      chatClientFactory: (slot) => {
+        fallbackCalls.push(`${slot.providerId}/${slot.modelId}`);
+        return new ScriptedChatModel(() => [
+          { type: "text_delta", delta: '{"answers": {"has_pattern": {"noul": 0.77}}}' },
+        ]);
+      },
+    });
+    const timeoutRes = await dynamicTimeout.decide({
+      input: "weekly changes",
+      questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+    });
+    expect(timeoutRes.backend).toBe("digest-fallback:proxy/gemini-flash-lite");
+    expect(timeoutRes.answers.has_pattern?.noul).toBeCloseTo(0.77, 4);
+    expect(fallbackCalls).toEqual(["proxy/gemini-flash-lite"]);
+
+    // 3. Caller's own AbortSignal aborts -> immediately rethrows without invoking digest
+    fallbackCalls.length = 0;
+    const callerController = new AbortController();
+    const slowDynamic = new DynamicDecisionClient({
+      dataDir,
+      getConfig: () => config,
+      fetchImpl: hangingFetch,
+      timeoutMs: 5_000,
+      chatClientFactory: (slot) => {
+        fallbackCalls.push(`${slot.providerId}/${slot.modelId}`);
+        return new ScriptedChatModel(() => [
+          { type: "text_delta", delta: '{"answers": {"has_pattern": {"noul": 0.5}}}' },
+        ]);
+      },
+    });
+    setTimeout(() => callerController.abort(new Error("caller timeout")), 25);
+    await expect(
+      slowDynamic.decide({
+        input: "recall",
+        questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+        signal: callerController.signal,
+      }),
+    ).rejects.toThrow("caller timeout");
+    expect(fallbackCalls).toEqual([]);
+
+    // 4. When digest is unset, runtime failure of decision does NOT fall back to expensive chat
+    delete config.llm.slots.digest;
+    fallbackCalls.length = 0;
+    await expect(
+      dynamic.decide({
+        input: "weekly changes",
+        questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+      }),
+    ).rejects.toThrow("network unreachable");
+    expect(fallbackCalls).toEqual([]);
+
+    // 5. When decision and digest point to the exact same provider/model, do not retry identical slot
+    config.llm.slots.decision = { provider: "proxy", model: "gemini-flash-lite" };
+    config.llm.slots.digest = { provider: "proxy", model: "gemini-flash-lite" };
+    let sameSlotAttempts = 0;
+    const sameSlotDynamic = new DynamicDecisionClient({
+      dataDir,
+      getConfig: () => config,
+      chatClientFactory: () => {
+        sameSlotAttempts++;
+        return new ScriptedChatModel(() => [
+          { type: "error", code: "PROVIDER_ERROR", message: "down", retryable: false },
+        ]);
+      },
+    });
+    await expect(
+      sameSlotDynamic.decide({
+        input: "weekly changes",
+        questions: { has_pattern: { type: "noul", instructions: "pattern?" } },
+      }),
+    ).rejects.toThrow("down");
+    expect(sameSlotAttempts).toBe(1);
+  });
 });
