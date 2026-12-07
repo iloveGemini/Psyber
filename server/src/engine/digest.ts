@@ -216,6 +216,19 @@ export interface GenerateCinemaDigestOptions {
   signal?: AbortSignal;
 }
 
+/** 判断 weavedTimeline 中是否包含真实剧情/台词/动作事件行（排除 cowatch 固定附带的「📍 画面 #N」锚点标题） */
+export function hasSubstantiveCinemaTimeline(weavedTimeline?: string[]): boolean {
+  if (!Array.isArray(weavedTimeline) || weavedTimeline.length === 0) return false;
+  return weavedTimeline.some((raw) => {
+    if (typeof raw !== "string") return false;
+    const line = raw.trim();
+    if (!line) return false;
+    if (line.startsWith("📍")) return false;
+    if (line === "[更早台词]") return false;
+    return true;
+  });
+}
+
 /** 判断某轮观影快照是否包含值得生成当轮剧情摘要的新画面/新台词内容 */
 export function shouldDigestCinemaSnapshot(snapshot: CinemaDigestSnapshotInput): boolean {
   const subs = typeof snapshot.subtitlesCount === "number" ? snapshot.subtitlesCount : 0;
@@ -223,7 +236,7 @@ export function shouldDigestCinemaSnapshot(snapshot: CinemaDigestSnapshotInput):
   const hasTimeline =
     subs > 0 ||
     scenes > 0 ||
-    (Array.isArray(snapshot.weavedTimeline) && snapshot.weavedTimeline.length > 0);
+    hasSubstantiveCinemaTimeline(snapshot.weavedTimeline);
   const hasFreshGrid = Boolean(snapshot.gridMediaHash && !snapshot.reusedGrid);
   if (snapshot.reusedGrid && !hasTimeline) return false;
   if (!hasFreshGrid && !hasTimeline) return false;

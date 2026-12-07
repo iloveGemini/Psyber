@@ -820,6 +820,14 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           bridgeError,
                           style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
                         ),
+                      ] else if (isActive &&
+                          bridgeReachable &&
+                          activity.metadata['hasWindow'] == false) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '暂未检测到视频窗口，画面与台词暂停更新（可点「选窗口」重新指定）',
+                          style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
+                        ),
                       ],
                       const SizedBox(height: 8),
                       Row(

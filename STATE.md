@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-07（iOS 免费个人签名无线自动续签脚本与 `launchd` 定时配置）。
+> 最后更新：2026-12-07（伴看跨桌面丢窗防误杀、`hasWindow` 状态透传与纯锚点无图摘要修复）。
 
-## 1. 当前阶段：iOS 无线自动续签脚本落地
+## 1. 当前阶段：伴看丢窗自保、摘要与状态透传修复
 
 ### 已完成
+- **伴看跨桌面丢窗修复、`hasWindow` 透传与纯锚点无图摘要修复（`screen-share` + `docs/` + `server/` + `app/`，2026-12-07）**：
+  - **采集端（`~/workspace/screen-share`）**：`youku_helper.swift` 移除提前拦截跨桌面/全屏可见视频窗口的 `axAvailable` 一刀切过滤（保留 `alpha > 0.01 && layer == 0` 豁免），重编 `youku_helper`；`windows.py` 为 `AutoWindowTracker` 增加 2 次连续漏报防抖与 `note_capture_alive` 抓屏保活；`engine.py` 在 `/health`、`/api/state` 与 `/pull` 透出 `has_window`（`15/15` 全过）。
+  - **Psyber 后端与契约**：`engine/digest.ts` 新增 `hasSubstantiveCinemaTimeline` 过滤 `cowatch` 固定自带的 `📍 画面 #N` 锚点行，修复 `reusedGrid=true` 时白跑无图摘要与误亮 `✓`；`extensions/cinema.ts` 同步校准 `reusedGrid` 判定（保留真实纯画面/切镜事件）并在 `/health` 巡检与 `/pull` 同步 `hasWindow` 与丢窗提示 `bridgeNote`；更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)（`bun run typecheck` 0 错，`bun test` **243/243** / 3,935 断言全过）。
+  - **Flutter 客户端**：`models.dart`、`cinema_snapshot_card.dart`、`activity_banner_slot.dart` 与 `app_drawers.dart` 接入 `hasWindow == false` 醒目琥珀色提示（「暂未检测到视频窗口」/「未检测到视频窗口 · <进度>」），不再默默折叠为「沿用老画面」（`flutter analyze` 0 问题，`flutter test` **60/60** 全过）。
 - **iOS 免费个人签名无线自动续签与 `launchd` 定时任务（`app/` + `docs/`，2026-12-07）**：
   - 新增 [`app/scripts/ios_resign.sh`](app/scripts/ios_resign.sh)、[`app/scripts/ios_resign_schedule.sh`](app/scripts/ios_resign_schedule.sh) 与匿名配置模板 [`app/scripts/ios_resign.env.example`](app/scripts/ios_resign.env.example)（`.gitignore` 忽略本地 `app/scripts/ios_resign.env`）：支持 `devicectl` 自动选设备与在线探测（离线保留待续签状态不空耗编译）、`flutter build ios --config-only` + `xcodebuild -allowProvisioningUpdates` 增量续签编译、`embedded.mobileprovision` 到期解析、无线覆盖安装、并发锁、macOS 系统通知与 `launchd`（每 4 小时巡检、满 5 天触发）一键启停；新增用户指南 [`docs/howto/ios-auto-resign.md`](docs/howto/ios-auto-resign.md) 并同步 [`README.md`](README.md)。
   - **验证**：`bash -n` 语法检查、`ios_resign_schedule.sh install --dry-run` 生成 plist 经 `plutil -lint` 通过，离线 mock `xcrun`/`flutter`/`xcodebuild` 端到端验证（`--list-devices`、离线跳过、在线续签落盘、5 天防重跳过、`--force`、`-status`）全过。

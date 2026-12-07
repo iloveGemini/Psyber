@@ -34,6 +34,7 @@ export interface CinemaTurnSnapshot {
   episodeTitle?: string;
   progress?: string;
   isPaused?: boolean;
+  hasWindow?: boolean;
   contentMode?: string;
   bridgeConnected: boolean;
   bridgeNote?: string;
@@ -125,6 +126,7 @@ export interface CinemaBridgeHealth {
   adapter?: string;
   cowatch?: boolean;
   is_paused?: boolean;
+  has_window?: boolean;
   active_drama?: string;
   episode_title?: string;
   progress?: string;
@@ -205,6 +207,7 @@ interface CinemaPullPack {
   episode_title?: string;
   latest_playback_progress?: string;
   is_paused?: boolean;
+  has_window?: boolean;
   grid_image_path?: string;
   characters?: unknown[];
   subtitles_timeline?: unknown[];
@@ -1264,6 +1267,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       episodeTitle: string;
       progress: string;
       isPaused?: boolean;
+      hasWindow?: boolean;
       contentMode?: string;
       contentModeOverride?: string;
       onlyUpdateIfChanged: boolean;
@@ -1289,6 +1293,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         fields.episodeTitle !== String(latest.metadata.episodeTitle ?? "")) ||
       (fields.progress.length > 0 && fields.progress !== String(latest.metadata.progress ?? "")) ||
       (fields.isPaused !== undefined && fields.isPaused !== Boolean(latest.metadata.isPaused)) ||
+      (fields.hasWindow !== undefined && fields.hasWindow !== (latest.metadata.hasWindow !== false)) ||
       (contentMode.length > 0 && contentMode !== String(latest.metadata.contentMode ?? "")) ||
       (contentModeOverride.length > 0 &&
         contentModeOverride !== String(latest.metadata.contentModeOverride ?? "")) ||
@@ -1312,6 +1317,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...(fields.isPaused !== undefined
           ? { playbackState: fields.isPaused ? "paused" : "playing", isPaused: fields.isPaused }
           : {}),
+        ...(fields.hasWindow !== undefined ? { hasWindow: fields.hasWindow } : {}),
         ...(contentMode ? { contentMode } : {}),
         ...(contentModeOverride ? { contentModeOverride } : {}),
         relaySegmentsCount: stats.segmentsCount,
@@ -1376,8 +1382,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const healthMode = (health.content_mode || "").trim();
       const healthModeOverride = (health.content_mode_override || "").trim();
       const healthPaused = typeof health.is_paused === "boolean" ? health.is_paused : undefined;
+      const healthHasWindow =
+        typeof health.has_window === "boolean" ? health.has_window : undefined;
 
-      // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
+      // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/窗口态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
       const syncHealthMetadata = () => {
         const current = this.getActiveSession();
         if (!current || current.id !== active.id) return;
@@ -1386,6 +1394,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           episodeTitle: healthEp,
           progress: healthProgress,
           isPaused: healthPaused,
+          hasWindow: healthHasWindow,
           contentMode: healthMode,
           contentModeOverride: healthModeOverride,
           onlyUpdateIfChanged: true,
@@ -1507,6 +1516,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         episodeTitle,
         progress,
         isPaused: packIsPaused,
+        hasWindow: typeof pack.has_window === "boolean" ? pack.has_window : healthHasWindow,
         contentMode: healthMode,
         contentModeOverride: healthModeOverride,
         onlyUpdateIfChanged: false,
@@ -1824,6 +1834,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const contentMode = (health?.content_mode || "").trim();
     const contentModeOverride = (health?.content_mode_override || "").trim();
     const isPaused = typeof health?.is_paused === "boolean" ? health.is_paused : undefined;
+    const hasWindow = typeof health?.has_window === "boolean" ? health.has_window : undefined;
     const nextTitle = detectedDrama || detectedEp || active.title;
     const nextTopic = detectedDrama ? normalizeTopicHint(detectedDrama) : active.topicHint;
 
@@ -1850,6 +1861,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       ...(isPaused !== undefined
         ? { playbackState: isPaused ? "paused" : "playing", isPaused }
         : {}),
+      ...(hasWindow !== undefined ? { hasWindow } : {}),
       ...(contentMode ? { contentMode } : {}),
       ...(contentModeOverride ? { contentModeOverride } : {}),
       ...(bridge.reachable && opts.updateLatestFrameUrl
@@ -1862,6 +1874,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       nextTitle !== active.title ||
       active.metadata.bridgeConnected !== bridge.reachable ||
       ((bridge.reachable || progress.length > 0) && progress !== String(active.metadata.progress ?? "")) ||
+      (hasWindow !== undefined && hasWindow !== (active.metadata.hasWindow !== false)) ||
       (contentMode.length > 0 && contentMode !== String(active.metadata.contentMode ?? "")) ||
       (contentModeOverride.length > 0 &&
         contentModeOverride !== String(active.metadata.contentModeOverride ?? ""));
@@ -2482,7 +2495,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const episodeTitle = (pack.episode_title || "").trim();
           const progress = (pack.latest_playback_progress || "").trim();
           const isPaused = Boolean(pack.is_paused);
+          const hasWindow = typeof pack.has_window === "boolean" ? pack.has_window : undefined;
           const contentMode = (pack.content_mode || "").trim();
+          if (hasWindow === false) {
+            bridgeNote =
+              "伴看采集暂未检测到视频窗口（可能窗口已最小化、被切至其他桌面或已关闭），本轮画面与台词未更新。";
+          }
           const gridPath = (pack.grid_image_path || "").trim();
           const posSec = parseProgressToSec(progress);
           this.syncRelaySessionAndDrama(active.id, dramaName);
@@ -2523,10 +2541,15 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                   });
                   gridMediaHash = saved.hash;
                   gridMediaUrl = saved.url;
+                  const hasSubstantiveWeaved = weavedTimeline.some((raw) => {
+                    const line = raw.trim();
+                    return line.length > 0 && !line.startsWith("📍") && line !== "[更早台词]";
+                  });
                   if (
                     this.lastSentGridHash === saved.hash &&
                     subtitlesTimeline.length === 0 &&
-                    sceneTextsTimeline.length === 0
+                    sceneTextsTimeline.length === 0 &&
+                    !hasSubstantiveWeaved
                   ) {
                     reusedGrid = true;
                   }
@@ -2546,6 +2569,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             active.status === "stale" ||
             progress !== String(active.metadata.progress ?? "") ||
             isPaused !== Boolean(active.metadata.isPaused) ||
+            (hasWindow !== undefined && hasWindow !== (active.metadata.hasWindow !== false)) ||
             active.metadata.bridgeConnected !== true ||
             postRelayStats.segmentsCount !== Number(active.metadata.relaySegmentsCount ?? 0);
 
@@ -2562,6 +2586,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               ...(posSec !== undefined ? { positionSec: posSec } : {}),
               playbackState: isPaused ? "paused" : "playing",
               isPaused,
+              ...(hasWindow !== undefined ? { hasWindow } : {}),
               ...(contentMode ? { contentMode } : {}),
               ...(Array.isArray(pack.characters) ? { charactersCount: pack.characters.length } : {}),
               ...(gridPath ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
@@ -2580,8 +2605,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
             ...(progress ? { progress } : {}),
             ...(isPaused ? { isPaused: true } : {}),
+            ...(hasWindow === false ? { hasWindow: false } : {}),
             ...(contentMode ? { contentMode } : {}),
             bridgeConnected: true,
+            ...(bridgeNote ? { bridgeNote } : {}),
             ...(gridMediaHash ? { gridMediaHash } : {}),
             ...(gridMediaUrl ? { gridMediaUrl } : {}),
             ...(reusedGrid ? { reusedGrid: true } : {}),

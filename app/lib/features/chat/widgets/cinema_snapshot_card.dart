@@ -41,6 +41,9 @@ class CinemaSnapshotCard extends StatelessWidget {
     if (!snapshot.bridgeConnected) {
       return '采集未连通 · 仅同步进度';
     }
+    if (!snapshot.hasWindow) {
+      return '暂未检测到视频窗口 · 画面未更新';
+    }
     final parts = <String>[];
     if (snapshot.hasGridImage) {
       parts.add('四宫格');
@@ -297,6 +300,58 @@ class CinemaSnapshotCard extends StatelessWidget {
     final colors = context.colors;
     final shortProg = _compactProgress();
 
+    // 采集端显式回报丢失视频窗口时，优先给出醒目提示，不默默折叠成「沿用老画面」
+    if (!snapshot.hasWindow && snapshot.bridgeConnected && snapshot.reusedGrid) {
+      final lostLabel = shortProg.isNotEmpty
+          ? '未检测到视频窗口 · $shortProg'
+          : '暂未检测到视频窗口';
+      return _wrapWithDigestIndicator(
+        context,
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            key: Key('cinema_snapshot_window_lost_$messageId'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => _openDetail(context),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: colors.thresholdAmber.withValues(alpha: 0.45),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    PhosphorIconsLight.warningCircle,
+                    size: 13,
+                    color: colors.thresholdAmber,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    lostLabel,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: colors.thresholdAmber,
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    PhosphorIconsLight.caretRight,
+                    size: 12,
+                    color: colors.inkFaint,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     // 连发无新画面/台词时折叠为极简单行胶囊，避免连续贴重图刷屏
     if (snapshot.reusedGrid && snapshot.bridgeConnected) {
       final reuseLabel = shortProg.isNotEmpty
@@ -369,7 +424,7 @@ class CinemaSnapshotCard extends StatelessWidget {
                 color: colors.letterSurface,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
-                  color: snapshot.bridgeConnected
+                  color: (snapshot.bridgeConnected && snapshot.hasWindow)
                       ? colors.hairline
                       : colors.thresholdAmber.withValues(alpha: 0.45),
                 ),
@@ -417,7 +472,7 @@ class CinemaSnapshotCard extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 11,
-                            color: snapshot.bridgeConnected
+                            color: (snapshot.bridgeConnected && snapshot.hasWindow)
                                 ? colors.inkQuiet
                                 : colors.thresholdAmber,
                             height: 1.2,
@@ -629,6 +684,13 @@ class _CinemaSnapshotDetailContentState
                       context,
                       PhosphorIconsLight.warningCircle,
                       '采集未连通',
+                      tint: colors.thresholdAmber,
+                    )
+                  else if (!snap.hasWindow)
+                    _buildMetaChip(
+                      context,
+                      PhosphorIconsLight.warningCircle,
+                      '暂未检测到视频窗口',
                       tint: colors.thresholdAmber,
                     ),
                 ],
