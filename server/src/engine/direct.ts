@@ -79,8 +79,8 @@ const MAX_TOOL_STEPS = 12;
 const WAKE_SILENT_PREFIX_BUFFER_LEN = 16;
 const ROLLOVER_RATIO = 0.75;
 const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
-const STICKER_INJECT_LIMIT = 30;
-const STICKER_INJECT_MAX_CHARS = 500;
+const STICKER_INJECT_LIMIT = 32;
+const STICKER_INJECT_MAX_CHARS = 560;
 
 export interface ToolProgressEvent {
   turnId: string;
@@ -1241,8 +1241,8 @@ export class DirectEngine {
   }
 
   /**
-   * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 30 条 / ≤ 500 字符）：
-   * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 30 时如预置 28 张全量纳入）；
+   * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 32 条 / ≤ 560 字符）：
+   * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 32 时如预置 32 张全量纳入）；
    * - 再对入选子集按 pack ASC, id ASC 固定排序输出，保证整段及跨段字节级稳定命中 Prompt Cache；
    * - 同时返回入选 ID 集合，用于判断用户发来的贴纸是否需要在上下文旁注中文语义。
    */

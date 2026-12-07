@@ -916,7 +916,7 @@ export class EventStore {
     };
   }
 
-  listStickers(limit = 30, orderBy: "recent" | "catalog" = "recent"): StickerRecord[] {
+  listStickers(limit = 32, orderBy: "recent" | "catalog" = "recent"): StickerRecord[] {
     // catalog 顺序按入库原序保留 manifest.json 编排（日常 -> 情绪 -> 静室 -> 自定义），不因使用频次打乱面板位置
     const orderClause =
       orderBy === "catalog"
