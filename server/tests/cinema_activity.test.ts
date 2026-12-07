@@ -3509,4 +3509,193 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("审查回归：纯四宫格锚点行不误触发 reusedGrid 无图摘要，真实纯画面事件不误标 reusedGrid，且 has_window=false 透传至会话与快照", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-window-");
+    const clock = new VirtualClock(Date.parse("2026-12-07T09:45:00+08:00"), "Asia/Shanghai");
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+
+    let hasWindow = true;
+    let pullStep = 0;
+
+    const mockFetch = (async (input: string | URL) => {
+      const u = new URL(typeof input === "string" ? input : input.toString());
+      if (u.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            is_paused: false,
+            has_window: hasWindow,
+            active_drama: "请回答1988十周年",
+            episode_title: "请回答1988十周年 E01",
+            progress: "~00:00:33 / 1:32:58",
+            content_mode: "variety",
+            content_mode_override: "auto",
+            subtitles_buffered: 0,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/resume" || u.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.pathname === "/api/grid.jpg") {
+        return new Response(jpegBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      if (u.pathname === "/pull") {
+        pullStep += 1;
+        if (pullStep === 1) {
+          // 首轮：有真实台词与四宫格
+          return new Response(
+            JSON.stringify({
+              drama_name: "请回答1988十周年",
+              episode_title: "请回答1988十周年 E01",
+              latest_playback_progress: "~00:00:33 / 1:32:58",
+              is_paused: false,
+              has_window: true,
+              content_mode: "variety",
+              grid_image_path: "/tmp/grid_anchor.jpg",
+              subtitles_timeline: ["[~00:00:32] 双门洞凤凰堂的巷弄里"],
+              scene_texts_timeline: [],
+              weaved_timeline: [
+                "📍 画面 #1 (09:44:59)",
+                "[~00:00:32] 「双门洞凤凰堂的巷弄里」",
+              ],
+              prompt_block: "<video_cowatch_context>首轮</video_cowatch_context>",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (pullStep === 2) {
+          // 第 2 轮：丢窗且无新台词，weaved_timeline 只有 4 行「📍 画面 #N」锚点标题
+          return new Response(
+            JSON.stringify({
+              drama_name: "请回答1988十周年",
+              episode_title: "请回答1988十周年 E01",
+              latest_playback_progress: "~00:00:33 / 1:32:58",
+              is_paused: false,
+              has_window: false,
+              content_mode: "variety",
+              grid_image_path: "/tmp/grid_anchor.jpg",
+              subtitles_timeline: [],
+              scene_texts_timeline: [],
+              weaved_timeline: [
+                "📍 画面 #1 (09:44:59) · 台词+切镜",
+                "📍 画面 #2 (09:45:04) | 单人特写(中) · 台词+切镜",
+                "📍 画面 #3 (09:45:10) | 多人同框(3人) · 台词+切镜",
+                "📍 画面 #4 (~00:32) · 台词+切镜",
+              ],
+              prompt_block: "<video_cowatch_context>仅锚点</video_cowatch_context>",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // 第 3 轮：虽然图相同且无 subtitles/scene_texts，但 weaved_timeline 含真实纯画面动作事件 -> 不应误标 reusedGrid
+        return new Response(
+          JSON.stringify({
+            drama_name: "请回答1988十周年",
+            episode_title: "请回答1988十周年 E01",
+            latest_playback_progress: "~00:00:40 / 1:32:58",
+            is_paused: false,
+            has_window: true,
+            content_mode: "variety",
+            grid_image_path: "/tmp/grid_anchor.jpg",
+            subtitles_timeline: [],
+            scene_texts_timeline: [],
+            weaved_timeline: [
+              "📍 画面 #4 (~00:32)",
+              "[~00:40] [⚡纯画面·动作剧变]",
+            ],
+            prompt_block: "<video_cowatch_context>纯画面动作</video_cowatch_context>",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+      chatModel: {
+        modelId: "mock-chat",
+        contextWindow: 100_000,
+        async *stream(): AsyncIterable<ChatStreamChunk> {
+          yield { type: "text_delta", delta: "收到" };
+        },
+      },
+    });
+
+    try {
+      // 1. 纯「📍 画面 #N」锚点 + reusedGrid=true 绝不应触发无图摘要
+      expect(
+        shouldDigestCinemaSnapshot({
+          gridMediaHash: "a".repeat(64),
+          reusedGrid: true,
+          subtitlesCount: 0,
+          sceneTextsCount: 0,
+          weavedTimeline: [
+            "📍 画面 #1 (09:44:59) · 台词+切镜",
+            "📍 画面 #2 (09:45:04) | 单人特写(中) · 台词+切镜",
+          ],
+        }),
+      ).toBe(false);
+      // 含真实纯画面动作行时应允许摘要
+      expect(
+        shouldDigestCinemaSnapshot({
+          gridMediaHash: "a".repeat(64),
+          reusedGrid: true,
+          subtitlesCount: 0,
+          sceneTextsCount: 0,
+          weavedTimeline: [
+            "📍 画面 #4 (~00:32)",
+            "[~00:40] [⚡纯画面·动作剧变]",
+          ],
+        }),
+      ).toBe(true);
+
+      await rt.cinema.start({ title: "请回答1988十周年" });
+
+      // 2. /health 丢窗 -> 立即同步 hasWindow=false 并推 SSE（且不刷新 lastHeartbeatAt）
+      const initialHb = rt.cinema.getActiveSession()!.lastHeartbeatAt;
+      const sseEvents: Array<{ event: string }> = [];
+      const unsub = rt.sse.subscribe((ev) => sseEvents.push({ event: ev.event }));
+
+      clock.advance(20_000);
+      hasWindow = false;
+      const lostRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(lostRes.action).toBe("below_threshold");
+      expect(rt.cinema.getActiveSession()?.metadata.hasWindow).toBe(false);
+      expect(rt.cinema.getActiveSession()?.lastHeartbeatAt).toBe(initialHb);
+      expect(sseEvents.filter((e) => e.event === "activity.updated").length).toBe(1);
+
+      // 3. chat 拉取：第 1 轮正常；第 2 轮丢窗+纯锚点 -> reusedGrid=true 且 hasWindow=false + bridgeNote；第 3 轮有纯画面事件 -> reusedGrid 不为 true 且恢复 hasWindow=true
+      const ctx1 = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      expect(ctx1?.snapshot?.reusedGrid).toBeUndefined();
+      expect(ctx1?.snapshot?.hasWindow).toBeUndefined();
+
+      const ctx2 = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      expect(ctx2?.snapshot?.reusedGrid).toBe(true);
+      expect(ctx2?.snapshot?.hasWindow).toBe(false);
+      expect(ctx2?.snapshot?.bridgeNote).toContain("暂未检测到视频窗口");
+      expect(ctx2?.promptBlock).toContain("暂未检测到视频窗口");
+      expect(shouldDigestCinemaSnapshot(ctx2!.snapshot!)).toBe(false);
+
+      const ctx3 = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      expect(ctx3?.snapshot?.reusedGrid).toBeUndefined();
+      expect(ctx3?.snapshot?.hasWindow).toBeUndefined();
+      expect(rt.cinema.getActiveSession()?.metadata.hasWindow).toBe(true);
+
+      unsub();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

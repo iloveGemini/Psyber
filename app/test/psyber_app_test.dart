@@ -16,6 +16,7 @@ import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
+import 'package:psyber_app/features/activities/activity_banner_slot.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
@@ -6904,6 +6905,71 @@ void main() {
     );
     expect(find.text('回看历史帧'), findsOneWidget);
     expect(find.text('回看历史帧 · 点看大图'), findsNothing);
+  });
+
+  testWidgets('伴看采集丢失视频窗口（hasWindow=false）：快照胶囊与顶部伴看条均醒目提示，不默默沿用老画面', (tester) async {
+    final snapLost = CinemaTurnSnapshot.fromJson(const {
+      'sessionId': 'act_win_lost',
+      'title': '请回答1988十周年',
+      'progress': '~00:00:33 / 1:32:58',
+      'bridgeConnected': true,
+      'hasWindow': false,
+      'reusedGrid': true,
+      'bridgeNote': '伴看采集暂未检测到视频窗口，本轮画面与台词未更新。',
+      'weavedTimeline': <String>['📍 画面 #1 (09:44:59) · 台词+切镜'],
+      'capturedAt': 1796608142000,
+    });
+    expect(snapLost.hasWindow, isFalse);
+    expect(
+      CinemaTurnSnapshot.fromJson(const {
+        'sessionId': 'act_win_default',
+        'title': '请回答1988十周年',
+      }).hasWindow,
+      isTrue,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: Column(
+            children: [
+              ActivityBannerSlot(
+                session: const ActivitySessionView(
+                  id: 'act_win_lost',
+                  slug: 'cinema',
+                  title: '请回答1988十周年',
+                  topicHint: '请回答1988十周年',
+                  status: 'active',
+                  startedAt: 1796607800000,
+                  lastHeartbeatAt: 1796608142000,
+                  metadata: <String, dynamic>{
+                    'bridgeConnected': true,
+                    'hasWindow': false,
+                    'progress': '~00:00:33 / 1:32:58',
+                  },
+                ),
+                profile: null,
+                onEndActivity: () async {},
+              ),
+              CinemaSnapshotCard(
+                messageId: 'ev_win_lost',
+                snapshot: snapLost,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    expect(find.textContaining('暂未检测到视频窗口'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_snapshot_window_lost_ev_win_lost')), findsOneWidget);
+    expect(find.text('未检测到视频窗口 · ~00:00:33'), findsOneWidget);
+    expect(find.text('沿用 ~00:00:33 画面'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('cinema_snapshot_window_lost_ev_win_lost')));
+    await tester.pumpAndSettle();
+    expect(find.text('伴看采集暂未检测到视频窗口，本轮画面与台词未更新。'), findsOneWidget);
   });
 }
 

@@ -43,6 +43,7 @@ class ActivityBannerSlot extends StatelessWidget {
     final playbackState = meta['playbackState'] as String?;
     final isPaused = meta['isPaused'] == true || playbackState == 'paused';
     final bridgeConnected = meta['bridgeConnected'];
+    final hasWindow = meta['hasWindow'];
     final frameUrl = meta['latestFrameUrl'] as String?;
 
     final subtitleParts = <String>[];
@@ -61,6 +62,8 @@ class ActivityBannerSlot extends StatelessWidget {
     }
     if (bridgeConnected == false) {
       subtitleParts.add('采集服务未连');
+    } else if (hasWindow == false) {
+      subtitleParts.add('暂未检测到视频窗口');
     }
 
     return Container(
@@ -118,7 +121,12 @@ class ActivityBannerSlot extends StatelessWidget {
                       else if (subtitleParts.isNotEmpty)
                         Text(
                           subtitleParts.join(' · '),
-                          style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: (bridgeConnected == false || hasWindow == false)
+                                ? colors.thresholdAmber
+                                : colors.inkQuiet,
+                          ),
                         ),
                     ],
                   ),

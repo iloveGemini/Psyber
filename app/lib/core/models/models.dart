@@ -876,6 +876,7 @@ class CinemaTurnSnapshot {
     this.episodeTitle,
     this.progress,
     this.isPaused = false,
+    this.hasWindow = true,
     this.contentMode,
     this.bridgeConnected = true,
     this.bridgeNote,
@@ -896,6 +897,7 @@ class CinemaTurnSnapshot {
   final String? episodeTitle;
   final String? progress;
   final bool isPaused;
+  final bool hasWindow;
   final String? contentMode;
   final bool bridgeConnected;
   final String? bridgeNote;
@@ -955,6 +957,7 @@ class CinemaTurnSnapshot {
       episodeTitle: clean(json['episodeTitle']),
       progress: clean(json['progress']),
       isPaused: json['isPaused'] == true,
+      hasWindow: json['hasWindow'] != false,
       contentMode: clean(json['contentMode']),
       bridgeConnected: json['bridgeConnected'] != false,
       bridgeNote: clean(json['bridgeNote']),
