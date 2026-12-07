@@ -44,10 +44,14 @@ function formatParticipantLine(label: string, p: ReturnType<HubService["getParti
 export function registerHubTools(registry: ToolRegistry, hub: HubService): void {
   if (!hub.isEnabled()) return;
 
+  const ensureHubEnabled = async () =>
+    hub.isEnabled() ? ({ ok: true } as const) : ({ ok: false, reason: "架子功能已在设置中关闭" } as const);
+
   registry.register({
     name: "hub.list",
     tier: 3,
     security: "auto",
+    guard: ensureHubEnabled,
     description:
       "查看双方共享的影视架子列表，可按状态（want/doing/done/paused/dropped）、参与者（user/resident）或片名关键词筛选。",
     tags: ["hub", "shelf", "movie", "tv", "screen", "架子", "影视", "剧", "电影", "看过的"],
@@ -104,6 +108,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     name: "hub.get",
     tier: 3,
     security: "auto",
+    guard: ensureHubEnabled,
     description:
       "查看架子上某部作品的客观资料、双方进度与感想，以及按你当前进度自动防剧透后的批注与分集剧情（超出你进度的会折叠隐藏正文）。",
     tags: ["hub", "shelf", "detail", "spoiler", "架子", "作品详情", "剧情", "批注"],
@@ -173,6 +178,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     name: "hub.update_progress",
     tier: 3,
     security: "auto",
+    guard: ensureHubEnabled,
     description:
       "更新你自己（resident）在架子上某部影视作品的状态（想看/在看/看过/搁置/弃坑）、进度、态度标签或一句话感想。只能修改自己的记录，不能改对方记录。",
     tags: ["hub", "shelf", "progress", "impression", "架子", "更新进度", "写感想", "打标签"],
@@ -225,6 +231,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     name: "hub.add_note",
     tier: 3,
     security: "auto",
+    guard: ensureHubEnabled,
     description:
       "为你自己（resident）在架子上某部影视作品添加一条第一人称心得批注或台词摘录（默认附当前进度锚点并对进度落后于此的对方自动防剧透折叠）。",
     tags: ["hub", "shelf", "note", "excerpt", "架子", "写批注", "心得", "台词摘录"],
@@ -274,6 +281,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     name: "hub.open_note",
     tier: 3,
     security: "auto",
+    guard: ensureHubEnabled,
     description:
       "显式拆阅对方留在架子上的一条防剧透折叠批注，返回完整内容并记录拆阅回执。",
     tags: ["hub", "shelf", "spoiler", "open", "架子", "拆阅批注", "看剧透"],

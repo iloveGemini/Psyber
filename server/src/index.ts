@@ -2243,6 +2243,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();
+      if (hub.isEnabled()) {
+        if (!registry.get("hub.list")) {
+          registerHubTools(registry, hub);
+          registry.setDisabledTools(config.disabledTools ?? []);
+        }
+      } else {
+        registry.unregisterByPrefix("hub.");
+      }
     },
     onUserStatusUpdated: () => {
       alarmBackoffMinMs = 0;

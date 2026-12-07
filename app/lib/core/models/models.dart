@@ -2462,6 +2462,7 @@ class SettingsSnapshot {
     this.mcpServers = const <McpServerView>[],
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
+    this.hubEnabled = true,
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
     this.systemInfo,
@@ -2511,6 +2512,7 @@ class SettingsSnapshot {
   final List<McpServerView> mcpServers;
   final CinemaSettings cinema;
   final MusicSettings music;
+  final bool hubEnabled;
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
@@ -2564,6 +2566,7 @@ class SettingsSnapshot {
       mcpServers: mcpServers,
       cinema: cinema,
       music: music,
+      hubEnabled: hubEnabled,
       tools: tools,
       disabledTools: disabledTools,
       systemInfo: systemInfo,
@@ -2734,6 +2737,9 @@ class SettingsSnapshot {
       music: json['music'] is Map<String, dynamic>
           ? MusicSettings.fromJson(json['music'] as Map<String, dynamic>)
           : const MusicSettings(),
+      hubEnabled: json['hub'] is Map<String, dynamic>
+          ? (json['hub'] as Map<String, dynamic>)['enabled'] != false
+          : true,
       tools: (json['tools'] is List<dynamic>)
           ? (json['tools'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()

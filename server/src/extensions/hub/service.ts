@@ -229,6 +229,8 @@ export class HubService {
   >();
   private readonly inFlightPlots = new Map<string, Promise<void>>();
   private readonly inFlightEnrich = new Map<string, Promise<HubItemRecord | null>>();
+  private readonly enrichControllers = new Map<string, AbortController>();
+  private readonly enrichSeq = new Map<string, number>();
   private stopped = false;
 
   constructor(private readonly deps: HubServiceDeps) {}
@@ -241,13 +243,17 @@ export class HubService {
     return this.getHubConfig().enabled;
   }
 
-  /** 优雅停机：清理尚未触发的延迟归档计时器 */
+  /** 优雅停机：清理尚未触发的延迟归档计时器并中止在途补全请求 */
   stop(): void {
     this.stopped = true;
     for (const entry of this.pendingPlotTimers.values()) {
       clearTimeout(entry.timer);
     }
     this.pendingPlotTimers.clear();
+    for (const ac of this.enrichControllers.values()) {
+      ac.abort(new Error("HUB_STOPPED"));
+    }
+    this.enrichControllers.clear();
   }
 
   /** 等待所有已调度的分集剧情归档与 TMDB 补全任务落地（测试与优雅收尾用） */
@@ -303,11 +309,11 @@ export class HubService {
         signal,
       });
     } catch (err) {
-      throw new HubError(
-        "TMDB_SEARCH_FAILED",
-        `TMDB 搜索失败：${err instanceof Error ? err.message : String(err)}`,
-        502,
-      );
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecrets(
+        rawMsg.replace(/([?&]api_key=)[^&\s]+/gi, "$1[REDACTED]"),
+      ).text;
+      throw new HubError("TMDB_SEARCH_FAILED", `TMDB 搜索失败：${safeMsg}`, 502);
     }
   }
 
@@ -411,6 +417,12 @@ export class HubService {
     const title = (input.title ?? "").trim();
     if (!title) {
       throw new HubError("INVALID_TITLE", "作品标题不能为空", 400);
+    }
+    if (
+      input.tmdbId !== undefined &&
+      (!Number.isInteger(input.tmdbId) || input.tmdbId <= 0)
+    ) {
+      throw new HubError("INVALID_TMDB_ID", "tmdbId 须为正整数", 400);
     }
     const createdBy: HubActor = input.createdBy === "resident" ? "resident" : "user";
     const nowMs = this.deps.clock.now();
@@ -693,6 +705,7 @@ export class HubService {
   deleteItem(itemId: string): boolean {
     const existing = this.getItemById(itemId);
     if (!existing) return false;
+    this.cancelInFlightEnrich(itemId, "ITEM_DELETED");
     this.deps.db.query("DELETE FROM hub_items WHERE id = ?").run(itemId);
     this.deps.onUpdated?.(itemId);
     return true;
@@ -700,49 +713,84 @@ export class HubService {
 
   // ── TMDB 异步/同步客观资料补全 ───────────────────────────────────────────
 
+  private cancelInFlightEnrich(itemId: string, reason: string): number {
+    const nextSeq = (this.enrichSeq.get(itemId) ?? 0) + 1;
+    this.enrichSeq.set(itemId, nextSeq);
+    const prevAc = this.enrichControllers.get(itemId);
+    if (prevAc) {
+      prevAc.abort(new Error(reason));
+      this.enrichControllers.delete(itemId);
+    }
+    return nextSeq;
+  }
+
   private scheduleEnrich(
     itemId: string,
     opts?: { tmdbId?: number; mediaType?: "tv" | "movie" },
   ): void {
-    if (this.inFlightEnrich.has(itemId)) return;
-    const job = this.enrichItem(itemId, opts)
-      .catch(() => null)
-      .finally(() => {
-        this.inFlightEnrich.delete(itemId);
-      });
+    const job = this.enrichItem(itemId, opts).catch(() => null);
     this.inFlightEnrich.set(itemId, job);
+    void job.finally(() => {
+      if (this.inFlightEnrich.get(itemId) === job) {
+        this.inFlightEnrich.delete(itemId);
+      }
+    });
   }
 
   async enrichItem(
     itemId: string,
     opts: { tmdbId?: number; mediaType?: "tv" | "movie"; signal?: AbortSignal } = {},
   ): Promise<HubItemRecord | null> {
+    if (
+      opts.tmdbId !== undefined &&
+      (!Number.isInteger(opts.tmdbId) || opts.tmdbId <= 0)
+    ) {
+      throw new HubError("INVALID_TMDB_ID", "tmdbId 须为正整数", 400);
+    }
     const existing = this.getItemById(itemId);
     if (!existing) {
       throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
     }
-    const apiKey = await this.readTmdbApiKey();
-    if (!apiKey) {
-      this.setEnrichStatus(itemId, "no_key");
-      return this.getItemById(itemId);
+
+    // 中止同一作品更早的在途补全，用单调序号彻底防止先发后至覆盖手动匹配或留下孤儿海报
+    const mySeq = this.cancelInFlightEnrich(itemId, "ENRICH_SUPERSEDED");
+    const localAc = new AbortController();
+    this.enrichControllers.set(itemId, localAc);
+    const onParentAbort = () => localAc.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) localAc.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onParentAbort, { once: true });
     }
 
-    this.setEnrichStatus(itemId, "pending");
-    const reqCtx = {
-      apiKey,
-      config: this.getHubConfig().tmdb,
-      fetchImpl: this.deps.fetchImpl,
-      signal: opts.signal,
-    };
+    const isStillCurrent = () =>
+      !this.stopped &&
+      !localAc.signal.aborted &&
+      this.enrichSeq.get(itemId) === mySeq;
 
     try {
+      const apiKey = await this.readTmdbApiKey();
+      if (!isStillCurrent()) return this.getItemById(itemId);
+      if (!apiKey) {
+        if (this.getItemById(itemId)) this.setEnrichStatus(itemId, "no_key");
+        return this.getItemById(itemId);
+      }
+
+      this.setEnrichStatus(itemId, "pending");
+      const reqCtx = {
+        apiKey,
+        config: this.getHubConfig().tmdb,
+        fetchImpl: this.deps.fetchImpl,
+        signal: localAc.signal,
+      };
+
       let mediaType = opts.mediaType;
       let tmdbId = opts.tmdbId;
       if (!mediaType || !tmdbId) {
         const candidates = await searchTmdbMulti(existing.title, reqCtx);
+        if (!isStillCurrent()) return this.getItemById(itemId);
         const best = pickBestTmdbCandidate(existing.title, candidates);
         if (!best) {
-          this.setEnrichStatus(itemId, "not_found");
+          if (this.getItemById(itemId)) this.setEnrichStatus(itemId, "not_found");
           return this.getItemById(itemId);
         }
         mediaType = best.mediaType;
@@ -750,21 +798,30 @@ export class HubService {
       }
 
       const details = await fetchTmdbDetails(mediaType, tmdbId, reqCtx);
-      // 重新读取最新记录，避免补全耗时期间 User 刚刚手改的字段被覆盖
-      const latest = this.getItemById(itemId);
-      if (!latest) return null;
-      const locked = new Set(latest.lockedFields);
+      if (!isStillCurrent()) return this.getItemById(itemId);
+      const beforePoster = this.getItemById(itemId);
+      if (!beforePoster) return null;
 
-      let coverMediaHash = latest.coverMediaHash;
-      if (!locked.has("cover_media_hash") && details.posterPath) {
-        const downloaded = await downloadTmdbPoster(
+      let downloadedCoverHash: string | null = null;
+      if (!beforePoster.lockedFields.includes("cover_media_hash") && details.posterPath) {
+        downloadedCoverHash = await downloadTmdbPoster(
           details.posterPath,
           this.deps.media,
           this.deps.clock.now(),
           reqCtx,
         );
-        if (downloaded) coverMediaHash = downloaded;
       }
+
+      // 海报下载完成后再次校验序号与记录存活，防止中途删除或被新匹配取代
+      if (!isStillCurrent()) return this.getItemById(itemId);
+      const latest = this.getItemById(itemId);
+      if (!latest) return null;
+      const locked = new Set(latest.lockedFields);
+
+      const coverMediaHash =
+        !locked.has("cover_media_hash") && downloadedCoverHash
+          ? downloadedCoverHash
+          : latest.coverMediaHash;
 
       const nextTitle = !locked.has("title") && details.title ? details.title : latest.title;
       const nextSubtitle = !locked.has("subtitle") ? details.subtitle : latest.subtitle;
@@ -773,8 +830,17 @@ export class HubService {
       const nextOverview = !locked.has("overview") ? details.overview : latest.overview;
       const nextTags = !locked.has("tags") && details.tags.length > 0 ? details.tags : latest.tags;
       const nextExternalRef = !locked.has("external_ref") ? details.externalRef : latest.externalRef;
+
+      // 切换影视类型（如剧集改配电影）时清除旧 TMDB 专属字段，仅保留伴看 verifiedCharacters 等非 TMDB 信息
+      const cleanedPrevMeta: HubScreenMeta = { ...latest.meta };
+      delete cleanedPrevMeta.mediaType;
+      delete cleanedPrevMeta.tmdbId;
+      delete cleanedPrevMeta.cast;
+      delete cleanedPrevMeta.seasons;
+      delete cleanedPrevMeta.episodes;
+      delete cleanedPrevMeta.runtimeMin;
       const mergedMeta: HubScreenMeta = {
-        ...latest.meta,
+        ...cleanedPrevMeta,
         ...details.meta,
       };
       const nowMs = this.deps.clock.now();
@@ -806,8 +872,16 @@ export class HubService {
       this.deps.onUpdated?.(itemId);
       return this.getItemById(itemId);
     } catch {
-      this.setEnrichStatus(itemId, "failed");
+      // 被新补全取代、作品已删除或主动停机时绝不覆盖状态为 failed
+      if (isStillCurrent() && this.getItemById(itemId)) {
+        this.setEnrichStatus(itemId, "failed");
+      }
       return this.getItemById(itemId);
+    } finally {
+      opts.signal?.removeEventListener("abort", onParentAbort);
+      if (this.enrichControllers.get(itemId) === localAc) {
+        this.enrichControllers.delete(itemId);
+      }
     }
   }
 
@@ -888,10 +962,18 @@ export class HubService {
           typeof patch.progressLabel === "string" && patch.progressLabel.trim()
             ? patch.progressLabel.trim().slice(0, 80)
             : null;
-        // 如果只给了人类可读进度标签（如 "S1E03 12:00"）未显式给 progressValue，尝试同步解析坐标
-        if (patch.progressValue === undefined && progressLabel) {
-          const parsed = parseScreenProgress({ title: item.title, progress: progressLabel, episodeTitle: progressLabel });
-          if (parsed.progressValue > 0) progressValue = parsed.progressValue;
+        // 未显式传 progressValue 时，严格按新的进度标签重算坐标：清空或无集数/时间戳文本时归零，防止防剧透进度卡在高位
+        if (patch.progressValue === undefined) {
+          if (!progressLabel) {
+            progressValue = 0;
+          } else {
+            const parsed = parseScreenProgress({
+              title: item.title,
+              progress: progressLabel,
+              episodeTitle: progressLabel,
+            });
+            progressValue = parsed.progressValue;
+          }
         }
       }
     }
@@ -1102,16 +1184,33 @@ export class HubService {
           ? redactSecrets(patch.quoteText.trim()).text.slice(0, 600)
           : null
         : existing.quoteText;
-    const anchorOrder =
-      typeof patch.anchorOrder === "number" && Number.isFinite(patch.anchorOrder) && patch.anchorOrder >= 0
-        ? Math.floor(patch.anchorOrder)
-        : existing.anchorOrder;
     const anchorLabel =
       patch.anchorLabel !== undefined
         ? typeof patch.anchorLabel === "string" && patch.anchorLabel.trim()
           ? patch.anchorLabel.trim().slice(0, 80)
           : null
         : existing.anchorLabel;
+    let anchorOrder = existing.anchorOrder;
+    if (
+      typeof patch.anchorOrder === "number" &&
+      Number.isFinite(patch.anchorOrder) &&
+      patch.anchorOrder >= 0
+    ) {
+      anchorOrder = Math.floor(patch.anchorOrder);
+    } else if (patch.anchorLabel !== undefined) {
+      // 修改或清空位置标签时同步重算防剧透坐标，避免 S1E01 改为 S1E08 后仍沿用旧坐标漏剧透
+      if (!anchorLabel) {
+        anchorOrder = 0;
+      } else {
+        const item = this.getItemById(itemId);
+        const parsed = parseScreenProgress({
+          title: item?.title,
+          episodeTitle: anchorLabel,
+          progress: anchorLabel,
+        });
+        anchorOrder = parsed.progressValue;
+      }
+    }
     const spoilerGuard =
       typeof patch.spoilerGuard === "boolean" ? patch.spoilerGuard : existing.spoilerGuard;
 
@@ -1253,8 +1352,9 @@ export class HubService {
       durationSec: typeof meta.durationSec === "number" ? meta.durationSec : undefined,
     });
 
+    // 仅明确为电影且本轮无分集号时，按片长 ≥ 90% 自动标看过；避免剧集缺集号快照时把整部剧误标成 done
     const isMovieLike =
-      item.meta.mediaType === "movie" || (parsed.season === 0 && parsed.episode === 0);
+      item.meta.mediaType === "movie" && parsed.season === 0 && parsed.episode === 0;
     const knownDurationSec =
       parsed.durationSec ??
       (typeof item.meta.runtimeMin === "number" && item.meta.runtimeMin > 0
