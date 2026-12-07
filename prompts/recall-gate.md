@@ -1,5 +1,5 @@
 ---
-version: 3
+version: 4
 name: recall-gate.md
 slot: decision
 description: 每轮主对话召回门控、候选卡片精排及 1 跳双链扩展早停的系统分类器指令（含 true/false 双边判据，不送入 Psyber 人格上下文）
@@ -17,10 +17,10 @@ description: 每轮主对话召回门控、候选卡片精排及 1 跳双链扩�
 结合 `<resident_context>` 与 `<conversation>`，判断候选卡片 `{{card_id}}`（来自 `<memory_catalog>` 或 `<candidates>`）是否能提供常驻记忆之外的实质历史细节、原话、故事进度或教训支撑，值得在此刻自然想起。
 
 ## true
-卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景与教训。
+卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景与教训（若卡片标有 `[冷记忆]`，仅当对话明确点名或直接追问此事时才判为 true）。
 
 ## false
-卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事，强行带入会让回复显得刻意翻旧账。
+卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事（尤其是标有 `[冷记忆]` 但对话并未点名或追问此事），强行带入会让回复显得刻意翻旧账。
 
 # evidence_sufficient
 结合 `<resident_context>`、`<conversation>` 与首跳已选中的 `<selected_evidence>`，判断现有记忆信息是否已经足以自然且准确地接住最后一条 `user` 消息，无需再顺着双链展开更多关联卡片。

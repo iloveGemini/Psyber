@@ -12,8 +12,13 @@ import {
 } from "../core/decision.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
-import { combineTimeoutSignal, cosineSimilarity, ensureCardEmbeddings } from "./embeddings.ts";
-import { effectiveStatus } from "./frontmatter.ts";
+import {
+  combineTimeoutSignal,
+  ensureCardChunkEmbeddings,
+  maxChunkPairSimilarity,
+  type EmbeddedCardChunk,
+} from "./embeddings.ts";
+import { effectiveStatus, effectiveWarmth, isCardContentValid } from "./frontmatter.ts";
 import { normalizeWikiTitle, type CardIndexRow, type MemoryIndex } from "./index.ts";
 
 export type RadarScope = "bedtime" | "weekly";
@@ -239,8 +244,8 @@ export function isEligibleRadarRow(row: CardIndexRow, nowMs: number): boolean {
   ) {
     return false;
   }
-  const st = effectiveStatus(row, nowMs);
-  return st === "active" || st === "disputed";
+  if (!isCardContentValid(row.status)) return false;
+  return effectiveWarmth(row, nowMs) === "warm";
 }
 
 function parseSubSectionQuestion(
@@ -653,7 +658,7 @@ function selectPairFindings(opts: {
  */
 /**
  * 纯本地 SQLite + threads/REGISTRY.yaml 扫描久未更新的 threads/ 活跃卡片（0 LLM 调用，绝不改盘）：
- * - 豁免：decay: none、space === 'thread:lists'、kind === 'work'；
+ * - 豁免：decay: none、space === 'thread:lists'、warmth === 'cold'（含历史 faded/resolved/archived）及 status === 'obsolete'；
  * - 阈值：decay: short >= 30 天，decay: slow（或未登记）>= 90 天；
  * - 活跃度时间取 max(updated_at, last_accessed ?? 0, latestInboundLinkUpdatedAt)，兼顾历史导入卡与实时对话卡；
  * - 每次周反思最多返回 5 条最久未活跃线索，避免刷屏。
@@ -689,10 +694,10 @@ export async function scanStaleThreadFindings(opts: {
   const threadRows = memoryIndex.listAllRows().filter((r) => {
     if (!r.space.startsWith("thread:")) return false;
     if (r.space === "thread:lists") return false;
-    if (r.kind === "work") return false;
     const slug = r.space.slice("thread:".length);
     if (decayBySlug.get(slug) === "none") return false;
-    return effectiveStatus(r, nowMs) === "active";
+    if (!isCardContentValid(r.status)) return false;
+    return effectiveWarmth(r, nowMs) === "warm";
   });
   if (threadRows.length === 0) return [];
 
@@ -704,7 +709,8 @@ export async function scanStaleThreadFindings(opts: {
         `SELECT l.src_path, l.link_kind, l.target_ref, s.updated_at
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
-         WHERE s.status NOT IN ('resolved', 'archived', 'faded')`,
+         WHERE s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+           AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ src_path: string; link_kind: string; target_ref: string; updated_at: number }>;
     for (const e of edges) {
@@ -749,7 +755,7 @@ export async function scanStaleThreadFindings(opts: {
       source: "stale" as const,
       targetPath: item.row.path,
       targetTitle: item.row.title,
-      detail: `已 ${item.idleDays} 天无更新、无入链提及且未被召回（decay=${item.decay}，阈值 ${item.thresholdDays} 天）${recallNote}；若话题已自然淡出可考虑改为 status: faded，若仍长期有效可保持 active 或调整对应空间 decay: none`,
+      detail: `已 ${item.idleDays} 天无更新、无入链提及且未被召回（decay=${item.decay}，阈值 ${item.thresholdDays} 天）${recallNote}；若话题已完结/自然变冷可考虑改为 warmth: cold（仍有效、点名可捞），若仍活跃可保持默认或调整对应空间 decay: none`,
     };
   });
 }
@@ -809,7 +815,7 @@ export async function scanStaleLessonFindings(opts: {
   const candidates: Array<{ row: CardIndexRow; decay: "short" | "slow" }> = [];
   for (const r of memoryIndex.listAllRows()) {
     if (r.space !== "lessons") continue;
-    if (effectiveStatus(r, nowMs) !== "active") continue;
+    if (!isCardContentValid(r.status) || effectiveWarmth(r, nowMs) !== "warm") continue;
     const decay = resolveLessonDecay(r.path);
     if (decay) candidates.push({ row: r, decay });
   }
@@ -823,7 +829,8 @@ export async function scanStaleLessonFindings(opts: {
         `SELECT l.src_path, l.link_kind, l.target_ref, s.updated_at
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
-         WHERE s.status NOT IN ('resolved', 'archived', 'faded')`,
+         WHERE s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+           AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ src_path: string; link_kind: string; target_ref: string; updated_at: number }>;
     for (const e of edges) {
@@ -866,7 +873,7 @@ export async function scanStaleLessonFindings(opts: {
       source: "stale" as const,
       targetPath: item.row.path,
       targetTitle: item.row.title,
-      detail: `已 ${item.idleDays} 天无更新、无入链提及且未被召回（lessons 阶段性分类 decay=${item.decay}，阈值 ${item.thresholdDays} 天）${recallNote}；可核对当前环境或相处阶段是否已变化，不再适用可改为 status: archived / faded，仍有效可保持 active`,
+      detail: `已 ${item.idleDays} 天无更新、无入链提及且未被召回（lessons 阶段性分类 decay=${item.decay}，阈值 ${item.thresholdDays} 天）${recallNote}；可核对当前环境或相处阶段是否已变化，不再适用可改为 status: obsolete，暂不常用可标 warmth: cold，仍有效可保持默认`,
     };
   });
 }
@@ -934,7 +941,7 @@ export function computeFavoriteWatermarkHint(
   let totalActive = 0;
   for (const row of memoryIndex.listAllRows()) {
     if (row.space !== "favorite") continue;
-    if (effectiveStatus(row, nowMs) !== "active") continue;
+    if (!isCardContentValid(row.status) || effectiveWarmth(row, nowMs) !== "warm") continue;
     totalActive++;
     const dir = path.posix.dirname(row.path);
     folderCounts.set(dir, (folderCounts.get(dir) ?? 0) + 1);
@@ -960,7 +967,7 @@ export function computeFavoriteWatermarkHint(
       .join("、");
     segments.push(`单夹超软水位（${maxPerFolder} 张）：${topFolders}`);
   }
-  return `收藏软水位提醒（绝不拦截写入）：当前 favorite/ ${segments.join("；")}。新增收藏请更克制（仅留半年后仍值得原样重读的高光原话/瞬间），可按需拆分子文件夹或将含金量不高的旧条目标为 status: archived。`;
+  return `收藏软水位提醒（绝不拦截写入）：当前 favorite/ ${segments.join("；")}。新增收藏请更克制（仅留半年后仍值得原样重读的高光原话/瞬间），可按需拆分子文件夹或将暂不需常浮现的旧条目标为 warmth: cold。`;
 }
 
 const DEFAULT_LESSON_SOFT_MAX_CHARS = 800;
@@ -983,7 +990,16 @@ function isInactiveFrontmatterStatus(rawMarkdown: string): boolean {
       const status = String((parsed as Record<string, unknown>).status ?? "")
         .trim()
         .toLowerCase();
-      return status === "archived" || status === "faded";
+      const warmth = String((parsed as Record<string, unknown>).warmth ?? "")
+        .trim()
+        .toLowerCase();
+      return (
+        status === "obsolete" ||
+        status === "archived" ||
+        status === "faded" ||
+        status === "resolved" ||
+        warmth === "cold"
+      );
     }
   } catch {
     // frontmatter 损坏时按活跃处理，不静默漏检
@@ -1550,7 +1566,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
         let usedEmbedding = false;
         const embeddingActive = Boolean(opts.embedding && opts.embedding.isConfigured?.() !== false);
         if (embeddingActive && opts.embedding) {
-          const vecByPath = new Map<string, Float32Array>();
+          const chunksByPath = new Map<string, EmbeddedCardChunk[]>();
           const remBeforeEmbed = deadline - Date.now();
           const maxEmbedWindow = Math.max(200, remBeforeEmbed - 250);
           const embedBudget = Math.min(
@@ -1560,7 +1576,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
           try {
             const rowsToEmbed =
               scope === "weekly" ? eligibleRows : [...newCards, ...oldCards];
-            await ensureCardEmbeddings({
+            await ensureCardChunkEmbeddings({
               db: opts.db,
               memoryDir,
               rows: rowsToEmbed,
@@ -1569,7 +1585,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
               embedTimeoutMs: Math.min(8_000, embedBudget),
               maxTotalTimeoutMs: embedBudget,
               readCardBody,
-              outMap: vecByPath,
+              outMap: chunksByPath,
               signal: opts.signal,
             });
             usedEmbedding = true;
@@ -1592,16 +1608,16 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
             if (deadline - Date.now() <= 0 || /deadline|timeout|abort/i.test(msg)) {
               timedOut = true;
             }
-            // 若新卡与部分旧卡已在超时前命中缓存或完成分块，直接复用已有向量配对，避免白丢已算向量
-            const hasNewVec = newCards.some((nc) => vecByPath.has(nc.path));
+            // 若新卡与部分旧卡已在超时前命中缓存或完成分批，直接复用已有分块向量配对，避免白丢已算向量
+            const hasNewVec = newCards.some((nc) => (chunksByPath.get(nc.path)?.length ?? 0) > 0);
             const hasPoolVec = comparePool.some(
-              (oc) => !newPathSet.has(oc.path) && vecByPath.has(oc.path),
+              (oc) => !newPathSet.has(oc.path) && (chunksByPath.get(oc.path)?.length ?? 0) > 0,
             );
             if (hasNewVec && hasPoolVec) {
               usedEmbedding = true;
               matchMethod = "embedding";
               console.warn(
-                `[psyber] memory radar(${scope}) embedding partially timed out, pairing with ${vecByPath.size} available vectors:`,
+                `[psyber] memory radar(${scope}) embedding partially timed out, pairing with ${chunksByPath.size} available cards:`,
                 err,
               );
             } else {
@@ -1614,14 +1630,14 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
 
           if (usedEmbedding) {
             for (const nc of newCards) {
-              const nVec = vecByPath.get(nc.path);
-              if (!nVec) continue;
+              const nChunks = chunksByPath.get(nc.path);
+              if (!nChunks || nChunks.length === 0) continue;
               const scored: Array<{ row: CardIndexRow; sim: number; alreadyLinked: boolean }> = [];
               for (const oc of comparePool) {
                 if (nc.path === oc.path) continue;
-                const oVec = vecByPath.get(oc.path);
-                if (!oVec) continue;
-                const sim = cosineSimilarity(nVec, oVec);
+                const oChunks = chunksByPath.get(oc.path);
+                if (!oChunks || oChunks.length === 0) continue;
+                const sim = maxChunkPairSimilarity(nChunks, oChunks);
                 if (sim < cfg.minSimilarity) continue;
                 // 先过余弦门槛再做同日/双链过滤，既保证同日兄弟卡不占 Top-K 槽位，又省去 99% 无关卡的链接检查
                 const check = canPairWith(nc, oc);

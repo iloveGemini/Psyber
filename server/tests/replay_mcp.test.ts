@@ -1165,7 +1165,7 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s3.text).toContain("低量顺延 1 天");
     expect(s3.text).toContain("第二天很短");
     expect(s3.text).toContain("周日正常对话");
-    expect(s3.text).toContain("不用加粗小标题");
+    expect(s3.text).toContain("四个整理问题");
     expect(s3.text).toContain("felt");
     expect(s3.text).toContain("source_seq");
 
@@ -1665,10 +1665,10 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s2.text).toContain("daily_reflect: enabled");
     // core/open.md 必须保留原有换行
     expect(s2.text).toContain("- 挂念一：保留第一行\n- 挂念二：保留第二行");
-    // 合并模式无互相打架禁令，且共享规范底座只出现 1 次
+    // 合并模式无互相打架禁令，且共享机制与 Schema 底座只出现 1 次
     expect(s2.text).not.toContain("本轮不写也不改");
     expect(s2.text).not.toContain("严禁修改 `episodes/` 下已写好的");
-    const schemaCount = s2.text.split("# 共享规范").length - 1;
+    const schemaCount = s2.text.split("# 记忆系统怎么运行").length - 1;
     expect(schemaCount).toBe(1);
 
     // readPrompt 越权 include 拦截
@@ -1992,7 +1992,8 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     expect(s1.text).toContain("day: 2026-06-23");
     expect(s1.text).toContain("phase: lite_day");
     expect(s1.text).toContain("<lite_replay_rules>");
-    expect(s1.text).toContain("# 共享规范");
+    expect(s1.text).toContain("# 记忆系统怎么运行");
+    expect(s1.text).toContain("# 最小 Schema 与系统依赖的硬约束");
     expect(s1.text).toContain("任务一");
     expect(s1.text).toContain("任务二");
     expect(s1.text).toContain("memory_glob");
@@ -2195,7 +2196,8 @@ describe("对外记忆 MCP 第二阶段（单工具 memory_replay 搬家工具�
     const firstReq = mockChat.requests[0]!;
     const toolNames = (firstReq.tools ?? []).map((t) => t.name);
     expect(toolNames).toEqual(expect.arrayContaining(["glob", "grep", "read", "write", "edit"]));
-    expect(firstReq.systemPrompt).toContain("# 共享规范");
+    expect(firstReq.systemPrompt).toContain("# 记忆系统怎么运行");
+    expect(firstReq.systemPrompt).toContain("# 最小 Schema 与系统依赖的硬约束");
     expect(firstReq.systemPrompt).toContain("任务一");
     const userPrompt = String(firstReq.messages[0]?.content ?? "");
     expect(userPrompt).toContain("距今约 5.3 个月前");

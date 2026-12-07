@@ -5,7 +5,13 @@ import type { Database } from "bun:sqlite";
 import YAML from "yaml";
 import type { Clock } from "../core/clock.ts";
 import { stripFrontmatter } from "../core/prompts.ts";
-import { effectiveStatus, parseCardMarkdown } from "./frontmatter.ts";
+import {
+  effectiveStatus,
+  effectiveWarmth,
+  isCardContentValid,
+  isObsoleteStatus,
+  parseCardMarkdown,
+} from "./frontmatter.ts";
 import { buildSafeFtsQuery, tokenizeForFts } from "./fts.ts";
 
 export interface CardIndexRow {
@@ -14,6 +20,7 @@ export interface CardIndexRow {
   title: string;
   kind: string;
   status: string;
+  warmth?: string;
   tags: string | null;
   when_to_recall: string | null;
   date_kind: string;
@@ -32,6 +39,7 @@ export interface FtsSearchHit {
   space: string;
   kind: string;
   status: string;
+  warmth: string;
   rank: number;
   createdAt: number;
   updatedAt: number;
@@ -308,15 +316,16 @@ export class MemoryIndex {
       this.db
         .query(
           `INSERT INTO card_index (
-            path, space, title, kind, status, tags, when_to_recall,
+            path, space, title, kind, status, warmth, tags, when_to_recall,
             date_kind, expires_at, pinned, access_count, last_accessed,
             content_hash, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(path) DO UPDATE SET
             space = excluded.space,
             title = excluded.title,
             kind = excluded.kind,
             status = excluded.status,
+            warmth = excluded.warmth,
             tags = excluded.tags,
             when_to_recall = excluded.when_to_recall,
             date_kind = excluded.date_kind,
@@ -332,6 +341,7 @@ export class MemoryIndex {
           parsed.title,
           parsed.kind,
           parsed.status,
+          parsed.warmth,
           JSON.stringify(parsed.tags),
           parsed.whenToRecall,
           parsed.dateKind,
@@ -498,8 +508,9 @@ export class MemoryIndex {
       ) {
         return false;
       }
-      const st = effectiveStatus(row, nowMs);
-      return st === "active" || st === "disputed";
+      if (!isCardContentValid(row.status)) return false;
+      // 1 跳双链主动联想只带出热态卡片，避免冷记忆顺藤摸瓜刷屏
+      return effectiveWarmth(row, nowMs) === "warm";
     };
 
     const neighborMap = new Map<
@@ -615,8 +626,8 @@ export class MemoryIndex {
         `SELECT path, title, updated_at, last_accessed
          FROM card_index
          WHERE space = 'episodes'
-           AND kind = 'episode'
            AND status = 'active'
+           AND COALESCE(warmth, 'warm') = 'warm'
            AND COALESCE(pinned, 0) = 0`,
       )
       .all() as Array<{
@@ -641,7 +652,8 @@ export class MemoryIndex {
          FROM card_links l
          JOIN card_index s ON s.path = l.src_path
          WHERE s.space IN ('core', 'self', 'user', 'favorite', 'lessons')
-           AND s.status NOT IN ('resolved', 'archived', 'faded')`,
+           AND s.status NOT IN ('obsolete', 'resolved', 'archived', 'faded')
+           AND COALESCE(s.warmth, 'warm') != 'cold'`,
       )
       .all() as Array<{ link_kind: string; target_ref: string }>;
 
@@ -681,21 +693,26 @@ export class MemoryIndex {
     return res.changes;
   }
 
-  /** 极简 FTS5 2-gram 检索（自动过滤 resolved/archived/faded 与常驻前缀 / 梗概索引文件） */
-  searchFts(query: string, limit = 5): FtsSearchHit[] {
+  /**
+   * 极简 FTS5 2-gram 检索（自动过滤已废止 obsolete 与常驻前缀 / 梗概 / 反思文件）：
+   * - 默认仅返回热态有效卡片（excludeCold），避免常规调用意外翻出冷记忆；
+   * - 具备冷热分层门槛与点名直击的召回管线传 `{ includeCold: true }` 获取含冷卡的候选命中。
+   */
+  searchFts(query: string, limit = 5, opts?: { includeCold?: boolean }): FtsSearchHit[] {
     this.expireOverdueStateCards();
     const ftsExpr = buildSafeFtsQuery(query);
     if (!ftsExpr) return [];
 
     const rows = this.db
       .query(
-        `SELECT c.path, c.title, c.space, c.kind, c.status, c.expires_at, c.created_at, c.updated_at,
+        `SELECT c.path, c.title, c.space, c.kind, c.status, COALESCE(c.warmth, 'warm') AS warmth,
+                c.expires_at, c.created_at, c.updated_at,
                 bm25(card_fts, 0.0, 2.0, 2.0, 1.0) AS rank
          FROM card_fts f
          JOIN card_index c ON c.path = f.path
          WHERE card_fts MATCH ?
            AND c.space NOT IN ('self', 'user', 'core', 'gists', 'reflections')
-           AND c.status NOT IN ('resolved', 'archived', 'faded')
+           AND c.status != 'obsolete'
          ORDER BY rank ASC
          LIMIT ?`,
       )
@@ -705,6 +722,7 @@ export class MemoryIndex {
       space: string;
       kind: string;
       status: string;
+      warmth: string;
       expires_at: number | null;
       created_at: number;
       updated_at: number;
@@ -712,14 +730,20 @@ export class MemoryIndex {
     }>;
 
     const nowMs = this.clock.now();
+    const includeCold = opts?.includeCold === true;
     return rows
-      .filter((r) => effectiveStatus(r, nowMs) !== "faded")
+      .filter((r) => {
+        if (isObsoleteStatus(r.status)) return false;
+        if (!includeCold && effectiveWarmth(r, nowMs) === "cold") return false;
+        return true;
+      })
       .map((r) => ({
         path: r.path,
         title: r.title,
         space: r.space,
         kind: r.kind,
         status: effectiveStatus(r, nowMs),
+        warmth: effectiveWarmth(r, nowMs),
         rank: r.rank,
         createdAt: r.created_at,
         updatedAt: r.updated_at,

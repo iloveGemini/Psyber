@@ -1,5 +1,5 @@
 ---
-version: 3
+version: 4
 name: gist.md
 slot: memory_task
 description: 独立时间梗概写作轮 Prompt（系统第二人称派发、第一人称落笔，日→周→月→年四层压缩，无注册表与复杂 Schema 污染）
@@ -18,11 +18,10 @@ description: 独立时间梗概写作轮 Prompt（系统第二人称派发、第
   - **年梗概（`gists/years/YYYY.md`，硬上限 1200 字）**：按阶段与转折写这一年分成了哪几段、为什么转向。
 - **向上滚动是整篇重写，不是逐日缩写**：当 `<gist_context>` 列出已过完待写的周/月梗概，或提醒水位接近上限需要向上滚入月/年梗概时，按上一层的粗细整篇重写，并在月/年梗概的 frontmatter 标明 `covered_until`（月填 `YYYY-MM-DD`，年填 `YYYY-MM`）。
 
-文件头只保留最小 YAML frontmatter（`kind` 固定 `note`）：
+文件头只保留最小 YAML frontmatter：
 ```yaml
 ---
 title: YYYY-MM-DD 日梗概   # 周填 YYYY-Www 周梗概，月填 YYYY-MM 月梗概，年填 YYYY 年梗概
-kind: note
 status: active
 created: YYYY-MM-DD
 updated: YYYY-MM-DD

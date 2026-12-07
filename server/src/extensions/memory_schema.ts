@@ -24,7 +24,7 @@ export function registerMemorySchemaTool(
     tier: 3,
     security: "auto",
     description:
-      "查阅完整的记忆整理与写卡规范（[[短标题]]、标题唯一性、Frontmatter 标准字段、status 归档/淡出规则、注册表 Schema 与红线）以及当前已有的子目录结构。新建记忆卡片、建子目录、归档取代旧卡或维护 REGISTRY.yaml 前调用。",
+      "查阅完整的记忆整理与写卡规范（[[短标题]]、标题唯一性、Frontmatter 最小字段、warmth 冷热与 status 废止规则、长卡分块检索机制、注册表 Schema 与红线）以及当前已有的子目录结构。新建记忆卡片、建子目录、降温/废止旧卡或维护 REGISTRY.yaml 前调用。",
     tags: ["memory", "schema", "rules", "tidy", "write", "archive", "记忆", "规范", "整理", "写卡", "归档"],
     parameters: {
       type: "object",

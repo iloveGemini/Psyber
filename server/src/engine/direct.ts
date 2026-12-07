@@ -1670,7 +1670,7 @@ export class DirectEngine {
         if (hits.length > 0) {
           const lines = hits.map(
             (h) =>
-              `- ${h.path}（${vagueWhen(h.kind === "episode" ? h.createdAt : h.updatedAt, nowMs, tz)} · kind: ${h.kind}）：${h.title}`,
+              `- ${h.path}（${vagueWhen(h.space === "episodes" ? h.createdAt : h.updatedAt, nowMs, tz)}）：${h.title}`,
           );
           renderedBlock = `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考">\n${lines.join("\n")}\n</recalled_memories>`;
           ctxBlocks.push(renderedBlock);

@@ -57,6 +57,17 @@ export interface RecallSensitiveConfig {
   ftsMinScore: number;
 }
 
+export interface RecallColdConfig {
+  /** 冷记忆点名通道的向量粗筛最低余弦相似度门槛（0..1，默认 0.52；调高更严格减少泛聊误触发，调低更容易捞出旧冷记忆） */
+  embedMinScore: number;
+  /** 冷记忆在 FTS5 降级模式下的最低归一化关键词分数门槛（0..1，默认 0.48；调高减少弱撞词，调低放宽冷记忆字面命中） */
+  ftsMinScore: number;
+  /** 冷记忆进入精排后的通过门槛（0..1，默认 0.50；明确标题直呼时自动放宽至 max(rerank.threshold, 0.42)） */
+  rerankThreshold: number;
+  /** 每轮最多带入精排候选池的冷记忆张数（单位：张，默认 3；调大允许同时查更多冷记忆，调小更克制） */
+  maxCandidates: number;
+}
+
 export interface RecallConfig {
   /** 单轮注入记忆卡片的字符总预算（单位：字符，默认 3200；调大可塞入更多历史细节但增加单轮上下文开销，调小更精简但可能截断长卡） */
   charBudget: number;
@@ -90,7 +101,9 @@ export interface RecallConfig {
   multiHop?: RecallMultiHopConfig;
   /** 高敏私密记忆区（memory/sensitive/）的外部向量隔离与高门槛召回策略 */
   sensitive?: RecallSensitiveConfig;
-  /** 普通情景切片（episodes/ ep-*.md）无 core/favorite/lessons 入链且未 pinned 时，超过此天数未更新且未被召回即在索引层自动软淡出召回（单位：天，默认 90；设为 0 禁用） */
+  /** 有效冷记忆（warmth: cold、历史 faded/resolved/archived 及超 90 天自然降温的 episodes/）的点名直击门槛与配额 */
+  cold?: RecallColdConfig;
+  /** 普通情景切片（episodes/ ep-*.md）无 core/favorite/lessons 入链且未 pinned 时，超过此天数未更新且未被召回即在索引层自动降为冷态（平时隐身、点名仍可秒捞；单位：天，默认 90；设为 0 禁用） */
   episodeFadeDays?: number;
 }
 
@@ -123,6 +136,12 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     allowExternalEmbedding: false,
     rerankThreshold: 0.55,
     ftsMinScore: 0.45,
+  },
+  cold: {
+    embedMinScore: 0.52,
+    ftsMinScore: 0.48,
+    rerankThreshold: 0.5,
+    maxCandidates: 3,
   },
   episodeFadeDays: 90,
 };
@@ -164,6 +183,8 @@ export function mergeRecallConfig(
   const pHop = isPlainRecord(p?.multiHop) ? p!.multiHop : undefined;
   const bSens = isPlainRecord(b?.sensitive) ? b!.sensitive : undefined;
   const pSens = isPlainRecord(p?.sensitive) ? p!.sensitive : undefined;
+  const bCold = isPlainRecord(b?.cold) ? b!.cold : undefined;
+  const pCold = isPlainRecord(p?.cold) ? p!.cold : undefined;
   const neighborThreshold = pickOptFinite(
     bHop?.neighborThreshold,
     pHop?.neighborThreshold,
@@ -248,6 +269,33 @@ export function mergeRecallConfig(
         bSens?.ftsMinScore,
         pSens?.ftsMinScore,
         DEFAULT_RECALL_CONFIG.sensitive!.ftsMinScore,
+      ),
+    },
+    cold: {
+      embedMinScore: pickFinite(
+        bCold?.embedMinScore,
+        pCold?.embedMinScore,
+        DEFAULT_RECALL_CONFIG.cold!.embedMinScore,
+      ),
+      ftsMinScore: pickFinite(
+        bCold?.ftsMinScore,
+        pCold?.ftsMinScore,
+        DEFAULT_RECALL_CONFIG.cold!.ftsMinScore,
+      ),
+      rerankThreshold: pickFinite(
+        bCold?.rerankThreshold,
+        pCold?.rerankThreshold,
+        DEFAULT_RECALL_CONFIG.cold!.rerankThreshold,
+      ),
+      maxCandidates: Math.max(
+        0,
+        Math.floor(
+          pickFinite(
+            bCold?.maxCandidates,
+            pCold?.maxCandidates,
+            DEFAULT_RECALL_CONFIG.cold!.maxCandidates,
+          ),
+        ),
       ),
     },
     episodeFadeDays: Math.max(

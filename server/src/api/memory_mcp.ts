@@ -24,8 +24,19 @@ import type { AsyncMutex } from "../core/mutex.ts";
 import { stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { McpReplayRunner } from "../engine/replay_runner.ts";
-import { cosineSimilarity, ensureCardEmbeddings } from "../memory/embeddings.ts";
-import { effectiveStatus, filterActiveStateMarkdown } from "../memory/frontmatter.ts";
+import {
+  SINGLE_CHUNK_MAX_CHARS,
+  buildFocusedChunkExcerpt,
+  pickBestChunkByKeywords,
+  type CardChunk,
+} from "../memory/chunks.ts";
+import { bestChunkMatch, ensureCardChunkEmbeddings } from "../memory/embeddings.ts";
+import {
+  effectiveWarmth,
+  extractDirectMatchTitle,
+  filterActiveStateMarkdown,
+  isCardContentValid,
+} from "../memory/frontmatter.ts";
 import { renderUpcomingDatesBlock } from "../memory/dates.ts";
 import { buildContinuityBlock } from "../memory/gist.ts";
 import type { CardIndexRow, MemoryIndex } from "../memory/index.ts";
@@ -281,13 +292,6 @@ function sanitizeCommitPart(raw: unknown, maxLen: number): string {
     .slice(0, maxLen);
 }
 
-function extractCardExcerpt(rawMarkdown: string, maxChars = 280): string {
-  const body = stripFrontmatter(rawMarkdown).trim().replace(/\s+/g, " ");
-  const chars = Array.from(body);
-  if (chars.length <= maxChars) return body;
-  return `${chars.slice(0, maxChars).join("")}…`;
-}
-
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(raw)));
@@ -452,13 +456,17 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
     const nowMs = deps.clock.now();
     const tz = deps.clock.timeZone;
 
-    const episodeFadeDays = deps.getConfig().recall?.episodeFadeDays ?? 90;
+    const recallCfg = deps.getConfig().recall;
+    const episodeFadeDays = recallCfg?.episodeFadeDays ?? 90;
+    const coldEmbedMinScore = recallCfg?.cold?.embedMinScore ?? 0.52;
+    const coldFtsMinScore = recallCfg?.cold?.ftsMinScore ?? 0.48;
     const softFadedEpisodes = deps.memoryIndex.computeSoftFadedEpisodePaths({
       fadeAfterDays: episodeFadeDays,
       nowMs,
     });
     const allRows = deps.memoryIndex.listAllRows();
     const searchableRows: CardIndexRow[] = [];
+    const coldPathSet = new Set<string>();
     const rowByPath = new Map<string, CardIndexRow>();
     for (const r of allRows) {
       rowByPath.set(r.path, r);
@@ -468,19 +476,29 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
         r.space === "core" ||
         r.space === "gists" ||
         r.space === "reflections" ||
-        r.space === "sensitive" ||
-        softFadedEpisodes.has(r.path)
+        r.space === "sensitive"
       ) {
         continue;
       }
-      const st = effectiveStatus(r, nowMs);
-      if (st === "resolved" || st === "archived" || st === "faded") {
+      // 仅 status: obsolete 彻底屏蔽；有效冷卡（warmth: cold / 历史 faded,resolved,archived / >90d episodes）保留点名高分直击能力
+      if (!isCardContentValid(r.status)) {
         continue;
+      }
+      if (effectiveWarmth(r, nowMs, softFadedEpisodes.has(r.path)) === "cold") {
+        coldPathSet.add(r.path);
       }
       searchableRows.push(r);
     }
 
-    const ftsHits = deps.memoryIndex.searchFts(query, Math.max(limit * 2, 16));
+    const normalizedQueryLower = query.normalize("NFKC").toLowerCase();
+    const isDirectTitleHit = (row: CardIndexRow): boolean => {
+      const coreTitle = extractDirectMatchTitle(row.title);
+      return coreTitle !== null && normalizedQueryLower.includes(coreTitle);
+    };
+
+    const ftsHits = deps.memoryIndex.searchFts(query, Math.max(limit * 3, 24), {
+      includeCold: true,
+    });
     const kwScoreByPath = new Map<string, number>();
     for (const hit of ftsHits) {
       // sqlite bm25 为负数（越小越相关），转为 (0, 1] 归一化分
@@ -490,17 +508,18 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
     }
 
     const semScoreByPath = new Map<string, number>();
+    const matchedChunkByPath = new Map<string, CardChunk>();
     let usedEmbedding = false;
     let embeddingFallbackNote = "";
 
     if (deps.embedding && searchableRows.length > 0) {
       try {
-        const [queryVec, cardVecs] = await Promise.all([
+        const [queryVec, cardChunks] = await Promise.all([
           deps.embedding.embed(query, {
             signal: AbortSignal.timeout(SEARCH_EMBED_TIMEOUT_MS),
             taskType: "query",
           }),
-          ensureCardEmbeddings({
+          ensureCardChunkEmbeddings({
             db: deps.db,
             memoryDir,
             rows: searchableRows,
@@ -512,26 +531,47 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
         ]);
         usedEmbedding = true;
         for (const r of searchableRows) {
-          const vec = cardVecs.get(r.path);
-          if (!vec) continue;
-          const sim = cosineSimilarity(queryVec, vec);
-          if (sim > 0) semScoreByPath.set(r.path, sim);
+          const chunks = cardChunks.get(r.path);
+          if (!chunks || chunks.length === 0) continue;
+          const hit = bestChunkMatch(queryVec, chunks);
+          if (hit && hit.score > 0) {
+            semScoreByPath.set(r.path, hit.score);
+            matchedChunkByPath.set(r.path, hit.chunk);
+          }
         }
       } catch {
         embeddingFallbackNote = "[提示：向量服务暂不可用，本次已自动降级为本地 FTS5 全文检索]\n";
       }
     }
 
-    const scored: Array<{ row: CardIndexRow; score: number; sem: number; kw: number }> = [];
+    const scored: Array<{
+      row: CardIndexRow;
+      score: number;
+      sem: number;
+      kw: number;
+      isCold: boolean;
+    }> = [];
     for (const r of searchableRows) {
+      const isCold = coldPathSet.has(r.path);
+      const directHit = isCold && isDirectTitleHit(r);
       const sem = semScoreByPath.get(r.path) ?? 0;
       const kw = kwScoreByPath.get(r.path) ?? 0;
+      if (isCold) {
+        // 冷记忆平时不混入泛搜，仅在标题直呼或跨过冷记忆高门槛时放行
+        const coldPassed =
+          directHit ||
+          (usedEmbedding ? sem >= coldEmbedMinScore : kw >= coldFtsMinScore);
+        if (!coldPassed) continue;
+        const score = directHit ? Math.max(0.85, 0.75 * sem + 0.25 * Math.max(kw, 0.8)) : usedEmbedding ? 0.75 * sem + 0.25 * kw : kw;
+        scored.push({ row: r, score, sem, kw, isCold: true });
+        continue;
+      }
       if (usedEmbedding) {
         if (sem < 0.2 && kw <= 0) continue;
         const score = 0.75 * sem + 0.25 * kw;
-        scored.push({ row: r, score, sem, kw });
+        scored.push({ row: r, score, sem, kw, isCold: false });
       } else if (kw > 0) {
-        scored.push({ row: r, score: kw, sem: 0, kw });
+        scored.push({ row: r, score: kw, sem: 0, kw, isCold: false });
       }
     }
 
@@ -551,16 +591,34 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       let excerpt = "";
       try {
         const raw = await fs.readFile(path.join(memoryDir, item.row.path), "utf8");
-        excerpt = extractCardExcerpt(raw, 280);
+        const body = stripFrontmatter(raw).trim();
+        let chunk = matchedChunkByPath.get(item.row.path) ?? null;
+        if (chunk && !chunk.text && body.length > 0) {
+          chunk = { ...chunk, text: body.slice(chunk.charStart, chunk.charEnd) };
+        } else if (!chunk && body.length > SINGLE_CHUNK_MAX_CHARS) {
+          chunk = pickBestChunkByKeywords(body, query);
+        }
+        excerpt = buildFocusedChunkExcerpt({
+          body,
+          cardPath: item.row.path,
+          matchedChunk: chunk,
+          maxChars: 320,
+          mode: "gate",
+        });
       } catch {
         excerpt = "（正文读取失败）";
       }
-      const whenMs = item.row.kind === "episode" ? item.row.created_at : item.row.updated_at;
+      const whenMs = item.row.space === "episodes" ? item.row.created_at : item.row.updated_at;
       const when = vagueWhen(whenMs, nowMs, tz);
       const recallHint = item.row.when_to_recall ? ` | 何时想起：${item.row.when_to_recall}` : "";
+      const coldTag = item.isCold ? " | [冷记忆]" : "";
+      const kindPart =
+        item.row.space.startsWith("thread:") && item.row.kind && item.row.kind !== "note"
+          ? `/${item.row.kind}`
+          : "";
       blocks.push(
         `[${i + 1}] [[${item.row.title}]] (${item.row.path})\n` +
-          `类型：${item.row.space}/${item.row.kind} | 时间：${when} | 相关分：${item.score.toFixed(2)}${recallHint}\n` +
+          `空间：${item.row.space}${kindPart}${coldTag} | 时间：${when} | 相关分：${item.score.toFixed(2)}${recallHint}\n` +
           `摘要：${excerpt}`,
       );
     }
@@ -569,6 +627,7 @@ export function registerMemoryMcpRoutes(app: Hono, deps: MemoryMcpRouteDeps): vo
       const anchorPaths = top.map((t) => t.row.path);
       const excludePaths = new Set<string>(anchorPaths);
       for (const p of softFadedEpisodes) excludePaths.add(p);
+      for (const p of coldPathSet) excludePaths.add(p);
       const neighbors = deps.memoryIndex
         .findLinkedNeighbors(anchorPaths, {
           excludePaths,

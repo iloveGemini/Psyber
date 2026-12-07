@@ -145,7 +145,7 @@ describe("双层记忆淡出机制（episodes 索引层软淡出 + threads 周�
     expect(fadedDisabled.size).toBe(0);
   });
 
-  test("threads/ 久未更新只读雷达：按 decay 阈值扫描、豁免 none/lists/work、入链保活、单次上限 5 条且无决策模型亦可出块", async () => {
+  test("threads/ 久未更新只读雷达：按 decay 阈值扫描、豁免 none/lists/cold、入链保活、单次上限 5 条且无决策模型亦可出块", async () => {
     // 虚拟当前时间：2026-11-20
     ctx = await createTestContext({ initialTimeMs: Date.UTC(2026, 10, 20, 4, 0, 0) });
 
@@ -241,13 +241,12 @@ describe("双层记忆淡出机制（episodes 索引层软淡出 + threads 周�
       { trustFrontmatterDates: true },
     );
 
-    // 4. 豁免项：decay: none / thread:lists / kind: work（即使超 200 天也不报）
+    // 4. 豁免项：decay: none / thread:lists / warmth: cold（即使超 200 天也不报）
     await ctx.tools.write(
       "threads/writing/novel.md",
       [
         "---",
         "title: 作品·星海漫游",
-        "kind: serial",
         "status: active",
         "created: 2026-03-01",
         "updated: 2026-03-01",
@@ -261,7 +260,6 @@ describe("双层记忆淡出机制（episodes 索引层软淡出 + threads 周�
       [
         "---",
         "title: 清单·年度书单",
-        "kind: note",
         "status: active",
         "created: 2026-03-01",
         "updated: 2026-03-01",
@@ -275,8 +273,8 @@ describe("双层记忆淡出机制（episodes 索引层软淡出 + threads 周�
       [
         "---",
         "title: 作品·手绘插画",
-        "kind: work",
         "status: active",
+        "warmth: cold",
         "created: 2026-03-01",
         "updated: 2026-03-01",
         "---",

@@ -9,13 +9,32 @@ import { sanitizeUnicode, type DecisionClient, type DecisionQuestion } from "../
 import type { EmbeddingClient } from "../core/embedding.ts";
 import type { RerankerClient } from "../core/reranker.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
-import { cosineSimilarity, ensureCardEmbeddings } from "./embeddings.ts";
-import { effectiveStatus } from "./frontmatter.ts";
+import {
+  SINGLE_CHUNK_MAX_CHARS,
+  buildFocusedChunkExcerpt,
+  pickBestChunkByKeywords,
+  type CardChunk,
+} from "./chunks.ts";
+import {
+  bestChunkMatch,
+  ensureCardChunkEmbeddings,
+  type EmbeddedCardChunk,
+} from "./embeddings.ts";
+import {
+  effectiveWarmth,
+  extractDirectMatchTitle,
+  isCardContentValid,
+} from "./frontmatter.ts";
 import type { CardIndexRow, MemoryIndex } from "./index.ts";
 
 export type { EmbeddingClient, RerankerClient };
 
-export type RecallTrack = "same_activity" | "cross_vector" | "daily_recent" | "linked_hop";
+export type RecallTrack =
+  | "same_activity"
+  | "cross_vector"
+  | "daily_recent"
+  | "linked_hop"
+  | "cold_direct";
 
 export interface RecallTurnContext {
   role: "user" | "assistant";
@@ -106,9 +125,9 @@ const DEFAULT_GATE_CARD_RELEVANCE: RecallGateQuestionSpec = {
     "结合 `<resident_context>` 与 `<conversation>`，判断候选卡片 `{{card_id}}`（来自 `<memory_catalog>` 或 `<candidates>`）是否能提供常驻记忆之外的实质历史细节、原话、故事进度或教训支撑，值得在此刻自然想起。",
   criteria: {
     true_description:
-      "卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景与教训。",
+      "卡片 `{{card_id}}` 的主题、经历、原话或触发条件（`when_to_recall`）直接回应最后一条 `user` 消息的回指、续接当前讨论的线索，或为当下话题补充常驻记忆里没有的关键背景与教训（若卡片标有 `[冷记忆]`，仅当对话明确点名或直接追问此事时才判为 true）。",
     false_description:
-      "卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事，强行带入会让回复显得刻意翻旧账。",
+      "卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事（尤其是标有 `[冷记忆]` 但对话并未点名或追问此事），强行带入会让回复显得刻意翻旧账。",
   },
 };
 
@@ -309,6 +328,12 @@ interface CandidateEntry {
   kwScore: number;
   rerankScore: number | null;
   finalScore: number;
+  /** 是否属于冷记忆（warmth: cold / 历史 faded,resolved,archived / 超 90 天软降温 episodes） */
+  isCold?: boolean;
+  /** 本轮用户发言是否直接点名了卡片核心标题 */
+  directTitleHit?: boolean;
+  /** 长卡命中的最相关片段（供精排与聚焦注入复用） */
+  matchedChunk?: CardChunk | null;
 }
 
 /**
@@ -361,8 +386,30 @@ export async function recallMemories(opts: {
   const sensitiveAllowExternalEmbedding = sensitiveCfg.allowExternalEmbedding === true;
   const sensitiveRerankThreshold = Math.max(rerankThreshold, sensitiveCfg.rerankThreshold ?? 0.55);
   const sensitiveFtsMinScore = Math.max(ftsMinScore, sensitiveCfg.ftsMinScore ?? 0.45);
-  const effectiveRerankThresholdFor = (row: CardIndexRow): number =>
-    row.space === "sensitive" ? sensitiveRerankThreshold : rerankThreshold;
+  const coldCfg = cfg.cold ?? DEFAULT_RECALL_CONFIG.cold!;
+  const coldEmbedMinScore = Math.max(fallbackMinSemScore, coldCfg.embedMinScore ?? 0.52);
+  const coldFtsMinScore = Math.max(ftsMinScore, coldCfg.ftsMinScore ?? 0.48);
+  const coldRerankThreshold = Math.max(rerankThreshold, coldCfg.rerankThreshold ?? 0.5);
+  const coldDirectTitleRerankThreshold = Math.max(rerankThreshold, 0.42);
+  const coldMaxCandidates = Math.max(0, coldCfg.maxCandidates ?? 3);
+
+  const effectiveRerankThresholdFor = (cand: {
+    row: CardIndexRow;
+    isCold?: boolean;
+    directTitleHit?: boolean;
+  }): number => {
+    let th = rerankThreshold;
+    if (cand.isCold) {
+      th = Math.max(
+        th,
+        cand.directTitleHit ? coldDirectTitleRerankThreshold : coldRerankThreshold,
+      );
+    }
+    if (cand.row.space === "sensitive") {
+      th = Math.max(th, sensitiveRerankThreshold);
+    }
+    return th;
+  };
 
   if (!opts.activityHint && isBlankTurn(query)) {
     return { skipped: true, items: [], renderedBlock: null, gateScore: null, usedDecisionGate: false };
@@ -406,21 +453,39 @@ export async function recallMemories(opts: {
     fadeAfterDays: cfg.episodeFadeDays ?? 90,
     nowMs,
   });
-  const allActive = index.listAllRows().filter((r) => {
+  const allValidNonCore = index.listAllRows().filter((r) => {
     if (
       r.space === "self" ||
       r.space === "user" ||
       r.space === "core" ||
       r.space === "gists" ||
       r.space === "reflections" ||
-      r.kind === "reflection" ||
-      softFadedEpisodes.has(r.path)
+      r.kind === "reflection"
     ) {
       return false;
     }
-    const st = effectiveStatus(r, nowMs);
-    return st === "active" || st === "disputed";
+    // 仅 status: obsolete 彻底退出所有自动召回；历史 faded/resolved/archived 仍属有效内容，归入冷态按需点名捞出
+    return isCardContentValid(r.status);
   });
+
+  const allActive: CardIndexRow[] = [];
+  const coldRows: CardIndexRow[] = [];
+  const coldPathSet = new Set<string>();
+  for (const r of allValidNonCore) {
+    const wm = effectiveWarmth(r, nowMs, softFadedEpisodes.has(r.path));
+    if (wm === "cold") {
+      coldRows.push(r);
+      coldPathSet.add(r.path);
+    } else {
+      allActive.push(r);
+    }
+  }
+
+  const normalizedQueryLower = query.normalize("NFKC").toLowerCase();
+  const isDirectTitleHit = (row: CardIndexRow): boolean => {
+    const coreTitle = extractDirectMatchTitle(row.title);
+    return coreTitle !== null && normalizedQueryLower.includes(coreTitle);
+  };
 
   // Step 1.5: 全卡目录直扫模式（活跃卡数 <= catalogScanMaxCards 且决策门控可用时，直接全量扫描「标题 + when_to_recall」，彻底绕开 FTS5 字面漏召）
   let matchedActivitySlug = opts.activityHint ?? null;
@@ -447,7 +512,7 @@ export async function recallMemories(opts: {
   let hopStoppedReason: string | undefined;
   let sufficiencyScore: number | null = null;
   let hopQueryVec: Float32Array | null = null;
-  let hopCardVecs: Map<string, Float32Array> | null = null;
+  let hopCardChunks: Map<string, EmbeddedCardChunk[]> | null = null;
   let hop0PoolAnchors: string[] = [];
 
   const cardBodyCache = new Map<string, string | null>();
@@ -464,6 +529,25 @@ export async function recallMemories(opts: {
     }
   };
 
+  /** 为候选卡补全长卡命中片段（向量快路径还原 slice，非向量路径按关键词本地定位最相关块） */
+  const resolveMatchedChunk = (cand: CandidateEntry, rawBody: string | null): CardChunk | null => {
+    if (!rawBody) return null;
+    const trimmed = rawBody.trim();
+    if (cand.matchedChunk) {
+      if (!cand.matchedChunk.text && trimmed.length > 0) {
+        const hydratedText = trimmed.slice(cand.matchedChunk.charStart, cand.matchedChunk.charEnd);
+        cand.matchedChunk = { ...cand.matchedChunk, text: hydratedText };
+      }
+      return cand.matchedChunk;
+    }
+    if (trimmed.length > SINGLE_CHUNK_MAX_CHARS) {
+      const picked = pickBestChunkByKeywords(trimmed, retrievalQuery);
+      cand.matchedChunk = picked;
+      return picked;
+    }
+    return null;
+  };
+
   let cachedGateContextPromise: Promise<{
     promptInst: RecallGatePromptSpec;
     residentBlock: string | null;
@@ -478,36 +562,101 @@ export async function recallMemories(opts: {
     return cachedGateContextPromise;
   };
 
-  const rowByPath = new Map<string, CardIndexRow>(allActive.map((r) => [r.path, r]));
+  const rowByPath = new Map<string, CardIndexRow>(allValidNonCore.map((r) => [r.path, r]));
   const eligibleForCatalog = allActive.filter((r) => !recentPaths.has(r.path));
+  const eligibleColdRows = coldRows.filter((r) => !recentPaths.has(r.path));
+
+  /**
+   * 收集目录直扫 / 非向量模式下的冷记忆点名候选：
+   * - 标题直呼（query 包含核心标题）优先；
+   * - 本地 FTS5 强命中补充（高敏冷卡仍遵守 sensitiveFtsMinScore 与隔离规则）。
+   */
+  const collectColdCatalogHits = (): Array<{
+    row: CardIndexRow;
+    kwScore: number;
+    directTitleHit: boolean;
+  }> => {
+    if (coldMaxCandidates <= 0 || eligibleColdRows.length === 0) return [];
+    const byPath = new Map<
+      string,
+      { row: CardIndexRow; kwScore: number; directTitleHit: boolean }
+    >();
+    for (const row of eligibleColdRows) {
+      if (row.space === "sensitive" && !sensitiveAllowExternalEmbedding) continue;
+      if (isDirectTitleHit(row)) {
+        byPath.set(row.path, { row, kwScore: 1, directTitleHit: true });
+      }
+    }
+    const rawHits = [
+      ...index.searchFts(query, 12, { includeCold: true }),
+      ...(retrievalQuery !== query ? index.searchFts(retrievalQuery, 12, { includeCold: true }) : []),
+    ];
+    for (const hit of rawHits) {
+      if (!coldPathSet.has(hit.path) || recentPaths.has(hit.path)) continue;
+      const row = rowByPath.get(hit.path);
+      if (!row) continue;
+      const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
+      const directHit = isDirectTitleHit(row);
+      const minFts =
+        row.space === "sensitive" ? Math.max(coldFtsMinScore, sensitiveFtsMinScore) : coldFtsMinScore;
+      if (!directHit && allValidNonCore.length >= 10 && kwScore < minFts) continue;
+      const prev = byPath.get(row.path);
+      if (!prev || kwScore > prev.kwScore) {
+        byPath.set(row.path, {
+          row,
+          kwScore: prev ? Math.max(prev.kwScore, kwScore) : kwScore,
+          directTitleHit: prev?.directTitleHit || directHit,
+        });
+      }
+    }
+    return Array.from(byPath.values())
+      .sort(
+        (a, b) =>
+          Number(b.directTitleHit) - Number(a.directTitleHit) ||
+          b.kwScore - a.kwScore ||
+          b.row.updated_at - a.row.updated_at,
+      )
+      .slice(0, coldMaxCandidates);
+  };
 
   // 默认隔离外部模型时，全卡直扫也不把未命中的 sensitive/ 标题与触发提示发给云端 decisionClient：
   // 仅当本地 FTS5 先命中高敏卡，才把该卡纳入本次目录直扫参与高门槛精排。
-  const getCatalogRowsForScan = (): CardIndexRow[] => {
-    if (sensitiveAllowExternalEmbedding) return eligibleForCatalog;
-    const hasSensitive = eligibleForCatalog.some((r) => r.space === "sensitive");
-    if (!hasSensitive) return eligibleForCatalog;
-    const localSensHitPaths = new Set<string>();
-    const rawHits = [
-      ...index.searchFts(query, 12),
-      ...(retrievalQuery !== query ? index.searchFts(retrievalQuery, 12) : []),
-    ];
-    for (const hit of rawHits) {
-      const row = rowByPath.get(hit.path);
-      if (!row || row.space !== "sensitive") continue;
-      const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
-      if (allActive.length < 10 || kwScore >= sensitiveFtsMinScore) {
-        localSensHitPaths.add(hit.path);
+  const getCatalogRowsForScan = (): Array<{
+    row: CardIndexRow;
+    isCold: boolean;
+    directTitleHit: boolean;
+  }> => {
+    let warmList = eligibleForCatalog;
+    if (!sensitiveAllowExternalEmbedding && eligibleForCatalog.some((r) => r.space === "sensitive")) {
+      const localSensHitPaths = new Set<string>();
+      const rawHits = [
+        ...index.searchFts(query, 12),
+        ...(retrievalQuery !== query ? index.searchFts(retrievalQuery, 12) : []),
+      ];
+      for (const hit of rawHits) {
+        const row = rowByPath.get(hit.path);
+        if (!row || row.space !== "sensitive" || coldPathSet.has(row.path)) continue;
+        const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
+        if (allActive.length < 10 || kwScore >= sensitiveFtsMinScore) {
+          localSensHitPaths.add(hit.path);
+        }
       }
+      warmList = eligibleForCatalog.filter(
+        (r) => r.space !== "sensitive" || localSensHitPaths.has(r.path),
+      );
     }
-    return eligibleForCatalog.filter(
-      (r) => r.space !== "sensitive" || localSensHitPaths.has(r.path),
-    );
+    const entries: Array<{ row: CardIndexRow; isCold: boolean; directTitleHit: boolean }> =
+      warmList.map((row) => ({ row, isCold: false, directTitleHit: false }));
+    const coldHits = collectColdCatalogHits();
+    for (const ch of coldHits) {
+      entries.push({ row: ch.row, isCold: true, directTitleHit: ch.directTitleHit });
+    }
+    return entries;
   };
 
   const runCatalogScan = async (): Promise<RecallResult | null> => {
-    const catalogRows = getCatalogRowsForScan();
-    if (!opts.decisionClient || catalogRows.length === 0) return null;
+    const catalogEntries = getCatalogRowsForScan();
+    if (!opts.decisionClient || catalogEntries.length === 0) return null;
     try {
       const { promptInst, residentBlock } = await getGateBaseContext();
       const convLines = [
@@ -518,10 +667,12 @@ export async function recallMemories(opts: {
       const questions: Record<string, DecisionQuestion> = {
         needs_memory: buildNoulQuestion(promptInst.needsMemory),
       };
-      for (let i = 0; i < catalogRows.length; i++) {
-        const row = catalogRows[i];
+      for (let i = 0; i < catalogEntries.length; i++) {
+        const entry = catalogEntries[i]!;
+        const row = entry.row;
         const hint = row.when_to_recall ? `|${clipForGate(row.when_to_recall, 50)}` : "";
-        catalogLines.push(`[c${i}] ${clipForGate(row.title, 36)}${hint}`);
+        const coldTag = entry.isCold ? "[冷记忆] " : "";
+        catalogLines.push(`[c${i}] ${coldTag}${clipForGate(row.title, 36)}${hint}`);
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
       }
 
@@ -555,27 +706,37 @@ export async function recallMemories(opts: {
       }
 
       const spaceKey = matchedActivitySlug ? `thread:${matchedActivitySlug}` : null;
-      const scoredCatalog: Array<{ row: CardIndexRow; score: number }> = [];
+      const scoredCatalog: Array<{ row: CardIndexRow; score: number; isCold: boolean }> = [];
       const passed: CandidateEntry[] = [];
-      for (let i = 0; i < catalogRows.length; i++) {
-        const row = catalogRows[i];
+      for (let i = 0; i < catalogEntries.length; i++) {
+        const entry = catalogEntries[i]!;
+        const row = entry.row;
         const score = res.answers[`c${i}`]?.noul ?? 0;
-        scoredCatalog.push({ row, score });
-        if (score >= effectiveRerankThresholdFor(row)) {
+        scoredCatalog.push({ row, score, isCold: entry.isCold });
+        if (score >= effectiveRerankThresholdFor(entry)) {
           passed.push({
             row,
-            track: spaceKey && row.space === spaceKey ? "same_activity" : "cross_vector",
+            track: entry.isCold
+              ? "cold_direct"
+              : spaceKey && row.space === spaceKey
+                ? "same_activity"
+                : "cross_vector",
             semScore: 0,
             kwScore: 0,
             rerankScore: score,
             finalScore: score,
+            isCold: entry.isCold,
+            directTitleHit: entry.directTitleHit,
           });
         }
       }
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
       scoredCatalog.sort((a, b) => b.score - a.score);
-      hop0PoolAnchors = scoredCatalog.slice(0, 2).map((x) => x.row.path);
+      hop0PoolAnchors = scoredCatalog
+        .filter((x) => !x.isCold)
+        .slice(0, 2)
+        .map((x) => x.row.path);
       return null;
     } catch (err) {
       timedOut = true;
@@ -588,13 +749,13 @@ export async function recallMemories(opts: {
   };
 
   // 配置了向量或独立精排模型时，跳过全卡目录直扫（避免截胡向量/精排路线）；
-  // 未配置二者且活跃卡 <= catalogScanMaxCards 时启用全卡目录直扫绕开 FTS5 字面漏召。
+  // 未配置二者且活跃热卡 <= catalogScanMaxCards 时启用全卡目录直扫（并叠加点名命中的冷卡）绕开 FTS5 字面漏召。
   const canCatalogScan =
     !rerankerActive &&
     gateEnabled &&
     Boolean(opts.decisionClient) &&
     catalogScanMaxCards > 0 &&
-    eligibleForCatalog.length > 0 &&
+    (eligibleForCatalog.length > 0 || eligibleColdRows.length > 0) &&
     eligibleForCatalog.length <= catalogScanMaxCards;
   const shouldCatalogScan = !embeddingActive && canCatalogScan;
 
@@ -635,89 +796,143 @@ export async function recallMemories(opts: {
     const hybridFtsWithEmbedding = cfg.hybridFtsWithEmbedding === true;
 
     const collectFtsHits = () => {
-      const ftsHits = index.searchFts(query, globalLimit + 6);
+      const ftsHits = index.searchFts(query, globalLimit + 6, { includeCold: true });
       if (retrievalQuery !== query) {
         const seenFts = new Set(ftsHits.map((h) => h.path));
-        for (const hit of index.searchFts(retrievalQuery, globalLimit + 6)) {
+        for (const hit of index.searchFts(retrievalQuery, globalLimit + 6, { includeCold: true })) {
           if (!seenFts.has(hit.path)) {
             ftsHits.push(hit);
             seenFts.add(hit.path);
           }
         }
       }
-      const list: Array<{ row: CardIndexRow; kwScore: number }> = [];
+      const list: Array<{ row: CardIndexRow; kwScore: number; isCold: boolean }> = [];
       for (const hit of ftsHits) {
-        if (selectedPaths.has(hit.path) || recentPaths.has(hit.path) || softFadedEpisodes.has(hit.path)) {
+        if (selectedPaths.has(hit.path) || recentPaths.has(hit.path)) {
           continue;
         }
-        const row = index.getRow(hit.path);
-        if (!row || row.kind === "reflection") continue;
+        const row = rowByPath.get(hit.path);
+        if (!row) continue;
+        const isCold = coldPathSet.has(row.path);
         const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
         if (row.space === "sensitive" && allActive.length >= 10 && kwScore < sensitiveFtsMinScore) {
           continue;
         }
-        list.push({ row, kwScore });
+        list.push({ row, kwScore, isCold });
       }
       return list;
     };
 
-    const embeddableRemaining = sensitiveAllowExternalEmbedding
+    const embeddableWarm = sensitiveAllowExternalEmbedding
       ? remaining
       : remaining.filter((r) => r.space !== "sensitive");
+    const embeddableCold =
+      coldMaxCandidates > 0
+        ? sensitiveAllowExternalEmbedding
+          ? eligibleColdRows
+          : eligibleColdRows.filter((r) => r.space !== "sensitive")
+        : [];
+    const embeddableAll = [...embeddableWarm, ...embeddableCold];
+    const coldCandidatesAdded: CandidateEntry[] = [];
 
-    if (embeddingActive && opts.embedding && embeddableRemaining.length > 0) {
+    if (embeddingActive && opts.embedding && embeddableAll.length > 0) {
       try {
         const qVec = await opts.embedding.embed(retrievalQuery, {
           signal: AbortSignal.timeout(embedTimeoutMs),
           taskType: "query",
         });
 
-        const vecByPath = new Map<string, Float32Array>();
+        const chunksByPath = new Map<string, EmbeddedCardChunk[]>();
         hopQueryVec = qVec;
-        hopCardVecs = vecByPath;
+        hopCardChunks = chunksByPath;
 
-        await ensureCardEmbeddings({
+        await ensureCardChunkEmbeddings({
           db,
           memoryDir,
-          rows: embeddableRemaining,
+          rows: embeddableAll,
           embedding: opts.embedding,
           nowMs,
           embedTimeoutMs,
           readCardBody,
-          outMap: vecByPath,
+          outMap: chunksByPath,
         });
 
-        const semScored: Array<{ row: CardIndexRow; score: number }> = [];
-        for (const row of embeddableRemaining) {
-          const cVec = vecByPath.get(row.path);
-          if (!cVec) continue;
-          const sim = cosineSimilarity(qVec, cVec);
-          if (sim >= embedMinScore) {
-            semScored.push({ row, score: sim });
+        const semScored: Array<{ row: CardIndexRow; score: number; matchedChunk: CardChunk }> = [];
+        for (const row of embeddableWarm) {
+          const cardChunks = chunksByPath.get(row.path);
+          if (!cardChunks || cardChunks.length === 0) continue;
+          const hit = bestChunkMatch(qVec, cardChunks);
+          if (hit && hit.score >= embedMinScore) {
+            semScored.push({ row, score: hit.score, matchedChunk: hit.chunk });
           }
         }
         semScored.sort((a, b) => b.score - a.score);
 
+        // 冷记忆点名直击通道：标题直呼优先，或跨过冷记忆高余弦门槛（不挤占热卡槽位）
+        if (coldMaxCandidates > 0 && eligibleColdRows.length > 0) {
+          const coldScored: Array<{
+            row: CardIndexRow;
+            score: number;
+            directTitleHit: boolean;
+            matchedChunk?: CardChunk;
+          }> = [];
+          for (const row of eligibleColdRows) {
+            if (selectedPaths.has(row.path)) continue;
+            const directHit = isDirectTitleHit(row);
+            const cardChunks = chunksByPath.get(row.path);
+            const hit = cardChunks && cardChunks.length > 0 ? bestChunkMatch(qVec, cardChunks) : null;
+            const sim = hit?.score ?? 0;
+            if (row.space === "sensitive" && !sensitiveAllowExternalEmbedding) {
+              continue;
+            }
+            if (directHit || sim >= coldEmbedMinScore) {
+              coldScored.push({
+                row,
+                score: sim,
+                directTitleHit: directHit,
+                matchedChunk: hit?.chunk,
+              });
+            }
+          }
+          coldScored.sort(
+            (a, b) => Number(b.directTitleHit) - Number(a.directTitleHit) || b.score - a.score,
+          );
+          for (const item of coldScored.slice(0, coldMaxCandidates)) {
+            coldCandidatesAdded.push({
+              row: item.row,
+              track: "cold_direct",
+              semScore: item.score,
+              kwScore: item.directTitleHit ? 1 : 0,
+              rerankScore: null,
+              finalScore: item.directTitleHit ? Math.max(item.score, 0.9) : item.score,
+              isCold: true,
+              directTitleHit: item.directTitleHit,
+              matchedChunk: item.matchedChunk ?? null,
+            });
+            selectedPaths.add(item.row.path);
+          }
+        }
+
         if (hybridFtsWithEmbedding) {
           // 倒排秩融合（RRF）：同时保住向量语义联想与 FTS5 专名/原话精确字面命中
-          const ftsList = collectFtsHits();
+          const ftsList = collectFtsHits().filter((x) => !x.isCold);
           const rrfK = 60;
           const fused = new Map<
             string,
-            { row: CardIndexRow; semScore: number; kwScore: number; rrf: number }
+            { row: CardIndexRow; semScore: number; kwScore: number; rrf: number; matchedChunk?: CardChunk }
           >();
           for (let i = 0; i < semScored.length && i < globalLimit * 2; i++) {
-            const item = semScored[i];
+            const item = semScored[i]!;
             fused.set(item.row.path, {
               row: item.row,
               semScore: item.score,
               kwScore: 0,
-              // 语义轨道略占优（1.15x），确保纯语义命中优先于泛字面撞词
               rrf: 1.15 / (rrfK + i + 1),
+              matchedChunk: item.matchedChunk,
             });
           }
           for (let i = 0; i < ftsList.length && i < globalLimit * 2; i++) {
-            const item = ftsList[i];
+            const item = ftsList[i]!;
             if (
               item.row.space === "sensitive" &&
               allActive.length >= 10 &&
@@ -750,6 +965,7 @@ export async function recallMemories(opts: {
               kwScore: item.kwScore,
               rerankScore: null,
               finalScore: item.semScore > 0 ? item.semScore : item.kwScore,
+              matchedChunk: item.matchedChunk ?? null,
             });
             selectedPaths.add(item.row.path);
           }
@@ -762,15 +978,17 @@ export async function recallMemories(opts: {
               kwScore: 0,
               rerankScore: null,
               finalScore: item.score,
+              matchedChunk: item.matchedChunk,
             });
             selectedPaths.add(item.row.path);
           }
-          // 高敏区默认不外发外部 Embedding：仅当本地 FTS5 命中（>=10 张卡时须达 sensitiveFtsMinScore）补充最多 2 条进入高门槛精排
+          // 高敏区默认不外发外部 Embedding：仅当本地 FTS5 命中补充最多 2 条进入高门槛精排
           if (!sensitiveAllowExternalEmbedding) {
             const localSensitiveHits = collectFtsHits()
               .filter(
                 (item) =>
                   item.row.space === "sensitive" &&
+                  (!item.isCold || coldMaxCandidates > 0) &&
                   (allActive.length < 10 || item.kwScore >= sensitiveFtsMinScore) &&
                   !selectedPaths.has(item.row.path),
               )
@@ -778,15 +996,20 @@ export async function recallMemories(opts: {
             for (const item of localSensitiveHits) {
               candidates.push({
                 row: item.row,
-                track: "cross_vector",
+                track: item.isCold ? "cold_direct" : "cross_vector",
                 semScore: 0,
                 kwScore: item.kwScore,
                 rerankScore: null,
                 finalScore: item.kwScore,
+                isCold: item.isCold,
+                directTitleHit: item.isCold ? isDirectTitleHit(item.row) : false,
               });
               selectedPaths.add(item.row.path);
             }
           }
+        }
+        for (const cc of coldCandidatesAdded) {
+          candidates.push(cc);
         }
         usedEmbedding = true;
       } catch (err) {
@@ -805,8 +1028,9 @@ export async function recallMemories(opts: {
     }
 
     if (!usedDecisionGate && !usedEmbedding) {
-      const ftsList = collectFtsHits();
-      for (const item of ftsList.slice(0, globalLimit)) {
+      const ftsAll = collectFtsHits();
+      const warmFts = ftsAll.filter((x) => !x.isCold);
+      for (const item of warmFts.slice(0, globalLimit)) {
         candidates.push({
           row: item.row,
           track: "cross_vector",
@@ -816,6 +1040,59 @@ export async function recallMemories(opts: {
           finalScore: item.kwScore,
         });
         selectedPaths.add(item.row.path);
+      }
+
+      // 非向量模式同样挂载冷记忆点名通道（标题直呼优先 + FTS 高分补充）
+      if (coldMaxCandidates > 0 && eligibleColdRows.length > 0) {
+        const coldPool = new Map<
+          string,
+          { row: CardIndexRow; kwScore: number; directTitleHit: boolean }
+        >();
+        for (const row of eligibleColdRows) {
+          if (selectedPaths.has(row.path)) continue;
+          if (row.space === "sensitive" && !sensitiveAllowExternalEmbedding) continue;
+          if (isDirectTitleHit(row)) {
+            coldPool.set(row.path, { row, kwScore: 1, directTitleHit: true });
+          }
+        }
+        for (const item of ftsAll) {
+          if (!item.isCold || selectedPaths.has(item.row.path)) continue;
+          const directHit = isDirectTitleHit(item.row);
+          const minFts =
+            item.row.space === "sensitive"
+              ? Math.max(coldFtsMinScore, sensitiveFtsMinScore)
+              : coldFtsMinScore;
+          if (!directHit && item.kwScore < minFts) continue;
+          const prev = coldPool.get(item.row.path);
+          if (!prev || item.kwScore > prev.kwScore) {
+            coldPool.set(item.row.path, {
+              row: item.row,
+              kwScore: prev ? Math.max(prev.kwScore, item.kwScore) : item.kwScore,
+              directTitleHit: prev?.directTitleHit || directHit,
+            });
+          }
+        }
+        const rankedCold = Array.from(coldPool.values())
+          .sort(
+            (a, b) =>
+              Number(b.directTitleHit) - Number(a.directTitleHit) ||
+              b.kwScore - a.kwScore ||
+              b.row.updated_at - a.row.updated_at,
+          )
+          .slice(0, coldMaxCandidates);
+        for (const item of rankedCold) {
+          candidates.push({
+            row: item.row,
+            track: "cold_direct",
+            semScore: 0,
+            kwScore: item.kwScore,
+            rerankScore: null,
+            finalScore: item.directTitleHit ? 0.9 : item.kwScore,
+            isCold: true,
+            directTitleHit: item.directTitleHit,
+          });
+          selectedPaths.add(item.row.path);
+        }
       }
     }
 
@@ -848,11 +1125,39 @@ export async function recallMemories(opts: {
       let actCount = 0;
       let vecCount = 0;
       let dailyCount = 0;
+      let coldCount = 0;
+      const hasWarmVectorHit = pool.some(
+        (c) =>
+          c.track === "cross_vector" &&
+          !c.isCold &&
+          (c.semScore >= fallbackMinSemScore ||
+            (c.semScore === 0 && (allActive.length < 10 || c.kwScore >= ftsMinScore))),
+      );
+
       for (const c of pool) {
         if (c.track === "same_activity") {
           if (actCount < 3) {
             out.push(c);
             actCount++;
+          }
+        } else if (c.track === "cold_direct" || c.isCold) {
+          // 规则降级模式下的冷记忆严守点名克制：标题直呼直接放行；语义须跨冷卡高门槛；纯 FTS 仅在无热卡命中且高分时兜底
+          if (c.row.space === "sensitive") {
+            if (c.semScore > 0) {
+              if (c.semScore < Math.max(coldEmbedMinScore, sensitiveRerankThreshold)) continue;
+            } else if (!c.directTitleHit && (allValidNonCore.length >= 10 && c.kwScore < sensitiveFtsMinScore)) {
+              continue;
+            }
+          } else {
+            const passedColdRule =
+              c.directTitleHit === true ||
+              (c.semScore > 0 && c.semScore >= coldEmbedMinScore) ||
+              (c.semScore === 0 && !hasWarmVectorHit && c.kwScore >= Math.max(coldFtsMinScore, 0.62));
+            if (!passedColdRule) continue;
+          }
+          if (coldCount < coldMaxCandidates) {
+            out.push(c);
+            coldCount++;
           }
         } else if (c.track === "cross_vector") {
           // 高敏区在降级模式仍执行严格独立门槛（>=10 张卡时过滤低分 FTS 撞词；小语料库防 BM25 IDF 塌缩）
@@ -886,12 +1191,15 @@ export async function recallMemories(opts: {
     };
 
     const buildPoolSlice = (pool: CandidateEntry[], limit: number): CandidateEntry[] => {
-      if (pool.length <= limit) return pool;
-      // 保留同活动与近 72h 日常槽位，防止 cross_vector 填满 limit 后挤掉日常兜底
-      const pinned = pool.filter((c) => c.track === "same_activity" || c.track === "daily_recent");
-      const rest = pool.filter((c) => c.track === "cross_vector");
-      if (pinned.length >= limit) return pinned.slice(0, limit);
-      return [...pinned, ...rest.slice(0, limit - pinned.length)];
+      // 冷记忆点名通道独立附带（上限 coldMaxCandidates），绝不挤占热卡的 limit 配额，也不被热卡挤掉
+      const coldPinned = pool.filter((c) => c.track === "cold_direct" || c.isCold).slice(0, coldMaxCandidates);
+      const warmPool = pool.filter((c) => !(c.track === "cold_direct" || c.isCold));
+      if (warmPool.length <= limit) return [...warmPool, ...coldPinned];
+      const pinned = warmPool.filter((c) => c.track === "same_activity" || c.track === "daily_recent");
+      const rest = warmPool.filter((c) => c.track === "cross_vector");
+      const warmSlice =
+        pinned.length >= limit ? pinned.slice(0, limit) : [...pinned, ...rest.slice(0, limit - pinned.length)];
+      return [...warmSlice, ...coldPinned];
     };
 
     const runDecisionPoolScoring = async (
@@ -910,11 +1218,23 @@ export async function recallMemories(opts: {
         : {};
 
       for (let i = 0; i < poolSlice.length; i++) {
-        const c = poolSlice[i];
+        const c = poolSlice[i]!;
         const rawBody = await readCardBody(c.row.path);
-        const body = rawBody ? clipForGate(rawBody, 260) : "";
+        const chunk = resolveMatchedChunk(c, rawBody);
+        const body = rawBody
+          ? buildFocusedChunkExcerpt({
+              body: rawBody,
+              cardPath: c.row.path,
+              matchedChunk: chunk,
+              maxChars: 360,
+              mode: "gate",
+            })
+          : "";
         const hint = c.row.when_to_recall ? ` | 何时想起：${clipForGate(c.row.when_to_recall, 80)}` : "";
-        cardSummaries.push(`[c${i}] ${c.row.path} | 标题：${c.row.title}${hint}\n摘要：${body}`);
+        const coldBadge = c.isCold
+          ? " | [冷记忆·仅当对话明确点名或直接追问此事时召回]"
+          : "";
+        cardSummaries.push(`[c${i}] ${c.row.path} | 标题：${c.row.title}${coldBadge}${hint}\n摘要：${body}`);
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
       }
 
@@ -952,10 +1272,10 @@ export async function recallMemories(opts: {
       const scoredPool: Array<{ entry: CandidateEntry; score: number }> = [];
       const passed: CandidateEntry[] = [];
       for (let i = 0; i < poolSlice.length; i++) {
-        const c = poolSlice[i];
+        const c = poolSlice[i]!;
         const score = res.answers[`c${i}`]?.noul ?? 0;
         scoredPool.push({ entry: c, score });
-        if (score >= effectiveRerankThresholdFor(c.row)) {
+        if (score >= effectiveRerankThresholdFor(c)) {
           passed.push({
             ...c,
             rerankScore: score,
@@ -966,7 +1286,10 @@ export async function recallMemories(opts: {
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
       scoredPool.sort((a, b) => b.score - a.score);
-      hop0PoolAnchors = scoredPool.slice(0, 2).map((x) => x.entry.row.path);
+      hop0PoolAnchors = scoredPool
+        .filter((x) => !x.entry.isCold)
+        .slice(0, 2)
+        .map((x) => x.entry.row.path);
       return null;
     };
 
@@ -976,7 +1299,16 @@ export async function recallMemories(opts: {
       const docTexts: string[] = [];
       for (const c of poolSlice) {
         const rawBody = await readCardBody(c.row.path);
-        const body = rawBody ? clipForGate(rawBody, 500) : "";
+        const chunk = resolveMatchedChunk(c, rawBody);
+        const body = rawBody
+          ? buildFocusedChunkExcerpt({
+              body: rawBody,
+              cardPath: c.row.path,
+              matchedChunk: chunk,
+              maxChars: 650,
+              mode: "gate",
+            })
+          : "";
         const hint = c.row.when_to_recall ? `\n何时想起：${clipForGate(c.row.when_to_recall, 100)}` : "";
         docTexts.push(`标题：${c.row.title}${hint}\n正文：${body}`);
       }
@@ -1052,7 +1384,7 @@ export async function recallMemories(opts: {
           for (const item of orderedItems) {
             const c = poolSlice[item.index];
             if (!c) continue;
-            if (item.relevanceScore >= effectiveRerankThresholdFor(c.row)) {
+            if (item.relevanceScore >= effectiveRerankThresholdFor(c)) {
               passed.push({
                 ...c,
                 rerankScore: item.relevanceScore,
@@ -1062,8 +1394,9 @@ export async function recallMemories(opts: {
           }
           selected = passed.slice(0, 5);
           hop0PoolAnchors = orderedItems
-            .map((item) => poolSlice[item.index]?.row.path)
-            .filter((p): p is string => Boolean(p))
+            .map((item) => poolSlice[item.index])
+            .filter((c): c is CandidateEntry => Boolean(c) && !c.isCold)
+            .map((c) => c.row.path)
             .slice(0, 2);
         } else {
           console.warn(
@@ -1113,7 +1446,8 @@ export async function recallMemories(opts: {
     if (remainingBudget < 160) return null;
     const body = await readCardBody(cand.row.path);
     if (body === null) return null;
-    const whenMs = cand.row.kind === "episode" ? cand.row.created_at : cand.row.updated_at;
+    const matchedChunk = resolveMatchedChunk(cand, body);
+    const whenMs = cand.row.space === "episodes" ? cand.row.created_at : cand.row.updated_at;
     const whenLabel = vagueWhen(whenMs, nowMs, clock.timeZone);
     const trackLabel =
       cand.track === "same_activity"
@@ -1122,14 +1456,27 @@ export async function recallMemories(opts: {
           ? "近期日常"
           : cand.track === "linked_hop"
             ? "关联延伸"
-            : "相关记忆";
+            : cand.track === "cold_direct"
+              ? "点名回忆"
+              : "相关记忆";
+    const customKindTag =
+      cand.row.space.startsWith("thread:") && cand.row.kind && cand.row.kind !== "note"
+        ? ` · ${cand.row.kind}`
+        : "";
+    const coldFlag = cand.isCold ? " · 冷记忆" : "";
     const statusFlag = cand.row.status === "disputed" ? " · [待确认/有分歧]" : "";
     const dateFlag = cand.row.date_kind === "gentle" ? " · [敏感忌日·轻声对待]" : "";
     const sensitiveFlag = cand.row.space === "sensitive" ? " · [敏感记录·按需轻声对待]" : "";
-    const header = `- [${trackLabel}] ${cand.row.path}（${whenLabel} · kind: ${cand.row.kind}${statusFlag}${dateFlag}${sensitiveFlag}）\n  标题：${cand.row.title}\n  `;
+    const header = `- [${trackLabel}] ${cand.row.path}（${whenLabel}${customKindTag}${coldFlag}${statusFlag}${dateFlag}${sensitiveFlag}）\n  标题：${cand.row.title}\n  `;
     const bodyBudget = remainingBudget - header.length - 2;
     if (bodyBudget < 40) return null;
-    const excerpt = truncateToBudget(body, bodyBudget);
+    const excerpt = buildFocusedChunkExcerpt({
+      body,
+      cardPath: cand.row.path,
+      matchedChunk,
+      maxChars: bodyBudget,
+      mode: "inject",
+    });
     return { entry: `${header}${excerpt}`, excerpt };
   };
 
@@ -1163,6 +1510,7 @@ export async function recallMemories(opts: {
       const excludePaths = new Set<string>(recentPaths);
       for (const s of selected) excludePaths.add(s.row.path);
       for (const p of softFadedEpisodes) excludePaths.add(p);
+      for (const p of coldPathSet) excludePaths.add(p);
       const maxNeighbors = Math.max(1, multiHopCfg.maxNeighbors ?? 6);
       const rawNeighbors = index
         .findLinkedNeighbors(anchorPaths, {
@@ -1175,20 +1523,27 @@ export async function recallMemories(opts: {
       if (rawNeighbors.length === 0) {
         hopStoppedReason = "no_neighbors";
       } else {
-        // 若已有查询向量与卡片向量缓存，优先按语义相似度 + 多锚点共指 + 正向边排序挑出最相关邻卡
+        // 若已有查询向量与卡片分块向量缓存，优先按语义相似度 + 多锚点共指 + 正向边排序挑出最相关邻卡
         const rankedNeighbors = rawNeighbors
           .map((nb) => {
             let sem = 0;
-            if (hopQueryVec && hopCardVecs) {
-              const nv = hopCardVecs.get(nb.row.path);
-              if (nv) sem = cosineSimilarity(hopQueryVec, nv);
+            let matchedChunk: CardChunk | null = null;
+            if (hopQueryVec && hopCardChunks) {
+              const nChunks = hopCardChunks.get(nb.row.path);
+              if (nChunks && nChunks.length > 0) {
+                const hit = bestChunkMatch(hopQueryVec, nChunks);
+                if (hit) {
+                  sem = hit.score;
+                  matchedChunk = hit.chunk;
+                }
+              }
             }
             const priority =
               sem +
               0.12 * Math.max(0, nb.anchorHitCount - 1) +
               (nb.direction === "out" ? 0.05 : 0) +
               (nb.row.space !== "episodes" ? 0.03 : 0);
-            return { nb, sem, priority };
+            return { nb, sem, matchedChunk, priority };
           })
           .sort((a, b) => b.priority - a.priority || b.nb.row.updated_at - a.nb.row.updated_at)
           .slice(0, maxNeighbors);
@@ -1273,7 +1628,7 @@ export async function recallMemories(opts: {
             const neighborThreshold = multiHopCfg.neighborThreshold ?? Math.max(0.4, rerankThreshold);
             const addedNeighbors: CandidateEntry[] = [];
             for (let i = 0; i < rankedNeighbors.length; i++) {
-              const { nb, sem } = rankedNeighbors[i];
+              const { nb, sem, matchedChunk } = rankedNeighbors[i]!;
               const score = hopRes.answers[`n${i}`]?.noul ?? 0;
               if (score >= neighborThreshold) {
                 addedNeighbors.push({
@@ -1283,6 +1638,7 @@ export async function recallMemories(opts: {
                   kwScore: 0,
                   rerankScore: score,
                   finalScore: score,
+                  matchedChunk,
                 });
               }
             }
