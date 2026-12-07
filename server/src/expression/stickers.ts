@@ -52,6 +52,17 @@ export async function syncStickersFromDir(
       ? ((parsed as { items: StickerManifestItem[] }).items)
       : [];
 
+  const removed: unknown[] =
+    !Array.isArray(parsed) && Array.isArray((parsed as { removed?: unknown[] })?.removed)
+      ? (parsed as { removed: unknown[] }).removed
+      : [];
+
+  for (const id of removed) {
+    if (typeof id === "string" && STICKER_ID_RE.test(id)) {
+      db.query("DELETE FROM stickers WHERE id = ?").run(id);
+    }
+  }
+
   let synced = 0;
   const nowMs = clock.now();
 
