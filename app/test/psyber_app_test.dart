@@ -1051,6 +1051,83 @@ class FakePsyberApiClient implements PsyberApiClient {
     return List<CinemaCharacterProposal>.from(cinemaProposals);
   }
 
+  CinemaCastCandidatesResponse? cinemaCastCandidatesResponse;
+  CinemaCastCandidatesResponse Function({
+    String? drama,
+    String? query,
+    int? tmdbId,
+    String? mediaType,
+  })? cinemaCastCandidatesHandler;
+  final List<Map<String, dynamic>> importedCinemaCastBatches = <Map<String, dynamic>>[];
+
+  @override
+  Future<CinemaCastCandidatesResponse> fetchCinemaCastCandidates(
+    ConnectionProfile profile, {
+    String? drama,
+    String? query,
+    int? tmdbId,
+    String? mediaType,
+    int limit = 20,
+  }) async {
+    if (cinemaCastCandidatesHandler != null) {
+      return cinemaCastCandidatesHandler!(
+        drama: drama,
+        query: query,
+        tmdbId: tmdbId,
+        mediaType: mediaType,
+      );
+    }
+    if (cinemaCastCandidatesResponse != null) {
+      return cinemaCastCandidatesResponse!;
+    }
+    return CinemaCastCandidatesResponse(
+      keyConfigured: hubTmdbKeyConfigured,
+      drama: drama ?? activeActivity?.title ?? '',
+    );
+  }
+
+  @override
+  Future<CinemaCastImportResult> importCinemaCast(
+    ConnectionProfile profile, {
+    String? drama,
+    bool overwriteAvatar = false,
+    required List<CinemaCastImportItem> items,
+  }) async {
+    importedCinemaCastBatches.add(<String, dynamic>{
+      'drama': drama,
+      'overwriteAvatar': overwriteAvatar,
+      'items': items.map((e) => e.toJson()).toList(growable: false),
+    });
+    final targetDrama = drama ?? activeActivity?.title ?? '';
+    var created = 0;
+    var updated = 0;
+    for (final it in items) {
+      final exists = cinemaCharacters.any((c) => c.name == it.name);
+      if (exists) {
+        updated += 1;
+      } else {
+        created += 1;
+        cinemaCharacters.add(
+          CinemaCharacterItem(
+            name: it.name,
+            drama: targetDrama,
+            aliases: it.aliases,
+            hasAvatar: it.profilePath != null,
+            avatarSource: 'manual',
+          ),
+        );
+      }
+    }
+    return CinemaCastImportResult(
+      drama: targetDrama,
+      imported: items.length,
+      created: created,
+      updated: updated,
+      skipped: 0,
+      characters: List<CinemaCharacterItem>.from(cinemaCharacters),
+    );
+  }
+
   @override
   Future<List<DrawerEntryView>> listDrawer(ConnectionProfile profile) async {
     if (drawerUnavailable) {
@@ -7295,6 +7372,277 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.hubOpenNoteCalls, 1);
     expect(find.text('拆阅后的剧透批注正文'), findsOneWidget);
+  });
+
+  testWidgets('伴看主演表导入弹窗：默认勾选前 6 位未入表主演、超过 8 人温和提醒、导入后刷新角色表', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..activeActivity = const ActivitySessionView(
+        id: 'act_cast_1',
+        slug: 'cinema',
+        title: '漫长的季节',
+        topicHint: '漫长的季节',
+        status: 'active',
+        startedAt: 1795046400000,
+        lastHeartbeatAt: 1795046400000,
+        metadata: <String, dynamic>{'bridgeConnected': true},
+      )
+      ..cinemaCharacters = <CinemaCharacterItem>[
+        const CinemaCharacterItem(name: '王响', drama: '漫长的季节', aliases: '范伟'),
+      ]
+      ..cinemaCastCandidatesResponse = CinemaCastCandidatesResponse(
+        keyConfigured: true,
+        drama: '漫长的季节',
+        matchedFrom: 'hub',
+        tmdb: const CinemaCastTmdbMatch(
+          tmdbId: 224810,
+          mediaType: 'tv',
+          title: '漫长的季节',
+          year: 2023,
+        ),
+        cast: <CinemaCastCandidate>[
+          const CinemaCastCandidate(
+            tmdbPersonId: 100,
+            actorName: '范伟',
+            characterName: '王响',
+            suggestedName: '王响',
+            suggestedAliases: '范伟',
+            episodeCount: 12,
+            alreadyExists: true,
+            existingName: '王响',
+          ),
+          for (var i = 1; i <= 9; i++)
+            CinemaCastCandidate(
+              tmdbPersonId: 100 + i,
+              actorName: '演员$i',
+              characterName: '角色$i',
+              suggestedName: '角色$i',
+              suggestedAliases: '演员$i',
+              order: i,
+              episodeCount: 12 - i,
+            ),
+        ],
+      );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('right_drawer_button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_import_cast_button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('cinema_import_cast_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('cinema_cast_import_dialog')), findsOneWidget);
+    expect(find.text('来自架子'), findsOneWidget);
+    expect(find.text('已在表内'), findsOneWidget);
+    // 默认只勾选前 6 位尚未入表的主演，且未触发 >8 提醒
+    expect(find.text('导入已选 (6)'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_cast_over_limit_warning')), findsNothing);
+
+    // 切换全选未入表（9 人）-> 弹出温和提醒（非阻塞）
+    await tester.tap(find.byKey(const Key('cinema_cast_toggle_all_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('导入已选 (9)'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_cast_over_limit_warning')), findsOneWidget);
+
+    // 提交导入 -> 弹窗关闭并更新伴看角色表
+    await tester.tap(find.byKey(const Key('cinema_cast_import_submit_button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_cast_import_dialog')), findsNothing);
+    expect(api.importedCinemaCastBatches.length, 1);
+    expect(controller.cinemaCharactersNotifier.value.length, 10);
+    expect(find.byKey(const Key('cinema_char_chip_角色1')), findsOneWidget);
+  });
+
+  testWidgets('伴看主演表导入弹窗回归：无 Key 内联保存、切剧保留候选条、占位剧名回落与行内改名', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..hubTmdbKeyConfigured = false
+      ..cinemaBridgeInfo = const CinemaBridgeInfo(
+        bridgeUrl: 'http://127.0.0.1:18765',
+        configured: true,
+        reachable: true,
+        autoStart: true,
+        canAutoStart: true,
+        activeDrama: '',
+      )
+      ..activeActivity = const ActivitySessionView(
+        id: 'act_cast_2',
+        slug: 'cinema',
+        title: '一起看视频',
+        topicHint: 'cinema',
+        status: 'active',
+        startedAt: 1795046400000,
+        lastHeartbeatAt: 1795046400000,
+        metadata: <String, dynamic>{'bridgeConnected': true},
+      );
+
+    const searchCandidates = <CinemaCastSearchCandidate>[
+      CinemaCastSearchCandidate(
+        tmdbId: 111,
+        mediaType: 'tv',
+        title: '候选剧A',
+        year: 2022,
+      ),
+      CinemaCastSearchCandidate(
+        tmdbId: 222,
+        mediaType: 'tv',
+        title: '候选剧B',
+        year: 2024,
+      ),
+    ];
+
+    api.cinemaCastCandidatesHandler = ({
+      String? drama,
+      String? query,
+      int? tmdbId,
+      String? mediaType,
+    }) {
+      if (!api.hubTmdbKeyConfigured) {
+        return const CinemaCastCandidatesResponse(
+          keyConfigured: false,
+          drama: '',
+        );
+      }
+      // 模拟后端 explicit 切换时仅返回当前剧演员且不回传 searchCandidates
+      if (tmdbId == 222) {
+        return const CinemaCastCandidatesResponse(
+          keyConfigured: true,
+          drama: '',
+          matchedFrom: 'explicit',
+          tmdb: CinemaCastTmdbMatch(
+            tmdbId: 222,
+            mediaType: 'tv',
+            title: '',
+          ),
+          searchCandidates: <CinemaCastSearchCandidate>[],
+          cast: <CinemaCastCandidate>[
+            CinemaCastCandidate(
+              tmdbPersonId: 902,
+              actorName: '演员B',
+              characterName: '角色B全名',
+              suggestedName: '角色B全名',
+              suggestedAliases: '演员B',
+            ),
+          ],
+        );
+      }
+      if ((query ?? '').trim().isNotEmpty) {
+        return const CinemaCastCandidatesResponse(
+          keyConfigured: true,
+          drama: '候选剧A',
+          matchedFrom: 'search',
+          tmdb: CinemaCastTmdbMatch(
+            tmdbId: 111,
+            mediaType: 'tv',
+            title: '候选剧A',
+            year: 2022,
+          ),
+          searchCandidates: searchCandidates,
+          cast: <CinemaCastCandidate>[
+            CinemaCastCandidate(
+              tmdbPersonId: 901,
+              actorName: '演员A',
+              characterName: '角色A',
+              suggestedName: '角色A',
+              suggestedAliases: '演员A',
+            ),
+          ],
+        );
+      }
+      return const CinemaCastCandidatesResponse(keyConfigured: true, drama: '');
+    };
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('right_drawer_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('cinema_import_cast_button')));
+    await tester.pumpAndSettle();
+
+    // 占位剧名不应预填进搜索框，且展示内联 TMDB Key 配置面板
+    final searchField = tester.widget<TextField>(find.byKey(const Key('cinema_cast_search_field')));
+    expect(searchField.controller?.text, isEmpty);
+    expect(find.byKey(const Key('cinema_cast_tmdb_key_field')), findsOneWidget);
+
+    // 填入搜索词与 Key 并保存
+    await tester.enterText(find.byKey(const Key('cinema_cast_search_field')), '候选剧');
+    await tester.enterText(find.byKey(const Key('cinema_cast_tmdb_key_field')), 'demo-tmdb-key');
+    await tester.tap(find.byKey(const Key('cinema_cast_tmdb_key_save_button')));
+    await tester.pumpAndSettle();
+    expect(api.hubTmdbKeyConfigured, isTrue);
+    expect(find.text('《候选剧A》 (2022) · 剧集'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_cast_switch_222')), findsOneWidget);
+
+    // 切换候选剧目 222 -> 标题/年份更新为候选剧B，且切换栏仍保留
+    await tester.tap(find.byKey(const Key('cinema_cast_switch_222')));
+    await tester.pumpAndSettle();
+    expect(find.text('《候选剧B》 (2024) · 剧集'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_cast_switch_111')), findsOneWidget);
+    expect(find.text('角色B全名'), findsOneWidget);
+
+    // 行内调整角色名与别名
+    await tester.tap(find.byKey(const Key('cinema_cast_edit_0')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('cinema_cast_edit_name_0')), '小B');
+    await tester.enterText(find.byKey(const Key('cinema_cast_edit_aliases_0')), 'B哥、演员B');
+    await tester.tap(find.byKey(const Key('cinema_cast_edit_save_0')));
+    await tester.pumpAndSettle();
+    expect(find.text('小B'), findsOneWidget);
+
+    // 导入提交应使用候选剧B（绝不是占位词「一起看视频」）以及改名后的字段
+    await tester.tap(find.byKey(const Key('cinema_cast_import_submit_button')));
+    await tester.pumpAndSettle();
+    expect(api.importedCinemaCastBatches.length, 1);
+    final batch = api.importedCinemaCastBatches.single;
+    expect(batch['drama'], '候选剧B');
+    final items = batch['items'] as List<dynamic>;
+    expect((items.single as Map<String, dynamic>)['name'], '小B');
+    expect((items.single as Map<String, dynamic>)['aliases'], 'B哥、演员B');
+    await tester.pump(const Duration(milliseconds: 350));
   });
 }
 

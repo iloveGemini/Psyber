@@ -7,6 +7,7 @@ import { hashBearerToken } from "../src/api/pairing.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials } from "../src/core/credentials.ts";
+import { isValidTmdbProfilePath } from "../src/extensions/hub/tmdb.ts";
 import {
   encodeScreenProgress,
   isSpoilerLocked,
@@ -745,6 +746,329 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(settingsOn.tools.filter((t) => t.name.startsWith("hub.")).length).toBe(5);
       const okAgainRes = await rt.app.request("/api/v1/hub/items", { headers: authHeaders });
       expect(okAgainRes.status).toBe(200);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("伴看主演表导入：profilePath 校验、复用架子 TMDB、过滤龙套、头像代理与批量导入", async () => {
+    expect(isValidTmdbProfilePath("/abc_123.jpg")).toBe(true);
+    expect(isValidTmdbProfilePath("/sub/nested.jpg")).toBe(false);
+    expect(isValidTmdbProfilePath("/..png")).toBe(false);
+
+    const importedPayloads: Array<Record<string, unknown>> = [];
+    const seenImageUrls: string[] = [];
+
+    const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.includes("/tv/95396/aggregate_credits")) {
+        return new Response(
+          JSON.stringify({
+            cast: [
+              {
+                id: 101,
+                name: "演员甲",
+                known_for_department: "Acting",
+                order: 0,
+                total_episode_count: 19,
+                profile_path: "/actor_a.jpg",
+                roles: [{ character: "角色甲", episode_count: 19 }],
+              },
+              {
+                id: 102,
+                name: "演员乙",
+                known_for_department: "Acting",
+                order: 1,
+                total_episode_count: 19,
+                profile_path: "/actor_b.jpg",
+                roles: [{ character: "角色乙 (voice)", episode_count: 19 }],
+              },
+              {
+                id: 103,
+                name: "音效师",
+                known_for_department: "Sound",
+                order: 2,
+                total_episode_count: 19,
+                profile_path: "/sound.jpg",
+                roles: [{ character: "Crew", episode_count: 19 }],
+              },
+              {
+                id: 104,
+                name: "龙套演员",
+                known_for_department: "Acting",
+                order: 3,
+                total_episode_count: 1,
+                profile_path: "/extra.jpg",
+                roles: [{ character: "路人 (uncredited)", episode_count: 1 }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/t/p/")) {
+        seenImageUrls.push(url);
+        return new Response(TINY_PNG, { status: 200, headers: { "Content-Type": "image/png" } });
+      }
+      if (url.includes("/api/characters/import") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        importedPayloads.push(parsed);
+        const items = (parsed.items as Array<Record<string, unknown>>) ?? [];
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "示例科幻剧",
+            imported: items.length,
+            created: items.length,
+            updated: 0,
+            skipped: 0,
+            errors: [],
+            characters: items.map((it) => ({
+              name: it.name,
+              drama: "示例科幻剧",
+              aliases: it.aliases ?? "",
+              visual_traits: it.visual_traits ?? "",
+              current_outfit: "",
+              speech_relations: "",
+              has_avatar: Boolean(it.avatar_base64),
+              avatar_source: it.avatar_source ?? "manual",
+              verified: true,
+            })),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/characters") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "示例科幻剧",
+            characters: [
+              {
+                name: "角色甲",
+                drama: "示例科幻剧",
+                aliases: "小甲",
+                visual_traits: "深色头发",
+                current_outfit: "",
+                speech_relations: "",
+                has_avatar: true,
+                avatar_source: "still",
+                verified: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      const noKeyRes = await rt.app.request("/api/v1/activities/cinema/cast/candidates?drama=示例科幻剧", {
+        headers: authHeaders,
+      });
+      expect(noKeyRes.status).toBe(200);
+      expect(((await noKeyRes.json()) as { keyConfigured: boolean }).keyConfigured).toBe(false);
+
+      await rt.hub.setTmdbApiKey("test-key-001");
+      const created = rt.hub.createItem({ title: "示例科幻剧", autoEnrich: false });
+      rt.db
+        .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+        .run(JSON.stringify({ mediaType: "tv", tmdbId: 95396 }), created.item.id);
+
+      const candRes = await rt.app.request("/api/v1/activities/cinema/cast/candidates?drama=示例科幻剧", {
+        headers: authHeaders,
+      });
+      expect(candRes.status).toBe(200);
+      const candJson = (await candRes.json()) as {
+        matchedFrom: string;
+        cast: Array<{
+          suggestedName: string;
+          suggestedAliases: string;
+          alreadyExists: boolean;
+          existingAvatarSource?: string;
+        }>;
+      };
+      expect(candJson.matchedFrom).toBe("hub");
+      expect(candJson.cast.length).toBe(2);
+      expect(candJson.cast[0]!.suggestedName).toBe("角色甲");
+      expect(candJson.cast[0]!.alreadyExists).toBe(true);
+      expect(candJson.cast[0]!.existingAvatarSource).toBe("still");
+      expect(candJson.cast[1]!.suggestedName).toBe("角色乙");
+      expect(candJson.cast[1]!.suggestedAliases).toBe("演员乙");
+
+      const photoOk = await rt.app.request(
+        `/api/v1/activities/cinema/cast/photo?path=${encodeURIComponent("/actor_b.jpg")}`,
+        { headers: authHeaders },
+      );
+      expect(photoOk.status).toBe(200);
+      expect(seenImageUrls.some((u) => u.includes("/t/p/w185/actor_b.jpg"))).toBe(true);
+      const photoBad = await rt.app.request(
+        `/api/v1/activities/cinema/cast/photo?path=${encodeURIComponent("/sub/nested.jpg")}`,
+        { headers: authHeaders },
+      );
+      expect(photoBad.status).toBe(400);
+
+      const impRes = await rt.app.request("/api/v1/activities/cinema/cast/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          drama: "示例科幻剧",
+          items: [
+            { name: "角色乙简称", aliases: "演员乙", profilePath: "/actor_b.jpg" },
+            { name: "手填角色", avatarBase64: TINY_PNG.toString("base64"), avatarMime: "image/png" },
+          ],
+        }),
+      });
+      expect(impRes.status).toBe(200);
+      const impJson = (await impRes.json()) as { ok: boolean; imported: number };
+      expect(impJson.ok).toBe(true);
+      expect(impJson.imported).toBe(2);
+      expect(seenImageUrls.some((u) => u.includes("/t/p/w342/actor_b.jpg"))).toBe(true);
+      expect(importedPayloads.length).toBe(1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("伴看主演表导入回归：占位剧名搜索、头像下载降级、错误脱敏与上限拦截", async () => {
+    let throwLeakOnSearch = false;
+    const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.includes("/search/multi")) {
+        if (throwLeakOnSearch) {
+          throw new Error(`network fail at ${url}`);
+        }
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 555,
+                media_type: "tv",
+                name: "另一部剧",
+                original_name: "Another Show",
+                first_air_date: "2024-05-01",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/tv/555/aggregate_credits")) {
+        return new Response(
+          JSON.stringify({
+            cast: [
+              {
+                id: 201,
+                name: "演员丙",
+                known_for_department: "Acting",
+                order: 0,
+                total_episode_count: 10,
+                profile_path: "/missing_actor.jpg",
+                roles: [{ character: "主角丙", episode_count: 10 }],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/t/p/")) {
+        return new Response("not found", { status: 404 });
+      }
+      if (url.includes("/api/characters/import") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        const items = (parsed.items as Array<Record<string, unknown>>) ?? [];
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: String(parsed.drama ?? ""),
+            imported: items.length,
+            created: items.length,
+            updated: 0,
+            skipped: 0,
+            errors: [],
+            characters: items.map((it) => ({
+              name: it.name,
+              drama: String(parsed.drama ?? ""),
+              aliases: it.aliases ?? "",
+              visual_traits: "",
+              current_outfit: "",
+              speech_relations: "",
+              has_avatar: Boolean(it.avatar_base64),
+              avatar_source: "manual",
+              verified: true,
+            })),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/characters")) {
+        return new Response(
+          JSON.stringify({ ok: true, drama: "一起看视频", characters: [] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      await rt.hub.setTmdbApiKey("secret-tmdb-key-xyz");
+
+      const searchRes = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?drama=${encodeURIComponent("一起看视频")}&q=${encodeURIComponent("另一部剧")}`,
+        { headers: authHeaders },
+      );
+      expect(searchRes.status).toBe(200);
+      const searchJson = (await searchRes.json()) as {
+        drama: string;
+        matchedFrom: string;
+        tmdb: { title: string } | null;
+      };
+      expect(searchJson.matchedFrom).toBe("search");
+      expect(searchJson.drama).toBe("另一部剧");
+      expect(searchJson.tmdb?.title).toBe("另一部剧");
+
+      const impFallbackRes = await rt.app.request("/api/v1/activities/cinema/cast/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          drama: "另一部剧",
+          items: [{ name: "主角丙", aliases: "演员丙", profilePath: "/missing_actor.jpg" }],
+        }),
+      });
+      expect(impFallbackRes.status).toBe(200);
+      const impFallbackJson = (await impFallbackRes.json()) as {
+        ok: boolean;
+        imported: number;
+        errors: Array<{ error: string }>;
+      };
+      expect(impFallbackJson.ok).toBe(true);
+      expect(impFallbackJson.imported).toBe(1);
+      expect(impFallbackJson.errors.length).toBe(1);
+      expect(impFallbackJson.errors[0]!.error).toContain("头像下载失败");
+
+      const tooManyRes = await rt.app.request("/api/v1/activities/cinema/cast/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          drama: "另一部剧",
+          items: Array.from({ length: 31 }, (_, idx) => ({ name: `角色${idx}` })),
+        }),
+      });
+      expect(tooManyRes.status).toBe(400);
+
+      throwLeakOnSearch = true;
+      const errRes = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?q=${encodeURIComponent("触发异常")}`,
+        { headers: authHeaders },
+      );
+      expect(errRes.status).toBe(502);
+      const errJson = (await errRes.json()) as { error: { message: string } };
+      expect(errJson.error.message).not.toContain("secret-tmdb-key-xyz");
     } finally {
       await cleanup();
     }

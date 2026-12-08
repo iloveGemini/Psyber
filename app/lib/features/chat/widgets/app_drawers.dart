@@ -1090,66 +1090,120 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                       ValueListenableBuilder<List<CinemaCharacterItem>>(
                         valueListenable: widget.controller.cinemaCharactersNotifier,
                         builder: (context, chars, _) {
-                          if (chars.isEmpty) return const SizedBox.shrink();
+                          if (chars.isEmpty && !isActive && !bridgeReachable) {
+                            return const SizedBox.shrink();
+                          }
                           final profile = widget.controller.profileNotifier.value;
+                          final initialDrama = (detectedTitle != null && detectedTitle.isNotEmpty)
+                              ? detectedTitle
+                              : (activity?.title.isNotEmpty == true ? activity!.title : null);
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               const SizedBox(height: 12),
                               Divider(height: 1, color: colors.hairline),
-                              const SizedBox(height: 10),
-                              Text(
-                                '当前剧集角色（${chars.length}）',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: colors.inkDeep,
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 6,
+                              const SizedBox(height: 8),
+                              Row(
                                 children: [
-                                  for (final c in chars)
-                                    InputChip(
-                                      key: Key('cinema_char_chip_${c.name}'),
-                                      visualDensity: VisualDensity.compact,
-                                      avatar: (c.hasAvatar &&
-                                              c.avatarUrl != null &&
-                                              c.avatarUrl!.isNotEmpty &&
-                                              profile != null)
-                                          ? ClipOval(
-                                              child: Image.network(
-                                                profile.resolveMediaUrl(c.avatarUrl!),
-                                                headers: {
-                                                  'Authorization': 'Bearer ${profile.token}',
-                                                },
-                                                width: 22,
-                                                height: 22,
-                                                fit: BoxFit.cover,
-                                                errorBuilder: (_, __, ___) => Icon(
-                                                  PhosphorIconsLight.user,
-                                                  size: 13,
-                                                  color: colors.inkFaint,
-                                                ),
-                                              ),
-                                            )
-                                          : null,
-                                      label: Text(
-                                        c.aliases.isNotEmpty
-                                            ? '${c.name}（${c.aliases.split(RegExp(r'[、,，/]')).first}）'
-                                            : c.name,
-                                        style: const TextStyle(fontSize: 11.5),
+                                  Expanded(
+                                    child: Text(
+                                      '当前剧集角色（${chars.length}）',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: colors.inkDeep,
                                       ),
-                                      deleteIcon: const Icon(PhosphorIconsLight.x, size: 13),
-                                      deleteButtonTooltipMessage: '移除角色',
-                                      onDeleted: _busy
-                                          ? null
-                                          : () => unawaited(_handleDeleteCharacter(c)),
                                     ),
+                                  ),
+                                  TextButton.icon(
+                                    key: const Key('cinema_import_cast_button'),
+                                    onPressed: _busy
+                                        ? null
+                                        : () async {
+                                            final messenger = ScaffoldMessenger.maybeOf(context);
+                                            final res = await showCinemaCastImportDialog(
+                                              context,
+                                              widget.controller,
+                                              initialDrama: initialDrama,
+                                            );
+                                            if (res != null && messenger != null) {
+                                              final issueCount = res.errors.length + res.skipped;
+                                              final suffix = issueCount > 0
+                                                  ? '，另有 $issueCount 项跳过或头像降级'
+                                                  : '';
+                                              messenger.hideCurrentSnackBar();
+                                              messenger.showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    '已导入 ${res.imported} 位角色（新增 ${res.created}，更新 ${res.updated}$suffix）',
+                                                  ),
+                                                ),
+                                              );
+                                            }
+                                          },
+                                    icon: const Icon(PhosphorIconsLight.downloadSimple, size: 13),
+                                    label: const Text('导入主演', style: TextStyle(fontSize: 11.5)),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 3,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
                                 ],
                               ),
+                              const SizedBox(height: 6),
+                              if (chars.isEmpty)
+                                Text(
+                                  '尚未录入角色，可一键导入主演表或看剧时自动收录。',
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                                )
+                              else
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final c in chars)
+                                      InputChip(
+                                        key: Key('cinema_char_chip_${c.name}'),
+                                        visualDensity: VisualDensity.compact,
+                                        avatar: (c.hasAvatar &&
+                                                c.avatarUrl != null &&
+                                                c.avatarUrl!.isNotEmpty &&
+                                                profile != null)
+                                            ? ClipOval(
+                                                child: Image.network(
+                                                  profile.resolveMediaUrl(c.avatarUrl!),
+                                                  headers: {
+                                                    'Authorization': 'Bearer ${profile.token}',
+                                                  },
+                                                  width: 22,
+                                                  height: 22,
+                                                  fit: BoxFit.cover,
+                                                  errorBuilder: (_, __, ___) => Icon(
+                                                    PhosphorIconsLight.user,
+                                                    size: 13,
+                                                    color: colors.inkFaint,
+                                                  ),
+                                                ),
+                                              )
+                                            : null,
+                                        label: Text(
+                                          c.aliases.isNotEmpty
+                                              ? '${c.name}（${c.aliases.split(RegExp(r'[、,，/]')).first}）'
+                                              : c.name,
+                                          style: const TextStyle(fontSize: 11.5),
+                                        ),
+                                        deleteIcon: const Icon(PhosphorIconsLight.x, size: 13),
+                                        deleteButtonTooltipMessage: '移除角色',
+                                        onDeleted: _busy
+                                            ? null
+                                            : () => unawaited(_handleDeleteCharacter(c)),
+                                      ),
+                                  ],
+                                ),
                             ],
                           );
                         },

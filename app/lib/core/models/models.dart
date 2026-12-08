@@ -3566,6 +3566,250 @@ class CinemaCharactersSnapshot {
   }
 }
 
+/// 伴看主演表导入：命中的 TMDB 影视条目信息。
+@immutable
+class CinemaCastTmdbMatch {
+  const CinemaCastTmdbMatch({
+    required this.tmdbId,
+    required this.mediaType,
+    required this.title,
+    this.year,
+  });
+
+  final int tmdbId;
+  final String mediaType; // tv | movie
+  final String title;
+  final int? year;
+
+  factory CinemaCastTmdbMatch.fromJson(Map<String, dynamic> json) {
+    return CinemaCastTmdbMatch(
+      tmdbId: (json['tmdbId'] as num?)?.toInt() ?? 0,
+      mediaType: (json['mediaType'] as String? ?? 'tv').trim(),
+      title: (json['title'] as String? ?? '').trim(),
+      year: (json['year'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// 伴看主演表导入：可切换的 TMDB 影视搜索候选。
+@immutable
+class CinemaCastSearchCandidate {
+  const CinemaCastSearchCandidate({
+    required this.tmdbId,
+    required this.mediaType,
+    required this.title,
+    this.originalTitle,
+    this.year,
+  });
+
+  final int tmdbId;
+  final String mediaType;
+  final String title;
+  final String? originalTitle;
+  final int? year;
+
+  factory CinemaCastSearchCandidate.fromJson(Map<String, dynamic> json) {
+    final rawOrig = (json['originalTitle'] as String?)?.trim();
+    return CinemaCastSearchCandidate(
+      tmdbId: (json['tmdbId'] as num?)?.toInt() ?? 0,
+      mediaType: (json['mediaType'] as String? ?? 'tv').trim(),
+      title: (json['title'] as String? ?? '').trim(),
+      originalTitle: (rawOrig != null && rawOrig.isNotEmpty) ? rawOrig : null,
+      year: (json['year'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// 伴看主演表导入：单个 TMDB 主演候选条目。
+@immutable
+class CinemaCastCandidate {
+  const CinemaCastCandidate({
+    required this.tmdbPersonId,
+    required this.actorName,
+    required this.characterName,
+    required this.suggestedName,
+    this.suggestedAliases = '',
+    this.order = 0,
+    this.episodeCount,
+    this.profilePath,
+    this.photoProxyUrl,
+    this.alreadyExists = false,
+    this.existingName,
+    this.existingAvatarSource,
+  });
+
+  final int tmdbPersonId;
+  final String actorName;
+  final String characterName;
+  final String suggestedName;
+  final String suggestedAliases;
+  final int order;
+  final int? episodeCount;
+  final String? profilePath;
+  final String? photoProxyUrl;
+  final bool alreadyExists;
+  final String? existingName;
+  final String? existingAvatarSource;
+
+  factory CinemaCastCandidate.fromJson(Map<String, dynamic> json) {
+    String? clean(Object? v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    return CinemaCastCandidate(
+      tmdbPersonId: (json['tmdbPersonId'] as num?)?.toInt() ?? 0,
+      actorName: (json['actorName'] as String? ?? '').trim(),
+      characterName: (json['characterName'] as String? ?? '').trim(),
+      suggestedName: (json['suggestedName'] as String? ?? '').trim(),
+      suggestedAliases: (json['suggestedAliases'] as String? ?? '').trim(),
+      order: (json['order'] as num?)?.toInt() ?? 0,
+      episodeCount: (json['episodeCount'] as num?)?.toInt(),
+      profilePath: clean(json['profilePath']),
+      photoProxyUrl: clean(json['photoProxyUrl']),
+      alreadyExists: json['alreadyExists'] == true,
+      existingName: clean(json['existingName']),
+      existingAvatarSource: clean(json['existingAvatarSource']),
+    );
+  }
+}
+
+/// 伴看主演表候选拉取结果。
+@immutable
+class CinemaCastCandidatesResponse {
+  const CinemaCastCandidatesResponse({
+    required this.keyConfigured,
+    required this.drama,
+    this.matchedFrom,
+    this.tmdb,
+    this.searchCandidates = const <CinemaCastSearchCandidate>[],
+    this.cast = const <CinemaCastCandidate>[],
+  });
+
+  final bool keyConfigured;
+  final String drama;
+  final String? matchedFrom; // explicit | hub | search
+  final CinemaCastTmdbMatch? tmdb;
+  final List<CinemaCastSearchCandidate> searchCandidates;
+  final List<CinemaCastCandidate> cast;
+
+  factory CinemaCastCandidatesResponse.fromJson(Map<String, dynamic> json) {
+    final rawTmdb = json['tmdb'];
+    final rawSearch = json['searchCandidates'];
+    final rawCast = json['cast'];
+    final rawMatched = (json['matchedFrom'] as String?)?.trim();
+    return CinemaCastCandidatesResponse(
+      keyConfigured: json['keyConfigured'] == true,
+      drama: (json['drama'] as String? ?? '').trim(),
+      matchedFrom: (rawMatched != null && rawMatched.isNotEmpty) ? rawMatched : null,
+      tmdb: rawTmdb is Map<String, dynamic>
+          ? CinemaCastTmdbMatch.fromJson(rawTmdb)
+          : null,
+      searchCandidates: rawSearch is List<dynamic>
+          ? rawSearch
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCastSearchCandidate.fromJson)
+              .where((c) => c.tmdbId > 0)
+              .toList(growable: false)
+          : const <CinemaCastSearchCandidate>[],
+      cast: rawCast is List<dynamic>
+          ? rawCast
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCastCandidate.fromJson)
+              .where((c) => c.suggestedName.isNotEmpty)
+              .toList(growable: false)
+          : const <CinemaCastCandidate>[],
+    );
+  }
+}
+
+/// 伴看主演表批量导入请求条目。
+@immutable
+class CinemaCastImportItem {
+  const CinemaCastImportItem({
+    required this.name,
+    this.aliases = '',
+    this.visualTraits = '',
+    this.currentOutfit = '',
+    this.speechRelations = '',
+    this.profilePath,
+  });
+
+  final String name;
+  final String aliases;
+  final String visualTraits;
+  final String currentOutfit;
+  final String speechRelations;
+  final String? profilePath;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name.trim(),
+        if (aliases.trim().isNotEmpty) 'aliases': aliases.trim(),
+        if (visualTraits.trim().isNotEmpty) 'visualTraits': visualTraits.trim(),
+        if (currentOutfit.trim().isNotEmpty) 'currentOutfit': currentOutfit.trim(),
+        if (speechRelations.trim().isNotEmpty) 'speechRelations': speechRelations.trim(),
+        if (profilePath != null && profilePath!.trim().isNotEmpty)
+          'profilePath': profilePath!.trim(),
+      };
+}
+
+/// 伴看主演表批量导入结果。
+@immutable
+class CinemaCastImportResult {
+  const CinemaCastImportResult({
+    required this.drama,
+    required this.imported,
+    required this.created,
+    required this.updated,
+    required this.skipped,
+    this.errors = const <String>[],
+    this.characters = const <CinemaCharacterItem>[],
+  });
+
+  final String drama;
+  final int imported;
+  final int created;
+  final int updated;
+  final int skipped;
+  final List<String> errors;
+  final List<CinemaCharacterItem> characters;
+
+  factory CinemaCastImportResult.fromJson(Map<String, dynamic> json) {
+    final rawChars = json['characters'];
+    final rawErrs = json['errors'];
+    final errs = <String>[];
+    if (rawErrs is List<dynamic>) {
+      for (final item in rawErrs) {
+        if (item is String && item.trim().isNotEmpty) {
+          errs.add(item.trim());
+        } else if (item is Map<String, dynamic>) {
+          final name = (item['name'] as String? ?? '').trim();
+          final msg = (item['error'] as String? ?? '').trim();
+          if (msg.isNotEmpty) {
+            errs.add(name.isNotEmpty ? '$name：$msg' : msg);
+          }
+        }
+      }
+    }
+    return CinemaCastImportResult(
+      drama: (json['drama'] as String? ?? '').trim(),
+      imported: (json['imported'] as num?)?.toInt() ?? 0,
+      created: (json['created'] as num?)?.toInt() ?? 0,
+      updated: (json['updated'] as num?)?.toInt() ?? 0,
+      skipped: (json['skipped'] as num?)?.toInt() ?? 0,
+      errors: List<String>.unmodifiable(errs),
+      characters: rawChars is List<dynamic>
+          ? rawChars
+              .whereType<Map<String, dynamic>>()
+              .map(CinemaCharacterItem.fromJson)
+              .where((c) => c.name.isNotEmpty)
+              .toList(growable: false)
+          : const <CinemaCharacterItem>[],
+    );
+  }
+}
+
 /// Ring 1.5 上锁抽屉清单条目（拆封前绝不含正文）。
 @immutable
 class DrawerEntryView {

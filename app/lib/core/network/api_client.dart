@@ -276,6 +276,24 @@ abstract class PsyberApiClient {
     String? speechRelations,
   });
 
+  /// Ring 1.5：拉取当前剧集 TMDB 主演候选列表。
+  Future<CinemaCastCandidatesResponse> fetchCinemaCastCandidates(
+    ConnectionProfile profile, {
+    String? drama,
+    String? query,
+    int? tmdbId,
+    String? mediaType,
+    int limit = 20,
+  });
+
+  /// Ring 1.5：批量导入伴看主演到当前剧集角色表。
+  Future<CinemaCastImportResult> importCinemaCast(
+    ConnectionProfile profile, {
+    String? drama,
+    bool overwriteAvatar = false,
+    required List<CinemaCastImportItem> items,
+  });
+
   /// Ring 1.5：读取上锁抽屉清单。
   Future<List<DrawerEntryView>> listDrawer(ConnectionProfile profile);
 
@@ -1551,6 +1569,58 @@ class HttpPsyberApiClient implements PsyberApiClient {
         .map(CinemaCharacterProposal.fromJson)
         .where((p) => p.id.isNotEmpty)
         .toList(growable: false);
+  }
+
+  @override
+  Future<CinemaCastCandidatesResponse> fetchCinemaCastCandidates(
+    ConnectionProfile profile, {
+    String? drama,
+    String? query,
+    int? tmdbId,
+    String? mediaType,
+    int limit = 20,
+  }) async {
+    final qp = <String, String>{
+      if (drama != null && drama.trim().isNotEmpty) 'drama': drama.trim(),
+      if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+      if (tmdbId != null && tmdbId > 0) 'tmdbId': '$tmdbId',
+      if (mediaType != null && mediaType.trim().isNotEmpty) 'mediaType': mediaType.trim(),
+      'limit': '$limit',
+    };
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/cast/candidates',
+    ).replace(queryParameters: qp);
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+      timeout: const Duration(seconds: 20),
+    );
+    return CinemaCastCandidatesResponse.fromJson(json);
+  }
+
+  @override
+  Future<CinemaCastImportResult> importCinemaCast(
+    ConnectionProfile profile, {
+    String? drama,
+    bool overwriteAvatar = false,
+    required List<CinemaCastImportItem> items,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/cast/import',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, dynamic>{
+        if (drama != null && drama.trim().isNotEmpty) 'drama': drama.trim(),
+        'overwriteAvatar': overwriteAvatar,
+        'items': items.map((e) => e.toJson()).toList(growable: false),
+      },
+      timeout: const Duration(seconds: 40),
+    );
+    return CinemaCastImportResult.fromJson(json);
   }
 
   @override

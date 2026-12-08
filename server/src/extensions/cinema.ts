@@ -98,6 +98,30 @@ export interface CinemaProposalDecision {
   speech_relations?: string;
 }
 
+export interface CinemaCharacterImportItem {
+  name: string;
+  aliases?: string;
+  visualTraits?: string;
+  currentOutfit?: string;
+  speechRelations?: string;
+  avatarBase64?: string;
+  avatarMime?: string;
+  avatarSource?: "manual" | "still";
+}
+
+export interface CinemaCharacterImportResult {
+  ok: boolean;
+  drama: string;
+  imported: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  errors: Array<{ index?: number; name?: string; error: string }>;
+  characters: CinemaCharacterItem[];
+  error?: string;
+  status?: number;
+}
+
 export interface ActiveActivityTurnContext {
   sessionId: string;
   slug: string;
@@ -901,6 +925,37 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     });
   }
 
+  private mapBridgeCharacters(rawChars: unknown, resolvedDrama: string): CinemaCharacterItem[] {
+    if (!Array.isArray(rawChars)) return [];
+    return rawChars
+      .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+      .map((c) => {
+        const name = String(c.name ?? "").trim();
+        const itemDrama = String(c.drama ?? resolvedDrama).trim();
+        const hasAvatar = Boolean(c.has_avatar);
+        const rawSource = String(c.avatar_source ?? "").trim();
+        const avatarSource: "manual" | "still" | "" =
+          rawSource === "manual" || rawSource === "still" ? rawSource : hasAvatar ? "still" : "";
+        const updatedAt = typeof c.updated_at === "string" && c.updated_at ? c.updated_at : undefined;
+        return {
+          name,
+          drama: itemDrama,
+          aliases: String(c.aliases ?? "").trim(),
+          visualTraits: String(c.visual_traits ?? "").trim(),
+          currentOutfit: String(c.current_outfit ?? "").trim(),
+          speechRelations: String(c.speech_relations ?? "").trim(),
+          hasAvatar,
+          ...(hasAvatar && name
+            ? { avatarUrl: this.formatCharacterAvatarProxyUrl(name, itemDrama, updatedAt) }
+            : {}),
+          avatarSource,
+          verified: c.verified !== false,
+          ...(updatedAt ? { updatedAt } : {}),
+        };
+      })
+      .filter((c) => c.name.length > 0);
+  }
+
   async listCharacters(
     drama?: string,
     signal?: AbortSignal,
@@ -921,36 +976,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }>("GET", "/api/characters", targetDrama ? { drama: targetDrama } : undefined, signal);
     const bridgeOk = Boolean(res.ok && res.data?.ok !== false);
     const resolvedDrama = (res.ok && typeof res.data.drama === "string" && res.data.drama.trim()) || targetDrama;
-    const characters: CinemaCharacterItem[] =
-      bridgeOk && res.ok && Array.isArray(res.data.characters)
-        ? res.data.characters
-            .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
-            .map((c) => {
-              const name = String(c.name ?? "").trim();
-              const itemDrama = String(c.drama ?? resolvedDrama).trim();
-              const hasAvatar = Boolean(c.has_avatar);
-              const rawSource = String(c.avatar_source ?? "").trim();
-              const avatarSource: "manual" | "still" | "" =
-                rawSource === "manual" || rawSource === "still" ? rawSource : hasAvatar ? "still" : "";
-              const updatedAt = typeof c.updated_at === "string" && c.updated_at ? c.updated_at : undefined;
-              return {
-                name,
-                drama: itemDrama,
-                aliases: String(c.aliases ?? "").trim(),
-                visualTraits: String(c.visual_traits ?? "").trim(),
-                currentOutfit: String(c.current_outfit ?? "").trim(),
-                speechRelations: String(c.speech_relations ?? "").trim(),
-                hasAvatar,
-                ...(hasAvatar && name
-                  ? { avatarUrl: this.formatCharacterAvatarProxyUrl(name, itemDrama, updatedAt) }
-                  : {}),
-                avatarSource,
-                verified: c.verified !== false,
-                ...(updatedAt ? { updatedAt } : {}),
-              };
-            })
-            .filter((c) => c.name.length > 0)
-        : [];
+    const characters = bridgeOk && res.ok ? this.mapBridgeCharacters(res.data.characters, resolvedDrama) : [];
     return {
       bridgeOk,
       ...(!bridgeOk
@@ -986,6 +1012,105 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (res.data.ok === false) return { ok: false, error: res.data.error || "删除角色失败" };
     await this.clearProposalsForRemovedCharacter(cleanName, targetDrama);
     return { ok: true };
+  }
+
+  async importCharacters(
+    opts: {
+      drama?: string;
+      overwriteAvatar?: boolean;
+      items: CinemaCharacterImportItem[];
+    },
+    signal?: AbortSignal,
+  ): Promise<CinemaCharacterImportResult> {
+    const targetDrama = this.resolveCurrentDramaName(opts.drama);
+    if (!Array.isArray(opts.items) || opts.items.length === 0) {
+      return {
+        ok: false,
+        drama: targetDrama,
+        imported: 0,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: [],
+        characters: [],
+        error: "待导入角色列表不能为空",
+      };
+    }
+    const payloadItems = opts.items.slice(0, 30).map((it) => ({
+      name: it.name.trim(),
+      aliases: (it.aliases ?? "").trim(),
+      visual_traits: (it.visualTraits ?? "").trim(),
+      current_outfit: (it.currentOutfit ?? "").trim(),
+      speech_relations: (it.speechRelations ?? "").trim(),
+      ...(it.avatarBase64 ? { avatar_base64: it.avatarBase64 } : {}),
+      ...(it.avatarMime ? { avatar_mime: it.avatarMime } : {}),
+      avatar_source: it.avatarSource ?? "manual",
+    }));
+    const res = await this.bridgeJson<{
+      ok?: boolean;
+      error?: string;
+      drama?: string;
+      imported?: number;
+      created?: number;
+      updated?: number;
+      skipped?: number;
+      errors?: Array<{ index?: number; name?: string; error: string }>;
+      characters?: Array<Record<string, unknown>>;
+    }>(
+      "POST",
+      "/api/characters/import",
+      undefined,
+      signal,
+      Math.max(this.getCinemaConfig().timeoutMs, 15_000),
+      {
+        ...(targetDrama ? { drama: targetDrama } : {}),
+        overwrite_avatar: Boolean(opts.overwriteAvatar),
+        items: payloadItems,
+      },
+    );
+    if (!res.ok) {
+      const errMsg =
+        res.status === 404
+          ? "当前本地 cowatch 采集服务版本暂不支持批量导入角色接口（/api/characters/import），请重启最新版 cowatch serve。"
+          : res.error;
+      return {
+        ok: false,
+        drama: targetDrama,
+        imported: 0,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: [],
+        characters: [],
+        error: errMsg,
+        ...(res.status !== undefined ? { status: res.status } : {}),
+      };
+    }
+    if (res.data.ok === false) {
+      return {
+        ok: false,
+        drama: res.data.drama || targetDrama,
+        imported: 0,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: Array.isArray(res.data.errors) ? res.data.errors : [],
+        characters: [],
+        error: res.data.error || "批量导入角色失败",
+      };
+    }
+    const resolvedDrama = (typeof res.data.drama === "string" && res.data.drama.trim()) || targetDrama;
+    const characters = this.mapBridgeCharacters(res.data.characters, resolvedDrama);
+    return {
+      ok: true,
+      drama: resolvedDrama,
+      imported: Number(res.data.imported ?? 0),
+      created: Number(res.data.created ?? 0),
+      updated: Number(res.data.updated ?? 0),
+      skipped: Number(res.data.skipped ?? 0),
+      errors: Array.isArray(res.data.errors) ? res.data.errors : [],
+      characters,
+    };
   }
 
   async proxyCharacterAvatar(

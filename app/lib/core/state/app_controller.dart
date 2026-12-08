@@ -1434,6 +1434,44 @@ class AppController {
     }
   }
 
+  Future<CinemaCastCandidatesResponse?> fetchCinemaCastCandidates({
+    String? drama,
+    String? query,
+    int? tmdbId,
+    String? mediaType,
+    int limit = 20,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.fetchCinemaCastCandidates(
+      profile,
+      drama: drama,
+      query: query,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      limit: limit,
+    );
+  }
+
+  Future<CinemaCastImportResult?> importCinemaCast({
+    String? drama,
+    bool overwriteAvatar = false,
+    required List<CinemaCastImportItem> items,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.importCinemaCast(
+      profile,
+      drama: drama,
+      overwriteAvatar: overwriteAvatar,
+      items: items,
+    );
+    if (!_disposed) {
+      cinemaCharactersNotifier.value = res.characters;
+    }
+    return res;
+  }
+
   Future<CinemaStartResult?> startCinemaActivity({String? title}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;

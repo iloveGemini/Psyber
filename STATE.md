@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-07（修复 `place` 触发器中英文 `match.value` 失配与出门/回家重复/生硬感知描述，后端 254/254、客户端 61/61 全绿）。
+> 最后更新：2026-12-08（落地并审查修复伴看主演表导入全链路：`cowatch` 批量导入 + Psyber 服务端 TMDB 主演检索/头像代理 + Flutter 导入弹窗；后端 256/256、客户端 63/63、`cowatch` 20/20 全绿）。
 
-## 1. 当前阶段：「架子」Phase 1a（影视 + TMDB + `cinema` 归档）落地与记忆系统升级收口
+## 1. 当前阶段：「架子」Phase 1a + 伴看主演表导入落地与记忆系统升级收口
 
 ### 已完成
+- **伴看主演表导入（`screen-share` + `Psyber/server` + `Psyber/app`，2026-12-08）**：
+  - **`cowatch` 采集端**：`character_book.py` 新增 `import_characters`（256×256 上偏 15% 人像裁剪、无损合并：保留已有 `still` 剧照与手写外貌/装扮/关系、合并别名，上限 30 人）与 `POST /api/characters/import`，写入后自动刷新四宫格参考栏；补齐单元测试（20/20 pass）。
+  - **Psyber 服务端**：`extensions/hub/tmdb.ts` 新增 `fetchTmdbCast`（剧集优先 `/aggregate_credits` 按出场集数排序、过滤非演员与全 `(uncredited)` 角色，中止时不再回退重试）与 `fetchTmdbProfileImage`（限制光栅图 MIME 与 `..` 路径防穿越）；`api/app.ts` 新增 `/api/v1/activities/cinema/cast/{candidates,photo,import}`（复用 `HubService.findItemByTitle`、占位剧名隔离、报错 `redactSecrets` 脱敏、4 路并发导入）；`cinema.ts` 抽取 `mapBridgeCharacters` 去重；补齐 `tests/hub_shelf.test.ts` 端到端与审查回归测试（7/7 pass）。
+  - **Flutter 客户端**：伴看角色表区块新增「导入主演」按钮与弹窗（默认预选前 6 位未入表主演、>8 人温和提示、支持搜剧/切换候选剧目保持切换条/行内改名改别名与缺失 TMDB Key 快捷配置，含请求序号防乱序与部分失败提示），修复全选判断与文案选择器冲突并补齐 `test/psyber_app_test.dart` 回归用例。
 - **位置感知与触发器对齐修复（`server/`，2026-12-07）**：
   - 新增 `server/src/core/perception_aliases.ts` 抽离位置/手机专注态语义别名映射，打通 `mood/schedule.ts` 解析与求值时的中文别名归一化（修复已有 `match.value: "在家"` 无法命中 `"home"` 信号的 `value_mismatch`）；同步修复 `perception/hub.ts` 在具体地点切 `"out"` 时仅发 `place.left`（不重复发 `到达「外出」`）、离开 `"out"`/`"transit"` 时不发 `离开了「外出」`，并将无前值的 `"out"`/`"transit"` 改为 `"外出了"`/`"在路上了"`；补齐 `tests/perception_triggers.test.ts` 回归用例。
 - **「架子」Phase 1a：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（`docs/` + `server/` + `app/`，2026-12-07）**：
@@ -26,12 +30,12 @@
 - **基座与早期阶段（2026-11-21–30，详情见 `git log`）**：完成官方白名单 OAuth（OpenAI/OpenRouter）、四层时间梗概独立写作轮（`gist_pass`）、`favorite/`/`lessons/`/`sensitive/` 2 层子目录与高敏物理隔离、`userPrompt` 版本注入、`chat_history`/`event_fts`、源头凭证脱敏（`redact.ts`）、对外记忆 MCP 两阶段、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
-- **伴看演员表导入（下一轮讨论）**：讨论如何轻巧筛选主演并批量导入角色初始头像（避免整张演职员长图把配角全部塞进参考栏）。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
-- **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 完成剩余 **Slice 4**（客户端本地脱敏日程忙闲 `EventKit`）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
+- **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
 - **「架子」后续分期**：按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 实测 Phase 1a（影视 + TMDB + `cinema` 归档）顺手后，再逐步扩展书（EPUB/TXT 书房）、本地影音与轻游戏。
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-07）**：`bun run typecheck` 零错误；全量 `bun test` **254/254 pass**（49 个文件，**4,144** 断言全绿，含 `perception_triggers.test.ts` 位置别名与去重回归）。
-- **`app/`（2026-12-07）**：`flutter analyze`（改动文件）零问题；全量 `flutter test` **61/61 pass**（含「架子」列表/详情/防剧透剧情与批注拆阅回归用例）。
+- **`server/`（2026-12-08）**：`bun run typecheck` 零错误；全量 `bun test` **256/256 pass**（49 个文件，**4,177** 断言全绿，含伴看主演表导入与审查回归）。
+- **`screen-share`（2026-12-08）**：`unittest` **20/20 pass**（含批量导入与已有 `still` 剧照保留回归）。
+- **`app/`（2026-12-08）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **63/63 pass**（含伴看主演表导入主流程与审查回归用例）。
