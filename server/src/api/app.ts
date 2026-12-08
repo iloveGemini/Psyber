@@ -3,18 +3,28 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { Hono, type Context } from "hono";
 import type { Clock } from "../core/clock.ts";
-import { saveConfig, type PsyberConfig } from "../core/config.ts";
+import { mergeHubConfig, saveConfig, type PsyberConfig } from "../core/config.ts";
+import { loadCredentials } from "../core/credentials.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
+import { redactSecrets } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 import { shouldDigestCinemaSnapshot, type CinemaDigestSnapshotInput } from "../engine/digest.ts";
 import { formatCoarseWakePhrase, type DirectEngine, type TurnCheckpoint } from "../engine/direct.ts";
 import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import { parseMessageBlocks } from "../expression/express.ts";
-import type { CinemaActivityPlugin } from "../extensions/cinema.ts";
+import type { CinemaActivityPlugin, CinemaCharacterImportItem } from "../extensions/cinema.ts";
 import type { HubService } from "../extensions/hub/service.ts";
+import {
+  fetchTmdbCast,
+  fetchTmdbProfileImage,
+  isValidTmdbProfilePath,
+  pickBestTmdbCandidate,
+  searchTmdbMulti,
+} from "../extensions/hub/tmdb.ts";
+import { isPlaceholderCinemaTitle, normalizeMatchKey, type TmdbSearchCandidate } from "../extensions/hub/types.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
@@ -2074,6 +2084,342 @@ export function createApp(deps: AppDeps): Hono {
         proposal: res.proposal,
         ...(res.character ? { character: res.character } : {}),
         proposals: res.proposals,
+      });
+    });
+
+    const resolveTmdbApiKey = async (): Promise<string | null> => {
+      if (!deps.dataDir) return null;
+      try {
+        const creds = await loadCredentials(deps.dataDir);
+        return creds.tmdbApiKey?.trim() || null;
+      } catch {
+        return null;
+      }
+    };
+
+    const formatTmdbErrorMessage = (err: unknown): string => {
+      const raw = err instanceof Error ? err.message : String(err);
+      return redactSecrets(raw.replace(/([?&]api_key=)[^&\s]+/gi, "$1[REDACTED]")).text;
+    };
+
+    app.get("/api/v1/activities/cinema/cast/candidates", async (c) => {
+      const rawDrama = (c.req.query("drama") ?? "").trim();
+      const activeSession = cinema.getActiveSession();
+      const sessionDrama =
+        typeof activeSession?.metadata?.dramaName === "string"
+          ? activeSession.metadata.dramaName.trim()
+          : "";
+      const targetDrama = rawDrama || sessionDrama || activeSession?.title || "";
+      const cleanTargetDrama = isPlaceholderCinemaTitle(targetDrama) ? "" : targetDrama;
+      const queryText = (c.req.query("q") ?? "").trim();
+      const rawTmdbId = Number(c.req.query("tmdbId") ?? "");
+      const rawMediaType = (c.req.query("mediaType") ?? "").trim();
+      const rawLimit = Number(c.req.query("limit") ?? "20");
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(40, Math.floor(rawLimit))) : 20;
+
+      const apiKey = await resolveTmdbApiKey();
+      if (!apiKey) {
+        return c.json({
+          ok: true,
+          keyConfigured: false,
+          drama: cleanTargetDrama,
+          matchedFrom: null,
+          tmdb: null,
+          searchCandidates: [],
+          cast: [],
+        });
+      }
+
+      const tmdbCfg = mergeHubConfig(deps.getConfig().hub).tmdb;
+      const tmdbCtx = {
+        apiKey,
+        config: tmdbCfg,
+        fetchImpl: deps.fetchImpl,
+        signal: c.req.raw.signal,
+      };
+
+      let resolvedMediaType: "tv" | "movie" | null =
+        rawMediaType === "tv" || rawMediaType === "movie" ? rawMediaType : null;
+      let resolvedTmdbId: number | null =
+        Number.isFinite(rawTmdbId) && rawTmdbId > 0 ? Math.floor(rawTmdbId) : null;
+      let matchedFrom: "explicit" | "hub" | "search" | null =
+        resolvedMediaType && resolvedTmdbId ? "explicit" : null;
+      let resolvedTitle = cleanTargetDrama;
+      let resolvedYear: number | null = null;
+      let searchCandidates: TmdbSearchCandidate[] = [];
+
+      // 未显式指定 tmdbId 且未手动改搜词时，优先复用「架子」hub_items 已绑定的 TMDB 条目
+      if (!resolvedTmdbId && !queryText && cleanTargetDrama && deps.hub?.isEnabled()) {
+        const hubItem = deps.hub.findItemByTitle("screen", cleanTargetDrama);
+        if (
+          hubItem &&
+          typeof hubItem.meta.tmdbId === "number" &&
+          Number.isFinite(hubItem.meta.tmdbId) &&
+          hubItem.meta.tmdbId > 0 &&
+          (hubItem.meta.mediaType === "tv" || hubItem.meta.mediaType === "movie")
+        ) {
+          resolvedTmdbId = Math.floor(hubItem.meta.tmdbId);
+          resolvedMediaType = hubItem.meta.mediaType;
+          resolvedTitle = hubItem.title || cleanTargetDrama;
+          resolvedYear = hubItem.year ?? null;
+          matchedFrom = "hub";
+        }
+      }
+
+      const effectiveQuery = queryText || cleanTargetDrama;
+      if (!resolvedTmdbId && effectiveQuery) {
+        try {
+          searchCandidates = await searchTmdbMulti(effectiveQuery, tmdbCtx);
+          const best = pickBestTmdbCandidate(effectiveQuery, searchCandidates);
+          if (best) {
+            resolvedTmdbId = best.tmdbId;
+            resolvedMediaType = best.mediaType;
+            resolvedTitle = best.title;
+            resolvedYear = best.year;
+            matchedFrom = "search";
+          }
+        } catch (err) {
+          return c.json(
+            {
+              error: {
+                code: "TMDB_ERROR",
+                message: `检索 TMDB 演职员失败：${formatTmdbErrorMessage(err)}`,
+              },
+            },
+            502,
+          );
+        }
+      }
+
+      if (!resolvedTmdbId || !resolvedMediaType) {
+        return c.json({
+          ok: true,
+          keyConfigured: true,
+          drama: cleanTargetDrama,
+          matchedFrom: null,
+          tmdb: null,
+          searchCandidates,
+          cast: [],
+        });
+      }
+
+      const lookupDrama = cleanTargetDrama || resolvedTitle;
+      let castRaw: Awaited<ReturnType<typeof fetchTmdbCast>>;
+      let existingSnap: Awaited<ReturnType<typeof cinema.listCharacters>>;
+      try {
+        [castRaw, existingSnap] = await Promise.all([
+          fetchTmdbCast(resolvedMediaType, resolvedTmdbId, tmdbCtx, limit),
+          cinema.listCharacters(lookupDrama || undefined, c.req.raw.signal).catch(() => ({
+            bridgeOk: false,
+            drama: lookupDrama,
+            characters: [],
+            proposals: [],
+          })),
+        ]);
+      } catch (err) {
+        return c.json(
+          {
+            error: {
+              code: "TMDB_ERROR",
+              message: `拉取 TMDB 演职员失败：${formatTmdbErrorMessage(err)}`,
+            },
+          },
+          502,
+        );
+      }
+
+      const existingByKey = new Map<string, { name: string; avatarSource: string }>();
+      for (const ch of existingSnap.characters) {
+        const nk = normalizeMatchKey(ch.name);
+        if (nk) existingByKey.set(nk, { name: ch.name, avatarSource: ch.avatarSource });
+        for (const al of ch.aliases.split(/[、,，/]+/)) {
+          const ak = normalizeMatchKey(al);
+          if (ak && !existingByKey.has(ak)) {
+            existingByKey.set(ak, { name: ch.name, avatarSource: ch.avatarSource });
+          }
+        }
+      }
+
+      const cast = castRaw.map((member) => {
+        const suggestedName = member.characterName || member.actorName;
+        const suggestedAliases =
+          member.characterName && member.characterName !== member.actorName ? member.actorName : "";
+        const hit =
+          existingByKey.get(normalizeMatchKey(suggestedName)) ??
+          (member.actorName ? existingByKey.get(normalizeMatchKey(member.actorName)) : undefined);
+        return {
+          tmdbPersonId: member.tmdbPersonId,
+          actorName: member.actorName,
+          characterName: member.characterName,
+          suggestedName,
+          suggestedAliases,
+          order: member.order,
+          ...(member.episodeCount !== undefined ? { episodeCount: member.episodeCount } : {}),
+          profilePath: member.profilePath,
+          ...(member.profilePath
+            ? {
+                photoProxyUrl: `/api/v1/activities/cinema/cast/photo?path=${encodeURIComponent(member.profilePath)}`,
+              }
+            : {}),
+          alreadyExists: Boolean(hit),
+          ...(hit ? { existingName: hit.name, existingAvatarSource: hit.avatarSource } : {}),
+        };
+      });
+
+      const cleanExistingDrama = isPlaceholderCinemaTitle(existingSnap.drama) ? "" : existingSnap.drama;
+      return c.json({
+        ok: true,
+        keyConfigured: true,
+        drama: cleanExistingDrama || cleanTargetDrama || resolvedTitle,
+        matchedFrom,
+        tmdb: {
+          tmdbId: resolvedTmdbId,
+          mediaType: resolvedMediaType,
+          title: resolvedTitle,
+          year: resolvedYear,
+        },
+        searchCandidates,
+        cast,
+      });
+    });
+
+    app.get("/api/v1/activities/cinema/cast/photo", async (c) => {
+      const rawPath = (c.req.query("path") ?? "").trim();
+      if (!isValidTmdbProfilePath(rawPath)) {
+        return c.json({ error: { code: "INVALID_PATH", message: "非法的 TMDB 头像路径" } }, 400);
+      }
+      const rawSize = (c.req.query("size") ?? "w185").trim();
+      const size: "w185" | "w342" = rawSize === "w342" ? "w342" : "w185";
+      const tmdbCfg = mergeHubConfig(deps.getConfig().hub).tmdb;
+      const fetched = await fetchTmdbProfileImage(rawPath, size, {
+        config: tmdbCfg,
+        fetchImpl: deps.fetchImpl,
+        signal: c.req.raw.signal,
+      });
+      if (!fetched) {
+        return c.json({ error: { code: "PHOTO_UNAVAILABLE", message: "拉取演员头像失败" } }, 404);
+      }
+      return new Response(new Uint8Array(fetched.bytes), {
+        status: 200,
+        headers: {
+          "content-type": fetched.mimeType,
+          "cache-control": "private, max-age=86400",
+        },
+      });
+    });
+
+    app.post("/api/v1/activities/cinema/cast/import", async (c) => {
+      let body: {
+        drama?: unknown;
+        overwriteAvatar?: unknown;
+        items?: unknown;
+      };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      if (!Array.isArray(body.items) || body.items.length === 0) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "items 必须为非空角色数组" } }, 400);
+      }
+      if (body.items.length > 30) {
+        return c.json({ error: { code: "TOO_MANY_ITEMS", message: "单次最多导入 30 位角色" } }, 400);
+      }
+      const drama = typeof body.drama === "string" ? body.drama.trim() : undefined;
+      const overwriteAvatar = body.overwriteAvatar === true;
+      const tmdbCfg = mergeHubConfig(deps.getConfig().hub).tmdb;
+
+      const rawItems = body.items.filter(
+        (x): x is Record<string, unknown> => Boolean(x && typeof x === "object" && !Array.isArray(x)),
+      );
+      const resolvedItems: CinemaCharacterImportItem[] = new Array(rawItems.length);
+      const photoDownloadErrors: Array<{ index: number; name: string; error: string }> = [];
+
+      // 限制 4 并发拉取 TMDB 头像，避免瞬间并发打满网络
+      let cursor = 0;
+      const workerCount = Math.min(4, Math.max(1, rawItems.length));
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < rawItems.length) {
+            const idx = cursor++;
+            const rec = rawItems[idx]!;
+            const name = typeof rec.name === "string" ? rec.name.trim() : "";
+            const aliases = typeof rec.aliases === "string" ? rec.aliases.trim() : "";
+            const visualTraits = typeof rec.visualTraits === "string" ? rec.visualTraits.trim() : "";
+            const currentOutfit = typeof rec.currentOutfit === "string" ? rec.currentOutfit.trim() : "";
+            const speechRelations =
+              typeof rec.speechRelations === "string" ? rec.speechRelations.trim() : "";
+            let avatarBase64 =
+              typeof rec.avatarBase64 === "string" && rec.avatarBase64.trim()
+                ? rec.avatarBase64.trim()
+                : undefined;
+            let avatarMime =
+              typeof rec.avatarMime === "string" && rec.avatarMime.trim()
+                ? rec.avatarMime.trim()
+                : undefined;
+            const profilePath =
+              typeof rec.profilePath === "string" ? rec.profilePath.trim() : "";
+
+            if (!avatarBase64 && profilePath) {
+              if (isValidTmdbProfilePath(profilePath)) {
+                const img = await fetchTmdbProfileImage(profilePath, "w342", {
+                  config: tmdbCfg,
+                  fetchImpl: deps.fetchImpl,
+                  signal: c.req.raw.signal,
+                });
+                if (img) {
+                  avatarBase64 = Buffer.from(img.bytes).toString("base64");
+                  avatarMime = img.mimeType;
+                } else {
+                  photoDownloadErrors.push({ index: idx, name, error: "头像下载失败，已仅导入文字档案" });
+                }
+              } else {
+                photoDownloadErrors.push({ index: idx, name, error: "头像路径非法，已跳过下载" });
+              }
+            }
+
+            resolvedItems[idx] = {
+              name,
+              ...(aliases ? { aliases } : {}),
+              ...(visualTraits ? { visualTraits } : {}),
+              ...(currentOutfit ? { currentOutfit } : {}),
+              ...(speechRelations ? { speechRelations } : {}),
+              ...(avatarBase64 ? { avatarBase64 } : {}),
+              ...(avatarMime ? { avatarMime } : {}),
+              avatarSource: "manual",
+            };
+          }
+        }),
+      );
+
+      const validItems = resolvedItems.filter((it) => Boolean(it && it.name.length > 0));
+      if (validItems.length === 0) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "缺少有效的角色名" } }, 400);
+      }
+
+      const imported = await cinema.importCharacters(
+        {
+          drama,
+          overwriteAvatar,
+          items: validItems,
+        },
+        c.req.raw.signal,
+      );
+      if (!imported.ok) {
+        return c.json(
+          { error: { code: "BRIDGE_ERROR", message: imported.error || "批量导入角色失败" } },
+          502,
+        );
+      }
+      return c.json({
+        ok: true,
+        drama: imported.drama,
+        imported: imported.imported,
+        created: imported.created,
+        updated: imported.updated,
+        skipped: imported.skipped,
+        errors: [...photoDownloadErrors, ...imported.errors],
+        characters: imported.characters,
       });
     });
   }

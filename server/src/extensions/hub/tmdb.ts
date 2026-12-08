@@ -291,6 +291,211 @@ export async function fetchTmdbDetails(
   };
 }
 
+/** 严格校验 TMDB 头像路径，防止 SSRF 或路径穿越 */
+const TMDB_PROFILE_PATH_RE = /^\/[A-Za-z0-9._-]{1,120}\.(?:jpg|jpeg|png|webp)$/i;
+
+export function isValidTmdbProfilePath(raw?: string | null): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (trimmed.includes("..")) return false;
+  return TMDB_PROFILE_PATH_RE.test(trimmed);
+}
+
+export interface TmdbCastMember {
+  tmdbPersonId: number;
+  actorName: string;
+  characterName: string;
+  order: number;
+  episodeCount?: number;
+  profilePath: string | null;
+}
+
+function cleanCharacterRoleName(raw: string): string {
+  return raw
+    .replace(/\s*\((?:voice|uncredited|archive footage|credit only|segment[^)]*)\)\s*/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isUncreditedRole(raw: string): boolean {
+  return /\(\s*uncredited\s*\)/i.test(raw);
+}
+
+function parseCastListFromCredits(
+  rawCast: unknown[],
+  mediaType: "tv" | "movie",
+  limit: number,
+): TmdbCastMember[] {
+  const byPerson = new Map<number, TmdbCastMember>();
+  const fallbackOrderBase = 10_000;
+
+  for (let i = 0; i < rawCast.length; i++) {
+    const raw = rawCast[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    const dept = typeof rec.known_for_department === "string" ? rec.known_for_department.trim() : "";
+    if (dept && dept.toLowerCase() !== "acting") continue;
+
+    const personId =
+      typeof rec.id === "number" && Number.isFinite(rec.id) && rec.id > 0 ? Math.floor(rec.id) : -(i + 1);
+    const actorName = String(rec.name ?? rec.original_name ?? "").trim();
+    if (!actorName) continue;
+
+    const order =
+      typeof rec.order === "number" && Number.isFinite(rec.order) && rec.order >= 0
+        ? Math.floor(rec.order)
+        : fallbackOrderBase + i;
+    const rawProfile = typeof rec.profile_path === "string" ? rec.profile_path.trim() : "";
+    const profilePath = isValidTmdbProfilePath(rawProfile) ? rawProfile : null;
+
+    let characterName = "";
+    let episodeCount: number | undefined;
+
+    if (Array.isArray(rec.roles) && rec.roles.length > 0) {
+      const roleNames: string[] = [];
+      let totalEp = 0;
+      for (const roleRaw of rec.roles) {
+        if (!roleRaw || typeof roleRaw !== "object") continue;
+        const role = roleRaw as Record<string, unknown>;
+        const ep =
+          typeof role.episode_count === "number" && Number.isFinite(role.episode_count) && role.episode_count > 0
+            ? Math.floor(role.episode_count)
+            : 0;
+        totalEp += ep;
+        const rawChar = String(role.character ?? "").trim();
+        if (!rawChar || isUncreditedRole(rawChar)) continue;
+        const cleaned = cleanCharacterRoleName(rawChar);
+        if (cleaned && !roleNames.includes(cleaned)) {
+          roleNames.push(cleaned);
+        }
+      }
+      if (
+        typeof rec.total_episode_count === "number" &&
+        Number.isFinite(rec.total_episode_count) &&
+        rec.total_episode_count > 0
+      ) {
+        episodeCount = Math.floor(rec.total_episode_count);
+      } else if (totalEp > 0) {
+        episodeCount = totalEp;
+      }
+      // 若 roles 全部为空或 (uncredited) 龙套，跳过该演员，与标准 credits 分支保持一致
+      if (roleNames.length === 0) continue;
+      characterName = roleNames.slice(0, 2).join(" / ");
+    } else {
+      const rawChar = String(rec.character ?? "").trim();
+      if (rawChar && isUncreditedRole(rawChar)) continue;
+      characterName = cleanCharacterRoleName(rawChar);
+    }
+
+    const existing = byPerson.get(personId);
+    if (existing) {
+      const existingNames = existing.characterName
+        ? existing.characterName.split(" / ").map((s) => s.trim())
+        : [];
+      if (characterName && !existingNames.includes(characterName)) {
+        existing.characterName = existing.characterName
+          ? `${existing.characterName} / ${characterName}`
+          : characterName;
+      }
+      if (!existing.profilePath && profilePath) existing.profilePath = profilePath;
+      if (order < existing.order) existing.order = order;
+      if (episodeCount !== undefined) {
+        existing.episodeCount = Math.max(existing.episodeCount ?? 0, episodeCount);
+      }
+      continue;
+    }
+
+    byPerson.set(personId, {
+      tmdbPersonId: personId > 0 ? personId : 0,
+      actorName,
+      characterName,
+      order,
+      ...(episodeCount !== undefined ? { episodeCount } : {}),
+      profilePath,
+    });
+  }
+
+  const list = Array.from(byPerson.values());
+  list.sort((a, b) => {
+    if (mediaType === "tv") {
+      const epA = a.episodeCount ?? 0;
+      const epB = b.episodeCount ?? 0;
+      if (epA !== epB) return epB - epA;
+    }
+    return a.order - b.order;
+  });
+
+  const capped = Math.max(1, Math.min(40, Math.floor(limit)));
+  return list.slice(0, capped);
+}
+
+/** 拉取 TMDB 演职员主演列表（剧集优先 aggregate_credits 按出场集数+番位排序，电影按 order 排序） */
+export async function fetchTmdbCast(
+  mediaType: "tv" | "movie",
+  tmdbId: number,
+  ctx: TmdbRequestContext,
+  limit = 20,
+): Promise<TmdbCastMember[]> {
+  const id = Math.floor(tmdbId);
+  if (!Number.isFinite(id) || id <= 0) return [];
+
+  if (mediaType === "tv") {
+    try {
+      const agg = await fetchTmdbJson(
+        `/tv/${id}/aggregate_credits`,
+        { language: ctx.config.language },
+        ctx,
+      );
+      if (Array.isArray(agg.cast) && agg.cast.length > 0) {
+        return parseCastListFromCredits(agg.cast, "tv", limit);
+      }
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      // 回退至标准 /tv/{id}/credits
+    }
+  }
+
+  const data = await fetchTmdbJson(
+    `/${mediaType}/${id}/credits`,
+    { language: ctx.config.language },
+    ctx,
+  );
+  const rawCast = Array.isArray(data.cast) ? data.cast : [];
+  return parseCastListFromCredits(rawCast, mediaType, limit);
+}
+
+function resolveTmdbImageUrl(imageBaseUrl: string, profilePath: string, size: "w185" | "w342"): string {
+  const cleanBase = imageBaseUrl.replace(/\/+$/, "");
+  const sizedBase = cleanBase.replace(/\/t\/p\/[^/]+$/i, `/t/p/${size}`);
+  return `${sizedBase}${profilePath}`;
+}
+
+/** 下载 TMDB 演员头像字节（供服务端预览代理与导入伴看角色库，绝不让客户端直连外网图床） */
+export async function fetchTmdbProfileImage(
+  profilePath: string,
+  size: "w185" | "w342",
+  ctx: Pick<TmdbRequestContext, "config" | "fetchImpl" | "signal">,
+): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  const cleanPath = profilePath.trim();
+  if (!isValidTmdbProfilePath(cleanPath)) return null;
+  const doFetch = ctx.fetchImpl ?? fetch;
+  const url = resolveTmdbImageUrl(ctx.config.imageBaseUrl, cleanPath, size);
+  const { signal, cleanup } = createTimeoutSignal(ctx.signal, ctx.config.timeoutMs);
+  try {
+    const resp = await doFetch(url, { method: "GET", signal });
+    if (!resp.ok) return null;
+    const rawMime = (resp.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim().toLowerCase();
+    if (!/^image\/(?:jpeg|jpg|png|webp|gif)$/.test(rawMime)) return null;
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength === 0 || buf.byteLength > MAX_POSTER_BYTES) return null;
+    return { bytes: buf, mimeType: rawMime };
+  } catch {
+    return null;
+  } finally {
+    cleanup();
+  }
+}
+
 /** 下载 TMDB 海报到本地 media/ 仓（客户端只读本机代理，不直连外网图床）；失败静默返回 null */
 export async function downloadTmdbPoster(
   posterPath: string,
@@ -306,7 +511,7 @@ export async function downloadTmdbPoster(
     const resp = await doFetch(url, { method: "GET", signal });
     if (!resp.ok) return null;
     const rawMime = (resp.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim().toLowerCase();
-    if (!rawMime.startsWith("image/")) return null;
+    if (!/^image\/(?:jpeg|jpg|png|webp|gif)$/.test(rawMime)) return null;
     const buf = new Uint8Array(await resp.arrayBuffer());
     if (buf.byteLength === 0 || buf.byteLength > MAX_POSTER_BYTES) return null;
     const saved = await media.save({
