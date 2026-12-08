@@ -114,7 +114,7 @@ export interface ModelRef {
 │       ├─ <urgent_channel> 关门紧急通道一次性送达提示（若有）            │
 │       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
 │       ├─ <perception> 开启余光感知时的防抖单行近况快照（若有）          │
-│       ├─ <mood> 预留扩展槽位（`MoodProvider` 尚未实现）                 │
+│       ├─ <music> 内置播放器放歌/白噪音与 3 句实时歌词窗（若有）         │
 │       ├─ <events_notice> 待告知系统事实（拆封抽屉、分享已拆阅）          │
 │       ├─ <eval_notice> 开启召回评测透明告知时的客观提示（若有）          │
 │       ├─ <shared_items> 本段已递出分享卡标题防重复列表（若有）          │
@@ -150,7 +150,7 @@ export interface ModelRef {
    - 本轮对话的完整语境已在上文首条 `user` 消息中提供，`tool_result` 保持纯粹干净，节约 Token 并防止注意力发散。
 4. **`<door_notes>` 注入载体与 `door_notes_read` 推进时机**：
    - 当存在 `events.kind = 'door_note' AND id > task_cursors['door_notes_read']` 的未读纸条时，在 `<runtime notes="N" />` 报数量的同时，于 `<door_notes>` 块中按时间顺序注入未读纸条正文与 `vagueWhen` 模糊时间（格式如 `- [昨天 · 门缝纸条] <正文>`）；
-   - **`door_notes_read` 仅由具备对外表达与 `door` 权限的交互/唤醒轮（`chat` / `wake` / 未来 mind 唤醒）推进**：只要该轮正常完成（**包括 `wake` 亲眼看过纸条后自主决定不回并输出 `[SILENT]`**），即推进至已注入的最大纸条 `event.id`（仅模型报错/超时未完成时不推进，避免同一张已看过却不想回的纸条在下次唤醒反复弹出）；静默整理轮（`daily_wrapup` / `bedtime`）可照常读取 `door_note` 记记忆，但**不推进 `door_notes_read`**，确保Psyber下次醒来时仍能看到门口纸条并自主决定是否回应或开门。
+   - **`door_notes_read` 仅由具备对外表达与 `door` 权限的交互/唤醒轮（`chat` / `wake`）推进**：只要该轮正常完成（**包括 `wake` 亲眼看过纸条后自主决定不回并输出 `[SILENT]`**），即推进至已注入的最大纸条 `event.id`（仅模型报错/超时未完成时不推进，避免同一张已看过却不想回的纸条在下次唤醒反复弹出）；静默整理轮（`daily_wrapup` / `bedtime`）可照常读取 `door_note` 记记忆，但**不推进 `door_notes_read`**，确保Psyber下次醒来时仍能看到门口纸条并自主决定是否回应或开门。
 5. **`<prefix_delta>` 会话内持续有效**：
    - 若盘中Psyber通过 `edit` 修改了 `core/{self,user,boundaries,mirror,open,state,glossary}.md`，Segment 1 快照保持冻结不改（保护 Breakpoint #1），同时将该文件最新增量记入当前会话状态，在**本会话剩余每一轮**的 `<prefix_delta>` 中持续注入，直至下次会话换段重新生成 Static Prefix 时清空，防止隔轮“忘掉刚改过的自述或规矩”。
 

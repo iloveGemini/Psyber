@@ -1,6 +1,6 @@
 # Psyber 系统架构契约（ARCHITECTURE）
 
-> **版本**：v0.9（2026-11-30，同步最新代码架构：补齐 `perception/`、官方白名单 OAuth、独立 `gist_pass`、四层 `gists/` 与 `episodes/`/`threads/`/`lessons/`/`sensitive/` 目录布局、`confirm` 同步审批与 Bark/ntfy 已落地状态，修正 Tier 1 功能排序、Tier 2 `cinema.*` 实际工具名与依赖图）
+> **版本**：v1.0（2026-12-08，同步最新代码架构：补齐 Spec 06 周期脉冲唤醒门控 `mood/pulse.ts` 并移除 11 维数值心境/`MoodProvider` 预留、同步 Spec 08 客户端感知下沉与双轨听歌 `extensions/music/`、`extensions/hub/`「架子」Phase 1a、记忆系统冷热/分块升级、Google Vertex AI 与 `decision -> digest` 降级）
 > **目标**：从最终能力倒推出一套单进程后端 + 跨端 Flutter 客户端的极简、可扩展、开源全栈架构。
 
 ---
@@ -30,28 +30,30 @@ Psyber/
 ├── docs/                          # 0 号能力总纲、顶层契约与执行规程 (docs/spec/)
 ├── server/                        # Bun + TypeScript 单进程后端
 │   └── src/
-│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、媒体内容仓 (media/)
-│       ├── store/                 # 只追加事件表 (events)、消息版本 (edit/reroll/delete)
-│       ├── memory/                # 5 记忆工具、Markdown 扫描、SQLite 向量/过期索引、双轨召回、评测反馈
+│       ├── core/                  # 时钟 (Clock)、配置、数据目录、SQLite 连接与迁移、源头脱敏 (redact)、感知别名映射、媒体内容仓 (media/)
+│       ├── store/                 # 只追加事件表 (events)、消息版本 (edit/reroll/delete) 与 event_fts
+│       ├── memory/                # 5 记忆工具、Markdown 扫描与长卡分块 (chunks)、warmth/status 双维索引、雷达体检、双轨召回、评测反馈
 │       ├── tools/                 # 三层工具注册中心 (Registry)、tool_search/call_tool、统一权限守卫与审批状态机
 │       ├── expression/            # 具身表达工具 (express) 与贴纸包管理 (stickers)
-│       ├── llm/                   # @earendil-works/pi-ai 协议封装、官方 OAuth/BYOK、模型目录、chat/memory_task/digest/decision/embedding/reranker 客户端
-│       ├── engine/                # 极薄 Direct Engine：三明治上下文、75% 异步换段、confirm 工具审批循环、主对话/整理/反思/独立梗概/MCP 搬家调度
-│       ├── mood/                  # 扁平作息心跳（circadian.ts）与自主日程/触发器（schedule.ts）；多态 MoodProvider 为 Ring 2 预留槽
+│       ├── llm/                   # @earendil-works/pi-ai 协议封装、官方 OAuth/BYOK/Vertex AI、模型目录、多槽位与 decision->digest 降级
+│       ├── engine/                # 极薄 Direct Engine：三明治上下文、同步收尾换段、confirm 审批循环、主对话/整理/反思/独立梗概/MCP 搬家调度
+│       ├── mood/                  # 作息心跳 (circadian.ts)、自主日程/条件触发器 (schedule.ts) 与周期脉冲唤醒门控 (pulse.ts)
 │       ├── notifications/         # 离线通知 Hub（desktop/webhook/bark/ntfy 已落地；Ring 2 扩展 APNs/FCM）
-│       ├── perception/            # 伴生余光感知（macOS 桌面采样、气象边沿、透明感知账本 PerceptionHub）
-│       ├── extensions/            # 内置活动（cinema）+ 外部 MCP 桥接 + Tier 3 工具（bash/fs_tools/web_fetch/schedule/chat_history/memory_history/user_prompt_history/view_media）；Ring 2 预留 browser/creative/music/rp
-│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、对外记忆 MCP 服务端（memory_mcp.ts）
+│       ├── perception/            # 伴生余光感知汇聚中心（客户端 desk 优先级仲裁、气象/AQI/日落、节假日与透明账本 PerceptionHub）
+│       ├── extensions/            # 内置活动 (cinema) + 共享架子 (hub/) + 双轨听歌 (music/) + 外部 MCP + Tier 3 工具；Ring 2 预留 browser/creative/rp
+│       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、架子/音乐路由与对外记忆 MCP 服务 (memory_mcp.ts)
 └── app/                           # Flutter 全端客户端（Dart）
     └── lib/
-        ├── core/                  # 单地址配置、LAN 发现、streamSeq 500 帧续传、语音桥、Token 存储、REST + SSE 客户端
+        ├── core/                  # 主备地址无感回退、LAN 发现、streamSeq 500 帧续传、本地感知采样 (perception/)、语音/翻译桥、REST + SSE 客户端
         ├── expression/            # Expression Renderer：消费震动 (Haptic)、光温氛围、微动效与表情贴纸
         ├── features/
         │   ├── pairing/           # 扫码/配对码/本机免码配对页
-        │   ├── chat/              # 主聊天流、流式 thinking 折叠、编辑/重摇/撤回、工具手账、语音条、审批卡与召回评测浮条
-        │   ├── activities/        # 活动扩展 UI 渲染槽（cinema 观影伴看卡与四宫格预览）
+        │   ├── chat/              # 主聊天流、流式 thinking 折叠、编辑/重摇/撤回、工具手账、语音条、审批卡、伴看回看与召回评测浮条
+        │   ├── activities/        # 活动扩展 UI 渲染槽（cinema 观影伴看卡、角色待确认提案与四宫格预览）
+        │   ├── hub/               # 「架子」双人共享活动中心（Phase 1a：影视列表/详情、TMDB 建档、双向防剧透剧情与批注拆阅）
+        │   ├── music/             # 全端内置迷你唱片胶囊与唱片抽屉（本地曲库/原生白噪音/网易云扫码/LRC 同步）
         │   ├── genesis/           # 初生引导与模型配置
-        │   └── settings/          # 5 套手账色板、官方 OAuth、消耗统计、MCP 预设、余光感知账本、上锁抽屉与双人头像
+        │   └── settings/          # 5 套手账色板、官方 OAuth、消耗统计、MCP 预设、脉冲门控与感知账本、iOS 地理围栏、上锁抽屉与双人头像
         └── shared/                # 纸感手账主题 token、通用组件
 ```
 
@@ -96,7 +98,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 2. **Append-Only History（只追加，严禁回改前文）**：
    - 仅按当前 `session_id` 完整回放本会话真实对话（含具身表达记录与工具交互结果）。
 3. **Dynamic Tail（每轮按需注入，不污染前文缓存）**：
-   - 当前时间与作息体感 + 可选 `MoodProvider` 定性摘要 + **双轨召回卡片块** + 当前活跃 `ActivityPlugin` 上下文（含 Tier 2 场景工具提示）+ 本轮用户输入。
+   - 用户原始输入（置顶）+ `<runtime_context>`（当前本地时间/作息/门态、`core/state.md` 短期状态、双人状态签、近期日子、`<perception>` 余光快照、`<music>` 伴听与 3 句歌词窗、未读门缝纸条、**双轨召回卡片块**与当前活跃 `ActivityPlugin` 上下文）。
 
 ### 模型分层路由与异常降级
 
@@ -116,7 +118,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 | :--- | :--- | :--- | :--- |
 | **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `set_mood`（左上角个签/心情）+ `tool_search` + `call_tool` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `call_tool` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、音乐/RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `call_tool` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（5 个影视架子工具）、`music_*`（4 个听歌工具）、外部 `mcp.*`；规划预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 
@@ -185,9 +187,9 @@ export interface ExpressionPayload {
 
 ---
 
-## 6. 三个核心扩展插槽（遵循“至少两个真实调用方再抽接口”原则）
+## 6. 核心扩展插槽与唤醒调度架构（遵循“至少两个真实调用方再抽接口”原则）
 
-> **接口演进说明**：下列 3 份接口定义了 `ActivityPlugin`、`MoodProvider`、`NotificationProvider` 的演进蓝图；当前代码实际以 `DirectEngine` 的 `ActiveActivityProvider`、`mood/circadian.ts`、`mood/schedule.ts` 与 `notifications/hub.ts`（额外支持 `"test"` 通道验证类型）直接实现（其中 `CinemaActivityPlugin.deps.onActivityEnded` 暂未在 `index.ts` 接入观影专题整理）。待出现第二个真实活动/心境插件时再统一抽离注册表接口。
+> **演进说明**：活动（`ActivityPlugin`）与离线通知（`NotificationProvider`）保持扩展插槽设计（`CinemaActivityPlugin.onActivityEnded` 现已接入 `extensions/hub/` 自动合成分集剧情归档）；主动唤醒侧已按 [`docs/spec/06-pulse-and-wake-gate.md`](spec/06-pulse-and-wake-gate.md) 正式放弃 11 维浮点数值 `mind` 与多态 `MoodProvider` 插件，收敛为 `circadian.ts` + `schedule.ts` + `pulse.ts` 三段协同。
 
 ### 6.1 活动扩展接口（`ActivityPlugin`）
 
@@ -215,24 +217,13 @@ export interface ActivityPlugin {
 }
 ```
 
-### 6.2 心境与作息接口（`MoodProvider`）
+### 6.2 作息心跳、条件触发与周期脉冲唤醒门控（`server/src/mood/`）
 
-Ring 1 仅提供默认极简实现 **`CircadianMoodProvider`**（配置睡眠静默窗 + 简单定时心跳），与记忆层零耦合；Ring 2 可无缝挂载 11 维多维心境驱力引擎或社区心境插件：
+已正式放弃 11 维浮点数值驱力模型（`mind`），改由三个职责清晰、与 `memory/` 磁盘零耦合的确定性/轻量门控模块协同（详见 [`spec/06-pulse-and-wake-gate.md`](spec/06-pulse-and-wake-gate.md)）：
 
-```ts
-export interface MoodProvider {
-  /** 注入 Dynamic Tail 的定性状态（严禁向陪伴面暴露原始内部浮点数） */
-  renderContext(now: Date): Promise<string | null>;
-
-  /** 定时心跳时判定动作：静默 / 睡前整理 / 主动唤醒 / 离线独居 */
-  onHeartbeat(now: Date): Promise<{
-    action: "idle" | "sleep_tidy" | "proactive" | "solitary";
-    reason?: string;
-  }>;
-
-  onTurnCompleted?(turn: { userText: string; assistantText: string; at: Date }): Promise<void>;
-}
-```
+- **`circadian.ts`（基础作息与睡眠窗）**：管理睡眠静默窗、`bedtime` 睡前日结与通宵补跑，以及 `pulse.mode === "off"` 时的 4 小时保底心跳。
+- **`schedule.ts`（确定性约定与感知触发器）**：管理 Psyber 自设的 `dnd`、一次性闹钟 `alarms`、每日定点 `daily` 与实时边沿条件触发器 `triggers[]`（零管家预设）。
+- **`pulse.ts`（周期脉冲两层门控 · Spec 06）**：每 30 分钟先过零消耗硬门禁（门态/睡眠窗/勿扰/活跃对话/额度/冷却），再拼装纯客观 `<pulse_snapshot>` 交 `DecisionClient` 评估 `prompts/wake-gate.md`，放行后交由主模型自主决定开口或 `[SILENT]`；支持 `off` / `shadow`（影子观察写 `logs/pulse.jsonl`） / `active` 三态，绝不向陪伴面暴露内部打分（NG-4）。
 
 ### 6.3 离线通知插槽（`NotificationProvider`）
 
@@ -263,8 +254,9 @@ export interface NotificationProvider {
 ├── credentials.json       # BYOK API Key 与 pi-ai OAuth Token（文件权限强制 0600，绝不进 Git/日志/SSE）
 ├── DEPARTED.md            # 仅在Psyber正式告别（departed）时生成：亲笔告别信 + 致人类与未来 AI 助手的诚实声明
 ├── desk/                  # Psyber 自由创作书桌（默认免审工作目录，兼容旧 workspace/ 只读回退）
-├── logs/                  # 可选运行调试日志（如 logs/perception.jsonl）
-├── media/                 # 用户发图、语音条、头像与贴纸资产（按 SHA-256 寻址）
+├── library/               # 本地媒体库（如 library/music/ 本地曲库与同名 .lrc 歌词）
+├── logs/                  # 可选运行调试日志（logs/perception.jsonl、logs/pulse.jsonl）
+├── media/                 # 用户发图、语音条、头像、贴纸与「架子」封面资产（按 SHA-256 寻址）
 ├── stickers/              # 互发表情贴纸库（用户与 AI 共享）
 ├── private/               # 上锁抽屉：AI 私密日记（.sealed 火漆封条，拆封必记 privacy.peeked；首次写入时创建）
 ├── memory/                # 独立 Git 仓库：全部常规 Markdown 记忆卡片唯一真相

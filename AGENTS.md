@@ -70,7 +70,7 @@
   - `expression/`：具身表达工具（`express`）与贴纸包管理（`stickers`）
   - `llm/`：`@earendil-works/pi-ai` 协议封装、官方 OAuth/BYOK 凭证管理、多槽位模型路由、Embedding/Reranker/Decision 客户端
   - `engine/`：极薄 Direct Engine（三明治上下文、工具循环与审批挂起、主对话/静默整理/反思/独立梗概/MCP 搬家调度）
-  - `mood/`：默认作息心跳（`circadian.ts`）与自主日程/条件触发器（`schedule.ts`；多态 `MoodProvider` 为 Ring 2 预留槽）
+  - `mood/`：作息心跳（`circadian.ts`）、自主日程/条件触发器（`schedule.ts`）与周期脉冲唤醒门控（`pulse.ts`）
   - `notifications/`：离线通知 Hub（`NotificationHub` + 桌面通知/Webhook/Bark/ntfy 实现）
   - `perception/`：伴生余光感知（macOS 桌面采样、气象边沿、透明感知账本 `PerceptionHub`）
   - `extensions/`：内置活动（如 `cinema`）、外部 MCP 桥接、Tier 3 工具（`bash`/`fs_tools`/`web_fetch`/`schedule`/`chat_history`/`memory_history`/`user_prompt_history`/`view_media`）
