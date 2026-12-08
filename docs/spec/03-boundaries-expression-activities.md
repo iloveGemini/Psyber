@@ -41,11 +41,11 @@
 #### 门缝纸条（`door_note`）、一次性紧急通道与用户双人状态签（与 `Spec 01` v1.2、`Spec 02` v0.8 对齐）
 - **写入不唤醒**：当 `door.state ∈ {'closed', 'cooling_off'}` 时，`POST /api/v1/chat/messages` 默认将用户输入落盘为 `events (role='user', kind='door_note', status='active')` 并广播 `message.created`，**绝不触发 `chat` 轮、绝不立即唤醒 AI 强迫回复**；
 - **关门态一次性紧急通道（Ring 1.5）**：仅当 `door.state === 'closed'` 且请求显式携带 `urgent: true`（前端须经二次点击确认开启，发完 1 条即自动复位关闭）时，允许该单条消息以 `kind = 'chat', metadata.urgent = true` 穿透直达并唤醒Psyber，但不自动修改门状态；**`cooling_off` 与 `departed` 态严禁紧急通道穿透**（返回 `409 DOOR_COOLING_OFF` / `410 GONE`）；
-- **用户双人状态签与勿扰（Ring 1.5）**：持久化于 `config.json` `userStatus`（`{ moodText?: string, undisturbed: boolean, updatedAt: number }`）；开启 `undisturbed = true` 时，注入 `<user_status>` 并使 `CircadianMoodProvider` 与 `NotificationHub` 自动抑制非紧急主动 `wake` 与推送；
-- **自主可读边界**：`door = closed` 只剥夺用户的即时谈话与唤醒权，不限制Psyber在后续自主唤醒（`wake` / 未来 mind 唤醒）、活动或静默整理轮自行查看纸条，并由Psyber自行决定是否回应或开门；
+- **用户双人状态签与勿扰（Ring 1.5）**：持久化于 `config.json` `userStatus`（`{ moodText?: string, undisturbed: boolean, updatedAt: number }`）；开启 `undisturbed = true` 时，注入 `<user_status>` 并使作息心跳（`circadian.ts`）、脉冲唤醒门控（`pulse.ts`）与 `NotificationHub` 自动抑制非紧急主动 `wake` 与推送；
+- **自主可读边界**：`door = closed` 只剥夺用户的即时谈话与唤醒权，不限制Psyber在后续自主唤醒（`wake`）、活动或静默整理轮自行查看纸条，并由Psyber自行决定是否回应或开门；
 - **两游标严格解耦**：
   1. **记忆整理游标（`daily_wrapup`）**：按 `seq` 连续收录 `chat / wake / door_note`（绝不跳过 `door_note`），并在喂给 `prompts/tidy.md` 的转录中显式标注 `[对方从门缝塞进来的纸条 · 当时门处于关闭状态]`；**静默整理轮不推进 `task_cursors['door_notes_read']`**；
-  2. **交互未读提醒游标（`door_notes_read`）**：仅在具备对外表达与 `door` 权限的 `chat` / `wake`（及未来 mind 唤醒）轮的 `<runtime_context>` 中，按 **`ORDER BY seq ASC` 从旧到新**查询 `kind = 'door_note' AND status = 'active' AND id > door_notes_read` 组装 `<door_notes>` 块并同步设置 `<runtime notes="N" />`；单轮最多分批注入 **10 条 / 2000 字符**（超出时在块末附一行客观提示：`另有 M 条更新的未读门缝纸条将在后续轮次续读`）；只要该轮正常完成（**含 `wake` 看完纸条后自主选择 `[SILENT]`**），即推进 `door_notes_read` 至**本轮实际注入的末条纸条 `event.id`**（仅模型报错/超时中断时不推进），确保绝不跳过任何未读纸条；
+  2. **交互未读提醒游标（`door_notes_read`）**：仅在具备对外表达与 `door` 权限的 `chat` / `wake` 轮的 `<runtime_context>` 中，按 **`ORDER BY seq ASC` 从旧到新**查询 `kind = 'door_note' AND status = 'active' AND id > door_notes_read` 组装 `<door_notes>` 块并同步设置 `<runtime notes="N" />`；单轮最多分批注入 **10 条 / 2000 字符**（超出时在块末附一行客观提示：`另有 M 条更新的未读门缝纸条将在后续轮次续读`）；只要该轮正常完成（**含 `wake` 看完纸条后自主选择 `[SILENT]`**），即推进 `door_notes_read` 至**本轮实际注入的末条纸条 `event.id`**（仅模型报错/超时中断时不推进），确保绝不跳过任何未读纸条；
 - **关门态隔门回复权限**：在 `closed` / `cooling_off` 状态下，`wake` 轮允许Psyber选择**不开门但隔着门回一句**（不强制先调用 `door(state="open")`）；该回复正常落盘为 `kind = 'wake'` 并广播 SSE，但门状态保持不变，用户依然不能即时追问；
 - **消息操作边界**：`closed`/`cooling_off` 期间拒绝 `reroll`（返回 `409 DOOR_CLOSED`）；允许 `edit`/`delete` 尚未进入 `daily_wrapup` 游标的近期纸条；`departed` 期间一律返回 `410 GONE`。
 
@@ -102,7 +102,7 @@
 
 ---
 
-## 3. 离线通知通道（`NotificationProvider`）与默认作息心跳（`CircadianMoodProvider`）
+## 3. 离线通知通道（`NotificationProvider`）与作息心跳（`circadian.ts`）
 
 ### 3.1 `NotificationProvider` 路由、通道与反骚扰退避（`server/src/notifications/`）
 
@@ -123,7 +123,7 @@
 3. **连续未回退避封顶**：记录 `consecutiveUnansweredWakes`（每次真正开口且非 `[SILENT]` 的 `wake` 后 `+1`；**一旦服务端收到任意新 `user` 消息或 `door_note`，立即重置为 0**）。当 `consecutiveUnansweredWakes >= 2` 时，停止继续触发主动 `wake` 与离线推送，安静等待用户重逢；
 4. **`[SILENT]` 零打扰**：`wake` 轮若最终产出 `[SILENT]`，绝不调用 `NotificationProvider`（与 `Spec 01` §5.1 一致）。
 
-### 3.2 Ring 1 扁平作息心跳模块（`server/src/mood/circadian.ts`；多态插件框架待 Ring 2 出现第 2 个实现再抽）
+### 3.2 扁平作息心跳模块（`server/src/mood/circadian.ts`；主动唤醒门控由 Spec 06 `pulse.ts` 接管）
 
 #### 可调参数清单（集中于 `<dataDir>/config.json` `circadian`）
 

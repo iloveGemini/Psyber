@@ -12,9 +12,10 @@ Psyber 从「最终需要一个具备哪些能力的 AI Agent」出发反向推�
 
 - **窗不跑生活（纯 C/S 架构）**：后端单进程常驻（Bun + SQLite + Hono + `@earendil-works/pi-ai` Direct Engine），Flutter 客户端覆盖 macOS / iOS / Android / Windows / Web。
 - **代码库式活记忆 + 100% 第一人称主权**：磁盘 Markdown 仓是记忆卡片唯一真相（Git 留痕）；AI 用原生 5 文件工具（`glob`/`grep`/`read`/`write`/`edit`）自主读写，无第三方后台编译器代笔。
-- **记忆服务于互动，而非通用知识库**：职责单一的分层目录（`core/` 常驻认知、`gists/` 日/周/月/年四层时间梗概、`reflections/` 日/周/月/年心路与溯源反思、`episodes/` 纯净情景切片、`threads/` 跨天长线、`lessons/` 按场景触发经验、`entities/` 实体档案、`favorite/` 逐字原话收藏、`sensitive/` 高敏隔离区），以 `[[短标题]]` 串联去重，并由 AI 基于 `covered_until` 与共享预算水位自主滚动梗概。
-- **具身表达、主体边界与三层工具治理**：用可调用的震动/光温/微动效/贴纸作为 AI 的身体语言出口；用「一扇可开可关的门 + 拆封必留痕的上锁抽屉」代替无意义的多房间布景；用 `tool_search` + `call_tool` 在不破坏 Prompt Cache 的前提下挂载 `bash`、本机书桌 `fs_*`、网页读取 `web_fetch`、历史回查 `chat_history`/`memory_history`、观影伴看 `cinema` 与外部 MCP（`browser`/生图生视频等插槽预留于 Ring 2）。
-- **动态 OAuth + BYOK 路由与零重启热切换**：原生支持 `openai`、`anthropic`、`google`、`openrouter` 与 `openai-compat`（兼容 DeepSeek / Ollama / LocalAI / 自建网关），支持官方白名单 OAuth 一键登录（`openai`、`openrouter`）、初生引导与运行期动态切换模型槽位（含 `chat`、`memory_task`、`digest`、`decision`、`embedding`、`reranker` 等）。
+- **记忆服务于互动，而非通用知识库**：职责单一的分层目录（`core/` 常驻认知、`gists/` 日/周/月/年四层时间梗概、`reflections/` 日/周/月/年心路与溯源反思、`episodes/` 纯净情景切片、`threads/` 自由组织长线、`lessons/` 按场景触发经验、`entities/` 实体档案、`favorite/` 逐字原话收藏、`sensitive/` 高敏隔离区），支持冷热（`warmth`）与有效性（`status`）双维解耦、长卡 Markdown 分块检索、`[[短标题]]` 1 跳双链召回，并由 AI 基于 `covered_until` 与共享预算水位自主滚动梗概。
+- **具身表达、主体边界与三层工具治理**：用可调用的震动/光温/微动效与内联 `[sticker:id]` 贴纸作为 AI 的身体语言出口；用「一扇可开可关的门 + 拆封必留痕的上锁抽屉」代替无意义的多房间布景；用 `tool_search` + `call_tool` 在不破坏 Prompt Cache 的前提下挂载 `bash`、本机书桌 `fs_*`、网页读取 `web_fetch`、历史回查、观影伴看 `cinema`、影视共享「架子」`hub.*`、内置听歌 `music_*` 与外部 MCP。
+- **伴生余光感知、周期脉冲唤醒与双轨听歌**：桌面端与 iOS 客户端就地脱敏上报忙闲/锁屏/通话占用/音乐两态/语义地理围栏与原生快捷指令 `AppIntent`，所有感知受透明账本审计与一键擦除；支持 Psyber 自设条件触发器 `schedule.triggers` 与 30 分钟周期脉冲两层门控（`off / shadow / active`）；内置可拖拽迷你唱片胶囊，支持本地曲库、原生白噪音与可选网易云音源。
+- **动态 OAuth + BYOK + Vertex AI 路由与零重启热切换**：原生支持 `openai`、`anthropic`、`google`、Google Vertex AI（Express Key + ADC）、`openrouter` 与 `openai-compat`（兼容 DeepSeek / Ollama / LocalAI / 自建网关），支持官方白名单 OAuth 一键登录（`openai`、`openrouter`）、主备降级链与运行期动态切换模型槽位（含 `chat`、`memory_task`、`digest`、`decision`、`embedding`、`reranker` 等）。
 - **内置真实召回评测闭环**：日常纯净陪伴，随时可开启轻量「本轮召回标注」，在真实互动中积累黄金召回数据集。
 
 ---
@@ -125,27 +126,27 @@ Psyber/
 │   │   ├── expression/   # 具身表达工具 express 与贴纸包管理
 │   │   ├── llm/          # 官方 OAuth + 动态 BYOK 路由、模型目录与多槽位客户端
 │   │   ├── engine/       # Direct Engine 三明治上下文、SSE 推流、整理/反思/梗概/搬家任务
-│   │   ├── mood/         # 作息心跳、自主日程与触发器
+│   │   ├── mood/         # 作息心跳、自主日程/触发器与周期脉冲唤醒门控 (pulse.ts)
 │   │   ├── notifications/# 离线通知 Hub（桌面通知、Webhook、Bark、ntfy）
-│   │   ├── perception/   # 伴生余光感知（macOS 桌面、地理/专注上报、天气）与透明账本
-│   │   ├── extensions/   # Tier 2/3 工具与扩展（cinema 观影、外部 MCP、bash、fs_tools 等）
-│   │   └── api/          # Hono REST + SSE 路由、鉴权、配对/媒体/设置与对外记忆 MCP 服务
+│   │   ├── perception/   # 伴生余光感知汇聚中心（客户端仲裁、气象/节假日）与透明账本
+│   │   ├── extensions/   # Tier 2/3 工具与扩展（cinema 观影、hub 影视架子、music 可插拔音源、外部 MCP、bash 等）
+│   │   └── api/          # Hono REST + SSE 路由、鉴权、配对/媒体/架子/音乐/设置与对外记忆 MCP 服务
 │   ├── scripts/          # 搬家回放、对外 MCP 开关/stdio 桥、雷达干跑、评测与脱敏体检脚本
 │   └── tests/            # 离线自动化测试用例
 ├── app/                  # 跨端 Flutter 客户端（原生 SDK + phosphoricons_flutter）
 │   ├── lib/
-│   │   ├── core/         # 数据模型、网络通信、Session 持久化、语音桥与状态控制器
+│   │   ├── core/         # 数据模型、主备网络通信、本地感知采样、语音/翻译桥与状态控制器
 │   │   ├── expression/   # 具身表达渲染器（光温遮罩、触觉与微动效）
-│   │   ├── features/     # 配对页、创世引导页、活动卡、时间线与设置面板
+│   │   ├── features/     # 配对页、创世引导、聊天时间线、伴看活动卡、「架子」影视页、迷你唱片胶囊与设置面板
 │   │   └── shared/       # 温暖柔和的主题系统与通用组件
 │   ├── scripts/          # iOS 免费个人签名无线自动续签与 launchd 定时脚本
 │   └── test/             # 离线 Widget 与状态单元测试
-├── prompts/              # Psyber第一人称提示词原稿
-├── stickers/             # 内置静态表情贴纸包（28 张 PNG + manifest.json）
+├── prompts/              # Psyber 第一人称提示词原稿
+├── stickers/             # 内置静态表情贴纸包（32 张 PNG + manifest.json）
 ├── memory_template/      # 新实例记忆模板（core/self.md、core/user.md）
 ├── docs/                 # 系统架构、能力总纲、记忆模型与执行契约
 │   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知、iOS 自动续签）
-│   └── spec/             # 详细工程执行规程（Spec 01–06）
+│   └── spec/             # 详细工程执行规程（Spec 01–08）
 └── STATE.md              # 进展追踪与开发交接
 ```
 
@@ -156,12 +157,12 @@ Psyber/
 遵循契约先行与可验证原则，前后端均包含完整的离线测试套件：
 
 ```bash
-# 后端测试与类型检查（39 个测试文件，187 项测试）
+# 后端测试与类型检查（49 个测试文件，254 项测试）
 cd server
 bun test
 bun run typecheck
 
-# 客户端测试与静态代码分析
+# 客户端测试与静态代码分析（61 项测试）
 cd app
 flutter analyze
 flutter test

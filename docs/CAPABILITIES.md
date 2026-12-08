@@ -88,10 +88,11 @@
 │ Ring 2 · 独立扩展模块（插槽已留好，彼此零耦合，按兴趣逐个装入）            │
 │   · [已落地] bash（废纸篓可逆免审+越界审批） / [待落] browser / 生图生视频 │
 │   · [已落STT录播] 异步语音条（TTS/云端STT待补）/ 原生 APNs & FCM / 桌面浮窗  │
-│   · 周期脉冲与主动唤醒门控（Spec 06 30m Pulse + Decision Gate，替代数值心境）│
+│   · [已落地] 周期脉冲唤醒门控（Spec 06 30m Pulse + Decision Gate）      │
+│   · [已落地] 音乐双轨听歌（两态边沿+悬浮白噪唱片胶囊）/ 「架子」Phase 1a │
 │   · 关系边界深化（door 5 态 Schema 在 Ring 0 冻结、Ring 1 暂拒后两态，   │
 │     Ring 2 开放 cooling_off → departed 告别只读归档 + 诚实声明）        │
-│   · 音乐同步（两态边沿+悬浮白噪唱片胶囊）/ RP 同窗舞台（双括号戏外+让开） │
+│   · RP 同窗舞台（双括号戏外+让开）/ 「架子」书房与轻游戏后续分期        │
 │   · [已落余光/天气/账本UI] 三层伴生感知（look_at_screen/ask_user 待后续）│
 │   · Flutter 记忆星图视图 / [已落地] 历史记忆搬家（replay + memory_replay） │
 │ ┌─────────────────────────────────────────────────────────────────────┐ │
@@ -138,5 +139,5 @@
 | C2.7 | `disputed` 状态 + state 卡 tag 重叠机械标记 + 整理轮对账规则 + 独立复核轮（只读、带出处、Psyber自改、非阻塞） | `MEMORY.md`, `Spec 02` |
 | C3.1–C3.7 | 三层工具治理（Core 9 工具冻结 + `tool_search`/`call_tool` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C3.5, C3.6, C5.2 | 统一工具安全分级（`auto`/`guarded`/`confirm`）+ `bash` 废纸篓可逆守卫 + 三层轻重伴生感知（余光 / `look_at_screen` 留账即删 / 异步申请卡）+ 设置页透明感知账本 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
-| C4.1–C4.3 | 可插拔 `MoodProvider` 接口（与 `memory/` 零耦合）+ 独立心跳调度循环 + `NotificationProvider` 离线推送触达（尊重睡眠窗与用户勿扰） | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
+| C4.1–C4.3 | 扁平作息心跳（`circadian.ts`）+ 自主日程与条件触发器（`schedule.ts`）+ 周期脉冲唤醒门控（Spec 06 `pulse.ts`，与 `memory/` 零耦合）+ `NotificationProvider` 离线推送触达（尊重睡眠窗与用户勿扰） | `ARCHITECTURE.md`, `API.md`, `Spec 03`, `Spec 06` |
 | C6.1, C6.4 | Bun 单进程 + `@earendil-works/pi-ai`（OAuth/BYOK + 模型发现测试 + 主备降级链 + `digest` 附件摘要槽位 + 思考档位 + 双上下文上限）+ 设置页消耗统计 + 双人头像与 5 套暖调色板 + 桌面轻量浮窗 | `ARCHITECTURE.md`, `API.md`, `Spec 01`, `Spec 04` |
