@@ -18,6 +18,7 @@ import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
 import 'package:psyber_app/features/activities/activity_banner_slot.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
+import 'package:psyber_app/features/hub/shelf_detail_page.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
@@ -1610,6 +1611,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   Map<String, HubItemDetail> hubDetails = <String, HubItemDetail>{};
   int hubOpenNoteCalls = 0;
   int hubRevealPlotCalls = 0;
+  int hubResynthesizePlotCalls = 0;
+  int hubDeletePlotCalls = 0;
 
   @override
   Future<List<HubItemSummary>> listHubItems(
@@ -1811,6 +1814,69 @@ class FakePsyberApiClient implements PsyberApiClient {
       locked: false,
       body: '提前展开的 S1E03 客观剧情梗概。',
     );
+  }
+
+  @override
+  Future<HubPlotEntryView> resynthesizeHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    hubResynthesizePlotCalls += 1;
+    final detail = hubDetails[itemId];
+    if (detail != null) {
+      final updatedPlots = detail.plots.map((p) {
+        if (p.id != plotId) return p;
+        return HubPlotEntryView(
+          id: p.id,
+          itemId: p.itemId,
+          anchorOrder: p.anchorOrder,
+          anchorLabel: p.anchorLabel,
+          source: 'cinema_digest',
+          activitySessionId: p.activitySessionId,
+          locked: p.locked,
+          body: p.locked ? null : '重新总结后的简洁剧情梗概。',
+          createdAt: p.createdAt,
+        );
+      }).toList(growable: false);
+      hubDetails[itemId] = HubItemDetail(
+        item: detail.item,
+        userParticipant: detail.userParticipant,
+        residentParticipant: detail.residentParticipant,
+        notes: detail.notes,
+        plots: updatedPlots,
+      );
+      return updatedPlots.firstWhere((p) => p.id == plotId);
+    }
+    return HubPlotEntryView(
+      id: plotId,
+      itemId: itemId,
+      anchorOrder: 1010000,
+      anchorLabel: 'S1E01',
+      source: 'cinema_digest',
+      activitySessionId: 'sess_1',
+      locked: false,
+      body: '重新总结后的简洁剧情梗概。',
+    );
+  }
+
+  @override
+  Future<void> deleteHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    hubDeletePlotCalls += 1;
+    final detail = hubDetails[itemId];
+    if (detail != null) {
+      hubDetails[itemId] = HubItemDetail(
+        item: detail.item,
+        userParticipant: detail.userParticipant,
+        residentParticipant: detail.residentParticipant,
+        notes: detail.notes,
+        plots: detail.plots.where((p) => p.id != plotId).toList(growable: false),
+      );
+    }
   }
 
   @override
@@ -7372,6 +7438,150 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.hubOpenNoteCalls, 1);
     expect(find.text('拆阅后的剧透批注正文'), findsOneWidget);
+  });
+
+  testWidgets('架子详情页：伴看实录降级条支持重新总结与确认删除单条剧情', (tester) async {
+    final api = FakePsyberApiClient();
+    const item = HubItemRecord(
+      id: 'item_plot_ops',
+      kind: 'screen',
+      title: '日落时分说爱你',
+      enrichStatus: 'done',
+    );
+    const userPart = HubParticipantRecord(
+      itemId: 'item_plot_ops',
+      actor: 'user',
+      status: 'doing',
+      mode: 'together',
+      progressValue: 2040000,
+      progressLabel: 'S2E04',
+    );
+    api.hubDetails['item_plot_ops'] = const HubItemDetail(
+      item: item,
+      userParticipant: userPart,
+      plots: <HubPlotEntryView>[
+        HubPlotEntryView(
+          id: 'plot_concat_1',
+          itemId: 'item_plot_ops',
+          anchorOrder: 2012400,
+          anchorLabel: 'S2E01',
+          source: 'cinema_concat',
+          activitySessionId: 'sess_1',
+          locked: false,
+          body: '一大段未总结的逐轮拼接伴看实录原文……',
+        ),
+      ],
+    );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok',
+        instanceId: 'inst_hub_ops',
+        deviceId: 'dev_hub_ops',
+        deviceName: 'Test Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    await controller.initialize();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: ShelfDetailPage(controller: controller, itemId: 'item_plot_ops'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('伴看实录 · 未总结'), findsOneWidget);
+    expect(find.text('重新总结'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('resynthesize_plot_plot_concat_1')));
+    await tester.pumpAndSettle();
+    expect(api.hubResynthesizePlotCalls, 1);
+    expect(find.text('伴看摘要'), findsOneWidget);
+    expect(find.text('重新总结后的简洁剧情梗概。'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('delete_plot_plot_concat_1')));
+    await tester.pumpAndSettle();
+    expect(find.text('删除分集剧情'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '删除'));
+    await tester.pumpAndSettle();
+    expect(api.hubDeletePlotCalls, 1);
+    expect(find.byKey(const Key('hub_plot_plot_concat_1')), findsNothing);
+  });
+
+  testWidgets('架子详情页：360px 窄屏长分集标签与降级重跑按钮不发生 RenderFlex 溢出', (tester) async {
+    tester.view.physicalSize = const Size(360, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = FakePsyberApiClient();
+    const item = HubItemRecord(
+      id: 'item_plot_narrow',
+      kind: 'screen',
+      title: '测试长标题剧集',
+      enrichStatus: 'done',
+    );
+    const userPart = HubParticipantRecord(
+      itemId: 'item_plot_narrow',
+      actor: 'user',
+      status: 'doing',
+      mode: 'together',
+      progressValue: 1120000,
+      progressLabel: 'S1E12',
+    );
+    api.hubDetails['item_plot_narrow'] = const HubItemDetail(
+      item: item,
+      userParticipant: userPart,
+      plots: <HubPlotEntryView>[
+        HubPlotEntryView(
+          id: 'plot_narrow_1',
+          itemId: 'item_plot_narrow',
+          anchorOrder: 1120000,
+          anchorLabel: '第 12 集：风起云涌的夜晚与漫长告别特别篇',
+          source: 'cinema_concat',
+          activitySessionId: 'sess_narrow',
+          locked: false,
+          body: '窄屏下的实录降级条目正文。',
+        ),
+      ],
+    );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok',
+        instanceId: 'inst_hub_narrow',
+        deviceId: 'dev_hub_narrow',
+        deviceName: 'Test Phone',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    await controller.initialize();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: ShelfDetailPage(controller: controller, itemId: 'item_plot_narrow'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('伴看实录 · 未总结'), findsOneWidget);
+    expect(find.text('重新总结'), findsOneWidget);
   });
 
   testWidgets('伴看主演表导入弹窗：默认勾选前 6 位未入表主演、超过 8 人温和提醒、导入后刷新角色表', (tester) async {

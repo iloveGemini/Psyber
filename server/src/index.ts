@@ -433,6 +433,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   cinema.registerTools(registry);
 
   let hubPlotSynthesizerHook: HubPlotSynthesizerFn | undefined;
+  let hubDigestConfiguredHook: (() => boolean) | undefined;
   const hub = new HubService({
     db,
     dataDir,
@@ -442,6 +443,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     fetchImpl: opts.fetchImpl,
     synthesizePlot: (input) =>
       hubPlotSynthesizerHook ? hubPlotSynthesizerHook(input) : Promise.resolve(null),
+    isDigestConfigured: () => (hubDigestConfiguredHook ? hubDigestConfiguredHook() : false),
     onUpdated: (itemId) => {
       sse.emit("hub.updated", { itemId });
     },
@@ -575,10 +577,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       signal: o.signal,
     });
   };
+  hubDigestConfiguredHook = () =>
+    Boolean(digestModel && (opts.digestModel || isDigestSlotConfigured(config)));
   hubPlotSynthesizerHook = async (input) => {
     const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
     if (!digestModel || !hasExplicitDigest) return null;
-    return createDigestPlotSynthesizer(digestModel)(input);
+    // 离线测试注入 digestModel 时跳过真实 3s 退避等待，生产环境默认 45s 超时 + 3s 短退避重试 1 次
+    return createDigestPlotSynthesizer(digestModel, opts.digestModel ? { retryDelayMs: 0 } : undefined)(input);
   };
   const decisionClient: DecisionClient =
     opts.decisionClient ??

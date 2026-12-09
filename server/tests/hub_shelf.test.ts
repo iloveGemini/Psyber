@@ -7,6 +7,7 @@ import { hashBearerToken } from "../src/api/pairing.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials } from "../src/core/credentials.ts";
+import { createDigestPlotSynthesizer } from "../src/extensions/hub/plot_synthesizer.ts";
 import { isValidTmdbProfilePath } from "../src/extensions/hub/tmdb.ts";
 import {
   encodeScreenProgress,
@@ -1069,6 +1070,369 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(errRes.status).toBe(502);
       const errJson = (await errRes.json()) as { error: { message: string } };
       expect(errJson.error.message).not.toContain("secret-tmdb-key-xyz");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("分集剧情自动重试、手动重新总结（失败保留原样/成功覆盖）与删除单条剧情", async () => {
+    // 1. 验证 createDigestPlotSynthesizer 瞬时失败后自动重试成功，且外部中止时立即退出不发起下一次尝试
+    let streamCalls = 0;
+    const flakyModel = {
+      id: "flaky-digest",
+      contextWindow: 128_000,
+      async *stream() {
+        streamCalls += 1;
+        if (streamCalls === 1) {
+          yield {
+            type: "error" as const,
+            code: "PROVIDER_ERROR" as const,
+            message: "transient_503",
+            retryable: true,
+          };
+          return;
+        }
+        yield { type: "text_delta" as const, delta: "重试后成功合并的客观分集剧情梗概。" };
+      },
+    };
+    const synthWithRetry = createDigestPlotSynthesizer(flakyModel, {
+      maxAttempts: 2,
+      retryDelayMs: 5,
+      timeoutMs: 2000,
+    });
+    const retriedBody = await synthWithRetry({
+      title: "测试剧",
+      anchorLabel: "S1E01",
+      snippets: ["第一段客观剧情。"],
+    });
+    expect(streamCalls).toBe(2);
+    expect(retriedBody).toBe("重试后成功合并的客观分集剧情梗概。");
+
+    let abortCalls = 0;
+    const abortAc = new AbortController();
+    const abortCheckModel = {
+      id: "abort-digest",
+      contextWindow: 128_000,
+      async *stream() {
+        abortCalls += 1;
+        abortAc.abort(new Error("caller_aborted"));
+        yield {
+          type: "error" as const,
+          code: "PROVIDER_ERROR" as const,
+          message: "timeout",
+          retryable: true,
+        };
+      },
+    };
+    const synthAbort = createDigestPlotSynthesizer(abortCheckModel, {
+      maxAttempts: 2,
+      retryDelayMs: 5000,
+      timeoutMs: 2000,
+    });
+    const abortedBody = await synthAbort({
+      title: "测试剧",
+      anchorLabel: "S1E01",
+      snippets: ["第一段客观剧情。"],
+      signal: abortAc.signal,
+    });
+    expect(abortedBody).toBeNull();
+    expect(abortCalls).toBe(1);
+
+    // 2. 端到端：伴看结束时 digest 失败降级为 cinema_concat -> 手动重跑失败保留原样 -> 恢复后重跑覆盖为 cinema_digest -> 手动删除
+    let failDigest = true;
+    const switchableDigestModel = new MockChatModel();
+    const origStream = switchableDigestModel.stream.bind(switchableDigestModel);
+    switchableDigestModel.stream = async function* (req) {
+      if (failDigest) {
+        yield {
+          type: "error" as const,
+          code: "PROVIDER_ERROR" as const,
+          message: "upstream_timeout",
+          retryable: true,
+        };
+        return;
+      }
+      yield* origStream(req);
+    };
+    switchableDigestModel.queueStream(() => [
+      {
+        type: "text_delta",
+        delta: "重新总结后的 S1E02 简洁客观剧情：主角追踪线索至旧码头并揭开关键伪装。",
+      },
+    ]);
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      digestModel: switchableDigestModel,
+      plotDelaySec: 0,
+    });
+    try {
+      const started = await rt.cinema.start({ title: "悬疑夜" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      rt.cinema.recordFrame({
+        positionSec: 1080,
+        playbackState: "playing",
+      });
+      const item = rt.hub.findItemByTitle("screen", "悬疑夜");
+      expect(item).not.toBeNull();
+      const itemId = item!.id;
+
+      // 推进进度确保本条剧情解锁可见
+      rt.hub.upsertParticipant(itemId, "user", { status: "doing", season: 1, episode: 3 });
+
+      const sid = rt.engine.getActiveSessionId();
+      const { event: u1 } = rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "这段节奏好快",
+      });
+      rt.events.setCinemaSnapshot(u1.id, {
+        title: "悬疑夜",
+        episodeTitle: "S1E02",
+        progress: "18:00 / 45:00",
+      });
+      rt.events.setCinemaDigestState(u1.id, {
+        status: "done",
+        digest: "主角在档案馆翻出三年前的旧笔录，发现目击者证词存在时间差。",
+      });
+      rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "cinema_relay",
+        activity: "cinema",
+        content: "主角循着线索赶往旧码头，与幕后接应人正面交锋并识破伪装。",
+        metadata: {
+          activitySessionId: started.session.id,
+          title: "悬疑夜",
+          episodeTitle: "S1E02",
+          progress: "36:00 / 45:00",
+          summarized: true,
+        },
+      });
+
+      const ended = await rt.cinema.end({ reason: "user_ended" });
+      expect(ended.ok).toBe(true);
+      await rt.hub.flushBackgroundTasks();
+
+      // 伴看结束时 digest 不可用 -> 降级落盘为 cinema_concat
+      const afterEnd = rt.hub.getItemDetail(itemId, "user");
+      expect(afterEnd.plots.length).toBe(1);
+      const plotId = afterEnd.plots[0]!.id;
+      expect(afterEnd.plots[0]!.source).toBe("cinema_concat");
+      const originalBody = afterEnd.plots[0]!.body!;
+      expect(originalBody).toContain("档案馆");
+
+      // digest 仍报错时手动重跑：返回 502 且原实录正文完好保留
+      const failedRes = await rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(failedRes.status).toBe(502);
+      const stillConcat = rt.hub.getItemDetail(itemId, "user").plots[0]!;
+      expect(stillConcat.source).toBe("cinema_concat");
+      expect(stillConcat.body).toBe(originalBody);
+
+      // digest 恢复后手动重跑：覆盖为 cinema_digest 新梗概
+      failDigest = false;
+      const okRes = await rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(okRes.status).toBe(200);
+      const okJson = (await okRes.json()) as { plot: { source: string; body: string } };
+      expect(okJson.plot.source).toBe("cinema_digest");
+      expect(okJson.plot.body).toContain("重新总结后的 S1E02");
+
+      // 删除单条分集剧情：条目移除，再删返 404，但不影响原始 events 记录
+      const delRes = await rt.app.request(`/api/v1/hub/items/${itemId}/plots/${plotId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delRes.status).toBe(200);
+      expect(rt.hub.getItemDetail(itemId, "user").plots.length).toBe(0);
+
+      const delAgain = await rt.app.request(`/api/v1/hub/items/${itemId}/plots/${plotId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delAgain.status).toBe(404);
+    } finally {
+      await cleanup();
+    }
+
+    // 3. 未配置 digest 槽位时手动重跑返回 400 DIGEST_NOT_CONFIGURED
+    const noDigest = await setupRuntime({ plotDelaySec: 0 });
+    try {
+      const started = await noDigest.rt.cinema.start({ title: "无摘要模型剧" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      noDigest.rt.cinema.recordFrame({
+        positionSec: 600,
+        playbackState: "playing",
+      });
+      const itemId = noDigest.rt.hub.findItemByTitle("screen", "无摘要模型剧")!.id;
+      const sid = noDigest.rt.engine.getActiveSessionId();
+      const { event: u2 } = noDigest.rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "好看",
+      });
+      noDigest.rt.events.setCinemaSnapshot(u2.id, {
+        title: "无摘要模型剧",
+        episodeTitle: "S1E01",
+        progress: "10:00 / 40:00",
+      });
+      noDigest.rt.events.setCinemaDigestState(u2.id, {
+        status: "done",
+        digest: "开场人物登场并交代背景。",
+      });
+      await noDigest.rt.cinema.end({ reason: "user_ended" });
+      await noDigest.rt.hub.flushBackgroundTasks();
+      const plotId = noDigest.rt.hub.getItemDetail(itemId, "user").plots[0]!.id;
+
+      const res = await noDigest.rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: noDigest.authHeaders },
+      );
+      expect(res.status).toBe(400);
+      const err = (await res.json()) as { error: { code: string } };
+      expect(err.error.code).toBe("DIGEST_NOT_CONFIGURED");
+    } finally {
+      await noDigest.cleanup();
+    }
+  });
+
+  test("审查回归：retryable=false 快速失败、改名后重跑正片不失配、并发 409、删卡中止与锁剧透不泄密", async () => {
+    // 1. retryable=false（如 401/400）立即失败不白等重试
+    let nonRetryCalls = 0;
+    const nonRetryModel = {
+      id: "non-retry-digest",
+      contextWindow: 128_000,
+      async *stream() {
+        nonRetryCalls += 1;
+        yield {
+          type: "error" as const,
+          code: "AUTH_EXPIRED" as const,
+          message: "invalid_key",
+          retryable: false,
+        };
+      },
+    };
+    const synthFastFail = createDigestPlotSynthesizer(nonRetryModel, {
+      maxAttempts: 3,
+      retryDelayMs: 5000,
+      timeoutMs: 2000,
+    });
+    const fastFailBody = await synthFastFail({
+      title: "测试电影",
+      anchorLabel: "正片",
+      snippets: ["开场镜头。"],
+    });
+    expect(fastFailBody).toBeNull();
+    expect(nonRetryCalls).toBe(1);
+
+    // 2. 改名后重跑正片、并发 409、在途删卡中止、以及 locked 剧情重跑不泄密
+    let gateResolve: (() => void) | null = null;
+    let blockInGate = false;
+    const controlledModel = new MockChatModel();
+    controlledModel.stream = async function* (req) {
+      if (blockInGate) {
+        await new Promise<void>((resolve) => {
+          gateResolve = resolve;
+          req.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        if (req.signal?.aborted) return;
+      }
+      yield { type: "text_delta" as const, delta: "改名后仍精准命中的正片剧情梗概。" };
+    };
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      digestModel: controlledModel,
+      plotDelaySec: 0,
+    });
+    try {
+      const started = await rt.cinema.start({ title: "旧片名" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+
+      const itemId = rt.hub.findItemByTitle("screen", "旧片名")!.id;
+      const sid = rt.engine.getActiveSessionId();
+      const { event: u1 } = rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "开场好震撼",
+      });
+      // 快照里的 episodeTitle 与当时片名相同，故归档为「正片」
+      rt.events.setCinemaSnapshot(u1.id, {
+        title: "旧片名",
+        episodeTitle: "旧片名",
+        progress: "15:00 / 120:00",
+      });
+      rt.events.setCinemaDigestState(u1.id, {
+        status: "done",
+        digest: "主角在暴雨夜登上旧列车。",
+      });
+      await rt.cinema.end({ reason: "user_ended" });
+      await rt.hub.flushBackgroundTasks();
+
+      const plotId = rt.hub.getItemDetail(itemId, "user").plots[0]!.id;
+      expect(rt.hub.getItemDetail(itemId, "user").plots[0]!.anchorLabel).toBe("正片");
+
+      // 清空用户进度（令正片处于防剧透锁定状态），并将作品改名为新片名
+      rt.hub.upsertParticipant(itemId, "user", { status: "want", progressValue: 0, progressLabel: null });
+      rt.hub.patchItem(itemId, { title: "新片名 (2026)" });
+
+      // 改名后重跑正片：应能回退按原会话标题匹配，且 locked=true 时绝不泄露 body
+      const lockedRes = await rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(lockedRes.status).toBe(200);
+      const lockedJson = (await lockedRes.json()) as {
+        plot: { locked: boolean; body: string | null; source: string };
+      };
+      expect(lockedJson.plot.locked).toBe(true);
+      expect(lockedJson.plot.body).toBeNull();
+      expect(lockedJson.plot.source).toBe("cinema_digest");
+
+      // 开启闸门，测试并发 409 与在途删卡中止
+      blockInGate = true;
+      const firstReqPromise = rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: authHeaders },
+      );
+      // 等待 firstReq 进入模型调用注册 resynthControllers
+      for (let i = 0; i < 20 && !gateResolve; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(gateResolve).not.toBeNull();
+
+      const conflictRes = await rt.app.request(
+        `/api/v1/hub/items/${itemId}/plots/${plotId}/resynthesize`,
+        { method: "POST", headers: authHeaders },
+      );
+      expect(conflictRes.status).toBe(409);
+      const conflictJson = (await conflictRes.json()) as { error: { code: string } };
+      expect(conflictJson.error.code).toBe("PLOT_RESYNTH_IN_PROGRESS");
+
+      // 在途期间删除该条剧情：应立即中止重跑且保持删除状态
+      const delRes = await rt.app.request(`/api/v1/hub/items/${itemId}/plots/${plotId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delRes.status).toBe(200);
+
+      const firstRes = await firstReqPromise;
+      expect(firstRes.status).toBe(502);
+      const firstErr = (await firstRes.json()) as { error: { code: string } };
+      expect(firstErr.error.code).toBe("PLOT_RESYNTH_ABORTED");
+      expect(rt.hub.getItemDetail(itemId, "user").plots.length).toBe(0);
     } finally {
       await cleanup();
     }

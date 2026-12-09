@@ -1687,6 +1687,18 @@ class AppController {
     return _api.revealHubPlot(profile, itemId, plotId);
   }
 
+  Future<HubPlotEntryView?> resynthesizeHubPlot(String itemId, String plotId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.resynthesizeHubPlot(profile, itemId, plotId);
+  }
+
+  Future<void> deleteHubPlot(String itemId, String plotId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteHubPlot(profile, itemId, plotId);
+  }
+
   Future<UsageStatsSnapshot?> loadUsageStats({int? days}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
