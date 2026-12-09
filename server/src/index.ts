@@ -79,6 +79,7 @@ import { registerScheduleTool } from "./extensions/schedule.ts";
 import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
+import { syncWebSearchToolRegistration } from "./extensions/web_search.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
 import type { NcmApiClient } from "./extensions/music/netease_provider.ts";
 import { MusicService, registerMusicTools } from "./extensions/music/service.ts";
@@ -397,6 +398,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   registerWebFetchTool(registry, {
     fetchImpl: opts.fetchImpl,
   });
+  const webSearchDeps = {
+    getConfig: () => config,
+    loadCredentials: () => loadCredentials(dataDir),
+    fetchImpl: opts.fetchImpl,
+  };
+  const initialCreds = await loadCredentials(dataDir);
+  syncWebSearchToolRegistration(registry, config, initialCreds, webSearchDeps);
   registry.setDisabledTools(config.disabledTools ?? []);
 
   const modelCatalog = new ModelCatalogService(dataDir);
@@ -2285,6 +2293,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       } else {
         registry.unregisterByPrefix("hub.");
       }
+    },
+    onWebSearchUpdated: (creds) => {
+      syncWebSearchToolRegistration(registry, config, creds, webSearchDeps);
     },
     onUserStatusUpdated: () => {
       alarmBackoffMinMs = 0;

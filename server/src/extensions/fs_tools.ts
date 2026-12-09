@@ -482,22 +482,18 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
 
   registry.register({
     name: "fs_read",
-    tier: 3,
+    tier: 1,
     security: "guarded",
     description:
-      '读取文本文件：space="desk"（默认，双方共享书桌）、space="private"（仅你自己可见的私密抽屉）、space="host"（本机允许目录免审，其余目录需确认）。严禁读取 memory/、user_drawer/ 及凭据文件。',
+      '读取文本文件（可选 offset 起始行号从 1 起、limit 最多行数默认 200）：space="desk"（默认共享书桌）、"private"（自己私密抽屉）、"host"（本机允许目录免审，其余需确认）。严禁读 memory/、user_drawer/ 及凭据。',
     tags: ["system", "fs", "file", "read", "desk", "drawer", "private", "本机", "文件", "读取", "书桌", "抽屉"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: '目标文件路径（desk/private 下传空间内相对路径；host 支持绝对路径与 ~/）' },
-        space: {
-          type: "string",
-          enum: ["desk", "private", "host"],
-          description: '目标空间："desk"（默认共享书桌）/ "private"（自己私密抽屉）/ "host"（本机文件）',
-        },
-        offset: { type: "integer", description: "可选：起始行号（从 1 开始，默认 1）" },
-        limit: { type: "integer", description: "可选：最多读取行数（默认 200，上限 1000）" },
+        path: { type: "string" },
+        space: { type: "string", enum: ["desk", "private", "host"] },
+        offset: { type: "integer" },
+        limit: { type: "integer" },
       },
       required: ["path"],
     },
@@ -574,21 +570,17 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
 
   registry.register({
     name: "fs_write",
-    tier: 3,
+    tier: 1,
     security: "guarded",
     description:
-      '新建或覆写文本文件：space="desk"（默认，双方永久共享书桌，写入会在聊天流直出可点开书桌卡）、space="private"（仅你自己可见的私密抽屉，聊天手账自动脱敏）、space="host"（需用户审批）。严禁写入 memory/、user_drawer/ 与敏感目录。',
+      '新建或覆写文本文件：space="desk"（默认共享书桌，直出书桌卡）、"private"（自己私密抽屉，手账脱敏）、"host"（需审批）。严禁写 memory/、user_drawer/ 与敏感目录。',
     tags: ["system", "fs", "file", "write", "desk", "drawer", "private", "本机", "文件", "写入", "书桌", "抽屉"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: '目标文件路径（desk/private 下传空间内相对路径；host 支持绝对路径与 ~/）' },
-        content: { type: "string", description: "要写入的完整文本内容" },
-        space: {
-          type: "string",
-          enum: ["desk", "private", "host"],
-          description: '目标空间："desk"（默认共享书桌，对方可见）/ "private"（私密抽屉，仅自己可见）/ "host"（本机文件）',
-        },
+        path: { type: "string" },
+        content: { type: "string" },
+        space: { type: "string", enum: ["desk", "private", "host"] },
       },
       required: ["path", "content"],
     },
@@ -699,22 +691,18 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
 
   registry.register({
     name: "fs_edit",
-    tier: 3,
+    tier: 1,
     security: "guarded",
     description:
-      '局部精确替换文本文件中的唯一片段：space="desk"（默认共享书桌）、space="private"（自己私密抽屉）内免审批；space="host" 需用户确认审批。严禁修改 memory/、user_drawer/ 与敏感目录。',
+      '局部精确替换文本文件中的唯一片段：space="desk"（默认共享书桌）/"private"（私密抽屉）免审；"host" 需审批。严禁改 memory/、user_drawer/ 与敏感目录。',
     tags: ["system", "fs", "file", "edit", "desk", "drawer", "private", "本机", "文件", "编辑", "书桌", "抽屉"],
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", description: "目标文件路径（desk/private 下传空间内相对路径）" },
-        old_string: { type: "string", description: "待替换的唯一原文片段" },
-        new_string: { type: "string", description: "替换后的新内容" },
-        space: {
-          type: "string",
-          enum: ["desk", "private", "host"],
-          description: '目标空间："desk"（默认共享书桌）/ "private"（私密抽屉）/ "host"（本机文件）',
-        },
+        path: { type: "string" },
+        old_string: { type: "string" },
+        new_string: { type: "string" },
+        space: { type: "string", enum: ["desk", "private", "host"] },
       },
       required: ["path", "old_string", "new_string"],
     },

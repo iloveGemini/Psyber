@@ -25,6 +25,8 @@ export interface StoredCredentials {
   neteaseCookie?: string;
   /** 可选 TMDB API Key 或 v4 Read Access Token（架子影视建档用；仅存 0600 credentials.json） */
   tmdbApiKey?: string;
+  /** 可选 Tavily API Key（内置原生 web_search 联网搜索用；仅存 0600 credentials.json，绝不进 config.json 或日志） */
+  tavilyApiKey?: string;
 }
 
 const EMPTY_CREDENTIALS: StoredCredentials = {
@@ -74,9 +76,14 @@ export async function loadCredentials(dataDir: string): Promise<StoredCredential
       typeof parsed.tmdbApiKey === "string" && parsed.tmdbApiKey.trim()
         ? parsed.tmdbApiKey.trim()
         : undefined;
+    const tavilyApiKey =
+      typeof parsed.tavilyApiKey === "string" && parsed.tavilyApiKey.trim()
+        ? parsed.tavilyApiKey.trim()
+        : undefined;
     return {
       apiKeys: parsed.apiKeys && typeof parsed.apiKeys === "object" ? { ...parsed.apiKeys } : {},
       ...(tmdbApiKey ? { tmdbApiKey } : {}),
+      ...(tavilyApiKey ? { tavilyApiKey } : {}),
       oauth: sanitizeOAuthMap(parsed.oauth),
       ...(oauthDeviceId ? { oauthDeviceId } : {}),
       ...(neteaseCookie ? { neteaseCookie } : {}),
@@ -122,6 +129,9 @@ export async function saveCredentials(dataDir: string, creds: StoredCredentials)
   }
   if (typeof creds.tmdbApiKey === "string" && creds.tmdbApiKey.trim()) {
     payload.tmdbApiKey = creds.tmdbApiKey.trim();
+  }
+  if (typeof creds.tavilyApiKey === "string" && creds.tavilyApiKey.trim()) {
+    payload.tavilyApiKey = creds.tavilyApiKey.trim();
   }
   const content = JSON.stringify(payload, null, 2) + "\n";
 

@@ -709,6 +709,61 @@ export interface BashToolConfig {
   maxOutputChars?: number;
 }
 
+/**
+ * 内置原生联网搜索（web_search）配置（集中维护于 <dataDir>/config.json 的 webSearch 节点）。
+ * API Key 属于密钥，仅存 0600 credentials.json（如 tavilyApiKey），绝不进 config.json。
+ */
+export type WebSearchProvider = "tavily";
+
+export interface WebSearchConfig {
+  /** 是否启用内置联网搜索（默认 true；同时配置了对应服务商 API Key 时自动常驻 Tier 1） */
+  enabled: boolean;
+  /** 搜索引擎服务商（当前支持 "tavily"，预留扩展口供后续接入其他搜索引擎） */
+  provider: WebSearchProvider;
+  /** 单次搜索默认返回条数（范围 1..10，默认 5；调大信息更全但占用更多上下文） */
+  defaultMaxResults: number;
+  /** 单次联网搜索超时（单位：毫秒，默认 15_000，范围 3_000..60_000；网络差可调大） */
+  timeoutMs: number;
+}
+
+export const DEFAULT_WEB_SEARCH_CONFIG: WebSearchConfig = {
+  enabled: true,
+  provider: "tavily",
+  defaultMaxResults: 5,
+  timeoutMs: 15_000,
+};
+
+export function mergeWebSearchConfig(
+  base?: Partial<WebSearchConfig>,
+  patch?: Partial<WebSearchConfig>,
+): WebSearchConfig {
+  const b = isPlainRecord(base) ? (base as Partial<WebSearchConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<WebSearchConfig>) : undefined;
+  const rawProvider = p?.provider ?? b?.provider ?? DEFAULT_WEB_SEARCH_CONFIG.provider;
+  const provider: WebSearchProvider = rawProvider === "tavily" ? "tavily" : "tavily";
+  const rawMax = p?.defaultMaxResults ?? b?.defaultMaxResults ?? DEFAULT_WEB_SEARCH_CONFIG.defaultMaxResults;
+  const defaultMaxResults =
+    typeof rawMax === "number" && Number.isFinite(rawMax)
+      ? Math.max(1, Math.min(10, Math.floor(rawMax)))
+      : DEFAULT_WEB_SEARCH_CONFIG.defaultMaxResults;
+  const rawTimeout = p?.timeoutMs ?? b?.timeoutMs ?? DEFAULT_WEB_SEARCH_CONFIG.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout)
+      ? Math.max(3_000, Math.min(60_000, Math.floor(rawTimeout)))
+      : DEFAULT_WEB_SEARCH_CONFIG.timeoutMs;
+  return {
+    enabled:
+      typeof p?.enabled === "boolean"
+        ? p.enabled
+        : typeof b?.enabled === "boolean"
+          ? b.enabled
+          : DEFAULT_WEB_SEARCH_CONFIG.enabled,
+    provider,
+    defaultMaxResults,
+    timeoutMs,
+  };
+}
+
 export type MemoryMcpAccessMode = "read_only" | "read_write";
 
 /**
@@ -1569,6 +1624,8 @@ export interface PsyberConfig {
   memoryMcp?: MemoryMcpConfig;
   /** 内置 bash 工具安全边界配置（允许目录、超时与输出上限） */
   bash?: BashToolConfig;
+  /** 内置原生联网搜索配置（密钥仅存 credentials.json；配置 Key 且启用时常驻 Tier 1） */
+  webSearch?: WebSearchConfig;
   /** 内置观影伴看（cinema）本地采集桥接配置（如 cowatch HTTP /pull） */
   cinema?: CinemaConfig;
   /** 伴生余光感知采集上限配置（默认全部关闭，绝不静默采集） */
@@ -1782,6 +1839,7 @@ export async function loadOrCreateConfig(
     perception: mergePerceptionConfig(cfg.perception),
     music: mergeMusicConfig(cfg.music),
     hub: mergeHubConfig(cfg.hub),
+    webSearch: mergeWebSearchConfig(cfg.webSearch),
     bash: cfg.bash
       ? {
           ...(Array.isArray(cfg.bash.allowedDirs)

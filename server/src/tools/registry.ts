@@ -142,7 +142,7 @@ function resolveToolCategory(tool: RegisteredTool): string {
   return "其他工具";
 }
 
-/** Tier 1 固定 9 工具的功能分组确定性顺序（记忆 5 工具 → 表达与个签 → 扩展调度），保护 Prompt Cache 零失效且同组 Schema 紧邻 */
+/** Tier 1 常驻工具的功能分组确定性顺序（记忆 5 工具 → 表达与分享 → 书桌/抽屉文件读写 → 内置联网搜索 → 扩展调度），保护 Prompt Cache 零失效且同组 Schema 紧邻 */
 const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
   [
     "glob",
@@ -151,7 +151,11 @@ const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
     "write",
     "edit",
     "express",
-    "set_mood",
+    "share",
+    "fs_read",
+    "fs_write",
+    "fs_edit",
+    "web_search",
     "tool_search",
     "tool_call",
   ].map((name, idx) => [name, idx]),
@@ -159,7 +163,7 @@ const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
 
 /**
  * 三层工具注册中心：
- * - Tier 1 固定 9 工具按功能分组固定顺序冻结在 Static Prefix，保护 Prompt Cache 零失效；
+ * - Tier 1 常驻工具按功能分组固定顺序冻结在 Static Prefix，保护 Prompt Cache 零失效；
  * - Tier 2/3 工具通过 tool_search + tool_call 按需检索与调用。
  */
 export class ToolRegistry {

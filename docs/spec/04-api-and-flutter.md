@@ -166,6 +166,7 @@ export interface SanitizedSettings {
   residentSchedule?: ResidentScheduleView;
   notifications: { desktop?: { enabled: boolean }; webhook?: { enabled: boolean; url?: string }; bark?: { enabled: boolean; serverUrl?: string }; ntfy?: { enabled: boolean; serverUrl?: string; topic?: string }; hasBarkKey: boolean; hasNtfyToken: boolean };
   bash?: { enabled: boolean; deskDir: string; allowedDirs: string[]; timeoutMs: number };
+  webSearch?: { enabled: boolean; provider: "tavily"; defaultMaxResults: number; timeoutMs: number; tavilyKeyConfigured: boolean };
   memoryMcp?: SanitizedMemoryMcpConfig;
   cinema?: CinemaConfig;
   perception?: PerceptionConfig;
@@ -191,7 +192,7 @@ export interface SanitizedSettings {
 | `POST /api/v1/stickers` | `multipart/form-data`（规划待补） | Ring 1.5 规划接口，后端当前仅实现 `GET` |
 | `POST /api/v1/devices/push-token` | 规划待补 | Ring 1.5/2 规划接口，后端当前使用全局通知通道 |
 | `GET /api/v1/settings` | 无 | `SanitizedSettings`（**严禁返回任何 API Key / OAuth Token 明文**） |
-| `PATCH /api/v1/settings` | 局部配置补丁（支持 `llm`/`apiKeys`/`deleteProviderIds`/`credentials`、`recall`、`radar`、`circadian`、`notifications`/`notificationSecrets`、`bash`、`mcpServers`/`mcpSecrets`、`memoryMcp`、`cinema`、`perception`、`disabledTools`、`serviceDevice`、`userPrompt`、`timezone`、`recallEvalNoticeResident`、`revokeDeviceIds`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `mcpServers`/`perception`/`cinema` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
+| `PATCH /api/v1/settings` | 局部配置补丁（支持 `llm`/`apiKeys`/`deleteProviderIds`/`credentials`、`recall`、`radar`、`circadian`、`notifications`/`notificationSecrets`、`bash`、`webSearch`/`webSearchSecrets`、`mcpServers`/`mcpSecrets`、`memoryMcp`、`cinema`、`perception`、`disabledTools`、`serviceDevice`、`userPrompt`、`timezone`、`recallEvalNoticeResident`、`revokeDeviceIds`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `webSearch` Tier 1 注册、`mcpServers`/`perception`/`cinema` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
 | `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` | `?provider=<id>` | `{ "models": Array<{ "id": string; "name": string; "provider": string; "contextWindow"?: number; "maxTokens"?: number; "thinkingLevels"?: string[] }> }` / `{ "ok": true, "syncedAt": number }` |
 | `POST /api/v1/llm/test` | `{ "provider": string; "model": string }` | `{ "ok": boolean; "latencyMs": number; "error"?: string }` |
 | `GET /api/v1/usage/stats` | `?days=N` 可选 | `{ "today": UsageBucket, "total": UsageBucket, "daily": Array<{ "date": string } & UsageBucket>, "byModel": Array<{ "model": string } & UsageBucket>, "range"?: UsageBucket, "rangeDays"?: number }` |

@@ -120,8 +120,11 @@ describe("ModelCatalogService & Settings Extensions", () => {
       expect(readTool?.locked).toBe(true);
       expect(readTool?.enabled).toBe(true);
       const shareTool = settings.tools.find((t) => t.name === "share");
-      expect(shareTool?.locked).toBe(false);
+      expect(shareTool?.locked).toBe(true);
       expect(shareTool?.enabled).toBe(true);
+      const setMoodTool = settings.tools.find((t) => t.name === "set_mood");
+      expect(setMoodTool?.locked).toBe(false);
+      expect(setMoodTool?.enabled).toBe(true);
       expect(settings.system.dataDir).toBe(tmpDir);
       expect(settings.system.configPath).toBe(path.join(tmpDir, "config.json"));
 
@@ -129,7 +132,7 @@ describe("ModelCatalogService & Settings Extensions", () => {
       const patchRes = await runtime.app.request("/api/v1/settings", {
         method: "PATCH",
         headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify({ disabledTools: ["read", "share"] }),
+        body: JSON.stringify({ disabledTools: ["read", "share", "set_mood"] }),
       });
       expect(patchRes.status).toBe(200);
       const patched = (await patchRes.json()) as {
@@ -138,9 +141,10 @@ describe("ModelCatalogService & Settings Extensions", () => {
           disabledTools: string[];
         };
       };
-      expect(patched.settings.disabledTools).toEqual(["share"]);
+      expect(patched.settings.disabledTools).toEqual(["set_mood"]);
       expect(patched.settings.tools.find((t) => t.name === "read")?.enabled).toBe(true);
-      expect(patched.settings.tools.find((t) => t.name === "share")?.enabled).toBe(false);
+      expect(patched.settings.tools.find((t) => t.name === "share")?.enabled).toBe(true);
+      expect(patched.settings.tools.find((t) => t.name === "set_mood")?.enabled).toBe(false);
 
       // 3. 同步模型目录接口
       const syncRes = await runtime.app.request("/api/v1/llm/catalog/sync", {

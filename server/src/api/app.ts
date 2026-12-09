@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import { Hono, type Context } from "hono";
 import type { Clock } from "../core/clock.ts";
 import { mergeHubConfig, saveConfig, type PsyberConfig } from "../core/config.ts";
-import { loadCredentials } from "../core/credentials.ts";
+import { loadCredentials, type StoredCredentials } from "../core/credentials.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
@@ -269,6 +269,8 @@ export interface AppDeps {
   onUserMessagePersisted?: () => void;
   /** 设置变更（PATCH /api/v1/settings）后回调，用于热更新作息心跳定时器 */
   onSettingsUpdated?: () => void;
+  /** 内置联网搜索配置或密钥变更后回调，同步热更新 ToolRegistry 中的 web_search 注册状态 */
+  onWebSearchUpdated?: (creds: StoredCredentials) => void;
   /** 用户双人状态签（勿扰开关）变更后回调，用于及时重排闹钟调度 */
   onUserStatusUpdated?: () => void;
   /** 读取 Psyber 自主作息只读视图（供 GET /api/v1/settings 展示） */

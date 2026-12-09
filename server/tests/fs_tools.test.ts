@@ -277,6 +277,13 @@ describe("Tier 3 本机文件工具（fs_read / fs_write / fs_edit）", () => {
       for (const name of ["fs_read", "fs_write", "fs_edit"]) {
         const item = json.tools.find((t) => t.name === name);
         expect(item).toBeDefined();
+        expect(item?.tier).toBe(1);
+        expect(item?.category).toBe("本机与系统");
+        expect(item?.locked).toBe(true);
+      }
+      for (const name of ["fs_list", "fs_move"]) {
+        const item = json.tools.find((t) => t.name === name);
+        expect(item).toBeDefined();
         expect(item?.tier).toBe(3);
         expect(item?.category).toBe("本机与系统");
         expect(item?.locked).toBe(false);

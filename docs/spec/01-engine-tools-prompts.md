@@ -244,14 +244,15 @@ export interface RegisteredTool {
 }
 ```
 
-### 4.2 Tier 1 常驻 9 工具（功能分组固定冻结，100% 稳态 Cache）
+### 4.2 Tier 1 常驻工具（功能分组固定冻结，100% 稳态 Cache）
 
-以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, set_mood, tool_search, tool_call`）固定排序；原 `door`（去除 `note`）与新增低频个人定制 `customize`（头像等）归入 Tier 3 扩展工具池。各工具安全级别（`security`）：
-- **`auto`**：`express`、`set_mood`、`glob`、`grep`、`read`、`tool_search`（只读或温和表达，直接放行）；
-- **`guarded`**：`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁），以及 Tier 3 `door`（冷静期时间锁守卫）与 `customize`（图片源/内网 SSRF/沙箱目录守卫）；
+以下常驻工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER` 固定排序（**记忆 5 工具** `glob, grep, read, write, edit` → **表达与分享** `express, share` → **书桌/抽屉与文件读写** `fs_read, fs_write, fs_edit` → **内置联网搜索** `web_search`（配置 `webSearch.enabled && tavilyApiKey` 时热注册，未配置时不占坑） → **扩展调度** `tool_search, tool_call`），常规基线 **12 工具**（启用内置联网搜索后共 **13 工具**）。低频个签工具 `set_mood` 与 `door`、`customize`、空间清单/搬移工具 `fs_list`/`fs_move` 归入 Tier 3 扩展工具池；记忆 `write` 与 `glob` 继续保留在 Tier 1 以保障热写整理轮（Hot Tidy）直接复用主会话 `tools[]` 零缓存击穿。各工具安全级别（`security`）：
+- **`auto`**：`express`、`share`、`web_search`、`glob`、`grep`、`read`、`tool_search`（只读、温和表达或一次性递阅，直接放行）；
+- **`guarded`**：`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁）、`fs_read` / `fs_write` / `fs_edit`（书桌与私密抽屉沙箱路径与防泄密守卫；访问本机 `space="host"` 时按目录白名单在 `execute` 内动态触发 `ctx.requestApproval()`），以及 Tier 3 `set_mood`（`auto`）、`door`（冷静期时间锁守卫）与 `customize`（图片源/内网 SSRF/沙箱目录守卫）；
+- **内置联网搜索（`web_search`）**：原生对接 Tavily REST API（`POST https://api.tavily.com/search`，密钥仅存 `0600 credentials.json` 的 `tavilyApiKey`，绝不进 `config.json` 或日志，预留 `webSearch.provider` 供未来扩展其他搜索引擎），与 `web_fetch`（Tier 3）形成“搜索 → 读正文”原生闭环，避免外部 MCP 抖动重连击穿主对话 Prompt Cache；
 - **动态继承**：`tool_call` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
 
-> 注：为控制 Static Prefix Token，代码中 `core_tools.ts` 的参数字段省略了子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留参数类型供契约查阅。
+> 注：为控制 Static Prefix Token，代码中 Tier 1 工具参数字段省略了冗余子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留核心工具参数类型供契约查阅。
 
 ```ts
 // 1. tool_call

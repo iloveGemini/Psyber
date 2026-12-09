@@ -17,7 +17,7 @@ import '../../shared/qr_code_view.dart';
 import '../../shared/theme.dart';
 import 'oauth_login_dialog.dart';
 
-/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、全量工具/设备与关于数据。
+/// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、工具/设备、独立 MCP 扩展与关于数据。
 enum SettingsSection {
   modelProviders,
   modelUsage,
@@ -26,6 +26,7 @@ enum SettingsSection {
   perception,
   appearance,
   toolsDevices,
+  mcpExtensions,
   about,
 }
 
@@ -38,6 +39,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.perception => '余光感知',
         SettingsSection.appearance => '居所与外观',
         SettingsSection.toolsDevices => '工具与设备',
+        SettingsSection.mcpExtensions => 'MCP 扩展',
         SettingsSection.about => '关于与数据',
       };
 
@@ -49,6 +51,7 @@ extension SettingsSectionMeta on SettingsSection {
         SettingsSection.perception => PhosphorIconsLight.compass,
         SettingsSection.appearance => PhosphorIconsLight.palette,
         SettingsSection.toolsDevices => PhosphorIconsLight.wrench,
+        SettingsSection.mcpExtensions => PhosphorIconsLight.plugsConnected,
         SettingsSection.about => PhosphorIconsLight.info,
       };
 }
@@ -616,12 +619,21 @@ class _SettingsPageState extends State<SettingsPage> {
         };
         return palette != null ? '$modeLabel · ${palette.label}' : modeLabel;
       case SettingsSection.toolsDevices:
-        final toolCount = snap?.tools.length ?? 0;
+        final builtinToolCount =
+            (snap?.tools ?? const <ToolCatalogItemView>[])
+                .where((t) => !t.name.startsWith('mcp.'))
+                .length;
         final devCount = snap?.devices.length ?? 0;
-        final mcpCount = snap?.mcpServers.length ?? 0;
-        return toolCount > 0
-            ? '$toolCount 个能力工具 · $mcpCount 个 MCP · $devCount 台设备'
-            : '$devCount 台已配对设备 · $mcpCount 个 MCP 扩展';
+        final searchTag = snap?.webSearch.isReady == true ? '联网搜索已就绪 · ' : '';
+        return builtinToolCount > 0
+            ? '$searchTag$builtinToolCount 个内置工具 · $devCount 台设备'
+            : '$searchTag$devCount 台已配对设备';
+      case SettingsSection.mcpExtensions:
+        final servers = snap?.mcpServers ?? const <McpServerView>[];
+        if (servers.isEmpty) return '尚未挂载外部 MCP 服务';
+        final enabledCount = servers.where((s) => s.enabled).length;
+        final toolCount = servers.fold<int>(0, (sum, s) => sum + s.toolCount);
+        return '已开启 $enabledCount / ${servers.length} 个服务 · $toolCount 个工具';
       case SettingsSection.about:
         final ver = snap?.systemInfo?.version ?? '0.1.0';
         return '版本 $ver · 配置文件与记忆目录';
@@ -893,6 +905,17 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
 
   bool _uploadingAvatar = false;
   String? _avatarHint;
+  bool _mcpBusy = false;
+
+  Future<void> _runMcpMutation(Future<void> Function() task) async {
+    if (_mcpBusy) return;
+    setState(() => _mcpBusy = true);
+    try {
+      await task();
+    } finally {
+      if (mounted) setState(() => _mcpBusy = false);
+    }
+  }
 
   @override
   void initState() {
@@ -1972,14 +1995,14 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       key: const Key('settings_tools_devices_list'),
       padding: const EdgeInsets.all(20),
       children: [
-        const _SectionLabel('Psyber 能力与工具'),
+        const _SectionLabel('联网搜索（内置常驻）'),
+        _WebSearchCard(controller: widget.controller, snap: snap),
+        const SizedBox(height: 18),
+        const _SectionLabel('Psyber 内置能力与工具'),
         _AllToolsCatalogCard(controller: widget.controller, snap: snap),
         const SizedBox(height: 10),
         const _SectionLabel('本机授权目录（文件与终端）'),
         _AllowedDirsCard(controller: widget.controller, snap: snap),
-        const SizedBox(height: 18),
-        const _SectionLabel('外部工具扩展（MCP）'),
-        _buildMcpServersSection(context, snap),
         const SizedBox(height: 18),
         const _SectionLabel('已配对设备'),
         _SurfaceBox(
@@ -2145,9 +2168,30 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
     );
   }
 
+  Widget _buildMcpSection(BuildContext context, SettingsSnapshot? snap) {
+    final colors = context.colors;
+    return ListView(
+      key: const Key('settings_mcp_extensions_list'),
+      padding: const EdgeInsets.all(20),
+      children: [
+        const _SectionLabel('外部工具扩展（MCP）'),
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 10),
+          child: Text(
+            '外部 MCP 工具通过 Tier 3 按需检索调用，不影响主对话缓存。关闭单台服务总开关将立即停用它名下全部工具并保留配置与密钥。',
+            style: TextStyle(fontSize: 11.5, color: colors.inkQuiet, height: 1.45),
+          ),
+        ),
+        _buildMcpServersSection(context, snap),
+      ],
+    );
+  }
+
   Widget _buildMcpServersSection(BuildContext context, SettingsSnapshot? snap) {
     final colors = context.colors;
     final servers = snap?.mcpServers ?? const <McpServerView>[];
+    final allTools = snap?.tools ?? const <ToolCatalogItemView>[];
+    final disabledTools = Set<String>.from(snap?.disabledTools ?? const <String>[]);
     return _SurfaceBox(
       child: Padding(
         key: const Key('mcp_servers_section'),
@@ -2157,103 +2201,61 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           children: [
             if (servers.isEmpty)
               Text(
-                '尚未挂载外部 MCP 服务。所有外部工具仅通过 Tier 3 按需检索，不影响主对话缓存。',
+                '尚未挂载外部 MCP 服务。点击下方按钮从常用生态预设或自定义端点接入。',
                 style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.45),
               )
             else
               for (var i = 0; i < servers.length; i++) ...[
-                if (i > 0) const Divider(height: 14),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(
-                                servers[i].id,
-                                style: PsyberTheme.monoStyle.copyWith(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: colors.inkDeep,
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: servers[i].status == 'connected'
-                                      ? colors.celadonWash
-                                      : colors.mineralCanvas,
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(color: colors.hairline),
-                                ),
-                                child: Text(
-                                  servers[i].status == 'connected'
-                                      ? '已连接 · ${servers[i].toolCount} 工具'
-                                      : (servers[i].status == 'disabled' ? '已停用' : '降级'),
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: servers[i].status == 'connected'
-                                        ? colors.statusSuccess
-                                        : colors.inkQuiet,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            '${servers[i].transport} · ${servers[i].trustLevel == 'auto' ? '自动放行' : '需审批'}'
-                            '${servers[i].lastError != null ? ' · ${servers[i].lastError}' : ''}',
-                            style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                if (i > 0) const Divider(height: 18),
+                _McpServerItemTile(
+                  server: servers[i],
+                  serverTools: allTools
+                      .where((t) => t.name.startsWith('mcp.${servers[i].id}.'))
+                      .toList(growable: false),
+                  busy: _mcpBusy,
+                  onToggleServer: (nextEnabled) => unawaited(
+                    _runMcpMutation(
+                      () => widget.controller.patchSettings({
+                        'mcpServers': [
+                          for (final s in servers)
+                            s.id == servers[i].id
+                                ? s.toConfigJson(overrideEnabled: nextEnabled)
+                                : s.toConfigJson(),
                         ],
-                      ),
+                      }),
                     ),
-                    IconButton(
-                      key: Key('mcp_reconnect_${servers[i].id}'),
-                      icon: Icon(
-                        PhosphorIconsLight.arrowClockwise,
-                        size: 16,
-                        color: colors.inkQuiet,
-                      ),
-                      tooltip: '重连',
-                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                      padding: EdgeInsets.zero,
-                      onPressed: () =>
-                          unawaited(widget.controller.reconnectMcpServer(servers[i].id)),
+                  ),
+                  onReconnect: () => unawaited(
+                    _runMcpMutation(() => widget.controller.reconnectMcpServer(servers[i].id)),
+                  ),
+                  onDelete: () => unawaited(
+                    _runMcpMutation(
+                      () => widget.controller.patchSettings({
+                        'mcpServers': [
+                          for (final s in servers)
+                            if (s.id != servers[i].id) s.toConfigJson(),
+                        ],
+                      }),
                     ),
-                    IconButton(
-                      key: Key('mcp_delete_${servers[i].id}'),
-                      icon: Icon(
-                        PhosphorIconsLight.trash,
-                        size: 16,
-                        color: colors.dangerInk,
-                      ),
-                      tooltip: '移除',
-                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                      padding: EdgeInsets.zero,
-                      onPressed: () => unawaited(
-                        widget.controller.patchSettings({
-                          'mcpServers': [
-                            for (final s in servers)
-                              if (s.id != servers[i].id) s.toConfigJson(),
-                          ],
+                  ),
+                  onToggleChildTool: (tool, nextEnabled) {
+                    final nextDisabled = Set<String>.from(disabledTools);
+                    if (nextEnabled) {
+                      nextDisabled.remove(tool.name);
+                    } else {
+                      nextDisabled.add(tool.name);
+                    }
+                    unawaited(
+                      _runMcpMutation(
+                        () => widget.controller.patchSettings({
+                          'disabledTools': nextDisabled.toList(),
                         }),
                       ),
-                    ),
-                  ],
+                    );
+                  },
                 ),
               ],
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Row(
               children: [
                 Expanded(
@@ -2389,6 +2391,8 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
             return _buildAppearanceSection(context, snap);
           case SettingsSection.toolsDevices:
             return _buildToolsDevicesSection(context, snap);
+          case SettingsSection.mcpExtensions:
+            return _buildMcpSection(context, snap);
           case SettingsSection.about:
             return _AboutDataSection(controller: widget.controller, snap: snap);
         }
@@ -6492,28 +6496,485 @@ class _AllowedDirsCardState extends State<_AllowedDirsCard> {
   }
 }
 
-/// 全量工具清单卡片：展示 Psyber 所有能力，核心元工具锁定常驻不可关闭，扩展工具可按需开关。
-class _AllToolsCatalogCard extends StatelessWidget {
-  const _AllToolsCatalogCard({required this.controller, required this.snap});
+/// 内置原生联网搜索卡片（Tavily Key 配置与总开关；配置后 web_search 自动常驻 Tier 1）。
+class _WebSearchCard extends StatefulWidget {
+  const _WebSearchCard({required this.controller, required this.snap});
 
   final AppController controller;
   final SettingsSnapshot? snap;
 
-  Future<void> _toggleTool(ToolCatalogItemView tool, bool nextEnabled) async {
-    if (tool.locked) return;
-    final disabled = Set<String>.from(snap?.disabledTools ?? const <String>[]);
-    if (nextEnabled) {
-      disabled.remove(tool.name);
-    } else {
-      disabled.add(tool.name);
+  @override
+  State<_WebSearchCard> createState() => _WebSearchCardState();
+}
+
+class _WebSearchCardState extends State<_WebSearchCard> {
+  bool _busy = false;
+
+  Future<void> _toggleEnabled(bool nextEnabled) async {
+    setState(() => _busy = true);
+    try {
+      await widget.controller.patchSettings({
+        'webSearch': {'enabled': nextEnabled},
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    await controller.patchSettings({'disabledTools': disabled.toList()});
+  }
+
+  Future<void> _openKeyDialog(BuildContext context, bool configured) async {
+    final result = await showDialog<({String action, String key})>(
+      context: context,
+      builder: (_) => _TavilyKeyDialog(configured: configured),
+    );
+    if (result == null) return;
+    if (result.action == 'save' && result.key.isEmpty) return;
+
+    setState(() => _busy = true);
+    try {
+      await widget.controller.patchSettings({
+        'webSearchSecrets': {
+          'tavilyApiKey': result.action == 'clear' ? null : result.key,
+        },
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final tools = snap?.tools ?? const <ToolCatalogItemView>[];
+    final ws = widget.snap?.webSearch ?? const WebSearchSettings();
+    final statusLabel = ws.isReady
+        ? '已就绪 · 常驻'
+        : (!ws.enabled ? '已关闭' : '未配置密钥');
+    final statusColor = ws.isReady ? colors.statusSuccess : colors.inkQuiet;
+
+    return _SurfaceBox(
+      child: Padding(
+        key: const Key('web_search_settings_card'),
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          'Tavily 联网搜索',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkDeep,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: ws.isReady ? colors.celadonWash : colors.mineralCanvas,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: colors.hairline),
+                        ),
+                        child: Text(
+                          statusLabel,
+                          style: TextStyle(fontSize: 10.5, color: statusColor),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Transform.scale(
+                  scale: 0.78,
+                  alignment: Alignment.centerRight,
+                  child: CupertinoSwitch(
+                    key: const Key('web_search_enabled_switch'),
+                    value: ws.enabled,
+                    activeTrackColor: colors.accent,
+                    inactiveTrackColor: colors.hairline,
+                    thumbColor: ws.enabled ? colors.onAccent : colors.letterSurface,
+                    onChanged: _busy ? null : (v) => unawaited(_toggleEnabled(v)),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              ws.isReady
+                  ? '原生 web_search 已常驻常用工具栏，查新闻与公开资料无需先绕一轮工具检索，也不受外部 MCP 断连影响。'
+                  : '填入 Tavily API Key 后即自动启用原生 web_search（Tier 1 常驻，无需挂载外部 MCP）。',
+              style: TextStyle(fontSize: 11.5, color: colors.inkQuiet, height: 1.45),
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const Key('web_search_configure_key_button'),
+                onPressed: _busy ? null : () => unawaited(_openKeyDialog(context, ws.tavilyKeyConfigured)),
+                icon: const Icon(PhosphorIconsLight.key, size: 15),
+                label: Text(
+                  ws.tavilyKeyConfigured ? '更换或清除 API Key' : '配置 Tavily API Key',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Tavily API Key 配置弹窗（独立 StatefulWidget 妥善管理 TextEditingController 生命周期，避免退场动画提前 dispose）。
+class _TavilyKeyDialog extends StatefulWidget {
+  const _TavilyKeyDialog({required this.configured});
+
+  final bool configured;
+
+  @override
+  State<_TavilyKeyDialog> createState() => _TavilyKeyDialogState();
+}
+
+class _TavilyKeyDialogState extends State<_TavilyKeyDialog> {
+  final TextEditingController _keyCtrl = TextEditingController();
+  bool _obscure = true;
+
+  @override
+  void dispose() {
+    _keyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        widget.configured ? '更换 Tavily API Key' : '配置 Tavily API Key',
+        style: TextStyle(fontSize: 15, color: colors.inkDeep),
+      ),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '密钥仅加密保存于本机 0600 credentials.json，配置后 Psyber 可直接调用 web_search 实时联网搜索。',
+              style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('web_search_tavily_key_input'),
+              controller: _keyCtrl,
+              obscureText: _obscure,
+              autofocus: true,
+              style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5, color: colors.inkDeep),
+              decoration: InputDecoration(
+                labelText: 'Tavily API Key',
+                hintText: 'tvly-...',
+                isDense: true,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscure ? PhosphorIconsLight.eye : PhosphorIconsLight.eyeSlash,
+                    size: 16,
+                  ),
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        if (widget.configured)
+          TextButton(
+            key: const Key('web_search_clear_key_button'),
+            onPressed: () => Navigator.of(context).pop((action: 'clear', key: '')),
+            child: Text('清除密钥', style: TextStyle(color: colors.dangerInk)),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('web_search_save_key_button'),
+          onPressed: () => Navigator.of(context).pop((action: 'save', key: _keyCtrl.text.trim())),
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 单台 MCP 服务器卡片项：支持总开关一键启停、重连、移除与展开微调子工具。
+class _McpServerItemTile extends StatefulWidget {
+  const _McpServerItemTile({
+    required this.server,
+    required this.serverTools,
+    required this.busy,
+    required this.onToggleServer,
+    required this.onReconnect,
+    required this.onDelete,
+    required this.onToggleChildTool,
+  });
+
+  final McpServerView server;
+  final List<ToolCatalogItemView> serverTools;
+  final bool busy;
+  final ValueChanged<bool> onToggleServer;
+  final VoidCallback onReconnect;
+  final VoidCallback onDelete;
+  final void Function(ToolCatalogItemView tool, bool nextEnabled) onToggleChildTool;
+
+  @override
+  State<_McpServerItemTile> createState() => _McpServerItemTileState();
+}
+
+class _McpServerItemTileState extends State<_McpServerItemTile> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final server = widget.server;
+    final childTools = widget.serverTools;
+    final enabledChildCount = childTools.where((t) => t.enabled).length;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          server.id,
+                          style: PsyberTheme.monoStyle.copyWith(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: server.enabled ? colors.inkDeep : colors.inkQuiet,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: server.status == 'connected'
+                              ? colors.celadonWash
+                              : colors.mineralCanvas,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: colors.hairline),
+                        ),
+                        child: Text(
+                          server.status == 'connected'
+                              ? '已连接 · ${server.toolCount} 工具'
+                              : (server.status == 'disabled' || !server.enabled ? '已停用' : '降级'),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: server.status == 'connected'
+                                ? colors.statusSuccess
+                                : colors.inkQuiet,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${server.transport} · ${server.trustLevel == 'auto' ? '自动放行' : '需审批'}'
+                    '${server.lastError != null && server.enabled ? ' · ${server.lastError}' : ''}',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            Transform.scale(
+              scale: 0.76,
+              alignment: Alignment.centerRight,
+              child: CupertinoSwitch(
+                key: Key('mcp_toggle_${server.id}'),
+                value: server.enabled,
+                activeTrackColor: colors.accent,
+                inactiveTrackColor: colors.hairline,
+                thumbColor: server.enabled ? colors.onAccent : colors.letterSurface,
+                onChanged: widget.busy ? null : widget.onToggleServer,
+              ),
+            ),
+            IconButton(
+              key: Key('mcp_reconnect_${server.id}'),
+              icon: Icon(
+                PhosphorIconsLight.arrowClockwise,
+                size: 16,
+                color: server.enabled ? colors.inkQuiet : colors.inkFaint,
+              ),
+              tooltip: server.enabled ? '重连' : '已停用',
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              padding: EdgeInsets.zero,
+              onPressed: (server.enabled && !widget.busy) ? widget.onReconnect : null,
+            ),
+            IconButton(
+              key: Key('mcp_delete_${server.id}'),
+              icon: Icon(
+                PhosphorIconsLight.trash,
+                size: 16,
+                color: colors.dangerInk,
+              ),
+              tooltip: '移除',
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              padding: EdgeInsets.zero,
+              onPressed: widget.busy ? null : widget.onDelete,
+            ),
+          ],
+        ),
+        if (server.enabled && childTools.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          InkWell(
+            key: Key('mcp_tools_expand_${server.id}'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+              child: Row(
+                children: [
+                  Icon(
+                    _expanded ? PhosphorIconsLight.caretDown : PhosphorIconsLight.caretRight,
+                    size: 13,
+                    color: colors.inkQuiet,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '子工具（已启用 $enabledChildCount / ${childTools.length}）',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expanded) ...[
+            const SizedBox(height: 4),
+            Container(
+              decoration: BoxDecoration(
+                color: colors.mineralCanvas,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: Column(
+                children: [
+                  for (var i = 0; i < childTools.length; i++) ...[
+                    if (i > 0) Divider(height: 1, color: colors.hairline),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  childTools[i].name.replaceFirst('mcp.${server.id}.', ''),
+                                  style: PsyberTheme.monoStyle.copyWith(
+                                    fontSize: 12,
+                                    color: colors.inkDeep,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                if (childTools[i].description.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    childTools[i].description,
+                                    style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Transform.scale(
+                            scale: 0.72,
+                            alignment: Alignment.centerRight,
+                            child: CupertinoSwitch(
+                              key: Key('tool_switch_${childTools[i].name}'),
+                              value: childTools[i].enabled,
+                              activeTrackColor: colors.accent,
+                              inactiveTrackColor: colors.hairline,
+                              thumbColor: childTools[i].enabled
+                                  ? colors.onAccent
+                                  : colors.letterSurface,
+                              onChanged: widget.busy ? null : (v) => widget.onToggleChildTool(childTools[i], v),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+/// 全量内置工具清单卡片：按分类默认折叠以缩短页面，核心元工具锁定常驻不可关闭，扩展工具可按需开关。
+class _AllToolsCatalogCard extends StatefulWidget {
+  const _AllToolsCatalogCard({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_AllToolsCatalogCard> createState() => _AllToolsCatalogCardState();
+}
+
+class _AllToolsCatalogCardState extends State<_AllToolsCatalogCard> {
+  final Set<String> _expandedGroups = <String>{};
+  bool _busy = false;
+
+  Future<void> _toggleTool(ToolCatalogItemView tool, bool nextEnabled) async {
+    if (tool.locked || _busy) return;
+    setState(() => _busy = true);
+    try {
+      final disabled = Set<String>.from(widget.snap?.disabledTools ?? const <String>[]);
+      if (nextEnabled) {
+        disabled.remove(tool.name);
+      } else {
+        disabled.add(tool.name);
+      }
+      await widget.controller.patchSettings({'disabledTools': disabled.toList()});
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    // 外部 MCP 工具已收归独立的「MCP 扩展」栏各自服务器卡片下，避免此处重复冗长
+    final tools = (widget.snap?.tools ?? const <ToolCatalogItemView>[])
+        .where((t) => !t.name.startsWith('mcp.'))
+        .toList(growable: false);
     if (tools.isEmpty) {
       return _SurfaceBox(
         child: Padding(
@@ -6528,6 +6989,7 @@ class _AllToolsCatalogCard extends StatelessWidget {
     for (final t in tools) {
       grouped.putIfAbsent(t.category, () => <ToolCatalogItemView>[]).add(t);
     }
+    final allExpanded = grouped.keys.every(_expandedGroups.contains);
 
     return Column(
       key: const Key('all_tools_catalog'),
@@ -6535,126 +6997,226 @@ class _AllToolsCatalogCard extends StatelessWidget {
       children: [
         Padding(
           padding: const EdgeInsets.only(left: 4, bottom: 8),
-          child: Text(
-            '已启用 $enabledCount / 共 ${tools.length} 项 · 核心元工具默认常驻不可关闭',
-            style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '已启用 $enabledCount / 共 ${tools.length} 项 · 核心常驻工具不可关闭',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+              ),
+              TextButton(
+                key: const Key('tools_expand_all_toggle'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () {
+                  setState(() {
+                    if (allExpanded) {
+                      _expandedGroups.clear();
+                    } else {
+                      _expandedGroups.addAll(grouped.keys);
+                    }
+                  });
+                },
+                child: Text(
+                  allExpanded ? '全部收起' : '全部展开',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+              ),
+            ],
           ),
         ),
-        for (final entry in grouped.entries) ...[
-          _SurfaceBox(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(
-                  color: colors.mineralCanvas,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  child: Text(
-                    entry.key,
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: colors.inkQuiet),
-                  ),
-                ),
-                for (var i = 0; i < entry.value.length; i++) ...[
-                  Divider(height: 1, color: colors.hairline),
-                  Builder(
-                    builder: (context) {
-                      final tool = entry.value[i];
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
+        _SurfaceBox(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var gIdx = 0; gIdx < grouped.length; gIdx++) ...[
+                if (gIdx > 0) Divider(height: 1, color: colors.hairline),
+                Builder(
+                  builder: (context) {
+                    final category = grouped.keys.elementAt(gIdx);
+                    final items = grouped[category]!;
+                    final catEnabled = items.where((t) => t.enabled).length;
+                    final isExpanded = _expandedGroups.contains(category);
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          key: Key('tool_group_$category'),
+                          onTap: () {
+                            setState(() {
+                              if (isExpanded) {
+                                _expandedGroups.remove(category);
+                              } else {
+                                _expandedGroups.add(category);
+                              }
+                            });
+                          },
+                          child: Container(
+                            color: isExpanded ? colors.mineralCanvas : Colors.transparent,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  isExpanded
+                                      ? PhosphorIconsLight.caretDown
+                                      : PhosphorIconsLight.caretRight,
+                                  size: 14,
+                                  color: colors.inkQuiet,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    category,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: colors.inkDeep,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  '$catEnabled / ${items.length}',
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (isExpanded)
+                          for (var i = 0; i < items.length; i++) ...[
+                            Divider(height: 1, color: colors.hairline),
+                            Builder(
+                              builder: (context) {
+                                final tool = items[i];
+                                return Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                                  child: Row(
+                                    crossAxisAlignment: CrossAxisAlignment.center,
                                     children: [
-                                      Flexible(
-                                        child: Text(
-                                          tool.name,
-                                          style: PsyberTheme.monoStyle.copyWith(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w500,
-                                            color: colors.inkDeep,
-                                          ),
-                                          overflow: TextOverflow.ellipsis,
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    tool.name,
+                                                    style: PsyberTheme.monoStyle.copyWith(
+                                                      fontSize: 12.5,
+                                                      fontWeight: FontWeight.w500,
+                                                      color: colors.inkDeep,
+                                                    ),
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                if (tool.security == 'confirm' ||
+                                                    (tool.security == 'guarded' &&
+                                                        (tool.name == 'bash' ||
+                                                            tool.name.startsWith('fs_')))) ...[
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 5,
+                                                      vertical: 1,
+                                                    ),
+                                                    decoration: BoxDecoration(
+                                                      color: colors.mineralCanvas,
+                                                      borderRadius: BorderRadius.circular(5),
+                                                      border: Border.all(color: colors.hairline),
+                                                    ),
+                                                    child: Text(
+                                                      tool.security == 'confirm' ? '需审批' : '按需审批',
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        color: colors.inkQuiet,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            if (tool.description.isNotEmpty) ...[
+                                              const SizedBox(height: 2),
+                                              Text(
+                                                tool.description,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: colors.inkQuiet,
+                                                ),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ],
+                                          ],
                                         ),
                                       ),
-                                      if (tool.security == 'confirm' ||
-                                          (tool.security == 'guarded' &&
-                                              (tool.name == 'bash' ||
-                                                  tool.name.startsWith('fs_')))) ...[
-                                        const SizedBox(width: 6),
+                                      const SizedBox(width: 10),
+                                      if (tool.locked)
                                         Container(
-                                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                          key: Key('tool_locked_${tool.name}'),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 4,
+                                          ),
                                           decoration: BoxDecoration(
                                             color: colors.mineralCanvas,
-                                            borderRadius: BorderRadius.circular(5),
+                                            borderRadius: BorderRadius.circular(7),
                                             border: Border.all(color: colors.hairline),
                                           ),
-                                          child: Text(
-                                            tool.security == 'confirm' ? '需审批' : '按需审批',
-                                            style: TextStyle(fontSize: 10, color: colors.inkQuiet),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                PhosphorIconsLight.lockSimple,
+                                                size: 12,
+                                                color: colors.inkQuiet,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                '核心常驻',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  color: colors.inkQuiet,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        )
+                                      else
+                                        Transform.scale(
+                                          scale: 0.76,
+                                          alignment: Alignment.centerRight,
+                                          child: CupertinoSwitch(
+                                            key: Key('tool_switch_${tool.name}'),
+                                            value: tool.enabled,
+                                            activeTrackColor: colors.accent,
+                                            inactiveTrackColor: colors.hairline,
+                                            thumbColor: tool.enabled
+                                                ? colors.onAccent
+                                                : colors.letterSurface,
+                                            onChanged: _busy ? null : (v) => unawaited(_toggleTool(tool, v)),
                                           ),
                                         ),
-                                      ],
                                     ],
                                   ),
-                                  if (tool.description.isNotEmpty) ...[
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      tool.description,
-                                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ],
-                                ],
-                              ),
+                                );
+                              },
                             ),
-                            const SizedBox(width: 10),
-                            if (tool.locked)
-                              Container(
-                                key: Key('tool_locked_${tool.name}'),
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: colors.mineralCanvas,
-                                  borderRadius: BorderRadius.circular(7),
-                                  border: Border.all(color: colors.hairline),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(PhosphorIconsLight.lockSimple, size: 12, color: colors.inkQuiet),
-                                    const SizedBox(width: 4),
-                                    Text('核心常驻', style: TextStyle(fontSize: 11, color: colors.inkQuiet)),
-                                  ],
-                                ),
-                              )
-                            else
-                              Transform.scale(
-                                scale: 0.76,
-                                alignment: Alignment.centerRight,
-                                child: CupertinoSwitch(
-                                  key: Key('tool_switch_${tool.name}'),
-                                  value: tool.enabled,
-                                  activeTrackColor: colors.accent,
-                                  inactiveTrackColor: colors.hairline,
-                                  thumbColor: tool.enabled ? colors.onAccent : colors.letterSurface,
-                                  onChanged: (v) => unawaited(_toggleTool(tool, v)),
-                                ),
-                              ),
                           ],
-                        ),
-                      );
-                    },
-                  ),
-                ],
+                      ],
+                    );
+                  },
+                ),
               ],
-            ),
+            ],
           ),
-          const SizedBox(height: 10),
-        ],
+        ),
+        const SizedBox(height: 8),
       ],
     );
   }

@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-09（完成 Spec 09「共享书桌与双向对称抽屉」Phase 1–3 全栈落地，补齐时间胶囊 `unlock_at`/`unsealed_at` 三态火漆拆封、防剧透与笔记插图/私藏匣媒体渲染；后端 265/265、客户端 71/71、`cowatch` 20/20 全绿）。
+> 最后更新：2026-12-09（完成 Tier 1 常驻工具重分层、内置原生 Tavily `web_search`、设置页独立「MCP 扩展」分栏与代码审查收口修复；后端 266/266、客户端 72/72、`cowatch` 20/20 全绿）。
 
 ## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
 
 ### 已完成
+- **Tier 1 常驻工具调整、内置原生 `web_search`（Tavily）与设置页 MCP 独立分栏（`docs/` + `prompts/` + `server/` + `app/`，2026-12-09）**：
+  - **契约与提示词**：同步修订 [`prompts/main.md`](prompts/main.md)（v23）、[`prompts/README.md`](prompts/README.md)、[docs/CAPABILITIES.md](docs/CAPABILITIES.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)、[docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)、[docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 与 [docs/API.md](docs/API.md)。
+  - **工具分层与内置联网搜索**：`set_mood` 降至 Tier 3，`share` / `fs_read` / `fs_write` / `fs_edit` 升至 Tier 1（记忆 5 工具与 `express` 保留，保住热写整理复用主对话缓存不击穿），固定冻结排序 `TIER1_TOOL_ORDER`；新增 `server/src/extensions/web_search.ts` 原生对接 Tavily REST API，`core/config.ts` 新增 `webSearch`（预留 `provider` 扩展口），`core/credentials.ts` 新增 `tavilyApiKey`（`0600 credentials.json`），`admin_routes.ts` 支持 `webSearch`/`webSearchSecrets` 校验落盘并在配置 Key 且启用时热注册 `web_search` 进 Tier 1（停用/清 Key 立即注销并失效静态前缀）；补齐 `share.note`/`fs_read` 顶层参数说明与 `webSearchSecrets.tavilyApiKey` 类型校验，新增 `tests/web_search.test.ts`，消除 `tests/chat_ux_and_retry.test.ts` 固定 sleep 计时竞态并对齐相关回归测试。
+  - **Flutter 设置页重构**：`SettingsSection` 拆出独立「MCP 扩展」分栏，为每台 MCP 服务器补齐总开关（复用后端 `enabled` 一键启停并保留配置与密钥）、停用态禁重连与可展开子工具单开关；「工具与设备」页顶新增「联网搜索（Tavily）」开关与 Key 配置/清除弹窗，内置工具目录改为按分类默认折叠并排除外部 `mcp.*` 避免重复；补齐 `_WebSearchCard` 窄屏文本防溢出与 MCP/内置工具开关并发 `_busy` 防连点竞态锁，并完善 `test/psyber_app_test.dart` 回归用例。
 - **「共享书桌与双向对称抽屉」Phase 1–3 全栈落地（`docs/` + `prompts/` + `server/` + `app/`，2026-12-09）**：
   - **契约与提示词**：新建 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md)（v0.2）并同步修订 [docs/CAPABILITIES.md](docs/CAPABILITIES.md)（v1.5）、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（v1.1）、[docs/API.md](docs/API.md)（v1.0）、[docs/ROADMAP.md](docs/ROADMAP.md)（v1.5）、[docs/MEMORY.md](docs/MEMORY.md) 与 `Spec 01–04`；升级 [`prompts/main.md`](prompts/main.md)（v22）与 [`prompts/README.md`](prompts/README.md)。
   - **后端底座、时间胶囊与安全隔离**：`core/db.ts` Migration v11 新增 `user_collections` 与 `drawer_access_requests`；新增 `server/src/extensions/space/`（`types.ts`/`frontmatter.ts`/`service.ts`/`tools.ts`）与 `server/src/api/space_routes.ts`；启动自动平滑迁移历史 `private/*.sealed` 为明文 `.md` 并归档原件至 `backups/legacy-sealed/`；`<dataDir>/user_drawer/` 物理加入 `bash.ts` 与 `fs_tools.ts` 受保护敏感路径红线；升级 `fs_read`/`fs_write`/`fs_edit` 支持 `space: "desk" | "private" | "host"` + 新增 `fs_list`/`fs_move`（防路径写串 + `detectSecrets` 拦截），移除旧 `drawer_read`/`drawer_write`；书桌新增 `contributors` 共创追踪与对称收回守卫（仅各自单独所有文件可收回抽屉，对方文件与双方共创文件禁收）；Phase 3 补齐 `unlock_at`/`unsealed_at` 时间胶囊三态（`sealed`/`ready`/`unsealed`）防剧透护栏、`POST /api/v1/desk/unseal` 与 `POST /api/v1/drawer/mine/notes/:id/unseal`（拆封书桌胶囊不改 `contributors` 归属；未拆封抽屉胶囊禁 `share-once` 返 `409 CAPSULE_SEALED`）；升级 `share(from_private_path)`，新增 `drawer_list_user`/`drawer_request_access`/`drawer_respond_request`；退役 `POST /api/v1/drawer/:id/open`（返 `410 GONE`）。
@@ -45,6 +49,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **265/265 pass**（50 个文件，**4,388** 断言全绿，含 Spec 09 Phase 1–3 全链路用例）。
+- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **266/266 pass**（51 个文件，**4,433** 断言全绿，含 Tier 1 分层、原生 `web_search` 与 Spec 09 全链路用例）。
 - **`screen-share`（2026-12-08）**：`unittest` **20/20 pass**（含批量导入与已有 `still` 剧照保留回归）。
-- **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **71/71 pass**（含书桌页、双向抽屉页、时间胶囊火漆拆封、贴图上传与共创守卫回归用例）。
+- **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **72/72 pass**（含独立「MCP 扩展」分栏/总开关、内置 Tavily 联网搜索配置、内置工具分组折叠及 Spec 09 回归用例）。

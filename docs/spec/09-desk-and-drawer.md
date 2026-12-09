@@ -16,7 +16,7 @@
 - **反焦虑与反臃肿（NG-1, NG-3）**：
   - 不做打卡天数、日记热力图、待办完成率、截止时间红字催命；
   - 不做重型富文本编辑器、多层知识库目录树、双链图谱；正文为清爽纯文本 / 轻量 Markdown（含标准 `- [ ]` / `- [x]` 任务勾选列表）+ 贴图。
-- **Prompt Cache 零破坏**：Tier 1 冻结 9 工具纹丝不动；`fs_*`、`share` 与抽屉请求工具全部位于 Tier 3；书桌动态感知仅经 Dynamic Tail 轻量注入。
+- **Prompt Cache 零破坏**：Tier 1 常驻工具列表按分组顺序冻结（Spec 01 §4.2）：高频直接读写的 `fs_read`/`fs_write`/`fs_edit` 与一次性递阅 `share` 位于 Tier 1，低频清单/搬移（`fs_list`/`fs_move`）与抽屉请求工具（`drawer_*`）位于 Tier 3；书桌动态感知仅经 Dynamic Tail 轻量注入。
 - **时间与测试确定性**：全部时间戳经 `Clock.now()` 注入；所有文件写入经 `<dataDir>/.tmp/` `fsync` + 原子 `rename`。
 
 ---
