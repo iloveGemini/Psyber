@@ -241,7 +241,7 @@ describe("Psyber 自主作息（Psyche 风格：daily / alarms / dnd / 每日唤
         {
           type: "tool_call",
           id: "tc-sched-1",
-          name: "call_tool",
+          name: "tool_call",
           args: {
             name: "schedule",
             arguments: {

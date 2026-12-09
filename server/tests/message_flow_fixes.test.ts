@@ -577,7 +577,7 @@ describe("消息链路四项修复回归（召回复用 / 唤醒与忙碌排队�
 
     // Reroll Step 0 执行工具，Step 1 报错（3 次尝试全失败）
     mockChat.queueStream(() => [
-      { type: "tool_call", id: "tc-rr-1", name: "call_tool", args: { name: "step_counter", arguments: {} } },
+      { type: "tool_call", id: "tc-rr-1", name: "tool_call", args: { name: "step_counter", arguments: {} } },
     ]);
     mockChat.queueStream(() => [
       { type: "error", code: "PROVIDER_ERROR", message: "step1 502", retryable: true },
@@ -625,7 +625,7 @@ describe("消息链路四项修复回归（召回复用 / 唤醒与忙碌排队�
     // 场景 B：普通多步对话 Step 0 调用工具 + set_mood，Step 1 意外空流断开 -> 绝不误落盘 Step 0，重试直接续跑
     mockChat.queueStream(() => [
       { type: "text_delta", delta: "我先看看，" },
-      { type: "tool_call", id: "tc-drop-1", name: "call_tool", args: { name: "step_counter", arguments: {} } },
+      { type: "tool_call", id: "tc-drop-1", name: "tool_call", args: { name: "step_counter", arguments: {} } },
       { type: "tool_call", id: "tc-drop-2", name: "set_mood", args: { text: "翻资料中" } },
     ]);
     // Step 1 模拟上游连接静默断开（零 chunk 无 stopReason）
@@ -765,7 +765,7 @@ describe("消息链路四项修复回归（召回复用 / 唤醒与忙碌排队�
 
     // 5A. 工具步后仅吐出 thinking_delta 随后静默断流（无 text / 无 tool_call / 无 stopReason）：必须报错并保留断点，不得误落盘
     mockChat.queueStream(() => [
-      { type: "tool_call", id: "tc-think-drop", name: "call_tool", args: { name: "review_probe", arguments: {} } },
+      { type: "tool_call", id: "tc-think-drop", name: "tool_call", args: { name: "review_probe", arguments: {} } },
     ]);
     mockChat.queueStream(() => [
       { type: "thinking_delta", delta: "刚想到一半网络就断了..." },
@@ -1127,7 +1127,7 @@ describe("消息链路四项修复回归（召回复用 / 唤醒与忙碌排队�
     // 6D. Step 0 连续调工具：第一个 set_mood、第二个抛异常 -> 不得在无助手回复时提前写出 mood.updated
     mockChat.queueStream(() => [
       { type: "tool_call", id: "tc-s0-mood", name: "set_mood", args: { text: "测试个签" } },
-      { type: "tool_call", id: "tc-s0-boom", name: "call_tool", args: { name: "boom_tool", arguments: {} } },
+      { type: "tool_call", id: "tc-s0-boom", name: "tool_call", args: { name: "boom_tool", arguments: {} } },
     ]);
     const boomRes = await app.request("/api/v1/chat/messages", {
       method: "POST",

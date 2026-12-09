@@ -348,7 +348,7 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
         {
           type: "tool_call",
           id: "tc-sched-1",
-          name: "call_tool",
+          name: "tool_call",
           args: {
             name: "schedule",
             arguments: {

@@ -66,7 +66,7 @@
   - `core/`：时钟、配置、数据目录、SQLite 连接与迁移、媒体内容仓（`media/`）
   - `store/`：只追加事件表（`events`）、消息版本（edit / reroll / delete）
   - `memory/`：5 记忆工具、Markdown 扫描、SQLite 向量/FTS5/过期索引、双轨召回、评测反馈
-  - `tools/`：三层工具注册中心（`Registry`）、`tool_search` / `call_tool`、统一权限守卫与审批状态机
+  - `tools/`：三层工具注册中心（`Registry`）、`tool_search` / `tool_call`、统一权限守卫与审批状态机
   - `expression/`：具身表达工具（`express`）与贴纸包管理（`stickers`）
   - `llm/`：`@earendil-works/pi-ai` 协议封装、官方 OAuth/BYOK 凭证管理、多槽位模型路由、Embedding/Reranker/Decision 客户端
   - `engine/`：极薄 Direct Engine（三明治上下文、工具循环与审批挂起、主对话/静默整理/反思/独立梗概/MCP 搬家调度）

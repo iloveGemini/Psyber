@@ -200,7 +200,7 @@ describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
     const mockChat = new MockChatModel();
     const { engine, registry, media } = buildEngineWithCustomize(ctx, mockChat, mockFetch);
 
-    // 1) 通过 tool_search + call_tool 下载公开 PNG 设为头像
+    // 1) 通过 tool_search + tool_call 下载公开 PNG 设为头像
     mockChat.queueStream(() => [
       { type: "tool_call", id: "tc-s1", name: "tool_search", args: { query: "头像 customize" } },
     ]);
@@ -208,7 +208,7 @@ describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
       {
         type: "tool_call",
         id: "tc-c1",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "customize", arguments: { avatar: remotePngUrl } },
       },
     ]);
@@ -249,7 +249,7 @@ describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
     };
 
     const byMedia = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "customize", arguments: { avatar: `media:${saved.hash}` } },
       baseToolCtx,
     );
@@ -260,28 +260,28 @@ describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
     await fs.mkdir(deskDir, { recursive: true });
     await fs.writeFile(path.join(deskDir, "me.png"), MINIMAL_PNG);
     const byDesk = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "customize", arguments: { avatar: "me.png" } },
       baseToolCtx,
     );
     expect(byDesk.ok).toBe(true);
 
     const byHtml = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "customize", arguments: { avatar: remoteHtmlUrl } },
       baseToolCtx,
     );
     expect(byHtml.ok).toBe(false);
 
     const byLocal = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "customize", arguments: { avatar: localLoopbackUrl } },
       baseToolCtx,
     );
     expect(byLocal.ok).toBe(false);
 
     const byProtected = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "customize", arguments: { avatar: path.join(ctx.dataDir, "config.json") } },
       baseToolCtx,
     );

@@ -256,18 +256,18 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       const rawCfg = await fs.readFile(path.join(dataDir, "config.json"), "utf8");
       expect(rawCfg).not.toContain("secret_cookie_123");
 
-      // 5. Tier 3 工具端到端（via DirectEngine call_tool）：防幻觉 ID 校验 -> search -> play（自动升级 HTTPS 链接 + SSE emitter='agent'）
+      // 5. Tier 3 工具端到端（via DirectEngine tool_call）：防幻觉 ID 校验 -> search -> play（自动升级 HTTPS 链接 + SSE emitter='agent'）
       mockModel.queueStream(() => [
         {
           type: "tool_call",
           id: "tc-bad",
-          name: "call_tool",
+          name: "tool_call",
           args: { name: "music_play", arguments: { id: "netease:9999999" } },
         },
         {
           type: "tool_call",
           id: "tc-search",
-          name: "call_tool",
+          name: "tool_call",
           args: { name: "music_search", arguments: { query: "晴天", source: "netease" } },
         },
       ]);
@@ -279,7 +279,7 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
           {
             type: "tool_call",
             id: "tc-play",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "music_play", arguments: { id: "netease:186016", reason: "听首歌放松一下" } },
           },
         ];
@@ -323,7 +323,7 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
           {
             type: "tool_call",
             id: "tc-comments",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "music_comments", arguments: {} },
           },
         ];

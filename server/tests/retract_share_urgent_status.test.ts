@@ -106,13 +106,13 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
       {
         type: "tool_call",
         id: "tc-ret-bad",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "retract_message", arguments: { quote: "不存在的一句话" } },
       },
       {
         type: "tool_call",
         id: "tc-ret-ok",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "retract_message", arguments: { quote: "偷偷买了个小蛋糕" } },
       },
     ]);
@@ -197,7 +197,7 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
       {
         type: "tool_call",
         id: "tc-share-1",
-        name: "call_tool",
+        name: "tool_call",
         args: {
           name: "share",
           arguments: {

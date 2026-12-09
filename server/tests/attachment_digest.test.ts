@@ -312,7 +312,7 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
     expect(nonImage.ok).toBe(false);
     expect(nonImage.output).toContain("仅支持查看图片");
 
-    // 正常调用 call_tool -> view_media：验证当轮 Step 2 收到 toolResult.images，Turn 2 历史不再带原图
+    // 正常调用 tool_call -> view_media：验证当轮 Step 2 收到 toolResult.images，Turn 2 历史不再带原图
     const chatModel = new MockChatModel();
     const engine = new DirectEngine({
       dataDir: ctx.dataDir,
@@ -332,7 +332,7 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
       {
         type: "tool_call",
         id: "tc-view",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "view_media", arguments: { mediaId: `media:${savedImg.hash}` } },
       },
       { type: "usage", inputTokens: 150, outputTokens: 25, totalTokens: 175 },

@@ -439,9 +439,9 @@ describe("Spec 06 · 周期脉冲唤醒门控与自主触发自留提示", () =>
         }),
       });
 
-      // 借一次聊天轮让模型通过 call_tool 调用 schedule（先无参查看可选事件，再设带自留提示的 trigger）
-      queueToolCall("tc-view", "call_tool", { name: "schedule", arguments: {} });
-      queueToolCall("tc-set", "call_tool", {
+      // 借一次聊天轮让模型通过 tool_call 调用 schedule（先无参查看可选事件，再设带自留提示的 trigger）
+      queueToolCall("tc-view", "tool_call", { name: "schedule", arguments: {} });
+      queueToolCall("tc-set", "tool_call", {
         name: "schedule",
         arguments: {
           why: "等对方到家时问一句今天评审顺不顺",

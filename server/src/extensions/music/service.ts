@@ -529,7 +529,7 @@ export class MusicService {
 }
 
 /**
- * 注册唱片角 Tier 3 工具池（仅通过 tool_search / call_tool 按需激活，零破坏 Prompt Cache）。
+ * 注册唱片角 Tier 3 工具池（仅通过 tool_search / tool_call 按需激活，零破坏 Prompt Cache）。
  */
 export function registerMusicTools(registry: ToolRegistry, service: MusicService): void {
   registry.register({

@@ -397,7 +397,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           yield {
             type: "tool_call",
             id: "tc_save_char",
-            name: "call_tool",
+            name: "tool_call",
             args: {
               name: "cinema.save_character",
               arguments: { name: "侦探甲", from_panel: 2, visual_traits: "风衣、眼镜" },
@@ -409,7 +409,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           yield {
             type: "tool_call",
             id: "tc_frame_at",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "cinema.get_frame_at", arguments: { progress: "20:05", count: 2 } },
           };
           return;
@@ -2329,7 +2329,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           yield {
             type: "tool_call",
             id: `tc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            name: "call_tool",
+            name: "tool_call",
             args: call,
           };
           return;
@@ -2677,7 +2677,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           yield {
             type: "tool_call",
             id: `tc-reg-${Date.now()}-${Math.random()}`,
-            name: "call_tool",
+            name: "tool_call",
             args: call,
           };
           return;
@@ -3393,7 +3393,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
           yield {
             type: "tool_call",
             id: `tc_lb_${stepIdx}`,
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "cinema.get_frame_at", arguments: { seconds_ago: 15 } },
           };
           return;

@@ -73,7 +73,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       "express",
       "set_mood",
       "tool_search",
-      "call_tool",
+      "tool_call",
     ]);
 
     // Turn 1 Step 1：先思考 + 调用 edit 修改 core/self.md（触发 <prefix_delta> 但不改本会话 Static Prefix 快照）
@@ -474,7 +474,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       {
         type: "tool_call",
         id: "tc-s0-3",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "door", arguments: { state: "quiet" } },
       },
     ]);
@@ -674,7 +674,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
     // 通过 Tier 3 工具 user_prompt_history 查看
     const toolRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "user_prompt_history", arguments: { limit: 3 } },
       {
         turnId: "t-uph",

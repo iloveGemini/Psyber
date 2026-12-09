@@ -399,7 +399,7 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
       {
         type: "tool_call",
         id: "call-1",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "demo.risky", arguments: {} },
       },
     ]);
@@ -428,7 +428,7 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
       {
         type: "tool_call",
         id: "call-2",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "demo.risky", arguments: {} },
       },
     ]);
@@ -464,7 +464,7 @@ describe("同步换段、sessionId 持久化、<continuity> 金字塔与安全�
       {
         type: "tool_call",
         id: "call-3",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "demo.risky", arguments: {} },
       },
     ]);

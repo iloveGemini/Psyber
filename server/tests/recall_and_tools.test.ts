@@ -215,7 +215,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(traceJson.items[0].feedback).toBe("useful");
   });
 
-  test("express 单轮 3 次节流 + durationSec 夹逼 + Tier 3 tool_search/call_tool + SSE 7 类推流", async () => {
+  test("express 单轮 3 次节流 + durationSec 夹逼 + Tier 3 tool_search/tool_call + SSE 7 类推流", async () => {
     ctx = await createTestContext();
     const registry = new ToolRegistry();
     registerCoreTier1Tools(registry, {
@@ -278,12 +278,12 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(emittedExpressions.length).toBe(3);
     expect(emittedExpressions[0].atmosphere?.durationSec).toBe(120);
 
-    // tool_search + call_tool 检索调用 Tier 3
+    // tool_search + tool_call 检索调用 Tier 3
     const searchRes = await registry.invoke("tool_search", { query: "探针" }, toolCtx);
     expect(searchRes.ok).toBe(true);
     expect(searchRes.output).toContain("demo.ping");
     const callRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "demo.ping", arguments: { msg: "hi" } },
       toolCtx,
     );
