@@ -76,21 +76,27 @@ afterEach(async () => {
   }
 });
 
-describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
+describe("set_mood (Tier 3) + door (Tier 3) + customize (Tier 3)", () => {
   test("set_mood 落盘 residentStatus、发 SSE、写 mood.updated 系统提示并支持清空与相对时间注入", async () => {
     ctx = await createTestContext();
     const mockChat = new MockChatModel();
     const { engine, registry } = buildEngineWithCustomize(ctx, mockChat);
 
-    // Tier 1 工具清单包含 set_mood，不含 door / customize
+    // Tier 1 工具清单不含低频 set_mood / door / customize（均归入 Tier 3 扩展工具池）
     const tier1Names = registry.getTier1Definitions().map((t) => t.name);
-    expect(tier1Names).toContain("set_mood");
+    expect(tier1Names).not.toContain("set_mood");
     expect(tier1Names).not.toContain("door");
     expect(tier1Names).not.toContain("customize");
+    expect(registry.searchExtendedTools("个签 set_mood")).toContain("set_mood");
 
-    // Turn 1: 调用 set_mood 设置个签
+    // Turn 1: 通过 tool_call 调用 set_mood 设置个签
     mockChat.queueStream(() => [
-      { type: "tool_call", id: "tc-m1", name: "set_mood", args: { text: "泡了杯热茶，慢慢看书" } },
+      {
+        type: "tool_call",
+        id: "tc-m1",
+        name: "tool_call",
+        args: { name: "set_mood", arguments: { text: "泡了杯热茶，慢慢看书" } },
+      },
     ]);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "换了个舒服的个签。" }]);
 
@@ -126,7 +132,12 @@ describe("set_mood (Tier 1) + door (Tier 3) + customize (Tier 3)", () => {
 
     // Turn 2: 清空个签
     mockChat.queueStream(() => [
-      { type: "tool_call", id: "tc-m2", name: "set_mood", args: { text: "" } },
+      {
+        type: "tool_call",
+        id: "tc-m2",
+        name: "tool_call",
+        args: { name: "set_mood", arguments: { text: "" } },
+      },
     ]);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "先把个签收起来啦。" }]);
 

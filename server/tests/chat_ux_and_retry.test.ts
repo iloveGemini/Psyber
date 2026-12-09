@@ -9,6 +9,16 @@ import { ToolRegistry, registerCoreTier1Tools } from "../src/tools/registry.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
 
+async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工具手账与沉默/切模事件", () => {
   let ctx: TestContext | null = null;
 
@@ -74,7 +84,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     });
     expect(sendRes.status).toBe(202);
     const sendBody = (await sendRes.json()) as { turnId: string };
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntil(() => frames.some((f) => f.event === "turn.error" && f.data.turnId === sendBody.turnId));
 
     const errFrames1 = frames.filter((f) => f.event === "turn.error");
     expect(errFrames1).toHaveLength(1);
@@ -99,7 +109,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     const retry1Body = (await retry1Res.json()) as { turnId: string; retriedFromTurnId: string };
     expect(retry1Body.retriedFromTurnId).toBe(sendBody.turnId);
     expect(retry1Body.turnId).not.toBe(sendBody.turnId);
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => frames.some((f) => f.event === "turn.error" && f.data.turnId === retry1Body.turnId));
 
     // 3. 第 2 次原地重试成功，且工具进度与 toolSummary 同步落盘
     mockChat.queueStream(() => [
@@ -116,7 +126,8 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
       headers: { Authorization: `Bearer ${ctx.authToken}` },
     });
     expect(retry2Res.status).toBe(202);
-    await new Promise((r) => setTimeout(r, 40));
+    const retry2Body = (await retry2Res.json()) as { turnId: string };
+    await waitUntil(() => frames.some((f) => f.event === "turn.done" && f.data.turnId === retry2Body.turnId));
 
     // 验证用户消息只有 1 条，没有重复气泡
     const historyRes = await app.request("/api/v1/chat/history", {
@@ -300,7 +311,13 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
       body: JSON.stringify({ clientMessageId: "cm-cap-1", content: "帮我多步查一下" }),
     });
     expect(postRes.status).toBe(202);
-    await new Promise((r) => setTimeout(r, 80));
+    await waitUntil(() =>
+      liveFrames.some(
+        (f) =>
+          f.event === "message.created" &&
+          (f.data.message as { role?: string } | undefined)?.role === "assistant",
+      ),
+    );
 
     expect(mockChat.requests).toHaveLength(13);
     expect(mockChat.requests[12].tools).toEqual([]);
@@ -422,7 +439,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     });
     expect(sendRes.status).toBe(202);
     const { turnId: turn1 } = (await sendRes.json()) as { turnId: string };
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => frames.some((f) => f.event === "turn.error" && f.data.turnId === turn1));
 
     expect(customToolRuns).toBe(1);
     expect(mockChat.requests).toHaveLength(2);
@@ -437,7 +454,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     });
     expect(retry1Res.status).toBe(202);
     const { turnId: turn2 } = (await retry1Res.json()) as { turnId: string };
-    await new Promise((r) => setTimeout(r, 40));
+    await waitUntil(() => frames.some((f) => f.event === "turn.error" && f.data.turnId === turn2));
 
     expect(customToolRuns).toBe(1);
     expect(mockChat.requests).toHaveLength(3);
@@ -457,7 +474,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     });
     expect(retry2Res.status).toBe(202);
     const { turnId: turn3 } = (await retry2Res.json()) as { turnId: string };
-    await new Promise((r) => setTimeout(r, 50));
+    await waitUntil(() => frames.some((f) => f.event === "turn.done" && f.data.turnId === turn3));
 
     // Step 0 工具绝未重复执行，且只发了 1 次模型请求就完成收口
     expect(customToolRuns).toBe(1);

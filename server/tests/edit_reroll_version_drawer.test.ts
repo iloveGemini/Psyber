@@ -287,14 +287,11 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
           yield {
             type: "tool_call",
             id: "tc-dw-1",
-            name: "tool_call",
+            name: "fs_write",
             args: {
-              name: "fs_write",
-              arguments: {
-                space: "private",
-                path: "2026-11-21-late-night.md",
-                content: "---\ntitle: 深夜随笔\n---\n今天心里有点乱，想把这份脆弱先收进抽屉里。",
-              },
+              space: "private",
+              path: "2026-11-21-late-night.md",
+              content: "---\ntitle: 深夜随笔\n---\n今天心里有点乱，想把这份脆弱先收进抽屉里。",
             },
           };
           return;

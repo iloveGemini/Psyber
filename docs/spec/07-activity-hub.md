@@ -56,7 +56,7 @@
 
 ### 服务端依赖与缓存红线
 - **单向依赖**：`api/hub_routes.ts -> engine / extensions/hub -> store / core`。`memory/` 完全不依赖 `hub/`，仅通过 Psyber 自主填写的 `memory_thread_path` 软关联。
-- **Prompt Cache 零破坏**：Tier 1 冻结 9 工具纹丝不动；`hub.*` 全部注册在 Tier 3（按需搜索）与 Tier 2（进入具体房间时在 Dynamic Tail 声明）。
+- **Prompt Cache 零破坏**：Tier 1 常驻工具列表按分组顺序冻结（Spec 01 §4.2）；`hub.*` 全部注册在 Tier 3（按需搜索）与 Tier 2（进入具体房间时在 Dynamic Tail 声明）。
 
 ---
 

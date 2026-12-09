@@ -126,7 +126,7 @@ export const WRITE_EPISODES_TOOL_DEFINITION: ToolDefinition = {
   },
 };
 
-/** 注册 Ring 1 常驻 9 个 Tier 1 核心工具 */
+/** 注册核心内置工具（含 Tier 1 常驻元工具与低频 Tier 3 工具） */
 export function registerCoreTier1Tools(
   registry: ToolRegistry,
   deps: {
@@ -167,8 +167,14 @@ export function registerCoreTier1Tools(
           : {};
       if (!targetName) return { ok: false, output: "tool_call 缺少目标工具名 name" };
       const target = registry.get(targetName);
-      if (!target || target.tier === 1) {
+      if (!target) {
         return { ok: false, output: `扩展工具 "${targetName}" 不存在，请先调用 tool_search` };
+      }
+      if (target.tier === 1) {
+        return {
+          ok: false,
+          output: `工具 "${targetName}" 已在常驻工具栏中，请直接调用它，无需通过 tool_call 间接调用。`,
+        };
       }
       return registry.invoke(targetName, targetArgs, ctx);
     },
@@ -176,7 +182,7 @@ export function registerCoreTier1Tools(
 
   registry.register({
     name: "set_mood",
-    tier: 1,
+    tier: 3,
     security: "auto",
     description:
       "更新个签/心绪短句（最多 60 字；传空字符串可清空）。平时聊天、独处或闹着玩时都可以随时改。",
@@ -519,21 +525,18 @@ export function registerCoreTier1Tools(
 
   registry.register({
     name: "share",
-    tier: 3,
+    tier: 1,
     security: "auto",
     description:
-      "从自己的私密抽屉拿出一篇（传 from_private_path）或临时写一段随笔（传 title + content），折成暖黄分享卡一次性递给对方看这一次（原件保留在抽屉、不移入共享书桌）。聊天流默认只显示标题与「点开看」，点开展开后系统会回执告知你。若希望永久共享给对方，请改用 fs_write/fs_move(space='desk')。",
+      "从自己私密抽屉取出一篇（传 from_private_path，原件保留在抽屉）或临时写一段随笔（传 title + content），可选传 note 附一句简短说明，折成暖黄分享卡一次性递给对方看这一次（点开后系统回执）。永久共享请改用 fs_write(space='desk')。",
     tags: ["share", "card", "drawer", "分享", "随笔", "递出去"],
     parameters: {
       type: "object",
       properties: {
-        from_private_path: {
-          type: "string",
-          description: "可选：从自己私密抽屉 private/ 指定一篇的相对路径作为一次性递阅（原件留抽屉）",
-        },
-        title: { type: "string", description: "分享卡标题（传 from_private_path 时可省略，默认取文件标题）" },
-        content: { type: "string", description: "分享正文（传 from_private_path 时省略，自动读取原文）" },
-        note: { type: "string", description: "可选：附在正文前的一句简短说明" },
+        from_private_path: { type: "string" },
+        title: { type: "string" },
+        content: { type: "string" },
+        note: { type: "string" },
       },
     },
     execute: async (args, ctx) => {

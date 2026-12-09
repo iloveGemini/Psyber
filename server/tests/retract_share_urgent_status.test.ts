@@ -192,18 +192,15 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     ctx = await createTestContext();
     const { app, authHeaders, mockChat, frames, engine } = setupHarness(ctx);
 
-    // 1. Psyber调用 Tier 3 share 工具递出分享卡
+    // 1. Psyber 直接调用 Tier 1 share 工具递出分享卡
     mockChat.queueStream(() => [
       {
         type: "tool_call",
         id: "tc-share-1",
-        name: "tool_call",
+        name: "share",
         args: {
-          name: "share",
-          arguments: {
-            title: "窗台薄荷观察",
-            content: "今天新长出两片嫩叶，闻起来很清爽。",
-          },
+          title: "窗台薄荷观察",
+          content: "今天新长出两片嫩叶，闻起来很清爽。",
         },
       },
     ]);

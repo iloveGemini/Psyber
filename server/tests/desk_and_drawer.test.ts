@@ -53,18 +53,15 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
         seenPrompts.push(text);
 
         if (streamCalls === 1) {
-          // Psyber 往共享书桌写一份暖纸随笔
+          // Psyber 直接调用 Tier 1 fs_write 往共享书桌写一份暖纸随笔
           yield {
             type: "tool_call",
             id: "tc-desk-1",
-            name: "tool_call",
+            name: "fs_write",
             args: {
-              name: "fs_write",
-              arguments: {
-                space: "desk",
-                path: "afternoon-tea.md",
-                content: "---\ntitle: 下午茶灵感\nauthor: resident\n---\n要不要试一下桂花拿铁配司康？",
-              },
+              space: "desk",
+              path: "afternoon-tea.md",
+              content: "---\ntitle: 下午茶灵感\nauthor: resident\n---\n要不要试一下桂花拿铁配司康？",
             },
           };
           return;
@@ -561,14 +558,11 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
           yield {
             type: "tool_call",
             id: "tc-priv-leak-check",
-            name: "tool_call",
+            name: "fs_write",
             args: {
-              name: "fs_write",
-              arguments: {
-                space: "private",
-                path: "_hidden/secret-plan.md",
-                content: "绝密暗号：PINEAPPLE-999",
-              },
+              space: "private",
+              path: "_hidden/secret-plan.md",
+              content: "绝密暗号：PINEAPPLE-999",
             },
           };
           return;

@@ -434,7 +434,90 @@ class FakePsyberApiClient implements PsyberApiClient {
         webhookUrl: settings.webhookUrl,
         devices: settings.devices,
         bash: settings.bash,
+        webSearch: settings.webSearch,
         mcpServers: nextMcp,
+        tools: settings.tools,
+        disabledTools: settings.disabledTools,
+      );
+    }
+    final rawWebSearch = patch['webSearch'];
+    final rawWebSearchSecrets = patch['webSearchSecrets'];
+    if (rawWebSearch is Map<String, dynamic> || rawWebSearchSecrets is Map<String, dynamic>) {
+      final cur = settings.webSearch;
+      final wsMap = rawWebSearch is Map<String, dynamic> ? rawWebSearch : const <String, dynamic>{};
+      var nextConfigured = cur.tavilyKeyConfigured;
+      if (rawWebSearchSecrets is Map<String, dynamic> &&
+          rawWebSearchSecrets.containsKey('tavilyApiKey')) {
+        final rawKey = rawWebSearchSecrets['tavilyApiKey'];
+        nextConfigured = rawKey is String && rawKey.trim().isNotEmpty;
+      }
+      final nextWs = WebSearchSettings(
+        enabled: wsMap['enabled'] as bool? ?? cur.enabled,
+        provider: wsMap['provider'] as String? ?? cur.provider,
+        defaultMaxResults: (wsMap['defaultMaxResults'] as num?)?.toInt() ?? cur.defaultMaxResults,
+        timeoutMs: (wsMap['timeoutMs'] as num?)?.toInt() ?? cur.timeoutMs,
+        tavilyKeyConfigured: nextConfigured,
+      );
+      settings = SettingsSnapshot(
+        timezone: settings.timezone,
+        providers: settings.providers,
+        chatSlot: settings.chatSlot,
+        thinkingEnabled: settings.thinkingEnabled,
+        thinkingLevel: settings.thinkingLevel,
+        userAvatarUrl: settings.userAvatarUrl,
+        residentAvatarUrl: settings.residentAvatarUrl,
+        circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
+        desktopNotifyEnabled: settings.desktopNotifyEnabled,
+        webhookEnabled: settings.webhookEnabled,
+        webhookUrl: settings.webhookUrl,
+        devices: settings.devices,
+        bash: settings.bash,
+        webSearch: nextWs,
+        mcpServers: settings.mcpServers,
+        cinema: settings.cinema,
+        tools: settings.tools,
+        disabledTools: settings.disabledTools,
+      );
+    }
+    final rawDisabledTools = patch['disabledTools'];
+    if (rawDisabledTools is List<dynamic>) {
+      final nextDisabled = rawDisabledTools.whereType<String>().toList(growable: false);
+      final nextTools = settings.tools
+          .map(
+            (t) => ToolCatalogItemView(
+              name: t.name,
+              tier: t.tier,
+              category: t.category,
+              security: t.security,
+              description: t.description,
+              locked: t.locked,
+              enabled: t.locked ? true : !nextDisabled.contains(t.name),
+            ),
+          )
+          .toList(growable: false);
+      settings = SettingsSnapshot(
+        timezone: settings.timezone,
+        providers: settings.providers,
+        chatSlot: settings.chatSlot,
+        thinkingEnabled: settings.thinkingEnabled,
+        thinkingLevel: settings.thinkingLevel,
+        userAvatarUrl: settings.userAvatarUrl,
+        residentAvatarUrl: settings.residentAvatarUrl,
+        circadian: settings.circadian,
+        residentSchedule: settings.residentSchedule,
+        perception: settings.perception,
+        desktopNotifyEnabled: settings.desktopNotifyEnabled,
+        webhookEnabled: settings.webhookEnabled,
+        webhookUrl: settings.webhookUrl,
+        devices: settings.devices,
+        bash: settings.bash,
+        webSearch: settings.webSearch,
+        mcpServers: settings.mcpServers,
+        cinema: settings.cinema,
+        tools: nextTools,
+        disabledTools: nextDisabled,
       );
     }
     final rawBash = patch['bash'];
@@ -3739,10 +3822,10 @@ void main() {
       expect(api.resolvedApprovals.length, 1);
       expect(api.resolvedApprovals.first['decision'], 'allow');
 
-      // 2. 在设置弹层的「工具与设备」分组通过预设添加外部 MCP 服务器并验证重连按钮
+      // 2. 在设置弹层的独立「MCP 扩展」分组通过预设添加外部 MCP 服务器并验证重连按钮
       await tester.tap(find.byKey(const Key('settings_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+      await tester.tap(find.byKey(const Key('settings_nav_mcpExtensions')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('mcp_add_preset_button')));
@@ -4779,7 +4862,18 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const Key('pair_new_device_qr_button')));
+      final toolsScroll = find
+          .descendant(
+            of: find.byKey(const Key('settings_tools_devices_list')),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('pair_new_device_qr_button')),
+        200,
+        scrollable: toolsScroll,
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('pair_new_device_qr_button')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
@@ -7287,18 +7381,8 @@ void main() {
         ['~/Documents/books'],
       );
 
-      // 2. 自定义添加 HTTP MCP：纯 Token 自动补 Bearer 并走 ${cred:<id>_auth}
-      final toolsScrollable = find
-          .descendant(
-            of: find.byKey(const Key('settings_tools_devices_list')),
-            matching: find.byType(Scrollable),
-          )
-          .first;
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('mcp_add_custom_button')),
-        200,
-        scrollable: toolsScrollable,
-      );
+      // 2. 切到独立「MCP 扩展」分栏自定义添加 HTTP MCP：纯 Token 自动补 Bearer 并走 ${cred:<id>_auth}
+      await tester.tap(find.byKey(const Key('settings_nav_mcpExtensions')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('mcp_add_custom_button')));
       await tester.pumpAndSettle();
@@ -8902,6 +8986,144 @@ void main() {
     expect(api.unsealDeskCalls, 2);
     expect(find.textContaining('重试后拆封出来的正文！'), findsAtLeastNWidgets(1));
   });
+
+  testWidgets(
+    '设置页独立 MCP 扩展分栏（总开关启停与子工具折叠）、内置 Tavily 联网搜索与内置工具分组折叠',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      api.settings = const SettingsSnapshot(
+        webSearch: WebSearchSettings(enabled: true, tavilyKeyConfigured: false),
+        mcpServers: [
+          McpServerView(
+            id: 'fetch',
+            enabled: true,
+            transport: 'stdio',
+            command: 'uvx',
+            trustLevel: 'confirm',
+            status: 'connected',
+            toolCount: 2,
+            tools: ['mcp.fetch.fetch_url', 'mcp.fetch.extract'],
+          ),
+        ],
+        tools: [
+          ToolCatalogItemView(
+            name: 'read',
+            tier: 1,
+            category: '记忆读写',
+            security: 'auto',
+            description: '精读记忆卡片',
+            locked: true,
+            enabled: true,
+          ),
+          ToolCatalogItemView(
+            name: 'set_mood',
+            tier: 3,
+            category: '表达与边界',
+            security: 'auto',
+            description: '更新个签',
+            locked: false,
+            enabled: true,
+          ),
+          ToolCatalogItemView(
+            name: 'mcp.fetch.fetch_url',
+            tier: 3,
+            category: '外部 MCP',
+            security: 'confirm',
+            description: '抓取网页正文',
+            locked: false,
+            enabled: true,
+          ),
+          ToolCatalogItemView(
+            name: 'mcp.fetch.extract',
+            tier: 3,
+            category: '外部 MCP',
+            security: 'confirm',
+            description: '提取网页摘要',
+            locked: false,
+            enabled: true,
+          ),
+        ],
+      );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+      await tester.pumpAndSettle();
+
+      // 1. 内置联网搜索卡片：未配 Key -> 弹窗配置 Key -> 状态切换为「已就绪 · 常驻」
+      expect(find.byKey(const Key('web_search_settings_card')), findsOneWidget);
+      expect(find.text('未配置密钥'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('web_search_configure_key_button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('web_search_tavily_key_input')),
+        'tvly-ui-test-key',
+      );
+      await tester.tap(find.byKey(const Key('web_search_save_key_button')));
+      await tester.pumpAndSettle();
+      expect(
+        (api.settingsPatches.last['webSearchSecrets'] as Map<String, dynamic>)['tavilyApiKey'],
+        'tvly-ui-test-key',
+      );
+      expect(find.text('已就绪 · 常驻'), findsOneWidget);
+
+      // 2. 内置工具清单默认按分组折叠，且排除外部 mcp.* 工具避免重复
+      expect(find.byKey(const Key('tool_group_外部 MCP')), findsNothing);
+      expect(find.byKey(const Key('tool_group_表达与边界')), findsOneWidget);
+      expect(find.byKey(const Key('tool_switch_set_mood')), findsNothing);
+      await tester.tap(find.byKey(const Key('tool_group_表达与边界')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('tool_switch_set_mood')), findsOneWidget);
+
+      // 3. 切到独立「MCP 扩展」分栏：可展开子工具单开关，并支持整台 MCP 总开关一键停用
+      await tester.tap(find.byKey(const Key('settings_nav_mcpExtensions')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings_mcp_extensions_list')), findsOneWidget);
+      expect(find.byKey(const Key('mcp_toggle_fetch')), findsOneWidget);
+
+      // 展开子工具并关闭其中一条子工具
+      await tester.tap(find.byKey(const Key('mcp_tools_expand_fetch')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('tool_switch_mcp.fetch.fetch_url')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('tool_switch_mcp.fetch.fetch_url')));
+      await tester.pumpAndSettle();
+      expect(api.settingsPatches.last['disabledTools'], ['mcp.fetch.fetch_url']);
+
+      // 点击整台 MCP 总开关 -> 一键停用整台服务，重连按钮置灰不可点
+      await tester.tap(find.byKey(const Key('mcp_toggle_fetch')));
+      await tester.pumpAndSettle();
+      final mcpPatch = (api.settingsPatches.last['mcpServers'] as List<dynamic>).single
+          as Map<String, dynamic>;
+      expect(mcpPatch['id'], 'fetch');
+      expect(mcpPatch['enabled'], false);
+      expect(find.text('已停用'), findsOneWidget);
+      expect(find.byKey(const Key('mcp_tools_expand_fetch')), findsNothing);
+    },
+  );
 }
 
 class _FakeTranslationBridge implements TranslationBridge {

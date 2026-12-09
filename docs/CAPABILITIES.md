@@ -138,7 +138,7 @@
 | C2.1–C2.5 | `memory/` Markdown 唯一真相 + 原生 5 文件工具 + `threads`/`entities`/`lessons/REGISTRY.yaml` + 独立静默整理轮 & 独立 `gist_pass` + 双轨/Reranker 召回与降级 + `episodes/` 软淡出与 `core/state.md` `resolved` | `MEMORY.md`, `Spec 02` |
 | C2.6 | `recall_traces` + `recall_feedback` SQLite 表 + 可开关评测浮条（可选透明告知）+ `eval:recall-replay` 离线回放评测 | `MEMORY.md`, `API.md` |
 | C2.7 | `disputed` 状态 + state 卡 tag 重叠机械标记 + 整理轮对账规则 + 独立复核轮（只读、带出处、Psyber自改、非阻塞） | `MEMORY.md`, `Spec 02` |
-| C3.1–C3.7 | 三层工具治理（Core 9 工具冻结 + `tool_search`/`tool_call` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
+| C3.1–C3.7 | 三层工具治理（Tier 1 常驻工具分组冻结 12 基线 / 启用原生联网搜索 13 工具 + `tool_search`/`tool_call` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C3.5, C3.6, C5.2 | 统一工具安全分级（`auto`/`guarded`/`confirm`）+ `bash` 废纸篓可逆守卫 + 三层轻重伴生感知（余光 / `look_at_screen` 留账即删 / 异步申请卡）+ 设置页透明感知账本 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C4.1–C4.3 | 扁平作息心跳（`circadian.ts`）+ 自主日程与条件触发器（`schedule.ts`）+ 周期脉冲唤醒门控（Spec 06 `pulse.ts`，与 `memory/` 零耦合）+ `NotificationProvider` 离线推送触达（尊重睡眠窗与用户勿扰） | `ARCHITECTURE.md`, `API.md`, `Spec 03`, `Spec 06` |
 | C6.1, C6.4 | Bun 单进程 + `@earendil-works/pi-ai`（OAuth/BYOK + 模型发现测试 + 主备降级链 + `digest` 附件摘要槽位 + 思考档位 + 双上下文上限）+ 设置页消耗统计 + 双人头像与 5 套暖调色板 + 桌面轻量浮窗 | `ARCHITECTURE.md`, `API.md`, `Spec 01`, `Spec 04` |

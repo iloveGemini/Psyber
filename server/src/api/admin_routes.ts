@@ -16,6 +16,7 @@ import {
   mergePulseConfig,
   mergeRadarConfig,
   mergeRecallConfig,
+  mergeWebSearchConfig,
   saveConfig,
   type BashToolConfig,
   type CinemaConfig,
@@ -33,6 +34,7 @@ import {
   type PulseConfig,
   type RadarConfig,
   type RecallConfig,
+  type WebSearchConfig,
 } from "../core/config.ts";
 import { readPulseDebugView } from "../mood/pulse.ts";
 import { PerceptionError, type PerceptionLedgerScope } from "../perception/types.ts";
@@ -216,6 +218,10 @@ function sanitizeSettings(
       timeoutMs: cfg.bash?.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
       maxOutputChars: cfg.bash?.maxOutputChars ?? DEFAULT_BASH_MAX_OUTPUT_CHARS,
       ...(deps.dataDir ? { deskDir: path.join(deps.dataDir, "desk") } : {}),
+    },
+    webSearch: {
+      ...mergeWebSearchConfig(cfg.webSearch),
+      tavilyKeyConfigured: Boolean(creds.tavilyApiKey?.trim()),
     },
     mcpServers,
     memoryMcp,
@@ -1119,6 +1125,8 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       };
       credentials?: Record<string, { apiKey?: string }>;
       bash?: Partial<BashToolConfig>;
+      webSearch?: Partial<WebSearchConfig>;
+      webSearchSecrets?: { tavilyApiKey?: string | null };
       cinema?: Partial<CinemaConfig>;
       perception?: Partial<PerceptionConfig>;
       music?: Partial<MusicConfig>;
@@ -1355,6 +1363,60 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: checked.error } }, 400);
       }
       validatedMcpServers = checked.servers;
+    }
+    if (body.webSearch !== undefined) {
+      if (!body.webSearch || typeof body.webSearch !== "object" || Array.isArray(body.webSearch)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "webSearch 配置必须为对象" } }, 400);
+      }
+      if (body.webSearch.provider !== undefined && body.webSearch.provider !== "tavily") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "webSearch.provider 当前仅支持 tavily" } },
+          400,
+        );
+      }
+      if (
+        body.webSearch.defaultMaxResults !== undefined &&
+        (typeof body.webSearch.defaultMaxResults !== "number" ||
+          !Number.isFinite(body.webSearch.defaultMaxResults) ||
+          body.webSearch.defaultMaxResults < 1 ||
+          body.webSearch.defaultMaxResults > 10)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "webSearch.defaultMaxResults 须在 1–10 之间" } },
+          400,
+        );
+      }
+      if (
+        body.webSearch.timeoutMs !== undefined &&
+        (typeof body.webSearch.timeoutMs !== "number" ||
+          !Number.isFinite(body.webSearch.timeoutMs) ||
+          body.webSearch.timeoutMs < 3_000 ||
+          body.webSearch.timeoutMs > 60_000)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "webSearch.timeoutMs 须在 3000–60000 毫秒之间" } },
+          400,
+        );
+      }
+    }
+    if (body.webSearchSecrets !== undefined) {
+      if (
+        !body.webSearchSecrets ||
+        typeof body.webSearchSecrets !== "object" ||
+        Array.isArray(body.webSearchSecrets)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "webSearchSecrets 必须为对象" } },
+          400,
+        );
+      }
+      const rawTavilyKey = (body.webSearchSecrets as Record<string, unknown>).tavilyApiKey;
+      if (rawTavilyKey !== undefined && rawTavilyKey !== null && typeof rawTavilyKey !== "string") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "webSearchSecrets.tavilyApiKey 须为字符串或 null" } },
+          400,
+        );
+      }
     }
     if (body.memoryMcp !== undefined) {
       if (!body.memoryMcp || typeof body.memoryMcp !== "object" || Array.isArray(body.memoryMcp)) {
@@ -1677,6 +1739,14 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (body.hub && typeof body.hub === "object" && !Array.isArray(body.hub)) {
       cfg.hub = mergeHubConfig(cfg.hub, body.hub);
     }
+    let webSearchTouched = false;
+    if (body.webSearch && typeof body.webSearch === "object" && !Array.isArray(body.webSearch)) {
+      cfg.webSearch = mergeWebSearchConfig(cfg.webSearch, body.webSearch);
+      webSearchTouched = true;
+    }
+    if (body.webSearchSecrets !== undefined) {
+      webSearchTouched = true;
+    }
     if (Array.isArray(body.disabledTools)) {
       const sanitizedDisabled = body.disabledTools
         .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
@@ -1745,6 +1815,18 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           }
         }
       }
+      if (body.webSearchSecrets && typeof body.webSearchSecrets === "object") {
+        const rawKey = body.webSearchSecrets.tavilyApiKey;
+        if (rawKey === null || (typeof rawKey === "string" && !rawKey.trim())) {
+          if (creds.tavilyApiKey !== undefined) {
+            delete creds.tavilyApiKey;
+            credsChanged = true;
+          }
+        } else if (typeof rawKey === "string" && rawKey.trim()) {
+          creds.tavilyApiKey = rawKey.trim();
+          credsChanged = true;
+        }
+      }
       if (body.notificationSecrets && typeof body.notificationSecrets === "object") {
         creds.channelTokens ??= {};
         const { barkDeviceKey, ntfyToken } = body.notificationSecrets;
@@ -1782,6 +1864,15 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     const nextMemoryMcpEnabled = Boolean(cfg.memoryMcp?.enabled);
     if (prevMemoryMcpEnabled !== nextMemoryMcpEnabled) {
       await deps.onMemoryMcpTransition?.(prevMemoryMcpEnabled, nextMemoryMcpEnabled);
+    }
+
+    const hadWebSearchTool = Boolean(deps.toolRegistry?.get("web_search"));
+    if (webSearchTouched) {
+      deps.onWebSearchUpdated?.(creds);
+      const hasWebSearchToolNow = Boolean(deps.toolRegistry?.get("web_search"));
+      if (hadWebSearchTool !== hasWebSearchToolNow) {
+        staticPrefixDirty = true;
+      }
     }
 
     if (staticPrefixDirty) {

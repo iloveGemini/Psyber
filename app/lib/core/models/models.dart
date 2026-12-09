@@ -2489,6 +2489,7 @@ class SettingsSnapshot {
     this.hasNtfyToken = false,
     this.devices = const <PairedDeviceView>[],
     this.bash = const BashSettings(),
+    this.webSearch = const WebSearchSettings(),
     this.mcpServers = const <McpServerView>[],
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
@@ -2539,6 +2540,7 @@ class SettingsSnapshot {
   final bool hasNtfyToken;
   final List<PairedDeviceView> devices;
   final BashSettings bash;
+  final WebSearchSettings webSearch;
   final List<McpServerView> mcpServers;
   final CinemaSettings cinema;
   final MusicSettings music;
@@ -2593,6 +2595,7 @@ class SettingsSnapshot {
       hasNtfyToken: hasNtfyToken,
       devices: devices,
       bash: bash,
+      webSearch: webSearch,
       mcpServers: mcpServers,
       cinema: cinema,
       music: music,
@@ -2755,6 +2758,9 @@ class SettingsSnapshot {
       bash: json['bash'] is Map<String, dynamic>
           ? BashSettings.fromJson(json['bash'] as Map<String, dynamic>)
           : const BashSettings(),
+      webSearch: json['webSearch'] is Map<String, dynamic>
+          ? WebSearchSettings.fromJson(json['webSearch'] as Map<String, dynamic>)
+          : const WebSearchSettings(),
       mcpServers: (json['mcpServers'] is List<dynamic>)
           ? (json['mcpServers'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()
@@ -2824,6 +2830,37 @@ class BashSettings {
       deskDir: (rawDesk != null && rawDesk.isNotEmpty) ? rawDesk : null,
       timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 30000,
       maxOutputChars: (json['maxOutputChars'] as num?)?.toInt() ?? 8000,
+    );
+  }
+}
+
+@immutable
+class WebSearchSettings {
+  const WebSearchSettings({
+    this.enabled = true,
+    this.provider = 'tavily',
+    this.defaultMaxResults = 5,
+    this.timeoutMs = 15000,
+    this.tavilyKeyConfigured = false,
+  });
+
+  final bool enabled;
+  final String provider;
+  final int defaultMaxResults;
+  final int timeoutMs;
+  final bool tavilyKeyConfigured;
+
+  bool get isReady => enabled && tavilyKeyConfigured;
+
+  factory WebSearchSettings.fromJson(Map<String, dynamic> json) {
+    return WebSearchSettings(
+      enabled: json['enabled'] != false,
+      provider: (json['provider'] as String?)?.trim().isNotEmpty == true
+          ? (json['provider'] as String).trim()
+          : 'tavily',
+      defaultMaxResults: (json['defaultMaxResults'] as num?)?.toInt() ?? 5,
+      timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 15000,
+      tavilyKeyConfigured: json['tavilyKeyConfigured'] == true,
     );
   }
 }

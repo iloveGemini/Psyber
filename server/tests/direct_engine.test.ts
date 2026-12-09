@@ -62,7 +62,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const mockChat = new MockChatModel();
     const { engine, registry } = buildEngine(ctx, mockChat);
 
-    // 验证 Tier 1 固定 9 个工具按功能分组固定顺序冻结（记忆 5 工具 → 表达与个签 → 扩展调度）
+    // 验证核心 Tier 1 工具按功能分组固定顺序冻结（记忆 5 工具 → 表达与分享 → 扩展调度；set_mood 已归入 Tier 3）
     const tier1Names = registry.getTier1Definitions().map((t) => t.name);
     expect(tier1Names).toEqual([
       "glob",
@@ -71,7 +71,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       "write",
       "edit",
       "express",
-      "set_mood",
+      "share",
       "tool_search",
       "tool_call",
     ]);
