@@ -304,7 +304,7 @@ describe("内置 bash 工具（Tier 3 隔离、废纸篓可逆守卫、敏感路
           yield {
             type: "tool_call",
             id: "tc_1",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "bash", arguments: { command: "mkdir -p notes && echo hi > notes/ok.txt" } },
           };
           return;

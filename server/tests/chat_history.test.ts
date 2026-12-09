@@ -87,7 +87,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 2. 精准搜索 + 绝不泄露 thinking
     const exactRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "手冲咖啡" } },
       toolCtx,
     );
@@ -97,7 +97,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 3. 中文 2-gram 模糊命中（输入与原话不完全连续的子串，通过 event_fts 命中）
     const fuzzyRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "手冲花香" } },
       toolCtx,
     );
@@ -107,7 +107,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 4. 按单日查询 + role 过滤
     const dateRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { date: "2026-11-20", role: "user" } },
       toolCtx,
     );
@@ -118,7 +118,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 5. 日期区间 + query 组合查询
     const comboRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "咖啡", from: "2026-11-19", to: "2026-11-20" } },
       toolCtx,
     );
@@ -176,7 +176,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 1. 直接 SQL 导入的历史行即使在已有更高 seq 写入 event_fts 后，仍会在首次搜索被全量回填并支持 2-gram 模糊命中
     const importedRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "建筑的书" } },
       toolCtx,
     );
@@ -193,7 +193,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
       metadata: { voiceClip: { mediaHash: "h-voice", durationSec: 9 } },
     }).event;
     const voiceAround = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { around_seq: eVoice.seq, limit: 4 } },
       toolCtx,
     );
@@ -202,7 +202,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 1.6 不存在或已删除的 around_seq 应明确报未找到，不泄露全库最新消息
     const missingAround = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { around_seq: 999999 } },
       toolCtx,
     );
@@ -210,7 +210,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
     expect(missingAround.output).toContain("未找到 #999999");
 
     const deletedAround = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { around_seq: e5.seq } },
       toolCtx,
     );
@@ -219,7 +219,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 2. 用户撤回与已删除消息绝不能被关键词搜到
     const retractedSearch = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "RETRACTED_SECRET" } },
       toolCtx,
     );
@@ -229,7 +229,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
     expect(retractedSearch.output).not.toContain(`#${e3.seq}`);
 
     const deletedSearch = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { query: "USER_DELETED_SECRET_WORD" } },
       toolCtx,
     );
@@ -238,7 +238,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
 
     // 3. around_seq 展开上下文：定位 e4，看到 e2、e3 仅显示撤回占位、绝不泄 e3 原文与 e5
     const aroundRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { around_seq: e4.seq, limit: 10 } },
       toolCtx,
     );
@@ -257,7 +257,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
     const toolCtx = makeToolCtx();
 
     const emptyRes = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: {} },
       toolCtx,
     );
@@ -265,7 +265,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
     expect(emptyRes.output).toContain("请至少提供");
 
     const badDate = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { date: "2026-02-30" } },
       toolCtx,
     );
@@ -273,7 +273,7 @@ describe("Tier 3 只读工具 chat_history + event_fts 模糊检索", () => {
     expect(badDate.output).toContain("格式非法");
 
     const badRange = await registry.invoke(
-      "call_tool",
+      "tool_call",
       { name: "chat_history", arguments: { from: "2026-11-25", to: "2026-11-20" } },
       toolCtx,
     );

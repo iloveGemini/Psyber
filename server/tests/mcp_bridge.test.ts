@@ -50,7 +50,7 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
           yield {
             type: "tool_call",
             id: "tc_call",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "mcp.tavily.search", arguments: { q: "psyber" } },
           };
           yield { type: "usage", inputTokens: 150, outputTokens: 20, totalTokens: 170 };
@@ -172,7 +172,7 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
       expect(rawConfigText).toContain("${cred:tavily_key}");
       expect(observedAuthHeaders.every((h) => h === "Bearer secret-tavily-999")).toBe(true);
 
-      // 4. 对话中通过 tool_search + call_tool 调用；Tier 1 工具声明绝不含 mcp.tavily.search
+      // 4. 对话中通过 tool_search + tool_call 调用；Tier 1 工具声明绝不含 mcp.tavily.search
       const turnRes = await rt.engine.runTurn({ mode: "chat", userText: "帮我搜一下 psyber" });
       expect(turnRes.error).toBeUndefined();
       expect(seenToolNamesInLlm.every((list) => !list.includes("mcp.tavily.search"))).toBe(true);
@@ -197,7 +197,7 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
           yield {
             type: "tool_call",
             id: "tc_1",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "mcp.demo.echo", arguments: { text: "hello-mcp" } },
           };
           return;
@@ -470,7 +470,7 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
     expect(guarded.output).not.toContain("AAAA".repeat(20));
   });
 
-  test("端到端 MCP 图片透传：经 call_tool 送入当轮模型 toolResult.images，跨轮不落盘 base64", async () => {
+  test("端到端 MCP 图片透传：经 tool_call 送入当轮模型 toolResult.images，跨轮不落盘 base64", async () => {
     const dataDir = await makeTempDir("psyber-mcp-image-e2e-");
     const clock = new VirtualClock(Date.parse("2026-11-28T01:30:00Z"), "Asia/Shanghai");
     const gridB64 = Buffer.from("mock-2x2-grid-jpeg-payload").toString("base64");
@@ -492,7 +492,7 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
           yield {
             type: "tool_call",
             id: "tc_cowatch",
-            name: "call_tool",
+            name: "tool_call",
             args: { name: "mcp.cowatch.get_recent_video_context", arguments: { clear_subtitles: true } },
           };
           return;

@@ -79,7 +79,7 @@ describe("多厂商思考签名透传（Vertex/Gemini thoughtSignature、OpenAI 
       {
         type: "toolCall",
         id: "call_1",
-        name: "call_tool",
+        name: "tool_call",
         arguments: { name: "door", arguments: { state: "open" } },
         thoughtSignature: "QUJDREVGR0g=",
       },
@@ -152,7 +152,7 @@ describe("多厂商思考签名透传（Vertex/Gemini thoughtSignature、OpenAI 
     expect(chunks[4]).toEqual({
       type: "tool_call",
       id: "call_1",
-      name: "call_tool",
+      name: "tool_call",
       args: { name: "door", arguments: { state: "open" } },
       thoughtSignature: "QUJDREVGR0g=",
     });
@@ -172,7 +172,7 @@ describe("多厂商思考签名透传（Vertex/Gemini thoughtSignature、OpenAI 
           toolCalls: [
             {
               id: "tc-1",
-              name: "call_tool",
+              name: "tool_call",
               arguments: { name: "door" },
               thoughtSignature: "QUJDREVGR0g=",
             },
@@ -187,7 +187,7 @@ describe("多厂商思考签名透传（Vertex/Gemini thoughtSignature、OpenAI 
       {
         type: "toolCall",
         id: "tc-1",
-        name: "call_tool",
+        name: "tool_call",
         arguments: { name: "door" },
         thoughtSignature: "QUJDREVGR0g=",
       },

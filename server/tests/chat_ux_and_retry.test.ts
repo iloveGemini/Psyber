@@ -387,13 +387,13 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
       engine,
     });
 
-    // Step 0 成功：thinking + 调用 call_tool(demo_counter) 拿到 counter=1，并写一张笔记
+    // Step 0 成功：thinking + 调用 tool_call(demo_counter) 拿到 counter=1，并写一张笔记
     mockChat.queueStream(() => [
       { type: "thinking_delta", delta: "先调工具记一笔。", signature: "sig-step-0" },
       {
         type: "tool_call",
         id: "tc-resume-1",
-        name: "call_tool",
+        name: "tool_call",
         args: { name: "demo_counter", arguments: {} },
       },
       {
