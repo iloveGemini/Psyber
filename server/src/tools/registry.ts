@@ -35,6 +35,18 @@ export interface ShareCardRecord {
   content: string;
   createdAt: number;
   openedAt?: number;
+  fromPrivatePath?: string;
+  requestId?: string;
+  oneTime?: boolean;
+}
+
+export interface DeskCardRecord {
+  path: string;
+  title: string;
+  action: "created" | "updated" | "moved";
+  excerpt?: string;
+  kind?: "note" | "checklist";
+  isMarkdown: boolean;
 }
 
 export interface PendingDoorUpdate {
@@ -58,10 +70,15 @@ export interface ToolExecutionContext {
   expressionCount: number;
   expressions: ExpressionPayload[];
   shares?: ShareCardRecord[];
+  deskCards?: DeskCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   signal?: AbortSignal;
   onExpression?: (payload: ExpressionPayload) => void;
+  onDeskCard?: (card: DeskCardRecord) => void;
+  onDeskUpdated?: (info: { action: string; path?: string }) => void;
+  onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
+  onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;
   onDoorUpdated?: (state: DoorState, note: string | null) => void;
   onResidentStatusUpdated?: (status: { moodText: string | null; updatedAt: number }) => void;
   onAvatarsUpdated?: (avatars: { userUrl?: string; residentUrl?: string }) => void;
@@ -112,10 +129,12 @@ function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.tags.includes("expression") || tool.tags.includes("door") || tool.tags.includes("mood")) {
     return "表达与边界";
   }
+  if (tool.name.startsWith("fs_") || tool.tags.includes("system") || tool.tags.includes("bash")) {
+    return "本机与系统";
+  }
   if (tool.tags.includes("drawer") || tool.tags.includes("share") || tool.tags.includes("retract")) {
     return "社交与私密";
   }
-  if (tool.tags.includes("system") || tool.tags.includes("bash")) return "本机与系统";
   if (tool.tags.includes("web") || tool.tags.includes("network")) return "联网与浏览";
   return "其他工具";
 }
@@ -131,14 +150,14 @@ const TIER1_TOOL_ORDER: ReadonlyMap<string, number> = new Map(
     "express",
     "set_mood",
     "tool_search",
-    "call_tool",
+    "tool_call",
   ].map((name, idx) => [name, idx]),
 );
 
 /**
  * 三层工具注册中心：
  * - Tier 1 固定 9 工具按功能分组固定顺序冻结在 Static Prefix，保护 Prompt Cache 零失效；
- * - Tier 2/3 工具通过 tool_search + call_tool 按需检索与调用。
+ * - Tier 2/3 工具通过 tool_search + tool_call 按需检索与调用。
  */
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();

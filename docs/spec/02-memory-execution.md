@@ -21,7 +21,7 @@
 
 ### 1.1 路径解析与纯 `memory/` 单根越界防线（`resolveSandboxPath` / `resolveGlobPattern`）
 
-原生 5 工具严格锁定在 `<dataDir>/memory/` 单根沙箱内（上锁抽屉 `private/` 由 Ring 1.5 独立 Tier 3 工具 `drawer_read` / `drawer_write` 访问，绝不混入 5 工具）。4 个带路径参数的工具（`grep` / `read` / `write` / `edit`）在执行前统一通过 `resolveSandboxPath(rawPath, dataDir, mode)` 校验（`glob` 的 `pattern` 单独通过 `resolveGlobPattern(pattern)` 校验）：
+原生 5 工具严格锁定在 `<dataDir>/memory/` 单根沙箱内（Psyber 抽屉 `private/`、用户抽屉 `user_drawer/` 与共享书桌 `desk/` 均绝不混入 5 工具；`private/` 在 Ring 1.5 由独立工具访问，随 [Spec 09](09-desk-and-drawer.md) 统一收拢至 Tier 3 `fs_*` `space="private"`）。4 个带路径参数的工具（`grep` / `read` / `write` / `edit`）在执行前统一通过 `resolveSandboxPath(rawPath, dataDir, mode)` 校验（`glob` 的 `pattern` 单独通过 `resolveGlobPattern(pattern)` 校验）：
 
 1. **规范化**：将 `\` 转为 `/`，循环剥除全部前导 `./` 与中间 `/./` 段、首尾空白，折叠重复斜杠 `//`；记录并剥除尾随 `/`（用于目录前缀）。
 2. **硬拦截（返回可读自救报错，绝不抛未捕获异常）**：
@@ -59,9 +59,9 @@
 
 ---
 
-## 2. 上锁抽屉 `private/`（Ring 1.5 独立工具）与自传骨架 `<gist>`
+## 2. 上锁抽屉 `private/`（Ring 1.5 历史实现 → Spec 09 演进）与自传骨架 `<gist>`
 
-> **Ring 1 裁剪说明**：Ring 1 原生 5 文件工具仅操作 `<dataDir>/memory/`，**不做双分区路由与 `MemoryTx` 双账本**；上锁抽屉延后至 **Ring 1.5** 并改用独立工具（`drawer_read` / `drawer_write`），下文 §2.1–§2.2 为 Ring 1.5 实施蓝图。
+> **演进说明（2026-12-09，见 [Spec 09](09-desk-and-drawer.md)）**：Ring 1.5 最初以 `.sealed` 火漆封装 + 专用 `drawer_read`/`drawer_write` 落地 `private/`；随 **Spec 09 共享书桌与双向对称抽屉** 落地后，App 内取消单向强拆、`private/*.sealed` 启动时自动平滑迁移为明文文件并统一复用 Tier 3 `fs_*`（`space="private"`），同时新增 `<dataDir>/user_drawer/` 硬拦截隔离。下文 §2.1–§2.2 保留作为 Ring 1.5 既有迁移算法与三道零入库红线的参考基线。
 
 ### 2.1 `.sealed` 文件封装格式（Ring 1.5）
 

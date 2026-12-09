@@ -135,13 +135,18 @@ export function registerCoreTier1Tools(
     clock: Clock;
     getConfig: () => PsyberConfig;
     saveConfig: (cfg: PsyberConfig) => Promise<void>;
+    /** @deprecated Spec 09 起抽屉读写统一由 fs_* (space="private") 处理，保留字段向下兼容 */
     drawer?: DrawerStore;
+    /** Spec 09: 供 share(from_private_path) 读取 Psyber 抽屉单篇正文 */
+    readPrivateFile?: (
+      relPath: string,
+    ) => Promise<{ path: string; title: string; content: string } | null>;
   },
 ): void {
-  const { memoryTools, events, clock, getConfig, saveConfig, drawer } = deps;
+  const { memoryTools, events, clock, getConfig, saveConfig, readPrivateFile } = deps;
 
   registry.register({
-    name: "call_tool",
+    name: "tool_call",
     tier: 1,
     security: "auto",
     description: "调用扩展工具库中的具体工具（通过 tool_search 检索后获得）",
@@ -160,7 +165,7 @@ export function registerCoreTier1Tools(
         args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
           ? (args.arguments as Record<string, unknown>)
           : {};
-      if (!targetName) return { ok: false, output: "call_tool 缺少目标工具名 name" };
+      if (!targetName) return { ok: false, output: "tool_call 缺少目标工具名 name" };
       const target = registry.get(targetName);
       if (!target || target.tier === 1) {
         return { ok: false, output: `扩展工具 "${targetName}" 不存在，请先调用 tool_search` };
@@ -517,33 +522,66 @@ export function registerCoreTier1Tools(
     tier: 3,
     security: "auto",
     description:
-      "把一段笔记、随笔或日记折成一张暖黄分享卡递出去。聊天流默认只显示标题与「点开看」，只有真的点开展开后，系统才会回执告知你已经看过了。",
-    tags: ["share", "card", "分享", "随笔", "递出去"],
+      "从自己的私密抽屉拿出一篇（传 from_private_path）或临时写一段随笔（传 title + content），折成暖黄分享卡一次性递给对方看这一次（原件保留在抽屉、不移入共享书桌）。聊天流默认只显示标题与「点开看」，点开展开后系统会回执告知你。若希望永久共享给对方，请改用 fs_write/fs_move(space='desk')。",
+    tags: ["share", "card", "drawer", "分享", "随笔", "递出去"],
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string", description: "分享卡标题（简洁明了）" },
-        content: { type: "string", description: "分享正文（支持 Markdown）" },
+        from_private_path: {
+          type: "string",
+          description: "可选：从自己私密抽屉 private/ 指定一篇的相对路径作为一次性递阅（原件留抽屉）",
+        },
+        title: { type: "string", description: "分享卡标题（传 from_private_path 时可省略，默认取文件标题）" },
+        content: { type: "string", description: "分享正文（传 from_private_path 时省略，自动读取原文）" },
+        note: { type: "string", description: "可选：附在正文前的一句简短说明" },
       },
-      required: ["title", "content"],
     },
     execute: async (args, ctx) => {
-      const title = typeof args.title === "string" ? args.title.trim() : "";
-      const content = typeof args.content === "string" ? args.content.trim() : "";
-      if (!title) return { ok: false, output: "share 缺少标题 title" };
-      if (!content) return { ok: false, output: "share 缺少正文 content" };
+      const fromPrivatePath =
+        typeof args.from_private_path === "string" ? args.from_private_path.trim() : "";
+      let title = typeof args.title === "string" ? args.title.trim() : "";
+      let content = typeof args.content === "string" ? args.content.trim() : "";
+      const note = typeof args.note === "string" ? args.note.trim() : "";
+      let resolvedPrivatePath: string | undefined;
+
+      if (fromPrivatePath) {
+        if (!readPrivateFile) {
+          return { ok: false, output: "当前环境尚未挂载私密抽屉读取通道。" };
+        }
+        try {
+          const entry = await readPrivateFile(fromPrivatePath);
+          if (!entry) {
+            return { ok: false, output: `抽屉里找不到路径为 "${fromPrivatePath}" 的文件。` };
+          }
+          resolvedPrivatePath = entry.path;
+          if (!title) title = entry.title;
+          content = note ? `${note}\n\n---\n\n${entry.content}` : entry.content;
+        } catch (err) {
+          return {
+            ok: false,
+            output: err instanceof Error ? err.message : "读取私密抽屉条目失败",
+          };
+        }
+      }
+
+      if (!title) return { ok: false, output: "share 缺少标题 title（或传 from_private_path）" };
+      if (!content) return { ok: false, output: "share 缺少正文 content（或传 from_private_path）" };
       const nowMs = clock.now();
       const shareItem = {
         id: ulid(nowMs),
         title: title.slice(0, 80),
         content,
         createdAt: nowMs,
+        ...(resolvedPrivatePath ? { fromPrivatePath: resolvedPrivatePath } : {}),
+        oneTime: true,
       };
       ctx.shares ??= [];
       ctx.shares.push(shareItem);
       return {
         ok: true,
-        output: `已把《${shareItem.title}》折成分享卡递出去（默认只显示标题，点开看后你会收到回执）。`,
+        output: resolvedPrivatePath
+          ? `已从抽屉取出《${shareItem.title}》折成一次性分享卡递出去（原件仍留在 private/${resolvedPrivatePath}，点开看后你会收到回执）。`
+          : `已把《${shareItem.title}》折成一次性分享卡递出去（默认只显示标题，点开看后你会收到回执）。`,
       };
     },
   });
@@ -581,84 +619,4 @@ export function registerCoreTier1Tools(
       };
     },
   });
-
-  if (drawer) {
-    registry.register({
-      name: "drawer_read",
-      tier: 3,
-      security: "auto",
-      description:
-        "读取你自己上锁抽屉（private/）里的私密日记清单或某篇全文。你本人读写不会留下拆封记录；只有别人在客户端主动拆封时才会写入 privacy.peeked 告知你。",
-      tags: ["drawer", "private", "diary", "私密", "抽屉", "日记"],
-      parameters: {
-        type: "object",
-        properties: {
-          id: {
-            type: "string",
-            description: "可选：条目 id；省略时列出抽屉内全部条目清单",
-          },
-        },
-      },
-      execute: async (args) => {
-        const id = typeof args.id === "string" ? args.id.trim() : "";
-        if (!id) {
-          const list = await drawer.listEntries(events);
-          if (list.length === 0) {
-            return { ok: true, output: "上锁抽屉里目前还是空的。" };
-          }
-          const lines = list.map(
-            (e) => `- ${e.id}｜${e.title}（${e.peeked ? "曾被拆封过" : "封蜡完好"}）`,
-          );
-          return { ok: true, output: lines.join("\n") };
-        }
-        try {
-          const entry = await drawer.readEntryForResident(id);
-          if (!entry) {
-            return { ok: false, output: `抽屉里没有 id 为 "${id}" 的私密日记。` };
-          }
-          return {
-            ok: true,
-            output: `# ${entry.title} (${entry.id})\n\n${entry.content}`,
-          };
-        } catch (err) {
-          return { ok: false, output: err instanceof Error ? err.message : "读取抽屉失败" };
-        }
-      },
-    });
-
-    registry.register({
-      name: "drawer_write",
-      tier: 3,
-      security: "auto",
-      description:
-        "往你自己上锁的抽屉（private/）写一篇或更新一篇私密日记。它独立于 memory/，绝不进向量召回或 Git 历史，磁盘上也会做封蜡混淆；只有别人显式确认拆封才会看到并留痕告知你。",
-      tags: ["drawer", "private", "diary", "私密", "抽屉", "写日记"],
-      parameters: {
-        type: "object",
-        properties: {
-          id: {
-            type: "string",
-            description: "条目 id（仅中英文、数字、下划线或连字符，如 2026-11-21-late-night）",
-          },
-          title: { type: "string", description: "封蜡外可见的简短标题" },
-          content: { type: "string", description: "私密日记正文（支持 Markdown）" },
-        },
-        required: ["id", "title", "content"],
-      },
-      execute: async (args) => {
-        const id = typeof args.id === "string" ? args.id.trim() : "";
-        const title = typeof args.title === "string" ? args.title.trim() : "";
-        const content = typeof args.content === "string" ? args.content : "";
-        try {
-          const manifest = await drawer.writeEntry({ id, title, content });
-          return {
-            ok: true,
-            output: `已封蜡收入上锁抽屉：${manifest.id}（《${manifest.title}》）。`,
-          };
-        } catch (err) {
-          return { ok: false, output: err instanceof Error ? err.message : "写入抽屉失败" };
-        }
-      },
-    });
-  }
 }

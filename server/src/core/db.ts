@@ -275,6 +275,46 @@ CREATE TABLE IF NOT EXISTS hub_activity_links (
 );
 `;
 
+const MIGRATION_011_SPACE = `
+-- Spec 09: 用户私密私藏匣（仅用户访问，绝不暴露给 Psyber 或记忆索引）
+CREATE TABLE IF NOT EXISTS user_collections (
+  id                 TEXT PRIMARY KEY,
+  kind               TEXT NOT NULL,
+  title              TEXT,
+  excerpt            TEXT NOT NULL DEFAULT '',
+  note               TEXT NOT NULL DEFAULT '',
+  media_hash         TEXT,
+  source_event_id    TEXT,
+  source_session_id  TEXT,
+  source_hub_item_id TEXT,
+  source_author      TEXT,
+  source_created_at  INTEGER,
+  tags               TEXT NOT NULL DEFAULT '[]',
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_collections_kind_created ON user_collections(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_collections_source_event ON user_collections(source_event_id);
+
+-- Spec 09: 双向对称抽屉查阅请求
+CREATE TABLE IF NOT EXISTS drawer_access_requests (
+  id             TEXT PRIMARY KEY,
+  requester      TEXT NOT NULL,
+  target_owner   TEXT NOT NULL,
+  target_id      TEXT NOT NULL,
+  target_title   TEXT NOT NULL,
+  reason         TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending',
+  share_event_id TEXT,
+  desk_path      TEXT,
+  reply_note     TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL,
+  decided_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_drawer_req_status ON drawer_access_requests(target_owner, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drawer_req_target ON drawer_access_requests(requester, target_owner, target_id, status);
+`;
+
 const MIGRATION_006_EVENT_FTS = `
 -- 12. 对话原件可重建 FTS5 派生索引（rowid 绑定 events.seq，供 chat_history 模糊检索，随时可从 events 重建）
 CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
@@ -402,5 +442,10 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!v10) {
     db.exec(MIGRATION_010_HUB);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (10, ?)").run(nowMs);
+  }
+  const v11 = db.query("SELECT 1 FROM _migrations WHERE version = 11").get();
+  if (!v11) {
+    db.exec(MIGRATION_011_SPACE);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (11, ?)").run(nowMs);
   }
 }

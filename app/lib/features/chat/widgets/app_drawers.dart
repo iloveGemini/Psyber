@@ -12,8 +12,9 @@ import '../../../shared/theme.dart';
 import '../../activities/cinema_character_proposals.dart';
 import '../../hub/shelf_page.dart';
 import '../../music/music_drawer_sheet.dart';
-import '../../settings/drawer_modal.dart';
 import '../../settings/settings_panel.dart';
+import '../../space/desk_page.dart';
+import '../../space/drawer_page.dart';
 import 'dual_status_card.dart';
 
 /// 左区面板正文：复用于窄屏遮罩抽屉与宽屏可折叠侧边栏。
@@ -81,6 +82,95 @@ class LeftArchivePanelContent extends StatelessWidget {
           child: ListView(
             padding: const EdgeInsets.symmetric(vertical: 8),
             children: [
+              ListTile(
+                key: const Key('open_desk_entry'),
+                leading: Icon(
+                  PhosphorIconsLight.desk,
+                  size: 18,
+                  color: colors.accent,
+                ),
+                title: const Text(
+                  '书桌',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                ),
+                subtitle: Text(
+                  '双方共享的便签、随笔、清单与门缝纸条',
+                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                ),
+                onTap: () {
+                  final navigator = Navigator.of(context);
+                  if (!isSidebar) {
+                    navigator.pop();
+                  }
+                  unawaited(
+                    navigator.push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DeskPage(controller: controller),
+                      ),
+                    ),
+                  );
+                },
+              ),
+              ValueListenableBuilder<int>(
+                valueListenable: controller.pendingIncomingDrawerRequestCountNotifier,
+                builder: (context, pendingCount, _) => ValueListenableBuilder<IdentityInfo>(
+                  valueListenable: controller.identityNotifier,
+                  builder: (context, identity, _) => ListTile(
+                    key: const Key('open_drawer_entry'),
+                    leading: Icon(
+                      PhosphorIconsLight.lock,
+                      size: 18,
+                      color: colors.thresholdAmber,
+                    ),
+                    title: const Text(
+                      '抽屉',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+                    ),
+                    subtitle: Text(
+                      pendingCount > 0
+                          ? '${identity.residentSubject}发来 $pendingCount 条查阅请求'
+                          : '我的随手记/私藏匣 · ${identity.residentSubject}的抽屉',
+                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                    ),
+                    trailing: pendingCount > 0
+                        ? Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.thresholdAmberSoft,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '$pendingCount',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: colors.thresholdAmber,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          )
+                        : null,
+                    onTap: () {
+                      final navigator = Navigator.of(context);
+                      if (!isSidebar) {
+                        navigator.pop();
+                      }
+                      unawaited(
+                        navigator.push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (_) => DrawerPage(
+                              controller: controller,
+                              initialTab: pendingCount > 0 ? 1 : 0,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
               ValueListenableBuilder<SettingsSnapshot?>(
                 valueListenable: controller.settingsNotifier,
                 builder: (context, settings, _) {
@@ -117,36 +207,6 @@ class LeftArchivePanelContent extends StatelessWidget {
                     },
                   );
                 },
-              ),
-              ValueListenableBuilder<IdentityInfo>(
-                valueListenable: controller.identityNotifier,
-                builder: (context, identity, _) => ListTile(
-                  key: const Key('open_drawer_entry'),
-                  leading: Icon(
-                    PhosphorIconsLight.lock,
-                    size: 18,
-                    color: colors.thresholdAmber,
-                  ),
-                  title: const Text(
-                    '上锁的抽屉',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                  ),
-                  subtitle: Text(
-                    '私密日记（拆封会留痕并让${identity.residentSubject}知道）',
-                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                  ),
-                  onTap: () {
-                    if (!isSidebar) {
-                      Navigator.of(context).pop();
-                    }
-                    unawaited(
-                      showDialog<void>(
-                        context: context,
-                        builder: (_) => DrawerModal(controller: controller),
-                      ),
-                    );
-                  },
-                ),
               ),
               ValueListenableBuilder<DoorStatus>(
                 valueListenable: controller.doorNotifier,

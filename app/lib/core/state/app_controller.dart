@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../features/hub/hub_models.dart';
+import '../../features/space/space_models.dart';
 import '../../shared/theme.dart';
 import '../models/models.dart';
 import '../music/music_controller.dart';
@@ -128,6 +129,12 @@ class AppController {
 
   /// 架子（Activity Hub）实时变更版本号（收到 hub.updated SSE 时自增，触发已打开的架子页自动刷新）。
   final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
+
+  /// Spec 09：共享书桌与双向对称抽屉实时变更版本号与待回应查阅请求角标。
+  final ValueNotifier<int> deskRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> drawerRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> pendingIncomingDrawerRequestCountNotifier =
+      ValueNotifier<int>(0);
 
   /// NG-4：召回评测浮条默认关闭，仅在用户主动开启评测模式后呈现。
   final ValueNotifier<bool> recallEvalModeNotifier = ValueNotifier<bool>(false);
@@ -1012,6 +1019,7 @@ class AppController {
         advanceLastStreamSeq(page.latestStreamSeq);
       }
     }
+    unawaited(refreshDrawerRequestCount());
   }
 
   Future<void> loadOlderHistory() async {
@@ -1528,18 +1536,6 @@ class AppController {
     }
   }
 
-  Future<List<DrawerEntryView>> listDrawer() async {
-    final profile = profileNotifier.value;
-    if (profile == null) return const <DrawerEntryView>[];
-    return _api.listDrawer(profile);
-  }
-
-  Future<DrawerOpenedContent?> openDrawerEntry(String id) async {
-    final profile = profileNotifier.value;
-    if (profile == null) return null;
-    return _api.openDrawerEntry(profile, id);
-  }
-
   // ── 架子（Activity Hub Phase 1a · 影视） ────────────────────────────────
 
   Future<List<HubItemSummary>> listHubItems({
@@ -1697,6 +1693,318 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return;
     await _api.deleteHubPlot(profile, itemId, plotId);
+  }
+
+  // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
+
+  String? deskRawUrl(String relPath) {
+    final profile = profileNotifier.value;
+    if (profile == null || relPath.trim().isEmpty) return null;
+    final base = profile.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final uri = Uri.parse('$base/api/v1/desk/raw')
+        .replace(
+      queryParameters: <String, String>{
+        'path': relPath,
+        'token': profile.token,
+      },
+    );
+    return uri.toString();
+  }
+
+  Future<DeskOverview> loadDeskOverview({int doorLimit = 30}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const DeskOverview();
+    return _api.getDeskOverview(profile, doorLimit: doorLimit);
+  }
+
+  Future<DeskNoteDetail?> loadDeskFile(String path) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getDeskFile(profile, path);
+  }
+
+  Future<DeskNoteDetail?> createDeskNote({
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool pinned = false,
+    List<String> images = const <String>[],
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.createDeskNote(
+      profile,
+      title: title,
+      kind: kind,
+      content: content,
+      pinned: pinned,
+      images: images,
+    );
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<DeskNoteDetail?> updateDeskFile({
+    required String path,
+    String? title,
+    String? content,
+    String? kind,
+    bool? pinned,
+    List<String>? images,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.updateDeskFile(
+      profile,
+      path: path,
+      title: title,
+      content: content,
+      kind: kind,
+      pinned: pinned,
+      images: images,
+    );
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<void> deleteDeskFile(String path) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteDeskFile(profile, path);
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+  }
+
+  Future<UserDrawerNoteDetail?> moveDeskToUserDrawer(String path) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final note = await _api.moveDeskToUserDrawer(profile, path);
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return note;
+  }
+
+  Future<List<UserDrawerNoteSummary>> listMyDrawerNotes({
+    String? kind,
+    String? query,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <UserDrawerNoteSummary>[];
+    return _api.listMyDrawerNotes(profile, kind: kind, query: query);
+  }
+
+  Future<UserDrawerNoteDetail?> loadMyDrawerNote(String id) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getMyDrawerNote(profile, id);
+  }
+
+  Future<UserDrawerNoteDetail?> createMyDrawerNote({
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool visibleTitle = false,
+    List<String> images = const <String>[],
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.createMyDrawerNote(
+      profile,
+      title: title,
+      kind: kind,
+      content: content,
+      visibleTitle: visibleTitle,
+      images: images,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<UserDrawerNoteDetail?> updateMyDrawerNote(
+    String id, {
+    String? title,
+    String? content,
+    String? kind,
+    bool? visibleTitle,
+    List<String>? images,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.updateMyDrawerNote(
+      profile,
+      id,
+      title: title,
+      content: content,
+      kind: kind,
+      visibleTitle: visibleTitle,
+      images: images,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<void> deleteMyDrawerNote(String id) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteMyDrawerNote(profile, id);
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+  }
+
+  Future<DeskNoteDetail?> moveMyDrawerNoteToDesk(String id) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.moveMyDrawerNoteToDesk(profile, id);
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<void> shareMyDrawerNoteOnce(String id, {String? message}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.shareMyDrawerNoteOnce(profile, id, message: message);
+  }
+
+  Future<List<UserCollectionItem>> listMyCollections({
+    String? kind,
+    String? query,
+    int limit = 50,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <UserCollectionItem>[];
+    return _api.listMyCollections(profile, kind: kind, query: query, limit: limit);
+  }
+
+  Future<UserCollectionItem?> createMyCollection({
+    required String kind,
+    String? title,
+    String excerpt = '',
+    String note = '',
+    String? mediaHash,
+    String? sourceEventId,
+    String? sourceSessionId,
+    String? sourceHubItemId,
+    String? sourceAuthor,
+    int? sourceCreatedAt,
+    List<String> tags = const <String>[],
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.createMyCollection(
+      profile,
+      kind: kind,
+      title: title,
+      excerpt: excerpt,
+      note: note,
+      mediaHash: mediaHash,
+      sourceEventId: sourceEventId,
+      sourceSessionId: sourceSessionId,
+      sourceHubItemId: sourceHubItemId,
+      sourceAuthor: sourceAuthor,
+      sourceCreatedAt: sourceCreatedAt,
+      tags: tags,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<UserCollectionItem?> updateMyCollection(
+    String id, {
+    String? title,
+    String? note,
+    List<String>? tags,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.updateMyCollection(
+      profile,
+      id,
+      title: title,
+      note: note,
+      tags: tags,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<void> deleteMyCollection(String id) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.deleteMyCollection(profile, id);
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+  }
+
+  Future<List<ResidentDrawerEntrySummary>> listResidentDrawer() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <ResidentDrawerEntrySummary>[];
+    return _api.listResidentDrawer(profile);
+  }
+
+  Future<DrawerRequestsBundle> listDrawerRequests() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const DrawerRequestsBundle();
+    final bundle = await _api.listDrawerRequests(profile);
+    pendingIncomingDrawerRequestCountNotifier.value = bundle.pendingIncomingCount;
+    return bundle;
+  }
+
+  Future<void> refreshDrawerRequestCount() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    try {
+      final bundle = await _api.listDrawerRequests(profile);
+      if (!_disposed) {
+        pendingIncomingDrawerRequestCountNotifier.value =
+            bundle.pendingIncomingCount;
+      }
+    } catch (_) {
+      // 忽略静默探测异常
+    }
+  }
+
+  Future<DrawerAccessRequestItem?> requestResidentDrawerEntry({
+    required String targetPath,
+    String reason = '',
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final req = await _api.requestResidentDrawerEntry(
+      profile,
+      targetPath: targetPath,
+      reason: reason,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return req;
+  }
+
+  Future<DrawerAccessRequestItem?> decideIncomingDrawerRequest(
+    String requestId, {
+    required String decision,
+    String replyNote = '',
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final req = await _api.decideIncomingDrawerRequest(
+      profile,
+      requestId,
+      decision: decision,
+      replyNote: replyNote,
+    );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    if (decision == 'move_to_desk') {
+      deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    }
+    unawaited(refreshDrawerRequestCount());
+    return req;
+  }
+
+  Future<DrawerAccessRequestItem?> cancelOutgoingDrawerRequest(
+    String requestId,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final req = await _api.cancelOutgoingDrawerRequest(profile, requestId);
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return req;
   }
 
   Future<UsageStatsSnapshot?> loadUsageStats({int? days}) async {
@@ -2340,6 +2648,17 @@ class AppController {
       case 'hub.updated':
         hubRevisionNotifier.value = hubRevisionNotifier.value + 1;
         return;
+      case 'desk.updated':
+      case 'turn.desk_card':
+        deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+        return;
+      case 'drawer.updated':
+        drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+        return;
+      case 'drawer.request.updated':
+        drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+        unawaited(refreshDrawerRequestCount());
+        return;
       case 'sync.reset':
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
@@ -2576,6 +2895,9 @@ class AppController {
     cinemaCharactersNotifier.dispose();
     cinemaProposalsNotifier.dispose();
     hubRevisionNotifier.dispose();
+    deskRevisionNotifier.dispose();
+    drawerRevisionNotifier.dispose();
+    pendingIncomingDrawerRequestCountNotifier.dispose();
     recallEvalModeNotifier.dispose();
     themeModeNotifier.dispose();
     lightPaletteNotifier.dispose();

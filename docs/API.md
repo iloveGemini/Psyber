@@ -1,6 +1,6 @@
 # Psyber 前后端 API 契约（API）
 
-> **版本**：v0.9（2026-11-30，补齐已落地的附件重算摘要 `/digest`、门缝纸条拆封 `/door-notes/:id/open`、测试通知 `/notifications/test`、MCP 预设与重连、模型目录同步 `/llm/catalog/sync`、全部 SSE 实时事件，以及两步式 `memory_replay` 参数范围与 `cowatch` 控量说明）
+> **版本**：v1.0（2026-12-09，同步 Spec 09 共享书桌与双向对称抽屉契约：新增 `/api/v1/desk/*`、`/api/v1/drawer/mine/*`、`/api/v1/drawer/resident` 与 `/api/v1/drawer/requests/*` 端点及 `turn.desk_card` / `desk.updated` / `drawer.updated` / `drawer.request.updated` SSE，标明旧强拆接口 `/api/v1/drawer/:id/open` 随 Spec 09 退役）
 > **原则**：极简、版本化、面向 Flutter 多端（支持本机/局域网/公网选路、断线重连与离线安全降级），严禁泄露底层内部字段。
 
 ---
@@ -66,7 +66,7 @@
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId }`）、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度）、`turn.desk_card`（Psyber 写入/搬上书桌直出可点开书桌卡，Spec 09）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`desk.updated` / `drawer.updated` / `drawer.request.updated`（共享书桌与双向抽屉实时同步，Spec 09）、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId }`）、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 
@@ -76,12 +76,15 @@
 | `POST /api/v1/recall/feedback` | **Ring 1** | 提交单条标注：`{ turnId, cardPath?, verdict: "useful" \| "noisy" \| "missed", note? }` |
 | `GET /api/v1/recall/stats` | Ring 1.5 | 获取累计标注统计与各轨道命中率摘要 |
 
-### 2.5 上锁抽屉（私密空间 · 拆封必留痕 · Ring 1.5）
+### 2.5 共享书桌与双向对称抽屉（Spec 09 规划 · 详契见 [Spec 09 §5](spec/09-desk-and-drawer.md)）
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/drawer` | Ring 1.5 | 列举抽屉里的封蜡条目清单（不返回正文） |
-| `POST /api/v1/drawer/:id/open` | Ring 1.5 | 显式拆封阅读某篇私密内容并强制写入 `privacy.peeked` 事件告知 AI |
+| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/move-to-drawer` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件、读写勾选、从书桌收回到我的抽屉 |
+| `GET/POST /api/v1/drawer/mine/notes` / `GET/PATCH/DELETE .../notes/:id` / `.../move-to-desk` / `.../share-once` | Ring 2 (Spec 09) | 用户私密抽屉（`<dataDir>/user_drawer/`，Psyber 绝不可直读）：随手记/日记/私人清单、切换「藏深处/露标题」、搬上书桌永久共享、或发一次性会话分享卡 |
+| `GET/POST /api/v1/drawer/mine/collections` / `PATCH/DELETE .../collections/:id` | Ring 2 (Spec 09) | 用户私藏匣（原话、分享卡、图片、架子批注，预留语音条/作品）增删改查，带原消息跳转锚点 |
+| `GET /api/v1/drawer/resident`（兼容旧 `GET /api/v1/drawer`） | Ring 1.5 → Spec 09 | 列举 Psyber 抽屉非隐藏条目的标题清单（**绝不返回正文**）；旧单向强拆端点 `POST /api/v1/drawer/:id/open` 随 Spec 09 Phase 2 退役返回 `410 GONE` |
+| `GET/POST /api/v1/drawer/requests` / `POST .../requests/:id/decide` / `POST .../requests/:id/cancel` | Ring 2 (Spec 09) | 双向对称查阅请求：用户/Psyber 申请查看对方露标题条目，主人决定 `approve_once`（一次性分享卡）/ `move_to_desk`（搬上书桌）/ `decline`（婉拒）或撤回 |
 
 ### 2.6 活动扩展、媒体、贴纸、模型与用量、用户状态、感知账本与设置
 

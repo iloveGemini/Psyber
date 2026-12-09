@@ -269,7 +269,7 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
     }
   });
 
-  test("上锁抽屉 .sealed 磁盘零明文 + 三道零入库隔离 + 写先于读 privacy.peeked 与 events_notice 游标", async () => {
+  test("Spec 09 双向对称抽屉：fs_write(space=private) 隔离与脱敏 + 强拆退役 410 + 查阅请求经 events_notice 交由 Psyber 自主回应", async () => {
     const dataDir = await createTempDir("psyber-drawer-");
     const clock = new VirtualClock(Date.UTC(2026, 10, 21, 13, 0, 0), "Asia/Shanghai");
     const seenUserBlocks: string[] = [];
@@ -284,17 +284,16 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
         const text = typeof last?.content === "string" ? last.content : "";
         seenUserBlocks.push(text);
         if (turnNo === 1) {
-          // Psyber通过 Tier 1 call_tool 调用 Tier 3 drawer_write
           yield {
             type: "tool_call",
             id: "tc-dw-1",
-            name: "call_tool",
+            name: "tool_call",
             args: {
-              name: "drawer_write",
+              name: "fs_write",
               arguments: {
-                id: "2026-11-21-late-night",
-                title: "深夜随笔",
-                content: "今天心里有点乱，想把这份脆弱先锁进抽屉里。",
+                space: "private",
+                path: "2026-11-21-late-night.md",
+                content: "---\ntitle: 深夜随笔\n---\n今天心里有点乱，想把这份脆弱先收进抽屉里。",
               },
             },
           };
@@ -302,6 +301,28 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
         }
         if (turnNo === 2) {
           yield { type: "text_delta", delta: "写好收起来了。" };
+          return;
+        }
+        if (turnNo === 3) {
+          const reqIdMatch = /request_id=([A-Za-z0-9_-]+)/.exec(text);
+          const requestId = reqIdMatch?.[1] ?? "";
+          yield {
+            type: "tool_call",
+            id: "tc-resp-1",
+            name: "tool_call",
+            args: {
+              name: "drawer_respond_request",
+              arguments: {
+                request_id: requestId,
+                decision: "approve_once",
+                reply_note: "给你看这一次哦",
+              },
+            },
+          };
+          return;
+        }
+        if (turnNo === 4) {
+          yield { type: "text_delta", delta: "好呀，折成一张分享卡递给你了。" };
           return;
         }
         yield { type: "text_delta", delta: `收到第${turnNo}轮` };
@@ -320,7 +341,6 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
       const token = await pairClient(rt);
       const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
-      // 1. 触发Psyber调用 drawer_write
       await rt.app.request("/api/v1/chat/messages", {
         method: "POST",
         headers: auth,
@@ -328,32 +348,27 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
       });
       await waitUntil(() => turnNo === 2);
 
-      // 2. 验证磁盘 .sealed 格式且绝不含明文中文正文
-      const sealedPath = path.join(dataDir, "private", "2026-11-21-late-night.sealed");
-      const rawDisk = await fs.readFile(sealedPath, "utf8");
-      expect(rawDisk.startsWith("PSYBER-SEALED-V1\n")).toBe(true);
-      expect(rawDisk).not.toContain("脆弱");
-      expect(rawDisk).not.toContain("今天心里有点乱");
+      const privateMdPath = path.join(dataDir, "private", "2026-11-21-late-night.md");
+      const rawDisk = await fs.readFile(privateMdPath, "utf8");
+      expect(rawDisk).toContain("今天心里有点乱");
 
-      // 3. 验证三道零入库隔离：SQLite card_index / card_fts 零 private 记录，且无 privacy.peeked
       const indexCount = rt.db
         .query("SELECT COUNT(*) AS cnt FROM card_index WHERE path LIKE '%private%' OR path LIKE '%late-night%'")
         .get() as { cnt: number };
       expect(indexCount.cnt).toBe(0);
-      const peekCountBefore = rt.db
-        .query("SELECT COUNT(*) AS cnt FROM events WHERE kind = 'privacy.peeked'")
-        .get() as { cnt: number };
-      expect(peekCountBefore.cnt).toBe(0);
 
-      // 4. Psyber自己读取不产生 privacy.peeked
-      const selfRead = await rt.drawer.readEntryForResident("2026-11-21-late-night");
-      expect(selfRead?.content).toBe("今天心里有点乱，想把这份脆弱先锁进抽屉里。");
-      const peekAfterSelfRead = rt.db
-        .query("SELECT COUNT(*) AS cnt FROM events WHERE kind = 'privacy.peeked'")
-        .get() as { cnt: number };
-      expect(peekAfterSelfRead.cnt).toBe(0);
+      const histRes = await rt.app.request("/api/v1/chat/history?limit=20", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const histJson = (await histRes.json()) as {
+        items: Array<{ role: string; journalSteps?: Array<{ tools: Array<{ name: string; label: string }> }> }>;
+      };
+      const assistantMsg = histJson.items.find((i) => i.role === "assistant");
+      const toolEntries = assistantMsg?.journalSteps?.flatMap((s) => s.tools) ?? [];
+      expect(toolEntries.some((t) => t.name === "drawer_private")).toBe(true);
+      expect(JSON.stringify(toolEntries)).not.toContain("late-night");
+      expect(JSON.stringify(toolEntries)).not.toContain("脆弱");
 
-      // 5. GET /api/v1/drawer 仅返回清单，绝不返回正文
       const listRes = await rt.app.request("/api/v1/drawer", {
         headers: { authorization: `Bearer ${token}` },
       });
@@ -362,60 +377,36 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
         items: Array<Record<string, unknown>>;
       };
       expect(listBody.items).toHaveLength(1);
-      expect(listBody.items[0]!.id).toBe("2026-11-21-late-night");
+      expect(listBody.items[0]!.path).toBe("2026-11-21-late-night.md");
       expect(listBody.items[0]!.title).toBe("深夜随笔");
-      expect(listBody.items[0]!.peeked).toBe(false);
       expect(listBody.items[0]!.content).toBeUndefined();
 
-      // 6. POST /drawer/:id/open 缺少 confirmed: true -> 400
-      const unconfirmedRes = await rt.app.request("/api/v1/drawer/2026-11-21-late-night/open", {
-        method: "POST",
-        headers: auth,
-        body: JSON.stringify({}),
-      });
-      expect(unconfirmedRes.status).toBe(400);
-
-      // 7. 显式确认拆封 -> 写入 privacy.peeked 并返回明文
-      clock.advance(5000);
       const openRes = await rt.app.request("/api/v1/drawer/2026-11-21-late-night/open", {
         method: "POST",
         headers: auth,
         body: JSON.stringify({ confirmed: true }),
       });
-      expect(openRes.status).toBe(200);
-      const opened = (await openRes.json()) as {
-        id: string;
-        title: string;
-        content: string;
-        peekedEventId: string;
-      };
-      expect(opened.content).toBe("今天心里有点乱，想把这份脆弱先锁进抽屉里。");
-      expect(opened.peekedEventId).toBeTruthy();
+      expect(openRes.status).toBe(410);
 
-      const peekRow = rt.events.getById(opened.peekedEventId);
-      expect(peekRow?.kind).toBe("privacy.peeked");
-      expect(peekRow?.content).toBe("拆封了上锁抽屉「深夜随笔」");
-      expect(peekRow?.content).not.toContain("用户在 app");
+      clock.advance(5000);
+      const reqRes = await rt.app.request("/api/v1/drawer/requests", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ targetPath: "2026-11-21-late-night.md", reason: "有点好奇" }),
+      });
+      expect(reqRes.status).toBe(201);
 
-      // GET /drawer 现在显示 peeked: true
-      const listAfter = (await (
-        await rt.app.request("/api/v1/drawer", {
-          headers: { authorization: `Bearer ${token}` },
-        })
-      ).json()) as { items: Array<{ peeked: boolean; lastPeekedAt?: number }> };
-      expect(listAfter.items[0]!.peeked).toBe(true);
-      expect(listAfter.items[0]!.lastPeekedAt).toBeGreaterThan(0);
-
-      // 8. 下一轮对话注入 <events_notice> 客观事实，且完成后推进游标、再下一轮不重复注入
       clock.advance(60_000);
       await rt.app.request("/api/v1/chat/messages", {
         method: "POST",
         headers: auth,
         body: JSON.stringify({ clientMessageId: "cm-d2", content: "早安" }),
       });
-      await waitUntil(() => turnNo === 3);
+      await waitUntil(() => turnNo === 4);
       expect(seenUserBlocks[2]).toContain("<events_notice>");
-      expect(seenUserBlocks[2]).toContain("拆封查看了上锁抽屉中的「深夜随笔」");
+      expect(seenUserBlocks[2]).toContain("请求查看你抽屉里的「深夜随笔」");
+
+      expect(await fs.readFile(privateMdPath, "utf8")).toContain("今天心里有点乱");
 
       clock.advance(60_000);
       await rt.app.request("/api/v1/chat/messages", {
@@ -423,8 +414,8 @@ describe("Ring 1.5 Edit / Reroll / Version 多版本状态机与上锁抽屉闭�
         headers: auth,
         body: JSON.stringify({ clientMessageId: "cm-d3", content: "今天吃什么" }),
       });
-      await waitUntil(() => turnNo === 4);
-      expect(seenUserBlocks[3]).not.toContain("<events_notice>");
+      await waitUntil(() => turnNo === 5);
+      expect(seenUserBlocks[4]).not.toContain("请求查看你抽屉里的「深夜随笔」");
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

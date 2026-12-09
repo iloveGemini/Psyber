@@ -1,0 +1,1696 @@
+import type { Database } from "bun:sqlite";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { Clock } from "../../core/clock.ts";
+import { ulid } from "../../core/ulid.ts";
+import { DrawerStore } from "../../memory/drawer.ts";
+import type { EventStore } from "../../store/events.ts";
+import { resolveRealPathSafe } from "../bash.ts";
+import {
+  buildExcerpt,
+  canActorMoveToDrawer,
+  deriveMarkdownTitle,
+  inferAuthor,
+  inferContributors,
+  inferNoteKind,
+  mergeContributor,
+  parseChecklistSummary,
+  parseSpaceMarkdown,
+  parseTimestampMs,
+  serializeSpaceMarkdown,
+} from "./frontmatter.ts";
+import {
+  VALID_COLLECTION_KINDS,
+  type CollectionKind,
+  type DeskCardRecord,
+  type DeskDoorNoteItem,
+  type DeskFileSummary,
+  type DeskNoteDetail,
+  type DeskNoteSummary,
+  type DeskOverview,
+  type DeskRuntimeSnippet,
+  type DrawerAccessDecision,
+  type DrawerAccessRequestRecord,
+  type DrawerAccessRequestStatus,
+  type ResidentDrawerEntrySummary,
+  type SpaceActor,
+  type SpaceFrontmatter,
+  type SpaceNoteKind,
+  type UserCollectionItem,
+  type UserDrawerNoteDetail,
+  type UserDrawerNoteSummary,
+  type UserSharePayload,
+  type VisibleUserNoteForResident,
+} from "./types.ts";
+
+const MAX_SCAN_DEPTH = 4;
+const MAX_SCAN_ENTRIES = 300;
+const MAX_NOTE_CONTENT_CHARS = 256_000;
+const NOTE_ID_RE = /^[\p{Script=Han}a-zA-Z0-9_-]{1,80}$/u;
+const HIDDEN_PRIVATE_PREFIX = "_hidden";
+
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+};
+
+const TEXT_EXT_TO_MIME: Record<string, string> = {
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".json": "application/json",
+  ".yaml": "text/yaml",
+  ".yml": "text/yaml",
+  ".csv": "text/csv",
+  ".ts": "text/typescript",
+  ".js": "text/javascript",
+  ".py": "text/x-python",
+  ".html": "text/html",
+  ".css": "text/css",
+};
+
+function guessMimeType(filePath: string): { mimeType: string; isImage: boolean } {
+  const ext = path.extname(filePath).toLowerCase();
+  const img = IMAGE_EXT_TO_MIME[ext];
+  if (img) return { mimeType: img, isImage: true };
+  const txt = TEXT_EXT_TO_MIME[ext];
+  if (txt) return { mimeType: txt, isImage: false };
+  return { mimeType: "application/octet-stream", isImage: false };
+}
+
+function normalizeRelPosix(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+/, "")
+    .replace(/\/+/g, "/")
+    .replace(/\/+$/, "");
+}
+
+function sanitizeSlug(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[\\/:*?"<>|\s]+/g, "-")
+    .replace(/[^\p{Script=Han}a-zA-Z0-9_-]/gu, "")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48);
+  return cleaned || "note";
+}
+
+function formatDatePrefix(ms: number): string {
+  const d = new Date(ms);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function isHiddenSegment(seg: string): boolean {
+  return seg.startsWith(".") || seg === ".psyber-tmp";
+}
+
+function isHiddenPrivatePath(relPath: string): boolean {
+  const norm = normalizeRelPosix(relPath);
+  const segs = norm.split("/");
+  return segs.some(
+    (s) => isHiddenSegment(s) || s.toLowerCase() === HIDDEN_PRIVATE_PREFIX,
+  );
+}
+
+interface CollectionRow {
+  id: string;
+  kind: string;
+  title: string | null;
+  excerpt: string;
+  note: string;
+  media_hash: string | null;
+  source_event_id: string | null;
+  source_session_id: string | null;
+  source_hub_item_id: string | null;
+  source_author: string | null;
+  source_created_at: number | null;
+  tags: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RequestRow {
+  id: string;
+  requester: string;
+  target_owner: string;
+  target_id: string;
+  target_title: string;
+  reason: string;
+  status: string;
+  share_event_id: string | null;
+  desk_path: string | null;
+  reply_note: string;
+  created_at: number;
+  decided_at: number | null;
+}
+
+function mapCollectionRow(row: CollectionRow): UserCollectionItem {
+  let tags: string[] = [];
+  try {
+    const parsed = JSON.parse(row.tags);
+    if (Array.isArray(parsed)) {
+      tags = parsed.filter((t): t is string => typeof t === "string");
+    }
+  } catch {
+    tags = [];
+  }
+  return {
+    id: row.id,
+    kind: (VALID_COLLECTION_KINDS.has(row.kind as CollectionKind)
+      ? row.kind
+      : "quote") as CollectionKind,
+    title: row.title,
+    excerpt: row.excerpt,
+    note: row.note,
+    mediaHash: row.media_hash,
+    mediaUrl: row.media_hash ? `/api/v1/media/${row.media_hash}` : null,
+    sourceEventId: row.source_event_id,
+    sourceSessionId: row.source_session_id,
+    sourceHubItemId: row.source_hub_item_id,
+    sourceAuthor:
+      row.source_author === "user" || row.source_author === "resident"
+        ? row.source_author
+        : null,
+    sourceCreatedAt: row.source_created_at,
+    tags,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRequestRow(row: RequestRow): DrawerAccessRequestRecord {
+  return {
+    id: row.id,
+    requester: row.requester === "resident" ? "resident" : "user",
+    targetOwner: row.target_owner === "user" ? "user" : "resident",
+    targetId: row.target_id,
+    targetTitle: row.target_title,
+    reason: row.reason,
+    status: row.status as DrawerAccessRequestStatus,
+    shareEventId: row.share_event_id,
+    deskPath: row.desk_path,
+    replyNote: row.reply_note,
+    createdAt: row.created_at,
+    decidedAt: row.decided_at,
+  };
+}
+
+export class DeskOwnershipError extends Error {
+  readonly code = "DESK_OWNERSHIP_FORBIDDEN";
+  constructor(message: string) {
+    super(message);
+    this.name = "DeskOwnershipError";
+  }
+}
+
+export interface SpaceServiceDeps {
+  dataDir: string;
+  db: Database;
+  events: EventStore;
+  clock: Clock;
+  getInstanceId: () => string;
+}
+
+/**
+ * Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user_drawer/ + user_collections）核心服务。
+ * 严格单向依赖：仅依赖 core/ 与 store/，绝不侵入 memory/ 内圈。
+ */
+export class SpaceService {
+  readonly deskDir: string;
+  readonly privateDir: string;
+  readonly userDrawerDir: string;
+  readonly userNotesDir: string;
+  private readonly tmpDir: string;
+  private readonly trashDeskDir: string;
+  private readonly legacyBackupDir: string;
+
+  constructor(private readonly deps: SpaceServiceDeps) {
+    this.deskDir = path.join(deps.dataDir, "desk");
+    this.privateDir = path.join(deps.dataDir, "private");
+    this.userDrawerDir = path.join(deps.dataDir, "user_drawer");
+    this.userNotesDir = path.join(this.userDrawerDir, "notes");
+    this.tmpDir = path.join(deps.dataDir, ".tmp");
+    this.trashDeskDir = path.join(deps.dataDir, ".trash", "desk");
+    this.legacyBackupDir = path.join(deps.dataDir, "backups", "legacy-sealed");
+  }
+
+  async ensureDirs(): Promise<void> {
+    await Promise.all([
+      fs.mkdir(this.deskDir, { recursive: true }),
+      fs.mkdir(this.privateDir, { recursive: true }),
+      fs.mkdir(this.userNotesDir, { recursive: true }),
+      fs.mkdir(this.tmpDir, { recursive: true }),
+    ]);
+  }
+
+  /**
+   * 一次性平滑迁移历史 private/*.sealed 为明文 Markdown，原文件移入 backups/legacy-sealed/ 留底。
+   */
+  async migrateLegacySealedDrawer(): Promise<{ migrated: number; skipped: number; failed: number }> {
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.privateDir);
+    } catch {
+      return { migrated: 0, skipped: 0, failed: 0 };
+    }
+    const sealedFiles = entries.filter((f) => f.endsWith(".sealed"));
+    if (sealedFiles.length === 0) {
+      return { migrated: 0, skipped: 0, failed: 0 };
+    }
+    const legacyStore = new DrawerStore(
+      this.deps.dataDir,
+      this.deps.getInstanceId,
+      this.deps.clock,
+    );
+    await fs.mkdir(this.legacyBackupDir, { recursive: true });
+    let migrated = 0;
+    let skipped = 0;
+    let failed = 0;
+    for (const file of sealedFiles) {
+      const id = file.slice(0, -".sealed".length);
+      const srcPath = path.join(this.privateDir, file);
+      const targetMd = path.join(this.privateDir, `${id}.md`);
+      try {
+        let alreadyExists = false;
+        try {
+          await fs.access(targetMd);
+          alreadyExists = true;
+        } catch {
+          alreadyExists = false;
+        }
+        if (alreadyExists) {
+          await fs.rename(srcPath, path.join(this.legacyBackupDir, file));
+          skipped += 1;
+          continue;
+        }
+        const entry = await legacyStore.readEntryForResident(id);
+        if (!entry) {
+          failed += 1;
+          continue;
+        }
+        const md = serializeSpaceMarkdown(
+          {
+            title: entry.title,
+            kind: "note",
+            author: "resident",
+            created: new Date(entry.createdAt).toISOString(),
+            updated: new Date(entry.updatedAt).toISOString(),
+          },
+          entry.content,
+        );
+        await this.atomicWriteFile(targetMd, md);
+        await fs.rename(srcPath, path.join(this.legacyBackupDir, file));
+        migrated += 1;
+      } catch (err) {
+        console.warn(`[space] 迁移历史封蜡文件失败 (${file}):`, err);
+        failed += 1;
+      }
+    }
+    return { migrated, skipped, failed };
+  }
+
+  private async atomicWriteFile(absTarget: string, content: string): Promise<void> {
+    await fs.mkdir(path.dirname(absTarget), { recursive: true });
+    await fs.mkdir(this.tmpDir, { recursive: true });
+    const tmpPath = path.join(this.tmpDir, `space-${crypto.randomUUID()}.tmp`);
+    try {
+      const fh = await fs.open(tmpPath, "w");
+      try {
+        await fh.writeFile(content, "utf8");
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await fs.rename(tmpPath, absTarget);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+
+  private async resolveSafePath(
+    rootDir: string,
+    rawRelPath: string,
+  ): Promise<{ relPath: string; absPath: string }> {
+    const norm = normalizeRelPosix(rawRelPath);
+    if (!norm) {
+      throw new Error("文件路径不能为空");
+    }
+    if (norm.includes("\0") || norm.startsWith("/") || norm.startsWith("~") || /^[a-zA-Z]:/.test(norm)) {
+      throw new Error("仅允许空间内相对路径");
+    }
+    const segs = norm.split("/");
+    for (const seg of segs) {
+      if (!seg || seg === "." || seg === ".." || isHiddenSegment(seg)) {
+        throw new Error(`非法路径段：${seg}`);
+      }
+    }
+    await fs.mkdir(rootDir, { recursive: true });
+    const realRoot = await resolveRealPathSafe(rootDir);
+    const absPath = path.resolve(realRoot, norm);
+    const realTarget = await resolveRealPathSafe(absPath);
+    const relFromRoot = path.relative(realRoot, realTarget);
+    if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
+      throw new Error("目标路径越出允许空间目录");
+    }
+    return { relPath: norm, absPath: realTarget };
+  }
+
+  private async scanDirRecursive(
+    rootDir: string,
+    opts: { skipPrivateHidden?: boolean } = {},
+  ): Promise<Array<{ relPath: string; absPath: string; size: number; mtimeMs: number; birthtimeMs: number }>> {
+    const out: Array<{ relPath: string; absPath: string; size: number; mtimeMs: number; birthtimeMs: number }> = [];
+    const walk = async (curAbs: string, curRel: string, depth: number): Promise<void> => {
+      if (depth > MAX_SCAN_DEPTH || out.length >= MAX_SCAN_ENTRIES) return;
+      let entries: Array<{ name: string; isDirectory: () => boolean; isFile: () => boolean; isSymbolicLink: () => boolean }>;
+      try {
+        entries = await fs.readdir(curAbs, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (out.length >= MAX_SCAN_ENTRIES) break;
+        if (isHiddenSegment(entry.name)) continue;
+        if (opts.skipPrivateHidden && entry.name.toLowerCase() === HIDDEN_PRIVATE_PREFIX) continue;
+        if (entry.isSymbolicLink()) continue;
+        const childRel = curRel ? `${curRel}/${entry.name}` : entry.name;
+        const childAbs = path.join(curAbs, entry.name);
+        if (entry.isDirectory()) {
+          await walk(childAbs, childRel, depth + 1);
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(childAbs);
+            out.push({
+              relPath: childRel,
+              absPath: childAbs,
+              size: st.size,
+              mtimeMs: Math.floor(st.mtimeMs),
+              birthtimeMs: Math.floor(st.birthtimeMs || st.mtimeMs),
+            });
+          } catch {
+            // 忽略并发移除文件
+          }
+        }
+      }
+    };
+    await walk(rootDir, "", 0);
+    return out;
+  }
+
+  private async pickUniqueFilename(dir: string, baseSlug: string, ext = ".md"): Promise<string> {
+    const clean = sanitizeSlug(baseSlug);
+    let candidate = `${clean}${ext}`;
+    for (let i = 2; i < 100; i += 1) {
+      try {
+        await fs.access(path.join(dir, candidate));
+        candidate = `${clean}-${i}${ext}`;
+      } catch {
+        return candidate;
+      }
+    }
+    return `${clean}-${ulid(this.deps.clock.now()).slice(-6).toLowerCase()}${ext}`;
+  }
+
+  // ==================== 1. 共享书桌（<dataDir>/desk/） ====================
+
+  async listDesk(opts: { doorLimit?: number } = {}): Promise<DeskOverview> {
+    await fs.mkdir(this.deskDir, { recursive: true });
+    const scanned = await this.scanDirRecursive(this.deskDir);
+    const items: DeskNoteSummary[] = [];
+    const files: DeskFileSummary[] = [];
+
+    for (const f of scanned) {
+      const ext = path.extname(f.relPath).toLowerCase();
+      if (ext === ".md") {
+        try {
+          const raw = await fs.readFile(f.absPath, "utf8");
+          items.push(this.buildDeskNoteSummary(f.relPath, raw, f.birthtimeMs, f.mtimeMs));
+        } catch {
+          // 跳过不可读文件
+        }
+      } else {
+        const { mimeType, isImage } = guessMimeType(f.relPath);
+        files.push({
+          path: f.relPath,
+          name: path.basename(f.relPath),
+          mimeType,
+          isImage,
+          size: f.size,
+          updatedAt: f.mtimeMs,
+        });
+      }
+    }
+
+    items.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+    files.sort((a, b) => b.updatedAt - a.updatedAt);
+
+    const doorLimit = Math.max(1, Math.min(100, opts.doorLimit ?? 30));
+    const doorNotes = this.listRecentDoorNotes(doorLimit);
+    return { items, files, doorNotes };
+  }
+
+  private buildDeskNoteSummary(
+    relPath: string,
+    raw: string,
+    birthtimeMs: number,
+    mtimeMs: number,
+  ): DeskNoteSummary {
+    const { frontmatter, body } = parseSpaceMarkdown(raw);
+    const title = deriveMarkdownTitle(frontmatter, body, relPath);
+    const checklistSummary = parseChecklistSummary(body);
+    const kind = inferNoteKind(frontmatter, checklistSummary);
+    const author = inferAuthor(frontmatter, "resident");
+    const contributors = inferContributors(frontmatter, author);
+    const coauthored = contributors.includes("user") && contributors.includes("resident");
+    const canUserMoveToDrawer = canActorMoveToDrawer(author, contributors, "user");
+    const createdAt = parseTimestampMs(frontmatter.created, birthtimeMs);
+    const updatedAt = Math.max(parseTimestampMs(frontmatter.updated, mtimeMs), mtimeMs);
+    return {
+      path: relPath,
+      title,
+      kind,
+      author,
+      contributors,
+      coauthored,
+      canUserMoveToDrawer,
+      pinned: frontmatter.pinned === true,
+      excerpt: buildExcerpt(body),
+      ...(checklistSummary ? { checklistSummary } : {}),
+      images: frontmatter.images ?? [],
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  private listRecentDoorNotes(limit: number): DeskDoorNoteItem[] {
+    const readCursor = this.deps.events.getCursor("door_notes_read") ?? "";
+    const rows = this.deps.db
+      .query(
+        `SELECT id, role, content, metadata, created_at
+         FROM events
+         WHERE kind = 'door_note' AND status = 'active'
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<{
+        id: string;
+        role: string;
+        content: string;
+        metadata: string | null;
+        created_at: number;
+      }>;
+    return rows.map((r) => {
+      let openedAt: number | undefined;
+      if (r.metadata) {
+        try {
+          const parsed = JSON.parse(r.metadata) as { openedAt?: unknown };
+          if (typeof parsed.openedAt === "number") openedAt = parsed.openedAt;
+        } catch {
+          // ignore
+        }
+      }
+      const role = r.role === "assistant" ? "assistant" : "user";
+      return {
+        id: r.id,
+        role,
+        content: r.content,
+        createdAt: r.created_at,
+        ...(openedAt ? { openedAt } : {}),
+        ...(role === "user" ? { readByResident: Boolean(readCursor && r.id <= readCursor) } : {}),
+      };
+    });
+  }
+
+  async readDeskFile(rawRelPath: string): Promise<DeskNoteDetail | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    let st: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      st = await fs.stat(absPath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) return null;
+    const raw = await fs.readFile(absPath, "utf8");
+    const { body } = parseSpaceMarkdown(raw);
+    const summary = this.buildDeskNoteSummary(
+      relPath,
+      raw,
+      Math.floor(st.birthtimeMs || st.mtimeMs),
+      Math.floor(st.mtimeMs),
+    );
+    return { ...summary, content: body, raw };
+  }
+
+  async readDeskRawFile(
+    rawRelPath: string,
+  ): Promise<{ bytes: Uint8Array; mimeType: string; name: string } | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    let st: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      st = await fs.stat(absPath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) return null;
+    if (st.size > 20 * 1024 * 1024) {
+      throw new Error("文件过大（超过 20 MB 限制）");
+    }
+    const buf = await fs.readFile(absPath);
+    const { mimeType } = guessMimeType(relPath);
+    return {
+      bytes: new Uint8Array(buf),
+      mimeType,
+      name: path.basename(relPath),
+    };
+  }
+
+  async createDeskNote(input: {
+    title?: string;
+    kind?: SpaceNoteKind;
+    content: string;
+    pinned?: boolean;
+    images?: string[];
+    author?: SpaceActor;
+  }): Promise<DeskNoteDetail> {
+    const content = input.content ?? "";
+    if (content.length > MAX_NOTE_CONTENT_CHARS) {
+      throw new Error("正文过长");
+    }
+    await fs.mkdir(this.deskDir, { recursive: true });
+    const nowMs = this.deps.clock.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const title = (input.title?.trim() || deriveMarkdownTitle({}, content, "")).slice(0, 100);
+    const slug = `${formatDatePrefix(nowMs)}-${sanitizeSlug(title)}`;
+    const filename = await this.pickUniqueFilename(this.deskDir, slug, ".md");
+    const kind: SpaceNoteKind =
+      input.kind === "checklist" || input.kind === "note"
+        ? input.kind
+        : parseChecklistSummary(content)
+          ? "checklist"
+          : "note";
+    const creator: SpaceActor = input.author ?? "user";
+    const fm: SpaceFrontmatter = {
+      title,
+      kind,
+      author: creator,
+      contributors: [creator],
+      pinned: input.pinned === true,
+      ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+      created: nowIso,
+      updated: nowIso,
+    };
+    const raw = serializeSpaceMarkdown(fm, content);
+    const absTarget = path.join(this.deskDir, filename);
+    await this.atomicWriteFile(absTarget, raw);
+    const detail = await this.readDeskFile(filename);
+    if (!detail) throw new Error("创建书桌笔记后回读失败");
+    return detail;
+  }
+
+  async updateDeskFile(input: {
+    path: string;
+    title?: string;
+    content?: string;
+    kind?: SpaceNoteKind;
+    pinned?: boolean;
+    images?: string[];
+  }): Promise<DeskNoteDetail | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, input.path);
+    let existingRaw: string;
+    let st: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      existingRaw = await fs.readFile(absPath, "utf8");
+    } catch {
+      return null;
+    }
+    const { frontmatter: oldFm, body: oldBody } = parseSpaceMarkdown(existingRaw);
+    const nextContent = input.content !== undefined ? input.content : oldBody;
+    if (nextContent.length > MAX_NOTE_CONTENT_CHARS) {
+      throw new Error("正文过长");
+    }
+    const nowMs = this.deps.clock.now();
+    const oldAuthor = inferAuthor(oldFm, "resident");
+    const oldContributors = inferContributors(oldFm, oldAuthor);
+    const editedContent =
+      input.title !== undefined ||
+      input.content !== undefined ||
+      input.kind !== undefined ||
+      input.images !== undefined;
+    const nextContributors = editedContent
+      ? mergeContributor(oldContributors, "user")
+      : oldContributors;
+    const nextFm: SpaceFrontmatter = {
+      ...oldFm,
+      title:
+        input.title !== undefined
+          ? input.title.trim().slice(0, 100) || deriveMarkdownTitle({}, nextContent, relPath)
+          : oldFm.title ?? deriveMarkdownTitle(oldFm, nextContent, relPath),
+      kind:
+        input.kind === "checklist" || input.kind === "note"
+          ? input.kind
+          : oldFm.kind ?? (parseChecklistSummary(nextContent) ? "checklist" : "note"),
+      author: oldAuthor,
+      contributors: nextContributors,
+      pinned: input.pinned !== undefined ? input.pinned : oldFm.pinned === true,
+      images: input.images !== undefined ? input.images : oldFm.images,
+      created: oldFm.created ?? new Date(Math.floor(st.birthtimeMs || st.mtimeMs)).toISOString(),
+      updated: new Date(nowMs).toISOString(),
+    };
+    const raw = serializeSpaceMarkdown(nextFm, nextContent);
+    await this.atomicWriteFile(absPath, raw);
+    return this.readDeskFile(relPath);
+  }
+
+  async deleteDeskFile(rawRelPath: string): Promise<boolean> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    try {
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return false;
+    } catch {
+      return false;
+    }
+    await fs.mkdir(this.trashDeskDir, { recursive: true });
+    const trashName = `${this.deps.clock.now()}-${path.basename(relPath)}`;
+    await fs.rename(absPath, path.join(this.trashDeskDir, trashName));
+    return true;
+  }
+
+  async moveDeskToUserDrawer(rawRelPath: string): Promise<UserDrawerNoteDetail | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    if (path.extname(relPath).toLowerCase() !== ".md") {
+      throw new DeskOwnershipError("目前仅支持将自己放上书桌的 Markdown 笔记收回抽屉");
+    }
+    const existing = await this.readDeskFile(relPath);
+    if (!existing) return null;
+    if (existing.coauthored) {
+      throw new DeskOwnershipError("这是你们共同编辑过的共创笔记，不能单方面收回私密抽屉（可复制到私藏匣留底）");
+    }
+    if (!existing.canUserMoveToDrawer) {
+      throw new DeskOwnershipError("这是对方放上书桌的笔记，不能收进你的私密抽屉（可复制到私藏匣留底）");
+    }
+    const { frontmatter: oldFm, body } = parseSpaceMarkdown(existing.raw);
+    const nowMs = this.deps.clock.now();
+    const noteId = ulid(nowMs);
+    const nextFm: SpaceFrontmatter = {
+      title: existing.title,
+      kind: existing.kind,
+      author: "user",
+      visible_title: false,
+      ...(oldFm.images && oldFm.images.length > 0 ? { images: oldFm.images } : {}),
+      created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
+      updated: new Date(nowMs).toISOString(),
+    };
+    const destAbs = path.join(this.userNotesDir, `${noteId}.md`);
+    await this.atomicWriteFile(destAbs, serializeSpaceMarkdown(nextFm, body));
+    await fs.unlink(absPath);
+    return this.readUserNote(noteId);
+  }
+
+  /**
+   * 为 DirectEngine 构建书桌卡元数据（供 Psyber 写/改/搬上书桌后直出 DeskCard）。
+   */
+  async buildDeskCardFromPath(
+    rawRelPath: string,
+    action: "created" | "updated" | "moved",
+  ): Promise<DeskCardRecord | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    try {
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      const isMarkdown = path.extname(relPath).toLowerCase() === ".md";
+      if (!isMarkdown) {
+        return {
+          path: relPath,
+          title: path.basename(relPath),
+          action,
+          isMarkdown: false,
+        };
+      }
+      const raw = await fs.readFile(absPath, "utf8");
+      const { frontmatter, body } = parseSpaceMarkdown(raw);
+      const title = deriveMarkdownTitle(frontmatter, body, relPath);
+      const checklistSummary = parseChecklistSummary(body);
+      const kind = inferNoteKind(frontmatter, checklistSummary);
+      return {
+        path: relPath,
+        title,
+        action,
+        excerpt: buildExcerpt(body, 120),
+        kind,
+        isMarkdown: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 构建注入 Dynamic Tail `<desk>` 的极简客观书桌线索：
+   * - 置顶便利贴/清单（最多 3 张，总预算 ≤ 600 字）
+   * - 用户近期新放上/修改的书桌条目（updatedAt > seenAtMs，最多 5 条）
+   */
+  async buildDeskRuntimeContext(seenAtMs: number): Promise<DeskRuntimeSnippet> {
+    const overview = await this.listDesk({ doorLimit: 1 });
+    const pinnedItems = overview.items.filter((i) => i.pinned).slice(0, 3);
+    const freshUserItems = overview.items
+      .filter((i) => i.author === "user" && i.updatedAt > seenAtMs)
+      .slice(0, 5);
+
+    if (pinnedItems.length === 0 && freshUserItems.length === 0) {
+      return { block: "", maxUserUpdatedAt: null };
+    }
+
+    const lines: string[] = [];
+    let maxUserUpdatedAt: number | null = null;
+    for (const item of freshUserItems) {
+      if (maxUserUpdatedAt === null || item.updatedAt > maxUserUpdatedAt) {
+        maxUserUpdatedAt = item.updatedAt;
+      }
+    }
+
+    if (pinnedItems.length > 0) {
+      lines.push("桌边置顶便利贴：");
+      let pinnedChars = 0;
+      for (const item of pinnedItems) {
+        const detail = await this.readDeskFile(item.path);
+        const unchecked: string[] = [];
+        if (detail && item.kind === "checklist") {
+          for (const ln of detail.content.split(/\r?\n/)) {
+            const m = /^\s*[-*]\s+\[\s\]\s+(.+)$/.exec(ln);
+            if (m && m[1]?.trim()) unchecked.push(m[1].trim());
+          }
+        }
+        const snippet =
+          item.kind === "checklist"
+            ? unchecked.length > 0
+              ? `未勾 ${unchecked.length} 项：${unchecked.slice(0, 4).join(" / ")}`
+              : "已全部勾选"
+            : item.excerpt;
+        const row = `- [${item.path}] 《${item.title}》：${snippet.slice(0, 160)}`;
+        if (pinnedChars + row.length > 600 && pinnedChars > 0) break;
+        lines.push(row);
+        pinnedChars += row.length;
+      }
+    }
+
+    if (freshUserItems.length > 0) {
+      lines.push("对方最近在书桌上放了或改动了以下内容：");
+      for (const item of freshUserItems) {
+        const preview = item.excerpt ? `—— ${item.excerpt.slice(0, 120)}` : "";
+        lines.push(`- [${item.path}] 《${item.title}》${preview}`);
+      }
+    }
+
+    lines.push('书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或便利贴用 fs_write/fs_edit(space="desk", ...)。');
+    return {
+      block: lines.join("\n"),
+      maxUserUpdatedAt,
+    };
+  }
+
+  // ==================== 2. 我的抽屉 · 随手记/日记/私人清单 ====================
+
+  private noteAbsPath(id: string): string {
+    if (!NOTE_ID_RE.test(id)) {
+      throw new Error("非法笔记 ID");
+    }
+    return path.join(this.userNotesDir, `${id}.md`);
+  }
+
+  private buildUserNoteSummary(
+    id: string,
+    raw: string,
+    birthtimeMs: number,
+    mtimeMs: number,
+  ): UserDrawerNoteSummary {
+    const { frontmatter, body } = parseSpaceMarkdown(raw);
+    const title = deriveMarkdownTitle(frontmatter, body, `${id}.md`);
+    const checklistSummary = parseChecklistSummary(body);
+    const kind = inferNoteKind(frontmatter, checklistSummary);
+    const createdAt = parseTimestampMs(frontmatter.created, birthtimeMs);
+    const updatedAt = Math.max(parseTimestampMs(frontmatter.updated, mtimeMs), mtimeMs);
+    return {
+      id,
+      title,
+      kind,
+      visibleTitle: frontmatter.visible_title === true,
+      excerpt: buildExcerpt(body),
+      ...(checklistSummary ? { checklistSummary } : {}),
+      images: frontmatter.images ?? [],
+      ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  async listUserNotes(opts: { kind?: SpaceNoteKind; q?: string } = {}): Promise<UserDrawerNoteSummary[]> {
+    await fs.mkdir(this.userNotesDir, { recursive: true });
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.userNotesDir);
+    } catch {
+      return [];
+    }
+    const out: UserDrawerNoteSummary[] = [];
+    const qLower = opts.q?.trim().toLowerCase() ?? "";
+    for (const file of entries) {
+      if (!file.endsWith(".md") || isHiddenSegment(file)) continue;
+      const id = file.slice(0, -3);
+      if (!NOTE_ID_RE.test(id)) continue;
+      const abs = path.join(this.userNotesDir, file);
+      try {
+        const st = await fs.stat(abs);
+        if (!st.isFile()) continue;
+        const raw = await fs.readFile(abs, "utf8");
+        const summary = this.buildUserNoteSummary(
+          id,
+          raw,
+          Math.floor(st.birthtimeMs || st.mtimeMs),
+          Math.floor(st.mtimeMs),
+        );
+        if (opts.kind && summary.kind !== opts.kind) continue;
+        if (qLower) {
+          const hay = `${summary.title}\n${summary.excerpt}`.toLowerCase();
+          if (!hay.includes(qLower)) continue;
+        }
+        out.push(summary);
+      } catch {
+        // skip
+      }
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    return out;
+  }
+
+  /**
+   * 仅供 Psyber drawer_list_user 调用：严格仅返回显式勾选 visible_title=true 的标题清单，绝不返回正文！
+   */
+  async listVisibleUserNotesForResident(): Promise<VisibleUserNoteForResident[]> {
+    const notes = await this.listUserNotes();
+    const pendingRows = this.deps.db
+      .query(
+        `SELECT id, target_id FROM drawer_access_requests
+         WHERE requester = 'resident' AND target_owner = 'user' AND status = 'pending'`,
+      )
+      .all() as Array<{ id: string; target_id: string }>;
+    const pendingByTarget = new Map<string, string>();
+    for (const r of pendingRows) pendingByTarget.set(r.target_id, r.id);
+
+    return notes
+      .filter((n) => n.visibleTitle)
+      .map((n) => ({
+        id: n.id,
+        title: n.title,
+        kind: n.kind,
+        updatedAt: n.updatedAt,
+        ...(pendingByTarget.has(n.id) ? { pendingRequestId: pendingByTarget.get(n.id) } : {}),
+      }));
+  }
+
+  async readUserNote(id: string): Promise<UserDrawerNoteDetail | null> {
+    const abs = this.noteAbsPath(id);
+    let st: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      st = await fs.stat(abs);
+      if (!st.isFile()) return null;
+    } catch {
+      return null;
+    }
+    const raw = await fs.readFile(abs, "utf8");
+    const { body } = parseSpaceMarkdown(raw);
+    const summary = this.buildUserNoteSummary(
+      id,
+      raw,
+      Math.floor(st.birthtimeMs || st.mtimeMs),
+      Math.floor(st.mtimeMs),
+    );
+    return { ...summary, content: body, raw };
+  }
+
+  async createUserNote(input: {
+    title?: string;
+    kind?: SpaceNoteKind;
+    content: string;
+    visibleTitle?: boolean;
+    images?: string[];
+    unlockAt?: string;
+  }): Promise<UserDrawerNoteDetail> {
+    const content = input.content ?? "";
+    if (content.length > MAX_NOTE_CONTENT_CHARS) {
+      throw new Error("正文过长");
+    }
+    await fs.mkdir(this.userNotesDir, { recursive: true });
+    const nowMs = this.deps.clock.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const id = ulid(nowMs);
+    const title = (input.title?.trim() || deriveMarkdownTitle({}, content, "")).slice(0, 100);
+    const kind: SpaceNoteKind =
+      input.kind === "checklist" || input.kind === "note"
+        ? input.kind
+        : parseChecklistSummary(content)
+          ? "checklist"
+          : "note";
+    const fm: SpaceFrontmatter = {
+      title,
+      kind,
+      author: "user",
+      visible_title: input.visibleTitle === true,
+      ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+      ...(input.unlockAt?.trim() ? { unlock_at: input.unlockAt.trim() } : {}),
+      created: nowIso,
+      updated: nowIso,
+    };
+    await this.atomicWriteFile(this.noteAbsPath(id), serializeSpaceMarkdown(fm, content));
+    const detail = await this.readUserNote(id);
+    if (!detail) throw new Error("创建抽屉笔记后回读失败");
+    return detail;
+  }
+
+  async updateUserNote(
+    id: string,
+    patch: {
+      title?: string;
+      kind?: SpaceNoteKind;
+      content?: string;
+      visibleTitle?: boolean;
+      images?: string[];
+      unlockAt?: string | null;
+    },
+  ): Promise<UserDrawerNoteDetail | null> {
+    const existing = await this.readUserNote(id);
+    if (!existing) return null;
+    const { frontmatter: oldFm, body: oldBody } = parseSpaceMarkdown(existing.raw);
+    const nextContent = patch.content !== undefined ? patch.content : oldBody;
+    if (nextContent.length > MAX_NOTE_CONTENT_CHARS) {
+      throw new Error("正文过长");
+    }
+    const nowMs = this.deps.clock.now();
+    const nextVisible =
+      patch.visibleTitle !== undefined ? patch.visibleTitle : oldFm.visible_title === true;
+    const nextTitle =
+      patch.title !== undefined
+        ? patch.title.trim().slice(0, 100) || deriveMarkdownTitle({}, nextContent, `${id}.md`)
+        : existing.title;
+    const nextFm: SpaceFrontmatter = {
+      title: nextTitle,
+      kind:
+        patch.kind === "checklist" || patch.kind === "note"
+          ? patch.kind
+          : oldFm.kind ?? (parseChecklistSummary(nextContent) ? "checklist" : "note"),
+      author: "user",
+      visible_title: nextVisible,
+      images: patch.images !== undefined ? patch.images : oldFm.images,
+      unlock_at:
+        patch.unlockAt === null
+          ? undefined
+          : patch.unlockAt !== undefined
+            ? patch.unlockAt.trim() || undefined
+            : oldFm.unlock_at,
+      created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
+      updated: new Date(nowMs).toISOString(),
+    };
+    await this.atomicWriteFile(this.noteAbsPath(id), serializeSpaceMarkdown(nextFm, nextContent));
+    // 如果用户把笔记从“露标题”改回“藏深处”，自动撤回针对它的 pending 请求
+    if (!nextVisible) {
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'cancelled', decided_at = ?
+           WHERE target_owner = 'user' AND target_id = ? AND status = 'pending'`,
+        )
+        .run(nowMs, id);
+    }
+    return this.readUserNote(id);
+  }
+
+  async deleteUserNote(id: string): Promise<boolean> {
+    const abs = this.noteAbsPath(id);
+    try {
+      await fs.unlink(abs);
+    } catch {
+      return false;
+    }
+    this.deps.db
+      .query(
+        `UPDATE drawer_access_requests
+         SET status = 'cancelled', decided_at = ?
+         WHERE target_owner = 'user' AND target_id = ? AND status = 'pending'`,
+      )
+      .run(this.deps.clock.now(), id);
+    return true;
+  }
+
+  async moveUserNoteToDesk(
+    id: string,
+  ): Promise<{ deskPath: string; item: DeskNoteDetail; resolvedRequests: DrawerAccessRequestRecord[] } | null> {
+    const existing = await this.readUserNote(id);
+    if (!existing) return null;
+    await fs.mkdir(this.deskDir, { recursive: true });
+    const { frontmatter: oldFm, body } = parseSpaceMarkdown(existing.raw);
+    const nowMs = this.deps.clock.now();
+    const slug = `${formatDatePrefix(existing.createdAt)}-${sanitizeSlug(existing.title)}`;
+    const filename = await this.pickUniqueFilename(this.deskDir, slug, ".md");
+    const nextFm: SpaceFrontmatter = {
+      title: existing.title,
+      kind: existing.kind,
+      author: "user",
+      contributors: ["user"],
+      pinned: false,
+      ...(oldFm.images && oldFm.images.length > 0 ? { images: oldFm.images } : {}),
+      created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
+      updated: new Date(nowMs).toISOString(),
+    };
+    await this.atomicWriteFile(path.join(this.deskDir, filename), serializeSpaceMarkdown(nextFm, body));
+    await fs.unlink(this.noteAbsPath(id));
+
+    const pendingRows = this.deps.db
+      .query(
+        `SELECT id FROM drawer_access_requests
+         WHERE target_owner = 'user' AND target_id = ? AND status = 'pending'`,
+      )
+      .all(id) as Array<{ id: string }>;
+    const resolvedRequests: DrawerAccessRequestRecord[] = [];
+    if (pendingRows.length > 0) {
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'moved_to_desk', desk_path = ?, decided_at = ?
+           WHERE target_owner = 'user' AND target_id = ? AND status = 'pending'`,
+        )
+        .run(filename, nowMs, id);
+      for (const r of pendingRows) {
+        const updated = this.deps.db
+          .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+          .get(r.id) as RequestRow | null;
+        if (updated) resolvedRequests.push(mapRequestRow(updated));
+      }
+    }
+
+    const item = await this.readDeskFile(filename);
+    if (!item) throw new Error("搬上书桌后回读失败");
+    return { deskPath: filename, item, resolvedRequests };
+  }
+
+  // ==================== 3. 我的抽屉 · 私藏匣（user_collections） ====================
+
+  listCollections(opts: {
+    kind?: CollectionKind;
+    q?: string;
+    limit?: number;
+    before?: string;
+  } = {}): UserCollectionItem[] {
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (opts.kind && VALID_COLLECTION_KINDS.has(opts.kind)) {
+      where.push("kind = ?");
+      params.push(opts.kind);
+    }
+    if (opts.before) {
+      where.push("id < ?");
+      params.push(opts.before);
+    }
+    if (opts.q?.trim()) {
+      const like = `%${opts.q.trim()}%`;
+      where.push("(title LIKE ? OR excerpt LIKE ? OR note LIKE ? OR tags LIKE ?)");
+      params.push(like, like, like, like);
+    }
+    const sql = `
+      SELECT * FROM user_collections
+      ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `;
+    const rows = this.deps.db.query(sql).all(...(params as []), limit) as CollectionRow[];
+    return rows.map(mapCollectionRow);
+  }
+
+  createCollection(input: {
+    kind: CollectionKind;
+    title?: string | null;
+    excerpt?: string;
+    note?: string;
+    mediaHash?: string | null;
+    sourceEventId?: string | null;
+    sourceSessionId?: string | null;
+    sourceHubItemId?: string | null;
+    sourceAuthor?: SpaceActor | null;
+    sourceCreatedAt?: number | null;
+    tags?: string[];
+  }): { item: UserCollectionItem; duplicate: boolean } {
+    if (!VALID_COLLECTION_KINDS.has(input.kind)) {
+      throw new Error(`不支持的收藏类型：${input.kind}`);
+    }
+    // 同消息同类型软去重：若已收藏直接更新批注/返回原条目
+    if (input.sourceEventId) {
+      const existing = this.deps.db
+        .query(
+          `SELECT * FROM user_collections WHERE source_event_id = ? AND kind = ? LIMIT 1`,
+        )
+        .get(input.sourceEventId, input.kind) as CollectionRow | null;
+      if (existing) {
+        if (input.note?.trim() && input.note.trim() !== existing.note) {
+          const updated = this.updateCollection(existing.id, { note: input.note.trim() });
+          if (updated) return { item: updated, duplicate: true };
+        }
+        return { item: mapCollectionRow(existing), duplicate: true };
+      }
+    }
+    const nowMs = this.deps.clock.now();
+    const id = ulid(nowMs);
+    const tags = Array.isArray(input.tags)
+      ? Array.from(new Set(input.tags.map((t) => t.trim()).filter(Boolean))).slice(0, 12)
+      : [];
+    this.deps.db
+      .query(
+        `INSERT INTO user_collections (
+          id, kind, title, excerpt, note, media_hash,
+          source_event_id, source_session_id, source_hub_item_id,
+          source_author, source_created_at, tags, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.kind,
+        input.title?.trim() ? input.title.trim().slice(0, 120) : null,
+        (input.excerpt ?? "").trim().slice(0, 8000),
+        (input.note ?? "").trim().slice(0, 2000),
+        input.mediaHash?.trim() || null,
+        input.sourceEventId?.trim() || null,
+        input.sourceSessionId?.trim() || null,
+        input.sourceHubItemId?.trim() || null,
+        input.sourceAuthor === "user" || input.sourceAuthor === "resident"
+          ? input.sourceAuthor
+          : null,
+        typeof input.sourceCreatedAt === "number" ? input.sourceCreatedAt : null,
+        JSON.stringify(tags),
+        nowMs,
+        nowMs,
+      );
+    const row = this.deps.db
+      .query("SELECT * FROM user_collections WHERE id = ?")
+      .get(id) as CollectionRow;
+    return { item: mapCollectionRow(row), duplicate: false };
+  }
+
+  updateCollection(
+    id: string,
+    patch: { title?: string | null; note?: string; tags?: string[] },
+  ): UserCollectionItem | null {
+    const existing = this.deps.db
+      .query("SELECT * FROM user_collections WHERE id = ?")
+      .get(id) as CollectionRow | null;
+    if (!existing) return null;
+    const nowMs = this.deps.clock.now();
+    const nextTitle =
+      patch.title === undefined
+        ? existing.title
+        : patch.title?.trim()
+          ? patch.title.trim().slice(0, 120)
+          : null;
+    const nextNote =
+      patch.note === undefined ? existing.note : patch.note.trim().slice(0, 2000);
+    const nextTags =
+      patch.tags === undefined
+        ? existing.tags
+        : JSON.stringify(
+            Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean))).slice(0, 12),
+          );
+    this.deps.db
+      .query(
+        `UPDATE user_collections
+         SET title = ?, note = ?, tags = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nextTitle, nextNote, nextTags, nowMs, id);
+    const row = this.deps.db
+      .query("SELECT * FROM user_collections WHERE id = ?")
+      .get(id) as CollectionRow;
+    return mapCollectionRow(row);
+  }
+
+  deleteCollection(id: string): boolean {
+    const res = this.deps.db.query("DELETE FROM user_collections WHERE id = ?").run(id);
+    return res.changes > 0;
+  }
+
+  // ==================== 4. TA 的抽屉（<dataDir>/private/）与双向查阅请求 ====================
+
+  /**
+   * 仅返回 Psyber 抽屉中非隐藏条目的标题清单（绝不返回任何正文）。
+   */
+  async listResidentDrawerForUser(): Promise<ResidentDrawerEntrySummary[]> {
+    await fs.mkdir(this.privateDir, { recursive: true });
+    const scanned = await this.scanDirRecursive(this.privateDir, { skipPrivateHidden: true });
+    const pendingRows = this.deps.db
+      .query(
+        `SELECT id, target_id FROM drawer_access_requests
+         WHERE requester = 'user' AND target_owner = 'resident' AND status = 'pending'`,
+      )
+      .all() as Array<{ id: string; target_id: string }>;
+    const pendingByPath = new Map<string, string>();
+    for (const r of pendingRows) pendingByPath.set(r.target_id, r.id);
+
+    const out: ResidentDrawerEntrySummary[] = [];
+    for (const f of scanned) {
+      if (f.relPath.endsWith(".sealed")) continue;
+      if (isHiddenPrivatePath(f.relPath)) continue;
+      const ext = path.extname(f.relPath).toLowerCase();
+      let title = path.basename(f.relPath, ext);
+      let createdAt = f.birthtimeMs;
+      let updatedAt = f.mtimeMs;
+      if (ext === ".md") {
+        try {
+          const raw = await fs.readFile(f.absPath, "utf8");
+          const { frontmatter, body } = parseSpaceMarkdown(raw);
+          if (frontmatter.hidden === true) continue;
+          title = deriveMarkdownTitle(frontmatter, body, f.relPath);
+          createdAt = parseTimestampMs(frontmatter.created, f.birthtimeMs);
+          updatedAt = Math.max(parseTimestampMs(frontmatter.updated, f.mtimeMs), f.mtimeMs);
+        } catch {
+          continue;
+        }
+      }
+      out.push({
+        path: f.relPath,
+        title,
+        createdAt,
+        updatedAt,
+        ...(pendingByPath.has(f.relPath) ? { pendingRequestId: pendingByPath.get(f.relPath) } : {}),
+      });
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    return out;
+  }
+
+  /**
+   * 仅限服务端在 Psyber 主动调用 share(from_private_path) 或同意查阅请求时读取。
+   */
+  async readResidentPrivateFile(
+    rawRelPath: string,
+  ): Promise<{ path: string; title: string; content: string; raw: string } | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.privateDir, rawRelPath);
+    try {
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      const raw = await fs.readFile(absPath, "utf8");
+      const { frontmatter, body } = parseSpaceMarkdown(raw);
+      const title = deriveMarkdownTitle(frontmatter, body, relPath);
+      return { path: relPath, title, content: body.trim() || raw.trim(), raw };
+    } catch {
+      return null;
+    }
+  }
+
+  async moveResidentPrivateToDesk(
+    rawRelPath: string,
+    preferredDeskPath?: string,
+  ): Promise<{ deskPath: string; card: DeskCardRecord } | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.privateDir, rawRelPath);
+    try {
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+    } catch {
+      return null;
+    }
+    await fs.mkdir(this.deskDir, { recursive: true });
+    const ext = path.extname(relPath).toLowerCase();
+    let targetDeskRel: string;
+    if (preferredDeskPath?.trim()) {
+      targetDeskRel = (await this.resolveSafePath(this.deskDir, preferredDeskPath)).relPath;
+    } else {
+      const base = path.basename(relPath, ext);
+      targetDeskRel = await this.pickUniqueFilename(this.deskDir, base, ext || ".md");
+    }
+    const destResolved = await this.resolveSafePath(this.deskDir, targetDeskRel);
+    if (ext === ".md") {
+      const raw = await fs.readFile(absPath, "utf8");
+      const { frontmatter, body } = parseSpaceMarkdown(raw);
+      const nowMs = this.deps.clock.now();
+      const nextFm: SpaceFrontmatter = {
+        ...frontmatter,
+        title: deriveMarkdownTitle(frontmatter, body, relPath),
+        author: "resident",
+        contributors: ["resident"],
+        hidden: undefined,
+        updated: new Date(nowMs).toISOString(),
+      };
+      await this.atomicWriteFile(destResolved.absPath, serializeSpaceMarkdown(nextFm, body));
+      await fs.unlink(absPath);
+    } else {
+      await fs.mkdir(path.dirname(destResolved.absPath), { recursive: true });
+      await fs.rename(absPath, destResolved.absPath);
+    }
+    const card = await this.buildDeskCardFromPath(destResolved.relPath, "moved");
+    if (!card) throw new Error("搬上书桌后构建书桌卡失败");
+    return { deskPath: destResolved.relPath, card };
+  }
+
+  listAccessRequests(opts: { limit?: number } = {}): {
+    incoming: DrawerAccessRequestRecord[];
+    outgoing: DrawerAccessRequestRecord[];
+  } {
+    const limit = Math.max(1, Math.min(100, opts.limit ?? 30));
+    const fetchSide = (targetOwner: SpaceActor): DrawerAccessRequestRecord[] => {
+      const pending = this.deps.db
+        .query(
+          `SELECT * FROM drawer_access_requests
+           WHERE target_owner = ? AND status = 'pending'
+           ORDER BY created_at DESC`,
+        )
+        .all(targetOwner) as RequestRow[];
+      const recent = this.deps.db
+        .query(
+          `SELECT * FROM drawer_access_requests
+           WHERE target_owner = ? AND status != 'pending'
+           ORDER BY COALESCE(decided_at, created_at) DESC
+           LIMIT ?`,
+        )
+        .all(targetOwner, limit) as RequestRow[];
+      return [...pending, ...recent].map(mapRequestRow);
+    };
+    return {
+      incoming: fetchSide("user"),
+      outgoing: fetchSide("resident"),
+    };
+  }
+
+  listPendingRequestsForResident(limit = 5): DrawerAccessRequestRecord[] {
+    const rows = this.deps.db
+      .query(
+        `SELECT * FROM drawer_access_requests
+         WHERE target_owner = 'resident' AND status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT ?`,
+      )
+      .all(limit) as RequestRow[];
+    return rows.map(mapRequestRow);
+  }
+
+  async createRequestByUser(input: {
+    targetPath: string;
+    reason?: string;
+  }): Promise<DrawerAccessRequestRecord> {
+    const visible = await this.listResidentDrawerForUser();
+    const normTarget = normalizeRelPosix(input.targetPath);
+    const found = visible.find((e) => e.path === normTarget);
+    if (!found) {
+      throw new Error("找不到对应可请求的抽屉条目");
+    }
+    const dup = this.deps.db
+      .query(
+        `SELECT * FROM drawer_access_requests
+         WHERE requester = 'user' AND target_owner = 'resident' AND target_id = ? AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(found.path) as RequestRow | null;
+    if (dup) {
+      return mapRequestRow(dup);
+    }
+    const nowMs = this.deps.clock.now();
+    const id = ulid(nowMs);
+    this.deps.db
+      .query(
+        `INSERT INTO drawer_access_requests (
+          id, requester, target_owner, target_id, target_title, reason, status, created_at
+        ) VALUES (?, 'user', 'resident', ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, found.path, found.title, (input.reason ?? "").trim().slice(0, 200), nowMs);
+    const row = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(id) as RequestRow;
+    return mapRequestRow(row);
+  }
+
+  async createRequestByResident(input: {
+    noteId: string;
+    reason?: string;
+  }): Promise<DrawerAccessRequestRecord> {
+    const visible = await this.listVisibleUserNotesForResident();
+    const found = visible.find((n) => n.id === input.noteId.trim());
+    if (!found) {
+      throw new Error("对方抽屉中没有对外部露标题的对应条目");
+    }
+    const dup = this.deps.db
+      .query(
+        `SELECT * FROM drawer_access_requests
+         WHERE requester = 'resident' AND target_owner = 'user' AND target_id = ? AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(found.id) as RequestRow | null;
+    if (dup) {
+      return mapRequestRow(dup);
+    }
+    const nowMs = this.deps.clock.now();
+    const id = ulid(nowMs);
+    this.deps.db
+      .query(
+        `INSERT INTO drawer_access_requests (
+          id, requester, target_owner, target_id, target_title, reason, status, created_at
+        ) VALUES (?, 'resident', 'user', ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, found.id, found.title, (input.reason ?? "").trim().slice(0, 200), nowMs);
+    const row = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(id) as RequestRow;
+    return mapRequestRow(row);
+  }
+
+  async decideRequestByUser(input: {
+    id: string;
+    decision: DrawerAccessDecision;
+    replyNote?: string;
+  }): Promise<{
+    request: DrawerAccessRequestRecord;
+    userShare?: UserSharePayload;
+    deskPath?: string;
+    deskItem?: DeskNoteDetail;
+  }> {
+    const existing = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(input.id) as RequestRow | null;
+    if (!existing || existing.target_owner !== "user") {
+      throw new Error("找不到对应的查阅请求");
+    }
+    if (existing.status !== "pending") {
+      throw new Error(`该查阅请求已处理（当前状态：${existing.status}）`);
+    }
+    const nowMs = this.deps.clock.now();
+    const replyNote = (input.replyNote ?? "").trim().slice(0, 200);
+
+    if (input.decision === "decline") {
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'declined', reply_note = ?, decided_at = ?
+           WHERE id = ?`,
+        )
+        .run(replyNote, nowMs, existing.id);
+      const updated = this.deps.db
+        .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+        .get(existing.id) as RequestRow;
+      return { request: mapRequestRow(updated) };
+    }
+
+    if (input.decision === "move_to_desk") {
+      const moved = await this.moveUserNoteToDesk(existing.target_id);
+      if (!moved) {
+        throw new Error("原抽屉条目已不存在，无法搬上书桌");
+      }
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'moved_to_desk', desk_path = ?, reply_note = ?, decided_at = ?
+           WHERE id = ?`,
+        )
+        .run(moved.deskPath, replyNote, nowMs, existing.id);
+      const updated = this.deps.db
+        .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+        .get(existing.id) as RequestRow;
+      return {
+        request: mapRequestRow(updated),
+        deskPath: moved.deskPath,
+        deskItem: moved.item,
+      };
+    }
+
+    // approve_once：原件留在 user_drawer，打包一次性分享载荷送入当前会话
+    const note = await this.readUserNote(existing.target_id);
+    if (!note) {
+      throw new Error("原抽屉条目已不存在");
+    }
+    this.deps.db
+      .query(
+        `UPDATE drawer_access_requests
+         SET status = 'approved_once', reply_note = ?, decided_at = ?
+         WHERE id = ?`,
+      )
+      .run(replyNote, nowMs, existing.id);
+    const updated = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(existing.id) as RequestRow;
+    return {
+      request: mapRequestRow(updated),
+      userShare: {
+        noteId: note.id,
+        requestId: existing.id,
+        title: note.title,
+        content: note.content,
+        ...(note.images.length > 0 ? { images: note.images } : {}),
+        oneTime: true,
+      },
+    };
+  }
+
+  attachShareEventToRequest(requestId: string, eventId: string): void {
+    this.deps.db
+      .query("UPDATE drawer_access_requests SET share_event_id = ? WHERE id = ?")
+      .run(eventId, requestId);
+  }
+
+  revertRequestToPending(requestId: string): DrawerAccessRequestRecord | null {
+    this.deps.db
+      .query(
+        `UPDATE drawer_access_requests
+         SET status = 'pending', share_event_id = NULL, desk_path = NULL, reply_note = '', decided_at = NULL
+         WHERE id = ? AND status = 'approved_once'`,
+      )
+      .run(requestId);
+    const row = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(requestId) as RequestRow | null;
+    return row ? mapRequestRow(row) : null;
+  }
+
+  listRequestsByIds(ids: string[]): DrawerAccessRequestRecord[] {
+    const out: DrawerAccessRequestRecord[] = [];
+    for (const id of ids) {
+      const row = this.deps.db
+        .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+        .get(id) as RequestRow | null;
+      if (row) out.push(mapRequestRow(row));
+    }
+    return out;
+  }
+
+  async decideRequestByResident(input: {
+    id: string;
+    decision: DrawerAccessDecision;
+    replyNote?: string;
+  }): Promise<{
+    request: DrawerAccessRequestRecord;
+    sharePayload?: { title: string; content: string; fromPrivatePath: string };
+    deskPath?: string;
+    deskCard?: DeskCardRecord;
+  }> {
+    const existing = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(input.id) as RequestRow | null;
+    if (!existing || existing.target_owner !== "resident") {
+      throw new Error("找不到对应的查阅请求");
+    }
+    if (existing.status !== "pending") {
+      throw new Error(`该查阅请求已处理（当前状态：${existing.status}）`);
+    }
+    const nowMs = this.deps.clock.now();
+    const replyNote = (input.replyNote ?? "").trim().slice(0, 200);
+
+    if (input.decision === "decline") {
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'declined', reply_note = ?, decided_at = ?
+           WHERE id = ?`,
+        )
+        .run(replyNote, nowMs, existing.id);
+      const updated = this.deps.db
+        .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+        .get(existing.id) as RequestRow;
+      return { request: mapRequestRow(updated) };
+    }
+
+    if (input.decision === "move_to_desk") {
+      const moved = await this.moveResidentPrivateToDesk(existing.target_id);
+      if (!moved) {
+        throw new Error("抽屉里找不到对应条目，无法搬上书桌");
+      }
+      this.deps.db
+        .query(
+          `UPDATE drawer_access_requests
+           SET status = 'moved_to_desk', desk_path = ?, reply_note = ?, decided_at = ?
+           WHERE id = ?`,
+        )
+        .run(moved.deskPath, replyNote, nowMs, existing.id);
+      const updated = this.deps.db
+        .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+        .get(existing.id) as RequestRow;
+      return {
+        request: mapRequestRow(updated),
+        deskPath: moved.deskPath,
+        deskCard: moved.card,
+      };
+    }
+
+    // approve_once：读取 private/ 原文以一次性 ShareCard 递出，原件仍留 private/
+    const entry = await this.readResidentPrivateFile(existing.target_id);
+    if (!entry) {
+      throw new Error("抽屉里找不到对应条目");
+    }
+    this.deps.db
+      .query(
+        `UPDATE drawer_access_requests
+         SET status = 'approved_once', reply_note = ?, decided_at = ?
+         WHERE id = ?`,
+      )
+      .run(replyNote, nowMs, existing.id);
+    const updated = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(existing.id) as RequestRow;
+    return {
+      request: mapRequestRow(updated),
+      sharePayload: {
+        title: entry.title,
+        content: entry.content,
+        fromPrivatePath: entry.path,
+      },
+    };
+  }
+
+  cancelRequestByUser(id: string): DrawerAccessRequestRecord | null {
+    const existing = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(id) as RequestRow | null;
+    if (!existing || existing.requester !== "user" || existing.status !== "pending") {
+      return null;
+    }
+    const nowMs = this.deps.clock.now();
+    this.deps.db
+      .query(
+        `UPDATE drawer_access_requests
+         SET status = 'cancelled', decided_at = ?
+         WHERE id = ?`,
+      )
+      .run(nowMs, id);
+    const updated = this.deps.db
+      .query("SELECT * FROM drawer_access_requests WHERE id = ?")
+      .get(id) as RequestRow;
+    return mapRequestRow(updated);
+  }
+}

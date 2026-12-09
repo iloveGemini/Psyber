@@ -87,7 +87,7 @@ export interface ModelRef {
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ [Segment 1 · Static Prefix] —— 整会话快照锁定，严禁盘中回改              │
 │   · 请求参数 tools[]：固定 9 个 Tier 1 工具（按 TIER1_TOOL_ORDER 冻结： │
-│     glob, grep, read, write, edit, express, set_mood, tool_search, call_tool）│
+│     glob, grep, read, write, edit, express, set_mood, tool_search, tool_call）│
 │   · 请求参数 system：                                                   │
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
@@ -115,7 +115,8 @@ export interface ModelRef {
 │       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
 │       ├─ <perception> 开启余光感知时的防抖单行近况快照（若有）          │
 │       ├─ <music> 内置播放器放歌/白噪音与 3 句实时歌词窗（若有）         │
-│       ├─ <events_notice> 待告知系统事实（拆封抽屉、分享已拆阅）          │
+│       ├─ <desk> 共享书桌近期用户变动与置顶便利贴摘要（若有，Spec 09）   │
+│       ├─ <events_notice> 待告知系统事实（抽屉查阅请求/回应、分享已拆阅） │
 │       ├─ <eval_notice> 开启召回评测透明告知时的客观提示（若有）          │
 │       ├─ <shared_items> 本段已递出分享卡标题防重复列表（若有）          │
 │       ├─ <door_notes> 未读门缝纸条正文（id > door_notes_read，带模糊时间）│
@@ -245,17 +246,17 @@ export interface RegisteredTool {
 
 ### 4.2 Tier 1 常驻 9 工具（功能分组固定冻结，100% 稳态 Cache）
 
-以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, set_mood, tool_search, call_tool`）固定排序；原 `door`（去除 `note`）与新增低频个人定制 `customize`（头像等）归入 Tier 3 扩展工具池。各工具安全级别（`security`）：
+以下 9 个工具固定声明在 Static Prefix 的 `tools[]` 中，按功能分组常量 `TIER1_TOOL_ORDER`（`glob, grep, read, write, edit, express, set_mood, tool_search, tool_call`）固定排序；原 `door`（去除 `note`）与新增低频个人定制 `customize`（头像等）归入 Tier 3 扩展工具池。各工具安全级别（`security`）：
 - **`auto`**：`express`、`set_mood`、`glob`、`grep`、`read`、`tool_search`（只读或温和表达，直接放行）；
 - **`guarded`**：`edit` / `write`（沙箱路径守卫、禁覆写 `core/self.md`/`core/user.md`、`REGISTRY.yaml` 校验与 `gists/` 硬门禁），以及 Tier 3 `door`（冷静期时间锁守卫）与 `customize`（图片源/内网 SSRF/沙箱目录守卫）；
-- **动态继承**：`call_tool` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
+- **动态继承**：`tool_call` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
 
 > 注：为控制 Static Prefix Token，代码中 `core_tools.ts` 的参数字段省略了子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留参数类型供契约查阅。
 
 ```ts
-// 1. call_tool
+// 1. tool_call
 {
-  name: "call_tool",
+  name: "tool_call",
   description: "调用扩展工具库中的具体工具（通过 tool_search 检索后获得）",
   parameters: {
     type: "object",
@@ -399,7 +400,7 @@ export interface RegisteredTool {
 ### 4.3 `guarded` 与 `confirm` 审批状态机（Ring 1 仅落 `auto`/`guarded`；`confirm` 挂起审批于 Ring 2 启用）
 
 ```text
-[call_tool / Tier 1]
+[tool_call / Tier 1]
    │
    ├─ security === "auto" ─────────────────────────────► 直接 execute()
    │

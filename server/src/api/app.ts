@@ -27,6 +27,8 @@ import {
 import { isPlaceholderCinemaTitle, normalizeMatchKey, type TmdbSearchCandidate } from "../extensions/hub/types.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
+import type { SpaceService } from "../extensions/space/service.ts";
+import type { UserSharePayload } from "../extensions/space/types.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
 import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
@@ -45,6 +47,7 @@ import { registerAdminRoutes } from "./admin_routes.ts";
 import { registerHubRoutes } from "./hub_routes.ts";
 import { registerMemoryMcpRoutes } from "./memory_mcp.ts";
 import { registerMusicRoutes } from "./music_routes.ts";
+import { registerSpaceRoutes } from "./space_routes.ts";
 import { hashBearerToken, type PairingManager } from "./pairing.ts";
 
 const VALID_ULID_OR_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -167,6 +170,11 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
         : undefined;
   const urgent = meta.urgent === true ? true : undefined;
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
+  const deskCards = Array.isArray(meta.deskCards) ? meta.deskCards : undefined;
+  const userShare =
+    meta.userShare && typeof meta.userShare === "object" && !Array.isArray(meta.userShare)
+      ? meta.userShare
+      : undefined;
   const blocks = parseMessageBlocks(meta.blocks);
   const openedAt = typeof meta.openedAt === "number" ? meta.openedAt : undefined;
   let readByResident: boolean | undefined;
@@ -188,9 +196,15 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     : undefined;
 
   const versionCount = ev.role === "assistant" && ev.groupId ? events.countGroupVersions(ev.groupId) : 1;
+  let publicMetadata: Record<string, unknown> | null = null;
+  if (ev.metadata && typeof ev.metadata === "object") {
+    const { toolCalls: _omitToolCalls, ...restMeta } = ev.metadata;
+    publicMetadata = Object.keys(restMeta).length > 0 ? restMeta : null;
+  }
 
   return {
     ...ev,
+    metadata: publicMetadata,
     versionCount,
     ...(recallCount !== undefined ? { recallCount } : {}),
     ...(toolSummary !== undefined ? { toolSummary } : {}),
@@ -206,6 +220,8 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(cinemaDigestStatus !== undefined ? { cinemaDigestStatus } : {}),
     ...(urgent ? { urgent: true } : {}),
     ...(shares !== undefined ? { shares } : {}),
+    ...(deskCards !== undefined ? { deskCards } : {}),
+    ...(userShare !== undefined ? { userShare } : {}),
     ...(blocks !== undefined ? { blocks } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
     ...(readByResident !== undefined ? { readByResident } : {}),
@@ -240,6 +256,7 @@ export interface AppDeps {
   cinema?: CinemaActivityPlugin;
   music?: MusicService;
   hub?: HubService;
+  space?: SpaceService;
   perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
@@ -409,6 +426,14 @@ export function createApp(deps: AppDeps): Hono {
           onTextDelta: (delta) => deps.sse?.emit("turn.text", { turnId: activeTurnId, delta }),
           onExpression: (payload) =>
             deps.sse?.emit("turn.expression", { turnId: activeTurnId, ...payload }),
+          onDeskCard: (card) =>
+            deps.sse?.emit("turn.desk_card", { turnId: activeTurnId, card }),
+          onDeskUpdated: (info) =>
+            deps.sse?.emit("desk.updated", { ...info }),
+          onDrawerUpdated: (info) =>
+            deps.sse?.emit("drawer.updated", { ...info }),
+          onDrawerRequestUpdated: (request) =>
+            deps.sse?.emit("drawer.request.updated", { request }),
           onDoorUpdated: (state, note) =>
             deps.sse?.emit("door.updated", { state, note, updatedAt: deps.clock.now() }),
           onResidentStatusUpdated: (status) =>
@@ -653,6 +678,7 @@ export function createApp(deps: AppDeps): Hono {
       !token &&
       (c.req.path === "/api/v1/stream" ||
         c.req.path.startsWith("/api/v1/media/") ||
+        c.req.path === "/api/v1/desk/raw" ||
         c.req.path.startsWith("/api/v1/music/local/"))
     ) {
       token = c.req.query("token") ?? "";
@@ -1542,55 +1568,57 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
-  app.get("/api/v1/drawer", async (c) => {
-    if (!deps.drawer) {
-      return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
-    }
-    const items = await deps.drawer.listEntries(deps.events);
-    return c.json({ items });
-  });
+  if (!deps.space) {
+    app.get("/api/v1/drawer", async (c) => {
+      if (!deps.drawer) {
+        return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
+      }
+      const items = await deps.drawer.listEntries(deps.events);
+      return c.json({ items });
+    });
 
-  app.post("/api/v1/drawer/:id/open", async (c) => {
-    if (!deps.drawer) {
-      return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
-    }
-    const id = decodeURIComponent(c.req.param("id"));
-    if (!isValidDrawerId(id)) {
-      return c.json({ error: { code: "INVALID_ID", message: "非法抽屉条目 ID" } }, 400);
-    }
-    let body: { confirmed?: unknown } = {};
-    try {
-      body = await c.req.json();
-    } catch {
-      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
-    }
-    if (body.confirmed !== true) {
-      return c.json(
-        { error: { code: "CONFIRMATION_REQUIRED", message: "拆封上锁抽屉须显式确认 confirmed: true" } },
-        400,
-      );
-    }
-    const opened = await deps.drawer.openEntryForUser({
-      id,
-      events: deps.events,
-      sessionId: deps.getActiveSessionId(),
-      channel: "app",
+    app.post("/api/v1/drawer/:id/open", async (c) => {
+      if (!deps.drawer) {
+        return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
+      }
+      const id = decodeURIComponent(c.req.param("id"));
+      if (!isValidDrawerId(id)) {
+        return c.json({ error: { code: "INVALID_ID", message: "非法抽屉条目 ID" } }, 400);
+      }
+      let body: { confirmed?: unknown } = {};
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      if (body.confirmed !== true) {
+        return c.json(
+          { error: { code: "CONFIRMATION_REQUIRED", message: "拆封上锁抽屉须显式确认 confirmed: true" } },
+          400,
+        );
+      }
+      const opened = await deps.drawer.openEntryForUser({
+        id,
+        events: deps.events,
+        sessionId: deps.getActiveSessionId(),
+        channel: "app",
+      });
+      if (!opened) {
+        return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的上锁抽屉条目" } }, 404);
+      }
+      deps.sse?.emit("message.created", {
+        message: toTimelineItem(opened.peekedEvent, deps.events),
+      });
+      return c.json({
+        id: opened.id,
+        title: opened.title,
+        content: opened.content,
+        createdAt: opened.createdAt,
+        updatedAt: opened.updatedAt,
+        peekedEventId: opened.peekedEventId,
+      });
     });
-    if (!opened) {
-      return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的上锁抽屉条目" } }, 404);
-    }
-    deps.sse?.emit("message.created", {
-      message: toTimelineItem(opened.peekedEvent, deps.events),
-    });
-    return c.json({
-      id: opened.id,
-      title: opened.title,
-      content: opened.content,
-      createdAt: opened.createdAt,
-      updatedAt: opened.updatedAt,
-      peekedEventId: opened.peekedEventId,
-    });
-  });
+  }
 
   app.post("/api/v1/turns/:turnId/approval", async (c) => {
     const turnId = c.req.param("turnId");
@@ -2429,6 +2457,86 @@ export function createApp(deps: AppDeps): Hono {
   }
   if (deps.hub) {
     registerHubRoutes(app, deps.hub);
+  }
+  if (deps.space) {
+    registerSpaceRoutes(app, {
+      space: deps.space,
+      events: deps.events,
+      clock: deps.clock,
+      sse: deps.sse,
+      getConfig: deps.getConfig,
+      getActiveSessionId: deps.getActiveSessionId,
+      sendUserShareMessage: async ({
+        userShare,
+        message,
+        clientMessageId,
+      }: {
+        userShare: UserSharePayload;
+        message?: string;
+        clientMessageId?: string;
+      }) => {
+        if (deps.getConfig().memoryMcp?.enabled) {
+          return {
+            ok: false as const,
+            status: 409 as const,
+            code: "MCP_ACTIVE",
+            message: "当前已开启对外记忆 MCP（出差模式），请先关闭后再递出分享卡。",
+          };
+        }
+        const doorState: string = deps.getConfig().door.state;
+        if (doorState === "departed") {
+          return {
+            ok: false as const,
+            status: 410 as const,
+            code: "RELATIONSHIP_DEPARTED",
+            message: "Psyber 已正式告别，当前档案为只读纪念态。",
+          };
+        }
+        const deliverAsDoorNote = doorState === "closed" || doorState === "cooling_off";
+        const dndCheck = !deliverAsDoorNote ? deps.checkResidentDnd?.({ urgent: false }) : undefined;
+        const deferredByDnd = Boolean(dndCheck?.blocked);
+        const kind = deliverAsDoorNote ? "door_note" : "chat";
+        const turnId = deliverAsDoorNote || deferredByDnd ? null : ulid(deps.clock.now());
+        const content = (message ?? "").trim();
+        const activeActivity = deps.cinema?.getActiveSession() ?? null;
+        const { event, deduplicated } = deps.events.append({
+          sessionId: deps.getActiveSessionId(),
+          turnId,
+          clientMessageId: clientMessageId ?? null,
+          role: "user",
+          kind,
+          activity: activeActivity?.slug ?? null,
+          content,
+          metadata: { userShare },
+        });
+        const timelineItem = toTimelineItem(event, deps.events);
+        if (!deduplicated) {
+          deps.onUserMessagePersisted?.();
+          deps.sse?.emit("message.created", { message: timelineItem });
+          if (deferredByDnd) {
+            deps.onDndMessageDeferred?.(event.id);
+          } else if (!deliverAsDoorNote && deps.engine && event.turnId) {
+            for (const entry of retryOrigins.values()) {
+              entry.checkpoint = undefined;
+            }
+            retryOrigins.set(event.turnId, { userEventId: event.id, activityHint: activeActivity?.slug });
+            dispatchChatTurn({
+              turnId: event.turnId,
+              userEvent: event,
+              liveUserText: event.content,
+              activityHint: activeActivity?.slug,
+            });
+          }
+        }
+        return {
+          ok: true as const,
+          eventId: event.id,
+          turnId: event.turnId,
+          kind,
+          ...(deferredByDnd ? { deferredByDnd: true } : {}),
+        };
+      },
+    });
   }
 
   if (deps.dataDir && deps.db && deps.memoryIndex && deps.memoryTools) {

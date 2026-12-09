@@ -71,6 +71,8 @@ import { registerHubTools } from "./extensions/hub/tools.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerCustomizeTool } from "./extensions/customize.ts";
 import { registerFsTools } from "./extensions/fs_tools.ts";
+import { SpaceService } from "./extensions/space/service.ts";
+import { registerSpaceTools } from "./extensions/space/tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
 import { registerMemorySchemaTool } from "./extensions/memory_schema.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
@@ -221,6 +223,8 @@ export interface PsyberRuntime {
   cinema: CinemaActivityPlugin;
   music: MusicService;
   hub: HubService;
+  space: SpaceService;
+  registry: ToolRegistry;
   perception: PerceptionHub;
   pairing: PairingManager;
   sse: SseHub;
@@ -318,6 +322,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       await writePrivateJson(activeLocalPairPath, payload).catch(() => {});
     }
   }
+  const space = new SpaceService({
+    dataDir,
+    db,
+    events,
+    clock,
+    getInstanceId: () => config.instanceId,
+  });
+  await space.ensureDirs();
+  await space.migrateLegacySealedDrawer();
+
   const memoryTools = new MemoryTools(dataDir, memoryIndex, clock);
   const registry = new ToolRegistry();
   registerCoreTier1Tools(registry, {
@@ -327,6 +341,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     getConfig: () => config,
     saveConfig: (cfg) => saveConfig(dataDir, cfg),
     drawer,
+    readPrivateFile: (relPath) => space.readResidentPrivateFile(relPath),
   });
   registerCustomizeTool(registry, {
     dataDir,
@@ -345,6 +360,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   registerFsTools(registry, {
     dataDir,
     getConfig: () => config,
+    spaceService: space,
+  });
+  registerSpaceTools(registry, {
+    space,
+    clock,
   });
   registerMemoryHistoryTool(registry, {
     dataDir,
@@ -1124,6 +1144,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     musicProvider: {
       getContextLine: () => music.getContextLine(),
     },
+    spaceProvider: {
+      buildDeskRuntimeContext: (seenAtMs) => space.buildDeskRuntimeContext(seenAtMs),
+      listPendingRequestsForResident: (limit) => space.listPendingRequestsForResident(limit),
+    },
     scheduleProvider: {
       getContextLine: () => {
         const nowMs = clock.now();
@@ -1297,6 +1321,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onToolProgress: (info) => sse.emit("turn.tool", { ...info }),
         onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
         onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
+        onDeskCard: (card) => sse.emit("turn.desk_card", { turnId: wakeTurnId, card }),
+        onDeskUpdated: (info) => sse.emit("desk.updated", { ...info }),
+        onDrawerUpdated: (info) => sse.emit("drawer.updated", { ...info }),
+        onDrawerRequestUpdated: (request) => sse.emit("drawer.request.updated", { request }),
         onWakeTriggerPersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onAssistantPersisted: (ev) => {
           // 非静默唤醒在落盘瞬间即推送 message.created（早于 turn.done 与可能耗时较长的 75% 换段整理），沉默痕仍于 turn.silence 后推送
@@ -2236,6 +2264,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     cinema,
     music,
     hub,
+    space,
     perception,
     toolRegistry: registry,
     modelCatalog,
@@ -2365,6 +2394,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     cinema,
     music,
     hub,
+    space,
+    registry,
     perception,
     pairing,
     sse,
