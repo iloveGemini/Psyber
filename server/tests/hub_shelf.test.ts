@@ -1437,4 +1437,109 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       await cleanup();
     }
   });
+
+  test("护栏：忽略挂钟时间/超片长异常进度，绝不锁死 9999 或刚开播误标看过", async () => {
+    // 1. parseScreenProgress 单元测试
+    const wallClock = parseScreenProgress({
+      title: "示例电影",
+      progress: "20:15:33",
+      positionSec: 72933,
+    });
+    expect(wallClock.sec).toBe(0);
+    expect(wallClock.progressValue).toBe(0);
+    expect(wallClock.progressLabel).toBe("");
+
+    const overDur = parseScreenProgress({
+      title: "示例电影",
+      progress: "16:47:12 / 02:16:16",
+    });
+    expect(overDur.sec).toBe(0);
+    expect(overDur.durationSec).toBe(8176);
+    expect(overDur.progressValue).toBe(0);
+
+    const normal = parseScreenProgress({
+      title: "示例电影",
+      progress: "02:14:07 / 02:16:16",
+    });
+    expect(normal.sec).toBe(8047);
+    expect(normal.progressValue).toBe(8047);
+    expect(normal.progressLabel).toBe("02:14:07");
+
+    // 2. syncCinemaSession 集成回归
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/movie/701")) {
+        return new Response(
+          JSON.stringify({
+            id: 701,
+            title: "示例短片",
+            release_date: "2020-01-01",
+            runtime: 44,
+            genres: [{ name: "动画" }],
+            credits: { cast: [], crew: [] },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { rt, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      await rt.hub.setTmdbApiKey("v3-key");
+      const item = rt.hub.createItem({ title: "示例短片", autoEnrich: false }).item;
+      await rt.hub.enrichItem(item.id, { tmdbId: 701, mediaType: "movie" });
+      expect(rt.hub.getItemById(item.id)!.meta.runtimeMin).toBe(44);
+
+      // 场景 A：晚上 20:15:33 刚开播未识别到进度条，旧采集端送来挂钟时间
+      rt.hub.syncCinemaSession({
+        id: "sess-wallclock-1",
+        slug: "cinema",
+        title: "示例短片",
+        topicHint: "示例短片",
+        status: "active",
+        startEventId: "e1",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "示例短片", progress: "20:15:33", positionSec: 72933 },
+      });
+      expect(rt.hub.getParticipant(item.id, "user")?.status).toBe("doing");
+      expect(rt.hub.getParticipant(item.id, "user")?.progressValue).toBe(0);
+      expect(rt.hub.getParticipant(item.id, "user")?.progressLabel).toBeNull();
+      expect(rt.hub.getParticipant(item.id, "resident")?.status).toBe("doing");
+
+      // 场景 B：凌晨 02:30:00（< 6 小时但远超 44 分钟片长）的挂钟时间同样被拦截
+      rt.hub.syncCinemaSession({
+        id: "sess-wallclock-2",
+        slug: "cinema",
+        title: "示例短片",
+        topicHint: "示例短片",
+        status: "active",
+        startEventId: "e2",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "示例短片", progress: "02:30:00", positionSec: 9000 },
+      });
+      expect(rt.hub.getParticipant(item.id, "user")?.status).toBe("doing");
+      expect(rt.hub.getParticipant(item.id, "user")?.progressValue).toBe(0);
+
+      // 场景 C：随后真实播放进度到达 39:40 / 45:03（88% 未达 90%），正常推进且不被 9999 挡住
+      rt.hub.syncCinemaSession({
+        id: "sess-wallclock-2",
+        slug: "cinema",
+        title: "示例短片",
+        topicHint: "示例短片",
+        status: "active",
+        startEventId: "e2",
+        startedAt: rt.clock.now(),
+        lastHeartbeatAt: rt.clock.now(),
+        metadata: { dramaName: "示例短片", progress: "~00:39:40 / 45:03", positionSec: 2380 },
+      });
+      expect(rt.hub.getParticipant(item.id, "user")?.status).toBe("doing");
+      expect(rt.hub.getParticipant(item.id, "user")?.progressValue).toBe(2380);
+      expect(rt.hub.getParticipant(item.id, "user")?.progressLabel).toBe("39:40");
+    } finally {
+      await cleanup();
+    }
+  });
 });

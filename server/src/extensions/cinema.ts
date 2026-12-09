@@ -477,14 +477,40 @@ function rowToView(row: ActivitySessionRow): ActivitySessionView {
   };
 }
 
+/** 无总时长上下文时的单时间串合理片长上限（6 小时）：拦截旧采集端或 OCR 混入的现实挂钟时间（如 20:15:33） */
+const MAX_UNBOUNDED_PROGRESS_SEC = 6 * 3600;
+
+function parseSingleClockToSec(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const m = raw.replace(/^~/, "").trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return undefined;
+  if (m[3] !== undefined) {
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    const sec = Number(m[3]);
+    if (min >= 60 || sec >= 60) return undefined;
+    return h * 3600 + min * 60 + sec;
+  }
+  const min = Number(m[1]);
+  const sec = Number(m[2]);
+  if (sec >= 60) return undefined;
+  return min * 60 + sec;
+}
+
 function parseProgressToSec(raw?: string): number | undefined {
   if (!raw || typeof raw !== "string") return undefined;
-  const first = raw.split("/")[0]?.replace(/^~/, "").trim() ?? "";
-  const parts = first.split(":").map((p) => Number(p));
-  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
-  if (parts.length === 2) return parts[0]! * 60 + parts[1]!;
-  if (parts.length === 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
-  return undefined;
+  const segs = raw.split("/").map((p) => p.trim());
+  const curSec = parseSingleClockToSec(segs[0]);
+  if (curSec === undefined) return undefined;
+  if (segs[1]) {
+    const durSec = parseSingleClockToSec(segs[1]);
+    if (durSec !== undefined && durSec > 0 && curSec > durSec + 30) {
+      return undefined;
+    }
+    return curSec;
+  }
+  if (curSec >= MAX_UNBOUNDED_PROGRESS_SEC) return undefined;
+  return curSec;
 }
 
 function extractRelayTimelineText(pack: CinemaPullPack): { text: string; entryCount: number } {
