@@ -352,4 +352,31 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       return c.json(e.body, e.status);
     }
   });
+
+  // ── 分集剧情手动重跑总结与删除 ──
+  app.post("/api/v1/hub/items/:id/plots/:plotId/resynthesize", async (c) => {
+    try {
+      const plot = await hub.resynthesizePlot(c.req.param("id"), c.req.param("plotId"), {
+        signal: c.req.raw.signal,
+        viewer: "user",
+      });
+      return c.json({ plot });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.delete("/api/v1/hub/items/:id/plots/:plotId", (c) => {
+    try {
+      const deleted = hub.deletePlot(c.req.param("id"), c.req.param("plotId"));
+      if (!deleted) {
+        return c.json({ error: { code: "PLOT_NOT_FOUND", message: "找不到这条分集剧情" } }, 404);
+      }
+      return c.json({ ok: true });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
 }

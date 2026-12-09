@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-08（落地并审查修复伴看主演表导入全链路：`cowatch` 批量导入 + Psyber 服务端 TMDB 主演检索/头像代理 + Flutter 导入弹窗；后端 256/256、客户端 63/63、`cowatch` 20/20 全绿）。
+> 最后更新：2026-12-09（落地「架子」分集剧情短退避自动重试、手动重新总结与单条删除全链路并完成代码审查修复；后端 258/258、客户端 65/65、`cowatch` 20/20 全绿）。
 
 ## 1. 当前阶段：「架子」Phase 1a + 伴看主演表导入落地与记忆系统升级收口
 
 ### 已完成
+- **「架子」分集剧情自动重试、手动重新总结与删除（`docs/` + `server/` + `app/`，2026-12-09）**：
+  - **契约与后端**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 与 [docs/API.md](docs/API.md)；`extensions/hub/plot_synthesizer.ts` 将单次摘要超时放宽至 45s 并内置 1 次短退避（3s）可中止自动重试（`retryable=false` 快速失败）；`extensions/hub/service.ts` 与 `api/hub_routes.ts` 新增 `POST /api/v1/hub/items/:id/plots/:plotId/resynthesize`（直接回读 `events` 原场原始片段重算并支持改名后回退会话原标题匹配，仅成功才覆盖 `body` 与 `source='cinema_digest'`，失败保留原样并防并发重复提交）及 `DELETE /api/v1/hub/items/:id/plots/:plotId`（删除单条剧情不动原始伴看记录并中止在途重跑），补齐 `tests/hub_shelf.test.ts` 端到端与审查回归用例。
+  - **Flutter 客户端**：`api_client.dart`（120s 超时）/ `app_controller.dart` 接通重跑与删除接口；`shelf_detail_page.dart` 对降级条高亮标注「伴看实录 · 未总结」并提供一键「重新总结」按钮（摘要条保留轻量重跑图标）及确认删除按钮，顶栏改用 `Expanded + Wrap` 防止窄屏长标签溢出，补齐 `test/psyber_app_test.dart` Widget 与窄屏回归用例。
 - **伴看主演表导入（`screen-share` + `Psyber/server` + `Psyber/app`，2026-12-08）**：
   - **`cowatch` 采集端**：`character_book.py` 新增 `import_characters`（256×256 上偏 15% 人像裁剪、无损合并：保留已有 `still` 剧照与手写外貌/装扮/关系、合并别名，上限 30 人）与 `POST /api/characters/import`，写入后自动刷新四宫格参考栏；补齐单元测试（20/20 pass）。
   - **Psyber 服务端**：`extensions/hub/tmdb.ts` 新增 `fetchTmdbCast`（剧集优先 `/aggregate_credits` 按出场集数排序、过滤非演员与全 `(uncredited)` 角色，中止时不再回退重试）与 `fetchTmdbProfileImage`（限制光栅图 MIME 与 `..` 路径防穿越）；`api/app.ts` 新增 `/api/v1/activities/cinema/cast/{candidates,photo,import}`（复用 `HubService.findItemByTitle`、占位剧名隔离、报错 `redactSecrets` 脱敏、4 路并发导入）；`cinema.ts` 抽取 `mapBridgeCharacters` 去重；补齐 `tests/hub_shelf.test.ts` 端到端与审查回归测试（7/7 pass）。
@@ -36,6 +39,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-08）**：`bun run typecheck` 零错误；全量 `bun test` **256/256 pass**（49 个文件，**4,177** 断言全绿，含伴看主演表导入与审查回归）。
+- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **258/258 pass**（49 个文件，**4,214** 断言全绿，含分集剧情重试/重跑/删除及审查回归）。
 - **`screen-share`（2026-12-08）**：`unittest` **20/20 pass**（含批量导入与已有 `still` 剧照保留回归）。
-- **`app/`（2026-12-08）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **63/63 pass**（含伴看主演表导入主流程与审查回归用例）。
+- **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **65/65 pass**（含架子分集剧情重跑、删除与窄屏防溢出回归用例）。

@@ -14,7 +14,34 @@ const HUB_PLOT_SYSTEM_PROMPT = [
 ].join("\n");
 
 const MAX_PLOT_BODY_CHARS = 1000;
-const DEFAULT_PLOT_TIMEOUT_MS = 30_000;
+const DEFAULT_PLOT_TIMEOUT_MS = 45_000;
+const DEFAULT_PLOT_MAX_ATTEMPTS = 2;
+const DEFAULT_PLOT_RETRY_DELAY_MS = 3_000;
+
+export interface DigestPlotSynthesizerOptions {
+  /** 单次摘要模型调用超时（毫秒，默认 45_000） */
+  timeoutMs?: number;
+  /** 最大尝试次数（默认 2，即首调失败/超时后自动短退避重试 1 次） */
+  maxAttempts?: number;
+  /** 两次尝试间的退避间隔（毫秒，默认 3_000） */
+  retryDelayMs?: number;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export interface CollectedEpisodeGroup {
   anchorLabel: string;
@@ -163,10 +190,28 @@ export function collectCinemaSessionPlotGroups(
   }));
 }
 
-/** 构造基于 digest 模型槽位的无记忆分集剧情合成器 */
-export function createDigestPlotSynthesizer(digestModel: ChatModelClient): HubPlotSynthesizerFn {
+/** 构造基于 digest 模型槽位的无记忆分集剧情合成器（内置 1 次短退避自动重试防瞬时抖动） */
+export function createDigestPlotSynthesizer(
+  digestModel: ChatModelClient,
+  opts: DigestPlotSynthesizerOptions = {},
+): HubPlotSynthesizerFn {
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.floor(opts.timeoutMs)
+      : DEFAULT_PLOT_TIMEOUT_MS;
+  const maxAttempts =
+    typeof opts.maxAttempts === "number" && Number.isFinite(opts.maxAttempts) && opts.maxAttempts >= 1
+      ? Math.min(4, Math.floor(opts.maxAttempts))
+      : DEFAULT_PLOT_MAX_ATTEMPTS;
+  const retryDelayMs =
+    typeof opts.retryDelayMs === "number" && Number.isFinite(opts.retryDelayMs) && opts.retryDelayMs >= 0
+      ? Math.floor(opts.retryDelayMs)
+      : DEFAULT_PLOT_RETRY_DELAY_MS;
+
   return async (input) => {
     if (input.snippets.length === 0) return null;
+    if (input.signal?.aborted) return null;
+
     const parts: string[] = [
       `作品：《${input.title}》 · 位置：${input.anchorLabel}`,
     ];
@@ -179,48 +224,74 @@ export function createDigestPlotSynthesizer(digestModel: ChatModelClient): HubPl
       .slice(0, 6000);
     parts.push(`本场伴看已记录的逐轮客观剧情片段：\n${bodyText}`);
     parts.push("请基于以上片段合并成连贯、客观的分集剧情梗概（120–360 字，严禁补充未演内容）。");
+    const promptText = parts.join("\n\n");
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("PLOT_DIGEST_TIMEOUT")), DEFAULT_PLOT_TIMEOUT_MS);
-    const onParentAbort = () => controller.abort(input.signal?.reason);
-    if (input.signal) {
-      if (input.signal.aborted) controller.abort(input.signal.reason);
-      else input.signal.addEventListener("abort", onParentAbort, { once: true });
-    }
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (input.signal?.aborted) return null;
 
-    try {
-      let text = "";
-      for await (const chunk of digestModel.stream({
-        systemPrompt: HUB_PLOT_SYSTEM_PROMPT,
-        messages: [
-          {
-            role: "user",
-            content: parts.join("\n\n"),
-            timestamp: Date.now(),
-          },
-        ],
-        tools: [],
-        maxTokens: 512,
-        thinkingLevel: "off",
-        signal: controller.signal,
-      })) {
-        if (controller.signal.aborted) return null;
-        if (chunk.type === "error") return null;
-        if (chunk.type === "text_delta") {
-          text += chunk.delta;
-        }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error("PLOT_DIGEST_TIMEOUT")), timeoutMs);
+      const onParentAbort = () => controller.abort(input.signal?.reason);
+      if (input.signal) {
+        if (input.signal.aborted) controller.abort(input.signal.reason);
+        else input.signal.addEventListener("abort", onParentAbort, { once: true });
       }
-      const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
-      if (!cleaned) return null;
-      return cleaned.length > MAX_PLOT_BODY_CHARS
-        ? `${cleaned.slice(0, MAX_PLOT_BODY_CHARS - 1)}…`
-        : cleaned;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-      input.signal?.removeEventListener("abort", onParentAbort);
+
+      let failed = false;
+      try {
+        let text = "";
+        for await (const chunk of digestModel.stream({
+          systemPrompt: HUB_PLOT_SYSTEM_PROMPT,
+          messages: [
+            {
+              role: "user",
+              content: promptText,
+              timestamp: Date.now(),
+            },
+          ],
+          tools: [],
+          maxTokens: 512,
+          thinkingLevel: "off",
+          signal: controller.signal,
+        })) {
+          if (controller.signal.aborted) {
+            failed = true;
+            break;
+          }
+          if (chunk.type === "error") {
+            if (chunk.retryable === false) {
+              return null;
+            }
+            failed = true;
+            break;
+          }
+          if (chunk.type === "text_delta") {
+            text += chunk.delta;
+          }
+        }
+        if (!failed && !controller.signal.aborted) {
+          const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
+          if (cleaned) {
+            return cleaned.length > MAX_PLOT_BODY_CHARS
+              ? `${cleaned.slice(0, MAX_PLOT_BODY_CHARS - 1)}…`
+              : cleaned;
+          }
+        }
+      } catch {
+        // 本次尝试超时或模型异常，若还有剩余次数则退避重试
+      } finally {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onParentAbort);
+      }
+
+      if (input.signal?.aborted) return null;
+      if (attempt < maxAttempts) {
+        const waited = await sleepWithAbort(retryDelayMs * attempt, input.signal);
+        if (!waited) return null;
+      }
     }
+
+    return null;
   };
 }
 

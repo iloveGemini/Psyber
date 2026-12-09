@@ -37,6 +37,8 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
 
   /// 本地单次提前展开的剧情正文缓存（按 Spec 07 §7.1 不落库回执）
   final Map<String, HubPlotEntryView> _revealedPlots = <String, HubPlotEntryView>{};
+  final Set<String> _resynthesizingPlotIds = <String>{};
+  final Set<String> _deletingPlotIds = <String>{};
 
   @override
   void initState() {
@@ -626,6 +628,83 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     }
   }
 
+  Future<void> _resynthesizePlot(HubPlotEntryView plot) async {
+    if (_resynthesizingPlotIds.contains(plot.id) || _deletingPlotIds.contains(plot.id)) {
+      return;
+    }
+    setState(() => _resynthesizingPlotIds.add(plot.id));
+    try {
+      final updated = await widget.controller.resynthesizeHubPlot(widget.itemId, plot.id);
+      if (!mounted) return;
+      if (updated != null && _revealedPlots.containsKey(plot.id)) {
+        if (!updated.locked) {
+          setState(() => _revealedPlots[plot.id] = updated);
+        } else {
+          // 之前提前展开过的条目重跑后按最新正文重新展开一次，避免界面停留在旧实录缓存
+          try {
+            final refreshed = await widget.controller.revealHubPlot(widget.itemId, plot.id);
+            if (mounted && refreshed != null) {
+              setState(() => _revealedPlots[plot.id] = refreshed);
+            }
+          } catch (_) {
+            if (mounted) setState(() => _revealedPlots.remove(plot.id));
+          }
+        }
+      }
+      await _load(silent: true);
+      if (mounted) _toast('已重新总结分集剧情');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('重新总结失败，已保留原内容');
+    } finally {
+      if (mounted) {
+        setState(() => _resynthesizingPlotIds.remove(plot.id));
+      }
+    }
+  }
+
+  Future<void> _confirmDeletePlot(HubPlotEntryView plot) async {
+    if (_resynthesizingPlotIds.contains(plot.id) || _deletingPlotIds.contains(plot.id)) {
+      return;
+    }
+    final label = plot.anchorLabel.isEmpty ? '正片' : plot.anchorLabel;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: ctx.colors.letterSurface,
+        title: const Text('删除分集剧情'),
+        content: Text('确定删除「$label」这条分集剧情吗？不会影响原本的伴看聊天记录。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: ctx.colors.dangerInk),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _deletingPlotIds.add(plot.id));
+    try {
+      await widget.controller.deleteHubPlot(widget.itemId, plot.id);
+      if (!mounted) return;
+      setState(() => _revealedPlots.remove(plot.id));
+      await _load(silent: true);
+      if (mounted) _toast('已删除分集剧情');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('删除分集剧情失败');
+    } finally {
+      if (mounted) {
+        setState(() => _deletingPlotIds.remove(plot.id));
+      }
+    }
+  }
+
   Future<void> _confirmDeleteItem() async {
     final detail = _detail;
     if (detail == null) return;
@@ -969,6 +1048,14 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         else
           ...detail.plots.map((raw) {
             final plot = _revealedPlots[raw.id] ?? raw;
+            final isResynthesizing = _resynthesizingPlotIds.contains(plot.id);
+            final isDeleting = _deletingPlotIds.contains(plot.id);
+            final isBusy = isResynthesizing || isDeleting;
+            final isConcatFallback = plot.source != 'cinema_digest';
+            final canResynthesize =
+                !plot.locked &&
+                plot.activitySessionId != null &&
+                plot.activitySessionId!.trim().isNotEmpty;
             return Container(
               key: Key('hub_plot_${plot.id}'),
               margin: const EdgeInsets.only(bottom: 8),
@@ -984,12 +1071,93 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     children: [
-                      _tagChip(plot.anchorLabel.isEmpty ? '正片' : plot.anchorLabel, accent: true),
-                      const SizedBox(width: 6),
-                      Text(
-                        plot.source == 'cinema_digest' ? '伴看摘要' : '伴看实录',
-                        style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            _tagChip(plot.anchorLabel.isEmpty ? '正片' : plot.anchorLabel, accent: true),
+                            if (isConcatFallback)
+                              _tagChip('伴看实录 · 未总结', amber: true)
+                            else
+                              Text(
+                                '伴看摘要',
+                                style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      if (canResynthesize) ...[
+                        if (isResynthesizing)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 12,
+                                  height: 12,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.6,
+                                    color: colors.accent,
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '总结中…',
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (isConcatFallback)
+                          TextButton.icon(
+                            key: Key('resynthesize_plot_${plot.id}'),
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            onPressed: isBusy ? null : () => unawaited(_resynthesizePlot(plot)),
+                            icon: Icon(
+                              PhosphorIconsLight.arrowsClockwise,
+                              size: 13.5,
+                              color: colors.accent,
+                            ),
+                            label: Text(
+                              '重新总结',
+                              style: TextStyle(fontSize: 12, color: colors.accent),
+                            ),
+                          )
+                        else
+                          IconButton(
+                            key: Key('resynthesize_plot_${plot.id}'),
+                            tooltip: '重新总结',
+                            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              PhosphorIconsLight.arrowsClockwise,
+                              size: 14.5,
+                              color: colors.inkQuiet,
+                            ),
+                            onPressed: isBusy ? null : () => unawaited(_resynthesizePlot(plot)),
+                          ),
+                      ],
+                      IconButton(
+                        key: Key('delete_plot_${plot.id}'),
+                        tooltip: '删除',
+                        constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          PhosphorIconsLight.trash,
+                          size: 15,
+                          color: colors.inkQuiet,
+                        ),
+                        onPressed: isBusy ? null : () => unawaited(_confirmDeletePlot(plot)),
                       ),
                     ],
                   ),
@@ -1202,6 +1370,8 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       ),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: fg),
       ),
     );

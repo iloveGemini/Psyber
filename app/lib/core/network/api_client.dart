@@ -570,6 +570,20 @@ abstract class PsyberApiClient {
     String plotId,
   );
 
+  /// 架子：从原场伴看记录重新总结单条分集剧情（仅成功才覆盖）。
+  Future<HubPlotEntryView> resynthesizeHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  );
+
+  /// 架子：删除单条分集剧情（不动原始伴看聊天记录）。
+  Future<void> deleteHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  );
+
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
@@ -2515,6 +2529,44 @@ class HttpPsyberApiClient implements PsyberApiClient {
     final raw = json['plot'];
     return HubPlotEntryView.fromJson(
       raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubPlotEntryView> resynthesizeHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/plots/${Uri.encodeComponent(plotId)}/resynthesize',
+    );
+    // 摘要模型含 1 次短退避重试，给足 120s 防止客户端提前超时中断
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      timeout: const Duration(seconds: 120),
+    );
+    final raw = json['plot'];
+    return HubPlotEntryView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteHubPlot(
+    ConnectionProfile profile,
+    String itemId,
+    String plotId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/plots/${Uri.encodeComponent(plotId)}',
+    );
+    await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
     );
   }
 

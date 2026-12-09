@@ -219,6 +219,7 @@ export interface HubServiceDeps {
   getConfig: () => PsyberConfig;
   fetchImpl?: typeof fetch;
   synthesizePlot?: HubPlotSynthesizerFn;
+  isDigestConfigured?: () => boolean;
   onUpdated?: (itemId: string) => void;
 }
 
@@ -231,6 +232,7 @@ export class HubService {
   private readonly inFlightEnrich = new Map<string, Promise<HubItemRecord | null>>();
   private readonly enrichControllers = new Map<string, AbortController>();
   private readonly enrichSeq = new Map<string, number>();
+  private readonly resynthControllers = new Map<string, AbortController>();
   private stopped = false;
 
   constructor(private readonly deps: HubServiceDeps) {}
@@ -254,6 +256,10 @@ export class HubService {
       ac.abort(new Error("HUB_STOPPED"));
     }
     this.enrichControllers.clear();
+    for (const ac of this.resynthControllers.values()) {
+      ac.abort(new Error("HUB_STOPPED"));
+    }
+    this.resynthControllers.clear();
   }
 
   /** 等待所有已调度的分集剧情归档与 TMDB 补全任务落地（测试与优雅收尾用） */
@@ -706,6 +712,16 @@ export class HubService {
     const existing = this.getItemById(itemId);
     if (!existing) return false;
     this.cancelInFlightEnrich(itemId, "ITEM_DELETED");
+    const plotRows = this.deps.db
+      .query("SELECT id FROM hub_plot_entries WHERE item_id = ?")
+      .all(itemId) as Array<{ id: string }>;
+    for (const p of plotRows) {
+      const ac = this.resynthControllers.get(p.id);
+      if (ac) {
+        ac.abort(new Error("ITEM_DELETED"));
+        this.resynthControllers.delete(p.id);
+      }
+    }
     this.deps.db.query("DELETE FROM hub_items WHERE id = ?").run(itemId);
     this.deps.onUpdated?.(itemId);
     return true;
@@ -1298,6 +1314,216 @@ export class HubService {
     };
   }
 
+  /** 读取一场伴看会话的原始标题、起止事件边界与兜底集号/进度 */
+  private readSessionPlotContext(
+    sessionId: string,
+    itemTitle: string,
+  ): {
+    sessionTitle: string;
+    startEventId: string | null;
+    endEventId: string | null;
+    fallbackProgressValue: number;
+    fallbackEpisodeLabel: string;
+  } {
+    let fallbackProgressValue = 0;
+    let fallbackEpisodeLabel = "正片";
+    let sessionTitle = itemTitle;
+    const sessionRow = this.deps.db
+      .query("SELECT start_event_id, end_event_id, title, metadata FROM activity_sessions WHERE id = ?")
+      .get(sessionId) as {
+      start_event_id: string | null;
+      end_event_id: string | null;
+      title: string;
+      metadata: string | null;
+    } | null;
+    if (sessionRow) {
+      let meta: Record<string, unknown> | null = null;
+      if (sessionRow.metadata) {
+        try {
+          const parsedMeta = JSON.parse(sessionRow.metadata);
+          if (parsedMeta && typeof parsedMeta === "object" && !Array.isArray(parsedMeta)) {
+            meta = parsedMeta as Record<string, unknown>;
+          }
+        } catch {
+          // 忽略损坏 metadata
+        }
+      }
+      const metaDrama = typeof meta?.dramaName === "string" ? meta.dramaName.trim() : "";
+      const rowTitle = sessionRow.title?.trim() ?? "";
+      sessionTitle = metaDrama || rowTitle || itemTitle;
+      if (meta) {
+        const parsed = parseScreenProgress({
+          title: sessionTitle,
+          season: typeof meta.season === "number" ? meta.season : undefined,
+          episode: typeof meta.episode === "number" ? meta.episode : undefined,
+          episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
+          progress: typeof meta.progress === "string" ? meta.progress : undefined,
+          positionSec: typeof meta.positionSec === "number" ? meta.positionSec : undefined,
+        });
+        fallbackProgressValue = parsed.progressValue;
+        fallbackEpisodeLabel = parsed.episodeGroupLabel;
+      }
+    }
+    return {
+      sessionTitle,
+      startEventId: sessionRow?.start_event_id ?? null,
+      endEventId: sessionRow?.end_event_id ?? null,
+      fallbackProgressValue,
+      fallbackEpisodeLabel,
+    };
+  }
+
+  /**
+   * 手动从原场伴看记录重新总结单条分集剧情：
+   * - 直接读取 events 里的完整原始片段重算（绝不拿已截断的实录正文二次压缩）
+   * - 仅在 digest 模型成功返回非空摘要时覆盖 body 与 source='cinema_digest'，失败保留原样并返错
+   */
+  async resynthesizePlot(
+    itemId: string,
+    plotId: string,
+    opts: { signal?: AbortSignal; viewer?: HubActor } = {},
+  ): Promise<HubPlotEntryView> {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
+    }
+    const row = this.deps.db
+      .query("SELECT * FROM hub_plot_entries WHERE id = ? AND item_id = ?")
+      .get(plotId, itemId) as HubPlotRow | null;
+    if (!row) {
+      throw new HubError("PLOT_NOT_FOUND", "找不到这条分集剧情", 404);
+    }
+    if (this.resynthControllers.has(plotId)) {
+      throw new HubError("PLOT_RESYNTH_IN_PROGRESS", "该集剧情正在重新总结中，请稍候", 409);
+    }
+    if (!this.deps.synthesizePlot || (this.deps.isDigestConfigured && !this.deps.isDigestConfigured())) {
+      throw new HubError("DIGEST_NOT_CONFIGURED", "尚未配置摘要模型（请先在设置中配置 digest 槽位）", 400);
+    }
+    const sessionId = row.activity_session_id?.trim();
+    if (!sessionId) {
+      throw new HubError("PLOT_SOURCE_NOT_FOUND", "这条分集剧情缺少关联伴看场次，无法重新总结", 400);
+    }
+
+    const sessionCtx = this.readSessionPlotContext(sessionId, item.title);
+    let groups = collectCinemaSessionPlotGroups(this.deps.db, {
+      activitySessionId: sessionId,
+      title: item.title,
+      sinceEventId: sessionCtx.startEventId,
+      untilEventId: sessionCtx.endEventId,
+      fallbackProgressValue: sessionCtx.fallbackProgressValue,
+      fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+    });
+    let matched = groups.find((g) => g.anchorLabel === row.anchor_label);
+    // 若作品后来被 TMDB 补全或手改过标题，回退按原伴看会话标题匹配一次，避免正片标签失配
+    if ((!matched || matched.snippets.length === 0) && sessionCtx.sessionTitle !== item.title) {
+      groups = collectCinemaSessionPlotGroups(this.deps.db, {
+        activitySessionId: sessionId,
+        title: sessionCtx.sessionTitle,
+        sinceEventId: sessionCtx.startEventId,
+        untilEventId: sessionCtx.endEventId,
+        fallbackProgressValue: sessionCtx.fallbackProgressValue,
+        fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+      });
+      matched = groups.find((g) => g.anchorLabel === row.anchor_label);
+    }
+    if (!matched || matched.snippets.length === 0) {
+      throw new HubError("PLOT_SOURCE_EMPTY", "找不到该集对应的原始伴看记录，无法重新总结", 400);
+    }
+
+    const localAc = new AbortController();
+    this.resynthControllers.set(plotId, localAc);
+    const onParentAbort = () => localAc.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) localAc.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+
+    let merged: string | null = null;
+    try {
+      merged = await this.deps.synthesizePlot({
+        title: item.title,
+        anchorLabel: row.anchor_label,
+        snippets: matched.snippets,
+        verifiedCharacters: item.meta.verifiedCharacters,
+        signal: localAc.signal,
+      });
+    } catch {
+      merged = null;
+    } finally {
+      opts.signal?.removeEventListener("abort", onParentAbort);
+      if (this.resynthControllers.get(plotId) === localAc) {
+        this.resynthControllers.delete(plotId);
+      }
+    }
+
+    if (this.stopped || localAc.signal.aborted) {
+      throw new HubError("PLOT_RESYNTH_ABORTED", "重新总结已取消", 502);
+    }
+    const cleaned = merged?.trim() ?? "";
+    if (!cleaned) {
+      throw new HubError("PLOT_SYNTHESIS_FAILED", "重新总结失败：摘要模型超时或返回错误，已保留原内容", 502);
+    }
+
+    const nextAnchorOrder = Math.max(row.anchor_order, matched.anchorOrder);
+    const updateRes = this.deps.db
+      .query(
+        `UPDATE hub_plot_entries
+         SET body = ?, source = 'cinema_digest', anchor_order = ?
+         WHERE id = ? AND item_id = ?`,
+      )
+      .run(cleaned, nextAnchorOrder, plotId, itemId);
+    if (updateRes.changes === 0) {
+      throw new HubError("PLOT_NOT_FOUND", "找不到这条分集剧情（可能已被删除）", 404);
+    }
+
+    const nowMs = this.deps.clock.now();
+    this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
+    this.deps.onUpdated?.(itemId);
+
+    const updatedRow = this.deps.db
+      .query("SELECT * FROM hub_plot_entries WHERE id = ? AND item_id = ?")
+      .get(plotId, itemId) as HubPlotRow;
+    const rec = mapPlotRow(updatedRow);
+    const viewer = opts.viewer ?? "user";
+    const viewerPart = this.getParticipant(itemId, viewer);
+    const locked = isSpoilerLocked({
+      viewer: viewerPart,
+      anchorOrder: rec.anchorOrder,
+      spoilerGuard: true,
+      isOwn: false,
+    });
+    return {
+      id: rec.id,
+      itemId: rec.itemId,
+      anchorOrder: rec.anchorOrder,
+      anchorLabel: rec.anchorLabel,
+      source: rec.source,
+      activitySessionId: rec.activitySessionId,
+      locked,
+      body: locked ? null : rec.body,
+      createdAt: rec.createdAt,
+    };
+  }
+
+  /** 删除单条分集剧情（不动原始 events 伴看记录） */
+  deletePlot(itemId: string, plotId: string): boolean {
+    const existing = this.deps.db
+      .query("SELECT id FROM hub_plot_entries WHERE id = ? AND item_id = ?")
+      .get(plotId, itemId) as { id: string } | null;
+    if (!existing) return false;
+    const ac = this.resynthControllers.get(plotId);
+    if (ac) {
+      ac.abort(new Error("PLOT_DELETED"));
+      this.resynthControllers.delete(plotId);
+    }
+    this.deps.db
+      .query("DELETE FROM hub_plot_entries WHERE id = ? AND item_id = ?")
+      .run(plotId, itemId);
+    this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(this.deps.clock.now(), itemId);
+    this.deps.onUpdated?.(itemId);
+    return true;
+  }
+
   // ── Cinema 伴看联动：自动建档、推进双人进度、结束后合成分集剧情 ──────────
 
   syncCinemaSession(session: ActivitySessionView | null): HubItemRecord | null {
@@ -1459,36 +1685,15 @@ export class HubService {
     if (!item) return 0;
 
     // 读 activity_sessions 拿本场兜底分集与进度（防止某些 digest 快照没带 episodeTitle）
-    let fallbackProgressValue = 0;
-    let fallbackEpisodeLabel = "正片";
-    const sessionRow = this.deps.db
-      .query("SELECT title, metadata FROM activity_sessions WHERE id = ?")
-      .get(summary.sessionId) as { title: string; metadata: string | null } | null;
-    if (sessionRow?.metadata) {
-      try {
-        const meta = JSON.parse(sessionRow.metadata) as Record<string, unknown>;
-        const parsed = parseScreenProgress({
-          title: item.title,
-          season: typeof meta.season === "number" ? meta.season : undefined,
-          episode: typeof meta.episode === "number" ? meta.episode : undefined,
-          episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
-          progress: typeof meta.progress === "string" ? meta.progress : undefined,
-          positionSec: typeof meta.positionSec === "number" ? meta.positionSec : undefined,
-        });
-        fallbackProgressValue = parsed.progressValue;
-        fallbackEpisodeLabel = parsed.episodeGroupLabel;
-      } catch {
-        // 忽略损坏 metadata
-      }
-    }
+    const sessionCtx = this.readSessionPlotContext(summary.sessionId, item.title);
 
     const groups = collectCinemaSessionPlotGroups(this.deps.db, {
       activitySessionId: summary.sessionId,
       title: item.title,
-      sinceEventId: summary.sinceEventId,
-      untilEventId: summary.untilEventId,
-      fallbackProgressValue,
-      fallbackEpisodeLabel,
+      sinceEventId: summary.sinceEventId ?? sessionCtx.startEventId,
+      untilEventId: summary.untilEventId ?? sessionCtx.endEventId,
+      fallbackProgressValue: sessionCtx.fallbackProgressValue,
+      fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
     });
 
     const nowMs = this.deps.clock.now();
