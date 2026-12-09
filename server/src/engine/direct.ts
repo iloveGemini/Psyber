@@ -1465,7 +1465,7 @@ export class DirectEngine {
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
     voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
-    userShare?: { title: string; content: string };
+    userShare?: { title: string; content: string; images?: string[] };
     urgent?: boolean;
     wakeReason?: string;
     activityHint?: string;
@@ -1818,8 +1818,13 @@ export class DirectEngine {
       loadedMediaRefs.length > 0 ? `[图片引用: ${loadedMediaRefs.join(", ")}]` : "";
     const unavailableNote =
       unavailableAttachmentCount > 0 ? `[附带了 ${unavailableAttachmentCount} 张图片，暂无法读取]` : "";
+    const userShareImages = Array.isArray(opts.userShare?.images)
+      ? opts.userShare.images.filter((s) => s.trim().length > 0)
+      : [];
+    const userShareImageNote =
+      userShareImages.length > 0 ? `\n[附带图片引用: ${userShareImages.join(", ")}]` : "";
     const userShareBlock = opts.userShare?.content?.trim()
-      ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}`
+      ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}${userShareImageNote}`
       : "";
     const topText = [displayUserText, userShareBlock, videoNote, mediaRefNote, unavailableNote]
       .filter((s) => s.trim().length > 0)
@@ -2269,6 +2274,13 @@ export class DirectEngine {
                   ? (rawUserShare as { title: string }).title
                   : "未命名便签",
               content: (rawUserShare as { content: string }).content,
+              ...(Array.isArray((rawUserShare as { images?: unknown }).images)
+                ? {
+                    images: ((rawUserShare as { images: unknown[] }).images).filter(
+                      (x): x is string => typeof x === "string" && x.trim().length > 0,
+                    ),
+                  }
+                : {}),
             }
           : undefined;
       const dynamic = await this.buildDynamicUserMessage({

@@ -1230,7 +1230,10 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     ),
                 ],
                 if (item.userShare != null)
-                  UserShareCard(share: item.userShare!),
+                  UserShareCard(
+                    share: item.userShare!,
+                    profile: widget.controller.profileNotifier.value,
+                  ),
                 for (final deskCard in item.deskCards.take(5))
                   DeskCard(
                     card: deskCard,
@@ -1244,6 +1247,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 for (final share in item.shares)
                   ShareCard(
                     share: share,
+                    profile: widget.controller.profileNotifier.value,
                     onOpen: widget.controller.openShare,
                   ),
                 if (item.aborted)

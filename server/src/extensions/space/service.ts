@@ -10,11 +10,15 @@ import { resolveRealPathSafe } from "../bash.ts";
 import {
   buildExcerpt,
   canActorMoveToDrawer,
+  computeCapsuleState,
+  parseUnlockAtMs,
   deriveMarkdownTitle,
   inferAuthor,
   inferContributors,
   inferNoteKind,
+  isCapsuleConcealed,
   mergeContributor,
+  normalizeUnlockAtInput,
   parseChecklistSummary,
   parseSpaceMarkdown,
   parseTimestampMs,
@@ -22,6 +26,7 @@ import {
 } from "./frontmatter.ts";
 import {
   VALID_COLLECTION_KINDS,
+  type CapsuleState,
   type CollectionKind,
   type DeskCardRecord,
   type DeskDoorNoteItem,
@@ -211,6 +216,14 @@ export class DeskOwnershipError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "DeskOwnershipError";
+  }
+}
+
+export class CapsuleSealedError extends Error {
+  readonly code = "CAPSULE_SEALED";
+  constructor(message = "这封时间胶囊尚未拆封，请先拆开火漆后再分享") {
+    super(message);
+    this.name = "CapsuleSealedError";
   }
 }
 
@@ -478,6 +491,12 @@ export class SpaceService {
     const contributors = inferContributors(frontmatter, author);
     const coauthored = contributors.includes("user") && contributors.includes("resident");
     const canUserMoveToDrawer = canActorMoveToDrawer(author, contributors, "user");
+    const capsuleState = computeCapsuleState(
+      frontmatter.unlock_at,
+      frontmatter.unsealed_at,
+      this.deps.clock.now(),
+    );
+    const concealed = isCapsuleConcealed(capsuleState);
     const createdAt = parseTimestampMs(frontmatter.created, birthtimeMs);
     const updatedAt = Math.max(parseTimestampMs(frontmatter.updated, mtimeMs), mtimeMs);
     return {
@@ -489,9 +508,12 @@ export class SpaceService {
       coauthored,
       canUserMoveToDrawer,
       pinned: frontmatter.pinned === true,
-      excerpt: buildExcerpt(body),
-      ...(checklistSummary ? { checklistSummary } : {}),
-      images: frontmatter.images ?? [],
+      excerpt: concealed ? "" : buildExcerpt(body),
+      ...(!concealed && checklistSummary ? { checklistSummary } : {}),
+      images: concealed ? [] : (frontmatter.images ?? []),
+      ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
+      ...(frontmatter.unsealed_at ? { unsealedAt: frontmatter.unsealed_at } : {}),
+      capsuleState,
       createdAt,
       updatedAt,
     };
@@ -536,7 +558,10 @@ export class SpaceService {
     });
   }
 
-  async readDeskFile(rawRelPath: string): Promise<DeskNoteDetail | null> {
+  async readDeskFile(
+    rawRelPath: string,
+    opts: { maskSealed?: boolean } = {},
+  ): Promise<DeskNoteDetail | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
     let st: Awaited<ReturnType<typeof fs.stat>>;
     try {
@@ -553,6 +578,9 @@ export class SpaceService {
       Math.floor(st.birthtimeMs || st.mtimeMs),
       Math.floor(st.mtimeMs),
     );
+    if (opts.maskSealed && isCapsuleConcealed(summary.capsuleState)) {
+      return { ...summary, content: "", raw: "" };
+    }
     return { ...summary, content: body, raw };
   }
 
@@ -571,6 +599,17 @@ export class SpaceService {
       throw new Error("文件过大（超过 20 MB 限制）");
     }
     const buf = await fs.readFile(absPath);
+    if (path.extname(relPath).toLowerCase() === ".md") {
+      const { frontmatter } = parseSpaceMarkdown(buf.toString("utf8"));
+      const capsuleState = computeCapsuleState(
+        frontmatter.unlock_at,
+        frontmatter.unsealed_at,
+        this.deps.clock.now(),
+      );
+      if (isCapsuleConcealed(capsuleState)) {
+        throw new CapsuleSealedError("这封时间胶囊尚未拆封，拆开火漆前暂不支持读取原始文件");
+      }
+    }
     const { mimeType } = guessMimeType(relPath);
     return {
       bytes: new Uint8Array(buf),
@@ -579,18 +618,49 @@ export class SpaceService {
     };
   }
 
+  async inspectDeskCapsule(rawRelPath: string): Promise<{
+    concealed: boolean;
+    capsuleState: CapsuleState;
+    title: string;
+    unlockAt?: string;
+  } | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    if (path.extname(relPath).toLowerCase() !== ".md") return null;
+    try {
+      const st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      const raw = await fs.readFile(absPath, "utf8");
+      const { frontmatter, body } = parseSpaceMarkdown(raw);
+      const capsuleState = computeCapsuleState(
+        frontmatter.unlock_at,
+        frontmatter.unsealed_at,
+        this.deps.clock.now(),
+      );
+      return {
+        concealed: isCapsuleConcealed(capsuleState),
+        capsuleState,
+        title: deriveMarkdownTitle(frontmatter, body, relPath),
+        ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async createDeskNote(input: {
     title?: string;
     kind?: SpaceNoteKind;
     content: string;
     pinned?: boolean;
     images?: string[];
+    unlockAt?: string;
     author?: SpaceActor;
   }): Promise<DeskNoteDetail> {
     const content = input.content ?? "";
     if (content.length > MAX_NOTE_CONTENT_CHARS) {
       throw new Error("正文过长");
     }
+    const normalizedUnlockAt = normalizeUnlockAtInput(input.unlockAt);
     await fs.mkdir(this.deskDir, { recursive: true });
     const nowMs = this.deps.clock.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -611,6 +681,7 @@ export class SpaceService {
       contributors: [creator],
       pinned: input.pinned === true,
       ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+      ...(normalizedUnlockAt ? { unlock_at: normalizedUnlockAt } : {}),
       created: nowIso,
       updated: nowIso,
     };
@@ -629,6 +700,7 @@ export class SpaceService {
     kind?: SpaceNoteKind;
     pinned?: boolean;
     images?: string[];
+    unlockAt?: string | null;
   }): Promise<DeskNoteDetail | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, input.path);
     let existingRaw: string;
@@ -641,21 +713,44 @@ export class SpaceService {
       return null;
     }
     const { frontmatter: oldFm, body: oldBody } = parseSpaceMarkdown(existingRaw);
+    const nowMs = this.deps.clock.now();
+    const oldCapsuleState = computeCapsuleState(oldFm.unlock_at, oldFm.unsealed_at, nowMs);
+    if (
+      isCapsuleConcealed(oldCapsuleState) &&
+      (input.title !== undefined ||
+        input.content !== undefined ||
+        input.kind !== undefined ||
+        input.images !== undefined)
+    ) {
+      throw new CapsuleSealedError("这封时间胶囊尚未拆封，请先拆开火漆后再编辑正文");
+    }
     const nextContent = input.content !== undefined ? input.content : oldBody;
     if (nextContent.length > MAX_NOTE_CONTENT_CHARS) {
       throw new Error("正文过长");
     }
-    const nowMs = this.deps.clock.now();
     const oldAuthor = inferAuthor(oldFm, "resident");
     const oldContributors = inferContributors(oldFm, oldAuthor);
     const editedContent =
       input.title !== undefined ||
       input.content !== undefined ||
       input.kind !== undefined ||
-      input.images !== undefined;
+      input.images !== undefined ||
+      input.unlockAt !== undefined;
     const nextContributors = editedContent
       ? mergeContributor(oldContributors, "user")
       : oldContributors;
+    let nextUnlockAt = oldFm.unlock_at;
+    let nextUnsealedAt = oldFm.unsealed_at;
+    if (input.unlockAt === null) {
+      nextUnlockAt = undefined;
+      nextUnsealedAt = undefined;
+    } else if (input.unlockAt !== undefined) {
+      const normalized = normalizeUnlockAtInput(input.unlockAt);
+      nextUnlockAt = normalized;
+      if (!normalized || normalized !== oldFm.unlock_at) {
+        nextUnsealedAt = undefined;
+      }
+    }
     const nextFm: SpaceFrontmatter = {
       ...oldFm,
       title:
@@ -670,11 +765,46 @@ export class SpaceService {
       contributors: nextContributors,
       pinned: input.pinned !== undefined ? input.pinned : oldFm.pinned === true,
       images: input.images !== undefined ? input.images : oldFm.images,
+      unlock_at: nextUnlockAt,
+      unsealed_at: nextUnsealedAt,
       created: oldFm.created ?? new Date(Math.floor(st.birthtimeMs || st.mtimeMs)).toISOString(),
       updated: new Date(nowMs).toISOString(),
     };
     const raw = serializeSpaceMarkdown(nextFm, nextContent);
     await this.atomicWriteFile(absPath, raw);
+    return this.readDeskFile(relPath);
+  }
+
+  /**
+   * 拆封书桌时间胶囊：写入 unsealed_at，绝不修改 author 或 contributors（拆封不等于共创编辑）。
+   */
+  async unsealDeskNote(rawRelPath: string): Promise<DeskNoteDetail | null> {
+    const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    let existingRaw: string;
+    let st: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      st = await fs.stat(absPath);
+      if (!st.isFile()) return null;
+      existingRaw = await fs.readFile(absPath, "utf8");
+    } catch {
+      return null;
+    }
+    const { frontmatter: oldFm, body } = parseSpaceMarkdown(existingRaw);
+    if (parseUnlockAtMs(oldFm.unlock_at) === null || oldFm.unsealed_at) {
+      return this.readDeskFile(relPath);
+    }
+    const nowIso = new Date(this.deps.clock.now()).toISOString();
+    const oldAuthor = inferAuthor(oldFm, "resident");
+    const oldContributors = inferContributors(oldFm, oldAuthor);
+    const nextFm: SpaceFrontmatter = {
+      ...oldFm,
+      author: oldAuthor,
+      contributors: oldContributors,
+      unsealed_at: nowIso,
+      created: oldFm.created ?? new Date(Math.floor(st.birthtimeMs || st.mtimeMs)).toISOString(),
+      updated: oldFm.updated ?? nowIso,
+    };
+    await this.atomicWriteFile(absPath, serializeSpaceMarkdown(nextFm, body));
     return this.readDeskFile(relPath);
   }
 
@@ -714,6 +844,8 @@ export class SpaceService {
       author: "user",
       visible_title: false,
       ...(oldFm.images && oldFm.images.length > 0 ? { images: oldFm.images } : {}),
+      ...(oldFm.unlock_at ? { unlock_at: oldFm.unlock_at } : {}),
+      ...(oldFm.unsealed_at ? { unsealed_at: oldFm.unsealed_at } : {}),
       created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
       updated: new Date(nowMs).toISOString(),
     };
@@ -748,13 +880,21 @@ export class SpaceService {
       const title = deriveMarkdownTitle(frontmatter, body, relPath);
       const checklistSummary = parseChecklistSummary(body);
       const kind = inferNoteKind(frontmatter, checklistSummary);
+      const capsuleState = computeCapsuleState(
+        frontmatter.unlock_at,
+        frontmatter.unsealed_at,
+        this.deps.clock.now(),
+      );
+      const concealed = isCapsuleConcealed(capsuleState);
       return {
         path: relPath,
         title,
         action,
-        excerpt: buildExcerpt(body, 120),
+        ...(concealed ? {} : { excerpt: buildExcerpt(body, 120) }),
         kind,
         isMarkdown: true,
+        ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
+        ...(capsuleState !== "none" ? { capsuleState } : {}),
       };
     } catch {
       return null;
@@ -789,20 +929,27 @@ export class SpaceService {
       lines.push("桌边置顶便利贴：");
       let pinnedChars = 0;
       for (const item of pinnedItems) {
-        const detail = await this.readDeskFile(item.path);
-        const unchecked: string[] = [];
-        if (detail && item.kind === "checklist") {
-          for (const ln of detail.content.split(/\r?\n/)) {
-            const m = /^\s*[-*]\s+\[\s\]\s+(.+)$/.exec(ln);
-            if (m && m[1]?.trim()) unchecked.push(m[1].trim());
+        let snippet: string;
+        if (item.capsuleState === "sealed") {
+          snippet = `时间胶囊 · 封存至 ${item.unlockAt ?? "未来"}（到期前暂不展开正文）`;
+        } else if (item.capsuleState === "ready") {
+          snippet = `时间胶囊 · 已到 ${item.unlockAt ?? "拆封日"}，等待拆封火漆`;
+        } else {
+          const detail = await this.readDeskFile(item.path);
+          const unchecked: string[] = [];
+          if (detail && item.kind === "checklist") {
+            for (const ln of detail.content.split(/\r?\n/)) {
+              const m = /^\s*[-*]\s+\[\s\]\s+(.+)$/.exec(ln);
+              if (m && m[1]?.trim()) unchecked.push(m[1].trim());
+            }
           }
+          snippet =
+            item.kind === "checklist"
+              ? unchecked.length > 0
+                ? `未勾 ${unchecked.length} 项：${unchecked.slice(0, 4).join(" / ")}`
+                : "已全部勾选"
+              : item.excerpt;
         }
-        const snippet =
-          item.kind === "checklist"
-            ? unchecked.length > 0
-              ? `未勾 ${unchecked.length} 项：${unchecked.slice(0, 4).join(" / ")}`
-              : "已全部勾选"
-            : item.excerpt;
         const row = `- [${item.path}] 《${item.title}》：${snippet.slice(0, 160)}`;
         if (pinnedChars + row.length > 600 && pinnedChars > 0) break;
         lines.push(row);
@@ -813,7 +960,14 @@ export class SpaceService {
     if (freshUserItems.length > 0) {
       lines.push("对方最近在书桌上放了或改动了以下内容：");
       for (const item of freshUserItems) {
-        const preview = item.excerpt ? `—— ${item.excerpt.slice(0, 120)}` : "";
+        const preview =
+          item.capsuleState === "sealed"
+            ? `—— 时间胶囊 · 封存至 ${item.unlockAt ?? "未来"}（到期前暂不展开正文）`
+            : item.capsuleState === "ready"
+              ? `—— 时间胶囊 · 已到 ${item.unlockAt ?? "拆封日"}，等待拆封火漆`
+              : item.excerpt
+                ? `—— ${item.excerpt.slice(0, 120)}`
+                : "";
         lines.push(`- [${item.path}] 《${item.title}》${preview}`);
       }
     }
@@ -844,6 +998,12 @@ export class SpaceService {
     const title = deriveMarkdownTitle(frontmatter, body, `${id}.md`);
     const checklistSummary = parseChecklistSummary(body);
     const kind = inferNoteKind(frontmatter, checklistSummary);
+    const capsuleState = computeCapsuleState(
+      frontmatter.unlock_at,
+      frontmatter.unsealed_at,
+      this.deps.clock.now(),
+    );
+    const concealed = isCapsuleConcealed(capsuleState);
     const createdAt = parseTimestampMs(frontmatter.created, birthtimeMs);
     const updatedAt = Math.max(parseTimestampMs(frontmatter.updated, mtimeMs), mtimeMs);
     return {
@@ -851,10 +1011,12 @@ export class SpaceService {
       title,
       kind,
       visibleTitle: frontmatter.visible_title === true,
-      excerpt: buildExcerpt(body),
-      ...(checklistSummary ? { checklistSummary } : {}),
-      images: frontmatter.images ?? [],
+      excerpt: concealed ? "" : buildExcerpt(body),
+      ...(!concealed && checklistSummary ? { checklistSummary } : {}),
+      images: concealed ? [] : (frontmatter.images ?? []),
       ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
+      ...(frontmatter.unsealed_at ? { unsealedAt: frontmatter.unsealed_at } : {}),
+      capsuleState,
       createdAt,
       updatedAt,
     };
@@ -924,7 +1086,10 @@ export class SpaceService {
       }));
   }
 
-  async readUserNote(id: string): Promise<UserDrawerNoteDetail | null> {
+  async readUserNote(
+    id: string,
+    opts: { maskSealed?: boolean } = {},
+  ): Promise<UserDrawerNoteDetail | null> {
     const abs = this.noteAbsPath(id);
     let st: Awaited<ReturnType<typeof fs.stat>>;
     try {
@@ -941,6 +1106,9 @@ export class SpaceService {
       Math.floor(st.birthtimeMs || st.mtimeMs),
       Math.floor(st.mtimeMs),
     );
+    if (opts.maskSealed && isCapsuleConcealed(summary.capsuleState)) {
+      return { ...summary, content: "", raw: "" };
+    }
     return { ...summary, content: body, raw };
   }
 
@@ -956,6 +1124,7 @@ export class SpaceService {
     if (content.length > MAX_NOTE_CONTENT_CHARS) {
       throw new Error("正文过长");
     }
+    const normalizedUnlockAt = normalizeUnlockAtInput(input.unlockAt);
     await fs.mkdir(this.userNotesDir, { recursive: true });
     const nowMs = this.deps.clock.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -973,7 +1142,7 @@ export class SpaceService {
       author: "user",
       visible_title: input.visibleTitle === true,
       ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-      ...(input.unlockAt?.trim() ? { unlock_at: input.unlockAt.trim() } : {}),
+      ...(normalizedUnlockAt ? { unlock_at: normalizedUnlockAt } : {}),
       created: nowIso,
       updated: nowIso,
     };
@@ -997,17 +1166,38 @@ export class SpaceService {
     const existing = await this.readUserNote(id);
     if (!existing) return null;
     const { frontmatter: oldFm, body: oldBody } = parseSpaceMarkdown(existing.raw);
+    const nowMs = this.deps.clock.now();
+    if (
+      isCapsuleConcealed(existing.capsuleState) &&
+      (patch.title !== undefined ||
+        patch.content !== undefined ||
+        patch.kind !== undefined ||
+        patch.images !== undefined)
+    ) {
+      throw new CapsuleSealedError("这封时间胶囊尚未拆封，请先拆开火漆后再编辑正文");
+    }
     const nextContent = patch.content !== undefined ? patch.content : oldBody;
     if (nextContent.length > MAX_NOTE_CONTENT_CHARS) {
       throw new Error("正文过长");
     }
-    const nowMs = this.deps.clock.now();
     const nextVisible =
       patch.visibleTitle !== undefined ? patch.visibleTitle : oldFm.visible_title === true;
     const nextTitle =
       patch.title !== undefined
         ? patch.title.trim().slice(0, 100) || deriveMarkdownTitle({}, nextContent, `${id}.md`)
         : existing.title;
+    let nextUnlockAt = oldFm.unlock_at;
+    let nextUnsealedAt = oldFm.unsealed_at;
+    if (patch.unlockAt === null) {
+      nextUnlockAt = undefined;
+      nextUnsealedAt = undefined;
+    } else if (patch.unlockAt !== undefined) {
+      const normalized = normalizeUnlockAtInput(patch.unlockAt);
+      nextUnlockAt = normalized;
+      if (!normalized || normalized !== oldFm.unlock_at) {
+        nextUnsealedAt = undefined;
+      }
+    }
     const nextFm: SpaceFrontmatter = {
       title: nextTitle,
       kind:
@@ -1017,12 +1207,8 @@ export class SpaceService {
       author: "user",
       visible_title: nextVisible,
       images: patch.images !== undefined ? patch.images : oldFm.images,
-      unlock_at:
-        patch.unlockAt === null
-          ? undefined
-          : patch.unlockAt !== undefined
-            ? patch.unlockAt.trim() || undefined
-            : oldFm.unlock_at,
+      unlock_at: nextUnlockAt,
+      unsealed_at: nextUnsealedAt,
       created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
       updated: new Date(nowMs).toISOString(),
     };
@@ -1037,6 +1223,27 @@ export class SpaceService {
         )
         .run(nowMs, id);
     }
+    return this.readUserNote(id);
+  }
+
+  /**
+   * 拆封我的抽屉时间胶囊：写入 unsealed_at 并返回包含正文的详情。
+   */
+  async unsealUserNote(id: string): Promise<UserDrawerNoteDetail | null> {
+    const existing = await this.readUserNote(id);
+    if (!existing) return null;
+    const { frontmatter: oldFm, body } = parseSpaceMarkdown(existing.raw);
+    if (parseUnlockAtMs(oldFm.unlock_at) === null || oldFm.unsealed_at) {
+      return existing;
+    }
+    const nowIso = new Date(this.deps.clock.now()).toISOString();
+    const nextFm: SpaceFrontmatter = {
+      ...oldFm,
+      unsealed_at: nowIso,
+      created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
+      updated: oldFm.updated ?? nowIso,
+    };
+    await this.atomicWriteFile(this.noteAbsPath(id), serializeSpaceMarkdown(nextFm, body));
     return this.readUserNote(id);
   }
 
@@ -1074,6 +1281,8 @@ export class SpaceService {
       contributors: ["user"],
       pinned: false,
       ...(oldFm.images && oldFm.images.length > 0 ? { images: oldFm.images } : {}),
+      ...(oldFm.unlock_at ? { unlock_at: oldFm.unlock_at } : {}),
+      ...(oldFm.unsealed_at ? { unsealed_at: oldFm.unsealed_at } : {}),
       created: oldFm.created ?? new Date(existing.createdAt).toISOString(),
       updated: new Date(nowMs).toISOString(),
     };
@@ -1305,7 +1514,7 @@ export class SpaceService {
    */
   async readResidentPrivateFile(
     rawRelPath: string,
-  ): Promise<{ path: string; title: string; content: string; raw: string } | null> {
+  ): Promise<{ path: string; title: string; content: string; raw: string; images: string[] } | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.privateDir, rawRelPath);
     try {
       const st = await fs.stat(absPath);
@@ -1313,7 +1522,13 @@ export class SpaceService {
       const raw = await fs.readFile(absPath, "utf8");
       const { frontmatter, body } = parseSpaceMarkdown(raw);
       const title = deriveMarkdownTitle(frontmatter, body, relPath);
-      return { path: relPath, title, content: body.trim() || raw.trim(), raw };
+      return {
+        path: relPath,
+        title,
+        content: body.trim() || raw.trim(),
+        raw,
+        images: frontmatter.images ?? [],
+      };
     } catch {
       return null;
     }
@@ -1536,6 +1751,9 @@ export class SpaceService {
     if (!note) {
       throw new Error("原抽屉条目已不存在");
     }
+    if (isCapsuleConcealed(note.capsuleState)) {
+      throw new CapsuleSealedError();
+    }
     this.deps.db
       .query(
         `UPDATE drawer_access_requests
@@ -1596,7 +1814,7 @@ export class SpaceService {
     replyNote?: string;
   }): Promise<{
     request: DrawerAccessRequestRecord;
-    sharePayload?: { title: string; content: string; fromPrivatePath: string };
+    sharePayload?: { title: string; content: string; fromPrivatePath: string; images?: string[] };
     deskPath?: string;
     deskCard?: DeskCardRecord;
   }> {
@@ -1669,6 +1887,7 @@ export class SpaceService {
         title: entry.title,
         content: entry.content,
         fromPrivatePath: entry.path,
+        ...(entry.images.length > 0 ? { images: entry.images } : {}),
       },
     };
   }

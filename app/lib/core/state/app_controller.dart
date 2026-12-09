@@ -1729,6 +1729,7 @@ class AppController {
     required String content,
     bool pinned = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1739,6 +1740,7 @@ class AppController {
       content: content,
       pinned: pinned,
       images: images,
+      unlockAt: unlockAt,
     );
     deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
     return item;
@@ -1751,6 +1753,8 @@ class AppController {
     String? kind,
     bool? pinned,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1762,7 +1766,17 @@ class AppController {
       kind: kind,
       pinned: pinned,
       images: images,
+      unlockAt: unlockAt,
+      clearUnlockAt: clearUnlockAt,
     );
+    deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<DeskNoteDetail?> unsealDeskNote(String path) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.unsealDeskNote(profile, path);
     deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
     return item;
   }
@@ -1804,6 +1818,7 @@ class AppController {
     required String content,
     bool visibleTitle = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1814,6 +1829,7 @@ class AppController {
       content: content,
       visibleTitle: visibleTitle,
       images: images,
+      unlockAt: unlockAt,
     );
     drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
     return item;
@@ -1826,6 +1842,8 @@ class AppController {
     String? kind,
     bool? visibleTitle,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1837,7 +1855,17 @@ class AppController {
       kind: kind,
       visibleTitle: visibleTitle,
       images: images,
+      unlockAt: unlockAt,
+      clearUnlockAt: clearUnlockAt,
     );
+    drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
+    return item;
+  }
+
+  Future<UserDrawerNoteDetail?> unsealMyDrawerNote(String id) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final item = await _api.unsealMyDrawerNote(profile, id);
     drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
     return item;
   }

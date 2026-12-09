@@ -1,6 +1,6 @@
 # Spec 09 · 共享书桌（Desk）与双向对称抽屉（Drawer）规程
 
-> **版本**：v0.1（2026-12-09 拍板定稿：建立「聊天 · 书桌 · 抽屉（我的 / TA 的）· 架子」四空间模型；复用 `<dataDir>/desk/` 为双方共享书桌；取消 App 内用户单向强拆抽屉，升级为双向对称「露标题 + 请求查阅」；统一复用 `fs_*` + `space` 取代专用 `drawer_read`/`drawer_write`；重定义 `ShareCard` 为抽屉一次性会话级递阅，`desk/` 写入默认共享并直出可点开书桌卡）
+> **版本**：v0.2（2026-12-09 补全 Phase 3 契约：时间胶囊 `unlock_at`/`unsealed_at` 三态火漆封存与拆封端点、不剧透护栏、以及书桌/抽屉/分享卡/私藏匣图片附件渲染；延续四空间模型、共享书桌归属与共创守卫、双向对称抽屉与统一 `fs_*`）
 > **地位**：Ring 2 独立扩展与主体性边界升级规程（先落契约，按切片落地，绝不破坏既有陪伴与记忆主链路）。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C1.6, C3.6, C3.7, C6.2, C6.3, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2/§4/§5/§7 · [`API.md`](../API.md) · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) · [`02-memory-execution.md`](02-memory-execution.md) · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md)
 > **规划模块**：`server/src/extensions/space/`（`desk.ts` / `drawer.ts` / `collections.ts` / `requests.ts`）、`server/src/extensions/fs_tools.ts`、`server/src/extensions/bash.ts`、`server/src/api/space_routes.ts`、`app/lib/features/space/`
@@ -85,7 +85,8 @@ visible_title: false     # 仅 user_drawer/ 生效：默认 false 完全隐身�
 hidden: false            # 仅 private/ 生效：默认 false 露标题；true（或位于 _hidden/）时连标题也隐藏
 images:                  # 可选：附带图片，复用 media/<hash>
   - "media:sha256..."
-unlock_at: 2027-03-01    # 可选（Phase 3 时间胶囊彩蛋）：未到期前在 UI 呈火漆封存态
+unlock_at: 2027-03-01    # 可选（Phase 3 时间胶囊）：YYYY-MM-DD 或 ISO 时间，未拆封前呈火漆信封态、不剧透正文
+unsealed_at: 2027-03-01T08:00:00Z # 可选：点击拆封火漆后自动写入，保留「已拆封时间胶囊」纪念标
 created: 2026-12-09T21:30:00+08:00
 updated: 2026-12-09T21:35:00+08:00
 ---
@@ -95,6 +96,14 @@ updated: 2026-12-09T21:35:00+08:00
 ```
 
 - **便利贴勾选语法**：采用标准 Markdown `- [ ] ` / `- [x] `。用户在前端勾选即原地更新对应行并刷新 `updated`；Psyber 通过 `fs_read(space="desk")` 即可天然读懂并（在合适时）用 `fs_edit` 互动。
+- **时间胶囊三态与防剧透护栏（Phase 3）**：
+  - 支持在「书桌」或「我的抽屉」给任意随手记/信件设置 `unlock_at`（`YYYY-MM-DD` 按本机当日 `00:00` 计，或完整 ISO 时间戳），服务端结合 `Clock.now()` 计算 `capsuleState`:
+    - `none`：普通纸页（未设置 `unlock_at`）；
+    - `sealed`：已设 `unlock_at`、尚无 `unsealed_at` 且 `now < unlockAt`（封存中）；
+    - `ready`：已设 `unlock_at`、尚无 `unsealed_at` 且 `now >= unlockAt`（已到期，等待点击火漆拆封）；
+    - `unsealed`：已写入 `unsealed_at`（已拆封，恢复正常正文阅读并在纸眉留一行纪念标）。
+  - 凡处于 `sealed` 或 `ready` 的时间胶囊：列表摘要 `excerpt` 置空不剧透；`GET /api/v1/desk/file` 与 `GET /api/v1/drawer/mine/notes/:id` 默认返回 `content: ""`；Dynamic Tail `<desk>` 与 `DeskCard` 仅客观提示胶囊封存/到期日期而不泄正文；未拆封的抽屉胶囊禁止触发 `share-once` 意外泄出正文。
+  - 用户点击火漆拆封（到期拆封或主动确认提前拆封）调用 `POST /api/v1/desk/unseal` 或 `POST /api/v1/drawer/mine/notes/:id/unseal`，服务端写入 `unsealed_at` 并返回完整正文；**拆封书桌胶囊不改变 `contributors` 共创归属**。在抽屉与书桌间移动胶囊时，无损保留 `unlock_at` 与 `unsealed_at`。
 
 ### 2.2 历史 `private/*.sealed` 一次性平滑迁移
 
@@ -217,8 +226,9 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 | :--- | :--- |
 | `GET /api/v1/desk` | 汇总书桌全景：返回 `{ items, files, doorNotes }`。<br>• `items`：`desk/` 下的 `.md` 暖纸条目（含 `path`, `title`, `kind`, `author`, `pinned`, `excerpt`, `checklistSummary?: { done, total }`, `images`, `createdAt`, `updatedAt`，按 `pinned DESC, updatedAt DESC` 排序）；<br>• `files`：`desk/` 下非 `.md` 文件（图片直接可预览，其余归「桌角文件」区，含 `path`, `name`, `mimeType`, `size`, `updatedAt`）；<br>• `doorNotes`：近期 `events(kind='door_note')` 投影（默认最近 30 条，支持 `?doorLimit=N`，带已读/拆阅态）。 |
 | `GET /api/v1/desk/file?path=<relPath>` | 读取书桌单个文本/Markdown 文件全文（含解析后的 frontmatter 与正文；图片/二进制文件走 `GET /api/v1/desk/raw?path=<relPath>`）。 |
-| `POST /api/v1/desk/notes` | 用户在书桌新建一条随手记或便利贴：`{ title?, kind?: "note" \| "checklist", content, pinned?, images? }` → 生成安全文件名落盘 `<dataDir>/desk/`，广播 SSE `desk.updated`。 |
-| `PATCH /api/v1/desk/file` | 用户更新书桌 Markdown 条目：`{ path, title?, content?, kind?, pinned?, images? }`（支持快捷勾选便利贴项），更新 `updated` 并广播 `desk.updated`。 |
+| `POST /api/v1/desk/notes` | 用户在书桌新建一条随手记或便利贴：`{ title?, kind?: "note" \| "checklist", content, pinned?, images?, unlockAt? }` → 生成安全文件名落盘 `<dataDir>/desk/`，广播 SSE `desk.updated`。 |
+| `PATCH /api/v1/desk/file` | 用户更新书桌 Markdown 条目：`{ path, title?, content?, kind?, pinned?, images?, unlockAt? }`（支持快捷勾选便利贴项；`unlockAt: null` 可清除胶囊日期），更新 `updated` 并广播 `desk.updated`。 |
+| `POST /api/v1/desk/unseal` | 拆封书桌时间胶囊：`{ path }` → 写入 `unsealed_at`（**不改变 `contributors` 归属**），广播 SSE `desk.updated`，返回包含完整正文的 `item`。 |
 | `DELETE /api/v1/desk/file?path=<relPath>` | 删除书桌条目（先移至系统废纸篓或 `.trash/` 可逆留底），广播 `desk.updated`。 |
 | `POST /api/v1/desk/move-to-drawer` | 用户将书桌某条**自己单独所有**的 `.md` 收回到「我的抽屉」：`{ path }` → 校验归属（对方创建或双方共创一律返回 `403 DESK_OWNERSHIP_FORBIDDEN`）→ 原子移入 `<dataDir>/user_drawer/notes/` 并重置 `visible_title: false`，广播 `desk.updated` 与 `drawer.updated`。 |
 
@@ -233,7 +243,8 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 | `POST /api/v1/drawer/mine/notes` | 新建笔记：`{ title?, kind?, content, visibleTitle?: false, images?, unlockAt? }` → 落盘 `<dataDir>/user_drawer/notes/<id>.md`，广播 `drawer.updated`。 |
 | `PATCH /api/v1/drawer/mine/notes/:id` | 编辑正文、标题、勾选清单项、或切换 `visibleTitle`（「藏深处」↔「露标题」），广播 `drawer.updated`。 |
 | `DELETE /api/v1/drawer/mine/notes/:id` | 删除该篇（同时自动 `cancelled` 关联的 `pending` 请求），广播 `drawer.updated`。 |
-| `POST /api/v1/drawer/mine/notes/:id/move-to-desk` | **永久共享**：原子移动至 `<dataDir>/desk/`（自动带上 `author: user`），广播 `desk.updated` 与 `drawer.updated`。 |
+| `POST /api/v1/drawer/mine/notes/:id/unseal` | 拆封抽屉时间胶囊：写入 `unsealed_at`，广播 SSE `drawer.updated`，返回包含完整正文的 `item`。 |
+| `POST /api/v1/drawer/mine/notes/:id/move-to-desk` | **永久共享**：原子移动至 `<dataDir>/desk/`（自动带上 `author: user`，保留 `images`/`unlock_at`/`unsealed_at`），广播 `desk.updated` 与 `drawer.updated`。 |
 | `POST /api/v1/drawer/mine/notes/:id/share-once` | **一次性递阅**：将正文作为一次性用户分享卡发送至当前聊天（支持可选 `{ message?, clientMessageId }`，原件保留在 `user_drawer/`；门关闭时作为门缝纸条落盘不唤醒）。 |
 
 #### 我的抽屉 · 私藏匣（`/api/v1/drawer/mine/collections/*`）
@@ -316,9 +327,9 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
   - `<events_notice>` 接入双向请求与处理结果的客观通知；
 - **客户端**：落地「TA 的抽屉」露标题清单 + 「请求看看」流程、双方待处理请求卡（「给看这一次 / 摆上书桌 / 先不给看」）、以及笔记「藏深处 / 露标题」开关；移除设置页旧强拆抽屉入口。
 
-### Phase 3 · 生活感彩蛋与未来媒介预留（按兴趣顺手补）
-- 时间胶囊封存（`unlock_at` 到期拆封火漆动效）；
-- 待接入语音条 / 涂鸦生图作品后，零改动复用 `user_collections`（`kind: "voice" | "artwork"`）与 `desk/` 展示。
+### Phase 3 · 时间胶囊火漆仪式、笔记插图与私藏匣媒体渲染
+- **时间胶囊（`unlock_at` + `unsealed_at`）**：书桌与我的抽屉均支持设定未来拆封日期；未到期呈火漆信封封存态（列表/详情/`<desk>`/`DeskCard` 全链路防剧透），到期亮起暖金「可拆封」火漆，点开触发火漆印章拆封动效并落盘 `unsealed_at`（未到期亦提供二次确认「提前拆封」避免锁死）；
+- **笔记插图与私藏匣媒体**：复用 `POST /api/v1/media` 与 `images: ["media:<sha256>"]`，在书桌/抽屉编辑器支持挑图上传与移除、详情页与 `UserShareCard` 展示缩略图画廊与点击查看大图；私藏匣卡片支持渲染 `image` / `artwork` 缩略图并无缝预留 `voice` 音频条展示。
 
 ### 离线验收门槛
 - [ ] **物理隔离单测**：`fs_*` 与 `bash` 任何相对路径、符号链接、绝对路径触碰 `user_drawer/`、`memory/`、`credentials.json` 100% 硬拦截；`space="desk"` 写 `private/...` 路径被防呆拒写；

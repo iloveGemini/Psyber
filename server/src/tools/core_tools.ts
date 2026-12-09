@@ -140,7 +140,7 @@ export function registerCoreTier1Tools(
     /** Spec 09: 供 share(from_private_path) 读取 Psyber 抽屉单篇正文 */
     readPrivateFile?: (
       relPath: string,
-    ) => Promise<{ path: string; title: string; content: string } | null>;
+    ) => Promise<{ path: string; title: string; content: string; images?: string[] } | null>;
   },
 ): void {
   const { memoryTools, events, clock, getConfig, saveConfig, readPrivateFile } = deps;
@@ -543,6 +543,7 @@ export function registerCoreTier1Tools(
       let content = typeof args.content === "string" ? args.content.trim() : "";
       const note = typeof args.note === "string" ? args.note.trim() : "";
       let resolvedPrivatePath: string | undefined;
+      let resolvedPrivateImages: string[] = [];
 
       if (fromPrivatePath) {
         if (!readPrivateFile) {
@@ -554,6 +555,7 @@ export function registerCoreTier1Tools(
             return { ok: false, output: `抽屉里找不到路径为 "${fromPrivatePath}" 的文件。` };
           }
           resolvedPrivatePath = entry.path;
+          resolvedPrivateImages = Array.isArray(entry.images) ? entry.images.filter(Boolean) : [];
           if (!title) title = entry.title;
           content = note ? `${note}\n\n---\n\n${entry.content}` : entry.content;
         } catch (err) {
@@ -571,6 +573,7 @@ export function registerCoreTier1Tools(
         id: ulid(nowMs),
         title: title.slice(0, 80),
         content,
+        ...(resolvedPrivateImages.length > 0 ? { images: resolvedPrivateImages } : {}),
         createdAt: nowMs,
         ...(resolvedPrivatePath ? { fromPrivatePath: resolvedPrivatePath } : {}),
         oneTime: true,

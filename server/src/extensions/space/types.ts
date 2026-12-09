@@ -1,5 +1,6 @@
 export type SpaceNoteKind = "note" | "checklist";
 export type SpaceActor = "user" | "resident";
+export type CapsuleState = "none" | "sealed" | "ready" | "unsealed";
 
 export interface SpaceFrontmatter {
   title?: string;
@@ -11,6 +12,7 @@ export interface SpaceFrontmatter {
   hidden?: boolean;
   images?: string[];
   unlock_at?: string;
+  unsealed_at?: string;
   created?: string;
   updated?: string;
 }
@@ -27,6 +29,8 @@ export interface DeskCardRecord {
   excerpt?: string;
   kind?: SpaceNoteKind;
   isMarkdown: boolean;
+  unlockAt?: string;
+  capsuleState?: CapsuleState;
 }
 
 export interface UserSharePayload {
@@ -50,6 +54,9 @@ export interface DeskNoteSummary {
   excerpt: string;
   checklistSummary?: ChecklistSummary;
   images: string[];
+  unlockAt?: string;
+  unsealedAt?: string;
+  capsuleState: CapsuleState;
   createdAt: number;
   updatedAt: number;
 }
@@ -92,6 +99,8 @@ export interface UserDrawerNoteSummary {
   checklistSummary?: ChecklistSummary;
   images: string[];
   unlockAt?: string;
+  unsealedAt?: string;
+  capsuleState: CapsuleState;
   createdAt: number;
   updatedAt: number;
 }

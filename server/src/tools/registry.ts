@@ -33,6 +33,7 @@ export interface ShareCardRecord {
   id: string;
   title: string;
   content: string;
+  images?: string[];
   createdAt: number;
   openedAt?: number;
   fromPrivatePath?: string;
@@ -47,6 +48,8 @@ export interface DeskCardRecord {
   excerpt?: string;
   kind?: "note" | "checklist";
   isMarkdown: boolean;
+  unlockAt?: string;
+  capsuleState?: "none" | "sealed" | "ready" | "unsealed";
 }
 
 export interface PendingDoorUpdate {

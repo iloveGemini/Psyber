@@ -17,6 +17,8 @@ import {
 } from "./bash.ts";
 import {
   canActorMoveToDrawer,
+  computeCapsuleState,
+  isCapsuleConcealed,
   deriveMarkdownTitle,
   inferAuthor,
   inferContributors,
@@ -257,6 +259,36 @@ async function requestFsApproval(
     };
   }
   return { ok: true };
+}
+
+async function inspectDeskFileCapsule(
+  realPath: string,
+  relPath: string | undefined,
+  spaceService?: SpaceService,
+): Promise<{ concealed: boolean; title: string; unlockAt?: string } | null> {
+  if (path.extname(realPath).toLowerCase() !== ".md") return null;
+  if (spaceService && relPath) {
+    const info = await spaceService.inspectDeskCapsule(relPath);
+    if (info) {
+      return {
+        concealed: info.concealed,
+        title: info.title,
+        unlockAt: info.unlockAt,
+      };
+    }
+  }
+  try {
+    const raw = await fs.readFile(realPath, "utf8");
+    const { frontmatter, body } = parseSpaceMarkdown(raw);
+    const state = computeCapsuleState(frontmatter.unlock_at, frontmatter.unsealed_at, Date.now());
+    return {
+      concealed: isCapsuleConcealed(state),
+      title: deriveMarkdownTitle(frontmatter, body, relPath ?? path.basename(realPath)),
+      unlockAt: frontmatter.unlock_at,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function buildFallbackDeskCard(
@@ -518,6 +550,16 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         }
       }
 
+      if (resolved.effectiveSpace === "desk") {
+        const capsule = await inspectDeskFileCapsule(resolved.realPath, resolved.relPath, spaceService);
+        if (capsule?.concealed) {
+          return {
+            ok: true,
+            output: `[时间胶囊封存中] 《${capsule.title}》（约定拆封日：${capsule.unlockAt ?? "未定"}），拆封火漆前暂不可读取正文。`,
+          };
+        }
+      }
+
       const content = rawBytes.toString("utf8");
       const sliced = sliceTextByLines(content, {
         offset: typeof args.offset === "number" ? args.offset : undefined,
@@ -607,6 +649,16 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         }
       } catch {
         existed = false;
+      }
+
+      if (existed && resolved.effectiveSpace === "desk") {
+        const capsule = await inspectDeskFileCapsule(resolved.realPath, resolved.relPath, spaceService);
+        if (capsule?.concealed) {
+          return {
+            ok: false,
+            output: `《${capsule.title}》是尚未拆封的时间胶囊，拆封火漆前不能覆盖写入。`,
+          };
+        }
       }
 
       const contentToWrite =
@@ -724,6 +776,16 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
           return { ok: false, output: `目标似乎是二进制文件，无法以文本方式编辑：${resolved.relPath ?? resolved.realPath}` };
         }
       }
+      if (resolved.effectiveSpace === "desk") {
+        const capsule = await inspectDeskFileCapsule(resolved.realPath, resolved.relPath, spaceService);
+        if (capsule?.concealed) {
+          return {
+            ok: false,
+            output: `《${capsule.title}》是尚未拆封的时间胶囊，拆封火漆前不能编辑正文。`,
+          };
+        }
+      }
+
       const original = rawBytes.toString("utf8");
 
       const positions = findAllOccurrences(original, oldString);

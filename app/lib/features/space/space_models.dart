@@ -8,6 +8,8 @@ class DeskCardItem {
     this.excerpt,
     this.kind,
     this.isMarkdown = true,
+    this.unlockAt,
+    this.capsuleState = 'none',
   });
 
   final String path;
@@ -16,6 +18,10 @@ class DeskCardItem {
   final String? excerpt;
   final String? kind; // note | checklist
   final bool isMarkdown;
+  final String? unlockAt;
+  final String capsuleState; // none | sealed | ready | unsealed
+
+  bool get isCapsuleConcealed => capsuleState == 'sealed' || capsuleState == 'ready';
 
   String get actionLabel {
     switch (action) {
@@ -36,6 +42,8 @@ class DeskCardItem {
       excerpt: json['excerpt'] as String?,
       kind: json['kind'] as String?,
       isMarkdown: json['isMarkdown'] != false,
+      unlockAt: json['unlockAt'] as String?,
+      capsuleState: json['capsuleState'] as String? ?? 'none',
     );
   }
 }
@@ -99,6 +107,9 @@ class DeskNoteSummary {
     required this.excerpt,
     this.checklistSummary,
     this.images = const <String>[],
+    this.unlockAt,
+    this.unsealedAt,
+    this.capsuleState = 'none',
     required this.createdAt,
     required this.updatedAt,
   });
@@ -114,11 +125,18 @@ class DeskNoteSummary {
   final String excerpt;
   final SpaceChecklistSummary? checklistSummary;
   final List<String> images;
+  final String? unlockAt;
+  final String? unsealedAt;
+  final String capsuleState; // none | sealed | ready | unsealed
   final int createdAt;
   final int updatedAt;
 
   bool get isChecklist => kind == 'checklist';
   bool get isByUser => author == 'user';
+  bool get isCapsuleSealed => capsuleState == 'sealed';
+  bool get isCapsuleReady => capsuleState == 'ready';
+  bool get isCapsuleUnsealed => capsuleState == 'unsealed';
+  bool get isCapsuleConcealed => isCapsuleSealed || isCapsuleReady;
 
   factory DeskNoteSummary.fromJson(Map<String, dynamic> json) {
     final rawChecklist = json['checklistSummary'];
@@ -133,6 +151,10 @@ class DeskNoteSummary {
     final canUserMoveToDrawer = json.containsKey('canUserMoveToDrawer')
         ? json['canUserMoveToDrawer'] == true
         : (author == 'user' && !coauthored);
+    final unlockAt = json['unlockAt'] as String?;
+    final unsealedAt = json['unsealedAt'] as String?;
+    final capsuleState = json['capsuleState'] as String? ??
+        _inferFallbackCapsuleState(unlockAt, unsealedAt);
     return DeskNoteSummary(
       path: json['path'] as String? ?? '',
       title: json['title'] as String? ?? '未命名便签',
@@ -149,6 +171,9 @@ class DeskNoteSummary {
       images: rawImages is List
           ? rawImages.whereType<String>().toList(growable: false)
           : const <String>[],
+      unlockAt: unlockAt,
+      unsealedAt: unsealedAt,
+      capsuleState: capsuleState,
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
     );
@@ -168,6 +193,9 @@ class DeskNoteDetail extends DeskNoteSummary {
     required super.excerpt,
     super.checklistSummary,
     super.images,
+    super.unlockAt,
+    super.unsealedAt,
+    super.capsuleState,
     required super.createdAt,
     required super.updatedAt,
     required this.content,
@@ -191,6 +219,9 @@ class DeskNoteDetail extends DeskNoteSummary {
       excerpt: base.excerpt,
       checklistSummary: base.checklistSummary,
       images: base.images,
+      unlockAt: base.unlockAt,
+      unsealedAt: base.unsealedAt,
+      capsuleState: base.capsuleState,
       createdAt: base.createdAt,
       updatedAt: base.updatedAt,
       content: json['content'] as String? ?? '',
@@ -305,6 +336,8 @@ class UserDrawerNoteSummary {
     this.checklistSummary,
     this.images = const <String>[],
     this.unlockAt,
+    this.unsealedAt,
+    this.capsuleState = 'none',
     required this.createdAt,
     required this.updatedAt,
   });
@@ -317,14 +350,24 @@ class UserDrawerNoteSummary {
   final SpaceChecklistSummary? checklistSummary;
   final List<String> images;
   final String? unlockAt;
+  final String? unsealedAt;
+  final String capsuleState; // none | sealed | ready | unsealed
   final int createdAt;
   final int updatedAt;
 
   bool get isChecklist => kind == 'checklist';
+  bool get isCapsuleSealed => capsuleState == 'sealed';
+  bool get isCapsuleReady => capsuleState == 'ready';
+  bool get isCapsuleUnsealed => capsuleState == 'unsealed';
+  bool get isCapsuleConcealed => isCapsuleSealed || isCapsuleReady;
 
   factory UserDrawerNoteSummary.fromJson(Map<String, dynamic> json) {
     final rawChecklist = json['checklistSummary'];
     final rawImages = json['images'];
+    final unlockAt = json['unlockAt'] as String?;
+    final unsealedAt = json['unsealedAt'] as String?;
+    final capsuleState = json['capsuleState'] as String? ??
+        _inferFallbackCapsuleState(unlockAt, unsealedAt);
     return UserDrawerNoteSummary(
       id: json['id'] as String? ?? '',
       title: json['title'] as String? ?? '未命名笔记',
@@ -337,7 +380,9 @@ class UserDrawerNoteSummary {
       images: rawImages is List
           ? rawImages.whereType<String>().toList(growable: false)
           : const <String>[],
-      unlockAt: json['unlockAt'] as String?,
+      unlockAt: unlockAt,
+      unsealedAt: unsealedAt,
+      capsuleState: capsuleState,
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
     );
@@ -354,6 +399,8 @@ class UserDrawerNoteDetail extends UserDrawerNoteSummary {
     super.checklistSummary,
     super.images,
     super.unlockAt,
+    super.unsealedAt,
+    super.capsuleState,
     required super.createdAt,
     required super.updatedAt,
     required this.content,
@@ -374,12 +421,22 @@ class UserDrawerNoteDetail extends UserDrawerNoteSummary {
       checklistSummary: base.checklistSummary,
       images: base.images,
       unlockAt: base.unlockAt,
+      unsealedAt: base.unsealedAt,
+      capsuleState: base.capsuleState,
       createdAt: base.createdAt,
       updatedAt: base.updatedAt,
       content: json['content'] as String? ?? '',
       raw: json['raw'] as String? ?? '',
     );
   }
+}
+
+String _inferFallbackCapsuleState(String? unlockAt, String? unsealedAt) {
+  if (unlockAt == null || unlockAt.trim().isEmpty) return 'none';
+  if (unsealedAt != null && unsealedAt.trim().isNotEmpty) return 'unsealed';
+  final dt = DateTime.tryParse(unlockAt.trim());
+  if (dt == null) return 'none';
+  return DateTime.now().isBefore(dt) ? 'sealed' : 'ready';
 }
 
 class UserCollectionItem {

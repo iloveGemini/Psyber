@@ -589,6 +589,7 @@ abstract class PsyberApiClient {
     required String content,
     bool pinned = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   });
 
   Future<DeskNoteDetail> updateDeskFile(
@@ -599,7 +600,11 @@ abstract class PsyberApiClient {
     String? kind,
     bool? pinned,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   });
+
+  Future<DeskNoteDetail> unsealDeskNote(ConnectionProfile profile, String path);
 
   Future<void> deleteDeskFile(ConnectionProfile profile, String path);
 
@@ -620,6 +625,7 @@ abstract class PsyberApiClient {
     required String content,
     bool visibleTitle = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   });
 
   Future<UserDrawerNoteDetail> updateMyDrawerNote(
@@ -630,7 +636,11 @@ abstract class PsyberApiClient {
     String? kind,
     bool? visibleTitle,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   });
+
+  Future<UserDrawerNoteDetail> unsealMyDrawerNote(ConnectionProfile profile, String id);
 
   Future<void> deleteMyDrawerNote(ConnectionProfile profile, String id);
 
@@ -2683,6 +2693,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
     required String content,
     bool pinned = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/notes');
     final json = await _requestJson(
@@ -2695,6 +2706,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'content': content,
         'pinned': pinned,
         if (images.isNotEmpty) 'images': images,
+        if (unlockAt != null && unlockAt.trim().isNotEmpty) 'unlockAt': unlockAt.trim(),
       },
     );
     final raw = json['item'];
@@ -2712,6 +2724,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
     String? kind,
     bool? pinned,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/file');
     final json = await _requestJson(
@@ -2725,7 +2739,26 @@ class HttpPsyberApiClient implements PsyberApiClient {
         if (kind != null) 'kind': kind,
         if (pinned != null) 'pinned': pinned,
         if (images != null) 'images': images,
+        if (clearUnlockAt)
+          'unlockAt': null
+        else if (unlockAt != null)
+          'unlockAt': unlockAt,
       },
+    );
+    final raw = json['item'];
+    return DeskNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<DeskNoteDetail> unsealDeskNote(ConnectionProfile profile, String path) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/unseal');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{'path': path},
     );
     final raw = json['item'];
     return DeskNoteDetail.fromJson(
@@ -2799,6 +2832,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
     required String content,
     bool visibleTitle = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes');
     final json = await _requestJson(
@@ -2811,6 +2845,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'content': content,
         'visibleTitle': visibleTitle,
         if (images.isNotEmpty) 'images': images,
+        if (unlockAt != null && unlockAt.trim().isNotEmpty) 'unlockAt': unlockAt.trim(),
       },
     );
     final raw = json['item'];
@@ -2828,6 +2863,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
     String? kind,
     bool? visibleTitle,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}',
@@ -2842,8 +2879,24 @@ class HttpPsyberApiClient implements PsyberApiClient {
         if (kind != null) 'kind': kind,
         if (visibleTitle != null) 'visibleTitle': visibleTitle,
         if (images != null) 'images': images,
+        if (clearUnlockAt)
+          'unlockAt': null
+        else if (unlockAt != null)
+          'unlockAt': unlockAt,
       },
     );
+    final raw = json['item'];
+    return UserDrawerNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> unsealMyDrawerNote(ConnectionProfile profile, String id) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}/unseal',
+    );
+    final json = await _requestJson(method: 'POST', uri: uri, bearerToken: profile.token);
     final raw = json['item'];
     return UserDrawerNoteDetail.fromJson(
       raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
