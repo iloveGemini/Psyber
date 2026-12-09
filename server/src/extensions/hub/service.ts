@@ -1568,7 +1568,7 @@ export class HubService {
       }
     }
 
-    const parsed = parseScreenProgress({
+    const rawParsed = parseScreenProgress({
       title: rawTitle,
       season: typeof meta.season === "number" ? meta.season : undefined,
       episode: typeof meta.episode === "number" ? meta.episode : undefined,
@@ -1580,17 +1580,34 @@ export class HubService {
 
     // 仅明确为电影且本轮无分集号时，按片长 ≥ 90% 自动标看过；避免剧集缺集号快照时把整部剧误标成 done
     const isMovieLike =
-      item.meta.mediaType === "movie" && parsed.season === 0 && parsed.episode === 0;
+      item.meta.mediaType === "movie" && rawParsed.season === 0 && rawParsed.episode === 0;
     const knownDurationSec =
-      parsed.durationSec ??
+      rawParsed.durationSec ??
       (typeof item.meta.runtimeMin === "number" && item.meta.runtimeMin > 0
         ? item.meta.runtimeMin * 60
         : undefined);
+    // 若秒数明显超出已知电影片长（如凌晨挂钟时间或异常 OCR 误报），退回无秒数进度，绝不锁死 progress_value 或误判看过
+    const secExceedsMovieRuntime =
+      isMovieLike &&
+      typeof knownDurationSec === "number" &&
+      knownDurationSec > 0 &&
+      rawParsed.sec > Math.max(knownDurationSec * 1.25, knownDurationSec + 600);
+    const parsed = secExceedsMovieRuntime
+      ? parseScreenProgress({
+          title: rawTitle,
+          season: rawParsed.season,
+          episode: rawParsed.episode,
+          episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
+          durationSec: rawParsed.durationSec,
+        })
+      : rawParsed;
     const movieCompleted =
       isMovieLike &&
       typeof knownDurationSec === "number" &&
       knownDurationSec > 0 &&
-      parsed.sec / knownDurationSec >= 0.9;
+      parsed.sec > 0 &&
+      parsed.sec / knownDurationSec >= 0.9 &&
+      parsed.sec <= Math.max(knownDurationSec * 1.25, knownDurationSec + 600);
 
     for (const actor of ["user", "resident"] as const) {
       const existing = this.getParticipant(item.id, actor);

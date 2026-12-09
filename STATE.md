@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-09（完成 Tier 1 常驻工具重分层、内置原生 Tavily `web_search`、设置页独立「MCP 扩展」分栏与代码审查收口修复；后端 266/266、客户端 72/72、`cowatch` 20/20 全绿）。
+> 最后更新：2026-12-09（修复伴看未扫到进度条时混入现实挂钟时间导致架子进度锁死 `9999` 与刚开播误标「看过」的端到端缺陷；后端 267/267、客户端 72/72、`cowatch` 20/20 全绿）。
 
 ## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
 
 ### 已完成
+- **伴看与架子进度防挂钟时间污染修复（`screen-share` + `Psyber/server`，2026-12-09）**：
+  - **`cowatch` 采集端**：`ProgressTracker.update()` 在未识别到真实进度条锚点时返回 `""`（不再兜底返回现实挂钟时间 `HH:MM:SS`），并对无总时长时 ≥ 6 小时单时间串及超出总时长的异常进度做拦截；`timeline.py` / `engine.py` / `cli.py` 兼容空进度展示，补齐 `tests/test_core.py` 回归断言（20/20 pass）。
+  - **Psyber 服务端**：`cinema.ts`（`parseProgressToSec`）与 `extensions/hub/types.ts`（`parseScreenProgress`）补齐时间字段边界校验、超总时长拦截与无总时长 ≥ 6 小时防挂钟护栏；`extensions/hub/service.ts`（`syncCinemaSession`）新增已知电影片长上限校验，防止异常秒数锁死 `progress_value = 9999` 或开播即误判电影 `done`，补齐 `tests/hub_shelf.test.ts` 回归用例。
 - **Tier 1 常驻工具调整、内置原生 `web_search`（Tavily）与设置页 MCP 独立分栏（`docs/` + `prompts/` + `server/` + `app/`，2026-12-09）**：
   - **契约与提示词**：同步修订 [`prompts/main.md`](prompts/main.md)（v23）、[`prompts/README.md`](prompts/README.md)、[docs/CAPABILITIES.md](docs/CAPABILITIES.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)、[docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)、[docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 与 [docs/API.md](docs/API.md)。
   - **工具分层与内置联网搜索**：`set_mood` 降至 Tier 3，`share` / `fs_read` / `fs_write` / `fs_edit` 升至 Tier 1（记忆 5 工具与 `express` 保留，保住热写整理复用主对话缓存不击穿），固定冻结排序 `TIER1_TOOL_ORDER`；新增 `server/src/extensions/web_search.ts` 原生对接 Tavily REST API，`core/config.ts` 新增 `webSearch`（预留 `provider` 扩展口），`core/credentials.ts` 新增 `tavilyApiKey`（`0600 credentials.json`），`admin_routes.ts` 支持 `webSearch`/`webSearchSecrets` 校验落盘并在配置 Key 且启用时热注册 `web_search` 进 Tier 1（停用/清 Key 立即注销并失效静态前缀）；补齐 `share.note`/`fs_read` 顶层参数说明与 `webSearchSecrets.tavilyApiKey` 类型校验，新增 `tests/web_search.test.ts`，消除 `tests/chat_ux_and_retry.test.ts` 固定 sleep 计时竞态并对齐相关回归测试。
@@ -49,6 +52,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **266/266 pass**（51 个文件，**4,433** 断言全绿，含 Tier 1 分层、原生 `web_search` 与 Spec 09 全链路用例）。
-- **`screen-share`（2026-12-08）**：`unittest` **20/20 pass**（含批量导入与已有 `still` 剧照保留回归）。
+- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **267/267 pass**（51 个文件，**4,453** 断言全绿，含伴看/架子进度防挂钟时间护栏、Tier 1 分层、原生 `web_search` 与 Spec 09 全链路用例）。
+- **`screen-share`（2026-12-09）**：`unittest` **20/20 pass**（含 `ProgressTracker` 无锚点返回空串与异常进度拦截回归）。
 - **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **72/72 pass**（含独立「MCP 扩展」分栏/总开关、内置 Tavily 联网搜索配置、内置工具分组折叠及 Spec 09 回归用例）。

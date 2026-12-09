@@ -237,14 +237,32 @@ export function formatSecToClock(sec?: number | null): string {
   return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+/** 无总时长上下文时的合理单集/单片播放秒数上限（6 小时），防止把现实挂钟时间（如 20:15:33）当成片内进度 */
+export const MAX_UNBOUNDED_PLAYBACK_SEC = 6 * 3600;
+
 function parseClockToSec(raw?: string | null): number | undefined {
   if (!raw) return undefined;
   const m = raw.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (!m) return undefined;
   if (m[3] !== undefined) {
-    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    const sec = Number(m[3]);
+    if (min >= 60 || sec >= 60) return undefined;
+    return h * 3600 + min * 60 + sec;
   }
-  return Number(m[1]) * 60 + Number(m[2]);
+  const min = Number(m[1]);
+  const sec = Number(m[2]);
+  if (sec >= 60) return undefined;
+  return min * 60 + sec;
+}
+
+function isPlausiblePlaybackSec(sec: number, durationSec?: number): boolean {
+  if (!Number.isFinite(sec) || sec < 0) return false;
+  if (typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0) {
+    return sec <= Math.max(durationSec * 1.15, durationSec + 60);
+  }
+  return sec < MAX_UNBOUNDED_PLAYBACK_SEC;
 }
 
 export interface ParsedScreenProgress {
@@ -296,22 +314,14 @@ export function parseScreenProgress(input: {
     }
   }
 
-  let sec =
-    typeof input.positionSec === "number" && Number.isFinite(input.positionSec) && input.positionSec >= 0
-      ? Math.floor(input.positionSec)
-      : 0;
   let durationSec =
     typeof input.durationSec === "number" && Number.isFinite(input.durationSec) && input.durationSec > 0
       ? Math.floor(input.durationSec)
       : undefined;
 
+  let progressCurSec: number | undefined;
   if (input.progress) {
     const parts = input.progress.split("/").map((p) => p.trim());
-    const curMatch = parts[0]?.match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
-    if (curMatch && sec === 0) {
-      const parsed = parseClockToSec(curMatch[1]);
-      if (parsed !== undefined) sec = parsed;
-    }
     if (parts[1] && durationSec === undefined) {
       const durMatch = parts[1].match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
       if (durMatch) {
@@ -319,6 +329,24 @@ export function parseScreenProgress(input: {
         if (parsed !== undefined && parsed > 0) durationSec = parsed;
       }
     }
+    const curMatch = parts[0]?.match(/(\d{1,2}:\d{2}(?::\d{2})?)/);
+    if (curMatch) {
+      const parsed = parseClockToSec(curMatch[1]);
+      if (parsed !== undefined && isPlausiblePlaybackSec(parsed, durationSec)) {
+        progressCurSec = parsed;
+      }
+    }
+  }
+
+  let sec =
+    typeof input.positionSec === "number" &&
+    Number.isFinite(input.positionSec) &&
+    input.positionSec >= 0 &&
+    isPlausiblePlaybackSec(Math.floor(input.positionSec), durationSec)
+      ? Math.floor(input.positionSec)
+      : 0;
+  if (sec === 0 && progressCurSec !== undefined) {
+    sec = progressCurSec;
   }
 
   const progressValue = encodeScreenProgress(season, episode, sec);
