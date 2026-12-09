@@ -893,4 +893,365 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("Spec 09 Phase 3 时间胶囊三态防剧透、火漆拆封不改归属与笔记插图流转", async () => {
+    const dataDir = await makeTempDir("psyber-spec09-phase3-");
+    const clock = new VirtualClock(Date.parse("2026-12-09T10:00:00+08:00"), "Asia/Shanghai");
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "收到这封刚拆封的信和附带照片啦。" };
+      },
+    };
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+    try {
+      const token = await pairClient(rt);
+      const auth = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+      const fakeImgHash = "a".repeat(64);
+      const fakeImgRef = `media:${fakeImgHash}`;
+
+      // 1. 非法解锁日期应被 400 拒绝
+      const badDateRes = await rt.app.request("/api/v1/drawer/mine/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "非法日期胶囊",
+          content: "正文",
+          unlockAt: "2027-02-30",
+        }),
+      });
+      expect(badDateRes.status).toBe(400);
+
+      // 2. 在我的抽屉创建一封未到期时间胶囊（带插图）
+      const createDrawerCap = await rt.app.request("/api/v1/drawer/mine/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "写给明年春天的信",
+          content: "绝密胶囊正文：希望明年春天去看海",
+          images: [fakeImgRef],
+          unlockAt: "2027-03-01",
+        }),
+      });
+      expect(createDrawerCap.status).toBe(201);
+      const createdCap = (await createDrawerCap.json()) as {
+        item: {
+          id: string;
+          capsuleState: string;
+          unlockAt?: string;
+          excerpt: string;
+          content: string;
+          images: string[];
+        };
+      };
+      expect(createdCap.item.capsuleState).toBe("sealed");
+      expect(createdCap.item.unlockAt).toBe("2027-03-01");
+      // 防剧透：创建回包、列表与详情均不泄正文与附带图
+      expect(createdCap.item.excerpt).toBe("");
+      expect(createdCap.item.content).toBe("");
+      expect(createdCap.item.images).toEqual([]);
+
+      const getDrawerDetail = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(createdCap.item.id)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(getDrawerDetail.status).toBe(200);
+      const detailJson = (await getDrawerDetail.json()) as {
+        item: { capsuleState: string; content: string; images: string[] };
+      };
+      expect(detailJson.item.capsuleState).toBe("sealed");
+      expect(detailJson.item.content).toBe("");
+      expect(detailJson.item.images).toEqual([]);
+
+      // 3. 未拆封胶囊禁止 share-once 意外泄正文（409 CAPSULE_SEALED）
+      const shareSealedRes = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(createdCap.item.id)}/share-once`,
+        { method: "POST", headers: auth, body: JSON.stringify({}) },
+      );
+      expect(shareSealedRes.status).toBe(409);
+      const shareSealedErr = (await shareSealedRes.json()) as { error: { code: string } };
+      expect(shareSealedErr.error.code).toBe("CAPSULE_SEALED");
+
+      // 4. 提前拆封抽屉胶囊 → 解锁正文与插图，随后可一次性递阅
+      const unsealDrawerRes = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(createdCap.item.id)}/unseal`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(unsealDrawerRes.status).toBe(200);
+      const unsealedDrawer = (await unsealDrawerRes.json()) as {
+        item: { capsuleState: string; unsealedAt?: string; content: string; images: string[] };
+      };
+      expect(unsealedDrawer.item.capsuleState).toBe("unsealed");
+      expect(Boolean(unsealedDrawer.item.unsealedAt)).toBe(true);
+      expect(unsealedDrawer.item.content).toContain("希望明年春天去看海");
+      expect(unsealedDrawer.item.images).toEqual([fakeImgRef]);
+
+      const shareAfterUnseal = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(createdCap.item.id)}/share-once`,
+        { method: "POST", headers: auth, body: JSON.stringify({ message: "给你看这封刚拆开的信" }) },
+      );
+      expect(shareAfterUnseal.status).toBe(201);
+
+      // 5. 抽屉新建另一封未拆封胶囊并直接搬上书桌 -> 书桌保留封存态与插图且 <desk> 不剧透正文
+      const cap2Res = await rt.app.request("/api/v1/drawer/mine/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "留给元旦的共同心愿",
+          content: "不许提前偷看的元旦彩蛋正文",
+          images: [fakeImgRef],
+          unlockAt: "2027-01-01",
+        }),
+      });
+      const cap2 = ((await cap2Res.json()) as { item: { id: string } }).item;
+      const moveCapRes = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(cap2.id)}/move-to-desk`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(moveCapRes.status).toBe(200);
+      const movedCap = (await moveCapRes.json()) as {
+        deskPath: string;
+        item: { capsuleState: string; unlockAt?: string; excerpt: string };
+      };
+      expect(movedCap.item.capsuleState).toBe("sealed");
+      expect(movedCap.item.unlockAt).toBe("2027-01-01");
+      expect(movedCap.item.excerpt).toBe("");
+
+      const runtimeSealed = await rt.space.buildDeskRuntimeContext(0);
+      expect(runtimeSealed.block).toContain("时间胶囊");
+      expect(runtimeSealed.block).toContain("2027-01-01");
+      expect(runtimeSealed.block).not.toContain("不许提前偷看的元旦彩蛋正文");
+
+      // 6. Psyber 在书桌写一封时间胶囊 -> DeskCard 不泄正文；时钟推进到期变 ready；用户拆封不改归属！
+      const toolCtx = {
+        turnId: "turn-cap",
+        sessionId: "sess-cap",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+      const writeResCap = await rt.registry.invoke(
+        "fs_write",
+        {
+          space: "desk",
+          path: "resident-capsule.md",
+          content: "---\ntitle: 给跨年夜的你\nunlock_at: 2027-01-01\n---\n新年快乐，这是 Psyber 提前封存的彩蛋！",
+        },
+        toolCtx,
+      );
+      expect(writeResCap.ok).toBe(true);
+
+      const deskCard = await rt.space.buildDeskCardFromPath("resident-capsule.md", "created");
+      expect(deskCard?.capsuleState).toBe("sealed");
+      expect(deskCard?.unlockAt).toBe("2027-01-01");
+      expect(deskCard?.excerpt).toBeUndefined();
+
+      // 推进时钟至 2027-01-01 09:00 -> 自动进入 ready 态（仍待点击火漆拆封，不剧透正文）
+      clock.setTime(Date.parse("2027-01-01T09:00:00+08:00"));
+      const readyRes = await rt.app.request("/api/v1/desk/file?path=resident-capsule.md", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(readyRes.status).toBe(200);
+      const readyJson = (await readyRes.json()) as {
+        item: { capsuleState: string; content: string; author: string; coauthored: boolean };
+      };
+      expect(readyJson.item.capsuleState).toBe("ready");
+      expect(readyJson.item.content).toBe("");
+      expect(readyJson.item.author).toBe("resident");
+      expect(readyJson.item.coauthored).toBe(false);
+
+      // 用户点击拆封 Psyber 的胶囊 -> 返回完整正文且绝不变成共创或改变归属
+      const unsealDeskRes = await rt.app.request("/api/v1/desk/unseal", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: "resident-capsule.md" }),
+      });
+      expect(unsealDeskRes.status).toBe(200);
+      const unsealedDesk = (await unsealDeskRes.json()) as {
+        item: {
+          capsuleState: string;
+          unsealedAt?: string;
+          content: string;
+          author: string;
+          contributors: string[];
+          coauthored: boolean;
+          canUserMoveToDrawer: boolean;
+        };
+      };
+      expect(unsealedDesk.item.capsuleState).toBe("unsealed");
+      expect(Boolean(unsealedDesk.item.unsealedAt)).toBe(true);
+      expect(unsealedDesk.item.content).toContain("新年快乐");
+      expect(unsealedDesk.item.author).toBe("resident");
+      expect(unsealedDesk.item.contributors).toEqual(["resident"]);
+      expect(unsealedDesk.item.coauthored).toBe(false);
+      expect(unsealedDesk.item.canUserMoveToDrawer).toBe(false);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 09 Phase 3 审查回归：/desk/raw、fs_*、搬迁脱敏、封存禁改正文与私密图透传", async () => {
+    const dataDir = await makeTempDir("psyber-capsule-sec-");
+    const clock = new VirtualClock(Date.parse("2026-12-09T10:00:00+08:00"), "Asia/Shanghai");
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+    try {
+      const token = await pairClient(rt);
+      const auth = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+      const fakeImg = "media:" + "b".repeat(64);
+      const createRes = await rt.app.request("/api/v1/drawer/mine/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "严密封存信",
+          content: "绝密胶囊正文-不可剧透",
+          images: [fakeImg],
+          unlockAt: "2027-06-01",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = ((await createRes.json()) as { item: { id: string } }).item;
+
+      // 1. 封存态 PATCH 修改正文被 409 拦截，只改 visibleTitle 允许且不清空原正文
+      const badPatch = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(created.id)}`,
+        { method: "PATCH", headers: auth, body: JSON.stringify({ content: "" }) },
+      );
+      expect(badPatch.status).toBe(409);
+
+      const okMetaPatch = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(created.id)}`,
+        { method: "PATCH", headers: auth, body: JSON.stringify({ visibleTitle: true }) },
+      );
+      expect(okMetaPatch.status).toBe(200);
+
+      // 2. 抽屉搬上书桌 -> 响应必须脱敏；书桌再收回抽屉 -> 响应同样脱敏
+      const moveDesk = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(created.id)}/move-to-desk`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(moveDesk.status).toBe(200);
+      const movedJson = (await moveDesk.json()) as {
+        deskPath: string;
+        item: { capsuleState: string; content: string; raw: string };
+      };
+      expect(movedJson.item.capsuleState).toBe("sealed");
+      expect(movedJson.item.content).toBe("");
+      expect(movedJson.item.raw).toBe("");
+
+      // 3. /api/v1/desk/raw 与 fs_read/fs_write/fs_edit 在封存态均不泄密、不覆写
+      const rawRes = await rt.app.request(
+        `/api/v1/desk/raw?path=${encodeURIComponent(movedJson.deskPath)}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(rawRes.status).toBe(409);
+
+      const toolCtx = {
+        turnId: "turn-sec",
+        sessionId: "sess-sec",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+        shares: [],
+      };
+      const fsReadRes = await rt.registry.invoke(
+        "fs_read",
+        { space: "desk", path: movedJson.deskPath },
+        toolCtx,
+      );
+      expect(fsReadRes.ok).toBe(true);
+      expect(fsReadRes.output).toContain("时间胶囊封存中");
+      expect(fsReadRes.output).not.toContain("绝密胶囊正文");
+
+      const fsWriteRes = await rt.registry.invoke(
+        "fs_write",
+        { space: "desk", path: movedJson.deskPath, content: "强行覆写" },
+        toolCtx,
+      );
+      expect(fsWriteRes.ok).toBe(false);
+
+      const fsEditRes = await rt.registry.invoke(
+        "fs_edit",
+        { space: "desk", path: movedJson.deskPath, old_string: "绝密", new_string: "公开" },
+        toolCtx,
+      );
+      expect(fsEditRes.ok).toBe(false);
+
+      const patchDeskBad = await rt.app.request("/api/v1/desk/file", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ path: movedJson.deskPath, content: "想覆盖" }),
+      });
+      expect(patchDeskBad.status).toBe(409);
+
+      const moveBack = await rt.app.request("/api/v1/desk/move-to-drawer", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: movedJson.deskPath }),
+      });
+      expect(moveBack.status).toBe(200);
+      const backJson = (await moveBack.json()) as {
+        note: { id: string; content: string; raw: string; capsuleState: string };
+      };
+      expect(backJson.note.capsuleState).toBe("sealed");
+      expect(backJson.note.content).toBe("");
+      expect(backJson.note.raw).toBe("");
+
+      // 拆封后验证原正文一点没丢
+      const unsealBack = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${encodeURIComponent(backJson.note.id)}/unseal`,
+        { method: "POST", headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(unsealBack.status).toBe(200);
+      const unsealedJson = (await unsealBack.json()) as { item: { content: string } };
+      expect(unsealedJson.item.content).toContain("绝密胶囊正文-不可剧透");
+
+      // 4. Psyber private/ 带图片笔记经 share(from_private_path) 透传 images
+      const privRes = await rt.registry.invoke(
+        "fs_write",
+        {
+          space: "private",
+          path: "photo-note.md",
+          content: `---\ntitle: 私密照片日记\nimages:\n  - "${fakeImg}"\n---\n这是私密带图日记`,
+        },
+        toolCtx,
+      );
+      expect(privRes.ok).toBe(true);
+      const shareRes = await rt.registry.invoke(
+        "share",
+        { from_private_path: "photo-note.md" },
+        toolCtx,
+      );
+      expect(shareRes.ok).toBe(true);
+      expect((toolCtx.shares as Array<{ images?: string[] }>)[0]?.images).toEqual([fakeImg]);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

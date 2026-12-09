@@ -80,8 +80,8 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/move-to-drawer` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件、读写勾选、从书桌收回到我的抽屉 |
-| `GET/POST /api/v1/drawer/mine/notes` / `GET/PATCH/DELETE .../notes/:id` / `.../move-to-desk` / `.../share-once` | Ring 2 (Spec 09) | 用户私密抽屉（`<dataDir>/user_drawer/`，Psyber 绝不可直读）：随手记/日记/私人清单、切换「藏深处/露标题」、搬上书桌永久共享、或发一次性会话分享卡 |
+| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/unseal` / `POST /api/v1/desk/move-to-drawer` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件、读写勾选、时间胶囊火漆拆封、从书桌收回到我的抽屉（仅限自己独有文件） |
+| `GET/POST /api/v1/drawer/mine/notes` / `GET/PATCH/DELETE .../notes/:id` / `.../unseal` / `.../move-to-desk` / `.../share-once` | Ring 2 (Spec 09) | 用户私密抽屉（`<dataDir>/user_drawer/`，Psyber 绝不可直读）：随手记/日记/私人清单、时间胶囊火漆封存与拆封、切换「藏深处/露标题」、搬上书桌永久共享、或发一次性会话分享卡 |
 | `GET/POST /api/v1/drawer/mine/collections` / `PATCH/DELETE .../collections/:id` | Ring 2 (Spec 09) | 用户私藏匣（原话、分享卡、图片、架子批注，预留语音条/作品）增删改查，带原消息跳转锚点 |
 | `GET /api/v1/drawer/resident`（兼容旧 `GET /api/v1/drawer`） | Ring 1.5 → Spec 09 | 列举 Psyber 抽屉非隐藏条目的标题清单（**绝不返回正文**）；旧单向强拆端点 `POST /api/v1/drawer/:id/open` 随 Spec 09 Phase 2 退役返回 `410 GONE` |
 | `GET/POST /api/v1/drawer/requests` / `POST .../requests/:id/decide` / `POST .../requests/:id/cancel` | Ring 2 (Spec 09) | 双向对称查阅请求：用户/Psyber 申请查看对方露标题条目，主人决定 `approve_once`（一次性分享卡）/ `move_to_desk`（搬上书桌）/ `decline`（婉拒）或撤回 |

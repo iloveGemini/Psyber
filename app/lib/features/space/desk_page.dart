@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/rich_message_text.dart';
 import '../../shared/theme.dart';
 import 'space_models.dart';
+import 'space_widgets.dart';
 
 /// Spec 09 · 「书桌」共享桌面页（复用 <dataDir>/desk/ + 门缝纸条投影）。
 class DeskPage extends StatefulWidget {
@@ -15,10 +17,12 @@ class DeskPage extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialFilePath,
+    this.imagePicker,
   });
 
   final AppController controller;
   final String? initialFilePath;
+  final ImageFilePicker? imagePicker;
 
   @override
   State<DeskPage> createState() => _DeskPageState();
@@ -117,6 +121,7 @@ class _DeskPageState extends State<DeskPage> {
       builder: (ctx) => _DeskNoteSheet(
         controller: widget.controller,
         initialDetail: detail,
+        imagePicker: widget.imagePicker,
         onChanged: () => unawaited(_load(silent: true)),
       ),
     );
@@ -284,6 +289,7 @@ class _DeskPageState extends State<DeskPage> {
                       else
                         for (final item in regular)
                           _DeskNoteCard(
+                            controller: widget.controller,
                             item: item,
                             residentName: residentName,
                             onTap: () => unawaited(_openNoteEditor(path: item.path)),
@@ -441,7 +447,7 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
   @override
   void initState() {
     super.initState();
-    if (widget.item.isChecklist) {
+    if (widget.item.isChecklist && !widget.item.isCapsuleConcealed) {
       unawaited(_loadChecks());
     }
   }
@@ -450,6 +456,7 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
   void didUpdateWidget(covariant _DeskPinnedCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.item.isChecklist &&
+        !widget.item.isCapsuleConcealed &&
         (oldWidget.item.updatedAt != widget.item.updatedAt ||
             oldWidget.item.path != widget.item.path)) {
       unawaited(_loadChecks());
@@ -505,7 +512,12 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
                       ),
                     ),
                   ),
-                  if (widget.item.checklistSummary != null)
+                  if (widget.item.capsuleState != 'none')
+                    SpaceCapsuleBadge(
+                      capsuleState: widget.item.capsuleState,
+                      unlockAt: widget.item.unlockAt,
+                    )
+                  else if (widget.item.checklistSummary != null)
                     Text(
                       '${widget.item.checklistSummary!.done}/${widget.item.checklistSummary!.total}',
                       style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
@@ -513,7 +525,14 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
                 ],
               ),
               const SizedBox(height: 8),
-              if (widget.item.isChecklist && _checks.isNotEmpty)
+              if (widget.item.isCapsuleConcealed)
+                Text(
+                  widget.item.isCapsuleReady
+                      ? '约定的拆封时间到了，点开火漆读信…'
+                      : '火漆封存中，约定于 ${formatCapsuleDateLabel(widget.item.unlockAt)} 拆封',
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
+                )
+              else if (widget.item.isChecklist && _checks.isNotEmpty)
                 for (var i = 0; i < _checks.length && i < 6; i++)
                   InkWell(
                     onTap: () => widget.onToggleCheck(i),
@@ -562,11 +581,13 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
 
 class _DeskNoteCard extends StatelessWidget {
   const _DeskNoteCard({
+    required this.controller,
     required this.item,
     required this.residentName,
     required this.onTap,
   });
 
+  final AppController controller;
   final DeskNoteSummary item;
   final String residentName;
   final VoidCallback onTap;
@@ -577,9 +598,13 @@ class _DeskNoteCard extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
-        color: colors.letterSurface,
+        color: item.isCapsuleConcealed ? colors.slipPaper : colors.letterSurface,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: colors.hairline),
+        border: Border.all(
+          color: item.isCapsuleReady
+              ? colors.thresholdAmber.withValues(alpha: 0.55)
+              : colors.hairline,
+        ),
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
@@ -592,11 +617,13 @@ class _DeskNoteCard extends StatelessWidget {
               Row(
                 children: [
                   Icon(
-                    item.isChecklist
-                        ? PhosphorIconsLight.checkSquareOffset
-                        : PhosphorIconsLight.fileText,
+                    item.isCapsuleConcealed
+                        ? PhosphorIconsLight.seal
+                        : item.isChecklist
+                            ? PhosphorIconsLight.checkSquareOffset
+                            : PhosphorIconsLight.fileText,
                     size: 15,
-                    color: colors.accent,
+                    color: item.isCapsuleReady ? colors.thresholdAmber : colors.accent,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
@@ -634,19 +661,44 @@ class _DeskNoteCard extends StatelessWidget {
                   ),
                 ],
               ),
-              if (item.excerpt.isNotEmpty) ...[
+              if (item.capsuleState != 'none') ...[
+                const SizedBox(height: 6),
+                SpaceCapsuleBadge(
+                  capsuleState: item.capsuleState,
+                  unlockAt: item.unlockAt,
+                ),
+              ],
+              if (item.isCapsuleConcealed) ...[
                 const SizedBox(height: 6),
                 Text(
-                  item.excerpt,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkQuiet),
+                  item.isCapsuleReady
+                      ? '约定的拆封时间到了，轻点打开火漆信封…'
+                      : '时间胶囊火漆封存中，正文暂不剧透',
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
                 ),
+              ] else ...[
+                if (item.excerpt.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    item.excerpt,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkQuiet),
+                  ),
+                ],
+                if (item.images.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  SpaceImageStrip(
+                    profile: controller.profileNotifier.value,
+                    imageRefs: item.images,
+                    thumbSize: 56,
+                  ),
+                ],
               ],
               const SizedBox(height: 8),
               Row(
                 children: [
-                  if (item.checklistSummary != null)
+                  if (!item.isCapsuleConcealed && item.checklistSummary != null)
                     Text(
                       '已完成 ${item.checklistSummary!.done}/${item.checklistSummary!.total}',
                       style: TextStyle(fontSize: 11, color: colors.accent),
@@ -670,11 +722,13 @@ class _DeskNoteSheet extends StatefulWidget {
   const _DeskNoteSheet({
     required this.controller,
     required this.initialDetail,
+    this.imagePicker,
     required this.onChanged,
   });
 
   final AppController controller;
   final DeskNoteDetail? initialDetail;
+  final ImageFilePicker? imagePicker;
   final VoidCallback onChanged;
 
   @override
@@ -682,21 +736,27 @@ class _DeskNoteSheet extends StatefulWidget {
 }
 
 class _DeskNoteSheetState extends State<_DeskNoteSheet> {
+  DeskNoteDetail? _detail;
   late final TextEditingController _titleCtrl;
   late final TextEditingController _contentCtrl;
   late String _kind;
   late bool _pinned;
+  late List<String> _images;
+  String? _unlockAt;
   bool _editing = false;
   bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    final d = widget.initialDetail;
+    _detail = widget.initialDetail;
+    final d = _detail;
     _titleCtrl = TextEditingController(text: d?.title ?? '');
     _contentCtrl = TextEditingController(text: d?.content ?? '');
     _kind = d?.kind ?? 'note';
     _pinned = d?.pinned ?? false;
+    _images = List<String>.of(d?.images ?? const <String>[]);
+    _unlockAt = d?.unlockAt;
     _editing = d == null;
   }
 
@@ -714,20 +774,28 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     if (title.isEmpty && content.trim().isEmpty) return;
     setState(() => _saving = true);
     try {
-      if (widget.initialDetail == null) {
+      final d = _detail;
+      if (d == null) {
         await widget.controller.createDeskNote(
           title: title.isEmpty ? null : title,
           kind: _kind,
           content: content,
           pinned: _pinned,
+          images: _images,
+          unlockAt: _unlockAt,
         );
       } else {
+        final hadUnlock = d.unlockAt != null && d.unlockAt!.isNotEmpty;
+        final hasUnlock = _unlockAt != null && _unlockAt!.trim().isNotEmpty;
         await widget.controller.updateDeskFile(
-          path: widget.initialDetail!.path,
+          path: d.path,
           title: title.isEmpty ? null : title,
           kind: _kind,
           content: content,
           pinned: _pinned,
+          images: _images,
+          unlockAt: hasUnlock ? _unlockAt : null,
+          clearUnlockAt: hadUnlock && !hasUnlock,
         );
       }
       widget.onChanged();
@@ -741,8 +809,39 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     }
   }
 
+  Future<bool> _unseal() async {
+    final d = _detail;
+    if (d == null || _saving) return false;
+    setState(() => _saving = true);
+    try {
+      final unsealed = await widget.controller.unsealDeskNote(d.path);
+      if (!mounted) return false;
+      if (unsealed != null && !unsealed.isCapsuleConcealed) {
+        setState(() {
+          _detail = unsealed;
+          _titleCtrl.text = unsealed.title;
+          _contentCtrl.text = unsealed.content;
+          _images = List<String>.of(unsealed.images);
+          _unlockAt = unsealed.unlockAt;
+          _saving = false;
+        });
+        widget.onChanged();
+        return true;
+      }
+      setState(() => _saving = false);
+      return false;
+    } catch (e) {
+      if (!mounted) return false;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('拆封失败：$e')),
+      );
+      return false;
+    }
+  }
+
   Future<void> _moveToDrawer() async {
-    final d = widget.initialDetail;
+    final d = _detail;
     if (d == null || _saving || !d.canUserMoveToDrawer) return;
     setState(() => _saving = true);
     try {
@@ -762,7 +861,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   }
 
   Future<void> _copyToCollections() async {
-    final d = widget.initialDetail;
+    final d = _detail;
     if (d == null || _saving) return;
     setState(() => _saving = true);
     try {
@@ -787,7 +886,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   }
 
   Future<void> _delete() async {
-    final d = widget.initialDetail;
+    final d = _detail;
     if (d == null || _saving) return;
     setState(() => _saving = true);
     try {
@@ -805,7 +904,9 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    final isNew = widget.initialDetail == null;
+    final d = _detail;
+    final isNew = d == null;
+    final concealed = d != null && d.isCapsuleConcealed;
 
     return Container(
       margin: const EdgeInsets.only(top: 56),
@@ -822,16 +923,18 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
           children: [
             Row(
               children: [
-                Text(
-                  isNew ? '写一张放到书桌' : (_editing ? '编辑书桌纸页' : widget.initialDetail!.title),
-                  style: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: colors.inkDeep,
+                Expanded(
+                  child: Text(
+                    isNew ? '写一张放到书桌' : (_editing ? '编辑书桌纸页' : d.title),
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      color: colors.inkDeep,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                const Spacer(),
-                if (!isNew && !_editing)
+                if (!isNew && !_editing && !concealed)
                   IconButton(
                     tooltip: '编辑',
                     onPressed: () => setState(() => _editing = true),
@@ -875,6 +978,11 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                   ),
                 ],
               ),
+              const SizedBox(height: 8),
+              SpaceCapsuleDatePickerRow(
+                unlockAt: _unlockAt,
+                onChanged: (v) => setState(() => _unlockAt = v),
+              ),
               const SizedBox(height: 10),
               TextField(
                 controller: _titleCtrl,
@@ -896,6 +1004,13 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                   border: const OutlineInputBorder(),
                 ),
               ),
+              const SizedBox(height: 10),
+              SpaceImagePickerBar(
+                controller: widget.controller,
+                images: _images,
+                imagePicker: widget.imagePicker,
+                onChanged: (next) => setState(() => _images = next),
+              ),
               const SizedBox(height: 12),
               Row(
                 children: [
@@ -909,63 +1024,117 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                   FilledButton(
                     key: const Key('desk_save_note_btn'),
                     onPressed: _saving ? null : _save,
-                    child: Text(_saving ? '保存中…' : '放到书桌'),
+                    child: Text(_saving ? '保存中…' : (_unlockAt != null ? '火漆封存放到书桌' : '放到书桌')),
                   ),
                 ],
               ),
-            ] else ...[
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: colors.slipPaper,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: colors.hairlineWarm),
-                ),
-                child: RichMessageText(
-                  text: widget.initialDetail!.content,
-                  baseStyle: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: 15,
-                    height: 1.7,
-                    color: colors.inkDeep,
-                  ),
-                ),
+            ] else
+              AnimatedSwitcher(
+                duration: const Duration(milliseconds: 300),
+                child: concealed
+                    ? Column(
+                        key: const ValueKey('desk_capsule_sealed'),
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SpaceWaxSealEnvelope(
+                            title: d.title,
+                            capsuleState: d.capsuleState,
+                            isDesk: true,
+                            unlockAt: d.unlockAt,
+                            busy: _saving,
+                            onUnseal: _unseal,
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              if (d.canUserMoveToDrawer)
+                                OutlinedButton.icon(
+                                  key: const Key('desk_move_to_drawer_btn'),
+                                  onPressed: _saving ? null : _moveToDrawer,
+                                  icon: const Icon(PhosphorIconsLight.archiveTray, size: 15),
+                                  label: const Text('收进我的抽屉'),
+                                ),
+                              const Spacer(),
+                              TextButton.icon(
+                                onPressed: _saving ? null : _delete,
+                                icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+                                label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
+                              ),
+                            ],
+                          ),
+                        ],
+                      )
+                    : Column(
+                        key: const ValueKey('desk_note_open'),
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (d!.isCapsuleUnsealed)
+                            SpaceCapsuleUnsealedBanner(
+                              unlockAt: d.unlockAt,
+                              unsealedAt: d.unsealedAt,
+                            ),
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: colors.slipPaper,
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: colors.hairlineWarm),
+                            ),
+                            child: RichMessageText(
+                              text: d.content,
+                              baseStyle: PsyberTheme.editorialSerif.copyWith(
+                                fontSize: 15,
+                                height: 1.7,
+                                color: colors.inkDeep,
+                              ),
+                            ),
+                          ),
+                          if (d.images.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            SpaceImageStrip(
+                              profile: widget.controller.profileNotifier.value,
+                              imageRefs: d.images,
+                              thumbSize: 96,
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          if (!d.canUserMoveToDrawer)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Text(
+                                d.coauthored
+                                    ? '这是你们共同编辑过的共创笔记，双方均不可单方面收回抽屉；可复制收藏到私藏匣留底。'
+                                    : '这是对方放上书桌的笔记，不能收走移入你的抽屉；可复制收藏到私藏匣留底。',
+                                style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                              ),
+                            ),
+                          Row(
+                            children: [
+                              if (d.canUserMoveToDrawer)
+                                OutlinedButton.icon(
+                                  key: const Key('desk_move_to_drawer_btn'),
+                                  onPressed: _saving ? null : _moveToDrawer,
+                                  icon: const Icon(PhosphorIconsLight.archiveTray, size: 15),
+                                  label: const Text('收进我的抽屉'),
+                                )
+                              else
+                                OutlinedButton.icon(
+                                  key: const Key('desk_copy_to_collections_btn'),
+                                  onPressed: _saving ? null : _copyToCollections,
+                                  icon: const Icon(PhosphorIconsLight.bookmarkSimple, size: 15),
+                                  label: const Text('收进私藏匣'),
+                                ),
+                              const Spacer(),
+                              TextButton.icon(
+                                onPressed: _saving ? null : _delete,
+                                icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+                                label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
               ),
-              const SizedBox(height: 12),
-              if (!widget.initialDetail!.canUserMoveToDrawer)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Text(
-                    widget.initialDetail!.coauthored
-                        ? '这是你们共同编辑过的共创笔记，双方均不可单方面收回抽屉；可复制收藏到私藏匣留底。'
-                        : '这是对方放上书桌的笔记，不能收走移入你的抽屉；可复制收藏到私藏匣留底。',
-                    style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                  ),
-                ),
-              Row(
-                children: [
-                  if (widget.initialDetail!.canUserMoveToDrawer)
-                    OutlinedButton.icon(
-                      key: const Key('desk_move_to_drawer_btn'),
-                      onPressed: _saving ? null : _moveToDrawer,
-                      icon: const Icon(PhosphorIconsLight.archiveTray, size: 15),
-                      label: const Text('收进我的抽屉'),
-                    )
-                  else
-                    OutlinedButton.icon(
-                      key: const Key('desk_copy_to_collections_btn'),
-                      onPressed: _saving ? null : _copyToCollections,
-                      icon: const Icon(PhosphorIconsLight.bookmarkSimple, size: 15),
-                      label: const Text('收进私藏匣'),
-                    ),
-                  const Spacer(),
-                  TextButton.icon(
-                    onPressed: _saving ? null : _delete,
-                    icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
-                    label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
-                  ),
-                ],
-              ),
-            ],
           ],
         ),
       ),

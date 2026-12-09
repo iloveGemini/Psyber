@@ -767,6 +767,7 @@ class ShareCardItem {
     required this.id,
     required this.title,
     required this.content,
+    this.images = const <String>[],
     this.createdAt = 0,
     this.openedAt,
   });
@@ -774,6 +775,7 @@ class ShareCardItem {
   final String id;
   final String title;
   final String content;
+  final List<String> images;
   final int createdAt;
   final int? openedAt;
 
@@ -784,16 +786,21 @@ class ShareCardItem {
       id: id,
       title: title,
       content: content,
+      images: images,
       createdAt: createdAt,
       openedAt: openedAt ?? this.openedAt,
     );
   }
 
   factory ShareCardItem.fromJson(Map<String, dynamic> json) {
+    final rawImages = json['images'];
     return ShareCardItem(
       id: json['id'] as String? ?? '',
       title: json['title'] as String? ?? '分享',
       content: json['content'] as String? ?? '',
+      images: rawImages is List
+          ? rawImages.whereType<String>().toList(growable: false)
+          : const <String>[],
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       openedAt: (json['openedAt'] as num?)?.toInt(),
     );

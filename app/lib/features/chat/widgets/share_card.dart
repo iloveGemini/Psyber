@@ -6,6 +6,7 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import '../../../core/models/models.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
+import '../../space/space_widgets.dart';
 
 /// Psyber 主动递出的暖黄折叠分享卡（ShareCard）：
 /// - 默认只显示标题与「点开看」，划过去不算看过；
@@ -15,10 +16,12 @@ class ShareCard extends StatefulWidget {
     super.key,
     required this.share,
     required this.onOpen,
+    this.profile,
   });
 
   final ShareCardItem share;
   final Future<void> Function(String shareId) onOpen;
+  final ConnectionProfile? profile;
 
   @override
   State<ShareCard> createState() => _ShareCardState();
@@ -120,6 +123,14 @@ class _ShareCardState extends State<ShareCard> {
                       color: colors.inkDeep,
                     ),
                   ),
+                  if (share.images.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    SpaceImageStrip(
+                      profile: widget.profile,
+                      imageRefs: share.images,
+                      thumbSize: 80,
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Align(
                     alignment: Alignment.centerRight,

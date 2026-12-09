@@ -1,5 +1,6 @@
 import path from "node:path";
 import type {
+  CapsuleState,
   ChecklistSummary,
   SpaceActor,
   SpaceFrontmatter,
@@ -124,6 +125,9 @@ export function parseSpaceMarkdown(raw: string): {
       case "unlock_at":
         if (val) fm.unlock_at = val;
         break;
+      case "unsealed_at":
+        if (val) fm.unsealed_at = val;
+        break;
       case "created":
         if (val) fm.created = val;
         break;
@@ -185,6 +189,9 @@ export function serializeSpaceMarkdown(
   }
   if (frontmatter.unlock_at && frontmatter.unlock_at.trim()) {
     lines.push(`unlock_at: ${quoteYamlScalar(frontmatter.unlock_at)}`);
+  }
+  if (frontmatter.unsealed_at && frontmatter.unsealed_at.trim()) {
+    lines.push(`unsealed_at: ${quoteYamlScalar(frontmatter.unsealed_at)}`);
   }
   if (frontmatter.created && frontmatter.created.trim()) {
     lines.push(`created: ${quoteYamlScalar(frontmatter.created)}`);
@@ -325,4 +332,59 @@ export function parseTimestampMs(raw: string | undefined, fallbackMs: number): n
   if (!raw) return fallbackMs;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * 解析时间胶囊 unlock_at：
+ * - 纯日期 `YYYY-MM-DD` 按本机当日 00:00:00 解析（符合用户直觉，不因 UTC 偏移拖到早上 8 点）；
+ * - 带时间的完整 ISO 字符串按标准时间戳解析；非法格式返回 null。
+ */
+export function parseUnlockAtMs(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const dateOnly = DATE_ONLY_RE.exec(trimmed);
+  if (dateOnly) {
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    const d = new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (
+      d.getFullYear() !== year ||
+      d.getMonth() !== month - 1 ||
+      d.getDate() !== day
+    ) {
+      return null;
+    }
+    return d.getTime();
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function normalizeUnlockAtInput(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (parseUnlockAtMs(trimmed) === null) {
+    throw new Error("时间胶囊解锁日期格式无效，请使用 YYYY-MM-DD 或合法 ISO 时间");
+  }
+  return trimmed;
+}
+
+export function computeCapsuleState(
+  unlockAt: string | undefined,
+  unsealedAt: string | undefined,
+  nowMs: number,
+): CapsuleState {
+  const unlockMs = parseUnlockAtMs(unlockAt);
+  if (unlockMs === null) return "none";
+  if (unsealedAt && unsealedAt.trim()) return "unsealed";
+  return nowMs < unlockMs ? "sealed" : "ready";
+}
+
+export function isCapsuleConcealed(state: CapsuleState): boolean {
+  return state === "sealed" || state === "ready";
 }

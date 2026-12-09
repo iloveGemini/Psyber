@@ -140,6 +140,9 @@ export function registerSpaceTools(
             content: replyNote
               ? `${replyNote}\n\n---\n\n${res.sharePayload.content}`
               : res.sharePayload.content,
+            ...(res.sharePayload.images && res.sharePayload.images.length > 0
+              ? { images: res.sharePayload.images }
+              : {}),
             createdAt: nowMs,
             fromPrivatePath: res.sharePayload.fromPrivatePath,
             requestId: res.request.id,

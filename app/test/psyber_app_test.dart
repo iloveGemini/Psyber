@@ -23,6 +23,7 @@ import 'package:psyber_app/features/hub/shelf_page.dart';
 import 'package:psyber_app/features/space/desk_page.dart';
 import 'package:psyber_app/features/space/drawer_page.dart';
 import 'package:psyber_app/features/space/space_models.dart';
+import 'package:psyber_app/features/space/space_widgets.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
@@ -1896,6 +1897,12 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
   }
 
+  final Map<String, String> sealedDeskBodies = <String, String>{};
+  final Map<String, String> sealedDrawerBodies = <String, String>{};
+  int unsealDeskCalls = 0;
+  int unsealDrawerCalls = 0;
+  bool failNextUnsealDesk = false;
+
   @override
   Future<DeskNoteDetail> createDeskNote(
     ConnectionProfile profile, {
@@ -1904,21 +1911,30 @@ class FakePsyberApiClient implements PsyberApiClient {
     required String content,
     bool pinned = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final path = 'note-$now.md';
+    final hasCapsule = unlockAt != null && unlockAt.trim().isNotEmpty;
+    final capsuleState = hasCapsule ? 'sealed' : 'none';
+    if (hasCapsule) sealedDeskBodies[path] = content;
     final detail = DeskNoteDetail(
       path: path,
       title: title ?? '新便签',
       kind: kind,
       author: 'user',
+      contributors: const <String>['user'],
+      coauthored: false,
+      canUserMoveToDrawer: true,
       pinned: pinned,
-      excerpt: content,
-      images: images,
+      excerpt: hasCapsule ? '' : content,
+      images: hasCapsule ? const <String>[] : images,
+      unlockAt: hasCapsule ? unlockAt.trim() : null,
+      capsuleState: capsuleState,
       createdAt: now,
       updatedAt: now,
-      content: content,
-      raw: content,
+      content: hasCapsule ? '' : content,
+      raw: hasCapsule ? '' : content,
     );
     deskDetails[path] = detail;
     deskOverview = DeskOverview(
@@ -1938,16 +1954,25 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? kind,
     bool? pinned,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final prev = await getDeskFile(profile, path);
+    final nextUnlock = clearUnlockAt ? null : (unlockAt ?? prev.unlockAt);
     final updated = DeskNoteDetail(
       path: path,
       title: title ?? prev.title,
       kind: kind ?? prev.kind,
       author: prev.author,
+      contributors: prev.contributors,
+      coauthored: prev.coauthored,
+      canUserMoveToDrawer: prev.canUserMoveToDrawer,
       pinned: pinned ?? prev.pinned,
       excerpt: content ?? prev.excerpt,
       images: images ?? prev.images,
+      unlockAt: nextUnlock,
+      unsealedAt: clearUnlockAt ? null : prev.unsealedAt,
+      capsuleState: nextUnlock == null ? 'none' : prev.capsuleState,
       createdAt: prev.createdAt,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
       content: content ?? prev.content,
@@ -1955,6 +1980,43 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
     deskDetails[path] = updated;
     return updated;
+  }
+
+  @override
+  Future<DeskNoteDetail> unsealDeskNote(ConnectionProfile profile, String path) async {
+    unsealDeskCalls += 1;
+    if (failNextUnsealDesk) {
+      failNextUnsealDesk = false;
+      throw const ApiException(statusCode: 500, code: 'TIMEOUT', message: '模拟网络超时');
+    }
+    final prev = await getDeskFile(profile, path);
+    final body = sealedDeskBodies[path] ?? (prev.content.isNotEmpty ? prev.content : '拆封后的书桌秘密正文');
+    final unsealed = DeskNoteDetail(
+      path: prev.path,
+      title: prev.title,
+      kind: prev.kind,
+      author: prev.author,
+      contributors: prev.contributors,
+      coauthored: prev.coauthored,
+      canUserMoveToDrawer: prev.canUserMoveToDrawer,
+      pinned: prev.pinned,
+      excerpt: body,
+      images: prev.images,
+      unlockAt: prev.unlockAt,
+      unsealedAt: '2026-12-09T12:00:00Z',
+      capsuleState: 'unsealed',
+      createdAt: prev.createdAt,
+      updatedAt: prev.updatedAt,
+      content: body,
+      raw: body,
+    );
+    deskDetails[path] = unsealed;
+    deskOverview = DeskOverview(
+      items: deskOverview.items.map((i) => i.path == path ? unsealed : i).toList(growable: false),
+      files: deskOverview.files,
+      doorNotes: deskOverview.doorNotes,
+    );
+    return unsealed;
   }
 
   @override
@@ -2010,20 +2072,25 @@ class FakePsyberApiClient implements PsyberApiClient {
     required String content,
     bool visibleTitle = false,
     List<String> images = const <String>[],
+    String? unlockAt,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final id = 'un_$now';
+    final hasCapsule = unlockAt != null && unlockAt.trim().isNotEmpty;
+    if (hasCapsule) sealedDrawerBodies[id] = content;
     final detail = UserDrawerNoteDetail(
       id: id,
       title: title ?? '随手记',
       kind: kind,
       visibleTitle: visibleTitle,
-      excerpt: content,
-      images: images,
+      excerpt: hasCapsule ? '' : content,
+      images: hasCapsule ? const <String>[] : images,
+      unlockAt: hasCapsule ? unlockAt.trim() : null,
+      capsuleState: hasCapsule ? 'sealed' : 'none',
       createdAt: now,
       updatedAt: now,
-      content: content,
-      raw: content,
+      content: hasCapsule ? '' : content,
+      raw: hasCapsule ? '' : content,
     );
     myDrawerDetails[id] = detail;
     myDrawerNotes = <UserDrawerNoteSummary>[detail, ...myDrawerNotes];
@@ -2039,8 +2106,11 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? kind,
     bool? visibleTitle,
     List<String>? images,
+    String? unlockAt,
+    bool clearUnlockAt = false,
   }) async {
     final prev = await getMyDrawerNote(profile, id);
+    final nextUnlock = clearUnlockAt ? null : (unlockAt ?? prev.unlockAt);
     final updated = UserDrawerNoteDetail(
       id: id,
       title: title ?? prev.title,
@@ -2048,6 +2118,9 @@ class FakePsyberApiClient implements PsyberApiClient {
       visibleTitle: visibleTitle ?? prev.visibleTitle,
       excerpt: content ?? prev.excerpt,
       images: images ?? prev.images,
+      unlockAt: nextUnlock,
+      unsealedAt: clearUnlockAt ? null : prev.unsealedAt,
+      capsuleState: nextUnlock == null ? 'none' : prev.capsuleState,
       createdAt: prev.createdAt,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
       content: content ?? prev.content,
@@ -2055,6 +2128,31 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
     myDrawerDetails[id] = updated;
     return updated;
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> unsealMyDrawerNote(ConnectionProfile profile, String id) async {
+    unsealDrawerCalls += 1;
+    final prev = await getMyDrawerNote(profile, id);
+    final body = sealedDrawerBodies[id] ?? (prev.content.isNotEmpty ? prev.content : '拆封后的抽屉秘密正文');
+    final unsealed = UserDrawerNoteDetail(
+      id: prev.id,
+      title: prev.title,
+      kind: prev.kind,
+      visibleTitle: prev.visibleTitle,
+      excerpt: body,
+      images: prev.images,
+      unlockAt: prev.unlockAt,
+      unsealedAt: '2026-12-09T12:00:00Z',
+      capsuleState: 'unsealed',
+      createdAt: prev.createdAt,
+      updatedAt: prev.updatedAt,
+      content: body,
+      raw: body,
+    );
+    myDrawerDetails[id] = unsealed;
+    myDrawerNotes = myDrawerNotes.map((n) => n.id == id ? unsealed : n).toList(growable: false);
+    return unsealed;
   }
 
   @override
@@ -8595,6 +8693,214 @@ void main() {
     expect(api.myCollections.length, 1);
     expect(api.myCollections.first.title, '共创周末计划');
     expect(api.deskOverview.items.any((i) => i.path == 'co.md'), isTrue);
+  });
+
+  testWidgets('Spec 09 Phase 3 时间胶囊火漆拆封、提前拆封二次确认与笔记贴图上传', (tester) async {
+    final api = FakePsyberApiClient();
+    const readyDeskCap = DeskNoteDetail(
+      path: 'capsule-ready.md',
+      title: '给今天拆封的书桌信',
+      kind: 'note',
+      author: 'resident',
+      contributors: <String>['resident'],
+      coauthored: false,
+      canUserMoveToDrawer: false,
+      pinned: false,
+      excerpt: '',
+      unlockAt: '2026-12-09',
+      capsuleState: 'ready',
+      createdAt: 1795046400000,
+      updatedAt: 1795046400000,
+      content: '',
+      raw: '',
+    );
+    api.sealedDeskBodies['capsule-ready.md'] = '拆封成功！这是写给今天的书桌惊喜。';
+    api.deskDetails['capsule-ready.md'] = readyDeskCap;
+    api.deskOverview = const DeskOverview(items: <DeskNoteSummary>[readyDeskCap]);
+
+    const sealedDrawerCap = UserDrawerNoteDetail(
+      id: 'cap-drawer-1',
+      title: '明年春天的秘密',
+      kind: 'note',
+      visibleTitle: false,
+      excerpt: '',
+      unlockAt: '2027-03-01',
+      capsuleState: 'sealed',
+      createdAt: 1795046400000,
+      updatedAt: 1795046400000,
+      content: '',
+      raw: '',
+    );
+    api.sealedDrawerBodies['cap-drawer-1'] = '提前拆封出来的抽屉秘密。';
+    api.myDrawerDetails['cap-drawer-1'] = sealedDrawerCap;
+    api.myDrawerNotes = const <UserDrawerNoteSummary>[sealedDrawerCap];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-cap',
+        deviceId: 'dev-1',
+        deviceName: 'test-mac',
+        instanceId: 'inst-test-001',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    // 1. 书桌到期胶囊：不剧透正文 → 点开见火漆信封 → 点「拆开火漆读信」后展示全文与纪念条
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DeskPage(
+          controller: controller,
+          imagePicker: () async => const PickedImage(
+            bytes: <int>[137, 80, 78, 71],
+            filename: 'sunset.png',
+            mimeType: 'image/png',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('给今天拆封的书桌信'), findsOneWidget);
+    expect(find.text('已到期 · 可拆封'), findsOneWidget);
+    expect(find.textContaining('拆封成功'), findsNothing);
+
+    await tester.tap(find.text('给今天拆封的书桌信'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('capsule_wax_envelope')), findsOneWidget);
+    expect(find.byKey(const Key('capsule_unseal_btn')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('capsule_unseal_btn')));
+    await tester.pumpAndSettle();
+    expect(api.unsealDeskCalls, 1);
+    expect(find.textContaining('拆封成功！这是写给今天的书桌惊喜。'), findsAtLeastNWidgets(1));
+    expect(find.textContaining('已于 2026-12-09 拆封'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    // 2. 书桌新建带图片的时间胶囊
+    await tester.tap(find.byKey(const Key('desk_new_note_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('capsule_toggle_chip')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('space_add_image_btn')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '带图胶囊');
+    await tester.enterText(find.byType(TextField).last, '封存的旅行照片与日记');
+    await tester.ensureVisible(find.byKey(const Key('desk_save_note_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('desk_save_note_btn')));
+    await tester.pumpAndSettle();
+
+    final createdDesk = api.deskOverview.items.firstWhere((i) => i.title == '带图胶囊');
+    expect(createdDesk.capsuleState, 'sealed');
+    expect(createdDesk.unlockAt, isNotNull);
+
+    // 3. 我的抽屉未到期胶囊：需二次确认才提前拆封
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DrawerPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('明年春天的秘密'), findsOneWidget);
+    await tester.tap(find.text('明年春天的秘密'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('capsule_wax_envelope')), findsOneWidget);
+    expect(find.text('递给 TA 看一次'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('capsule_early_unseal_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('提前拆开火漆？'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('capsule_confirm_early_unseal_btn')));
+    await tester.pumpAndSettle();
+
+    expect(api.unsealDrawerCalls, 1);
+    expect(find.textContaining('提前拆封出来的抽屉秘密。'), findsAtLeastNWidgets(1));
+  });
+
+  testWidgets('审查回归：SpaceImageStrip 仅对同源媒体附带 Bearer 头，火漆拆封失败自动复位可重试', (tester) async {
+    final api = FakePsyberApiClient()..failNextUnsealDesk = true;
+    const readyCap = DeskNoteDetail(
+      path: 'retry-cap.md',
+      title: '失败重试胶囊',
+      kind: 'note',
+      author: 'resident',
+      contributors: <String>['resident'],
+      coauthored: false,
+      canUserMoveToDrawer: false,
+      pinned: false,
+      excerpt: '',
+      unlockAt: '2026-12-09',
+      capsuleState: 'ready',
+      createdAt: 1795046400000,
+      updatedAt: 1795046400000,
+      content: '',
+      raw: '',
+    );
+    api.sealedDeskBodies['retry-cap.md'] = '重试后拆封出来的正文！';
+    api.deskDetails['retry-cap.md'] = readyCap;
+    api.deskOverview = const DeskOverview(items: <DeskNoteSummary>[readyCap]);
+
+    const profile = ConnectionProfile(
+      baseUrl: 'http://localhost:3721',
+      token: 'tok-img-auth',
+      deviceId: 'dev-1',
+      deviceName: 'test-mac',
+      instanceId: 'inst-test-001',
+    );
+    final controller = AppController(api: api, storage: MemorySessionStorage(profile));
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    // 1. 验证 SpaceImageStrip 同源带 Authorization 头、外链不带
+    final sameOriginRef = 'media:${'c' * 64}';
+    const externalUrl = 'https://example.com/pic.png';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: SpaceImageStrip(
+            profile: profile,
+            imageRefs: <String>[sameOriginRef, externalUrl],
+          ),
+        ),
+      ),
+    );
+    final images = tester.widgetList<Image>(find.byType(Image)).toList();
+    expect(images.length, 2);
+    final firstProvider = images[0].image as NetworkImage;
+    final secondProvider = images[1].image as NetworkImage;
+    expect(firstProvider.headers?['Authorization'], 'Bearer tok-img-auth');
+    expect(secondProvider.headers, isNull);
+
+    // 2. 验证拆封失败后火漆动画恢复不透明度且可再次点击成功拆封
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DeskPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('失败重试胶囊'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('capsule_unseal_btn')));
+    await tester.pumpAndSettle();
+
+    expect(api.unsealDeskCalls, 1);
+    expect(find.byKey(const Key('capsule_unseal_btn')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('capsule_unseal_btn')));
+    await tester.pumpAndSettle();
+
+    expect(api.unsealDeskCalls, 2);
+    expect(find.textContaining('重试后拆封出来的正文！'), findsAtLeastNWidgets(1));
   });
 }
 

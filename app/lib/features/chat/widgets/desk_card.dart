@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
 import '../../space/desk_page.dart';
 import '../../space/space_models.dart';
+import '../../space/space_widgets.dart';
 
 /// Spec 09 · Psyber 写入或搬上共享书桌时直出的可点开暖纸书桌卡（DeskCard）。
 class DeskCard extends StatelessWidget {
@@ -54,11 +56,13 @@ class DeskCard extends StatelessWidget {
               Row(
                 children: [
                   Icon(
-                    card.kind == 'checklist'
-                        ? PhosphorIconsLight.checkSquareOffset
-                        : PhosphorIconsLight.desk,
+                    card.isCapsuleConcealed
+                        ? PhosphorIconsLight.seal
+                        : card.kind == 'checklist'
+                            ? PhosphorIconsLight.checkSquareOffset
+                            : PhosphorIconsLight.desk,
                     size: 16,
-                    color: colors.accent,
+                    color: card.capsuleState == 'ready' ? colors.thresholdAmber : colors.accent,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -91,7 +95,13 @@ class DeskCard extends StatelessWidget {
                   ),
                 ],
               ),
-              if (card.excerpt != null && card.excerpt!.trim().isNotEmpty) ...[
+              if (card.isCapsuleConcealed) ...[
+                const SizedBox(height: 6),
+                SpaceCapsuleBadge(
+                  capsuleState: card.capsuleState,
+                  unlockAt: card.unlockAt,
+                ),
+              ] else if (card.excerpt != null && card.excerpt!.trim().isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Text(
                   card.excerpt!,
@@ -174,9 +184,11 @@ class UserShareCard extends StatefulWidget {
   const UserShareCard({
     super.key,
     required this.share,
+    this.profile,
   });
 
   final UserShareCardItem share;
+  final ConnectionProfile? profile;
 
   @override
   State<UserShareCard> createState() => _UserShareCardState();
@@ -250,13 +262,26 @@ class _UserShareCardState extends State<UserShareCard> {
             Divider(height: 1, color: colors.hairlineWarm),
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-              child: RichMessageText(
-                text: widget.share.content,
-                baseStyle: PsyberTheme.editorialSerif.copyWith(
-                  fontSize: 14,
-                  height: 1.65,
-                  color: colors.inkDeep,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  RichMessageText(
+                    text: widget.share.content,
+                    baseStyle: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 14,
+                      height: 1.65,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                  if (widget.share.images.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    SpaceImageStrip(
+                      profile: widget.profile,
+                      imageRefs: widget.share.images,
+                      thumbSize: 80,
+                    ),
+                  ],
+                ],
               ),
             ),
           ],

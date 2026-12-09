@@ -2,7 +2,12 @@ import type { Hono } from "hono";
 import type { Clock } from "../core/clock.ts";
 import type { PsyberConfig } from "../core/config.ts";
 import type { SseHub } from "../engine/sse.ts";
-import { DeskOwnershipError, type SpaceService } from "../extensions/space/service.ts";
+import { isCapsuleConcealed } from "../extensions/space/frontmatter.ts";
+import {
+  CapsuleSealedError,
+  DeskOwnershipError,
+  type SpaceService,
+} from "../extensions/space/service.ts";
 import {
   VALID_COLLECTION_KINDS,
   type CollectionKind,
@@ -71,7 +76,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       return c.json({ error: { code: "INVALID_PATH", message: "缺少 path 参数" } }, 400);
     }
     try {
-      const detail = await space.readDeskFile(relPath);
+      const detail = await space.readDeskFile(relPath, { maskSealed: true });
       if (!detail) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
@@ -103,6 +108,9 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         },
       });
     } catch (err) {
+      if (err instanceof CapsuleSealedError) {
+        return c.json({ error: { code: err.code, message: err.message } }, 409);
+      }
       return c.json(
         { error: { code: "INVALID_PATH", message: err instanceof Error ? err.message : "读取失败" } },
         400,
@@ -129,10 +137,14 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         content,
         pinned: body.pinned === true,
         images: parseImages(body.images),
+        unlockAt: typeof body.unlockAt === "string" ? body.unlockAt : undefined,
         author: "user",
       });
       sse?.emit("desk.updated", { action: "created", path: item.path });
-      return c.json({ item }, 201);
+      const responseItem = isCapsuleConcealed(item.capsuleState)
+        ? { ...item, content: "", raw: "" }
+        : item;
+      return c.json({ item: responseItem }, 201);
     } catch (err) {
       return c.json(
         { error: { code: "DESK_WRITE_FAILED", message: err instanceof Error ? err.message : "创建失败" } },
@@ -160,13 +172,22 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         ...(parseNoteKind(body.kind) ? { kind: parseNoteKind(body.kind) } : {}),
         ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
         ...(body.images !== undefined ? { images: parseImages(body.images) ?? [] } : {}),
+        ...(body.unlockAt === null || typeof body.unlockAt === "string"
+          ? { unlockAt: body.unlockAt }
+          : {}),
       });
       if (!item) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
       sse?.emit("desk.updated", { action: "updated", path: item.path });
-      return c.json({ item });
+      const responseItem = isCapsuleConcealed(item.capsuleState)
+        ? { ...item, content: "", raw: "" }
+        : item;
+      return c.json({ item: responseItem });
     } catch (err) {
+      if (err instanceof CapsuleSealedError) {
+        return c.json({ error: { code: err.code, message: err.message } }, 409);
+      }
       return c.json(
         { error: { code: "DESK_WRITE_FAILED", message: err instanceof Error ? err.message : "更新失败" } },
         400,
@@ -194,6 +215,32 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
     }
   });
 
+  app.post("/api/v1/desk/unseal", async (c) => {
+    let body: Record<string, unknown>;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const relPath = typeof body.path === "string" ? body.path.trim() : "";
+    if (!relPath) {
+      return c.json({ error: { code: "INVALID_PATH", message: "缺少 path" } }, 400);
+    }
+    try {
+      const item = await space.unsealDeskNote(relPath);
+      if (!item) {
+        return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
+      }
+      sse?.emit("desk.updated", { action: "unsealed", path: item.path });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { error: { code: "UNSEAL_FAILED", message: err instanceof Error ? err.message : "拆封失败" } },
+        400,
+      );
+    }
+  });
+
   app.post("/api/v1/desk/move-to-drawer", async (c) => {
     let body: Record<string, unknown>;
     try {
@@ -212,7 +259,10 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       }
       sse?.emit("desk.updated", { action: "moved_out", path: relPath });
       sse?.emit("drawer.updated", { scope: "mine", id: note.id });
-      return c.json({ ok: true, note });
+      const responseNote = isCapsuleConcealed(note.capsuleState)
+        ? { ...note, content: "", raw: "" }
+        : note;
+      return c.json({ ok: true, note: responseNote });
     } catch (err) {
       if (err instanceof DeskOwnershipError) {
         return c.json({ error: { code: err.code, message: err.message } }, 403);
@@ -236,7 +286,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
   app.get("/api/v1/drawer/mine/notes/:id", async (c) => {
     const id = decodeURIComponent(c.req.param("id"));
     try {
-      const item = await space.readUserNote(id);
+      const item = await space.readUserNote(id, { maskSealed: true });
       if (!item) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的抽屉笔记" } }, 404);
       }
@@ -271,7 +321,10 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         unlockAt: typeof body.unlockAt === "string" ? body.unlockAt : undefined,
       });
       sse?.emit("drawer.updated", { scope: "mine", id: item.id });
-      return c.json({ item }, 201);
+      const responseItem = isCapsuleConcealed(item.capsuleState)
+        ? { ...item, content: "", raw: "" }
+        : item;
+      return c.json({ item: responseItem }, 201);
     } catch (err) {
       return c.json(
         { error: { code: "DRAWER_WRITE_FAILED", message: err instanceof Error ? err.message : "创建失败" } },
@@ -315,8 +368,14 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
           sse?.emit("drawer.request.updated", { request: req });
         }
       }
-      return c.json({ item });
+      const responseItem = isCapsuleConcealed(item.capsuleState)
+        ? { ...item, content: "", raw: "" }
+        : item;
+      return c.json({ item: responseItem });
     } catch (err) {
+      if (err instanceof CapsuleSealedError) {
+        return c.json({ error: { code: err.code, message: err.message } }, 409);
+      }
       return c.json(
         { error: { code: "DRAWER_WRITE_FAILED", message: err instanceof Error ? err.message : "更新失败" } },
         400,
@@ -350,6 +409,23 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
     }
   });
 
+  app.post("/api/v1/drawer/mine/notes/:id/unseal", async (c) => {
+    const id = decodeURIComponent(c.req.param("id"));
+    try {
+      const item = await space.unsealUserNote(id);
+      if (!item) {
+        return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的抽屉笔记" } }, 404);
+      }
+      sse?.emit("drawer.updated", { scope: "mine", id: item.id });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { error: { code: "UNSEAL_FAILED", message: err instanceof Error ? err.message : "拆封失败" } },
+        400,
+      );
+    }
+  });
+
   app.post("/api/v1/drawer/mine/notes/:id/move-to-desk", async (c) => {
     const id = decodeURIComponent(c.req.param("id"));
     try {
@@ -374,7 +450,10 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       }
       sse?.emit("desk.updated", { action: "moved", path: moved.deskPath });
       sse?.emit("drawer.updated", { scope: "mine", id });
-      return c.json({ ok: true, deskPath: moved.deskPath, item: moved.item });
+      const responseItem = isCapsuleConcealed(moved.item.capsuleState)
+        ? { ...moved.item, content: "", raw: "" }
+        : moved.item;
+      return c.json({ ok: true, deskPath: moved.deskPath, item: responseItem });
     } catch (err) {
       return c.json(
         { error: { code: "MOVE_FAILED", message: err instanceof Error ? err.message : "搬上书桌失败" } },
@@ -403,6 +482,12 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
     }
     if (!note) {
       return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的抽屉笔记" } }, 404);
+    }
+    if (isCapsuleConcealed(note.capsuleState)) {
+      return c.json(
+        { error: { code: "CAPSULE_SEALED", message: "这封时间胶囊尚未拆封，请先拆开火漆后再分享" } },
+        409,
+      );
     }
     const sent = await deps.sendUserShareMessage({
       userShare: {
@@ -644,13 +729,20 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       }
 
       sse?.emit("drawer.request.updated", { request: res.request });
+      const maskedDeskItem =
+        res.deskItem && isCapsuleConcealed(res.deskItem.capsuleState)
+          ? { ...res.deskItem, content: "", raw: "" }
+          : res.deskItem;
       return c.json({
         ok: true,
         request: res.request,
-        ...(res.deskPath ? { deskPath: res.deskPath, deskItem: res.deskItem } : {}),
+        ...(res.deskPath ? { deskPath: res.deskPath, deskItem: maskedDeskItem } : {}),
         ...(sharedTurn ? { sharedTurn } : {}),
       });
     } catch (err) {
+      if (err instanceof CapsuleSealedError) {
+        return c.json({ error: { code: err.code, message: err.message } }, 409);
+      }
       return c.json(
         { error: { code: "DECIDE_FAILED", message: err instanceof Error ? err.message : "处理请求失败" } },
         400,
