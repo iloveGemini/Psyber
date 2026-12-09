@@ -31,7 +31,7 @@
 
 | 当前状态 | 允许迁移目标 | 守卫与边界规则 |
 | :--- | :--- | :--- |
-| `open` / `quiet` / `closed` | 彼此自由切换 | Ring 1 与 Ring 2 均开放；由Psyber经 `call_tool` 调用 Tier 3 `door(state)` 触发 |
+| `open` / `quiet` / `closed` | 彼此自由切换 | Ring 1 与 Ring 2 均开放；由Psyber经 `tool_call` 调用 Tier 3 `door(state)` 触发 |
 | `open` / `quiet` / `closed` | `cooling_off` | **Ring 1**：`door` 工具 `guard` 暂拒（返回可读提示：`当前版本尚未开启冷静期与离开流程，如需独处请先将门设为 closed`），保持 5 态 Schema 冻结以保护 Static Prefix Cache；**Ring 2**：记录 `coolingOffStartedAt = Clock.now()` |
 | `cooling_off` | `open` / `quiet` / `closed` | 允许Psyber随时主动调整状态；离开 `cooling_off` 时原子清空 `coolingOffStartedAt = null` |
 | `cooling_off` | `departed` | 仅 **Ring 2** 且满足 `24h ≤ Clock.now() - coolingOffStartedAt < 72h` 且 `farewell` 非空时放行；未满 24h 拦截提示剩余小时数 |
@@ -49,7 +49,9 @@
 - **关门态隔门回复权限**：在 `closed` / `cooling_off` 状态下，`wake` 轮允许Psyber选择**不开门但隔着门回一句**（不强制先调用 `door(state="open")`）；该回复正常落盘为 `kind = 'wake'` 并广播 SSE，但门状态保持不变，用户依然不能即时追问；
 - **消息操作边界**：`closed`/`cooling_off` 期间拒绝 `reroll`（返回 `409 DOOR_CLOSED`）；允许 `edit`/`delete` 尚未进入 `daily_wrapup` 游标的近期纸条；`departed` 期间一律返回 `410 GONE`。
 
-### 1.2 上锁的抽屉（`private/`）业务交互与拆封留痕规程（Ring 1.5）
+### 1.2 上锁的抽屉（`private/`）业务交互规程（Ring 1.5 现状 → Spec 09 演进）
+
+> **Spec 09 演进说明（2026-12-09）**：完整的新双向对称抽屉规程见 [`09-desk-and-drawer.md`](09-desk-and-drawer.md)。Spec 09 Phase 2 落地后，App 内正式退役 `POST /api/v1/drawer/:id/open`（返 `410 GONE`），取消用户单向强拆，改为双方对称的「露标题 + `drawer_access_requests` 查阅请求」，同时 `private/*.sealed` 平滑迁移为明文文件并由 `fs_*`（`space="private"`）统一读写。下文保留为 Spec 09 Phase 2 落地前的 Ring 1.5 现行契约。
 
 底层 `.sealed` 火漆格式与三道零入库红线由 [`02-memory-execution.md`](02-memory-execution.md) §2 定义，本节固化对外接口行为：
 
@@ -70,10 +72,10 @@
 3. **状态封存与事件落盘**：更新 `config.json`（`door.state = "departed"`, `departedAt = Clock.now()`, 清空 `coolingOffStartedAt`），在 SQLite 写入 `relationship.departed` 与 `door.updated` 事件，广播 SSE `door.updated` 并触发 `NotificationProvider("door_updated")`；
 4. **只读停机**：立即停止心跳定时器、主动唤醒与静默记忆整理轮；所有对话、编辑、重摇、软删与活动启动接口统一返回 `410 GONE { error: { code: "RELATIONSHIP_DEPARTED", message: "Psyber 已正式告别，本档案已转为只读纪念态。" } }`；只读接口（`/chat/history`、`/door`、`/drawer`、`/media/:hash`）与 CLI 导出继续可用。
 
-### 1.4 主动折叠分享卡（`ShareCard` · Ring 1.5）
+### 1.4 主动折叠分享卡（`ShareCard` · Ring 1.5 → Spec 09 语义聚焦）
 
-遵循「分享是一个动作，被看完不是」的关系对称边界：
-- **工具定义**：Tier 3 工具 `share({ title: string, content: string })`（`security: "auto"`），用于Psyber主动把自己写的随笔、摘记或想法递给用户；落盘于助手消息 `metadata.shares[]`（分配唯一 `shareId`）；
+遵循「分享是一个动作，被看完不是」的关系对称边界（随 [`09-desk-and-drawer.md`](09-desk-and-drawer.md) 与共享书桌 `desk/` 明确分工：**放进 `desk/` 为永久共享并直出可点开 `DeskCard`**；**`ShareCard` 专用于从各自抽屉拿出来「只给看这一次」的会话级递阅，原件仍留在抽屉**）：
+- **工具定义**：Tier 3 工具 `share({ from_private_path?: string, title?: string, content?: string, note?: string })`（`security: "auto"`，Spec 09 支持直接从 `private/` 指定一篇递出，亦兼容直接传 `title` + `content` 临时递纸）；落盘于助手消息 `metadata.shares[]`（分配唯一 `shareId`）；
 - **默认折叠与首次拆阅回执**：客户端在聊天流渲染暖黄折纸卡，默认仅显示 `title` 与「点开看」，划过不算阅读；当用户首次点开展开时，客户端调用 `POST /api/v1/shares/:id/open`（服务端幂等仅记录首次），写入 `events (role='system', kind='share.opened', content='点开看了你分享的「' + title + '」', metadata={ shareId, title })` 并通过 `task_cursors['events_notice']` 在后续轮次客观告知 Psyber。
 
 ---
@@ -227,7 +229,7 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
   1. **停更 `≥ 30 分钟`**：将 `status` 置为 `stale` 并广播 `activity.updated`，前端观影卡出现温和提示“暂停有一会儿了，要结束这场观影吗？”（用户发新帧或聊观影即自动恢复 `active`）；
   2. **停更 `≥ 4 小时`**（或已进入 `bedtime` 睡眠窗且停更 `≥ 1 小时`）：服务端自动执行软结束（`reason: "timeout"`），置 `ended_at` 并派发 `activity:cinema` 整理轮，防止僵尸活动永久锁死 `daily_wrapup` 门禁。
 
-#### 观影专属 Tier 2 工具（观影活跃时在 Dynamic Tail 暴露，经 `call_tool` 执行）
+#### 观影专属 Tier 2 工具（观影活跃时在 Dynamic Tail 暴露，经 `tool_call` 执行）
 - **`cinema.status`**（`security: "auto"`）：返回当前片名、集数、精确进度、播放/暂停态、内容模式与采集源状态；
 - **`cinema.save_character`**（`security: "auto"`）：登记或更新当前剧集的角色档案。为防止自动抠图张冠李戴污染角色表与摘要模型：对**已存在角色仅更新文字字段（无新抠图 `from_panel=0` 且无 `panel_progress`）**时直接放行写入；对**新建角色或涉及抠图换剧照**时，先调 `cowatch` `/api/characters/preview_crop` 仅生成临时预览人脸图，进入待确认提案队列并广播 SSE `cinema.proposals.updated`（绝不阻塞当前对话回复），待用户点「确认 / 编辑后确认 / 认错了」后才正式写入或丢弃；
 - **`cinema.rename_character`**（`security: "auto"`）：将前期外观暂代称呼归并为真实姓名时同样进入待确认提案队列（附原角色头像预览），经用户确认或编辑真名后再调用 `cowatch` 正式重命名与迁移头像；
@@ -263,7 +265,7 @@ export interface McpServerConfig {
 
 ### 5.2 Tier 3 挂载、权限与容错红线
 
-1. **命名空间隔离与稳态缓存**：所有外部 MCP 工具自动注册为 `mcp.<serverId>.<toolName>`，强制 `tier: 3`（**绝不进入 Tier 1 `tools[]`**，确保 Static Prefix Prompt Cache 零抖动）；Psyber通过 `tool_search(query)` 检索精简 schema 后经 `call_tool` 调用；
+1. **命名空间隔离与稳态缓存**：所有外部 MCP 工具自动注册为 `mcp.<serverId>.<toolName>`，强制 `tier: 3`（**绝不进入 Tier 1 `tools[]`**，确保 Static Prefix Prompt Cache 零抖动）；Psyber通过 `tool_search(query)` 检索精简 schema 后经 `tool_call` 调用；
 2. **默认保守审批**：除用户在 `config.json` 显式设为 `trustLevel: "auto"` 或列入 `autoAllowTools` 的工具外，外部 MCP 工具一律默认 `security: "confirm"`，调用时挂起工具循环并走 `Spec 01` §4.3 审批卡；
 3. **非阻塞启动与故障隔离**：
    - 后端启动时**异步**连接各已启用 MCP 服务器（单服握手超时 `10s`）；任意外部 MCP 不可达、进程崩溃或协议异常仅记录结构化告警并标记该服为 `degraded`，**绝不阻塞 Psyber 启动或影响主对话**；

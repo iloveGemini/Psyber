@@ -1,0 +1,896 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { VirtualClock } from "../src/core/clock.ts";
+import { saveConfig } from "../src/core/config.ts";
+import { bootPsyberRuntime, type PsyberRuntime } from "../src/index.ts";
+import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
+import { DrawerStore } from "../src/memory/drawer.ts";
+
+const PROMPTS_DIR = path.resolve(import.meta.dir, "../../prompts");
+
+async function makeTempDir(prefix: string): Promise<string> {
+  return fs.mkdtemp(path.join(os.tmpdir(), prefix));
+}
+
+async function pairClient(rt: PsyberRuntime): Promise<string> {
+  const code = rt.pairing.issueCode().code;
+  const res = await rt.app.request("/api/v1/auth/pair", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code, deviceName: "space-test", platform: "test" }),
+  });
+  expect(res.status).toBe(200);
+  const json = (await res.json()) as { token: string };
+  return json.token;
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 4000): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error("waitUntil timeout");
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user_drawer/）", () => {
+  test("共享书桌：用户便利贴/随手记经 <desk> 注入与游标推进 + Psyber 写书桌直出 DeskCard（不藏进灰色手账）+ 门缝纸条投影 + 桌角文件与可逆删除", async () => {
+    const dataDir = await makeTempDir("psyber-space-desk-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 9, 10, 0, 0), "Asia/Shanghai");
+    const seenPrompts: string[] = [];
+    let streamCalls = 0;
+
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        streamCalls += 1;
+        const last = req.messages[req.messages.length - 1];
+        const text = typeof last?.content === "string" ? last.content : "";
+        seenPrompts.push(text);
+
+        if (streamCalls === 1) {
+          // Psyber 往共享书桌写一份暖纸随笔
+          yield {
+            type: "tool_call",
+            id: "tc-desk-1",
+            name: "tool_call",
+            args: {
+              name: "fs_write",
+              arguments: {
+                space: "desk",
+                path: "afternoon-tea.md",
+                content: "---\ntitle: 下午茶灵感\nauthor: resident\n---\n要不要试一下桂花拿铁配司康？",
+              },
+            },
+          };
+          return;
+        }
+        if (streamCalls === 2) {
+          yield { type: "text_delta", delta: "我在书桌上给你写了张小纸条。" };
+          return;
+        }
+        yield { type: "text_delta", delta: `第 ${streamCalls} 轮回复` };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = await pairClient(rt);
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. 用户在书桌创建置顶便利贴 + 普通随手记 + 桌角杂项文件
+      const pinRes = await rt.app.request("/api/v1/desk/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "今日小清单",
+          kind: "checklist",
+          pinned: true,
+          content: "- [ ] 拿快递\n- [x] 浇薄荷",
+        }),
+      });
+      expect(pinRes.status).toBe(201);
+      const pinItem = ((await pinRes.json()) as { item: { path: string } }).item;
+
+      clock.advance(2000);
+      const noteRes = await rt.app.request("/api/v1/desk/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          title: "晚霞真好看",
+          content: "刚下楼买牛奶看到粉色晚霞。",
+        }),
+      });
+      expect(noteRes.status).toBe(201);
+      const noteItem = ((await noteRes.json()) as { item: { path: string } }).item;
+
+      await fs.writeFile(path.join(dataDir, "desk", "snippet.txt"), "hello raw file", "utf8");
+
+      // 2. 塞一条门缝纸条验证书桌聚合投影
+      rt.events.append({
+        sessionId: rt.engine.getActiveSessionId(),
+        role: "user",
+        kind: "door_note",
+        content: "我先出门买菜啦",
+      });
+
+      // 3. 监听 SSE turn.desk_card 事件
+      const emittedDeskCards: Array<Record<string, unknown>> = [];
+      const unsub = rt.sse.subscribe((frame) => {
+        if (frame.event === "turn.desk_card") {
+          emittedDeskCards.push(frame.data);
+        }
+      });
+
+      // 4. 发起对话：应将 <desk> 注入给 Psyber，且 Psyber 写书桌直出 DeskCard
+      clock.advance(5000);
+      await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ clientMessageId: "cm-desk-1", content: "下午好" }),
+      });
+      await waitUntil(() => streamCalls === 2);
+      unsub();
+
+      expect(seenPrompts[0]).toContain("<desk>");
+      expect(seenPrompts[0]).toContain("今日小清单");
+      expect(seenPrompts[0]).toContain("拿快递");
+      expect(seenPrompts[0]).toContain("晚霞真好看");
+
+      expect(emittedDeskCards).toHaveLength(1);
+      expect((emittedDeskCards[0]!.card as { path: string; title: string }).path).toBe("afternoon-tea.md");
+      expect((emittedDeskCards[0]!.card as { path: string; title: string }).title).toBe("下午茶灵感");
+
+      // 历史时间线应直接挂出 deskCards，且不把成功的书桌写入藏进灰色 journalSteps
+      const histRes = await rt.app.request("/api/v1/chat/history?limit=10", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const histJson = (await histRes.json()) as {
+        items: Array<{
+          role: string;
+          deskCards?: Array<{ path: string; title: string }>;
+          journalSteps?: Array<{ tools: Array<{ name: string }> }>;
+        }>;
+      };
+      const assistant = histJson.items.find((i) => i.role === "assistant");
+      expect(assistant?.deskCards?.[0]?.path).toBe("afternoon-tea.md");
+      const allTools = assistant?.journalSteps?.flatMap((s) => s.tools) ?? [];
+      expect(allTools.some((t) => t.name === "fs_write")).toBe(false);
+
+      // 5. 再聊一轮：未再修改的普通随手记不再重复注入，但置顶便利贴仍在
+      clock.advance(60_000);
+      await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ clientMessageId: "cm-desk-2", content: "在忙啥" }),
+      });
+      await waitUntil(() => streamCalls === 3);
+      expect(seenPrompts[2]).toContain("今日小清单");
+      expect(seenPrompts[2]).not.toContain("晚霞真好看");
+
+      // 6. GET /api/v1/desk 全景与 /desk/raw 读取 + 可逆删除
+      const deskRes = await rt.app.request("/api/v1/desk", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(deskRes.status).toBe(200);
+      const desk = (await deskRes.json()) as {
+        items: Array<{ path: string; pinned: boolean; checklistSummary?: { done: number; total: number } }>;
+        files: Array<{ path: string }>;
+        doorNotes: Array<{ content: string }>;
+      };
+      expect(desk.items[0]!.path).toBe(pinItem.path);
+      expect(desk.items[0]!.checklistSummary).toEqual({ done: 1, total: 2 });
+      expect(desk.items.some((i) => i.path === "afternoon-tea.md")).toBe(true);
+      expect(desk.files.some((f) => f.path === "snippet.txt")).toBe(true);
+      expect(desk.doorNotes.some((d) => d.content === "我先出门买菜啦")).toBe(true);
+
+      const rawRes = await rt.app.request(
+        `/api/v1/desk/raw?path=snippet.txt&token=${encodeURIComponent(token)}`,
+      );
+      expect(rawRes.status).toBe(200);
+      expect(await rawRes.text()).toBe("hello raw file");
+
+      const delRes = await rt.app.request(
+        `/api/v1/desk/file?path=${encodeURIComponent(noteItem.path)}`,
+        { method: "DELETE", headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(delRes.status).toBe(200);
+      const trashEntries = await fs.readdir(path.join(dataDir, ".trash", "desk"));
+      expect(trashEntries.length).toBeGreaterThan(0);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("用户抽屉物理硬拦截 + 防写串空间 + 密钥拦截 + 私藏匣 + 一次性递阅 vs 搬上书桌", async () => {
+    const dataDir = await makeTempDir("psyber-space-mine-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 9, 14, 0, 0), "Asia/Shanghai");
+    const seenPrompts: string[] = [];
+    let streamCalls = 0;
+
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        streamCalls += 1;
+        const last = req.messages[req.messages.length - 1];
+        seenPrompts.push(typeof last?.content === "string" ? last.content : "");
+        yield { type: "text_delta", delta: `收到 ${streamCalls}` };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = await pairClient(rt);
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. 用户创建两篇抽屉笔记：一篇默认完全隐身，一篇显式勾选 visibleTitle=true
+      const hiddenNote = (
+        (await (
+          await rt.app.request("/api/v1/drawer/mine/notes", {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({ title: "完全私密想法", content: "绝不给人看的日记" }),
+          })
+        ).json()) as { item: { id: string; visibleTitle: boolean } }
+      ).item;
+      expect(hiddenNote.visibleTitle).toBe(false);
+
+      const visibleNote = (
+        (await (
+          await rt.app.request("/api/v1/drawer/mine/notes", {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({
+              title: "想慢慢讲的事",
+              content: "今天走过旧书店想起去年冬天。",
+              visibleTitle: true,
+            }),
+          })
+        ).json()) as { item: { id: string; visibleTitle: boolean } }
+      ).item;
+
+      const toolCtx = {
+        turnId: "t-sec",
+        sessionId: "s-sec",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      // 2. fs_* 与 bash 严格拦截 user_drawer/
+      const absUserNote = path.join(dataDir, "user_drawer", "notes", `${hiddenNote.id}.md`);
+      const fsReadAbs = await rt.registry.invoke("fs_read", { path: absUserNote }, toolCtx);
+      expect(fsReadAbs.ok).toBe(false);
+      const fsReadRel = await rt.registry.invoke(
+        "fs_read",
+        { space: "desk", path: `user_drawer/notes/${hiddenNote.id}.md` },
+        toolCtx,
+      );
+      expect(fsReadRel.ok).toBe(false);
+
+      // 符号链接绕过 user_drawer 也必须拦截
+      await fs.symlink(path.join(dataDir, "user_drawer"), path.join(dataDir, "desk", "sneak_user"));
+      const fsSymlink = await rt.registry.invoke(
+        "fs_read",
+        { space: "desk", path: `sneak_user/notes/${hiddenNote.id}.md` },
+        toolCtx,
+      );
+      expect(fsSymlink.ok).toBe(false);
+
+      const bashTry = await rt.registry.invoke(
+        "bash",
+        { command: `cat ${absUserNote}` },
+        toolCtx,
+      );
+      expect(bashTry.ok).toBe(false);
+
+      // 3. 防空间写串 & 明文密钥拦截
+      const wrongPrefix1 = await rt.registry.invoke(
+        "fs_write",
+        { space: "desk", path: "private/leak.md", content: "oops" },
+        toolCtx,
+      );
+      expect(wrongPrefix1.ok).toBe(false);
+      expect(wrongPrefix1.output).toContain('space="private"');
+
+      const wrongPrefix2 = await rt.registry.invoke(
+        "fs_write",
+        { space: "private", path: "desk/pub.md", content: "oops" },
+        toolCtx,
+      );
+      expect(wrongPrefix2.ok).toBe(false);
+      expect(wrongPrefix2.output).toContain('space="desk"');
+
+      const secretBlock = await rt.registry.invoke(
+        "fs_write",
+        { space: "desk", path: "key.md", content: "OPENAI_API_KEY=sk-1234567890abcdefghijklmnop" },
+        toolCtx,
+      );
+      expect(secretBlock.ok).toBe(false);
+
+      // 4. drawer_list_user 仅返回露标题条目，绝不返回隐藏条目或正文
+      const listUserRes = await rt.registry.invoke("drawer_list_user", {}, toolCtx);
+      expect(listUserRes.ok).toBe(true);
+      expect(listUserRes.output).toContain("想慢慢讲的事");
+      expect(listUserRes.output).not.toContain("完全私密想法");
+      expect(listUserRes.output).not.toContain("旧书店");
+
+      // 5. 私藏匣增删改查 + 软去重
+      const col1 = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "quote",
+          excerpt: "慢一点也没关系，我们有的是时间。",
+          note: "很戳的一句",
+          sourceEventId: "ev-quote-1",
+          sourceAuthor: "resident",
+        }),
+      });
+      expect(col1.status).toBe(201);
+      const colDup = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "quote",
+          excerpt: "慢一点也没关系，我们有的是时间。",
+          sourceEventId: "ev-quote-1",
+        }),
+      });
+      expect(colDup.status).toBe(200);
+      expect(((await colDup.json()) as { duplicate: boolean }).duplicate).toBe(true);
+
+      // 6. 一次性分享（share-once）：正文进入本轮对话，原件留抽屉不进 desk/
+      const shareOnceRes = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${visibleNote.id}/share-once`,
+        {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ message: "给你看一篇我刚写的" }),
+        },
+      );
+      expect(shareOnceRes.status).toBe(201);
+      await waitUntil(() => streamCalls === 1);
+      expect(seenPrompts[0]).toContain("想慢慢讲的事");
+      expect(seenPrompts[0]).toContain("今天走过旧书店想起去年冬天");
+      // 原件仍在抽屉
+      expect(await rt.space.readUserNote(visibleNote.id)).not.toBeNull();
+      const deskCheck = await rt.space.listDesk();
+      expect(deskCheck.items.some((i) => i.title === "想慢慢讲的事")).toBe(false);
+
+      // 7. 永久共享（move-to-desk）与收回抽屉（move-to-drawer）
+      const moveRes = await rt.app.request(
+        `/api/v1/drawer/mine/notes/${visibleNote.id}/move-to-desk`,
+        { method: "POST", headers: auth },
+      );
+      expect(moveRes.status).toBe(200);
+      const { deskPath } = (await moveRes.json()) as { deskPath: string };
+      expect(await rt.space.readUserNote(visibleNote.id)).toBeNull();
+      expect(await rt.space.readDeskFile(deskPath)).not.toBeNull();
+
+      const backRes = await rt.app.request("/api/v1/desk/move-to-drawer", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: deskPath }),
+      });
+      expect(backRes.status).toBe(200);
+      const backNote = ((await backRes.json()) as { note: { id: string; visibleTitle: boolean } }).note;
+      expect(backNote.visibleTitle).toBe(false);
+      expect(await rt.space.readDeskFile(deskPath)).toBeNull();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("历史 .sealed 启动平滑迁移 + 双向对称查阅请求（Psyber 申请看用户抽屉 / 用户申请搬上书桌与撤回）", async () => {
+    const dataDir = await makeTempDir("psyber-space-mig-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 9, 20, 0, 0), "Asia/Shanghai");
+
+    // 预置实例配置与一篇旧版 .sealed 日记 + 一篇隐藏目录文件
+    await saveConfig(dataDir, {
+      instanceId: "inst-sealed-mig",
+      timezone: "Asia/Shanghai",
+      door: { state: "open", note: null, updatedAt: clock.now() },
+      auth: { devices: [] },
+    });
+    const legacyDrawer = new DrawerStore(dataDir, () => "inst-sealed-mig", clock);
+    await legacyDrawer.writeEntry({
+      id: "old-sealed-diary",
+      title: "旧日火漆随笔",
+      content: "这是一篇历史封蜡抽屉里的正文。",
+    });
+    await fs.mkdir(path.join(dataDir, "private", "_hidden"), { recursive: true });
+    await fs.writeFile(
+      path.join(dataDir, "private", "_hidden", "ultra-secret.md"),
+      "---\ntitle: 彻底隐藏\n---\n连标题也不露",
+      "utf8",
+    );
+
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "收到" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = await pairClient(rt);
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. 验证旧 .sealed 已无损迁移为 .md，且原 .sealed 备份于 backups/legacy-sealed/
+      const migratedMd = await fs.readFile(
+        path.join(dataDir, "private", "old-sealed-diary.md"),
+        "utf8",
+      );
+      expect(migratedMd).toContain("旧日火漆随笔");
+      expect(migratedMd).toContain("这是一篇历史封蜡抽屉里的正文。");
+      const archived = await fs.readdir(path.join(dataDir, "backups", "legacy-sealed"));
+      expect(archived).toContain("old-sealed-diary.sealed");
+
+      // 2. GET /api/v1/drawer/resident 只露非隐藏标题，不露 _hidden/
+      const resList = (await (
+        await rt.app.request("/api/v1/drawer/resident", {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { items: Array<{ path: string; title: string }> };
+      expect(resList.items.map((i) => i.path)).toEqual(["old-sealed-diary.md"]);
+      expect(resList.items[0]!.title).toBe("旧日火漆随笔");
+
+      // 请求隐藏文件被拒绝
+      const reqHidden = await rt.app.request("/api/v1/drawer/requests", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ targetPath: "_hidden/ultra-secret.md" }),
+      });
+      expect(reqHidden.status).toBe(400);
+
+      // 3. 用户发起请求后主动撤回
+      const req1 = (
+        (await (
+          await rt.app.request("/api/v1/drawer/requests", {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({ targetPath: "old-sealed-diary.md", reason: "想看" }),
+          })
+        ).json()) as { request: { id: string; status: string } }
+      ).request;
+      expect(req1.status).toBe("pending");
+      const cancelRes = await rt.app.request(`/api/v1/drawer/requests/${req1.id}/cancel`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(cancelRes.status).toBe(200);
+      expect(((await cancelRes.json()) as { request: { status: string } }).request.status).toBe("cancelled");
+
+      // 4. Psyber 向用户露标题笔记发起查阅请求 -> 用户选「摆上书桌」
+      const userNote = await rt.space.createUserNote({
+        title: "周末旅行计划",
+        content: "想去海边散步",
+        visibleTitle: true,
+      });
+      const toolCtx = {
+        turnId: "t-ask",
+        sessionId: "s-ask",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+      const askRes = await rt.registry.invoke(
+        "drawer_request_access",
+        { note_id: userNote.id, reason: "我也想一起看计划" },
+        toolCtx,
+      );
+      expect(askRes.ok).toBe(true);
+
+      const reqsList = (await (
+        await rt.app.request("/api/v1/drawer/requests", {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).json()) as { incoming: Array<{ id: string; status: string }> };
+      expect(reqsList.incoming).toHaveLength(1);
+      const incomingId = reqsList.incoming[0]!.id;
+
+      const decideRes = await rt.app.request(`/api/v1/drawer/requests/${incomingId}/decide`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ decision: "move_to_desk", replyNote: "放桌上啦一起看" }),
+      });
+      expect(decideRes.status).toBe(200);
+      const decided = (await decideRes.json()) as {
+        request: { status: string };
+        deskPath: string;
+      };
+      expect(decided.request.status).toBe("moved_to_desk");
+      expect(await rt.space.readDeskFile(decided.deskPath)).not.toBeNull();
+      // 应记录 request.decided 系统事件供 Psyber 下一轮收到客观通知
+      const unnoticed = rt.events.listUnnoticedEvents(10);
+      expect(unnoticed.some((e) => e.kind === "request.decided" && e.content.includes("周末旅行计划"))).toBe(true);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：timeline 不泄私密 toolCalls、approve_once 失败回滚、关门 share-once 透出内容、move-to-desk 联动请求与 fs_list 校验", async () => {
+    const dataDir = await makeTempDir("psyber-space-reg-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 9, 14, 0, 0), "Asia/Shanghai");
+    const seenPrompts: string[] = [];
+    let streamCalls = 0;
+
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        streamCalls += 1;
+        const last = req.messages[req.messages.length - 1];
+        const text = typeof last?.content === "string" ? last.content : "";
+        seenPrompts.push(text);
+        if (streamCalls === 1) {
+          yield {
+            type: "tool_call",
+            id: "tc-priv-leak-check",
+            name: "tool_call",
+            args: {
+              name: "fs_write",
+              arguments: {
+                space: "private",
+                path: "_hidden/secret-plan.md",
+                content: "绝密暗号：PINEAPPLE-999",
+              },
+            },
+          };
+          return;
+        }
+        yield { type: "text_delta", delta: "收到" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      const token = await pairClient(rt);
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. 写入私密抽屉后，GET /api/v1/chat/history 整条响应绝不泄露 toolCalls、路径或正文
+      await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ clientMessageId: "cm-reg-1", content: "写你的日记吧" }),
+      });
+      await waitUntil(() => streamCalls >= 2);
+
+      const histRes = await rt.app.request("/api/v1/chat/history?limit=20", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      const histText = await histRes.text();
+      expect(histText).not.toContain("PINEAPPLE-999");
+      expect(histText).not.toContain("secret-plan");
+      expect(histText).not.toContain("toolCalls");
+
+      // 2. fs_list 严格拒绝 host / user_drawer 与前缀混淆，但允许含 .. 的普通文件夹名如 a..b
+      await fs.mkdir(path.join(dataDir, "desk", "a..b"), { recursive: true });
+      await fs.writeFile(path.join(dataDir, "desk", "a..b", "note.txt"), "ok", "utf8");
+      const listHost = await rt.registry.invoke(
+        "fs_list",
+        { space: "host" },
+        { turnId: "t1", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      expect(listHost.ok).toBe(false);
+      const listValidDots = await rt.registry.invoke(
+        "fs_list",
+        { space: "desk", path: "a..b" },
+        { turnId: "t2", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      expect(listValidDots.ok).toBe(true);
+      expect(listValidDots.output).toContain("a..b/note.txt");
+
+      // 3. 用户「摆上书桌」自动将针对该笔记的 pending 查阅请求流转为 moved_to_desk
+      const noteMove = await rt.space.createUserNote({
+        title: "可公开的随笔",
+        content: "一起看夕阳",
+        visibleTitle: true,
+      });
+      await rt.registry.invoke(
+        "drawer_request_access",
+        { note_id: noteMove.id, reason: "好奇" },
+        { turnId: "t3", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      const moveRes = await rt.app.request(`/api/v1/drawer/mine/notes/${noteMove.id}/move-to-desk`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(moveRes.status).toBe(200);
+      const reqsAfterMove = (await (
+        await rt.app.request("/api/v1/drawer/requests", { headers: { authorization: `Bearer ${token}` } })
+      ).json()) as { incoming: Array<{ targetId: string; status: string }> };
+      expect(reqsAfterMove.incoming.find((r) => r.targetId === noteMove.id)?.status).toBe("moved_to_desk");
+
+      // 4. approve_once 在 MCP 出差模式（sendUserShareMessage 409）下必须回滚请求为 pending 并返 409
+      const noteApprove = await rt.space.createUserNote({
+        title: "秘密便签",
+        content: "只给你看一次的悄悄话",
+        visibleTitle: true,
+      });
+      const askApprove = await rt.registry.invoke(
+        "drawer_request_access",
+        { note_id: noteApprove.id, reason: "想看" },
+        { turnId: "t4", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      expect(askApprove.ok).toBe(true);
+      const pendingApproveId = rt.space.listAccessRequests().incoming.find(
+        (r) => r.targetId === noteApprove.id && r.status === "pending",
+      )!.id;
+
+      await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ memoryMcp: { enabled: true } }),
+      });
+      const failDecide = await rt.app.request(`/api/v1/drawer/requests/${pendingApproveId}/decide`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ decision: "approve_once" }),
+      });
+      expect(failDecide.status).toBe(409);
+      const reqsAfterFail = rt.space.listAccessRequests();
+      expect(reqsAfterFail.incoming.find((r) => r.id === pendingApproveId)?.status).toBe("pending");
+
+      await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ memoryMcp: { enabled: false } }),
+      });
+
+      // 5. 关门态下无附言 share-once 递出一次性分享卡，开门后 <door_notes> 完整带出正文
+      const closeDoorRes = await rt.registry.invoke(
+        "door",
+        { state: "closed", note: "休息一下" },
+        { turnId: "t5", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      expect(closeDoorRes.ok).toBe(true);
+      const shareClosed = await rt.app.request(`/api/v1/drawer/mine/notes/${noteApprove.id}/share-once`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({}),
+      });
+      expect(shareClosed.status).toBe(201);
+      const shareClosedJson = (await shareClosed.json()) as { kind: string };
+      expect(shareClosedJson.kind).toBe("door_note");
+
+      const openDoorRes = await rt.registry.invoke(
+        "door",
+        { state: "open" },
+        { turnId: "t6", sessionId: "s1", mode: "chat", touchedMemoryPaths: new Set(), expressionCount: 0, expressions: [] },
+      );
+      expect(openDoorRes.ok).toBe(true);
+      clock.advance(5000);
+      await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ clientMessageId: "cm-reg-2", content: "开门啦" }),
+      });
+      await waitUntil(() => streamCalls >= 3);
+      const promptAfterOpen = seenPrompts[seenPrompts.length - 1] ?? "";
+      expect(promptAfterOpen).toContain("<door_notes>");
+      expect(promptAfterOpen).toContain("只给你看一次的悄悄话");
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("书桌归属与共创双向收回守卫：只能收自己单独所有文件，对方文件与共创文件双方均禁收回抽屉", async () => {
+    const dataDir = await makeTempDir("psyber-space-own-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 9, 11, 0, 0), "Asia/Shanghai");
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+    try {
+      const token = await pairClient(rt);
+      const auth = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const toolCtx = {
+        turnId: "t-own",
+        sessionId: "s-own",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      // 1. Psyber 在书桌新建一篇随笔 -> 用户禁止收回抽屉 (403)
+      const wRes = await rt.registry.invoke(
+        "fs_write",
+        {
+          space: "desk",
+          path: "poem.md",
+          content: "---\ntitle: 雨后小诗\n---\n雨停了，屋檐还在滴水。",
+        },
+        toolCtx,
+      );
+      expect(wRes.ok).toBe(true);
+
+      const userStealRes = await rt.app.request("/api/v1/desk/move-to-drawer", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: "poem.md" }),
+      });
+      expect(userStealRes.status).toBe(403);
+      expect(((await userStealRes.json()) as { error: { code: string } }).error.code).toBe(
+        "DESK_OWNERSHIP_FORBIDDEN",
+      );
+
+      // 仅置顶不改内容不应变成共创
+      const pinOnly = await rt.app.request("/api/v1/desk/file", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ path: "poem.md", pinned: true }),
+      });
+      expect(pinOnly.status).toBe(200);
+      const pinJson = (await pinOnly.json()) as {
+        item: { coauthored: boolean; canUserMoveToDrawer: boolean };
+      };
+      expect(pinJson.item.coauthored).toBe(false);
+      expect(pinJson.item.canUserMoveToDrawer).toBe(false);
+
+      // 2. 用户编辑 Psyber 的书桌随笔 -> 升级为共创，双方都禁止收回抽屉
+      const editRes = await rt.app.request("/api/v1/desk/file", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({
+          path: "poem.md",
+          content: "雨停了，屋檐还在滴水。\n我加了一句：晚风吹过窗台。",
+        }),
+      });
+      expect(editRes.status).toBe(200);
+      const editedItem = ((await editRes.json()) as {
+        item: { author: string; contributors: string[]; coauthored: boolean; canUserMoveToDrawer: boolean };
+      }).item;
+      expect(editedItem.author).toBe("resident");
+      expect(editedItem.contributors.sort()).toEqual(["resident", "user"]);
+      expect(editedItem.coauthored).toBe(true);
+      expect(editedItem.canUserMoveToDrawer).toBe(false);
+
+      const userMoveCo = await rt.app.request("/api/v1/desk/move-to-drawer", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: "poem.md" }),
+      });
+      expect(userMoveCo.status).toBe(403);
+
+      const residentMoveCo = await rt.registry.invoke(
+        "fs_move",
+        { from_space: "desk", from_path: "poem.md", to_space: "private", to_path: "poem.md" },
+        toolCtx,
+      );
+      expect(residentMoveCo.ok).toBe(false);
+      expect(residentMoveCo.output).toContain("共创");
+
+      // 3. 用户在书桌新建笔记 -> Psyber 禁止收回自己抽屉
+      const userCreate = await rt.app.request("/api/v1/desk/notes", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ title: "旅行清单", content: "- [ ] 护照\n- [ ] 充电线" }),
+      });
+      expect(userCreate.status).toBe(201);
+      const userDeskPath = ((await userCreate.json()) as { item: { path: string } }).item.path;
+
+      const residentSteal = await rt.registry.invoke(
+        "fs_move",
+        { from_space: "desk", from_path: userDeskPath, to_space: "private", to_path: "stolen.md" },
+        toolCtx,
+      );
+      expect(residentSteal.ok).toBe(false);
+      expect(residentSteal.output).toContain("对方放上书桌");
+
+      // 4. Psyber 用 fs_edit 修改用户的书桌笔记 -> 自动升级共创，且即使用 fs_write 覆写也保留共创归属
+      const resEditUserNote = await rt.registry.invoke(
+        "fs_edit",
+        {
+          space: "desk",
+          path: userDeskPath,
+          old_string: "- [ ] 充电线",
+          new_string: "- [ ] 充电线\n- [ ] 雨伞",
+        },
+        toolCtx,
+      );
+      expect(resEditUserNote.ok).toBe(true);
+
+      const afterEdit = await rt.space.readDeskFile(userDeskPath);
+      expect(afterEdit?.author).toBe("user");
+      expect(afterEdit?.coauthored).toBe(true);
+      expect(afterEdit?.canUserMoveToDrawer).toBe(false);
+
+      const resOverwrite = await rt.registry.invoke(
+        "fs_write",
+        {
+          space: "desk",
+          path: userDeskPath,
+          content: "# 旅行清单\n- [ ] 护照\n- [ ] 雨伞\n- [ ] 相机",
+        },
+        toolCtx,
+      );
+      expect(resOverwrite.ok).toBe(true);
+      const afterOverwrite = await rt.space.readDeskFile(userDeskPath);
+      expect(afterOverwrite?.author).toBe("user");
+      expect(afterOverwrite?.coauthored).toBe(true);
+
+      const userMoveBackAfterCo = await rt.app.request("/api/v1/desk/move-to-drawer", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ path: userDeskPath }),
+      });
+      expect(userMoveBackAfterCo.status).toBe(403);
+      const resMoveAfterCo = await rt.registry.invoke(
+        "fs_move",
+        { from_space: "desk", from_path: userDeskPath, to_space: "private", to_path: "co.md" },
+        toolCtx,
+      );
+      expect(resMoveAfterCo.ok).toBe(false);
+
+      // 5. Psyber 自己纯原创未共创的书桌文件 -> Psyber 本人可以正常收回自己抽屉
+      await rt.registry.invoke(
+        "fs_write",
+        { space: "desk", path: "solo-draft.md", content: "草稿一篇" },
+        toolCtx,
+      );
+      const soloBack = await rt.registry.invoke(
+        "fs_move",
+        { from_space: "desk", from_path: "solo-draft.md", to_space: "private", to_path: "solo-draft.md" },
+        toolCtx,
+      );
+      expect(soloBack.ok).toBe(true);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+});

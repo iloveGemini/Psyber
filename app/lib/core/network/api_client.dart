@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../features/hub/hub_models.dart';
+import '../../features/space/space_models.dart';
 import '../models/models.dart';
 
 class ApiException implements Exception {
@@ -294,15 +295,6 @@ abstract class PsyberApiClient {
     required List<CinemaCastImportItem> items,
   });
 
-  /// Ring 1.5：读取上锁抽屉清单。
-  Future<List<DrawerEntryView>> listDrawer(ConnectionProfile profile);
-
-  /// Ring 1.5：显式确认拆封抽屉（写先于读 `privacy.peeked`）。
-  Future<DrawerOpenedContent> openDrawerEntry(
-    ConnectionProfile profile,
-    String id,
-  );
-
   /// Ring 1.5：读取设置页消耗统计（支持按 days 范围筛选）。
   Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days});
 
@@ -582,6 +574,126 @@ abstract class PsyberApiClient {
     ConnectionProfile profile,
     String itemId,
     String plotId,
+  );
+
+  // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
+
+  Future<DeskOverview> getDeskOverview(ConnectionProfile profile, {int doorLimit = 30});
+
+  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path);
+
+  Future<DeskNoteDetail> createDeskNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool pinned = false,
+    List<String> images = const <String>[],
+  });
+
+  Future<DeskNoteDetail> updateDeskFile(
+    ConnectionProfile profile, {
+    required String path,
+    String? title,
+    String? content,
+    String? kind,
+    bool? pinned,
+    List<String>? images,
+  });
+
+  Future<void> deleteDeskFile(ConnectionProfile profile, String path);
+
+  Future<UserDrawerNoteDetail> moveDeskToUserDrawer(ConnectionProfile profile, String path);
+
+  Future<List<UserDrawerNoteSummary>> listMyDrawerNotes(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+  });
+
+  Future<UserDrawerNoteDetail> getMyDrawerNote(ConnectionProfile profile, String id);
+
+  Future<UserDrawerNoteDetail> createMyDrawerNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool visibleTitle = false,
+    List<String> images = const <String>[],
+  });
+
+  Future<UserDrawerNoteDetail> updateMyDrawerNote(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? content,
+    String? kind,
+    bool? visibleTitle,
+    List<String>? images,
+  });
+
+  Future<void> deleteMyDrawerNote(ConnectionProfile profile, String id);
+
+  Future<DeskNoteDetail> moveMyDrawerNoteToDesk(ConnectionProfile profile, String id);
+
+  Future<void> shareMyDrawerNoteOnce(
+    ConnectionProfile profile,
+    String id, {
+    String? message,
+  });
+
+  Future<List<UserCollectionItem>> listMyCollections(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+    int limit = 50,
+  });
+
+  Future<UserCollectionItem> createMyCollection(
+    ConnectionProfile profile, {
+    required String kind,
+    String? title,
+    String excerpt = '',
+    String note = '',
+    String? mediaHash,
+    String? sourceEventId,
+    String? sourceSessionId,
+    String? sourceHubItemId,
+    String? sourceAuthor,
+    int? sourceCreatedAt,
+    List<String> tags = const <String>[],
+  });
+
+  Future<UserCollectionItem> updateMyCollection(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? note,
+    List<String>? tags,
+  });
+
+  Future<void> deleteMyCollection(ConnectionProfile profile, String id);
+
+  Future<List<ResidentDrawerEntrySummary>> listResidentDrawer(ConnectionProfile profile);
+
+  Future<DrawerRequestsBundle> listDrawerRequests(ConnectionProfile profile);
+
+  Future<DrawerAccessRequestItem> requestResidentDrawerEntry(
+    ConnectionProfile profile, {
+    required String targetPath,
+    String reason = '',
+  });
+
+  Future<DrawerAccessRequestItem> decideIncomingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId, {
+    required String decision,
+    String replyNote = '',
+  });
+
+  Future<DrawerAccessRequestItem> cancelOutgoingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId,
   );
 
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
@@ -1638,37 +1750,6 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<DrawerEntryView>> listDrawer(ConnectionProfile profile) async {
-    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer');
-    final json = await _requestJson(
-      method: 'GET',
-      uri: uri,
-      bearerToken: profile.token,
-    );
-    final raw = json['items'];
-    if (raw is! List<dynamic>) return const <DrawerEntryView>[];
-    return raw
-        .whereType<Map<String, dynamic>>()
-        .map(DrawerEntryView.fromJson)
-        .toList(growable: false);
-  }
-
-  @override
-  Future<DrawerOpenedContent> openDrawerEntry(
-    ConnectionProfile profile,
-    String id,
-  ) async {
-    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/$id/open');
-    final json = await _requestJson(
-      method: 'POST',
-      uri: uri,
-      bearerToken: profile.token,
-      body: const {'confirmed': true},
-    );
-    return DrawerOpenedContent.fromJson(json);
-  }
-
-  @override
   Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days}) async {
     final baseUri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/usage/stats');
     final uri = days != null
@@ -2567,6 +2648,428 @@ class HttpPsyberApiClient implements PsyberApiClient {
       method: 'DELETE',
       uri: uri,
       bearerToken: profile.token,
+    );
+  }
+
+  // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
+
+  @override
+  Future<DeskOverview> getDeskOverview(
+    ConnectionProfile profile, {
+    int doorLimit = 30,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk')
+        .replace(queryParameters: <String, String>{'doorLimit': '$doorLimit'});
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return DeskOverview.fromJson(json);
+  }
+
+  @override
+  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/file')
+        .replace(queryParameters: <String, String>{'path': path});
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    final raw = json['item'];
+    return DeskNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<DeskNoteDetail> createDeskNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool pinned = false,
+    List<String> images = const <String>[],
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/notes');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        'kind': kind,
+        'content': content,
+        'pinned': pinned,
+        if (images.isNotEmpty) 'images': images,
+      },
+    );
+    final raw = json['item'];
+    return DeskNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<DeskNoteDetail> updateDeskFile(
+    ConnectionProfile profile, {
+    required String path,
+    String? title,
+    String? content,
+    String? kind,
+    bool? pinned,
+    List<String>? images,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/file');
+    final json = await _requestJson(
+      method: 'PATCH',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'path': path,
+        if (title != null) 'title': title,
+        if (content != null) 'content': content,
+        if (kind != null) 'kind': kind,
+        if (pinned != null) 'pinned': pinned,
+        if (images != null) 'images': images,
+      },
+    );
+    final raw = json['item'];
+    return DeskNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteDeskFile(ConnectionProfile profile, String path) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/file')
+        .replace(queryParameters: <String, String>{'path': path});
+    await _requestJson(method: 'DELETE', uri: uri, bearerToken: profile.token);
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> moveDeskToUserDrawer(
+    ConnectionProfile profile,
+    String path,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/move-to-drawer');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{'path': path},
+    );
+    final raw = json['note'];
+    return UserDrawerNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<List<UserDrawerNoteSummary>> listMyDrawerNotes(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+  }) async {
+    final params = <String, String>{
+      if (kind != null && kind.isNotEmpty) 'kind': kind,
+      if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+    };
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes')
+        .replace(queryParameters: params.isEmpty ? null : params);
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    final raw = json['items'];
+    if (raw is! List) return const <UserDrawerNoteSummary>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(UserDrawerNoteSummary.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> getMyDrawerNote(ConnectionProfile profile, String id) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}',
+    );
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    final raw = json['item'];
+    return UserDrawerNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> createMyDrawerNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool visibleTitle = false,
+    List<String> images = const <String>[],
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        'kind': kind,
+        'content': content,
+        'visibleTitle': visibleTitle,
+        if (images.isNotEmpty) 'images': images,
+      },
+    );
+    final raw = json['item'];
+    return UserDrawerNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> updateMyDrawerNote(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? content,
+    String? kind,
+    bool? visibleTitle,
+    List<String>? images,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}',
+    );
+    final json = await _requestJson(
+      method: 'PATCH',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (title != null) 'title': title,
+        if (content != null) 'content': content,
+        if (kind != null) 'kind': kind,
+        if (visibleTitle != null) 'visibleTitle': visibleTitle,
+        if (images != null) 'images': images,
+      },
+    );
+    final raw = json['item'];
+    return UserDrawerNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteMyDrawerNote(ConnectionProfile profile, String id) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}',
+    );
+    await _requestJson(method: 'DELETE', uri: uri, bearerToken: profile.token);
+  }
+
+  @override
+  Future<DeskNoteDetail> moveMyDrawerNoteToDesk(
+    ConnectionProfile profile,
+    String id,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}/move-to-desk',
+    );
+    final json = await _requestJson(method: 'POST', uri: uri, bearerToken: profile.token);
+    final raw = json['item'];
+    return DeskNoteDetail.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> shareMyDrawerNoteOnce(
+    ConnectionProfile profile,
+    String id, {
+    String? message,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/notes/${Uri.encodeComponent(id)}/share-once',
+    );
+    await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (message != null && message.trim().isNotEmpty) 'message': message.trim(),
+      },
+    );
+  }
+
+  @override
+  Future<List<UserCollectionItem>> listMyCollections(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+    int limit = 50,
+  }) async {
+    final params = <String, String>{
+      'limit': '$limit',
+      if (kind != null && kind.isNotEmpty) 'kind': kind,
+      if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
+    };
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/collections')
+        .replace(queryParameters: params);
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    final raw = json['items'];
+    if (raw is! List) return const <UserCollectionItem>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(UserCollectionItem.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<UserCollectionItem> createMyCollection(
+    ConnectionProfile profile, {
+    required String kind,
+    String? title,
+    String excerpt = '',
+    String note = '',
+    String? mediaHash,
+    String? sourceEventId,
+    String? sourceSessionId,
+    String? sourceHubItemId,
+    String? sourceAuthor,
+    int? sourceCreatedAt,
+    List<String> tags = const <String>[],
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/collections');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'kind': kind,
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        'excerpt': excerpt,
+        'note': note,
+        if (mediaHash != null && mediaHash.isNotEmpty) 'mediaHash': mediaHash,
+        if (sourceEventId != null && sourceEventId.isNotEmpty) 'sourceEventId': sourceEventId,
+        if (sourceSessionId != null && sourceSessionId.isNotEmpty) 'sourceSessionId': sourceSessionId,
+        if (sourceHubItemId != null && sourceHubItemId.isNotEmpty) 'sourceHubItemId': sourceHubItemId,
+        if (sourceAuthor != null && sourceAuthor.isNotEmpty) 'sourceAuthor': sourceAuthor,
+        if (sourceCreatedAt != null) 'sourceCreatedAt': sourceCreatedAt,
+        if (tags.isNotEmpty) 'tags': tags,
+      },
+    );
+    final raw = json['item'];
+    return UserCollectionItem.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<UserCollectionItem> updateMyCollection(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? note,
+    List<String>? tags,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/collections/${Uri.encodeComponent(id)}',
+    );
+    final json = await _requestJson(
+      method: 'PATCH',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (title != null) 'title': title,
+        if (note != null) 'note': note,
+        if (tags != null) 'tags': tags,
+      },
+    );
+    final raw = json['item'];
+    return UserCollectionItem.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> deleteMyCollection(ConnectionProfile profile, String id) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/mine/collections/${Uri.encodeComponent(id)}',
+    );
+    await _requestJson(method: 'DELETE', uri: uri, bearerToken: profile.token);
+  }
+
+  @override
+  Future<List<ResidentDrawerEntrySummary>> listResidentDrawer(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/resident');
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    final raw = json['items'];
+    if (raw is! List) return const <ResidentDrawerEntrySummary>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(ResidentDrawerEntrySummary.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<DrawerRequestsBundle> listDrawerRequests(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/requests');
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return DrawerRequestsBundle.fromJson(json);
+  }
+
+  @override
+  Future<DrawerAccessRequestItem> requestResidentDrawerEntry(
+    ConnectionProfile profile, {
+    required String targetPath,
+    String reason = '',
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/requests');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'targetPath': targetPath,
+        if (reason.trim().isNotEmpty) 'reason': reason.trim(),
+      },
+    );
+    final raw = json['request'];
+    return DrawerAccessRequestItem.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<DrawerAccessRequestItem> decideIncomingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId, {
+    required String decision,
+    String replyNote = '',
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/requests/${Uri.encodeComponent(requestId)}/decide',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'decision': decision,
+        if (replyNote.trim().isNotEmpty) 'replyNote': replyNote.trim(),
+      },
+    );
+    final raw = json['request'];
+    return DrawerAccessRequestItem.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<DrawerAccessRequestItem> cancelOutgoingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/drawer/requests/${Uri.encodeComponent(requestId)}/cancel',
+    );
+    final json = await _requestJson(method: 'POST', uri: uri, bearerToken: profile.token);
+    final raw = json['request'];
+    return DrawerAccessRequestItem.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
     );
   }
 

@@ -13,6 +13,7 @@ import '../../../shared/paper_grain.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
 import 'cinema_snapshot_card.dart';
+import 'desk_card.dart';
 import 'recall_feedback_bar.dart';
 import 'share_card.dart';
 import 'turn_journal_card.dart';
@@ -410,6 +411,82 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     }
   }
 
+  Future<void> _handleCollectToDrawer() async {
+    final item = widget.item;
+    final hasText = item.content.trim().isNotEmpty;
+    final hasShare = item.shares.isNotEmpty;
+    final hasImage = item.attachments.isNotEmpty;
+    if (!hasText && !hasShare && !hasImage) return;
+
+    final noteCtrl = TextEditingController();
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('收进我的抽屉'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              hasText
+                  ? item.content.trim()
+                  : (hasShare ? '分享卡：《${item.shares.first.title}》' : '图片收藏'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: noteCtrl,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                hintText: '可选：补一句当时为什么存下它',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: const Text('收进私藏匣')),
+        ],
+      ),
+    );
+    if (saved == true && mounted) {
+      final kind = hasShare ? 'share' : (hasText ? 'quote' : 'image');
+      final title = hasShare ? item.shares.first.title : null;
+      final excerpt = hasShare
+          ? item.shares.first.content
+          : item.content.trim();
+      final mediaHash = hasImage ? item.attachments.first : null;
+      try {
+        await widget.controller.createMyCollection(
+          kind: kind,
+          title: title,
+          excerpt: excerpt,
+          note: noteCtrl.text.trim(),
+          mediaHash: mediaHash,
+          sourceEventId: item.id,
+          sourceSessionId: item.sessionId,
+          sourceAuthor: item.isUser ? 'user' : 'resident',
+          sourceCreatedAt: item.createdAt,
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('已收进「我的抽屉 · 私藏匣」')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('收藏失败：$e')),
+          );
+        }
+      }
+    }
+    noteCtrl.dispose();
+  }
+
   void _openContextActions() {
     final item = widget.item;
     final colors = context.colors;
@@ -446,6 +523,18 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   onTap: () {
                     unawaited(Clipboard.setData(ClipboardData(text: item.content)));
                     Navigator.of(ctx).pop();
+                  },
+                ),
+              if (item.content.trim().isNotEmpty ||
+                  item.shares.isNotEmpty ||
+                  item.attachments.isNotEmpty)
+                ListTile(
+                  key: Key('collect_msg_${item.id}'),
+                  leading: Icon(PhosphorIconsLight.bookmarkSimple, size: 19, color: colors.accent),
+                  title: Text('收进我的抽屉', style: TextStyle(color: colors.inkDeep)),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    unawaited(_handleCollectToDrawer());
                   },
                 ),
               if (canEdit)
@@ -1140,6 +1229,18 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                                 ),
                     ),
                 ],
+                if (item.userShare != null)
+                  UserShareCard(share: item.userShare!),
+                for (final deskCard in item.deskCards.take(5))
+                  DeskCard(
+                    card: deskCard,
+                    controller: widget.controller,
+                  ),
+                if (item.deskCards.length > 5)
+                  DeskCardsFoldTile(
+                    extraCount: item.deskCards.length - 5,
+                    controller: widget.controller,
+                  ),
                 for (final share in item.shares)
                   ShareCard(
                     share: share,
@@ -1453,6 +1554,13 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   tooltip: _copied ? '已复制' : '复制文字',
                   color: _copied ? colors.statusSuccess : iconColor,
                   onPressed: _handleCopy,
+                ),
+              if (hasText || item.shares.isNotEmpty || item.attachments.isNotEmpty)
+                buildActionIcon(
+                  key: Key('hover_collect_${item.id}'),
+                  icon: PhosphorIconsLight.bookmarkSimple,
+                  tooltip: '收进我的抽屉',
+                  onPressed: () => unawaited(_handleCollectToDrawer()),
                 ),
               if (canEdit)
                 buildActionIcon(

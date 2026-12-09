@@ -77,6 +77,7 @@ const SENSITIVE_LITERAL_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /(?:^|[\s"'/=:])psyber\.sqlite(?:-wal|-shm)?(?=$|[\s"'/:])/i, label: "psyber.sqlite（内部数据库）" },
   { re: /(?:^|[\s"'/=:])active_local_pair\.json(?=$|[\s"'/:])/i, label: "active_local_pair.json（本机配对指针）" },
   { re: /\.sealed(?=$|[\s"'/])/i, label: "上锁抽屉 .sealed 文件" },
+  { re: /(?:^|[\s"'/=])user_drawer(?:\/|$|[\s"'])/i, label: "用户私密抽屉（user_drawer）" },
   { re: /(?:^|[\s"'/=])rp\/runs(?:\/|$|[\s"'])/i, label: "RP 幕后账本区（rp/runs）" },
   { re: /\/etc\/(?:shadow|sudoers)(?:\/|$|[\s"'])/i, label: "系统敏感凭据文件" },
   { re: /(?:~|\/Users\/[^/\s]+|\/home\/[^/\s]+|\/root)\/\.(?:ssh|gnupg|aws|kube|netrc)(?:\/|$|[\s"'])/i, label: "用户凭据目录" },
@@ -278,6 +279,7 @@ export async function buildBashPolicy(dataDir: string, cfg?: BashToolConfig): Pr
   const home = await resolveRealPathSafe(os.homedir());
   const protectedPaths = [
     path.join(realDataDir, "private"),
+    path.join(realDataDir, "user_drawer"),
     path.join(realDataDir, "memory"),
     path.join(realDataDir, "rp", "runs"),
     path.join(realDataDir, "credentials.json"),
@@ -357,7 +359,7 @@ export async function analyzeBashCommand(
   if (cwdProtected) {
     return {
       decision: "block",
-      reason: `工作目录命中受保护敏感路径（${path.basename(cwdProtected)}），已拦截。记忆仓请使用原生 5 记忆工具，私密抽屉请使用 drawer_read/drawer_write。`,
+      reason: `工作目录命中受保护敏感路径（${path.basename(cwdProtected)}），已拦截。记忆仓请使用原生 5 记忆工具，自己的私密抽屉请使用 fs_* (space="private")。`,
     };
   }
 
@@ -413,7 +415,7 @@ export async function analyzeBashCommand(
       if (hit) {
         return {
           decision: "block",
-          reason: `已拦截对受保护目录的访问（${path.basename(hit)}）。记忆仓请使用原生 5 记忆工具，私密抽屉请使用 drawer_read/drawer_write。`,
+          reason: `已拦截对受保护目录的访问（${path.basename(hit)}）。记忆仓请使用原生 5 记忆工具，自己的私密抽屉请使用 fs_* (space="private")。`,
         };
       }
     }

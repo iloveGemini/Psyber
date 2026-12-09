@@ -36,6 +36,7 @@ import { cloneTurnRecallTraces, recallMemories, type EmbeddingClient } from "../
 import { renderCircadianState } from "../mood/circadian.ts";
 import type { ActiveSessionRecord, EventStore, StoredEvent } from "../store/events.ts";
 import type {
+  DeskCardRecord,
   ExpressionPayload,
   PendingDoorUpdate,
   PendingSystemNotice,
@@ -137,6 +138,10 @@ export interface TurnStreamCallbacks {
   onToolProgress?: (info: ToolProgressEvent) => void;
   onTextDelta?: (delta: string) => void;
   onExpression?: (payload: ExpressionPayload) => void;
+  onDeskCard?: (card: DeskCardRecord) => void;
+  onDeskUpdated?: (info: { action: string; path?: string }) => void;
+  onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
+  onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;
   onDoorUpdated?: (state: DoorState, note: string | null) => void;
   onResidentStatusUpdated?: (status: { moodText: string | null; updatedAt: number }) => void;
   onAvatarsUpdated?: (avatars: { userUrl?: string; residentUrl?: string }) => void;
@@ -173,13 +178,17 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   door: "调整了门锁状态",
   customize: "调整了个人形象",
   tool_search: "翻找了工具箱",
-  call_tool: "取用了扩展工具",
+  tool_call: "取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
   retract_message: "撤回了一条消息",
   share: "递出了一张分享卡",
   leave_door_note: "在门缝下留了一张纸条",
-  drawer_read: "翻看了上锁抽屉",
-  drawer_write: "往抽屉里封存了一篇日记",
+  drawer_read: "翻看了自己的抽屉",
+  drawer_write: "往抽屉里写了一点东西",
+  drawer_private: "在自己的抽屉里忙了一会儿",
+  drawer_list_user: "看了看对方抽屉露出的标题",
+  drawer_request_access: "发起了一次抽屉查阅请求",
+  drawer_respond_request: "回应了对方的抽屉查阅请求",
   view_media: "重新查看了历史图片",
   chat_history: "翻查了过去的聊天记录",
   memory_history: "回溯了笔记的改动记录",
@@ -188,9 +197,11 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   schedule: "查看或调整了作息安排",
   web_fetch: "去网页上查了资料",
   bash: "在本机跑了一条命令",
-  fs_read: "读取了本机文件",
-  fs_write: "写入了本机文件",
-  fs_edit: "修改了本机文件",
+  fs_list: "看了看书桌上的文件",
+  fs_read: "读取了文件",
+  fs_write: "写下了一份文件",
+  fs_edit: "修改了一份文件",
+  fs_move: "整理移动了文件",
   "cinema.status": "看了看观影进度",
   "cinema.save_character": "记下了角色定妆档案",
   "cinema.rename_character": "归并更新了角色名字",
@@ -213,13 +224,17 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   door: "调整了门锁状态",
   customize: "趁你不在，调整了个人形象",
   tool_search: "趁你不在，翻了翻工具箱",
-  call_tool: "趁你不在，取用了扩展工具",
+  tool_call: "趁你不在，取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
   retract_message: "撤回了一条消息",
   share: "留了一张分享卡",
   leave_door_note: "趁你不在，在门缝下留了一张纸条",
-  drawer_read: "趁你不在，翻看了上锁抽屉",
-  drawer_write: "趁你不在，往抽屉里封存了一篇日记",
+  drawer_read: "趁你不在，翻看了自己的抽屉",
+  drawer_write: "趁你不在，往抽屉里写了一点东西",
+  drawer_private: "趁你不在，在自己的抽屉里待了一会儿",
+  drawer_list_user: "趁你不在，看了看你抽屉露出的标题",
+  drawer_request_access: "趁你不在，发来了一条抽屉查阅请求",
+  drawer_respond_request: "趁你不在，回应了你的抽屉查阅请求",
   view_media: "趁你不在，查看了一张历史图片",
   chat_history: "趁你不在，翻查了过去的聊天记录",
   memory_history: "趁你不在，回溯了笔记改动记录",
@@ -228,9 +243,11 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   schedule: "趁你不在，调整了自己的作息",
   web_fetch: "趁你不在，去网页上查了资料",
   bash: "趁你不在，在本机跑了一条命令",
-  fs_read: "趁你不在，读了份本机文件",
-  fs_write: "趁你不在，写了份本机文件",
-  fs_edit: "趁你不在，改了份本机文件",
+  fs_list: "趁你不在，看了看书桌上的文件",
+  fs_read: "趁你不在，读了份文件",
+  fs_write: "趁你不在，写了份文件",
+  fs_edit: "趁你不在，改了份文件",
+  fs_move: "趁你不在，整理了文件",
   "cinema.status": "看了看观影进度",
   "cinema.save_character": "记下了角色定妆档案",
   "cinema.rename_character": "归并更新了角色名字",
@@ -304,7 +321,14 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       name === "memory_schema"
     ) {
       add("memory");
-    } else if (name === "drawer_read" || name === "drawer_write") {
+    } else if (
+      name === "drawer_read" ||
+      name === "drawer_write" ||
+      name === "drawer_private" ||
+      name === "drawer_list_user" ||
+      name === "drawer_request_access" ||
+      name === "drawer_respond_request"
+    ) {
       add("drawer");
     } else if (name === "web_fetch" || name.startsWith("mcp.")) {
       add("search");
@@ -371,11 +395,13 @@ export interface TurnCheckpoint {
   sawAnyStickerTag?: boolean;
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
+  deskCards?: DeskCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   touchedMemoryPaths: string[];
   injectedDoorNoteMaxId: string | null;
   injectedNoticeMaxId: string | null;
+  injectedDeskMaxUpdatedAt?: number | null;
   recallCount: number;
   completedToolSteps: number;
   rolledOver: boolean;
@@ -477,6 +503,15 @@ export interface DirectEngineDeps {
   /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
   musicProvider?: {
     getContextLine: () => string | null;
+  };
+  /** 可选 Spec 09 共享书桌与双向对称抽屉提供者（Dynamic Tail 注入 <desk> 与待处理抽屉查阅请求） */
+  spaceProvider?: {
+    buildDeskRuntimeContext: (
+      seenAtMs: number,
+    ) => Promise<{ block: string; maxUserUpdatedAt: number | null }>;
+    listPendingRequestsForResident: (
+      limit?: number,
+    ) => Array<{ id: string; targetTitle: string; reason: string; createdAt: number }>;
   };
   /** 单次附件摘要超时（毫秒，默认 15000） */
   digestTimeoutMs?: number;
@@ -1235,6 +1270,18 @@ export class DirectEngine {
       notes.push(`[${cinemaHead} · 剧情摘要：${cinemaDigest}]`);
     }
 
+    const rawUserShare = ev.metadata?.userShare;
+    if (rawUserShare && typeof rawUserShare === "object" && !Array.isArray(rawUserShare)) {
+      const sh = rawUserShare as { title?: unknown; content?: unknown };
+      const shTitle = typeof sh.title === "string" ? sh.title.trim() : "";
+      const shContent = typeof sh.content === "string" ? sh.content.trim() : "";
+      if (shContent) {
+        notes.push(
+          `[对方从抽屉取出《${shTitle || "未命名便签"}》一次性递给你看这一次]\n${shContent}`,
+        );
+      }
+    }
+
     if (notes.length === 0) return base;
     const suffix = notes.join("\n");
     return base.trim() ? `${base}\n${suffix}` : suffix;
@@ -1337,7 +1384,7 @@ export class DirectEngine {
               )
               .map((tc) => ({
                 id: tc.id,
-                name: tc.name,
+                name: tc.name === "call_tool" ? "tool_call" : tc.name,
                 arguments:
                   tc.arguments && typeof tc.arguments === "object" && !Array.isArray(tc.arguments)
                     ? tc.arguments
@@ -1368,7 +1415,8 @@ export class DirectEngine {
         }
       } else if (ev.role === "tool" && ev.kind === "tool_result") {
         const toolCallId = typeof ev.metadata?.toolCallId === "string" ? ev.metadata.toolCallId : "";
-        const toolName = typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "tool";
+        const rawToolName = typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "tool";
+        const toolName = rawToolName === "call_tool" ? "tool_call" : rawToolName;
         if (toolCallId && pendingToolCallIds.has(toolCallId)) {
           pendingToolCallIds.delete(toolCallId);
           history.push({
@@ -1417,6 +1465,7 @@ export class DirectEngine {
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
     voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
+    userShare?: { title: string; content: string };
     urgent?: boolean;
     wakeReason?: string;
     activityHint?: string;
@@ -1427,6 +1476,7 @@ export class DirectEngine {
     content: ChatUserContent;
     injectedDoorNoteMaxId: string | null;
     injectedNoticeMaxId: string | null;
+    injectedDeskMaxUpdatedAt: number | null;
     deliveredDueKeys: string[];
     recallCount: number;
     activitySnapshot?: object;
@@ -1545,23 +1595,48 @@ export class DirectEngine {
       ctxBlocks.push(`<shared_items>我最近分享给${userLabel}的：${shareParts.join("；")}</shared_items>`);
     }
 
-    // Spec 02 §2.2：按 events_notice 游标注入未消费的系统事实（privacy.peeked / share.opened / request.decided）
+    // Spec 09：共享书桌近期用户变动与置顶便利贴（客观事实，非静默轮后推进 desk_seen_at）
+    let injectedDeskMaxUpdatedAt: number | null = null;
+    if (this.deps.spaceProvider) {
+      const seenCursorRaw = this.deps.events.getCursor("desk_seen_at");
+      const seenAtMs = seenCursorRaw ? Number(seenCursorRaw) || 0 : 0;
+      const deskCtx = await this.deps.spaceProvider
+        .buildDeskRuntimeContext(seenAtMs)
+        .catch(() => ({ block: "", maxUserUpdatedAt: null }));
+      if (deskCtx.block.trim()) {
+        ctxBlocks.push(`<desk>\n${deskCtx.block}\n</desk>`);
+      }
+      injectedDeskMaxUpdatedAt = deskCtx.maxUserUpdatedAt;
+    }
+
+    // Spec 02 §2.2 & Spec 09 §4.3：按 events_notice 游标注入未消费系统事实 + 待处理抽屉查阅请求
     let injectedNoticeMaxId: string | null = null;
+    const noticeLines: string[] = [];
     const unnoticedEvents = this.deps.events.listUnnoticedEvents(20);
     if (unnoticedEvents.length > 0) {
       injectedNoticeMaxId = unnoticedEvents[unnoticedEvents.length - 1]!.id;
-      const noticeLines = unnoticedEvents.map((ev) => {
+      for (const ev of unnoticedEvents) {
         const when = vagueMomentWhen(ev.createdAt, nowMs, tz, { recentAsJustNow: true });
         const meta = ev.metadata ?? {};
         const title = typeof meta.title === "string" ? meta.title : "";
         if (ev.kind === "privacy.peeked") {
-          return `- 系统事实：${userLabel}在${when}拆封查看了上锁抽屉中的「${title || ev.content}」`;
+          noticeLines.push(`- 系统事实：${userLabel}在${when}拆封查看了上锁抽屉中的「${title || ev.content}」`);
+        } else if (ev.kind === "share.opened") {
+          noticeLines.push(`- 系统事实：${userLabel}在${when}打开阅读了你分享的「${title || ev.content}」`);
+        } else {
+          noticeLines.push(`- 系统事实（${when}）：${ev.content}`);
         }
-        if (ev.kind === "share.opened") {
-          return `- 系统事实：${userLabel}在${when}打开阅读了你分享的「${title || ev.content}」`;
-        }
-        return `- 系统事实（${when}）：${ev.content}`;
-      });
+      }
+    }
+    const pendingDrawerReqs = this.deps.spaceProvider?.listPendingRequestsForResident(5) ?? [];
+    for (const req of pendingDrawerReqs) {
+      const when = vagueMomentWhen(req.createdAt, nowMs, tz, { recentAsJustNow: true });
+      const reasonPart = req.reason ? `，附言：「${req.reason}」` : "";
+      noticeLines.push(
+        `- 系统事实：${userLabel}在${when}请求查看你抽屉里的「${req.targetTitle}」（request_id=${req.id}${reasonPart}），你可用 drawer_respond_request 决定给看这一次（approve_once）、搬上书桌（move_to_desk）或婉拒（decline）。`,
+      );
+    }
+    if (noticeLines.length > 0) {
       ctxBlocks.push(`<events_notice>\n${noticeLines.join("\n")}\n</events_notice>`);
     }
 
@@ -1575,7 +1650,7 @@ export class DirectEngine {
       if (unread.length > 0) {
         injectedDoorNoteMaxId = unread[unread.length - 1].id;
         const lines = unread.map(
-          (n) => `- [${vagueMomentWhen(n.createdAt, nowMs, tz, { recentAsJustNow: true })} · 门缝纸条] ${n.content}`,
+          (n) => `- [${vagueMomentWhen(n.createdAt, nowMs, tz, { recentAsJustNow: true })} · 门缝纸条] ${this.formatHistoryUserContent(n)}`,
         );
         if (remainingCount > 0) {
           lines.push(`另有 ${remainingCount} 条更新的未读门缝纸条将在后续轮次续读`);
@@ -1743,7 +1818,10 @@ export class DirectEngine {
       loadedMediaRefs.length > 0 ? `[图片引用: ${loadedMediaRefs.join(", ")}]` : "";
     const unavailableNote =
       unavailableAttachmentCount > 0 ? `[附带了 ${unavailableAttachmentCount} 张图片，暂无法读取]` : "";
-    const topText = [displayUserText, videoNote, mediaRefNote, unavailableNote]
+    const userShareBlock = opts.userShare?.content?.trim()
+      ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}`
+      : "";
+    const topText = [displayUserText, userShareBlock, videoNote, mediaRefNote, unavailableNote]
       .filter((s) => s.trim().length > 0)
       .join("\n");
 
@@ -1755,6 +1833,7 @@ export class DirectEngine {
       content,
       injectedDoorNoteMaxId,
       injectedNoticeMaxId,
+      injectedDeskMaxUpdatedAt,
       deliveredDueKeys,
       recallCount,
       ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
@@ -2117,6 +2196,7 @@ export class DirectEngine {
     let initialHistoryCount = 0;
     let injectedDoorNoteMaxId: string | null;
     let injectedNoticeMaxId: string | null;
+    let injectedDeskMaxUpdatedAt: number | null = null;
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
@@ -2142,6 +2222,7 @@ export class DirectEngine {
       initialHistoryCount = Math.max(0, messages.length - 1);
       injectedDoorNoteMaxId = cp.injectedDoorNoteMaxId;
       injectedNoticeMaxId = cp.injectedNoticeMaxId;
+      injectedDeskMaxUpdatedAt = cp.injectedDeskMaxUpdatedAt ?? null;
       recallCount = cp.recallCount;
       if (cp.recallCount > 0 && this.deps.db && cp.turnId !== turnId) {
         cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
@@ -2176,6 +2257,20 @@ export class DirectEngine {
         !Array.isArray(rawExistingSnapshot)
           ? (rawExistingSnapshot as object)
           : undefined;
+      const rawUserShare = storedUserForActivity?.metadata?.userShare;
+      const existingUserShare =
+        rawUserShare &&
+        typeof rawUserShare === "object" &&
+        !Array.isArray(rawUserShare) &&
+        typeof (rawUserShare as { content?: unknown }).content === "string"
+          ? {
+              title:
+                typeof (rawUserShare as { title?: unknown }).title === "string"
+                  ? (rawUserShare as { title: string }).title
+                  : "未命名便签",
+              content: (rawUserShare as { content: string }).content,
+            }
+          : undefined;
       const dynamic = await this.buildDynamicUserMessage({
         mode: opts.mode,
         turnId,
@@ -2187,6 +2282,7 @@ export class DirectEngine {
         attachments: opts.attachments,
         videoClip: opts.videoClip,
         voiceClip: opts.voiceClip,
+        ...(existingUserShare ? { userShare: existingUserShare } : {}),
         urgent: opts.urgent,
         wakeReason: opts.wakeReason,
         activityHint: opts.activityHint,
@@ -2229,6 +2325,7 @@ export class DirectEngine {
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       injectedNoticeMaxId = dynamic.injectedNoticeMaxId;
+      injectedDeskMaxUpdatedAt = dynamic.injectedDeskMaxUpdatedAt;
       deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
       messages = [
@@ -2246,6 +2343,7 @@ export class DirectEngine {
       expressionCount: cp ? cp.expressions.filter((e) => !e.sticker).length : 0,
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
+      deskCards: cp?.deskCards ? cp.deskCards.map((c) => ({ ...c })) : [],
       pendingDoorUpdates: cp?.pendingDoorUpdates ? cp.pendingDoorUpdates.map((u) => ({ ...u })) : [],
       pendingSystemNotices: cp?.pendingSystemNotices
         ? cp.pendingSystemNotices.map((n) => ({
@@ -2255,6 +2353,10 @@ export class DirectEngine {
         : [],
       signal: opts.signal,
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
+      onDeskCard: (card) => opts.callbacks?.onDeskCard?.(card),
+      onDeskUpdated: (info) => opts.callbacks?.onDeskUpdated?.(info),
+      onDrawerUpdated: (info) => opts.callbacks?.onDrawerUpdated?.(info),
+      onDrawerRequestUpdated: (req) => opts.callbacks?.onDrawerRequestUpdated?.(req),
       onDoorUpdated: (s, n) => opts.callbacks?.onDoorUpdated?.(s, n),
       onResidentStatusUpdated: (st) => opts.callbacks?.onResidentStatusUpdated?.(st),
       onAvatarsUpdated: (av) => opts.callbacks?.onAvatarsUpdated?.(av),
@@ -2608,6 +2710,9 @@ export class DirectEngine {
           title: redactSecrets(sh.title).text,
           content: redactSecrets(sh.content).text,
         })),
+        ...(toolCtx.deskCards && toolCtx.deskCards.length > 0
+          ? { deskCards: toolCtx.deskCards.map((c) => ({ ...c })) }
+          : {}),
         ...(toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0
           ? { pendingDoorUpdates: toolCtx.pendingDoorUpdates.map((u) => ({ ...u })) }
           : {}),
@@ -2911,21 +3016,53 @@ export class DirectEngine {
           const stepToolResults: Array<{ tc: ChatToolCall; ok: boolean; output: string }> = [];
           for (const tc of stepToolCalls) {
             const innerName =
-              tc.name === "call_tool" && typeof tc.arguments.name === "string"
+              tc.name === "tool_call" && typeof tc.arguments.name === "string"
                 ? tc.arguments.name.trim()
                 : tc.name;
             const innerArgs =
-              tc.name === "call_tool" &&
+              tc.name === "tool_call" &&
               tc.arguments.arguments &&
               typeof tc.arguments.arguments === "object" &&
               !Array.isArray(tc.arguments.arguments)
                 ? (tc.arguments.arguments as Record<string, unknown>)
                 : tc.arguments;
             const isEmbodiedOnly = tc.name === "express";
+            const isPrivateFsOp =
+              ((innerName === "fs_list" ||
+                innerName === "fs_read" ||
+                innerName === "fs_write" ||
+                innerName === "fs_edit") &&
+                innerArgs.space === "private") ||
+              (innerName === "fs_move" &&
+                (innerArgs.from_space === "private" || innerArgs.to_space === "private"));
+            const isDeskWriteOp =
+              ((innerName === "fs_write" || innerName === "fs_edit") &&
+                (innerArgs.space === "desk" ||
+                  (!innerArgs.space &&
+                    typeof innerArgs.path === "string" &&
+                    !innerArgs.path.trim().startsWith("/") &&
+                    !innerArgs.path.trim().startsWith("~")))) ||
+              (innerName === "fs_move" && innerArgs.to_space === "desk");
             const toolKind: "general" | "screen" =
               innerName === "look_at_screen" ? "screen" : "general";
+            const summaryToolName = isPrivateFsOp ? "drawer_private" : innerName;
             let toolLabel = formatToolActionLabel(innerName, opts.mode);
-            if (innerName === "cinema.get_frame_at") {
+            if (isDeskWriteOp && innerName === "fs_move") {
+              const prefix = opts.mode === "wake" ? "趁你不在，" : "";
+              toolLabel = `${prefix}在书桌上放了一份内容`;
+            } else if (isPrivateFsOp) {
+              const prefix = opts.mode === "wake" ? "趁你不在，" : "";
+              if (innerName === "fs_write" || innerName === "fs_edit") {
+                toolLabel = `${prefix}往抽屉里写了一点东西`;
+              } else if (innerName === "fs_move") {
+                toolLabel = `${prefix}整理了一下抽屉`;
+              } else {
+                toolLabel = `${prefix}翻看了自己的抽屉`;
+              }
+            } else if (isDeskWriteOp) {
+              const prefix = opts.mode === "wake" ? "趁你不在，" : "";
+              toolLabel = `${prefix}在书桌上放了一份内容`;
+            } else if (innerName === "cinema.get_frame_at") {
               const prog = typeof innerArgs.progress === "string" ? innerArgs.progress.trim() : "";
               const secAgo =
                 typeof innerArgs.seconds_ago === "number" && Number.isFinite(innerArgs.seconds_ago)
@@ -2941,7 +3078,7 @@ export class DirectEngine {
               const runningProgress: ToolProgressEvent = {
                 turnId,
                 callId: tc.id,
-                name: innerName,
+                name: summaryToolName,
                 label: toolLabel,
                 kind: toolKind,
                 status: "running",
@@ -2951,39 +3088,59 @@ export class DirectEngine {
               opts.callbacks?.onToolProgress?.(runningProgress);
             }
 
+            const prevDeskCardCount = toolCtx.deskCards?.length ?? 0;
             const result = await this.deps.registry.invoke(tc.name, tc.arguments, toolCtx);
             stepToolResults.push({ tc, ok: result.ok, output: result.output });
-            recordedToolCalls.push({
-              id: tc.id,
-              name: tc.name,
-              arguments: tc.arguments,
-              ok: result.ok,
-              output: result.output,
-            });
+            recordedToolCalls.push(
+              isPrivateFsOp
+                ? {
+                    id: tc.id,
+                    name: "drawer_private",
+                    arguments: { space: "private" },
+                    ok: result.ok,
+                    output: result.ok ? "[私密抽屉操作已完成]" : "[私密抽屉操作未成功]",
+                  }
+                : {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments: tc.arguments,
+                    ok: result.ok,
+                    output: result.output,
+                  },
+            );
+            const emittedDeskCard =
+              result.ok &&
+              isDeskWriteOp &&
+              (toolCtx.deskCards?.length ?? 0) >= prevDeskCardCount &&
+              (toolCtx.deskCards?.length ?? 0) > 0;
             if (!isEmbodiedOnly) {
               const finalLabel =
-                typeof result.previewLabel === "string" && result.previewLabel.trim()
+                !isPrivateFsOp && typeof result.previewLabel === "string" && result.previewLabel.trim()
                   ? result.previewLabel.trim()
                   : toolLabel;
               const previewImageUrl =
+                !isPrivateFsOp &&
                 result.ok &&
                 typeof result.previewImageUrl === "string" &&
                 result.previewImageUrl.trim()
                   ? result.previewImageUrl.trim()
                   : undefined;
-              const summaryEntry: JournalStepTool = {
-                name: innerName,
-                label: finalLabel,
-                ok: result.ok,
-                kind: toolKind,
-                ...(previewImageUrl ? { previewImageUrl } : {}),
-              };
-              toolSummary.push(summaryEntry);
-              ensureJournalStep(step).tools.push(summaryEntry);
+              // Spec 09：Psyber 写入/搬上共享书桌成功后直出可点开 DeskCard，不再藏入灰色工具手账折卡
+              if (!emittedDeskCard) {
+                const summaryEntry: JournalStepTool = {
+                  name: summaryToolName,
+                  label: finalLabel,
+                  ok: result.ok,
+                  kind: toolKind,
+                  ...(previewImageUrl ? { previewImageUrl } : {}),
+                };
+                toolSummary.push(summaryEntry);
+                ensureJournalStep(step).tools.push(summaryEntry);
+              }
               const doneProgress: ToolProgressEvent = {
                 turnId,
                 callId: tc.id,
-                name: innerName,
+                name: summaryToolName,
                 label: finalLabel,
                 kind: toolKind,
                 status: result.ok ? "done" : "error",
@@ -3103,6 +3260,7 @@ export class DirectEngine {
       }
 
       const shareCount = toolCtx.shares?.length ?? 0;
+      const deskCardCount = toolCtx.deskCards?.length ?? 0;
 
       // wake [SILENT] 判定
       const isSilent =
@@ -3110,7 +3268,10 @@ export class DirectEngine {
         !lastError &&
         !aborted &&
         (rawFullText.trim() === "[SILENT]" ||
-          (rawFullText.trim() === "" && toolCtx.expressions.length === 0 && shareCount === 0));
+          (rawFullText.trim() === "" &&
+            toolCtx.expressions.length === 0 &&
+            shareCount === 0 &&
+            deskCardCount === 0));
 
       // Spec 01 §2.2：只要交互/唤醒轮正常完成（含 wake [SILENT]），推进 door_notes_read 游标
       if (!lastError && !aborted && injectedDoorNoteMaxId) {
@@ -3249,17 +3410,20 @@ export class DirectEngine {
           ? visibleFullText.trim()
           : visibleFullText;
 
-      // Spec 02 §2.2：仅在非静默完成（产生了回复/表达/分享/工具调用）时推进 events_notice 游标
-      if (
+      // Spec 02 §2.2 & Spec 09 §4.3：仅在非静默完成时推进 events_notice 与 desk_seen_at 游标
+      const producedNonSilentTurn =
         !lastError &&
         !aborted &&
-        injectedNoticeMaxId &&
         (finalVisibleText.trim().length > 0 ||
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
-          recordedToolCalls.length > 0)
-      ) {
+          deskCardCount > 0 ||
+          recordedToolCalls.length > 0);
+      if (producedNonSilentTurn && injectedNoticeMaxId) {
         this.deps.events.setCursor("events_notice", injectedNoticeMaxId);
+      }
+      if (producedNonSilentTurn && injectedDeskMaxUpdatedAt !== null) {
+        this.deps.events.setCursor("desk_seen_at", String(injectedDeskMaxUpdatedAt));
       }
 
       let persisted: StoredEvent | null = null;
@@ -3268,6 +3432,7 @@ export class DirectEngine {
         (finalVisibleText.length > 0 ||
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
+          deskCardCount > 0 ||
           recordedToolCalls.length > 0 ||
           fullThinking.length > 0 ||
           aborted)
@@ -3289,6 +3454,7 @@ export class DirectEngine {
         if (hasNonTextBlocks) metadata.blocks = compactedBlocks;
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;
         if (shareCount > 0 && toolCtx.shares) metadata.shares = toolCtx.shares;
+        if (deskCardCount > 0 && toolCtx.deskCards) metadata.deskCards = toolCtx.deskCards.slice(0, 20);
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
         if (toolSummary.length > 0) metadata.toolSummary = toolSummary;
         if (nonEmptyJournalSteps.length > 0) metadata.journalSteps = nonEmptyJournalSteps;

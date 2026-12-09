@@ -113,7 +113,7 @@ source: live                      # live | import
 - `episodes/` 写路径校验允许 `episodes/YYYY/MM/DD/ep-*.md`，时间梗概允许 `gists/{days,weeks,months,years}/*.md`，反思允许 `reflections/{days,weeks,months,years}/*.md`；`threads/` 支持 `threads/<space-slug>/<topic>.md` 及 `space` 下最多 1 层自定义子目录（`threads/<space-slug>/<subdir>/<topic>.md`）；
 - `favorite/`、`lessons/`、`sensitive/` 支持根目录平铺及最多 2 层自定义子文件夹（支持中英文文件夹名，拦截隐藏点目录、空白/控制字符与越界路径）；
 - `threads/REGISTRY.yaml` 与 `entities/REGISTRY.yaml` 写前严格校验 YAML Schema，`lessons/REGISTRY.yaml` 写前执行宽松 YAML 结构校验；
-- 上锁抽屉（`private/`）继续由独立的 `drawer_read` / `drawer_write` 工具物理隔离。
+- 私密抽屉（Psyber `private/` 与用户 `user_drawer/`）及共享书桌（`desk/`）均与 `memory/` 物理隔离，绝不混入原生 5 记忆工具、Git 仓库或 SQLite 记忆索引（详见 [Spec 09](spec/09-desk-and-drawer.md)；`private/` 随 Spec 09 统一由 `fs_*` `space="private"` 访问并退役旧 `drawer_read`/`drawer_write`）。
 
 ## 5. 任务制第一人称写入、独立反思门控与极简 3 步召回
 

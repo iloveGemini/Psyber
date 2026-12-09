@@ -20,6 +20,9 @@ import 'package:psyber_app/features/activities/activity_banner_slot.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
 import 'package:psyber_app/features/hub/shelf_detail_page.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
+import 'package:psyber_app/features/space/desk_page.dart';
+import 'package:psyber_app/features/space/drawer_page.dart';
+import 'package:psyber_app/features/space/space_models.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
@@ -72,9 +75,6 @@ class FakePsyberApiClient implements PsyberApiClient {
   );
   CinemaBridgeInfo? cinemaStartBridgeOverride;
   int cinemaBridgeProbeCount = 0;
-  List<DrawerEntryView> drawerEntries = const <DrawerEntryView>[];
-  Map<String, DrawerOpenedContent> drawerContents = <String, DrawerOpenedContent>{};
-  bool drawerUnavailable = false;
 
   final List<Map<String, Object?>> sentPayloads = <Map<String, Object?>>[];
   final List<Map<String, dynamic>> settingsPatches = <Map<String, dynamic>>[];
@@ -1130,26 +1130,6 @@ class FakePsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<DrawerEntryView>> listDrawer(ConnectionProfile profile) async {
-    if (drawerUnavailable) {
-      throw const ApiException(statusCode: 404, code: 'HTTP_404', message: '未开启');
-    }
-    return drawerEntries;
-  }
-
-  @override
-  Future<DrawerOpenedContent> openDrawerEntry(
-    ConnectionProfile profile,
-    String id,
-  ) async {
-    final content = drawerContents[id];
-    if (content == null) {
-      throw const ApiException(statusCode: 404, code: 'NOT_FOUND', message: '条目不存在');
-    }
-    return content;
-  }
-
-  @override
   Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days}) async =>
       usageStats;
 
@@ -1879,6 +1859,420 @@ class FakePsyberApiClient implements PsyberApiClient {
     }
   }
 
+  // ==================== Spec 09 Fake Space ====================
+
+  DeskOverview deskOverview = const DeskOverview();
+  final Map<String, DeskNoteDetail> deskDetails = <String, DeskNoteDetail>{};
+  List<UserDrawerNoteSummary> myDrawerNotes = <UserDrawerNoteSummary>[];
+  final Map<String, UserDrawerNoteDetail> myDrawerDetails = <String, UserDrawerNoteDetail>{};
+  List<UserCollectionItem> myCollections = <UserCollectionItem>[];
+  List<ResidentDrawerEntrySummary> residentDrawerEntries = <ResidentDrawerEntrySummary>[];
+  DrawerRequestsBundle drawerRequests = const DrawerRequestsBundle();
+  final List<Map<String, Object?>> drawerDecisionCalls = <Map<String, Object?>>[];
+  final List<String> residentRequestTargets = <String>[];
+
+  @override
+  Future<DeskOverview> getDeskOverview(
+    ConnectionProfile profile, {
+    int doorLimit = 30,
+  }) async =>
+      deskOverview;
+
+  @override
+  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path) async {
+    final existing = deskDetails[path];
+    if (existing != null) return existing;
+    return DeskNoteDetail(
+      path: path,
+      title: path,
+      kind: 'note',
+      author: 'resident',
+      pinned: false,
+      excerpt: '',
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+      content: '测试书桌正文',
+      raw: '测试书桌正文',
+    );
+  }
+
+  @override
+  Future<DeskNoteDetail> createDeskNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool pinned = false,
+    List<String> images = const <String>[],
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final path = 'note-$now.md';
+    final detail = DeskNoteDetail(
+      path: path,
+      title: title ?? '新便签',
+      kind: kind,
+      author: 'user',
+      pinned: pinned,
+      excerpt: content,
+      images: images,
+      createdAt: now,
+      updatedAt: now,
+      content: content,
+      raw: content,
+    );
+    deskDetails[path] = detail;
+    deskOverview = DeskOverview(
+      items: <DeskNoteSummary>[detail, ...deskOverview.items],
+      files: deskOverview.files,
+      doorNotes: deskOverview.doorNotes,
+    );
+    return detail;
+  }
+
+  @override
+  Future<DeskNoteDetail> updateDeskFile(
+    ConnectionProfile profile, {
+    required String path,
+    String? title,
+    String? content,
+    String? kind,
+    bool? pinned,
+    List<String>? images,
+  }) async {
+    final prev = await getDeskFile(profile, path);
+    final updated = DeskNoteDetail(
+      path: path,
+      title: title ?? prev.title,
+      kind: kind ?? prev.kind,
+      author: prev.author,
+      pinned: pinned ?? prev.pinned,
+      excerpt: content ?? prev.excerpt,
+      images: images ?? prev.images,
+      createdAt: prev.createdAt,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+      content: content ?? prev.content,
+      raw: content ?? prev.raw,
+    );
+    deskDetails[path] = updated;
+    return updated;
+  }
+
+  @override
+  Future<void> deleteDeskFile(ConnectionProfile profile, String path) async {
+    deskDetails.remove(path);
+    deskOverview = DeskOverview(
+      items: deskOverview.items.where((i) => i.path != path).toList(growable: false),
+      files: deskOverview.files,
+      doorNotes: deskOverview.doorNotes,
+    );
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> moveDeskToUserDrawer(
+    ConnectionProfile profile,
+    String path,
+  ) async {
+    final prev = await getDeskFile(profile, path);
+    await deleteDeskFile(profile, path);
+    return createMyDrawerNote(profile, title: prev.title, kind: prev.kind, content: prev.content);
+  }
+
+  @override
+  Future<List<UserDrawerNoteSummary>> listMyDrawerNotes(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+  }) async =>
+      myDrawerNotes;
+
+  @override
+  Future<UserDrawerNoteDetail> getMyDrawerNote(ConnectionProfile profile, String id) async {
+    final existing = myDrawerDetails[id];
+    if (existing != null) return existing;
+    return UserDrawerNoteDetail(
+      id: id,
+      title: '抽屉笔记',
+      kind: 'note',
+      visibleTitle: false,
+      excerpt: '',
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+      content: '正文',
+      raw: '正文',
+    );
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> createMyDrawerNote(
+    ConnectionProfile profile, {
+    String? title,
+    String kind = 'note',
+    required String content,
+    bool visibleTitle = false,
+    List<String> images = const <String>[],
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = 'un_$now';
+    final detail = UserDrawerNoteDetail(
+      id: id,
+      title: title ?? '随手记',
+      kind: kind,
+      visibleTitle: visibleTitle,
+      excerpt: content,
+      images: images,
+      createdAt: now,
+      updatedAt: now,
+      content: content,
+      raw: content,
+    );
+    myDrawerDetails[id] = detail;
+    myDrawerNotes = <UserDrawerNoteSummary>[detail, ...myDrawerNotes];
+    return detail;
+  }
+
+  @override
+  Future<UserDrawerNoteDetail> updateMyDrawerNote(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? content,
+    String? kind,
+    bool? visibleTitle,
+    List<String>? images,
+  }) async {
+    final prev = await getMyDrawerNote(profile, id);
+    final updated = UserDrawerNoteDetail(
+      id: id,
+      title: title ?? prev.title,
+      kind: kind ?? prev.kind,
+      visibleTitle: visibleTitle ?? prev.visibleTitle,
+      excerpt: content ?? prev.excerpt,
+      images: images ?? prev.images,
+      createdAt: prev.createdAt,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+      content: content ?? prev.content,
+      raw: content ?? prev.raw,
+    );
+    myDrawerDetails[id] = updated;
+    return updated;
+  }
+
+  @override
+  Future<void> deleteMyDrawerNote(ConnectionProfile profile, String id) async {
+    myDrawerDetails.remove(id);
+    myDrawerNotes = myDrawerNotes.where((n) => n.id != id).toList(growable: false);
+  }
+
+  @override
+  Future<DeskNoteDetail> moveMyDrawerNoteToDesk(
+    ConnectionProfile profile,
+    String id,
+  ) async {
+    final prev = await getMyDrawerNote(profile, id);
+    await deleteMyDrawerNote(profile, id);
+    return createDeskNote(profile, title: prev.title, kind: prev.kind, content: prev.content);
+  }
+
+  @override
+  Future<void> shareMyDrawerNoteOnce(
+    ConnectionProfile profile,
+    String id, {
+    String? message,
+  }) async {}
+
+  @override
+  Future<List<UserCollectionItem>> listMyCollections(
+    ConnectionProfile profile, {
+    String? kind,
+    String? query,
+    int limit = 50,
+  }) async =>
+      kind == null
+          ? myCollections
+          : myCollections.where((c) => c.kind == kind).toList(growable: false);
+
+  @override
+  Future<UserCollectionItem> createMyCollection(
+    ConnectionProfile profile, {
+    required String kind,
+    String? title,
+    String excerpt = '',
+    String note = '',
+    String? mediaHash,
+    String? sourceEventId,
+    String? sourceSessionId,
+    String? sourceHubItemId,
+    String? sourceAuthor,
+    int? sourceCreatedAt,
+    List<String> tags = const <String>[],
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final item = UserCollectionItem(
+      id: 'col_$now',
+      kind: kind,
+      title: title,
+      excerpt: excerpt,
+      note: note,
+      mediaHash: mediaHash,
+      sourceEventId: sourceEventId,
+      sourceSessionId: sourceSessionId,
+      sourceHubItemId: sourceHubItemId,
+      sourceAuthor: sourceAuthor,
+      sourceCreatedAt: sourceCreatedAt,
+      tags: tags,
+      createdAt: now,
+      updatedAt: now,
+    );
+    myCollections = <UserCollectionItem>[item, ...myCollections];
+    return item;
+  }
+
+  @override
+  Future<UserCollectionItem> updateMyCollection(
+    ConnectionProfile profile,
+    String id, {
+    String? title,
+    String? note,
+    List<String>? tags,
+  }) async {
+    final prev = myCollections.firstWhere((c) => c.id == id);
+    final updated = UserCollectionItem(
+      id: prev.id,
+      kind: prev.kind,
+      title: title ?? prev.title,
+      excerpt: prev.excerpt,
+      note: note ?? prev.note,
+      mediaHash: prev.mediaHash,
+      sourceEventId: prev.sourceEventId,
+      tags: tags ?? prev.tags,
+      createdAt: prev.createdAt,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    myCollections = myCollections.map((c) => c.id == id ? updated : c).toList(growable: false);
+    return updated;
+  }
+
+  @override
+  Future<void> deleteMyCollection(ConnectionProfile profile, String id) async {
+    myCollections = myCollections.where((c) => c.id != id).toList(growable: false);
+  }
+
+  @override
+  Future<List<ResidentDrawerEntrySummary>> listResidentDrawer(
+    ConnectionProfile profile,
+  ) async =>
+      residentDrawerEntries;
+
+  @override
+  Future<DrawerRequestsBundle> listDrawerRequests(ConnectionProfile profile) async =>
+      drawerRequests;
+
+  @override
+  Future<DrawerAccessRequestItem> requestResidentDrawerEntry(
+    ConnectionProfile profile, {
+    required String targetPath,
+    String reason = '',
+  }) async {
+    residentRequestTargets.add(targetPath);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final req = DrawerAccessRequestItem(
+      id: 'req_$now',
+      requester: 'user',
+      targetOwner: 'resident',
+      targetId: targetPath,
+      targetTitle: targetPath,
+      reason: reason,
+      status: 'pending',
+      replyNote: '',
+      createdAt: now,
+    );
+    residentDrawerEntries = (await listResidentDrawer(profile))
+        .map(
+          (e) => e.path == targetPath
+              ? ResidentDrawerEntrySummary(
+                  path: e.path,
+                  title: e.title,
+                  createdAt: e.createdAt,
+                  updatedAt: e.updatedAt,
+                  pendingRequestId: req.id,
+                )
+              : e,
+        )
+        .toList(growable: false);
+    return req;
+  }
+
+  @override
+  Future<DrawerAccessRequestItem> decideIncomingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId, {
+    required String decision,
+    String replyNote = '',
+  }) async {
+    drawerDecisionCalls.add(<String, Object?>{
+      'requestId': requestId,
+      'decision': decision,
+      'replyNote': replyNote,
+    });
+    final target = drawerRequests.incoming.firstWhere((r) => r.id == requestId);
+    final nextStatus = switch (decision) {
+      'approve_once' => 'approved_once',
+      'move_to_desk' => 'moved_to_desk',
+      _ => 'declined',
+    };
+    final updated = DrawerAccessRequestItem(
+      id: target.id,
+      requester: target.requester,
+      targetOwner: target.targetOwner,
+      targetId: target.targetId,
+      targetTitle: target.targetTitle,
+      reason: target.reason,
+      status: nextStatus,
+      replyNote: replyNote,
+      createdAt: target.createdAt,
+      decidedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    drawerRequests = DrawerRequestsBundle(
+      incoming: drawerRequests.incoming
+          .map((r) => r.id == requestId ? updated : r)
+          .toList(growable: false),
+      outgoing: drawerRequests.outgoing,
+    );
+    return updated;
+  }
+
+  @override
+  Future<DrawerAccessRequestItem> cancelOutgoingDrawerRequest(
+    ConnectionProfile profile,
+    String requestId,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    residentDrawerEntries = residentDrawerEntries
+        .map(
+          (e) => e.pendingRequestId == requestId
+              ? ResidentDrawerEntrySummary(
+                  path: e.path,
+                  title: e.title,
+                  createdAt: e.createdAt,
+                  updatedAt: e.updatedAt,
+                )
+              : e,
+        )
+        .toList(growable: false);
+    return DrawerAccessRequestItem(
+      id: requestId,
+      requester: 'user',
+      targetOwner: 'resident',
+      targetId: '',
+      targetTitle: '',
+      reason: '',
+      status: 'cancelled',
+      replyNote: '',
+      createdAt: now,
+      decidedAt: now,
+    );
+  }
+
   @override
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
@@ -2254,23 +2648,14 @@ void main() {
           createdAt: 1795046405000,
         ),
       ]
-      ..drawerEntries = const [
-        DrawerEntryView(
-          id: 'night-note',
-          title: '半夜记下的心情',
+      ..residentDrawerEntries = const <ResidentDrawerEntrySummary>[
+        ResidentDrawerEntrySummary(
+          path: "night-note.md",
+          title: "半夜记下的心情",
           createdAt: 1795046400000,
           updatedAt: 1795046400000,
-          peeked: false,
         ),
-      ]
-      ..drawerContents['night-note'] = const DrawerOpenedContent(
-        id: 'night-note',
-        title: '半夜记下的心情',
-        content: '其实今天有点想听雨声。',
-        createdAt: 1795046400000,
-        updatedAt: 1795046400000,
-        peekedEventId: 'ev_peek_1',
-      );
+      ];
 
     final storage = MemorySessionStorage(
       const ConnectionProfile(
@@ -2400,16 +2785,18 @@ void main() {
     expect(api.sentPayloads.length, 1);
     expect(api.sentPayloads.first['content'], '桌面回车直发');
 
-    // 从左侧边栏唯一入口打开「上锁的抽屉」并完成二次确认拆封
+    // Spec 09：从左侧边栏打开「抽屉」，切到 TA 的抽屉仅展示露标题并可发起查阅请求（无强拆按钮）
     await tester.tap(find.byKey(const Key('open_drawer_entry')));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('drawer_tab_resident')));
+    await tester.pumpAndSettle();
     expect(find.text('半夜记下的心情'), findsOneWidget);
-    await tester.tap(find.text('半夜记下的心情'));
+    expect(find.text('确认拆封'), findsNothing);
+    await tester.tap(find.text('请求看看'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('确认要打开吗'), findsOneWidget);
-    await tester.tap(find.text('确认拆封'));
+    await tester.tap(find.text('发请求'));
     await tester.pumpAndSettle();
-    expect(find.text('其实今天有点想听雨声。'), findsOneWidget);
+    expect(api.residentRequestTargets, contains('night-note.md'));
     },
   );
 
@@ -3194,9 +3581,8 @@ void main() {
 
       await tester.tap(find.byKey(const Key('open_drawer_entry')));
       await tester.pumpAndSettle();
-      final drawerDialog = tester.widget<Dialog>(find.byType(Dialog));
-      expect(drawerDialog.backgroundColor, PsyberColors.shoreDark.letterSurface);
-      await tester.tapAt(const Offset(10, 10));
+      expect(find.byType(DrawerPage), findsOneWidget);
+      await tester.pageBack();
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('quick_appearance_button')));
@@ -7853,6 +8239,362 @@ void main() {
     expect((items.single as Map<String, dynamic>)['name'], '小B');
     expect((items.single as Map<String, dynamic>)['aliases'], 'B哥、演员B');
     await tester.pump(const Duration(milliseconds: 350));
+  });
+
+  testWidgets('Spec 09 书桌页与聊天 DeskCard：展示置顶便利贴、门缝纸条、新建书桌笔记与聊天卡片直达', (tester) async {
+    final api = FakePsyberApiClient();
+    const pinnedNote = DeskNoteDetail(
+      path: 'todo.md',
+      title: '今日小清单',
+      kind: 'checklist',
+      author: 'user',
+      pinned: true,
+      excerpt: '拿快递',
+      checklistSummary: SpaceChecklistSummary(done: 0, total: 1),
+      createdAt: 1700000000000,
+      updatedAt: 1700000001000,
+      content: '- [ ] 拿快递',
+      raw: '- [ ] 拿快递',
+    );
+    api.deskDetails['todo.md'] = pinnedNote;
+    api.deskOverview = const DeskOverview(
+      items: <DeskNoteSummary>[pinnedNote],
+      doorNotes: <DeskDoorNoteItem>[
+        DeskDoorNoteItem(
+          id: 'dn_1',
+          role: 'user',
+          content: '出门买菜啦',
+          createdAt: 1700000002000,
+        ),
+      ],
+    );
+    api.history = <TimelineItem>[
+      const TimelineItem(
+        id: 'ev_desk_card',
+        seq: 1,
+        sessionId: 'sess_1',
+        role: 'assistant',
+        kind: 'chat',
+        content: '我放了一张纸条在书桌上。',
+        deskCards: <DeskCardItem>[
+          DeskCardItem(
+            path: 'todo.md',
+            title: '今日小清单',
+            action: 'updated',
+            excerpt: '拿快递',
+            kind: 'checklist',
+          ),
+        ],
+        createdAt: 1700000003000,
+      ),
+    ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-desk',
+        deviceId: 'dev-1',
+        deviceName: 'test-mac',
+        instanceId: 'inst-desk',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DeskPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('书桌'), findsOneWidget);
+    expect(find.text('桌边置顶便利贴'), findsOneWidget);
+    expect(find.text('今日小清单'), findsOneWidget);
+    expect(find.text('门缝纸条'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('desk_new_note_btn')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '晚饭想法');
+    await tester.enterText(find.byType(TextField).last, '煮番茄牛腩');
+    await tester.tap(find.byKey(const Key('desk_save_note_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('晚饭想法'), findsOneWidget);
+  });
+
+  testWidgets('Spec 09 双向抽屉页：我的抽屉随手记与私藏匣、回应 TA 的查阅请求且绝无强拆按钮', (tester) async {
+    final api = FakePsyberApiClient();
+    api.myDrawerNotes = const <UserDrawerNoteSummary>[
+      UserDrawerNoteSummary(
+        id: 'n_1',
+        title: '晚风随手记',
+        kind: 'note',
+        visibleTitle: false,
+        excerpt: '今晚风很舒服',
+        createdAt: 1700000000000,
+        updatedAt: 1700000001000,
+      ),
+    ];
+    api.myCollections = const <UserCollectionItem>[
+      UserCollectionItem(
+        id: 'c_1',
+        kind: 'quote',
+        excerpt: '慢一点也没关系。',
+        note: '很温柔的一句',
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      ),
+    ];
+    api.residentDrawerEntries = const <ResidentDrawerEntrySummary>[
+      ResidentDrawerEntrySummary(
+        path: 'rain.md',
+        title: '雨夜随笔',
+        createdAt: 1700000000000,
+        updatedAt: 1700000002000,
+      ),
+    ];
+    api.drawerRequests = const DrawerRequestsBundle(
+      incoming: <DrawerAccessRequestItem>[
+        DrawerAccessRequestItem(
+          id: 'req_in_1',
+          requester: 'resident',
+          targetOwner: 'user',
+          targetId: 'n_1',
+          targetTitle: '周末旅行计划',
+          reason: '我也想看看计划',
+          status: 'pending',
+          replyNote: '',
+          createdAt: 1700000003000,
+        ),
+      ],
+    );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-drawer',
+        deviceId: 'dev-1',
+        deviceName: 'test-mac',
+        instanceId: 'inst-drawer',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DrawerPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('晚风随手记'), findsOneWidget);
+    expect(find.text('藏深处'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('drawer_subtab_collections')));
+    await tester.pumpAndSettle();
+    expect(find.text('慢一点也没关系。'), findsOneWidget);
+    expect(find.textContaining('很温柔的一句'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('drawer_tab_resident')));
+    await tester.pumpAndSettle();
+    expect(find.text('雨夜随笔'), findsOneWidget);
+    expect(find.textContaining('周末旅行计划'), findsOneWidget);
+    expect(find.text('确认拆封'), findsNothing);
+
+    await tester.tap(find.text('摆上书桌'));
+    await tester.pumpAndSettle();
+    expect(api.drawerDecisionCalls.length, 1);
+    expect(api.drawerDecisionCalls.first['decision'], 'move_to_desk');
+  });
+
+  testWidgets('Spec 09 审查回归：启动刷新请求角标、>5 书桌卡折叠以及非 Markdown 桌角文件只读预览', (tester) async {
+    final api = FakePsyberApiClient()
+      ..drawerRequests = const DrawerRequestsBundle(
+        incoming: <DrawerAccessRequestItem>[
+          DrawerAccessRequestItem(
+            id: 'req_init_1',
+            requester: 'resident',
+            targetOwner: 'user',
+            targetId: 'n_init',
+            targetTitle: '早安清单',
+            reason: '想看看',
+            status: 'pending',
+            replyNote: '',
+            createdAt: 1796800100000,
+          ),
+        ],
+      )
+      ..deskOverview = const DeskOverview(
+        files: <DeskFileSummary>[
+          DeskFileSummary(
+            path: 'snippet.txt',
+            name: 'snippet.txt',
+            mimeType: 'text/plain',
+            isImage: false,
+            size: 120,
+            updatedAt: 1796800100000,
+          ),
+        ],
+      )
+      ..deskDetails['snippet.txt'] = const DeskNoteDetail(
+        path: 'snippet.txt',
+        title: 'snippet.txt',
+        kind: 'note',
+        author: 'resident',
+        pinned: false,
+        excerpt: 'raw text',
+        createdAt: 1796800100000,
+        updatedAt: 1796800100000,
+        content: 'raw text line 1',
+        raw: 'raw text line 1',
+      )
+      ..history = <TimelineItem>[
+        TimelineItem(
+          id: 'ev_many_desk',
+          seq: 1,
+          sessionId: 'sess_1',
+          role: 'assistant',
+          kind: 'chat',
+          content: '整理好了桌面',
+          createdAt: 1796800200000,
+          deskCards: List<DeskCardItem>.generate(
+            7,
+            (i) => DeskCardItem(
+              path: 'note-$i.md',
+              title: '书桌卡 $i',
+              action: 'created',
+              excerpt: '内容 $i',
+            ),
+          ),
+        ),
+      ];
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-reg',
+        deviceId: 'dev-1',
+        deviceName: 'test-mac',
+        instanceId: 'inst-test-001',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // 1. 启动后应拉取到待处理抽屉查阅请求角标
+    expect(controller.pendingIncomingDrawerRequestCountNotifier.value, 1);
+
+    // 2. >5 张书桌卡仅直接展示前 5 张并折叠其余 2 张
+    expect(find.text('书桌卡 0'), findsOneWidget);
+    expect(find.text('书桌卡 4'), findsOneWidget);
+    expect(find.text('书桌卡 5'), findsNothing);
+    expect(find.text('以及其余 2 个书桌文件'), findsOneWidget);
+
+    // 3. 传入非 Markdown initialFilePath 打开 DeskPage 时进入只读预览而非 Markdown 编辑器
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DeskPage(
+          controller: controller,
+          initialFilePath: 'snippet.txt',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('desk_raw_preview_text')), findsOneWidget);
+    expect(find.text('raw text line 1'), findsOneWidget);
+    expect(find.byKey(const Key('desk_save_note_btn')), findsNothing);
+  });
+
+  testWidgets('Spec 09 书桌归属与共创守卫：仅自己独有笔记可收回抽屉，对方与共创笔记改为收进私藏匣', (tester) async {
+    final api = FakePsyberApiClient();
+    const userSolo = DeskNoteDetail(
+      path: 'mine.md',
+      title: '我的独有便签',
+      kind: 'note',
+      author: 'user',
+      contributors: <String>['user'],
+      coauthored: false,
+      canUserMoveToDrawer: true,
+      pinned: false,
+      excerpt: '仅我自己写的',
+      createdAt: 1700000000000,
+      updatedAt: 1700000003000,
+      content: '仅我自己写的',
+      raw: '仅我自己写的',
+    );
+    const coauthoredNote = DeskNoteDetail(
+      path: 'co.md',
+      title: '共创周末计划',
+      kind: 'note',
+      author: 'resident',
+      contributors: <String>['resident', 'user'],
+      coauthored: true,
+      canUserMoveToDrawer: false,
+      pinned: false,
+      excerpt: '一起改过的计划',
+      createdAt: 1700000000000,
+      updatedAt: 1700000002000,
+      content: '一起改过的计划',
+      raw: '一起改过的计划',
+    );
+    api.deskDetails['mine.md'] = userSolo;
+    api.deskDetails['co.md'] = coauthoredNote;
+    api.deskOverview = const DeskOverview(
+      items: <DeskNoteSummary>[userSolo, coauthoredNote],
+    );
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'tok-own',
+        deviceId: 'dev-1',
+        deviceName: 'test-mac',
+        instanceId: 'inst-own',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: DeskPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('你放上的'), findsOneWidget);
+    expect(find.text('共创'), findsOneWidget);
+
+    await tester.tap(find.text('我的独有便签'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('desk_move_to_drawer_btn')), findsOneWidget);
+    expect(find.byKey(const Key('desk_copy_to_collections_btn')), findsNothing);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('共创周末计划'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('desk_move_to_drawer_btn')), findsNothing);
+    expect(find.byKey(const Key('desk_copy_to_collections_btn')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('desk_copy_to_collections_btn')));
+    await tester.pumpAndSettle();
+    expect(api.myCollections.length, 1);
+    expect(api.myCollections.first.title, '共创周末计划');
+    expect(api.deskOverview.items.any((i) => i.path == 'co.md'), isTrue);
   });
 }
 

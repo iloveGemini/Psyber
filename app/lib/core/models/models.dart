@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../../features/space/space_models.dart';
+
 /// 门状态枚举（与后端 /api/v1/door 契约严格对齐）
 enum DoorState {
   open,
@@ -1036,6 +1038,8 @@ class TimelineItem {
     this.blocks = const <MessageBlock>[],
     this.expressions = const <ExpressionPayload>[],
     this.shares = const <ShareCardItem>[],
+    this.deskCards = const <DeskCardItem>[],
+    this.userShare,
     this.toolSummary = const <ToolSummaryItem>[],
     this.journalSteps = const <TurnJournalStep>[],
     this.model,
@@ -1077,6 +1081,8 @@ class TimelineItem {
   final List<MessageBlock> blocks;
   final List<ExpressionPayload> expressions;
   final List<ShareCardItem> shares;
+  final List<DeskCardItem> deskCards;
+  final UserShareCardItem? userShare;
   final List<ToolSummaryItem> toolSummary;
   final List<TurnJournalStep> journalSteps;
   final String? model;
@@ -1183,6 +1189,19 @@ class TimelineItem {
         }
       }
     }
+    final rawDeskCards = json['deskCards'] ?? metaMap['deskCards'];
+    final deskCards = <DeskCardItem>[];
+    if (rawDeskCards is List<dynamic>) {
+      for (final item in rawDeskCards) {
+        if (item is Map<String, dynamic>) {
+          deskCards.add(DeskCardItem.fromJson(item));
+        }
+      }
+    }
+    final rawUserShare = json['userShare'] ?? metaMap['userShare'];
+    final userShare = rawUserShare is Map<String, dynamic>
+        ? UserShareCardItem.fromJson(rawUserShare)
+        : null;
     final rawRecall = json['recallCount'] ?? metaMap['recallCount'];
     final rawModel = json['model'] ?? metaMap['model'];
     final rawVideoClip = json['videoClip'] ?? metaMap['videoClip'];
@@ -1267,6 +1286,8 @@ class TimelineItem {
       blocks: retracted ? const <MessageBlock>[] : blocks,
       expressions: retracted ? const <ExpressionPayload>[] : expressions,
       shares: retracted ? const <ShareCardItem>[] : shares,
+      deskCards: retracted ? const <DeskCardItem>[] : deskCards,
+      userShare: retracted ? null : userShare,
       toolSummary: retracted ? const <ToolSummaryItem>[] : toolSummary,
       journalSteps: retracted ? const <TurnJournalStep>[] : journalSteps,
       model: rawModel is String && rawModel.isNotEmpty ? rawModel : null,
@@ -1330,6 +1351,8 @@ class TimelineItem {
       blocks: blocks,
       expressions: expressions,
       shares: shares ?? this.shares,
+      deskCards: deskCards,
+      userShare: userShare,
       toolSummary: toolSummary,
       journalSteps: journalSteps,
       model: model,
@@ -3806,67 +3829,6 @@ class CinemaCastImportResult {
               .where((c) => c.name.isNotEmpty)
               .toList(growable: false)
           : const <CinemaCharacterItem>[],
-    );
-  }
-}
-
-/// Ring 1.5 上锁抽屉清单条目（拆封前绝不含正文）。
-@immutable
-class DrawerEntryView {
-  const DrawerEntryView({
-    required this.id,
-    required this.title,
-    required this.createdAt,
-    required this.updatedAt,
-    required this.peeked,
-    this.lastPeekedAt,
-  });
-
-  final String id;
-  final String title;
-  final int createdAt;
-  final int updatedAt;
-  final bool peeked;
-  final int? lastPeekedAt;
-
-  factory DrawerEntryView.fromJson(Map<String, dynamic> json) {
-    return DrawerEntryView(
-      id: json['id'] as String? ?? '',
-      title: json['title'] as String? ?? '未命名日记',
-      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
-      peeked: json['peeked'] == true,
-      lastPeekedAt: (json['lastPeekedAt'] as num?)?.toInt(),
-    );
-  }
-}
-
-@immutable
-class DrawerOpenedContent {
-  const DrawerOpenedContent({
-    required this.id,
-    required this.title,
-    required this.content,
-    required this.createdAt,
-    required this.updatedAt,
-    required this.peekedEventId,
-  });
-
-  final String id;
-  final String title;
-  final String content;
-  final int createdAt;
-  final int updatedAt;
-  final String peekedEventId;
-
-  factory DrawerOpenedContent.fromJson(Map<String, dynamic> json) {
-    return DrawerOpenedContent(
-      id: json['id'] as String? ?? '',
-      title: json['title'] as String? ?? '',
-      content: json['content'] as String? ?? '',
-      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
-      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
-      peekedEventId: json['peekedEventId'] as String? ?? '',
     );
   }
 }

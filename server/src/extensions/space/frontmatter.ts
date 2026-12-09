@@ -1,0 +1,328 @@
+import path from "node:path";
+import type {
+  ChecklistSummary,
+  SpaceActor,
+  SpaceFrontmatter,
+  SpaceNoteKind,
+} from "./types.ts";
+
+const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const CHECKBOX_LINE_RE = /^\s*[-*]\s+\[([ xX])\]\s+/;
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    if (trimmed.startsWith('"')) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return trimmed.slice(1, -1);
+      }
+    }
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+function quoteYamlScalar(value: string): string {
+  const clean = value.replace(/\r?\n/g, " ").trim();
+  if (/^[a-zA-Z0-9._:/+-]+$/.test(clean) && !/^(true|false|null|~)$/i.test(clean)) {
+    return clean;
+  }
+  return JSON.stringify(clean);
+}
+
+/**
+ * 宽容解析书桌/抽屉 Markdown 的极薄 YAML Frontmatter：
+ * 绝不因外部手改或无 Frontmatter 的普通 .md 报错。
+ */
+export function parseSpaceMarkdown(raw: string): {
+  frontmatter: SpaceFrontmatter;
+  body: string;
+} {
+  const match = FRONTMATTER_RE.exec(raw);
+  if (!match) {
+    return { frontmatter: {}, body: raw };
+  }
+  const yamlText = match[1] ?? "";
+  const body = raw.slice(match[0].length);
+  const fm: SpaceFrontmatter = {};
+  const lines = yamlText.split(/\r?\n/);
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      i += 1;
+      continue;
+    }
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) {
+      i += 1;
+      continue;
+    }
+    const key = line.slice(0, colonIdx).trim();
+    const rest = line.slice(colonIdx + 1).trim();
+
+    if (key === "images" || key === "contributors") {
+      const list: string[] = [];
+      if (rest.startsWith("[") && rest.endsWith("]")) {
+        const inner = rest.slice(1, -1).trim();
+        if (inner) {
+          for (const part of inner.split(",")) {
+            const val = unquoteYamlScalar(part);
+            if (val) list.push(val);
+          }
+        }
+        i += 1;
+      } else {
+        i += 1;
+        while (i < lines.length) {
+          const itemLine = lines[i] ?? "";
+          const itemMatch = /^\s*-\s+(.+)$/.exec(itemLine);
+          if (!itemMatch) break;
+          const val = unquoteYamlScalar(itemMatch[1] ?? "");
+          if (val) list.push(val);
+          i += 1;
+        }
+      }
+      if (key === "images" && list.length > 0) {
+        fm.images = list;
+      } else if (key === "contributors") {
+        const actors = Array.from(
+          new Set(list.filter((x): x is SpaceActor => x === "user" || x === "resident")),
+        );
+        if (actors.length > 0) fm.contributors = actors;
+      }
+      continue;
+    }
+
+    const val = unquoteYamlScalar(rest);
+    switch (key) {
+      case "title":
+        if (val) fm.title = val;
+        break;
+      case "kind":
+        if (val === "note" || val === "checklist") fm.kind = val;
+        break;
+      case "author":
+        if (val === "user" || val === "resident") fm.author = val;
+        break;
+      case "pinned":
+        fm.pinned = val.toLowerCase() === "true";
+        break;
+      case "visible_title":
+        fm.visible_title = val.toLowerCase() === "true";
+        break;
+      case "hidden":
+        fm.hidden = val.toLowerCase() === "true";
+        break;
+      case "unlock_at":
+        if (val) fm.unlock_at = val;
+        break;
+      case "created":
+        if (val) fm.created = val;
+        break;
+      case "updated":
+        if (val) fm.updated = val;
+        break;
+      default:
+        break;
+    }
+    i += 1;
+  }
+
+  return { frontmatter: fm, body };
+}
+
+export function serializeSpaceMarkdown(
+  frontmatter: SpaceFrontmatter,
+  body: string,
+): string {
+  const lines: string[] = ["---"];
+  if (frontmatter.title !== undefined && frontmatter.title.trim()) {
+    lines.push(`title: ${quoteYamlScalar(frontmatter.title)}`);
+  }
+  if (frontmatter.kind) {
+    lines.push(`kind: ${frontmatter.kind}`);
+  }
+  if (frontmatter.author) {
+    lines.push(`author: ${frontmatter.author}`);
+  }
+  if (frontmatter.contributors && frontmatter.contributors.length > 0) {
+    const uniq = Array.from(
+      new Set(
+        frontmatter.contributors.filter(
+          (x): x is SpaceActor => x === "user" || x === "resident",
+        ),
+      ),
+    );
+    if (uniq.length > 0) {
+      lines.push("contributors:");
+      for (const actor of uniq) {
+        lines.push(`  - ${actor}`);
+      }
+    }
+  }
+  if (frontmatter.pinned !== undefined) {
+    lines.push(`pinned: ${frontmatter.pinned ? "true" : "false"}`);
+  }
+  if (frontmatter.visible_title !== undefined) {
+    lines.push(`visible_title: ${frontmatter.visible_title ? "true" : "false"}`);
+  }
+  if (frontmatter.hidden !== undefined) {
+    lines.push(`hidden: ${frontmatter.hidden ? "true" : "false"}`);
+  }
+  if (frontmatter.images && frontmatter.images.length > 0) {
+    lines.push("images:");
+    for (const img of frontmatter.images) {
+      if (img.trim()) lines.push(`  - ${quoteYamlScalar(img)}`);
+    }
+  }
+  if (frontmatter.unlock_at && frontmatter.unlock_at.trim()) {
+    lines.push(`unlock_at: ${quoteYamlScalar(frontmatter.unlock_at)}`);
+  }
+  if (frontmatter.created && frontmatter.created.trim()) {
+    lines.push(`created: ${quoteYamlScalar(frontmatter.created)}`);
+  }
+  if (frontmatter.updated && frontmatter.updated.trim()) {
+    lines.push(`updated: ${quoteYamlScalar(frontmatter.updated)}`);
+  }
+  lines.push("---");
+  const normalizedBody = body.replace(/^\r?\n/, "");
+  return `${lines.join("\n")}\n${normalizedBody}${normalizedBody.endsWith("\n") || !normalizedBody ? "" : "\n"}`;
+}
+
+export function deriveMarkdownTitle(
+  fm: SpaceFrontmatter,
+  body: string,
+  fallbackFilename: string,
+): string {
+  if (fm.title && fm.title.trim()) {
+    return fm.title.trim().slice(0, 100);
+  }
+  for (const line of body.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const h1 = /^#\s+(.+)$/.exec(trimmed);
+    if (h1 && h1[1]?.trim()) {
+      return h1[1].trim().slice(0, 100);
+    }
+    break;
+  }
+  const base = path.basename(fallbackFilename, path.extname(fallbackFilename));
+  const stripped = base.replace(/^\d{4}-\d{2}-\d{2}[-_]?/, "").trim();
+  return (stripped || base || "未命名便签").slice(0, 100);
+}
+
+export function parseChecklistSummary(body: string): ChecklistSummary | undefined {
+  let done = 0;
+  let total = 0;
+  for (const line of body.split(/\r?\n/)) {
+    const m = CHECKBOX_LINE_RE.exec(line);
+    if (!m) continue;
+    total += 1;
+    if (m[1] === "x" || m[1] === "X") {
+      done += 1;
+    }
+  }
+  return total > 0 ? { done, total } : undefined;
+}
+
+export function inferNoteKind(
+  fm: SpaceFrontmatter,
+  checklistSummary?: ChecklistSummary,
+): SpaceNoteKind {
+  if (fm.kind === "checklist" || fm.kind === "note") return fm.kind;
+  return checklistSummary && checklistSummary.total > 0 ? "checklist" : "note";
+}
+
+export function inferAuthor(
+  fm: SpaceFrontmatter,
+  defaultAuthor: SpaceActor,
+): SpaceActor {
+  if (fm.author === "user" || fm.author === "resident") return fm.author;
+  return defaultAuthor;
+}
+
+export function inferContributors(
+  fm: SpaceFrontmatter,
+  author: SpaceActor,
+): SpaceActor[] {
+  const out = new Set<SpaceActor>([author]);
+  if (Array.isArray(fm.contributors)) {
+    for (const c of fm.contributors) {
+      if (c === "user" || c === "resident") out.add(c);
+    }
+  }
+  return Array.from(out);
+}
+
+export function mergeContributor(
+  existing: readonly SpaceActor[],
+  actor: SpaceActor,
+): SpaceActor[] {
+  const out = new Set<SpaceActor>(existing);
+  out.add(actor);
+  return Array.from(out);
+}
+
+/** 仅允许“自己单独所有且对方未参与编辑”的书桌文件收回各自私密抽屉 */
+export function canActorMoveToDrawer(
+  author: SpaceActor,
+  contributors: readonly SpaceActor[],
+  actor: SpaceActor,
+): boolean {
+  if (author !== actor) return false;
+  return contributors.every((c) => c === actor);
+}
+
+/**
+ * 当 Psyber 通过 fs_write / fs_edit 改动桌面上已存在的用户/共创 Markdown 文件时，
+ * 保留原始 author 并将 resident 合并入 contributors，防止覆盖写意外抹除共创归属。
+ */
+export function preserveDeskCoauthorshipForResidentWrite(
+  previousRaw: string | null,
+  nextRaw: string,
+): string {
+  if (!previousRaw) return nextRaw;
+  const { frontmatter: prevFm } = parseSpaceMarkdown(previousRaw);
+  const prevAuthor = inferAuthor(prevFm, "resident");
+  const prevContributors = inferContributors(prevFm, prevAuthor);
+  const touchesUserOwnership =
+    prevAuthor === "user" || prevContributors.includes("user");
+  if (!touchesUserOwnership) return nextRaw;
+
+  const { frontmatter: nextFm, body: nextBody } = parseSpaceMarkdown(nextRaw);
+  const mergedContributors = mergeContributor(
+    mergeContributor(prevContributors, nextFm.author ?? prevAuthor),
+    "resident",
+  );
+  const mergedFm: SpaceFrontmatter = {
+    ...prevFm,
+    ...nextFm,
+    author: prevAuthor,
+    contributors: mergedContributors,
+  };
+  return serializeSpaceMarkdown(mergedFm, nextBody);
+}
+
+export function buildExcerpt(body: string, maxChars = 140): string {
+  const cleaned = body
+    .replace(/^#+\s+/gm, "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars)}…`;
+}
+
+export function parseTimestampMs(raw: string | undefined, fallbackMs: number): number {
+  if (!raw) return fallbackMs;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : fallbackMs;
+}

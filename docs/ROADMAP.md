@@ -1,6 +1,6 @@
 # Psyber 规划与分期路线图（ROADMAP）
 
-> **版本**：v1.4（2026-12-08，同步最新代码落地状态：勾选 Spec 06 周期脉冲唤醒门控、Spec 08 Slice 1–3 & 5 与「架子」Phase 1a 影视架子，明确 Spec 08 Slice 4 暂缓与记忆系统冷热/分块升级已落地）
+> **版本**：v1.5（2026-12-09，新增 Spec 09 共享书桌与双向对称抽屉执行规程，同步「架子」Phase 1a 分集剧情自动重试/重跑/删除落地状态）
 > **推进铁律**：**先规划至全局明朗自洽，再写分期落地文档，最后落代码**；每份文档之间零矛盾、零缺口。现有陪伴系统照常运行不断档。
 
 ---
@@ -13,7 +13,7 @@
 - [x] `docs/MEMORY.md`（v1.1）— 双层真相切分、九大目录（`core`/`episodes`/`gists`/`reflections`/`threads`/`lessons`/`entities`/`favorite`/`sensitive`）、原生 5 工具 + `write_episodes`、独立 `gist_pass`、冷热（`warmth`）与有效性（`status`）解耦、Markdown 分块检索、双轨召回与评测闭环
 - [x] `docs/API.md` — 全量 REST + SSE + `/activities/cinema/*` + `/hub/*` + `/music/*` + `/mcp` 契约
 
-### P1 · 执行细节落地规程（`docs/spec/01`–`08`）
+### P1 · 执行细节落地规程（`docs/spec/01`–`09`）
 - [x] `docs/spec/01-engine-tools-prompts.md` — `pi-ai` OAuth/BYOK、三明治上下文、`tidy` + `gist_pass`、三层工具与审批流、Prompt 协议
 - [x] `docs/spec/02-memory-execution.md` — 纯 `memory/` 5 工具沙箱与 `gist` 硬门禁、`REGISTRY.yaml` 校验、SQLite 核心 DDL、冷热/分块与双轨召回
 - [x] `docs/spec/03-boundaries-expression-activities.md` — 门/上锁抽屉/分享卡、具身表达、离线通知、`circadian`、`cinema` 伴看（`cowatch` 自控采样与双层接力）、外部 MCP 与感知账本
@@ -22,6 +22,7 @@
 - [x] `docs/spec/06-pulse-and-wake-gate.md`（Slice 1 & 2 代码已落地，待实机 `shadow` 试跑校准）— 30 分钟周期脉冲 + Decision Gate + Psyber 自主决策（替代 11 维数值心境方案）
 - [ ] `docs/spec/07-activity-hub.md`（Phase 1a 影视共享架子 + TMDB + `cinema` 归档已落地）— 双人活动中心与沉浸体验规程（后续分期：EPUB/TXT 书房 / 本地放映厅 / 轻游戏桌）
 - [x] `docs/spec/08-client-perception-and-music.md`（Slice 1–3 & 5 已落地；Slice 4 `EventKit` 日程忙闲暂缓）— 远程部署客户端感知下沉（桌面本地采样/音乐两态/通话占用 + iOS 语义地理围栏/时区/在场感/原生 `AppIntent`）与全端可插拔音源迷你唱片胶囊
+- [x] `docs/spec/09-desk-and-drawer.md`（Phase 1+2 全栈已落地；Phase 3 时间胶囊与未来媒介预留按需补）— 共享书桌（复用 `desk/` + 直出 `DeskCard` + `<desk>` 运行时动态注入）与双向对称抽屉（我的抽屉随手记/私藏匣 + TA 的抽屉取消强拆改为双向查阅请求 + 统一复用 `fs_*` `space` 参数取代专用抽屉工具）
 
 ---
 
@@ -50,8 +51,10 @@
   - 周期脉冲与主动唤醒门控（Spec 06 Slice 1–2：30m 硬门禁 + Decision Gate + `GET /api/v1/pulse` + Flutter 三态开关）；
   - 双轨听歌与内置迷你唱片胶囊（Spec 08 Slice 5：本地曲库/原生白噪音/可选网易云扫码 + `AVPlayer` + `MPNowPlayingInfoCenter`）；
   - 「架子」Phase 1a（Spec 07：影视共享架子、TMDB 客观建档、对称双向防剧透进度与 `cinema` 分集剧情归档）；
+  - 「共享书桌与双向对称抽屉」Phase 1+2（Spec 09：复用 `desk/` 为双方共享书桌、直出 `DeskCard`、我的抽屉随手记/私藏匣、TA 的抽屉双向查阅请求与 `fs_*` `space` 统一）；
   - `core/dates.md` 周期日子动态注入、历史记忆搬家（`replay` 脚本 + MCP `memory_replay`）。
 - **⏳ 待装入 / 暂缓**：
+  - [ ] `docs/spec/09-desk-and-drawer.md` Phase 3（时间胶囊火漆封存动效及后续语音条/涂鸦作品收藏接入）；
   - [ ] `docs/spec/07-activity-hub.md` 后续分期（EPUB/TXT 书房、本地放映厅、异步轻游戏桌）；
   - [ ] `docs/spec/08-client-perception-and-music.md` Slice 4（暂缓：`EventKit` 客户端本地脱敏日程忙闲）；
   - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、`ask_user`（异步健康/目录申请卡 `/api/v1/requests*`）；
