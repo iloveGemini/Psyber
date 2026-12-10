@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-09（修复伴看未扫到进度条时混入现实挂钟时间导致架子进度锁死 `9999` 与刚开播误标「看过」的端到端缺陷；后端 267/267、客户端 72/72、`cowatch` 20/20 全绿）。
+> 最后更新：2026-12-10（优化 `cowatch` 角色定妆栏名字自适应排版，解决 TMDB 拼音/长英文名在 6 字符处被硬截断的问题；后端 267/267、客户端 72/72、`cowatch` 21/21 全绿）。
 
 ## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
 
 ### 已完成
+- **伴看角色定妆栏名字自适应排版（`screen-share`，2026-12-10）**：
+  - **`youku_helper.swift`**：移除 `member.name.count > 6` 按字符数硬截断，改为按每格可用像素宽度（`84px`）自适应排版——优先单行微缩字号（`11pt→9.5pt`），超宽按自然分隔符或均衡字符折成最多两行（定妆栏高自动由 `110px` 扩至 `126px`），仅极端超长才末尾省略，并重编译 `youku_helper`。
+  - **`character_book.py`**：`get_cast_for_grid` 改用东亚视觉宽度 `_display_width` 判断是否拼入短别名（≤12 列），避免拼音/英文名被误判；补齐 `tests/test_core.py` 宽度与双态出图回归用例（21/21 pass）。
 - **伴看与架子进度防挂钟时间污染修复（`screen-share` + `Psyber/server`，2026-12-09）**：
   - **`cowatch` 采集端**：`ProgressTracker.update()` 在未识别到真实进度条锚点时返回 `""`（不再兜底返回现实挂钟时间 `HH:MM:SS`），并对无总时长时 ≥ 6 小时单时间串及超出总时长的异常进度做拦截；`timeline.py` / `engine.py` / `cli.py` 兼容空进度展示，补齐 `tests/test_core.py` 回归断言（20/20 pass）。
   - **Psyber 服务端**：`cinema.ts`（`parseProgressToSec`）与 `extensions/hub/types.ts`（`parseScreenProgress`）补齐时间字段边界校验、超总时长拦截与无总时长 ≥ 6 小时防挂钟护栏；`extensions/hub/service.ts`（`syncCinemaSession`）新增已知电影片长上限校验，防止异常秒数锁死 `progress_value = 9999` 或开播即误判电影 `done`，补齐 `tests/hub_shelf.test.ts` 回归用例。
@@ -53,5 +56,5 @@
 
 ## 2. 验证结果
 - **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **267/267 pass**（51 个文件，**4,453** 断言全绿，含伴看/架子进度防挂钟时间护栏、Tier 1 分层、原生 `web_search` 与 Spec 09 全链路用例）。
-- **`screen-share`（2026-12-09）**：`unittest` **20/20 pass**（含 `ProgressTracker` 无锚点返回空串与异常进度拦截回归）。
+- **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。
 - **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **72/72 pass**（含独立「MCP 扩展」分栏/总开关、内置 Tavily 联网搜索配置、内置工具分组折叠及 Spec 09 回归用例）。
