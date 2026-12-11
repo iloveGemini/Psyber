@@ -3698,4 +3698,112 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("全屏影院悬浮伴看态：/overlay 幂等切换 metadata.overlayMode、不刷新心跳、仅开启时向 Dynamic Tail 注入客观观看形态事实", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-overlay-");
+    const clock = new VirtualClock(Date.parse("2026-12-11T02:00:00Z"), "Asia/Shanghai");
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+    });
+    try {
+      if (rt.config.cinema) {
+        rt.config.cinema.bridgeUrl = "";
+        rt.config.cinema.autoStart = false;
+      }
+      const token = "psb_cinema_overlay_test";
+      rt.config.auth.devices.push({
+        deviceId: "dev-overlay",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      // 1. 无活跃伴看时调用 /overlay 应幂等返回 200 active=false
+      const idleRes = await rt.app.request("/api/v1/activities/cinema/overlay", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      });
+      expect(idleRes.status).toBe(200);
+      expect(await idleRes.json()).toEqual({ ok: true, active: false, overlayMode: false });
+
+      // 2. 参数非法返回 400
+      const badRes = await rt.app.request("/api/v1/activities/cinema/overlay", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ enabled: "yes" }),
+      });
+      expect(badRes.status).toBe(400);
+
+      // 3. 开启伴看后默认未开悬浮态
+      const started = await rt.cinema.start({ title: "全屏观影测试剧" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+      const initialHb = started.session.lastHeartbeatAt;
+
+      const ctxOff = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(ctxOff?.promptBlock).not.toContain('view="fullscreen_overlay"');
+      expect(ctxOff?.promptBlock).not.toContain("紧凑悬浮卡片");
+
+      // 4. 开启悬浮态：更新 metadata.overlayMode、广播 activity.updated、不刷新 lastHeartbeatAt
+      const sseEvents: Array<{ event: string }> = [];
+      const unsub = rt.sse.subscribe((ev) => sseEvents.push({ event: ev.event }));
+      clock.advance(15_000);
+
+      const onRes = await rt.app.request("/api/v1/activities/cinema/overlay", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, sessionId: started.session.id }),
+      });
+      expect(onRes.status).toBe(200);
+      const onJson = (await onRes.json()) as {
+        ok: boolean;
+        active: boolean;
+        overlayMode: boolean;
+        session?: { lastHeartbeatAt: number; metadata: Record<string, unknown> };
+      };
+      expect(onJson.ok).toBe(true);
+      expect(onJson.active).toBe(true);
+      expect(onJson.overlayMode).toBe(true);
+      expect(onJson.session?.metadata.overlayMode).toBe(true);
+      expect(onJson.session?.lastHeartbeatAt).toBe(initialHb);
+      expect(sseEvents.filter((e) => e.event === "activity.updated").length).toBe(1);
+
+      // 5. Dynamic Tail 常规路径与 replaySnapshot 路径均注入客观观看形态事实
+      const ctxOn = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(ctxOn?.promptBlock).toContain('view="fullscreen_overlay"');
+      expect(ctxOn?.promptBlock).toContain("紧凑悬浮卡片");
+
+      const ctxReplay = await rt.cinema.getActiveTurnContext({
+        mode: "chat",
+        consume: false,
+        replaySnapshot: ctxOn?.snapshot,
+      });
+      expect(ctxReplay?.promptBlock).toContain('view="fullscreen_overlay"');
+      expect(ctxReplay?.promptBlock).toContain("紧凑悬浮卡片");
+
+      // 6. 关闭悬浮态后立即撤除注入
+      const offRes = await rt.app.request("/api/v1/activities/cinema/overlay", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(offRes.status).toBe(200);
+      expect(((await offRes.json()) as { overlayMode: boolean }).overlayMode).toBe(false);
+
+      const ctxOffAgain = await rt.cinema.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(ctxOffAgain?.promptBlock).not.toContain('view="fullscreen_overlay"');
+      expect(ctxOffAgain?.promptBlock).not.toContain("紧凑悬浮卡片");
+
+      unsub();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -211,6 +211,7 @@ export interface SanitizedSettings {
 - `POST /api/v1/activities/cinema/frame`：`{ "sessionId"?: string, "positionSec": number, "playbackState": "playing"\|"paused", "frameBase64"?: string, "mediaHash"?: string, "subtitle"?: string, "characters"?: Array<{ "name": string, "aliases"?: string, "outfit"?: string, "relation"?: string }> }` → `200`: `{ "accepted": true, "frameSaved": boolean, "mediaHash"?: string, "sessionStatus": string, "session": ActivitySessionView }`（单帧/四宫格解码超 `512 KB` 返 `413 PAYLOAD_TOO_LARGE`；由 `cowatch` 自控采样）
 - `POST /api/v1/activities/cinema/end`：`{ "sessionId"?: string, "reason"?: "user_ended"\|"finished"\|"timeout" }` → `200`: `{ "ok": true, "sessionId": string, "endedAt": number }`
 - `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode`：`GET /windows` 返回 `{ "windows": CinemaBridgeWindow[], "activeWindowId": number \| null, "selectionMode": "auto" \| "manual" \| null }`；`POST /window` 接收 `{ "windowId": number }`（`0` 切回自动识别并广播最新会话状态）；`POST /mode` 接收 `{ "mode": "auto" \| "drama" \| "variety" }` 并更新 `contentMode` / `contentModeOverride`
+- `POST /api/v1/activities/cinema/overlay`：`{ "enabled": boolean, "sessionId"?: string }` → `200`: `{ "ok": true, "active": boolean, "overlayMode": boolean, "session"?: ActivitySessionView }`（同步 macOS 全屏影院悬浮伴看态；关闭悬浮或结束伴看自动复位；配套 macOS 原生 `NSPanel` 悬浮层由 `psyber/cinema_overlay` 通道驱动，支持系统独立全屏桌面之上悬浮、`Option + Space` 全局呼出/收起输入条、空闲角落极淡胶囊、AI 流式回复与贴纸气泡自动浮现及自动淡出、点击展开最近多轮历史抽屉与内置语音转文字输入）
 
 ---
 

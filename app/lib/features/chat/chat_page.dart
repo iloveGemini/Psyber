@@ -665,22 +665,54 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   valueListenable: widget.controller.activeActivityNotifier,
                   builder: (context, activity, _) {
                     if (activity == null) return const SizedBox.shrink();
+                    final narrowHeaderClearance =
+                        MediaQuery.paddingOf(context).top + (isMacOs ? 82.0 : 62.0);
                     return ValueListenableBuilder<List<CinemaCharacterProposal>>(
                       valueListenable: widget.controller.cinemaProposalsNotifier,
                       builder: (context, proposals, _) {
-                        return ActivityBannerSlot(
-                          session: activity,
-                          profile: widget.controller.profileNotifier.value,
-                          onEndActivity: widget.controller.endActiveCinema,
-                          pendingProposalsCount: proposals.length,
-                          onOpenProposals: proposals.isEmpty
-                              ? null
-                              : () => unawaited(
-                                    showCinemaProposalsDialog(
-                                      context,
-                                      widget.controller,
-                                    ),
-                                  ),
+                        return ValueListenableBuilder<bool>(
+                          valueListenable: widget.controller.cinemaOverlay.activeNotifier,
+                          builder: (context, overlayActive, _) {
+                            return ValueListenableBuilder<String>(
+                              valueListenable:
+                                  widget.controller.cinemaOverlay.hotkeyLabelNotifier,
+                              builder: (context, hotkeyLabel, _) {
+                                final banner = ActivityBannerSlot(
+                                  session: activity,
+                                  profile: widget.controller.profileNotifier.value,
+                                  onEndActivity: widget.controller.endActiveCinema,
+                                  pendingProposalsCount: proposals.length,
+                                  onOpenProposals: proposals.isEmpty
+                                      ? null
+                                      : () => unawaited(
+                                            showCinemaProposalsDialog(
+                                              context,
+                                              widget.controller,
+                                            ),
+                                          ),
+                                  overlaySupported:
+                                      widget.controller.cinemaOverlay.isSupported,
+                                  overlayActive: overlayActive,
+                                  overlayHotkeyLabel: hotkeyLabel,
+                                  onToggleOverlay:
+                                      widget.controller.cinemaOverlay.isSupported
+                                          ? () async {
+                                              await widget.controller.cinemaOverlay
+                                                  .toggle();
+                                            }
+                                          : null,
+                                );
+                                if (isWide) return banner;
+                                return Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    SizedBox(height: narrowHeaderClearance),
+                                    banner,
+                                  ],
+                                );
+                              },
+                            );
+                          },
                         );
                       },
                     );
@@ -802,10 +834,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                           builder: (context, activeSid, _) =>
                                               ValueListenableBuilder<IdentityInfo>(
                                             valueListenable: widget.controller.identityNotifier,
-                                            builder: (context, identity, _) {
-                                            final topListPad = isWide
-                                                ? 28.0
-                                                : (MediaQuery.paddingOf(context).top + 68.0);
+                                            builder: (context, identity, _) =>
+                                                ValueListenableBuilder<ActivitySessionView?>(
+                                              valueListenable:
+                                                  widget.controller.activeActivityNotifier,
+                                              builder: (context, activeAct, _) {
+                                              final topListPad = isWide
+                                                  ? 28.0
+                                                  : (activeAct != null
+                                                      ? 14.0
+                                                      : MediaQuery.paddingOf(context).top +
+                                                          (isMacOs ? 88.0 : 68.0));
                                             return NotificationListener<UserScrollNotification>(
                                               onNotification: (_) {
                                                 if (!_didInitialScrollToBottom) {
@@ -1084,6 +1123,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                         );
                                             },
                                           ),
+                                            ),
                                         ),
                                       );
                                     },

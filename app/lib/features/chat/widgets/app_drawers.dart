@@ -953,6 +953,61 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           ),
                         ],
                       ),
+                      if (isActive && widget.controller.cinemaOverlay.isSupported) ...[
+                        const SizedBox(height: 6),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: widget.controller.cinemaOverlay.activeNotifier,
+                          builder: (context, overlayOn, _) => ValueListenableBuilder<String>(
+                            valueListenable:
+                                widget.controller.cinemaOverlay.hotkeyLabelNotifier,
+                            builder: (context, hotkeyLabel, _) => Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '全屏影院悬浮窗',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: colors.inkDeep,
+                                        ),
+                                      ),
+                                      Text(
+                                        overlayOn
+                                            ? '已开启 · 按 $hotkeyLabel 在全屏视频上呼出输入，AI 将自动收紧篇幅'
+                                            : '浮在全屏视频角落，不切屏不挡字幕（$hotkeyLabel 呼出）',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          color: colors.inkQuiet,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                SizedBox(
+                                  height: 26,
+                                  child: Transform.scale(
+                                    scale: 0.78,
+                                    alignment: Alignment.centerRight,
+                                    child: Switch.adaptive(
+                                      key: const Key('cinema_card_overlay_switch'),
+                                      value: overlayOn,
+                                      onChanged: _busy
+                                          ? null
+                                          : (v) => unawaited(
+                                                widget.controller.cinemaOverlay
+                                                    .setEnabled(v),
+                                              ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,

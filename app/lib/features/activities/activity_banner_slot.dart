@@ -16,6 +16,10 @@ class ActivityBannerSlot extends StatelessWidget {
     required this.onEndActivity,
     this.pendingProposalsCount = 0,
     this.onOpenProposals,
+    this.overlaySupported = false,
+    this.overlayActive = false,
+    this.overlayHotkeyLabel = '⌥ Space',
+    this.onToggleOverlay,
   });
 
   final ActivitySessionView session;
@@ -23,6 +27,10 @@ class ActivityBannerSlot extends StatelessWidget {
   final Future<void> Function() onEndActivity;
   final int pendingProposalsCount;
   final VoidCallback? onOpenProposals;
+  final bool overlaySupported;
+  final bool overlayActive;
+  final String overlayHotkeyLabel;
+  final Future<void> Function()? onToggleOverlay;
 
   String _formatPosition(num? sec) {
     if (sec == null) return '';
@@ -77,88 +85,158 @@ class ActivityBannerSlot extends StatelessWidget {
           constraints: const BoxConstraints(maxWidth: 820),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-            child: Row(
-              children: [
-                if (frameUrl != null && frameUrl.isNotEmpty && profile != null) ...[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: Image.network(
-                      profile!.resolveMediaUrl(frameUrl),
-                      headers: {'Authorization': 'Bearer ${profile!.token}'},
-                      width: 52,
-                      height: 32,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Icon(
-                        PhosphorIconsLight.filmStrip,
-                        size: 18,
-                        color: colors.inkDeep,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                ] else ...[
-                  Icon(PhosphorIconsLight.filmStrip, size: 18, color: colors.inkDeep),
-                  const SizedBox(width: 8),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        session.title.isEmpty ? '伴看进行中' : '正在一起看：${session.title}',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final hasOverlayButton = overlaySupported && onToggleOverlay != null;
+                final hasProposalsButton = pendingProposalsCount > 0 && onOpenProposals != null;
+                final hasSecondaryActions = hasOverlayButton || hasProposalsButton;
+                final stackActions = hasSecondaryActions && constraints.maxWidth < 500;
+
+                final headerChildren = <Widget>[
+                  if (frameUrl != null && frameUrl.isNotEmpty && profile != null) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: Image.network(
+                        profile!.resolveMediaUrl(frameUrl),
+                        headers: {'Authorization': 'Bearer ${profile!.token}'},
+                        width: 52,
+                        height: 32,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Icon(
+                          PhosphorIconsLight.filmStrip,
+                          size: 18,
                           color: colors.inkDeep,
                         ),
-                        overflow: TextOverflow.ellipsis,
                       ),
-                      if (session.isStale)
-                        Text(
-                          '暂停有一会儿了，要结束这场观影吗？',
-                          style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
-                        )
-                      else if (subtitleParts.isNotEmpty)
-                        Text(
-                          subtitleParts.join(' · '),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: (bridgeConnected == false || hasWindow == false)
-                                ? colors.thresholdAmber
-                                : colors.inkQuiet,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                if (pendingProposalsCount > 0 && onOpenProposals != null) ...[
-                  FilledButton.tonalIcon(
-                    key: const Key('cinema_banner_proposals_button'),
-                    onPressed: onOpenProposals,
-                    icon: const Icon(PhosphorIconsLight.userFocus, size: 13.5),
-                    label: Text(
-                      '$pendingProposalsCount 个角色待确认',
-                      style: const TextStyle(fontSize: 11.5),
                     ),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                    const SizedBox(width: 10),
+                  ] else ...[
+                    Icon(PhosphorIconsLight.filmStrip, size: 18, color: colors.inkDeep),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          session.title.isEmpty ? '伴看进行中' : '正在一起看：${session.title}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: colors.inkDeep,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (session.isStale)
+                          Text(
+                            '暂停有一会儿了，要结束这场观影吗？',
+                            style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          )
+                        else if (subtitleParts.isNotEmpty)
+                          Text(
+                            subtitleParts.join(' · '),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: (bridgeConnected == false || hasWindow == false)
+                                  ? colors.thresholdAmber
+                                  : colors.inkQuiet,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
+                  ),
+                ];
+
+                final actionWidgets = <Widget>[
+                  if (hasOverlayButton)
+                    Tooltip(
+                      message: overlayActive
+                          ? '退出全屏影院悬浮窗（快捷键 $overlayHotkeyLabel）'
+                          : '开启全屏影院悬浮窗（可在全屏视频上方悬浮聊天，快捷键 $overlayHotkeyLabel）',
+                      child: overlayActive
+                          ? FilledButton.tonalIcon(
+                              key: const Key('cinema_banner_overlay_button'),
+                              onPressed: () => unawaited(onToggleOverlay!()),
+                              icon: const Icon(PhosphorIconsLight.pictureInPicture, size: 13.5),
+                              label: const Text('悬浮中', style: TextStyle(fontSize: 11.5)),
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            )
+                          : OutlinedButton.icon(
+                              key: const Key('cinema_banner_overlay_button'),
+                              onPressed: () => unawaited(onToggleOverlay!()),
+                              icon: const Icon(PhosphorIconsLight.pictureInPicture, size: 13.5),
+                              label: const Text('全屏悬浮', style: TextStyle(fontSize: 11.5)),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                    ),
+                  if (hasProposalsButton)
+                    FilledButton.tonalIcon(
+                      key: const Key('cinema_banner_proposals_button'),
+                      onPressed: onOpenProposals,
+                      icon: const Icon(PhosphorIconsLight.userFocus, size: 13.5),
+                      label: Text(
+                        '$pendingProposalsCount 个角色待确认',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  TextButton(
+                    key: const Key('end_activity_button'),
+                    onPressed: () => unawaited(onEndActivity()),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
+                    child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
                   ),
-                  const SizedBox(width: 6),
-                ],
-                TextButton(
-                  key: const Key('end_activity_button'),
-                  onPressed: () => unawaited(onEndActivity()),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
-                ),
-              ],
+                ];
+
+                if (stackActions) {
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(children: headerChildren),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        alignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: actionWidgets,
+                      ),
+                    ],
+                  );
+                }
+
+                return Row(
+                  children: [
+                    ...headerChildren,
+                    for (var i = 0; i < actionWidgets.length; i++) ...[
+                      actionWidgets[i],
+                      if (i < actionWidgets.length - 1) const SizedBox(width: 6),
+                    ],
+                  ],
+                );
+              },
             ),
           ),
         ),
