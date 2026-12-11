@@ -118,6 +118,48 @@ export class MediaStore {
     };
   }
 
+  /** 同步查询媒体资产元数据（供流式 `[image:media:<hash>]` 校验与测试断言使用，无磁盘 I/O） */
+  get(hash: string): {
+    hash: string;
+    ext: string;
+    mimeType: string;
+    sizeBytes: number;
+    origin: string;
+    pinned: boolean;
+    expired: boolean;
+    createdAt: number;
+    url: string;
+  } | null {
+    if (!/^[a-f0-9]{64}$/i.test(hash)) return null;
+    const lowerHash = hash.toLowerCase();
+    const row = this.db
+      .query(
+        "SELECT hash, ext, mime_type, size_bytes, origin, pinned, expired, created_at FROM media_assets WHERE hash = ?",
+      )
+      .get(lowerHash) as {
+      hash: string;
+      ext: string;
+      mime_type: string;
+      size_bytes: number;
+      origin: string;
+      pinned: number;
+      expired: number;
+      created_at: number;
+    } | null;
+    if (!row) return null;
+    return {
+      hash: row.hash,
+      ext: row.ext,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      origin: row.origin,
+      pinned: row.pinned === 1,
+      expired: row.expired === 1,
+      createdAt: row.created_at,
+      url: `/api/v1/media/${row.hash}`,
+    };
+  }
+
   async read(hash: string): Promise<{ bytes: Uint8Array; mimeType: string; expired: boolean } | null> {
     if (!/^[a-f0-9]{64}$/i.test(hash)) return null;
     const row = this.db

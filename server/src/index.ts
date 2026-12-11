@@ -76,6 +76,7 @@ import { registerSpaceTools } from "./extensions/space/tools.ts";
 import { registerMemoryHistoryTool } from "./extensions/memory_history.ts";
 import { registerMemorySchemaTool } from "./extensions/memory_schema.ts";
 import { registerScheduleTool } from "./extensions/schedule.ts";
+import { registerGenerateImageTool } from "./extensions/generate_image.ts";
 import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
@@ -87,6 +88,7 @@ import { ModelCatalogService } from "./llm/catalog.ts";
 import type { ChatModelClient } from "./llm/client.ts";
 import { DynamicDecisionClient, LlmFallbackDecisionClient } from "./llm/decision.ts";
 import { DynamicEmbeddingClient, type EmbeddingClient } from "./llm/embedding.ts";
+import { DynamicImageGenClient, type ImageGenClient } from "./llm/image_gen.ts";
 import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
 import { findUpcomingCoreDates } from "./memory/dates.ts";
@@ -159,6 +161,8 @@ export interface BootOptions {
   embeddingClient?: EmbeddingClient;
   /** 可注入二阶段精排客户端（供离线测试或覆盖配置槽位） */
   rerankerClient?: RerankerClient;
+  /** 可注入生图模型客户端（供离线测试或覆盖配置槽位） */
+  imageGenClient?: ImageGenClient;
   /** 可注入桌面通知发送器，供离线测试阻断系统弹窗 */
   desktopSender?: (payload: NotificationPayload) => Promise<void>;
   /** 可注入桌面状态采样器（用于离线测试替代本机 macOS ioreg/lsappinfo） */
@@ -394,6 +398,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   registerViewMediaTool(registry, {
     media,
+  });
+  const imageGenClient: ImageGenClient =
+    opts.imageGenClient ??
+    new DynamicImageGenClient({
+      dataDir,
+      getConfig: () => config,
+      fetchImpl: opts.fetchImpl,
+    });
+  registerGenerateImageTool(registry, {
+    media,
+    clock,
+    imageGen: imageGenClient,
   });
   registerWebFetchTool(registry, {
     fetchImpl: opts.fetchImpl,
@@ -1390,11 +1406,20 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         }
       }
       const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
+      const wakeBlocks = Array.isArray(wakeRes.message.metadata?.blocks)
+        ? (wakeRes.message.metadata.blocks as Array<{ type?: string; label?: string; id?: string }>)
+        : [];
+      const fallbackWakeBody = wakeBlocks.some((b) => b.type === "image")
+        ? "[发来一张图片]"
+        : (() => {
+            const st = wakeBlocks.find((b) => b.type === "sticker");
+            return st ? `[贴纸：${st.label || st.id || "表情"}]` : "有一条新消息";
+          })();
       await notifications.notify(
         {
           kind: "wake",
           title: identity.residentName || "Psyber",
-          body: wakeRes.text.trim().slice(0, 140) || "有一条新消息",
+          body: wakeRes.text.trim().slice(0, 140) || fallbackWakeBody,
           turnId: wakeRes.turnId,
         },
         { bypassSleepWindow: wakeOpts.bypassSleepWindow },

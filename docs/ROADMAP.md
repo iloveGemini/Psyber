@@ -51,12 +51,12 @@
   - 周期脉冲与主动唤醒门控（Spec 06 Slice 1–2：30m 硬门禁 + Decision Gate + `GET /api/v1/pulse` + Flutter 三态开关）；
   - 双轨听歌与内置迷你唱片胶囊（Spec 08 Slice 5：本地曲库/原生白噪音/可选网易云扫码 + `AVPlayer` + `MPNowPlayingInfoCenter`）；
   - 「架子」Phase 1a（Spec 07：影视共享架子、TMDB 客观建档、对称双向防剧透进度与 `cinema` 分集剧情归档）；
-  - 「共享书桌与双向对称抽屉」Phase 1+2（Spec 09：复用 `desk/` 为双方共享书桌、直出 `DeskCard`、我的抽屉随手记/私藏匣、TA 的抽屉双向查阅请求与 `fs_*` `space` 统一）；
+  - 「共享书桌与双向对称抽屉」Phase 1–3（Spec 09：复用 `desk/` 为双方共享书桌、直出 `DeskCard`、我的抽屉随手记/私藏匣、TA 的抽屉双向查阅请求、`fs_*` `space` 统一与时间胶囊火漆拆封）；
+  - Google 原生自主生图执行器（`image_gen` 槽位 + `generate_image` 工具 + 流式 `[image:media:<hash>]` 内联发图）；
   - `core/dates.md` 周期日子动态注入、历史记忆搬家（`replay` 脚本 + MCP `memory_replay`）。
 - **⏳ 待装入 / 暂缓**：
-  - [ ] `docs/spec/09-desk-and-drawer.md` Phase 3（时间胶囊火漆封存动效及后续语音条/涂鸦作品收藏接入）；
   - [ ] `docs/spec/07-activity-hub.md` 后续分期（EPUB/TXT 书房、本地放映厅、异步轻游戏桌）；
   - [ ] `docs/spec/08-client-perception-and-music.md` Slice 4（暂缓：`EventKit` 客户端本地脱敏日程忙闲）；
   - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、`ask_user`（异步健康/目录申请卡 `/api/v1/requests*`）；
-  - [ ] 轻量生图/生视频执行器（`image_gen`）、语音回复朗读 TTS / 云端 STT、桌面置顶浮窗 `Float`、APNs/FCM 原生推送；
+  - [ ] 轻量生视频执行器、语音回复朗读 TTS / 云端 STT、桌面置顶浮窗 `Float`、APNs/FCM 原生推送；
   - [ ] 三段式关系离开（`door` 开放 `cooling_off` 24–72h 时间锁 → `departed` + `DEPARTED.md`）、`rp` 同窗舞台、Flutter 记忆星图视图。

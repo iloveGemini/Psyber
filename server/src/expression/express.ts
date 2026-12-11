@@ -4,6 +4,11 @@ export interface StickerPayload {
   url: string;
 }
 
+export interface InlineImagePayload {
+  hash: string;
+  url: string;
+}
+
 export interface ExpressionPayload {
   haptic?: "light" | "medium" | "double" | "heartbeat";
   atmosphere?: {
@@ -14,16 +19,20 @@ export interface ExpressionPayload {
   motion?: "shake" | "breathe" | "hesitate" | "nod";
   /** 仅由正文流式 `[sticker:id]` 标签解析透出，供 SSE `turn.expression` 与历史兼容使用 */
   sticker?: StickerPayload;
+  /** 仅由正文流式 `[image:media:<hash>]` 标签解析透出，供 SSE `turn.expression` 与实时气泡渲染使用 */
+  image?: InlineImagePayload;
 }
 
-/** 助手消息的有序分段块（支持文前/文中/文末自然穿插贴纸，也为后续语音条穿插预留底座） */
+/** 助手消息的有序分段块（支持文前/文中/文末自然穿插贴纸与生成图片，也为后续语音条穿插预留底座） */
 export type MessageBlock =
   | { type: "text"; text: string }
-  | { type: "sticker"; id: string; label: string; url: string };
+  | { type: "sticker"; id: string; label: string; url: string }
+  | { type: "image"; hash: string; url: string };
 
 export type StickerStreamPiece =
   | { type: "text"; text: string }
-  | { type: "sticker_tag"; id: string };
+  | { type: "sticker_tag"; id: string }
+  | { type: "image_tag"; hash: string };
 
 const VALID_HAPTICS = new Set(["light", "medium", "double", "heartbeat"]);
 const VALID_TONES = new Set(["warm", "cool", "dim", "bright", "neutral"]);
@@ -32,8 +41,11 @@ const VALID_MOTIONS = new Set(["shake", "breathe", "hesitate", "nod"]);
 
 export const MAX_EXPRESSIONS_PER_TURN = 3;
 export const MAX_STICKERS_PER_TURN = 3;
+export const MAX_INLINE_IMAGES_PER_TURN = 4;
 export const STICKER_TAG_PREFIX = "[sticker:";
+export const IMAGE_TAG_PREFIX = "[image:";
 export const STICKER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+export const IMAGE_HASH_PATTERN = /^(?:media:)?([a-f0-9]{64})$/i;
 
 /**
  * 校验并归一化 express 工具载荷（专注较重的触觉/氛围/微动表达；贴纸统一走正文 `[sticker:id]` 标签）。
@@ -190,9 +202,14 @@ export class StickerTagStreamParser {
       }
 
       if (this.tagBuf.length > 0) {
-        if (this.tagBuf.length < STICKER_TAG_PREFIX.length) {
+        const lowerBuf = this.tagBuf.toLowerCase();
+        const inStickerBody = lowerBuf.startsWith(STICKER_TAG_PREFIX);
+        const inImageBody = lowerBuf.startsWith(IMAGE_TAG_PREFIX);
+
+        if (!inStickerBody && !inImageBody) {
           const next = this.tagBuf + ch;
-          if (STICKER_TAG_PREFIX.startsWith(next.toLowerCase())) {
+          const nextLower = next.toLowerCase();
+          if (STICKER_TAG_PREFIX.startsWith(nextLower) || IMAGE_TAG_PREFIX.startsWith(nextLower)) {
             this.tagBuf = next;
             this.atLineStart = false;
             return;
@@ -209,15 +226,27 @@ export class StickerTagStreamParser {
           return;
         }
 
-        // 已完整匹配 `[sticker:` 前缀，进入 ID 收集阶段
+        // 已完整匹配 `[sticker:` 或 `[image:` 前缀，进入载荷收集阶段
         if (ch === "]") {
-          const rawId = this.tagBuf.slice(STICKER_TAG_PREFIX.length).trim().toLowerCase();
-          if (STICKER_ID_PATTERN.test(rawId)) {
-            flushAcc();
-            out.push({ type: "sticker_tag", id: rawId });
-            this.tagBuf = "";
-            this.atLineStart = false;
-            return;
+          if (inStickerBody) {
+            const rawId = this.tagBuf.slice(STICKER_TAG_PREFIX.length).trim().toLowerCase();
+            if (STICKER_ID_PATTERN.test(rawId)) {
+              flushAcc();
+              out.push({ type: "sticker_tag", id: rawId });
+              this.tagBuf = "";
+              this.atLineStart = false;
+              return;
+            }
+          } else if (inImageBody) {
+            const rawBody = this.tagBuf.slice(IMAGE_TAG_PREFIX.length).trim();
+            const m = IMAGE_HASH_PATTERN.exec(rawBody);
+            if (m && m[1]) {
+              flushAcc();
+              out.push({ type: "image_tag", hash: m[1].toLowerCase() });
+              this.tagBuf = "";
+              this.atLineStart = false;
+              return;
+            }
           }
           emitText(this.tagBuf + "]");
           this.tagBuf = "";
@@ -225,7 +254,8 @@ export class StickerTagStreamParser {
           return;
         }
 
-        if (ch === "\r" || ch === "[" || this.tagBuf.length >= 52) {
+        const maxBufLen = inImageBody ? 84 : 52;
+        if (ch === "\r" || ch === "[" || this.tagBuf.length >= maxBufLen) {
           emitText(this.tagBuf);
           this.tagBuf = "";
           if (ch === "[") {
@@ -332,7 +362,7 @@ export function renderBlocksPlainText(blocks: MessageBlock[]): string {
     .join("\n\n");
 }
 
-/** 同会话历史回放时将有序分段还原为含 `[sticker:id]` 的自然助手正文 */
+/** 同会话历史回放时将有序分段还原为含 `[sticker:id]` / `[image:media:<hash>]` 的自然助手正文 */
 export function renderBlocksForHistory(blocks: MessageBlock[]): string {
   const parts: string[] = [];
   for (const b of blocks) {
@@ -341,12 +371,14 @@ export function renderBlocksForHistory(blocks: MessageBlock[]): string {
       if (t) parts.push(t);
     } else if (b.type === "sticker") {
       parts.push(`[sticker:${b.id}]`);
+    } else if (b.type === "image") {
+      parts.push(`[image:media:${b.hash}]`);
     }
   }
   return parts.join("\n");
 }
 
-/** 冷写整理与 chat_history 回查时将有序分段渲染为自然可读文本（含 `[贴纸: label]`） */
+/** 冷写整理与 chat_history 回查时将有序分段渲染为自然可读文本（含 `[贴纸: label]` 与 `[图片 media:<hash>]`） */
 export function renderBlocksReadable(blocks: MessageBlock[]): string {
   const parts: string[] = [];
   for (const b of blocks) {
@@ -355,6 +387,8 @@ export function renderBlocksReadable(blocks: MessageBlock[]): string {
       if (t) parts.push(t);
     } else if (b.type === "sticker") {
       parts.push(`[贴纸: ${b.label || b.id}]`);
+    } else if (b.type === "image") {
+      parts.push(`[图片 media:${b.hash}]`);
     }
   }
   return parts.join(" ");
@@ -380,6 +414,18 @@ export function parseMessageBlocks(raw: unknown): MessageBlock[] | undefined {
         id: obj.id.trim(),
         label: obj.label,
         url: obj.url,
+      });
+    } else if (
+      obj.type === "image" &&
+      typeof obj.hash === "string" &&
+      /^[a-f0-9]{64}$/i.test(obj.hash.trim()) &&
+      typeof obj.url === "string" &&
+      obj.url.trim().length > 0
+    ) {
+      out.push({
+        type: "image",
+        hash: obj.hash.trim().toLowerCase(),
+        url: obj.url.trim(),
       });
     }
   }

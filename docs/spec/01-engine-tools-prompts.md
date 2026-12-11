@@ -35,7 +35,7 @@ export interface LlmConfig {
     vision?: ModelRef;          // 预留配置占位；当前缺省回落 chat
     embedding?: ModelRef;       // 缺省启用 SQLite FTS5 2-gram 纯字面降级
     reranker?: ModelRef;        // 可选二阶段精排；缺省跳过
-    image_gen?: ModelRef;       // 预留生图槽位占位
+    image_gen?: ModelRef;       // 可选自主生图槽位（Google 原生生图模型与中转站；严禁隐式回落 chat）
   };
   thinking: {
     enabled: boolean;
@@ -74,6 +74,7 @@ export interface ModelRef {
 | `memory_task`（Ring 1.5 复核） | 复核/修订调用超时、报错或 JSON 不可解析 | **非阻塞降级**：仅记录告警日志，**绝不回滚阶段 A 已落盘的合法卡片**，正常提交阶段 A 改动并推进游标 |
 | `decision`（门控/精排/体检雷达） | 显式配置的 `decision` 槽位超时或接口报错（且调用方自身未中止 `signal`） | 若显式配置了不同的 `digest` 轻量槽位，自动降级至 `digest`（`digest-fallback:<provider>/<model>`）完成分类（绝不回落至昂贵 `chat` 槽位）；未配置 `digest` 或调用方自身超时中止时按各调用点平滑降级 |
 | `embedding` / `reranker` | 未配置 / 超时（`embedding > 2500ms`、`reranker > 3000ms`）/ 报错 | Ring 1 静默降级为 SQLite FTS5 2-gram 字面检索或规则/Decision 精排兜底，绝不阻塞主对话 |
+| `image_gen`（自主生图） | 未配置 / 非 Google Provider / 上游超时（`90s`）或报错 | **严格不回落 `chat` 槽位**；`generate_image` 返回 `{ ok: false, output }` 可读提示（不中断主对话），由 Psyber 自然说明或继续文字回复 |
 
 ---
 
@@ -433,7 +434,7 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v21 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含 1-indexed 按行分页 `read` / `[sticker:id]` / `express` / `set_mood`，Tier 3 含 `door` / `customize` / `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` 等扩展工具与安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v24 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / 书桌与双向抽屉工具及安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v20 | 静默整理轮（系统第二人称派发、第一人称落笔；四个核心整理问题，区分 `warmth: cold` 降温与 `status: obsolete` 废止，附 `<memory_radar>` 只读线索） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v6 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块检索、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |

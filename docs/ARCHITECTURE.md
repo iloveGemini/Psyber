@@ -105,7 +105,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 - **模型槽位与防爆配置**（统一在 `config.json` 配置）：
   - **Ring 1** 仅需落 `chat`（主对话与静默整理共用，保持第一人称一致）与可选 `embedding`（向量召回）；
-  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（用户发送的图片/短视频仅在当轮向主模型传原件，回复结束后由 `digest` 轻量模型生成文字描述替代历史原件，大幅降低多模态 Token 消耗；留空则每轮带原件）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）与**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）；`vision` 与 `image_gen` 槽位预留配置占位；
+  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（用户发送的图片/短视频仅在当轮向主模型传原件，回复结束后由 `digest` 轻量模型生成文字描述替代历史原件，大幅降低多模态 Token 消耗；留空则每轮带原件）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）、**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）与 **`image_gen` 自主生图槽位**（Google 原生生图模型与中转站，严禁隐式回落 `chat`）；`vision` 槽位预留配置占位；
   - **消耗统计落盘（严守 NG-4）**：每轮助手回复在 `events.metadata.usage` 记录真实输入/输出/缓存读写 Token 与估算费用，仅在设置页独立「消耗统计」视图（及悬停单条消息元数据）中呈现，绝不常驻污染主聊天面。
 - **异常安全降级**：`embedding` 不可用时召回自动降级为 SQLite FTS5；静默整理轮写作阶段遇模型错误或超时时回滚未提交磁盘改动且不推进游标；上下文超阈值（默认 75% 或 `contextLimits.chat`）或用户手动触发「存记忆换段」时**先同步执行 `daily_wrapup` 收尾整理旧会话（前端提示「正在收拢这段记忆…」）再切新 `session_id`**，整理失败保留旧段不硬切防失忆；主对话遇鉴权过期或限流通过 SSE `turn.error` 返回标准错误码并支持原地无痕重试（不重复插入用户消息）。
 
@@ -119,7 +119,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 | :--- | :--- | :--- | :--- |
 | **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `set_mood`（左上角个签/心情）+ `tool_search` + `tool_call` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `tool_call` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`（Spec 09 落地后并入 `fs_*` `space="private"` 并退役）、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（5 个影视架子工具）、`music_*`（4 个听歌工具）、外部 `mcp.*`；Spec 09 规划：`fs_*` 扩展 `space: "desk" \| "private" \| "host"` + `fs_list`/`fs_move`、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`；其他 Ring 2 预留：`browser`、`look_at_screen`、`ask_user`、生图/生视频、RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`（Spec 09 落地后并入 `fs_*` `space="private"` 并退役）、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`generate_image`（Google 原生生图 + 流式 `[image:media:<hash>]`）、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（5 个影视架子工具）、`music_*`（4 个听歌工具）、外部 `mcp.*`；Spec 09 规划：`fs_*` 扩展 `space: "desk" \| "private" \| "host"` + `fs_list`/`fs_move`、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`；其他 Ring 2 预留：`browser`、`look_at_screen`、`ask_user`、生视频、RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 

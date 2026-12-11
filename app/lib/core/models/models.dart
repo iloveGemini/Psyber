@@ -474,22 +474,46 @@ class AtmosphereSpec {
 }
 
 @immutable
+class InlineImageView {
+  const InlineImageView({
+    required this.hash,
+    required this.url,
+  });
+
+  final String hash;
+  final String url;
+
+  factory InlineImageView.fromJson(Map<String, dynamic> json) {
+    return InlineImageView(
+      hash: (json['hash'] as String? ?? '').trim(),
+      url: (json['url'] as String? ?? '').trim(),
+    );
+  }
+}
+
+@immutable
 class ExpressionPayload {
   const ExpressionPayload({
     this.haptic,
     this.atmosphere,
     this.motion,
     this.sticker,
+    this.image,
   });
 
   final String? haptic;
   final AtmosphereSpec? atmosphere;
   final String? motion;
   final StickerView? sticker;
+  final InlineImageView? image;
 
   factory ExpressionPayload.fromJson(Map<String, dynamic> json) {
     final rawAtm = json['atmosphere'];
     final rawSticker = json['sticker'];
+    final rawImage = json['image'];
+    final parsedImage = rawImage is Map<String, dynamic>
+        ? InlineImageView.fromJson(rawImage)
+        : null;
     return ExpressionPayload(
       haptic: json['haptic'] as String?,
       atmosphere: rawAtm is Map<String, dynamic>
@@ -498,6 +522,9 @@ class ExpressionPayload {
       motion: json['motion'] as String?,
       sticker: rawSticker is Map<String, dynamic>
           ? StickerView.fromJson(rawSticker)
+          : null,
+      image: parsedImage != null && parsedImage.hash.isNotEmpty && parsedImage.url.isNotEmpty
+          ? parsedImage
           : null,
     );
   }
@@ -988,18 +1015,27 @@ class CinemaTurnSnapshot {
 class MessageBlock {
   const MessageBlock.text(this.text)
       : type = 'text',
-        sticker = null;
+        sticker = null,
+        image = null;
 
   const MessageBlock.sticker(this.sticker)
       : type = 'sticker',
-        text = '';
+        text = '',
+        image = null;
+
+  const MessageBlock.image(this.image)
+      : type = 'image',
+        text = '',
+        sticker = null;
 
   final String type;
   final String text;
   final StickerView? sticker;
+  final InlineImageView? image;
 
   bool get isText => type == 'text';
   bool get isSticker => type == 'sticker' && sticker != null;
+  bool get isImage => type == 'image' && image != null;
 
   static MessageBlock? fromJson(Map<String, dynamic> json) {
     final type = json['type'] as String? ?? '';
@@ -1018,6 +1054,12 @@ class MessageBlock {
           url: json['url'] as String? ?? '',
         ),
       );
+    }
+    if (type == 'image') {
+      final hash = (json['hash'] as String? ?? '').trim();
+      final url = (json['url'] as String? ?? '').trim();
+      if (hash.isEmpty || url.isEmpty) return null;
+      return MessageBlock.image(InlineImageView(hash: hash, url: url));
     }
     return null;
   }

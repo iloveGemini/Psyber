@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-10（优化 `cowatch` 角色定妆栏名字自适应排版，解决 TMDB 拼音/长英文名在 6 字符处被硬截断的问题；后端 267/267、客户端 72/72、`cowatch` 21/21 全绿）。
+> 最后更新：2026-12-11（接入 Google 原生 Nano Banana 3 自主生图工具 `generate_image` 与流式 `[image:media:<hash>]` 内联发图全链路、完成审查加固与契约同步，并修复 9 张内置贴纸浅色边缘漏线；后端 274/274、客户端 74/74 全绿）。
 
 ## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
 
 ### 已完成
+- **Google 原生生图模型（Nano Banana 3）、内联发图全链路与审查加固（`docs/` + `prompts/` + `server/` + `app/` + `stickers/`，2026-12-11）**：
+  - **契约与提示词**：同步更新 [`prompts/main.md`](prompts/main.md)（v24）、[`prompts/README.md`](prompts/README.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)、[docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)、[docs/API.md](docs/API.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/ROADMAP.md](docs/ROADMAP.md)。
+  - **后端底座与路由**：新增 `server/src/llm/image_gen.ts`（`GoogleImageGenClient` 原生 `generateContent` 协议支持官方 API Key 与 Google 原生中转 `baseUrl`、`DynamicImageGenClient` 热读 `slots.image_gen`、轻量 `probe()` 连通探测，含 `models/` 前缀兼容、HTTP 200 `{ error }` 拦截脱敏与非 JSON 容错）；`llm/router.ts` 新增 `image_gen` 严格不回落槽位、内置 `gemini-nano-banana-3` 目录与生图连通测试分流；`core/media.ts` 补同步 `get(hash)` 元数据查询。
+  - **工具与内联图块**：新增 Tier 3 工具 `server/src/extensions/generate_image.ts`（结果 `origin="creative"`/`pinned=true` 落盘 `MediaStore`，返回 `media:<hash>` 且默认附带本轮临时视觉预览、支持 `preview: false` 布尔校验与最多 4 张 `referenceMediaIds` 图生图、落盘异常容错与精简 Schema 防 `tool_search` 截断）；扩展 `expression/express.ts`、`engine/direct.ts`（支持流式 `[image:media:<hash>]` 跳过代码块、上限 4 张、缺失静默剥离、持久化 `blocks`、历史回放与 `finalStepText` 坏标签剥离）与 `index.ts`（纯图唤醒离线推送兜底）；同步隔离 `tests/hub_shelf.test.ts` 离线 `fetchImpl` 防止串扰宿主机 `:3847`，补齐 `tests/generate_image.test.ts`（274/274 pass）。
+  - **Flutter 客户端与贴纸**：`models.dart` / `app_controller.dart` / `timeline_items.dart` 补齐 `InlineImageView`、`MessageBlock.image`、流式与历史气泡复用 `_InlineImageBlock` 带 Bearer 鉴权渲染（均支持点击大图灯箱）、纯块媒体 `hasMedia` 判定及后台通知兜底；`settings_panel.dart` 生图槽位下拉过滤仅保留 Google 服务商并补提示文案，新增 `app/test/inline_image_block_test.dart`（74/74 pass）；修复 9 张内置 Pai 贴纸抠图浅色边缘漏线。
 - **伴看角色定妆栏名字自适应排版（`screen-share`，2026-12-10）**：
   - **`youku_helper.swift`**：移除 `member.name.count > 6` 按字符数硬截断，改为按每格可用像素宽度（`84px`）自适应排版——优先单行微缩字号（`11pt→9.5pt`），超宽按自然分隔符或均衡字符折成最多两行（定妆栏高自动由 `110px` 扩至 `126px`），仅极端超长才末尾省略，并重编译 `youku_helper`。
   - **`character_book.py`**：`get_cast_for_grid` 改用东亚视觉宽度 `_display_width` 判断是否拼入短别名（≤12 列），避免拼音/英文名被误判；补齐 `tests/test_core.py` 宽度与双态出图回归用例（21/21 pass）。
@@ -55,6 +60,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-09）**：`bun run typecheck` 零错误；全量 `bun test` **267/267 pass**（51 个文件，**4,453** 断言全绿，含伴看/架子进度防挂钟时间护栏、Tier 1 分层、原生 `web_search` 与 Spec 09 全链路用例）。
+- **`server/`（2026-12-11）**：`bun run typecheck` 零错误；全量 `bun test` **274/274 pass**（52 个文件，**4,513** 断言全绿，含 Nano Banana 3 生图客户端/工具/`[image:media:<hash>]` 全链路与审查回归、`hub_shelf` 离线隔离与 Spec 09 用例）。
+- **`app/`（2026-12-11）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **74/74 pass**（含 `inline_image_block_test.dart`、`Settings` MCP 独立分栏、Tavily 联网搜索与 Spec 09 回归用例）。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。
-- **`app/`（2026-12-09）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **72/72 pass**（含独立「MCP 扩展」分栏/总开关、内置 Tavily 联网搜索配置、内置工具分组折叠及 Spec 09 回归用例）。

@@ -5635,7 +5635,9 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
       required String emptyLabel,
       bool allowClear = true,
       Widget? belowTitle,
+      List<ModelSlotView>? rowCandidates,
     }) {
+      final pickerCandidates = rowCandidates ?? candidates;
       final currentVal = (current != null && current.provider.isNotEmpty && current.model.isNotEmpty)
           ? '${current.provider}/${current.model}'
           : '';
@@ -5682,7 +5684,7 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                           value: '',
                           child: Text(emptyLabel, style: TextStyle(fontSize: 12, color: colors.inkQuiet), overflow: TextOverflow.ellipsis),
                         ),
-                      for (final c in candidates)
+                      for (final c in pickerCandidates)
                         DropdownMenuItem<String>(
                           value: '${c.provider}/${c.model}',
                           child: Text(
@@ -5970,9 +5972,15 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
               buildSlotRow(
                 slotKey: 'image_gen',
                 title: '生图',
-                subtitle: '供生图能力使用；不配则不启用',
+                subtitle: '供自主生图能力使用（当前仅支持 Google 类型服务商）；不配则不启用',
                 current: snap?.imageGenSlot,
                 emptyLabel: '未配置',
+                rowCandidates: candidates.where((c) {
+                  final isCurrent = snap?.imageGenSlot != null &&
+                      c.provider == snap!.imageGenSlot!.provider &&
+                      c.model == snap.imageGenSlot!.model;
+                  return isCurrent || snap?.providers[c.provider]?.kind == 'google';
+                }).toList(growable: false),
               ),
             ],
           ),
