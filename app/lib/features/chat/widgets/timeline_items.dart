@@ -251,6 +251,112 @@ class RetractedMessageRow extends StatelessWidget {
   }
 }
 
+void _openImageLightbox(BuildContext context, ConnectionProfile profile, String url) {
+  unawaited(
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xE61E201E),
+        insetPadding: const EdgeInsets.all(20),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: InteractiveViewer(
+                minScale: 0.6,
+                maxScale: 4.0,
+                child: Center(
+                  child: Image.network(
+                    profile.resolveMediaUrl(url),
+                    headers: {'Authorization': 'Bearer ${profile.token}'},
+                    fit: BoxFit.contain,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 12,
+              right: 12,
+              child: IconButton(
+                style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                icon: const Icon(PhosphorIconsLight.x, color: Colors.white),
+                onPressed: () => Navigator.of(ctx).pop(),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+class _InlineImageBlock extends StatelessWidget {
+  const _InlineImageBlock({
+    required this.image,
+    required this.profile,
+    required this.colors,
+    this.bottomGap = 0,
+  });
+
+  final InlineImageView image;
+  final ConnectionProfile? profile;
+  final PsyberColors colors;
+  final double bottomGap;
+
+  @override
+  Widget build(BuildContext context) {
+    final activeProfile = profile;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomGap),
+      child: activeProfile != null && image.url.isNotEmpty
+          ? GestureDetector(
+              onTap: () => _openImageLightbox(context, activeProfile, image.url),
+              child: MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    constraints: const BoxConstraints(
+                      maxWidth: 280,
+                      maxHeight: 340,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.mineralCanvas,
+                      border: Border.all(
+                        color: colors.hairline,
+                        width: 0.75,
+                      ),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Image.network(
+                      activeProfile.resolveMediaUrl(image.url),
+                      headers: {'Authorization': 'Bearer ${activeProfile.token}'},
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          '[图片加载失败]',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: colors.inkQuiet,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : Text(
+              '[图片]',
+              style: TextStyle(
+                fontSize: 13,
+                color: colors.inkQuiet,
+              ),
+            ),
+    );
+  }
+}
+
 class MessageBubbleRow extends StatefulWidget {
   const MessageBubbleRow({
     super.key,
@@ -316,44 +422,6 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     _deleteArmTimer?.cancel();
     setState(() => _armingDelete = false);
     unawaited(_handleDelete());
-  }
-
-  void _openLightbox(BuildContext context, ConnectionProfile profile, String url) {
-    unawaited(
-      showDialog<void>(
-        context: context,
-        builder: (ctx) => Dialog(
-          backgroundColor: const Color(0xE61E201E),
-          insetPadding: const EdgeInsets.all(20),
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: InteractiveViewer(
-                  minScale: 0.6,
-                  maxScale: 4.0,
-                  child: Center(
-                    child: Image.network(
-                      profile.resolveMediaUrl(url),
-                      headers: {'Authorization': 'Bearer ${profile.token}'},
-                      fit: BoxFit.contain,
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                top: 12,
-                right: 12,
-                child: IconButton(
-                  style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                  icon: const Icon(PhosphorIconsLight.x, color: Colors.white),
-                  onPressed: () => Navigator.of(ctx).pop(),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 
   Future<void> _handleEdit() async {
@@ -627,8 +695,13 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   s.progressTools.any((t) => !t.isStandaloneCard),
             ));
     final hasVoice = item.voiceClip != null;
+    final hasBlockMedia = item.blocks.any((b) => b.isSticker || b.isImage);
     final hasMedia =
-        item.sticker != null || item.attachments.isNotEmpty || item.videoClip != null || hasVoice;
+        item.sticker != null ||
+        item.attachments.isNotEmpty ||
+        item.videoClip != null ||
+        hasVoice ||
+        hasBlockMedia;
     final hasText = item.content.trim().isNotEmpty;
     final separateUserMedia = isUser && !item.isDoorNote;
     final showBubbleBox =
@@ -860,7 +933,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
               children: [
                 for (final hash in item.attachments)
                   GestureDetector(
-                    onTap: () => _openLightbox(
+                    onTap: () => _openImageLightbox(
                       context,
                       profile,
                       '/api/v1/media/$hash',
@@ -1166,6 +1239,13 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     if (item.blocks[i].isSticker)
                       buildSingleSticker(
                         item.blocks[i].sticker!,
+                        bottomGap: i < item.blocks.length - 1 ? 8 : 0,
+                      )
+                    else if (item.blocks[i].isImage)
+                      _InlineImageBlock(
+                        image: item.blocks[i].image!,
+                        profile: profile,
+                        colors: colors,
                         bottomGap: i < item.blocks.length - 1 ? 8 : 0,
                       )
                     else if (item.blocks[i].text.isNotEmpty)
@@ -1688,7 +1768,7 @@ class StreamingAssistantBubble extends StatelessWidget {
     }
     final liveCue = describeExpressionCues(liveExpressions);
     final visibleBlocks = active.blocks
-        .where((b) => b.isSticker || b.text.trim().isNotEmpty)
+        .where((b) => b.isSticker || b.isImage || b.text.trim().isNotEmpty)
         .toList(growable: false);
     final hasLiveBlocks = visibleBlocks.isNotEmpty;
     final hasVisibleBody =
@@ -1805,6 +1885,13 @@ class StreamingAssistantBubble extends StatelessWidget {
                         if (visibleBlocks[i].isSticker)
                           buildStreamingSticker(
                             visibleBlocks[i].sticker!,
+                            bottomGap: i < visibleBlocks.length - 1 ? 8 : 0,
+                          )
+                        else if (visibleBlocks[i].isImage)
+                          _InlineImageBlock(
+                            image: visibleBlocks[i].image!,
+                            profile: profile,
+                            colors: colors,
                             bottomGap: i < visibleBlocks.length - 1 ? 8 : 0,
                           )
                         else

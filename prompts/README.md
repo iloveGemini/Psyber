@@ -23,7 +23,7 @@
 
 | 提示词文件 | 逻辑槽位 / 轮次 | 载入位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v23）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南、记忆机制与全量 Tier 1/2/3 工具说明，对齐 `share`/`fs_{read,write,edit}`/内置 `web_search` 进 Tier 1、`set_mood` 归 Tier 3 及共享书桌与双向抽屉说明） |
+| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v24）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南、记忆机制与全量 Tier 1/2/3 工具说明，对齐 `share`/`fs_{read,write,edit}`/内置 `web_search` 进 Tier 1、`set_mood` 归 Tier 3、共享书桌与双向抽屉及 `generate_image`/`[image:media:<hash>]` 说明） |
 | [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v20，系统第二人称派发、第一人称落笔）：以四个核心整理问题引导自主整理，区分 `warmth: cold`（降温）与 `status: obsolete`（废止） |
 | [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v4，系统第二人称派发、第一人称落笔）：仅携带 `<self>` + `gist.md`，完成日/周/月/年四层自然段压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
 | [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆机制与最小 Schema 底座（v6）：透明说明端到端长卡分块检索、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型（不再要求必填 `kind`）与 `threads/` 自由组织、1 跳双链与安全红线 |

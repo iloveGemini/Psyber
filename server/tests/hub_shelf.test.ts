@@ -36,13 +36,17 @@ async function setupRuntime(opts: {
   const clock = new VirtualClock(Date.UTC(2026, 11, 7, 15, 0, 0), tz);
   const chatModel = new MockChatModel();
   const token = "hub-test-token-123";
+  // 默认阻断真实局域网/外网请求（如本机运行中的 cowatch :3847），避免测试受宿主机环境污染
+  const offlineFetch: typeof fetch = (async () => {
+    throw new Error("offline test fetch blocked");
+  }) as unknown as typeof fetch;
 
   const rt = await bootPsyberRuntime({
     dataDir,
     clock,
     chatModel,
     digestModel: opts.digestModel,
-    fetchImpl: opts.fetchImpl,
+    fetchImpl: opts.fetchImpl ?? offlineFetch,
     cinemaAllowAutoSpawn: false,
     writeLocalPairFile: false,
   });

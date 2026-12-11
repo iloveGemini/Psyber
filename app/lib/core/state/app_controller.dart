@@ -2524,7 +2524,12 @@ class AppController {
           var nextBlocks = current.blocks;
           if (payload.sticker != null) {
             nextBlocks = List<MessageBlock>.unmodifiable(
-              <MessageBlock>[...current.blocks, MessageBlock.sticker(payload.sticker!)],
+              <MessageBlock>[...nextBlocks, MessageBlock.sticker(payload.sticker!)],
+            );
+          }
+          if (payload.image != null) {
+            nextBlocks = List<MessageBlock>.unmodifiable(
+              <MessageBlock>[...nextBlocks, MessageBlock.image(payload.image!)],
             );
           }
           activeTurnNotifier.value = current.copyWith(
@@ -2817,13 +2822,16 @@ class AppController {
     }
     if (userStatusNotifier.value.undisturbed && !item.urgent) return;
     final raw = item.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final hasInlineImage = item.blocks.any((b) => b.isImage);
     final body = raw.isNotEmpty
         ? (raw.length > 80 ? '${raw.substring(0, 80)}…' : raw)
         : (item.voiceClip != null
             ? '[发来一条语音]'
             : (item.sticker != null
                 ? '[贴纸：${item.sticker!.label}]'
-                : (item.attachments.isNotEmpty ? '[发来一张图片]' : '发来一条新消息')));
+                : (hasInlineImage || item.attachments.isNotEmpty
+                    ? '[发来一张图片]'
+                    : '发来一条新消息')));
     _dispatchBackgroundLocalNotification(
       id: 'msg_${item.id}',
       title: item.urgent

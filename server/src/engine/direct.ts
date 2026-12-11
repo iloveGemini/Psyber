@@ -48,6 +48,7 @@ import type {
 } from "../tools/registry.ts";
 import {
   compactMessageBlocks,
+  MAX_INLINE_IMAGES_PER_TURN,
   MAX_STICKERS_PER_TURN,
   parseMessageBlocks,
   renderBlocksForHistory,
@@ -190,6 +191,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   drawer_request_access: "发起了一次抽屉查阅请求",
   drawer_respond_request: "回应了对方的抽屉查阅请求",
   view_media: "重新查看了历史图片",
+  generate_image: "画了一张图",
   chat_history: "翻查了过去的聊天记录",
   memory_history: "回溯了笔记的改动记录",
   memory_schema: "翻看了记忆写卡规范",
@@ -237,6 +239,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   drawer_request_access: "趁你不在，发来了一条抽屉查阅请求",
   drawer_respond_request: "趁你不在，回应了你的抽屉查阅请求",
   view_media: "趁你不在，查看了一张历史图片",
+  generate_image: "趁你不在，画了一张图",
   chat_history: "趁你不在，翻查了过去的聊天记录",
   memory_history: "趁你不在，回溯了笔记改动记录",
   memory_schema: "趁你不在，翻看了记忆写卡规范",
@@ -2353,8 +2356,8 @@ export class DirectEngine {
       sessionId: turnSessionId,
       mode: opts.mode,
       touchedMemoryPaths: new Set<string>(cp?.touchedMemoryPaths ?? []),
-      // 仅统计 express 工具调用次数（排除内联贴纸），避免断点续跑错误扣减 express 额度
-      expressionCount: cp ? cp.expressions.filter((e) => !e.sticker).length : 0,
+      // 仅统计 express 工具调用次数（排除内联贴纸与图片），避免断点续跑错误扣减 express 额度
+      expressionCount: cp ? cp.expressions.filter((e) => !e.sticker && !e.image).length : 0,
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
       deskCards: cp?.deskCards ? cp.deskCards.map((c) => ({ ...c })) : [],
@@ -2379,25 +2382,28 @@ export class DirectEngine {
       requestApproval: opts.callbacks?.onRequestApproval,
     };
 
-    // 流式正文 `[sticker:id]` 轻标签解析状态（支持跨 chunk 缓冲、跳过代码块、单轮最多 3 张、有序混排落盘）
+    // 流式正文 `[sticker:id]` / `[image:media:<hash>]` 轻标签解析状态（支持跨 chunk 缓冲、跳过代码块、有序混排落盘）
     const stickerParser = new StickerTagStreamParser();
     const turnBlocks: MessageBlock[] = cp?.blocks
       ? cp.blocks.map((b) => ({ ...b }))
       : cp?.fullText
         ? [{ type: "text", text: cp.fullText }]
         : [];
+    let currentStepBlocks: MessageBlock[] = [];
+    let lastStepBlocks: MessageBlock[] = [];
     let inlineStickerCount = toolCtx.expressions.filter((e) => Boolean(e.sticker)).length;
+    let inlineImageCount = toolCtx.expressions.filter((e) => Boolean(e.image)).length;
     let sawAnyStickerTag = cp?.sawAnyStickerTag ?? false;
     let visibleFullText = cp?.fullText ?? "";
     let rawFullText = cp?.blocks ? renderBlocksForHistory(cp.blocks) : (cp?.fullText ?? "");
 
-    const appendTextBlock = (text: string) => {
+    const appendTextBlockTo = (target: MessageBlock[], text: string) => {
       if (!text) return;
-      const last = turnBlocks[turnBlocks.length - 1];
+      const last = target[target.length - 1];
       if (last && last.type === "text") {
         last.text += text;
       } else {
-        turnBlocks.push({ type: "text", text });
+        target.push({ type: "text", text });
       }
     };
 
@@ -2406,9 +2412,34 @@ export class DirectEngine {
         if (piece.type === "text") {
           if (!piece.text) continue;
           visibleFullText += piece.text;
-          appendTextBlock(piece.text);
+          appendTextBlockTo(turnBlocks, piece.text);
+          appendTextBlockTo(currentStepBlocks, piece.text);
           if (forwardToCallbacks) {
             opts.callbacks?.onTextDelta?.(piece.text);
+          }
+          continue;
+        }
+        if (piece.type === "image_tag") {
+          sawAnyStickerTag = true;
+          if (inlineImageCount >= MAX_INLINE_IMAGES_PER_TURN) {
+            continue;
+          }
+          const mediaRec = this.deps.media?.get(piece.hash);
+          if (!mediaRec || mediaRec.expired || !mediaRec.mimeType.startsWith("image/")) {
+            // 未命中有效图片媒体时静默剥离，绝不向用户气泡泄漏 `[image:media:...]`
+            continue;
+          }
+          inlineImageCount += 1;
+          const image = {
+            hash: mediaRec.hash,
+            url: `/api/v1/media/${mediaRec.hash}`,
+          };
+          turnBlocks.push({ type: "image", ...image });
+          currentStepBlocks.push({ type: "image", ...image });
+          const payload: ExpressionPayload = { image };
+          toolCtx.expressions.push(payload);
+          if (forwardToCallbacks) {
+            opts.callbacks?.onExpression?.(payload);
           }
           continue;
         }
@@ -2429,6 +2460,7 @@ export class DirectEngine {
           url: `/api/v1/media/${stickerRec.mediaHash}`,
         };
         turnBlocks.push({ type: "sticker", ...sticker });
+        currentStepBlocks.push({ type: "sticker", ...sticker });
         const payload: ExpressionPayload = { sticker };
         toolCtx.expressions.push(payload);
         if (forwardToCallbacks) {
@@ -2565,9 +2597,9 @@ export class DirectEngine {
         for (const tp of cp.toolProgress) {
           opts.callbacks?.onToolProgress?.({ ...tp, turnId });
         }
-        // 回放前序非贴纸具身表达（震动/氛围/微动），再按 blocks 顺序补推文字与贴纸，保证断点重试界面无丢失
+        // 回放前序非内联具身表达（震动/氛围/微动），再按 blocks 顺序补推文字、贴纸与图片，保证断点重试界面无丢失
         for (const expr of cp.expressions) {
-          if (!expr.sticker) {
+          if (!expr.sticker && !expr.image) {
             opts.callbacks?.onExpression?.(expr);
           }
         }
@@ -2578,6 +2610,10 @@ export class DirectEngine {
             } else if (b.type === "sticker") {
               opts.callbacks?.onExpression?.({
                 sticker: { id: b.id, label: b.label, url: b.url },
+              });
+            } else if (b.type === "image") {
+              opts.callbacks?.onExpression?.({
+                image: { hash: b.hash, url: b.url },
               });
             }
           }
@@ -2759,6 +2795,7 @@ export class DirectEngine {
         const isWrapUpStep = step === MAX_TOOL_STEPS;
         let stepText = "";
         let stepThinking = "";
+        currentStepBlocks = [];
         const stepThinkingAcc = new ThinkingBlockAccumulator();
         let stepStopReason: ChatStopReason | undefined;
         const stepToolCalls: ChatToolCall[] = [];
@@ -3203,6 +3240,7 @@ export class DirectEngine {
         }
 
         lastStepText = stepText;
+        lastStepBlocks = compactMessageBlocks(currentStepBlocks);
         break;
       }
 
@@ -3463,7 +3501,10 @@ export class DirectEngine {
           if (wakeCategories.length > 0) metadata.wakeCategories = wakeCategories;
         }
         if (hadToolStepsInTurn && lastStepText !== rawFullText) {
-          metadata.finalStepText = lastStepText;
+          const sanitizedFinalStep = sawAnyStickerTag
+            ? renderBlocksForHistory(lastStepBlocks)
+            : lastStepText;
+          metadata.finalStepText = sanitizedFinalStep;
         }
         if (hasNonTextBlocks) metadata.blocks = compactedBlocks;
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;

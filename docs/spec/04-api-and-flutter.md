@@ -86,6 +86,7 @@ export interface TimelineItem {
   attachmentDigestStatus?: "pending" | "done" | "failed";
   cinemaSnapshot?: Record<string, unknown>;
   sticker?: { id: string; label: string; url: string } | null;
+  blocks?: Array<{ type: "text"; text: string } | { type: "sticker"; id: string; label: string; url: string } | { type: "image"; hash: string; url: string }>;
   expressions?: ExpressionPayload[];     // 历史具身表达记录
   shares?: Array<{ id: string; title: string; content: string; openedAt?: number }>; // Ring 1.5 折叠分享卡
   toolSummary?: Array<{ name: string; label: string; ok: boolean; kind?: "general" | "screen"; previewImageUrl?: string }>;
@@ -237,7 +238,7 @@ export interface SanitizedSettings {
 | `turn.start` | `{ "turnId": string, "mode": "chat"\|"wake", "label"?: string }` | **`wake` 模式在前 16 字符确认非 `[SILENT]`（或产生实质工具调用）前暂缓广播** |
 | `turn.tidy` | `{ "phase": "started"\|"done"\|"deferred"\|"error", "taskType": string, "mode": string, "reason"?: string, "sessionId"?: string, "message"?: string }` | 静默整理轮进度与错误广播 |
 | `turn.thinking` | `{ "turnId": string, "delta": string, "step"?: number }` | `wake` 模式下随 `turn.start` 一并暂缓；`step` 区分单轮多步思考归属 |
-| `turn.expression` | `{ "turnId": string, "haptic"?: string, "atmosphere"?: object, "motion"?: string, "sticker"?: { "id": string, "label": string, "url": string } }` | 客户端 Expression Renderer 实时消费 |
+| `turn.expression` | `{ "turnId": string, "haptic"?: string, "atmosphere"?: object, "motion"?: string, "sticker"?: { "id": string, "label": string, "url": string }, "image"?: { "hash": string, "url": string } }` | 客户端 Expression Renderer 与流式气泡实时消费 |
 | `turn.tool` | `{ "turnId": string, "callId": string, "name": string, "label": string, "kind"?: "general"\|"screen", "status": "running"\|"done"\|"error", "step"?: number, "screenshotUrl"?: string, "previewImageUrl"?: string, "reason"?: string }` | 前端同轮手账按 `step` 聚合工具进度（`kind === 'screen'` 独立渲染 `ScreenCard`；`cinema.get_frame_at` 携带 `previewImageUrl` 或处于 `running` 时独立渲染可点看大图的回看胶囊，不折叠进手账卡） |
 | `turn.rollover` | `{ "phase": "wrapping"\|"done"\|"error", "reason": "threshold"\|"overflow"\|"manual"\|"bedtime", "oldSessionId"?: string, "newSessionId"?: string, "contextUsage"?: ContextUsageSnapshot, "message"?: string }` | 同步收尾换段状态；`phase === "wrapping"` 时前端展示「正在收拢这段记忆…」轻提示 |
 | `turn.silence` | `{ "turnId": string, "ownTime": boolean }` | 独处/唤醒轮Psyber主动选择沉默时的极轻呼吸痕（与 `turn.error` 视觉语域严格隔离，Ring 1.5） |

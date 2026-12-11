@@ -28,6 +28,7 @@ import {
 } from "./client.ts";
 import { GeminiDecisionClient, isGeminiDecisionModel } from "./decision.ts";
 import { buildEmbeddingClient, isEmbeddingModelId } from "./embedding.ts";
+import { GoogleImageGenClient, isGoogleImageGenModel } from "./image_gen.ts";
 import {
   isOfficialOAuthKind,
   resolveOAuthAccessToken,
@@ -35,7 +36,7 @@ import {
 } from "./oauth.ts";
 import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
-export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker";
+export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker" | "image_gen";
 
 export type ProviderKind = "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
 
@@ -210,6 +211,12 @@ export function resolveByokSlot(
       return { ok: false, reason: "尚未配置 reranker 精排模型槽位" };
     }
     return resolveModelRef(config, creds, slots.reranker);
+  }
+  if (slot === "image_gen") {
+    if (!slots?.image_gen?.provider?.trim() || !slots?.image_gen?.model?.trim()) {
+      return { ok: false, reason: "尚未配置生图模型槽位（image_gen），请在设置 → 模型配置中选择 Google 生图模型" };
+    }
+    return resolveModelRef(config, creds, slots.image_gen);
   }
   const ref =
     slot === "decision"
@@ -711,6 +718,20 @@ export async function discoverProviderModels(
           source: "fallback",
           thinkingLevels: ["off"],
         });
+        addUnique({
+          id: "gemini-nano-banana-3",
+          name: "Nano Banana 3 (Gemini Image Gen)",
+          provider: providerId,
+          contextWindow: 131_072,
+          maxTokens: 65_536,
+          inputModalities: ["text", "image", "video"],
+          outputModalities: ["image", "text"],
+          reasoning: false,
+          toolCall: false,
+          cost: { input: 1.5, output: 30 },
+          source: "fallback",
+          thinkingLevels: ["off"],
+        });
       }
     } else if (p.baseUrl) {
       const apiKey = creds.apiKeys[providerId]?.trim() ?? "";
@@ -873,6 +894,25 @@ export async function testModelConnection(opts: {
         ok: false,
         latencyMs: Date.now() - start,
         error: err instanceof Error ? err.message : "Rerank API 连通测试失败",
+      };
+    }
+  }
+  if (activeSlot.kind === "google" && isGoogleImageGenModel(activeSlot.modelId)) {
+    const imgClient = new GoogleImageGenClient({
+      apiKey: activeSlot.apiKey,
+      modelId: activeSlot.modelId,
+      providerId: activeSlot.providerId,
+      baseUrl: activeSlot.baseUrl,
+      fetchImpl: opts.fetchImpl,
+    });
+    try {
+      await imgClient.probe();
+      return { ok: true, latencyMs: Date.now() - start };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        error: err instanceof Error ? err.message : "生图 API 连通测试失败",
       };
     }
   }
