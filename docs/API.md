@@ -121,6 +121,7 @@
 - `POST /api/v1/activities/cinema/end` — 结束观影（若采集进程由服务端本次自动拉起且 `cinema.stopOnEnd` 为 `true`，执行 `SIGTERM` 优雅关闭；否则按 `syncPauseResume` 联动 `/pause` 休眠且绝不误杀外部手动启动进程），触发活动收尾回调
 - `GET /api/v1/activities/cinema/grid` — 带 Bearer 鉴权代理本地采集源的最新 2×2 四宫格缩略图（供跨端 Flutter 顶栏预览）
 - `GET /api/v1/activities/cinema/windows` / `POST /api/v1/activities/cinema/window` / `POST /api/v1/activities/cinema/mode` — 列出或切换伴看窗口（`GET /windows` 返回 `{ windows, activeWindowId, selectionMode }`，标注当前激活窗口与 `"auto" | "manual"` 模式）、切换 `auto` / `drama` / `variety` 内容模式（会话与状态同步透出 `contentModeOverride`）
+- `POST /api/v1/activities/cinema/overlay` — 同步全屏悬浮伴看形态开关（`{ enabled: boolean, sessionId?: string }`；更新当前活跃伴看会话 `metadata.overlayMode` 并广播 `activity.updated`；开启时仅向 Dynamic Tail `<active_activity view="fullscreen_overlay">` 注入客观观看形态事实，不改 Static Prefix、不固化文风；无活跃伴看会话时幂等返回 `{ ok: true, active: false, overlayMode: false }`）
 - `GET /api/v1/activities/cinema/characters` / `DELETE /api/v1/activities/cinema/characters/:name` — 查询当前剧集已确认角色表与待确认角色变更提案列表，或手动移除指定角色
 - `GET /api/v1/activities/cinema/avatar` / `GET /api/v1/activities/cinema/proposals/:id/preview` — 带 Bearer 鉴权代理角色正式定妆照与待确认预抠人脸图
 - `POST /api/v1/activities/cinema/proposals/:id/decide` — 审批角色变更提案（`action: "approve" | "edit_and_approve" | "reject"`，编辑确认支持改名/别名/外貌/装扮/关系后转正，变更广播 `cinema.proposals.updated` SSE）

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -201,6 +202,7 @@ class MobileFloatingHeader extends StatelessWidget {
       offset: const Offset(0, 2),
     );
 
+    final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -220,7 +222,8 @@ class MobileFloatingHeader extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 8, 14, 14),
+              // macOS 采用 fullSizeContentView，窄窗时须避开左上角红绿灯标题栏区域
+              padding: EdgeInsets.fromLTRB(14, isMacOs ? 28 : 8, 14, 14),
               child: Row(
                 children: [
                   _FloatingIconButton(

@@ -7,6 +7,9 @@ import 'package:flutter/material.dart';
 import '../../features/hub/hub_models.dart';
 import '../../features/space/space_models.dart';
 import '../../shared/theme.dart';
+import '../desktop/cinema_overlay_bridge.dart';
+import '../desktop/cinema_overlay_coordinator.dart';
+import '../media/voice_bridge.dart';
 import '../models/models.dart';
 import '../music/music_controller.dart';
 import '../network/api_client.dart';
@@ -35,6 +38,8 @@ class AppController {
     LanDiscoveryService? lanDiscovery,
     PerceptionPlatformBridge? perceptionBridge,
     MusicPlatformBridge? musicBridge,
+    CinemaOverlayBridge? cinemaOverlayBridge,
+    VoiceBridge? voiceBridge,
     Future<LocalPairHint?> Function()? localPairHintLoader,
     Duration offlineHintDelay = const Duration(seconds: 5),
     List<Duration> reconnectBackoff = const [
@@ -64,6 +69,21 @@ class AppController {
       getProfile: () => profileNotifier.value,
       bridge: musicBridge,
     );
+    cinemaOverlay = CinemaOverlayCoordinator(
+      api: _api,
+      bridge: cinemaOverlayBridge ?? NativeCinemaOverlayBridge.instance,
+      voiceBridge: voiceBridge ?? NativeVoiceBridge.instance,
+      profileListenable: profileNotifier,
+      activeActivityListenable: activeActivityNotifier,
+      activeTurnListenable: activeTurnNotifier,
+      timelineListenable: timelineNotifier,
+      identityListenable: identityNotifier,
+      turnErrorListenable: turnErrorNotifier,
+      turnFailureListenable: turnFailureNotifier,
+      doorListenable: doorNotifier,
+      voiceLocaleListenable: voiceLocaleNotifier,
+      onSendMessage: (text) => sendMessage(text),
+    );
   }
 
   final PsyberApiClient _api;
@@ -73,6 +93,7 @@ class AppController {
   final LanDiscoveryService _lanDiscovery;
   late final ClientPerceptionReporter perceptionReporter;
   late final MusicController musicController;
+  late final CinemaOverlayCoordinator cinemaOverlay;
   final Future<LocalPairHint?> Function() _localPairHintLoader;
   final Duration _offlineHintDelay;
   final List<Duration> _reconnectBackoff;
@@ -565,6 +586,9 @@ class AppController {
     _liveMotionStartedAt.clear();
     _consumedMotionTurnIds.clear();
     _cancelSseAndTimers();
+    if (cinemaOverlay.activeNotifier.value) {
+      await cinemaOverlay.onDisconnected();
+    }
     perceptionReporter.stop(clearIosCredentials: true);
     musicController.reset();
     await _storage.clear();
@@ -2903,6 +2927,7 @@ class AppController {
   void dispose() {
     _disposed = true;
     _cancelSseAndTimers();
+    cinemaOverlay.dispose();
     musicController.dispose();
     profileNotifier.dispose();
     genesisNotifier.dispose();

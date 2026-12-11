@@ -1062,6 +1062,32 @@ class FakePsyberApiClient implements PsyberApiClient {
     }
   }
 
+  final List<bool> overlayModeCalls = <bool>[];
+
+  @override
+  Future<void> setCinemaOverlayMode(
+    ConnectionProfile profile, {
+    required bool enabled,
+    String? sessionId,
+  }) async {
+    overlayModeCalls.add(enabled);
+    if (activeActivity != null) {
+      activeActivity = ActivitySessionView(
+        id: activeActivity!.id,
+        slug: activeActivity!.slug,
+        title: activeActivity!.title,
+        topicHint: activeActivity!.topicHint,
+        status: activeActivity!.status,
+        startedAt: activeActivity!.startedAt,
+        lastHeartbeatAt: activeActivity!.lastHeartbeatAt,
+        metadata: <String, dynamic>{
+          ...activeActivity!.metadata,
+          'overlayMode': enabled,
+        },
+      );
+    }
+  }
+
   List<CinemaCharacterItem> cinemaCharacters = <CinemaCharacterItem>[];
   List<CinemaCharacterProposal> cinemaProposals = <CinemaCharacterProposal>[];
   final List<Map<String, dynamic>> decidedCinemaProposals = <Map<String, dynamic>>[];

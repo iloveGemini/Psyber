@@ -18,6 +18,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var perceptionController: PsyberMacPerceptionController?
   private var musicController: PsyberMacMusicPlayerController?
   private var translationController: PsyberMacTranslationController?
+  private var cinemaOverlayController: PsyberCinemaOverlayController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -105,6 +106,19 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       translationCtrl?.handle(call, result: result)
     }
     self.translationController = translationCtrl
+
+    let cinemaOverlayChannel = FlutterMethodChannel(
+      name: "psyber/cinema_overlay",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let cinemaOverlayCtrl = PsyberCinemaOverlayController(
+      channel: cinemaOverlayChannel,
+      mainWindow: self
+    )
+    cinemaOverlayChannel.setMethodCallHandler { [weak cinemaOverlayCtrl] call, result in
+      cinemaOverlayCtrl?.handle(call, result: result)
+    }
+    self.cinemaOverlayController = cinemaOverlayCtrl
 
     super.awakeFromNib()
     self.title = "Psyber"

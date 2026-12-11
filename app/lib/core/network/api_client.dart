@@ -246,6 +246,13 @@ abstract class PsyberApiClient {
   /// Ring 1.5：切换伴看内容识别模式（auto / drama / variety）。
   Future<void> setCinemaMode(ConnectionProfile profile, String mode);
 
+  /// Ring 1.5：同步全屏影院悬浮伴看态（overlayMode）。
+  Future<void> setCinemaOverlayMode(
+    ConnectionProfile profile, {
+    required bool enabled,
+    String? sessionId,
+  });
+
   /// Ring 1.5：结束观影伴看活动。
   Future<void> endCinemaActivity(
     ConnectionProfile profile, {
@@ -1600,6 +1607,26 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
       body: {'mode': mode},
+    );
+  }
+
+  @override
+  Future<void> setCinemaOverlayMode(
+    ConnectionProfile profile, {
+    required bool enabled,
+    String? sessionId,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/overlay',
+    );
+    await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'enabled': enabled,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
     );
   }
 

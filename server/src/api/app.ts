@@ -2011,6 +2011,29 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ ok: true, ...(res.data ?? {}) });
     });
 
+    app.post("/api/v1/activities/cinema/overlay", async (c) => {
+      let body: { enabled?: unknown; sessionId?: unknown };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      if (typeof body.enabled !== "boolean") {
+        return c.json({ error: { code: "INVALID_OVERLAY", message: "enabled 须为布尔值" } }, 400);
+      }
+      const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : undefined;
+      const updated = cinema.setOverlayMode(body.enabled, sessionId);
+      if (!updated) {
+        return c.json({ ok: true, active: false, overlayMode: false });
+      }
+      return c.json({
+        ok: true,
+        active: true,
+        overlayMode: updated.metadata.overlayMode === true,
+        session: updated,
+      });
+    });
+
     app.get("/api/v1/activities/cinema/characters", async (c) => {
       const drama = c.req.query("drama") ?? undefined;
       const result = await cinema.listCharacters(drama, c.req.raw.signal);
