@@ -761,6 +761,7 @@ export function createApp(deps: AppDeps): Hono {
       videoClip?: unknown;
       voiceClip?: unknown;
       urgent?: boolean;
+      doorNote?: boolean;
     };
     try {
       body = await c.req.json();
@@ -784,6 +785,7 @@ export function createApp(deps: AppDeps): Hono {
     const stickerId = typeof body.stickerId === "string" ? body.stickerId.trim() : "";
     const hasSticker = stickerId.length > 0;
     const urgentRequested = body.urgent === true;
+    const doorNoteRequested = body.doorNote === true;
 
     let videoClip: { durationSec: number; frameHashes: string[] } | undefined;
     if (body.videoClip && typeof body.videoClip === "object" && !Array.isArray(body.videoClip)) {
@@ -836,7 +838,9 @@ export function createApp(deps: AppDeps): Hono {
 
     const isUrgentBypass = doorState === "closed" && urgentRequested;
     const deliverAsDoorNote =
-      (doorState === "closed" && !isUrgentBypass) || doorState === "cooling_off";
+      (doorNoteRequested && !isUrgentBypass) ||
+      (doorState === "closed" && !isUrgentBypass) ||
+      doorState === "cooling_off";
     const dndCheck = !deliverAsDoorNote
       ? deps.checkResidentDnd?.({ urgent: urgentRequested })
       : undefined;

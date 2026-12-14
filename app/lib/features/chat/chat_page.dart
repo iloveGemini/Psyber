@@ -12,7 +12,7 @@ import '../../../core/models/models.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../expression/expression_renderer.dart';
-import '../../../shared/paper_grain.dart';
+
 import '../../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
 import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
@@ -38,11 +38,25 @@ class ChatPage extends StatefulWidget {
     required this.controller,
     this.imagePicker,
     this.voiceBridge,
+    this.embedded = false,
+    this.hasTopActivityBanner = false,
+    this.onOpenMobileStatus,
+    this.onOpenRightActivity,
+    this.onOpenSettingsSection,
+    this.externalVoiceToggleTrigger,
+    this.bottomNavClearance = 0,
   });
 
   final AppController controller;
   final ImageFilePicker? imagePicker;
   final VoiceBridge? voiceBridge;
+  final bool embedded;
+  final bool hasTopActivityBanner;
+  final VoidCallback? onOpenMobileStatus;
+  final VoidCallback? onOpenRightActivity;
+  final ValueChanged<SettingsSection?>? onOpenSettingsSection;
+  final ValueListenable<int>? externalVoiceToggleTrigger;
+  final double bottomNavClearance;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -235,14 +249,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _send({bool urgent = false}) async {
+  Future<bool> _send({bool urgent = false, bool doorNote = false}) async {
     final text = _inputController.text.trim();
     if ((text.isEmpty &&
             _pendingAttachments.isEmpty &&
             _pendingVideoClip == null &&
             _pendingSticker == null) ||
         _sending) {
-      return;
+      return false;
     }
     setState(() => _sending = true);
     try {
@@ -263,6 +277,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         stickerId: _pendingSticker?.id,
         videoClip: videoClip,
         urgent: urgent,
+        doorNote: doorNote,
       );
       _lastSavedDraft = '';
       _inputController.clear();
@@ -275,20 +290,24 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         });
       }
       _scrollToBottom();
+      return true;
     } on ApiException catch (e) {
       widget.controller.turnErrorNotifier.value = e.message;
+      return false;
     } catch (_) {
       widget.controller.turnErrorNotifier.value = '发送失败，请检查网络连接后重试';
+      return false;
     } finally {
       if (mounted) setState(() => _sending = false);
     }
   }
 
-  Future<void> _sendVoiceClip(
+  Future<bool> _sendVoiceClip(
     VoiceRecordingResult result, {
     bool urgent = false,
+    bool doorNote = false,
   }) async {
-    if (_sending) return;
+    if (_sending) return false;
     setState(() => _sending = true);
     try {
       VoiceClipInfo? voiceClip;
@@ -308,18 +327,22 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       }
       if (voiceClip == null && result.transcript.trim().isEmpty) {
         widget.controller.turnErrorNotifier.value = '语音录制为空，未能发送';
-        return;
+        return false;
       }
       await widget.controller.sendMessage(
         result.transcript,
         voiceClip: voiceClip,
         urgent: urgent,
+        doorNote: doorNote,
       );
       _scrollToBottom();
+      return true;
     } on ApiException catch (e) {
       widget.controller.turnErrorNotifier.value = e.message;
+      return false;
     } catch (_) {
       widget.controller.turnErrorNotifier.value = '语音发送失败，请检查网络连接后重试';
+      return false;
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -490,6 +513,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   void _openSettings({SettingsSection? initialSection}) {
+    if (widget.onOpenSettingsSection != null) {
+      widget.onOpenSettingsSection!(initialSection);
+      return;
+    }
     final wide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     if (wide) {
       if (_settingsDialogOpen) {
@@ -582,69 +609,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
-    return CallbackShortcuts(
-      bindings: <ShortcutActivator, VoidCallback>{
-        SingleActivator(
-          LogicalKeyboardKey.comma,
-          meta: isMacOs,
-          control: !isMacOs,
-        ): _toggleSettings,
-        SingleActivator(
-          LogicalKeyboardKey.backslash,
-          meta: isMacOs,
-          control: !isMacOs,
-        ): () {
-          if (isWide) {
-            setState(() => _showDesktopSidebar = !_showDesktopSidebar);
-          }
-        },
-        SingleActivator(
-          LogicalKeyboardKey.keyM,
-          meta: isMacOs,
-          control: !isMacOs,
-          shift: true,
-        ): () {
-          _voiceToggleTrigger.value += 1;
-        },
-      },
-      child: Focus(
-        autofocus: true,
-        child: Scaffold(
-          key: _scaffoldKey,
-          drawer: isWide
-              ? null
-              : LeftArchiveDrawer(
-                  controller: widget.controller,
-                  onOpenSettings: _toggleSettings,
-                  imagePicker: widget.imagePicker,
-                ),
-          endDrawer: isWide
-              ? null
-              : RightActivityDrawer(
-                  controller: widget.controller,
-                ),
-          body: Row(
+    final chatBody = LayoutBuilder(
+      builder: (context, constraints) => Stack(
+        children: [
+          Column(
             children: [
-              if (isWide && _showDesktopSidebar)
-                LeftArchiveSidebar(
-                  controller: widget.controller,
-                  onOpenSettings: _toggleSettings,
-                  onCollapse: () => setState(() => _showDesktopSidebar = false),
-                  imagePicker: widget.imagePicker,
-                ),
-              Expanded(
-                child: LayoutBuilder(
-                  builder: (context, constraints) => Stack(
-                  children: [
-                    if (colors.hasPaperGrain)
-                      Positioned.fill(
-                        child: PaperGrainOverlay(
-                          isDark: colors.isDark,
-                          edgeTint: colors.pageEdgeTint,
-                        ),
-                      ),
-                    Column(
-                      children: [
                 if (isWide)
                   ValueListenableBuilder<bool>(
                     valueListenable: widget.controller.showReconnectingHintNotifier,
@@ -661,7 +630,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                       );
                     },
                   ),
-                ValueListenableBuilder<ActivitySessionView?>(
+                if (!widget.embedded)
+                  ValueListenableBuilder<ActivitySessionView?>(
                   valueListenable: widget.controller.activeActivityNotifier,
                   builder: (context, activity, _) {
                     if (activity == null) return const SizedBox.shrink();
@@ -814,671 +784,937 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           },
                         ),
                         Expanded(
-                          child: Stack(
-                            children: [
-                              ValueListenableBuilder<List<TimelineItem>>(
-                                valueListenable: widget.controller.timelineNotifier,
-                                builder: (context, items, _) {
-                                  final hasMore = widget.controller.hasMoreHistory;
-                                  final headerCount = hasMore ? 1 : 0;
-                                  final latestUserId = _findLatestUserMessageId(items);
-                                  final latestAssistantId = _findLatestAssistantMessageId(items);
-                                  return ValueListenableBuilder<bool>(
-                                    valueListenable: widget.controller.recallEvalModeNotifier,
-                                    builder: (context, evalEnabled, _) {
-                                      return ValueListenableBuilder<DoorStatus>(
-                                        valueListenable: widget.controller.doorNotifier,
-                                        builder: (context, door, _) =>
-                                            ValueListenableBuilder<String?>(
-                                          valueListenable: widget.controller.activeSessionIdNotifier,
-                                          builder: (context, activeSid, _) =>
-                                              ValueListenableBuilder<IdentityInfo>(
-                                            valueListenable: widget.controller.identityNotifier,
-                                            builder: (context, identity, _) =>
-                                                ValueListenableBuilder<ActivitySessionView?>(
-                                              valueListenable:
-                                                  widget.controller.activeActivityNotifier,
-                                              builder: (context, activeAct, _) {
-                                              final topListPad = isWide
-                                                  ? 28.0
-                                                  : (activeAct != null
-                                                      ? 14.0
-                                                      : MediaQuery.paddingOf(context).top +
-                                                          (isMacOs ? 88.0 : 68.0));
-                                            return NotificationListener<UserScrollNotification>(
-                                              onNotification: (_) {
-                                                if (!_didInitialScrollToBottom) {
-                                                  _didInitialScrollToBottom = true;
-                                                  _initialScrollInProgress = false;
-                                                }
-                                                return false;
-                                              },
-                                              child: ListView.builder(
-                                                controller: _scrollController,
-                                                padding: EdgeInsets.fromLTRB(
-                                                  16,
-                                                  topListPad,
-                                                  16,
-                                                  28,
+                          child: Builder(
+                            builder: (context) {
+                              final bottomControls = Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ValueListenableBuilder<PendingToolApproval?>(
+                                    valueListenable: widget.controller.pendingApprovalNotifier,
+                                    builder: (context, pending, _) {
+                                      if (pending == null) return const SizedBox.shrink();
+                                      return Container(
+                                        key: const Key('tool_approval_card'),
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 16,
+                                          vertical: 10,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.accentSoft,
+                                          border: Border(
+                                            top: BorderSide(color: colors.accentBorder),
+                                          ),
+                                        ),
+                                        child: Center(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: PsyberTheme.readingMaxWidth,
+                                            ),
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    Icon(
+                                                      PhosphorIconsLight.shieldCheck,
+                                                      size: 16,
+                                                      color: colors.inkDeep,
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                    Expanded(
+                                                      child: Text(
+                                                        '外部工具调用确认 · ${pending.toolName}',
+                                                        style: TextStyle(
+                                                          fontSize: 13,
+                                                          fontWeight: FontWeight.w600,
+                                                          color: colors.inkDeep,
+                                                        ),
+                                                        overflow: TextOverflow.ellipsis,
+                                                      ),
+                                                    ),
+                                                  ],
                                                 ),
-                                                itemCount: headerCount + items.length + 1,
-                                            itemBuilder: (context, index) {
-                                              if (hasMore && index == 0) {
-                                                return Center(
-                                                  child: TextButton(
-                                                    key: const Key('load_older_history_button'),
-                                                    onPressed: _loadingOlder ? null : _loadOlder,
-                                                    child: Text(
-                                                      _loadingOlder ? '加载中…' : '加载更早消息',
+                                                if (pending.summary.isNotEmpty) ...[
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    pending.summary,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      color: colors.inkQuiet,
+                                                    ),
+                                                    maxLines: 2,
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ],
+                                                const SizedBox(height: 8),
+                                                Wrap(
+                                                  spacing: 8,
+                                                  runSpacing: 6,
+                                                  children: [
+                                                    FilledButton(
+                                                      key: const Key('approval_allow_once_button'),
+                                                      onPressed: () => unawaited(
+                                                        widget.controller.respondToApproval(
+                                                          decision: 'allow',
+                                                          scope: 'once',
+                                                        ),
+                                                      ),
+                                                      style: FilledButton.styleFrom(
+                                                        padding: const EdgeInsets.symmetric(
+                                                          horizontal: 12,
+                                                          vertical: 6,
+                                                        ),
+                                                        minimumSize: Size.zero,
+                                                      ),
+                                                      child: const Text(
+                                                        '仅本次允许',
+                                                        style: TextStyle(fontSize: 12),
+                                                      ),
+                                                    ),
+                                                    OutlinedButton(
+                                                      key: const Key('approval_allow_session_button'),
+                                                      onPressed: () => unawaited(
+                                                        widget.controller.respondToApproval(
+                                                          decision: 'allow',
+                                                          scope: 'session',
+                                                        ),
+                                                      ),
+                                                      style: OutlinedButton.styleFrom(
+                                                        padding: const EdgeInsets.symmetric(
+                                                          horizontal: 12,
+                                                          vertical: 6,
+                                                        ),
+                                                        minimumSize: Size.zero,
+                                                      ),
+                                                      child: const Text(
+                                                        '本会话允许',
+                                                        style: TextStyle(fontSize: 12),
+                                                      ),
+                                                    ),
+                                                    TextButton(
+                                                      key: const Key('approval_deny_button'),
+                                                      onPressed: () => unawaited(
+                                                        widget.controller.respondToApproval(
+                                                          decision: 'deny',
+                                                        ),
+                                                      ),
+                                                      style: TextButton.styleFrom(
+                                                        padding: const EdgeInsets.symmetric(
+                                                          horizontal: 10,
+                                                          vertical: 6,
+                                                        ),
+                                                        minimumSize: Size.zero,
+                                                      ),
+                                                      child: Text(
+                                                        '拒绝',
+                                                        style: TextStyle(
+                                                          fontSize: 12,
+                                                          color: colors.dangerInk,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  ValueListenableBuilder<bool>(
+                                    valueListenable: widget.controller.wrappingUpNotifier,
+                                    builder: (context, wrappingUp, _) {
+                                      if (!wrappingUp) return const SizedBox.shrink();
+                                      return Container(
+                                        key: const Key('rollover_wrapping_banner'),
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 16,
+                                          vertical: 8,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.accentSoft,
+                                          border: Border(
+                                            top: BorderSide(color: colors.hairline),
+                                          ),
+                                        ),
+                                        child: Center(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: PsyberTheme.readingMaxWidth,
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                SizedBox(
+                                                  width: 12,
+                                                  height: 12,
+                                                  child: CircularProgressIndicator(
+                                                    strokeWidth: 1.8,
+                                                    color: colors.accent,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Text(
+                                                  '正在收拢这段记忆…',
+                                                  style: TextStyle(
+                                                    fontSize: 12.5,
+                                                    color: colors.inkQuiet,
+                                                    fontWeight: FontWeight.w500,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  ValueListenableBuilder<DoorStatus>(
+                                    valueListenable: widget.controller.doorNotifier,
+                                    builder: (context, door, _) =>
+                                        ValueListenableBuilder<ActiveTurnState?>(
+                                      valueListenable: widget.controller.activeTurnNotifier,
+                                      builder: (context, activeTurn, _) =>
+                                          ValueListenableBuilder<SettingsSnapshot?>(
+                                        valueListenable: widget.controller.settingsNotifier,
+                                        builder: (context, settingsSnap, _) =>
+                                            ValueListenableBuilder<IdentityInfo>(
+                                          valueListenable: widget.controller.identityNotifier,
+                                          builder: (context, identity, _) {
+                                            final slot = settingsSnap?.chatSlot;
+                                            final modelLabel =
+                                                (slot != null && slot.model.isNotEmpty)
+                                                    ? '${slot.provider} · ${slot.model}'
+                                                    : null;
+                                            final availableSlots =
+                                                settingsSnap?.chatCandidates ??
+                                                    const <ModelSlotView>[];
+                                            return ValueListenableBuilder<String>(
+                                              valueListenable:
+                                                  widget.controller.voiceLocaleNotifier,
+                                              builder: (context, voiceLocale, _) =>
+                                                  ValueListenableBuilder<ContextUsageInfo?>(
+                                                valueListenable:
+                                                    widget.controller.contextUsageNotifier,
+                                                builder: (context, contextUsage, _) =>
+                                                    ValueListenableBuilder<bool>(
+                                                  valueListenable:
+                                                      widget.controller.wrappingUpNotifier,
+                                                  builder: (context, wrappingUp, _) =>
+                                                      AdaptiveComposer(
+                                                    door: door,
+                                                    residentName: identity.residentName,
+                                                    controller: _inputController,
+                                                    pendingAttachments: _pendingAttachments,
+                                                    pendingVideoClip: _pendingVideoClip,
+                                                    pendingSticker: _pendingSticker,
+                                                    profile:
+                                                        widget.controller.profileNotifier.value,
+                                                    uploadingImage: _uploadingImage,
+                                                    sending: _sending,
+                                                    isReplying: activeTurn != null,
+                                                    isDraggingFiles: _isDraggingFiles,
+                                                    thinkingLevel:
+                                                        settingsSnap?.thinkingLevel ?? 'medium',
+                                                    currentModelLabel: modelLabel,
+                                                    currentChatSlot: slot,
+                                                    availableModelSlots: availableSlots,
+                                                    contextUsage: contextUsage,
+                                                    wrappingUp: wrappingUp,
+                                                    onWrapUp: () async {
+                                                      final res = await widget.controller
+                                                          .wrapUpMemorySession();
+                                                      if (!context.mounted || res == null) return;
+                                                      final msg = res.wrapped
+                                                          ? '已收拢这段记忆，开启新一段'
+                                                          : (res.queued
+                                                              ? '已排入整理队列，稍后收拢这段记忆'
+                                                              : '当前没有需要整理的对话');
+                                                      ScaffoldMessenger.of(context)
+                                                        ..hideCurrentSnackBar()
+                                                        ..showSnackBar(
+                                                          SnackBar(
+                                                            content: Text(msg),
+                                                            duration: const Duration(seconds: 2),
+                                                          ),
+                                                        );
+                                                    },
+                                                    floatingOverlay: !isWide,
+                                                    hasBottomNav: widget.bottomNavClearance > 0,
+                                                    onSelectChatSlot: (nextSlot) => unawaited(
+                                                      widget.controller.patchSettings({
+                                                        'llm': {
+                                                          'slots': {'chat': nextSlot.toJson()},
+                                                        },
+                                                      }),
+                                                    ),
+                                                    onSelectThinkingLevel: (level) => unawaited(
+                                                      widget.controller.patchSettings({
+                                                        'llm': {
+                                                          'thinking': {
+                                                            'enabled': level != 'off',
+                                                            'level': level,
+                                                          },
+                                                        },
+                                                      }),
+                                                    ),
+                                                    onOpenModelSettings: () => _openSettings(
+                                                      initialSection: SettingsSection.modelUsage,
+                                                    ),
+                                                    onPickImage: _pickAndUploadImage,
+                                                    onOpenStickers: _openStickerSheet,
+                                                    onRemoveAttachment: (idx) {
+                                                      setState(
+                                                        () => _pendingAttachments.removeAt(idx),
+                                                      );
+                                                    },
+                                                    onRemoveVideoClip: () {
+                                                      setState(() => _pendingVideoClip = null);
+                                                    },
+                                                    onClearSticker: () {
+                                                      setState(() => _pendingSticker = null);
+                                                    },
+                                                    onPasteClipboard:
+                                                        DesktopMediaBridge.isSupported
+                                                            ? _handleDesktopPaste
+                                                            : null,
+                                                    voiceBridge: widget.voiceBridge,
+                                                    voiceLocale: voiceLocale,
+                                                    onChangeVoiceLocale:
+                                                        widget.controller.setVoiceLocale,
+                                                    voiceToggleTrigger:
+                                                        widget.externalVoiceToggleTrigger ??
+                                                            _voiceToggleTrigger,
+                                                    onSendVoiceClip: (
+                                                      result, {
+                                                      required urgent,
+                                                      required doorNote,
+                                                    }) =>
+                                                        _sendVoiceClip(
+                                                      result,
+                                                      urgent: urgent,
+                                                      doorNote: doorNote,
+                                                    ),
+                                                    onAbort: () => unawaited(
+                                                      widget.controller.abortActiveTurn(),
+                                                    ),
+                                                    onSend: ({
+                                                      bool urgent = false,
+                                                      bool doorNote = false,
+                                                    }) =>
+                                                        _send(
+                                                      urgent: urgent,
+                                                      doorNote: doorNote,
                                                     ),
                                                   ),
-                                                );
-                                              }
-                                              final msgIndex = index - headerCount;
-                                              if (msgIndex == items.length) {
-                                                return ValueListenableBuilder<ActiveTurnState?>(
-                                                  valueListenable:
-                                                      widget.controller.activeTurnNotifier,
-                                                  builder: (context, active, _) =>
-                                                      ValueListenableBuilder<TurnFailureState?>(
-                                                    valueListenable: widget
-                                                        .controller
-                                                        .turnFailureNotifier,
-                                                    builder: (context, failure, _) =>
-                                                        ValueListenableBuilder<TurnSilenceNotice?>(
-                                                      valueListenable: widget
-                                                          .controller
-                                                          .turnSilenceNotifier,
-                                                      builder: (context, silence, _) =>
-                                                          ValueListenableBuilder<String?>(
-                                                        valueListenable: widget
-                                                            .controller
-                                                            .pendingModelSwitchNotifier,
-                                                        builder: (context, pendingModel, _) {
-                                                          final prevModel =
-                                                              _previousAssistantModel(
-                                                            items,
-                                                            items.length,
-                                                          );
-                                                          if (active != null) {
-                                                            final showPendingSwitch =
-                                                                pendingModel != null &&
-                                                                pendingModel.isNotEmpty &&
-                                                                prevModel != pendingModel;
-                                                            final bubble =
-                                                                ValueListenableBuilder<bool>(
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              );
+
+                              final timelineStack = Stack(
+                                children: [
+                                  ValueListenableBuilder<List<TimelineItem>>(
+                                    valueListenable: widget.controller.timelineNotifier,
+                                    builder: (context, items, _) {
+                                      final hasMore = widget.controller.hasMoreHistory;
+                                      final headerCount = hasMore ? 1 : 0;
+                                      final latestUserId = _findLatestUserMessageId(items);
+                                      final latestAssistantId =
+                                          _findLatestAssistantMessageId(items);
+                                      return ValueListenableBuilder<bool>(
+                                        valueListenable:
+                                            widget.controller.recallEvalModeNotifier,
+                                        builder: (context, evalEnabled, _) {
+                                          return ValueListenableBuilder<DoorStatus>(
+                                            valueListenable: widget.controller.doorNotifier,
+                                            builder: (context, door, _) =>
+                                                ValueListenableBuilder<String?>(
+                                              valueListenable:
+                                                  widget.controller.activeSessionIdNotifier,
+                                              builder: (context, activeSid, _) =>
+                                                  ValueListenableBuilder<IdentityInfo>(
+                                                valueListenable:
+                                                    widget.controller.identityNotifier,
+                                                builder: (context, identity, _) =>
+                                                    ValueListenableBuilder<
+                                                        ActivitySessionView?>(
+                                                  valueListenable: widget
+                                                      .controller.activeActivityNotifier,
+                                                  builder: (context, activeAct, _) {
+                                                    final topListPad = isWide
+                                                        ? 28.0
+                                                        : (widget.embedded
+                                                            ? (widget.hasTopActivityBanner
+                                                                ? 58.0
+                                                                : MediaQuery.paddingOf(
+                                                                          context,
+                                                                        ).top +
+                                                                    (isMacOs ? 88.0 : 68.0))
+                                                            : (activeAct != null
+                                                                ? 14.0
+                                                                : MediaQuery.paddingOf(
+                                                                          context,
+                                                                        ).top +
+                                                                    (isMacOs
+                                                                        ? 88.0
+                                                                        : 68.0)));
+                                                    final bottomListPad = isWide
+                                                        ? 28.0
+                                                        : (widget.bottomNavClearance + 66.0);
+                                                    return NotificationListener<
+                                                        UserScrollNotification>(
+                                                      onNotification: (_) {
+                                                        if (!_didInitialScrollToBottom) {
+                                                          _didInitialScrollToBottom = true;
+                                                          _initialScrollInProgress = false;
+                                                        }
+                                                        return false;
+                                                      },
+                                                      child: ListView.builder(
+                                                        controller: _scrollController,
+                                                        padding: EdgeInsets.fromLTRB(
+                                                          16,
+                                                          topListPad,
+                                                          16,
+                                                          bottomListPad,
+                                                        ),
+                                                        itemCount:
+                                                            headerCount + items.length + 1,
+                                                        itemBuilder: (context, index) {
+                                                          if (hasMore && index == 0) {
+                                                            return Center(
+                                                              child: TextButton(
+                                                                key: const Key(
+                                                                  'load_older_history_button',
+                                                                ),
+                                                                onPressed: _loadingOlder
+                                                                    ? null
+                                                                    : _loadOlder,
+                                                                child: Text(
+                                                                  _loadingOlder
+                                                                      ? '加载中…'
+                                                                      : '加载更早消息',
+                                                                ),
+                                                              ),
+                                                            );
+                                                          }
+                                                          final msgIndex =
+                                                              index - headerCount;
+                                                          if (msgIndex == items.length) {
+                                                            return ValueListenableBuilder<
+                                                                ActiveTurnState?>(
                                                               valueListenable: widget
                                                                   .controller
-                                                                  .isAppForegroundNotifier,
-                                                              builder: (
-                                                                context,
-                                                                isForeground,
-                                                                _,
-                                                              ) =>
-                                                                  StreamingAssistantBubble(
-                                                                active: active,
-                                                                isForeground: isForeground,
-                                                                profile: widget
+                                                                  .activeTurnNotifier,
+                                                              builder:
+                                                                  (context, active, _) =>
+                                                                      ValueListenableBuilder<
+                                                                          TurnFailureState?>(
+                                                                valueListenable: widget
                                                                     .controller
-                                                                    .profileNotifier
-                                                                    .value,
-                                                                onMotionStarted: () => widget
-                                                                    .controller
-                                                                    .markTurnMotionStarted(
-                                                                      active.turnId,
-                                                                    ),
-                                                                onAbort: widget
-                                                                    .controller
-                                                                    .abortActiveTurn,
-                                                              ),
-                                                            );
-                                                            if (!showPendingSwitch) {
-                                                              return bubble;
-                                                            }
-                                                            return Column(
-                                                              mainAxisSize:
-                                                                  MainAxisSize.min,
-                                                              children: [
-                                                                ModelSwitchDivider(
-                                                                  model: pendingModel,
-                                                                ),
-                                                                bubble,
-                                                              ],
-                                                            );
-                                                          }
-
-                                                          if (items.isEmpty &&
-                                                              failure == null &&
-                                                              silence == null) {
-                                                            return Padding(
-                                                              padding:
-                                                                  const EdgeInsets.only(
-                                                                top: 96,
-                                                              ),
-                                                              child: _EmptyRoomState(
-                                                                door: door,
-                                                                residentName: identity.residentName,
-                                                              ),
-                                                            );
-                                                          }
-                                                          if (failure == null &&
-                                                              silence == null) {
-                                                            return const SizedBox
-                                                                .shrink();
-                                                          }
-                                                          return Column(
-                                                            mainAxisSize:
-                                                                MainAxisSize.min,
-                                                            children: [
-                                                              if (silence != null)
-                                                                SilenceLine(
-                                                                  key: Key(
-                                                                    'turn_silence_${silence.turnId}',
-                                                                  ),
-                                                                  seed: silence.turnId,
-                                                                  ownTime:
-                                                                      silence.ownTime,
-                                                                ),
-                                                              if (failure != null)
-                                                                ValueListenableBuilder<bool>(
+                                                                    .turnFailureNotifier,
+                                                                builder: (
+                                                                  context,
+                                                                  failure,
+                                                                  _,
+                                                                ) =>
+                                                                    ValueListenableBuilder<
+                                                                        TurnSilenceNotice?>(
                                                                   valueListenable: widget
                                                                       .controller
-                                                                      .retryingTurnNotifier,
+                                                                      .turnSilenceNotifier,
                                                                   builder: (
                                                                     context,
-                                                                    retrying,
+                                                                    silence,
                                                                     _,
                                                                   ) =>
-                                                                      FailureLine(
-                                                                    failure: failure,
-                                                                    retrying: retrying,
-                                                                    onRetry: widget
+                                                                      ValueListenableBuilder<
+                                                                          String?>(
+                                                                    valueListenable: widget
                                                                         .controller
-                                                                        .retryFailedTurn,
-                                                                    onDismiss: () {
-                                                                      widget
-                                                                          .controller
-                                                                          .turnFailureNotifier
-                                                                          .value = null;
+                                                                        .pendingModelSwitchNotifier,
+                                                                    builder: (
+                                                                      context,
+                                                                      pendingModel,
+                                                                      _,
+                                                                    ) {
+                                                                      final prevModel =
+                                                                          _previousAssistantModel(
+                                                                        items,
+                                                                        items.length,
+                                                                      );
+                                                                      if (active != null) {
+                                                                        final showPendingSwitch =
+                                                                            pendingModel !=
+                                                                                null &&
+                                                                            pendingModel
+                                                                                .isNotEmpty &&
+                                                                            prevModel !=
+                                                                                pendingModel;
+                                                                        final bubble =
+                                                                            ValueListenableBuilder<
+                                                                                bool>(
+                                                                          valueListenable:
+                                                                              widget
+                                                                                  .controller
+                                                                                  .isAppForegroundNotifier,
+                                                                          builder: (
+                                                                            context,
+                                                                            isForeground,
+                                                                            _,
+                                                                          ) =>
+                                                                              StreamingAssistantBubble(
+                                                                            active: active,
+                                                                            isForeground:
+                                                                                isForeground,
+                                                                            profile: widget
+                                                                                .controller
+                                                                                .profileNotifier
+                                                                                .value,
+                                                                            onMotionStarted: () =>
+                                                                                widget
+                                                                                    .controller
+                                                                                    .markTurnMotionStarted(
+                                                                              active.turnId,
+                                                                            ),
+                                                                            onAbort: widget
+                                                                                .controller
+                                                                                .abortActiveTurn,
+                                                                          ),
+                                                                        );
+                                                                        if (!showPendingSwitch) {
+                                                                          return bubble;
+                                                                        }
+                                                                        return Column(
+                                                                          mainAxisSize:
+                                                                              MainAxisSize
+                                                                                  .min,
+                                                                          children: [
+                                                                            ModelSwitchDivider(
+                                                                              model:
+                                                                                  pendingModel,
+                                                                            ),
+                                                                            bubble,
+                                                                          ],
+                                                                        );
+                                                                      }
+
+                                                                      if (items.isEmpty &&
+                                                                          failure == null &&
+                                                                          silence == null) {
+                                                                        return Padding(
+                                                                          padding:
+                                                                              const EdgeInsets
+                                                                                  .only(
+                                                                            top: 96,
+                                                                          ),
+                                                                          child:
+                                                                              _EmptyRoomState(
+                                                                            door: door,
+                                                                            residentName:
+                                                                                identity
+                                                                                    .residentName,
+                                                                          ),
+                                                                        );
+                                                                      }
+                                                                      if (failure == null &&
+                                                                          silence == null) {
+                                                                        return const SizedBox
+                                                                            .shrink();
+                                                                      }
+                                                                      return Column(
+                                                                        mainAxisSize:
+                                                                            MainAxisSize
+                                                                                .min,
+                                                                        children: [
+                                                                          if (silence !=
+                                                                              null)
+                                                                            SilenceLine(
+                                                                              key: Key(
+                                                                                'turn_silence_${silence.turnId}',
+                                                                              ),
+                                                                              seed: silence
+                                                                                  .turnId,
+                                                                              ownTime:
+                                                                                  silence
+                                                                                      .ownTime,
+                                                                            ),
+                                                                          if (failure !=
+                                                                              null)
+                                                                            ValueListenableBuilder<
+                                                                                bool>(
+                                                                              valueListenable:
+                                                                                  widget
+                                                                                      .controller
+                                                                                      .retryingTurnNotifier,
+                                                                              builder: (
+                                                                                context,
+                                                                                retrying,
+                                                                                _,
+                                                                              ) =>
+                                                                                  FailureLine(
+                                                                                failure:
+                                                                                    failure,
+                                                                                retrying:
+                                                                                    retrying,
+                                                                                onRetry: widget
+                                                                                    .controller
+                                                                                    .retryFailedTurn,
+                                                                                onDismiss: () {
+                                                                                  widget
+                                                                                      .controller
+                                                                                      .turnFailureNotifier
+                                                                                      .value = null;
+                                                                                },
+                                                                              ),
+                                                                            ),
+                                                                        ],
+                                                                      );
                                                                     },
                                                                   ),
                                                                 ),
+                                                              ),
+                                                            );
+                                                          }
+                                                          final item = items[msgIndex];
+                                                          final showDivider =
+                                                              _shouldShowDateDivider(
+                                                            items,
+                                                            msgIndex,
+                                                          );
+                                                          final prevModel =
+                                                              _previousAssistantModel(
+                                                            items,
+                                                            msgIndex,
+                                                          );
+                                                          final showModelSwitch =
+                                                              item.isAssistant &&
+                                                              !item.isSilence &&
+                                                              !item.isMemoryTask &&
+                                                              !item.isSystemNotice &&
+                                                              item.model != null &&
+                                                              item.model!.isNotEmpty &&
+                                                              prevModel != null &&
+                                                              prevModel != item.model;
+
+                                                          Widget entry;
+                                                          if (item.isShareOpened ||
+                                                              item.isCinemaRelay) {
+                                                            entry = const SizedBox.shrink();
+                                                          } else if (item.isWakeTrigger) {
+                                                            if (item.isCinemaWakeTrigger) {
+                                                              if (item.cinemaSnapshot !=
+                                                                  null) {
+                                                                entry =
+                                                                    WakeCinemaSnapshotRow(
+                                                                  key: Key(
+                                                                    'wake_trigger_${item.id}',
+                                                                  ),
+                                                                  item: item,
+                                                                  profile: widget.controller
+                                                                      .profileNotifier.value,
+                                                                  timelineListenable: widget
+                                                                      .controller
+                                                                      .timelineNotifier,
+                                                                );
+                                                              } else {
+                                                                entry =
+                                                                    const SizedBox.shrink();
+                                                              }
+                                                            } else {
+                                                              entry = WakeTriggerRow(
+                                                                key: Key(
+                                                                  'wake_trigger_${item.id}',
+                                                                ),
+                                                                item: item,
+                                                              );
+                                                            }
+                                                          } else if (item.retracted) {
+                                                            entry = RetractedMessageRow(
+                                                              item: item,
+                                                              residentName:
+                                                                  identity.residentName,
+                                                            );
+                                                          } else if (item.isMemoryTask) {
+                                                            entry =
+                                                                MemoryTaskRow(item: item);
+                                                          } else if (item.isSilence) {
+                                                            entry = (item.isSilentWake &&
+                                                                    item.wakeCategories
+                                                                        .isNotEmpty)
+                                                                ? WakeActivityLine(
+                                                                    key: Key(
+                                                                      'wake_activity_${item.id}',
+                                                                    ),
+                                                                    item: item,
+                                                                  )
+                                                                : SilenceLine(
+                                                                    key: Key(
+                                                                      'silence_item_${item.id}',
+                                                                    ),
+                                                                    seed: item.id,
+                                                                    ownTime: item.ownTime ||
+                                                                        item.kind ==
+                                                                            'wake' ||
+                                                                        item.kind ==
+                                                                            'silence',
+                                                                  );
+                                                          } else if (item.isSystemNotice) {
+                                                            entry =
+                                                                SystemNoticeRow(item: item);
+                                                          } else {
+                                                            final isInActiveSession =
+                                                                activeSid == null ||
+                                                                    activeSid.isEmpty ||
+                                                                    item.sessionId.isEmpty ||
+                                                                    item.sessionId ==
+                                                                        activeSid;
+                                                            final hasSubsequentInSession =
+                                                                isInActiveSession &&
+                                                                    item.sessionId
+                                                                        .isNotEmpty &&
+                                                                    items
+                                                                        .skip(msgIndex + 1)
+                                                                        .any(
+                                                                          (next) =>
+                                                                              next.sessionId ==
+                                                                                  item.sessionId &&
+                                                                              next.seq >
+                                                                                  item.seq &&
+                                                                              !next
+                                                                                  .isShareOpened,
+                                                                        );
+                                                            final prevVisibleItem =
+                                                                msgIndex > 0
+                                                                    ? items[msgIndex - 1]
+                                                                    : null;
+                                                            final isNewTurn =
+                                                                item.isUser &&
+                                                                    !showDivider &&
+                                                                    prevVisibleItem !=
+                                                                        null &&
+                                                                    prevVisibleItem
+                                                                        .isAssistant;
+                                                            entry = MessageBubbleRow(
+                                                              item: item,
+                                                              controller: widget.controller,
+                                                              showRecallBar: evalEnabled,
+                                                              isLatestUserMessage:
+                                                                  item.id == latestUserId,
+                                                              isLatestAssistantMessage:
+                                                                  item.id ==
+                                                                      latestAssistantId,
+                                                              isInActiveSession:
+                                                                  isInActiveSession,
+                                                              hasSubsequentInSession:
+                                                                  hasSubsequentInSession,
+                                                              isNewTurn: isNewTurn,
+                                                              doorState: door.state,
+                                                              voiceBridge:
+                                                                  widget.voiceBridge,
+                                                            );
+                                                          }
+
+                                                          if (!showDivider &&
+                                                              !showModelSwitch) {
+                                                            return entry;
+                                                          }
+                                                          return Column(
+                                                            mainAxisSize: MainAxisSize.min,
+                                                            children: [
+                                                              if (showDivider)
+                                                                TimelineDateDivider(
+                                                                  epochMs: item.createdAt,
+                                                                ),
+                                                              if (showModelSwitch)
+                                                                ModelSwitchDivider(
+                                                                  model: item.model!,
+                                                                ),
+                                                              entry,
                                                             ],
                                                           );
                                                         },
                                                       ),
-                                                    ),
-                                                  ),
-                                                );
-                                              }
-                                              final item = items[msgIndex];
-                                              final showDivider =
-                                                  _shouldShowDateDivider(items, msgIndex);
-                                              final prevModel =
-                                                  _previousAssistantModel(
-                                                items,
-                                                msgIndex,
-                                              );
-                                              final showModelSwitch =
-                                                  item.isAssistant &&
-                                                  !item.isSilence &&
-                                                  !item.isMemoryTask &&
-                                                  !item.isSystemNotice &&
-                                                  item.model != null &&
-                                                  item.model!.isNotEmpty &&
-                                                  prevModel != null &&
-                                                  prevModel != item.model;
-
-                                              Widget entry;
-                                              if (item.isShareOpened || item.isCinemaRelay) {
-                                                entry = const SizedBox.shrink();
-                                              } else if (item.isWakeTrigger) {
-                                                if (item.isCinemaWakeTrigger) {
-                                                  if (item.cinemaSnapshot != null) {
-                                                    entry = WakeCinemaSnapshotRow(
-                                                      key: Key('wake_trigger_${item.id}'),
-                                                      item: item,
-                                                      profile: widget.controller.profileNotifier.value,
-                                                      timelineListenable: widget.controller.timelineNotifier,
                                                     );
-                                                  } else {
-                                                    entry = const SizedBox.shrink();
-                                                  }
-                                                } else {
-                                                  entry = WakeTriggerRow(
-                                                    key: Key('wake_trigger_${item.id}'),
-                                                    item: item,
-                                                  );
-                                                }
-                                              } else if (item.retracted) {
-                                                entry = RetractedMessageRow(
-                                                  item: item,
-                                                  residentName: identity.residentName,
-                                                );
-                                              } else if (item.isMemoryTask) {
-                                                entry = MemoryTaskRow(item: item);
-                                              } else if (item.isSilence) {
-                                                entry = (item.isSilentWake &&
-                                                        item.wakeCategories.isNotEmpty)
-                                                    ? WakeActivityLine(
-                                                        key: Key(
-                                                          'wake_activity_${item.id}',
-                                                        ),
-                                                        item: item,
-                                                      )
-                                                    : SilenceLine(
-                                                        key: Key('silence_item_${item.id}'),
-                                                        seed: item.id,
-                                                        ownTime: item.ownTime ||
-                                                            item.kind == 'wake' ||
-                                                            item.kind == 'silence',
-                                                      );
-                                              } else if (item.isSystemNotice) {
-                                                entry = SystemNoticeRow(item: item);
-                                              } else {
-                                                final isInActiveSession = activeSid == null ||
-                                                    activeSid.isEmpty ||
-                                                    item.sessionId.isEmpty ||
-                                                    item.sessionId == activeSid;
-                                                final hasSubsequentInSession = isInActiveSession &&
-                                                    item.sessionId.isNotEmpty &&
-                                                    items.skip(msgIndex + 1).any(
-                                                      (next) =>
-                                                          next.sessionId == item.sessionId &&
-                                                          next.seq > item.seq &&
-                                                          !next.isShareOpened,
-                                                    );
-                                                entry = MessageBubbleRow(
-                                                  item: item,
-                                                  controller: widget.controller,
-                                                  showRecallBar: evalEnabled,
-                                                  isLatestUserMessage: item.id == latestUserId,
-                                                  isLatestAssistantMessage: item.id == latestAssistantId,
-                                                  isInActiveSession: isInActiveSession,
-                                                  hasSubsequentInSession: hasSubsequentInSession,
-                                                  doorState: door.state,
-                                                  voiceBridge: widget.voiceBridge,
-                                                );
-                                              }
-
-                                              if (!showDivider && !showModelSwitch) {
-                                                return entry;
-                                              }
-                                              return Column(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  if (showDivider)
-                                                    TimelineDateDivider(
-                                                      epochMs: item.createdAt,
-                                                    ),
-                                                  if (showModelSwitch)
-                                                    ModelSwitchDivider(
-                                                      model: item.model!,
-                                                    ),
-                                                  entry,
-                                                ],
-                                              );
-                                            },
-                                          ),
-                                        );
-                                            },
-                                          ),
+                                                  },
+                                                ),
+                                              ),
                                             ),
-                                        ),
+                                          );
+                                        },
                                       );
                                     },
-                                  );
-                                },
-                              ),
-                              if (isWide)
-                                Positioned(
-                                  top: 0,
-                                  left: 0,
-                                  right: 0,
-                                  height: 36,
-                                  child: IgnorePointer(
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        gradient: LinearGradient(
-                                          begin: Alignment.topCenter,
-                                          end: Alignment.bottomCenter,
-                                          colors: [
-                                            colors.mineralCanvas,
-                                            colors.mineralCanvas.withValues(alpha: 0.8),
-                                            colors.mineralCanvas.withValues(alpha: 0.0),
-                                          ],
-                                          stops: const [0.0, 0.58, 1.0],
-                                        ),
-                                      ),
-                                    ),
                                   ),
-                                ),
-                              Positioned(
-                                left: 0,
-                                right: 0,
-                                bottom: 0,
-                                height: 22,
-                                child: IgnorePointer(
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        begin: Alignment.topCenter,
-                                        end: Alignment.bottomCenter,
-                                        colors: [
-                                          colors.mineralCanvas.withValues(alpha: 0.0),
-                                          colors.mineralCanvas,
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              if (_showScrollToBottom)
-                                Positioned(
-                                  right: 20,
-                                  bottom: 14,
-                                  child: Material(
-                                    color: colors.letterSurface,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(9),
-                                      side: BorderSide(color: colors.hairline),
-                                    ),
-                                    child: InkWell(
-                                      key: const Key('scroll_to_bottom_button'),
-                                      borderRadius: BorderRadius.circular(9),
-                                      onTap: _scrollToBottom,
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 6,
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              PhosphorIconsLight.arrowDown,
-                                              size: 14,
-                                              color: colors.inkDeep,
+                                  if (isWide)
+                                    Positioned(
+                                      top: 0,
+                                      left: 0,
+                                      right: 0,
+                                      height: 36,
+                                      child: IgnorePointer(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: Alignment.topCenter,
+                                              end: Alignment.bottomCenter,
+                                              colors: [
+                                                colors.mineralCanvas,
+                                                colors.mineralCanvas
+                                                    .withValues(alpha: 0.8),
+                                                colors.mineralCanvas
+                                                    .withValues(alpha: 0.0),
+                                              ],
+                                              stops: const [0.0, 0.58, 1.0],
                                             ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              '回到底部',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w500,
-                                                color: colors.inkDeep,
-                                              ),
-                                            ),
-                                          ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  Positioned(
+                                    left: 0,
+                                    right: 0,
+                                    bottom: 0,
+                                    height: isWide
+                                        ? 22.0
+                                        : widget.bottomNavClearance + 78.0,
+                                    child: IgnorePointer(
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topCenter,
+                                            end: Alignment.bottomCenter,
+                                            colors: isWide
+                                                ? [
+                                                    colors.mineralCanvas
+                                                        .withValues(alpha: 0.0),
+                                                    colors.mineralCanvas,
+                                                  ]
+                                                : [
+                                                    colors.mineralCanvas
+                                                        .withValues(alpha: 0.0),
+                                                    colors.mineralCanvas
+                                                        .withValues(alpha: 0.45),
+                                                    colors.mineralCanvas
+                                                        .withValues(alpha: 0.82),
+                                                    colors.mineralCanvas
+                                                        .withValues(alpha: 0.96),
+                                                  ],
+                                            stops: isWide
+                                                ? null
+                                                : const [0.0, 0.35, 0.72, 1.0],
+                                          ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        ValueListenableBuilder<PendingToolApproval?>(
-                          valueListenable: widget.controller.pendingApprovalNotifier,
-                          builder: (context, pending, _) {
-                            if (pending == null) return const SizedBox.shrink();
-                            return Container(
-                              key: const Key('tool_approval_card'),
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                              decoration: BoxDecoration(
-                                color: colors.accentSoft,
-                                border: Border(top: BorderSide(color: colors.accentBorder)),
-                              ),
-                              child: Center(
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: PsyberTheme.readingMaxWidth,
-                                  ),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Row(
+                                  if (_showScrollToBottom && isWide)
+                                    Positioned(
+                                      right: 20,
+                                      bottom: 14,
+                                      child: Material(
+                                        color: colors.letterSurface,
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(9),
+                                          side: BorderSide(color: colors.hairline),
+                                        ),
+                                        child: InkWell(
+                                          key: const Key('scroll_to_bottom_button'),
+                                          borderRadius: BorderRadius.circular(9),
+                                          onTap: _scrollToBottom,
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 6,
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  PhosphorIconsLight.arrowDown,
+                                                  size: 14,
+                                                  color: colors.inkDeep,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  '回到底部',
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w500,
+                                                    color: colors.inkDeep,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  if (!isWide)
+                                    Positioned(
+                                      left: 0,
+                                      right: 0,
+                                      bottom: widget.bottomNavClearance,
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          Icon(
-                                            PhosphorIconsLight.shieldCheck,
-                                            size: 16,
-                                            color: colors.inkDeep,
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Expanded(
-                                            child: Text(
-                                              '外部工具调用确认 · ${pending.toolName}',
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w600,
-                                                color: colors.inkDeep,
+                                          if (_showScrollToBottom)
+                                            Padding(
+                                              padding: const EdgeInsets.only(bottom: 8),
+                                              child: Center(
+                                                child: Material(
+                                                  color: colors.letterSurface
+                                                      .withValues(alpha: 0.9),
+                                                  elevation: 2,
+                                                  shadowColor: Colors.black
+                                                      .withValues(alpha: 0.08),
+                                                  shape: CircleBorder(
+                                                    side: BorderSide(color: colors.hairline),
+                                                  ),
+                                                  clipBehavior: Clip.antiAlias,
+                                                  child: InkWell(
+                                                    key: const Key('scroll_to_bottom_button'),
+                                                    customBorder: const CircleBorder(),
+                                                    onTap: _scrollToBottom,
+                                                    child: SizedBox(
+                                                      width: 34,
+                                                      height: 34,
+                                                      child: Icon(
+                                                        PhosphorIconsLight.arrowDown,
+                                                        size: 16,
+                                                        color: colors.inkDeep,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
                                               ),
-                                              overflow: TextOverflow.ellipsis,
                                             ),
-                                          ),
+                                          bottomControls,
                                         ],
                                       ),
-                                      if (pending.summary.isNotEmpty) ...[
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          pending.summary,
-                                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                      const SizedBox(height: 8),
-                                      Wrap(
-                                        spacing: 8,
-                                        runSpacing: 6,
-                                        children: [
-                                          FilledButton(
-                                            key: const Key('approval_allow_once_button'),
-                                            onPressed: () => unawaited(
-                                              widget.controller.respondToApproval(
-                                                decision: 'allow',
-                                                scope: 'once',
-                                              ),
-                                            ),
-                                            style: FilledButton.styleFrom(
-                                              padding: const EdgeInsets.symmetric(
-                                                horizontal: 12,
-                                                vertical: 6,
-                                              ),
-                                              minimumSize: Size.zero,
-                                            ),
-                                            child: const Text('仅本次允许', style: TextStyle(fontSize: 12)),
-                                          ),
-                                          OutlinedButton(
-                                            key: const Key('approval_allow_session_button'),
-                                            onPressed: () => unawaited(
-                                              widget.controller.respondToApproval(
-                                                decision: 'allow',
-                                                scope: 'session',
-                                              ),
-                                            ),
-                                            style: OutlinedButton.styleFrom(
-                                              padding: const EdgeInsets.symmetric(
-                                                horizontal: 12,
-                                                vertical: 6,
-                                              ),
-                                              minimumSize: Size.zero,
-                                            ),
-                                            child: const Text('本会话允许', style: TextStyle(fontSize: 12)),
-                                          ),
-                                          TextButton(
-                                            key: const Key('approval_deny_button'),
-                                            onPressed: () => unawaited(
-                                              widget.controller.respondToApproval(
-                                                decision: 'deny',
-                                              ),
-                                            ),
-                                            style: TextButton.styleFrom(
-                                              padding: const EdgeInsets.symmetric(
-                                                horizontal: 10,
-                                                vertical: 6,
-                                              ),
-                                              minimumSize: Size.zero,
-                                            ),
-                                            child: Text(
-                                              '拒绝',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                color: colors.dangerInk,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        ValueListenableBuilder<bool>(
-                          valueListenable: widget.controller.wrappingUpNotifier,
-                          builder: (context, wrappingUp, _) {
-                            if (!wrappingUp) return const SizedBox.shrink();
-                            return Container(
-                              key: const Key('rollover_wrapping_banner'),
-                              width: double.infinity,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 16,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colors.accentSoft,
-                                border: Border(
-                                  top: BorderSide(color: colors.hairline),
-                                ),
-                              ),
-                              child: Center(
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: PsyberTheme.readingMaxWidth,
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      SizedBox(
-                                        width: 12,
-                                        height: 12,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 1.8,
-                                          color: colors.accent,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        '正在收拢这段记忆…',
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          color: colors.inkQuiet,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
-                        ),
-                        ValueListenableBuilder<DoorStatus>(
-                          valueListenable: widget.controller.doorNotifier,
-                          builder: (context, door, _) =>
-                              ValueListenableBuilder<ActiveTurnState?>(
-                            valueListenable: widget.controller.activeTurnNotifier,
-                            builder: (context, activeTurn, _) =>
-                                ValueListenableBuilder<SettingsSnapshot?>(
-                              valueListenable: widget.controller.settingsNotifier,
-                              builder: (context, settingsSnap, _) =>
-                                  ValueListenableBuilder<IdentityInfo>(
-                                valueListenable: widget.controller.identityNotifier,
-                                builder: (context, identity, _) {
-                                  final slot = settingsSnap?.chatSlot;
-                                  final modelLabel = (slot != null && slot.model.isNotEmpty)
-                                      ? '${slot.provider} · ${slot.model}'
-                                      : null;
-                                  final availableSlots =
-                                      settingsSnap?.chatCandidates ?? const <ModelSlotView>[];
-                                  return ValueListenableBuilder<String>(
-                                    valueListenable:
-                                        widget.controller.voiceLocaleNotifier,
-                                    builder: (context, voiceLocale, _) =>
-                                        AdaptiveComposer(
-                                      door: door,
-                                      residentName: identity.residentName,
-                                      controller: _inputController,
-                                      pendingAttachments: _pendingAttachments,
-                                      pendingVideoClip: _pendingVideoClip,
-                                      pendingSticker: _pendingSticker,
-                                      profile:
-                                          widget.controller.profileNotifier.value,
-                                      uploadingImage: _uploadingImage,
-                                      sending: _sending,
-                                      isReplying: activeTurn != null,
-                                      isDraggingFiles: _isDraggingFiles,
-                                      thinkingLevel:
-                                          settingsSnap?.thinkingLevel ?? 'medium',
-                                      currentModelLabel: modelLabel,
-                                      currentChatSlot: slot,
-                                      availableModelSlots: availableSlots,
-                                      onSelectChatSlot: (nextSlot) => unawaited(
-                                        widget.controller.patchSettings({
-                                          'llm': {
-                                            'slots': {'chat': nextSlot.toJson()},
-                                          },
-                                        }),
-                                      ),
-                                      onSelectThinkingLevel: (level) => unawaited(
-                                        widget.controller.patchSettings({
-                                          'llm': {
-                                            'thinking': {
-                                              'enabled': level != 'off',
-                                              'level': level,
-                                            },
-                                          },
-                                        }),
-                                      ),
-                                      onOpenModelSettings: () => _openSettings(
-                                        initialSection: SettingsSection.modelUsage,
-                                      ),
-                                      onPickImage: _pickAndUploadImage,
-                                      onOpenStickers: _openStickerSheet,
-                                      onRemoveAttachment: (idx) {
-                                        setState(
-                                            () => _pendingAttachments.removeAt(idx));
-                                      },
-                                      onRemoveVideoClip: () {
-                                        setState(() => _pendingVideoClip = null);
-                                      },
-                                      onClearSticker: () {
-                                        setState(() => _pendingSticker = null);
-                                      },
-                                      onPasteClipboard:
-                                          DesktopMediaBridge.isSupported
-                                              ? _handleDesktopPaste
-                                              : null,
-                                      voiceBridge: widget.voiceBridge,
-                                      voiceLocale: voiceLocale,
-                                      onChangeVoiceLocale:
-                                          widget.controller.setVoiceLocale,
-                                      voiceToggleTrigger: _voiceToggleTrigger,
-                                      onSendVoiceClip: (result, {required urgent}) =>
-                                          _sendVoiceClip(result, urgent: urgent),
-                                      onAbort: () => unawaited(
-                                          widget.controller.abortActiveTurn()),
-                                      onSend: ({bool urgent = false}) =>
-                                          unawaited(_send(urgent: urgent)),
                                     ),
-                                  );
-                                },
-                              ),
-                            ),
+                                ],
+                              );
+
+                              if (!isWide) {
+                                return timelineStack;
+                              }
+                              return Column(
+                                children: [
+                                  Expanded(child: timelineStack),
+                                  bottomControls,
+                                ],
+                              );
+                            },
                           ),
                         ),
                       ],
@@ -1519,10 +1755,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                       profile: widget.controller.profileNotifier.value,
                                       activeActivity: activity,
                                       rightButtonKey: _rightActivityAnchorKey,
-                                      onOpenLeftDrawer: () =>
-                                          _scaffoldKey.currentState?.openDrawer(),
-                                      onOpenRightDrawer: () =>
-                                          _scaffoldKey.currentState?.openEndDrawer(),
+                                      suppressTopSafeClearance:
+                                          widget.hasTopActivityBanner,
+                                      onOpenLeftDrawer: widget.onOpenMobileStatus ??
+                                          () => _scaffoldKey.currentState?.openDrawer(),
+                                      onOpenRightDrawer: widget.onOpenRightActivity ??
+                                          () => _scaffoldKey.currentState?.openEndDrawer(),
                                       onOpenRhythmSettings: () => _openSettings(
                                         initialSection: SettingsSection.rhythmNotify,
                                       ),
@@ -1534,7 +1772,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           ),
                         ),
                       ),
-                    if (isWide && !_showDesktopSidebar)
+                    if (!widget.embedded && isWide && !_showDesktopSidebar)
                       Positioned(
                         top: 10,
                         left: isMacOs ? 76 : 12,
@@ -1549,7 +1787,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           onPressed: () => setState(() => _showDesktopSidebar = true),
                         ),
                       ),
-                    if (isWide)
+                    if (!widget.embedded && isWide)
                       Positioned(
                         top: 10,
                         right: 12,
@@ -1596,20 +1834,76 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           ),
                         ),
                       ),
-                    MusicMiniCapsule(
-                      controller: widget.controller.musicController,
-                      viewportSize: constraints.biggest,
-                      onOpenDrawer: () => unawaited(
-                        showMusicDrawerSheet(
-                          context,
-                          controller: widget.controller,
+                    if (!widget.embedded)
+                      MusicMiniCapsule(
+                        controller: widget.controller.musicController,
+                        viewportSize: constraints.biggest,
+                        onOpenDrawer: () => unawaited(
+                          showMusicDrawerSheet(
+                            context,
+                            controller: widget.controller,
+                          ),
                         ),
                       ),
-                    ),
                   ],
                 ),
+    );
+
+    if (widget.embedded) {
+      return chatBody;
+    }
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        SingleActivator(
+          LogicalKeyboardKey.comma,
+          meta: isMacOs,
+          control: !isMacOs,
+        ): _toggleSettings,
+        SingleActivator(
+          LogicalKeyboardKey.backslash,
+          meta: isMacOs,
+          control: !isMacOs,
+        ): () {
+          if (isWide) {
+            setState(() => _showDesktopSidebar = !_showDesktopSidebar);
+          }
+        },
+        SingleActivator(
+          LogicalKeyboardKey.keyM,
+          meta: isMacOs,
+          control: !isMacOs,
+          shift: true,
+        ): () {
+          _voiceToggleTrigger.value += 1;
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          key: _scaffoldKey,
+          drawer: isWide
+              ? null
+              : LeftArchiveDrawer(
+                  controller: widget.controller,
+                  onOpenSettings: _toggleSettings,
+                  imagePicker: widget.imagePicker,
                 ),
-              ),
+          endDrawer: isWide
+              ? null
+              : RightActivityDrawer(
+                  controller: widget.controller,
+                ),
+          body: Row(
+            children: [
+              if (isWide && _showDesktopSidebar)
+                LeftArchiveSidebar(
+                  controller: widget.controller,
+                  onOpenSettings: _toggleSettings,
+                  onCollapse: () => setState(() => _showDesktopSidebar = false),
+                  imagePicker: widget.imagePicker,
+                ),
+              Expanded(child: chatBody),
             ],
           ),
         ),

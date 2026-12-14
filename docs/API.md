@@ -37,7 +37,7 @@
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
 | `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`、`activeTurnId`、可选在途实时快照 `activeTurn` 与 `latestStreamSeq`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连或中途打开客户端可直接无损衔接） |
-| `POST /api/v1/chat/messages` | **Ring 1** | 发送用户消息（携带 `clientMessageId` 幂等键防重发，可附 `attachments`、`stickerId`、`videoClip`、`voiceClip: { mediaHash, durationSec, mimeType? }`、Ring 1.5 可选 `urgent: true` 仅于 `closed` 态一次性紧急直达或穿透 Psyber 勿扰 `except: { urgent: true }`）；门为 `closed` 且非紧急时自动作为「门缝纸条」落盘不唤醒回复；命中 Psyber 自主勿扰（`schedule.dnd`）且未放行时仍按普通 `chat` 消息落盘并返回 `deferredByDnd: true`、`turnId: null`，待出勿扰时段后自动唤醒合并回复（不扣唤醒额度）；上下文达阈值时先同步整理旧会话再切新会话 |
+| `POST /api/v1/chat/messages` | **Ring 1** | 发送用户消息（携带 `clientMessageId` 幂等键防重发，可附 `attachments`、`stickerId`、`videoClip`、`voiceClip: { mediaHash, durationSec, mimeType? }`、Ring 1.5 可选 `urgent: true` 仅于 `closed` 态一次性紧急直达或穿透 Psyber 勿扰 `except: { urgent: true }`，以及可选 `doorNote: true` 允许在 `open`/`quiet` 态也主动以「门缝纸条」投递且不触发回复）；门为 `closed` 且非紧急时自动作为「门缝纸条」落盘不唤醒回复；命中 Psyber 自主勿扰（`schedule.dnd`）且未放行时仍按普通 `chat` 消息落盘并返回 `deferredByDnd: true`、`turnId: null`，待出勿扰时段后自动唤醒合并回复（不扣唤醒额度）；上下文达阈值时先同步整理旧会话再切新会话 |
 | `DELETE /api/v1/chat/messages/:id` | **Ring 1** | 静默软删当前活跃会话内的消息并**级联软删同会话后续消息与关联工具行**（返回 `deletedIds`；已换段的旧会话返回 `409 SESSION_LOCKED`；绝不告知Psyber，不污染后续记忆整理） |
 | `POST /api/v1/turns/:turnId/abort` | **Ring 1** | 主动中止正在生成的对话轮或工具循环（保留已落盘的部分内容） |
 | `POST /api/v1/turns/:turnId/retry` | Ring 1.5 | 失败轮次原地无痕重试（不重复插入用户消息，避免聊天流出现重复气泡） |

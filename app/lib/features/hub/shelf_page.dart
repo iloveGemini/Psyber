@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -14,9 +15,23 @@ class ShelfPage extends StatefulWidget {
   const ShelfPage({
     super.key,
     required this.controller,
+    this.embedded = false,
+    this.isWide = false,
+    this.desktopSidebarCollapsed = false,
+    this.bottomClearance = 0,
+    this.onOpenMobileStatus,
+    this.onOpenRightActivity,
+    this.hasTopActivityBanner = false,
   });
 
   final AppController controller;
+  final bool embedded;
+  final bool isWide;
+  final bool desktopSidebarCollapsed;
+  final double bottomClearance;
+  final VoidCallback? onOpenMobileStatus;
+  final VoidCallback? onOpenRightActivity;
+  final bool hasTopActivityBanner;
 
   @override
   State<ShelfPage> createState() => _ShelfPageState();
@@ -29,6 +44,7 @@ class _ShelfPageState extends State<ShelfPage> {
   String? _statusFilter;
   final TextEditingController _searchCtrl = TextEditingController();
   List<HubItemSummary> _items = const <HubItemSummary>[];
+  ({String id, String title})? _activeDetail;
 
   @override
   void initState() {
@@ -367,6 +383,12 @@ class _ShelfPageState extends State<ShelfPage> {
   }
 
   Future<void> _openDetail(HubItemSummary summary) async {
+    if (widget.embedded && widget.isWide) {
+      setState(() {
+        _activeDetail = (id: summary.item.id, title: summary.item.title);
+      });
+      return;
+    }
     await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
         builder: (_) => ShelfDetailPage(
@@ -384,63 +406,82 @@ class _ShelfPageState extends State<ShelfPage> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return Scaffold(
-      backgroundColor: colors.mineralCanvas,
-      appBar: AppBar(
-        backgroundColor: colors.mineralCanvas,
-        surfaceTintColor: Colors.transparent,
-        title: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              '架子',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: colors.inkDeep),
+    if (widget.embedded && _activeDetail != null) {
+      final active = _activeDetail!;
+      return ShelfDetailPage(
+        key: ValueKey('shelf_inline_detail_${active.id}'),
+        controller: widget.controller,
+        itemId: active.id,
+        initialTitle: active.title,
+        embedded: true,
+        isWide: widget.isWide,
+        desktopSidebarCollapsed: widget.desktopSidebarCollapsed,
+        bottomClearance: widget.bottomClearance,
+        onClose: (deleted) {
+          if (!mounted) return;
+          setState(() => _activeDetail = null);
+          unawaited(_loadItems(silent: true));
+        },
+      );
+    }
+
+    final titleRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            '架子',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: PsyberTheme.editorialSerif.copyWith(
+              fontSize: 18,
+              fontWeight: FontWeight.w600,
+              color: colors.inkDeep,
             ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: colors.celadonWash,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text('影视', style: TextStyle(fontSize: 11, color: colors.inkQuiet)),
-            ),
-          ],
+          ),
         ),
-        actions: [
-          IconButton(
-            key: const Key('hub_tmdb_key_button'),
-            tooltip: _tmdbConfigured ? 'TMDB 已配置' : '配置 TMDB API Key',
-            onPressed: () => unawaited(_openTmdbKeyDialog()),
-            icon: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Icon(PhosphorIconsLight.key, size: 19, color: colors.inkQuiet),
-                Positioned(
-                  right: -2,
-                  top: -2,
-                  child: Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(
-                      color: _tmdbConfigured ? colors.statusSuccess : colors.thresholdAmber,
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                ),
-              ],
+        const SizedBox(width: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+          decoration: BoxDecoration(
+            color: colors.celadonWash,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text('影视', style: TextStyle(fontSize: 11, color: colors.inkQuiet)),
+        ),
+      ],
+    );
+    final tmdbBtn = IconButton(
+      key: const Key('hub_tmdb_key_button'),
+      tooltip: _tmdbConfigured ? 'TMDB 已配置' : '配置 TMDB API Key',
+      onPressed: () => unawaited(_openTmdbKeyDialog()),
+      icon: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Icon(PhosphorIconsLight.key, size: 19, color: colors.inkQuiet),
+          Positioned(
+            right: -2,
+            top: -2,
+            child: Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: _tmdbConfigured ? colors.statusSuccess : colors.thresholdAmber,
+                shape: BoxShape.circle,
+              ),
             ),
           ),
-          IconButton(
-            key: const Key('add_hub_item_button'),
-            tooltip: '添加影视',
-            onPressed: () => unawaited(_openAddItemDialog()),
-            icon: Icon(PhosphorIconsLight.plus, size: 20, color: colors.accent),
-          ),
-          const SizedBox(width: 4),
         ],
       ),
-      body: Center(
+    );
+    final addBtn = IconButton(
+      key: const Key('add_hub_item_button'),
+      tooltip: '添加影视',
+      onPressed: () => unawaited(_openAddItemDialog()),
+      icon: Icon(PhosphorIconsLight.plus, size: 20, color: colors.accent),
+    );
+
+    final body = Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 820),
           child: Column(
@@ -520,7 +561,7 @@ class _ShelfPageState extends State<ShelfPage> {
                             : RefreshIndicator(
                                 onRefresh: () => _loadItems(silent: true),
                                 child: ListView.separated(
-                                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+                                  padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
                                   itemCount: _items.length,
                                   separatorBuilder: (_, __) => const SizedBox(height: 10),
                                   itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
@@ -530,7 +571,87 @@ class _ShelfPageState extends State<ShelfPage> {
             ],
           ),
         ),
+      );
+
+    if (widget.embedded) {
+      final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+      final showMobileActions = !widget.isWide;
+      final leftPad = (widget.isWide && widget.desktopSidebarCollapsed)
+          ? (isMacOs ? 120.0 : 56.0)
+          : 12.0;
+      final rightPad = widget.isWide ? 56.0 : 8.0;
+      final topPad = (isMacOs && !widget.isWide && !widget.hasTopActivityBanner)
+          ? 28.0
+          : 8.0;
+      return ColoredBox(
+        color: colors.mineralCanvas,
+        child: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(leftPad, topPad, rightPad, 4),
+                child: Row(
+                  children: [
+                    if (showMobileActions && widget.onOpenMobileStatus != null) ...[
+                      IconButton(
+                        key: const Key('shelf_mobile_status_button'),
+                        tooltip: '打开侧边栏',
+                        onPressed: widget.onOpenMobileStatus,
+                        icon: Icon(
+                          PhosphorIconsLight.sidebarSimple,
+                          size: 20,
+                          color: colors.inkDeep,
+                        ),
+                        constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                        padding: EdgeInsets.zero,
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: titleRow,
+                      ),
+                    ),
+                    tmdbBtn,
+                    addBtn,
+                    if (showMobileActions && widget.onOpenRightActivity != null)
+                      IconButton(
+                        key: const Key('shelf_mobile_activity_button'),
+                        tooltip: '常用活动',
+                        onPressed: widget.onOpenRightActivity,
+                        icon: Icon(
+                          PhosphorIconsLight.squaresFour,
+                          size: 20,
+                          color: colors.inkDeep,
+                        ),
+                        constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                        padding: EdgeInsets.zero,
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(child: body),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: colors.mineralCanvas,
+      appBar: AppBar(
+        backgroundColor: colors.mineralCanvas,
+        surfaceTintColor: Colors.transparent,
+        title: titleRow,
+        actions: [
+          tmdbBtn,
+          addBtn,
+          const SizedBox(width: 4),
+        ],
       ),
+      body: body,
     );
   }
 

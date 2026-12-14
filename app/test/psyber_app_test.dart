@@ -138,6 +138,7 @@ class FakePsyberApiClient implements PsyberApiClient {
   final List<String> uploadedAvatars = <String>[];
   int llmTestCount = 0;
   int notificationTestCount = 0;
+  bool failNextSend = false;
   final List<String> reconnectedMcpIds = <String>[];
   final List<Map<String, Object?>> resolvedApprovals = <Map<String, Object?>>[];
   PerceptionLedgerView perceptionLedger = const PerceptionLedgerView();
@@ -756,7 +757,16 @@ class FakePsyberApiClient implements PsyberApiClient {
     VideoClipInfo? videoClip,
     VoiceClipInfo? voiceClip,
     bool urgent = false,
+    bool doorNote = false,
   }) async {
+    if (failNextSend) {
+      failNextSend = false;
+      throw const ApiException(
+        statusCode: 502,
+        code: 'SEND_FAILED',
+        message: '模拟发送失败',
+      );
+    }
     sentPayloads.add({
       'content': content,
       'attachments': attachments,
@@ -764,9 +774,10 @@ class FakePsyberApiClient implements PsyberApiClient {
       'videoClip': videoClip?.toJson(),
       'voiceClip': voiceClip?.toJson(),
       'urgent': urgent,
+      'doorNote': doorNote,
     });
     final isUrgentBypass = door.state == DoorState.closed && urgent;
-    final isDoorNote = door.state.isDoorNoteMode && !isUrgentBypass;
+    final isDoorNote = (doorNote || door.state.isDoorNoteMode) && !isUrgentBypass;
     final nextSeq = (history.isEmpty ? 0 : history.last.seq) + 1;
     StickerView? matchedSticker;
     if (stickerId != null) {
@@ -2021,9 +2032,15 @@ class FakePsyberApiClient implements PsyberApiClient {
     bool pinned = false,
     List<String> images = const <String>[],
     String? unlockAt,
+    String? folder,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final path = 'note-$now.md';
+    final cleanFolder = folder == null
+        ? ''
+        : folder
+            .trim()
+            .replaceAll(RegExp(r'^/+|/+$'), '');
+    final path = cleanFolder.isEmpty ? 'note-$now.md' : '$cleanFolder/note-$now.md';
     final hasCapsule = unlockAt != null && unlockAt.trim().isNotEmpty;
     final capsuleState = hasCapsule ? 'sealed' : 'none';
     if (hasCapsule) sealedDeskBodies[path] = content;
@@ -3436,8 +3453,13 @@ void main() {
 
       expect(api.sentPayloads, hasLength(1));
       expect(api.sentPayloads.single['content'], '桌面端直接回车发出');
+      expect(find.byKey(const Key('manual_wrap_up_button')), findsNothing);
 
-      await tester.tap(find.byKey(const Key('manual_wrap_up_button')));
+      // 通过 /wrap 快捷指令触发存记忆换段
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/wrap');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('slash_cmd_wrap')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('slash_cmd_wrap')));
       await tester.pumpAndSettle();
 
       expect(api.wrapUpCallCount, 1);
@@ -3590,12 +3612,17 @@ void main() {
     expect(find.text('窗外下雨了，顺手记几句。'), findsOneWidget);
     expect(api.openedShareIds, ['sh_1']);
 
-    // 关门态点击「有急事」-> 弹二次确认 -> 确认开启 -> 发送一条后自动关闭
-    await tester.tap(find.byKey(const Key('urgent_channel_button')));
+    // 关门态不再展示常驻「有急事」顶栏，改由 /urgent 指令唤起二次确认 -> 挂上 [紧急 ×] 芯片 -> 发完自动复位
+    expect(find.byKey(const Key('urgent_channel_button')), findsNothing);
+    await tester.enterText(find.byKey(const Key('chat_input_field')), '/urgent');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('slash_cmd_urgent')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('slash_cmd_urgent')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('confirm_urgent_channel_button')), findsOneWidget);
     await tester.tap(find.byKey(const Key('confirm_urgent_channel_button')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsOneWidget);
 
     await tester.enterText(find.byKey(const Key('chat_input_field')), '急事直达测试');
     await tester.pump();
@@ -3605,8 +3632,8 @@ void main() {
     expect(api.sentPayloads.length, 1);
     expect(api.sentPayloads.first['urgent'], true);
     expect(find.text('紧急直达'), findsOneWidget);
-    // 发完自动复位回门缝纸条态（「有急事」重新出现而非「取消紧急」）
-    expect(find.text('有急事'), findsOneWidget);
+    // 发完自动清空 [紧急 ×] 修饰芯片，复位回门缝纸条态
+    expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsNothing);
   });
 
   testWidgets(
@@ -3718,10 +3745,10 @@ void main() {
       await tester.tap(find.byKey(const Key('quick_appearance_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('appearance_popover_card')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('palette_oldBookPaper')));
+      await tester.tap(find.byKey(const Key('theme_mode_dark')));
       await tester.pumpAndSettle();
-      expect(controller.paletteNotifier.value, PsyberPalette.oldBookPaper);
-      expect(find.byKey(const Key('paper_grain_overlay')), findsOneWidget);
+      expect(controller.themeModeNotifier.value, ThemeMode.dark);
+      expect(controller.paletteNotifier.value, PsyberPalette.obsidianNight);
       await tester.tapAt(const Offset(600, 300));
       await tester.pumpAndSettle();
 
@@ -3755,15 +3782,13 @@ void main() {
       expect(api.uploadedAvatars, ['user']);
       expect(find.text('我的头像已更新'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('palette_shoreLight')));
+      await tester.tap(find.byKey(const Key('theme_mode_light')));
       await tester.pumpAndSettle();
-      expect(controller.paletteNotifier.value, PsyberPalette.shoreLight);
-      expect(find.byKey(const Key('paper_grain_overlay')), findsOneWidget);
+      expect(controller.paletteNotifier.value, PsyberPalette.warmPaper);
 
-      await tester.tap(find.byKey(const Key('palette_shoreDark')));
+      await tester.tap(find.byKey(const Key('theme_mode_dark')));
       await tester.pumpAndSettle();
-      expect(controller.paletteNotifier.value, PsyberPalette.shoreDark);
-      expect(find.byKey(const Key('paper_grain_overlay')), findsOneWidget);
+      expect(controller.paletteNotifier.value, PsyberPalette.obsidianNight);
 
       await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
       await tester.pumpAndSettle();
@@ -3781,7 +3806,7 @@ void main() {
       await tester.pumpAndSettle();
       final switches = tester.widgetList<CupertinoSwitch>(find.byType(CupertinoSwitch));
       expect(switches, isNotEmpty);
-      expect(switches.first.activeTrackColor, PsyberColors.shoreDark.accent);
+      expect(switches.first.activeTrackColor, PsyberColors.dark.accent);
 
       await tester.tap(find.byKey(const Key('close_settings_button')));
       await tester.pumpAndSettle();
@@ -3789,12 +3814,12 @@ void main() {
       await tester.tap(find.byKey(const Key('open_drawer_entry')));
       await tester.pumpAndSettle();
       expect(find.byType(DrawerPage), findsOneWidget);
-      await tester.pageBack();
+      await tester.tap(find.byKey(const Key('nav_chat_entry')));
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('quick_appearance_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('palette_warmPaper')));
+      await tester.tap(find.byKey(const Key('theme_mode_light')));
       await tester.pumpAndSettle();
       expect(controller.paletteNotifier.value, PsyberPalette.warmPaper);
       expect(find.byKey(const Key('paper_grain_overlay')), findsNothing);
@@ -4395,9 +4420,7 @@ void main() {
       ctrl1.dispose();
     });
     await ctrl1.initialize();
-    ctrl1.setPalette(PsyberPalette.oldBookPaper);
-    ctrl1.setPalette(PsyberPalette.shoreDark);
-    ctrl1.setThemeMode(ThemeMode.system);
+    ctrl1.setThemeMode(ThemeMode.dark);
     await Future<void>.delayed(const Duration(milliseconds: 80));
 
     final api2 = FakePsyberApiClient();
@@ -4407,9 +4430,18 @@ void main() {
       ctrl2.dispose();
     });
     await ctrl2.initialize();
-    expect(ctrl2.themeModeNotifier.value, ThemeMode.system);
-    expect(ctrl2.lightPaletteNotifier.value, PsyberPalette.oldBookPaper);
-    expect(ctrl2.darkPaletteNotifier.value, PsyberPalette.shoreDark);
+    expect(ctrl2.themeModeNotifier.value, ThemeMode.dark);
+    expect(ctrl2.lightPaletteNotifier.value, PsyberPalette.warmPaper);
+    expect(ctrl2.darkPaletteNotifier.value, PsyberPalette.obsidianNight);
+
+    // 历史版本保存的已移除色板名应优雅回退到暖纸日夜双态
+    final legacyPrefs = ThemePreferences.fromJson({
+      'mode': 'system',
+      'lightPalette': 'oldBookPaper',
+      'darkPalette': 'shoreDark',
+    });
+    expect(legacyPrefs.lightPalette, PsyberPalette.warmPaper);
+    expect(legacyPrefs.darkPalette, PsyberPalette.obsidianNight);
   });
 
   testWidgets('流式 express 贴纸与动作在正文到齐后可见并继承至落盘气泡', (tester) async {
@@ -8449,7 +8481,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
   });
 
-  testWidgets('Spec 09 书桌页与聊天 DeskCard：展示置顶便利贴、门缝纸条、新建书桌笔记与聊天卡片直达', (tester) async {
+  testWidgets('Spec 09 书桌页与聊天 DeskCard：展示置顶便利贴、共享文件夹树、子目录新建且不展示门缝纸条', (tester) async {
     final api = FakePsyberApiClient();
     const pinnedNote = DeskNoteDetail(
       path: 'todo.md',
@@ -8464,9 +8496,22 @@ void main() {
       content: '- [ ] 拿快递',
       raw: '- [ ] 拿快递',
     );
+    const nestedNote = DeskNoteDetail(
+      path: 'trips/kyoto/packing.md',
+      title: '京都打包清单',
+      kind: 'note',
+      author: 'resident',
+      pinned: false,
+      excerpt: '记得带转换插头',
+      createdAt: 1700000000500,
+      updatedAt: 1700000001500,
+      content: '记得带转换插头',
+      raw: '记得带转换插头',
+    );
     api.deskDetails['todo.md'] = pinnedNote;
+    api.deskDetails['trips/kyoto/packing.md'] = nestedNote;
     api.deskOverview = const DeskOverview(
-      items: <DeskNoteSummary>[pinnedNote],
+      items: <DeskNoteSummary>[pinnedNote, nestedNote],
       doorNotes: <DeskDoorNoteItem>[
         DeskDoorNoteItem(
           id: 'dn_1',
@@ -8521,15 +8566,36 @@ void main() {
     expect(find.text('书桌'), findsOneWidget);
     expect(find.text('桌边置顶便利贴'), findsOneWidget);
     expect(find.text('今日小清单'), findsOneWidget);
-    expect(find.text('门缝纸条'), findsOneWidget);
+    expect(find.text('共享文件树'), findsOneWidget);
+    expect(find.text('门缝纸条'), findsNothing);
+    expect(find.byKey(const Key('desk_folder_trips')), findsOneWidget);
+    expect(find.byKey(const Key('desk_folder_trips/kyoto')), findsOneWidget);
+    expect(find.text('京都打包清单'), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('desk_new_note_btn')));
+    // 折叠与展开目录
+    await tester.tap(find.byKey(const Key('desk_folder_trips/kyoto')));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, '晚饭想法');
-    await tester.enterText(find.byType(TextField).last, '煮番茄牛腩');
+    expect(find.text('京都打包清单'), findsNothing);
+    await tester.tap(find.byKey(const Key('desk_folder_trips/kyoto')));
+    await tester.pumpAndSettle();
+    expect(find.text('京都打包清单'), findsOneWidget);
+
+    // 在子目录内直接新建纸页
+    await tester.tap(find.byKey(const Key('desk_folder_new_trips/kyoto')));
+    await tester.pumpAndSettle();
+    final folderField = tester.widget<TextField>(find.byKey(const Key('desk_note_folder_input')));
+    expect(folderField.controller?.text, 'trips/kyoto');
+    await tester.enterText(find.byKey(const Key('desk_note_title_input')), '晚饭想法');
+    await tester.enterText(find.byKey(const Key('desk_note_content_input')), '煮番茄牛腩');
+    await tester.ensureVisible(find.byKey(const Key('desk_save_note_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('desk_save_note_btn')));
     await tester.pumpAndSettle();
     expect(find.text('晚饭想法'), findsOneWidget);
+    expect(
+      api.deskOverview.items.any((item) => item.title == '晚饭想法' && item.path.startsWith('trips/kyoto/')),
+      isTrue,
+    );
   });
 
   testWidgets('Spec 09 双向抽屉页：我的抽屉随手记与私藏匣、回应 TA 的查阅请求且绝无强拆按钮', (tester) async {
@@ -8896,10 +8962,16 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('capsule_toggle_chip')));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('space_add_image_btn')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('space_add_image_btn')));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField).first, '带图胶囊');
-    await tester.enterText(find.byType(TextField).last, '封存的旅行照片与日记');
+    await tester.ensureVisible(find.byKey(const Key('desk_note_title_input')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('desk_note_title_input')), '带图胶囊');
+    await tester.ensureVisible(find.byKey(const Key('desk_note_content_input')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('desk_note_content_input')), '封存的旅行照片与日记');
     await tester.ensureVisible(find.byKey(const Key('desk_save_note_btn')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('desk_save_note_btn')));
@@ -9148,6 +9220,783 @@ void main() {
       expect(mcpPatch['enabled'], false);
       expect(find.text('已停用'), findsOneWidget);
       expect(find.byKey(const Key('mcp_tools_expand_fetch')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 1：宽屏 RoomShell 左侧栏原地切换对话 / 空间（书桌·抽屉·星图）/ 架子，无冗余门缝纸条入口',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
+      expect(find.byKey(const Key('door_notes_archive_entry')), findsNothing);
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+
+      // 1. 书桌
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DeskPage), findsOneWidget);
+
+      // 2. 抽屉（扁平 3 项：随手记 / 私藏匣 / TA 的抽屉）
+      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DrawerPage), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_notes')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_collections')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_tab_resident')), findsOneWidget);
+
+      // 3. 星图占位页
+      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
+
+      // 4. 架子
+      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShelfPage), findsOneWidget);
+
+      // 5. 切回对话
+      await tester.tap(find.byKey(const Key('nav_chat_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 1：移动端左侧滑出抽屉同构切换对话 / 书桌 / 抽屉 / 星图 / 架子与内联外观',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(420, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 初始为对话页，不显示底部独处胶囊，点击左上角呼出左侧滑出抽屉
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('mobile_left_drawer')), findsOneWidget);
+      expect(find.byKey(const Key('dual_status_card')), findsOneWidget);
+      expect(find.byKey(const Key('settings_button')), findsOneWidget);
+      expect(find.byKey(const Key('quick_appearance_button')), findsOneWidget);
+
+      // 从左抽屉直达「书桌」：独处态底部悬浮胶囊出现，支持在书桌 / 抽屉 / 星图 / 架子间单手切换
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+      expect(
+        tester.getCenter(find.byKey(const Key('space_subtab_glass_capsule'))).dy,
+        greaterThan(600),
+      );
+      expect(find.byKey(const Key('space_subtab_desk')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_shelf')), findsOneWidget);
+      expect(find.byType(DeskPage), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('space_subtab_drawer')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DrawerPage), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_notes')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_collections')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_door_notes')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_tab_resident')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('drawer_subtab_door_notes')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drawer_door_notes_list')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('space_subtab_starmap')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
+
+      // 底部独处胶囊可直接切换到「架子」，且在架子页继续保留底部胶囊
+      await tester.tap(find.byKey(const Key('space_subtab_shelf')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShelfPage), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+
+      // 在架子页点左上角呼出抽屉并切回「对话」，底部独处胶囊随之隐藏
+      await tester.tap(find.byKey(const Key('shelf_mobile_status_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav_chat_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 2：斜杠指令支持中英文与全角触发、开门态 /note 塞纸条、修饰芯片互斥与发完复位',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 全角 ／纸条 模糊过滤出 /note
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '／纸条');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
+      expect(find.byKey(const Key('slash_cmd_note')), findsOneWidget);
+      expect(find.byKey(const Key('slash_cmd_wrap')), findsNothing);
+
+      // 选中 /note 后挂上 [纸条 ×] 芯片并清空输入词
+      await tester.tap(find.byKey(const Key('slash_cmd_note')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
+      expect(find.byKey(const Key('slash_command_menu')), findsNothing);
+
+      // 点工具栏 / 快捷按钮切换为 /urgent，应与 /note 互斥替换
+      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('slash_cmd_urgent')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsOneWidget);
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsNothing);
+
+      // 点芯片上的 × 可取消修饰
+      await tester.tap(find.byKey(const Key('clear_composer_modifier_chip')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsNothing);
+
+      // 再次通过 /note 发送，开门态也能以 doorNote: true 投递为门缝纸条，发完自动复位
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/note');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('slash_cmd_note')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '出门记得带伞');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+
+      expect(api.sentPayloads, hasLength(1));
+      expect(api.sentPayloads.single['content'], '出门记得带伞');
+      expect(api.sentPayloads.single['doorNote'], true);
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 3：桌面端书桌宽屏 Master-Detail 内联阅读与新建保存不弹 BottomSheet',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      const noteDetail = DeskNoteDetail(
+        path: 'note-1.md',
+        title: '桌面日记',
+        kind: 'note',
+        author: 'user',
+        contributors: <String>['user'],
+        coauthored: false,
+        canUserMoveToDrawer: true,
+        pinned: false,
+        excerpt: '书桌上的正文内容',
+        createdAt: 1795046400000,
+        updatedAt: 1795046400000,
+        content: '书桌上的正文内容',
+        raw: '书桌上的正文内容',
+      );
+      final api = FakePsyberApiClient()
+        ..deskOverview = const DeskOverview(items: <DeskNoteSummary>[noteDetail])
+        ..deskDetails['note-1.md'] = noteDetail;
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('desk_master_detail_pane')), findsOneWidget);
+      expect(find.byKey(const Key('desk_detail_empty_state')), findsOneWidget);
+
+      await tester.tap(find.text('桌面日记'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('desk_detail_empty_state')), findsNothing);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('desk_master_detail_pane')),
+          matching: find.text('书桌上的正文内容'),
+        ),
+        findsOneWidget,
+      );
+
+      // 宽屏点击「记一张」直接于右侧内联编辑并保存，无模态弹窗
+      await tester.tap(find.byKey(const Key('desk_new_note_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      await tester.enterText(find.byKey(const Key('desk_note_title_input')), '宽屏新便签');
+      await tester.enterText(find.byKey(const Key('desk_note_content_input')), '左右分栏写字更从容');
+      await tester.ensureVisible(find.byKey(const Key('desk_save_note_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('desk_save_note_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('desk_master_detail_pane')),
+          matching: find.text('左右分栏写字更从容'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 3：桌面端抽屉宽屏 Master-Detail 支持随手记与私藏匣右侧内联展开',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      const drawerNote = UserDrawerNoteDetail(
+        id: 'un_1',
+        title: '私密随手记',
+        kind: 'note',
+        visibleTitle: false,
+        excerpt: '只写给自己的正文',
+        createdAt: 1795046400000,
+        updatedAt: 1795046400000,
+        content: '只写给自己的正文',
+        raw: '只写给自己的正文',
+      );
+      const collectionItem = UserCollectionItem(
+        id: 'col_1',
+        kind: 'quote',
+        title: '深夜摘录',
+        excerpt: '雨声落在窗台上',
+        note: '很喜欢这句',
+        createdAt: 1795046400000,
+        updatedAt: 1795046400000,
+      );
+      final api = FakePsyberApiClient()
+        ..myDrawerNotes = const <UserDrawerNoteSummary>[drawerNote]
+        ..myDrawerDetails['un_1'] = drawerNote
+        ..myCollections = const <UserCollectionItem>[collectionItem];
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('drawer_master_detail_pane')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_detail_empty_state')), findsOneWidget);
+
+      await tester.tap(find.text('私密随手记'));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('drawer_master_detail_pane')),
+          matching: find.text('只写给自己的正文'),
+        ),
+        findsOneWidget,
+      );
+
+      // 切换至私藏匣并点选一条收藏，在右侧展开详情
+      await tester.tap(find.byKey(const Key('drawer_subtab_collections')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drawer_collection_empty_state')), findsOneWidget);
+
+      await tester.tap(find.text('深夜摘录'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drawer_collection_detail_pane')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('drawer_collection_detail_pane')),
+          matching: find.text('雨声落在窗台上'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 3：桌面端星图 fullBleed 隐藏纸纹并支持一键沉浸收起/展开侧栏',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
+
+      // 进入星图 fullBleed 模式：展示星图插槽与一键沉浸开关
+      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
+      expect(find.byKey(const Key('starmap_immersive_toggle')), findsOneWidget);
+
+      // 点击「沉浸模式」收起桌面左侧栏，再次点击「展开侧栏」恢复
+      await tester.tap(find.byKey(const Key('starmap_immersive_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('starmap_immersive_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Phase 3：移动端星图 fullBleed 切换为玻璃悬浮胶囊顶栏',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(420, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('space_fullbleed_stack')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+      expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Review 回归：关闭架子自动退回对话、左抽屉内联切换暖纸日夜外观',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(420, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. 通过左抽屉切到架子，再把 hubEnabled 关掉：RoomShell 应同步回退到对话而非留在架子页
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+
+      controller.settingsNotifier.value =
+          SettingsSnapshot.fromJson(const {'hub': {'enabled': false}});
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+
+      // 2. 打开左抽屉：架子入口已隐藏，底部内联外观三态可直接原地切换
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('open_shelf_entry')), findsNothing);
+      await tester.tap(find.byKey(const Key('theme_mode_dark')));
+      await tester.pumpAndSettle();
+      expect(controller.themeModeNotifier.value, ThemeMode.dark);
+      expect(controller.paletteNotifier.value, PsyberPalette.obsidianNight);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Review 回归：回复中 /wrap 显示回复中而非换段中，发送失败保留修饰芯片',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. 回复进行中打开 /：应展示「回复中」而非旋转「换段中…」
+      controller.activeTurnNotifier.value = const ActiveTurnState(
+        turnId: 'turn-busy-1',
+        mode: 'chat',
+      );
+      await tester.pump();
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/');
+      await tester.pump();
+      expect(find.text('回复中'), findsOneWidget);
+      expect(find.text('换段中…'), findsNothing);
+
+      controller.activeTurnNotifier.value = null;
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '');
+      await tester.pump();
+
+      // 2. 启用 /note 修饰芯片，首次发送失败时芯片应保留，重试成功后清空
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/note');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('slash_cmd_note')));
+      await tester.pump();
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
+
+      api.failNextSend = true;
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '晚点再看');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      expect(api.sentPayloads, isEmpty);
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      expect(api.sentPayloads, hasLength(1));
+      expect(api.sentPayloads.single['doorNote'], true);
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Review 回归2：桌面端抽屉/架子顶栏不被浮标遮挡、架子详情右区展开且收起侧栏不撞标题',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      const item = HubItemRecord(
+        id: 'item_1',
+        kind: 'screen',
+        title: '白夜追凶',
+        year: 2017,
+        creator: '王伟',
+        enrichStatus: 'done',
+      );
+      const userPart = HubParticipantRecord(
+        itemId: 'item_1',
+        actor: 'user',
+        status: 'doing',
+        progressValue: 1020000,
+        progressLabel: 'S1E02',
+      );
+      const residentPart = HubParticipantRecord(
+        itemId: 'item_1',
+        actor: 'resident',
+        status: 'doing',
+        progressValue: 1030000,
+        progressLabel: 'S1E03',
+      );
+      final api = FakePsyberApiClient()
+        ..hubItems = const <HubItemSummary>[
+          HubItemSummary(
+            item: item,
+            userParticipant: userPart,
+            residentParticipant: residentPart,
+            noteCount: 0,
+            plotCount: 0,
+          ),
+        ]
+        ..hubDetails['item_1'] = const HubItemDetail(
+          item: item,
+          userParticipant: userPart,
+          residentParticipant: residentPart,
+          plots: <HubPlotEntryView>[],
+          notes: <HubNoteView>[],
+        );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. 抽屉页右上角「记一笔」不被 RoomShell right_drawer_button 遮挡且可真实点击
+      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.pumpAndSettle();
+      final rightActRect =
+          tester.getRect(find.byKey(const Key('right_drawer_button')));
+      final newDrawerNoteRect =
+          tester.getRect(find.byKey(const Key('drawer_new_note_btn')));
+      expect(rightActRect.overlaps(newDrawerNoteRect), isFalse);
+
+      await tester.tap(find.byKey(const Key('drawer_new_note_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('写进我的抽屉'), findsOneWidget);
+
+      // 2. 架子页不出现移动端头像/重复活动按钮，右上角「+」不撞全局浮标
+      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('shelf_mobile_status_button')), findsNothing);
+      expect(find.byKey(const Key('shelf_mobile_activity_button')), findsNothing);
+      final addHubRect =
+          tester.getRect(find.byKey(const Key('add_hub_item_button')));
+      expect(rightActRect.overlaps(addHubRect), isFalse);
+
+      // 3. 桌面端点击架子条目在右侧原地展开详情，左侧空间栏保持可见，可点返回退回列表
+      await tester.tap(find.byKey(const Key('hub_item_card_item_1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
+      expect(find.byKey(const Key('shelf_detail_back_button')), findsOneWidget);
+
+      // 4. 收起左侧栏后，展开浮标与书桌/抽屉/架子标题及返回按钮均不重叠
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('desktop_left_sidebar')), findsNothing);
+      final expandBtnRect =
+          tester.getRect(find.byKey(const Key('left_drawer_button')));
+      final detailBackRect =
+          tester.getRect(find.byKey(const Key('shelf_detail_back_button')));
+      expect(expandBtnRect.overlaps(detailBackRect), isFalse);
+
+      await tester.tap(find.byKey(const Key('shelf_detail_back_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_item_card_item_1')), findsOneWidget);
+      final shelfTitleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(ShelfPage),
+          matching: find.text('架子'),
+        ),
+      );
+      expect(expandBtnRect.overlaps(shelfTitleRect), isFalse);
+
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      final deskTitleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(DeskPage),
+          matching: find.text('书桌'),
+        ),
+      );
+      expect(expandBtnRect.overlaps(deskTitleRect), isFalse);
+
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      final drawerTitleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(DrawerPage),
+          matching: find.text('抽屉'),
+        ),
+      );
+      expect(expandBtnRect.overlaps(drawerTitleRect), isFalse);
+    },
+  );
+
+  testWidgets(
+    'Spec 10 Review 回归3：360px 窄屏架子页在 RoomShell 内无溢出',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('left_drawer_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ShelfPage), findsOneWidget);
+      expect(find.byKey(const Key('shelf_mobile_status_button')), findsOneWidget);
+      expect(find.byKey(const Key('shelf_mobile_activity_button')), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 }

@@ -1,12 +1,9 @@
 import 'package:flutter/material.dart';
 
-/// Ring 1.5 五套克制阅读/手账色板
+/// Psyber 暖纸日夜双态色板
 enum PsyberPalette {
   warmPaper('暖纸白', false, Color(0xFFF9F9F7), Color(0xFF3C3C38)),
-  obsidianNight('曜夜暖黑', true, Color(0xFF1F1F1D), Color(0xFFDEDED7)),
-  oldBookPaper('旧书暖纸', false, Color(0xFFEAE4DA), Color(0xFFA2644C)),
-  shoreLight('岸线·晨', false, Color(0xFFE2DDD6), Color(0xFF3B4B54)),
-  shoreDark('岸线·夜', true, Color(0xFF222B33), Color(0xFF8C9BA5));
+  obsidianNight('曜夜暖黑', true, Color(0xFF1F1F1D), Color(0xFFDEDED7));
 
   const PsyberPalette(this.label, this.isDark, this.swatchBg, this.swatchAccent);
 
@@ -16,10 +13,9 @@ enum PsyberPalette {
   final Color swatchAccent;
 }
 
-/// Psyber「静室信笺」配色系统（支持 5 套克制阅读/手账色板 + 跟随系统）：
-/// - 日间态（Warm Paper）：暖纸白画布 (#F9F9F7)、纯白卡片 (#FFFFFF)、暖黑墨色 (#30302D)；
-/// - 夜间态（Warm Dark）：曜夜暖黑 (#1F1F1D)、暗调升面 (#292927)、纸白浅字 (#F1F1ED)；
-/// - 阅读系（旧书暖纸 / 岸线·晨 / 岸线·夜）自带无字纯纸纤维与颗粒微纹理；
+/// Psyber「静室信笺」配色系统（暖纸白 / 曜夜暖黑 + 跟随系统）：
+/// - 日间态（Warm Paper）：暖纸白画布 (#F9F9F7)、纯白卡片 (#FFFFFF)、暖黑墨色 (#222220)；
+/// - 夜间态（Obsidian Night）：曜夜暖黑 (#1F1F1D)、暗调升面 (#292927)、纸白浅字 (#F1F1ED)；
 /// - 琥珀色仅留给门状态阈值与未读门缝纸条，克制零噪音。
 class PsyberColors extends ThemeExtension<PsyberColors> {
   const PsyberColors({
@@ -46,9 +42,6 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
     required this.userBubble,
     required this.userText,
     required this.isDark,
-    this.hasPaperGrain = false,
-    this.useReadingChrome = false,
-    this.pageEdgeTint,
   });
 
   final Color mineralCanvas;
@@ -74,154 +67,61 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
   final Color userBubble;
   final Color userText;
   final bool isDark;
-  final bool hasPaperGrain;
-  final bool useReadingChrome;
-  final Color? pageEdgeTint;
 
   // 向后兼容旧调用，别名映射至暖质石墨/微灰无彩色，彻底移除突兀的纯绿大色块
   Color get pineAccent => accent;
   Color get pineSoft => accentSoft;
 
   static const light = PsyberColors(
-    mineralCanvas: Color(0xFFF9F9F7), // Roxy Light --bg (暖纸白)
-    letterSurface: Color(0xFFFFFFFF), // Roxy Light --surface (纯白信笺)
-    celadonWash: Color(0xFFF1F1ED),   // Roxy Light --surface-2 (柔和抬升面)
-    slipPaper: Color(0xFFFAF6EE),     // Roxy Light --note-bg (暖黄便签纸)
-    codeSurface: Color(0xFFF1F1ED),   // Roxy Light --surface-2
-    inkDeep: Color(0xFF30302D),       // Roxy Light --text (暖黑墨色)
-    inkQuiet: Color(0xFF94938E),      // Roxy Light --text-muted
-    inkFaint: Color(0xFFAFAFA8),      // Roxy Light dim
-    hairline: Color(0xFFE5E5DF),      // Roxy Light --border
-    hairlineWarm: Color(0xFFE5DFD5),  // Roxy Light --note-border
-    accent: Color(0xFF3C3C38),        // Roxy Light --accent (暖石墨深炭黑，主按钮/发送按钮/选中胶囊)
-    onAccent: Color(0xFFFFFFFF),      // Roxy Light --accent-contrast (白字)
-    accentSoft: Color(0xFFEEEEEA),    // Roxy Light --accent-soft (微灰暖底，选中状态背景)
-    accentBorder: Color(0xFFD2D2CC),  // Roxy Light --accent-border (选中边框)
-    statusSuccess: Color(0xFF55755D), // Roxy Light --success (仅用作在线状态呼吸微点，绝不用作大按钮色)
+    mineralCanvas: Color(0xFFF9F9F7), // 暖纸白画布
+    letterSurface: Color(0xFFFFFFFF), // 纯白信笺面
+    celadonWash: Color(0xFFF1F1ED),   // 柔和抬升面
+    slipPaper: Color(0xFFFAF6EE),     // 暖黄便签纸
+    codeSurface: Color(0xFFF4F3EE),   // 代码块正文底色
+    inkDeep: Color(0xFF222220),       // 暖黑主墨色（高可读、不刺眼）
+    inkQuiet: Color(0xFF686762),      // 次级墨色（AA 对比度，避免发虚）
+    inkFaint: Color(0xFF9A9891),      // 时间戳与占位提示
+    hairline: Color(0xFFE5E5DF),      // 1px 细分割线
+    hairlineWarm: Color(0xFFE5DFD5),  // 便签暖边框
+    accent: Color(0xFF3C3C38),        // 暖石墨深炭黑（主按钮/发送键/选中态）
+    onAccent: Color(0xFFFFFFFF),      // 反白字
+    accentSoft: Color(0xFFEEEEEA),    // 微灰暖底
+    accentBorder: Color(0xFFD2D2CC),  // 聚焦与选中边框
+    statusSuccess: Color(0xFF55755D), // 仅作在线微点与轻反馈，绝不铺大按钮
     statusSuccessSoft: Color(0xFFEEF3EF),
-    thresholdAmber: Color(0xFFB87503), // Roxy Light --warning (门关着琥珀金/门缝纸条)
+    thresholdAmber: Color(0xFFB87503), // 门关着琥珀金/门缝纸条
     thresholdAmberSoft: Color(0xFFFAF2E4),
-    dangerInk: Color(0xFFC27A51),      // Roxy Light --danger
+    dangerInk: Color(0xFFC27A51),      // 暖陶红警示
     dangerSoft: Color(0xFFF9EDE8),
-    userBubble: Color(0xFFF0F0EC),     // Roxy Light 原色（浅灰米，克制）
-    userText: Color(0xFF30302D),       // Roxy Light --user-text
+    userBubble: Color(0xFFEFEEE8),     // 无边框暖燕麦胶囊气泡
+    userText: Color(0xFF222220),       // 气泡内暖墨字
     isDark: false,
   );
 
   static const dark = PsyberColors(
-    mineralCanvas: Color(0xFF1F1F1D), // Roxy Dark --bg (曜夜暖黑)
-    letterSurface: Color(0xFF292927), // Roxy Dark --surface (暗调升面)
-    celadonWash: Color(0xFF343431),   // Roxy Dark --surface-2
-    slipPaper: Color(0xFF282622),     // Roxy Dark --note-bg
-    codeSurface: Color(0xFF232321),   // Roxy Dark code surface
-    inkDeep: Color(0xFFF1F1ED),       // Roxy Dark --text (纸白浅字)
-    inkQuiet: Color(0xFF999993),      // Roxy Dark --text-muted
-    inkFaint: Color(0xFF70706A),      // Roxy Dark dim
-    hairline: Color(0xFF3F3F3B),      // Roxy Dark --border
-    hairlineWarm: Color(0xFF3D3830),  // Roxy Dark --note-border
-    accent: Color(0xFFDEDED7),        // Roxy Dark --accent (暖象牙白，主按钮/发送按钮/选中胶囊)
-    onAccent: Color(0xFF292927),      // Roxy Dark --accent-contrast (深炭字)
-    accentSoft: Color(0xFF3D3D39),    // Roxy Dark --accent-soft
-    accentBorder: Color(0xFF565650),  // Roxy Dark --accent-border
-    statusSuccess: Color(0xFF679374), // Roxy Dark --success
+    mineralCanvas: Color(0xFF1F1F1D), // 曜夜暖黑画布
+    letterSurface: Color(0xFF292927), // 暗调升面
+    celadonWash: Color(0xFF343431),   // 次级抬升面
+    slipPaper: Color(0xFF282622),     // 暗色便签底
+    codeSurface: Color(0xFF242421),   // 暗色代码块正文底
+    inkDeep: Color(0xFFF1F1ED),       // 纸白浅字
+    inkQuiet: Color(0xFFA6A69F),      // 次级浅墨字
+    inkFaint: Color(0xFF74746E),      // 时间戳与占位符
+    hairline: Color(0xFF3E3E3A),      // 暗色细线
+    hairlineWarm: Color(0xFF3D3830),  // 暗色暖边框
+    accent: Color(0xFFDEDED7),        // 暖象牙白主强调
+    onAccent: Color(0xFF262624),      // 深炭字
+    accentSoft: Color(0xFF3D3D39),    // 暗色选中底
+    accentBorder: Color(0xFF565650),  // 暗色聚焦边框
+    statusSuccess: Color(0xFF679374), // 暗色在线微点
     statusSuccessSoft: Color(0xFF233027),
-    thresholdAmber: Color(0xFFD4A34B), // Roxy Dark --warning
+    thresholdAmber: Color(0xFFD4A34B), // 暗色琥珀金
     thresholdAmberSoft: Color(0xFF3A3020),
-    dangerInk: Color(0xFFD97D64),      // Roxy Dark --danger
+    dangerInk: Color(0xFFD97D64),      // 暗色暖陶红
     dangerSoft: Color(0xFF3D2A26),
-    userBubble: Color(0xFF343431),     // Roxy Dark 原色（深灰，克制）
-    userText: Color(0xFFF1F1ED),       // Roxy Dark --user-text
+    userBubble: Color(0xFF2E2E2B),     // 无边框暗暖灰胶囊气泡
+    userText: Color(0xFFF1F1ED),       // 气泡内纸白字
     isDark: true,
-  );
-
-  /// 旧书暖纸：古籍米白底纸 (#EAE4DA) + 墨黑正文字 (#313131) + 赤陶强调 (#A2644C) + 纯纸纤维微纹理
-  static const oldBookPaper = PsyberColors(
-    mineralCanvas: Color(0xFFEAE4DA),
-    letterSurface: Color(0xFFF3EFE8),
-    celadonWash: Color(0xFFE1DBD0),
-    slipPaper: Color(0xFFEFE6D6),
-    codeSurface: Color(0xFFE4DDD2),
-    inkDeep: Color(0xFF313131),
-    inkQuiet: Color(0xFF7B746B),
-    inkFaint: Color(0xFFA69F95),
-    hairline: Color(0xFFD7CFC2),
-    hairlineWarm: Color(0xFFCCA391),
-    accent: Color(0xFFA2644C),
-    onAccent: Color(0xFFFAF7F2),
-    accentSoft: Color(0xFFE9DBD3),
-    accentBorder: Color(0xFFCFA898),
-    statusSuccess: Color(0xFF5E7A61),
-    statusSuccessSoft: Color(0xFFE6ECE6),
-    thresholdAmber: Color(0xFFA66D28),
-    thresholdAmberSoft: Color(0xFFF2E7D5),
-    dangerInk: Color(0xFF9E4B3A),
-    dangerSoft: Color(0xFFF2E1DC),
-    userBubble: Color(0xFFA2644C),     // 跟随 accent（实心陶土红气泡）
-    userText: Color(0xFFFAF7F2),       // onAccent（气泡内暖白字）
-    isDark: false,
-    hasPaperGrain: true,
-    useReadingChrome: true,
-    pageEdgeTint: Color(0x0E8A6E4E),
-  );
-
-  /// 岸线·晨：石灰纸底 (#E2DDD6) + 深海岩蓝墨 (#3B4B54) + 雾蓝点缀 (#8C9BA5) + 颗粒质感
-  static const shoreLight = PsyberColors(
-    mineralCanvas: Color(0xFFE2DDD6),
-    letterSurface: Color(0xFFECE9E3),
-    celadonWash: Color(0xFFD6D3CC),
-    slipPaper: Color(0xFFE9E5DC),
-    codeSurface: Color(0xFFDAD7D0),
-    inkDeep: Color(0xFF28343B),
-    inkQuiet: Color(0xFF64737D),
-    inkFaint: Color(0xFF939FA6),
-    hairline: Color(0xFFC8C5BE),
-    hairlineWarm: Color(0xFF8C9BA5),
-    accent: Color(0xFF3B4B54),
-    onAccent: Color(0xFFF2EFEA),
-    accentSoft: Color(0xFFD3D8DB),
-    accentBorder: Color(0xFF8C9BA5),
-    statusSuccess: Color(0xFF4F6F6D),
-    statusSuccessSoft: Color(0xFFDFE7E3),
-    thresholdAmber: Color(0xFF876A45),
-    thresholdAmberSoft: Color(0xFFEBE3D4),
-    dangerInk: Color(0xFF8E5258),
-    dangerSoft: Color(0xFFEBDDE0),
-    userBubble: Color(0xFF3B4B54),     // 跟随 accent（实心气泡）
-    userText: Color(0xFFF2EFEA),       // onAccent
-    isDark: false,
-    hasPaperGrain: true,
-    useReadingChrome: true,
-    pageEdgeTint: Color(0x0C5E7382),
-  );
-
-  /// 岸线·夜：深海夜蓝 (#222B33) + 岩蓝升面 (#3B4B54) + 雾蓝主色 (#8C9BA5) + 柔白纸字 (#E2DDD6)
-  static const shoreDark = PsyberColors(
-    mineralCanvas: Color(0xFF222B33),
-    letterSurface: Color(0xFF2A353E),
-    celadonWash: Color(0xFF33404B),
-    slipPaper: Color(0xFF28333C),
-    codeSurface: Color(0xFF1C242B),
-    inkDeep: Color(0xFFE2DDD6),
-    inkQuiet: Color(0xFF9AA5AE),
-    inkFaint: Color(0xFF6B7984),
-    hairline: Color(0xFF3B4B54),
-    hairlineWarm: Color(0xFF566875),
-    accent: Color(0xFF8C9BA5),
-    onAccent: Color(0xFF182026),
-    accentSoft: Color(0xFF2F3D47),
-    accentBorder: Color(0xFF5A6C79),
-    statusSuccess: Color(0xFF7B9D99),
-    statusSuccessSoft: Color(0xFF233330),
-    thresholdAmber: Color(0xFFBFA374),
-    thresholdAmberSoft: Color(0xFF342E25),
-    dangerInk: Color(0xFFC48486),
-    dangerSoft: Color(0xFF3A292C),
-    userBubble: Color(0xFF8C9BA5),     // 跟随 accent（实心气泡）
-    userText: Color(0xFF182026),       // onAccent
-    isDark: true,
-    hasPaperGrain: true,
-    useReadingChrome: true,
-    pageEdgeTint: Color(0x180E141A),
   );
 
   static PsyberColors forPalette(PsyberPalette palette) {
@@ -230,12 +130,6 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
         return PsyberColors.light;
       case PsyberPalette.obsidianNight:
         return PsyberColors.dark;
-      case PsyberPalette.oldBookPaper:
-        return PsyberColors.oldBookPaper;
-      case PsyberPalette.shoreLight:
-        return PsyberColors.shoreLight;
-      case PsyberPalette.shoreDark:
-        return PsyberColors.shoreDark;
     }
   }
 
@@ -264,9 +158,6 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
     Color? userBubble,
     Color? userText,
     bool? isDark,
-    bool? hasPaperGrain,
-    bool? useReadingChrome,
-    Color? pageEdgeTint,
   }) {
     return PsyberColors(
       mineralCanvas: mineralCanvas ?? this.mineralCanvas,
@@ -292,9 +183,6 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
       userBubble: userBubble ?? this.userBubble,
       userText: userText ?? this.userText,
       isDark: isDark ?? this.isDark,
-      hasPaperGrain: hasPaperGrain ?? this.hasPaperGrain,
-      useReadingChrome: useReadingChrome ?? this.useReadingChrome,
-      pageEdgeTint: pageEdgeTint ?? this.pageEdgeTint,
     );
   }
 
@@ -325,9 +213,6 @@ class PsyberColors extends ThemeExtension<PsyberColors> {
       userBubble: Color.lerp(userBubble, other.userBubble, t)!,
       userText: Color.lerp(userText, other.userText, t)!,
       isDark: t < 0.5 ? isDark : other.isDark,
-      hasPaperGrain: t < 0.5 ? hasPaperGrain : other.hasPaperGrain,
-      useReadingChrome: t < 0.5 ? useReadingChrome : other.useReadingChrome,
-      pageEdgeTint: Color.lerp(pageEdgeTint, other.pageEdgeTint, t),
     );
   }
 }
@@ -337,16 +222,16 @@ extension PsyberContextExtension on BuildContext {
 }
 
 class PsyberTheme {
-  // 兼容老静态常量的 Roxy Light（Warm Paper）Token
+  // 兼容老静态常量的 Warm Paper Token
   static const Color mineralCanvas = Color(0xFFF9F9F7);
   static const Color letterSurface = Color(0xFFFFFFFF);
   static const Color celadonWash = Color(0xFFF1F1ED);
   static const Color slipPaper = Color(0xFFFAF6EE);
-  static const Color codeSurface = Color(0xFFF1F1ED);
+  static const Color codeSurface = Color(0xFFF4F3EE);
 
-  static const Color inkDeep = Color(0xFF30302D);
-  static const Color inkQuiet = Color(0xFF94938E);
-  static const Color inkFaint = Color(0xFFAFAFA8);
+  static const Color inkDeep = Color(0xFF222220);
+  static const Color inkQuiet = Color(0xFF686762);
+  static const Color inkFaint = Color(0xFF9A9891);
 
   static const Color hairline = Color(0xFFE5E5DF);
   static const Color hairlineWarm = Color(0xFFE5DFD5);
@@ -365,10 +250,14 @@ class PsyberTheme {
 
   static const Color dangerInk = Color(0xFFC27A51);
   static const Color dangerSoft = Color(0xFFF9EDE8);
-  static const Color userBubble = Color(0xFFF0F0EC);
+  static const Color userBubble = Color(0xFFEFEEE8);
 
   static const double readingMaxWidth = 680;
   static const double desktopBreakpoint = 920;
+
+  static const List<FontFeature> tabularFigures = <FontFeature>[
+    FontFeature.tabularFigures(),
+  ];
 
   static const TextStyle editorialSerif = TextStyle(
     fontFamilyFallback: ['Songti SC', 'Noto Serif CJK SC', 'STSong', 'Georgia', 'serif'],

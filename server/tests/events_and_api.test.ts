@@ -305,4 +305,73 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
     const silentResult = await silentPromise;
     expect(silentResult.silent).toBe(true);
   });
+
+  test("POST /api/v1/chat/messages 支持 doorNote=true 在 open 态主动留门缝纸条且不压过关门紧急直达", async () => {
+    ctx = await createTestContext();
+    const hub = new SseHub();
+    let dispatchedTurns = 0;
+    const fakeEngine = {
+      getActiveSessionId: () => "sess-1",
+      runTurn: async () => {
+        dispatchedTurns += 1;
+        return { turnId: "t", assistantMessageId: null, silent: false, aborted: false };
+      },
+      scheduleAttachmentDigest: async () => {},
+      syncContextUsageFromStore: () => ({ usedTokens: 0, limitTokens: 1000, ratio: 0 }),
+    } as unknown as DirectEngine;
+    const app = buildApp(ctx, hub, fakeEngine);
+    const authHeaders = {
+      authorization: `Bearer ${ctx.authToken}`,
+      "content-type": "application/json",
+    };
+
+    // 1. open 态显式 doorNote: true -> 落盘为 door_note，不唤醒 AI，未读计数 +1
+    ctx.config.door.state = "open";
+    const openNoteRes = await app.request("/api/v1/chat/messages", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        clientMessageId: "cmsg-open-note",
+        content: "先去忙啦，晚点再聊",
+        doorNote: true,
+      }),
+    });
+    expect(openNoteRes.status).toBe(202);
+    const openNoteJson = (await openNoteRes.json()) as {
+      deliveredAs: string;
+      turnId: string | null;
+      message: { id: string; kind: string };
+    };
+    expect(openNoteJson.deliveredAs).toBe("door_note");
+    expect(openNoteJson.turnId).toBeNull();
+    expect(openNoteJson.message.kind).toBe("door_note");
+    expect(dispatchedTurns).toBe(0);
+
+    const doorSnap = (await (
+      await app.request("/api/v1/door", { headers: { authorization: `Bearer ${ctx.authToken}` } })
+    ).json()) as { unreadDoorNotes: number };
+    expect(doorSnap.unreadDoorNotes).toBe(1);
+
+    // 2. closed 态下 urgent: true 优先级高于 doorNote: true（走紧急直达而非压成纸条）
+    ctx.config.door.state = "closed";
+    const closedUrgentRes = await app.request("/api/v1/chat/messages", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        clientMessageId: "cmsg-closed-urgent",
+        content: "有急事找你",
+        doorNote: true,
+        urgent: true,
+      }),
+    });
+    expect(closedUrgentRes.status).toBe(202);
+    const closedUrgentJson = (await closedUrgentRes.json()) as {
+      deliveredAs: string;
+      turnId: string | null;
+      message: { kind: string; urgent?: boolean };
+    };
+    expect(closedUrgentJson.deliveredAs).toBe("chat");
+    expect(closedUrgentJson.turnId).toBeTruthy();
+    expect(closedUrgentJson.message.kind).toBe("chat");
+  });
 });

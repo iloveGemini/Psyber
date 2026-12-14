@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -18,40 +19,94 @@ class DrawerPage extends StatefulWidget {
     required this.controller,
     this.initialTab = 0,
     this.imagePicker,
+    this.embedded = false,
+    this.isWide = false,
+    this.desktopSidebarCollapsed = false,
+    this.bottomClearance = 0,
+    this.requestedTab,
+    this.requestedTabSeq = 0,
   });
 
   final AppController controller;
-  /// 0 = 我的抽屉，1 = TA 的抽屉
+  /// 0 = 随手记，1 = TA 的抽屉（兼容旧调用），2 = 门缝纸条，3 = TA 的抽屉
   final int initialTab;
   final ImageFilePicker? imagePicker;
+  final bool embedded;
+  final bool isWide;
+  final bool desktopSidebarCollapsed;
+  final double bottomClearance;
+  final int? requestedTab;
+  final int requestedTabSeq;
 
   @override
   State<DrawerPage> createState() => _DrawerPageState();
 }
 
 class _DrawerPageState extends State<DrawerPage> {
-  late int _topTab; // 0: 我的抽屉, 1: TA 的抽屉
-  int _mySubTab = 0; // 0: 随手记/日记, 1: 私藏匣
+  /// 单行 4 项：0 = 随手记, 1 = 私藏匣, 2 = 门缝纸条, 3 = TA 的抽屉
+  late int _activeTab;
   String? _collectionKindFilter;
   bool _loading = true;
   String? _error;
 
   List<UserDrawerNoteSummary> _myNotes = const <UserDrawerNoteSummary>[];
   List<UserCollectionItem> _collections = const <UserCollectionItem>[];
+  List<DeskDoorNoteItem> _doorNotes = const <DeskDoorNoteItem>[];
   List<ResidentDrawerEntrySummary> _residentEntries = const <ResidentDrawerEntrySummary>[];
   DrawerRequestsBundle _requests = const DrawerRequestsBundle();
+
+  // Spec 10 Phase 3：宽屏 Master-Detail 右侧详情态
+  UserDrawerNoteDetail? _selectedNote;
+  bool _creatingNewNote = false;
+  UserCollectionItem? _selectedCollection;
+  DeskDoorNoteItem? _selectedDoorNote;
+  bool _loadingDetail = false;
+  int _detailSessionId = 0;
+  int _detailLoadSeq = 0;
+
+  bool _isSplitViewport(BuildContext context, [double? paneWidth]) {
+    if (MediaQuery.sizeOf(context).width < PsyberTheme.desktopBreakpoint) {
+      return false;
+    }
+    return paneWidth == null || paneWidth >= 640;
+  }
+
+  void _clearNoteSelection() {
+    _detailLoadSeq += 1;
+    setState(() {
+      _selectedNote = null;
+      _creatingNewNote = false;
+      _loadingDetail = false;
+    });
+  }
+
+  int _normalizeInitialTab(int raw) => raw == 1 ? 3 : raw.clamp(0, 3);
 
   @override
   void initState() {
     super.initState();
-    _topTab = widget.initialTab;
+    _activeTab = _normalizeInitialTab(widget.initialTab);
     widget.controller.drawerRevisionNotifier.addListener(_onDrawerUpdated);
+    widget.controller.doorNotifier.addListener(_onDrawerUpdated);
     unawaited(_loadAll());
+  }
+
+  @override
+  void didUpdateWidget(covariant DrawerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.requestedTab != null &&
+        widget.requestedTabSeq != oldWidget.requestedTabSeq) {
+      final target = _normalizeInitialTab(widget.requestedTab!);
+      if (_activeTab != target) {
+        setState(() => _activeTab = target);
+      }
+    }
   }
 
   @override
   void dispose() {
     widget.controller.drawerRevisionNotifier.removeListener(_onDrawerUpdated);
+    widget.controller.doorNotifier.removeListener(_onDrawerUpdated);
     super.dispose();
   }
 
@@ -73,16 +128,65 @@ class _DrawerPageState extends State<DrawerPage> {
         widget.controller.listMyCollections(kind: _collectionKindFilter),
         widget.controller.listResidentDrawer(),
         widget.controller.listDrawerRequests(),
+        widget.controller
+            .loadDeskOverview()
+            .catchError((_) => const DeskOverview()),
       ]);
       if (!mounted) return;
+      final nextNotes = results[0] as List<UserDrawerNoteSummary>;
+      final nextCollections = results[1] as List<UserCollectionItem>;
+      final deskOverview = results[4] as DeskOverview;
+      UserDrawerNoteSummary? updatedSelection;
       setState(() {
-        _myNotes = results[0] as List<UserDrawerNoteSummary>;
-        _collections = results[1] as List<UserCollectionItem>;
+        _myNotes = nextNotes;
+        _collections = nextCollections;
         _residentEntries = results[2] as List<ResidentDrawerEntrySummary>;
         _requests = results[3] as DrawerRequestsBundle;
+        _doorNotes = deskOverview.doorNotes;
         _loading = false;
         _error = null;
+        if (_selectedNote != null) {
+          final matched = nextNotes
+              .where((n) => n.id == _selectedNote!.id)
+              .toList(growable: false);
+          if (matched.isEmpty) {
+            _selectedNote = null;
+          } else {
+            final m = matched.first;
+            if (m.updatedAt != _selectedNote!.updatedAt ||
+                m.capsuleState != _selectedNote!.capsuleState) {
+              updatedSelection = m;
+            }
+          }
+        }
+        if (_selectedCollection != null) {
+          final matched = nextCollections
+              .where((c) => c.id == _selectedCollection!.id)
+              .toList(growable: false);
+          _selectedCollection = matched.isEmpty ? null : matched.first;
+        }
+        if (_selectedDoorNote != null) {
+          final matched = deskOverview.doorNotes
+              .where((n) => n.id == _selectedDoorNote!.id)
+              .toList(growable: false);
+          _selectedDoorNote = matched.isEmpty ? null : matched.first;
+        }
       });
+      if (updatedSelection != null) {
+        final targetId = updatedSelection!.id;
+        final seqAtStart = _detailLoadSeq;
+        unawaited(
+          widget.controller.loadMyDrawerNote(targetId).then((refreshed) {
+            if (!mounted ||
+                refreshed == null ||
+                seqAtStart != _detailLoadSeq ||
+                _selectedNote?.id != targetId) {
+              return;
+            }
+            setState(() => _selectedNote = refreshed);
+          }).catchError((_) {}),
+        );
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -99,22 +203,60 @@ class _DrawerPageState extends State<DrawerPage> {
   }
 
   Future<void> _openMyNoteSheet({String? noteId}) async {
+    final useSplit = _isSplitViewport(context);
+    final reqSeq = ++_detailLoadSeq;
+    if (useSplit && noteId == null) {
+      setState(() {
+        _creatingNewNote = true;
+        _selectedNote = null;
+        _loadingDetail = false;
+        _detailSessionId += 1;
+      });
+      return;
+    }
+
+    if (useSplit && noteId != null) {
+      setState(() {
+        _loadingDetail = true;
+        _creatingNewNote = false;
+      });
+    }
+
     UserDrawerNoteDetail? detail;
     if (noteId != null) {
       try {
         detail = await widget.controller.loadMyDrawerNote(noteId);
       } catch (e) {
-        if (!mounted) return;
+        if (!mounted || reqSeq != _detailLoadSeq) return;
+        if (useSplit) setState(() => _loadingDetail = false);
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('打开失败：$e')));
         return;
       }
-      if (!mounted || detail == null) return;
+      if (!mounted || reqSeq != _detailLoadSeq || detail == null) {
+        if (mounted && reqSeq == _detailLoadSeq && useSplit) {
+          setState(() => _loadingDetail = false);
+        }
+        return;
+      }
+    }
+
+    if (!mounted || reqSeq != _detailLoadSeq) return;
+    if (useSplit) {
+      setState(() {
+        _selectedNote = detail;
+        _creatingNewNote = detail == null;
+        _loadingDetail = false;
+        _detailSessionId += 1;
+      });
+      return;
     }
 
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
       builder: (ctx) => _MyDrawerNoteSheet(
         controller: widget.controller,
         initialDetail: detail,
@@ -222,11 +364,911 @@ class _DrawerPageState extends State<DrawerPage> {
     }
   }
 
+  Widget _buildNotesDetailPane(BuildContext context) {
+    final colors = context.colors;
+    if (_loadingDetail) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    if (_creatingNewNote) {
+      return _MyDrawerNoteSheet(
+        key: ValueKey('drawer_inline_new_$_detailSessionId'),
+        controller: widget.controller,
+        initialDetail: null,
+        imagePicker: widget.imagePicker,
+        inline: true,
+        onClose: _clearNoteSelection,
+        onSavedDetail: (saved) {
+          setState(() {
+            _creatingNewNote = false;
+            _selectedNote = saved;
+            _detailSessionId += 1;
+          });
+        },
+        onChanged: () => unawaited(_loadAll(silent: true)),
+      );
+    }
+    if (_selectedNote != null) {
+      return _MyDrawerNoteSheet(
+        key: ValueKey('drawer_inline_${_selectedNote!.id}_$_detailSessionId'),
+        controller: widget.controller,
+        initialDetail: _selectedNote,
+        imagePicker: widget.imagePicker,
+        inline: true,
+        onClose: _clearNoteSelection,
+        onSavedDetail: (saved) {
+          setState(() => _selectedNote = saved);
+        },
+        onChanged: () => unawaited(_loadAll(silent: true)),
+      );
+    }
+    return Center(
+      key: const Key('drawer_detail_empty_state'),
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(PhosphorIconsLight.notebook, size: 32, color: colors.inkFaint),
+            const SizedBox(height: 12),
+            Text(
+              '从左侧打开一条随手记，或写一笔收进自己的抽屉',
+              textAlign: TextAlign.center,
+              style: PsyberTheme.editorialSerif.copyWith(
+                fontSize: 15,
+                color: colors.inkQuiet,
+              ),
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: () => unawaited(_openMyNoteSheet()),
+              icon: const Icon(PhosphorIconsLight.notePencil, size: 15),
+              label: const Text('记一笔'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollectionDetailPane(BuildContext context) {
+    final colors = context.colors;
+    final item = _selectedCollection;
+    if (item == null) {
+      return Center(
+        key: const Key('drawer_collection_empty_state'),
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(PhosphorIconsLight.bookmarkSimple, size: 32, color: colors.inkFaint),
+              const SizedBox(height: 12),
+              Text(
+                '从左侧点选一条私藏，展开阅读与批注',
+                textAlign: TextAlign.center,
+                style: PsyberTheme.editorialSerif.copyWith(
+                  fontSize: 15,
+                  color: colors.inkQuiet,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return Align(
+      key: const Key('drawer_collection_detail_pane'),
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(28, 14, 56, 32),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: colors.thresholdAmberSoft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      item.kindLabel,
+                      style: TextStyle(fontSize: 11, color: colors.thresholdAmber),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      (item.title != null && item.title!.isNotEmpty)
+                          ? item.title!
+                          : '私藏摘录',
+                      style: PsyberTheme.editorialSerif.copyWith(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkDeep,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => setState(() => _selectedCollection = null),
+                    icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              if (item.excerpt.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: colors.slipPaper,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: colors.hairlineWarm),
+                  ),
+                  child: SelectableText(
+                    item.excerpt,
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 15,
+                      height: 1.75,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                ),
+              if (item.mediaUrl != null && item.mediaUrl!.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                if (item.kind == 'voice')
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: colors.letterSurface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(PhosphorIconsLight.waveform, size: 16, color: colors.accent),
+                        const SizedBox(width: 8),
+                        Text(
+                          '语音收藏已留档',
+                          style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  SpaceImageStrip(
+                    profile: widget.controller.profileNotifier.value,
+                    imageRefs: <String>[item.mediaUrl!],
+                    thumbSize: 136,
+                  ),
+              ],
+              if (item.note.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: colors.letterSurface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: colors.hairline),
+                  ),
+                  child: Text(
+                    '批注：${item.note}',
+                    style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkQuiet),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => unawaited(_editCollectionNote(item)),
+                    icon: const Icon(PhosphorIconsLight.pencilSimple, size: 15),
+                    label: const Text('修改批注'),
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: () async {
+                      await widget.controller.deleteMyCollection(item.id);
+                      if (mounted) {
+                        setState(() => _selectedCollection = null);
+                        unawaited(_loadAll(silent: true));
+                      }
+                    },
+                    icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+                    label: Text('移除私藏', style: TextStyle(color: colors.dangerInk)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCollectionDetailSheet(UserCollectionItem item) async {
+    final colors = context.colors;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
+      builder: (sheetCtx) => Container(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.85,
+        ),
+        decoration: BoxDecoration(
+          color: colors.letterSurface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          border: Border.all(color: colors.hairline),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: colors.thresholdAmberSoft,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        item.kindLabel,
+                        style: TextStyle(fontSize: 11, color: colors.thresholdAmber),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        (item.title != null && item.title!.isNotEmpty)
+                            ? item.title!
+                            : '私藏摘录',
+                        style: PsyberTheme.editorialSerif.copyWith(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(sheetCtx).pop(),
+                      icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (item.excerpt.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: colors.slipPaper,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: colors.hairlineWarm),
+                    ),
+                    child: SelectableText(
+                      item.excerpt,
+                      style: PsyberTheme.editorialSerif.copyWith(
+                        fontSize: 14.5,
+                        height: 1.75,
+                        color: colors.inkDeep,
+                      ),
+                    ),
+                  ),
+                if (item.mediaUrl != null && item.mediaUrl!.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  if (item.kind == 'voice')
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: colors.mineralCanvas,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: colors.hairline),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(PhosphorIconsLight.waveform, size: 16, color: colors.accent),
+                          const SizedBox(width: 8),
+                          Text(
+                            '语音收藏已留档',
+                            style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    SpaceImageStrip(
+                      profile: widget.controller.profileNotifier.value,
+                      imageRefs: <String>[item.mediaUrl!],
+                      thumbSize: 136,
+                    ),
+                ],
+                if (item.note.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: colors.mineralCanvas.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: Text(
+                      '批注：${item.note}',
+                      style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkQuiet),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    _formatShortTime(item.sourceCreatedAt ?? item.createdAt),
+                    style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(_editCollectionNote(item));
+                      },
+                      icon: const Icon(PhosphorIconsLight.pencilSimple, size: 15),
+                      label: const Text('修改批注'),
+                    ),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: () async {
+                        Navigator.of(sheetCtx).pop();
+                        await widget.controller.deleteMyCollection(item.id);
+                        if (mounted) {
+                          if (_selectedCollection?.id == item.id) {
+                            setState(() => _selectedCollection = null);
+                          }
+                          unawaited(_loadAll(silent: true));
+                        }
+                      },
+                      icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+                      label: Text('移除私藏', style: TextStyle(color: colors.dangerInk)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDoorNoteDetailPane(BuildContext context, String residentName) {
+    final colors = context.colors;
+    final note = _selectedDoorNote;
+    if (note == null) {
+      return Center(
+        key: const Key('drawer_door_note_empty_state'),
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(PhosphorIconsLight.envelopeSimple, size: 32, color: colors.inkFaint),
+              const SizedBox(height: 12),
+              Text(
+                '从左侧点选一张门缝纸条，展开细读',
+                textAlign: TextAlign.center,
+                style: PsyberTheme.editorialSerif.copyWith(
+                  fontSize: 15,
+                  color: colors.inkQuiet,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final isFromUser = note.role == 'user';
+    final isPending = isFromUser
+        ? note.readByResident != true
+        : note.openedAt == null;
+    final statusLabel = isFromUser
+        ? (note.readByResident == true ? '对方已读' : '留在门缝下')
+        : (note.openedAt != null ? '已拆阅' : '未拆阅');
+    return Align(
+      key: const Key('drawer_door_note_detail_pane'),
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(28, 14, 56, 32),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    PhosphorIconsLight.envelopeSimple,
+                    size: 17,
+                    color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      isFromUser ? '你塞进门缝的纸条' : '$residentName留给你的纸条',
+                      style: PsyberTheme.editorialSerif.copyWith(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkDeep,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isPending
+                          ? colors.thresholdAmberSoft
+                          : colors.hairline.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      statusLabel,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => setState(() => _selectedDoorNote = null),
+                    icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: colors.slipPaper,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: isPending
+                        ? colors.thresholdAmber.withValues(alpha: 0.45)
+                        : colors.hairlineWarm,
+                  ),
+                ),
+                child: SelectableText(
+                  note.content,
+                  style: PsyberTheme.editorialSerif.copyWith(
+                    fontSize: 15,
+                    height: 1.8,
+                    color: colors.inkDeep,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerRight,
+                child: Text(
+                  _formatShortTime(note.createdAt),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                    color: colors.inkFaint,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openDoorNoteDetailSheet(
+    DeskDoorNoteItem note,
+    String residentName,
+  ) async {
+    final colors = context.colors;
+    final isFromUser = note.role == 'user';
+    final isPending = isFromUser
+        ? note.readByResident != true
+        : note.openedAt == null;
+    final statusLabel = isFromUser
+        ? (note.readByResident == true ? '对方已读' : '留在门缝下')
+        : (note.openedAt != null ? '已拆阅' : '未拆阅');
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
+      builder: (sheetCtx) => Container(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.82,
+        ),
+        decoration: BoxDecoration(
+          color: colors.letterSurface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          border: Border.all(color: colors.hairline),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      PhosphorIconsLight.envelopeSimple,
+                      size: 16,
+                      color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        isFromUser ? '你塞进门缝的纸条' : '$residentName留给你的纸条',
+                        style: PsyberTheme.editorialSerif.copyWith(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: isPending
+                            ? colors.thresholdAmberSoft
+                            : colors.hairline.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        statusLabel,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.of(sheetCtx).pop(),
+                      icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: colors.slipPaper,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isPending
+                          ? colors.thresholdAmber.withValues(alpha: 0.45)
+                          : colors.hairlineWarm,
+                    ),
+                  ),
+                  child: SelectableText(
+                    note.content,
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 14.5,
+                      height: 1.78,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    _formatShortTime(note.createdAt),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFeatures: PsyberTheme.tabularFigures,
+                      color: colors.inkFaint,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+    final leftHeaderPad = (widget.isWide && widget.desktopSidebarCollapsed)
+        ? (isMacOs ? 120.0 : 56.0)
+        : 16.0;
+    final rightHeaderPad = widget.isWide ? 56.0 : 12.0;
     final residentName = widget.controller.identityNotifier.value.residentSubject;
     final pendingIncoming = _requests.incoming.where((r) => r.isPending).toList(growable: false);
+    final newNoteBtn = _activeTab == 0
+        ? Material(
+            color: colors.celadonWash,
+            borderRadius: BorderRadius.circular(18),
+            child: InkWell(
+              key: const Key('drawer_new_note_btn'),
+              borderRadius: BorderRadius.circular(18),
+              onTap: () => unawaited(_openMyNoteSheet()),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(PhosphorIconsLight.notePencil, size: 15, color: colors.inkDeep),
+                    const SizedBox(width: 5),
+                    Text(
+                      '记一笔',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: colors.inkDeep,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+
+    final contentColumn = LayoutBuilder(
+      builder: (context, constraints) {
+        final isSplit = _isSplitViewport(context, constraints.maxWidth);
+        final unreadIncomingDoorNotes = _doorNotes
+            .where((n) => n.role == 'assistant' && n.openedAt == null)
+            .length;
+        final mobileResidentLabel =
+            residentName.runes.length <= 4 ? '$residentName的' : 'TA的';
+        final segmentNotes = _SegmentButton(
+          key: const Key('drawer_subtab_notes'),
+          label: isSplit ? '随手记 (${_myNotes.length})' : '随手记',
+          icon: PhosphorIconsLight.notebook,
+          showIcon: isSplit,
+          selected: _activeTab == 0,
+          compact: isSplit,
+          onTap: () => setState(() => _activeTab = 0),
+        );
+        final segmentCollections = _SegmentButton(
+          key: const Key('drawer_subtab_collections'),
+          label: isSplit ? '私藏匣 (${_collections.length})' : '私藏匣',
+          icon: PhosphorIconsLight.bookmarkSimple,
+          showIcon: isSplit,
+          selected: _activeTab == 1,
+          compact: isSplit,
+          onTap: () => setState(() => _activeTab = 1),
+        );
+        final segmentDoorNotes = _SegmentButton(
+          key: const Key('drawer_subtab_door_notes'),
+          label: isSplit ? '门缝纸条 (${_doorNotes.length})' : '纸条',
+          icon: PhosphorIconsLight.envelopeSimple,
+          showIcon: isSplit,
+          selected: _activeTab == 2,
+          compact: isSplit,
+          badgeCount: unreadIncomingDoorNotes,
+          dotOnly: !isSplit,
+          onTap: () => setState(() => _activeTab = 2),
+        );
+        final segmentResident = _SegmentButton(
+          key: const Key('drawer_tab_resident'),
+          label: isSplit ? '$residentName的抽屉' : mobileResidentLabel,
+          icon: PhosphorIconsLight.seal,
+          showIcon: isSplit,
+          selected: _activeTab == 3,
+          compact: isSplit,
+          badgeCount: pendingIncoming.length,
+          dotOnly: !isSplit,
+          onTap: () => setState(() => _activeTab = 3),
+        );
+        final headerBar = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.embedded)
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  leftHeaderPad,
+                  isSplit ? 16 : 4,
+                  rightHeaderPad,
+                  isSplit ? 8 : 6,
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 32),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: isSplit
+                            ? Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '抽屉',
+                                    style: PsyberTheme.editorialSerif.copyWith(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.inkDeep,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '各自收着的私密格子',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: colors.inkQuiet,
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : Text(
+                                '各自收着的私密格子',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.inkQuiet,
+                                ),
+                              ),
+                      ),
+                      newNoteBtn,
+                    ],
+                  ),
+                ),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                isSplit ? leftHeaderPad : 16,
+                2,
+                16,
+                10,
+              ),
+              child: Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: colors.celadonWash,
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: isSplit
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          segmentNotes,
+                          const SizedBox(width: 2),
+                          segmentCollections,
+                          const SizedBox(width: 2),
+                          segmentDoorNotes,
+                          const SizedBox(width: 2),
+                          segmentResident,
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(child: segmentNotes),
+                          const SizedBox(width: 2),
+                          Expanded(child: segmentCollections),
+                          const SizedBox(width: 2),
+                          Expanded(child: segmentDoorNotes),
+                          const SizedBox(width: 2),
+                          Expanded(child: segmentResident),
+                        ],
+                      ),
+              ),
+            ),
+          ],
+        );
+
+        Widget mainBody;
+        if (_loading) {
+          mainBody = const Center(child: CircularProgressIndicator(strokeWidth: 2));
+        } else if (_error != null) {
+          mainBody = Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(_error!, style: TextStyle(color: colors.inkQuiet)),
+                const SizedBox(height: 10),
+                TextButton(onPressed: _loadAll, child: const Text('重试')),
+              ],
+            ),
+          );
+        } else if (_activeTab == 3) {
+          mainBody = Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 820),
+              child: _buildResidentDrawer(context, residentName, pendingIncoming),
+            ),
+          );
+        } else if (isSplit) {
+          final leftWidth = constraints.maxWidth >= 960 ? 356.0 : 304.0;
+          mainBody = Row(
+            children: [
+              SizedBox(
+                width: leftWidth,
+                child: _activeTab == 2
+                    ? _buildDoorNotesView(context, residentName, isSplit: true)
+                    : _buildMyDrawer(context, isSplit: true),
+              ),
+              VerticalDivider(width: 1, thickness: 1, color: colors.hairline),
+              Expanded(
+                child: KeyedSubtree(
+                  key: const Key('drawer_master_detail_pane'),
+                  child: _activeTab == 0
+                      ? _buildNotesDetailPane(context)
+                      : _activeTab == 1
+                          ? _buildCollectionDetailPane(context)
+                          : _buildDoorNoteDetailPane(context, residentName),
+                ),
+              ),
+            ],
+          );
+        } else if (_activeTab == 2) {
+          mainBody = Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 820),
+              child: _buildDoorNotesView(context, residentName, isSplit: false),
+            ),
+          );
+        } else {
+          mainBody = Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 820),
+              child: _buildMyDrawer(context, isSplit: false),
+            ),
+          );
+        }
+
+        if (isSplit) {
+          return Column(
+            children: [
+              headerBar,
+              Divider(height: 1, thickness: 1, color: colors.hairline),
+              Expanded(child: mainBody),
+            ],
+          );
+        }
+
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
+            child: Column(
+              children: [
+                headerBar,
+                Expanded(child: mainBody),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(color: colors.mineralCanvas, child: contentColumn);
+    }
 
     return Scaffold(
       backgroundColor: colors.mineralCanvas,
@@ -243,99 +1285,25 @@ class _DrawerPageState extends State<DrawerPage> {
           ),
         ),
         actions: [
-          if (_topTab == 0 && _mySubTab == 0)
+          if (_activeTab == 0)
             Padding(
               padding: const EdgeInsets.only(right: 12),
-              child: TextButton.icon(
-                key: const Key('drawer_new_note_btn'),
-                onPressed: () => unawaited(_openMyNoteSheet()),
-                icon: Icon(PhosphorIconsLight.notePencil, size: 16, color: colors.accent),
-                label: Text(
-                  '记一笔',
-                  style: TextStyle(color: colors.accent, fontWeight: FontWeight.w500),
-                ),
-              ),
+              child: newNoteBtn,
             ),
         ],
       ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _SegmentButton(
-                    key: const Key('drawer_tab_mine'),
-                    label: '我的抽屉',
-                    icon: PhosphorIconsLight.lockSimple,
-                    selected: _topTab == 0,
-                    onTap: () => setState(() => _topTab = 0),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _SegmentButton(
-                    key: const Key('drawer_tab_resident'),
-                    label: '$residentName的抽屉',
-                    icon: PhosphorIconsLight.seal,
-                    selected: _topTab == 1,
-                    badgeCount: pendingIncoming.length,
-                    onTap: () => setState(() => _topTab = 1),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: _loading
-                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                : _error != null
-                    ? Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(_error!, style: TextStyle(color: colors.inkQuiet)),
-                            const SizedBox(height: 10),
-                            TextButton(onPressed: _loadAll, child: const Text('重试')),
-                          ],
-                        ),
-                      )
-                    : _topTab == 0
-                        ? _buildMyDrawer(context)
-                        : _buildResidentDrawer(context, residentName, pendingIncoming),
-          ),
-        ],
-      ),
+      body: contentColumn,
     );
   }
 
-  Widget _buildMyDrawer(BuildContext context) {
+  Widget _buildMyDrawer(BuildContext context, {required bool isSplit}) {
     final colors = context.colors;
     return RefreshIndicator(
       onRefresh: () => _loadAll(silent: true),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
+        padding: EdgeInsets.fromLTRB(16, 4, 16, 36 + widget.bottomClearance),
         children: [
-          Row(
-            children: [
-              ChoiceChip(
-                key: const Key('drawer_subtab_notes'),
-                label: Text('随手记 · 日记 (${_myNotes.length})'),
-                selected: _mySubTab == 0,
-                onSelected: (_) => setState(() => _mySubTab = 0),
-              ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                key: const Key('drawer_subtab_collections'),
-                label: Text('私藏匣 (${_collections.length})'),
-                selected: _mySubTab == 1,
-                onSelected: (_) => setState(() => _mySubTab = 1),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          if (_mySubTab == 0) ...[
+          if (_activeTab == 0) ...[
             if (_myNotes.isEmpty)
               Container(
                 padding: const EdgeInsets.all(22),
@@ -375,16 +1343,26 @@ class _DrawerPageState extends State<DrawerPage> {
                 Container(
                   margin: const EdgeInsets.only(bottom: 10),
                   decoration: BoxDecoration(
-                    color: note.isCapsuleConcealed ? colors.slipPaper : colors.letterSurface,
-                    borderRadius: BorderRadius.circular(14),
+                    color: isSplit &&
+                            !_creatingNewNote &&
+                            _selectedNote?.id == note.id
+                        ? colors.userBubble
+                        : (note.isCapsuleConcealed
+                            ? colors.slipPaper
+                            : colors.letterSurface),
+                    borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                      color: note.isCapsuleReady
-                          ? colors.thresholdAmber.withValues(alpha: 0.55)
-                          : colors.hairline,
+                      color: isSplit &&
+                              !_creatingNewNote &&
+                              _selectedNote?.id == note.id
+                          ? colors.accentBorder
+                          : (note.isCapsuleReady
+                              ? colors.thresholdAmber.withValues(alpha: 0.55)
+                              : colors.hairline.withValues(alpha: 0.8)),
                     ),
                   ),
                   child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(12),
                     onTap: () => unawaited(_openMyNoteSheet(noteId: note.id)),
                     child: Padding(
                       padding: const EdgeInsets.all(14),
@@ -491,30 +1469,28 @@ class _DrawerPageState extends State<DrawerPage> {
                   ),
                 ),
           ] else ...[
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final entry in const <(String?, String)>[
-                    (null, '全部'),
-                    ('quote', '原话'),
-                    ('share', '分享卡'),
-                    ('image', '图片'),
-                    ('hub_note', '架子批注'),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: FilterChip(
-                        label: Text(entry.$2),
-                        selected: _collectionKindFilter == entry.$1,
-                        onSelected: (_) {
-                          setState(() => _collectionKindFilter = entry.$1);
-                          unawaited(_loadAll(silent: true));
-                        },
-                      ),
-                    ),
-                ],
-              ),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final entry in const <(String?, String)>[
+                  (null, '全部'),
+                  ('quote', '原话'),
+                  ('share', '分享卡'),
+                  ('image', '图片'),
+                  ('hub_note', '架子批注'),
+                ])
+                  FilterChip(
+                    label: Text(entry.$2),
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    selected: _collectionKindFilter == entry.$1,
+                    onSelected: (_) {
+                      setState(() => _collectionKindFilter = entry.$1);
+                      unawaited(_loadAll(silent: true));
+                    },
+                  ),
+              ],
             ),
             const SizedBox(height: 10),
             if (_collections.isEmpty)
@@ -550,15 +1526,27 @@ class _DrawerPageState extends State<DrawerPage> {
               for (final item in _collections)
                 Container(
                   margin: const EdgeInsets.only(bottom: 10),
-                  padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: colors.slipPaper,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: colors.hairlineWarm),
+                    color: isSplit && _selectedCollection?.id == item.id
+                        ? colors.userBubble
+                        : colors.slipPaper,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: isSplit && _selectedCollection?.id == item.id
+                          ? colors.accentBorder
+                          : colors.hairlineWarm.withValues(alpha: 0.85),
+                    ),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: isSplit
+                        ? () => setState(() => _selectedCollection = item)
+                        : () => unawaited(_openCollectionDetailSheet(item)),
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                       Row(
                         children: [
                           Container(
@@ -612,9 +1600,11 @@ class _DrawerPageState extends State<DrawerPage> {
                         const SizedBox(height: 6),
                         Text(
                           item.excerpt,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
                           style: PsyberTheme.editorialSerif.copyWith(
-                            fontSize: 14,
-                            height: 1.65,
+                            fontSize: 13.5,
+                            height: 1.55,
                             color: colors.inkDeep,
                           ),
                         ),
@@ -645,20 +1635,22 @@ class _DrawerPageState extends State<DrawerPage> {
                           SpaceImageStrip(
                             profile: widget.controller.profileNotifier.value,
                             imageRefs: <String>[item.mediaUrl!],
-                            thumbSize: 92,
+                            thumbSize: 56,
                           ),
                       ],
                       if (item.note.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         Container(
                           width: double.infinity,
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                           decoration: BoxDecoration(
                             color: colors.mineralCanvas.withValues(alpha: 0.7),
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Text(
                             '批注：${item.note}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                           ),
                         ),
@@ -674,7 +1666,208 @@ class _DrawerPageState extends State<DrawerPage> {
                     ],
                   ),
                 ),
+              ),
+            ),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDoorNotesView(
+    BuildContext context,
+    String residentName, {
+    required bool isSplit,
+  }) {
+    final colors = context.colors;
+    return RefreshIndicator(
+      onRefresh: () => _loadAll(silent: true),
+      child: ListView(
+        key: const Key('drawer_door_notes_list'),
+        padding: EdgeInsets.fromLTRB(16, isSplit ? 10 : 4, 16, 36 + widget.bottomClearance),
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Row(
+              children: [
+                Icon(
+                  PhosphorIconsLight.envelopeSimple,
+                  size: 15,
+                  color: colors.inkQuiet,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '门缝纸条',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkQuiet,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                const Spacer(),
+                if (_doorNotes.isNotEmpty)
+                  Text(
+                    '${_doorNotes.length} 张',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFeatures: PsyberTheme.tabularFigures,
+                      color: colors.inkFaint,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (_doorNotes.isEmpty)
+            Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: Column(
+                children: [
+                  Icon(
+                    PhosphorIconsLight.envelopeSimple,
+                    size: 28,
+                    color: colors.inkFaint,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '门缝下还没有纸条',
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '门关着时从门缝塞进来的纸条，和$residentName留给你的字句，都会安安静静收在这里。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.55,
+                      color: colors.inkQuiet,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            for (final note in _doorNotes)
+              Builder(
+                builder: (context) {
+                  final isFromUser = note.role == 'user';
+                  final isPending = isFromUser
+                      ? note.readByResident != true
+                      : note.openedAt == null;
+                  final isSelected = isSplit && _selectedDoorNote?.id == note.id;
+                  final statusLabel = isFromUser
+                      ? (note.readByResident == true ? '对方已读' : '留在门缝下')
+                      : (note.openedAt != null ? '已拆阅' : '未拆阅');
+                  return Container(
+                    key: Key('drawer_door_note_${note.id}'),
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: BoxDecoration(
+                      color: isSelected ? colors.userBubble : colors.slipPaper,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: isSelected
+                            ? colors.accentBorder
+                            : isPending
+                                ? colors.thresholdAmber.withValues(alpha: 0.45)
+                                : colors.hairlineWarm.withValues(alpha: 0.85),
+                      ),
+                    ),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: isSplit
+                          ? () => setState(() => _selectedDoorNote = note)
+                          : () => unawaited(_openDoorNoteDetailSheet(note, residentName)),
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Icon(
+                                  PhosphorIconsLight.envelopeSimple,
+                                  size: 14.5,
+                                  color: isPending
+                                      ? colors.thresholdAmber
+                                      : colors.inkQuiet,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    isFromUser
+                                        ? '你塞进门缝的纸条'
+                                        : '$residentName留给你的纸条',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: colors.inkQuiet,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isPending
+                                        ? colors.thresholdAmberSoft
+                                        : colors.hairline.withValues(alpha: 0.45),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    statusLabel,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: isPending
+                                          ? colors.thresholdAmber
+                                          : colors.inkQuiet,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              note.content,
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: PsyberTheme.editorialSerif.copyWith(
+                                fontSize: 13.5,
+                                height: 1.55,
+                                color: colors.inkDeep,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: Text(
+                                _formatShortTime(note.createdAt),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontFeatures: PsyberTheme.tabularFigures,
+                                  color: colors.inkFaint,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
         ],
       ),
     );
@@ -689,7 +1882,7 @@ class _DrawerPageState extends State<DrawerPage> {
     return RefreshIndicator(
       onRefresh: () => _loadAll(silent: true),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
+        padding: EdgeInsets.fromLTRB(16, 4, 16, 36 + widget.bottomClearance),
         children: [
           if (pendingIncoming.isNotEmpty) ...[
             Text(
@@ -879,16 +2072,23 @@ class _DrawerPageState extends State<DrawerPage> {
 
 class _MyDrawerNoteSheet extends StatefulWidget {
   const _MyDrawerNoteSheet({
+    super.key,
     required this.controller,
     required this.initialDetail,
     this.imagePicker,
     required this.onChanged,
+    this.inline = false,
+    this.onClose,
+    this.onSavedDetail,
   });
 
   final AppController controller;
   final UserDrawerNoteDetail? initialDetail;
   final ImageFilePicker? imagePicker;
   final VoidCallback onChanged;
+  final bool inline;
+  final VoidCallback? onClose;
+  final ValueChanged<UserDrawerNoteDetail>? onSavedDetail;
 
   @override
   State<_MyDrawerNoteSheet> createState() => _MyDrawerNoteSheetState();
@@ -920,10 +2120,48 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant _MyDrawerNoteSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.initialDetail;
+    if (next != null &&
+        next != oldWidget.initialDetail &&
+        !_editing &&
+        !_busy) {
+      _detail = next;
+      _titleCtrl.text = next.title;
+      _contentCtrl.text = next.content;
+      _kind = next.kind;
+      _visibleTitle = next.visibleTitle;
+      _images = List<String>.of(next.images);
+      _unlockAt = next.unlockAt;
+    }
+  }
+
+  @override
   void dispose() {
     _titleCtrl.dispose();
     _contentCtrl.dispose();
     super.dispose();
+  }
+
+  void _closeView() {
+    if (widget.inline) {
+      if (_editing && _detail != null) {
+        setState(() {
+          _editing = false;
+          _titleCtrl.text = _detail!.title;
+          _contentCtrl.text = _detail!.content;
+          _kind = _detail!.kind;
+          _visibleTitle = _detail!.visibleTitle;
+          _images = List<String>.of(_detail!.images);
+          _unlockAt = _detail!.unlockAt;
+        });
+      } else {
+        widget.onClose?.call();
+      }
+      return;
+    }
+    Navigator.of(context).pop();
   }
 
   Future<void> _save() async {
@@ -934,8 +2172,9 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
     setState(() => _busy = true);
     try {
       final d = _detail;
+      UserDrawerNoteDetail? saved;
       if (d == null) {
-        await widget.controller.createMyDrawerNote(
+        saved = await widget.controller.createMyDrawerNote(
           title: title.isEmpty ? null : title,
           kind: _kind,
           content: content,
@@ -946,7 +2185,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
       } else {
         final hadUnlock = d.unlockAt != null && d.unlockAt!.isNotEmpty;
         final hasUnlock = _unlockAt != null && _unlockAt!.trim().isNotEmpty;
-        await widget.controller.updateMyDrawerNote(
+        saved = await widget.controller.updateMyDrawerNote(
           d.id,
           title: title.isEmpty ? null : title,
           kind: _kind,
@@ -958,7 +2197,25 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
         );
       }
       widget.onChanged();
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      if (widget.inline) {
+        setState(() {
+          if (saved != null) {
+            _detail = saved;
+            _titleCtrl.text = saved.title;
+            _contentCtrl.text = saved.content;
+            _kind = saved.kind;
+            _visibleTitle = saved.visibleTitle;
+            _images = List<String>.of(saved.images);
+            _unlockAt = saved.unlockAt;
+          }
+          _editing = false;
+          _busy = false;
+        });
+        if (saved != null) widget.onSavedDetail?.call(saved);
+      } else {
+        Navigator.of(context).pop();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
@@ -982,6 +2239,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
           _unlockAt = unsealed.unlockAt;
           _busy = false;
         });
+        widget.onSavedDetail?.call(unsealed);
         widget.onChanged();
         return true;
       }
@@ -1003,7 +2261,11 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
       await widget.controller.moveMyDrawerNoteToDesk(d.id);
       widget.onChanged();
       if (mounted) {
-        Navigator.of(context).pop();
+        if (widget.inline) {
+          widget.onClose?.call();
+        } else {
+          Navigator.of(context).pop();
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已摆上共享「书桌」（永久共享）')),
         );
@@ -1049,7 +2311,11 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
       try {
         await widget.controller.shareMyDrawerNoteOnce(d.id, message: msgCtrl.text.trim());
         if (mounted) {
-          Navigator.of(context).pop();
+          if (widget.inline) {
+            setState(() => _busy = false);
+          } else {
+            Navigator.of(context).pop();
+          }
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('已折成一次性分享卡发进聊天')),
           );
@@ -1071,7 +2337,13 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
     try {
       await widget.controller.deleteMyDrawerNote(d.id);
       widget.onChanged();
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) {
+        if (widget.inline) {
+          widget.onClose?.call();
+        } else {
+          Navigator.of(context).pop();
+        }
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _busy = false);
@@ -1082,50 +2354,45 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset = widget.inline ? 0.0 : MediaQuery.of(context).viewInsets.bottom;
     final d = _detail;
     final isNew = d == null;
     final concealed = d != null && d.isCapsuleConcealed;
 
-    return Container(
-      margin: const EdgeInsets.only(top: 56),
-      padding: EdgeInsets.fromLTRB(18, 16, 18, 18 + bottomInset),
-      decoration: BoxDecoration(
-        color: colors.mineralCanvas,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-        border: Border.all(color: colors.hairlineWarm),
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    isNew ? '写进我的抽屉' : (_editing ? '编辑抽屉笔记' : d.title),
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: colors.inkDeep,
-                    ),
-                    overflow: TextOverflow.ellipsis,
+    final inner = SingleChildScrollView(
+      padding: widget.inline
+          ? const EdgeInsets.fromLTRB(28, 14, 56, 32)
+          : EdgeInsets.zero,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  isNew ? '写进我的抽屉' : (_editing ? '编辑抽屉笔记' : d.title),
+                  style: PsyberTheme.editorialSerif.copyWith(
+                    fontSize: widget.inline ? 18 : 16,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
                   ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                if (!isNew && !_editing && !concealed)
-                  IconButton(
-                    tooltip: '编辑',
-                    onPressed: () => setState(() => _editing = true),
-                    icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
-                  ),
+              ),
+              if (!isNew && !_editing && !concealed)
                 IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                  tooltip: '编辑',
+                  onPressed: () => setState(() => _editing = true),
+                  icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
                 ),
-              ],
-            ),
+              IconButton(
+                tooltip: widget.inline && _editing && !isNew ? '取消编辑' : '关闭',
+                onPressed: _closeView,
+                icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+              ),
+            ],
+          ),
             const SizedBox(height: 8),
             if (_editing) ...[
               Wrap(
@@ -1297,7 +2564,27 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
               ),
           ],
         ),
+      );
+
+    if (widget.inline) {
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: inner,
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 56),
+      padding: EdgeInsets.fromLTRB(18, 16, 18, 18 + bottomInset),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border.all(color: colors.hairlineWarm),
       ),
+      child: inner,
     );
   }
 }
@@ -1309,68 +2596,104 @@ class _SegmentButton extends StatelessWidget {
     required this.icon,
     required this.selected,
     required this.onTap,
+    this.showIcon = true,
     this.badgeCount = 0,
+    this.dotOnly = false,
+    this.compact = false,
   });
 
   final String label;
   final IconData icon;
   final bool selected;
   final VoidCallback onTap;
+  final bool showIcon;
   final int badgeCount;
+  final bool dotOnly;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return Material(
-      color: selected ? colors.slipPaper : colors.letterSurface,
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 12),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected ? colors.accent.withValues(alpha: 0.45) : colors.hairline,
-            ),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8.5),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.symmetric(
+          vertical: 6.5,
+          horizontal: compact ? 13 : 6,
+        ),
+        decoration: BoxDecoration(
+          color: selected ? colors.letterSurface : Colors.transparent,
+          borderRadius: BorderRadius.circular(8.5),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(
+                      alpha: colors.isDark ? 0.22 : 0.05,
+                    ),
+                    blurRadius: 4,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : null,
+        ),
+        child: Row(
+          mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (showIcon) ...[
               Icon(
                 icon,
-                size: 15,
-                color: selected ? colors.accent : colors.inkQuiet,
+                size: 14.5,
+                color: selected ? colors.inkDeep : colors.inkQuiet,
               ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  label,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                    color: selected ? colors.inkDeep : colors.inkQuiet,
-                  ),
+              const SizedBox(width: 5),
+            ],
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  fontFeatures: PsyberTheme.tabularFigures,
+                  color: selected ? colors.inkDeep : colors.inkQuiet,
                 ),
               ),
-              if (badgeCount > 0) ...[
-                const SizedBox(width: 6),
+            ),
+            if (badgeCount > 0) ...[
+              SizedBox(width: dotOnly ? 4 : 5),
+              if (dotOnly)
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: colors.thresholdAmber,
+                    shape: BoxShape.circle,
+                  ),
+                )
+              else
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
                   decoration: BoxDecoration(
                     color: colors.thresholdAmber,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
                     '$badgeCount',
-                    style: const TextStyle(fontSize: 10.5, color: Colors.white),
+                    style: const TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: PsyberTheme.tabularFigures,
+                      color: Colors.white,
+                    ),
                   ),
                 ),
-              ],
             ],
-          ),
+          ],
         ),
       ),
     );

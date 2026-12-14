@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -19,11 +20,21 @@ class ShelfDetailPage extends StatefulWidget {
     required this.controller,
     required this.itemId,
     this.initialTitle,
+    this.embedded = false,
+    this.isWide = false,
+    this.desktopSidebarCollapsed = false,
+    this.bottomClearance = 0,
+    this.onClose,
   });
 
   final AppController controller;
   final String itemId;
   final String? initialTitle;
+  final bool embedded;
+  final bool isWide;
+  final bool desktopSidebarCollapsed;
+  final double bottomClearance;
+  final ValueChanged<bool>? onClose;
 
   @override
   State<ShelfDetailPage> createState() => _ShelfDetailPageState();
@@ -727,7 +738,13 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     if (confirmed == true && mounted) {
       try {
         await widget.controller.deleteHubItem(widget.itemId);
-        if (mounted) Navigator.of(context).pop(true);
+        if (mounted) {
+          if (widget.onClose != null) {
+            widget.onClose!(true);
+          } else {
+            Navigator.of(context).pop(true);
+          }
+        }
       } on ApiException catch (e) {
         if (mounted) _toast(e.message);
       }
@@ -739,6 +756,109 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final colors = context.colors;
     final detail = _detail;
     final titleText = detail?.item.title ?? widget.initialTitle ?? '作品详情';
+    final detailActions = <Widget>[
+      if (detail != null) ...[
+        IconButton(
+          tooltip: '重拉 TMDB 资料',
+          onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
+          icon: Icon(PhosphorIconsLight.arrowsClockwise, size: 19, color: colors.inkQuiet),
+        ),
+        PopupMenuButton<String>(
+          icon: Icon(PhosphorIconsLight.dotsThreeVertical, size: 20, color: colors.inkQuiet),
+          onSelected: (value) {
+            if (value == 'edit') unawaited(_openEditObjectiveDialog());
+            if (value == 'tmdb') unawaited(_openTmdbPicker());
+            if (value == 'delete') unawaited(_confirmDeleteItem());
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'edit', child: Text('编辑客观资料')),
+            PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
+            PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
+          ],
+        ),
+      ],
+    ];
+
+    final bodyContent = _loading
+        ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+        : _error != null || detail == null
+            ? Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(_error ?? '未找到作品', style: TextStyle(color: colors.inkQuiet)),
+                    const SizedBox(height: 8),
+                    TextButton(onPressed: () => unawaited(_load()), child: const Text('重试')),
+                  ],
+                ),
+              )
+            : Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 820),
+                  child: RefreshIndicator(
+                    onRefresh: () => _load(silent: true),
+                    child: ListView(
+                      padding: EdgeInsets.fromLTRB(16, 8, 16, 36 + widget.bottomClearance),
+                      children: [
+                        _buildObjectiveCard(detail),
+                        const SizedBox(height: 16),
+                        _buildDualStatusSection(detail),
+                        const SizedBox(height: 18),
+                        _buildPlotsSection(detail),
+                        const SizedBox(height: 18),
+                        _buildNotesSection(detail),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+
+    if (widget.embedded) {
+      final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+      final leftPad = (widget.isWide && widget.desktopSidebarCollapsed)
+          ? (isMacOs ? 120.0 : 56.0)
+          : 8.0;
+      final rightPad = widget.isWide ? 56.0 : 8.0;
+      final topPad = (!widget.isWide && isMacOs) ? 28.0 : 8.0;
+      return ColoredBox(
+        color: colors.mineralCanvas,
+        child: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(leftPad, topPad, rightPad, 4),
+                child: Row(
+                  children: [
+                    IconButton(
+                      key: const Key('shelf_detail_back_button'),
+                      tooltip: '返回架子',
+                      onPressed: () => widget.onClose?.call(false),
+                      icon: Icon(PhosphorIconsLight.arrowLeft, size: 19, color: colors.inkDeep),
+                    ),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: Text(
+                        titleText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                    ),
+                    ...detailActions,
+                  ],
+                ),
+              ),
+              Expanded(child: bodyContent),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: colors.mineralCanvas,
@@ -749,62 +869,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           titleText,
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: colors.inkDeep),
         ),
-        actions: [
-          if (detail != null) ...[
-            IconButton(
-              tooltip: '重拉 TMDB 资料',
-              onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
-              icon: Icon(PhosphorIconsLight.arrowsClockwise, size: 19, color: colors.inkQuiet),
-            ),
-            PopupMenuButton<String>(
-              icon: Icon(PhosphorIconsLight.dotsThreeVertical, size: 20, color: colors.inkQuiet),
-              onSelected: (value) {
-                if (value == 'edit') unawaited(_openEditObjectiveDialog());
-                if (value == 'tmdb') unawaited(_openTmdbPicker());
-                if (value == 'delete') unawaited(_confirmDeleteItem());
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: 'edit', child: Text('编辑客观资料')),
-                PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
-                PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
-              ],
-            ),
-          ],
-        ],
+        actions: detailActions,
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-          : _error != null || detail == null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_error ?? '未找到作品', style: TextStyle(color: colors.inkQuiet)),
-                      const SizedBox(height: 8),
-                      TextButton(onPressed: () => unawaited(_load()), child: const Text('重试')),
-                    ],
-                  ),
-                )
-              : Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 820),
-                    child: RefreshIndicator(
-                      onRefresh: () => _load(silent: true),
-                      child: ListView(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
-                        children: [
-                          _buildObjectiveCard(detail),
-                          const SizedBox(height: 16),
-                          _buildDualStatusSection(detail),
-                          const SizedBox(height: 18),
-                          _buildPlotsSection(detail),
-                          const SizedBox(height: 18),
-                          _buildNotesSection(detail),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+      body: bodyContent,
     );
   }
 

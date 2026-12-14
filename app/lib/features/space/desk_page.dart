@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -11,18 +12,26 @@ import '../../shared/theme.dart';
 import 'space_models.dart';
 import 'space_widgets.dart';
 
-/// Spec 09 · 「书桌」共享桌面页（复用 <dataDir>/desk/ + 门缝纸条投影）。
+/// Spec 09 · 「书桌」共享桌面页（复用 <dataDir>/desk/ 共享文件树）。
 class DeskPage extends StatefulWidget {
   const DeskPage({
     super.key,
     required this.controller,
     this.initialFilePath,
     this.imagePicker,
+    this.embedded = false,
+    this.isWide = false,
+    this.desktopSidebarCollapsed = false,
+    this.bottomClearance = 0,
   });
 
   final AppController controller;
   final String? initialFilePath;
   final ImageFilePicker? imagePicker;
+  final bool embedded;
+  final bool isWide;
+  final bool desktopSidebarCollapsed;
+  final double bottomClearance;
 
   @override
   State<DeskPage> createState() => _DeskPageState();
@@ -32,9 +41,59 @@ class _DeskPageState extends State<DeskPage> {
   bool _loading = true;
   String? _error;
   DeskOverview _overview = const DeskOverview();
-  bool _doorNotesExpanded = false;
-  bool _filesExpanded = false;
+  final Set<String> _collapsedFolders = <String>{};
+  final TextEditingController _filterCtrl = TextEditingController();
+  String _treeFilter = '';
   bool _openedInitialPath = false;
+
+  // Spec 10 Phase 3：宽屏 Master-Detail 右侧详情态
+  DeskNoteDetail? _selectedNote;
+  bool _creatingNewNote = false;
+  String? _creatingFolder;
+  ({String relPath, bool isRasterImage, String? textPreview})? _selectedRawFile;
+  bool _loadingDetail = false;
+  int _detailSessionId = 0;
+  int _detailLoadSeq = 0;
+
+  bool _isSplitViewport(BuildContext context, [double? paneWidth]) {
+    if (MediaQuery.sizeOf(context).width < PsyberTheme.desktopBreakpoint) {
+      return false;
+    }
+    return paneWidth == null || paneWidth >= 640;
+  }
+
+  void _clearSelection() {
+    _detailLoadSeq += 1;
+    setState(() {
+      _selectedNote = null;
+      _creatingNewNote = false;
+      _creatingFolder = null;
+      _selectedRawFile = null;
+      _loadingDetail = false;
+    });
+  }
+
+  List<String> _collectExistingFolders() {
+    final folders = <String>{};
+    void collectFromPath(String rawPath) {
+      final parts = rawPath
+          .split('/')
+          .where((s) => s.trim().isNotEmpty)
+          .toList(growable: false);
+      for (var i = 1; i < parts.length; i++) {
+        folders.add(parts.sublist(0, i).join('/'));
+      }
+    }
+
+    for (final item in _overview.items) {
+      collectFromPath(item.path);
+    }
+    for (final file in _overview.files) {
+      collectFromPath(file.path);
+    }
+    final sorted = folders.toList()..sort();
+    return sorted;
+  }
 
   @override
   void initState() {
@@ -45,6 +104,7 @@ class _DeskPageState extends State<DeskPage> {
 
   @override
   void dispose() {
+    _filterCtrl.dispose();
     widget.controller.deskRevisionNotifier.removeListener(_onDeskUpdated);
     super.dispose();
   }
@@ -64,11 +124,46 @@ class _DeskPageState extends State<DeskPage> {
     try {
       final data = await widget.controller.loadDeskOverview();
       if (!mounted) return;
+      DeskNoteSummary? updatedSelection;
       setState(() {
         _overview = data;
         _loading = false;
         _error = null;
+        if (_selectedNote != null) {
+          final matched = data.items
+              .where((i) => i.path == _selectedNote!.path)
+              .toList(growable: false);
+          if (matched.isEmpty) {
+            _selectedNote = null;
+          } else {
+            final m = matched.first;
+            if (m.updatedAt != _selectedNote!.updatedAt ||
+                m.capsuleState != _selectedNote!.capsuleState ||
+                m.pinned != _selectedNote!.pinned) {
+              updatedSelection = m;
+            }
+          }
+        }
+        if (_selectedRawFile != null &&
+            data.files.every((f) => f.path != _selectedRawFile!.relPath)) {
+          _selectedRawFile = null;
+        }
       });
+      if (updatedSelection != null) {
+        final targetPath = updatedSelection!.path;
+        final seqAtStart = _detailLoadSeq;
+        unawaited(
+          widget.controller.loadDeskFile(targetPath).then((refreshed) {
+            if (!mounted ||
+                refreshed == null ||
+                seqAtStart != _detailLoadSeq ||
+                _selectedNote?.path != targetPath) {
+              return;
+            }
+            setState(() => _selectedNote = refreshed);
+          }).catchError((_) {}),
+        );
+      }
       if (!_openedInitialPath &&
           widget.initialFilePath != null &&
           widget.initialFilePath!.trim().isNotEmpty) {
@@ -99,28 +194,75 @@ class _DeskPageState extends State<DeskPage> {
     }
   }
 
-  Future<void> _openNoteEditor({String? path}) async {
+  Future<void> _openNoteEditor({String? path, String? folder}) async {
+    final useSplit = _isSplitViewport(context);
+    final reqSeq = ++_detailLoadSeq;
+    if (useSplit && path == null) {
+      setState(() {
+        _creatingNewNote = true;
+        _creatingFolder = folder;
+        _selectedNote = null;
+        _selectedRawFile = null;
+        _loadingDetail = false;
+        _detailSessionId += 1;
+      });
+      return;
+    }
+
+    if (useSplit && path != null) {
+      setState(() {
+        _loadingDetail = true;
+        _creatingNewNote = false;
+        _creatingFolder = null;
+        _selectedRawFile = null;
+      });
+    }
+
     DeskNoteDetail? detail;
     if (path != null) {
       try {
         detail = await widget.controller.loadDeskFile(path);
       } catch (e) {
-        if (!mounted) return;
+        if (!mounted || reqSeq != _detailLoadSeq) return;
+        if (useSplit) setState(() => _loadingDetail = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('打开失败：$e')),
         );
         return;
       }
-      if (!mounted || detail == null) return;
+      if (!mounted || reqSeq != _detailLoadSeq || detail == null) {
+        if (mounted && reqSeq == _detailLoadSeq && useSplit) {
+          setState(() => _loadingDetail = false);
+        }
+        return;
+      }
     }
 
+    if (!mounted || reqSeq != _detailLoadSeq) return;
+    if (useSplit) {
+      setState(() {
+        _selectedNote = detail;
+        _creatingNewNote = detail == null;
+        _creatingFolder = detail == null ? folder : null;
+        _selectedRawFile = null;
+        _loadingDetail = false;
+        _detailSessionId += 1;
+      });
+      return;
+    }
+
+    final existingFolders = _collectExistingFolders();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
       builder: (ctx) => _DeskNoteSheet(
         controller: widget.controller,
         initialDetail: detail,
+        initialFolder: folder,
+        existingFolders: existingFolders,
         imagePicker: widget.imagePicker,
         onChanged: () => unawaited(_load(silent: true)),
       ),
@@ -128,6 +270,8 @@ class _DeskPageState extends State<DeskPage> {
   }
 
   Future<void> _openRawFilePreview(String relPath, {bool? isImage}) async {
+    final useSplit = _isSplitViewport(context);
+    final reqSeq = ++_detailLoadSeq;
     final lower = relPath.toLowerCase();
     final rasterImage = (isImage ?? false) ||
         lower.endsWith('.png') ||
@@ -136,25 +280,49 @@ class _DeskPageState extends State<DeskPage> {
         lower.endsWith('.webp') ||
         lower.endsWith('.gif') ||
         lower.endsWith('.bmp');
+    if (useSplit) {
+      setState(() {
+        _loadingDetail = !rasterImage;
+        _creatingNewNote = false;
+        _selectedNote = null;
+      });
+    }
     String? textPreview;
     if (!rasterImage) {
       try {
         final detail = await widget.controller.loadDeskFile(relPath);
-        if (!mounted) return;
+        if (!mounted || reqSeq != _detailLoadSeq) return;
         textPreview = detail?.raw ?? detail?.content ?? '';
       } catch (e) {
-        if (!mounted) return;
+        if (!mounted || reqSeq != _detailLoadSeq) return;
+        if (useSplit) setState(() => _loadingDetail = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('预览文件失败：$e')),
         );
         return;
       }
     }
-    if (!mounted) return;
+    if (!mounted || reqSeq != _detailLoadSeq) return;
+    if (useSplit) {
+      setState(() {
+        _selectedRawFile = (
+          relPath: relPath,
+          isRasterImage: rasterImage,
+          textPreview: textPreview,
+        );
+        _selectedNote = null;
+        _creatingNewNote = false;
+        _loadingDetail = false;
+        _detailSessionId += 1;
+      });
+      return;
+    }
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
       builder: (_) => _DeskRawFileSheet(
         controller: widget.controller,
         relPath: relPath,
@@ -191,12 +359,616 @@ class _DeskPageState extends State<DeskPage> {
     }
   }
 
+  List<Widget> _buildTreeWidgets(
+    BuildContext context,
+    _DeskTreeFolderNode folder, {
+    required int depth,
+    required String residentName,
+    required bool isSplit,
+  }) {
+    final colors = context.colors;
+    final widgets = <Widget>[];
+    final hasFilter = _treeFilter.trim().isNotEmpty;
+
+    final subfolders = folder.children.values.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+
+    for (final child in subfolders) {
+      final isCollapsed = !hasFilter && _collapsedFolders.contains(child.path);
+      widgets.add(
+        Padding(
+          padding: EdgeInsets.only(left: depth * 14.0, bottom: 4),
+          child: Container(
+            decoration: depth > 0
+                ? BoxDecoration(
+                    border: Border(
+                      left: BorderSide(
+                        color: colors.hairline.withValues(alpha: 0.75),
+                        width: 1,
+                      ),
+                    ),
+                  )
+                : null,
+            padding: EdgeInsets.only(left: depth > 0 ? 8.0 : 0),
+            child: InkWell(
+              key: Key('desk_folder_${child.path}'),
+              borderRadius: BorderRadius.circular(10),
+              onTap: () {
+                setState(() {
+                  if (_collapsedFolders.contains(child.path)) {
+                    _collapsedFolders.remove(child.path);
+                  } else {
+                    _collapsedFolders.add(child.path);
+                  }
+                });
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                child: Row(
+                  children: [
+                    Icon(
+                      isCollapsed
+                          ? PhosphorIconsLight.caretRight
+                          : PhosphorIconsLight.caretDown,
+                      size: 13,
+                      color: colors.inkQuiet,
+                    ),
+                    const SizedBox(width: 5),
+                    Icon(
+                      isCollapsed
+                          ? PhosphorIconsLight.folder
+                          : PhosphorIconsLight.folderOpen,
+                      size: 16,
+                      color: colors.thresholdAmber,
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        child.name,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: colors.inkDeep,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Text(
+                      '${child.totalCount}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFeatures: PsyberTheme.tabularFigures,
+                        color: colors.inkFaint,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      key: Key('desk_folder_new_${child.path}'),
+                      tooltip: '在此文件夹新建纸页',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                      padding: EdgeInsets.zero,
+                      onPressed: () =>
+                          unawaited(_openNoteEditor(folder: child.path)),
+                      icon: Icon(
+                        PhosphorIconsLight.plus,
+                        size: 15,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (!isCollapsed) {
+        widgets.addAll(
+          _buildTreeWidgets(
+            context,
+            child,
+            depth: depth + 1,
+            residentName: residentName,
+            isSplit: isSplit,
+          ),
+        );
+      }
+    }
+
+    for (final item in folder.notes) {
+      widgets.add(
+        Padding(
+          padding: EdgeInsets.only(left: depth * 14.0),
+          child: Container(
+            decoration: depth > 0
+                ? BoxDecoration(
+                    border: Border(
+                      left: BorderSide(
+                        color: colors.hairline.withValues(alpha: 0.75),
+                        width: 1,
+                      ),
+                    ),
+                  )
+                : null,
+            padding: EdgeInsets.only(left: depth > 0 ? 8.0 : 0),
+            child: _DeskNoteCard(
+              key: Key('desk_tree_note_${item.path}'),
+              controller: widget.controller,
+              item: item,
+              residentName: residentName,
+              selected: isSplit &&
+                  !_creatingNewNote &&
+                  _selectedNote?.path == item.path,
+              onTap: () => unawaited(_openNoteEditor(path: item.path)),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final sortedFiles = folder.files.toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    for (final f in sortedFiles) {
+      widgets.add(
+        Padding(
+          padding: EdgeInsets.only(left: depth * 14.0),
+          child: Container(
+            decoration: depth > 0
+                ? BoxDecoration(
+                    border: Border(
+                      left: BorderSide(
+                        color: colors.hairline.withValues(alpha: 0.75),
+                        width: 1,
+                      ),
+                    ),
+                  )
+                : null,
+            padding: EdgeInsets.only(left: depth > 0 ? 8.0 : 0),
+            child: Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              decoration: BoxDecoration(
+                color: isSplit && _selectedRawFile?.relPath == f.path
+                    ? colors.userBubble
+                    : colors.letterSurface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isSplit && _selectedRawFile?.relPath == f.path
+                      ? colors.accentBorder
+                      : colors.hairline.withValues(alpha: 0.8),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: Key('desk_raw_file_${f.path}'),
+                onTap: () => unawaited(
+                  _openRawFilePreview(f.path, isImage: f.isImage),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  child: Row(
+                    children: [
+                      Icon(
+                        f.isImage
+                            ? PhosphorIconsLight.image
+                            : PhosphorIconsLight.fileText,
+                        size: 16,
+                        color: colors.inkQuiet,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          f.name.isNotEmpty ? f.name : f.path,
+                          style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        '${(f.size / 1024).clamp(0.1, 9999).toStringAsFixed(1)} KB',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontFeatures: PsyberTheme.tabularFigures,
+                          color: colors.inkFaint,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return widgets;
+  }
+
+  Widget _buildListContent(
+    BuildContext context, {
+    required String residentName,
+    required List<DeskNoteSummary> pinned,
+    required List<DeskNoteSummary> regular,
+    required bool isSplit,
+  }) {
+    final colors = context.colors;
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    if (_error != null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(_error!, style: TextStyle(color: colors.inkQuiet)),
+            const SizedBox(height: 12),
+            TextButton(onPressed: _load, child: const Text('重试')),
+          ],
+        ),
+      );
+    }
+
+    final treeRoot = _buildDeskTree(regular, _overview.files, _treeFilter);
+    final hasAnyTreeContent = regular.isNotEmpty || _overview.files.isNotEmpty;
+
+    return RefreshIndicator(
+      onRefresh: () => _load(silent: true),
+      child: ListView(
+        padding: EdgeInsets.fromLTRB(
+          16,
+          8,
+          16,
+          36 + widget.bottomClearance,
+        ),
+        children: [
+          if (pinned.isNotEmpty) ...[
+            _SectionHeader(
+              icon: PhosphorIconsLight.pushPin,
+              title: '桌边置顶便利贴',
+              trailing: '${pinned.length} 张',
+            ),
+            const SizedBox(height: 8),
+            for (final item in pinned)
+              _DeskPinnedCard(
+                controller: widget.controller,
+                item: item,
+                residentName: residentName,
+                selected: isSplit &&
+                    !_creatingNewNote &&
+                    _selectedNote?.path == item.path,
+                onTap: () => unawaited(_openNoteEditor(path: item.path)),
+                onToggleCheck: (idx) =>
+                    unawaited(_toggleChecklistItemOnCard(item, idx)),
+              ),
+            const SizedBox(height: 18),
+          ],
+          _SectionHeader(
+            icon: PhosphorIconsLight.folderSimple,
+            title: '共享文件树',
+            trailing: treeRoot.totalCount == 0 ? null : '${treeRoot.totalCount} 项',
+          ),
+          if (hasAnyTreeContent || _treeFilter.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('desk_tree_filter_field'),
+              controller: _filterCtrl,
+              onChanged: (v) => setState(() => _treeFilter = v),
+              style: TextStyle(fontSize: 13, color: colors.inkDeep),
+              decoration: InputDecoration(
+                hintText: '筛选文件名、路径或标题…',
+                hintStyle: TextStyle(fontSize: 12.5, color: colors.inkFaint),
+                prefixIcon: Icon(
+                  PhosphorIconsLight.magnifyingGlass,
+                  size: 15,
+                  color: colors.inkQuiet,
+                ),
+                prefixIconConstraints:
+                    const BoxConstraints(minWidth: 34, minHeight: 34),
+                suffixIcon: _treeFilter.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: '清除筛选',
+                        onPressed: () {
+                          _filterCtrl.clear();
+                          setState(() => _treeFilter = '');
+                        },
+                        icon: Icon(
+                          PhosphorIconsLight.x,
+                          size: 14,
+                          color: colors.inkQuiet,
+                        ),
+                      ),
+                isDense: true,
+                filled: true,
+                fillColor: colors.letterSurface,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: colors.hairline),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: colors.hairline),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: colors.accentBorder),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 8),
+          if (!hasAnyTreeContent && pinned.isEmpty)
+            _EmptyHintCard(
+              icon: PhosphorIconsLight.desk,
+              title: '书桌现在干干净净',
+              subtitle: '可以随手写一张便签、贴一张今日清单，或从「抽屉」把想共享的笔记摆上桌。',
+              actionLabel: '写第一张纸条',
+              onAction: () => unawaited(_openNoteEditor()),
+            )
+          else if (treeRoot.totalCount == 0 && _treeFilter.trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Center(
+                child: Text(
+                  '没有匹配「${_treeFilter.trim()}」的文件',
+                  style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                ),
+              ),
+            )
+          else
+            ..._buildTreeWidgets(
+              context,
+              treeRoot,
+              depth: 0,
+              residentName: residentName,
+              isSplit: isSplit,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDetailPane(BuildContext context) {
+    final colors = context.colors;
+    if (_loadingDetail) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    if (_creatingNewNote) {
+      return _DeskNoteSheet(
+        key: ValueKey('desk_inline_new_$_detailSessionId'),
+        controller: widget.controller,
+        initialDetail: null,
+        initialFolder: _creatingFolder,
+        existingFolders: _collectExistingFolders(),
+        imagePicker: widget.imagePicker,
+        inline: true,
+        onClose: _clearSelection,
+        onSavedDetail: (saved) {
+          setState(() {
+            _creatingNewNote = false;
+            _creatingFolder = null;
+            _selectedNote = saved;
+            _detailSessionId += 1;
+          });
+        },
+        onChanged: () => unawaited(_load(silent: true)),
+      );
+    }
+    if (_selectedNote != null) {
+      return _DeskNoteSheet(
+        key: ValueKey('desk_inline_${_selectedNote!.path}_$_detailSessionId'),
+        controller: widget.controller,
+        initialDetail: _selectedNote,
+        imagePicker: widget.imagePicker,
+        inline: true,
+        onClose: _clearSelection,
+        onSavedDetail: (saved) {
+          setState(() => _selectedNote = saved);
+        },
+        onChanged: () => unawaited(_load(silent: true)),
+      );
+    }
+    if (_selectedRawFile != null) {
+      final raw = _selectedRawFile!;
+      return _DeskRawFileSheet(
+        key: ValueKey('desk_inline_raw_${raw.relPath}_$_detailSessionId'),
+        controller: widget.controller,
+        relPath: raw.relPath,
+        isRasterImage: raw.isRasterImage,
+        textPreview: raw.textPreview,
+        inline: true,
+        onClose: _clearSelection,
+        onDeleted: () {
+          _clearSelection();
+          unawaited(_load(silent: true));
+        },
+      );
+    }
+    return Center(
+      key: const Key('desk_detail_empty_state'),
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(PhosphorIconsLight.desk, size: 32, color: colors.inkFaint),
+            const SizedBox(height: 12),
+            Text(
+              '从左侧挑一张纸页展开，或顺手写一张摆上桌',
+              textAlign: TextAlign.center,
+              style: PsyberTheme.editorialSerif.copyWith(
+                fontSize: 15,
+                color: colors.inkQuiet,
+              ),
+            ),
+            const SizedBox(height: 14),
+            OutlinedButton.icon(
+              onPressed: () => unawaited(_openNoteEditor()),
+              icon: const Icon(PhosphorIconsLight.notePencil, size: 15),
+              label: const Text('写一张放到书桌'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+    final leftHeaderPad = (widget.isWide && widget.desktopSidebarCollapsed)
+        ? (isMacOs ? 120.0 : 56.0)
+        : 16.0;
     final residentName = widget.controller.identityNotifier.value.residentSubject;
     final pinned = _overview.items.where((i) => i.pinned).toList(growable: false);
     final regular = _overview.items.where((i) => !i.pinned).toList(growable: false);
+
+    final newNoteButton = Material(
+      color: colors.celadonWash,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        key: const Key('desk_new_note_btn'),
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => unawaited(_openNoteEditor()),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(PhosphorIconsLight.notePencil, size: 15, color: colors.inkDeep),
+              const SizedBox(width: 5),
+              Text(
+                '写一张',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: colors.inkDeep,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    final responsiveBody = LayoutBuilder(
+      builder: (context, constraints) {
+        final isSplit = _isSplitViewport(context, constraints.maxWidth);
+        if (isSplit) {
+          final leftWidth = constraints.maxWidth >= 960 ? 356.0 : 304.0;
+          return Row(
+            children: [
+              SizedBox(
+                width: leftWidth,
+                child: Column(
+                  children: [
+                    if (widget.embedded)
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(leftHeaderPad, 16, 14, 10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '书桌',
+                                    style: PsyberTheme.editorialSerif.copyWith(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                      color: colors.inkDeep,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '你与$residentName共用的桌面',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: colors.inkQuiet,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            newNoteButton,
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: _buildListContent(
+                        context,
+                        residentName: residentName,
+                        pinned: pinned,
+                        regular: regular,
+                        isSplit: true,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              VerticalDivider(width: 1, thickness: 1, color: colors.hairline),
+              Expanded(
+                child: KeyedSubtree(
+                  key: const Key('desk_master_detail_pane'),
+                  child: _buildDetailPane(context),
+                ),
+              ),
+            ],
+          );
+        }
+
+        final narrowList = Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
+            child: _buildListContent(
+              context,
+              residentName: residentName,
+              pinned: pinned,
+              regular: regular,
+              isSplit: false,
+            ),
+          ),
+        );
+
+        if (!widget.embedded) return narrowList;
+
+        return Column(
+          children: [
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 820),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '你与$residentName共用的桌面',
+                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        ),
+                      ),
+                      newNoteButton,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Expanded(child: narrowList),
+          ],
+        );
+      },
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(
+        color: colors.mineralCanvas,
+        child: responsiveBody,
+      );
+    }
 
     return Scaffold(
       backgroundColor: colors.mineralCanvas,
@@ -224,200 +996,11 @@ class _DeskPageState extends State<DeskPage> {
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: TextButton.icon(
-              key: const Key('desk_new_note_btn'),
-              onPressed: () => unawaited(_openNoteEditor()),
-              icon: Icon(PhosphorIconsLight.notePencil, size: 16, color: colors.accent),
-              label: Text(
-                '写一张',
-                style: TextStyle(color: colors.accent, fontWeight: FontWeight.w500),
-              ),
-            ),
+            child: newNoteButton,
           ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-          : _error != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_error!, style: TextStyle(color: colors.inkQuiet)),
-                      const SizedBox(height: 12),
-                      TextButton(onPressed: _load, child: const Text('重试')),
-                    ],
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: () => _load(silent: true),
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 36),
-                    children: [
-                      if (pinned.isNotEmpty) ...[
-                        _SectionHeader(
-                          icon: PhosphorIconsLight.pushPin,
-                          title: '桌边置顶便利贴',
-                          trailing: '${pinned.length} 张',
-                        ),
-                        const SizedBox(height: 8),
-                        for (final item in pinned)
-                          _DeskPinnedCard(
-                            controller: widget.controller,
-                            item: item,
-                            residentName: residentName,
-                            onTap: () => unawaited(_openNoteEditor(path: item.path)),
-                            onToggleCheck: (idx) =>
-                                unawaited(_toggleChecklistItemOnCard(item, idx)),
-                          ),
-                        const SizedBox(height: 18),
-                      ],
-                      _SectionHeader(
-                        icon: PhosphorIconsLight.notepad,
-                        title: '桌面纸页',
-                        trailing: regular.isEmpty ? null : '${regular.length} 份',
-                      ),
-                      const SizedBox(height: 8),
-                      if (regular.isEmpty && pinned.isEmpty)
-                        _EmptyHintCard(
-                          icon: PhosphorIconsLight.desk,
-                          title: '书桌现在干干净净',
-                          subtitle: '可以随手写一张便签、贴一张今日清单，或从「抽屉」把想共享的笔记摆上桌。',
-                          actionLabel: '写第一张纸条',
-                          onAction: () => unawaited(_openNoteEditor()),
-                        )
-                      else
-                        for (final item in regular)
-                          _DeskNoteCard(
-                            controller: widget.controller,
-                            item: item,
-                            residentName: residentName,
-                            onTap: () => unawaited(_openNoteEditor(path: item.path)),
-                          ),
-                      if (_overview.doorNotes.isNotEmpty) ...[
-                        const SizedBox(height: 18),
-                        InkWell(
-                          onTap: () => setState(() => _doorNotesExpanded = !_doorNotesExpanded),
-                          borderRadius: BorderRadius.circular(10),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: _SectionHeader(
-                              icon: PhosphorIconsLight.tray,
-                              title: '门缝纸条',
-                              trailing:
-                                  '${_overview.doorNotes.length} 张 ${_doorNotesExpanded ? "▴" : "▾"}',
-                            ),
-                          ),
-                        ),
-                        if (_doorNotesExpanded) ...[
-                          const SizedBox(height: 6),
-                          for (final note in _overview.doorNotes)
-                            Container(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: colors.slipPaper,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: colors.hairlineWarm),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Text(
-                                        note.role == 'user' ? '你留下的纸条' : '$residentName留下的纸条',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          color: colors.thresholdAmber,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                      const Spacer(),
-                                      Text(
-                                        _formatShortDate(note.createdAt),
-                                        style: TextStyle(fontSize: 11, color: colors.inkFaint),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    note.content,
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      height: 1.55,
-                                      color: colors.inkDeep,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                        ],
-                      ],
-                      if (_overview.files.isNotEmpty) ...[
-                        const SizedBox(height: 18),
-                        InkWell(
-                          onTap: () => setState(() => _filesExpanded = !_filesExpanded),
-                          borderRadius: BorderRadius.circular(10),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: _SectionHeader(
-                              icon: PhosphorIconsLight.paperclip,
-                              title: '桌角文件',
-                              trailing:
-                                  '${_overview.files.length} 个 ${_filesExpanded ? "▴" : "▾"}',
-                            ),
-                          ),
-                        ),
-                        if (_filesExpanded) ...[
-                          const SizedBox(height: 6),
-                          for (final f in _overview.files)
-                            Container(
-                              margin: const EdgeInsets.only(bottom: 8),
-                              decoration: BoxDecoration(
-                                color: colors.letterSurface,
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(color: colors.hairline),
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: InkWell(
-                                key: Key('desk_raw_file_${f.path}'),
-                                onTap: () => unawaited(
-                                  _openRawFilePreview(f.path, isImage: f.isImage),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        f.isImage
-                                            ? PhosphorIconsLight.image
-                                            : PhosphorIconsLight.fileText,
-                                        size: 16,
-                                        color: colors.inkQuiet,
-                                      ),
-                                      const SizedBox(width: 10),
-                                      Expanded(
-                                        child: Text(
-                                          f.path,
-                                          style: TextStyle(fontSize: 13, color: colors.inkDeep),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ),
-                                      Text(
-                                        '${(f.size / 1024).clamp(0.1, 9999).toStringAsFixed(1)} KB',
-                                        style: TextStyle(fontSize: 11, color: colors.inkFaint),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ],
-                    ],
-                  ),
-                ),
+      body: responsiveBody,
     );
   }
 }
@@ -427,6 +1010,7 @@ class _DeskPinnedCard extends StatefulWidget {
     required this.controller,
     required this.item,
     required this.residentName,
+    this.selected = false,
     required this.onTap,
     required this.onToggleCheck,
   });
@@ -434,6 +1018,7 @@ class _DeskPinnedCard extends StatefulWidget {
   final AppController controller;
   final DeskNoteSummary item;
   final String residentName;
+  final bool selected;
   final VoidCallback onTap;
   final ValueChanged<int> onToggleCheck;
 
@@ -486,12 +1071,16 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
-        color: colors.slipPaper,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: colors.hairlineWarm),
+        color: widget.selected ? colors.userBubble : colors.slipPaper,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: widget.selected
+              ? colors.accentBorder
+              : colors.hairlineWarm.withValues(alpha: 0.85),
+        ),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         onTap: widget.onTap,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
@@ -520,7 +1109,11 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
                   else if (widget.item.checklistSummary != null)
                     Text(
                       '${widget.item.checklistSummary!.done}/${widget.item.checklistSummary!.total}',
-                      style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFeatures: PsyberTheme.tabularFigures,
+                        color: colors.thresholdAmber,
+                      ),
                     ),
                 ],
               ),
@@ -581,15 +1174,18 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
 
 class _DeskNoteCard extends StatelessWidget {
   const _DeskNoteCard({
+    super.key,
     required this.controller,
     required this.item,
     required this.residentName,
+    this.selected = false,
     required this.onTap,
   });
 
   final AppController controller;
   final DeskNoteSummary item;
   final String residentName;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
@@ -598,16 +1194,20 @@ class _DeskNoteCard extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       decoration: BoxDecoration(
-        color: item.isCapsuleConcealed ? colors.slipPaper : colors.letterSurface,
-        borderRadius: BorderRadius.circular(14),
+        color: selected
+            ? colors.userBubble
+            : (item.isCapsuleConcealed ? colors.slipPaper : colors.letterSurface),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: item.isCapsuleReady
-              ? colors.thresholdAmber.withValues(alpha: 0.55)
-              : colors.hairline,
+          color: selected
+              ? colors.accentBorder
+              : (item.isCapsuleReady
+                  ? colors.thresholdAmber.withValues(alpha: 0.55)
+                  : colors.hairline.withValues(alpha: 0.8)),
         ),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.all(14),
@@ -718,18 +1318,103 @@ class _DeskNoteCard extends StatelessWidget {
   }
 }
 
+class _DeskTreeFolderNode {
+  _DeskTreeFolderNode({
+    required this.name,
+    required this.path,
+  });
+
+  final String name;
+  final String path;
+  final Map<String, _DeskTreeFolderNode> children = <String, _DeskTreeFolderNode>{};
+  final List<DeskNoteSummary> notes = <DeskNoteSummary>[];
+  final List<DeskFileSummary> files = <DeskFileSummary>[];
+
+  int get totalCount {
+    var count = notes.length + files.length;
+    for (final child in children.values) {
+      count += child.totalCount;
+    }
+    return count;
+  }
+}
+
+_DeskTreeFolderNode _buildDeskTree(
+  List<DeskNoteSummary> regular,
+  List<DeskFileSummary> files,
+  String filter,
+) {
+  final root = _DeskTreeFolderNode(name: '', path: '');
+  final q = filter.trim().toLowerCase();
+
+  _DeskTreeFolderNode ensureFolder(List<String> folderParts) {
+    var current = root;
+    for (var i = 0; i < folderParts.length; i++) {
+      final seg = folderParts[i];
+      final folderPath = folderParts.sublist(0, i + 1).join('/');
+      current = current.children.putIfAbsent(
+        seg,
+        () => _DeskTreeFolderNode(name: seg, path: folderPath),
+      );
+    }
+    return current;
+  }
+
+  for (final item in regular) {
+    if (q.isNotEmpty) {
+      final matched = item.path.toLowerCase().contains(q) ||
+          item.title.toLowerCase().contains(q) ||
+          item.excerpt.toLowerCase().contains(q);
+      if (!matched) continue;
+    }
+    final parts = item.path
+        .split('/')
+        .where((s) => s.trim().isNotEmpty)
+        .toList(growable: false);
+    final folderParts = parts.length > 1 ? parts.sublist(0, parts.length - 1) : const <String>[];
+    ensureFolder(folderParts).notes.add(item);
+  }
+
+  for (final file in files) {
+    if (q.isNotEmpty) {
+      final matched = file.path.toLowerCase().contains(q) ||
+          file.name.toLowerCase().contains(q);
+      if (!matched) continue;
+    }
+    final parts = file.path
+        .split('/')
+        .where((s) => s.trim().isNotEmpty)
+        .toList(growable: false);
+    final folderParts = parts.length > 1 ? parts.sublist(0, parts.length - 1) : const <String>[];
+    ensureFolder(folderParts).files.add(file);
+  }
+
+  return root;
+}
+
 class _DeskNoteSheet extends StatefulWidget {
   const _DeskNoteSheet({
+    super.key,
     required this.controller,
     required this.initialDetail,
+    this.initialFolder,
+    this.existingFolders = const <String>[],
     this.imagePicker,
     required this.onChanged,
+    this.inline = false,
+    this.onClose,
+    this.onSavedDetail,
   });
 
   final AppController controller;
   final DeskNoteDetail? initialDetail;
+  final String? initialFolder;
+  final List<String> existingFolders;
   final ImageFilePicker? imagePicker;
   final VoidCallback onChanged;
+  final bool inline;
+  final VoidCallback? onClose;
+  final ValueChanged<DeskNoteDetail>? onSavedDetail;
 
   @override
   State<_DeskNoteSheet> createState() => _DeskNoteSheetState();
@@ -737,6 +1422,7 @@ class _DeskNoteSheet extends StatefulWidget {
 
 class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   DeskNoteDetail? _detail;
+  late final TextEditingController _folderCtrl;
   late final TextEditingController _titleCtrl;
   late final TextEditingController _contentCtrl;
   late String _kind;
@@ -751,6 +1437,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     super.initState();
     _detail = widget.initialDetail;
     final d = _detail;
+    _folderCtrl = TextEditingController(text: widget.initialFolder ?? '');
     _titleCtrl = TextEditingController(text: d?.title ?? '');
     _contentCtrl = TextEditingController(text: d?.content ?? '');
     _kind = d?.kind ?? 'note';
@@ -761,10 +1448,49 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   }
 
   @override
+  void didUpdateWidget(covariant _DeskNoteSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final next = widget.initialDetail;
+    if (next != null &&
+        next != oldWidget.initialDetail &&
+        !_editing &&
+        !_saving) {
+      _detail = next;
+      _titleCtrl.text = next.title;
+      _contentCtrl.text = next.content;
+      _kind = next.kind;
+      _pinned = next.pinned;
+      _images = List<String>.of(next.images);
+      _unlockAt = next.unlockAt;
+    }
+  }
+
+  @override
   void dispose() {
+    _folderCtrl.dispose();
     _titleCtrl.dispose();
     _contentCtrl.dispose();
     super.dispose();
+  }
+
+  void _closeView() {
+    if (widget.inline) {
+      if (_editing && _detail != null) {
+        setState(() {
+          _editing = false;
+          _titleCtrl.text = _detail!.title;
+          _contentCtrl.text = _detail!.content;
+          _kind = _detail!.kind;
+          _pinned = _detail!.pinned;
+          _images = List<String>.of(_detail!.images);
+          _unlockAt = _detail!.unlockAt;
+        });
+      } else {
+        widget.onClose?.call();
+      }
+      return;
+    }
+    Navigator.of(context).pop();
   }
 
   Future<void> _save() async {
@@ -775,19 +1501,22 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     setState(() => _saving = true);
     try {
       final d = _detail;
+      DeskNoteDetail? saved;
       if (d == null) {
-        await widget.controller.createDeskNote(
+        final folderText = _folderCtrl.text.trim();
+        saved = await widget.controller.createDeskNote(
           title: title.isEmpty ? null : title,
           kind: _kind,
           content: content,
           pinned: _pinned,
           images: _images,
           unlockAt: _unlockAt,
+          folder: folderText.isEmpty ? null : folderText,
         );
       } else {
         final hadUnlock = d.unlockAt != null && d.unlockAt!.isNotEmpty;
         final hasUnlock = _unlockAt != null && _unlockAt!.trim().isNotEmpty;
-        await widget.controller.updateDeskFile(
+        saved = await widget.controller.updateDeskFile(
           path: d.path,
           title: title.isEmpty ? null : title,
           kind: _kind,
@@ -799,7 +1528,25 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
         );
       }
       widget.onChanged();
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      if (widget.inline) {
+        setState(() {
+          if (saved != null) {
+            _detail = saved;
+            _titleCtrl.text = saved.title;
+            _contentCtrl.text = saved.content;
+            _kind = saved.kind;
+            _pinned = saved.pinned;
+            _images = List<String>.of(saved.images);
+            _unlockAt = saved.unlockAt;
+          }
+          _editing = false;
+          _saving = false;
+        });
+        if (saved != null) widget.onSavedDetail?.call(saved);
+      } else {
+        Navigator.of(context).pop();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -825,6 +1572,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
           _unlockAt = unsealed.unlockAt;
           _saving = false;
         });
+        widget.onSavedDetail?.call(unsealed);
         widget.onChanged();
         return true;
       }
@@ -848,7 +1596,11 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
       await widget.controller.moveDeskToUserDrawer(d.path);
       widget.onChanged();
       if (mounted) {
-        Navigator.of(context).pop();
+        if (widget.inline) {
+          widget.onClose?.call();
+        } else {
+          Navigator.of(context).pop();
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已收进「我的抽屉」')),
         );
@@ -892,7 +1644,13 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     try {
       await widget.controller.deleteDeskFile(d.path);
       widget.onChanged();
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) {
+        if (widget.inline) {
+          widget.onClose?.call();
+        } else {
+          Navigator.of(context).pop();
+        }
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);
@@ -903,50 +1661,45 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final bottomInset = widget.inline ? 0.0 : MediaQuery.of(context).viewInsets.bottom;
     final d = _detail;
     final isNew = d == null;
     final concealed = d != null && d.isCapsuleConcealed;
 
-    return Container(
-      margin: const EdgeInsets.only(top: 56),
-      padding: EdgeInsets.fromLTRB(18, 16, 18, 18 + bottomInset),
-      decoration: BoxDecoration(
-        color: colors.mineralCanvas,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-        border: Border.all(color: colors.hairlineWarm),
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    isNew ? '写一张放到书桌' : (_editing ? '编辑书桌纸页' : d.title),
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: colors.inkDeep,
-                    ),
-                    overflow: TextOverflow.ellipsis,
+    final inner = SingleChildScrollView(
+      padding: widget.inline
+          ? const EdgeInsets.fromLTRB(28, 14, 56, 32)
+          : EdgeInsets.zero,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  isNew ? '写一张放到书桌' : (_editing ? '编辑书桌纸页' : d.title),
+                  style: PsyberTheme.editorialSerif.copyWith(
+                    fontSize: widget.inline ? 18 : 16,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
                   ),
+                  overflow: TextOverflow.ellipsis,
                 ),
-                if (!isNew && !_editing && !concealed)
-                  IconButton(
-                    tooltip: '编辑',
-                    onPressed: () => setState(() => _editing = true),
-                    icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
-                  ),
+              ),
+              if (!isNew && !_editing && !concealed)
                 IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                  tooltip: '编辑',
+                  onPressed: () => setState(() => _editing = true),
+                  icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
                 ),
-              ],
-            ),
+              IconButton(
+                tooltip: widget.inline && _editing && !isNew ? '取消编辑' : '关闭',
+                onPressed: _closeView,
+                icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+              ),
+            ],
+          ),
             const SizedBox(height: 10),
             if (_editing) ...[
               Wrap(
@@ -983,8 +1736,42 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                 unlockAt: _unlockAt,
                 onChanged: (v) => setState(() => _unlockAt = v),
               ),
+              if (isNew) ...[
+                const SizedBox(height: 10),
+                if (widget.existingFolders.isNotEmpty) ...[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('根目录'),
+                        selected: _folderCtrl.text.trim().isEmpty,
+                        onSelected: (_) => setState(() => _folderCtrl.clear()),
+                      ),
+                      for (final folder in widget.existingFolders)
+                        ChoiceChip(
+                          label: Text(folder),
+                          selected: _folderCtrl.text.trim() == folder,
+                          onSelected: (_) => setState(() => _folderCtrl.text = folder),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                TextField(
+                  key: const Key('desk_note_folder_input'),
+                  controller: _folderCtrl,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    hintText: '所属文件夹（留空放在根目录，如 trips/kyoto）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               TextField(
+                key: const Key('desk_note_title_input'),
                 controller: _titleCtrl,
                 decoration: const InputDecoration(
                   hintText: '标题（可留空自动生成）',
@@ -994,6 +1781,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
               ),
               const SizedBox(height: 10),
               TextField(
+                key: const Key('desk_note_content_input'),
                 controller: _contentCtrl,
                 minLines: 6,
                 maxLines: 14,
@@ -1137,7 +1925,27 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
               ),
           ],
         ),
+      );
+
+    if (widget.inline) {
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: inner,
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 56),
+      padding: EdgeInsets.fromLTRB(18, 16, 18, 18 + bottomInset),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        border: Border.all(color: colors.hairlineWarm),
       ),
+      child: inner,
     );
   }
 }
@@ -1173,7 +1981,11 @@ class _SectionHeader extends StatelessWidget {
         if (trailing != null)
           Text(
             trailing!,
-            style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+            style: TextStyle(
+              fontSize: 11.5,
+              fontFeatures: PsyberTheme.tabularFigures,
+              color: colors.inkFaint,
+            ),
           ),
       ],
     );
@@ -1233,11 +2045,14 @@ class _EmptyHintCard extends StatelessWidget {
 
 class _DeskRawFileSheet extends StatefulWidget {
   const _DeskRawFileSheet({
+    super.key,
     required this.controller,
     required this.relPath,
     required this.isRasterImage,
     this.textPreview,
     required this.onDeleted,
+    this.inline = false,
+    this.onClose,
   });
 
   final AppController controller;
@@ -1245,6 +2060,8 @@ class _DeskRawFileSheet extends StatefulWidget {
   final bool isRasterImage;
   final String? textPreview;
   final VoidCallback onDeleted;
+  final bool inline;
+  final VoidCallback? onClose;
 
   @override
   State<_DeskRawFileSheet> createState() => _DeskRawFileSheetState();
@@ -1253,13 +2070,21 @@ class _DeskRawFileSheet extends StatefulWidget {
 class _DeskRawFileSheetState extends State<_DeskRawFileSheet> {
   bool _deleting = false;
 
+  void _closeView() {
+    if (widget.inline) {
+      widget.onClose?.call();
+      return;
+    }
+    Navigator.of(context).pop();
+  }
+
   Future<void> _delete() async {
     if (_deleting) return;
     setState(() => _deleting = true);
     try {
       await widget.controller.deleteDeskFile(widget.relPath);
       widget.onDeleted();
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) _closeView();
     } catch (e) {
       if (!mounted) return;
       setState(() => _deleting = false);
@@ -1271,6 +2096,82 @@ class _DeskRawFileSheetState extends State<_DeskRawFileSheet> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final rawUrl = widget.controller.deskRawUrl(widget.relPath);
+    final inner = SingleChildScrollView(
+      padding: widget.inline
+          ? const EdgeInsets.fromLTRB(28, 14, 56, 32)
+          : EdgeInsets.zero,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  widget.relPath,
+                  style: PsyberTheme.editorialSerif.copyWith(
+                    fontSize: widget.inline ? 17 : 15.5,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IconButton(
+                tooltip: '关闭',
+                onPressed: _closeView,
+                icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (widget.isRasterImage && rawUrl != null)
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: Image.network(rawUrl, fit: BoxFit.contain),
+            )
+          else
+            Container(
+              key: const Key('desk_raw_preview_text'),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: SelectableText(
+                widget.textPreview ?? '',
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.55,
+                  color: colors.inkDeep,
+                  fontFamily: 'monospace',
+                ),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: _deleting ? null : _delete,
+              icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
+              label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (widget.inline) {
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: inner,
+        ),
+      );
+    }
+
     return Container(
       margin: const EdgeInsets.only(top: 72),
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 22),
@@ -1279,68 +2180,7 @@ class _DeskRawFileSheetState extends State<_DeskRawFileSheet> {
         borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
         border: Border.all(color: colors.hairlineWarm),
       ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    widget.relPath,
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 15.5,
-                      fontWeight: FontWeight.w600,
-                      color: colors.inkDeep,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            if (widget.isRasterImage && rawUrl != null)
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.network(rawUrl, fit: BoxFit.contain),
-              )
-            else
-              Container(
-                key: const Key('desk_raw_preview_text'),
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: colors.letterSurface,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: colors.hairline),
-                ),
-                child: SelectableText(
-                  widget.textPreview ?? '',
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.55,
-                    color: colors.inkDeep,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-              ),
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                onPressed: _deleting ? null : _delete,
-                icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
-                label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
-              ),
-            ),
-          ],
-        ),
-      ),
+      child: inner,
     );
   }
 }
