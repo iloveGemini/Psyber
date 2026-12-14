@@ -1858,4 +1858,226 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("审查回归：前台建连后离开立即取消待发通知、满 3 次重试不提前夹带、且并发新消息/新信号不被失败回写覆盖", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-trigger-review-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 14, 2, 0, 0), tz); // 10:00 CST
+    const mockModel = new MockChatModel();
+    const sentDesktop: NotificationPayload[] = [];
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      desktopSender: async (payload) => {
+        sentDesktop.push(payload);
+      },
+    });
+
+    try {
+      const token = "psyber-review-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-review-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Test iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          circadian: { dailyWakeBudget: 10, proactiveEnabled: true },
+          perception: { enabled: true, routine: { enabled: true }, desk: { enabled: true } },
+          notifications: { desktop: { enabled: true } },
+        }),
+      });
+
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-sched-rev",
+          name: "tool_call",
+          args: {
+            name: "schedule",
+            arguments: {
+              schedule: {
+                triggers: [
+                  { id: "woke", on: "routine.woke_up", cooldownMin: 30, note: "道早安" },
+                  { id: "bat", on: "routine.low_battery", cooldownMin: 30, note: "插电" },
+                ],
+              },
+              why: "审查回归",
+            },
+          },
+        },
+      ]);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "记下了。" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "设定规则", clientMessageId: "c-rev-1" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 1) 勿扰拦截离线推送 -> 期间前台 SSE 建连又断连 -> 关勿扰后绝不补发
+      clock.advance(40 * 60_000); // 10:40
+      mockModel.queueStream(async function* () {
+        await runtime.app.request("/api/v1/user-status", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ undisturbed: true }),
+        });
+        yield { type: "text_delta", delta: "早安！" };
+      });
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+      expect(sentDesktop.length).toBe(0);
+
+      // 模拟前台打开 App 订阅 SSE 随后关闭离开（tickHeartbeat 尚未运行）
+      const unsubFg = runtime.sse.subscribe(() => {}, { foreground: true });
+      unsubFg();
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      await runtime.tickHeartbeat();
+      expect(sentDesktop.length).toBe(0);
+
+      // 用户发一句消息重置未回计数，然后走出 30m 活跃窗口
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "收到。" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "继续", clientMessageId: "c-rev-2" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 2) woke 遇 API 失败进 5m 退避；1m 后 bat 在睡眠窗/勿扰外立即到期，绝不夹带尚在退避的 woke；且 woke 完整享 3 次重试
+      clock.advance(40 * 60_000); // 11:20
+      mockModel.queueStream(() => [{ type: "error", code: "PROVIDER_ERROR", message: "502", retryable: false }]);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+
+      // 11:21 在睡眠窗中入队 bat 后立刻出窗，触发 bat；woke 的 nextRetryAt 在 11:25，不应被提前夹带
+      clock.advance(60_000); // 11:21
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 12 }),
+      });
+      await runtime.waitForIdle();
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "去插电。" }]);
+      const batRes = await runtime.tickHeartbeat();
+      expect(batRes.action).toBe("trigger_catchup");
+      if (batRes.action === "trigger_catchup") {
+        expect(batRes.triggerId).toBe("bat");
+        expect(batRes.mergedTriggerIds).toBeUndefined();
+      }
+      expect(sentDesktop.length).toBe(1);
+
+      // woke 第 1、2 次重试均失败，第 3 次重试（11:35）仍保留并成功送达
+      for (const mins of [4, 5]) {
+        clock.advance(mins * 60_000);
+        mockModel.queueStream(() => [{ type: "error", code: "PROVIDER_ERROR", message: "502", retryable: false }]);
+        expect((await runtime.tickHeartbeat()).action).toBe("idle");
+      }
+      clock.advance(5 * 60_000); // 第 3 次重试到期
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "第3次重试终于早安！" }]);
+      const thirdRetry = await runtime.tickHeartbeat();
+      expect(thirdRetry.action).toBe("trigger_catchup");
+      if (thirdRetry.action === "trigger_catchup") {
+        expect(thirdRetry.triggerId).toBe("woke");
+      }
+      expect(sentDesktop.length).toBe(2);
+
+      // 用户发消息重置未回计数后再测并发新信号覆盖防护
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "好。" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "收到早安", clientMessageId: "c-rev-3" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 3) 补发唤醒期间若同 rule 新信号到达且本轮失败，旧信号失败回写绝不覆盖新信号
+      clock.advance(60 * 60_000); // 过 30m 冷却与活跃窗口
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 15 }),
+      });
+      await runtime.waitForIdle();
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+
+      // 在 catchup 执行期间推进时钟并上报更新的 8% 低电信号（走 wake_in_flight 入队），随后旧轮失败
+      let sentNewer = false;
+      mockModel.queueStream(async function* () {
+        if (!sentNewer) {
+          sentNewer = true;
+          clock.advance(11 * 60_000);
+          await runtime.app.request("/api/v1/perception/report", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 8 }),
+          });
+        }
+        yield { type: "error", code: "PROVIDER_ERROR", message: "502", retryable: false };
+      });
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+
+      // 新信号（8%）仍保留在队中且 nextRetryAt 为入队时刻，立即 tick 即可命中并带上 8% 摘要
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "只剩 8% 啦！" }]);
+      const newerCatchup = await runtime.tickHeartbeat();
+      expect(newerCatchup.action).toBe("trigger_catchup");
+      if (newerCatchup.action === "trigger_catchup") {
+        expect(newerCatchup.reason).toContain("8%");
+      }
+      expect(sentDesktop.length).toBe(3);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
