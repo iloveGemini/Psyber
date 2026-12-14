@@ -153,7 +153,9 @@ class _DeskPageState extends State<DeskPage> {
         final targetPath = updatedSelection!.path;
         final seqAtStart = _detailLoadSeq;
         unawaited(
-          widget.controller.loadDeskFile(targetPath).then((refreshed) {
+          widget.controller
+              .loadDeskFile(targetPath, markSeen: false)
+              .then((refreshed) {
             if (!mounted ||
                 refreshed == null ||
                 seqAtStart != _detailLoadSeq ||
@@ -564,6 +566,18 @@ class _DeskPageState extends State<DeskPage> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (f.hasUnreadUpdate) ...[
+                        Container(
+                          key: Key('desk_unread_${f.path}'),
+                          width: 7,
+                          height: 7,
+                          margin: const EdgeInsets.only(right: 8),
+                          decoration: BoxDecoration(
+                            color: colors.accent,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ],
                       Text(
                         '${(f.size / 1024).clamp(0.1, 9999).toStringAsFixed(1)} KB',
                         style: TextStyle(
@@ -1050,7 +1064,10 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
 
   Future<void> _loadChecks() async {
     try {
-      final detail = await widget.controller.loadDeskFile(widget.item.path);
+      final detail = await widget.controller.loadDeskFile(
+        widget.item.path,
+        markSeen: false,
+      );
       if (!mounted || detail == null) return;
       final parsed = <({bool done, String text})>[];
       for (final line in detail.content.split('\n')) {
@@ -1101,6 +1118,17 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
                       ),
                     ),
                   ),
+                  if (widget.item.hasUnreadUpdate)
+                    Container(
+                      key: Key('desk_unread_${widget.item.path}'),
+                      width: 7,
+                      height: 7,
+                      margin: const EdgeInsets.only(right: 8),
+                      decoration: BoxDecoration(
+                        color: colors.accent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
                   if (widget.item.capsuleState != 'none')
                     SpaceCapsuleBadge(
                       capsuleState: widget.item.capsuleState,
@@ -1238,6 +1266,17 @@ class _DeskNoteCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                  if (item.hasUnreadUpdate)
+                    Container(
+                      key: Key('desk_unread_${item.path}'),
+                      width: 7,
+                      height: 7,
+                      margin: const EdgeInsets.only(left: 6),
+                      decoration: BoxDecoration(
+                        color: colors.accent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
                   const SizedBox(width: 8),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),

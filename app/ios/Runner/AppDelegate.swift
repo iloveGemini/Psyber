@@ -41,6 +41,20 @@ import Translation
       if call.method == "getAppSupportDir" {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         result(dir?.path)
+      } else if call.method == "openExternalUrl" {
+        guard let args = call.arguments as? [String: Any],
+              let raw = args["url"] as? String,
+              let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+          result(false)
+          return
+        }
+        DispatchQueue.main.async {
+          UIApplication.shared.open(url, options: [:]) { ok in
+            result(ok)
+          }
+        }
       } else {
         result(FlutterMethodNotImplemented)
       }

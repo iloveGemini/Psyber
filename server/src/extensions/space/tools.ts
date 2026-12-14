@@ -157,6 +157,7 @@ export function registerSpaceTools(
         }
 
         if (decision === "move_to_desk" && res.deskCard && res.deskPath) {
+          space.markDeskResidentUpdate(res.deskPath, "moved");
           ctx.deskCards ??= [];
           ctx.deskCards.push(res.deskCard);
           ctx.onDeskCard?.(res.deskCard);

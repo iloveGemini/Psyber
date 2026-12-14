@@ -267,6 +267,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.impression === "string" ? { impression: args.impression } : {}),
         });
         const kind = item?.kind ?? "screen";
+        hub.markResidentUpdate(itemId, "progress", { emit: false });
         return {
           ok: true,
           output: `已更新你的记录：${getHubStatusLabel(kind, updated.status)}${updated.progressLabel ? ` · ${updated.progressLabel}` : ""}${updated.stance ? ` · ${STANCE_LABEL[updated.stance]}` : ""}${updated.impression ? ` · 「${updated.impression}」` : ""}`,
@@ -317,6 +318,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.anchor_label === "string" ? { anchorLabel: args.anchor_label } : {}),
           ...(typeof args.spoiler_guard === "boolean" ? { spoilerGuard: args.spoiler_guard } : {}),
         });
+        hub.markResidentUpdate(itemId, "note", { emit: false });
         return {
           ok: true,
           output: `已记录批注 [${note.id}]${note.anchorLabel ? `（位置：${note.anchorLabel}）` : ""}${note.spoilerGuard ? "，已开启防剧透折叠" : ""}。`,
@@ -414,6 +416,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
               impression: args.impression.trim(),
             });
           }
+          hub.markResidentUpdate(created.item.id, "item", { emit: false });
           return {
             ok: true,
             output: `已新建双人主题歌单 [${created.item.id}] 《${created.item.title}》，可用 hub.upsert_music(action="add_playlist_track", playlist_item_id="${created.item.id}", netease_id="...") 往里添歌。`,
@@ -434,6 +437,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             },
             "resident",
           );
+          hub.markResidentUpdate(updated.id, "track", { emit: false });
           return {
             ok: true,
             output: `已把曲目 ${neteaseId} 加入双人主题歌单《${updated.title}》（当前共 ${updated.meta.tracks?.length ?? 0} 首）。`,
@@ -460,6 +464,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             });
           }
           const latest = hub.getItemById(created.item.id) ?? created.item;
+          hub.markResidentUpdate(latest.id, "item");
           return {
             ok: true,
             output: `已收进音乐架子 [${latest.id}] 《${latest.title}》${latest.creator ? ` - ${latest.creator}` : ""}（${MUSIC_TYPE_LABEL[musicType]}）。`,

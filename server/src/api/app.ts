@@ -11,7 +11,12 @@ import { AsyncMutex } from "../core/mutex.ts";
 import { redactSecrets } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 import { shouldDigestCinemaSnapshot, type CinemaDigestSnapshotInput } from "../engine/digest.ts";
-import { formatCoarseWakePhrase, type DirectEngine, type TurnCheckpoint } from "../engine/direct.ts";
+import {
+  formatCoarseWakePhrase,
+  formatToolActionLabel,
+  type DirectEngine,
+  type TurnCheckpoint,
+} from "../engine/direct.ts";
 import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import { parseMessageBlocks } from "../expression/express.ts";
@@ -133,8 +138,31 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
       }
     : exprSticker;
   const recallCount = typeof meta.recallCount === "number" ? meta.recallCount : undefined;
-  const toolSummary = Array.isArray(meta.toolSummary) ? meta.toolSummary : undefined;
-  const journalSteps = Array.isArray(meta.journalSteps) ? meta.journalSteps : undefined;
+  const toolMode: "chat" | "wake" = ev.kind === "wake" ? "wake" : "chat";
+  const normalizeToolEntry = (entry: unknown): unknown => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const obj = entry as Record<string, unknown>;
+    const name = typeof obj.name === "string" ? obj.name.trim() : "";
+    const label = typeof obj.label === "string" ? obj.label.trim() : "";
+    if (name && (!label || label === name)) {
+      const translated = formatToolActionLabel(name, toolMode);
+      if (translated && translated !== name) {
+        return { ...obj, label: translated };
+      }
+    }
+    return entry;
+  };
+  const toolSummary = Array.isArray(meta.toolSummary)
+    ? meta.toolSummary.map(normalizeToolEntry)
+    : undefined;
+  const journalSteps = Array.isArray(meta.journalSteps)
+    ? meta.journalSteps.map((step) => {
+        if (!step || typeof step !== "object" || Array.isArray(step)) return step;
+        const sObj = step as Record<string, unknown>;
+        if (!Array.isArray(sObj.tools)) return step;
+        return { ...sObj, tools: sObj.tools.map(normalizeToolEntry) };
+      })
+    : undefined;
   const model = typeof meta.model === "string" ? meta.model : undefined;
   const usage = meta.usage && typeof meta.usage === "object" ? meta.usage : undefined;
   const videoClip =
@@ -185,7 +213,9 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
 
   const wakePhrase =
     ev.kind === "wake_trigger"
-      ? typeof meta.wakePhrase === "string" && meta.wakePhrase.trim()
+      ? typeof meta.wakePhrase === "string" &&
+        meta.wakePhrase.trim() &&
+        meta.wakePhrase.trim() !== "感知到动静醒的"
         ? meta.wakePhrase.trim()
         : formatCoarseWakePhrase(ev.content)
       : undefined;
@@ -2484,6 +2514,17 @@ export function createApp(deps: AppDeps): Hono {
   if (deps.music) {
     registerMusicRoutes(app, deps.music);
   }
+  app.get("/api/v1/space/unseen", async (c) => {
+    const deskPaths = deps.space ? await deps.space.getDeskUnseenPaths() : [];
+    const hubItemIds = deps.hub && deps.hub.isEnabled() ? deps.hub.getUnseenItemIds() : [];
+    return c.json({
+      deskCount: deskPaths.length,
+      hubCount: hubItemIds.length,
+      deskPaths,
+      hubItemIds,
+    });
+  });
+
   if (deps.hub) {
     registerHubRoutes(app, deps.hub);
   }

@@ -94,7 +94,8 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       const rawLimit = Number(c.req.query("limit") ?? 100);
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 100;
       const items = hub.listItems({ kind, status, actor, query, limit });
-      return c.json({ items });
+      const unseenCount = hub.getUnseenItemIds().length;
+      return c.json({ items, unseenCount });
     } catch (err) {
       const e = hubErrorResponse(err);
       return c.json(e.body, e.status);
@@ -185,7 +186,9 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   // ── 作品详情（按 User 视角过滤剧透） ──
   app.get("/api/v1/hub/items/:id", (c) => {
     try {
-      const detail = hub.getItemDetail(c.req.param("id"), "user");
+      const itemId = c.req.param("id");
+      const detail = hub.getItemDetail(itemId, "user");
+      hub.markUserSeen(itemId);
       return c.json(detail);
     } catch (err) {
       const e = hubErrorResponse(err);
@@ -224,10 +227,12 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   // ── 删除作品 ──
   app.delete("/api/v1/hub/items/:id", (c) => {
     try {
-      const deleted = hub.deleteItem(c.req.param("id"));
+      const itemId = c.req.param("id");
+      const deleted = hub.deleteItem(itemId);
       if (!deleted) {
         return c.json({ error: { code: "ITEM_NOT_FOUND", message: "架子上找不到这部作品" } }, 404);
       }
+      hub.markUserSeen(itemId);
       return c.json({ ok: true });
     } catch (err) {
       const e = hubErrorResponse(err);

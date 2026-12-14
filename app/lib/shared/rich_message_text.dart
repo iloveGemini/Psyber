@@ -1,35 +1,51 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import 'package:flutter/services.dart';
+import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import 'link_opener.dart';
 import 'theme.dart';
 
 /// 零第三方依赖的轻量正文渲染器：
-/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、加粗、斜体与行内代码，并保持文字可选中复制。
+/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、加粗、斜体、行内代码，
+/// 以及可点富文本链接（`[标题](https://...)`、裸网址、`psyber://desk/<path>`、`psyber://hub/<id>`），保持文字可选中复制。
 class RichMessageText extends StatelessWidget {
   const RichMessageText({
     super.key,
     required this.text,
     this.baseStyle,
     this.selectable = true,
+    this.onLinkTap,
   });
 
   final String text;
   final TextStyle? baseStyle;
   final bool selectable;
+  final ValueChanged<String>? onLinkTap;
 
-  Widget _buildRichText(TextSpan span, {StrutStyle? strutStyle}) {
-    if (selectable) {
-      return SelectableText.rich(span, strutStyle: strutStyle);
-    }
-    return Text.rich(span, strutStyle: strutStyle);
+  Widget _buildRichText(
+    String rawText,
+    TextStyle style,
+    PsyberColors colors,
+    ValueChanged<String>? effectiveOnLinkTap, {
+    StrutStyle? strutStyle,
+  }) {
+    return _InlineRichText(
+      text: rawText,
+      baseStyle: style,
+      colors: colors,
+      selectable: selectable,
+      strutStyle: strutStyle,
+      onLinkTap: effectiveOnLinkTap,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final effectiveOnLinkTap = onLinkTap ?? PsyberLinkScope.maybeOf(context);
     final style = baseStyle ??
         TextStyle(
           fontSize: 15.5,
@@ -45,10 +61,10 @@ class RichMessageText extends StatelessWidget {
     final blocks = _parseBlocks(text);
     if (blocks.length == 1 && blocks.first is _ParagraphBlock) {
       return _buildRichText(
-        TextSpan(
-          style: style,
-          children: _parseInline((blocks.first as _ParagraphBlock).text, style, colors),
-        ),
+        (blocks.first as _ParagraphBlock).text,
+        style,
+        colors,
+        effectiveOnLinkTap,
         strutStyle: strutStyle,
       );
     }
@@ -58,7 +74,14 @@ class RichMessageText extends StatelessWidget {
       children: [
         for (var i = 0; i < blocks.length; i++) ...[
           if (i > 0) SizedBox(height: _blockGap(blocks[i - 1], blocks[i])),
-          _buildBlock(context, blocks[i], style, strutStyle, colors),
+          _buildBlock(
+            context,
+            blocks[i],
+            style,
+            strutStyle,
+            colors,
+            effectiveOnLinkTap,
+          ),
         ],
       ],
     );
@@ -79,6 +102,7 @@ class RichMessageText extends StatelessWidget {
     TextStyle style,
     StrutStyle strutStyle,
     PsyberColors colors,
+    ValueChanged<String>? effectiveOnLinkTap,
   ) {
     switch (block) {
       case _DividerBlock():
@@ -107,10 +131,10 @@ class RichMessageText extends StatelessWidget {
           fontWeight: FontWeight.w600,
         );
         return _buildRichText(
-          TextSpan(
-            style: headingStyle,
-            children: _parseInline(text, headingStyle, colors),
-          ),
+          text,
+          headingStyle,
+          colors,
+          effectiveOnLinkTap,
         );
       case _CodeBlock(:final language, :final code):
         return _CodeBlockCard(language: language, code: code);
@@ -136,22 +160,78 @@ class RichMessageText extends StatelessWidget {
             ),
           ),
           child: _buildRichText(
-            TextSpan(
-              style: quoteStyle,
-              children: _parseInline(text, quoteStyle, colors),
-            ),
+            text,
+            quoteStyle,
+            colors,
+            effectiveOnLinkTap,
             strutStyle: strutStyle,
           ),
         );
       case _ParagraphBlock(:final text):
         return _buildRichText(
-          TextSpan(
-            style: style,
-            children: _parseInline(text, style, colors),
-          ),
+          text,
+          style,
+          colors,
+          effectiveOnLinkTap,
           strutStyle: strutStyle,
         );
     }
+  }
+}
+
+/// 负责托管并按生命周期释放段落内的链接 TapGestureRecognizer，防止手势泄漏。
+class _InlineRichText extends StatefulWidget {
+  const _InlineRichText({
+    required this.text,
+    required this.baseStyle,
+    required this.colors,
+    required this.selectable,
+    this.strutStyle,
+    this.onLinkTap,
+  });
+
+  final String text;
+  final TextStyle baseStyle;
+  final PsyberColors colors;
+  final bool selectable;
+  final StrutStyle? strutStyle;
+  final ValueChanged<String>? onLinkTap;
+
+  @override
+  State<_InlineRichText> createState() => _InlineRichTextState();
+}
+
+class _InlineRichTextState extends State<_InlineRichText> {
+  final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
+
+  void _disposeRecognizers() {
+    for (final rec in _recognizers) {
+      rec.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _disposeRecognizers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _disposeRecognizers();
+    final spans = _parseInline(
+      widget.text,
+      widget.baseStyle,
+      colors: widget.colors,
+      onLinkTap: widget.onLinkTap,
+      registerRecognizer: (rec) => _recognizers.add(rec),
+    );
+    final rootSpan = TextSpan(style: widget.baseStyle, children: spans);
+    if (widget.selectable) {
+      return SelectableText.rich(rootSpan, strutStyle: widget.strutStyle);
+    }
+    return Text.rich(rootSpan, strutStyle: widget.strutStyle);
   }
 }
 
@@ -380,11 +460,66 @@ List<_ContentBlock> _parseBlocks(String input) {
   return blocks;
 }
 
-final RegExp _inlinePattern = RegExp(r'(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)');
+final RegExp _inlinePattern = RegExp(
+  r'''(`[^`\n]+`|\[[^\]\n]+\]\((?:[^()\s\n]|\([^)\s\n]*\))+\)|https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)''',
+);
+final RegExp _markdownLinkPattern = RegExp(
+  r'^\[([^\]\n]+)\]\(((?:[^()\s\n]|\([^)\s\n]*\))+)\)$',
+);
 
-List<InlineSpan> _parseInline(String text, TextStyle baseStyle, [PsyberColors? colors]) {
+(String, String) _splitTrailingUrlPunct(String raw) {
+  var cut = raw.length;
+  final openParens = '('.allMatches(raw).length;
+  var closeParens = ')'.allMatches(raw).length;
+  while (cut > 0) {
+    final ch = raw[cut - 1];
+    if (ch == ')') {
+      if (closeParens > openParens) {
+        closeParens -= 1;
+        cut -= 1;
+        continue;
+      }
+      break;
+    }
+    if ('''.,;:!?'"'''.contains(ch)) {
+      cut -= 1;
+      continue;
+    }
+    break;
+  }
+  return (raw.substring(0, cut), raw.substring(cut));
+}
+
+List<InlineSpan> _parseInline(
+  String text,
+  TextStyle baseStyle, {
+  PsyberColors? colors,
+  ValueChanged<String>? onLinkTap,
+  void Function(TapGestureRecognizer)? registerRecognizer,
+}) {
   final spans = <InlineSpan>[];
   var cursor = 0;
+
+  TextSpan buildLinkSpan(String label, String url) {
+    final accent = colors?.accent ?? PsyberTheme.accent;
+    TapGestureRecognizer? recognizer;
+    if (onLinkTap != null) {
+      recognizer = TapGestureRecognizer()..onTap = () => onLinkTap(url);
+      registerRecognizer?.call(recognizer);
+    }
+    return TextSpan(
+      text: label,
+      style: TextStyle(
+        color: accent,
+        decoration: TextDecoration.underline,
+        decorationColor: accent.withValues(alpha: 0.45),
+        decorationThickness: 1.1,
+      ),
+      mouseCursor: onLinkTap != null ? SystemMouseCursors.click : null,
+      recognizer: recognizer,
+    );
+  }
+
   for (final match in _inlinePattern.allMatches(text)) {
     if (match.start > cursor) {
       spans.add(TextSpan(text: text.substring(cursor, match.start)));
@@ -401,18 +536,59 @@ List<InlineSpan> _parseInline(String text, TextStyle baseStyle, [PsyberColors? c
           ),
         ),
       );
+    } else if (token.startsWith('[')) {
+      final lm = _markdownLinkPattern.firstMatch(token);
+      if (lm != null) {
+        final label = lm.group(1)!;
+        final rawUrl = lm.group(2)!;
+        final parsed = parsePsyberLink(rawUrl);
+        if (parsed.kind != PsyberLinkKind.invalid) {
+          spans.add(buildLinkSpan(label, rawUrl));
+        } else {
+          spans.add(TextSpan(text: token));
+        }
+      } else {
+        spans.add(TextSpan(text: token));
+      }
+    } else if (token.startsWith('http://') || token.startsWith('https://')) {
+      final (cleanUrl, suffix) = _splitTrailingUrlPunct(token);
+      final parsed = parsePsyberLink(cleanUrl);
+      if (parsed.kind == PsyberLinkKind.externalUrl) {
+        spans.add(buildLinkSpan(cleanUrl, cleanUrl));
+        if (suffix.isNotEmpty) {
+          spans.add(TextSpan(text: suffix));
+        }
+      } else {
+        spans.add(TextSpan(text: token));
+      }
     } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
+      final inner = token.substring(2, token.length - 2);
+      const boldStyle = TextStyle(fontWeight: FontWeight.w600);
       spans.add(
         TextSpan(
-          text: token.substring(2, token.length - 2),
-          style: const TextStyle(fontWeight: FontWeight.w600),
+          style: boldStyle,
+          children: _parseInline(
+            inner,
+            baseStyle.merge(boldStyle),
+            colors: colors,
+            onLinkTap: onLinkTap,
+            registerRecognizer: registerRecognizer,
+          ),
         ),
       );
     } else if (token.startsWith('*') && token.endsWith('*') && token.length >= 2) {
+      final inner = token.substring(1, token.length - 1);
+      const italicStyle = TextStyle(fontStyle: FontStyle.italic);
       spans.add(
         TextSpan(
-          text: token.substring(1, token.length - 1),
-          style: const TextStyle(fontStyle: FontStyle.italic),
+          style: italicStyle,
+          children: _parseInline(
+            inner,
+            baseStyle.merge(italicStyle),
+            colors: colors,
+            onLinkTap: onLinkTap,
+            registerRecognizer: registerRecognizer,
+          ),
         ),
       );
     } else {

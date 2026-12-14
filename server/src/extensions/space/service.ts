@@ -438,18 +438,106 @@ export class SpaceService {
 
   // ==================== 1. 共享书桌（<dataDir>/desk/） ====================
 
+  private static readonly DESK_UNSEEN_CURSOR = "desk:user_unseen";
+
+  private readDeskUnseenMap(): Record<string, { updatedAt: number; action: string }> {
+    const raw = this.deps.events.getCursor(SpaceService.DESK_UNSEEN_CURSOR);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, { updatedAt: number; action: string }> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const norm = normalizeRelPosix(k);
+        if (!norm || !v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v as Record<string, unknown>;
+        const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+        const action = typeof rec.action === "string" && rec.action.trim() ? rec.action.trim() : "updated";
+        out[norm] = { updatedAt, action };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeDeskUnseenMap(map: Record<string, { updatedAt: number; action: string }>): void {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, 200);
+    this.deps.events.setCursor(
+      SpaceService.DESK_UNSEEN_CURSOR,
+      JSON.stringify(Object.fromEntries(entries)),
+    );
+  }
+
+  /** 记录 Psyber 新写入/修改/搬上书桌的文件，供前端亮起轻量未看提醒 */
+  markDeskResidentUpdate(relPath: string, action: "created" | "updated" | "moved" = "updated"): void {
+    const norm = normalizeRelPosix(relPath);
+    if (!norm) return;
+    const map = this.readDeskUnseenMap();
+    map[norm] = { updatedAt: this.deps.clock.now(), action };
+    this.writeDeskUnseenMap(map);
+  }
+
+  /** 用户打开、编辑、拆封、删除或移出某个书桌文件后清除其未看提醒；返回是否确实清掉了标记 */
+  markDeskUserSeen(relPath: string): boolean {
+    const norm = normalizeRelPosix(relPath);
+    if (!norm) return false;
+    const map = this.readDeskUnseenMap();
+    if (!(norm in map)) return false;
+    delete map[norm];
+    this.writeDeskUnseenMap(map);
+    return true;
+  }
+
+  markAllDeskUserSeen(): boolean {
+    const map = this.readDeskUnseenMap();
+    if (Object.keys(map).length === 0) return false;
+    this.writeDeskUnseenMap({});
+    return true;
+  }
+
+  /** 返回当前仍存在于磁盘且用户尚未点开查看的书桌更新路径列表（自动清理已删除的残留键） */
+  async getDeskUnseenPaths(): Promise<string[]> {
+    const map = this.readDeskUnseenMap();
+    const keys = Object.keys(map);
+    if (keys.length === 0) return [];
+    const alive: string[] = [];
+    let pruned = false;
+    for (const rel of keys) {
+      try {
+        const resolved = await this.resolveSafePath(this.deskDir, rel);
+        await fs.access(resolved.absPath);
+        alive.push(rel);
+      } catch {
+        delete map[rel];
+        pruned = true;
+      }
+    }
+    if (pruned) this.writeDeskUnseenMap(map);
+    alive.sort((a, b) => (map[b]?.updatedAt ?? 0) - (map[a]?.updatedAt ?? 0));
+    return alive;
+  }
+
   async listDesk(opts: { doorLimit?: number } = {}): Promise<DeskOverview> {
     await fs.mkdir(this.deskDir, { recursive: true });
     const scanned = await this.scanDirRecursive(this.deskDir);
+    const unseenMap = this.readDeskUnseenMap();
+    const existingPaths = new Set<string>();
     const items: DeskNoteSummary[] = [];
     const files: DeskFileSummary[] = [];
 
     for (const f of scanned) {
+      existingPaths.add(f.relPath);
+      const hasUnread = f.relPath in unseenMap;
       const ext = path.extname(f.relPath).toLowerCase();
       if (ext === ".md") {
         try {
           const raw = await fs.readFile(f.absPath, "utf8");
-          items.push(this.buildDeskNoteSummary(f.relPath, raw, f.birthtimeMs, f.mtimeMs));
+          const summary = this.buildDeskNoteSummary(f.relPath, raw, f.birthtimeMs, f.mtimeMs);
+          if (hasUnread) summary.hasUnreadUpdate = true;
+          items.push(summary);
         } catch {
           // 跳过不可读文件
         }
@@ -462,9 +550,20 @@ export class SpaceService {
           isImage,
           size: f.size,
           updatedAt: f.mtimeMs,
+          ...(hasUnread ? { hasUnreadUpdate: true } : {}),
         });
       }
     }
+
+    let pruned = false;
+    for (const key of Object.keys(unseenMap)) {
+      if (!existingPaths.has(key)) {
+        delete unseenMap[key];
+        pruned = true;
+      }
+    }
+    if (pruned) this.writeDeskUnseenMap(unseenMap);
+    const unseenCount = Object.keys(unseenMap).length;
 
     items.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -474,7 +573,7 @@ export class SpaceService {
 
     const doorLimit = Math.max(1, Math.min(100, opts.doorLimit ?? 30));
     const doorNotes = this.listRecentDoorNotes(doorLimit);
-    return { items, files, doorNotes };
+    return { items, files, doorNotes, unseenCount };
   }
 
   private buildDeskNoteSummary(

@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（音乐播放器对齐 Roxy 体验优化、胶囊歌词跑马灯、桌面切回保活与审查修复；客户端 `flutter analyze --no-pub` 零错误、`flutter test --no-pub` 97/97 全量回归通过）。
+> 最后更新：2026-12-14（感知唤醒细化、工具语义兜底、共享空间未看提醒、正文可点链接、桌面切回音乐保活及代码审查加固落地；后端 287/287、客户端 98/98 全量回归通过）。
 
-## 1. 当前阶段：「架子」Phase 1b（音乐）与音乐播放器体验优化
+## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
 
 ### 已完成
+- **感知唤醒细化、工具语义兜底、共享空间未看提醒与正文可点链接（`prompts/` + `docs/` + `server/` + `app/`，2026-12-14）**：
+  - **契约与提示词**：升级 [`prompts/main.md`](prompts/main.md)（v25）在常用能力中补充正文可点链接说明（`https://`、`psyber://desk/<相对路径>`、`psyber://hub/<item_id>`），同步 [`prompts/README.md`](prompts/README.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/API.md](docs/API.md)、[docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 与 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md)。
+  - **后端唤醒、工具与未看追踪**：`engine/direct.ts` 细化 `formatCoarseWakePhrase` 将感知触发提炼为 `感知到 · <信号摘要>`（支持合并多条、剥离内部调度尾巴且严禁泄露自留提示），补齐 `categorizeWakeTools` 的 `hub`/`image` 分类，并仅为对外写入/发布类 `mcp.*` 调用附带脱敏 `detail` 预览（过滤 `password`/`token`/`secret`/`apiKey`/`cookie` 等敏感键名并按 Unicode 码点安全截断）；`api/app.ts` 对历史 `感知到动静醒的` 与原始 `hub.*` 工具名自动回放转译，新增 `GET /api/v1/space/unseen`；`space/service.ts`、`api/space_routes.ts`（`GET /api/v1/desk/file` 支持 `?peek=1` 只读预览不误消标）、`extensions/fs_tools.ts`（`fs_move` 移出书桌即清旧未看键）与 `hub/service.ts`（免重发重复 `hub.updated`）基于 `task_cursors` 持久化未看游标；新增 `server/tests/wake_unseen_and_links.test.ts`（287/287 pass）。
+  - **Flutter 客户端与原生外链**：`silence_line.dart` 补齐 `hub`/`music`/`image` 独处活动痕；`turn_journal_card.dart` 展示外发 MCP 脱敏 `detail`；`app_controller.dart` / `app_drawers.dart` / `room_shell.dart` / `desk_page.dart` / `shelf_page.dart` 接入书桌与架子未看角标及条目红点（置顶清单卡后台预拉取勾选项传 `markSeen: false` / `?peek=1`，防后台预挂载误消标）；新增 `app/lib/shared/link_opener.dart`（`PsyberLinkScope` + 协议安全校验 + macOS/iOS 原生通道 + Windows `rundll32` 安全启动免 `cmd` 注入）并升级 `rich_message_text.dart` 支持加粗/斜体嵌套链接、平衡括号百科 URL 与裸网址直达；新增 `app/test/rich_links_and_unseen_test.dart`（98/98 pass）。
 - **音乐播放器参考 Roxy 体验优化（`app/`，2026-12-14）**：
   - **全链路音乐封面**：新增 `app/lib/features/music/music_cover_art.dart`（支持圆形黑胶唱片与圆角方形封面，加载中/空地址/失败平滑降级至暖纸主题图标）；同步补齐 `MusicTrackView.copyWith(coverUrl)` 与 `MusicPlaylistSummaryView`（`isFavorite`/`isMine`/`copywriter`）；在迷你胶囊（旋转黑胶封面）、抽屉正在播放主封面（桌面 148×148 / 移动 56×56）、曲目行缩略图、歌单网格卡片与网易云头像全面接入封面。
   - **歌单网格与详情钻取**：`music_drawer_sheet.dart` 桌面端（`>= 760px`）升级为 820×660 双栏布局（左侧 304px 播放器+白噪音+歌词，右侧曲库浏览）；「歌单」页由单排 `ChoiceChip` 升级为响应式封面网格（桌面 3 列 / 移动 2 列，带喜欢心标与曲目数胶囊），点击进入歌单详情页（`返回歌单` + `播放全部`）并保留「心动模式」入口。
@@ -80,6 +84,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **285/285 pass**（53 个文件，**4,682** 断言全绿，含 `tests/hub_music.test.ts` 网易云全形态、双人主题歌单、听歌自动归档/晋升、`book` 留坑及审查加固回归）。
-- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **97/97 pass**（含 `test/music_player_optimization_test.dart` 封面全链路、胶囊歌词跑马灯与长按收起、桌面切回保活、歌单网格钻取、无限私人漫游及审查回归）。
+- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **287/287 pass**（54 个文件，**4,733** 断言全绿，含 `tests/wake_unseen_and_links.test.ts` 感知唤醒细化、历史回放转译、外发 MCP 脱敏预览与书桌/架子未看消标及 `?peek=1`/敏感键脱敏审查回归）。
+- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **98/98 pass**（含 `test/rich_links_and_unseen_test.dart` 嵌套/括号链接、未看角标与置顶清单 `markSeen: false` 防后台误消标回归）。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。

@@ -184,6 +184,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
         _JournalToolStep(
           label: t.label.isNotEmpty ? t.label : t.name,
           status: t.status,
+          detail: t.detail,
         ),
       );
     }
@@ -194,6 +195,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
           _JournalToolStep(
             label: s.label.isNotEmpty ? s.label : s.name,
             status: s.ok ? 'done' : 'error',
+            detail: s.detail,
           ),
         );
       }
@@ -212,6 +214,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
             _JournalToolStep(
               label: t.label.isNotEmpty ? t.label : t.name,
               status: t.status,
+              detail: t.detail,
             ),
           );
         }
@@ -222,6 +225,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
               _JournalToolStep(
                 label: s.label.isNotEmpty ? s.label : s.name,
                 status: s.ok ? 'done' : 'error',
+                detail: s.detail,
               ),
             );
           }
@@ -260,6 +264,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
           nodes.add(
             _TimelineNode(
               title: tool.label,
+              detail: tool.detail,
               body: step.thinking,
               status: tool.status,
             ),
@@ -277,6 +282,7 @@ class _TurnJournalCardState extends State<TurnJournalCard> {
         nodes.add(
           _TimelineNode(
             title: tool.label,
+            detail: tool.detail,
             status: tool.status,
           ),
         );
@@ -923,6 +929,18 @@ class _TimelineStepRow extends StatelessWidget {
                           ],
                         ],
                       ),
+                    if (node.detail != null && node.detail!.trim().isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Text(
+                          node.detail!,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.45,
+                            color: colors.inkQuiet,
+                          ),
+                        ),
+                      ),
                     if (hasBody) ...[
                       if (hasTitle) const SizedBox(height: 4),
                       Row(
@@ -1093,11 +1111,13 @@ class _TimelineStepRow extends StatelessWidget {
 class _TimelineNode {
   const _TimelineNode({
     this.title,
+    this.detail,
     this.body,
     this.status = 'done',
   });
 
   final String? title;
+  final String? detail;
   final String? body;
   final String status;
 }
@@ -1109,9 +1129,14 @@ class _RenderedJournalStep {
 }
 
 class _JournalToolStep {
-  const _JournalToolStep({required this.label, required this.status});
+  const _JournalToolStep({
+    required this.label,
+    required this.status,
+    this.detail,
+  });
   final String label;
   final String status;
+  final String? detail;
 }
 
 /// 隐私敏感工具（look_at_screen）独立卡片：永不混入聚合折叠卡，保障用户知情权。

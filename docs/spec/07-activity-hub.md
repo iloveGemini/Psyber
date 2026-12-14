@@ -414,7 +414,8 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 
 | 端点 | 作用 |
 | :--- | :--- |
-| `GET /api/v1/hub/items?kind=screen\|music\|all` | 多品类列表（默认 `screen` 保向后兼容；`book` 返回 `400 UNSUPPORTED_KIND` 明确提示下一轮开放） |
+| `GET /api/v1/hub/items?kind=screen\|music\|all` | 多品类列表（默认 `screen` 保向后兼容，附 `unseenCount` 及条目级 `hasUnreadUpdate` / `unreadReason` 标出 Psyber 近期新增的批注/感想/作品/曲目；`book` 返回 `400 UNSUPPORTED_KIND` 明确提示下一轮开放） |
+| `GET /api/v1/space/unseen` | 统一返回书桌与架子未看更新计数 `{ deskCount, hubCount, deskPaths, hubItemIds }`；用户打开 `GET /api/v1/hub/items/:id` 自动清该作品未看标记并广播 `hub.updated` |
 | `POST /api/v1/hub/items` | 扩展 `kind='music'`：支持 `musicType` (`track`/`album`/`playlist`)、`neteaseId`（网易云导入并去重）或 `isCustomPlaylist: true`（新建双人主题歌单） |
 | `GET /api/v1/hub/music/search?q=&type=track\|album\|playlist` | 复用现成网易云音源搜索单曲 / 专辑 / 歌单候选 |
 | `GET /api/v1/hub/music/netease-playlists` | 列出当前网易云账号歌单（供一键导入架子） |

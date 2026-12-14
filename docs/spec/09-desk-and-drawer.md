@@ -224,8 +224,9 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/v1/desk` | 汇总书桌全景：返回 `{ items, files, doorNotes }`。<br>• `items`：`desk/` 下的 `.md` 暖纸条目（含 `path`, `title`, `kind`, `author`, `pinned`, `excerpt`, `checklistSummary?: { done, total }`, `images`, `createdAt`, `updatedAt`，按 `pinned DESC, updatedAt DESC` 排序）；<br>• `files`：`desk/` 下非 `.md` 文件（图片直接可预览，其余归「桌角文件」区，含 `path`, `name`, `mimeType`, `size`, `updatedAt`）；<br>• `doorNotes`：近期 `events(kind='door_note')` 投影（默认最近 30 条，支持 `?doorLimit=N`，带已读/拆阅态）。 |
-| `GET /api/v1/desk/file?path=<relPath>` | 读取书桌单个文本/Markdown 文件全文（含解析后的 frontmatter 与正文；图片/二进制文件走 `GET /api/v1/desk/raw?path=<relPath>`）。 |
+| `GET /api/v1/desk` | 汇总书桌全景：返回 `{ items, files, doorNotes, unseenCount }`。<br>• `items`：`desk/` 下的 `.md` 暖纸条目（含 `path`, `title`, `kind`, `author`, `pinned`, `excerpt`, `checklistSummary?: { done, total }`, `images`, `createdAt`, `updatedAt`, `hasUnreadUpdate?`，按 `pinned DESC, updatedAt DESC` 排序）；<br>• `files`：`desk/` 下非 `.md` 文件（图片直接可预览，其余归「桌角文件」区，含 `path`, `name`, `mimeType`, `size`, `updatedAt`, `hasUnreadUpdate?`）；<br>• `doorNotes`：近期 `events(kind='door_note')` 投影（默认最近 30 条，支持 `?doorLimit=N`，带已读/拆阅态）；<br>• `unseenCount`：当前来自 Psyber 且用户尚未点开查看的书桌更新数（用户读取/编辑/拆封/删除/移出或调 `POST /api/v1/desk/seen` 自动消标）。 |
+| `POST /api/v1/desk/seen` | 显式标记书桌未看更新已读：`{ path?: string, all?: boolean }` → 清除对应路径（或全部）未看标记并广播 SSE `desk.updated { action: "seen", path? }`。 |
+| `GET /api/v1/desk/file?path=<relPath>` | 读取书桌单个文本/Markdown 文件全文（含解析后的 frontmatter 与正文；默认自动清除该路径未看标记并广播 `seen`，传 `?peek=1` 可只读预览不消标；图片/二进制文件走 `GET /api/v1/desk/raw?path=<relPath>`）。 |
 | `POST /api/v1/desk/notes` | 用户在书桌新建一条随手记或便利贴：`{ title?, kind?: "note" \| "checklist", content, pinned?, images?, unlockAt? }` → 生成安全文件名落盘 `<dataDir>/desk/`，广播 SSE `desk.updated`。 |
 | `PATCH /api/v1/desk/file` | 用户更新书桌 Markdown 条目：`{ path, title?, content?, kind?, pinned?, images?, unlockAt? }`（支持快捷勾选便利贴项；`unlockAt: null` 可清除胶囊日期），更新 `updated` 并广播 `desk.updated`。 |
 | `POST /api/v1/desk/unseal` | 拆封书桌时间胶囊：`{ path }` → 写入 `unsealed_at`（**不改变 `contributors` 归属**），广播 SSE `desk.updated`，返回包含完整正文的 `item`。 |

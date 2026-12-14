@@ -93,6 +93,8 @@ export interface ToolProgressEvent {
   status: "running" | "done" | "error";
   step?: number;
   previewImageUrl?: string;
+  /** 仅对外发布/写入类外部 MCP 动作附带的简短脱敏预览（纯读/搜索类工具绝不透出） */
+  detail?: string;
 }
 
 export interface JournalStepTool {
@@ -101,6 +103,7 @@ export interface JournalStepTool {
   ok: boolean;
   kind: "general" | "screen";
   previewImageUrl?: string;
+  detail?: string;
 }
 
 export interface JournalStepRecord {
@@ -291,13 +294,124 @@ export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): 
   return toolName;
 }
 
-/** 参考 Roxy 粗粒度存在感：把底层唤醒缘由映射为面向用户的简短粗粒度短语，不暴露内部触发细节 */
+const OUTBOUND_MCP_VERB_RE =
+  /(?:^|[._-])(post|publish|send|create|write|edit|update|patch|delete|remove|comment|reply|upload|submit|push|tweet|mail|email|message|share|notify|broadcast|append|insert|put)(?:$|[._-])/i;
+
+const SENSITIVE_MCP_ARG_KEY_RE =
+  /(?:pass(?:word|phrase)?|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|auth(?:orization)?|cookie|credential|session[-_]?id|bearer|signature)/i;
+
+function clipCodePoints(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
+/** 对外发布/写入类外部 MCP 调用生成脱敏后的极简内容预览，防对外越界而不窥探纯读/搜索工具 */
+export function buildOutboundMcpDetail(
+  toolName: string,
+  args: Record<string, unknown>,
+): string | undefined {
+  if (!toolName.startsWith("mcp.")) return undefined;
+  const shortName = toolName.split(".").slice(2).join(".") || toolName;
+  if (!OUTBOUND_MCP_VERB_RE.test(shortName)) return undefined;
+
+  const preferredKeys = [
+    "title",
+    "subject",
+    "to",
+    "recipient",
+    "channel",
+    "repo",
+    "repository",
+    "url",
+    "body",
+    "content",
+    "text",
+    "message",
+    "comment",
+    "status",
+  ];
+  const parts: string[] = [];
+  const used = new Set<string>();
+  const pushVal = (k: string, raw: unknown) => {
+    if (parts.length >= 3 || used.has(k) || SENSITIVE_MCP_ARG_KEY_RE.test(k)) return;
+    if (typeof raw === "string") {
+      const cleaned = redactSecrets(raw.replace(/\s+/g, " ").trim()).text;
+      if (!cleaned) return;
+      used.add(k);
+      parts.push(`${k}: ${clipCodePoints(cleaned, 48)}`);
+    } else if (typeof raw === "number" || typeof raw === "boolean") {
+      used.add(k);
+      parts.push(`${k}: ${String(raw)}`);
+    }
+  };
+  for (const k of preferredKeys) {
+    if (k in args) pushVal(k, args[k]);
+  }
+  for (const [k, v] of Object.entries(args)) {
+    if (parts.length >= 3) break;
+    pushVal(k, v);
+  }
+  if (parts.length === 0) return undefined;
+  return clipCodePoints(parts.join(" · "), 120);
+}
+
+function cleanPerceptionSignalSummary(rawSummary: string): string {
+  let text = rawSummary.trim();
+  // 去掉开头紧凑时间戳（如 "18:20 "、"昨天 23:10 "、"12-14 08:05 "）
+  text = text.replace(/^(?:(?:昨天|前天)\s+|\d{1,2}-\d{1,2}\s+)?\d{1,2}:\d{2}\s+/, "");
+  // 去掉暂缓/重试内部调度尾巴
+  text = text.replace(/，此前因[^，\n]+(?:暂缓|重试)$/, "");
+  text = text.replace(
+    /（(?:夜间睡眠窗|自设勿扰时段|对方勿扰模式|当时正有唤醒进行中|唤醒调用异常重试)）$/,
+    "",
+  );
+  text = text.trim();
+  return clipCodePoints(text, 36);
+}
+
+function formatPerceptionWakePhrase(raw: string): string {
+  // 多条合并感知条件触发：仅提炼客观信号摘要，绝不泄露「当时留给自己的提示」
+  if (raw.includes("合并感知条件触发")) {
+    const summaries: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("- ")) continue;
+      const beforeNote = trimmed.slice(2).split("｜当时留给自己的提示")[0] ?? "";
+      const cleaned = cleanPerceptionSignalSummary(beforeNote);
+      if (cleaned) summaries.push(cleaned);
+    }
+    if (summaries.length > 1) {
+      return `感知到 · ${summaries[0]} 等 ${summaries.length} 项动静`;
+    }
+    if (summaries.length === 1) {
+      return `感知到 · ${summaries[0]}`;
+    }
+    return "感知到动静醒的";
+  }
+
+  // 单条感知条件触发：先截断内部自留提示，再提取外层括号内客观信号摘要
+  const head = (raw.split("｜当时留给自己的提示")[0] ?? raw).trim();
+  const marker = "感知条件触发（";
+  const startIdx = head.indexOf(marker);
+  if (startIdx >= 0) {
+    const endIdx = head.lastIndexOf("）");
+    if (endIdx > startIdx + marker.length) {
+      const inner = head.slice(startIdx + marker.length, endIdx);
+      const cleaned = cleanPerceptionSignalSummary(inner);
+      if (cleaned) return `感知到 · ${cleaned}`;
+    }
+  }
+  return "感知到动静醒的";
+}
+
+/** 参考 Roxy 粗粒度存在感：把底层唤醒缘由映射为面向用户的简短粗粒度短语，不暴露内部触发提示 */
 export function formatCoarseWakePhrase(wakeReason?: string | null): string {
   const raw = (wakeReason ?? "").trim();
   if (!raw) return "自己醒来了一会儿";
   if (raw.includes("一次性闹钟")) return "闹钟响了";
   if (raw.includes("每日定点")) return "到了定好的钟点";
-  if (raw.includes("感知条件触发")) return "感知到动静醒的";
+  if (raw.includes("感知条件触发")) return formatPerceptionWakePhrase(raw);
   if (raw.includes("勿扰时段")) return "走出勿扰时段醒的";
   if (raw.includes("一起看《")) return "一起看视频时醒的";
   if (raw.includes("门缝") || raw.includes("纸条")) return "门缝下有新纸条";
@@ -355,6 +469,10 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       add("screen");
     } else if (name.startsWith("music_")) {
       add("music");
+    } else if (name.startsWith("hub.")) {
+      add("hub");
+    } else if (name === "generate_image") {
+      add("image");
     } else if (name === "schedule") {
       add("schedule");
     } else if (name === "chat_history" || name === "user_prompt_history") {
@@ -398,13 +516,7 @@ export interface TurnCheckpoint {
     ok: boolean;
     output: string;
   }>;
-  toolSummary: Array<{
-    name: string;
-    label: string;
-    ok: boolean;
-    kind: "general" | "screen";
-    previewImageUrl?: string;
-  }>;
+  toolSummary: JournalStepTool[];
   toolProgress: ToolProgressEvent[];
   journalSteps?: JournalStepRecord[];
   pendingToolSteps?: PendingToolStepRecord[];
@@ -2489,13 +2601,7 @@ export class DirectEngine {
       ok: boolean;
       output: string;
     }> = cp ? [...cp.recordedToolCalls] : [];
-    const toolSummary: Array<{
-      name: string;
-      label: string;
-      ok: boolean;
-      kind: "general" | "screen";
-      previewImageUrl?: string;
-    }> = cp ? [...cp.toolSummary] : [];
+    const toolSummary: JournalStepTool[] = cp ? [...cp.toolSummary] : [];
     const toolProgress: ToolProgressEvent[] = cp ? cp.toolProgress.map((tp) => ({ ...tp, turnId })) : [];
     const liveToolProgress: ToolProgressEvent[] = toolProgress.map((tp) => ({ ...tp }));
     const upsertLiveToolProgress = (entry: ToolProgressEvent) => {
@@ -3137,6 +3243,9 @@ export class DirectEngine {
                 toolLabel = `回看 ${secAgo} 秒前画面`;
               }
             }
+            const outboundMcpDetail = !isPrivateFsOp
+              ? buildOutboundMcpDetail(innerName, innerArgs)
+              : undefined;
             if (!isEmbodiedOnly) {
               const runningProgress: ToolProgressEvent = {
                 turnId,
@@ -3146,6 +3255,7 @@ export class DirectEngine {
                 kind: toolKind,
                 status: "running",
                 step,
+                ...(outboundMcpDetail ? { detail: outboundMcpDetail } : {}),
               };
               upsertLiveToolProgress(runningProgress);
               opts.callbacks?.onToolProgress?.(runningProgress);
@@ -3196,6 +3306,7 @@ export class DirectEngine {
                   ok: result.ok,
                   kind: toolKind,
                   ...(previewImageUrl ? { previewImageUrl } : {}),
+                  ...(outboundMcpDetail ? { detail: outboundMcpDetail } : {}),
                 };
                 toolSummary.push(summaryEntry);
                 ensureJournalStep(step).tools.push(summaryEntry);
@@ -3209,6 +3320,7 @@ export class DirectEngine {
                 status: result.ok ? "done" : "error",
                 step,
                 ...(previewImageUrl ? { previewImageUrl } : {}),
+                ...(outboundMcpDetail ? { detail: outboundMcpDetail } : {}),
               };
               upsertLiveToolProgress(doneProgress);
               toolProgress.push(doneProgress);
