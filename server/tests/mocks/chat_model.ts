@@ -12,7 +12,10 @@ export class MockChatModel implements ChatModelClient {
   public readonly requests: ChatStreamRequest[] = [];
   private readonly queue: MockStreamHandler[] = [];
 
-  constructor(public readonly contextWindow: number = 200_000) {}
+  constructor(
+    public readonly contextWindow: number = 200_000,
+    public readonly supportsAudioInput: boolean = false,
+  ) {}
 
   queueStream(handler: MockStreamHandler): void {
     this.queue.push(handler);

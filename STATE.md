@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（感知唤醒细化、工具语义兜底、共享空间未看提醒、正文可点链接、桌面切回音乐保活及代码审查加固落地；后端 287/287、客户端 98/98 全量回归通过）。
+> 最后更新：2026-12-14（桌面系统音频主模型当轮直听、`digest` 摘要、`view_media` 历史音频重听与代码审查加固；后端 295/295、客户端 102/102 全量回归及 `flutter build macos --debug` 通过）。
 
 ## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
 
 ### 已完成
+- **桌面系统音频按需截取与 `digest` 听觉理解（Step 1–2，2026-12-14）**：
+  - **契约与后端**：更新 [docs/API.md](docs/API.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)、[`prompts/main.md`](prompts/main.md)（v26）与 [`prompts/README.md`](prompts/README.md)，扩展 `voiceClip.source?: "mic" | "system_audio"`；新增 `server/src/llm/audio_digest.ts`（`GoogleAudioDigestClient` / `OpenAiAudioDigestClient` / `DynamicAudioDigestClient` 复用 `slots.digest`）；`llm/client.ts` 与 `llm/router.ts` 通过随机 nonce `audioByToken` 占位符与 `onPayload` 原位替换，支持主消息与 `toolResult.audios` 临时注入、解决历史含 `toolResult` 时错位与正文碰撞，支持 `inputModalities` 覆盖热刷新、降级非音频模型提示重写与 `m4a` 兼容；跨轮历史保留 `[音频引用: media:<hash>]` 与 `attachmentDigest` 保缓存（`tidy.ts`/`chat_history.ts` 同步带 hash），`extensions/view_media.ts` 同步支持历史音频重听（支持音频主模型当轮直听并跨轮回收，纯文本主模型自动降级 `audioDigestClient`），审查修复 OpenRouter/Vertex 端点路由、不可用槽位 `409`/防误标 `failed`、图文+音频混发防重复与等待响应 `AbortSignal`，新增 `tests/system_audio.test.ts`（295/295 pass）。
+  - **macOS 原生与客户端**：新增 `app/macos/Runner/SystemAudioController.swift`（macOS 14.2+ 沙盒 `CoreAudio Process Tap` 零虚拟声卡、用户主动录制默认含内置唱片角并预留 `excludeSelf` 参数、导出 96kbps AAC `.m4a`；审查修复交错 PCM `stride` 步进与整型兜底、高采样率声卡夹逼重采样、自动停止代次防串台、`Unmanaged<CFString>` 防泄漏与 `deinit` 清理）并配置 `NSAudioCaptureUsageDescription`；新增 `app/lib/core/media/system_audio_bridge.dart`，扩展 `VoiceClipInfo`、`VoiceTile`（「桌面音频」标识与回放）、`timeline_items.dart`（纯音频「听觉摘要」微标与重试入口）、`AdaptiveComposer`（录 15s 电脑声音按钮、实时波纹倒计时、无声原因提示与启动期取消防竞态）与 `ChatPage` / `RoomShell`，新增 `app/test/system_audio_test.dart`（102/102 pass，`flutter build macos --debug` 通过）。
 - **感知唤醒细化、工具语义兜底、共享空间未看提醒与正文可点链接（`prompts/` + `docs/` + `server/` + `app/`，2026-12-14）**：
   - **契约与提示词**：升级 [`prompts/main.md`](prompts/main.md)（v25）在常用能力中补充正文可点链接说明（`https://`、`psyber://desk/<相对路径>`、`psyber://hub/<item_id>`），同步 [`prompts/README.md`](prompts/README.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/API.md](docs/API.md)、[docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 与 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md)。
   - **后端唤醒、工具与未看追踪**：`engine/direct.ts` 细化 `formatCoarseWakePhrase` 将感知触发提炼为 `感知到 · <信号摘要>`（支持合并多条、剥离内部调度尾巴且严禁泄露自留提示），补齐 `categorizeWakeTools` 的 `hub`/`image` 分类，并仅为对外写入/发布类 `mcp.*` 调用附带脱敏 `detail` 预览（过滤 `password`/`token`/`secret`/`apiKey`/`cookie` 等敏感键名并按 Unicode 码点安全截断）；`api/app.ts` 对历史 `感知到动静醒的` 与原始 `hub.*` 工具名自动回放转译，新增 `GET /api/v1/space/unseen`；`space/service.ts`、`api/space_routes.ts`（`GET /api/v1/desk/file` 支持 `?peek=1` 只读预览不误消标）、`extensions/fs_tools.ts`（`fs_move` 移出书桌即清旧未看键）与 `hub/service.ts`（免重发重复 `hub.updated`）基于 `task_cursors` 持久化未看游标；新增 `server/tests/wake_unseen_and_links.test.ts`（287/287 pass）。
@@ -77,6 +80,7 @@
 - **基座与早期阶段（2026-11-21–30，详情见 `git log`）**：完成官方白名单 OAuth（OpenAI/OpenRouter）、四层时间梗概独立写作轮（`gist_pass`）、`favorite/`/`lessons/`/`sensitive/` 2 层子目录与高敏物理隔离、`userPrompt` 版本注入、`chat_history`/`event_fts`、源头凭证脱敏（`redact.ts`）、对外记忆 MCP 两阶段、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
+- **桌面系统音频 Step 3（Psyber 主动听）**：按 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §6.2 `look_at_screen` 同款治理补齐 Tier 3 `listen_system_audio`、SSE 客户端采集闭环、`inCall` 避让与透明感知账本。
 - **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
 - **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
@@ -84,6 +88,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **287/287 pass**（54 个文件，**4,733** 断言全绿，含 `tests/wake_unseen_and_links.test.ts` 感知唤醒细化、历史回放转译、外发 MCP 脱敏预览与书桌/架子未看消标及 `?peek=1`/敏感键脱敏审查回归）。
-- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **98/98 pass**（含 `test/rich_links_and_unseen_test.dart` 嵌套/括号链接、未看角标与置顶清单 `markSeen: false` 防后台误消标回归）。
+- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **295/295 pass**（55 个文件，4,826 断言，含 `tests/system_audio.test.ts` 审查与 `view_media` 重听音频回归）。
+- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **102/102 pass**（含 `test/system_audio_test.dart` 审查回归）；`flutter build macos --debug` 编译通过。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。

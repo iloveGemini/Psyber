@@ -702,17 +702,23 @@ class VoiceClipInfo {
     required this.mediaHash,
     required this.durationSec,
     this.mimeType = 'audio/mp4',
+    this.source = 'mic',
   });
 
   final String mediaHash;
   final double durationSec;
   final String mimeType;
+  final String source;
+
+  bool get isSystemAudio => source == 'system_audio';
 
   factory VoiceClipInfo.fromJson(Map<String, dynamic> json) {
+    final rawSource = (json['source'] as String? ?? 'mic').trim();
     return VoiceClipInfo(
       mediaHash: (json['mediaHash'] as String? ?? '').trim(),
       durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0.0,
       mimeType: (json['mimeType'] as String? ?? 'audio/mp4').trim(),
+      source: rawSource == 'system_audio' ? 'system_audio' : 'mic',
     );
   }
 
@@ -720,6 +726,7 @@ class VoiceClipInfo {
         'mediaHash': mediaHash,
         'durationSec': durationSec,
         'mimeType': mimeType,
+        if (isSystemAudio) 'source': source,
       };
 }
 

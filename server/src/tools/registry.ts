@@ -1,10 +1,10 @@
 import type { DoorState } from "../core/config.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { ExpressionPayload } from "../expression/express.ts";
-import type { ToolResult, ToolResultImage } from "../memory/tools.ts";
+import type { ToolResult, ToolResultAudio, ToolResultImage } from "../memory/tools.ts";
 import type { EventKind, StoredEvent } from "../store/events.ts";
 
-export type { ExpressionPayload, ToolResult, ToolResultImage };
+export type { ExpressionPayload, ToolResult, ToolResultAudio, ToolResultImage };
 
 export type ToolTier = 1 | 2 | 3;
 export type ToolSecurityLevel = "auto" | "guarded" | "confirm";

@@ -22,6 +22,7 @@ import { loadCredentials, type StoredCredentials } from "../core/credentials.ts"
 import { ModelCatalogService, type ModelCostSpec } from "./catalog.ts";
 import {
   PiAiChatClient,
+  type ChatMessage,
   type ChatModelClient,
   type ChatStreamChunk,
   type ChatStreamRequest,
@@ -447,7 +448,20 @@ export function buildPiAiChatClient(
         }
       : undefined;
 
-  return new PiAiChatClient(models, model, resolved.apiKey || undefined, providerEnv);
+  const supportsAudioInput = isAudioCapableSlotModel({
+    kind: resolved.kind,
+    modelId: resolved.modelId,
+    override: resolved.metadataOverride,
+    catalog,
+  });
+
+  return new PiAiChatClient(
+    models,
+    model,
+    resolved.apiKey || undefined,
+    providerEnv,
+    supportsAudioInput,
+  );
 }
 
 async function resolveFreshSlotApiKey(
@@ -1040,6 +1054,112 @@ export function resolveConfiguredSlotContextWindow(
   return 128_000;
 }
 
+export function isAudioCapableSlotModel(opts: {
+  kind: string;
+  modelId: string;
+  override?: ModelMetadataOverride;
+  catalog: ModelCatalogService;
+}): boolean {
+  if (
+    opts.kind !== "google" &&
+    opts.kind !== "google-vertex" &&
+    opts.kind !== "openai-compat" &&
+    opts.kind !== "openrouter"
+  ) {
+    return false;
+  }
+  if (Array.isArray(opts.override?.inputModalities)) {
+    return opts.override.inputModalities.includes("audio");
+  }
+  const meta = opts.catalog.lookup(opts.modelId, {
+    providerHint:
+      opts.kind === "openai-compat" || opts.kind === "openrouter"
+        ? undefined
+        : opts.kind === "google-vertex"
+          ? "google"
+          : opts.kind,
+    override: opts.override,
+  });
+  if (meta?.inputModalities?.includes("audio")) {
+    return true;
+  }
+  const rawLower = opts.modelId.trim().toLowerCase();
+  const cleanId = rawLower.includes("/") ? rawLower.split("/").pop()! : rawLower;
+  const noModelsPrefix = cleanId.replace(/^models\//, "");
+  if (
+    noModelsPrefix.startsWith("gemini-") &&
+    !noModelsPrefix.includes("embedding") &&
+    !noModelsPrefix.includes("decision") &&
+    !noModelsPrefix.includes("-image") &&
+    !noModelsPrefix.includes("nano-banana")
+  ) {
+    return true;
+  }
+  if (noModelsPrefix.startsWith("gpt-4o-audio") || noModelsPrefix.startsWith("gpt-audio")) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveConfiguredSlotSupportsAudio(
+  config: PsyberConfig,
+  slot: LlmSlotName,
+  catalog: ModelCatalogService = defaultCatalog,
+): boolean {
+  const slots = config.llm?.slots;
+  const ref =
+    slot === "digest"
+      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+      : slot === "memory_task"
+        ? (slots?.memory_task ?? slots?.chat)
+        : slots?.chat;
+  if (!ref?.provider || !ref?.model) return false;
+  const providerCfg = config.llm?.providers?.[ref.provider];
+  if (!providerCfg) return false;
+  return isAudioCapableSlotModel({
+    kind: providerCfg.kind,
+    modelId: ref.model,
+    override: providerCfg.modelOverrides?.[ref.model],
+    catalog,
+  });
+}
+
+function stripAudioBlocksForNonAudioModel(messages: ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const next = messages.map((msg) => {
+    if (msg.role === "toolResult" && msg.audios && msg.audios.length > 0) {
+      changed = true;
+      const { audios: _removed, ...rest } = msg;
+      return {
+        ...rest,
+        content: rest.content.replace(
+          /已载入音频原声/g,
+          "音频原声已省略（当前备用模型暂不支持直听）",
+        ),
+      };
+    }
+    if (msg.role !== "user" || typeof msg.content === "string") return msg;
+    const hadAudio = msg.content.some((part) => part.type === "audio");
+    if (!hadAudio) return msg;
+    changed = true;
+    const filtered = msg.content
+      .filter((part) => part.type !== "audio")
+      .map((part) => {
+        if (part.type !== "text") return part;
+        const rewritten = part.text.replace(
+          /\[附带了音频原声，可直接聆听：media:[a-f0-9]+\]/gi,
+          "[附带了音频原声，但当前备用模型暂不支持直听]",
+        );
+        return rewritten === part.text ? part : { ...part, text: rewritten };
+      });
+    return {
+      ...msg,
+      content: filtered.length > 0 ? filtered : [{ type: "text" as const, text: " " }],
+    };
+  });
+  return changed ? next : messages;
+}
+
 export class DynamicChatModel implements ChatModelClient {
   private readonly slot: LlmSlotName;
   private readonly clientFactory: (resolved: ResolvedByokSlot) => ChatModelClient;
@@ -1066,7 +1186,8 @@ export class DynamicChatModel implements ChatModelClient {
     if (!ref?.provider || !ref?.model) return "";
     const p = cfg.llm?.providers?.[ref.provider];
     const ovCtx = p?.modelOverrides?.[ref.model]?.contextWindow ?? "";
-    return `${ref.provider}|${p?.kind ?? ""}|${ref.model}|${ovCtx}`;
+    const ovMod = p?.modelOverrides?.[ref.model]?.inputModalities?.join(",") ?? "";
+    return `${ref.provider}|${p?.kind ?? ""}|${ref.model}|${ovCtx}|${ovMod}`;
   }
 
   get contextWindow(): number {
@@ -1098,6 +1219,18 @@ export class DynamicChatModel implements ChatModelClient {
     return this.activeClient?.providerId;
   }
 
+  get supportsAudioInput(): boolean {
+    const currentSig = this.currentPrimarySlotSignature();
+    if (this.activeClient && this.activeSlotSignature === currentSig) {
+      return Boolean(this.activeClient.supportsAudioInput);
+    }
+    return resolveConfiguredSlotSupportsAudio(
+      this.deps.getConfig(),
+      this.slot,
+      this.deps.catalog ?? defaultCatalog,
+    );
+  }
+
   private getOrCreateClient(s: ResolvedByokSlot): ChatModelClient {
     const signature = [
       s.providerId,
@@ -1111,6 +1244,7 @@ export class DynamicChatModel implements ChatModelClient {
       String(s.maxTokens ?? ""),
       String(s.metadataOverride?.contextWindow ?? ""),
       String(s.metadataOverride?.maxTokens ?? ""),
+      s.metadataOverride?.inputModalities?.join(",") ?? "",
     ].join("|");
     let client = this.clientCache.get(signature);
     if (!client) {
@@ -1164,8 +1298,13 @@ export class DynamicChatModel implements ChatModelClient {
       let producedOutput = false;
       let retryableFail: Extract<ChatStreamChunk, { type: "error" }> | null = null;
 
+      const effectiveMessages = client.supportsAudioInput
+        ? request.messages
+        : stripAudioBlocksForNonAudioModel(request.messages);
+
       for await (const chunk of client.stream({
         ...request,
+        messages: effectiveMessages,
         temperature: request.temperature ?? candidate.temperature,
         maxTokens: request.maxTokens ?? candidate.maxTokens,
       })) {

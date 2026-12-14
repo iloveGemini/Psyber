@@ -88,6 +88,7 @@ import { ModelCatalogService } from "./llm/catalog.ts";
 import type { ChatModelClient } from "./llm/client.ts";
 import { DynamicDecisionClient, LlmFallbackDecisionClient } from "./llm/decision.ts";
 import { DynamicEmbeddingClient, type EmbeddingClient } from "./llm/embedding.ts";
+import { DynamicAudioDigestClient, type AudioDigestClient } from "./llm/audio_digest.ts";
 import { DynamicImageGenClient, type ImageGenClient } from "./llm/image_gen.ts";
 import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
@@ -165,6 +166,8 @@ export interface BootOptions {
   chatModel?: ChatModelClient;
   /** 可注入附件摘要模型客户端（供离线测试验证 digest 槽位） */
   digestModel?: ChatModelClient;
+  /** 可注入音频摘要客户端（供离线测试验证系统音频理解） */
+  audioDigestClient?: AudioDigestClient;
   /** 整理与反思轮的单步瞬时错误退避延迟（离线测试注入 chatModel 时默认空数组不等待） */
   tidyRetryDelaysMs?: number[];
   /** 可注入决策模型客户端（供离线测试验证反思门控） */
@@ -415,9 +418,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       onScheduleUpdatedHook();
     },
   });
-  registerViewMediaTool(registry, {
-    media,
-  });
   const imageGenClient: ImageGenClient =
     opts.imageGenClient ??
     new DynamicImageGenClient({
@@ -629,6 +629,22 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           slot: "digest",
           catalog: modelCatalog,
         }));
+  const audioDigestClient: AudioDigestClient | undefined =
+    opts.audioDigestClient ??
+    (opts.chatModel
+      ? undefined
+      : new DynamicAudioDigestClient({
+          dataDir,
+          getConfig: () => config,
+          catalog: modelCatalog,
+          digestModel,
+          fetchImpl: opts.fetchImpl,
+        }));
+  registerViewMediaTool(registry, {
+    media,
+    supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
+    audioDigestClient,
+  });
   digestCinemaRelayHook = async (o) => {
     const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
     if (!digestModel || !hasExplicitDigest) return null;
@@ -1192,6 +1208,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     reranker: rerankerClient,
     decisionClient: bedtimeDecisionClient,
     digestModel,
+    audioDigestClient,
     forceDigestModel: Boolean(opts.digestModel),
     activityProvider: cinema,
     perceptionProvider: {

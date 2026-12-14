@@ -40,13 +40,23 @@ function clampMaxChars(raw: unknown): number {
 function formatMediaMarkers(metadata: Record<string, unknown> | null): string {
   if (!metadata) return "";
   const tags: string[] = [];
-  const voice = metadata.voiceClip as { durationSec?: unknown } | undefined;
+  const voice = metadata.voiceClip as
+    | { mediaHash?: unknown; durationSec?: unknown; source?: unknown }
+    | undefined;
   if (voice && typeof voice === "object") {
     const sec =
       typeof voice.durationSec === "number" && Number.isFinite(voice.durationSec)
         ? Math.max(1, Math.round(voice.durationSec))
         : null;
-    tags.push(sec !== null ? `[语音 ${sec}秒]` : "[语音]");
+    const kindLabel = voice.source === "system_audio" ? "电脑音频" : "语音";
+    const hash =
+      typeof voice.mediaHash === "string" && /^[a-f0-9]{64}$/i.test(voice.mediaHash.trim())
+        ? voice.mediaHash.trim().toLowerCase()
+        : null;
+    tags.push(sec !== null ? `[${kindLabel} ${sec}秒]` : `[${kindLabel}]`);
+    if (hash) {
+      tags.push(`(media:${hash})`);
+    }
   }
   const video = metadata.videoClip as { durationSec?: unknown } | undefined;
   if (video && typeof video === "object") {

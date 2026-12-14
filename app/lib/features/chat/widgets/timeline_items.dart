@@ -745,6 +745,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
       return buildSingleSticker(item.sticker!, bottomGap: bottomGap);
     }
 
+    final bool isAudioOnlyDigest =
+        hasVoice && item.videoClip == null && item.attachments.isEmpty;
+    final String digestLabel = isAudioOnlyDigest
+        ? '听觉摘要'
+        : (hasVoice ? '媒体摘要' : '画面摘要');
+
     Widget buildDigestStatusIndicator() {
       final status = item.attachmentDigestStatus;
       if (status == null || item.retracted) return const SizedBox.shrink();
@@ -752,7 +758,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
 
       if (status == 'pending') {
         return Tooltip(
-          message: '正在记下画面摘要…',
+          message: '正在记下$digestLabel…',
           child: SizedBox(
             key: Key('digest_status_pending_${item.id}'),
             width: 18,
@@ -775,8 +781,8 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
         final digestText = item.attachmentDigest ?? '';
         return Tooltip(
           message: digestText.isNotEmpty
-              ? '已记画面摘要：$digestText\n（轻点查看）'
-              : '已生成画面摘要',
+              ? '已记$digestLabel：$digestText\n（轻点查看）'
+              : '已生成$digestLabel',
           child: InkWell(
             key: Key('digest_status_done_${item.id}'),
             borderRadius: BorderRadius.circular(10),
@@ -788,7 +794,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                         builder: (ctx) => AlertDialog(
                           backgroundColor: colors.letterSurface,
                           title: Text(
-                            '画面摘要',
+                            digestLabel,
                             style: PsyberTheme.editorialSerif.copyWith(
                               fontSize: 16,
                               color: colors.inkDeep,
@@ -841,7 +847,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
 
       if (status == 'failed') {
         return Tooltip(
-          message: '画面摘要生成失败，轻点重新生成',
+          message: '$digestLabel生成失败，轻点重新生成',
           child: InkWell(
             key: Key('digest_status_failed_${item.id}'),
             borderRadius: BorderRadius.circular(10),
@@ -939,6 +945,109 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
       return const SizedBox.shrink();
     }
 
+    Widget buildUserBubbleCard() {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(isUrgentCard ? 12 : 16),
+        child: Stack(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+              decoration: bubbleDecoration,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (item.urgent) ...[
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          PhosphorIconsLight.bell,
+                          size: 13.5,
+                          color: urgentCardInk,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '紧急直达',
+                          style: PsyberTheme.editorialSerif.copyWith(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            color: urgentCardInk,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (hasText || hasVoice) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        height: 1,
+                        color: urgentCardInk.withValues(alpha: 0.22),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ],
+                  if (hasVoice && profile != null) ...[
+                    VoiceTile(
+                      voiceClip: item.voiceClip!,
+                      profile: profile,
+                      foregroundColor:
+                          isUrgentCard ? urgentCardInk : colors.userText,
+                      bridge: widget.voiceBridge,
+                    ),
+                    if (hasText) ...[
+                      const SizedBox(height: 7),
+                      Container(
+                        height: 1,
+                        color: (isUrgentCard ? urgentCardInk : colors.userText)
+                            .withValues(alpha: 0.16),
+                      ),
+                      const SizedBox(height: 7),
+                    ] else ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        item.voiceClip!.isSystemAudio
+                            ? '电脑正在播放的音频片段'
+                            : '语音消息 · 未识别出文字',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: (isUrgentCard ? urgentCardInk : colors.userText)
+                              .withValues(alpha: 0.72),
+                        ),
+                      ),
+                    ],
+                  ],
+                  if (hasText)
+                    RichMessageText(
+                      text: item.content,
+                      selectable: MediaQuery.sizeOf(context).width >= 720,
+                      baseStyle: item.urgent
+                          ? PsyberTheme.editorialSerif.copyWith(
+                              fontSize: 15,
+                              height: 1.64,
+                              color: urgentCardInk,
+                            )
+                          : TextStyle(
+                              fontSize: 15,
+                              height: 1.62,
+                              color: colors.userText,
+                            ),
+                    ),
+                ],
+              ),
+            ),
+            if (isUrgentCard)
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: Opacity(
+                    opacity: 0.45,
+                    child: PaperGrainOverlay(isDark: true),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
     final Widget messageBody = separateUserMedia
         ? Column(
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -959,104 +1068,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   bottomGap: (hasText || item.urgent || hasVoice) ? 6 : 0,
                 ),
               if (hasText || item.urgent || hasVoice)
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(isUrgentCard ? 12 : 16),
-                  child: Stack(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                        decoration: bubbleDecoration,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            if (item.urgent) ...[
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(
-                                    PhosphorIconsLight.bell,
-                                    size: 13.5,
-                                    color: urgentCardInk,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    '紧急直达',
-                                    style: PsyberTheme.editorialSerif.copyWith(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: urgentCardInk,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              if (hasText || hasVoice) ...[
-                                const SizedBox(height: 8),
-                                Container(
-                                  height: 1,
-                                  color: urgentCardInk.withValues(alpha: 0.22),
-                                ),
-                                const SizedBox(height: 8),
-                              ],
-                            ],
-                            if (hasVoice && profile != null) ...[
-                              VoiceTile(
-                                voiceClip: item.voiceClip!,
-                                profile: profile,
-                                foregroundColor:
-                                    isUrgentCard ? urgentCardInk : colors.userText,
-                                bridge: widget.voiceBridge,
-                              ),
-                              if (hasText) ...[
-                                const SizedBox(height: 7),
-                                Container(
-                                  height: 1,
-                                  color: (isUrgentCard ? urgentCardInk : colors.userText)
-                                      .withValues(alpha: 0.16),
-                                ),
-                                const SizedBox(height: 7),
-                              ] else ...[
-                                const SizedBox(height: 4),
-                                Text(
-                                  '语音消息 · 未识别出文字',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: (isUrgentCard ? urgentCardInk : colors.userText)
-                                        .withValues(alpha: 0.72),
-                                  ),
-                                ),
-                              ],
-                            ],
-                            if (hasText)
-                              RichMessageText(
-                                text: item.content,
-                                selectable: MediaQuery.sizeOf(context).width >= 720,
-                                baseStyle: item.urgent
-                                    ? PsyberTheme.editorialSerif.copyWith(
-                                        fontSize: 15,
-                                        height: 1.64,
-                                        color: urgentCardInk,
-                                      )
-                                    : TextStyle(
-                                        fontSize: 15,
-                                        height: 1.62,
-                                        color: colors.userText,
-                                      ),
-                              ),
-                          ],
-                        ),
-                      ),
-                      if (isUrgentCard)
-                        const Positioned.fill(
-                          child: IgnorePointer(
-                            child: Opacity(
-                              opacity: 0.45,
-                              child: PaperGrainOverlay(isDark: true),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
+                (isAudioOnlyDigest
+                    ? wrapWithDigestIndicator(buildUserBubbleCard())
+                    : buildUserBubbleCard()),
               if (item.cinemaSnapshot != null && !item.retracted)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
@@ -1183,16 +1197,29 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                         : 0,
                   ),
                 if (hasVoice && profile != null) ...[
-                  VoiceTile(
-                    voiceClip: item.voiceClip!,
-                    profile: profile,
-                    foregroundColor: item.isDoorNote
-                        ? paperCardInk
-                        : isUrgentCard
-                            ? urgentCardInk
-                            : colors.inkDeep,
-                    bridge: widget.voiceBridge,
-                  ),
+                  isAudioOnlyDigest
+                      ? wrapWithDigestIndicator(
+                          VoiceTile(
+                            voiceClip: item.voiceClip!,
+                            profile: profile,
+                            foregroundColor: item.isDoorNote
+                                ? paperCardInk
+                                : isUrgentCard
+                                    ? urgentCardInk
+                                    : colors.inkDeep,
+                            bridge: widget.voiceBridge,
+                          ),
+                        )
+                      : VoiceTile(
+                          voiceClip: item.voiceClip!,
+                          profile: profile,
+                          foregroundColor: item.isDoorNote
+                              ? paperCardInk
+                              : isUrgentCard
+                                  ? urgentCardInk
+                                  : colors.inkDeep,
+                          bridge: widget.voiceBridge,
+                        ),
                   if (item.blocks.isNotEmpty || item.content.isNotEmpty || item.sticker != null)
                     const SizedBox(height: 6),
                 ],

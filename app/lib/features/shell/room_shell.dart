@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../core/media/image_picker.dart';
+import '../../core/media/system_audio_bridge.dart';
 import '../../core/media/voice_bridge.dart';
 import '../../core/models/models.dart';
 import '../../core/state/app_controller.dart';
@@ -40,11 +41,13 @@ class RoomShell extends StatefulWidget {
     required this.controller,
     this.imagePicker,
     this.voiceBridge,
+    this.systemAudioBridge,
   });
 
   final AppController controller;
   final ImageFilePicker? imagePicker;
   final VoiceBridge? voiceBridge;
+  final SystemAudioBridge? systemAudioBridge;
 
   @override
   State<RoomShell> createState() => _RoomShellState();
@@ -271,6 +274,7 @@ class _RoomShellState extends State<RoomShell> {
                                     controller: widget.controller,
                                     imagePicker: widget.imagePicker,
                                     voiceBridge: widget.voiceBridge,
+                                    systemAudioBridge: widget.systemAudioBridge,
                                     embedded: true,
                                     hasTopActivityBanner: hasTopActivityBanner,
                                     onOpenMobileStatus: _openMobileLeftDrawer,

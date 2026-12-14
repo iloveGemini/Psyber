@@ -106,6 +106,7 @@ function formatUserContent(content: ChatUserContent): string {
   return content
     .map((part) => {
       if (part.type === "text") return part.text;
+      if (part.type === "audio") return `[audio: ${part.mimeType}, ${part.data.length} chars base64]`;
       return `[image: ${part.mimeType}, ${part.data.length} chars base64]`;
     })
     .join("\n");
@@ -141,10 +142,14 @@ function formatMessageSection(msg: ChatMessage, index: number): string {
     msg.images && msg.images.length > 0
       ? `\n\n${msg.images.map((img) => `[image: ${img.mimeType}, ${img.data.length} chars base64]`).join("\n")}`
       : "";
+  const audioLines =
+    msg.audios && msg.audios.length > 0
+      ? `\n\n${msg.audios.map((aud) => `[audio: ${aud.mimeType}, ${aud.data.length} chars base64]`).join("\n")}`
+      : "";
   return [
     `### [${index + 1}] toolResult: \`${msg.toolName}\` (callId=${msg.toolCallId}, isError=${msg.isError}, ${ts})`,
     "",
-    msg.content + imageLines,
+    msg.content + imageLines + audioLines,
   ].join("\n");
 }
 

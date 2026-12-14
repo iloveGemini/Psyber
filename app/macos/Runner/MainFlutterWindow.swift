@@ -15,6 +15,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var desktopMediaChannel: FlutterMethodChannel?
   private var localNotificationsChannel: FlutterMethodChannel?
   private var voiceController: PsyberVoiceController?
+  private var systemAudioController: PsyberSystemAudioController?
   private var perceptionController: PsyberMacPerceptionController?
   private var musicController: PsyberMacMusicPlayerController?
   private var translationController: PsyberMacTranslationController?
@@ -82,6 +83,16 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       voiceCtrl?.handle(call, result: result)
     }
     self.voiceController = voiceCtrl
+
+    let systemAudioChannel = FlutterMethodChannel(
+      name: "psyber/system_audio",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let systemAudioCtrl = PsyberSystemAudioController(channel: systemAudioChannel)
+    systemAudioChannel.setMethodCallHandler { [weak systemAudioCtrl] call, result in
+      systemAudioCtrl?.handle(call, result: result)
+    }
+    self.systemAudioController = systemAudioCtrl
 
     let perceptionChannel = FlutterMethodChannel(
       name: "psyber/perception",

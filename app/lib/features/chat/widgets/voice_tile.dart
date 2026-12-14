@@ -160,6 +160,23 @@ class _VoiceTileState extends State<VoiceTile> {
                   ],
                 ),
                 const SizedBox(width: 10),
+                if (widget.voiceClip.isSystemAudio) ...[
+                  Icon(
+                    PhosphorIconsLight.musicNotesSimple,
+                    size: 13,
+                    color: fg.withValues(alpha: 0.85),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '桌面音频',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: fg.withValues(alpha: 0.86),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 Text(
                   _formatDuration(displaySec),
                   style: PsyberTheme.monoStyle.copyWith(
