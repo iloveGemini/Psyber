@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（完成暂缓触发器/离线推送审查加固与午夜后晚睡睡眠窗逻辑日修复；服务端类型检查与 280/280 用例全绿）。
+> 最后更新：2026-12-14（补明 `_memory-schema.md` v7 长卡分块边界防拼盘、午夜后晚睡睡眠窗逻辑日修复与暂缓触发器审查加固；服务端类型检查与回归全绿）。
 
 ## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
 
 ### 已完成
+- **`episodes/` 防多事件拼盘与长卡分块边界说明（`prompts/` + `docs/` + `server/`，2026-12-14）**：升级 [`prompts/_memory-schema.md`](prompts/_memory-schema.md)（v7）并同步 [`prompts/README.md`](prompts/README.md) 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)，透明写清长卡 chunk 分块仅解决同一主题纵向变长，而标题向量拼入、点名直呼、`felt`、冷热保活与 1 跳双链均为整卡粒度，明确 `episodes/` 按独立事件各自成卡、标题不做多事件拼盘；`server/src/engine/tidy.ts` `STAGE_RULES_BLOCKS.daily_wrapup` 补充热写单轮并行多次 `write` 拆卡说明（保持热写 `tools[]` 零变动以保住主会话 Prompt Cache）。
 - **午夜后晚睡睡眠窗逻辑日与 `bedtime` 归属修复（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `isPostMidnightNightSleep`（`startMin < endMin && startMin + endMin < 1440`，即睡眠中点早于正午 12:00 的午夜后晚睡窗如 `01:30–07:30`），修复 `getLogicalNightDate`、`getSleepWindowStatus`、`groupByLogicalNight` 与 `evaluateHeartbeat` 将次日 `00:00..sleepEnd` 正确归属前一逻辑日且避免 `00:00..sleepStart` 误触发白天漏跑补算；`index.ts` 对齐 `enqueueTidy`、`runSyncDailyWrapup`、心跳及开机补跑的逻辑日边界；补齐 `tests/slice3_circadian_tidy_api.test.ts` 回归用例并调整 `tests/perception_triggers.test.ts` 干扰窗口（279/279 pass）。
 - **一次性感知触发器与离线 `wake` 推送暂缓补发/失败重试（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `getSleepWindowEndMs`；`mood/schedule.ts` 新增 `schedule:pending_triggers` / `schedule:pending_notifications` 持久化队列与 `computeNextScheduleDelayMs` 睡眠窗/勿扰/退避定时联动（2h TTL、`routine.bedtime_ready` 1h、对立反转与用户互动自动淘汰）；`notifications/hub.ts` 支持按失败通道 `channels` 精准重投；`index.ts` 打通被睡眠窗/`user_undisturbed`/`in_resident_dnd`/`wake_in_flight` 或模型/推送 API 错误拦住后的自动出窗补发与 5m 退避重试（最多 3 次；累计多条到期信号或推送时合并为单次唤醒与单条推送），补齐 `tests/perception_triggers.test.ts` 4 组回归用例，并完成审查加固（`wake_in_flight` 15s 兜底防 1s 空转、仅拉起到期项防跳过退避、`executeWakeTurn` 并发防覆写、`SseHub` 前台建连即清待发通知、满 3 次重试计数修正及睡眠窗隔离合包，280/280 pass）。
 - **macOS 全屏影院悬浮伴看模式与窄窗顶栏避让修复（`docs/` + `server/` + `app/`，2026-12-11）**：
