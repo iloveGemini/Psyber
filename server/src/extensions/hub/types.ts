@@ -248,6 +248,8 @@ export interface HubPlotEntryView {
   createdAt: number;
 }
 
+export type HubUnreadReason = "note" | "progress" | "item" | "track";
+
 export interface HubItemSummary {
   item: HubItemRecord;
   participants: {
@@ -256,6 +258,8 @@ export interface HubItemSummary {
   };
   noteCount: number;
   plotCount: number;
+  hasUnreadUpdate?: boolean;
+  unreadReason?: HubUnreadReason;
 }
 
 export interface HubItemDetail {

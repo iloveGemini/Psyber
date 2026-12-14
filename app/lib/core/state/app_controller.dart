@@ -150,9 +150,11 @@ class AppController {
 
   /// 架子（Activity Hub）实时变更版本号（收到 hub.updated SSE 时自增，触发已打开的架子页自动刷新）。
   final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> hubUnseenCountNotifier = ValueNotifier<int>(0);
 
-  /// Spec 09：共享书桌与双向对称抽屉实时变更版本号与待回应查阅请求角标。
+  /// Spec 09：共享书桌与双向对称抽屉实时变更版本号与未看提醒/待回应查阅请求角标。
   final ValueNotifier<int> deskRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> deskUnseenCountNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> drawerRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> pendingIncomingDrawerRequestCountNotifier =
       ValueNotifier<int>(0);
@@ -616,6 +618,9 @@ class AppController {
     cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
     cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
     pendingApprovalNotifier.value = null;
+    deskUnseenCountNotifier.value = 0;
+    hubUnseenCountNotifier.value = 0;
+    pendingIncomingDrawerRequestCountNotifier.value = 0;
     _hasLoadedOlder = false;
     _hasMoreHistory = false;
     _nextBeforeId = null;
@@ -1044,6 +1049,7 @@ class AppController {
       }
     }
     unawaited(refreshDrawerRequestCount());
+    unawaited(refreshSpaceUnseen());
   }
 
   Future<void> loadOlderHistory() async {
@@ -1623,7 +1629,9 @@ class AppController {
   Future<HubItemDetail?> getHubItemDetail(String itemId) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.getHubItemDetail(profile, itemId);
+    final detail = await _api.getHubItemDetail(profile, itemId);
+    unawaited(refreshSpaceUnseen());
+    return detail;
   }
 
   Future<HubItemRecord?> patchHubItem(
@@ -1832,13 +1840,21 @@ class AppController {
   Future<DeskOverview> loadDeskOverview({int doorLimit = 30}) async {
     final profile = profileNotifier.value;
     if (profile == null) return const DeskOverview();
-    return _api.getDeskOverview(profile, doorLimit: doorLimit);
+    final overview = await _api.getDeskOverview(profile, doorLimit: doorLimit);
+    if (!_disposed) {
+      deskUnseenCountNotifier.value = overview.unseenCount;
+    }
+    return overview;
   }
 
-  Future<DeskNoteDetail?> loadDeskFile(String path) async {
+  Future<DeskNoteDetail?> loadDeskFile(String path, {bool markSeen = true}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.getDeskFile(profile, path);
+    final detail = await _api.getDeskFile(profile, path, markSeen: markSeen);
+    if (markSeen) {
+      unawaited(refreshSpaceUnseen());
+    }
+    return detail;
   }
 
   Future<DeskNoteDetail?> createDeskNote({
@@ -2093,6 +2109,20 @@ class AppController {
     final bundle = await _api.listDrawerRequests(profile);
     pendingIncomingDrawerRequestCountNotifier.value = bundle.pendingIncomingCount;
     return bundle;
+  }
+
+  Future<void> refreshSpaceUnseen() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    try {
+      final summary = await _api.getSpaceUnseen(profile);
+      if (!_disposed) {
+        deskUnseenCountNotifier.value = summary.deskCount;
+        hubUnseenCountNotifier.value = summary.hubCount;
+      }
+    } catch (_) {
+      // 忽略旧版服务端不支持或静默探测异常
+    }
   }
 
   Future<void> refreshDrawerRequestCount() async {
@@ -2800,10 +2830,12 @@ class AppController {
         return;
       case 'hub.updated':
         hubRevisionNotifier.value = hubRevisionNotifier.value + 1;
+        unawaited(refreshSpaceUnseen());
         return;
       case 'desk.updated':
       case 'turn.desk_card':
         deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
+        unawaited(refreshSpaceUnseen());
         return;
       case 'drawer.updated':
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
@@ -3052,7 +3084,9 @@ class AppController {
     cinemaCharactersNotifier.dispose();
     cinemaProposalsNotifier.dispose();
     hubRevisionNotifier.dispose();
+    hubUnseenCountNotifier.dispose();
     deskRevisionNotifier.dispose();
+    deskUnseenCountNotifier.dispose();
     drawerRevisionNotifier.dispose();
     pendingIncomingDrawerRequestCountNotifier.dispose();
     recallEvalModeNotifier.dispose();

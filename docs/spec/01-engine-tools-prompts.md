@@ -434,7 +434,7 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v24 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / 书桌与双向抽屉工具及安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v25 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / 书桌与双向抽屉工具、正文可点链接 `https://` / `psyber://desk/<path>` / `psyber://hub/<id>` 及安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v20 | 静默整理轮（系统第二人称派发、第一人称落笔；四个核心整理问题，区分 `warmth: cold` 降温与 `status: obsolete` 废止，附 `<memory_radar>` 只读线索） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v7 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |

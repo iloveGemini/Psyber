@@ -10,6 +10,7 @@ import '../../core/media/voice_bridge.dart';
 import '../../core/models/models.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/glass_surface.dart';
+import '../../shared/link_opener.dart';
 import '../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
 import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
@@ -225,7 +226,11 @@ class _RoomShellState extends State<RoomShell> {
             final showSolitudeBottomSwitcher =
                 !isWide && effectiveTab != RoomTab.chat && !keyboardOpen;
             final mobileSolitudeBottomClearance = !isWide ? 76.0 : 0.0;
-            return Scaffold(
+            return PsyberLinkScope(
+              onOpenLink: (url) => unawaited(
+                openPsyberLink(context, widget.controller, url),
+              ),
+              child: Scaffold(
               key: _scaffoldKey,
               drawerEdgeDragWidth: isWide ? 0 : 36,
               drawer: isWide
@@ -492,14 +497,25 @@ class _RoomShellState extends State<RoomShell> {
                                 child: Padding(
                                   padding: const EdgeInsets.only(bottom: 12),
                                   child: Center(
-                                    child: ValueListenableBuilder<int>(
-                                      valueListenable: widget.controller
-                                          .pendingIncomingDrawerRequestCountNotifier,
-                                      builder: (context, pendingCount, _) =>
+                                    child: ListenableBuilder(
+                                      listenable: Listenable.merge(<Listenable>[
+                                        widget.controller.deskUnseenCountNotifier,
+                                        widget.controller
+                                            .pendingIncomingDrawerRequestCountNotifier,
+                                        widget.controller.hubUnseenCountNotifier,
+                                      ]),
+                                      builder: (context, _) =>
                                           _SolitudeBottomSwitcher(
                                         activeDestination: activeDestination,
                                         showShelf: showShelf,
-                                        pendingDrawerCount: pendingCount,
+                                        deskUnseenCount: widget
+                                            .controller.deskUnseenCountNotifier.value,
+                                        pendingDrawerCount: widget
+                                            .controller
+                                            .pendingIncomingDrawerRequestCountNotifier
+                                            .value,
+                                        hubUnseenCount: widget
+                                            .controller.hubUnseenCountNotifier.value,
                                         darkOverlay: _isFullBleed,
                                         onSelect: _selectDestination,
                                       ),
@@ -524,6 +540,7 @@ class _RoomShellState extends State<RoomShell> {
                   ),
                 ],
               ),
+            ),
             );
           },
         ),
@@ -537,14 +554,18 @@ class _SolitudeBottomSwitcher extends StatelessWidget {
   const _SolitudeBottomSwitcher({
     required this.activeDestination,
     required this.showShelf,
+    required this.deskUnseenCount,
     required this.pendingDrawerCount,
+    required this.hubUnseenCount,
     required this.darkOverlay,
     required this.onSelect,
   });
 
   final RoomNavDestination activeDestination;
   final bool showShelf;
+  final int deskUnseenCount;
   final int pendingDrawerCount;
+  final int hubUnseenCount;
   final bool darkOverlay;
   final ValueChanged<RoomNavDestination> onSelect;
 
@@ -569,6 +590,7 @@ class _SolitudeBottomSwitcher extends StatelessWidget {
           _SolitudeNavPill(
             key: const Key('space_subtab_desk'),
             label: '书桌',
+            badgeCount: deskUnseenCount,
             selected: activeDestination == RoomNavDestination.desk,
             darkOverlay: darkOverlay,
             onTap: () => onSelect(RoomNavDestination.desk),
@@ -592,6 +614,7 @@ class _SolitudeBottomSwitcher extends StatelessWidget {
             _SolitudeNavPill(
               key: const Key('space_subtab_shelf'),
               label: '架子',
+              badgeCount: hubUnseenCount,
               selected: activeDestination == RoomNavDestination.shelf,
               darkOverlay: darkOverlay,
               onTap: () => onSelect(RoomNavDestination.shelf),

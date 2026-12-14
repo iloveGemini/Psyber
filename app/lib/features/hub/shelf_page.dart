@@ -1325,6 +1325,45 @@ class _ShelfPageState extends State<ShelfPage> {
                             ),
                           ),
                         ),
+                        if (summary.hasUnreadUpdate) ...[
+                          Container(
+                            key: Key('hub_unread_${item.id}'),
+                            margin: const EdgeInsets.only(left: 6, right: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: colors.accentSoft,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 5.5,
+                                  height: 5.5,
+                                  decoration: BoxDecoration(
+                                    color: colors.accent,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  switch (summary.unreadReason) {
+                                    'note' => '新批注',
+                                    'progress' => '新感想',
+                                    'track' => '新曲目',
+                                    'item' => '新上架',
+                                    _ => '有更新',
+                                  },
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.accent,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         if (item.year != null)
                           Text(
                             '${item.year}',

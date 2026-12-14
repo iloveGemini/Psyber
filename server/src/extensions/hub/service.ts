@@ -59,6 +59,7 @@ import {
   type HubPlotEntryView,
   type HubScreenMeta,
   type HubStance,
+  type HubUnreadReason,
   type TmdbSearchCandidate,
 } from "./types.ts";
 
@@ -390,6 +391,100 @@ export class HubService {
     }
   }
 
+  // ── 未看更新提醒（Psyber 新写批注/感想/收歌/添曲，用户点开详情自动消标） ──
+
+  private static readonly HUB_UNSEEN_CURSOR = "hub:user_unseen";
+
+  private readUnseenMap(): Record<string, { updatedAt: number; reason: HubUnreadReason }> {
+    const row = this.deps.db
+      .query("SELECT last_event_id FROM task_cursors WHERE task_key = ?")
+      .get(HubService.HUB_UNSEEN_CURSOR) as { last_event_id: string } | null;
+    if (!row?.last_event_id) return {};
+    try {
+      const parsed = JSON.parse(row.last_event_id) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, { updatedAt: number; reason: HubUnreadReason }> = {};
+      for (const [id, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!id.trim() || !v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v as Record<string, unknown>;
+        const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+        const rawReason = rec.reason;
+        const reason: HubUnreadReason =
+          rawReason === "note" || rawReason === "progress" || rawReason === "item" || rawReason === "track"
+            ? rawReason
+            : "note";
+        out[id] = { updatedAt, reason };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeUnseenMap(map: Record<string, { updatedAt: number; reason: HubUnreadReason }>): void {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, 200);
+    const serialized = JSON.stringify(Object.fromEntries(entries));
+    this.deps.db
+      .query(
+        `INSERT INTO task_cursors (task_key, last_event_id, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(task_key) DO UPDATE SET last_event_id = excluded.last_event_id, updated_at = excluded.updated_at`,
+      )
+      .run(HubService.HUB_UNSEEN_CURSOR, serialized, this.deps.clock.now());
+  }
+
+  /** 记录 Psyber 主动在架子上的新产出，供前端亮起轻量未看提醒 */
+  markResidentUpdate(
+    itemId: string,
+    reason: HubUnreadReason,
+    opts: { emit?: boolean } = {},
+  ): void {
+    const cleanId = itemId.trim();
+    if (!cleanId) return;
+    const map = this.readUnseenMap();
+    map[cleanId] = { updatedAt: this.deps.clock.now(), reason };
+    this.writeUnseenMap(map);
+    if (opts.emit !== false) {
+      this.deps.onUpdated?.(cleanId);
+    }
+  }
+
+  /** 用户点开作品详情或删除作品后清除未看提醒；返回是否确实清掉了标记 */
+  markUserSeen(itemId: string): boolean {
+    const cleanId = itemId.trim();
+    if (!cleanId) return false;
+    const map = this.readUnseenMap();
+    if (!(cleanId in map)) return false;
+    delete map[cleanId];
+    this.writeUnseenMap(map);
+    this.deps.onUpdated?.(cleanId);
+    return true;
+  }
+
+  /** 返回当前仍存在于 hub_items 且用户尚未点开的未看作品 ID 列表（自动清理已删除残留） */
+  getUnseenItemIds(): string[] {
+    if (!this.isEnabled()) return [];
+    const map = this.readUnseenMap();
+    const keys = Object.keys(map);
+    if (keys.length === 0) return [];
+    const alive: string[] = [];
+    let pruned = false;
+    for (const id of keys) {
+      const exists = this.deps.db.query("SELECT 1 FROM hub_items WHERE id = ?").get(id);
+      if (exists) {
+        alive.push(id);
+      } else {
+        delete map[id];
+        pruned = true;
+      }
+    }
+    if (pruned) this.writeUnseenMap(map);
+    alive.sort((a, b) => (map[b]?.updatedAt ?? 0) - (map[a]?.updatedAt ?? 0));
+    return alive;
+  }
+
   // ── 作品总档 CRUD ────────────────────────────────────────────────────────
 
   getItemById(id: string): HubItemRecord | null {
@@ -434,6 +529,7 @@ export class HubService {
             .all(kind, limit) as HubItemRow[]);
 
     const qLower = opts.query?.trim().toLowerCase() ?? "";
+    const unseenMap = this.readUnseenMap();
     const out: HubItemSummary[] = [];
 
     for (const row of rows) {
@@ -473,11 +569,15 @@ export class HubService {
         .query("SELECT COUNT(*) AS cnt FROM hub_plot_entries WHERE item_id = ?")
         .get(item.id) as { cnt: number } | null;
 
+      const unreadEntry = unseenMap[item.id];
       out.push({
         item,
         participants: { user: userPart, resident: residentPart },
         noteCount: noteCountRow?.cnt ?? 0,
         plotCount: plotCountRow?.cnt ?? 0,
+        ...(unreadEntry
+          ? { hasUnreadUpdate: true, unreadReason: unreadEntry.reason }
+          : {}),
       });
     }
     return out;

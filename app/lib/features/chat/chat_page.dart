@@ -13,6 +13,7 @@ import '../../../core/network/api_client.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../expression/expression_renderer.dart';
 
+import '../../../shared/link_opener.dart';
 import '../../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
 import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
@@ -1853,7 +1854,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       return chatBody;
     }
 
-    return CallbackShortcuts(
+    return PsyberLinkScope(
+      onOpenLink: (url) => unawaited(
+        openPsyberLink(context, widget.controller, url),
+      ),
+      child: CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         SingleActivator(
           LogicalKeyboardKey.comma,
@@ -1908,6 +1913,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           ),
         ),
       ),
+    ),
     );
   }
 }

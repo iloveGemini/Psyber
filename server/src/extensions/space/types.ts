@@ -59,6 +59,7 @@ export interface DeskNoteSummary {
   capsuleState: CapsuleState;
   createdAt: number;
   updatedAt: number;
+  hasUnreadUpdate?: boolean;
 }
 
 export interface DeskNoteDetail extends DeskNoteSummary {
@@ -73,6 +74,7 @@ export interface DeskFileSummary {
   isImage: boolean;
   size: number;
   updatedAt: number;
+  hasUnreadUpdate?: boolean;
 }
 
 export interface DeskDoorNoteItem {
@@ -88,6 +90,7 @@ export interface DeskOverview {
   items: DeskNoteSummary[];
   files: DeskFileSummary[];
   doorNotes: DeskDoorNoteItem[];
+  unseenCount?: number;
 }
 
 export interface UserDrawerNoteSummary {
@@ -103,6 +106,7 @@ export interface UserDrawerNoteSummary {
   capsuleState: CapsuleState;
   createdAt: number;
   updatedAt: number;
+  hasUnreadUpdate?: boolean;
 }
 
 export interface UserDrawerNoteDetail extends UserDrawerNoteSummary {

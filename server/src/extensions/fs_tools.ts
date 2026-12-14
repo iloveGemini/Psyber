@@ -328,6 +328,7 @@ async function emitDeskMutationHooks(
   action: "created" | "updated" | "moved",
   spaceService?: SpaceService,
 ): Promise<void> {
+  spaceService?.markDeskResidentUpdate(relPath, action);
   const card = await buildFallbackDeskCard(relPath, absPath, action, spaceService);
   ctx.deskCards ??= [];
   const existingIdx = ctx.deskCards.findIndex((c) => c.path === card.path);
@@ -948,6 +949,9 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
           }
         } else {
           await fs.rename(src.realPath, dst.realPath);
+        }
+        if (fromSpace === "desk" && (toSpace !== "desk" || src.relPath !== dst.relPath)) {
+          spaceService?.markDeskUserSeen(src.relPath);
         }
         if (toSpace === "desk") {
           await emitDeskMutationHooks(ctx, dst.relPath, dst.realPath, "moved", spaceService);

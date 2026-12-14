@@ -540,6 +540,7 @@ class ToolSummaryItem {
     this.screenshotUrl,
     this.previewImageUrl,
     this.reason,
+    this.detail,
   });
 
   final String name;
@@ -549,6 +550,7 @@ class ToolSummaryItem {
   final String? screenshotUrl;
   final String? previewImageUrl;
   final String? reason;
+  final String? detail;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
   bool get isCinemaFrame => name == 'cinema.get_frame_at';
@@ -556,6 +558,7 @@ class ToolSummaryItem {
   bool get isStandaloneCard => isScreen || (isCinemaFrame && hasPreviewImage);
 
   factory ToolSummaryItem.fromJson(Map<String, dynamic> json) {
+    final rawDetail = json['detail'] as String?;
     return ToolSummaryItem(
       name: json['name'] as String? ?? '',
       label: json['label'] as String? ?? '',
@@ -564,6 +567,7 @@ class ToolSummaryItem {
       screenshotUrl: json['screenshotUrl'] as String?,
       previewImageUrl: json['previewImageUrl'] as String?,
       reason: json['reason'] as String?,
+      detail: rawDetail != null && rawDetail.trim().isNotEmpty ? rawDetail.trim() : null,
     );
   }
 }
@@ -580,6 +584,7 @@ class ToolProgressItem {
     this.screenshotUrl,
     this.previewImageUrl,
     this.reason,
+    this.detail,
   });
 
   final String callId;
@@ -591,6 +596,7 @@ class ToolProgressItem {
   final String? screenshotUrl;
   final String? previewImageUrl;
   final String? reason;
+  final String? detail;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
   bool get isCinemaFrame => name == 'cinema.get_frame_at';
@@ -599,6 +605,7 @@ class ToolProgressItem {
       isScreen || (isCinemaFrame && (status == 'running' || hasPreviewImage));
 
   factory ToolProgressItem.fromJson(Map<String, dynamic> json) {
+    final rawDetail = json['detail'] as String?;
     return ToolProgressItem(
       callId: json['callId'] as String? ?? '',
       name: json['name'] as String? ?? '',
@@ -609,6 +616,7 @@ class ToolProgressItem {
       screenshotUrl: json['screenshotUrl'] as String?,
       previewImageUrl: json['previewImageUrl'] as String?,
       reason: json['reason'] as String?,
+      detail: rawDetail != null && rawDetail.trim().isNotEmpty ? rawDetail.trim() : null,
     );
   }
 }

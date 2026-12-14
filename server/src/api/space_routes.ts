@@ -75,10 +75,15 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
     if (!relPath.trim()) {
       return c.json({ error: { code: "INVALID_PATH", message: "缺少 path 参数" } }, 400);
     }
+    const peekRaw = (c.req.query("peek") ?? "").trim().toLowerCase();
+    const peek = peekRaw === "1" || peekRaw === "true";
     try {
       const detail = await space.readDeskFile(relPath, { maskSealed: true });
       if (!detail) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
+      }
+      if (!peek && space.markDeskUserSeen(detail.path)) {
+        sse?.emit("desk.updated", { action: "seen", path: detail.path });
       }
       return c.json({ item: detail });
     } catch (err) {
@@ -98,6 +103,9 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       const raw = await space.readDeskRawFile(relPath);
       if (!raw) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
+      }
+      if (space.markDeskUserSeen(relPath)) {
+        sse?.emit("desk.updated", { action: "seen", path: relPath });
       }
       return new Response(Buffer.from(raw.bytes), {
         status: 200,
@@ -180,6 +188,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!item) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
+      space.markDeskUserSeen(item.path);
       sse?.emit("desk.updated", { action: "updated", path: item.path });
       const responseItem = isCapsuleConcealed(item.capsuleState)
         ? { ...item, content: "", raw: "" }
@@ -206,6 +215,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!deleted) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
+      space.markDeskUserSeen(relPath);
       sse?.emit("desk.updated", { action: "deleted", path: relPath });
       return c.json({ ok: true, path: relPath });
     } catch (err) {
@@ -232,6 +242,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!item) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
+      space.markDeskUserSeen(item.path);
       sse?.emit("desk.updated", { action: "unsealed", path: item.path });
       return c.json({ ok: true, item });
     } catch (err) {
@@ -258,6 +269,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!note) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
+      space.markDeskUserSeen(relPath);
       sse?.emit("desk.updated", { action: "moved_out", path: relPath });
       sse?.emit("drawer.updated", { scope: "mine", id: note.id });
       const responseNote = isCapsuleConcealed(note.capsuleState)
@@ -273,6 +285,28 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         400,
       );
     }
+  });
+
+  app.post("/api/v1/desk/seen", async (c) => {
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    const all = body.all === true;
+    const relPath = typeof body.path === "string" ? body.path.trim() : "";
+    let changed = false;
+    if (all) {
+      changed = space.markAllDeskUserSeen();
+    } else if (relPath) {
+      changed = space.markDeskUserSeen(relPath);
+    }
+    if (changed) {
+      sse?.emit("desk.updated", { action: "seen", ...(relPath ? { path: relPath } : {}) });
+    }
+    const unseenPaths = await space.getDeskUnseenPaths();
+    return c.json({ ok: true, unseenCount: unseenPaths.length });
   });
 
   // ==================== 2. 我的抽屉 · 随手记/日记/私人清单 ====================

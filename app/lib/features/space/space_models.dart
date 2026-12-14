@@ -112,6 +112,7 @@ class DeskNoteSummary {
     this.capsuleState = 'none',
     required this.createdAt,
     required this.updatedAt,
+    this.hasUnreadUpdate = false,
   });
 
   final String path;
@@ -130,6 +131,7 @@ class DeskNoteSummary {
   final String capsuleState; // none | sealed | ready | unsealed
   final int createdAt;
   final int updatedAt;
+  final bool hasUnreadUpdate;
 
   bool get isChecklist => kind == 'checklist';
   bool get isByUser => author == 'user';
@@ -176,6 +178,7 @@ class DeskNoteSummary {
       capsuleState: capsuleState,
       createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      hasUnreadUpdate: json['hasUnreadUpdate'] == true,
     );
   }
 }
@@ -238,6 +241,7 @@ class DeskFileSummary {
     required this.isImage,
     required this.size,
     required this.updatedAt,
+    this.hasUnreadUpdate = false,
   });
 
   final String path;
@@ -246,6 +250,7 @@ class DeskFileSummary {
   final bool isImage;
   final int size;
   final int updatedAt;
+  final bool hasUnreadUpdate;
 
   factory DeskFileSummary.fromJson(Map<String, dynamic> json) {
     return DeskFileSummary(
@@ -255,6 +260,7 @@ class DeskFileSummary {
       isImage: json['isImage'] == true,
       size: (json['size'] as num?)?.toInt() ?? 0,
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      hasUnreadUpdate: json['hasUnreadUpdate'] == true,
     );
   }
 }
@@ -293,11 +299,13 @@ class DeskOverview {
     this.items = const <DeskNoteSummary>[],
     this.files = const <DeskFileSummary>[],
     this.doorNotes = const <DeskDoorNoteItem>[],
+    this.unseenCount = 0,
   });
 
   final List<DeskNoteSummary> items;
   final List<DeskFileSummary> files;
   final List<DeskDoorNoteItem> doorNotes;
+  final int unseenCount;
 
   factory DeskOverview.fromJson(Map<String, dynamic> json) {
     final rawItems = json['items'];
@@ -322,6 +330,39 @@ class DeskOverview {
               .map(DeskDoorNoteItem.fromJson)
               .toList(growable: false)
           : const <DeskDoorNoteItem>[],
+      unseenCount: (json['unseenCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 书桌与架子的轻量未看更新角标汇总（对应 GET /api/v1/space/unseen）。
+class SpaceUnseenSummary {
+  const SpaceUnseenSummary({
+    this.deskCount = 0,
+    this.hubCount = 0,
+    this.deskPaths = const <String>[],
+    this.hubItemIds = const <String>[],
+  });
+
+  final int deskCount;
+  final int hubCount;
+  final List<String> deskPaths;
+  final List<String> hubItemIds;
+
+  factory SpaceUnseenSummary.fromJson(Map<String, dynamic> json) {
+    final rawDesk = json['deskPaths'];
+    final rawHub = json['hubItemIds'];
+    final deskPaths = rawDesk is List
+        ? rawDesk.whereType<String>().toList(growable: false)
+        : const <String>[];
+    final hubItemIds = rawHub is List
+        ? rawHub.whereType<String>().toList(growable: false)
+        : const <String>[];
+    return SpaceUnseenSummary(
+      deskCount: (json['deskCount'] as num?)?.toInt() ?? deskPaths.length,
+      hubCount: (json['hubCount'] as num?)?.toInt() ?? hubItemIds.length,
+      deskPaths: deskPaths,
+      hubItemIds: hubItemIds,
     );
   }
 }

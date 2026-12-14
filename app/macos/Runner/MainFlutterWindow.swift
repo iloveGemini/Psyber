@@ -140,6 +140,16 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       }
       let maxFrames = (args["maxFrames"] as? Int) ?? 4
       extractVideoFrames(path: path, maxFrames: maxFrames, result: result)
+    case "openExternalUrl":
+      guard let args = call.arguments as? [String: Any],
+            let raw = args["url"] as? String,
+            let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            let scheme = url.scheme?.lowercased(),
+            (scheme == "http" || scheme == "https") else {
+        result(false)
+        return
+      }
+      result(NSWorkspace.shared.open(url))
     default:
       result(FlutterMethodNotImplemented)
     }

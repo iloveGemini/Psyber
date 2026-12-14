@@ -80,7 +80,8 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/unseal` / `POST /api/v1/desk/move-to-drawer` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件、读写勾选、时间胶囊火漆拆封、从书桌收回到我的抽屉（仅限自己独有文件） |
+| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/unseal` / `POST /api/v1/desk/move-to-drawer` / `POST /api/v1/desk/seen` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件（含 `hasUnreadUpdate` 与 `unseenCount` 未看提醒）、读写勾选、时间胶囊火漆拆封、从书桌收回到我的抽屉（仅限自己独有文件）及显式标记已看 |
+| `GET /api/v1/space/unseen` | Ring 2 (Spec 07 / 09) | 轻量汇总书桌与架子当前来自 Psyber 的未看更新角标 `{ deskCount, hubCount, deskPaths, hubItemIds }`（多端同步；点开具体文件或作品详情自动消红点） |
 | `GET/POST /api/v1/drawer/mine/notes` / `GET/PATCH/DELETE .../notes/:id` / `.../unseal` / `.../move-to-desk` / `.../share-once` | Ring 2 (Spec 09) | 用户私密抽屉（`<dataDir>/user_drawer/`，Psyber 绝不可直读）：随手记/日记/私人清单、时间胶囊火漆封存与拆封、切换「藏深处/露标题」、搬上书桌永久共享、或发一次性会话分享卡 |
 | `GET/POST /api/v1/drawer/mine/collections` / `PATCH/DELETE .../collections/:id` | Ring 2 (Spec 09) | 用户私藏匣（原话、分享卡、图片、架子批注，预留语音条/作品）增删改查，带原消息跳转锚点 |
 | `GET /api/v1/drawer/resident`（兼容旧 `GET /api/v1/drawer`） | Ring 1.5 → Spec 09 | 列举 Psyber 抽屉非隐藏条目的标题清单（**绝不返回正文**）；旧单向强拆端点 `POST /api/v1/drawer/:id/open` 随 Spec 09 Phase 2 退役返回 `410 GONE` |
@@ -108,7 +109,7 @@
 | `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `mobile` / `all`；擦除权永久归用户） |
 | `GET /api/v1/pulse` | Ring 2 | 只读调试接口（Spec 06）：返回当前 `pulse` 配置、`<dataDir>/logs/pulse.jsonl` 最近 `limit` 条（默认 20，最大 100）脉冲门控判定记录与统计摘要（`total`/`passed`/`blocked`/`skipped`/`shadowPassed`/`replied`/`silent`/`errors`/`fallbacks`），严禁在主聊天 UI 暴露内部打分（NG-4） |
 | `GET/POST /api/v1/music/state` | Ring 2 | 读取或同步内置唱片角播放状态（音乐/白噪音模式、当前曲目、队列、播放模式、进度与 `emitter: "client" \| "agent"` 防回环标识；变更广播 `music.updated` SSE） |
-| `GET/POST /api/v1/hub/items*` 等 | Ring 2 | 「架子」Phase 1a + 1b（影视 + 音乐，底层预留 `book`）：影视/音乐多品类增删改查、User 状态卡与批注、影视按进度防剧透拆阅与分集剧情重跑/删除、TMDB 补全与 Key 管理、网易云单曲/专辑/歌单搜索与导入、双人主题歌单增删曲目、单曲歌词展阅、一键送唱片胶囊播放及听歌自动归档/晋升「常听」；变更广播 `hub.updated`；完整端点表见 [Spec 07 §7.1–7.2](spec/07-activity-hub.md) |
+| `GET/POST /api/v1/hub/items*` 等 | Ring 2 | 「架子」Phase 1a + 1b（影视 + 音乐，底层预留 `book`）：影视/音乐多品类增删改查（列表带 `hasUnreadUpdate` / `unreadReason` 与 `unseenCount` 未看提醒，点开详情自动消红点）、User 状态卡与批注、影视按进度防剧透拆阅与分集剧情重跑/删除、TMDB 补全与 Key 管理、网易云单曲/专辑/歌单搜索与导入、双人主题歌单增删曲目、单曲歌词展阅、一键送唱片胶囊播放及听歌自动归档/晋升「常听」；变更广播 `hub.updated`；完整端点表见 [Spec 07 §7.1–7.2](spec/07-activity-hub.md) |
 | `GET /api/v1/music/*` | Ring 2 | 唱片角可插拔音源接口：`search`、`parse`（播放链与 LRC 歌词）、`local/:id/stream`（本地曲库 HTTP `Range` 流）、`playlists`、`recommend`、`fm`、`intelligence`、`like` 与网易云可选扫码鉴权 `/auth/*`（Cookie 强制 `0600` 存 `credentials.json`） |
 
 ---

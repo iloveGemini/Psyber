@@ -642,9 +642,15 @@ abstract class PsyberApiClient {
 
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
 
+  Future<SpaceUnseenSummary> getSpaceUnseen(ConnectionProfile profile);
+
   Future<DeskOverview> getDeskOverview(ConnectionProfile profile, {int doorLimit = 30});
 
-  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path);
+  Future<DeskNoteDetail> getDeskFile(
+    ConnectionProfile profile,
+    String path, {
+    bool markSeen = true,
+  });
 
   Future<DeskNoteDetail> createDeskNote(
     ConnectionProfile profile, {
@@ -2911,6 +2917,13 @@ class HttpPsyberApiClient implements PsyberApiClient {
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
 
   @override
+  Future<SpaceUnseenSummary> getSpaceUnseen(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/space/unseen');
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return SpaceUnseenSummary.fromJson(json);
+  }
+
+  @override
   Future<DeskOverview> getDeskOverview(
     ConnectionProfile profile, {
     int doorLimit = 30,
@@ -2922,9 +2935,18 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path) async {
+  Future<DeskNoteDetail> getDeskFile(
+    ConnectionProfile profile,
+    String path, {
+    bool markSeen = true,
+  }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/file')
-        .replace(queryParameters: <String, String>{'path': path});
+        .replace(
+          queryParameters: <String, String>{
+            'path': path,
+            if (!markSeen) 'peek': '1',
+          },
+        );
     final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
     final raw = json['item'];
     return DeskNoteDetail.fromJson(

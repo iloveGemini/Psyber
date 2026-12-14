@@ -2168,6 +2168,14 @@ class FakePsyberApiClient implements PsyberApiClient {
   final List<Map<String, Object?>> drawerDecisionCalls = <Map<String, Object?>>[];
   final List<String> residentRequestTargets = <String>[];
 
+  SpaceUnseenSummary spaceUnseen = const SpaceUnseenSummary();
+  final List<({String path, bool markSeen})> deskFileReadCalls =
+      <({String path, bool markSeen})>[];
+
+  @override
+  Future<SpaceUnseenSummary> getSpaceUnseen(ConnectionProfile profile) async =>
+      spaceUnseen;
+
   @override
   Future<DeskOverview> getDeskOverview(
     ConnectionProfile profile, {
@@ -2176,7 +2184,23 @@ class FakePsyberApiClient implements PsyberApiClient {
       deskOverview;
 
   @override
-  Future<DeskNoteDetail> getDeskFile(ConnectionProfile profile, String path) async {
+  Future<DeskNoteDetail> getDeskFile(
+    ConnectionProfile profile,
+    String path, {
+    bool markSeen = true,
+  }) async {
+    deskFileReadCalls.add((path: path, markSeen: markSeen));
+    if (markSeen) {
+      final remaining = spaceUnseen.deskPaths
+          .where((p) => p != path)
+          .toList(growable: false);
+      spaceUnseen = SpaceUnseenSummary(
+        deskCount: remaining.length,
+        hubCount: spaceUnseen.hubCount,
+        deskPaths: remaining,
+        hubItemIds: spaceUnseen.hubItemIds,
+      );
+    }
     final existing = deskDetails[path];
     if (existing != null) return existing;
     return DeskNoteDetail(

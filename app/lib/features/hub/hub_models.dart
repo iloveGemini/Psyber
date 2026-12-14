@@ -503,6 +503,8 @@ class HubItemSummary {
     this.residentParticipant,
     this.noteCount = 0,
     this.plotCount = 0,
+    this.hasUnreadUpdate = false,
+    this.unreadReason,
   });
 
   final HubItemRecord item;
@@ -510,6 +512,8 @@ class HubItemSummary {
   final HubParticipantRecord? residentParticipant;
   final int noteCount;
   final int plotCount;
+  final bool hasUnreadUpdate;
+  final String? unreadReason;
 
   factory HubItemSummary.fromJson(Map<String, dynamic> json) {
     final parts = json['participants'] is Map<String, dynamic>
@@ -529,6 +533,8 @@ class HubItemSummary {
           : null,
       noteCount: _optInt(json['noteCount']) ?? 0,
       plotCount: _optInt(json['plotCount']) ?? 0,
+      hasUnreadUpdate: json['hasUnreadUpdate'] == true,
+      unreadReason: _optStr(json['unreadReason']),
     );
   }
 }

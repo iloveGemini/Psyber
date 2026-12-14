@@ -180,14 +180,18 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                   ),
                 ),
               ],
-              _SidebarNavTile(
-                key: const Key('open_desk_entry'),
-                icon: PhosphorIconsLight.desk,
-                iconColor: colors.accent,
-                label: '书桌',
-                subtitle: isRoomShellMode ? null : '双方共享的便签、随笔、清单与门缝纸条',
-                selected: activeDestination == RoomNavDestination.desk,
-                onTap: () => _navigateTo(context, RoomNavDestination.desk),
+              ValueListenableBuilder<int>(
+                valueListenable: controller.deskUnseenCountNotifier,
+                builder: (context, deskUnseen, _) => _SidebarNavTile(
+                  key: const Key('open_desk_entry'),
+                  icon: PhosphorIconsLight.desk,
+                  iconColor: colors.accent,
+                  label: '书桌',
+                  subtitle: isRoomShellMode ? null : '双方共享的便签、随笔、清单与门缝纸条',
+                  badgeCount: deskUnseen,
+                  selected: activeDestination == RoomNavDestination.desk,
+                  onTap: () => _navigateTo(context, RoomNavDestination.desk),
+                ),
               ),
               ValueListenableBuilder<int>(
                 valueListenable: controller.pendingIncomingDrawerRequestCountNotifier,
@@ -227,15 +231,19 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                   if (settings != null && !settings.hubEnabled) {
                     return const SizedBox.shrink();
                   }
-                  return _SidebarNavTile(
-                        key: const Key('open_shelf_entry'),
-                        icon: PhosphorIconsLight.filmSlate,
-                        iconColor: colors.accent,
-                        label: '架子',
-                        subtitle: isRoomShellMode ? null : '影视档案、双人进度与防剧透批注',
-                        selected: activeDestination == RoomNavDestination.shelf,
-                        onTap: () => _navigateTo(context, RoomNavDestination.shelf),
-                      );
+                  return ValueListenableBuilder<int>(
+                    valueListenable: controller.hubUnseenCountNotifier,
+                    builder: (context, hubUnseen, _) => _SidebarNavTile(
+                      key: const Key('open_shelf_entry'),
+                      icon: PhosphorIconsLight.filmSlate,
+                      iconColor: colors.accent,
+                      label: '架子',
+                      subtitle: isRoomShellMode ? null : '影视档案、双人进度与防剧透批注',
+                      badgeCount: hubUnseen,
+                      selected: activeDestination == RoomNavDestination.shelf,
+                      onTap: () => _navigateTo(context, RoomNavDestination.shelf),
+                    ),
+                  );
                 },
               ),
             ],
