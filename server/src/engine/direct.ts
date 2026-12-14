@@ -215,6 +215,12 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   music_play: "去唱片机前换了张碟",
   music_playlist: "翻了翻唱片架歌单",
   music_comments: "看了看歌曲下的热评",
+  "hub.list": "翻了翻双人架子",
+  "hub.get": "查看了架子上的作品详情",
+  "hub.update_progress": "更新了架子上的进度与感想",
+  "hub.add_note": "在架子上留了一条批注",
+  "hub.open_note": "拆开了架子上的剧透批注",
+  "hub.upsert_music": "往音乐架子里收歌或添歌单",
 };
 
 const WAKE_TOOL_LABELS: Record<string, string> = {
@@ -263,6 +269,12 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   music_play: "趁你不在，在唱片角放了点声音",
   music_playlist: "趁你不在，翻了翻唱片架歌单",
   music_comments: "趁你不在，看了看歌曲下的热评",
+  "hub.list": "趁你不在，翻了翻双人架子",
+  "hub.get": "趁你不在，查看了架子作品详情",
+  "hub.update_progress": "趁你不在，更新了架子上的记录",
+  "hub.add_note": "趁你不在，在架子上写了一条批注",
+  "hub.open_note": "趁你不在，拆开了你留的剧透批注",
+  "hub.upsert_music": "趁你不在，往音乐架子里挑了首歌",
 };
 
 export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): string {

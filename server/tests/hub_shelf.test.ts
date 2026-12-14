@@ -295,6 +295,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
         "hub.list",
         "hub.open_note",
         "hub.update_progress",
+        "hub.upsert_music",
       ]);
       expect(hubTools.every((t) => t.tier === 3 && t.category === "架子")).toBe(true);
 
@@ -748,7 +749,7 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       const settingsOn = (await (
         await rt.app.request("/api/v1/settings", { headers: authHeaders })
       ).json()) as { tools: Array<{ name: string }> };
-      expect(settingsOn.tools.filter((t) => t.name.startsWith("hub.")).length).toBe(5);
+      expect(settingsOn.tools.filter((t) => t.name.startsWith("hub.")).length).toBe(6);
       const okAgainRes = await rt.app.request("/api/v1/hub/items", { headers: authHeaders });
       expect(okAgainRes.status).toBe(200);
     } finally {

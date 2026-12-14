@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（Spec 10「静室」空间壳 RoomShell、`/ command` 与宽屏 Master-Detail 落地及二轮审查修复；客户端 89/89 全绿）。
+> 最后更新：2026-12-14（「架子」Phase 1b 音乐全形态 + 自动听歌归档/晋升 + 书房留坑落地并完成代码审查加固；后端 285/285、客户端 91/91 全绿）。
 
-## 1. 当前阶段：Spec 10 「静室」空间壳落地与 Spec 09 / 「架子」Phase 1a 收口
+## 1. 当前阶段：「架子」Phase 1b（音乐）落地与下一轮 Phase 2（书房）筹备
 
 ### 已完成
+- **「架子」Phase 1b：音乐架子（网易云全形态 + 双人主题歌单 + 听歌自动归档/常听晋升）与书房 `book` 底层留坑（`docs/` + `server/` + `app/`，2026-12-14）**：
+  - **契约与配置**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.3 §7.2）与 [docs/API.md](docs/API.md)；`core/config.ts` 扩展 `hub.music`（`autoArchiveEnabled` 默认 `true`、`autoArchiveMinSec` 默认 `30s`、`frequentThreshold` 默认 `3` 次），复用既有 `hub_items`/`hub_participants`/`hub_notes` 零新增数据表。
+  - **网易云后端与自动听歌归档**：`extensions/music/netease_provider.ts` 新增搜专辑/歌单、单曲年份与专辑元数据、专辑/歌单详情曲目表及纯歌词查询；`extensions/music/service.ts` 新增 `onPlaybackSync` 心跳回调；新增 `extensions/hub/music_netease.ts` 负责候选搜索、详情补全与封面落盘 `media/`；`extensions/hub/service.ts` / `types.ts` 扩展 `HubItemKind = "screen" | "music" | "book"`（`book` 底层类型、状态字典与分流位预留，API 友好拦截待下轮开放）、支持网易云单曲/专辑/导入歌单去重建档与双人主题歌单增删曲目、一键送唱片胶囊播放，及 `syncMusicPlayback`（防切歌与拖进度条噪音，有效听满自动记「听过」、累计达阈值自动晋升「常听」、尊重手动「搁置/暂放」、单曲循环新一轮计次含超短曲与 Psyber 点歌双人记次）；扩展 `api/hub_routes.ts`（`/hub/music/{search,netease-playlists}`、`/hub/items/:id/{play,lyrics,tracks}`，含 `MusicError` 状态码透传与防重复封面下载）与 Tier 3 `hub.*` 工具（新增 `hub.upsert_music` 并补齐 `engine/direct.ts` 动作提示）；新增 `tests/hub_music.test.ts`（285/285 pass）。
+  - **Flutter 多品类架子与音乐详情页**：`hub_models.dart` / `api_client.dart` / `app_controller.dart` / `music_controller.dart` 补齐音乐模型、书房预留字段与 `playFromServerState` 本端即播（含防同源 `music.updated` SSE 回流抢占 `_playGen` 加固）；`shelf_page.dart` 顶部升级「影视 · 音乐」品类切换（界面暂不露出「书」）、音乐方形封面卡与一键播放按钮及「搜网易云 / 导入我的歌单 / 新建双人歌单」弹窗（补齐 `ctx.mounted` 守卫与搜歌序号防乱序）；`shelf_detail_page.dart` 按品类分流，音乐页支持在唱片角播放、单曲歌词展阅与点句一键摘录、专辑/歌单曲目表点播、双人主题歌单添删曲目及音乐资料编辑文案区分；新增 `app/test/psyber_app_test.dart` 回归用例（91/91 pass）。
 - **Spec 10 「静室」空间壳、`PsyberGlassSurface`、`/ command`、宽屏 Master-Detail 与审查修复（`docs/` + `server/` + `app/`，2026-12-14）**：
   - **契约与后端**：新增 [docs/spec/10-ui-room-shell.md](docs/spec/10-ui-room-shell.md) 并同步更新 [docs/API.md](docs/API.md)；`server/src/api/app.ts` `POST /api/v1/chat/messages` 新增可选 `doorNote?: boolean`（开门态亦可主动塞门缝纸条不唤醒回复且不压过关门紧急通道），补齐 `tests/events_and_api.test.ts` 回归用例（281/281 pass）。
   - **Flutter 壳层与材质**：新增 `app/lib/features/shell/`（`room_shell.dart`/`mobile_bottom_nav.dart`/`mobile_status_sheet.dart`）、`shared/glass_surface.dart`、`space_hub_page.dart` 与 `starmap_slot.dart`（预留 `fullBleed` 记忆星图插槽）；`RoomShell` 以 `IndexedStack` 承载「对话 / 空间（书桌·抽屉·星图）/ 架子」，托管 `ActivityBannerSlot` 与 `MusicMiniCapsule`，移除侧栏冗余门缝纸条入口与换段区，拍平 `DrawerPage` 单行 3 项并升级桌面端 `DeskPage`/`DrawerPage` 为 Master-Detail 分栏。
@@ -68,10 +72,10 @@
 - **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
 - **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
-- **「架子」后续分期**：按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 实测 Phase 1a（影视 + TMDB + `cinema` 归档）顺手后，再逐步扩展书（EPUB/TXT 书房）、本地影音与轻游戏。
+- **「架子」后续分期**：Phase 1a（影视）与 Phase 1b（音乐）已落地且 `book` 底层结构已留好，下一轮按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 接入 **Phase 2 书房（EPUB/TXT 解析、暖纸阅读器与伴读）**，再按需扩展本地影音与轻游戏。
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **281/281 pass**（52 个文件，**4,617** 断言全绿，含 `doorNote` 在 `open` 态投递与关门紧急直达优先级回归）。
-- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **89/89 pass**（含 Spec 10 RoomShell、`/ command`、Master-Detail 与两轮审查回归）。
+- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **285/285 pass**（53 个文件，**4,682** 断言全绿，含 `tests/hub_music.test.ts` 网易云全形态、双人主题歌单、听歌自动归档/晋升、`book` 留坑及审查加固回归）。
+- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **91/91 pass**（含「架子」Phase 1b 影视/音乐切换、一键播放、歌词摘录、双人主题歌单与审查加固回归）。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。

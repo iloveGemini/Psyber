@@ -1710,33 +1710,70 @@ class FakePsyberApiClient implements PsyberApiClient {
   bool hubTmdbKeyConfigured = false;
   List<HubItemSummary> hubItems = <HubItemSummary>[];
   Map<String, HubItemDetail> hubDetails = <String, HubItemDetail>{};
+  List<HubMusicSearchCandidate> hubMusicSearchResults = <HubMusicSearchCandidate>[];
+  List<MusicPlaylistSummaryView> hubNeteasePlaylists = <MusicPlaylistSummaryView>[];
+  Map<String, HubMusicLyricsView> hubLyricsByItem = <String, HubMusicLyricsView>{};
   int hubOpenNoteCalls = 0;
   int hubRevealPlotCalls = 0;
   int hubResynthesizePlotCalls = 0;
   int hubDeletePlotCalls = 0;
+  int hubPlayMusicCalls = 0;
+  String? lastPlayedHubItemId;
+  String? lastPlayedHubTrackId;
 
   @override
   Future<List<HubItemSummary>> listHubItems(
     ConnectionProfile profile, {
+    String kind = 'screen',
     String? status,
     String? actor,
     String? query,
   }) async {
-    return List<HubItemSummary>.from(hubItems);
+    return hubItems.where((e) {
+      if (kind != 'all' && e.item.kind != kind) return false;
+      if (status != null &&
+          e.userParticipant?.status != status &&
+          e.residentParticipant?.status != status) {
+        return false;
+      }
+      return true;
+    }).toList(growable: false);
   }
 
   @override
   Future<HubItemSummary> createHubItem(
     ConnectionProfile profile, {
+    String kind = 'screen',
     required String title,
     String? status,
     int? tmdbId,
     String? mediaType,
+    String? musicType,
+    String? neteaseId,
+    bool isCustomPlaylist = false,
+    String? creator,
+    String? overview,
+    String? albumName,
+    int? durationSec,
+    String? coverUrl,
+    List<HubMusicTrackEntry>? tracks,
     bool autoEnrich = true,
   }) async {
     final id = 'hub_${hubItems.length + 1}';
     final summary = HubItemSummary(
-      item: HubItemRecord(id: id, kind: 'screen', title: title),
+      item: HubItemRecord(
+        id: id,
+        kind: kind,
+        title: title,
+        creator: creator,
+        overview: overview,
+        musicType: musicType,
+        neteaseId: neteaseId,
+        isCustomPlaylist: isCustomPlaylist,
+        albumName: albumName,
+        durationSec: durationSec,
+        tracks: tracks ?? const <HubMusicTrackEntry>[],
+      ),
       userParticipant: status != null
           ? HubParticipantRecord(itemId: id, actor: 'user', status: status)
           : null,
@@ -1788,6 +1825,139 @@ class FakePsyberApiClient implements PsyberApiClient {
     String query,
   ) async {
     return const <TmdbSearchCandidate>[];
+  }
+
+  @override
+  Future<List<HubMusicSearchCandidate>> searchHubMusic(
+    ConnectionProfile profile,
+    String query, {
+    String type = 'track',
+    int limit = 15,
+  }) async {
+    return hubMusicSearchResults
+        .where((c) => c.musicType == type)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<MusicPlaylistSummaryView>> listHubNeteasePlaylists(
+    ConnectionProfile profile,
+  ) async {
+    return List<MusicPlaylistSummaryView>.from(hubNeteasePlaylists);
+  }
+
+  @override
+  Future<MusicPlaybackStateView> playHubMusicItem(
+    ConnectionProfile profile,
+    String itemId, {
+    String? trackId,
+  }) async {
+    hubPlayMusicCalls += 1;
+    lastPlayedHubItemId = itemId;
+    lastPlayedHubTrackId = trackId;
+    final detail = hubDetails[itemId];
+    final rawTrackId = trackId ?? detail?.item.neteaseId ?? '186016';
+    final track = MusicTrackView(
+      id: 'netease:$rawTrackId',
+      source: 'netease',
+      externalId: rawTrackId,
+      title: detail?.item.title ?? '测试曲目',
+      artist: detail?.item.creator ?? '测试歌手',
+      streamUrl: 'https://m8.music.126.net/test.mp3',
+    );
+    return MusicPlaybackStateView(
+      soundTrackMode: 'music',
+      isPlaying: true,
+      currentTrack: track,
+      queue: <MusicTrackView>[track],
+      emitter: 'client',
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<HubMusicLyricsView> getHubMusicLyrics(
+    ConnectionProfile profile,
+    String itemId,
+  ) async {
+    return hubLyricsByItem[itemId] ??
+        HubMusicLyricsView(itemId: itemId, neteaseId: '186016');
+  }
+
+  @override
+  Future<HubItemRecord> addHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId, {
+    required String neteaseId,
+    String? title,
+    String? artist,
+    String? album,
+    int? durationSec,
+    String? coverUrl,
+  }) async {
+    final prev = hubDetails[itemId]!;
+    final nextTracks = <HubMusicTrackEntry>[
+      ...prev.item.tracks,
+      HubMusicTrackEntry(
+        id: 'netease:$neteaseId',
+        neteaseId: neteaseId,
+        title: title ?? '曲目 $neteaseId',
+        artist: artist ?? '未知歌手',
+        album: album,
+        durationSec: durationSec,
+        addedBy: 'user',
+      ),
+    ];
+    final nextItem = HubItemRecord(
+      id: prev.item.id,
+      kind: prev.item.kind,
+      title: prev.item.title,
+      creator: prev.item.creator,
+      overview: prev.item.overview,
+      musicType: prev.item.musicType,
+      isCustomPlaylist: prev.item.isCustomPlaylist,
+      trackCount: nextTracks.length,
+      tracks: nextTracks,
+    );
+    hubDetails[itemId] = HubItemDetail(
+      item: nextItem,
+      userParticipant: prev.userParticipant,
+      residentParticipant: prev.residentParticipant,
+      notes: prev.notes,
+      plots: prev.plots,
+    );
+    return nextItem;
+  }
+
+  @override
+  Future<HubItemRecord> removeHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId,
+    String trackId,
+  ) async {
+    final prev = hubDetails[itemId]!;
+    final nextTracks = prev.item.tracks
+        .where((t) => t.neteaseId != trackId)
+        .toList(growable: false);
+    final nextItem = HubItemRecord(
+      id: prev.item.id,
+      kind: prev.item.kind,
+      title: prev.item.title,
+      creator: prev.item.creator,
+      overview: prev.item.overview,
+      musicType: prev.item.musicType,
+      isCustomPlaylist: prev.item.isCustomPlaylist,
+      trackCount: nextTracks.length,
+      tracks: nextTracks,
+    );
+    hubDetails[itemId] = HubItemDetail(
+      item: nextItem,
+      userParticipant: prev.userParticipant,
+      residentParticipant: prev.residentParticipant,
+      notes: prev.notes,
+      plots: prev.plots,
+    );
+    return nextItem;
   }
 
   @override
@@ -9999,6 +10169,348 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    '架子 Phase 1b：影视/音乐切换、快捷播放、单曲歌词展阅与双人主题歌单添删曲目',
+    (tester) async {
+      final api = FakePsyberApiClient();
+      final musicBridge = _FakeMusicBridge();
+      const songItem = HubItemRecord(
+        id: 'music_song_1',
+        kind: 'music',
+        title: '晴天',
+        creator: '周杰伦',
+        year: 2003,
+        musicType: 'track',
+        neteaseId: '186016',
+        albumName: '叶惠美',
+        durationSec: 269,
+      );
+      const playlistItem = HubItemRecord(
+        id: 'music_pl_1',
+        kind: 'music',
+        title: '深夜开车一起听',
+        creator: '双人主题歌单',
+        musicType: 'playlist',
+        isCustomPlaylist: true,
+        trackCount: 1,
+        tracks: <HubMusicTrackEntry>[
+          HubMusicTrackEntry(
+            id: 'netease:186016',
+            neteaseId: '186016',
+            title: '晴天',
+            artist: '周杰伦',
+            durationSec: 269,
+            addedBy: 'user',
+          ),
+        ],
+      );
+      api.hubItems = <HubItemSummary>[
+        const HubItemSummary(
+          item: songItem,
+          userParticipant: HubParticipantRecord(
+            itemId: 'music_song_1',
+            actor: 'user',
+            status: 'doing',
+            progressUnit: 'plays',
+            progressValue: 5,
+            progressLabel: '听过 5 次',
+          ),
+        ),
+        const HubItemSummary(
+          item: playlistItem,
+          userParticipant: HubParticipantRecord(
+            itemId: 'music_pl_1',
+            actor: 'user',
+            status: 'doing',
+          ),
+        ),
+      ];
+      api.hubDetails = <String, HubItemDetail>{
+        'music_song_1': const HubItemDetail(
+          item: songItem,
+          userParticipant: HubParticipantRecord(
+            itemId: 'music_song_1',
+            actor: 'user',
+            status: 'doing',
+            progressUnit: 'plays',
+            progressValue: 5,
+            progressLabel: '听过 5 次',
+          ),
+        ),
+        'music_pl_1': const HubItemDetail(
+          item: playlistItem,
+          userParticipant: HubParticipantRecord(
+            itemId: 'music_pl_1',
+            actor: 'user',
+            status: 'doing',
+          ),
+        ),
+      };
+      api.hubLyricsByItem['music_song_1'] = const HubMusicLyricsView(
+        itemId: 'music_song_1',
+        neteaseId: '186016',
+        lines: <HubMusicLyricLine>[
+          HubMusicLyricLine(timeSec: 28, text: '故事的小黄花'),
+          HubMusicLyricLine(timeSec: 32, text: '从出生那年就飘着'),
+        ],
+      );
+      api.hubMusicSearchResults = const <HubMusicSearchCandidate>[
+        HubMusicSearchCandidate(
+          musicType: 'track',
+          neteaseId: '25706282',
+          title: '夜空中最亮的星',
+          artist: '逃跑计划',
+          album: '世界',
+          durationSec: 252,
+        ),
+      ];
+
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'MacBook',
+        ),
+      );
+      final controller = AppController(
+        api: api,
+        storage: storage,
+        musicBridge: musicBridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: ShelfPage(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. 切换到「音乐」标签，展示单曲与双人主题歌单，且隐藏 TMDB Key 按钮
+      await tester.tap(find.byKey(const Key('hub_kind_tab_music')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_tmdb_key_button')), findsNothing);
+      expect(find.text('晴天'), findsOneWidget);
+      expect(find.text('深夜开车一起听'), findsOneWidget);
+      expect(find.textContaining('我：常听 · 听过 5 次'), findsOneWidget);
+
+      // 2. 点击卡片快捷播放，直达原生播放器出声
+      await tester.tap(find.byKey(const Key('hub_music_play_music_song_1')));
+      await tester.pumpAndSettle();
+      expect(api.hubPlayMusicCalls, 1);
+      expect(api.lastPlayedHubItemId, 'music_song_1');
+      expect(musicBridge.playCalls.length, 1);
+
+      // 3. 进入单曲详情，展开歌词可见歌词行
+      await tester.tap(find.byKey(const Key('hub_item_card_music_song_1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_music_lyrics_section')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('hub_toggle_lyrics_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('故事的小黄花'), findsOneWidget);
+
+      // 返回列表并进入双人主题歌单详情，添歌 & 删歌
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('hub_item_card_music_pl_1')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_music_tracks_section')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('hub_playlist_add_track_button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('playlist_add_track_input')),
+        '夜空中最亮的星',
+      );
+      await tester.tap(find.byKey(const Key('playlist_add_track_search_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('playlist_pick_track_25706282')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_track_row_25706282')), findsOneWidget);
+
+      // 移除刚添加的曲目
+      await tester.tap(find.byKey(const Key('hub_track_remove_25706282')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('hub_track_row_25706282')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    '架子 Phase 1b 审查回归：播无歌词曲目不被同源 SSE 中止、关闭搜歌弹窗不抛异常、音乐编辑资料文案区分',
+    (tester) async {
+      final parseGate = Completer<MusicTrackView>();
+      final searchGate = Completer<List<HubMusicSearchCandidate>>();
+      final api = _DelayedHubMusicApiClient(searchGate: searchGate);
+      final musicBridge = _FakeMusicBridge();
+      const songA = MusicTrackView(
+        id: 'netease:111',
+        source: 'netease',
+        externalId: '111',
+        title: '旧曲',
+        artist: '甲',
+        streamUrl: 'https://m8.music.126.net/a.mp3',
+        lrcText: '[00:01.00]旧词',
+      );
+      const songBHub = HubItemRecord(
+        id: 'music_b',
+        kind: 'music',
+        title: '无词纯音乐',
+        creator: '乙',
+        musicType: 'track',
+        neteaseId: '222',
+      );
+      api.hubItems = const <HubItemSummary>[
+        HubItemSummary(item: songBHub),
+      ];
+      api.hubDetails = const <String, HubItemDetail>{
+        'music_b': HubItemDetail(item: songBHub),
+      };
+      api.musicParseOverride = (trackId) => parseGate.future;
+
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'MacBook',
+        ),
+      );
+      final controller = AppController(
+        api: api,
+        storage: storage,
+        musicBridge: musicBridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+
+      // 1. 先让 A 曲处于本端播放中（_localPlaying=true, _loadedTrackAudioId=netease:111）
+      await controller.musicController.playTrack(songA);
+      expect(musicBridge.playCalls.length, 1);
+
+      // 2. 从架子点播 B 曲（无 lrcText -> 进入 parseMusicTrack 等待态），期间同源 SSE 回流
+      final playFuture = controller.playHubMusicItem('music_b');
+      await tester.pump();
+      api.emitSse('music.updated', <String, Object?>{
+        'state': <String, Object?>{
+          'soundTrackMode': 'music',
+          'isPlaying': true,
+          'emitter': 'client',
+          'updatedAt': DateTime.now().millisecondsSinceEpoch,
+          'currentTrack': <String, Object?>{
+            'id': 'netease:222',
+            'source': 'netease',
+            'title': '无词纯音乐',
+            'artist': '乙',
+            'streamUrl': 'https://m8.music.126.net/b.mp3',
+          },
+          'queue': <Object?>[],
+        },
+      });
+      await tester.pump();
+
+      parseGate.complete(
+        const MusicTrackView(
+          id: 'netease:222',
+          source: 'netease',
+          externalId: '222',
+          title: '无词纯音乐',
+          artist: '乙',
+          streamUrl: 'https://m8.music.126.net/b.mp3',
+        ),
+      );
+      await playFuture;
+      expect(musicBridge.playCalls.length, 2);
+      expect(musicBridge.playCalls.last['title'], '无词纯音乐');
+
+      // 3. 音乐详情页编辑资料文案应展示音乐专属标签而非「片名/导演/TMDB」
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: ShelfPage(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('hub_kind_tab_music')));
+      await tester.pumpAndSettle();
+
+      // 4. 在「添加音乐」弹窗搜歌途中点关闭，请求完成后不应抛 setState after dispose
+      await tester.tap(find.byKey(const Key('add_hub_item_button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('add_music_search_input')), '纯音乐');
+      await tester.tap(find.byKey(const Key('add_music_search_button')));
+      await tester.pump();
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      searchGate.complete(const <HubMusicSearchCandidate>[]);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 5. 进详情页打开编辑资料弹窗校验音乐文案
+      await tester.tap(find.byKey(const Key('hub_item_card_music_b')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('编辑资料'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑音乐资料'), findsOneWidget);
+      expect(find.text('歌手 / 创建者'), findsOneWidget);
+      expect(find.text('片名'), findsNothing);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+    },
+  );
+}
+
+class _DelayedHubMusicApiClient extends FakePsyberApiClient {
+  _DelayedHubMusicApiClient({required this.searchGate});
+
+  final Completer<List<HubMusicSearchCandidate>> searchGate;
+
+  @override
+  Future<List<HubMusicSearchCandidate>> searchHubMusic(
+    ConnectionProfile profile,
+    String query, {
+    String type = 'track',
+    int limit = 15,
+  }) {
+    return searchGate.future;
+  }
+
+  @override
+  Future<MusicPlaybackStateView> playHubMusicItem(
+    ConnectionProfile profile,
+    String itemId, {
+    String? trackId,
+  }) async {
+    const track = MusicTrackView(
+      id: 'netease:222',
+      source: 'netease',
+      externalId: '222',
+      title: '无词纯音乐',
+      artist: '乙',
+      streamUrl: 'https://m8.music.126.net/b.mp3',
+    );
+    return MusicPlaybackStateView(
+      soundTrackMode: 'music',
+      isPlaying: true,
+      currentTrack: track,
+      queue: const <MusicTrackView>[track],
+      emitter: 'client',
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
 }
 
 class _FakeTranslationBridge implements TranslationBridge {

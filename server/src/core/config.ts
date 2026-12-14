@@ -955,6 +955,15 @@ export interface HubConfig {
   };
   /** 伴看结束后等多久再合成分集剧情（单位：秒，默认 90，范围 0..1800；调小可能漏掉还没写完的逐轮摘要，调大归档更晚） */
   plotDelaySec: number;
+  /** 音乐架子与唱片胶囊自动归档参数（Spec 07 §7.2） */
+  music: {
+    /** 是否在唱片胶囊播网易云单曲时自动收进架子「听过」并按次晋升「常听」（默认 true） */
+    autoArchiveEnabled: boolean;
+    /** 播满多少秒算有效听过一次（单位：秒，默认 30，范围 5..300；短曲按片长 50% 取较小值；调小易收短试听，调大更能防切歌噪音） */
+    autoArchiveMinSec: number;
+    /** 累计有效听满几次自动从「听过」晋升为「常听」（单位：次，默认 3，范围 2..50；调小更快进常听，调大只留真爱曲） */
+    frequentThreshold: number;
+  };
 }
 
 export const DEFAULT_HUB_CONFIG: HubConfig = {
@@ -966,6 +975,11 @@ export const DEFAULT_HUB_CONFIG: HubConfig = {
     timeoutMs: 8000,
   },
   plotDelaySec: 90,
+  music: {
+    autoArchiveEnabled: true,
+    autoArchiveMinSec: 30,
+    frequentThreshold: 3,
+  },
 };
 
 export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubConfig>): HubConfig {
@@ -973,6 +987,8 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
   const p = isPlainRecord(patch) ? (patch as Partial<HubConfig>) : undefined;
   const bt = isPlainRecord(b?.tmdb) ? (b!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
   const pt = isPlainRecord(p?.tmdb) ? (p!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
+  const bm = isPlainRecord(b?.music) ? (b!.music as Partial<HubConfig["music"]>) : undefined;
+  const pm = isPlainRecord(p?.music) ? (p!.music as Partial<HubConfig["music"]>) : undefined;
   const str = (a: unknown, c: unknown, d: string) =>
     typeof c === "string" && c.trim()
       ? c.trim()
@@ -1009,6 +1025,40 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
         Math.floor(pickFinite(b?.plotDelaySec, p?.plotDelaySec, DEFAULT_HUB_CONFIG.plotDelaySec)),
       ),
     ),
+    music: {
+      autoArchiveEnabled:
+        typeof pm?.autoArchiveEnabled === "boolean"
+          ? pm.autoArchiveEnabled
+          : typeof bm?.autoArchiveEnabled === "boolean"
+            ? bm.autoArchiveEnabled
+            : DEFAULT_HUB_CONFIG.music.autoArchiveEnabled,
+      autoArchiveMinSec: Math.max(
+        5,
+        Math.min(
+          300,
+          Math.floor(
+            pickFinite(
+              bm?.autoArchiveMinSec,
+              pm?.autoArchiveMinSec,
+              DEFAULT_HUB_CONFIG.music.autoArchiveMinSec,
+            ),
+          ),
+        ),
+      ),
+      frequentThreshold: Math.max(
+        2,
+        Math.min(
+          50,
+          Math.floor(
+            pickFinite(
+              bm?.frequentThreshold,
+              pm?.frequentThreshold,
+              DEFAULT_HUB_CONFIG.music.frequentThreshold,
+            ),
+          ),
+        ),
+      ),
+    },
   };
 }
 

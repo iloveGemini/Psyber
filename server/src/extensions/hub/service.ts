@@ -6,6 +6,16 @@ import type { MediaStore } from "../../core/media.ts";
 import { redactSecrets } from "../../core/redact.ts";
 import { ulid } from "../../core/ulid.ts";
 import type { ActivitySessionView, CinemaEndedSummary } from "../cinema.ts";
+import type { MusicService } from "../music/service.ts";
+import type { MusicPlaybackState, MusicPlaylistSummary, MusicTrack } from "../music/types.ts";
+import {
+  buildNeteaseExternalRef,
+  downloadMusicCover,
+  fetchNeteaseHubDetails,
+  fetchNeteaseTrackLyrics,
+  normalizeNeteaseId,
+  searchNeteaseMusicCandidates,
+} from "./music_netease.ts";
 import {
   buildEpisodePlotBody,
   collectCinemaSessionPlotGroups,
@@ -21,6 +31,7 @@ import {
   HubError,
   isPlaceholderCinemaTitle,
   isSpoilerLocked,
+  isValidHubMusicType,
   isValidNoteType,
   isValidParticipantStatus,
   isValidStance,
@@ -30,8 +41,14 @@ import {
   type HubEnrichStatus,
   type HubItemDetail,
   type HubItemKind,
+  type HubItemMeta,
   type HubItemRecord,
   type HubItemSummary,
+  type HubMusicLyricsView,
+  type HubMusicMeta,
+  type HubMusicSearchCandidate,
+  type HubMusicTrackEntry,
+  type HubMusicType,
   type HubNoteRecord,
   type HubNoteType,
   type HubNoteView,
@@ -122,16 +139,51 @@ function safeParseStringArray(raw: string): string[] {
   }
 }
 
-function safeParseMeta(raw: string): HubScreenMeta {
+function safeParseMeta(raw: string): HubItemMeta {
   try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as HubScreenMeta;
+      return parsed as HubItemMeta;
     }
     return {};
   } catch {
     return {};
   }
+}
+
+function normalizeHubTrackEntries(rawTracks: unknown, maxCount = 200): HubMusicTrackEntry[] {
+  if (!Array.isArray(rawTracks)) return [];
+  const out: HubMusicTrackEntry[] = [];
+  for (const t of rawTracks) {
+    if (!t || typeof t !== "object") continue;
+    const rec = t as Record<string, unknown>;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    const rawId = typeof rec.id === "string" ? rec.id.trim() : "";
+    const rawNcm = typeof rec.neteaseId === "string" ? rec.neteaseId.trim() : "";
+    const neteaseId = normalizeNeteaseId(rawNcm || rawId);
+    if (!title || !neteaseId || !/^\d+$/.test(neteaseId)) continue;
+    const artist =
+      typeof rec.artist === "string" && rec.artist.trim() ? rec.artist.trim() : "未知歌手";
+    out.push({
+      id: rawId.startsWith("netease:") ? rawId : `netease:${neteaseId}`,
+      neteaseId,
+      title,
+      artist,
+      ...(typeof rec.album === "string" && rec.album.trim() ? { album: rec.album.trim() } : {}),
+      ...(typeof rec.durationSec === "number" && Number.isFinite(rec.durationSec) && rec.durationSec > 0
+        ? { durationSec: Math.round(rec.durationSec) }
+        : {}),
+      ...(typeof rec.coverUrl === "string" && rec.coverUrl.trim()
+        ? { coverUrl: rec.coverUrl.trim() }
+        : {}),
+      ...(rec.addedBy === "user" || rec.addedBy === "resident" ? { addedBy: rec.addedBy } : {}),
+      ...(typeof rec.addedAt === "number" && Number.isFinite(rec.addedAt)
+        ? { addedAt: rec.addedAt }
+        : {}),
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
 }
 
 function mapItemRow(row: HubItemRow): HubItemRecord {
@@ -217,10 +269,24 @@ export interface HubServiceDeps {
   clock: Clock;
   media: MediaStore;
   getConfig: () => PsyberConfig;
+  /** 可选音乐服务引用（单向依赖 hub -> music，供音乐建档、歌词与一键送唱片角播放） */
+  music?: MusicService;
   fetchImpl?: typeof fetch;
   synthesizePlot?: HubPlotSynthesizerFn;
   isDigestConfigured?: () => boolean;
   onUpdated?: (itemId: string) => void;
+}
+
+interface ActiveMusicPlaybackTracker {
+  trackId: string;
+  rawId: string;
+  track: MusicTrack;
+  emitter: "client" | "agent";
+  accumulatedSec: number;
+  lastPosSec: number;
+  lastTickMs: number;
+  wasPlaying: boolean;
+  countedThisPlay: boolean;
 }
 
 export class HubService {
@@ -233,6 +299,7 @@ export class HubService {
   private readonly enrichControllers = new Map<string, AbortController>();
   private readonly enrichSeq = new Map<string, number>();
   private readonly resynthControllers = new Map<string, AbortController>();
+  private activeMusicTracker: ActiveMusicPlaybackTracker | null = null;
   private stopped = false;
 
   constructor(private readonly deps: HubServiceDeps) {}
@@ -339,8 +406,17 @@ export class HubService {
     return row ? mapItemRow(row) : null;
   }
 
+  findItemByExternalRef(kind: HubItemKind, externalRef: string): HubItemRecord | null {
+    const ref = externalRef.trim();
+    if (!ref) return null;
+    const row = this.deps.db
+      .query("SELECT * FROM hub_items WHERE kind = ? AND external_ref = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(kind, ref) as HubItemRow | null;
+    return row ? mapItemRow(row) : null;
+  }
+
   listItems(opts: {
-    kind?: HubItemKind;
+    kind?: HubItemKind | "all";
     status?: HubParticipantStatus;
     actor?: HubActor;
     query?: string;
@@ -348,9 +424,14 @@ export class HubService {
   } = {}): HubItemSummary[] {
     const kind = opts.kind ?? "screen";
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 100)));
-    const rows = this.deps.db
-      .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC LIMIT ?")
-      .all(kind, limit) as HubItemRow[];
+    const rows =
+      kind === "all"
+        ? (this.deps.db
+            .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music') ORDER BY updated_at DESC LIMIT ?")
+            .all(limit) as HubItemRow[])
+        : (this.deps.db
+            .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC LIMIT ?")
+            .all(kind, limit) as HubItemRow[]);
 
     const qLower = opts.query?.trim().toLowerCase() ?? "";
     const out: HubItemSummary[] = [];
@@ -358,7 +439,9 @@ export class HubService {
     for (const row of rows) {
       const item = mapItemRow(row);
       if (qLower) {
-        const haystack = `${item.title} ${item.subtitle ?? ""} ${item.creator ?? ""} ${item.tags.join(" ")}`.toLowerCase();
+        const albumHint = typeof item.meta.albumName === "string" ? item.meta.albumName : "";
+        const haystack =
+          `${item.title} ${item.subtitle ?? ""} ${item.creator ?? ""} ${albumHint} ${item.tags.join(" ")}`.toLowerCase();
         if (!haystack.includes(qLower)) continue;
       }
 
@@ -412,14 +495,33 @@ export class HubService {
     memoryThreadPath?: string | null;
     createdBy?: HubActor;
     status?: HubParticipantStatus;
+    recommendationNote?: string | null;
     tmdbId?: number;
     mediaType?: "tv" | "movie";
+    musicType?: HubMusicType;
+    neteaseId?: string;
+    isCustomPlaylist?: boolean;
+    albumName?: string;
+    albumId?: string;
+    durationSec?: number;
+    coverUrl?: string;
+    tracks?: HubMusicTrackEntry[];
     autoEnrich?: boolean;
   }): HubItemSummary {
     const kind = input.kind ?? "screen";
-    if (kind !== "screen") {
-      throw new HubError("UNSUPPORTED_KIND", "Phase 1a 当前仅支持影视（screen）", 400);
+    if (kind === "book") {
+      throw new HubError("UNSUPPORTED_KIND", "书房品类将在下一轮开放（底层结构已预留）", 400);
     }
+    if (kind !== "screen" && kind !== "music") {
+      throw new HubError("UNSUPPORTED_KIND", `暂不支持品类：${String(kind)}`, 400);
+    }
+
+    const createdBy: HubActor = input.createdBy === "resident" ? "resident" : "user";
+
+    if (kind === "music") {
+      return this.createMusicItemInternal({ ...input, createdBy });
+    }
+
     const title = (input.title ?? "").trim();
     if (!title) {
       throw new HubError("INVALID_TITLE", "作品标题不能为空", 400);
@@ -430,7 +532,6 @@ export class HubService {
     ) {
       throw new HubError("INVALID_TMDB_ID", "tmdbId 须为正整数", 400);
     }
-    const createdBy: HubActor = input.createdBy === "resident" ? "resident" : "user";
     const nowMs = this.deps.clock.now();
     const id = ulid(nowMs);
     const matchKey = normalizeMatchKey(title);
@@ -502,6 +603,171 @@ export class HubService {
 
     const summary = this.getItemSummary(id)!;
     return summary;
+  }
+
+  private createMusicItemInternal(input: {
+    title?: string;
+    subtitle?: string | null;
+    creator?: string | null;
+    year?: number | null;
+    overview?: string | null;
+    tags?: string[];
+    externalRef?: string | null;
+    memoryThreadPath?: string | null;
+    createdBy: HubActor;
+    status?: HubParticipantStatus;
+    recommendationNote?: string | null;
+    musicType?: HubMusicType;
+    neteaseId?: string;
+    isCustomPlaylist?: boolean;
+    albumName?: string;
+    albumId?: string;
+    durationSec?: number;
+    coverUrl?: string;
+    tracks?: HubMusicTrackEntry[];
+    autoEnrich?: boolean;
+  }): HubItemSummary {
+    const musicType: HubMusicType = isValidHubMusicType(input.musicType) ? input.musicType : "track";
+    const isCustomPlaylist = musicType === "playlist" && input.isCustomPlaylist === true;
+
+    const rawNeteaseId =
+      typeof input.neteaseId === "string" && input.neteaseId.trim()
+        ? normalizeNeteaseId(input.neteaseId)
+        : typeof input.externalRef === "string" && /^netease:/i.test(input.externalRef.trim())
+          ? normalizeNeteaseId(input.externalRef)
+          : "";
+
+    if (!isCustomPlaylist) {
+      if (!rawNeteaseId || !/^\d+$/.test(rawNeteaseId)) {
+        throw new HubError(
+          "INVALID_NETEASE_ID",
+          "音乐架子目前仅支持从网易云添加单曲/专辑/歌单，或新建双人主题歌单（请提供有效的网易云 ID）",
+          400,
+        );
+      }
+      const externalRef = buildNeteaseExternalRef(musicType, rawNeteaseId);
+      const existing = this.findItemByExternalRef("music", externalRef);
+      if (existing) {
+        if (input.status && isValidParticipantStatus(input.status)) {
+          const existingPart = this.getParticipant(existing.id, input.createdBy);
+          if (!existingPart) {
+            this.upsertParticipant(existing.id, input.createdBy, {
+              status: input.status,
+              ...(input.recommendationNote
+                ? { recommendedBy: input.createdBy, recommendationNote: input.recommendationNote }
+                : {}),
+            });
+          }
+        }
+        return this.getItemSummary(existing.id)!;
+      }
+    }
+
+    const title =
+      (input.title ?? "").trim() ||
+      (isCustomPlaylist ? "" : `${musicType === "album" ? "专辑" : musicType === "playlist" ? "歌单" : "单曲"} ${rawNeteaseId}`);
+    if (!title) {
+      throw new HubError("INVALID_TITLE", isCustomPlaylist ? "主题歌单名称不能为空" : "音乐标题不能为空", 400);
+    }
+
+    const nowMs = this.deps.clock.now();
+    const id = ulid(nowMs);
+    const matchKey = normalizeMatchKey(title);
+    const subtitle = typeof input.subtitle === "string" && input.subtitle.trim() ? input.subtitle.trim() : null;
+    const creator =
+      typeof input.creator === "string" && input.creator.trim()
+        ? input.creator.trim()
+        : isCustomPlaylist
+          ? "双人主题歌单"
+          : null;
+    const year =
+      typeof input.year === "number" && Number.isFinite(input.year) && input.year >= 1900 && input.year <= 2100
+        ? Math.floor(input.year)
+        : null;
+    const overview = typeof input.overview === "string" && input.overview.trim() ? input.overview.trim() : null;
+    const defaultTag = isCustomPlaylist
+      ? "主题歌单"
+      : musicType === "album"
+        ? "专辑"
+        : musicType === "playlist"
+          ? "歌单"
+          : "单曲";
+    const tags = Array.isArray(input.tags) && input.tags.length > 0
+      ? input.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
+      : [defaultTag];
+    const externalRef = isCustomPlaylist ? null : buildNeteaseExternalRef(musicType, rawNeteaseId);
+    const memoryThreadPath =
+      typeof input.memoryThreadPath === "string" && input.memoryThreadPath.trim()
+        ? input.memoryThreadPath.trim()
+        : null;
+
+    const cleanTracks = normalizeHubTrackEntries(input.tracks, 200);
+
+    const meta: HubMusicMeta = {
+      musicType,
+      source: "netease",
+      ...(rawNeteaseId ? { neteaseId: rawNeteaseId } : {}),
+      ...(input.albumName ? { albumName: input.albumName } : {}),
+      ...(input.albumId ? { albumId: input.albumId } : {}),
+      ...(typeof input.durationSec === "number" && input.durationSec > 0
+        ? { durationSec: Math.round(input.durationSec) }
+        : {}),
+      ...(musicType === "playlist" ? { isCustomPlaylist } : {}),
+      ...(musicType === "album" || musicType === "playlist"
+        ? { trackCount: cleanTracks.length, tracks: cleanTracks }
+        : {}),
+    };
+
+    const shouldAutoEnrich = !isCustomPlaylist && input.autoEnrich !== false;
+    const initialEnrichStatus: HubEnrichStatus = isCustomPlaylist
+      ? "done"
+      : shouldAutoEnrich
+        ? "pending"
+        : "none";
+
+    this.deps.db
+      .query(
+        `INSERT INTO hub_items
+         (id, kind, title, subtitle, creator, year, overview, cover_media_hash, tags_json, local_path, external_ref, memory_thread_path, meta_json, match_key, locked_fields_json, enrich_status, enriched_at, created_by, created_at, updated_at)
+         VALUES (?, 'music', ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        title,
+        subtitle,
+        creator,
+        year,
+        overview,
+        JSON.stringify(tags),
+        externalRef,
+        memoryThreadPath,
+        JSON.stringify(meta),
+        matchKey,
+        initialEnrichStatus,
+        isCustomPlaylist ? nowMs : null,
+        input.createdBy,
+        nowMs,
+        nowMs,
+      );
+
+    if (input.status && isValidParticipantStatus(input.status)) {
+      this.upsertParticipant(id, input.createdBy, {
+        status: input.status,
+        ...(input.recommendationNote
+          ? { recommendedBy: input.createdBy, recommendationNote: input.recommendationNote }
+          : {}),
+      });
+    }
+
+    this.deps.onUpdated?.(id);
+
+    if (shouldAutoEnrich) {
+      this.scheduleMusicEnrich(id, { fallbackCoverUrl: input.coverUrl });
+    } else if (input.coverUrl || cleanTracks[0]?.coverUrl) {
+      this.scheduleMusicCoverDownload(id, input.coverUrl ?? cleanTracks[0]?.coverUrl);
+    }
+
+    return this.getItemSummary(id)!;
   }
 
   getItemSummary(itemId: string): HubItemSummary | null {
@@ -767,6 +1033,12 @@ export class HubService {
     if (!existing) {
       throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
     }
+    if (existing.kind === "music") {
+      return this.enrichMusicItem(itemId, { signal: opts.signal });
+    }
+    if (existing.kind !== "screen") {
+      return existing;
+    }
 
     // 中止同一作品更早的在途补全，用单调序号彻底防止先发后至覆盖手动匹配或留下孤儿海报
     const mySeq = this.cancelInFlightEnrich(itemId, "ENRICH_SUPERSEDED");
@@ -954,12 +1226,20 @@ export class HubService {
         ? patch.mode
         : existing?.mode ?? "solo";
 
+    const progressUnit =
+      item.kind === "music"
+        ? existing?.progressUnit ?? "plays"
+        : item.kind === "book"
+          ? existing?.progressUnit ?? "chapter"
+          : "episode_sec";
+
     let progressValue = existing?.progressValue ?? 0;
     let progressLabel = existing?.progressLabel ?? null;
     if (
-      patch.season !== undefined ||
-      patch.episode !== undefined ||
-      patch.positionSec !== undefined
+      item.kind === "screen" &&
+      (patch.season !== undefined ||
+        patch.episode !== undefined ||
+        patch.positionSec !== undefined)
     ) {
       const parsed = parseScreenProgress({
         title: item.title,
@@ -978,8 +1258,8 @@ export class HubService {
           typeof patch.progressLabel === "string" && patch.progressLabel.trim()
             ? patch.progressLabel.trim().slice(0, 80)
             : null;
-        // 未显式传 progressValue 时，严格按新的进度标签重算坐标：清空或无集数/时间戳文本时归零，防止防剧透进度卡在高位
-        if (patch.progressValue === undefined) {
+        // 影视未显式传 progressValue 时按标签重算防剧透坐标；音乐不按影视集数解析，避免误把「听过 N 次」归零
+        if (item.kind === "screen" && patch.progressValue === undefined) {
           if (!progressLabel) {
             progressValue = 0;
           } else {
@@ -1035,7 +1315,7 @@ export class HubService {
       .query(
         `INSERT INTO hub_participants
          (item_id, actor, status, mode, progress_unit, progress_value, progress_max, progress_label, stance, impression, recommended_by, recommendation_note, started_at, finished_at, updated_at)
-         VALUES (?, ?, ?, ?, 'episode_sec', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(item_id, actor) DO UPDATE SET
            status = excluded.status,
            mode = excluded.mode,
@@ -1056,6 +1336,7 @@ export class HubService {
         actor,
         status,
         mode,
+        progressUnit,
         progressValue,
         progressMax,
         progressLabel,
@@ -1111,7 +1392,13 @@ export class HubService {
     let anchorOrder = 0;
     let anchorLabel: string | null = null;
 
-    if (
+    if (item.kind === "music") {
+      // 音乐批注/歌词摘录不套用影视剧集坐标，默认也不防剧透折叠
+      if (typeof input.anchorOrder === "number" && Number.isFinite(input.anchorOrder) && input.anchorOrder >= 0) {
+        anchorOrder = Math.floor(input.anchorOrder);
+      }
+      anchorLabel = input.anchorLabel?.trim() ? input.anchorLabel.trim().slice(0, 80) : null;
+    } else if (
       input.season !== undefined ||
       input.episode !== undefined ||
       input.positionSec !== undefined
@@ -1137,7 +1424,11 @@ export class HubService {
     }
 
     const spoilerGuard =
-      typeof input.spoilerGuard === "boolean" ? input.spoilerGuard : anchorOrder > 0;
+      typeof input.spoilerGuard === "boolean"
+        ? input.spoilerGuard
+        : item.kind === "music"
+          ? false
+          : anchorOrder > 0;
 
     const nowMs = this.deps.clock.now();
     const id = ulid(nowMs);
@@ -1219,12 +1510,14 @@ export class HubService {
         anchorOrder = 0;
       } else {
         const item = this.getItemById(itemId);
-        const parsed = parseScreenProgress({
-          title: item?.title,
-          episodeTitle: anchorLabel,
-          progress: anchorLabel,
-        });
-        anchorOrder = parsed.progressValue;
+        if (item?.kind === "screen") {
+          const parsed = parseScreenProgress({
+            title: item.title,
+            episodeTitle: anchorLabel,
+            progress: anchorLabel,
+          });
+          anchorOrder = parsed.progressValue;
+        }
       }
     }
     const spoilerGuard =
@@ -1774,6 +2067,610 @@ export class HubService {
         .query("UPDATE hub_activity_links SET plot_status = 'failed', updated_at = ? WHERE activity_session_id = ?")
         .run(this.deps.clock.now(), summary.sessionId);
       return inserted;
+    }
+  }
+
+  // ── 音乐架子（Phase 1b · 网易云单曲/专辑/歌单 + 双人主题歌单 + 自动归档晋升） ──
+
+  private requireMusicService(): MusicService {
+    if (!this.deps.music) {
+      throw new HubError("MUSIC_UNAVAILABLE", "音乐服务未挂载", 400);
+    }
+    return this.deps.music;
+  }
+
+  async searchMusic(
+    query: string,
+    musicType: HubMusicType = "track",
+    limit = 15,
+  ): Promise<HubMusicSearchCandidate[]> {
+    const music = this.requireMusicService();
+    try {
+      return await searchNeteaseMusicCandidates(music, query, musicType, limit);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HubError("MUSIC_SEARCH_FAILED", `网易云搜索失败：${redactSecrets(msg).text}`, 502);
+    }
+  }
+
+  async listNeteasePlaylists(): Promise<MusicPlaylistSummary[]> {
+    const music = this.requireMusicService();
+    try {
+      return await music.netease.listPlaylists();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HubError("MUSIC_PLAYLIST_LIST_FAILED", `获取网易云歌单失败：${redactSecrets(msg).text}`, 502);
+    }
+  }
+
+  private scheduleMusicEnrich(itemId: string, opts?: { fallbackCoverUrl?: string }): void {
+    const job = this.enrichMusicItem(itemId, opts).catch(() => null);
+    this.inFlightEnrich.set(itemId, job);
+    void job.finally(() => {
+      if (this.inFlightEnrich.get(itemId) === job) {
+        this.inFlightEnrich.delete(itemId);
+      }
+    });
+  }
+
+  private scheduleMusicCoverDownload(itemId: string, coverUrl?: string): void {
+    if (!coverUrl) return;
+    const job = (async () => {
+      const latest = this.getItemById(itemId);
+      if (!latest || latest.coverMediaHash || latest.lockedFields.includes("cover_media_hash")) {
+        return latest;
+      }
+      const hash = await downloadMusicCover(coverUrl, this.deps.media, this.deps.clock.now(), {
+        fetchImpl: this.deps.fetchImpl,
+      });
+      if (!hash || this.stopped) return this.getItemById(itemId);
+      const again = this.getItemById(itemId);
+      if (!again || again.coverMediaHash || again.lockedFields.includes("cover_media_hash")) {
+        return again;
+      }
+      const nowMs = this.deps.clock.now();
+      this.deps.db
+        .query("UPDATE hub_items SET cover_media_hash = ?, updated_at = ? WHERE id = ?")
+        .run(hash, nowMs, itemId);
+      this.deps.onUpdated?.(itemId);
+      return this.getItemById(itemId);
+    })().catch(() => null);
+    this.inFlightEnrich.set(itemId, job);
+    void job.finally(() => {
+      if (this.inFlightEnrich.get(itemId) === job) {
+        this.inFlightEnrich.delete(itemId);
+      }
+    });
+  }
+
+  async enrichMusicItem(
+    itemId: string,
+    opts: { fallbackCoverUrl?: string; signal?: AbortSignal } = {},
+  ): Promise<HubItemRecord | null> {
+    const existing = this.getItemById(itemId);
+    if (!existing) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
+    }
+    if (existing.kind !== "music") return existing;
+    if (existing.meta.isCustomPlaylist) return existing;
+
+    const musicType: HubMusicType = isValidHubMusicType(existing.meta.musicType)
+      ? existing.meta.musicType
+      : "track";
+    const neteaseId =
+      existing.meta.neteaseId ||
+      (existing.externalRef ? normalizeNeteaseId(existing.externalRef) : "");
+    if (!neteaseId || !/^\d+$/.test(neteaseId)) {
+      this.setEnrichStatus(itemId, "not_found");
+      return this.getItemById(itemId);
+    }
+
+    const music = this.deps.music;
+    if (!music || !(await music.netease.isAvailable())) {
+      this.setEnrichStatus(itemId, "failed");
+      return this.getItemById(itemId);
+    }
+
+    const mySeq = this.cancelInFlightEnrich(itemId, "ENRICH_SUPERSEDED");
+    const localAc = new AbortController();
+    this.enrichControllers.set(itemId, localAc);
+    const onParentAbort = () => localAc.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) localAc.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const isStillCurrent = () =>
+      !this.stopped && !localAc.signal.aborted && this.enrichSeq.get(itemId) === mySeq;
+
+    try {
+      this.setEnrichStatus(itemId, "pending");
+      const details = await fetchNeteaseHubDetails(music, musicType, neteaseId);
+      if (!isStillCurrent()) return this.getItemById(itemId);
+
+      const coverSourceUrl = details?.coverUrl ?? opts.fallbackCoverUrl;
+      let downloadedCoverHash: string | null = null;
+      const beforeCover = this.getItemById(itemId);
+      if (!beforeCover) return null;
+      if (!beforeCover.lockedFields.includes("cover_media_hash") && coverSourceUrl) {
+        downloadedCoverHash = await downloadMusicCover(
+          coverSourceUrl,
+          this.deps.media,
+          this.deps.clock.now(),
+          { fetchImpl: this.deps.fetchImpl, signal: localAc.signal },
+        );
+      }
+
+      if (!isStillCurrent()) return this.getItemById(itemId);
+      const latest = this.getItemById(itemId);
+      if (!latest) return null;
+
+      if (!details) {
+        if (downloadedCoverHash && !latest.coverMediaHash) {
+          const nowMs = this.deps.clock.now();
+          this.deps.db
+            .query("UPDATE hub_items SET cover_media_hash = ?, enrich_status = 'done', enriched_at = ?, updated_at = ? WHERE id = ?")
+            .run(downloadedCoverHash, nowMs, nowMs, itemId);
+          this.deps.onUpdated?.(itemId);
+        } else {
+          this.setEnrichStatus(itemId, "not_found");
+        }
+        return this.getItemById(itemId);
+      }
+
+      const locked = new Set(latest.lockedFields);
+      const nextTitle = !locked.has("title") && details.title ? details.title : latest.title;
+      const nextSubtitle = !locked.has("subtitle") ? details.subtitle : latest.subtitle;
+      const nextCreator = !locked.has("creator") ? details.creator : latest.creator;
+      const nextYear = !locked.has("year") ? details.year : latest.year;
+      const nextOverview = !locked.has("overview") ? details.overview : latest.overview;
+      const nextTags = !locked.has("tags") && details.tags.length > 0 ? details.tags : latest.tags;
+      const nextExternalRef = !locked.has("external_ref") ? details.externalRef : latest.externalRef;
+      const nextCoverHash =
+        !locked.has("cover_media_hash") && downloadedCoverHash
+          ? downloadedCoverHash
+          : latest.coverMediaHash;
+      const mergedMeta: HubItemMeta = {
+        ...latest.meta,
+        ...details.meta,
+      };
+      const nowMs = this.deps.clock.now();
+
+      this.deps.db
+        .query(
+          `UPDATE hub_items
+           SET title = ?, subtitle = ?, creator = ?, year = ?, overview = ?,
+               cover_media_hash = ?, tags_json = ?, external_ref = ?,
+               meta_json = ?, match_key = ?, enrich_status = 'done', enriched_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextSubtitle,
+          nextCreator,
+          nextYear,
+          nextOverview,
+          nextCoverHash,
+          JSON.stringify(nextTags),
+          nextExternalRef,
+          JSON.stringify(mergedMeta),
+          normalizeMatchKey(nextTitle),
+          nowMs,
+          nowMs,
+          itemId,
+        );
+      this.deps.onUpdated?.(itemId);
+      return this.getItemById(itemId);
+    } catch {
+      if (isStillCurrent() && this.getItemById(itemId)) {
+        this.setEnrichStatus(itemId, "failed");
+      }
+      return this.getItemById(itemId);
+    } finally {
+      opts.signal?.removeEventListener("abort", onParentAbort);
+      if (this.enrichControllers.get(itemId) === localAc) {
+        this.enrichControllers.delete(itemId);
+      }
+    }
+  }
+
+  /** 拉取单曲网易云同步歌词（用于详情页展阅与一键摘录） */
+  async getMusicLyrics(itemId: string): Promise<HubMusicLyricsView> {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
+    }
+    if (item.kind !== "music" || item.meta.musicType !== "track") {
+      throw new HubError("INVALID_MUSIC_TYPE", "仅单曲支持读取歌词", 400);
+    }
+    const neteaseId =
+      item.meta.neteaseId || (item.externalRef ? normalizeNeteaseId(item.externalRef) : "");
+    if (!neteaseId) {
+      return { itemId, neteaseId: "", rawLrc: null, lines: [] };
+    }
+    const music = this.requireMusicService();
+    const res = await fetchNeteaseTrackLyrics(music, neteaseId);
+    return { itemId, neteaseId, ...res };
+  }
+
+  /** 向双人主题歌单添加一支网易云单曲（按 neteaseId 去重，上限 200 首） */
+  async addMusicPlaylistTrack(
+    itemId: string,
+    input: {
+      neteaseId: string;
+      title?: string;
+      artist?: string;
+      album?: string;
+      durationSec?: number;
+      coverUrl?: string;
+    },
+    actor: HubActor,
+  ): Promise<HubItemRecord> {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这个歌单", 404);
+    }
+    if (item.kind !== "music" || item.meta.musicType !== "playlist" || !item.meta.isCustomPlaylist) {
+      throw new HubError("NOT_CUSTOM_PLAYLIST", "仅双人主题歌单支持手动增删曲目", 400);
+    }
+    const cleanId = normalizeNeteaseId(input.neteaseId);
+    if (!cleanId || !/^\d+$/.test(cleanId)) {
+      throw new HubError("INVALID_NETEASE_ID", "请提供有效的网易云单曲 ID", 400);
+    }
+
+    const existingTracks = Array.isArray(item.meta.tracks) ? [...item.meta.tracks] : [];
+    if (existingTracks.some((t) => normalizeNeteaseId(t.neteaseId || t.id) === cleanId)) {
+      return item;
+    }
+    if (existingTracks.length >= 200) {
+      throw new HubError("PLAYLIST_FULL", "双人主题歌单最多收录 200 首曲目", 400);
+    }
+
+    let resolvedTitle = input.title?.trim() || "";
+    let resolvedArtist = input.artist?.trim() || "";
+    let resolvedAlbum = input.album?.trim() || undefined;
+    let resolvedDuration = input.durationSec;
+    let resolvedCoverUrl = input.coverUrl?.trim() || undefined;
+
+    if ((!resolvedTitle || !resolvedArtist || !resolvedCoverUrl) && this.deps.music) {
+      try {
+        const meta = await this.deps.music.netease.getSongMetadata(cleanId);
+        if (meta) {
+          resolvedTitle = resolvedTitle || meta.title;
+          resolvedArtist = resolvedArtist || meta.artist;
+          resolvedAlbum = resolvedAlbum || meta.album;
+          resolvedDuration = resolvedDuration ?? meta.durationSec;
+          resolvedCoverUrl = resolvedCoverUrl || meta.coverUrl;
+        }
+      } catch {
+        // 补全失败时沿用传入基础信息
+      }
+    }
+
+    const nowMs = this.deps.clock.now();
+    const entry: HubMusicTrackEntry = {
+      id: `netease:${cleanId}`,
+      neteaseId: cleanId,
+      title: resolvedTitle || `曲目 ${cleanId}`,
+      artist: resolvedArtist || "未知歌手",
+      ...(resolvedAlbum ? { album: resolvedAlbum } : {}),
+      ...(typeof resolvedDuration === "number" && Number.isFinite(resolvedDuration) && resolvedDuration > 0
+        ? { durationSec: Math.round(resolvedDuration) }
+        : {}),
+      ...(resolvedCoverUrl ? { coverUrl: resolvedCoverUrl } : {}),
+      addedBy: actor,
+      addedAt: nowMs,
+    };
+
+    const nextTracks = [...existingTracks, entry];
+    const nextMeta: HubItemMeta = {
+      ...item.meta,
+      trackCount: nextTracks.length,
+      tracks: nextTracks,
+    };
+
+    this.deps.db
+      .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextMeta), nowMs, itemId);
+    this.deps.onUpdated?.(itemId);
+
+    if (!item.coverMediaHash && resolvedCoverUrl) {
+      this.scheduleMusicCoverDownload(itemId, resolvedCoverUrl);
+    }
+
+    return this.getItemById(itemId)!;
+  }
+
+  /** 从双人主题歌单移除一支曲目 */
+  removeMusicPlaylistTrack(itemId: string, trackId: string): HubItemRecord {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这个歌单", 404);
+    }
+    if (item.kind !== "music" || item.meta.musicType !== "playlist" || !item.meta.isCustomPlaylist) {
+      throw new HubError("NOT_CUSTOM_PLAYLIST", "仅双人主题歌单支持手动增删曲目", 400);
+    }
+    const cleanId = normalizeNeteaseId(trackId);
+    const existingTracks = Array.isArray(item.meta.tracks) ? item.meta.tracks : [];
+    const nextTracks = existingTracks.filter(
+      (t) => normalizeNeteaseId(t.neteaseId || t.id) !== cleanId,
+    );
+    if (nextTracks.length === existingTracks.length) {
+      return item;
+    }
+    const nowMs = this.deps.clock.now();
+    const nextMeta: HubItemMeta = {
+      ...item.meta,
+      trackCount: nextTracks.length,
+      tracks: nextTracks,
+    };
+    this.deps.db
+      .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextMeta), nowMs, itemId);
+    this.deps.onUpdated?.(itemId);
+    return this.getItemById(itemId)!;
+  }
+
+  /** 一键将架子上的单曲、专辑或歌单送入迷你唱片胶囊播放 */
+  async playMusicItem(
+    itemId: string,
+    opts?: { trackId?: string },
+  ): Promise<MusicPlaybackState> {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这条音乐", 404);
+    }
+    if (item.kind !== "music") {
+      throw new HubError("INVALID_KIND", "仅音乐品类支持送入唱片角播放", 400);
+    }
+    const music = this.requireMusicService();
+    const musicType: HubMusicType = isValidHubMusicType(item.meta.musicType)
+      ? item.meta.musicType
+      : "track";
+
+    if (musicType === "track") {
+      const neteaseId =
+        item.meta.neteaseId || (item.externalRef ? normalizeNeteaseId(item.externalRef) : "");
+      if (!neteaseId) {
+        throw new HubError("MISSING_NETEASE_ID", "该曲目缺少网易云编号，无法播放", 400);
+      }
+      const hint: MusicTrack = {
+        id: `netease:${neteaseId}`,
+        source: "netease",
+        title: item.title,
+        artist: item.creator || "未知歌手",
+        ...(item.meta.albumName ? { album: item.meta.albumName } : {}),
+        ...(item.meta.durationSec ? { durationSec: item.meta.durationSec } : {}),
+      };
+      music.rememberTracks([hint]);
+      const resolved = await music.resolveTrack(hint.id, hint);
+      const prevQueue = music.getState().queue;
+      const nextQueue = prevQueue.some((q) => q.id === resolved.id)
+        ? prevQueue
+        : [resolved, ...prevQueue].slice(0, 100);
+      return music.updateState(
+        {
+          soundTrackMode: "music",
+          isPlaying: true,
+          currentTrack: resolved,
+          queue: nextQueue,
+          positionSec: 0,
+          durationSec: resolved.durationSec ?? 0,
+          reason: null,
+        },
+        { emitter: "client" },
+      );
+    }
+
+    const tracks = Array.isArray(item.meta.tracks) ? item.meta.tracks : [];
+    if (tracks.length === 0) {
+      throw new HubError("EMPTY_TRACKS", "当前专辑或歌单里还没有可播放的曲目", 400);
+    }
+
+    const queue: MusicTrack[] = tracks.slice(0, 100).map((t) => {
+      const cleanId = normalizeNeteaseId(
+        (typeof t.neteaseId === "string" && t.neteaseId) ||
+          (typeof t.id === "string" ? t.id : ""),
+      );
+      return {
+        id: typeof t.id === "string" && t.id.startsWith("netease:") ? t.id : `netease:${cleanId}`,
+        source: "netease",
+        title: t.title,
+        artist: t.artist || "未知歌手",
+        ...(t.album ? { album: t.album } : {}),
+        ...(t.durationSec ? { durationSec: t.durationSec } : {}),
+        ...(t.coverUrl ? { coverUrl: t.coverUrl } : {}),
+      };
+    });
+    music.rememberTracks(queue);
+
+    const requestedClean = opts?.trackId ? normalizeNeteaseId(opts.trackId) : "";
+    const target =
+      (requestedClean
+        ? queue.find((q) => normalizeNeteaseId(q.id) === requestedClean)
+        : undefined) ?? queue[0]!;
+
+    const resolved = await music.resolveTrack(target.id, target);
+    return music.updateState(
+      {
+        soundTrackMode: "music",
+        isPlaying: true,
+        currentTrack: resolved,
+        queue,
+        positionSec: 0,
+        durationSec: resolved.durationSec ?? 0,
+        reason: null,
+      },
+      { emitter: "client" },
+    );
+  }
+
+  /**
+   * 监听迷你唱片胶囊播放状态心跳，实现「有效听过自动入架 + 听满次数自动晋升常听」：
+   * - 仅追踪网易云单曲播放；
+   * - 按真实播放增量防切歌/拖动进度条噪音；
+   * - 暂停保留累计进度，单曲循环回到开头开启新一轮计次；
+   * - 尊重用户手动标过的搁置（paused）与暂放（dropped），绝不强行覆盖。
+   */
+  syncMusicPlayback(state: MusicPlaybackState, _prev?: MusicPlaybackState): void {
+    const cfg = this.getHubConfig();
+    if (!cfg.enabled || !cfg.music.autoArchiveEnabled) {
+      this.activeMusicTracker = null;
+      return;
+    }
+
+    if (
+      state.soundTrackMode !== "music" ||
+      !state.currentTrack ||
+      state.currentTrack.source !== "netease"
+    ) {
+      this.activeMusicTracker = null;
+      return;
+    }
+
+    const track = state.currentTrack;
+    const rawId = normalizeNeteaseId(track.id);
+    if (!rawId || !/^\d+$/.test(rawId)) {
+      this.activeMusicTracker = null;
+      return;
+    }
+
+    const nowMs = this.deps.clock.now();
+    const posSec = Number.isFinite(state.positionSec) ? Math.max(0, state.positionSec) : 0;
+    const minSecCfg = cfg.music.autoArchiveMinSec;
+    const durSec =
+      typeof state.durationSec === "number" && state.durationSec > 0
+        ? state.durationSec
+        : (track.durationSec ?? 0);
+    const effectiveMinSec =
+      durSec > 0 ? Math.min(minSecCfg, Math.max(5, Math.floor(durSec * 0.5))) : minSecCfg;
+
+    if (!this.activeMusicTracker || this.activeMusicTracker.trackId !== track.id) {
+      this.activeMusicTracker = {
+        trackId: track.id,
+        rawId,
+        track: { ...track },
+        emitter: state.emitter,
+        accumulatedSec: 0,
+        lastPosSec: posSec,
+        lastTickMs: nowMs,
+        wasPlaying: state.isPlaying,
+        countedThisPlay: false,
+      };
+      // 如果服务端重启或切入时恰好已经在播且 posSec 已达标（如单测直接传入），仅在后续前进后计次防误触
+      return;
+    }
+
+    const tracker = this.activeMusicTracker;
+    tracker.track = { ...tracker.track, ...track };
+    if (state.emitter === "agent") {
+      tracker.emitter = "agent";
+    }
+
+    if (!state.isPlaying) {
+      tracker.wasPlaying = false;
+      tracker.lastPosSec = posSec;
+      tracker.lastTickMs = nowMs;
+      return;
+    }
+
+    if (!tracker.wasPlaying) {
+      // 刚从暂停恢复：更新基准，不把暂停间隔计入收听时长
+      tracker.wasPlaying = true;
+      tracker.lastPosSec = posSec;
+      tracker.lastTickMs = nowMs;
+      return;
+    }
+
+    // 单曲循环检测：本轮已计过次，且播放位置从后半段回卷到片头，开启新一轮计次
+    const loopWrapMinPosSec =
+      durSec > 0 && durSec < 25
+        ? Math.max(5, Math.min(15, Math.floor(durSec * 0.6)))
+        : Math.max(15, effectiveMinSec * 0.6);
+    const loopHeadMaxPosSec = durSec > 0 && durSec < 20 ? Math.max(2, Math.floor(durSec * 0.25)) : 10;
+    if (
+      tracker.countedThisPlay &&
+      posSec <= loopHeadMaxPosSec &&
+      tracker.lastPosSec >= loopWrapMinPosSec &&
+      tracker.lastPosSec - posSec >= 4
+    ) {
+      tracker.countedThisPlay = false;
+      tracker.accumulatedSec = posSec;
+      tracker.lastPosSec = posSec;
+      tracker.lastTickMs = nowMs;
+      return;
+    }
+
+    const posDelta = posSec - tracker.lastPosSec;
+    const wallDeltaSec = Math.max(0, (nowMs - tracker.lastTickMs) / 1000);
+    if (posDelta > 0) {
+      // 以真实流逝时间为护栏（允许 3 秒心跳抖动），防止拖动进度条瞬间白嫖达标
+      const cap = Math.max(wallDeltaSec + 3, 1);
+      tracker.accumulatedSec += Math.min(posDelta, cap);
+    }
+    tracker.lastPosSec = posSec;
+    tracker.lastTickMs = nowMs;
+
+    if (!tracker.countedThisPlay && tracker.accumulatedSec >= effectiveMinSec) {
+      tracker.countedThisPlay = true;
+      this.recordAutoListenedNeteaseTrack(tracker.track, {
+        rawId: tracker.rawId,
+        isTogether: tracker.emitter === "agent",
+      });
+    }
+  }
+
+  private recordAutoListenedNeteaseTrack(
+    track: MusicTrack,
+    opts: { rawId: string; isTogether: boolean },
+  ): void {
+    const cfg = this.getHubConfig().music;
+    const externalRef = buildNeteaseExternalRef("track", opts.rawId);
+    let item = this.findItemByExternalRef("music", externalRef);
+
+    if (!item) {
+      const created = this.createMusicItemInternal({
+        title: track.title,
+        subtitle: track.album ? `收录于《${track.album}》` : null,
+        creator: track.artist || "未知歌手",
+        musicType: "track",
+        neteaseId: opts.rawId,
+        albumName: track.album,
+        durationSec: track.durationSec,
+        coverUrl: track.coverUrl,
+        createdBy: opts.isTogether ? "resident" : "user",
+        autoEnrich: true,
+      });
+      item = created.item;
+    } else if (!item.coverMediaHash && track.coverUrl) {
+      this.scheduleMusicCoverDownload(item.id, track.coverUrl);
+    }
+
+    const applyListen = (actor: HubActor, mode: HubParticipantMode) => {
+      const prev = this.getParticipant(item!.id, actor);
+      const prevPlays = prev?.progressUnit === "plays" ? prev.progressValue : 0;
+      const nextPlays = prevPlays + 1;
+
+      let nextStatus: HubParticipantStatus;
+      if (!prev || prev.status === "want") {
+        nextStatus = nextPlays >= cfg.frequentThreshold ? "doing" : "done";
+      } else if (prev.status === "done") {
+        nextStatus = nextPlays >= cfg.frequentThreshold ? "doing" : "done";
+      } else {
+        // doing 保持常听；paused / dropped 尊重用户手动标记不覆盖
+        nextStatus = prev.status;
+      }
+
+      this.upsertParticipant(item!.id, actor, {
+        status: nextStatus,
+        mode: prev?.mode === "together" ? "together" : mode,
+        progressValue: nextPlays,
+        progressLabel: `听过 ${nextPlays} 次`,
+      });
+    };
+
+    applyListen("user", opts.isTogether ? "together" : "solo");
+    if (opts.isTogether) {
+      applyListen("resident", "together");
     }
   }
 }

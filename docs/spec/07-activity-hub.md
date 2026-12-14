@@ -1,6 +1,6 @@
 # Spec 07 · 双人活动中心与沉浸体验规程（Activity Hub）
 
-> **版本**：v0.2（2026-12-07 拍板：界面名「架子」放左侧边栏；首片 **Phase 1a 只做影视 + `cinema` 归档 + TMDB 建档**，见 §7.1；其余仍为规划）
+> **版本**：v0.3（2026-12-14 拍板 Phase 1b：架子新增「音乐」`music`——网易云单曲/专辑/歌单与双人主题歌单一步到位、唱片胶囊听歌自动归档「听过」并按次自动晋升「常听」，底层同步预留「书」`book` 结构与接口供下一轮接入，见 §7.2）
 > **地位**：Ring 2 独立扩展规划文档，先推演全局自洽、再按切片落地，绝不破坏既有陪伴主链路。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C2.2–C2.3, C3.1–C3.3, C4.1, C6.1–C6.2, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2–§4 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §4/§6.3 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)
 > **规划模块**：`server/src/extensions/hub/`、`server/src/api/hub_routes.ts`、`app/lib/features/hub/`
@@ -375,10 +375,69 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `hub.tmdb.timeoutMs` | 毫秒 | `8000` | 网络差时调大；调小失败更快 |
 | `hub.plotDelaySec` | 秒 | `90` | 伴看结束后等多久再合成剧情；调小可能漏掉还没写完的逐轮摘要，调大归档更晚 |
 
-## 8. 已拍板事项（2026-12-07）
+### 7.2 Phase 1b 落地契约（2026-12-14 拍板 · 音乐架子 + 自动听歌归档 + 书房底层留坑）
 
-1. **命名与入口**：界面叫「**架子**」，入口放左侧边栏。
-2. **顺序**：先 Phase 1a（只做影视 + `cinema` 归档），测通后再按书 → 本地影音 → 游戏逐类加。
-3. **客观资料来源**：只接 **TMDB**（不做维基/豆瓣多源）；无 Key 或查不到时只留片名，不让 LLM 凭印象补全。
+**目标**：架子升级为多品类结构，开放**影视（`screen`）+ 音乐（`music`）**双品类；音乐数据源仅对接现有网易云音乐（`NeteaseMusicProvider`），一步到位覆盖**单曲（`track`）/ 专辑（`album`）/ 歌单（`playlist`，含导入网易云歌单与双人共建主题歌单）**；在迷你唱片胶囊听网易云歌曲达到有效时长自动归档进「听过」，累计达到次数自动晋升为「常听」；同时在后端与客户端模型层预留**书（`book`）**的类型、状态文案与扩展接口（界面暂不露出「书」标签，待下一轮直接接入书房与阅读器）。
+
+**零新增数据库表**：继续复用既有 `hub_items` / `hub_participants` / `hub_notes`，按 `kind = 'music'` 与 `meta_json` 区分音乐形态：
+
+| 形态 | `meta_json.musicType` | `external_ref` 格式 | `meta_json` 核心字段 |
+| :--- | :--- | :--- | :--- |
+| 单曲 | `"track"` | `netease:song/<id>` | `neteaseId`, `albumName`, `albumId`, `durationSec` |
+| 专辑 | `"album"` | `netease:album/<id>` | `neteaseId`, `trackCount`, `tracks: [{ id, title, artist, album?, durationSec?, coverUrl? }]` |
+| 导入的网易云歌单 | `"playlist"` | `netease:playlist/<id>` | `neteaseId`, `isCustomPlaylist: false`, `trackCount`, `tracks: [...]` |
+| 双人主题歌单 | `"playlist"` | `null` | `isCustomPlaylist: true`, `trackCount`, `tracks: [{ id, title, artist, album?, durationSec?, coverUrl?, addedBy, addedAt }]` |
+
+**品类状态文案与防剧透约定（同时为下一轮 `book` 留好字典）**：
+
+| `status` | `screen`（影视） | `music`（音乐） | `book`（书 · 底层预留） |
+| :--- | :--- | :--- | :--- |
+| `want` | 想看 | 想听 | 想读 |
+| `doing` | 在看 | 常听 | 在读 |
+| `done` | 看过 | 听过 | 读过 |
+| `paused` | 搁置 | 搁置 | 搁置 |
+| `dropped` | 弃坑 | 暂放 | 弃坑 |
+
+- **封面落盘**：音乐建档时由服务端下载网易云封面写入 `media/`（`origin='hub_cover'`，`pinned=true`），客户端不直连网易云图床；双人主题歌单无封面时，自动沿用首支加入曲目的封面落盘。
+- **音乐默认不防剧透**：`kind === 'music'` 新增批注默认 `spoilerGuard = false`（除非显式开启）；`quoteText` 用于歌词摘录（详情页支持拉取单曲 `.lrc` 歌词并一键选句摘录）。
+
+**唱片胶囊听歌自动归档与晋升「常听」（`syncMusicPlayback`）**：
+1. **范围**：仅追踪 `soundTrackMode === 'music'` 且 `currentTrack.source === 'netease'` 的播放；白噪音与未开启 `hub.enabled` / `hub.music.autoArchiveEnabled` 时静默跳过。
+2. **有效收听防切歌噪音**：服务端内存追踪当前播放曲目的累计真实播放秒数（单次心跳增量受实际经过时钟封顶，避免拖动进度条误触；暂停不重置，单曲循环回到片头或切歌后再切回视为新一轮播放）。达到 `effectiveMinSec = track.durationSec ? Math.min(autoArchiveMinSec, Math.max(10, Math.floor(track.durationSec * 0.5))) : autoArchiveMinSec` 时记为有效听过 1 次。
+3. **自动建档与状态流转**：
+   - 按 `external_ref = "netease:song/<id>"` 查找或自动新建单曲档（异步补全封面、年份与专辑元信息），绝不重复建档；
+   - 更新 `user` 参与记录：`progress_unit = 'plays'`，`progress_value = playCount`（单调递增），`progress_label = "听过 N 次"`；
+   - 无记录或 `want` → 自动置为 `done`（若 `playCount >= frequentThreshold` 直接置为 `doing`）；`done` 且 `playCount >= frequentThreshold` → 自动晋升为 `doing`（常听）；用户手动标过 `paused` / `dropped` 时**尊重手动选择不覆写状态**，仅累加播放次数；
+   - 若该次播放由 Psyber 主动点歌（`emitter === 'agent'`），`mode` 记为 `together` 并同步为 `resident` 记一次收听。
+
+**新增与扩展接口**（均在 `/api/v1/hub/*` 鉴权与 `hub.enabled` 守卫内）：
+
+| 端点 | 作用 |
+| :--- | :--- |
+| `GET /api/v1/hub/items?kind=screen\|music\|all` | 多品类列表（默认 `screen` 保向后兼容；`book` 返回 `400 UNSUPPORTED_KIND` 明确提示下一轮开放） |
+| `POST /api/v1/hub/items` | 扩展 `kind='music'`：支持 `musicType` (`track`/`album`/`playlist`)、`neteaseId`（网易云导入并去重）或 `isCustomPlaylist: true`（新建双人主题歌单） |
+| `GET /api/v1/hub/music/search?q=&type=track\|album\|playlist` | 复用现成网易云音源搜索单曲 / 专辑 / 歌单候选 |
+| `GET /api/v1/hub/music/netease-playlists` | 列出当前网易云账号歌单（供一键导入架子） |
+| `POST /api/v1/hub/items/:id/play` | 一键送进迷你唱片胶囊播放（单曲直播；专辑/歌单整列送队列，可选 `{ trackId }` 从指定曲目起播） |
+| `GET /api/v1/hub/items/:id/lyrics` | 读取单曲网易云同步歌词（清洗后的行数组与原文，供详情页展阅与点选摘录） |
+| `POST /api/v1/hub/items/:id/tracks` / `DELETE /api/v1/hub/items/:id/tracks/:trackId` | 双人主题歌单增删网易云曲目（去重、自动补封面、广播 `hub.updated`） |
+
+**Psyber 工具扩展（全部 Tier 3，Prompt Cache 零破坏）**：
+- `hub.list` / `hub.get` / `hub.update_progress` / `hub.add_note` / `hub.open_note` 全面适配 `kind: 'screen' | 'music'`（`hub.list` 支持 `kind` 筛选，默认 `'all'` 以便 Psyber 一次看到架子上的影视与音乐）；
+- 新增 `hub.upsert_music`（Tier 3、`auto`）：允许 Psyber 将网易云单曲/专辑收上架子（如安利进 `want`）或向双人主题歌单添加曲目。
+
+**新增参数（`config.json` `hub.music` 节点）**：
+
+| 参数 | 单位 | 默认 | 调大 / 调小 |
+| :--- | :--- | :--- | :--- |
+| `hub.music.autoArchiveEnabled` | 布尔 | `true` | 是否在唱片胶囊听网易云歌曲时自动记入架子「听过」并按次晋升「常听」；关闭后需手动从搜索页添加 |
+| `hub.music.autoArchiveMinSec` | 秒 | `30` | 播满多少秒算有效听过一次（范围 `5..300`，短曲自动按片长 50% 取较小值）；调小更容易收录短试听，调大更能过滤切歌噪音 |
+| `hub.music.frequentThreshold` | 次 | `3` | 同一首歌累计有效听满几次自动从「听过」晋升为「常听」（范围 `2..50`）；调小更快进常听，调大只留真爱单曲 |
+
+## 8. 已拍板事项（2026-12-07 / 2026-12-14）
+
+1. **命名与入口**：界面叫「**架子**」，入口放左侧边栏 / RoomShell 顶栏。
+2. **顺序**：Phase 1a（影视 + `cinema` 归档）→ Phase 1b（音乐 + 网易云全形态 + 自动听歌归档，同步预留书房底层结构）→ 下一轮 Phase 2（书房与阅读器）→ 本地影音 / 游戏。
+3. **客观资料来源**：影视只接 **TMDB**，音乐一期只接现成**网易云音乐**（本地/手动建档后续按需补）；查不到时不让 LLM 凭印象补全。
 4. **分集剧情**：digest 只基于伴看实录合并；双方都能看，超过各自进度自动折叠。
-5. **跨端资源来源**（上传 + 只读挂载）留到 Phase 2 再定。
+5. **跨端资源来源**（上传 + 只读挂载）留到 Phase 2 书房再定。

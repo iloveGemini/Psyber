@@ -470,21 +470,32 @@ abstract class PsyberApiClient {
   /// Slice 5：退出网易云音乐登录。
   Future<NeteaseAuthStatusView> logoutMusicNetease(ConnectionProfile profile);
 
-  /// 架子 Phase 1a（Spec 07 §7.1）：列出影视作品。
+  /// 架子 Phase 1a/1b（Spec 07 §7.1–7.2）：列出指定品类作品（screen / music / all）。
   Future<List<HubItemSummary>> listHubItems(
     ConnectionProfile profile, {
+    String kind = 'screen',
     String? status,
     String? actor,
     String? query,
   });
 
-  /// 架子：手动新建影视作品。
+  /// 架子：手动新建影视、网易云音乐或双人主题歌单。
   Future<HubItemSummary> createHubItem(
     ConnectionProfile profile, {
+    String kind = 'screen',
     required String title,
     String? status,
     int? tmdbId,
     String? mediaType,
+    String? musicType,
+    String? neteaseId,
+    bool isCustomPlaylist = false,
+    String? creator,
+    String? overview,
+    String? albumName,
+    int? durationSec,
+    String? coverUrl,
+    List<HubMusicTrackEntry>? tracks,
     bool autoEnrich = true,
   });
 
@@ -513,6 +524,51 @@ abstract class PsyberApiClient {
   Future<List<TmdbSearchCandidate>> searchHubTmdb(
     ConnectionProfile profile,
     String query,
+  );
+
+  /// 架子音乐：网易云搜索单曲/专辑/歌单候选。
+  Future<List<HubMusicSearchCandidate>> searchHubMusic(
+    ConnectionProfile profile,
+    String query, {
+    String type = 'track',
+    int limit = 15,
+  });
+
+  /// 架子音乐：拉取当前网易云账号歌单（供一键导入）。
+  Future<List<MusicPlaylistSummaryView>> listHubNeteasePlaylists(
+    ConnectionProfile profile,
+  );
+
+  /// 架子音乐：一键送进迷你唱片胶囊播放。
+  Future<MusicPlaybackStateView> playHubMusicItem(
+    ConnectionProfile profile,
+    String itemId, {
+    String? trackId,
+  });
+
+  /// 架子音乐：读取单曲网易云同步歌词。
+  Future<HubMusicLyricsView> getHubMusicLyrics(
+    ConnectionProfile profile,
+    String itemId,
+  );
+
+  /// 架子音乐：向双人主题歌单添加一首网易云单曲。
+  Future<HubItemRecord> addHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId, {
+    required String neteaseId,
+    String? title,
+    String? artist,
+    String? album,
+    int? durationSec,
+    String? coverUrl,
+  });
+
+  /// 架子音乐：从双人主题歌单移除一首曲目。
+  Future<HubItemRecord> removeHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId,
+    String trackId,
   );
 
   /// 架子：查询 TMDB Key 是否已配置。
@@ -2356,12 +2412,13 @@ class HttpPsyberApiClient implements PsyberApiClient {
   @override
   Future<List<HubItemSummary>> listHubItems(
     ConnectionProfile profile, {
+    String kind = 'screen',
     String? status,
     String? actor,
     String? query,
   }) async {
     final qp = <String, String>{
-      'kind': 'screen',
+      'kind': kind,
       if (status != null && status.isNotEmpty) 'status': status,
       if (actor != null && actor.isNotEmpty) 'actor': actor,
       if (query != null && query.trim().isNotEmpty) 'q': query.trim(),
@@ -2384,10 +2441,20 @@ class HttpPsyberApiClient implements PsyberApiClient {
   @override
   Future<HubItemSummary> createHubItem(
     ConnectionProfile profile, {
+    String kind = 'screen',
     required String title,
     String? status,
     int? tmdbId,
     String? mediaType,
+    String? musicType,
+    String? neteaseId,
+    bool isCustomPlaylist = false,
+    String? creator,
+    String? overview,
+    String? albumName,
+    int? durationSec,
+    String? coverUrl,
+    List<HubMusicTrackEntry>? tracks,
     bool autoEnrich = true,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items');
@@ -2396,11 +2463,20 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
       body: <String, Object?>{
-        'kind': 'screen',
+        'kind': kind,
         'title': title.trim(),
         if (status != null && status.isNotEmpty) 'status': status,
         if (tmdbId != null) 'tmdbId': tmdbId,
         if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+        if (musicType != null && musicType.isNotEmpty) 'musicType': musicType,
+        if (neteaseId != null && neteaseId.isNotEmpty) 'neteaseId': neteaseId,
+        if (isCustomPlaylist) 'isCustomPlaylist': true,
+        if (creator != null && creator.trim().isNotEmpty) 'creator': creator.trim(),
+        if (overview != null && overview.trim().isNotEmpty) 'overview': overview.trim(),
+        if (albumName != null && albumName.trim().isNotEmpty) 'albumName': albumName.trim(),
+        if (durationSec != null && durationSec > 0) 'durationSec': durationSec,
+        if (coverUrl != null && coverUrl.trim().isNotEmpty) 'coverUrl': coverUrl.trim(),
+        if (tracks != null) 'tracks': tracks.map((t) => t.toJson()).toList(growable: false),
         'autoEnrich': autoEnrich,
       },
     );
@@ -2497,6 +2573,144 @@ class HttpPsyberApiClient implements PsyberApiClient {
         .whereType<Map<String, dynamic>>()
         .map(TmdbSearchCandidate.fromJson)
         .toList(growable: false);
+  }
+
+  @override
+  Future<List<HubMusicSearchCandidate>> searchHubMusic(
+    ConnectionProfile profile,
+    String query, {
+    String type = 'track',
+    int limit = 15,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/music/search')
+        .replace(queryParameters: <String, String>{
+      'q': query.trim(),
+      'type': type,
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['candidates'];
+    if (raw is! List<dynamic>) return const <HubMusicSearchCandidate>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(HubMusicSearchCandidate.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<MusicPlaylistSummaryView>> listHubNeteasePlaylists(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/music/netease-playlists',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['playlists'];
+    if (raw is! List<dynamic>) return const <MusicPlaylistSummaryView>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(MusicPlaylistSummaryView.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<MusicPlaybackStateView> playHubMusicItem(
+    ConnectionProfile profile,
+    String itemId, {
+    String? trackId,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/play',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        if (trackId != null && trackId.isNotEmpty) 'trackId': trackId,
+      },
+    );
+    final rawState = json['state'];
+    return MusicPlaybackStateView.fromJson(
+      rawState is Map<String, dynamic> ? rawState : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubMusicLyricsView> getHubMusicLyrics(
+    ConnectionProfile profile,
+    String itemId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/lyrics',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return HubMusicLyricsView.fromJson(json);
+  }
+
+  @override
+  Future<HubItemRecord> addHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId, {
+    required String neteaseId,
+    String? title,
+    String? artist,
+    String? album,
+    int? durationSec,
+    String? coverUrl,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/tracks',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'neteaseId': neteaseId.trim(),
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        if (artist != null && artist.trim().isNotEmpty) 'artist': artist.trim(),
+        if (album != null && album.trim().isNotEmpty) 'album': album.trim(),
+        if (durationSec != null && durationSec > 0) 'durationSec': durationSec,
+        if (coverUrl != null && coverUrl.trim().isNotEmpty) 'coverUrl': coverUrl.trim(),
+      },
+    );
+    final raw = json['item'];
+    return HubItemRecord.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<HubItemRecord> removeHubPlaylistTrack(
+    ConnectionProfile profile,
+    String itemId,
+    String trackId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/tracks/${Uri.encodeComponent(trackId)}',
+    );
+    final json = await _requestJson(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['item'];
+    return HubItemRecord.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
   }
 
   @override

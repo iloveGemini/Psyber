@@ -6,11 +6,12 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
+import '../../core/models/models.dart';
 import '../../shared/theme.dart';
 import 'hub_models.dart';
 import 'shelf_detail_page.dart';
 
-/// 「架子」首页（Spec 07 §7.1 · Phase 1a 只做影视 + cinema 自动归档）。
+/// 「架子」首页（Spec 07 §7.1–7.2：影视 + 音乐双品类，底层已为下一轮 book 书房预留骨架）。
 class ShelfPage extends StatefulWidget {
   const ShelfPage({
     super.key,
@@ -38,6 +39,7 @@ class ShelfPage extends StatefulWidget {
 }
 
 class _ShelfPageState extends State<ShelfPage> {
+  String _selectedKind = 'screen';
   bool _loading = true;
   String? _error;
   bool _tmdbConfigured = false;
@@ -45,6 +47,8 @@ class _ShelfPageState extends State<ShelfPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   List<HubItemSummary> _items = const <HubItemSummary>[];
   ({String id, String title})? _activeDetail;
+  String? _playingItemId;
+  int _loadSeq = 0;
 
   @override
   void initState() {
@@ -82,6 +86,8 @@ class _ShelfPageState extends State<ShelfPage> {
   }
 
   Future<void> _loadItems({bool silent = false}) async {
+    final seq = ++_loadSeq;
+    final kind = _selectedKind;
     if (!silent) {
       setState(() {
         _loading = true;
@@ -90,28 +96,40 @@ class _ShelfPageState extends State<ShelfPage> {
     }
     try {
       final list = await widget.controller.listHubItems(
+        kind: kind,
         status: _statusFilter,
         query: _searchCtrl.text.trim().isEmpty ? null : _searchCtrl.text.trim(),
       );
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _items = list;
         _loading = false;
         _error = null;
       });
     } on ApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _loading = false;
         _error = e.message;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _loading = false;
         _error = '读取架子列表失败';
       });
     }
+  }
+
+  void _switchKind(String nextKind) {
+    if (_selectedKind == nextKind) return;
+    setState(() {
+      _selectedKind = nextKind;
+      _statusFilter = null;
+      _activeDetail = null;
+      _items = const <HubItemSummary>[];
+    });
+    unawaited(_loadItems());
   }
 
   String _residentName() {
@@ -137,6 +155,21 @@ class _ShelfPageState extends State<ShelfPage> {
     );
   }
 
+  Future<void> _playMusicItem(HubItemRecord item) async {
+    if (_playingItemId != null) return;
+    setState(() => _playingItemId = item.id);
+    try {
+      await widget.controller.playHubMusicItem(item.id);
+      if (mounted) _toast('已在唱片角开始播放《${item.title}》');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('启动播放失败，请稍后重试');
+    } finally {
+      if (mounted) setState(() => _playingItemId = null);
+    }
+  }
+
   Future<void> _openTmdbKeyDialog() async {
     final keyCtrl = TextEditingController();
     final action = await showDialog<String>(
@@ -154,7 +187,7 @@ class _ShelfPageState extends State<ShelfPage> {
               children: [
                 Text(
                   _tmdbConfigured
-                      ? '当前状态：已配置（仅加密权保存于服务端 0600 credentials.json，不回显明文）。'
+                      ? '当前状态：已配置（仅加密保存于服务端 0600 credentials.json，不回显明文）。'
                       : '当前状态：未配置。填入 TMDB v3 API Key 或 v4 Read Access Token 后，伴看与新建影视会自动拉取海报、简介与主演。',
                   style: TextStyle(fontSize: 12.5, height: 1.45, color: colors.inkQuiet),
                 ),
@@ -211,6 +244,14 @@ class _ShelfPageState extends State<ShelfPage> {
   }
 
   Future<void> _openAddItemDialog() async {
+    if (_selectedKind == 'music') {
+      await _openAddMusicDialog();
+      return;
+    }
+    await _openAddScreenDialog();
+  }
+
+  Future<void> _openAddScreenDialog() async {
     final titleCtrl = TextEditingController();
     String status = 'want';
     List<TmdbSearchCandidate> candidates = const <TmdbSearchCandidate>[];
@@ -232,17 +273,20 @@ class _ShelfPageState extends State<ShelfPage> {
             });
             try {
               final list = await widget.controller.searchHubTmdb(q);
+              if (!ctx.mounted) return;
               setDialogState(() {
                 candidates = list;
                 searching = false;
                 if (list.isEmpty) searchHint = 'TMDB 未查到结果，直接添加即可';
               });
             } on ApiException catch (e) {
+              if (!ctx.mounted) return;
               setDialogState(() {
                 searching = false;
                 searchHint = e.message;
               });
             } catch (_) {
+              if (!ctx.mounted) return;
               setDialogState(() {
                 searching = false;
                 searchHint = '搜索失败，可直接建档';
@@ -296,7 +340,7 @@ class _ShelfPageState extends State<ShelfPage> {
                       runSpacing: 6,
                       children: ['want', 'doing', 'done'].map((s) {
                         return ChoiceChip(
-                          label: Text(hubStatusLabel(s)),
+                          label: Text(hubStatusLabel(s, kind: 'screen')),
                           selected: status == s,
                           onSelected: (_) => setDialogState(() => status = s),
                         );
@@ -368,6 +412,7 @@ class _ShelfPageState extends State<ShelfPage> {
       if (t.isNotEmpty) {
         try {
           await widget.controller.createHubItem(
+            kind: 'screen',
             title: t,
             status: status,
             tmdbId: selectedCandidate?.tmdbId,
@@ -380,6 +425,458 @@ class _ShelfPageState extends State<ShelfPage> {
       }
     }
     titleCtrl.dispose();
+  }
+
+  /// 添加音乐弹窗：支持「搜网易云（单曲/专辑/歌单）」「导入我的网易云歌单」「新建双人主题歌单」。
+  Future<void> _openAddMusicDialog() async {
+    String tab = 'search'; // 'search' | 'my_playlists' | 'custom_playlist'
+    String searchType = 'track'; // 'track' | 'album' | 'playlist'
+    String status = 'want';
+    final queryCtrl = TextEditingController();
+    final playlistNameCtrl = TextEditingController();
+    final playlistDescCtrl = TextEditingController();
+    List<HubMusicSearchCandidate> searchResults = const <HubMusicSearchCandidate>[];
+    List<MusicPlaylistSummaryView> myPlaylists = const <MusicPlaylistSummaryView>[];
+    bool loadedMyPlaylists = false;
+    bool busy = false;
+    int searchSeq = 0;
+    String? hint;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final colors = ctx.colors;
+
+          Future<void> doSearch() async {
+            final q = queryCtrl.text.trim();
+            if (q.isEmpty) return;
+            final seq = ++searchSeq;
+            final typeSnapshot = searchType;
+            setDialogState(() {
+              busy = true;
+              hint = null;
+            });
+            try {
+              final list = await widget.controller.searchHubMusic(q, type: typeSnapshot);
+              if (!ctx.mounted || seq != searchSeq || searchType != typeSnapshot) return;
+              setDialogState(() {
+                searchResults = list;
+                busy = false;
+                if (list.isEmpty) hint = '网易云未找到匹配结果，换个关键词试试';
+              });
+            } on ApiException catch (e) {
+              if (!ctx.mounted || seq != searchSeq) return;
+              setDialogState(() {
+                busy = false;
+                hint = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted || seq != searchSeq) return;
+              setDialogState(() {
+                busy = false;
+                hint = '搜索失败，请确认网易云音源已开启';
+              });
+            }
+          }
+
+          Future<void> loadMyPlaylists() async {
+            if (loadedMyPlaylists) return;
+            setDialogState(() {
+              busy = true;
+              hint = null;
+            });
+            try {
+              final list = await widget.controller.listHubNeteasePlaylists();
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                myPlaylists = list;
+                loadedMyPlaylists = true;
+                busy = false;
+                if (list.isEmpty) hint = '暂无可导入的网易云歌单（在唱片胶囊扫码登录后可读取你的个人歌单）';
+              });
+            } on ApiException catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = '读取网易云歌单失败';
+              });
+            }
+          }
+
+          Future<void> addCandidate(HubMusicSearchCandidate c) async {
+            setDialogState(() => busy = true);
+            try {
+              await widget.controller.createHubItem(
+                kind: 'music',
+                title: c.title,
+                creator: c.artist,
+                status: status,
+                musicType: c.musicType,
+                neteaseId: c.neteaseId,
+                albumName: c.album,
+                durationSec: c.durationSec,
+                coverUrl: c.coverUrl,
+                overview: c.overview,
+              );
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              if (mounted) {
+                _toast('已把《${c.title}》放上音乐架子');
+                unawaited(_loadItems(silent: true));
+              }
+            } on ApiException catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = '添加失败，请稍后重试';
+              });
+            }
+          }
+
+          Future<void> importPlaylist(MusicPlaylistSummaryView pl) async {
+            setDialogState(() => busy = true);
+            final rawId = pl.id.startsWith('netease:')
+                ? pl.id.substring('netease:'.length)
+                : pl.id;
+            try {
+              await widget.controller.createHubItem(
+                kind: 'music',
+                title: pl.name,
+                status: status,
+                musicType: 'playlist',
+                neteaseId: rawId,
+                coverUrl: pl.coverUrl,
+              );
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              if (mounted) {
+                _toast('已导入歌单《${pl.name}》');
+                unawaited(_loadItems(silent: true));
+              }
+            } on ApiException catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = '导入歌单失败';
+              });
+            }
+          }
+
+          Future<void> createCustomPlaylist() async {
+            final name = playlistNameCtrl.text.trim();
+            if (name.isEmpty) {
+              setDialogState(() => hint = '请先给主题歌单起个名字');
+              return;
+            }
+            setDialogState(() => busy = true);
+            try {
+              await widget.controller.createHubItem(
+                kind: 'music',
+                title: name,
+                musicType: 'playlist',
+                isCustomPlaylist: true,
+                overview: playlistDescCtrl.text.trim().isEmpty
+                    ? null
+                    : playlistDescCtrl.text.trim(),
+                status: 'doing',
+              );
+              if (ctx.mounted) Navigator.of(ctx).pop();
+              if (mounted) {
+                _toast('已新建双人主题歌单《$name》');
+                unawaited(_loadItems(silent: true));
+              }
+            } on ApiException catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                busy = false;
+                hint = '新建主题歌单失败';
+              });
+            }
+          }
+
+          return AlertDialog(
+            backgroundColor: colors.letterSurface,
+            title: Text('往架子上加音乐', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+            content: SizedBox(
+              width: 480,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        ChoiceChip(
+                          key: const Key('add_music_tab_search'),
+                          label: const Text('搜网易云'),
+                          selected: tab == 'search',
+                          onSelected: (_) => setDialogState(() {
+                            tab = 'search';
+                            hint = null;
+                          }),
+                        ),
+                        ChoiceChip(
+                          key: const Key('add_music_tab_playlists'),
+                          label: const Text('导入我的歌单'),
+                          selected: tab == 'my_playlists',
+                          onSelected: (_) {
+                            setDialogState(() {
+                              tab = 'my_playlists';
+                              hint = null;
+                            });
+                            unawaited(loadMyPlaylists());
+                          },
+                        ),
+                        ChoiceChip(
+                          key: const Key('add_music_tab_custom'),
+                          label: const Text('新建双人歌单'),
+                          selected: tab == 'custom_playlist',
+                          onSelected: (_) => setDialogState(() {
+                            tab = 'custom_playlist';
+                            hint = null;
+                          }),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    if (tab == 'search') ...[
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final t in hubMusicTypes)
+                            ChoiceChip(
+                              key: Key('add_music_type_$t'),
+                              label: Text(hubMusicTypeLabel(t)),
+                              selected: searchType == t,
+                              onSelected: (_) => setDialogState(() {
+                                searchSeq += 1;
+                                searchType = t;
+                                busy = false;
+                                searchResults = const <HubMusicSearchCandidate>[];
+                                hint = null;
+                              }),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const Key('add_music_search_input'),
+                              controller: queryCtrl,
+                              autofocus: true,
+                              decoration: InputDecoration(
+                                labelText: '搜网易云${hubMusicTypeLabel(searchType)}',
+                                hintText: searchType == 'album'
+                                    ? '例如：范特西 / 冀西南林路行'
+                                    : searchType == 'playlist'
+                                        ? '例如：雨天听的民谣'
+                                        : '例如：晴天 / 富士山下',
+                                isDense: true,
+                              ),
+                              onSubmitted: (_) => unawaited(doSearch()),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            key: const Key('add_music_search_button'),
+                            onPressed: busy ? null : () => unawaited(doSearch()),
+                            child: Text(busy ? '搜中…' : '搜索'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('初始状态：', style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+                          for (final s in const ['want', 'doing', 'done'])
+                            ChoiceChip(
+                              label: Text(hubStatusLabel(s, kind: 'music')),
+                              selected: status == s,
+                              onSelected: (_) => setDialogState(() => status = s),
+                            ),
+                        ],
+                      ),
+                      if (hint != null) ...[
+                        const SizedBox(height: 8),
+                        Text(hint!, style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+                      ],
+                      if (searchResults.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 240),
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: searchResults.length,
+                            separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                            itemBuilder: (_, i) {
+                              final c = searchResults[i];
+                              final subParts = <String>[
+                                if (c.artist.isNotEmpty) c.artist,
+                                if (c.album != null) '《${c.album}》',
+                                if (c.year != null) '${c.year}',
+                                if (c.trackCount != null && c.trackCount! > 0) '${c.trackCount} 首',
+                                if (c.durationSec != null && c.durationSec! > 0)
+                                  hubFormatDuration(c.durationSec),
+                              ];
+                              return ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                                title: Text(
+                                  c.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                                ),
+                                subtitle: Text(
+                                  subParts.join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                                ),
+                                trailing: FilledButton.tonal(
+                                  key: Key('add_music_candidate_${c.neteaseId}'),
+                                  onPressed: busy ? null : () => unawaited(addCandidate(c)),
+                                  style: FilledButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: const Text('放上架', style: TextStyle(fontSize: 12)),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ] else if (tab == 'my_playlists') ...[
+                      if (busy && !loadedMyPlaylists)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 20),
+                          child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                        )
+                      else if (hint != null)
+                        Text(hint!, style: TextStyle(fontSize: 12.5, color: colors.inkQuiet))
+                      else
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 260),
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: myPlaylists.length,
+                            separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                            itemBuilder: (_, i) {
+                              final pl = myPlaylists[i];
+                              return ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                                title: Text(
+                                  pl.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                                ),
+                                subtitle: Text(
+                                  '${pl.trackCount} 首${pl.creatorName != null && pl.creatorName!.isNotEmpty ? ' · ${pl.creatorName}' : ''}',
+                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                                ),
+                                trailing: FilledButton.tonal(
+                                  onPressed: busy ? null : () => unawaited(importPlaylist(pl)),
+                                  style: FilledButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: const Text('导入', style: TextStyle(fontSize: 12)),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ] else ...[
+                      Text(
+                        '建一张属于你们两个人的主题歌单，建好后你和${_residentName()}都可以随时往里添歌、写乐评，点一下整张送去唱片角放。',
+                        style: TextStyle(fontSize: 12.5, height: 1.45, color: colors.inkQuiet),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const Key('custom_playlist_name_input'),
+                        controller: playlistNameCtrl,
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                          labelText: '主题歌单名称',
+                          hintText: '例如：雨天一起听 / 深夜开车',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: playlistDescCtrl,
+                        minLines: 2,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                          labelText: '歌单简介（选填）',
+                          hintText: '写一句这张歌单的氛围或主题',
+                          isDense: true,
+                        ),
+                      ),
+                      if (hint != null) ...[
+                        const SizedBox(height: 8),
+                        Text(hint!, style: TextStyle(fontSize: 12, color: colors.dangerInk)),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('关闭')),
+              if (tab == 'custom_playlist')
+                FilledButton(
+                  key: const Key('confirm_create_custom_playlist'),
+                  onPressed: busy ? null : () => unawaited(createCustomPlaylist()),
+                  child: Text(busy ? '创建中…' : '新建主题歌单'),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      queryCtrl.dispose();
+      playlistNameCtrl.dispose();
+      playlistDescCtrl.dispose();
+    });
   }
 
   Future<void> _openDetail(HubItemSummary summary) async {
@@ -425,6 +922,7 @@ class _ShelfPageState extends State<ShelfPage> {
       );
     }
 
+    final isMusic = _selectedKind == 'music';
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -440,15 +938,8 @@ class _ShelfPageState extends State<ShelfPage> {
             ),
           ),
         ),
-        const SizedBox(width: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-          decoration: BoxDecoration(
-            color: colors.celadonWash,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Text('影视', style: TextStyle(fontSize: 11, color: colors.inkQuiet)),
-        ),
+        const SizedBox(width: 10),
+        _buildKindSwitcher(colors),
       ],
     );
     final tmdbBtn = IconButton(
@@ -476,102 +967,104 @@ class _ShelfPageState extends State<ShelfPage> {
     );
     final addBtn = IconButton(
       key: const Key('add_hub_item_button'),
-      tooltip: '添加影视',
+      tooltip: isMusic ? '添加音乐或主题歌单' : '添加影视',
       onPressed: () => unawaited(_openAddItemDialog()),
       icon: Icon(PhosphorIconsLight.plus, size: 20, color: colors.accent),
     );
 
     final body = Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: _searchCtrl,
-                      builder: (context, searchVal, _) => TextField(
-                        controller: _searchCtrl,
-                        decoration: InputDecoration(
-                          hintText: '搜片名、导演或类型…',
-                          prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
-                          suffixIcon: searchVal.text.isNotEmpty
-                              ? IconButton(
-                                  icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    unawaited(_loadItems());
-                                  },
-                                )
-                              : null,
-                          isDense: true,
-                          filled: true,
-                          fillColor: colors.letterSurface,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            borderSide: BorderSide(color: colors.hairline),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            borderSide: BorderSide(color: colors.hairline),
-                          ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 820),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _searchCtrl,
+                    builder: (context, searchVal, _) => TextField(
+                      controller: _searchCtrl,
+                      decoration: InputDecoration(
+                        hintText: isMusic ? '搜歌名、歌手、专辑或歌单…' : '搜片名、导演或类型…',
+                        prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
+                        suffixIcon: searchVal.text.isNotEmpty
+                            ? IconButton(
+                                icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  unawaited(_loadItems());
+                                },
+                              )
+                            : null,
+                        isDense: true,
+                        filled: true,
+                        fillColor: colors.letterSurface,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.hairline),
                         ),
-                        onSubmitted: (_) => unawaited(_loadItems()),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.hairline),
+                        ),
                       ),
+                      onSubmitted: (_) => unawaited(_loadItems()),
                     ),
-                    const SizedBox(height: 10),
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        children: [
-                          _filterChip('全部', null),
+                  ),
+                  const SizedBox(height: 10),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _filterChip('全部', null),
+                        const SizedBox(width: 6),
+                        for (final s in (isMusic
+                            ? const ['doing', 'done', 'want', 'paused', 'dropped']
+                            : hubParticipantStatuses)) ...[
+                          _filterChip(hubStatusLabel(s, kind: _selectedKind), s),
                           const SizedBox(width: 6),
-                          for (final s in hubParticipantStatuses) ...[
-                            _filterChip(hubStatusLabel(s), s),
-                            const SizedBox(width: 6),
-                          ],
                         ],
-                      ),
+                      ],
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                    : _error != null
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(_error!, style: TextStyle(color: colors.inkQuiet)),
-                                const SizedBox(height: 8),
-                                TextButton(
-                                  onPressed: () => unawaited(_loadItems()),
-                                  child: const Text('重试'),
-                                ),
-                              ],
-                            ),
-                          )
-                        : _items.isEmpty
-                            ? _buildEmptyState()
-                            : RefreshIndicator(
-                                onRefresh: () => _loadItems(silent: true),
-                                child: ListView.separated(
-                                  padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
-                                  itemCount: _items.length,
-                                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                                  itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
-                                ),
+            ),
+            Expanded(
+              child: _loading
+                  ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                  : _error != null
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_error!, style: TextStyle(color: colors.inkQuiet)),
+                              const SizedBox(height: 8),
+                              TextButton(
+                                onPressed: () => unawaited(_loadItems()),
+                                child: const Text('重试'),
                               ),
-              ),
-            ],
-          ),
+                            ],
+                          ),
+                        )
+                      : _items.isEmpty
+                          ? _buildEmptyState()
+                          : RefreshIndicator(
+                              onRefresh: () => _loadItems(silent: true),
+                              child: ListView.separated(
+                                padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+                                itemCount: _items.length,
+                                separatorBuilder: (_, __) => const SizedBox(height: 10),
+                                itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                              ),
+                            ),
+            ),
+          ],
         ),
-      );
+      ),
+    );
 
     if (widget.embedded) {
       final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
@@ -614,7 +1107,7 @@ class _ShelfPageState extends State<ShelfPage> {
                         child: titleRow,
                       ),
                     ),
-                    tmdbBtn,
+                    if (!isMusic) tmdbBtn,
                     addBtn,
                     if (showMobileActions && widget.onOpenRightActivity != null)
                       IconButton(
@@ -646,12 +1139,49 @@ class _ShelfPageState extends State<ShelfPage> {
         surfaceTintColor: Colors.transparent,
         title: titleRow,
         actions: [
-          tmdbBtn,
+          if (!isMusic) tmdbBtn,
           addBtn,
           const SizedBox(width: 4),
         ],
       ),
       body: body,
+    );
+  }
+
+  Widget _buildKindSwitcher(PsyberColors colors) {
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: BoxDecoration(
+        color: colors.celadonWash,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final kind in hubActiveKinds)
+            InkWell(
+              key: Key('hub_kind_tab_$kind'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: () => _switchKind(kind),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: _selectedKind == kind ? colors.letterSurface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  hubKindLabel(kind),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: _selectedKind == kind ? FontWeight.w600 : FontWeight.w400,
+                    color: _selectedKind == kind ? colors.inkDeep : colors.inkQuiet,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -669,21 +1199,28 @@ class _ShelfPageState extends State<ShelfPage> {
 
   Widget _buildEmptyState() {
     final colors = context.colors;
+    final isMusic = _selectedKind == 'music';
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(PhosphorIconsLight.filmSlate, size: 36, color: colors.inkFaint),
+            Icon(
+              isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+              size: 36,
+              color: colors.inkFaint,
+            ),
             const SizedBox(height: 10),
             Text(
-              '架子上还是空的',
+              isMusic ? '音乐架子上还是空的' : '架子上还是空的',
               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: colors.inkDeep),
             ),
             const SizedBox(height: 6),
             Text(
-              '用观影伴看一起追剧时会自动归档到这里，也可以点右上角「+」手动放一部上来。',
+              isMusic
+                  ? '在迷你唱片胶囊里听网易云歌曲会自动收进「听过」，反复听的会自动升为「常听」；也可以点右上角「+」搜歌、导入歌单或建一张双人主题歌单。'
+                  : '用观影伴看一起追剧时会自动归档到这里，也可以点右上角「+」手动放一部上来。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
             ),
@@ -691,7 +1228,7 @@ class _ShelfPageState extends State<ShelfPage> {
             FilledButton.tonalIcon(
               onPressed: () => unawaited(_openAddItemDialog()),
               icon: const Icon(PhosphorIconsLight.plus, size: 16),
-              label: const Text('放一部影视上架子'),
+              label: Text(isMusic ? '往架子上加音乐' : '放一部影视上架子'),
             ),
           ],
         ),
@@ -705,6 +1242,10 @@ class _ShelfPageState extends State<ShelfPage> {
     final coverUrl = _resolveCoverUrl(item);
     final token = widget.controller.profileNotifier.value?.token;
     final residentName = _residentName();
+    final isMusic = item.isMusic;
+    final isPlayingBusy = _playingItemId == item.id;
+    final canQuickPlay = isMusic &&
+        (item.musicType == 'track' || item.tracks.isNotEmpty);
 
     return Material(
       color: colors.letterSurface,
@@ -723,11 +1264,11 @@ class _ShelfPageState extends State<ShelfPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
-                width: 58,
-                height: 84,
+                width: isMusic ? 66 : 58,
+                height: isMusic ? 66 : 84,
                 decoration: BoxDecoration(
                   color: colors.celadonWash,
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(isMusic ? 10 : 8),
                   border: Border.all(color: colors.hairline),
                 ),
                 clipBehavior: Clip.antiAlias,
@@ -736,10 +1277,17 @@ class _ShelfPageState extends State<ShelfPage> {
                         coverUrl,
                         headers: {'Authorization': 'Bearer $token'},
                         fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) =>
-                            Icon(PhosphorIconsLight.filmSlate, size: 22, color: colors.inkFaint),
+                        errorBuilder: (_, __, ___) => Icon(
+                          isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                          size: 22,
+                          color: colors.inkFaint,
+                        ),
                       )
-                    : Icon(PhosphorIconsLight.filmSlate, size: 22, color: colors.inkFaint),
+                    : Icon(
+                        isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                        size: 22,
+                        color: colors.inkFaint,
+                      ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -748,6 +1296,23 @@ class _ShelfPageState extends State<ShelfPage> {
                   children: [
                     Row(
                       children: [
+                        if (isMusic) ...[
+                          Container(
+                            margin: const EdgeInsets.only(right: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: colors.celadonWash,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              hubMusicTypeLabel(
+                                item.musicType,
+                                isCustomPlaylist: item.isCustomPlaylist,
+                              ),
+                              style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                            ),
+                          ),
+                        ],
                         Expanded(
                           child: Text(
                             item.title,
@@ -767,13 +1332,26 @@ class _ShelfPageState extends State<ShelfPage> {
                           ),
                       ],
                     ),
-                    if (item.tags.isNotEmpty || item.creator != null) ...[
+                    if (item.tags.isNotEmpty ||
+                        item.creator != null ||
+                        item.albumName != null ||
+                        item.tracks.isNotEmpty) ...[
                       const SizedBox(height: 3),
                       Text(
-                        [
-                          if (item.creator != null) item.creator!,
-                          if (item.tags.isNotEmpty) item.tags.take(3).join(' / '),
-                        ].join(' · '),
+                        isMusic
+                            ? [
+                                if (item.creator != null) item.creator!,
+                                if (item.albumName != null) '《${item.albumName}》',
+                                if (item.musicType != 'track' &&
+                                    (item.trackCount ?? item.tracks.length) > 0)
+                                  '${item.trackCount ?? item.tracks.length} 首',
+                                if (item.durationSec != null && item.durationSec! > 0)
+                                  hubFormatDuration(item.durationSec),
+                              ].join(' · ')
+                            : [
+                                if (item.creator != null) item.creator!,
+                                if (item.tags.isNotEmpty) item.tags.take(3).join(' / '),
+                              ].join(' · '),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: colors.inkQuiet),
@@ -784,17 +1362,32 @@ class _ShelfPageState extends State<ShelfPage> {
                       spacing: 6,
                       runSpacing: 4,
                       children: [
-                        _actorBadge('我', summary.userParticipant),
-                        _actorBadge(residentName, summary.residentParticipant),
-                        if (summary.plotCount > 0)
+                        _actorBadge('我', item.kind, summary.userParticipant),
+                        _actorBadge(residentName, item.kind, summary.residentParticipant),
+                        if (!isMusic && summary.plotCount > 0)
                           _metaPill('剧情 ${summary.plotCount}'),
                         if (summary.noteCount > 0)
-                          _metaPill('批注 ${summary.noteCount}'),
+                          _metaPill(isMusic ? '乐评 ${summary.noteCount}' : '批注 ${summary.noteCount}'),
                       ],
                     ),
                   ],
                 ),
               ),
+              if (canQuickPlay) ...[
+                const SizedBox(width: 6),
+                IconButton(
+                  key: Key('hub_music_play_${item.id}'),
+                  tooltip: '在唱片角播放',
+                  onPressed: isPlayingBusy ? null : () => unawaited(_playMusicItem(item)),
+                  icon: isPlayingBusy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        )
+                      : Icon(PhosphorIconsLight.playCircle, size: 24, color: colors.accent),
+                ),
+              ],
             ],
           ),
         ),
@@ -802,11 +1395,11 @@ class _ShelfPageState extends State<ShelfPage> {
     );
   }
 
-  Widget _actorBadge(String who, HubParticipantRecord? p) {
+  Widget _actorBadge(String who, String kind, HubParticipantRecord? p) {
     final colors = context.colors;
     final text = p == null
         ? '$who：未标'
-        : '$who：${hubStatusLabel(p.status)}${p.progressLabel != null ? ' · ${p.progressLabel}' : ''}';
+        : '$who：${hubStatusLabel(p.status, kind: kind)}${p.progressLabel != null ? ' · ${p.progressLabel}' : ''}';
     final active = p?.status == 'doing' || p?.status == 'done';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),

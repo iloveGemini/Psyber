@@ -2,18 +2,36 @@ import type { Hono } from "hono";
 import type { HubService } from "../extensions/hub/service.ts";
 import {
   HubError,
+  isValidHubMusicType,
   isValidNoteType,
   isValidParticipantStatus,
   isValidStance,
   type HubActor,
   type HubItemKind,
+  type HubMusicTrackEntry,
+  type HubMusicType,
   type HubParticipantMode,
 } from "../extensions/hub/types.ts";
+import { MusicError } from "../extensions/music/types.ts";
 
 function hubErrorResponse(err: unknown) {
   if (err instanceof HubError) {
     return {
       status: err.status,
+      body: { error: { code: err.code, message: err.message } },
+    };
+  }
+  if (err instanceof MusicError) {
+    const status: 400 | 401 | 403 | 404 | 409 | 502 =
+      err.status === 401 ||
+      err.status === 403 ||
+      err.status === 404 ||
+      err.status === 409 ||
+      err.status === 502
+        ? err.status
+        : 400;
+    return {
+      status,
       body: { error: { code: err.code, message: err.message } },
     };
   }
@@ -54,9 +72,19 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   app.get("/api/v1/hub/items", (c) => {
     try {
       const rawKind = (c.req.query("kind") ?? "screen").trim().toLowerCase();
-      if (rawKind && rawKind !== "screen") {
-        return c.json({ error: { code: "UNSUPPORTED_KIND", message: "当前仅支持影视（screen）" } }, 400);
+      if (rawKind === "book") {
+        return c.json(
+          { error: { code: "UNSUPPORTED_KIND", message: "书房品类将在下一轮开放（底层结构已预留）" } },
+          400,
+        );
       }
+      if (rawKind && rawKind !== "screen" && rawKind !== "music" && rawKind !== "all") {
+        return c.json(
+          { error: { code: "UNSUPPORTED_KIND", message: "当前支持影视（screen）、音乐（music）或全部（all）" } },
+          400,
+        );
+      }
+      const kind = (rawKind || "screen") as HubItemKind | "all";
       const rawStatus = (c.req.query("status") ?? "").trim();
       const status = rawStatus && isValidParticipantStatus(rawStatus) ? rawStatus : undefined;
       const rawActor = (c.req.query("actor") ?? "").trim();
@@ -65,7 +93,7 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       const query = (c.req.query("q") ?? "").trim() || undefined;
       const rawLimit = Number(c.req.query("limit") ?? 100);
       const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 100;
-      const items = hub.listItems({ kind: "screen" as HubItemKind, status, actor, query, limit });
+      const items = hub.listItems({ kind, status, actor, query, limit });
       return c.json({ items });
     } catch (err) {
       const e = hubErrorResponse(err);
@@ -73,13 +101,14 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
     }
   });
 
-  // ── 新建作品 ──
+  // ── 新建作品（支持影视 + 网易云单曲/专辑/歌单 + 双人主题歌单） ──
   app.post("/api/v1/hub/items", async (c) => {
     const body = await parseJsonObject(c);
     if (!body) {
       return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
     }
     try {
+      const kind = (typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "screen") as HubItemKind;
       let tmdbId: number | undefined;
       if (body.tmdbId !== undefined && body.tmdbId !== null) {
         if (typeof body.tmdbId !== "number" || !Number.isInteger(body.tmdbId) || body.tmdbId <= 0) {
@@ -87,8 +116,29 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         }
         tmdbId = body.tmdbId;
       }
+      const musicType = isValidHubMusicType(body.musicType) ? body.musicType : undefined;
+      const isCustomPlaylist = body.isCustomPlaylist === true;
+      const neteaseId = typeof body.neteaseId === "string" ? body.neteaseId.trim() : undefined;
+      const coverUrl = typeof body.coverUrl === "string" ? body.coverUrl.trim() : undefined;
+      const albumName = typeof body.albumName === "string" ? body.albumName.trim() : undefined;
+      const albumId = typeof body.albumId === "string" ? body.albumId.trim() : undefined;
+      const durationSec =
+        typeof body.durationSec === "number" && Number.isFinite(body.durationSec) && body.durationSec > 0
+          ? Math.round(body.durationSec)
+          : undefined;
+      const tracks = Array.isArray(body.tracks)
+        ? (body.tracks.filter(
+            (t): t is HubMusicTrackEntry =>
+              Boolean(t) && typeof t === "object" && typeof (t as Record<string, unknown>).title === "string",
+          ) as HubMusicTrackEntry[])
+        : undefined;
+      const autoEnrich = typeof body.autoEnrich === "boolean" ? body.autoEnrich : true;
+
+      // 新建网易云音乐时改为由本路由同步 await 一次轻量补全，让前端立刻拿到封面与完整曲目表
+      const shouldSyncMusicEnrich = kind === "music" && !isCustomPlaylist && autoEnrich;
+
       const created = hub.createItem({
-        kind: (typeof body.kind === "string" ? body.kind : "screen") as HubItemKind,
+        kind,
         title: typeof body.title === "string" ? body.title : "",
         subtitle: typeof body.subtitle === "string" ? body.subtitle : undefined,
         creator: typeof body.creator === "string" ? body.creator : undefined,
@@ -101,8 +151,30 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         status: isValidParticipantStatus(body.status) ? body.status : undefined,
         tmdbId,
         mediaType: body.mediaType === "tv" || body.mediaType === "movie" ? body.mediaType : undefined,
-        autoEnrich: typeof body.autoEnrich === "boolean" ? body.autoEnrich : true,
+        musicType,
+        neteaseId,
+        isCustomPlaylist,
+        albumName,
+        albumId,
+        durationSec,
+        coverUrl: shouldSyncMusicEnrich ? undefined : coverUrl,
+        tracks,
+        autoEnrich: shouldSyncMusicEnrich ? false : autoEnrich,
       });
+
+      if (shouldSyncMusicEnrich) {
+        try {
+          await hub.enrichMusicItem(created.item.id, {
+            fallbackCoverUrl: coverUrl,
+            signal: c.req.raw.signal,
+          });
+        } catch {
+          // 补全失败不阻断已建档结果
+        }
+        const refreshed = hub.getItemSummary(created.item.id);
+        return c.json(refreshed ?? created, 201);
+      }
+
       return c.json(created, 201);
     } catch (err) {
       const e = hubErrorResponse(err);
@@ -194,6 +266,101 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
     try {
       const candidates = await hub.searchTmdb(q, c.req.raw.signal);
       return c.json({ candidates });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 网易云音乐候选搜索（单曲 / 专辑 / 歌单） ──
+  app.get("/api/v1/hub/music/search", async (c) => {
+    const q = (c.req.query("q") ?? "").trim();
+    if (!q) return c.json({ candidates: [] });
+    const rawType = (c.req.query("type") ?? "track").trim().toLowerCase();
+    const musicType: HubMusicType = isValidHubMusicType(rawType) ? rawType : "track";
+    const rawLimit = Number(c.req.query("limit") ?? 15);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 15;
+    try {
+      const candidates = await hub.searchMusic(q, musicType, limit);
+      return c.json({ candidates });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 网易云账号歌单列表（用于一键导入架子） ──
+  app.get("/api/v1/hub/music/netease-playlists", async (c) => {
+    try {
+      const playlists = await hub.listNeteasePlaylists();
+      return c.json({ playlists });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 一键送进迷你唱片胶囊播放（单曲 / 专辑 / 歌单） ──
+  app.post("/api/v1/hub/items/:id/play", async (c) => {
+    const body = (await parseJsonObject(c)) ?? {};
+    const trackId = typeof body.trackId === "string" && body.trackId.trim() ? body.trackId.trim() : undefined;
+    try {
+      const state = await hub.playMusicItem(c.req.param("id"), { trackId });
+      return c.json({ ok: true, state });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 读取单曲同步歌词（供详情页展阅与选句摘录） ──
+  app.get("/api/v1/hub/items/:id/lyrics", async (c) => {
+    try {
+      const lyrics = await hub.getMusicLyrics(c.req.param("id"));
+      return c.json(lyrics);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 双人主题歌单增删网易云曲目 ──
+  app.post("/api/v1/hub/items/:id/tracks", async (c) => {
+    const body = await parseJsonObject(c);
+    if (!body) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    const neteaseId = typeof body.neteaseId === "string" ? body.neteaseId.trim() : "";
+    if (!neteaseId) {
+      return c.json({ error: { code: "INVALID_NETEASE_ID", message: "请提供 neteaseId" } }, 400);
+    }
+    try {
+      const item = await hub.addMusicPlaylistTrack(
+        c.req.param("id"),
+        {
+          neteaseId,
+          title: typeof body.title === "string" ? body.title : undefined,
+          artist: typeof body.artist === "string" ? body.artist : undefined,
+          album: typeof body.album === "string" ? body.album : undefined,
+          durationSec:
+            typeof body.durationSec === "number" && Number.isFinite(body.durationSec) && body.durationSec > 0
+              ? Math.round(body.durationSec)
+              : undefined,
+          coverUrl: typeof body.coverUrl === "string" ? body.coverUrl : undefined,
+        },
+        "user",
+      );
+      return c.json({ item }, 201);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.delete("/api/v1/hub/items/:id/tracks/:trackId", (c) => {
+    try {
+      const item = hub.removeMusicPlaylistTrack(c.req.param("id"), c.req.param("trackId"));
+      return c.json({ item });
     } catch (err) {
       const e = hubErrorResponse(err);
       return c.json(e.body, e.status);
