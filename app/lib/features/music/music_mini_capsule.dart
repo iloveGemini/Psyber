@@ -1,12 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../core/music/music_controller.dart';
 import '../../shared/theme.dart';
+import 'music_cover_art.dart';
 
 /// 悬浮在对话画布上的可拖拽迷你唱片胶囊：
 /// - 默认置顶右上角安全区，支持任意拖拽并在屏幕边界内自动钳制；
-/// - 展示当前曲目/白噪音与实时 LRC 歌词，提供播放/暂停、切歌与红心快捷控制；
+/// - 展示旋转专辑封面/白噪音图标、当前曲目与实时 LRC 歌词，提供播放/暂停、切歌与红心快捷控制；
 /// - 仅在有真实播放内容或用户主动开启声景时显示，日常完全静默无占屏。
 class MusicMiniCapsule extends StatefulWidget {
   const MusicMiniCapsule({
@@ -81,6 +84,35 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
     };
   }
 
+  Future<void> _showCapsuleMenu(BuildContext context, Offset globalPosition) async {
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final position = RelativeRect.fromRect(
+      Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
+      Offset.zero & overlay.size,
+    );
+    final action = await showMenu<String>(
+      context: context,
+      position: position,
+      items: const [
+        PopupMenuItem<String>(
+          value: 'open',
+          child: Text('展开唱片抽屉', style: TextStyle(fontSize: 13)),
+        ),
+        PopupMenuItem<String>(
+          value: 'close',
+          child: Text('停止并收起胶囊', style: TextStyle(fontSize: 13)),
+        ),
+      ],
+    );
+    if (!mounted) return;
+    if (action == 'open') {
+      widget.onOpenDrawer();
+    } else if (action == 'close') {
+      unawaited(widget.controller.stopAllPlayback());
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
@@ -94,7 +126,8 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
     // 兼顾带灵动岛的 iPhone（顶部安全区 ~59pt）与桌面端顶栏按钮避让
     final minTop = topSafe > 52.0 ? topSafe : 52.0;
     final defaultTopBase = topSafe > 56.0 ? topSafe : 56.0;
-    const capsuleWidth = 272.0;
+    final double capsuleWidth =
+        screen.width >= 760 ? 336.0 : (screen.width - 24.0).clamp(264.0, 308.0);
     const capsuleHeight = 52.0;
     const margin = 12.0;
 
@@ -120,7 +153,13 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
         : (track?.title ?? '唱片准备中');
     final subtitleText = isNoise
         ? (ctrl.isPlaying ? '环境声景正在轻柔伴随' : '已暂停声景')
-        : (lyric.isNotEmpty ? lyric : (track?.artist ?? '未知音乐人'));
+        : (lyric.isNotEmpty
+            ? lyric
+            : (ctrl.isFmMode
+                ? '私人漫游 · ${track?.artist ?? '未知音乐人'}'
+                : (ctrl.isIntelligenceMode
+                    ? '心动模式 · ${track?.artist ?? '未知音乐人'}'
+                    : (track?.artist ?? '未知音乐人'))));
 
     final canLike = !isNoise &&
         track != null &&
@@ -140,11 +179,20 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
             );
           });
         },
+        onSecondaryTapUp: (details) =>
+            unawaited(_showCapsuleMenu(context, details.globalPosition)),
         child: Material(
           key: const Key('music_mini_capsule'),
           color: Colors.transparent,
           child: InkWell(
             onTap: widget.onOpenDrawer,
+            onLongPress: () {
+              final box = context.findRenderObject() as RenderBox?;
+              final center = (box != null && box.hasSize)
+                  ? box.localToGlobal(box.size.center(Offset.zero))
+                  : clampedOffset;
+              unawaited(_showCapsuleMenu(context, center));
+            },
             borderRadius: BorderRadius.circular(26),
             child: Container(
               width: capsuleWidth,
@@ -166,52 +214,53 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
                 children: [
                   RotationTransition(
                     turns: _spinController,
-                    child: Container(
-                      width: 32,
-                      height: 32,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: colors.inkDeep.withValues(alpha: 0.08),
-                        border: Border.all(color: colors.hairline),
-                      ),
-                      child: Icon(
-                        isNoise
-                            ? PhosphorIconsLight.cloudRain
-                            : PhosphorIconsLight.vinylRecord,
-                        size: 18,
-                        color: ctrl.isPlaying ? colors.accent : colors.inkQuiet,
-                      ),
+                    child: MusicCoverArt(
+                      key: const Key('music_capsule_cover'),
+                      coverUrl: isNoise ? null : track?.coverUrl,
+                      size: 32,
+                      isCircle: true,
+                      fallbackIcon: isNoise
+                          ? PhosphorIconsLight.cloudRain
+                          : PhosphorIconsLight.vinylRecord,
+                      fallbackIconSize: 18,
+                      isActive: ctrl.isPlaying,
                     ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          titleText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: colors.inkDeep,
-                            height: 1.2,
+                    child: Tooltip(
+                      message: '$titleText\n$subtitleText',
+                      triggerMode: TooltipTriggerMode.manual,
+                      waitDuration: const Duration(milliseconds: 650),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _AutoScrollText(
+                            text: titleText,
+                            active: ctrl.isPlaying,
+                            speedPxPerSec: 28.0,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                              height: 1.2,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 1),
-                        Text(
-                          subtitleText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: colors.inkQuiet,
-                            height: 1.2,
+                          const SizedBox(height: 1),
+                          _AutoScrollText(
+                            key: const Key('music_capsule_subtitle'),
+                            text: subtitleText,
+                            active: ctrl.isPlaying,
+                            speedPxPerSec: 34.0,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.inkQuiet,
+                              height: 1.2,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                   if (canLike)
@@ -254,24 +303,200 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
                       ),
                       onPressed: () => ctrl.playNext(),
                     ),
-                  IconButton(
-                    key: const Key('music_capsule_close'),
-                    tooltip: '关闭播放器',
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(width: 24, height: 28),
-                    icon: Icon(
-                      PhosphorIconsLight.x,
-                      size: 14,
-                      color: colors.inkQuiet,
-                    ),
-                    onPressed: () => ctrl.stopAllPlayback(),
-                  ),
                 ],
               ),
             ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 条件式横向跑马灯文本：短文本静止无开销；超宽且处于播放态时先停顿后匀速平滑滚动，并在边缘渐隐羽化。
+class _AutoScrollText extends StatefulWidget {
+  const _AutoScrollText({
+    super.key,
+    required this.text,
+    required this.style,
+    required this.active,
+    this.speedPxPerSec = 32.0,
+  });
+
+  final String text;
+  final TextStyle style;
+  final bool active;
+  final double speedPxPerSec;
+
+  @override
+  State<_AutoScrollText> createState() => _AutoScrollTextState();
+}
+
+class _AutoScrollTextState extends State<_AutoScrollText> {
+  final ScrollController _scrollController = ScrollController();
+  Timer? _pauseTimer;
+  int _cycleGen = 0;
+  double _lastOverflowPx = 0;
+  bool _postFrameScheduled = false;
+
+  @override
+  void didUpdateWidget(covariant _AutoScrollText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _resetAndMaybeStart(resetOffset: true);
+    } else if (oldWidget.active != widget.active) {
+      if (widget.active) {
+        _resetAndMaybeStart(resetOffset: false);
+      } else {
+        _stopScrolling();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _cycleGen += 1;
+    _pauseTimer?.cancel();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _stopScrolling() {
+    _cycleGen += 1;
+    _pauseTimer?.cancel();
+    _pauseTimer = null;
+    if (_scrollController.hasClients) {
+      _scrollController.jumpTo(_scrollController.offset);
+    }
+  }
+
+  void _resetAndMaybeStart({required bool resetOffset}) {
+    _cycleGen += 1;
+    _pauseTimer?.cancel();
+    _pauseTimer = null;
+    if (resetOffset && _scrollController.hasClients) {
+      _scrollController.jumpTo(0);
+    }
+    if (widget.active && _lastOverflowPx > 1.0) {
+      _startCycle();
+    }
+  }
+
+  void _syncOverflow(double nextOverflowPx) {
+    if ((nextOverflowPx - _lastOverflowPx).abs() <= 1.0) return;
+    _lastOverflowPx = nextOverflowPx;
+    if (_postFrameScheduled) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      if (!mounted) return;
+      if (_lastOverflowPx <= 1.0) {
+        _resetAndMaybeStart(resetOffset: true);
+      } else if (widget.active && _pauseTimer == null) {
+        _startCycle();
+      }
+    });
+  }
+
+  void _startCycle() {
+    final gen = ++_cycleGen;
+    _pauseTimer?.cancel();
+    _pauseTimer = Timer(const Duration(milliseconds: 1100), () async {
+      _pauseTimer = null;
+      if (!mounted || gen != _cycleGen || !widget.active || !_scrollController.hasClients) {
+        return;
+      }
+      final maxExtent = _scrollController.position.maxScrollExtent;
+      if (maxExtent <= 1.0) return;
+      final remaining = (maxExtent - _scrollController.offset).clamp(0.0, maxExtent);
+      if (remaining > 1.0) {
+        final durationMs =
+            ((remaining / widget.speedPxPerSec) * 1000).round().clamp(600, 15000);
+        await _scrollController.animateTo(
+          maxExtent,
+          duration: Duration(milliseconds: durationMs),
+          curve: Curves.linear,
+        );
+      }
+      if (!mounted || gen != _cycleGen || !widget.active) return;
+      _pauseTimer = Timer(const Duration(milliseconds: 1300), () {
+        _pauseTimer = null;
+        if (!mounted || gen != _cycleGen || !widget.active || !_scrollController.hasClients) {
+          return;
+        }
+        _scrollController.jumpTo(0);
+        _startCycle();
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final direction = Directionality.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    return LayoutBuilder(
+      builder: (ctx, constraints) {
+        final maxWidth = constraints.maxWidth;
+        final painter = TextPainter(
+          text: TextSpan(text: widget.text, style: widget.style),
+          maxLines: 1,
+          textDirection: direction,
+          textScaler: scaler,
+        )..layout();
+        final overflowPx =
+            maxWidth.isFinite ? (painter.width - maxWidth).clamp(0.0, double.infinity) : 0.0;
+        final overflows = overflowPx > 1.0;
+        _syncOverflow(overflows ? overflowPx : 0.0);
+
+        if (!overflows) {
+          return Text(
+            widget.text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: widget.style,
+          );
+        }
+
+        return AnimatedBuilder(
+          animation: _scrollController,
+          builder: (ctx, child) {
+            final offset = _scrollController.hasClients ? _scrollController.offset : 0.0;
+            final maxExtent =
+                _scrollController.hasClients ? _scrollController.position.maxScrollExtent : 1.0;
+            final fadeLeft = offset > 1.0;
+            final fadeRight = maxExtent <= 1.0 || offset < maxExtent - 1.0;
+            return ShaderMask(
+              blendMode: BlendMode.dstIn,
+              shaderCallback: (bounds) => LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  fadeLeft ? Colors.transparent : Colors.black,
+                  Colors.black,
+                  Colors.black,
+                  fadeRight ? Colors.transparent : Colors.black,
+                ],
+                stops: const [0.0, 0.07, 0.91, 1.0],
+              ).createShader(bounds),
+              child: child,
+            );
+          },
+          child: IgnorePointer(
+            child: SingleChildScrollView(
+              controller: _scrollController,
+              scrollDirection: Axis.horizontal,
+              physics: const NeverScrollableScrollPhysics(),
+              padding: const EdgeInsets.only(right: 10),
+              child: Text(
+                widget.text,
+                maxLines: 1,
+                softWrap: false,
+                style: widget.style,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
