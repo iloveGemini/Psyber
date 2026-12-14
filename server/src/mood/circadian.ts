@@ -78,8 +78,20 @@ export function localWallClockMs(
 }
 
 /**
+ * 判断睡眠窗是否属于「午夜后入睡、承接前一清醒日」的晚睡作息（如 01:30–07:30、02:00–10:00）：
+ * 当 startMin < endMin 且睡眠中点早于正午 12:00（startMin + endMin < 1440）时，
+ * 睡眠前清醒时段的主体落在前一自然日（1440 - endMin > startMin），
+ * 因此次日 00:00..sleepEnd（含入睡前熬夜段 00:00..sleepStart 与整个睡眠窗）均归属前一逻辑日；
+ * 反之（如 10:00–18:00 昼睡夜出）清醒主体在当日，归属当日。
+ */
+export function isPostMidnightNightSleep(startMin: number, endMin: number): boolean {
+  return startMin < endMin && startMin + endMin < 1440;
+}
+
+/**
  * 将任意时间戳归属到逻辑作息日（YYYY-MM-DD）：
- * 跨午夜睡眠窗（如 23:30–07:30）下，凌晨 00:00–07:30 归属前一日夜晚，避免熬夜对话被零点腰斩。
+ * 跨午夜睡眠窗（如 23:30–07:30）与午夜后入睡的晚睡窗（如 01:30–07:30）下，
+ * 次日凌晨 00:00..sleepEnd（含入睡前熬夜段与睡眠窗）均归属前一日，避免熬夜对话与日结被零点错位。
  */
 export function getLogicalNightDate(
   epochMs: number,
@@ -90,15 +102,17 @@ export function getLogicalNightDate(
   const endMin = parseHhMm(circadian.sleepEnd, 7 * 60 + 30);
   const curMin = getLocalMinutesOfDay(epochMs, timeZone);
   const today = localDay(epochMs, timeZone);
-  if (startMin > endMin && curMin < endMin) {
+  if ((startMin > endMin || isPostMidnightNightSleep(startMin, endMin)) && curMin < endMin) {
     return addCalendarDays(today, -1);
   }
   return today;
 }
 
 /**
- * 判断某时刻是否处于睡眠静默窗内，并返回所属“夜晚日期” YYYY-MM-DD：
- * 跨午夜窗口（如 23:30–07:30）下，次日 00:15 归属前一日夜晚，杜绝同一夜跑两次 bedtime。
+ * 判断某时刻是否处于睡眠静默窗内，并返回所属逻辑作息日（夜晚日期）YYYY-MM-DD：
+ * - 跨午夜窗口（如 23:30–07:30）：次日 00:00..07:30 归属前一日夜晚，杜绝同一夜跑两次 bedtime；
+ * - 午夜后晚睡窗口（如 01:30–07:30）：次日 00:00..07:30（含入睡前 00:00..01:30 与睡眠窗 01:30..07:30）同样归属前一日，
+ *   避免凌晨 01:38 把前一天日结误写成当天（尚未过完的日期）的 gist。
  */
 export function getSleepWindowStatus(
   nowMs: number,
@@ -121,9 +135,41 @@ export function getSleepWindowStatus(
     return { inSleepWindow: false, nightDate: today };
   }
 
-  // 同日窗口（如 01:00 -> 08:00）
   const inWin = curMin >= startMin && curMin < endMin;
+  if (isPostMidnightNightSleep(startMin, endMin) && curMin < endMin) {
+    // 午夜后晚睡窗口（如 01:30 -> 07:30）：00:00..07:30 承接前一日清醒时段
+    return { inSleepWindow: inWin, nightDate: addCalendarDays(today, -1) };
+  }
+  // 昼睡同日窗口（如 10:00 -> 18:00）或已出睡眠窗
   return { inSleepWindow: inWin, nightDate: today };
+}
+
+/** 计算当前睡眠静默窗的结束时间戳（Unix 毫秒）；若此刻不在睡眠窗内返回 null */
+export function getSleepWindowEndMs(
+  nowMs: number,
+  timeZone: string,
+  circadian: CircadianConfig = DEFAULT_CIRCADIAN_CONFIG,
+): number | null {
+  const startMin = parseHhMm(circadian.sleepStart, 23 * 60 + 30);
+  const endMin = parseHhMm(circadian.sleepEnd, 7 * 60 + 30);
+  if (startMin === endMin) return null;
+  const curMin = getLocalMinutesOfDay(nowMs, timeZone);
+  const today = localDay(nowMs, timeZone);
+
+  if (startMin > endMin) {
+    if (curMin >= startMin) {
+      return localWallClockMs(addCalendarDays(today, 1), circadian.sleepEnd, 7 * 60 + 30, timeZone);
+    }
+    if (curMin < endMin) {
+      return localWallClockMs(today, circadian.sleepEnd, 7 * 60 + 30, timeZone);
+    }
+    return null;
+  }
+
+  if (curMin >= startMin && curMin < endMin) {
+    return localWallClockMs(today, circadian.sleepEnd, 7 * 60 + 30, timeZone);
+  }
+  return null;
 }
 
 /**
@@ -154,6 +200,11 @@ export function groupByLogicalNight<T>(
       240,
   );
 
+  const startMin = parseHhMm(circadian.sleepStart, 23 * 60 + 30);
+  const endMin = parseHhMm(circadian.sleepEnd, 7 * 60 + 30);
+  const postMidnightSleep = isPostMidnightNightSleep(startMin, endMin);
+  const nightEndsNextCalendarDay = startMin > endMin || postMidnightSleep;
+
   const byDay = new Map<string, T[]>();
   let prevNight: string | null = null;
   let prevAt = 0;
@@ -164,7 +215,7 @@ export function groupByLogicalNight<T>(
     let assignedNight = baseNight;
     if (prevNight !== null && baseNight > prevNight) {
       const prevSleepEndMs = localWallClockMs(
-        addCalendarDays(prevNight, 1),
+        nightEndsNextCalendarDay ? addCalendarDays(prevNight, 1) : prevNight,
         circadian.sleepEnd,
         7 * 60 + 30,
         timeZone,
@@ -187,7 +238,12 @@ export function groupByLogicalNight<T>(
   for (const day of days) {
     const list = byDay.get(day)!;
     const lastAtMs = getAtMs(list[list.length - 1]!);
-    const sleepStartMs = localWallClockMs(day, circadian.sleepStart, 23 * 60 + 30, timeZone);
+    const sleepStartMs = localWallClockMs(
+      postMidnightSleep ? addCalendarDays(day, 1) : day,
+      circadian.sleepStart,
+      23 * 60 + 30,
+      timeZone,
+    );
     bedtimeByDay.set(day, Math.max(sleepStartMs, lastAtMs + idleMin * 60_000));
   }
   return { days, byDay, bedtimeByDay };
@@ -246,9 +302,9 @@ export function evaluateHeartbeat(snap: HeartbeatSnapshot): HeartbeatDecision {
     return { action: "idle" };
   }
 
-  // 白天补跑：此前因通宵聊天或关机错过了 bedtime（优先按真实未结算日期补跑，不对空日子误发）
-  const today = localDay(snap.nowMs, snap.timeZone);
-  const yesterdayNight = addCalendarDays(today, -1);
+  // 白天补跑：此前因通宵聊天或关机错过了 bedtime（以当前逻辑日 nightDate 为界，避免 00:00..sleepStart 熬夜段误提前结算当晚）
+  const logicalToday = nightDate;
+  const yesterdayNight = addCalendarDays(logicalToday, -1);
   const priorTargetNight =
     snap.unsettledPriorNightDate !== undefined
       ? snap.unsettledPriorNightDate
@@ -257,13 +313,19 @@ export function evaluateHeartbeat(snap: HeartbeatSnapshot): HeartbeatDecision {
         : null;
   if (
     priorTargetNight !== null &&
-    priorTargetNight < today &&
+    priorTargetNight < logicalToday &&
     (snap.lastBedtimeNightDate === null || snap.lastBedtimeNightDate < priorTargetNight)
   ) {
     if (isQuietEnoughForBedtime) {
       return { action: "sleep_tidy", nightDate: priorTargetNight };
     }
-    const sleepEndMs = localWallClockMs(today, cfg.sleepEnd, 7 * 60 + 30, snap.timeZone);
+    const startMin = parseHhMm(cfg.sleepStart, 23 * 60 + 30);
+    const endMin = parseHhMm(cfg.sleepEnd, 7 * 60 + 30);
+    const sleepEndDay =
+      startMin > endMin || isPostMidnightNightSleep(startMin, endMin)
+        ? logicalToday
+        : addCalendarDays(logicalToday, -1);
+    const sleepEndMs = localWallClockMs(sleepEndDay, cfg.sleepEnd, 7 * 60 + 30, snap.timeZone);
     if (snap.nowMs >= sleepEndMs + forceAfterMin * 60_000) {
       return {
         action: "sleep_tidy",

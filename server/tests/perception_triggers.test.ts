@@ -6,7 +6,11 @@ import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
+import { getSleepWindowEndMs } from "../src/mood/circadian.ts";
 import {
+  PENDING_NOTIFICATION_RETRY_BACKOFF_MS,
+  PENDING_TRIGGER_RETRY_BACKOFF_MS,
+  computeNextScheduleDelayMs,
   evaluateMatchingTriggers,
   parseResidentSchedule,
   triggerFiredKey,
@@ -1401,4 +1405,457 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("getSleepWindowEndMs 与 computeNextScheduleDelayMs 对暂缓触发器/通知的精准定时计算", () => {
+    const tz = "Asia/Shanghai";
+    // 睡眠窗 01:30 ~ 07:30，当前 07:18 -> 结束在 12 分钟后
+    const morning = Date.UTC(2026, 11, 13, 23, 18, 0); // 2026-12-14 07:18 CST
+    const endMs = getSleepWindowEndMs(morning, tz, {
+      sleepStart: "01:30",
+      sleepEnd: "07:30",
+      bedtimeIdleMin: 30,
+      bedtimeForceAfterSleepEndMin: 240,
+      heartbeatIntervalMin: 30,
+      proactiveEnabled: true,
+      dailyWakeBudget: 5,
+      proactiveMinGapMin: 240,
+      proactiveCooldownMin: 180,
+    });
+    expect(endMs).toBe(Date.UTC(2026, 11, 13, 23, 30, 0));
+
+    const delayInSleep = computeNextScheduleDelayMs(null, {}, null, morning, tz, {
+      pendingTriggers: [
+        {
+          triggerId: "t1",
+          firedKey: "trigger:t1",
+          signal: { eventType: "routine.woke_up", summary: "刚起床", at: morning },
+          reason: "in_sleep_window",
+          enqueuedAt: morning,
+          retryCount: 0,
+          nextRetryAt: morning,
+        },
+      ],
+      inSleepWindow: true,
+      sleepEndsAtMs: endMs,
+    });
+    expect(delayInSleep).toBe(12 * 60_000);
+
+    // 处于用户勿扰时，不自旋调度，等开关关闭时触发
+    const delayUndisturbed = computeNextScheduleDelayMs(null, {}, null, morning, tz, {
+      pendingTriggers: [
+        {
+          triggerId: "t1",
+          firedKey: "trigger:t1",
+          signal: { eventType: "routine.woke_up", summary: "刚起床", at: morning },
+          reason: "user_undisturbed",
+          enqueuedAt: morning,
+          retryCount: 0,
+          nextRetryAt: morning,
+        },
+      ],
+      userUndisturbed: true,
+    });
+    expect(delayUndisturbed).toBeNull();
+
+    // API 错误重试退避 5 分钟
+    const delayBackoff = computeNextScheduleDelayMs(null, {}, null, morning, tz, {
+      pendingNotifications: [
+        {
+          id: "n1",
+          payload: { kind: "wake", title: "Psyber", body: "hi", turnId: "t1" },
+          reason: "channel_error",
+          channels: ["webhook"],
+          createdAt: morning,
+          retryCount: 1,
+          nextRetryAt: morning + PENDING_NOTIFICATION_RETRY_BACKOFF_MS,
+        },
+      ],
+    });
+    expect(delayBackoff).toBe(PENDING_NOTIFICATION_RETRY_BACKOFF_MS);
+  });
+
+  test("一次性信号被睡眠窗/勿扰拦截后出窗自动补发，且对立信号与用户主动聊天自动淘汰旧暂缓", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-trigger-catchup-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 13, 22, 40, 0), tz); // 2026-12-14 06:40 CST
+    const mockModel = new MockChatModel();
+    const sentNotifs: NotificationPayload[] = [];
+    let currentDeskSample: DeskSample = {
+      idleSec: 5,
+      locked: false,
+      appName: "Cursor",
+      source: "local_mac",
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => currentDeskSample,
+      desktopSender: async (payload) => {
+        sentNotifs.push(payload);
+      },
+    });
+
+    try {
+      const token = "psyber-catchup-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-catchup-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Test iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          circadian: {
+            sleepStart: "07:00",
+            sleepEnd: "07:30",
+            // 本用例专注测触发器暂缓与补发，放宽 bedtime 静默/强截断窗口避免 06:40 初始化对话在 12:20 触发昨夜补跑干扰断言
+            bedtimeIdleMin: 480,
+            bedtimeForceAfterSleepEndMin: 480,
+            dailyWakeBudget: 10,
+            proactiveEnabled: true,
+            proactiveMinGapMin: 1440,
+          },
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+            routine: { enabled: true },
+            logEnabled: true,
+          },
+        }),
+      });
+
+      // 由 Psyber 写入触发器：routine.woke_up / routine.low_battery / desk.locked
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-sched-catchup",
+          name: "tool_call",
+          args: {
+            name: "schedule",
+            arguments: {
+              schedule: {
+                dnd: [{ when: { time: { from: "12:00", to: "13:00" } }, note: "午休" }],
+                triggers: [
+                  { id: "woke", on: "routine.woke_up", cooldownMin: 360, note: "道早安" },
+                  { id: "bat", on: "routine.low_battery", cooldownMin: 240, note: "提醒充电" },
+                  { id: "lock", on: "desk.locked", cooldownMin: 240, note: "锁屏休息了" },
+                ],
+              },
+              why: "测试暂缓补发",
+            },
+          },
+        },
+      ]);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "设好了" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "先记着作息触发器", clientMessageId: "c-init" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 睡眠窗内先后累计两条一次性信号：07:09 low_battery + 07:18 woke_up
+      clock.jumpToWallClock(2026, 12, 14, 7, 12, 0);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 15 }),
+      });
+      clock.jumpToWallClock(2026, 12, 14, 7, 18, 0);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+      // 睡眠窗内不立刻唤醒
+      expect(sentNotifs.length).toBe(0);
+
+      // 07:25 仍在睡眠窗内 -> tickHeartbeat 保持 idle 且不丢弃
+      clock.jumpToWallClock(2026, 12, 14, 7, 25, 0);
+      const stillSleep = await runtime.tickHeartbeat();
+      expect(stillSleep.action).toBe("idle");
+
+      // 07:31 走出睡眠窗 -> 两条合并为【单次】唤醒（只发 1 条通知，绝不连续两次唤醒）！
+      clock.jumpToWallClock(2026, 12, 14, 7, 31, 0);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "早安！刚看到你醒了，手机记得顺便插电。" }]);
+      const caughtUp = await runtime.tickHeartbeat();
+      expect(caughtUp.action).toBe("trigger_catchup");
+      if (caughtUp.action === "trigger_catchup") {
+        expect(caughtUp.mergedTriggerIds).toEqual(["bat", "woke"]);
+        expect(caughtUp.reason).toContain("合并感知条件触发");
+        expect(caughtUp.reason).toContain("07:12");
+        expect(caughtUp.reason).toContain("07:18");
+        expect(caughtUp.reason).toContain("夜间睡眠窗");
+      }
+      expect(sentNotifs.length).toBe(1);
+      // 再次 tick 不会有第二次连续唤醒
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+      expect(sentNotifs.length).toBe(1);
+
+      // 2) 用户勿扰拦住 desk.locked，但紧接着解锁 -> 对立信号自动淘汰旧锁屏暂缓
+      clock.advance(45 * 60_000); // 08:16
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+      currentDeskSample = { idleSec: 20, locked: true, appName: null, source: "local_mac" };
+      await runtime.perception.pollDesk();
+      await runtime.waitForIdle();
+
+      clock.advance(2 * 60_000); // 08:18 电脑又解锁了
+      currentDeskSample = { idleSec: 1, locked: false, appName: "Cursor", source: "local_mac" };
+      await runtime.perception.pollDesk();
+      await runtime.waitForIdle();
+
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      const afterUnlockTick = await runtime.tickHeartbeat();
+      expect(afterUnlockTick.action).toBe("idle");
+      expect(sentNotifs.length).toBe(1);
+
+      // 3) 自设勿扰（12:00-13:00）拦住 routine.low_battery -> 13:01 出勿扰自动补发
+      clock.jumpToWallClock(2026, 12, 14, 12, 20, 0);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 12 }),
+      });
+      await runtime.waitForIdle();
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+
+      clock.jumpToWallClock(2026, 12, 14, 13, 1, 0);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "手机快没电啦，记得插上充电器。" }]);
+      const dndCatchup = await runtime.tickHeartbeat();
+      expect(dndCatchup.action).toBe("trigger_catchup");
+      if (dndCatchup.action === "trigger_catchup") {
+        expect(dndCatchup.triggerId).toBe("bat");
+        expect(dndCatchup.reason).toContain("自设勿扰时段");
+      }
+      expect(sentNotifs.length).toBe(2);
+
+      // 4) 睡眠窗内拦住新信号后用户主动发了消息 -> 旧暂缓被自动作废，出窗不再重复打扰
+      clock.jumpToWallClock(2026, 12, 15, 7, 15, 0);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "早呀，我在呢。" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "早，我先找你说话啦", clientMessageId: "c-early" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      clock.jumpToWallClock(2026, 12, 15, 7, 35, 0);
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+      expect(sentNotifs.length).toBe(2);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("触发唤醒与离线推送遇到 API 返回错误或通道勿扰时的自动退避重试与补发", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-api-retry-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 14, 2, 0, 0), tz); // 2026-12-14 10:00 CST
+    const mockModel = new MockChatModel();
+    const sentDesktop: NotificationPayload[] = [];
+    const webhookPayloads: Array<{ body: unknown; ok: boolean }> = [];
+    let webhookShouldFail = true;
+
+    const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("webhook.example.test")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (webhookShouldFail) {
+          webhookPayloads.push({ body, ok: false });
+          return new Response("upstream error", { status: 502 });
+        }
+        webhookPayloads.push({ body, ok: true });
+        return new Response("ok", { status: 200 });
+      }
+      throw new Error(`unexpected fetch url: ${url}`);
+    }) as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      fetchImpl: fakeFetch,
+      desktopSender: async (payload) => {
+        sentDesktop.push(payload);
+      },
+    });
+
+    try {
+      const token = "psyber-retry-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-retry-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Test iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          circadian: { dailyWakeBudget: 10, proactiveEnabled: true },
+          perception: { enabled: true, routine: { enabled: true }, logEnabled: true },
+          notifications: {
+            desktop: { enabled: true },
+            webhook: { enabled: true, url: "https://webhook.example.test/hook" },
+          },
+        }),
+      });
+
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-sched-retry",
+          name: "tool_call",
+          args: {
+            name: "schedule",
+            arguments: {
+              schedule: {
+                triggers: [
+                  { id: "woke", on: "routine.woke_up", cooldownMin: 360, note: "道早安" },
+                  { id: "bat", on: "routine.low_battery", cooldownMin: 240, note: "提醒插电" },
+                ],
+              },
+              why: "测试 API 错误重试",
+            },
+          },
+        },
+      ]);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "好" }]);
+      await runtime.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ content: "记下规则", clientMessageId: "c-r1" }),
+      });
+      await runtime.engine.waitForTurnIdle();
+      await runtime.waitForIdle();
+
+      // 1) 走出 30m 活跃窗口，10:40 routine.woke_up 与 10:41 routine.low_battery 先后遇 LLM API 503 失败
+      clock.advance(40 * 60_000); // 10:40
+      for (let i = 0; i < 3; i++) {
+        mockModel.queueStream(() => [{ type: "error", code: "PROVIDER_ERROR", message: "503", retryable: true }]);
+      }
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+
+      clock.advance(60_000); // 10:41
+      for (let i = 0; i < 3; i++) {
+        mockModel.queueStream(() => [{ type: "error", code: "PROVIDER_ERROR", message: "503", retryable: true }]);
+      }
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "low_battery", batteryPct: 14 }),
+      });
+      await runtime.waitForIdle();
+      expect(sentDesktop.length).toBe(0);
+
+      // 退避期（2 分钟）内不提前重试
+      clock.advance(2 * 60_000); // 10:43
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+
+      // 满 5 分钟退避后两条失败信号合并为【单次】重试唤醒！desktop 仅收到 1 次，webhook 首轮返回 502 失败
+      clock.advance(PENDING_TRIGGER_RETRY_BACKOFF_MS); // 10:48
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "刚才卡了一下，现在早安，顺便插电！" }]);
+      const retryWake = await runtime.tickHeartbeat();
+      expect(retryWake.action).toBe("trigger_catchup");
+      if (retryWake.action === "trigger_catchup") {
+        expect(retryWake.mergedTriggerIds).toEqual(["woke", "bat"]);
+      }
+      expect((await runtime.tickHeartbeat()).action).toBe("idle");
+      expect(sentDesktop.length).toBe(1);
+      expect(webhookPayloads.length).toBe(1);
+      expect(webhookPayloads[0]!.ok).toBe(false);
+
+      // 2) webhook 恢复正常：2 分钟内不重投；满 5 分钟退避后仅重投失败的 webhook（desktop 绝不重复发第 2 次）
+      webhookShouldFail = false;
+      clock.advance(2 * 60_000); // 10:49
+      await runtime.tickHeartbeat();
+      expect(webhookPayloads.length).toBe(1);
+
+      clock.advance(PENDING_NOTIFICATION_RETRY_BACKOFF_MS); // 10:54
+      await runtime.tickHeartbeat();
+      expect(sentDesktop.length).toBe(1);
+      expect(webhookPayloads.length).toBe(2);
+      expect(webhookPayloads[1]!.ok).toBe(true);
+
+      // 3) 离线推送被 user_undisturbed 挡住时，关闭勿扰后在 tickHeartbeat 中补发（不重复触发模型）
+      clock.advance(7 * 60 * 60_000); // 17:54（过 6h 冷却）
+      // 模拟模型生成回复期间用户刚点开勿扰，导致 notifications.notify 命中 user_undisturbed
+      mockModel.queueStream(async function* () {
+        await runtime.app.request("/api/v1/user-status", {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ undisturbed: true }),
+        });
+        yield { type: "text_delta", delta: "晚安前打个招呼。" };
+      });
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      await runtime.waitForIdle();
+      // 勿扰期间通知被抑制
+      expect(sentDesktop.length).toBe(1);
+      expect(webhookPayloads.length).toBe(2);
+
+      // 用户关掉勿扰后，tickHeartbeat 补发该离线通知
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      await runtime.tickHeartbeat();
+      expect(sentDesktop.length).toBe(2);
+      expect(webhookPayloads.length).toBe(3);
+      expect(webhookPayloads[2]!.ok).toBe(true);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
