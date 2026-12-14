@@ -4044,6 +4044,7 @@ class MusicTrackView {
       };
 
   MusicTrackView copyWith({
+    String? coverUrl,
     String? streamUrl,
     bool clearStreamUrl = false,
     String? lrcText,
@@ -4058,7 +4059,7 @@ class MusicTrackView {
       artist: artist,
       album: album,
       durationSec: durationSec ?? this.durationSec,
-      coverUrl: coverUrl,
+      coverUrl: coverUrl ?? this.coverUrl,
       streamUrl: clearStreamUrl ? null : (streamUrl ?? this.streamUrl),
       lrcText: lrcText ?? this.lrcText,
       liked: liked ?? this.liked,
@@ -4076,6 +4077,9 @@ class MusicPlaylistSummaryView {
     this.trackCount = 0,
     this.coverUrl,
     this.creatorName,
+    this.isFavorite = false,
+    this.isMine = false,
+    this.copywriter,
   });
 
   final String id;
@@ -4085,6 +4089,9 @@ class MusicPlaylistSummaryView {
   final int trackCount;
   final String? coverUrl;
   final String? creatorName;
+  final bool isFavorite;
+  final bool isMine;
+  final String? copywriter;
 
   factory MusicPlaylistSummaryView.fromJson(Map<String, dynamic> json) {
     return MusicPlaylistSummaryView(
@@ -4095,6 +4102,9 @@ class MusicPlaylistSummaryView {
       trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
       coverUrl: json['coverUrl'] as String?,
       creatorName: json['creatorName'] as String?,
+      isFavorite: json['isFavorite'] == true,
+      isMine: json['isMine'] == true,
+      copywriter: json['copywriter'] as String?,
     );
   }
 }

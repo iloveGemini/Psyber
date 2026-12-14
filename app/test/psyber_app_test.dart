@@ -100,6 +100,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   Map<String, List<MusicTrackView>> musicPlaylistTracks = <String, List<MusicTrackView>>{};
   List<MusicTrackView> musicRecommendTracks = const <MusicTrackView>[];
   List<MusicTrackView> musicFmTracks = const <MusicTrackView>[];
+  Future<List<MusicTrackView>> Function()? musicFmHandler;
+  final List<String> musicFmTrashedIds = <String>[];
   List<String> musicLikeIds = <String>[];
   final List<Map<String, dynamic>> musicStatePatches = <Map<String, dynamic>>[];
   final List<Map<String, String>> musicIntelligenceCalls = <Map<String, String>>[];
@@ -1626,10 +1628,14 @@ class FakePsyberApiClient implements PsyberApiClient {
       musicRecommendTracks;
 
   @override
-  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async => musicFmTracks;
+  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async =>
+      musicFmHandler != null ? await musicFmHandler!() : musicFmTracks;
 
   @override
-  Future<bool> trashMusicFmTrack(ConnectionProfile profile, String trackId) async => true;
+  Future<bool> trashMusicFmTrack(ConnectionProfile profile, String trackId) async {
+    musicFmTrashedIds.add(trackId);
+    return true;
+  }
 
   @override
   Future<List<MusicTrackView>> getMusicIntelligence(

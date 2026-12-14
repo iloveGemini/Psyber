@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（「架子」Phase 1b 音乐全形态 + 自动听歌归档/晋升 + 书房留坑落地并完成代码审查加固；后端 285/285、客户端 91/91 全绿）。
+> 最后更新：2026-12-14（音乐播放器对齐 Roxy 体验优化、胶囊歌词跑马灯、桌面切回保活与审查修复；客户端 `flutter analyze --no-pub` 零错误、`flutter test --no-pub` 97/97 全量回归通过）。
 
-## 1. 当前阶段：「架子」Phase 1b（音乐）落地与下一轮 Phase 2（书房）筹备
+## 1. 当前阶段：「架子」Phase 1b（音乐）与音乐播放器体验优化
 
 ### 已完成
+- **音乐播放器参考 Roxy 体验优化（`app/`，2026-12-14）**：
+  - **全链路音乐封面**：新增 `app/lib/features/music/music_cover_art.dart`（支持圆形黑胶唱片与圆角方形封面，加载中/空地址/失败平滑降级至暖纸主题图标）；同步补齐 `MusicTrackView.copyWith(coverUrl)` 与 `MusicPlaylistSummaryView`（`isFavorite`/`isMine`/`copywriter`）；在迷你胶囊（旋转黑胶封面）、抽屉正在播放主封面（桌面 148×148 / 移动 56×56）、曲目行缩略图、歌单网格卡片与网易云头像全面接入封面。
+  - **歌单网格与详情钻取**：`music_drawer_sheet.dart` 桌面端（`>= 760px`）升级为 820×660 双栏布局（左侧 304px 播放器+白噪音+歌词，右侧曲库浏览）；「歌单」页由单排 `ChoiceChip` 升级为响应式封面网格（桌面 3 列 / 移动 2 列，带喜欢心标与曲目数胶囊），点击进入歌单详情页（`返回歌单` + `播放全部`）并保留「心动模式」入口。
+  - **无限音乐漫游、胶囊歌词跑马灯与审查加固**：`music_controller.dart` 新增 `streamMode`（`normal` / `fm` / `intelligence`）、`startPersonalFm()`、`startIntelligenceMode()`、`trashCurrentFmTrack()` 及队列余量 `< 3` 自动去重补池与历史裁剪（上限 100 首），并修复 `loadInitialState()` / `refreshOverview(preservePlaybackState: true)` 在桌面切出回前台重连时保留当前 `_localPlaying` 与本地队列（不再将唱片转动与按钮误重置为暂停）；`music_mini_capsule.dart` 拓宽胶囊并引入条件式横向跑马灯（超宽且播放中停顿后平滑滚动+边缘渐隐）、保留红心/播停/下一首并将「停止并收起胶囊」收进长按/右键菜单与唱片抽屉；审查修复 `handleSseState` 客户端同源旧队列防回退、在途补池合并、`_playGen`/歌单 ID 防抢占串台、抽屉窄屏防溢出与分页签异步序号隔离，并补齐 `app/test/music_player_optimization_test.dart` 回归用例。
 - **「架子」Phase 1b：音乐架子（网易云全形态 + 双人主题歌单 + 听歌自动归档/常听晋升）与书房 `book` 底层留坑（`docs/` + `server/` + `app/`，2026-12-14）**：
   - **契约与配置**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.3 §7.2）与 [docs/API.md](docs/API.md)；`core/config.ts` 扩展 `hub.music`（`autoArchiveEnabled` 默认 `true`、`autoArchiveMinSec` 默认 `30s`、`frequentThreshold` 默认 `3` 次），复用既有 `hub_items`/`hub_participants`/`hub_notes` 零新增数据表。
   - **网易云后端与自动听歌归档**：`extensions/music/netease_provider.ts` 新增搜专辑/歌单、单曲年份与专辑元数据、专辑/歌单详情曲目表及纯歌词查询；`extensions/music/service.ts` 新增 `onPlaybackSync` 心跳回调；新增 `extensions/hub/music_netease.ts` 负责候选搜索、详情补全与封面落盘 `media/`；`extensions/hub/service.ts` / `types.ts` 扩展 `HubItemKind = "screen" | "music" | "book"`（`book` 底层类型、状态字典与分流位预留，API 友好拦截待下轮开放）、支持网易云单曲/专辑/导入歌单去重建档与双人主题歌单增删曲目、一键送唱片胶囊播放，及 `syncMusicPlayback`（防切歌与拖进度条噪音，有效听满自动记「听过」、累计达阈值自动晋升「常听」、尊重手动「搁置/暂放」、单曲循环新一轮计次含超短曲与 Psyber 点歌双人记次）；扩展 `api/hub_routes.ts`（`/hub/music/{search,netease-playlists}`、`/hub/items/:id/{play,lyrics,tracks}`，含 `MusicError` 状态码透传与防重复封面下载）与 Tier 3 `hub.*` 工具（新增 `hub.upsert_music` 并补齐 `engine/direct.ts` 动作提示）；新增 `tests/hub_music.test.ts`（285/285 pass）。
@@ -77,5 +81,5 @@
 
 ## 2. 验证结果
 - **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **285/285 pass**（53 个文件，**4,682** 断言全绿，含 `tests/hub_music.test.ts` 网易云全形态、双人主题歌单、听歌自动归档/晋升、`book` 留坑及审查加固回归）。
-- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **91/91 pass**（含「架子」Phase 1b 影视/音乐切换、一键播放、歌词摘录、双人主题歌单与审查加固回归）。
+- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **97/97 pass**（含 `test/music_player_optimization_test.dart` 封面全链路、胶囊歌词跑马灯与长按收起、桌面切回保活、歌单网格钻取、无限私人漫游及审查回归）。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。

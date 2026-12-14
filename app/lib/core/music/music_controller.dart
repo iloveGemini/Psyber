@@ -222,6 +222,13 @@ class MusicController extends ChangeNotifier {
   String? _errorMessage;
   bool _busy = false;
   bool _disposed = false;
+  // 无线流模式：'normal' | 'fm'（无限私人漫游）| 'intelligence'（心动无限流）
+  String _streamMode = 'normal';
+  bool _refillingStream = false;
+  Future<int>? _refillFuture;
+  String? _intelligencePlaylistId;
+  int _inFlightStatePushes = 0;
+  int _lastConfirmedPushServerTs = 0;
 
   MusicOverviewView get overview => _overview;
   MusicPlaybackStateView get state => _overview.state;
@@ -234,6 +241,11 @@ class MusicController extends ChangeNotifier {
   Set<String> get likedIds => _likedIds;
   String? get errorMessage => _errorMessage;
   bool get busy => _busy;
+  String get streamMode => _streamMode;
+  bool get isFmMode => _streamMode == 'fm';
+  bool get isIntelligenceMode => _streamMode == 'intelligence';
+  bool get isRoaming => _streamMode == 'fm' || _streamMode == 'intelligence';
+  bool get isRefillingStream => _refillingStream;
 
   int get activeLyricIndex => activeLrcIndex(_lyrics, _localPositionSec);
 
@@ -273,9 +285,14 @@ class MusicController extends ChangeNotifier {
   Future<void> loadInitialState() async {
     final profile = _getProfile();
     if (profile == null || _disposed) return;
+    if (_playGen > 0 || _localPlaying) {
+      await refreshOverview(preservePlaybackState: true);
+      return;
+    }
+    final genAtStart = _playGen;
     try {
       final fetched = await _api.getMusicState(profile);
-      if (_disposed) return;
+      if (_disposed || _playGen != genAtStart || _localPlaying) return;
       _overview = MusicOverviewView(
         enabled: fetched.enabled,
         state: fetched.state.copyWith(isPlaying: false),
@@ -300,15 +317,21 @@ class MusicController extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshOverview() async {
+  Future<void> refreshOverview({bool preservePlaybackState = false}) async {
     final profile = _getProfile();
     if (profile == null || _disposed) return;
     try {
       final fetched = await _api.getMusicState(profile);
       if (_disposed) return;
+      final keepLocalState = preservePlaybackState ||
+          _localPlaying ||
+          _inFlightStatePushes > 0 ||
+          _refillingStream;
       _overview = MusicOverviewView(
         enabled: fetched.enabled,
-        state: fetched.state.copyWith(isPlaying: _localPlaying),
+        state: keepLocalState
+            ? _overview.state
+            : fetched.state.copyWith(isPlaying: _localPlaying),
         sources: fetched.sources,
         neteaseAuth: fetched.neteaseAuth,
         neteaseQuality: fetched.neteaseQuality,
@@ -338,6 +361,18 @@ class MusicController extends ChangeNotifier {
   Future<void> handleSseState(MusicPlaybackStateView nextState) async {
     if (_disposed) return;
     final profile = _getProfile();
+    if (nextState.emitter != 'agent') {
+      final hasPendingLocalPush = _inFlightStatePushes > 0 || _refillingStream;
+      final isOlderServerState =
+          nextState.updatedAt > 0 && nextState.updatedAt < _lastConfirmedPushServerTs;
+      final isSameMsStaleRoamingEcho = isRoaming &&
+          nextState.updatedAt > 0 &&
+          nextState.updatedAt == _lastConfirmedPushServerTs &&
+          nextState.queue.length < state.queue.length;
+      if (hasPendingLocalPush || isOlderServerState || isSameMsStaleRoamingEcho) {
+        return;
+      }
+    }
     _overview = MusicOverviewView(
       enabled: _overview.enabled,
       state: nextState,
@@ -558,9 +593,15 @@ class MusicController extends ChangeNotifier {
   Future<void> playTrack(
     MusicTrackView track, {
     List<MusicTrackView>? queue,
+    bool preserveStreamMode = false,
+    bool triggerRefill = true,
   }) async {
     final profile = _getProfile();
     if (profile == null || _disposed) return;
+    if (!preserveStreamMode && _streamMode != 'normal') {
+      _streamMode = 'normal';
+      _intelligencePlaylistId = null;
+    }
     _busy = true;
     _errorMessage = null;
     final nextQueue = queue ??
@@ -586,13 +627,231 @@ class MusicController extends ChangeNotifier {
         'soundTrackMode': 'music',
         'isPlaying': started,
         'currentTrack': (_overview.state.currentTrack ?? track).toJson(),
-        'queue': nextQueue.map((t) => t.toJson()).toList(growable: false),
+        'queue': _overview.state.queue.map((t) => t.toJson()).toList(growable: false),
         'positionSec': 0,
         'durationSec': _localDurationSec,
       });
+      if (preserveStreamMode && isRoaming && triggerRefill) {
+        unawaited(_maybeRefillStream());
+      }
     } finally {
       if (!_disposed && _playGen == genBefore) {
         _busy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// 开启无限私人漫游（私人 FM 无线流：余量不足 3 首时自动拉取并去重续播）。
+  Future<bool> startPersonalFm() async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return false;
+    final myGen = ++_playGen;
+    _errorMessage = null;
+    _busy = true;
+    notifyListeners();
+    try {
+      final tracks = await _api.getMusicFm(profile);
+      if (_disposed || _playGen != myGen) return false;
+      if (tracks.isEmpty) {
+        _errorMessage = '未能获取私人漫游曲目，请确认网易云已登录或稍后重试';
+        _busy = false;
+        notifyListeners();
+        return false;
+      }
+      _streamMode = 'fm';
+      _intelligencePlaylistId = null;
+      _patchLocalState(playMode: 'sequence');
+      await playTrack(tracks.first, queue: tracks, preserveStreamMode: true);
+      return !_disposed && isFmMode;
+    } catch (err) {
+      if (!_disposed && _playGen == myGen) {
+        _errorMessage = '开启私人漫游失败：${err.toString().replaceFirst('Exception: ', '')}';
+        _busy = false;
+        notifyListeners();
+      }
+      return false;
+    }
+  }
+
+  /// 开启心动无限流模式（基于指定歌单与当前曲目源源不断拉取推荐并自动续播）。
+  Future<bool> startIntelligenceMode({
+    required String playlistId,
+    MusicTrackView? seedTrack,
+  }) async {
+    final profile = _getProfile();
+    final seed = seedTrack ?? state.currentTrack;
+    if (profile == null || seed == null || playlistId.isEmpty || _disposed) {
+      return false;
+    }
+    final myGen = ++_playGen;
+    _errorMessage = null;
+    _busy = true;
+    notifyListeners();
+    try {
+      final tracks = await _api.getMusicIntelligence(
+        profile,
+        trackId: seed.id,
+        playlistId: playlistId,
+      );
+      if (_disposed || _playGen != myGen) return false;
+      if (tracks.isEmpty) {
+        _errorMessage = '未能获取心动模式推荐曲目';
+        _busy = false;
+        notifyListeners();
+        return false;
+      }
+      _streamMode = 'intelligence';
+      _intelligencePlaylistId = playlistId;
+      _patchLocalState(playMode: 'sequence');
+      await playTrack(
+        tracks.first,
+        queue: tracks,
+        preserveStreamMode: true,
+        triggerRefill: false,
+      );
+      return !_disposed && isIntelligenceMode;
+    } catch (err) {
+      if (!_disposed && _playGen == myGen) {
+        _errorMessage = '开启心动模式失败：${err.toString().replaceFirst('Exception: ', '')}';
+        _busy = false;
+        notifyListeners();
+      }
+      return false;
+    }
+  }
+
+  /// 私人漫游「不喜欢/移入垃圾桶」：通知网易云并从队列移除，若为当前曲目则无缝切到下一首。
+  Future<void> trashCurrentFmTrack({String? trackId}) async {
+    final profile = _getProfile();
+    final targetId = trackId ?? state.currentTrack?.id;
+    if (profile == null || targetId == null || targetId.isEmpty || _disposed) return;
+    try {
+      await _api.trashMusicFmTrack(profile, targetId);
+    } catch (_) {
+      // 即使接口偶发失败，仍按用户意图跳过该曲
+    }
+    if (_disposed) return;
+    final oldQueue = state.queue;
+    final removedIdx = oldQueue.indexWhere((t) => t.id == targetId);
+    final remaining = oldQueue.where((t) => t.id != targetId).toList(growable: false);
+    final wasCurrent = state.currentTrack?.id == targetId;
+
+    if (!wasCurrent) {
+      _patchLocalState(queue: remaining);
+      notifyListeners();
+      unawaited(
+        _pushStatePatch(profile, {
+          'queue': remaining.map((t) => t.toJson()).toList(growable: false),
+        }),
+      );
+      if (isRoaming) {
+        unawaited(_maybeRefillStream());
+      }
+      return;
+    }
+
+    if (remaining.isEmpty) {
+      if (isFmMode) {
+        await startPersonalFm();
+      } else {
+        await stopAllPlayback();
+      }
+      return;
+    }
+
+    final nextIdx = removedIdx < 0 ? 0 : removedIdx.clamp(0, remaining.length - 1);
+    await playTrack(
+      remaining[nextIdx],
+      queue: remaining,
+      preserveStreamMode: isRoaming,
+    );
+  }
+
+  Future<void> _maybeRefillStream() async {
+    if (_disposed || _refillFuture != null || !isRoaming) return;
+    final queue = state.queue;
+    final curId = state.currentTrack?.id;
+    final curIdx = curId == null ? -1 : queue.indexWhere((t) => t.id == curId);
+    final remaining = curIdx < 0 ? 0 : (queue.length - 1 - curIdx);
+    if (remaining >= 3) return;
+    await _refillStreamNow();
+  }
+
+  Future<int> _refillStreamNow() {
+    final inflight = _refillFuture;
+    if (inflight != null) return inflight;
+    if (_disposed || !isRoaming) return Future<int>.value(0);
+    final future = _doRefillStreamNow();
+    _refillFuture = future;
+    future.whenComplete(() {
+      if (identical(_refillFuture, future)) {
+        _refillFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<int> _doRefillStreamNow() async {
+    if (_disposed || !isRoaming) return 0;
+    final profile = _getProfile();
+    if (profile == null) return 0;
+    final mode = _streamMode;
+    final pid = _intelligencePlaylistId;
+    _refillingStream = true;
+    notifyListeners();
+    try {
+      List<MusicTrackView> incoming = const <MusicTrackView>[];
+      if (mode == 'fm') {
+        incoming = await _api.getMusicFm(profile);
+      } else if (mode == 'intelligence') {
+        final seed = state.currentTrack;
+        if (seed != null && pid != null && pid.isNotEmpty) {
+          incoming = await _api.getMusicIntelligence(
+            profile,
+            trackId: seed.id,
+            playlistId: pid,
+          );
+        }
+      }
+      if (_disposed ||
+          _streamMode != mode ||
+          (mode == 'intelligence' && _intelligencePlaylistId != pid) ||
+          incoming.isEmpty) {
+        return 0;
+      }
+      final existing = state.queue;
+      final seenIds = existing.map((t) => t.id).toSet();
+      final unique = <MusicTrackView>[];
+      for (final track in incoming) {
+        if (track.id.isNotEmpty && seenIds.add(track.id)) {
+          unique.add(track);
+        }
+      }
+      if (unique.isEmpty) return 0;
+      var nextQueue = <MusicTrackView>[...existing, ...unique];
+      // 队列过长时裁剪已播出的较早历史（始终保留当前曲目及之后的曲目）
+      if (nextQueue.length > 100) {
+        final curId = state.currentTrack?.id;
+        final curIdx = curId == null ? 0 : nextQueue.indexWhere((t) => t.id == curId);
+        final trimCount = min(nextQueue.length - 100, max(0, curIdx - 10));
+        if (trimCount > 0) {
+          nextQueue = nextQueue.sublist(trimCount);
+        }
+      }
+      _patchLocalState(queue: nextQueue);
+      notifyListeners();
+      unawaited(
+        _pushStatePatch(profile, {
+          'queue': nextQueue.map((t) => t.toJson()).toList(growable: false),
+        }),
+      );
+      return unique.length;
+    } catch (_) {
+      return 0;
+    } finally {
+      _refillingStream = false;
+      if (!_disposed) {
         notifyListeners();
       }
     }
@@ -603,6 +862,8 @@ class MusicController extends ChangeNotifier {
     if (profile == null || _disposed) return;
     _playGen += 1;
     _busy = false;
+    _streamMode = 'normal';
+    _intelligencePlaylistId = null;
     _loadedTrackAudioId = null;
     _errorMessage = null;
     _localPlaying = true;
@@ -624,6 +885,8 @@ class MusicController extends ChangeNotifier {
     final profile = _getProfile();
     _playGen += 1;
     _busy = false;
+    _streamMode = 'normal';
+    _intelligencePlaylistId = null;
     _localPlaying = false;
     _loadedTrackAudioId = null;
     _overview = MusicOverviewView(
@@ -664,6 +927,10 @@ class MusicController extends ChangeNotifier {
   Future<void> playNext({bool fromEnded = false}) async {
     final queue = state.queue;
     if (queue.isEmpty) {
+      if (isFmMode) {
+        await startPersonalFm();
+        return;
+      }
       if (fromEnded) {
         _localPlaying = false;
         _patchLocalState(isPlaying: false);
@@ -677,6 +944,27 @@ class MusicController extends ChangeNotifier {
     }
     final cur = state.currentTrack;
     final curIdx = cur == null ? -1 : queue.indexWhere((t) => t.id == cur.id);
+    if (isRoaming) {
+      if (curIdx >= 0 && curIdx + 1 < queue.length) {
+        await playTrack(queue[curIdx + 1], queue: queue, preserveStreamMode: true);
+        return;
+      }
+      await _refillStreamNow();
+      if (_disposed || !isRoaming) return;
+      final refreshed = state.queue;
+      if (refreshed.isEmpty) return;
+      final refreshedCurIdx = cur == null ? -1 : refreshed.indexWhere((t) => t.id == cur.id);
+      if (refreshedCurIdx >= 0 && refreshedCurIdx + 1 < refreshed.length) {
+        await playTrack(
+          refreshed[refreshedCurIdx + 1],
+          queue: refreshed,
+          preserveStreamMode: true,
+        );
+        return;
+      }
+      await playTrack(refreshed.first, queue: refreshed, preserveStreamMode: true);
+      return;
+    }
     late final MusicTrackView next;
     if (fromEnded && state.playMode == 'single' && cur != null) {
       next = cur;
@@ -699,7 +987,7 @@ class MusicController extends ChangeNotifier {
     final cur = state.currentTrack;
     final curIdx = cur == null ? 0 : queue.indexWhere((t) => t.id == cur.id);
     final prevIdx = curIdx <= 0 ? queue.length - 1 : curIdx - 1;
-    await playTrack(queue[prevIdx], queue: queue);
+    await playTrack(queue[prevIdx], queue: queue, preserveStreamMode: isRoaming);
   }
 
   Future<void> seek(double targetSec) async {
@@ -710,7 +998,7 @@ class MusicController extends ChangeNotifier {
     await _bridge.seek(clamped);
     final profile = _getProfile();
     if (profile != null) {
-      unawaited(_pushStatePatch(profile, {'positionSec': clamped}));
+      unawaited(_pushStatePatch(profile, {'positionSec': clamped}, structural: false));
     }
   }
 
@@ -770,6 +1058,8 @@ class MusicController extends ChangeNotifier {
       final nextAuth = await _api.logoutMusicNetease(profile);
       if (_disposed) return;
       _likedIds.clear();
+      _streamMode = 'normal';
+      _intelligencePlaylistId = null;
       updateNeteaseAuth(nextAuth);
     } catch (_) {
       // 忽略异常
@@ -790,7 +1080,11 @@ class MusicController extends ChangeNotifier {
       try {
         final parsed = await _api.parseMusicTrack(profile, track.id);
         if (_disposed || _playGen != myGen) return null;
+        final parsedCover = parsed.coverUrl?.trim();
         resolved = track.copyWith(
+          coverUrl: (parsedCover != null && parsedCover.isNotEmpty)
+              ? parsedCover
+              : track.coverUrl,
           streamUrl: parsed.streamUrl ?? track.streamUrl,
           lrcText: parsed.lrcText ?? track.lrcText,
           durationSec: parsed.durationSec > 0 ? parsed.durationSec : track.durationSec,
@@ -917,12 +1211,23 @@ class MusicController extends ChangeNotifier {
 
   Future<void> _pushStatePatch(
     ConnectionProfile profile,
-    Map<String, dynamic> patch,
-  ) async {
+    Map<String, dynamic> patch, {
+    bool structural = true,
+  }) async {
+    if (structural) {
+      _inFlightStatePushes += 1;
+    }
     try {
-      await _api.updateMusicState(profile, patch);
+      final serverState = await _api.updateMusicState(profile, patch);
+      if (structural && serverState.updatedAt > _lastConfirmedPushServerTs) {
+        _lastConfirmedPushServerTs = serverState.updatedAt;
+      }
     } catch (_) {
       // 网络瞬时波动时静默保底，不打断本地听歌
+    } finally {
+      if (structural && _inFlightStatePushes > 0) {
+        _inFlightStatePushes -= 1;
+      }
     }
   }
 
@@ -949,7 +1254,7 @@ class MusicController extends ChangeNotifier {
               _pushStatePatch(profile, {
                 'positionSec': _localPositionSec,
                 if (_localDurationSec > 0) 'durationSec': _localDurationSec,
-              }),
+              }, structural: false),
             );
           }
         }
@@ -1008,6 +1313,12 @@ class MusicController extends ChangeNotifier {
   void reset() {
     _playGen += 1;
     _busy = false;
+    _streamMode = 'normal';
+    _intelligencePlaylistId = null;
+    _refillingStream = false;
+    _refillFuture = null;
+    _inFlightStatePushes = 0;
+    _lastConfirmedPushServerTs = 0;
     _localPlaying = false;
     _loadedTrackAudioId = null;
     _localPositionSec = 0;
