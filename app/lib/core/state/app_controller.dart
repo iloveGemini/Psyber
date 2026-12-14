@@ -1144,6 +1144,7 @@ class AppController {
     VideoClipInfo? videoClip,
     VoiceClipInfo? voiceClip,
     bool urgent = false,
+    bool doorNote = false,
   }) async {
     final profile = profileNotifier.value;
     final text = rawText.trim();
@@ -1169,6 +1170,7 @@ class AppController {
       videoClip: videoClip,
       voiceClip: voiceClip,
       urgent: urgent,
+      doorNote: doorNote,
     );
     if (_disposed) return res;
     _upsertTimelineItem(res.message);
@@ -1754,6 +1756,7 @@ class AppController {
     bool pinned = false,
     List<String> images = const <String>[],
     String? unlockAt,
+    String? folder,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1765,6 +1768,7 @@ class AppController {
       pinned: pinned,
       images: images,
       unlockAt: unlockAt,
+      folder: folder,
     );
     deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
     return item;

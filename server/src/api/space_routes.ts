@@ -138,6 +138,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         pinned: body.pinned === true,
         images: parseImages(body.images),
         unlockAt: typeof body.unlockAt === "string" ? body.unlockAt : undefined,
+        folder: typeof body.folder === "string" ? body.folder : undefined,
         author: "user",
       });
       sse?.emit("desk.updated", { action: "created", path: item.path });

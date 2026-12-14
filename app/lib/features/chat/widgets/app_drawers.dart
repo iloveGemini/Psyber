@@ -17,8 +17,17 @@ import '../../space/desk_page.dart';
 import '../../space/drawer_page.dart';
 import 'dual_status_card.dart';
 
+/// 桌面侧边栏与空间壳共用的导航目标（Spec 10 §1.1）。
+enum RoomNavDestination {
+  chat,
+  desk,
+  drawer,
+  starmap,
+  shelf,
+}
+
 /// 左区面板正文：复用于窄屏遮罩抽屉与宽屏可折叠侧边栏。
-class LeftArchivePanelContent extends StatelessWidget {
+class LeftArchivePanelContent extends StatefulWidget {
   const LeftArchivePanelContent({
     super.key,
     required this.controller,
@@ -26,6 +35,8 @@ class LeftArchivePanelContent extends StatelessWidget {
     this.isSidebar = false,
     this.onCollapse,
     this.imagePicker,
+    this.activeDestination,
+    this.onSelectDestination,
   });
 
   final AppController controller;
@@ -33,12 +44,77 @@ class LeftArchivePanelContent extends StatelessWidget {
   final bool isSidebar;
   final VoidCallback? onCollapse;
   final ImageFilePicker? imagePicker;
+  final RoomNavDestination? activeDestination;
+  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
+
+  @override
+  State<LeftArchivePanelContent> createState() => _LeftArchivePanelContentState();
+}
+
+class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
+  final GlobalKey _appearanceAnchorKey = GlobalKey();
+
+  void _navigateTo(
+    BuildContext context,
+    RoomNavDestination dest, {
+    int drawerInitialTab = 0,
+  }) {
+    if (widget.onSelectDestination != null) {
+      if (!widget.isSidebar) {
+        Navigator.of(context).pop();
+      }
+      widget.onSelectDestination!(dest, drawerInitialTab: drawerInitialTab);
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (!widget.isSidebar) {
+      navigator.pop();
+    }
+    switch (dest) {
+      case RoomNavDestination.chat:
+      case RoomNavDestination.starmap:
+        return;
+      case RoomNavDestination.desk:
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => DeskPage(controller: widget.controller),
+            ),
+          ),
+        );
+      case RoomNavDestination.drawer:
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => DrawerPage(
+                controller: widget.controller,
+                initialTab: drawerInitialTab,
+              ),
+            ),
+          ),
+        );
+      case RoomNavDestination.shelf:
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => ShelfPage(controller: widget.controller),
+            ),
+          ),
+        );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-    final appearanceAnchorKey = GlobalKey();
+    final isRoomShellMode = widget.onSelectDestination != null;
+    final controller = widget.controller;
+    final isSidebar = widget.isSidebar;
+    final onCollapse = widget.onCollapse;
+    final imagePicker = widget.imagePicker;
+    final activeDestination = widget.activeDestination;
+    final onOpenSettings = widget.onOpenSettings;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -52,10 +128,16 @@ class LeftArchivePanelContent extends StatelessWidget {
           ),
           child: Row(
             children: [
-              Icon(PhosphorIconsLight.archiveBox, size: 19, color: colors.inkDeep),
+              Icon(
+                isRoomShellMode
+                    ? PhosphorIconsLight.houseLine
+                    : PhosphorIconsLight.archiveBox,
+                size: 19,
+                color: colors.inkDeep,
+              ),
               const SizedBox(width: 8),
               Text(
-                '抽屉与档案',
+                isRoomShellMode ? '静室' : '抽屉与档案',
                 style: PsyberTheme.editorialSerif.copyWith(
                   fontSize: 17,
                   fontWeight: FontWeight.w500,
@@ -77,220 +159,103 @@ class LeftArchivePanelContent extends StatelessWidget {
           ),
         ),
         DualStatusCard(controller: controller, imagePicker: imagePicker),
-        Divider(height: 1, color: colors.hairline),
+        Divider(height: 1, color: colors.hairline.withValues(alpha: 0.7)),
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.symmetric(vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
             children: [
-              ListTile(
+              if (isRoomShellMode) ...[
+                _SidebarNavTile(
+                  key: const Key('nav_chat_entry'),
+                  icon: PhosphorIconsLight.chatCircle,
+                  label: '对话',
+                  selected: activeDestination == RoomNavDestination.chat,
+                  onTap: () => _navigateTo(context, RoomNavDestination.chat),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  child: Divider(
+                    height: 1,
+                    color: colors.hairline.withValues(alpha: 0.55),
+                  ),
+                ),
+              ],
+              _SidebarNavTile(
                 key: const Key('open_desk_entry'),
-                leading: Icon(
-                  PhosphorIconsLight.desk,
-                  size: 18,
-                  color: colors.accent,
-                ),
-                title: const Text(
-                  '书桌',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                ),
-                subtitle: Text(
-                  '双方共享的便签、随笔、清单与门缝纸条',
-                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                ),
-                onTap: () {
-                  final navigator = Navigator.of(context);
-                  if (!isSidebar) {
-                    navigator.pop();
-                  }
-                  unawaited(
-                    navigator.push<void>(
-                      MaterialPageRoute<void>(
-                        builder: (_) => DeskPage(controller: controller),
-                      ),
-                    ),
-                  );
-                },
+                icon: PhosphorIconsLight.desk,
+                iconColor: colors.accent,
+                label: '书桌',
+                subtitle: isRoomShellMode ? null : '双方共享的便签、随笔、清单与门缝纸条',
+                selected: activeDestination == RoomNavDestination.desk,
+                onTap: () => _navigateTo(context, RoomNavDestination.desk),
               ),
               ValueListenableBuilder<int>(
                 valueListenable: controller.pendingIncomingDrawerRequestCountNotifier,
                 builder: (context, pendingCount, _) => ValueListenableBuilder<IdentityInfo>(
                   valueListenable: controller.identityNotifier,
-                  builder: (context, identity, _) => ListTile(
+                  builder: (context, identity, _) => _SidebarNavTile(
                     key: const Key('open_drawer_entry'),
-                    leading: Icon(
-                      PhosphorIconsLight.lock,
-                      size: 18,
-                      color: colors.thresholdAmber,
+                    icon: PhosphorIconsLight.lock,
+                    iconColor: colors.thresholdAmber,
+                    label: '抽屉',
+                    subtitle: isRoomShellMode
+                        ? null
+                        : (pendingCount > 0
+                            ? '${identity.residentSubject}发来 $pendingCount 条查阅请求'
+                            : '我的随手记/私藏匣 · ${identity.residentSubject}的抽屉'),
+                    badgeCount: pendingCount,
+                    selected: activeDestination == RoomNavDestination.drawer,
+                    onTap: () => _navigateTo(
+                      context,
+                      RoomNavDestination.drawer,
+                      drawerInitialTab: pendingCount > 0 ? 1 : 0,
                     ),
-                    title: const Text(
-                      '抽屉',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                    ),
-                    subtitle: Text(
-                      pendingCount > 0
-                          ? '${identity.residentSubject}发来 $pendingCount 条查阅请求'
-                          : '我的随手记/私藏匣 · ${identity.residentSubject}的抽屉',
-                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                    ),
-                    trailing: pendingCount > 0
-                        ? Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: colors.thresholdAmberSoft,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              '$pendingCount',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colors.thresholdAmber,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          )
-                        : null,
-                    onTap: () {
-                      final navigator = Navigator.of(context);
-                      if (!isSidebar) {
-                        navigator.pop();
-                      }
-                      unawaited(
-                        navigator.push<void>(
-                          MaterialPageRoute<void>(
-                            builder: (_) => DrawerPage(
-                              controller: controller,
-                              initialTab: pendingCount > 0 ? 1 : 0,
-                            ),
-                          ),
-                        ),
-                      );
-                    },
                   ),
                 ),
               ),
+              if (isRoomShellMode)
+                _SidebarNavTile(
+                  key: const Key('open_starmap_entry'),
+                  icon: PhosphorIconsLight.sparkle,
+                  label: '星图',
+                  selected: activeDestination == RoomNavDestination.starmap,
+                  onTap: () => _navigateTo(context, RoomNavDestination.starmap),
+                ),
               ValueListenableBuilder<SettingsSnapshot?>(
                 valueListenable: controller.settingsNotifier,
                 builder: (context, settings, _) {
                   if (settings != null && !settings.hubEnabled) {
                     return const SizedBox.shrink();
                   }
-                  return ListTile(
-                    key: const Key('open_shelf_entry'),
-                    leading: Icon(
-                      PhosphorIconsLight.filmSlate,
-                      size: 18,
-                      color: colors.accent,
-                    ),
-                    title: const Text(
-                      '架子',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                    ),
-                    subtitle: Text(
-                      '影视档案、双人进度与防剧透批注',
-                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                    ),
-                    onTap: () {
-                      final navigator = Navigator.of(context);
-                      if (!isSidebar) {
-                        navigator.pop();
-                      }
-                      unawaited(
-                        navigator.push<void>(
-                          MaterialPageRoute<void>(
-                            builder: (_) => ShelfPage(controller: controller),
-                          ),
-                        ),
+                  return _SidebarNavTile(
+                        key: const Key('open_shelf_entry'),
+                        icon: PhosphorIconsLight.filmSlate,
+                        iconColor: colors.accent,
+                        label: '架子',
+                        subtitle: isRoomShellMode ? null : '影视档案、双人进度与防剧透批注',
+                        selected: activeDestination == RoomNavDestination.shelf,
+                        onTap: () => _navigateTo(context, RoomNavDestination.shelf),
                       );
-                    },
-                  );
-                },
-              ),
-              ValueListenableBuilder<DoorStatus>(
-                valueListenable: controller.doorNotifier,
-                builder: (context, door, _) {
-                  return ListTile(
-                    key: const Key('door_notes_archive_entry'),
-                    leading: Icon(
-                      PhosphorIconsLight.tray,
-                      size: 18,
-                      color: colors.inkDeep,
-                    ),
-                    title: const Text(
-                      '门缝纸条归档',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-                    ),
-                    subtitle: Text(
-                      door.unreadDoorNotes > 0
-                          ? '有 ${door.unreadDoorNotes} 张未拆封纸条'
-                          : '关门或休息时投递的纸条均保留于此',
-                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                    ),
-                    trailing: door.unreadDoorNotes > 0
-                        ? Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: colors.thresholdAmberSoft,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              '${door.unreadDoorNotes} 张',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colors.thresholdAmber,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          )
-                        : null,
-                    onTap: () {
-                      final messenger = ScaffoldMessenger.maybeOf(context);
-                      if (!isSidebar) {
-                        Navigator.of(context).pop();
-                      }
-                      messenger?.hideCurrentSnackBar();
-                      messenger?.showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            door.unreadDoorNotes > 0
-                                ? '有 ${door.unreadDoorNotes} 张门缝纸条尚未拆封，可在聊天流中查看'
-                                : '关门或休息时投递的纸条均保留在聊天流中',
-                          ),
-                          duration: const Duration(seconds: 3),
-                        ),
-                      );
-                    },
-                  );
                 },
               ),
             ],
           ),
         ),
-        Divider(height: 1, color: colors.hairline),
-        _ContextSessionFooter(
-          controller: controller,
-          isSidebar: isSidebar,
-        ),
-        Divider(height: 1, color: colors.hairline),
+        Divider(height: 1, color: colors.hairline.withValues(alpha: 0.7)),
         Material(
-          color: isSidebar ? Colors.transparent : colors.mineralCanvas,
+          color: Colors.transparent,
           child: Padding(
             padding: EdgeInsets.fromLTRB(
               10,
-              6,
+              8,
               10,
               isSidebar
-                  ? 6.0
+                  ? 8.0
                   : (() {
                       final bottomSafe = MediaQuery.paddingOf(context).bottom;
                       return bottomSafe > 0
-                          ? math.max(bottomSafe - 16.0, 10.0)
-                          : 8.0;
+                          ? math.max(bottomSafe - 10.0, 12.0)
+                          : 12.0;
                     })(),
             ),
             child: Row(
@@ -341,43 +306,43 @@ class LeftArchivePanelContent extends StatelessWidget {
                   },
                 ),
                 const Spacer(),
-                KeyedSubtree(
-                  key: appearanceAnchorKey,
-                  child: ValueListenableBuilder<ThemeMode>(
-                    valueListenable: controller.themeModeNotifier,
-                    builder: (context, mode, _) {
-                      final icon = switch (mode) {
-                        ThemeMode.light => PhosphorIconsLight.sun,
-                        ThemeMode.dark => PhosphorIconsLight.moon,
-                        ThemeMode.system => PhosphorIconsLight.circleHalf,
-                      };
-                      return IconButton(
-                        key: const Key('quick_appearance_button'),
-                        tooltip: '外观与阅读色板',
-                        icon: Icon(icon, size: 18, color: colors.inkQuiet),
-                        constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(34, 34),
-                          fixedSize: const Size(34, 34),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        padding: EdgeInsets.zero,
-                        onPressed: () {
-                          if (!isSidebar) {
-                            Navigator.of(context).pop();
-                          }
-                          unawaited(
-                            showAppearancePopover(
-                              context,
-                              anchorKey: appearanceAnchorKey,
-                              controller: controller,
-                            ),
-                          );
-                        },
-                      );
-                    },
+                if (!isSidebar)
+                  _InlineThemeModeToggle(controller: controller)
+                else
+                  KeyedSubtree(
+                    key: _appearanceAnchorKey,
+                    child: ValueListenableBuilder<ThemeMode>(
+                      valueListenable: controller.themeModeNotifier,
+                      builder: (context, mode, _) {
+                        final icon = switch (mode) {
+                          ThemeMode.light => PhosphorIconsLight.sun,
+                          ThemeMode.dark => PhosphorIconsLight.moon,
+                          ThemeMode.system => PhosphorIconsLight.circleHalf,
+                        };
+                        return IconButton(
+                          key: const Key('quick_appearance_button'),
+                          tooltip: '外观主题',
+                          icon: Icon(icon, size: 18, color: colors.inkQuiet),
+                          constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                          style: IconButton.styleFrom(
+                            minimumSize: const Size(34, 34),
+                            fixedSize: const Size(34, 34),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          padding: EdgeInsets.zero,
+                          onPressed: () {
+                            unawaited(
+                              showAppearancePopover(
+                                context,
+                                anchorKey: _appearanceAnchorKey,
+                                controller: controller,
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
                   ),
-                ),
               ],
             ),
           ),
@@ -387,191 +352,128 @@ class LeftArchivePanelContent extends StatelessWidget {
   }
 }
 
-class _ContextSessionFooter extends StatelessWidget {
-  const _ContextSessionFooter({
-    required this.controller,
-    required this.isSidebar,
-  });
+/// 移动端抽屉底部内联三态外观切换（跟随系统 / 暖纸白 / 曜夜暖黑），原地点击立即生效。
+class _InlineThemeModeToggle extends StatelessWidget {
+  const _InlineThemeModeToggle({required this.controller});
 
   final AppController controller;
-  final bool isSidebar;
-
-  static String _formatCompactTokens(int tokens) {
-    if (tokens >= 1000000) {
-      final v = tokens / 1000000;
-      return '${v >= 10 ? v.toStringAsFixed(0) : v.toStringAsFixed(1)}M';
-    }
-    if (tokens >= 1000) {
-      final v = tokens / 1000;
-      return '${v >= 100 ? v.toStringAsFixed(0) : v.toStringAsFixed(1)}k';
-    }
-    return '$tokens';
-  }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return Container(
-      color: isSidebar ? Colors.transparent : colors.mineralCanvas,
-      padding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
-      child: ValueListenableBuilder<ContextUsageInfo?>(
-        valueListenable: controller.contextUsageNotifier,
-        builder: (context, usage, _) {
-          final ratio = (usage?.ratio ?? 0.0).clamp(0.0, 1.0);
-          final percent = (ratio * 100).round();
-          final hasUsage = usage != null && usage.usedTokens > 0;
-          final percentLabel = !hasUsage
-              ? null
-              : (percent == 0 ? '<1%' : '$percent%');
-          final tooltipMessage = usage == null
-              ? '本段对话上下文容量'
-              : hasUsage
-                  ? '本段对话已用 ${_formatCompactTokens(usage.usedTokens)} / 上限 ${_formatCompactTokens(usage.limitTokens)} tokens（睡前整理或达上限后会自动存记忆换新段）'
-                  : '新一段对话尚未开始（单段上限 ${_formatCompactTokens(usage.limitTokens)} tokens）';
-          final barColor = ratio >= 0.8
-              ? colors.thresholdAmber
-              : colors.accent;
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: controller.themeModeNotifier,
+      builder: (context, currentMode, _) {
+        Widget buildSegment({
+          required Key key,
+          required ThemeMode mode,
+          required IconData icon,
+          required String tooltip,
+        }) {
+          final selected = currentMode == mode;
+          return Tooltip(
+            message: tooltip,
+            child: InkWell(
+              key: key,
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => controller.setThemeMode(mode),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                curve: Curves.easeOut,
+                width: 30,
+                height: 28,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: selected ? colors.letterSurface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(8),
+                  boxShadow: selected
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: colors.isDark ? 0.24 : 0.06,
+                            ),
+                            blurRadius: 4,
+                            offset: const Offset(0, 1),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Icon(
+                  icon,
+                  size: 15,
+                  color: selected ? colors.inkDeep : colors.inkQuiet,
+                ),
+              ),
+            ),
+          );
+        }
 
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        return Container(
+          key: const Key('quick_appearance_button'),
+          padding: const EdgeInsets.all(2.5),
+          decoration: BoxDecoration(
+            color: colors.celadonWash,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Tooltip(
-                message: tooltipMessage,
-                waitDuration: const Duration(milliseconds: 350),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          '本段对话',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: colors.inkQuiet,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        const Spacer(),
-                        if (percentLabel != null)
-                          Text(
-                            percentLabel,
-                            style: PsyberTheme.monoStyle.copyWith(
-                              fontSize: 11,
-                              color: ratio >= 0.8
-                                  ? colors.thresholdAmber
-                                  : colors.inkQuiet,
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(2),
-                      child: LinearProgressIndicator(
-                        value: ratio,
-                        minHeight: 3,
-                        backgroundColor: colors.hairline,
-                        valueColor: AlwaysStoppedAnimation<Color>(barColor),
-                      ),
-                    ),
-                  ],
-                ),
+              buildSegment(
+                key: const Key('theme_mode_system'),
+                mode: ThemeMode.system,
+                icon: PhosphorIconsLight.circleHalf,
+                tooltip: '跟随系统',
               ),
-              const SizedBox(height: 8),
-              ValueListenableBuilder<ActiveTurnState?>(
-                valueListenable: controller.activeTurnNotifier,
-                builder: (context, activeTurn, _) => ValueListenableBuilder<bool>(
-                  valueListenable: controller.wrappingUpNotifier,
-                  builder: (context, wrappingUp, _) {
-                    final busy = wrappingUp || activeTurn != null;
-                    return OutlinedButton.icon(
-                      key: const Key('manual_wrap_up_button'),
-                      onPressed: busy
-                          ? null
-                          : () async {
-                              try {
-                                final res = await controller.wrapUpMemorySession();
-                                if (!context.mounted || res == null) return;
-                                if (!isSidebar) {
-                                  Navigator.of(context).maybePop();
-                                }
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text(
-                                      res.wrapped
-                                          ? '已收拢这段记忆，开启新一段'
-                                          : res.queued
-                                              ? '已开启新一段，旧对话正在后台整理'
-                                              : '当前已在新的一段',
-                                    ),
-                                  ),
-                                );
-                              } catch (e) {
-                                if (!context.mounted) return;
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text('换段失败：$e')),
-                                );
-                              }
-                            },
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: colors.inkDeep,
-                        side: BorderSide(color: colors.hairline),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 7,
-                        ),
-                        minimumSize: const Size(double.infinity, 32),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                      ),
-                      icon: Icon(
-                        PhosphorIconsLight.bookmarkSimple,
-                        size: 14,
-                        color: busy ? colors.inkFaint : colors.inkQuiet,
-                      ),
-                      label: Text(
-                        wrappingUp ? '正在换段…' : '存记忆换段',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    );
-                  },
-                ),
+              buildSegment(
+                key: const Key('theme_mode_light'),
+                mode: ThemeMode.light,
+                icon: PhosphorIconsLight.sun,
+                tooltip: '暖纸白',
+              ),
+              buildSegment(
+                key: const Key('theme_mode_dark'),
+                mode: ThemeMode.dark,
+                icon: PhosphorIconsLight.moon,
+                tooltip: '曜夜暖黑',
               ),
             ],
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }
 
-/// 窄屏左抽屉（抽屉与档案）：带圆角与遮罩的移动端滑出抽屉。
+/// 移动端左侧滑出抽屉：与桌面侧边栏同构，承接双人状态、全部空间直达与设置/唱片/外观。
 class LeftArchiveDrawer extends StatelessWidget {
   const LeftArchiveDrawer({
     super.key,
     required this.controller,
     required this.onOpenSettings,
     this.imagePicker,
+    this.activeDestination,
+    this.onSelectDestination,
   });
 
   final AppController controller;
   final VoidCallback onOpenSettings;
   final ImageFilePicker? imagePicker;
+  final RoomNavDestination? activeDestination;
+  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
 
     const drawerRadius = BorderRadius.only(
-      topRight: Radius.circular(16),
-      bottomRight: Radius.circular(16),
+      topRight: Radius.circular(18),
+      bottomRight: Radius.circular(18),
     );
 
     return Drawer(
-      backgroundColor: colors.letterSurface,
+      key: const Key('mobile_left_drawer'),
+      width: 284,
+      backgroundColor: colors.mineralCanvas,
       shape: const RoundedRectangleBorder(borderRadius: drawerRadius),
       child: ClipRRect(
         borderRadius: drawerRadius,
@@ -581,6 +483,8 @@ class LeftArchiveDrawer extends StatelessWidget {
             controller: controller,
             onOpenSettings: onOpenSettings,
             imagePicker: imagePicker,
+            activeDestination: activeDestination,
+            onSelectDestination: onSelectDestination,
           ),
         ),
       ),
@@ -596,12 +500,16 @@ class LeftArchiveSidebar extends StatelessWidget {
     required this.onOpenSettings,
     required this.onCollapse,
     this.imagePicker,
+    this.activeDestination,
+    this.onSelectDestination,
   });
 
   final AppController controller;
   final VoidCallback onOpenSettings;
   final VoidCallback onCollapse;
   final ImageFilePicker? imagePicker;
+  final RoomNavDestination? activeDestination;
+  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
 
   @override
   Widget build(BuildContext context) {
@@ -622,6 +530,101 @@ class LeftArchiveSidebar extends StatelessWidget {
             isSidebar: true,
             onCollapse: onCollapse,
             imagePicker: imagePicker,
+            activeDestination: activeDestination,
+            onSelectDestination: onSelectDestination,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarNavTile extends StatelessWidget {
+  const _SidebarNavTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.iconColor,
+    this.subtitle,
+    this.badgeCount = 0,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final Color? iconColor;
+  final String? subtitle;
+  final int badgeCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final effectiveIconColor = selected
+        ? colors.inkDeep
+        : (iconColor ?? colors.inkQuiet);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Material(
+        color: selected ? colors.accentSoft : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: subtitle != null ? 10 : 9,
+            ),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: effectiveIconColor),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                          color: selected ? colors.inkDeep : colors.inkDeep.withValues(alpha: 0.84),
+                        ),
+                      ),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 1),
+                        Text(
+                          subtitle!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (badgeCount > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: colors.thresholdAmberSoft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '$badgeCount',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.thresholdAmber,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

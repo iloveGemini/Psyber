@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import 'package:flutter/services.dart';
@@ -63,12 +65,12 @@ class RichMessageText extends StatelessWidget {
   }
 
   double _blockGap(_ContentBlock prev, _ContentBlock curr) {
-    if (curr is _HeadingBlock) return 16;
-    if (prev is _HeadingBlock) return 6;
-    if (prev is _DividerBlock || curr is _DividerBlock) return 12;
-    if (prev is _CodeBlock || curr is _CodeBlock) return 12;
-    if (prev is _QuoteBlock || curr is _QuoteBlock) return 12;
-    return 11;
+    if (curr is _HeadingBlock) return curr.level <= 2 ? 20 : 16;
+    if (prev is _HeadingBlock) return prev.level <= 2 ? 8 : 6;
+    if (prev is _DividerBlock || curr is _DividerBlock) return 14;
+    if (prev is _CodeBlock || curr is _CodeBlock) return 14;
+    if (prev is _QuoteBlock || curr is _QuoteBlock) return 14;
+    return 14;
   }
 
   Widget _buildBlock(
@@ -96,9 +98,12 @@ class RichMessageText extends StatelessWidget {
           3 => baseSize + 1.0,
           _ => baseSize,
         };
-        final headingStyle = style.copyWith(
+        final headingBase =
+            level <= 2 ? style.merge(PsyberTheme.editorialSerif) : style;
+        final headingStyle = headingBase.copyWith(
           fontSize: headingSize,
-          height: 1.42,
+          height: level <= 2 ? 1.38 : 1.44,
+          letterSpacing: level == 1 ? -0.2 : (level == 2 ? -0.15 : null),
           fontWeight: FontWeight.w600,
         );
         return _buildRichText(
@@ -108,88 +113,25 @@ class RichMessageText extends StatelessWidget {
           ),
         );
       case _CodeBlock(:final language, :final code):
-        return Container(
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: colors.codeSurface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: colors.hairline),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
-                child: Row(
-                  children: [
-                    Text(
-                      language.isEmpty ? 'code' : language,
-                      style: PsyberTheme.monoStyle.copyWith(
-                        fontSize: 11.5,
-                        color: colors.inkQuiet,
-                      ),
-                    ),
-                    const Spacer(),
-                    InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () => Clipboard.setData(ClipboardData(text: code)),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(PhosphorIconsLight.copy, size: 13, color: colors.inkQuiet),
-                            const SizedBox(width: 4),
-                            Text(
-                              '复制',
-                              style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.all(12),
-                child: SelectableText(
-                  code,
-                  style: PsyberTheme.monoStyle.copyWith(
-                    fontSize: 13,
-                    height: 1.5,
-                    color: colors.inkDeep,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
+        return _CodeBlockCard(language: language, code: code);
       case _QuoteBlock(:final text):
-        final quoteStyle = style.copyWith(color: colors.inkQuiet);
+        final quoteStyle = style.copyWith(
+          fontSize: (style.fontSize ?? 15.5) - 0.5,
+          height: 1.68,
+          color: colors.inkQuiet,
+        );
         return Container(
-          padding: EdgeInsets.fromLTRB(
-            12,
-            colors.useReadingChrome ? 7 : 4,
-            colors.useReadingChrome ? 10 : 4,
-            colors.useReadingChrome ? 7 : 4,
-          ),
+          padding: const EdgeInsets.fromLTRB(13, 7, 10, 7),
           decoration: BoxDecoration(
-            color: colors.useReadingChrome
-                ? colors.accentSoft.withValues(alpha: 0.42)
-                : null,
-            borderRadius: colors.useReadingChrome
-                ? const BorderRadius.only(
-                    topRight: Radius.circular(6),
-                    bottomRight: Radius.circular(6),
-                  )
-                : null,
+            color: colors.celadonWash.withValues(alpha: 0.5),
+            borderRadius: const BorderRadius.only(
+              topRight: Radius.circular(6),
+              bottomRight: Radius.circular(6),
+            ),
             border: Border(
               left: BorderSide(
-                color: colors.useReadingChrome ? colors.accent : colors.hairlineWarm,
-                width: colors.useReadingChrome ? 2.8 : 2.5,
+                color: colors.hairlineWarm,
+                width: 2.5,
               ),
             ),
           ),
@@ -210,6 +152,109 @@ class RichMessageText extends StatelessWidget {
           strutStyle: strutStyle,
         );
     }
+  }
+}
+
+class _CodeBlockCard extends StatefulWidget {
+  const _CodeBlockCard({required this.language, required this.code});
+
+  final String language;
+  final String code;
+
+  @override
+  State<_CodeBlockCard> createState() => _CodeBlockCardState();
+}
+
+class _CodeBlockCardState extends State<_CodeBlockCard> {
+  bool _copied = false;
+  Timer? _resetTimer;
+
+  @override
+  void dispose() {
+    _resetTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleCopy() {
+    unawaited(Clipboard.setData(ClipboardData(text: widget.code)));
+    _resetTimer?.cancel();
+    setState(() => _copied = true);
+    _resetTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: colors.codeSurface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.hairline),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            color: colors.celadonWash.withValues(alpha: colors.isDark ? 0.55 : 0.72),
+            padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+            child: Row(
+              children: [
+                Text(
+                  widget.language.isEmpty ? 'code' : widget.language,
+                  style: PsyberTheme.monoStyle.copyWith(
+                    fontSize: 11.5,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+                const Spacer(),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: _handleCopy,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _copied ? PhosphorIconsLight.check : PhosphorIconsLight.copy,
+                          size: 13,
+                          color: _copied ? colors.statusSuccess : colors.inkQuiet,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _copied ? '已复制' : '复制',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: _copied ? colors.statusSuccess : colors.inkQuiet,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: colors.hairline),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.all(12),
+            child: SelectableText(
+              widget.code,
+              style: PsyberTheme.monoStyle.copyWith(
+                fontSize: 13,
+                height: 1.54,
+                color: colors.inkDeep,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 

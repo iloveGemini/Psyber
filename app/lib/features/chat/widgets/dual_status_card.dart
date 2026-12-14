@@ -239,7 +239,9 @@ class _DualStatusCardState extends State<DualStatusCard> {
                                   bottomLeft: Radius.circular(12),
                                   bottomRight: Radius.circular(12),
                                 ),
-                                border: Border.all(color: colors.hairline),
+                                border: Border.all(
+                                  color: colors.hairline.withValues(alpha: 0.75),
+                                ),
                               ),
                               child: Text(
                                 (residentNote != null && residentNote.isNotEmpty)
@@ -360,14 +362,13 @@ class _DualStatusCardState extends State<DualStatusCard> {
                                   vertical: 7,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: colors.accentSoft,
+                                  color: colors.userBubble,
                                   borderRadius: const BorderRadius.only(
                                     topLeft: Radius.circular(12),
                                     topRight: Radius.circular(4),
                                     bottomLeft: Radius.circular(12),
                                     bottomRight: Radius.circular(12),
                                   ),
-                                  border: Border.all(color: colors.accentBorder),
                                 ),
                                 child: Text(
                                   userStatus.moodText != null &&

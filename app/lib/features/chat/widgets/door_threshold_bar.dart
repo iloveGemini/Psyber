@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/models/models.dart';
+import '../../../shared/glass_surface.dart';
 import '../../../shared/theme.dart';
 
 /// 移动端浮动顶栏（复刻 Roxy CompanionHeader）：
@@ -25,6 +26,7 @@ class MobileFloatingHeader extends StatelessWidget {
     this.onOpenRhythmSettings,
     this.activeActivity,
     this.rightButtonKey,
+    this.suppressTopSafeClearance = false,
   });
 
   final DoorStatus door;
@@ -38,6 +40,7 @@ class MobileFloatingHeader extends StatelessWidget {
   final VoidCallback? onOpenRhythmSettings;
   final ActivitySessionView? activeActivity;
   final GlobalKey? rightButtonKey;
+  final bool suppressTopSafeClearance;
 
   ({String label, Color dotColor, Color textColor}) _statusMeta(PsyberColors colors) {
     return switch (door.state) {
@@ -195,14 +198,8 @@ class MobileFloatingHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final meta = _statusMeta(colors);
-    final surfaceBg = colors.letterSurface.withValues(alpha: 0.9);
-    final shadow = BoxShadow(
-      color: Colors.black.withValues(alpha: colors.isDark ? 0.22 : 0.045),
-      blurRadius: 10,
-      offset: const Offset(0, 2),
-    );
-
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -210,10 +207,10 @@ class MobileFloatingHeader extends StatelessWidget {
           end: Alignment.bottomCenter,
           colors: [
             colors.mineralCanvas,
-            colors.mineralCanvas.withValues(alpha: 0.8),
+            colors.mineralCanvas.withValues(alpha: 0.78),
             colors.mineralCanvas.withValues(alpha: 0.0),
           ],
-          stops: const [0.0, 0.58, 1.0],
+          stops: const [0.0, 0.56, 1.0],
         ),
       ),
       child: SafeArea(
@@ -222,21 +219,23 @@ class MobileFloatingHeader extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Padding(
-              // macOS 采用 fullSizeContentView，窄窗时须避开左上角红绿灯标题栏区域
-              padding: EdgeInsets.fromLTRB(14, isMacOs ? 28 : 8, 14, 14),
+              // macOS 采用 fullSizeContentView，窄窗时须避开左上角红绿灯标题栏区域（上方已有活动条时除外）
+              padding: EdgeInsets.fromLTRB(
+                14,
+                suppressTopSafeClearance ? 6 : (isMacOs ? 28 : 8),
+                14,
+                14,
+              ),
               child: Row(
                 children: [
                   _FloatingIconButton(
                     key: const Key('left_drawer_button'),
-                    tooltip: '抽屉与档案',
-                    backgroundColor: surfaceBg,
-                    borderColor: colors.hairline,
-                    shadow: shadow,
+                    tooltip: '打开侧边栏',
                     onPressed: onOpenLeftDrawer,
                     child: Stack(
                       clipBehavior: Clip.none,
                       children: [
-                        Icon(PhosphorIconsLight.list, size: 20, color: colors.inkDeep),
+                        Icon(PhosphorIconsLight.sidebarSimple, size: 20, color: colors.inkDeep),
                         if (door.unreadDoorNotes > 0)
                           Positioned(
                             right: -2,
@@ -255,75 +254,73 @@ class MobileFloatingHeader extends StatelessWidget {
                   ),
                   Expanded(
                     child: Center(
-                      child: Material(
-                        color: Colors.transparent,
-                        child: InkWell(
-                          key: const Key('door_threshold_toggle'),
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: () => _showDoorDetailDialog(context),
-                          child: Container(
-                            height: 42,
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            decoration: BoxDecoration(
-                              color: surfaceBg,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: door.state.isDoorNoteMode
-                                    ? colors.hairlineWarm
-                                    : colors.hairline,
-                              ),
-                              boxShadow: [shadow],
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _HeaderResidentAvatar(
-                                  avatarUrl: settings?.residentAvatarUrl,
-                                  profile: profile,
-                                  initial: identity.avatarInitial,
-                                  size: 26,
-                                ),
-                                const SizedBox(width: 8),
-                                Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: meta.dotColor,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Text(
-                                  meta.label,
-                                  key: const Key('door_state_badge'),
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: meta.textColor,
-                                  ),
-                                ),
-                                if (door.unreadDoorNotes > 0) ...[
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 1,
+                      child: PsyberGlassSurface(
+                        borderRadius: BorderRadius.circular(999),
+                        borderColor: door.state.isDoorNoteMode
+                            ? colors.hairlineWarm
+                            : null,
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: const Key('door_threshold_toggle'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: () => _showDoorDetailDialog(context),
+                            child: SizedBox(
+                              height: 42,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _HeaderResidentAvatar(
+                                      avatarUrl: settings?.residentAvatarUrl,
+                                      profile: profile,
+                                      initial: identity.avatarInitial,
+                                      size: 26,
                                     ),
-                                    decoration: BoxDecoration(
-                                      color: colors.thresholdAmberSoft,
-                                      borderRadius: BorderRadius.circular(6),
-                                    ),
-                                    child: Text(
-                                      '${door.unreadDoorNotes}',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        color: colors.thresholdAmber,
-                                        fontWeight: FontWeight.w600,
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      width: 7,
+                                      height: 7,
+                                      decoration: BoxDecoration(
+                                        color: meta.dotColor,
+                                        shape: BoxShape.circle,
                                       ),
                                     ),
-                                  ),
-                                ],
-                              ],
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      meta.label,
+                                      key: const Key('door_state_badge'),
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: meta.textColor,
+                                      ),
+                                    ),
+                                    if (door.unreadDoorNotes > 0) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.thresholdAmberSoft,
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          '${door.unreadDoorNotes}',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            color: colors.thresholdAmber,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -335,9 +332,6 @@ class MobileFloatingHeader extends StatelessWidget {
                     child: _FloatingIconButton(
                       key: const Key('right_drawer_button'),
                       tooltip: '常用活动',
-                      backgroundColor: surfaceBg,
-                      borderColor: colors.hairline,
-                      shadow: shadow,
                       onPressed: onOpenRightDrawer,
                       child: Stack(
                         clipBehavior: Clip.none,
@@ -372,13 +366,10 @@ class MobileFloatingHeader extends StatelessWidget {
             if (showReconnectingHint)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Container(
+                child: PsyberGlassSurface(
+                  borderRadius: BorderRadius.circular(999),
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: surfaceBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: colors.hairline),
-                  ),
+                  showShadow: false,
                   child: Text(
                     '正在重新连接…',
                     key: const Key('gentle_reconnecting_hint'),
@@ -397,17 +388,11 @@ class _FloatingIconButton extends StatelessWidget {
   const _FloatingIconButton({
     super.key,
     required this.tooltip,
-    required this.backgroundColor,
-    required this.borderColor,
-    required this.shadow,
     required this.onPressed,
     required this.child,
   });
 
   final String tooltip;
-  final Color backgroundColor;
-  final Color borderColor;
-  final BoxShadow shadow;
   final VoidCallback onPressed;
   final Widget child;
 
@@ -415,22 +400,18 @@ class _FloatingIconButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return Tooltip(
       message: tooltip,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: onPressed,
-          child: Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: backgroundColor,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: borderColor),
-              boxShadow: [shadow],
+      child: PsyberGlassSurface(
+        borderRadius: BorderRadius.circular(14),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: onPressed,
+            child: SizedBox(
+              width: 42,
+              height: 42,
+              child: Center(child: child),
             ),
-            alignment: Alignment.center,
-            child: child,
           ),
         ),
       ),
@@ -460,10 +441,10 @@ class _HeaderResidentAvatar extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        color: colors.useReadingChrome ? colors.accentSoft : colors.celadonWash,
+        color: colors.celadonWash,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: colors.useReadingChrome ? colors.accentBorder : colors.hairline,
+          color: colors.hairline,
           width: 0.8,
         ),
       ),
@@ -481,7 +462,7 @@ class _HeaderResidentAvatar extends StatelessWidget {
                   style: PsyberTheme.editorialSerif.copyWith(
                     fontSize: size * 0.5,
                     fontWeight: FontWeight.w600,
-                    color: colors.useReadingChrome ? colors.accent : colors.inkDeep,
+                    color: colors.inkDeep,
                   ),
                 ),
               ),
@@ -492,7 +473,7 @@ class _HeaderResidentAvatar extends StatelessWidget {
                 style: PsyberTheme.editorialSerif.copyWith(
                   fontSize: size * 0.5,
                   fontWeight: FontWeight.w600,
-                  color: colors.useReadingChrome ? colors.accent : colors.inkDeep,
+                  color: colors.inkDeep,
                 ),
               ),
             ),

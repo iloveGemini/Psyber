@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（补明 `_memory-schema.md` v7 长卡分块边界防拼盘、午夜后晚睡睡眠窗逻辑日修复与暂缓触发器审查加固；服务端类型检查与回归全绿）。
+> 最后更新：2026-12-14（Spec 10「静室」空间壳 RoomShell、`/ command` 与宽屏 Master-Detail 落地及二轮审查修复；客户端 89/89 全绿）。
 
-## 1. 当前阶段：Spec 09 共享书桌与双向对称抽屉落地 & 「架子」Phase 1a 收口
+## 1. 当前阶段：Spec 10 「静室」空间壳落地与 Spec 09 / 「架子」Phase 1a 收口
 
 ### 已完成
+- **Spec 10 「静室」空间壳、`PsyberGlassSurface`、`/ command`、宽屏 Master-Detail 与审查修复（`docs/` + `server/` + `app/`，2026-12-14）**：
+  - **契约与后端**：新增 [docs/spec/10-ui-room-shell.md](docs/spec/10-ui-room-shell.md) 并同步更新 [docs/API.md](docs/API.md)；`server/src/api/app.ts` `POST /api/v1/chat/messages` 新增可选 `doorNote?: boolean`（开门态亦可主动塞门缝纸条不唤醒回复且不压过关门紧急通道），补齐 `tests/events_and_api.test.ts` 回归用例（281/281 pass）。
+  - **Flutter 壳层与材质**：新增 `app/lib/features/shell/`（`room_shell.dart`/`mobile_bottom_nav.dart`/`mobile_status_sheet.dart`）、`shared/glass_surface.dart`、`space_hub_page.dart` 与 `starmap_slot.dart`（预留 `fullBleed` 记忆星图插槽）；`RoomShell` 以 `IndexedStack` 承载「对话 / 空间（书桌·抽屉·星图）/ 架子」，托管 `ActivityBannerSlot` 与 `MusicMiniCapsule`，移除侧栏冗余门缝纸条入口与换段区，拍平 `DrawerPage` 单行 3 项并升级桌面端 `DeskPage`/`DrawerPage` 为 Master-Detail 分栏。
+  - **`/ command` 与输入台**：新增 `slash_command_menu.dart` 接入 `AdaptiveComposer`（`/wrap`、`/note`、`/urgent` 含中文别名与全角 `／`、互斥修饰芯片），关门态收拢常驻「有急事」条。
+  - **审查修复与回归**：修复窄屏伴看条双重顶部安全区留白与窄窗 macOS「架子」顶栏撞红绿灯、关闭 `hubEnabled` 时 `RoomShell` 回退 `ChatPage`、`/wrap` 在 AI 回复中误显「换段中…」、发送失败提前清空修饰芯片、`MobileStatusSheet` 使用已退场 `context` 与移动端「回到底部」按钮被展开输入台遮挡，并为 Master-Detail 补齐请求序号防竞态与远端更新同步；二轮审查修复桌面端 `RoomShell` 悬浮活动/展开按钮遮挡「抽屉」记一笔、「架子」右上按钮与收起侧栏后各页标题、桌面端 `ShelfPage` 误显移动按钮且列表 `Flexible+Spacer` 窄屏潜在溢出、桌面端 `ShelfDetailPage` 右侧原地展开保留左侧导航栏，并优化 `/` 键盘跳过禁用项与移除未挂载 `_appearanceAnchorKey`（`app/test/psyber_app_test.dart` 新增 11 项回归，89/89 pass）。
 - **`episodes/` 防多事件拼盘与长卡分块边界说明（`prompts/` + `docs/` + `server/`，2026-12-14）**：升级 [`prompts/_memory-schema.md`](prompts/_memory-schema.md)（v7）并同步 [`prompts/README.md`](prompts/README.md) 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)，透明写清长卡 chunk 分块仅解决同一主题纵向变长，而标题向量拼入、点名直呼、`felt`、冷热保活与 1 跳双链均为整卡粒度，明确 `episodes/` 按独立事件各自成卡、标题不做多事件拼盘；`server/src/engine/tidy.ts` `STAGE_RULES_BLOCKS.daily_wrapup` 补充热写单轮并行多次 `write` 拆卡说明（保持热写 `tools[]` 零变动以保住主会话 Prompt Cache）。
 - **午夜后晚睡睡眠窗逻辑日与 `bedtime` 归属修复（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `isPostMidnightNightSleep`（`startMin < endMin && startMin + endMin < 1440`，即睡眠中点早于正午 12:00 的午夜后晚睡窗如 `01:30–07:30`），修复 `getLogicalNightDate`、`getSleepWindowStatus`、`groupByLogicalNight` 与 `evaluateHeartbeat` 将次日 `00:00..sleepEnd` 正确归属前一逻辑日且避免 `00:00..sleepStart` 误触发白天漏跑补算；`index.ts` 对齐 `enqueueTidy`、`runSyncDailyWrapup`、心跳及开机补跑的逻辑日边界；补齐 `tests/slice3_circadian_tidy_api.test.ts` 回归用例并调整 `tests/perception_triggers.test.ts` 干扰窗口（279/279 pass）。
 - **一次性感知触发器与离线 `wake` 推送暂缓补发/失败重试（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `getSleepWindowEndMs`；`mood/schedule.ts` 新增 `schedule:pending_triggers` / `schedule:pending_notifications` 持久化队列与 `computeNextScheduleDelayMs` 睡眠窗/勿扰/退避定时联动（2h TTL、`routine.bedtime_ready` 1h、对立反转与用户互动自动淘汰）；`notifications/hub.ts` 支持按失败通道 `channels` 精准重投；`index.ts` 打通被睡眠窗/`user_undisturbed`/`in_resident_dnd`/`wake_in_flight` 或模型/推送 API 错误拦住后的自动出窗补发与 5m 退避重试（最多 3 次；累计多条到期信号或推送时合并为单次唤醒与单条推送），补齐 `tests/perception_triggers.test.ts` 4 组回归用例，并完成审查加固（`wake_in_flight` 15s 兜底防 1s 空转、仅拉起到期项防跳过退避、`executeWakeTurn` 并发防覆写、`SseHub` 前台建连即清待发通知、满 3 次重试计数修正及睡眠窗隔离合包，280/280 pass）。
@@ -67,6 +72,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **280/280 pass**（52 个文件，**4,607** 断言全绿，含午夜后晚睡睡眠窗逻辑日与一次性触发器/离线推送暂缓重试及审查回归）。
-- **`app/`（2026-12-12）**：`flutter analyze --no-pub` 零错误；`cinema_overlay_test.dart` **4/4 pass**（上轮全量 `flutter test --no-pub` 78/78 pass）；`flutter build macos --debug --no-pub` 编译通过。
+- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **281/281 pass**（52 个文件，**4,617** 断言全绿，含 `doorNote` 在 `open` 态投递与关门紧急直达优先级回归）。
+- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **89/89 pass**（含 Spec 10 RoomShell、`/ command`、Master-Detail 与两轮审查回归）。
 - **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。

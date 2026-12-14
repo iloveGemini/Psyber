@@ -654,6 +654,7 @@ export class SpaceService {
     pinned?: boolean;
     images?: string[];
     unlockAt?: string;
+    folder?: string;
     author?: SpaceActor;
   }): Promise<DeskNoteDetail> {
     const content = input.content ?? "";
@@ -662,11 +663,21 @@ export class SpaceService {
     }
     const normalizedUnlockAt = normalizeUnlockAtInput(input.unlockAt);
     await fs.mkdir(this.deskDir, { recursive: true });
+    const rawFolder = input.folder?.trim() ?? "";
+    let safeFolder = "";
+    let targetDir = this.deskDir;
+    if (rawFolder) {
+      const resolvedFolder = await this.resolveSafePath(this.deskDir, rawFolder);
+      safeFolder = resolvedFolder.relPath;
+      targetDir = resolvedFolder.absPath;
+      await fs.mkdir(targetDir, { recursive: true });
+    }
     const nowMs = this.deps.clock.now();
     const nowIso = new Date(nowMs).toISOString();
     const title = (input.title?.trim() || deriveMarkdownTitle({}, content, "")).slice(0, 100);
     const slug = `${formatDatePrefix(nowMs)}-${sanitizeSlug(title)}`;
-    const filename = await this.pickUniqueFilename(this.deskDir, slug, ".md");
+    const filename = await this.pickUniqueFilename(targetDir, slug, ".md");
+    const relPath = safeFolder ? `${safeFolder}/${filename}` : filename;
     const kind: SpaceNoteKind =
       input.kind === "checklist" || input.kind === "note"
         ? input.kind
@@ -686,9 +697,9 @@ export class SpaceService {
       updated: nowIso,
     };
     const raw = serializeSpaceMarkdown(fm, content);
-    const absTarget = path.join(this.deskDir, filename);
+    const absTarget = path.join(targetDir, filename);
     await this.atomicWriteFile(absTarget, raw);
-    const detail = await this.readDeskFile(filename);
+    const detail = await this.readDeskFile(relPath);
     if (!detail) throw new Error("创建书桌笔记后回读失败");
     return detail;
   }

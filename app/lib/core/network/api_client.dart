@@ -156,6 +156,7 @@ abstract class PsyberApiClient {
     VideoClipInfo? videoClip,
     VoiceClipInfo? voiceClip,
     bool urgent = false,
+    bool doorNote = false,
   });
 
   Future<void> deleteMessage(ConnectionProfile profile, String messageId);
@@ -597,6 +598,7 @@ abstract class PsyberApiClient {
     bool pinned = false,
     List<String> images = const <String>[],
     String? unlockAt,
+    String? folder,
   });
 
   Future<DeskNoteDetail> updateDeskFile(
@@ -1200,6 +1202,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
     VideoClipInfo? videoClip,
     VoiceClipInfo? voiceClip,
     bool urgent = false,
+    bool doorNote = false,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/chat/messages');
     final payload = <String, dynamic>{
@@ -1220,6 +1223,9 @@ class HttpPsyberApiClient implements PsyberApiClient {
     }
     if (urgent) {
       payload['urgent'] = true;
+    }
+    if (doorNote) {
+      payload['doorNote'] = true;
     }
     final json = await _requestJson(
       method: 'POST',
@@ -2721,6 +2727,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
     bool pinned = false,
     List<String> images = const <String>[],
     String? unlockAt,
+    String? folder,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/notes');
     final json = await _requestJson(
@@ -2734,6 +2741,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'pinned': pinned,
         if (images.isNotEmpty) 'images': images,
         if (unlockAt != null && unlockAt.trim().isNotEmpty) 'unlockAt': unlockAt.trim(),
+        if (folder != null && folder.trim().isNotEmpty) 'folder': folder.trim(),
       },
     );
     final raw = json['item'];

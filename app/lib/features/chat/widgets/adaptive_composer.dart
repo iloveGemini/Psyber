@@ -8,8 +8,10 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/media/voice_bridge.dart';
 import '../../../core/models/models.dart';
+import '../../../shared/glass_surface.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
+import 'slash_command_menu.dart';
 
 @immutable
 class PendingAttachment {
@@ -79,6 +81,11 @@ class AdaptiveComposer extends StatefulWidget {
     this.onSelectChatSlot,
     this.onSelectThinkingLevel,
     this.onOpenModelSettings,
+    this.contextUsage,
+    this.wrappingUp = false,
+    this.onWrapUp,
+    this.floatingOverlay = false,
+    this.hasBottomNav = false,
     required this.onSend,
   });
 
@@ -103,8 +110,11 @@ class AdaptiveComposer extends StatefulWidget {
   final VoiceBridge? voiceBridge;
   final String voiceLocale;
   final ValueChanged<String>? onChangeVoiceLocale;
-  final Future<void> Function(VoiceRecordingResult result, {required bool urgent})?
-      onSendVoiceClip;
+  final Future<bool> Function(
+    VoiceRecordingResult result, {
+    required bool urgent,
+    required bool doorNote,
+  })? onSendVoiceClip;
   final ValueListenable<int>? voiceToggleTrigger;
   final VoidCallback? onAbort;
   final String thinkingLevel;
@@ -114,7 +124,12 @@ class AdaptiveComposer extends StatefulWidget {
   final ValueChanged<ModelSlotView>? onSelectChatSlot;
   final ValueChanged<String>? onSelectThinkingLevel;
   final VoidCallback? onOpenModelSettings;
-  final void Function({bool urgent}) onSend;
+  final ContextUsageInfo? contextUsage;
+  final bool wrappingUp;
+  final Future<void> Function()? onWrapUp;
+  final bool floatingOverlay;
+  final bool hasBottomNav;
+  final Future<bool> Function({bool urgent, bool doorNote}) onSend;
 
   @override
   State<AdaptiveComposer> createState() => _AdaptiveComposerState();
@@ -128,7 +143,11 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   final GlobalKey _thinkingAnchorKey = GlobalKey();
   final GlobalKey _inputFieldSubtreeKey = GlobalKey();
   final GlobalKey _composerCardKey = GlobalKey();
-  bool _urgentOpen = false;
+  ComposerMessageModifier? _activeModifier;
+  bool _manualSlashMenuOpen = false;
+  int _slashSelectedIndex = 0;
+  String? _dismissedSlashText;
+  String _lastSlashQueryKey = '';
   bool _inputFocused = false;
 
   _VoiceCaptureMode _voiceMode = _VoiceCaptureMode.idle;
@@ -189,9 +208,136 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     );
   }
 
+  List<SlashCommandSpec> _activeSlashCommands(String text) {
+    if (_isVoiceActive || widget.door.state.isReadOnly) {
+      return const <SlashCommandSpec>[];
+    }
+    final query = extractSlashCommandQuery(text);
+    if (query != null && _dismissedSlashText != text) {
+      return filterSlashCommands(query);
+    }
+    if (_manualSlashMenuOpen) {
+      return kSlashCommandSpecs;
+    }
+    return const <SlashCommandSpec>[];
+  }
+
+  void _onControllerTextChanged() {
+    if (!mounted) return;
+    final text = widget.controller.text;
+    var needsSetState = false;
+    if (_dismissedSlashText != null && text != _dismissedSlashText) {
+      _dismissedSlashText = null;
+      needsSetState = true;
+    }
+    final query = extractSlashCommandQuery(text);
+    if (_manualSlashMenuOpen && text.isNotEmpty && query == null) {
+      _manualSlashMenuOpen = false;
+      needsSetState = true;
+    }
+    final nextQueryKey = query ?? (_manualSlashMenuOpen ? '__manual__' : '');
+    if (nextQueryKey != _lastSlashQueryKey) {
+      _lastSlashQueryKey = nextQueryKey;
+      if (_slashSelectedIndex != 0) {
+        _slashSelectedIndex = 0;
+        needsSetState = true;
+      }
+    }
+    if (needsSetState) {
+      setState(() {});
+    }
+  }
+
+  void _toggleManualSlashMenu() {
+    if (widget.sending || _isVoiceActive) return;
+    final text = widget.controller.text;
+    final currentlyOpen = _activeSlashCommands(text).isNotEmpty;
+    setState(() {
+      if (currentlyOpen) {
+        _manualSlashMenuOpen = false;
+        _dismissedSlashText = extractSlashCommandQuery(text) != null ? text : null;
+      } else {
+        _dismissedSlashText = null;
+        _manualSlashMenuOpen = true;
+        _slashSelectedIndex = 0;
+      }
+    });
+    if (!currentlyOpen) {
+      _inputFocusNode.requestFocus();
+    }
+  }
+
+  bool _isSlashSpecEnabled(SlashCommandSpec spec) => isSlashCommandEnabled(
+        spec,
+        doorState: widget.door.state,
+        wrappingUp: widget.wrappingUp,
+        replying: widget.isReplying,
+      );
+
+  int _nextEnabledSlashIndex(
+    List<SlashCommandSpec> commands,
+    int currentIndex,
+    int delta,
+  ) {
+    if (commands.isEmpty) return 0;
+    for (var step = 1; step <= commands.length; step++) {
+      final candidate = (currentIndex + delta * step) % commands.length;
+      final normalized = candidate < 0 ? candidate + commands.length : candidate;
+      if (_isSlashSpecEnabled(commands[normalized])) {
+        return normalized;
+      }
+    }
+    return currentIndex.clamp(0, commands.length - 1);
+  }
+
+  int _effectiveSlashIndex(List<SlashCommandSpec> commands) {
+    if (commands.isEmpty) return 0;
+    final clamped = _slashSelectedIndex.clamp(0, commands.length - 1);
+    if (_isSlashSpecEnabled(commands[clamped])) return clamped;
+    final firstEnabled = commands.indexWhere(_isSlashSpecEnabled);
+    return firstEnabled >= 0 ? firstEnabled : clamped;
+  }
+
+  void _executeSlashCommand(SlashCommandSpec spec) {
+    if (!_isSlashSpecEnabled(spec)) {
+      return;
+    }
+
+    if (extractSlashCommandQuery(widget.controller.text) != null) {
+      widget.controller.clear();
+    }
+
+    setState(() {
+      _manualSlashMenuOpen = false;
+      _dismissedSlashText = null;
+      _slashSelectedIndex = 0;
+    });
+
+    switch (spec.id) {
+      case SlashCommandId.wrap:
+        if (widget.onWrapUp != null) {
+          unawaited(widget.onWrapUp!());
+        }
+        return;
+      case SlashCommandId.note:
+        setState(() => _activeModifier = ComposerMessageModifier.note);
+        _inputFocusNode.requestFocus();
+        return;
+      case SlashCommandId.urgent:
+        if (widget.door.state == DoorState.closed) {
+          unawaited(_confirmUrgentChannel());
+        } else {
+          setState(() => _activeModifier = ComposerMessageModifier.urgent);
+          _inputFocusNode.requestFocus();
+        }
+        return;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_onControllerTextChanged);
     _inputFocusNode = FocusNode(
       onKeyEvent: (node, event) {
         if (!_isDesktopOrWeb) return KeyEventResult.ignored;
@@ -209,13 +355,54 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
           return KeyEventResult.handled;
         }
 
+        final composing = widget.controller.value.composing;
+        final isComposing = composing.isValid && !composing.isCollapsed;
+
+        final slashCommands = _activeSlashCommands(widget.controller.text);
+        if (slashCommands.isNotEmpty && !isComposing) {
+          final activeIdx = _effectiveSlashIndex(slashCommands);
+          if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+            setState(() {
+              _slashSelectedIndex = _nextEnabledSlashIndex(
+                slashCommands,
+                activeIdx,
+                1,
+              );
+            });
+            return KeyEventResult.handled;
+          }
+          if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+            setState(() {
+              _slashSelectedIndex = _nextEnabledSlashIndex(
+                slashCommands,
+                activeIdx,
+                -1,
+              );
+            });
+            return KeyEventResult.handled;
+          }
+          if (event.logicalKey == LogicalKeyboardKey.escape) {
+            setState(() {
+              _manualSlashMenuOpen = false;
+              _dismissedSlashText = widget.controller.text;
+            });
+            return KeyEventResult.handled;
+          }
+          final isSelectKey = event.logicalKey == LogicalKeyboardKey.tab ||
+              ((event.logicalKey == LogicalKeyboardKey.enter ||
+                      event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+                  !HardwareKeyboard.instance.isShiftPressed);
+          if (isSelectKey) {
+            _executeSlashCommand(slashCommands[activeIdx]);
+            return KeyEventResult.handled;
+          }
+        }
+
         final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
             event.logicalKey == LogicalKeyboardKey.numpadEnter;
         if (!isEnter) return KeyEventResult.ignored;
 
-        // 拼音/日文等输入法处于候选词组合态时不误发
-        final composing = widget.controller.value.composing;
-        if (composing.isValid && !composing.isCollapsed) {
+        if (isComposing) {
           return KeyEventResult.ignored;
         }
         final isPrimarySendCombo =
@@ -223,7 +410,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
             HardwareKeyboard.instance.isControlPressed;
         if (isPrimarySendCombo) {
           if (!widget.sending) {
-            _triggerSend();
+            unawaited(_triggerSend());
           }
           return KeyEventResult.handled;
         }
@@ -231,7 +418,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
           return KeyEventResult.ignored;
         }
         if (!widget.sending) {
-          _triggerSend();
+          unawaited(_triggerSend());
         }
         return KeyEventResult.handled;
       },
@@ -261,12 +448,17 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   @override
   void didUpdateWidget(covariant AdaptiveComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerTextChanged);
+      widget.controller.addListener(_onControllerTextChanged);
+    }
     if (oldWidget.voiceToggleTrigger != widget.voiceToggleTrigger) {
       oldWidget.voiceToggleTrigger?.removeListener(_onExternalVoiceToggle);
       widget.voiceToggleTrigger?.addListener(_onExternalVoiceToggle);
     }
-    if (widget.door.state != DoorState.closed && _urgentOpen) {
-      _urgentOpen = false;
+    if (widget.door.state == DoorState.coolingOff &&
+        _activeModifier == ComposerMessageModifier.urgent) {
+      _activeModifier = null;
     }
   }
 
@@ -465,13 +657,20 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       mimeType: result.mimeType,
     );
 
-    final useUrgent = widget.door.state == DoorState.closed && _urgentOpen;
-    if (_urgentOpen && mounted) {
-      setState(() => _urgentOpen = false);
-    }
+    final sentModifier = _activeModifier;
+    final useUrgent = sentModifier == ComposerMessageModifier.urgent &&
+        widget.door.state != DoorState.coolingOff;
+    final useDoorNote = sentModifier == ComposerMessageModifier.note;
 
     try {
-      await widget.onSendVoiceClip?.call(finalResult, urgent: useUrgent);
+      final sent = await widget.onSendVoiceClip?.call(
+        finalResult,
+        urgent: useUrgent,
+        doorNote: useDoorNote,
+      );
+      if (sent == true && mounted && _activeModifier == sentModifier) {
+        setState(() => _activeModifier = null);
+      }
     } finally {
       _resetVoiceState();
     }
@@ -484,17 +683,26 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     return '$mm:$ss';
   }
 
-  void _triggerSend() {
-    final useUrgent = widget.door.state == DoorState.closed && _urgentOpen;
-    if (_urgentOpen) {
-      setState(() => _urgentOpen = false);
+  Future<void> _triggerSend() async {
+    final slashCommands = _activeSlashCommands(widget.controller.text);
+    if (slashCommands.isNotEmpty) {
+      final idx = _effectiveSlashIndex(slashCommands);
+      _executeSlashCommand(slashCommands[idx]);
+      return;
     }
-    widget.onSend(urgent: useUrgent);
+    final sentModifier = _activeModifier;
+    final useUrgent = sentModifier == ComposerMessageModifier.urgent &&
+        widget.door.state != DoorState.coolingOff;
+    final useDoorNote = sentModifier == ComposerMessageModifier.note;
+    final sent = await widget.onSend(urgent: useUrgent, doorNote: useDoorNote);
+    if (sent && mounted && _activeModifier == sentModifier) {
+      setState(() => _activeModifier = null);
+    }
   }
 
   Future<void> _confirmUrgentChannel() async {
-    if (_urgentOpen) {
-      setState(() => _urgentOpen = false);
+    if (_activeModifier == ComposerMessageModifier.urgent) {
+      setState(() => _activeModifier = null);
       return;
     }
     final colors = context.colors;
@@ -521,7 +729,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       ),
     );
     if (confirmed == true && mounted && widget.door.state == DoorState.closed) {
-      setState(() => _urgentOpen = true);
+      setState(() => _activeModifier = ComposerMessageModifier.urgent);
       _inputFocusNode.requestFocus();
     }
   }
@@ -1036,6 +1244,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerTextChanged);
     widget.voiceToggleTrigger?.removeListener(_onExternalVoiceToggle);
     _voiceClockTimer?.cancel();
     unawaited(_voiceSub?.cancel());
@@ -1151,6 +1360,34 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     );
   }
 
+  Widget _buildSlashTriggerButton(PsyberColors colors, {required bool pillFill}) {
+    final size = pillFill ? 34.0 : 32.0;
+    return IconButton(
+      key: const Key('slash_command_trigger_button'),
+      tooltip: '快捷指令 (/)',
+      padding: EdgeInsets.zero,
+      constraints: BoxConstraints.tightFor(width: size, height: size),
+      style: IconButton.styleFrom(
+        minimumSize: Size(size, size),
+        fixedSize: Size(size, size),
+        backgroundColor: _manualSlashMenuOpen
+            ? colors.accentSoft
+            : (pillFill ? colors.celadonWash : Colors.transparent),
+        shape: const CircleBorder(),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onPressed: widget.sending ? null : _toggleManualSlashMenu,
+      icon: Text(
+        '/',
+        style: PsyberTheme.monoStyle.copyWith(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+          color: _manualSlashMenuOpen ? colors.accent : colors.inkQuiet,
+        ),
+      ),
+    );
+  }
+
   Widget _buildModelThinkingCapsule(
     PsyberColors colors, {
     required bool isDesktop,
@@ -1220,8 +1457,9 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     required bool isUrgentActive,
     required bool isDoorNote,
     required bool isDesktop,
+    bool compact = false,
   }) {
-    final size = isDesktop ? 32.0 : 34.0;
+    final size = (isDesktop || compact) ? 32.0 : 34.0;
     if (widget.isReplying) {
       return Tooltip(
         message: '停止生成',
@@ -1268,7 +1506,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
             shape: const CircleBorder(),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
-          onPressed: widget.sending ? null : _triggerSend,
+          onPressed: widget.sending ? null : () => unawaited(_triggerSend()),
           icon: widget.sending
               ? SizedBox(
                   width: 13,
@@ -1473,6 +1711,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                     style: PsyberTheme.monoStyle.copyWith(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
+                      fontFeatures: PsyberTheme.tabularFigures,
                       color: accentColor,
                     ),
                   ),
@@ -1578,9 +1817,18 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     required bool isDoorNote,
     required bool singleLinePill,
   }) {
-    final hintText = isUrgentActive
-        ? '紧急直达（仅此一条）…'
-        : (isDoorNote ? '写下要塞进门缝的纸条…' : '说点什么…');
+    final String hintText;
+    if (isUrgentActive) {
+      hintText = '紧急直达（仅此一条）…';
+    } else if (widget.door.state == DoorState.closed) {
+      hintText = '门关着，发出去会变成门缝纸条 · 输入 / 可用紧急通道';
+    } else if (widget.door.state == DoorState.coolingOff) {
+      hintText = '冷静期中，发出去会变成门缝纸条…';
+    } else if (isDoorNote) {
+      hintText = '写下要塞进门缝的纸条（不打扰）…';
+    } else {
+      hintText = '说点什么…';
+    }
     return KeyedSubtree(
       key: _inputFieldSubtreeKey,
       child: TextField(
@@ -1597,7 +1845,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
           color: colors.inkDeep,
         ),
         textInputAction: _isDesktopOrWeb ? TextInputAction.newline : TextInputAction.send,
-        onSubmitted: _isDesktopOrWeb ? null : (_) => _triggerSend(),
+        onSubmitted: _isDesktopOrWeb ? null : (_) => unawaited(_triggerSend()),
         decoration: InputDecoration(
           filled: false,
           hintText: hintText,
@@ -1659,20 +1907,33 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
 
     final isDesktopLayout =
         _isDesktopOrWeb || MediaQuery.sizeOf(context).width >= 720;
-    final canUseUrgent = door.state == DoorState.closed;
-    final isUrgentActive = canUseUrgent && _urgentOpen;
-    final isDoorNote = door.state.isDoorNoteMode && !isUrgentActive;
+    final isUrgentActive = _activeModifier == ComposerMessageModifier.urgent &&
+        door.state != DoorState.coolingOff;
+    final isDoorNote =
+        (door.state.isDoorNoteMode || _activeModifier == ComposerMessageModifier.note) &&
+            !isUrgentActive;
     final isQuiet = door.state == DoorState.quiet;
     final showModelCapsule =
         widget.onSelectThinkingLevel != null || widget.onSelectChatSlot != null;
 
     final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final isFloatingMobile = widget.floatingOverlay && !isDesktopLayout;
     final bottomPad = isDesktopLayout
         ? 14.0
-        : (bottomSafe > 0 ? math.max(bottomSafe - 16.0, 10.0) : 8.0);
+        : (isFloatingMobile
+            ? (widget.hasBottomNav
+                ? 0.0
+                : (bottomSafe > 0 ? math.max(bottomSafe - 18.0, 6.0) : 6.0))
+            : (bottomSafe > 0 ? math.max(bottomSafe - 16.0, 10.0) : 8.0));
+    final horizontalPad = isFloatingMobile ? 12.0 : 16.0;
 
     return Container(
-      padding: EdgeInsets.fromLTRB(16, 4, 16, bottomPad),
+      padding: EdgeInsets.fromLTRB(
+        horizontalPad,
+        isFloatingMobile ? 2 : 4,
+        horizontalPad,
+        bottomPad,
+      ),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: PsyberTheme.readingMaxWidth),
@@ -1691,6 +1952,8 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
               ValueListenableBuilder<TextEditingValue>(
                 valueListenable: widget.controller,
                 builder: (context, textValue, _) {
+                  final slashCommands = _activeSlashCommands(textValue.text);
+                  final showSlashMenu = !_isVoiceActive && slashCommands.isNotEmpty;
                   final hasDraft = textValue.text.trim().isNotEmpty ||
                       widget.pendingAttachments.isNotEmpty ||
                       widget.pendingVideoClip != null ||
@@ -1701,11 +1964,13 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                       !widget.isReplying &&
                       !widget.isDraggingFiles &&
                       !_isVoiceActive &&
-                      !door.state.isDoorNoteMode;
+                      !door.state.isDoorNoteMode &&
+                      _activeModifier == null &&
+                      !showSlashMenu;
 
                   final borderRadius = BorderRadius.circular(
                     showSingleLineMobilePill
-                        ? 28
+                        ? 26
                         : (isDoorNote ? 14 : (isDesktopLayout ? 18 : 20)),
                   );
                   final borderColor = _voiceMode == _VoiceCaptureMode.canceling
@@ -1718,36 +1983,11 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                   ? colors.dangerInk
                                   : (isDoorNote
                                       ? colors.hairlineWarm
-                                      : colors.hairline))));
+                                      : (_inputFocused
+                                          ? colors.accentBorder
+                                          : colors.hairline)))));
 
-                  return AnimatedSize(
-                    duration: const Duration(milliseconds: 180),
-                    curve: Curves.easeOutCubic,
-                    alignment: Alignment.bottomCenter,
-                    child: Container(
-                      key: _composerCardKey,
-                      decoration: BoxDecoration(
-                        color: isDoorNote ? colors.slipPaper : colors.letterSurface,
-                        borderRadius: borderRadius,
-                        border: Border.all(
-                          color: borderColor,
-                          width: (widget.isDraggingFiles ||
-                                  isUrgentActive ||
-                                  _voiceMode == _VoiceCaptureMode.canceling)
-                              ? 1.5
-                              : 1,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: colors.isDark ? 0.18 : 0.04,
-                            ),
-                            blurRadius: 12,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      child: _isVoiceActive
+                  final composerBody = _isVoiceActive
                           ? _buildVoiceRecordingCard(
                               colors,
                               isDesktop: isDesktopLayout,
@@ -1755,11 +1995,16 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                             )
                           : showSingleLineMobilePill
                           ? Padding(
-                              padding: const EdgeInsets.fromLTRB(8, 7, 8, 7),
+                              padding: isFloatingMobile
+                                  ? const EdgeInsets.fromLTRB(6, 5, 6, 5)
+                                  : const EdgeInsets.fromLTRB(8, 7, 8, 7),
                                 child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.center,
                                   children: [
-                                    _buildAddMediaButton(colors, pillFill: true),
+                                    _buildAddMediaButton(
+                                      colors,
+                                      pillFill: !isFloatingMobile,
+                                    ),
                                     Expanded(
                                       child: _buildInputField(
                                         colors,
@@ -1774,6 +2019,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                       isUrgentActive: isUrgentActive,
                                       isDoorNote: isDoorNote,
                                       isDesktop: false,
+                                      compact: isFloatingMobile,
                                     ),
                                   ],
                                 ),
@@ -1803,71 +2049,8 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                         ],
                                       ),
                                     ),
-                                  if (door.state.isDoorNoteMode) ...[
-                                    Padding(
-                                      padding: const EdgeInsets.fromLTRB(16, 9, 10, 6),
-                                      child: Row(
-                                        children: [
-                                          Icon(
-                                            isUrgentActive
-                                                ? PhosphorIconsLight.lightning
-                                                : PhosphorIconsLight.envelopeSimpleOpen,
-                                            size: 14,
-                                            color: isUrgentActive
-                                                ? colors.dangerInk
-                                                : colors.thresholdAmber,
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Expanded(
-                                            child: Text(
-                                              isUrgentActive
-                                                  ? '紧急直达（仅此一条）· 发完自动重新关上'
-                                                  : '门缝纸条 · 写入后不会打扰或强迫回复',
-                                              style: PsyberTheme.editorialSerif.copyWith(
-                                                fontSize: 12,
-                                                color: isUrgentActive
-                                                    ? colors.dangerInk
-                                                    : colors.thresholdAmber,
-                                              ),
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                          if (canUseUrgent)
-                                            TextButton(
-                                              key: const Key('urgent_channel_button'),
-                                              onPressed: widget.sending
-                                                  ? null
-                                                  : () => unawaited(_confirmUrgentChannel()),
-                                              style: TextButton.styleFrom(
-                                                padding: const EdgeInsets.symmetric(
-                                                  horizontal: 8,
-                                                  vertical: 2,
-                                                ),
-                                                minimumSize: Size.zero,
-                                                tapTargetSize:
-                                                    MaterialTapTargetSize.shrinkWrap,
-                                                foregroundColor: isUrgentActive
-                                                    ? colors.inkQuiet
-                                                    : colors.thresholdAmber,
-                                              ),
-                                              child: Text(
-                                                isUrgentActive ? '取消紧急' : '有急事',
-                                                style: const TextStyle(fontSize: 11.5),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                    CustomPaint(
-                                      size: const Size(double.infinity, 1),
-                                      painter: _DashedHairlinePainter(
-                                        isUrgentActive
-                                            ? colors.dangerSoft
-                                            : colors.hairlineWarm,
-                                      ),
-                                    ),
-                                  ],
-                                  if (widget.pendingAttachments.isNotEmpty ||
+                                  if (_activeModifier != null ||
+                                      widget.pendingAttachments.isNotEmpty ||
                                       widget.pendingVideoClip != null ||
                                       widget.pendingSticker != null)
                                     Padding(
@@ -1875,7 +2058,15 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                       child: Wrap(
                                         spacing: 8,
                                         runSpacing: 8,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
                                         children: [
+                                          if (_activeModifier != null)
+                                            ComposerModifierChip(
+                                              modifier: _activeModifier!,
+                                              onClear: () => setState(
+                                                () => _activeModifier = null,
+                                              ),
+                                            ),
                                           if (widget.pendingSticker != null)
                                             _PendingStickerChip(
                                               key: const Key('pending_sticker_chip'),
@@ -1920,6 +2111,11 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                           colors,
                                           pillFill: !isDesktopLayout,
                                         ),
+                                        const SizedBox(width: 4),
+                                        _buildSlashTriggerButton(
+                                          colors,
+                                          pillFill: !isDesktopLayout,
+                                        ),
                                         if (!isDesktopLayout && showModelCapsule) ...[
                                           const SizedBox(width: 6),
                                           _buildModelThinkingCapsule(
@@ -1948,8 +2144,81 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                     ),
                                   ),
                                 ],
+                              );
+
+                  final composerCard = AnimatedSize(
+                    duration: const Duration(milliseconds: 180),
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.bottomCenter,
+                    child: (isFloatingMobile && !isDoorNote)
+                        ? KeyedSubtree(
+                            key: _composerCardKey,
+                            child: PsyberGlassSurface(
+                              borderRadius: borderRadius,
+                              blurSigma: 18.0,
+                              tintOpacity: colors.isDark ? 0.76 : 0.82,
+                              borderColor: borderColor,
+                              child: composerBody,
+                            ),
+                          )
+                        : AnimatedContainer(
+                            key: _composerCardKey,
+                            duration: const Duration(milliseconds: 150),
+                            curve: Curves.easeOutCubic,
+                            decoration: BoxDecoration(
+                              color: isDoorNote
+                                  ? colors.slipPaper
+                                  : colors.letterSurface,
+                              borderRadius: borderRadius,
+                              border: Border.all(
+                                color: borderColor,
+                                width: (widget.isDraggingFiles ||
+                                        isUrgentActive ||
+                                        _voiceMode ==
+                                            _VoiceCaptureMode.canceling)
+                                    ? 1.5
+                                    : 1,
                               ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(
+                                    alpha: colors.isDark
+                                        ? (_inputFocused ? 0.24 : 0.16)
+                                        : (_inputFocused ? 0.06 : 0.03),
+                                  ),
+                                  blurRadius: _inputFocused ? 20 : 14,
+                                  offset: Offset(0, _inputFocused ? 4 : 2),
+                                ),
+                                BoxShadow(
+                                  color: Colors.black.withValues(
+                                    alpha: colors.isDark ? 0.12 : 0.025,
+                                  ),
+                                  blurRadius: 4,
+                                  offset: const Offset(0, 1),
+                                ),
+                              ],
+                            ),
+                            child: composerBody,
+                          ),
+                  );
+
+                  if (!showSlashMenu) return composerCard;
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SlashCommandMenu(
+                        commands: slashCommands,
+                        selectedIndex: _effectiveSlashIndex(slashCommands),
+                        doorState: door.state,
+                        activeModifier: _activeModifier,
+                        contextUsage: widget.contextUsage,
+                        wrappingUp: widget.wrappingUp,
+                        replying: widget.isReplying,
+                        onSelect: _executeSlashCommand,
                       ),
+                      composerCard,
+                    ],
                   );
                 },
               ),
@@ -2206,25 +2475,3 @@ class _PendingThumbChip extends StatelessWidget {
   }
 }
 
-class _DashedHairlinePainter extends CustomPainter {
-  const _DashedHairlinePainter(this.color);
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1;
-    const dashWidth = 5.0;
-    const dashGap = 4.0;
-    var x = 0.0;
-    while (x < size.width) {
-      canvas.drawLine(Offset(x, 0), Offset((x + dashWidth).clamp(0, size.width), 0), paint);
-      x += dashWidth + dashGap;
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _DashedHairlinePainter oldDelegate) =>
-      oldDelegate.color != color;
-}

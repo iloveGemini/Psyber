@@ -48,43 +48,6 @@ class TimelineDateDivider extends StatelessWidget {
     final label = formatTimestamp(epochMs);
     if (label.isEmpty) return const SizedBox.shrink();
     final colors = context.colors;
-    if (colors.useReadingChrome) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: PsyberTheme.readingMaxWidth),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Divider(
-                    height: 1,
-                    color: colors.hairline.withValues(alpha: 0.75),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Text(
-                    '· $label ·',
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 11.5,
-                      letterSpacing: 0.6,
-                      color: colors.inkFaint,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: Divider(
-                    height: 1,
-                    color: colors.hairline.withValues(alpha: 0.75),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 14),
       child: Center(
@@ -92,6 +55,7 @@ class TimelineDateDivider extends StatelessWidget {
           label,
           style: TextStyle(
             fontSize: 11.5,
+            fontFeatures: PsyberTheme.tabularFigures,
             color: colors.inkFaint,
           ),
         ),
@@ -367,6 +331,7 @@ class MessageBubbleRow extends StatefulWidget {
     this.isLatestAssistantMessage = false,
     this.isInActiveSession = true,
     this.hasSubsequentInSession = false,
+    this.isNewTurn = false,
     required this.doorState,
     this.voiceBridge,
   });
@@ -378,6 +343,7 @@ class MessageBubbleRow extends StatefulWidget {
   final bool isLatestAssistantMessage;
   final bool isInActiveSession;
   final bool hasSubsequentInSession;
+  final bool isNewTurn;
   final DoorState doorState;
   final VoiceBridge? voiceBridge;
 
@@ -716,7 +682,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     const paperCardQuiet = Color(0xFF7B746B);
     const paperCardAccent = Color(0xFFA2644C);
     const paperCardHairline = Color(0xFFCCA391);
-    // 紧急卡片采用深砖红实心底，与旧书暖纸普通气泡 (#A2644C) 拉开区分
+    // 紧急卡片采用深砖红实心底，与普通暖燕麦气泡拉开区分
     const urgentCardBg = Color(0xFF8C4332);
     const urgentCardInk = Color(0xFFFAF6EE);
 
@@ -731,16 +697,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 ? 3
                 : isUrgentCard
                     ? 12
-                    : colors.useReadingChrome
-                        ? 8
-                        : 10),
+                    : 16),
             border: item.isDoorNote
                 ? Border.all(color: paperCardHairline)
                 : isUrgentCard
                     ? Border.all(color: urgentCardInk.withValues(alpha: 0.18))
-                    : colors.userBubble == colors.accent
-                        ? null
-                        : Border.all(color: colors.hairline),
+                    : null,
             boxShadow: (item.isDoorNote || isUrgentCard)
                 ? [
                     BoxShadow(
@@ -998,11 +960,11 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 ),
               if (hasText || item.urgent || hasVoice)
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(isUrgentCard ? 12 : (colors.useReadingChrome ? 8 : 10)),
+                  borderRadius: BorderRadius.circular(isUrgentCard ? 12 : 16),
                   child: Stack(
                     children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
                         decoration: bubbleDecoration,
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1256,16 +1218,14 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                         child: RichMessageText(
                           text: item.blocks[i].text,
                           selectable: MediaQuery.sizeOf(context).width >= 720,
-                          baseStyle: (item.isDoorNote || isUrgentCard || colors.useReadingChrome)
+                          baseStyle: (item.isDoorNote || isUrgentCard)
                               ? PsyberTheme.editorialSerif.copyWith(
                                   fontSize: 15.5,
                                   height: 1.74,
                                   letterSpacing: 0.2,
                                   color: item.isDoorNote
                                       ? paperCardInk
-                                      : isUrgentCard
-                                          ? urgentCardInk
-                                          : colors.inkDeep,
+                                      : urgentCardInk,
                                 )
                               : TextStyle(
                                   fontSize: 15.5,
@@ -1289,17 +1249,15 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                               height: 1.62,
                               color: colors.userText,
                             )
-                          // 纸卡片/紧急卡片/阅读主题保留衬线体；默认主题住户消息用清爽无衬线
-                          : (item.isDoorNote || isUrgentCard || colors.useReadingChrome)
+                          // 纸卡片/紧急卡片保留衬线体；常规住户消息用清爽无衬线
+                          : (item.isDoorNote || isUrgentCard)
                               ? PsyberTheme.editorialSerif.copyWith(
                                   fontSize: 15.5,
                                   height: 1.74,
                                   letterSpacing: 0.2,
                                   color: item.isDoorNote
                                       ? paperCardInk
-                                      : isUrgentCard
-                                          ? urgentCardInk
-                                          : colors.inkDeep,
+                                      : urgentCardInk,
                                 )
                               : TextStyle(
                                   fontSize: 15.5,
@@ -1363,6 +1321,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                           '${item.version} / ${item.versionCount}',
                           style: TextStyle(
                             fontSize: 11.5,
+                            fontFeatures: PsyberTheme.tabularFigures,
                             color: colors.inkQuiet,
                           ),
                         ),
@@ -1527,7 +1486,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
               _openContextActions();
             },
             child: Padding(
-              padding: const EdgeInsets.only(top: 6, bottom: 2),
+              padding: EdgeInsets.only(top: widget.isNewTurn ? 14 : 4, bottom: 2),
               child: Align(
                 alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
                 child: Column(
@@ -1625,9 +1584,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
 
     Widget buildActionRow() {
       return Padding(
-        padding: const EdgeInsets.only(top: 3),
+        padding: const EdgeInsets.only(top: 2),
         child: SizedBox(
-          height: 24,
+          height: 22,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -1773,19 +1732,12 @@ class StreamingAssistantBubble extends StatelessWidget {
     final hasLiveBlocks = visibleBlocks.isNotEmpty;
     final hasVisibleBody =
         hasLiveBlocks || active.text.trim().isNotEmpty || liveSticker != null || liveCue != null;
-    final textBaseStyle = colors.useReadingChrome
-        ? PsyberTheme.editorialSerif.copyWith(
-            fontSize: 15.5,
-            height: 1.74,
-            letterSpacing: 0.2,
-            color: colors.inkDeep,
-          )
-        : TextStyle(
-            fontSize: 15.5,
-            height: 1.72,
-            letterSpacing: 0.15,
-            color: colors.inkDeep,
-          );
+    final textBaseStyle = TextStyle(
+      fontSize: 15.5,
+      height: 1.72,
+      letterSpacing: 0.15,
+      color: colors.inkDeep,
+    );
 
     Widget buildStreamingSticker(StickerView sticker, {double bottomGap = 0}) {
       return Padding(

@@ -206,7 +206,7 @@ Future<void> showStickerUploadDialog(
   );
 }
 
-/// 快捷外观与阅读色板卡片（复用于侧边栏 Popover 与移动端底部 Sheet）。
+/// 快捷外观主题卡片（复用于侧边栏 Popover 与移动端底部 Sheet）。
 class AppearanceQuickCard extends StatelessWidget {
   const AppearanceQuickCard({
     super.key,
@@ -229,7 +229,7 @@ class AppearanceQuickCard extends StatelessWidget {
             Icon(PhosphorIconsLight.palette, size: 16, color: colors.inkDeep),
             const SizedBox(width: 7),
             Text(
-              '外观与阅读色板',
+              '外观主题',
               style: PsyberTheme.editorialSerif.copyWith(
                 fontSize: 15,
                 fontWeight: FontWeight.w500,
@@ -253,7 +253,7 @@ class AppearanceQuickCard extends StatelessWidget {
   }
 }
 
-/// 可复用的主题模式与 5 套阅读色板选择器。
+/// 可复用的暖纸日夜双态外观选择器（跟随系统 / 暖纸白 / 曜夜暖黑）。
 class ThemePaletteSelector extends StatelessWidget {
   const ThemePaletteSelector({
     super.key,
@@ -266,149 +266,48 @@ class ThemePaletteSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: controller.themeModeNotifier,
       builder: (context, currentMode, _) {
-        return ValueListenableBuilder<PsyberPalette>(
-          valueListenable: controller.lightPaletteNotifier,
-          builder: (context, lightPalette, _) {
-            return ValueListenableBuilder<PsyberPalette>(
-              valueListenable: controller.darkPaletteNotifier,
-              builder: (context, darkPalette, _) {
-                final body = Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _ThemeChip(
-                            key: const Key('theme_mode_system'),
-                            label: '跟随系统',
-                            icon: PhosphorIconsLight.circleHalf,
-                            selected: currentMode == ThemeMode.system,
-                            onTap: () => controller.setThemeMode(ThemeMode.system),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _ThemeChip(
-                            key: const Key('theme_mode_light'),
-                            label: '日间浅色',
-                            icon: PhosphorIconsLight.sun,
-                            selected: currentMode == ThemeMode.light,
-                            onTap: () => controller.setThemeMode(ThemeMode.light),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _ThemeChip(
-                            key: const Key('theme_mode_dark'),
-                            label: '夜间深色',
-                            icon: PhosphorIconsLight.moon,
-                            selected: currentMode == ThemeMode.dark,
-                            onTap: () => controller.setThemeMode(ThemeMode.dark),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '阅读色板（日间与夜间分别保存）',
-                      style: TextStyle(fontSize: 11, color: colors.inkQuiet),
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final palette in PsyberPalette.values)
-                          Builder(
-                            builder: (context) {
-                              final isSavedSlot =
-                                  palette == lightPalette || palette == darkPalette;
-                              final isActive = switch (currentMode) {
-                                ThemeMode.light => palette == lightPalette,
-                                ThemeMode.dark => palette == darkPalette,
-                                ThemeMode.system => isSavedSlot,
-                              };
-                              final slotHint = palette == lightPalette
-                                  ? ' · 日'
-                                  : palette == darkPalette
-                                      ? ' · 夜'
-                                      : '';
-                              return InkWell(
-                                key: Key('palette_${palette.name}'),
-                                borderRadius: BorderRadius.circular(8),
-                                onTap: () => controller.setPalette(palette),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 9,
-                                    vertical: 6,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: isActive
-                                        ? colors.accentSoft
-                                        : colors.mineralCanvas,
-                                    borderRadius: BorderRadius.circular(8),
-                                    border: Border.all(
-                                      color: isActive
-                                          ? colors.accentBorder
-                                          : isSavedSlot
-                                              ? colors.hairlineWarm
-                                              : colors.hairline,
-                                      width: isActive ? 1.3 : 1.0,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        width: 11,
-                                        height: 11,
-                                        decoration: BoxDecoration(
-                                          color: palette.swatchBg,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: palette.swatchAccent,
-                                            width: 2,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 5),
-                                      Text(
-                                        '${palette.label}$slotHint',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: isActive
-                                              ? FontWeight.w600
-                                              : FontWeight.w400,
-                                          color: isActive
-                                              ? colors.inkDeep
-                                              : colors.inkQuiet,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-                );
-                if (!framed) return body;
-                return _SurfaceBox(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: body,
-                  ),
-                );
-              },
-            );
-          },
+        final body = Row(
+          children: [
+            Expanded(
+              child: _ThemeChip(
+                key: const Key('theme_mode_system'),
+                label: '跟随系统',
+                icon: PhosphorIconsLight.circleHalf,
+                selected: currentMode == ThemeMode.system,
+                onTap: () => controller.setThemeMode(ThemeMode.system),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _ThemeChip(
+                key: const Key('theme_mode_light'),
+                label: '暖纸白',
+                icon: PhosphorIconsLight.sun,
+                selected: currentMode == ThemeMode.light,
+                onTap: () => controller.setThemeMode(ThemeMode.light),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _ThemeChip(
+                key: const Key('theme_mode_dark'),
+                label: '曜夜暖黑',
+                icon: PhosphorIconsLight.moon,
+                selected: currentMode == ThemeMode.dark,
+                onTap: () => controller.setThemeMode(ThemeMode.dark),
+              ),
+            ),
+          ],
+        );
+        if (!framed) return body;
+        return _SurfaceBox(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: body,
+          ),
         );
       },
     );
@@ -612,12 +511,11 @@ class _SettingsPageState extends State<SettingsPage> {
         if (activeNames.isEmpty) return '已启用 · 尚未开启具体感知源';
         return '已开启 ${activeNames.length} 路 · ${activeNames.join(' / ')}';
       case SettingsSection.appearance:
-        final modeLabel = switch (mode) {
+        return switch (mode) {
           ThemeMode.system => '跟随系统',
-          ThemeMode.light => '日间浅色',
-          ThemeMode.dark => '夜间深色',
+          ThemeMode.light => '暖纸白',
+          ThemeMode.dark => '曜夜暖黑',
         };
-        return palette != null ? '$modeLabel · ${palette.label}' : modeLabel;
       case SettingsSection.toolsDevices:
         final builtinToolCount =
             (snap?.tools ?? const <ToolCatalogItemView>[])
@@ -1923,7 +1821,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        const _SectionLabel('明暗与阅读色板'),
+        const _SectionLabel('外观主题'),
         ThemePaletteSelector(controller: widget.controller, framed: true),
         const SizedBox(height: 18),
         const _SectionLabel('居所双人头像'),
