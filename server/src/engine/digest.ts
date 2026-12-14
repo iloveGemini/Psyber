@@ -1,6 +1,7 @@
 import type { PsyberConfig } from "../core/config.ts";
 import type { MediaStore } from "../core/media.ts";
 import { redactSecrets } from "../core/redact.ts";
+import type { AudioDigestClient } from "../llm/audio_digest.ts";
 import type { ChatImageContent, ChatModelClient } from "../llm/client.ts";
 import { withTimeoutSignal } from "../llm/router.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
@@ -43,20 +44,29 @@ export function isDigestSlotConfigured(config: PsyberConfig): boolean {
   );
 }
 
+export interface VoiceClipDigestInput {
+  mediaHash: string;
+  durationSec: number;
+  mimeType?: string;
+  source?: "mic" | "system_audio";
+}
+
 export interface GenerateAttachmentDigestOptions {
-  digestModel: ChatModelClient;
+  digestModel?: ChatModelClient;
+  audioDigestClient?: AudioDigestClient;
   media: MediaStore;
   attachments?: string[];
   videoClip?: { durationSec: number; frameHashes: string[] };
+  voiceClip?: VoiceClipDigestInput;
   userText?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
 
 /**
- * 调用轻量 digest 视觉模型生成客观文字摘要：
- * - 支持图片附件与短视频抽帧；
- * - 任何超时、缺图或模型异常均静默返回 null，绝不阻塞或影响主对话。
+ * 调用轻量 digest 视觉/音频模型生成客观文字摘要：
+ * - 支持图片附件、短视频抽帧与电脑/语音音频片段；
+ * - 任何超时、缺媒体或模型异常均静默返回 null，绝不阻塞或影响主对话。
  */
 export async function generateAttachmentDigest(
   opts: GenerateAttachmentDigestOptions,
@@ -73,73 +83,114 @@ export async function generateAttachmentDigest(
     }
   }
   const uniqueHashes = Array.from(new Set(rawHashes)).slice(0, MAX_DIGEST_IMAGES);
-  if (uniqueHashes.length === 0) return null;
 
-  const images: ChatImageContent[] = [];
-  for (const hash of uniqueHashes) {
-    const asset = await opts.media.readForLlm(hash);
-    if (!asset || asset.expired || !asset.mimeType.startsWith("image/")) continue;
-    images.push({
-      type: "image",
-      data: asset.base64,
-      mimeType: asset.mimeType,
-    });
-  }
-  if (images.length === 0) return null;
-
-  const isVideo = Boolean(opts.videoClip && opts.videoClip.frameHashes.length > 0);
-  const contextLine = opts.userText?.trim()
-    ? `用户附言（仅供参考上下文，不要复述附言本身）：${opts.userText.trim().slice(0, 160)}\n`
-    : "";
-  const instruction = isVideo
-    ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(opts.videoClip!.durationSec))} 秒短视频按时间顺序提取的 ${images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
-    : `${contextLine}请客观概括以下 ${images.length} 张图片的画面内容。`;
-
-  const { signal, cleanup } = withTimeoutSignal(
-    opts.signal,
-    opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
-  );
-  try {
-    let text = "";
-    for await (const chunk of opts.digestModel.stream({
-      systemPrompt: DIGEST_SYSTEM_PROMPT,
-      messages: [
-        {
-          role: "user",
-          content: [{ type: "text", text: instruction }, ...images],
-          timestamp: Date.now(),
-        },
-      ],
-      tools: [],
-      maxTokens: 512,
-      thinkingLevel: "off",
-      signal,
-    })) {
-      if (signal.aborted) return null;
-      if (chunk.type === "error") return null;
-      if (chunk.type === "text_delta") {
-        text += chunk.delta;
-      }
+  const visualPromise: Promise<string | null> = (async () => {
+    if (uniqueHashes.length === 0 || !opts.digestModel) return null;
+    const images: ChatImageContent[] = [];
+    for (const hash of uniqueHashes) {
+      const asset = await opts.media.readForLlm(hash);
+      if (!asset || asset.expired || !asset.mimeType.startsWith("image/")) continue;
+      images.push({
+        type: "image",
+        data: asset.base64,
+        mimeType: asset.mimeType,
+      });
     }
-    const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
-    if (!cleaned) return null;
-    return cleaned.length > MAX_DIGEST_CHARS
-      ? `${cleaned.slice(0, MAX_DIGEST_CHARS - 1)}…`
-      : cleaned;
-  } catch {
-    return null;
-  } finally {
-    cleanup();
-  }
+    if (images.length === 0) return null;
+    const isVideo = Boolean(opts.videoClip && opts.videoClip.frameHashes.length > 0);
+    const contextLine = opts.userText?.trim()
+      ? `用户附言（仅供参考上下文，不要复述附言本身）：${redactSecrets(opts.userText.trim().slice(0, 160)).text}\n`
+      : "";
+    const instruction = isVideo
+      ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(opts.videoClip!.durationSec))} 秒短视频按时间顺序提取的 ${images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
+      : `${contextLine}请客观概括以下 ${images.length} 张图片的画面内容。`;
+
+    const { signal, cleanup } = withTimeoutSignal(
+      opts.signal,
+      opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+    );
+    try {
+      let text = "";
+      for await (const chunk of opts.digestModel.stream({
+        systemPrompt: DIGEST_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: instruction }, ...images],
+            timestamp: Date.now(),
+          },
+        ],
+        tools: [],
+        maxTokens: 512,
+        thinkingLevel: "off",
+        signal,
+      })) {
+        if (signal.aborted) break;
+        if (chunk.type === "error") {
+          text = "";
+          break;
+        }
+        if (chunk.type === "text_delta") {
+          text += chunk.delta;
+        }
+      }
+      const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
+      if (!cleaned) return null;
+      return cleaned.length > MAX_DIGEST_CHARS
+        ? `${cleaned.slice(0, MAX_DIGEST_CHARS - 1)}…`
+        : cleaned;
+    } catch {
+      // 视觉摘要异常静默降级
+      return null;
+    } finally {
+      cleanup();
+    }
+  })();
+
+  const audioPromise: Promise<string | null> = (async () => {
+    if (!opts.voiceClip || !opts.audioDigestClient) return null;
+    const audioAsset = await opts.media.readForLlm(opts.voiceClip.mediaHash);
+    if (!audioAsset || audioAsset.expired || !audioAsset.mimeType.startsWith("audio/")) {
+      return null;
+    }
+    const { signal, cleanup } = withTimeoutSignal(
+      opts.signal,
+      opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+    );
+    try {
+      return await opts.audioDigestClient.summarizeAudio({
+        audioBase64: audioAsset.base64,
+        mimeType: opts.voiceClip.mimeType?.trim() || audioAsset.mimeType,
+        durationSec: opts.voiceClip.durationSec,
+        source: opts.voiceClip.source,
+        userText: opts.userText,
+        signal,
+      });
+    } catch {
+      return null;
+    } finally {
+      cleanup();
+    }
+  })();
+
+  const [visualDigest, audioDigest] = await Promise.all([visualPromise, audioPromise]);
+
+  const combined = [visualDigest, audioDigest].filter((s): s is string => Boolean(s && s.trim())).join("；");
+  if (!combined) return null;
+  return combined.length > MAX_DIGEST_CHARS
+    ? `${combined.slice(0, MAX_DIGEST_CHARS - 1)}…`
+    : combined;
 }
 
 export interface RunEventDigestOptions {
   eventId: string;
   events: EventStore;
-  digestModel: ChatModelClient;
+  digestModel?: ChatModelClient;
+  audioDigestClient?: AudioDigestClient;
   media: MediaStore;
   attachments?: string[];
   videoClip?: { durationSec: number; frameHashes: string[] };
+  voiceClip?: VoiceClipDigestInput;
   userText?: string;
   timeoutMs?: number;
   force?: boolean;
@@ -173,9 +224,11 @@ export async function digestEventAttachments(
 
   const digest = await generateAttachmentDigest({
     digestModel: opts.digestModel,
+    audioDigestClient: opts.audioDigestClient,
     media: opts.media,
     attachments: opts.attachments,
     videoClip: opts.videoClip,
+    voiceClip: opts.voiceClip,
     userText: opts.userText ?? existing.content,
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,

@@ -7,6 +7,7 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/media/desktop_media.dart';
 import '../../../core/media/image_picker.dart';
+import '../../../core/media/system_audio_bridge.dart';
 import '../../../core/media/voice_bridge.dart';
 import '../../../core/models/models.dart';
 import '../../../core/network/api_client.dart';
@@ -39,6 +40,7 @@ class ChatPage extends StatefulWidget {
     required this.controller,
     this.imagePicker,
     this.voiceBridge,
+    this.systemAudioBridge,
     this.embedded = false,
     this.hasTopActivityBanner = false,
     this.onOpenMobileStatus,
@@ -51,6 +53,7 @@ class ChatPage extends StatefulWidget {
   final AppController controller;
   final ImageFilePicker? imagePicker;
   final VoiceBridge? voiceBridge;
+  final SystemAudioBridge? systemAudioBridge;
   final bool embedded;
   final bool hasTopActivityBanner;
   final VoidCallback? onOpenMobileStatus;
@@ -71,6 +74,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final _voiceToggleTrigger = ValueNotifier<int>(0);
   final List<PendingAttachment> _pendingAttachments = <PendingAttachment>[];
   PendingVideoClip? _pendingVideoClip;
+  PendingSystemAudioClip? _pendingSystemAudioClip;
   StickerView? _pendingSticker;
 
   bool _sending = false;
@@ -255,6 +259,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if ((text.isEmpty &&
             _pendingAttachments.isEmpty &&
             _pendingVideoClip == null &&
+            _pendingSystemAudioClip == null &&
             _pendingSticker == null) ||
         _sending) {
       return false;
@@ -272,11 +277,30 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               durationSec: _pendingVideoClip!.durationSec,
               frameHashes: _pendingVideoClip!.frameHashes,
             );
+      VoiceClipInfo? systemAudioVoiceClip;
+      if (_pendingSystemAudioClip != null && _pendingSystemAudioClip!.bytes.isNotEmpty) {
+        final uploaded = await widget.controller.uploadImage(
+          bytes: _pendingSystemAudioClip!.bytes,
+          filename: 'sysaudio_${DateTime.now().millisecondsSinceEpoch}.m4a',
+          mimeType: _pendingSystemAudioClip!.mimeType,
+        );
+        if (uploaded == null || uploaded.hash.isEmpty) {
+          widget.controller.turnErrorNotifier.value = '电脑音频上传失败，请重试';
+          return false;
+        }
+        systemAudioVoiceClip = VoiceClipInfo(
+          mediaHash: uploaded.hash,
+          durationSec: _pendingSystemAudioClip!.durationSec,
+          mimeType: uploaded.mimeType,
+          source: 'system_audio',
+        );
+      }
       await widget.controller.sendMessage(
         text,
         attachments: attachmentHashes.isEmpty ? null : attachmentHashes,
         stickerId: _pendingSticker?.id,
         videoClip: videoClip,
+        voiceClip: systemAudioVoiceClip,
         urgent: urgent,
         doorNote: doorNote,
       );
@@ -287,6 +311,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         setState(() {
           _pendingAttachments.clear();
           _pendingVideoClip = null;
+          _pendingSystemAudioClip = null;
           _pendingSticker = null;
         });
       }
@@ -1011,6 +1036,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                     controller: _inputController,
                                                     pendingAttachments: _pendingAttachments,
                                                     pendingVideoClip: _pendingVideoClip,
+                                                    pendingSystemAudioClip: _pendingSystemAudioClip,
                                                     pendingSticker: _pendingSticker,
                                                     profile:
                                                         widget.controller.profileNotifier.value,
@@ -1074,6 +1100,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                     },
                                                     onRemoveVideoClip: () {
                                                       setState(() => _pendingVideoClip = null);
+                                                    },
+                                                    onRemoveSystemAudioClip: () {
+                                                      setState(() => _pendingSystemAudioClip = null);
+                                                    },
+                                                    systemAudioBridge: widget.systemAudioBridge,
+                                                    onCapturedSystemAudio: (clip) {
+                                                      setState(() => _pendingSystemAudioClip = clip);
                                                     },
                                                     onClearSticker: () {
                                                       setState(() => _pendingSticker = null);

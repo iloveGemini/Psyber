@@ -10,8 +10,10 @@ import { AsyncMutex } from "../core/mutex.ts";
 import { readPrompt, renderPromptVariables } from "../core/prompts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
+import type { AudioDigestClient } from "../llm/audio_digest.ts";
 import {
   ThinkingBlockAccumulator,
+  type ChatAudioContent,
   type ChatImageContent,
   type ChatMessage,
   type ChatModelClient,
@@ -61,9 +63,11 @@ import {
   digestCinemaTurnEvent,
   digestEventAttachments,
   formatCinemaRelayContent,
+  generateAttachmentDigest,
   isDigestSlotConfigured,
   shouldDigestCinemaSnapshot,
   type CinemaDigestSnapshotInput,
+  type VoiceClipDigestInput,
 } from "./digest.ts";
 import type { HotTidySessionContext } from "./tidy.ts";
 
@@ -193,7 +197,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   drawer_list_user: "看了看对方抽屉露出的标题",
   drawer_request_access: "发起了一次抽屉查阅请求",
   drawer_respond_request: "回应了对方的抽屉查阅请求",
-  view_media: "重新查看了历史图片",
+  view_media: "查看了历史媒体",
   generate_image: "画了一张图",
   chat_history: "翻查了过去的聊天记录",
   memory_history: "回溯了笔记的改动记录",
@@ -247,7 +251,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   drawer_list_user: "趁你不在，看了看你抽屉露出的标题",
   drawer_request_access: "趁你不在，发来了一条抽屉查阅请求",
   drawer_respond_request: "趁你不在，回应了你的抽屉查阅请求",
-  view_media: "趁你不在，查看了一张历史图片",
+  view_media: "趁你不在，查看了历史媒体",
   generate_image: "趁你不在，画了一张图",
   chat_history: "趁你不在，翻查了过去的聊天记录",
   memory_history: "趁你不在，回溯了笔记改动记录",
@@ -616,6 +620,8 @@ export interface DirectEngineDeps {
   decisionClient?: DecisionClient;
   /** 可选附件摘要模型客户端（仅当配置了 llm.slots.digest 或 forceDigestModel=true 时并行触发） */
   digestModel?: ChatModelClient;
+  /** 可选音频摘要客户端（复用 digest 槽位解析结果理解系统音频/语音片段，不新增槽位） */
+  audioDigestClient?: AudioDigestClient;
   /** 可选活跃活动提供者（如内置 cinema 观影插件，用于在 Dynamic Tail 零延迟注入实时画面与时间轴） */
   activityProvider?: ActiveActivityProvider;
   /** 可选自主作息提供者（Dynamic Tail 客观展示下次唤醒/额度，聊着天到点时顺手递送并在成功落盘后确认消费） */
@@ -732,6 +738,7 @@ export class DirectEngine {
   /** 已落盘但仍在等待 turnMutex 的排队用户消息 ID（防止正在执行的早先轮次或相邻轮次提前读到未开跑的消息） */
   private readonly queuedUserEventIds = new Set<string>();
   private readonly digestInFlight = new Set<string>();
+  private readonly attachmentDigestJobs = new Map<string, Promise<string | null>>();
   private readonly pendingDigests = new Set<Promise<unknown>>();
   private readonly turnMutex = new AsyncMutex();
   private needsLegacyContinuity = false;
@@ -1313,15 +1320,32 @@ export class DirectEngine {
   /** 将用户语音条元数据与转写正文格式化为自然语义标记 */
   private formatUserTextWithVoice(
     text: string,
-    voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string } | null,
+    voiceClip?: VoiceClipDigestInput | null,
+    audioDigest?: string | null,
   ): string {
     if (!voiceClip) return text;
     const sec = Math.max(1, Math.round(voiceClip.durationSec));
     const trimmed = text.trim();
-    return trimmed ? `[语音 ${sec}秒] ${text}` : `[发来一条约 ${sec} 秒的语音，未能识别出文字]`;
+    const digest = audioDigest?.trim() ? audioDigest.trim() : "";
+    if (voiceClip.source === "system_audio") {
+      if (digest) {
+        return trimmed
+          ? `[电脑音频 ${sec}秒 · 听觉内容：${digest}] ${text}`
+          : `[电脑音频 ${sec}秒 · 听觉内容：${digest}]`;
+      }
+      return trimmed
+        ? `[电脑音频 ${sec}秒] ${text}`
+        : `[分享了一段约 ${sec} 秒的电脑正在播放的音频]`;
+    }
+    if (trimmed) {
+      return `[语音 ${sec}秒] ${text}`;
+    }
+    return digest
+      ? `[发来一条约 ${sec} 秒的语音 · 音频内容：${digest}]`
+      : `[发来一条约 ${sec} 秒的语音，未能识别出文字]`;
   }
 
-  /** 渲染历史事件中的用户消息（含贴纸、语音条、media:<hash> 引用、伴看前情接力与附件文字摘要，避免重复塞入历史 base64） */
+  /** 渲染历史事件中的用户消息（含贴纸、语音条、电脑音频、media:<hash> 引用、伴看前情接力与附件文字摘要，避免重复塞入历史 base64） */
   private formatHistoryUserContent(ev: StoredEvent, knownStickerIds?: ReadonlySet<string>): string {
     if (ev.kind === "cinema_relay") {
       return formatCinemaRelayContent(ev.content, ev.metadata);
@@ -1335,10 +1359,25 @@ export class DirectEngine {
       !Array.isArray(rawVoice) &&
       typeof (rawVoice as { mediaHash?: unknown }).mediaHash === "string" &&
       typeof (rawVoice as { durationSec?: unknown }).durationSec === "number"
-        ? (rawVoice as { mediaHash: string; durationSec: number; mimeType?: string })
+        ? {
+            mediaHash: (rawVoice as { mediaHash: string }).mediaHash,
+            durationSec: (rawVoice as { durationSec: number }).durationSec,
+            ...(typeof (rawVoice as { mimeType?: unknown }).mimeType === "string"
+              ? { mimeType: (rawVoice as { mimeType: string }).mimeType }
+              : {}),
+            ...((rawVoice as { source?: unknown }).source === "system_audio"
+              ? { source: "system_audio" as const }
+              : (rawVoice as { source?: unknown }).source === "mic"
+                ? { source: "mic" as const }
+                : {}),
+          }
         : null;
-    const withVoice = this.formatUserTextWithVoice(ev.content, voiceClip);
-    const base = this.formatUserTextWithSticker(withVoice, stickerId, knownStickerIds);
+    const digest =
+      ev.metadata &&
+      typeof ev.metadata.attachmentDigest === "string" &&
+      ev.metadata.attachmentDigest.trim().length > 0
+        ? ev.metadata.attachmentDigest.trim()
+        : null;
     const attachments =
       ev.metadata && Array.isArray(ev.metadata.attachments)
         ? ev.metadata.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -1354,12 +1393,14 @@ export class DirectEngine {
     const videoFrames = Array.isArray(videoClip?.frameHashes)
       ? videoClip!.frameHashes.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
-    const digest =
-      ev.metadata &&
-      typeof ev.metadata.attachmentDigest === "string" &&
-      ev.metadata.attachmentDigest.trim().length > 0
-        ? ev.metadata.attachmentDigest.trim()
-        : null;
+    const hasVisualMedia = attachments.length > 0 || Boolean(videoClip);
+    // 图/视频与音频同发时，合并摘要仅在统一媒体注释中展示一次，避免重复注入并把画面摘要标成“听觉内容”
+    const withVoice = this.formatUserTextWithVoice(
+      ev.content,
+      voiceClip,
+      hasVisualMedia ? null : digest,
+    );
+    const base = this.formatUserTextWithSticker(withVoice, stickerId, knownStickerIds);
     const cinemaDigest =
       ev.metadata &&
       typeof ev.metadata.cinemaDigest === "string" &&
@@ -1368,7 +1409,7 @@ export class DirectEngine {
         : null;
 
     const notes: string[] = [];
-    if (attachments.length > 0 || videoClip || digest) {
+    if (attachments.length > 0 || videoClip || (digest && !voiceClip)) {
       const allRefs = Array.from(new Set([...attachments, ...videoFrames])).map(
         (h) => `media:${h.trim().toLowerCase()}`,
       );
@@ -1384,6 +1425,9 @@ export class DirectEngine {
         head = "附带了媒体附件";
       }
       notes.push(digest ? `[${head} · 摘要：${digest}]` : `[${head}]`);
+    }
+    if (voiceClip?.mediaHash && /^[a-f0-9]{64}$/i.test(voiceClip.mediaHash.trim())) {
+      notes.push(`[音频引用: media:${voiceClip.mediaHash.trim().toLowerCase()}]`);
     }
 
     if (cinemaDigest) {
@@ -1593,7 +1637,7 @@ export class DirectEngine {
     stickerId?: string;
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
-    voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
+    voiceClip?: VoiceClipDigestInput;
     userShare?: { title: string; content: string; images?: string[] };
     urgent?: boolean;
     wakeReason?: string;
@@ -1938,13 +1982,96 @@ export class DirectEngine {
       imageBlocks.push(...activeActivityCtx.images);
     }
 
-    const textWithVoice = this.formatUserTextWithVoice(opts.userText, opts.voiceClip);
+    const audioBlocks: ChatAudioContent[] = [];
+    const wantsDirectAudio = Boolean(
+      opts.voiceClip &&
+        this.deps.chatModel.supportsAudioInput &&
+        this.deps.media &&
+        (opts.voiceClip.source === "system_audio" || !opts.userText.trim()),
+    );
+    if (wantsDirectAudio && opts.voiceClip && this.deps.media) {
+      const audioAsset = await this.deps.media.readForLlm(opts.voiceClip.mediaHash);
+      if (audioAsset && !audioAsset.expired && audioAsset.mimeType.startsWith("audio/")) {
+        const rawMime = (opts.voiceClip.mimeType?.trim() || audioAsset.mimeType).toLowerCase();
+        const normalizedMime =
+          rawMime === "audio/m4a" || rawMime === "audio/x-m4a"
+            ? "audio/mp4"
+            : rawMime === "audio/x-wav"
+              ? "audio/wav"
+              : rawMime;
+        audioBlocks.push({
+          type: "audio",
+          data: audioAsset.base64,
+          mimeType: normalizedMime,
+        });
+      }
+    }
+
+    let currentAudioDigest: string | null = null;
+    const hasVisualAttachments =
+      (Array.isArray(opts.attachments) && opts.attachments.length > 0) || Boolean(opts.videoClip);
+    if (
+      audioBlocks.length === 0 &&
+      opts.voiceClip &&
+      (opts.voiceClip.source === "system_audio" || !opts.userText.trim())
+    ) {
+      const storedAudioEv = opts.userEventId
+        ? this.deps.events.getById(opts.userEventId)
+        : null;
+      const existingAudioDigest =
+        !hasVisualAttachments &&
+        storedAudioEv?.metadata &&
+        typeof storedAudioEv.metadata.attachmentDigest === "string" &&
+        storedAudioEv.metadata.attachmentDigest.trim().length > 0
+          ? storedAudioEv.metadata.attachmentDigest.trim()
+          : null;
+      if (existingAudioDigest) {
+        currentAudioDigest = existingAudioDigest;
+      } else if (this.isAudioDigestAvailable() && this.deps.media) {
+        try {
+          if (opts.userEventId && !hasVisualAttachments) {
+            const job = this.scheduleAttachmentDigest({
+              eventId: opts.userEventId,
+              voiceClip: opts.voiceClip,
+              userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+            });
+            if (job) {
+              currentAudioDigest = await this.awaitJobOrAbort(job, opts.signal);
+            }
+          } else {
+            // 图文+音频混发或无事件 ID 时，仅按需快速计算纯听觉摘要并直接透传 opts.signal，不阻塞等待视觉摘要
+            currentAudioDigest = await generateAttachmentDigest({
+              audioDigestClient: this.deps.audioDigestClient,
+              media: this.deps.media,
+              voiceClip: opts.voiceClip,
+              userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+              timeoutMs: this.deps.digestTimeoutMs,
+              signal: opts.signal,
+            });
+          }
+        } catch {
+          currentAudioDigest = null;
+        }
+      }
+    }
+
+    const textWithVoice = this.formatUserTextWithVoice(
+      opts.userText,
+      opts.voiceClip,
+      currentAudioDigest,
+    );
     const displayUserText = this.formatUserTextWithSticker(textWithVoice, opts.stickerId);
     const videoNote = opts.videoClip
       ? `[附带了一段约 ${Math.max(1, Math.round(opts.videoClip.durationSec))} 秒的短视频，以下是按时间提取的画面帧]`
       : "";
     const mediaRefNote =
       loadedMediaRefs.length > 0 ? `[图片引用: ${loadedMediaRefs.join(", ")}]` : "";
+    const audioRefNote =
+      opts.voiceClip?.mediaHash && /^[a-f0-9]{64}$/i.test(opts.voiceClip.mediaHash.trim())
+        ? audioBlocks.length > 0
+          ? `[附带了音频原声，可直接聆听：media:${opts.voiceClip.mediaHash.trim().toLowerCase()}]`
+          : `[音频引用: media:${opts.voiceClip.mediaHash.trim().toLowerCase()}]`
+        : "";
     const unavailableNote =
       unavailableAttachmentCount > 0 ? `[附带了 ${unavailableAttachmentCount} 张图片，暂无法读取]` : "";
     const userShareImages = Array.isArray(opts.userShare?.images)
@@ -1955,14 +2082,22 @@ export class DirectEngine {
     const userShareBlock = opts.userShare?.content?.trim()
       ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}${userShareImageNote}`
       : "";
-    const topText = [displayUserText, userShareBlock, videoNote, mediaRefNote, unavailableNote]
+    const topText = [
+      displayUserText,
+      userShareBlock,
+      videoNote,
+      mediaRefNote,
+      audioRefNote,
+      unavailableNote,
+    ]
       .filter((s) => s.trim().length > 0)
       .join("\n");
 
     const runtimeBlock = `<runtime_context>\n${ctxBlocks.join("\n")}\n</runtime_context>`;
     const fullText = topText ? `${topText}\n\n${runtimeBlock}` : runtimeBlock;
+    const mediaBlocks: Array<ChatImageContent | ChatAudioContent> = [...imageBlocks, ...audioBlocks];
     const content: ChatUserContent =
-      imageBlocks.length > 0 ? [{ type: "text", text: fullText }, ...imageBlocks] : fullText;
+      mediaBlocks.length > 0 ? [{ type: "text", text: fullText }, ...mediaBlocks] : fullText;
     return {
       content,
       injectedDoorNoteMaxId,
@@ -2084,10 +2219,45 @@ export class DirectEngine {
    * - 仅当配置了 llm.slots.digest（或测试显式 forceDigestModel）且存在图片/视频帧时运行；
    * - 结果异步写入 events.metadata.attachmentDigest，供后续轮次（经会话前缀锁防缓存击穿）与 bedtime 整理读取。
    */
-  /** 当前是否具备可运行的附件摘要槽位（已显式配置 llm.slots.digest 或测试强制启用） */
-  canRunAttachmentDigest(): boolean {
-    if (!this.deps.digestModel || !this.deps.media) return false;
-    return Boolean(this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig()));
+  private isAudioDigestAvailable(): boolean {
+    const client = this.deps.audioDigestClient;
+    if (!client) return false;
+    return client.canSummarize ? client.canSummarize() : true;
+  }
+
+  /** 在不取消后台摘要落盘的前提下，让当前轮等待响应中止/编辑信号，防止卡死 turnMutex */
+  private awaitJobOrAbort<T>(job: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+    if (!signal) return job;
+    if (signal.aborted) return Promise.resolve(null);
+    return new Promise<T | null>((resolve) => {
+      const onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+      job.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(null);
+        },
+      );
+    });
+  }
+
+  /** 当前是否具备可运行的附件摘要槽位（区分视觉/音频能力，避免仅配视觉槽位却放行纯音频重算） */
+  canRunAttachmentDigest(opts?: { hasVisual?: boolean; hasAudio?: boolean }): boolean {
+    if (!this.deps.media) return false;
+    const visualConfigured = Boolean(
+      this.deps.digestModel &&
+        (this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig())),
+    );
+    if (opts && (opts.hasVisual !== undefined || opts.hasAudio !== undefined)) {
+      const canVisual = Boolean(opts.hasVisual) && visualConfigured;
+      const canAudio = Boolean(opts.hasAudio) && this.isAudioDigestAvailable();
+      return canVisual || canAudio;
+    }
+    return visualConfigured;
   }
 
   /** 当前是否具备可运行的伴看剧情摘要槽位（支持纯台词，不强依赖 media 仓） */
@@ -2100,37 +2270,48 @@ export class DirectEngine {
     eventId: string;
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
+    voiceClip?: VoiceClipDigestInput;
     userText?: string;
     force?: boolean;
   }): Promise<string | null> | null {
     const digestModel = this.deps.digestModel;
+    const audioDigestClient = this.deps.audioDigestClient;
     const media = this.deps.media;
-    if (!digestModel || !media) return null;
-    if (!this.deps.forceDigestModel && !isDigestSlotConfigured(this.deps.getConfig())) {
-      return null;
-    }
+    if (!media) return null;
+    const visualConfigured = Boolean(
+      digestModel && (this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig())),
+    );
     const hasImages =
       (Array.isArray(opts.attachments) && opts.attachments.length > 0) ||
       Boolean(opts.videoClip && opts.videoClip.frameHashes.length > 0);
-    if (!hasImages) return null;
-    if (this.digestInFlight.has(opts.eventId)) return null;
+    const hasAudio = Boolean(opts.voiceClip?.mediaHash);
+    const canVisual = hasImages && visualConfigured;
+    const canAudio = hasAudio && this.isAudioDigestAvailable();
+    if (!canVisual && !canAudio) return null;
+    if (this.digestInFlight.has(opts.eventId)) {
+      return this.attachmentDigestJobs.get(opts.eventId) ?? null;
+    }
 
     this.digestInFlight.add(opts.eventId);
     const job = digestEventAttachments({
       eventId: opts.eventId,
       events: this.deps.events,
-      digestModel,
+      digestModel: canVisual ? digestModel : undefined,
+      audioDigestClient: canAudio ? audioDigestClient : undefined,
       media,
-      attachments: opts.attachments,
-      videoClip: opts.videoClip,
+      attachments: canVisual ? opts.attachments : undefined,
+      videoClip: canVisual ? opts.videoClip : undefined,
+      voiceClip: canAudio ? opts.voiceClip : undefined,
       userText: opts.userText,
       timeoutMs: this.deps.digestTimeoutMs,
       force: opts.force,
       onStateChanged: (ev) => this.deps.onAttachmentDigestUpdated?.(ev),
     }).finally(() => {
       this.digestInFlight.delete(opts.eventId);
+      this.attachmentDigestJobs.delete(opts.eventId);
       this.pendingDigests.delete(job);
     });
+    this.attachmentDigestJobs.set(opts.eventId, job);
     this.pendingDigests.add(job);
     return job;
   }
@@ -2191,7 +2372,7 @@ export class DirectEngine {
     stickerId?: string;
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
-    voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
+    voiceClip?: VoiceClipDigestInput;
     urgent?: boolean;
     wakeReason?: string;
     activityHint?: string;
@@ -2238,7 +2419,7 @@ export class DirectEngine {
     stickerId?: string;
     attachments?: string[];
     videoClip?: { durationSec: number; frameHashes: string[] };
-    voiceClip?: { mediaHash: string; durationSec: number; mimeType?: string };
+    voiceClip?: VoiceClipDigestInput;
     urgent?: boolean;
     wakeReason?: string;
     activityHint?: string;
@@ -2305,12 +2486,18 @@ export class DirectEngine {
       }
     }
 
-    // 若携带图片或短视频抽帧，立即与主模型并行起跑轻量 digest 摘要（绝不阻塞当轮首字；附言先脱敏再发往摘要模型）
-    if (opts.userEventId && ((opts.attachments && opts.attachments.length > 0) || opts.videoClip)) {
+    // 若携带图片、短视频抽帧或系统音频/无文字语音，立即起跑轻量 digest 摘要（附言先脱敏再发往摘要模型）
+    if (
+      opts.userEventId &&
+      ((opts.attachments && opts.attachments.length > 0) ||
+        opts.videoClip ||
+        (opts.voiceClip && (opts.voiceClip.source === "system_audio" || !opts.userText?.trim())))
+    ) {
       void this.scheduleAttachmentDigest({
         eventId: opts.userEventId,
         attachments: opts.attachments,
         videoClip: opts.videoClip,
+        voiceClip: opts.voiceClip,
         userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
       });
     }
@@ -3333,6 +3520,7 @@ export class DirectEngine {
               toolName: tc.name,
               content: result.output,
               ...(result.images && result.images.length > 0 ? { images: result.images } : {}),
+              ...(result.audios && result.audios.length > 0 ? { audios: result.audios } : {}),
               isError: !result.ok,
               timestamp: this.deps.clock.now(),
             });

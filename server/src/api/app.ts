@@ -61,11 +61,17 @@ export interface VoiceClipMeta {
   mediaHash: string;
   durationSec: number;
   mimeType?: string;
+  source?: "mic" | "system_audio";
 }
 
 function parseVoiceClip(raw: unknown): VoiceClipMeta | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const vc = raw as { mediaHash?: unknown; durationSec?: unknown; mimeType?: unknown };
+  const vc = raw as {
+    mediaHash?: unknown;
+    durationSec?: unknown;
+    mimeType?: unknown;
+    source?: unknown;
+  };
   if (
     typeof vc.mediaHash !== "string" ||
     !vc.mediaHash.trim() ||
@@ -77,10 +83,13 @@ function parseVoiceClip(raw: unknown): VoiceClipMeta | undefined {
   }
   const mimeType =
     typeof vc.mimeType === "string" && vc.mimeType.trim() ? vc.mimeType.trim() : undefined;
+  const source =
+    vc.source === "system_audio" ? "system_audio" : vc.source === "mic" ? "mic" : undefined;
   return {
     mediaHash: vc.mediaHash.trim(),
     durationSec: vc.durationSec,
     ...(mimeType ? { mimeType } : {}),
+    ...(source ? { source } : {}),
   };
 }
 
@@ -913,11 +922,17 @@ export function createApp(deps: AppDeps): Hono {
       // 对齐 Spec 04 §2.2：新消息（含门缝纸条与勿扰暂缓消息）落盘时立即重置连续未回唤醒计数
       deps.onUserMessagePersisted?.();
       deps.sse?.emit("message.created", { message: timelineItem });
-      if ((hasAttachments || videoClip) && deps.engine) {
+      if (
+        (hasAttachments ||
+          videoClip ||
+          (voiceClip && (voiceClip.source === "system_audio" || !content.trim()))) &&
+        deps.engine
+      ) {
         void deps.engine.scheduleAttachmentDigest({
           eventId: event.id,
           attachments: hasAttachments ? attachments : undefined,
           videoClip,
+          voiceClip,
           userText: event.content,
         });
       }
@@ -1213,13 +1228,14 @@ export function createApp(deps: AppDeps): Hono {
             frameHashes: (rawVc as { frameHashes: string[] }).frameHashes,
           }
         : undefined;
+    const voiceClip = parseVoiceClip(meta.voiceClip);
     const rawCinemaSnap = meta.cinemaSnapshot;
     const cinemaSnapshot =
       rawCinemaSnap && typeof rawCinemaSnap === "object" && !Array.isArray(rawCinemaSnap)
         ? (rawCinemaSnap as CinemaDigestSnapshotInput)
         : undefined;
 
-    const hasMedia = attachments.length > 0 || Boolean(videoClip);
+    const hasMedia = attachments.length > 0 || Boolean(videoClip) || Boolean(voiceClip);
     const runCinema =
       requestedKind === "cinema" || (!requestedKind && !hasMedia && Boolean(cinemaSnapshot));
 
@@ -1270,7 +1286,13 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ ok: true, messageId: target.id, kind: "cinema", status: "pending" }, 202);
     }
 
-    if (!deps.engine || !deps.engine.canRunAttachmentDigest()) {
+    if (
+      !deps.engine ||
+      !deps.engine.canRunAttachmentDigest({
+        hasVisual: attachments.length > 0 || Boolean(videoClip),
+        hasAudio: Boolean(voiceClip),
+      })
+    ) {
       return c.json(
         { error: { code: "DIGEST_NOT_CONFIGURED", message: "尚未配置附件摘要模型槽位" } },
         409,
@@ -1278,7 +1300,7 @@ export function createApp(deps: AppDeps): Hono {
     }
     if (!hasMedia) {
       return c.json(
-        { error: { code: "NO_MEDIA_ATTACHMENTS", message: "该消息不含图片或短视频附件" } },
+        { error: { code: "NO_MEDIA_ATTACHMENTS", message: "该消息不含图片、短视频或音频附件" } },
         400,
       );
     }
@@ -1286,6 +1308,7 @@ export function createApp(deps: AppDeps): Hono {
       eventId: target.id,
       attachments: attachments.length > 0 ? attachments : undefined,
       videoClip,
+      voiceClip,
       userText: target.content,
       force: true,
     });

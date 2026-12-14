@@ -304,13 +304,27 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
     };
     const badId = await registry.invoke("view_media", { mediaId: "../secret.png" }, dummyCtx);
     expect(badId.ok).toBe(false);
-    const nonImage = await registry.invoke(
+    const audioWithoutSupport = await registry.invoke(
       "view_media",
       { mediaId: `media:${savedAudio.hash}` },
       dummyCtx,
     );
-    expect(nonImage.ok).toBe(false);
-    expect(nonImage.output).toContain("仅支持查看图片");
+    expect(audioWithoutSupport.ok).toBe(false);
+    expect(audioWithoutSupport.output).toContain("暂无法重听原声");
+
+    const savedBin = await media.save({
+      bytes: new Uint8Array([0x01, 0x02, 0x03]),
+      mimeType: "application/octet-stream",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+    const unsupportedMime = await registry.invoke(
+      "view_media",
+      { mediaId: `media:${savedBin.hash}` },
+      dummyCtx,
+    );
+    expect(unsupportedMime.ok).toBe(false);
+    expect(unsupportedMime.output).toContain("仅支持查看图片或重听音频");
 
     // 正常调用 tool_call -> view_media：验证当轮 Step 2 收到 toolResult.images，Turn 2 历史不再带原图
     const chatModel = new MockChatModel();

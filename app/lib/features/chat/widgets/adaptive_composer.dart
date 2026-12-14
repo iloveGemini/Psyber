@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/media/system_audio_bridge.dart';
 import '../../../core/media/voice_bridge.dart';
 import '../../../core/models/models.dart';
 import '../../../shared/glass_surface.dart';
@@ -41,6 +42,19 @@ class PendingVideoClip {
   final List<int> previewBytes;
 }
 
+@immutable
+class PendingSystemAudioClip {
+  const PendingSystemAudioClip({
+    required this.durationSec,
+    required this.bytes,
+    this.mimeType = 'audio/mp4',
+  });
+
+  final double durationSec;
+  final Uint8List bytes;
+  final String mimeType;
+}
+
 /// 门态自适应输入台（Claude 双端交互架构）：
 /// - 桌面端：双层圆角卡片（上层多行纯输入区 + 下层左侧 `+`/贴纸、右侧模型与思考深度胶囊/发送键）；
 /// - 移动端：未聚焦空态收拢为极简单行胶囊（`+` + 输入提示 + 语音），聚焦或有草稿时平滑展开为双层卡片，
@@ -55,6 +69,7 @@ class AdaptiveComposer extends StatefulWidget {
     required this.controller,
     required this.pendingAttachments,
     this.pendingVideoClip,
+    this.pendingSystemAudioClip,
     this.pendingSticker,
     this.profile,
     required this.uploadingImage,
@@ -65,6 +80,9 @@ class AdaptiveComposer extends StatefulWidget {
     required this.onOpenStickers,
     required this.onRemoveAttachment,
     this.onRemoveVideoClip,
+    this.onRemoveSystemAudioClip,
+    this.onCapturedSystemAudio,
+    this.systemAudioBridge,
     this.onClearSticker,
     this.onPasteClipboard,
     this.onVoiceInput,
@@ -94,6 +112,7 @@ class AdaptiveComposer extends StatefulWidget {
   final TextEditingController controller;
   final List<PendingAttachment> pendingAttachments;
   final PendingVideoClip? pendingVideoClip;
+  final PendingSystemAudioClip? pendingSystemAudioClip;
   final StickerView? pendingSticker;
   final ConnectionProfile? profile;
   final bool uploadingImage;
@@ -104,6 +123,9 @@ class AdaptiveComposer extends StatefulWidget {
   final VoidCallback onOpenStickers;
   final void Function(int index) onRemoveAttachment;
   final VoidCallback? onRemoveVideoClip;
+  final VoidCallback? onRemoveSystemAudioClip;
+  final ValueChanged<PendingSystemAudioClip>? onCapturedSystemAudio;
+  final SystemAudioBridge? systemAudioBridge;
   final VoidCallback? onClearSticker;
   final Future<bool> Function()? onPasteClipboard;
   final VoidCallback? onVoiceInput;
@@ -137,6 +159,8 @@ class AdaptiveComposer extends StatefulWidget {
 
 enum _VoiceCaptureMode { idle, holding, canceling, locked, finishing }
 
+enum _SystemAudioCaptureMode { idle, capturing, finishing }
+
 class _AdaptiveComposerState extends State<AdaptiveComposer> {
   late final FocusNode _inputFocusNode;
   late final FocusNode _voiceFocusNode;
@@ -162,6 +186,21 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
 
   VoiceBridge get _voiceBridge => widget.voiceBridge ?? NativeVoiceBridge.instance;
   bool get _isVoiceActive => _voiceMode != _VoiceCaptureMode.idle;
+
+  SystemAudioBridge get _systemAudioBridge =>
+      widget.systemAudioBridge ?? NativeSystemAudioBridge.instance;
+  bool _systemAudioSupported = false;
+  bool _systemAudioStarting = false;
+  _SystemAudioCaptureMode _systemAudioMode = _SystemAudioCaptureMode.idle;
+  StreamSubscription<SystemAudioCaptureUpdate>? _sysAudioUpdateSub;
+  StreamSubscription<SystemAudioCaptureResult>? _sysAudioAutoStopSub;
+  Timer? _sysAudioClockTimer;
+  DateTime? _sysAudioStartedAt;
+  double _sysAudioDurationSec = 0.0;
+  bool _sysAudioHasAudio = false;
+  final List<double> _sysAudioLevels = List<double>.filled(14, 0.12, growable: true);
+  static const double _maxSystemAudioSec = 15.0;
+  bool get _isSystemAudioActive => _systemAudioMode != _SystemAudioCaptureMode.idle;
 
   static const _thinkingOptions = <(String, String)>[
     ('off', '关闭'),
@@ -443,6 +482,13 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       },
     );
     widget.voiceToggleTrigger?.addListener(_onExternalVoiceToggle);
+    unawaited(_probeSystemAudioSupport());
+  }
+
+  Future<void> _probeSystemAudioSupport() async {
+    final supported = await _systemAudioBridge.isSupported();
+    if (!mounted || !supported) return;
+    setState(() => _systemAudioSupported = true);
   }
 
   @override
@@ -674,6 +720,147 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     } finally {
       _resetVoiceState();
     }
+  }
+
+  void _stopSystemAudioListeners() {
+    _sysAudioClockTimer?.cancel();
+    _sysAudioClockTimer = null;
+    final uSub = _sysAudioUpdateSub;
+    _sysAudioUpdateSub = null;
+    if (uSub != null) unawaited(uSub.cancel());
+    final aSub = _sysAudioAutoStopSub;
+    _sysAudioAutoStopSub = null;
+    if (aSub != null) unawaited(aSub.cancel());
+  }
+
+  void _resetSystemAudioState() {
+    _stopSystemAudioListeners();
+    _sysAudioStartedAt = null;
+    if (mounted) {
+      setState(() {
+        _systemAudioMode = _SystemAudioCaptureMode.idle;
+        _sysAudioDurationSec = 0.0;
+        _sysAudioHasAudio = false;
+      });
+    }
+  }
+
+  Future<void> _startSystemAudioCapture() async {
+    if (_isVoiceActive || _isSystemAudioActive || _systemAudioStarting || widget.sending) return;
+    if (widget.onCapturedSystemAudio == null) return;
+    _systemAudioStarting = true;
+    final bool supported;
+    try {
+      supported = await _systemAudioBridge.isSupported();
+    } finally {
+      _systemAudioStarting = false;
+    }
+    if (!mounted) return;
+    if (_isVoiceActive || _isSystemAudioActive || widget.sending) return;
+    if (!supported) {
+      _showVoiceToast('当前平台暂不支持录制电脑正在播放的音频');
+      return;
+    }
+
+    _inputFocusNode.unfocus();
+    setState(() {
+      _systemAudioMode = _SystemAudioCaptureMode.capturing;
+      _sysAudioDurationSec = 0.0;
+      _sysAudioHasAudio = false;
+      for (var i = 0; i < _sysAudioLevels.length; i++) {
+        _sysAudioLevels[i] = 0.14;
+      }
+    });
+    _sysAudioStartedAt = DateTime.now();
+
+    unawaited(_sysAudioUpdateSub?.cancel());
+    _sysAudioUpdateSub = _systemAudioBridge.updates.listen((update) {
+      if (!mounted || !_isSystemAudioActive) return;
+      setState(() {
+        if (update.durationSec > _sysAudioDurationSec) {
+          _sysAudioDurationSec = update.durationSec;
+        }
+        if (update.hasAudio) {
+          _sysAudioHasAudio = true;
+        }
+        _sysAudioLevels.removeAt(0);
+        _sysAudioLevels.add(update.level.clamp(0.1, 1.0));
+      });
+    });
+
+    unawaited(_sysAudioAutoStopSub?.cancel());
+    _sysAudioAutoStopSub = _systemAudioBridge.autoStopped.listen((result) {
+      if (!mounted || _systemAudioMode != _SystemAudioCaptureMode.capturing) return;
+      _completeSystemAudioResult(result);
+    });
+
+    _sysAudioClockTimer?.cancel();
+    _sysAudioClockTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (!mounted || !_isSystemAudioActive || _sysAudioStartedAt == null) return;
+      final elapsed = DateTime.now().difference(_sysAudioStartedAt!).inMilliseconds / 1000.0;
+      if (elapsed > _sysAudioDurationSec) {
+        setState(() => _sysAudioDurationSec = elapsed.clamp(0.0, _maxSystemAudioSec));
+      }
+    });
+
+    try {
+      await _systemAudioBridge.startCapture(maxDurationSec: _maxSystemAudioSec);
+      if (!mounted || _systemAudioMode != _SystemAudioCaptureMode.capturing) {
+        unawaited(_systemAudioBridge.cancelCapture());
+        return;
+      }
+      unawaited(HapticFeedback.selectionClick());
+    } catch (err) {
+      if (_systemAudioMode == _SystemAudioCaptureMode.capturing) {
+        _resetSystemAudioState();
+        _showVoiceToast('无法启动电脑音频录制：$err');
+      }
+    }
+  }
+
+  Future<void> _cancelSystemAudioCapture() async {
+    if (!_isSystemAudioActive) return;
+    _stopSystemAudioListeners();
+    unawaited(HapticFeedback.lightImpact());
+    await _systemAudioBridge.cancelCapture();
+    _resetSystemAudioState();
+  }
+
+  Future<void> _finishSystemAudioCapture() async {
+    if (_systemAudioMode != _SystemAudioCaptureMode.capturing) return;
+    _stopSystemAudioListeners();
+    setState(() => _systemAudioMode = _SystemAudioCaptureMode.finishing);
+    SystemAudioCaptureResult? result;
+    try {
+      result = await _systemAudioBridge.stopCapture();
+    } catch (err) {
+      _resetSystemAudioState();
+      _showVoiceToast('电脑音频录制结束失败：$err');
+      return;
+    }
+    _completeSystemAudioResult(result);
+  }
+
+  void _completeSystemAudioResult(SystemAudioCaptureResult? result) {
+    final fallbackSec = _sysAudioDurationSec;
+    _resetSystemAudioState();
+    if (!mounted) return;
+    if (result == null || !result.hasAudio || result.bytes.isEmpty) {
+      final reason = (result != null && result.framesCaptured == 0)
+          ? '未获取到系统音频数据，请确认已开启「仅系统音频录制」权限'
+          : '未录到声音（请确认播放器有声音输出，或检查系统音频录制权限）';
+      _showVoiceToast(reason);
+      return;
+    }
+    final durationSec = result.durationSec > 0 ? result.durationSec : fallbackSec;
+    widget.onCapturedSystemAudio?.call(
+      PendingSystemAudioClip(
+        durationSec: durationSec,
+        bytes: result.bytes,
+        mimeType: result.mimeType,
+      ),
+    );
+    _inputFocusNode.requestFocus();
   }
 
   String _formatVoiceTimer(double sec) {
@@ -1251,6 +1438,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     if (_isVoiceActive) {
       unawaited(_voiceBridge.cancelRecording());
     }
+    _sysAudioClockTimer?.cancel();
+    unawaited(_sysAudioUpdateSub?.cancel());
+    unawaited(_sysAudioAutoStopSub?.cancel());
+    if (_isSystemAudioActive) {
+      unawaited(_systemAudioBridge.cancelCapture());
+    }
     _inputFocusNode.removeListener(_onFocusChanged);
     _inputFocusNode.dispose();
     _voiceFocusNode.dispose();
@@ -1384,6 +1577,31 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
           fontWeight: FontWeight.w600,
           color: _manualSlashMenuOpen ? colors.accent : colors.inkQuiet,
         ),
+      ),
+    );
+  }
+
+  Widget _buildSystemAudioButton(PsyberColors colors, {required bool pillFill}) {
+    final size = pillFill ? 34.0 : 32.0;
+    return IconButton(
+      key: const Key('capture_system_audio_button'),
+      tooltip: '录一段电脑正在播放的声音（最多 15 秒）',
+      padding: EdgeInsets.zero,
+      constraints: BoxConstraints.tightFor(width: size, height: size),
+      style: IconButton.styleFrom(
+        minimumSize: Size(size, size),
+        fixedSize: Size(size, size),
+        backgroundColor: pillFill ? colors.celadonWash : Colors.transparent,
+        shape: const CircleBorder(),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      onPressed: (widget.sending || _isVoiceActive || _isSystemAudioActive)
+          ? null
+          : () => unawaited(_startSystemAudioCapture()),
+      icon: Icon(
+        PhosphorIconsLight.musicNotesSimple,
+        size: 17,
+        color: colors.inkQuiet,
       ),
     );
   }
@@ -1811,6 +2029,135 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     );
   }
 
+  Widget _buildSystemAudioRecordingCard(
+    PsyberColors colors, {
+    required bool isDesktop,
+  }) {
+    final isFinishing = _systemAudioMode == _SystemAudioCaptureMode.finishing;
+    final btnSize = isDesktop ? 32.0 : 34.0;
+    final visibleLevels = _sysAudioLevels.length > 10
+        ? _sysAudioLevels.sublist(_sysAudioLevels.length - 10)
+        : _sysAudioLevels;
+    final statusHint = isFinishing
+        ? '正在整理音频片段…'
+        : _sysAudioHasAudio
+            ? '正在录制电脑声音 · 点 ✓ 完成并可补充留言'
+            : (_sysAudioDurationSec > 1.5
+                ? '暂未检测到声音（请确认音频正在播放并已授权系统录音）'
+                : '正在聆听电脑正在播放的声音…');
+
+    return Column(
+      key: const Key('system_audio_recording_card'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+          child: Text(
+            statusHint,
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.45,
+              color: _sysAudioHasAudio ? colors.inkDeep : colors.inkQuiet,
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 2, 10, 9),
+          child: SizedBox(
+            height: btnSize,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Icon(
+                  PhosphorIconsLight.musicNotesSimple,
+                  size: 14,
+                  color: _sysAudioHasAudio ? colors.accent : colors.inkQuiet,
+                ),
+                const SizedBox(width: 7),
+                Text(
+                  '${_formatVoiceTimer(_sysAudioDurationSec)} / ${_formatVoiceTimer(_maxSystemAudioSec)}',
+                  style: PsyberTheme.monoStyle.copyWith(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                    color: colors.accent,
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    for (final lv in visibleLevels)
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 70),
+                        width: 2.5,
+                        height: 4 + lv * 12,
+                        margin: const EdgeInsets.symmetric(horizontal: 1.3),
+                        decoration: BoxDecoration(
+                          color: colors.accent.withValues(alpha: 0.72),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                  ],
+                ),
+                const Spacer(),
+                Tooltip(
+                  message: '取消录制',
+                  child: IconButton(
+                    key: const Key('system_audio_cancel_button'),
+                    padding: EdgeInsets.zero,
+                    constraints: BoxConstraints.tightFor(width: btnSize, height: btnSize),
+                    style: IconButton.styleFrom(
+                      minimumSize: Size(btnSize, btnSize),
+                      fixedSize: Size(btnSize, btnSize),
+                      backgroundColor: colors.mineralCanvas,
+                      foregroundColor: colors.inkQuiet,
+                      side: BorderSide(color: colors.hairline),
+                      shape: const CircleBorder(),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: isFinishing ? null : () => unawaited(_cancelSystemAudioCapture()),
+                    icon: const Icon(PhosphorIconsLight.x, size: 14),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: '完成截取并放到待发区',
+                  child: IconButton(
+                    key: const Key('system_audio_done_button'),
+                    padding: EdgeInsets.zero,
+                    constraints: BoxConstraints.tightFor(width: btnSize, height: btnSize),
+                    style: IconButton.styleFrom(
+                      minimumSize: Size(btnSize, btnSize),
+                      fixedSize: Size(btnSize, btnSize),
+                      backgroundColor: colors.accent,
+                      foregroundColor: colors.onAccent,
+                      shape: const CircleBorder(),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: isFinishing ? null : () => unawaited(_finishSystemAudioCapture()),
+                    icon: isFinishing
+                        ? SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: colors.onAccent,
+                            ),
+                          )
+                        : const Icon(PhosphorIconsLight.check, size: 15),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildInputField(
     PsyberColors colors, {
     required bool isUrgentActive,
@@ -1952,11 +2299,14 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
               ValueListenableBuilder<TextEditingValue>(
                 valueListenable: widget.controller,
                 builder: (context, textValue, _) {
-                  final slashCommands = _activeSlashCommands(textValue.text);
-                  final showSlashMenu = !_isVoiceActive && slashCommands.isNotEmpty;
+                  final slashCommands = (_isVoiceActive || _isSystemAudioActive)
+                      ? const <SlashCommandSpec>[]
+                      : _activeSlashCommands(textValue.text);
+                  final showSlashMenu = slashCommands.isNotEmpty;
                   final hasDraft = textValue.text.trim().isNotEmpty ||
                       widget.pendingAttachments.isNotEmpty ||
                       widget.pendingVideoClip != null ||
+                      widget.pendingSystemAudioClip != null ||
                       widget.pendingSticker != null;
                   final showSingleLineMobilePill = !isDesktopLayout &&
                       !_inputFocused &&
@@ -1964,6 +2314,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                       !widget.isReplying &&
                       !widget.isDraggingFiles &&
                       !_isVoiceActive &&
+                      !_isSystemAudioActive &&
                       !door.state.isDoorNoteMode &&
                       _activeModifier == null &&
                       !showSlashMenu;
@@ -1975,7 +2326,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                   );
                   final borderColor = _voiceMode == _VoiceCaptureMode.canceling
                       ? colors.dangerInk
-                      : (_isVoiceActive
+                      : ((_isVoiceActive || _isSystemAudioActive)
                           ? colors.accentBorder
                           : (widget.isDraggingFiles
                               ? colors.accentBorder
@@ -1993,7 +2344,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                               isDesktop: isDesktopLayout,
                               isDoorNote: isDoorNote,
                             )
-                          : showSingleLineMobilePill
+                          : _isSystemAudioActive
+                              ? _buildSystemAudioRecordingCard(
+                                  colors,
+                                  isDesktop: isDesktopLayout,
+                                )
+                              : showSingleLineMobilePill
                           ? Padding(
                               padding: isFloatingMobile
                                   ? const EdgeInsets.fromLTRB(6, 5, 6, 5)
@@ -2052,6 +2408,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                   if (_activeModifier != null ||
                                       widget.pendingAttachments.isNotEmpty ||
                                       widget.pendingVideoClip != null ||
+                                      widget.pendingSystemAudioClip != null ||
                                       widget.pendingSticker != null)
                                     Padding(
                                       padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
@@ -2079,6 +2436,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                               key: const Key('pending_video_chip'),
                                               clip: widget.pendingVideoClip!,
                                               onRemove: widget.onRemoveVideoClip ?? () {},
+                                            ),
+                                          if (widget.pendingSystemAudioClip != null)
+                                            _PendingSystemAudioChip(
+                                              key: const Key('pending_system_audio_chip'),
+                                              clip: widget.pendingSystemAudioClip!,
+                                              onRemove: widget.onRemoveSystemAudioClip ?? () {},
                                             ),
                                           for (var i = 0;
                                               i < widget.pendingAttachments.length;
@@ -2116,6 +2479,14 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                           colors,
                                           pillFill: !isDesktopLayout,
                                         ),
+                                        if (_systemAudioSupported &&
+                                            widget.onCapturedSystemAudio != null) ...[
+                                          const SizedBox(width: 4),
+                                          _buildSystemAudioButton(
+                                            colors,
+                                            pillFill: !isDesktopLayout,
+                                          ),
+                                        ],
                                         if (!isDesktopLayout && showModelCapsule) ...[
                                           const SizedBox(width: 6),
                                           _buildModelThinkingCapsule(
@@ -2461,6 +2832,76 @@ class _PendingThumbChip extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
+          InkWell(
+            onTap: onRemove,
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(PhosphorIconsLight.x, size: 14, color: colors.inkQuiet),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PendingSystemAudioChip extends StatelessWidget {
+  const _PendingSystemAudioChip({
+    super.key,
+    required this.clip,
+    required this.onRemove,
+  });
+
+  final PendingSystemAudioClip clip;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final sec = clip.durationSec.round().clamp(1, 300);
+    final mm = sec ~/ 60;
+    final ss = (sec % 60).toString().padLeft(2, '0');
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 5, 6, 5),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            decoration: BoxDecoration(
+              color: colors.accentSoft,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            alignment: Alignment.center,
+            child: Icon(
+              PhosphorIconsLight.musicNotesSimple,
+              size: 15,
+              color: colors.accent,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                '电脑音频',
+                style: TextStyle(fontSize: 12, color: colors.inkDeep),
+              ),
+              Text(
+                '$mm:$ss · 可直接发送或附言',
+                style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+              ),
+            ],
+          ),
+          const SizedBox(width: 6),
           InkWell(
             onTap: onRemove,
             borderRadius: BorderRadius.circular(10),

@@ -234,6 +234,7 @@ export function formatTidyAttachmentSuffix(
     const parsed = JSON.parse(metadataJson) as {
       attachments?: unknown;
       videoClip?: { durationSec?: unknown; frameHashes?: unknown };
+      voiceClip?: { mediaHash?: unknown; durationSec?: unknown; source?: unknown };
       attachmentDigest?: unknown;
       cinemaDigest?: unknown;
       cinemaSnapshot?: { title?: unknown; progress?: unknown };
@@ -247,6 +248,22 @@ export function formatTidyAttachmentSuffix(
       Number.isFinite(parsed.videoClip.durationSec)
         ? Math.max(1, Math.round(parsed.videoClip.durationSec))
         : null;
+    const voiceClip =
+      parsed.voiceClip && typeof parsed.voiceClip === "object"
+        ? {
+            mediaHash:
+              typeof parsed.voiceClip.mediaHash === "string" &&
+              /^[a-f0-9]{64}$/i.test(parsed.voiceClip.mediaHash.trim())
+                ? parsed.voiceClip.mediaHash.trim().toLowerCase()
+                : null,
+            durationSec:
+              typeof parsed.voiceClip.durationSec === "number" &&
+              Number.isFinite(parsed.voiceClip.durationSec)
+                ? Math.max(1, Math.round(parsed.voiceClip.durationSec))
+                : null,
+            source: parsed.voiceClip.source === "system_audio" ? "system_audio" : "mic",
+          }
+        : null;
     const digest =
       typeof parsed.attachmentDigest === "string" && parsed.attachmentDigest.trim().length > 0
         ? redactSecrets(parsed.attachmentDigest.trim()).text
@@ -256,17 +273,34 @@ export function formatTidyAttachmentSuffix(
         ? redactSecrets(parsed.cinemaDigest.trim()).text
         : null;
     const parts: string[] = [];
-    if (attachments.length > 0 || videoDuration !== null || digest) {
+    if (attachments.length > 0 || videoDuration !== null || voiceClip !== null || digest) {
       const hashHint =
         opts?.includeMediaHashes && attachments.length > 0
           ? ` (${attachments.map((h) => `media/${h}`).join(", ")})`
           : "";
-      const label =
-        videoDuration !== null
-          ? `附带了约 ${videoDuration} 秒短视频`
-          : attachments.length > 0
-            ? `附带了 ${attachments.length} 张图片${hashHint}`
-            : "附带了媒体附件";
+      const voiceHashHint =
+        opts?.includeMediaHashes && voiceClip?.mediaHash
+          ? ` (media/${voiceClip.mediaHash})`
+          : "";
+      const voiceLabel = voiceClip
+        ? voiceClip.source === "system_audio"
+          ? voiceClip.durationSec !== null
+            ? `分享了约 ${voiceClip.durationSec} 秒电脑音频${voiceHashHint}`
+            : `分享了电脑音频${voiceHashHint}`
+          : voiceClip.durationSec !== null
+            ? `附带了约 ${voiceClip.durationSec} 秒语音${voiceHashHint}`
+            : `附带了语音${voiceHashHint}`
+        : null;
+      const labels: string[] = [];
+      if (videoDuration !== null) {
+        labels.push(`附带了约 ${videoDuration} 秒短视频`);
+      } else if (attachments.length > 0) {
+        labels.push(`附带了 ${attachments.length} 张图片${hashHint}`);
+      }
+      if (voiceLabel) {
+        labels.push(voiceLabel);
+      }
+      const label = labels.length > 0 ? labels.join("、") : "附带了媒体附件";
       parts.push(digest ? `[${label} · 摘要：${digest}]` : `[${label}]`);
     }
     if (cinemaDigest) {
