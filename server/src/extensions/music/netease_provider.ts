@@ -21,6 +21,7 @@ export interface NcmSongAlbum {
   id?: number;
   name?: string;
   picUrl?: string;
+  publishTime?: number;
 }
 
 export interface NcmSongItem {
@@ -32,6 +33,21 @@ export interface NcmSongItem {
   album?: NcmSongAlbum;
   dt?: number;
   duration?: number;
+  publishTime?: number;
+}
+
+export interface NcmAlbumItem {
+  id: number | string;
+  name: string;
+  artist?: NcmSongArtist;
+  artists?: NcmSongArtist[];
+  picUrl?: string;
+  blurPicUrl?: string;
+  publishTime?: number;
+  size?: number;
+  description?: string;
+  subType?: string;
+  company?: string;
 }
 
 export interface NcmPlaylistItem {
@@ -42,8 +58,10 @@ export interface NcmPlaylistItem {
   picUrl?: string;
   playCount?: number;
   copywriter?: string;
+  description?: string;
+  tags?: string[];
   tracks?: NcmSongItem[];
-  creator?: { userId?: number };
+  creator?: { userId?: number; nickname?: string };
 }
 
 export interface NcmCommentRaw {
@@ -58,8 +76,23 @@ export interface NcmApiClient {
   login_qr_create: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; message?: string; msg?: string; data?: { qrurl?: string; qrimg?: string } } }>;
   login_qr_check: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; message?: string; cookie?: string } }>;
   user_account: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; profile?: { userId: number; nickname?: string; avatarUrl?: string } | null } }>;
-  cloudsearch: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; result?: { songs?: NcmSongItem[] } } }>;
+  cloudsearch: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      result?: {
+        songs?: NcmSongItem[];
+        albums?: NcmAlbumItem[];
+        playlists?: NcmPlaylistItem[];
+      };
+    };
+  }>;
   song_detail?: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; songs?: NcmSongItem[] } }>;
+  album?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; album?: NcmAlbumItem; songs?: NcmSongItem[] };
+  }>;
+  playlist_track_all?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; songs?: NcmSongItem[] };
+  }>;
   song_url_v1: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: Array<{ id?: number; url?: string; level?: string; br?: number }> } }>;
   song_url: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: Array<{ id?: number; url?: string; level?: string; br?: number }> } }>;
   lyric_new: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; lrc?: { lyric?: string } } }>;
@@ -579,4 +612,227 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
       likedCount: c.likedCount || 0,
     }));
   }
+
+  /** 网易云搜专辑（cloudsearch type=10，供架子音乐建档使用） */
+  async searchAlbums(query: string, limit = 12): Promise<NeteaseAlbumSummary[]> {
+    this.assertEnabled();
+    const clean = query.trim();
+    if (!clean) return [];
+    const cookie = await this.readCookie();
+    const res = await this.getClient().cloudsearch({
+      keywords: clean,
+      type: 10,
+      limit: Math.max(1, Math.min(30, limit)),
+      cookie,
+    });
+    const albums = res.body?.result?.albums;
+    if (!Array.isArray(albums)) return [];
+    return albums.map(normalizeAlbumSummary);
+  }
+
+  /** 网易云搜歌单（cloudsearch type=1000，供架子音乐建档使用） */
+  async searchPlaylists(query: string, limit = 12): Promise<NeteasePlaylistDetail[]> {
+    this.assertEnabled();
+    const clean = query.trim();
+    if (!clean) return [];
+    const cookie = await this.readCookie();
+    const res = await this.getClient().cloudsearch({
+      keywords: clean,
+      type: 1000,
+      limit: Math.max(1, Math.min(30, limit)),
+      cookie,
+    });
+    const playlists = res.body?.result?.playlists;
+    if (!Array.isArray(playlists)) return [];
+    return playlists.map((pl) => ({
+      id: String(pl.id),
+      title: pl.name || "未命名歌单",
+      creator: pl.creator?.nickname || "网易云用户",
+      ...(pl.description?.trim() ? { description: pl.description.trim() } : {}),
+      ...(forceHttps(pl.coverImgUrl || pl.picUrl)
+        ? { coverUrl: forceHttps(pl.coverImgUrl || pl.picUrl) }
+        : {}),
+      trackCount: Number(pl.trackCount || 0),
+      tags: Array.isArray(pl.tags) ? pl.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0) : [],
+      tracks: [],
+    }));
+  }
+
+  /** 拉取单曲客观元信息（含发行年份、所属专辑 ID 与封面，不解析音频流） */
+  async getSongMetadata(songId: string): Promise<NeteaseSongDetail | null> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(songId);
+    if (!rawId || !/^\d+$/.test(rawId)) return null;
+    const ncm = this.getClient();
+    if (!ncm.song_detail) return null;
+    const cookie = await this.readCookie();
+    const res = await ncm.song_detail({ ids: rawId, cookie });
+    const song = res.body?.songs?.[0];
+    if (!song) return null;
+    const base = normalizeTrack(song);
+    const publishMs =
+      typeof song.publishTime === "number" && song.publishTime > 0
+        ? song.publishTime
+        : typeof song.al?.publishTime === "number" && song.al.publishTime > 0
+          ? song.al.publishTime
+          : typeof song.album?.publishTime === "number" && song.album.publishTime > 0
+            ? song.album.publishTime
+            : 0;
+    const year = publishMs > 0 ? new Date(publishMs).getUTCFullYear() : undefined;
+    const albumIdRaw = song.al?.id ?? song.album?.id;
+    return {
+      ...base,
+      neteaseId: rawId,
+      ...(albumIdRaw ? { albumId: String(albumIdRaw) } : {}),
+      ...(year && year >= 1900 && year <= 2100 ? { year } : {}),
+    };
+  }
+
+  /** 拉取专辑完整信息与曲目表 */
+  async getAlbumDetail(albumId: string): Promise<NeteaseAlbumDetail | null> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(albumId).replace(/^album\//, "");
+    if (!rawId || !/^\d+$/.test(rawId)) return null;
+    const ncm = this.getClient();
+    if (!ncm.album) return null;
+    const cookie = await this.readCookie();
+    const res = await ncm.album({ id: rawId, cookie });
+    const album = res.body?.album;
+    if (!album) return null;
+    const summary = normalizeAlbumSummary(album);
+    const rawSongs = Array.isArray(res.body?.songs) ? res.body!.songs! : [];
+    const tracks = rawSongs.slice(0, 100).map((s) => {
+      const normalized = normalizeTrack(s);
+      return {
+        ...normalized,
+        ...(normalized.album ? {} : { album: summary.title }),
+        ...(normalized.coverUrl ? {} : summary.coverUrl ? { coverUrl: summary.coverUrl } : {}),
+      };
+    });
+    return {
+      ...summary,
+      trackCount: tracks.length || summary.trackCount,
+      tracks,
+    };
+  }
+
+  /** 拉取网易云歌单完整信息与曲目表（最多 100 首） */
+  async getPlaylistDetail(playlistId: string, limit = 100): Promise<NeteasePlaylistDetail | null> {
+    this.assertEnabled();
+    const rawPid = normalizeNeteasePlaylistId(playlistId).replace(/^playlist\//, "");
+    if (!rawPid || !/^\d+$/.test(rawPid)) return null;
+    const ncm = this.getClient();
+    const cookie = await this.readCookie();
+    const res = await ncm.playlist_detail({ id: rawPid, cookie });
+    const pl = res.body?.playlist;
+    if (!pl) return null;
+    const maxTracks = Math.max(1, Math.min(100, limit));
+    let rawSongs = Array.isArray(pl.tracks) ? pl.tracks : [];
+    // 网易云部分未登录场景 playlist_detail.tracks 只返回少量曲目，尝试 playlist_track_all 补齐
+    if (
+      ncm.playlist_track_all &&
+      typeof pl.trackCount === "number" &&
+      pl.trackCount > rawSongs.length &&
+      rawSongs.length < maxTracks
+    ) {
+      try {
+        const allRes = await ncm.playlist_track_all({
+          id: rawPid,
+          limit: maxTracks,
+          offset: 0,
+          cookie,
+        });
+        if (Array.isArray(allRes.body?.songs) && allRes.body!.songs!.length > rawSongs.length) {
+          rawSongs = allRes.body!.songs!;
+        }
+      } catch {
+        // 补齐失败时回退 playlist_detail 已有曲目
+      }
+    }
+    const tracks = rawSongs.slice(0, maxTracks).map(normalizeTrack);
+    return {
+      id: rawPid,
+      title: pl.name || "未命名歌单",
+      creator: pl.creator?.nickname || "网易云用户",
+      ...(pl.description?.trim() ? { description: pl.description.trim() } : {}),
+      ...(forceHttps(pl.coverImgUrl || pl.picUrl)
+        ? { coverUrl: forceHttps(pl.coverImgUrl || pl.picUrl) }
+        : {}),
+      trackCount: Number(pl.trackCount || tracks.length),
+      tags: Array.isArray(pl.tags)
+        ? pl.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        : [],
+      tracks,
+    };
+  }
+
+  /** 仅拉取单曲 LRC 歌词文本（供架子单曲详情页展阅与选句摘录，不请求音频直链） */
+  async getLyrics(songId: string): Promise<string | null> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(songId);
+    if (!rawId || !/^\d+$/.test(rawId)) return null;
+    const cookie = await this.readCookie();
+    try {
+      const lyricRes = await this.getClient().lyric_new({ id: rawId, cookie });
+      const text = lyricRes.body?.lrc?.lyric?.trim();
+      return text || null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+export interface NeteaseSongDetail extends MusicTrack {
+  neteaseId: string;
+  albumId?: string;
+  year?: number;
+}
+
+export interface NeteaseAlbumSummary {
+  id: string;
+  title: string;
+  artist: string;
+  year?: number;
+  coverUrl?: string;
+  trackCount: number;
+  description?: string;
+  subType?: string;
+}
+
+export interface NeteaseAlbumDetail extends NeteaseAlbumSummary {
+  tracks: MusicTrack[];
+}
+
+export interface NeteasePlaylistDetail {
+  id: string;
+  title: string;
+  creator: string;
+  description?: string;
+  coverUrl?: string;
+  trackCount: number;
+  tags: string[];
+  tracks: MusicTrack[];
+}
+
+function normalizeAlbumSummary(album: NcmAlbumItem): NeteaseAlbumSummary {
+  const artistList =
+    album.artists && album.artists.length > 0
+      ? album.artists
+      : album.artist
+        ? [album.artist]
+        : [];
+  const artist = artistList.map((a) => a.name).filter(Boolean).join("/") || "未知歌手";
+  const publishMs = typeof album.publishTime === "number" && album.publishTime > 0 ? album.publishTime : 0;
+  const year = publishMs > 0 ? new Date(publishMs).getUTCFullYear() : undefined;
+  const coverUrl = forceHttps(album.picUrl || album.blurPicUrl);
+  return {
+    id: String(album.id),
+    title: album.name || "未命名专辑",
+    artist,
+    ...(year && year >= 1900 && year <= 2100 ? { year } : {}),
+    ...(coverUrl ? { coverUrl } : {}),
+    trackCount: Number(album.size || 0),
+    ...(album.description?.trim() ? { description: album.description.trim() } : {}),
+    ...(album.subType?.trim() ? { subType: album.subType.trim() } : {}),
+  };
 }

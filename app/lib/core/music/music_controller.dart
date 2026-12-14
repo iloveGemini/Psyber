@@ -397,6 +397,35 @@ class MusicController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 由当前端显式发起的远端播放（例如从「架子」点击播歌）：直接同步状态并驱动本端原生出声。
+  Future<void> playFromServerState(MusicPlaybackStateView nextState) async {
+    if (_disposed) return;
+    final profile = _getProfile();
+    _overview = MusicOverviewView(
+      enabled: _overview.enabled,
+      state: nextState,
+      sources: _overview.sources,
+      neteaseAuth: _overview.neteaseAuth,
+      neteaseQuality: _overview.neteaseQuality,
+      localTrackCount: _overview.localTrackCount,
+    );
+    _syncLyricsAndTimingFromState(nextState);
+    notifyListeners();
+    if (profile != null &&
+        nextState.soundTrackMode == 'music' &&
+        nextState.isPlaying &&
+        nextState.currentTrack != null) {
+      // 先认领目标曲目并暂停旧曲判定，防止同源 music.updated SSE 回流误判外部切歌而抢占 _playGen
+      _loadedTrackAudioId = nextState.currentTrack!.id;
+      _localPlaying = false;
+      await _startTrackPlayback(
+        profile,
+        nextState.currentTrack!,
+        positionSec: nextState.positionSec,
+      );
+    }
+  }
+
   void updateNeteaseAuth(NeteaseAuthStatusView auth) {
     _overview = MusicOverviewView(
       enabled: _overview.enabled,
@@ -772,6 +801,7 @@ class MusicController extends ChangeNotifier {
         if (_disposed || _playGen != myGen) return null;
         _errorMessage = '未能获取歌曲播放地址：${err.toString()}';
         _localPlaying = false;
+        _loadedTrackAudioId = null;
         _patchLocalState(isPlaying: false);
         notifyListeners();
         return false;
@@ -784,6 +814,7 @@ class MusicController extends ChangeNotifier {
     if (rawUrl.isEmpty) {
       _errorMessage = '该曲目暂无可用音源（可能受版权或 VIP 限制）';
       _localPlaying = false;
+      _loadedTrackAudioId = null;
       _patchLocalState(isPlaying: false);
       notifyListeners();
       return false;

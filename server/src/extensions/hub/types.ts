@@ -1,4 +1,11 @@
-export type HubItemKind = "screen"; // Phase 1a 只启用影视；后续 Phase 扩展 book | music | game
+/** 架子作品大类：Phase 1a 影视，Phase 1b 音乐，同步预留 book 供下一轮书房无缝接入 */
+export type HubItemKind = "screen" | "music" | "book";
+/** 本期正式开放给 API 与界面的品类（book 底层结构已留好，待下一轮书房开启） */
+export const HUB_ACTIVE_KINDS: readonly HubItemKind[] = ["screen", "music"] as const;
+export const HUB_ALL_KINDS: readonly HubItemKind[] = ["screen", "music", "book"] as const;
+export type HubMusicType = "track" | "album" | "playlist";
+export const HUB_MUSIC_TYPES: readonly HubMusicType[] = ["track", "album", "playlist"] as const;
+
 export type HubActor = "user" | "resident";
 export type HubParticipantStatus = "want" | "doing" | "done" | "paused" | "dropped";
 export type HubParticipantMode = "solo" | "together";
@@ -7,6 +14,47 @@ export type HubNoteType = "excerpt" | "note";
 export type HubEnrichStatus = "none" | "pending" | "done" | "not_found" | "failed" | "no_key";
 export type HubPlotSource = "cinema_digest" | "cinema_concat";
 export type HubActivityPlotStatus = "none" | "scheduled" | "done" | "empty" | "failed";
+
+/** 按品类区分的状态文案字典（book 已预留，下一轮直接复用） */
+export const HUB_STATUS_LABELS_BY_KIND: Record<HubItemKind, Record<HubParticipantStatus, string>> = {
+  screen: {
+    want: "想看",
+    doing: "在看",
+    done: "看过",
+    paused: "搁置",
+    dropped: "弃坑",
+  },
+  music: {
+    want: "想听",
+    doing: "常听",
+    done: "听过",
+    paused: "搁置",
+    dropped: "暂放",
+  },
+  book: {
+    want: "想读",
+    doing: "在读",
+    done: "读过",
+    paused: "搁置",
+    dropped: "弃坑",
+  },
+};
+
+export function getHubStatusLabel(kind: HubItemKind, status: HubParticipantStatus): string {
+  return HUB_STATUS_LABELS_BY_KIND[kind]?.[status] ?? status;
+}
+
+export function isValidHubKind(v: unknown): v is HubItemKind {
+  return typeof v === "string" && (HUB_ALL_KINDS as readonly string[]).includes(v);
+}
+
+export function isActiveHubKind(v: unknown): v is "screen" | "music" {
+  return v === "screen" || v === "music";
+}
+
+export function isValidHubMusicType(v: unknown): v is HubMusicType {
+  return v === "track" || v === "album" || v === "playlist";
+}
 
 /** 客观字段名（User 手改后会进入 locked_fields_json，TMDB 补全永不覆盖） */
 export type HubEditableObjectiveField =
@@ -42,6 +90,66 @@ export interface HubScreenMeta {
   [key: string]: unknown;
 }
 
+/** 专辑或歌单内单支曲目快照（音频直链不落库，播时经 MusicService 按 id 实时解析） */
+export interface HubMusicTrackEntry {
+  /** 统一音乐曲目 ID，形如 netease:186016 */
+  id: string;
+  neteaseId: string;
+  title: string;
+  artist: string;
+  album?: string;
+  durationSec?: number;
+  coverUrl?: string;
+  addedBy?: HubActor;
+  addedAt?: number;
+}
+
+export interface HubMusicMeta {
+  musicType?: HubMusicType;
+  source?: "netease";
+  neteaseId?: string;
+  albumName?: string;
+  albumId?: string;
+  durationSec?: number;
+  trackCount?: number;
+  isCustomPlaylist?: boolean;
+  tracks?: HubMusicTrackEntry[];
+  [key: string]: unknown;
+}
+
+/** 预留电子书元数据结构（下一轮书房 Phase 2 直接填充） */
+export interface HubBookMeta {
+  format?: "epub" | "txt" | "md";
+  chapterCount?: number;
+  totalChars?: number;
+  isbn?: string;
+  publisher?: string;
+  [key: string]: unknown;
+}
+
+export type HubItemMeta = HubScreenMeta & HubMusicMeta & HubBookMeta;
+
+export interface HubMusicSearchCandidate {
+  musicType: HubMusicType;
+  neteaseId: string;
+  title: string;
+  artist: string;
+  album?: string;
+  year?: number;
+  durationSec?: number;
+  trackCount?: number;
+  coverUrl?: string;
+  overview?: string;
+  tags?: string[];
+}
+
+export interface HubMusicLyricsView {
+  itemId: string;
+  neteaseId: string;
+  rawLrc: string | null;
+  lines: Array<{ timeSec: number; text: string }>;
+}
+
 export interface HubItemRecord {
   id: string;
   kind: HubItemKind;
@@ -56,7 +164,7 @@ export interface HubItemRecord {
   localPath: string | null;
   externalRef: string | null;
   memoryThreadPath: string | null;
-  meta: HubScreenMeta;
+  meta: HubItemMeta;
   matchKey: string;
   lockedFields: string[];
   enrichStatus: HubEnrichStatus;

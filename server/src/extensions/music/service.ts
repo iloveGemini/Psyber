@@ -46,6 +46,8 @@ export interface MusicServiceDeps {
   ncmClient?: NcmApiClient;
   onStateBroadcast?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
   onPerceptionSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => Promise<void> | void;
+  /** 每次播放状态更新（含进度心跳）均回调，供架子等扩展做有效收听计时与自动归档 */
+  onPlaybackSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
 }
 
 function defaultState(nowMs: number): MusicPlaybackState {
@@ -383,6 +385,14 @@ export class MusicService {
       this.deps.onStateBroadcast?.(this.getState(), prev);
       if (this.deps.onPerceptionSync) {
         await this.deps.onPerceptionSync(this.getState(), prev);
+      }
+    }
+
+    if (this.deps.onPlaybackSync) {
+      try {
+        this.deps.onPlaybackSync(this.getState(), prev);
+      } catch {
+        // 扩展归档回调异常绝不阻断正常播放状态更新
       }
     }
 

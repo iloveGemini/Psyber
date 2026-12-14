@@ -1,5 +1,10 @@
-/// 「架子」（Activity Hub Phase 1a · 影视）数据模型（对应 docs/spec/07-activity-hub.md §7.1）。
+/// 「架子」（Activity Hub Phase 1a 影视 + Phase 1b 音乐，底层预留 book 书房）数据模型
+/// 对应 docs/spec/07-activity-hub.md §7.1–7.2。
 library;
+
+const List<String> hubActiveKinds = <String>['screen', 'music'];
+const List<String> hubAllKinds = <String>['screen', 'music', 'book'];
+const List<String> hubMusicTypes = <String>['track', 'album', 'playlist'];
 
 const List<String> hubParticipantStatuses = <String>[
   'want',
@@ -11,14 +16,59 @@ const List<String> hubParticipantStatuses = <String>[
 
 const List<String> hubStances = <String>['loved', 'liked', 'mixed', 'meh'];
 
-String hubStatusLabel(String? status) => switch (status) {
-      'want' => '想看',
-      'doing' => '在看',
-      'done' => '看过',
+String hubKindLabel(String kind) => switch (kind) {
+      'screen' => '影视',
+      'music' => '音乐',
+      'book' => '书',
+      _ => '作品',
+    };
+
+String hubStatusLabel(String? status, {String kind = 'screen'}) {
+  if (kind == 'music') {
+    return switch (status) {
+      'want' => '想听',
+      'doing' => '常听',
+      'done' => '听过',
+      'paused' => '搁置',
+      'dropped' => '暂放',
+      _ => '未标记',
+    };
+  }
+  if (kind == 'book') {
+    return switch (status) {
+      'want' => '想读',
+      'doing' => '在读',
+      'done' => '读过',
       'paused' => '搁置',
       'dropped' => '弃坑',
       _ => '未标记',
     };
+  }
+  return switch (status) {
+    'want' => '想看',
+    'doing' => '在看',
+    'done' => '看过',
+    'paused' => '搁置',
+    'dropped' => '弃坑',
+    _ => '未标记',
+  };
+}
+
+String hubMusicTypeLabel(String? musicType, {bool isCustomPlaylist = false}) {
+  if (musicType == 'playlist' && isCustomPlaylist) return '主题歌单';
+  return switch (musicType) {
+    'album' => '专辑',
+    'playlist' => '歌单',
+    _ => '单曲',
+  };
+}
+
+String hubFormatDuration(int? sec) {
+  if (sec == null || sec <= 0) return '';
+  final mins = sec ~/ 60;
+  final rem = sec % 60;
+  return '${mins.toString().padLeft(2, '0')}:${rem.toString().padLeft(2, '0')}';
+}
 
 String hubStanceLabel(String? stance) => switch (stance) {
       'loved' => '很喜欢',
@@ -28,14 +78,165 @@ String hubStanceLabel(String? stance) => switch (stance) {
       _ => '',
     };
 
-String hubEnrichStatusLabel(String status) => switch (status) {
-      'pending' => 'TMDB 补全中',
-      'no_key' => '未配 TMDB Key',
-      'not_found' => 'TMDB 未查到',
-      'failed' => 'TMDB 补全失败',
-      'done' => 'TMDB 已建档',
+String hubEnrichStatusLabel(String status, {String kind = 'screen'}) {
+  if (kind == 'music') {
+    return switch (status) {
+      'pending' => '网易云同步中',
+      'not_found' => '网易云未查到',
+      'failed' => '网易云同步失败',
+      'done' => '已建档',
       _ => '',
     };
+  }
+  return switch (status) {
+    'pending' => 'TMDB 补全中',
+    'no_key' => '未配 TMDB Key',
+    'not_found' => 'TMDB 未查到',
+    'failed' => 'TMDB 补全失败',
+    'done' => 'TMDB 已建档',
+    _ => '',
+  };
+}
+
+class HubMusicTrackEntry {
+  const HubMusicTrackEntry({
+    required this.id,
+    required this.neteaseId,
+    required this.title,
+    required this.artist,
+    this.album,
+    this.durationSec,
+    this.coverUrl,
+    this.addedBy,
+    this.addedAt,
+  });
+
+  final String id;
+  final String neteaseId;
+  final String title;
+  final String artist;
+  final String? album;
+  final int? durationSec;
+  final String? coverUrl;
+  final String? addedBy;
+  final int? addedAt;
+
+  factory HubMusicTrackEntry.fromJson(Map<String, dynamic> json) {
+    final rawId = (json['id'] ?? '').toString();
+    final rawNcm = _optStr(json['neteaseId']) ??
+        (rawId.startsWith('netease:') ? rawId.substring('netease:'.length) : rawId);
+    return HubMusicTrackEntry(
+      id: rawId.isNotEmpty ? rawId : 'netease:$rawNcm',
+      neteaseId: rawNcm,
+      title: (json['title'] ?? '').toString(),
+      artist: (json['artist'] ?? '未知歌手').toString(),
+      album: _optStr(json['album']),
+      durationSec: _optInt(json['durationSec']),
+      coverUrl: _optStr(json['coverUrl']),
+      addedBy: _optStr(json['addedBy']),
+      addedAt: _optInt(json['addedAt']),
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+        'id': id,
+        'neteaseId': neteaseId,
+        'title': title,
+        'artist': artist,
+        if (album != null) 'album': album,
+        if (durationSec != null) 'durationSec': durationSec,
+        if (coverUrl != null) 'coverUrl': coverUrl,
+      };
+}
+
+class HubMusicSearchCandidate {
+  const HubMusicSearchCandidate({
+    required this.musicType,
+    required this.neteaseId,
+    required this.title,
+    required this.artist,
+    this.album,
+    this.year,
+    this.durationSec,
+    this.trackCount,
+    this.coverUrl,
+    this.overview,
+    this.tags = const <String>[],
+  });
+
+  final String musicType; // 'track' | 'album' | 'playlist'
+  final String neteaseId;
+  final String title;
+  final String artist;
+  final String? album;
+  final int? year;
+  final int? durationSec;
+  final int? trackCount;
+  final String? coverUrl;
+  final String? overview;
+  final List<String> tags;
+
+  factory HubMusicSearchCandidate.fromJson(Map<String, dynamic> json) {
+    return HubMusicSearchCandidate(
+      musicType: (json['musicType'] ?? 'track').toString(),
+      neteaseId: (json['neteaseId'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      artist: (json['artist'] ?? '').toString(),
+      album: _optStr(json['album']),
+      year: _optInt(json['year']),
+      durationSec: _optInt(json['durationSec']),
+      trackCount: _optInt(json['trackCount']),
+      coverUrl: _optStr(json['coverUrl']),
+      overview: _optStr(json['overview']),
+      tags: _strList(json['tags']),
+    );
+  }
+}
+
+class HubMusicLyricLine {
+  const HubMusicLyricLine({required this.timeSec, required this.text});
+
+  final double timeSec;
+  final String text;
+
+  factory HubMusicLyricLine.fromJson(Map<String, dynamic> json) {
+    final rawT = json['timeSec'];
+    final timeSec = rawT is num ? rawT.toDouble() : double.tryParse('$rawT') ?? 0;
+    return HubMusicLyricLine(
+      timeSec: timeSec,
+      text: (json['text'] ?? '').toString(),
+    );
+  }
+}
+
+class HubMusicLyricsView {
+  const HubMusicLyricsView({
+    required this.itemId,
+    required this.neteaseId,
+    this.rawLrc,
+    this.lines = const <HubMusicLyricLine>[],
+  });
+
+  final String itemId;
+  final String neteaseId;
+  final String? rawLrc;
+  final List<HubMusicLyricLine> lines;
+
+  factory HubMusicLyricsView.fromJson(Map<String, dynamic> json) {
+    final rawLines = json['lines'] is List<dynamic>
+        ? json['lines'] as List<dynamic>
+        : const <dynamic>[];
+    return HubMusicLyricsView(
+      itemId: (json['itemId'] ?? '').toString(),
+      neteaseId: (json['neteaseId'] ?? '').toString(),
+      rawLrc: _optStr(json['rawLrc']),
+      lines: rawLines
+          .whereType<Map<String, dynamic>>()
+          .map(HubMusicLyricLine.fromJson)
+          .toList(growable: false),
+    );
+  }
+}
 
 class HubItemRecord {
   const HubItemRecord({
@@ -57,6 +258,16 @@ class HubItemRecord {
     this.seasons,
     this.episodes,
     this.runtimeMin,
+    this.musicType,
+    this.neteaseId,
+    this.albumName,
+    this.albumId,
+    this.durationSec,
+    this.trackCount,
+    this.isCustomPlaylist = false,
+    this.tracks = const <HubMusicTrackEntry>[],
+    this.bookFormat,
+    this.chapterCount,
     this.lockedFields = const <String>[],
     this.enrichStatus = 'none',
     this.createdBy = 'user',
@@ -76,22 +287,42 @@ class HubItemRecord {
   final List<String> tags;
   final String? externalRef;
   final String? memoryThreadPath;
+  // 影视专属字段
   final String? mediaType;
   final int? tmdbId;
   final List<String> cast;
   final int? seasons;
   final int? episodes;
   final int? runtimeMin;
+  // 音乐专属字段（Phase 1b）
+  final String? musicType; // 'track' | 'album' | 'playlist'
+  final String? neteaseId;
+  final String? albumName;
+  final String? albumId;
+  final int? durationSec;
+  final int? trackCount;
+  final bool isCustomPlaylist;
+  final List<HubMusicTrackEntry> tracks;
+  // 书房预留字段（下一轮 Phase 2）
+  final String? bookFormat;
+  final int? chapterCount;
   final List<String> lockedFields;
   final String enrichStatus;
   final String createdBy;
   final int createdAt;
   final int updatedAt;
 
+  bool get isScreen => kind == 'screen';
+  bool get isMusic => kind == 'music';
+  bool get isBook => kind == 'book';
+
   factory HubItemRecord.fromJson(Map<String, dynamic> json) {
     final meta = json['meta'] is Map<String, dynamic>
         ? json['meta'] as Map<String, dynamic>
         : const <String, dynamic>{};
+    final rawTracks = meta['tracks'] is List<dynamic>
+        ? meta['tracks'] as List<dynamic>
+        : const <dynamic>[];
     return HubItemRecord(
       id: (json['id'] ?? '').toString(),
       kind: (json['kind'] ?? 'screen').toString(),
@@ -111,6 +342,19 @@ class HubItemRecord {
       seasons: _optInt(meta['seasons']),
       episodes: _optInt(meta['episodes']),
       runtimeMin: _optInt(meta['runtimeMin']),
+      musicType: _optStr(meta['musicType']),
+      neteaseId: _optStr(meta['neteaseId']),
+      albumName: _optStr(meta['albumName']),
+      albumId: _optStr(meta['albumId']),
+      durationSec: _optInt(meta['durationSec']),
+      trackCount: _optInt(meta['trackCount']),
+      isCustomPlaylist: meta['isCustomPlaylist'] == true,
+      tracks: rawTracks
+          .whereType<Map<String, dynamic>>()
+          .map(HubMusicTrackEntry.fromJson)
+          .toList(growable: false),
+      bookFormat: _optStr(meta['format']),
+      chapterCount: _optInt(meta['chapterCount']),
       lockedFields: _strList(json['lockedFields']),
       enrichStatus: (json['enrichStatus'] ?? 'none').toString(),
       createdBy: (json['createdBy'] ?? 'user').toString(),
@@ -126,6 +370,7 @@ class HubParticipantRecord {
     required this.actor,
     required this.status,
     this.mode = 'solo',
+    this.progressUnit,
     this.progressValue = 0,
     this.progressMax,
     this.progressLabel,
@@ -138,6 +383,7 @@ class HubParticipantRecord {
   final String actor;
   final String status;
   final String mode;
+  final String? progressUnit;
   final int progressValue;
   final int? progressMax;
   final String? progressLabel;
@@ -151,6 +397,7 @@ class HubParticipantRecord {
       actor: (json['actor'] ?? 'user').toString(),
       status: (json['status'] ?? 'want').toString(),
       mode: (json['mode'] ?? 'solo').toString(),
+      progressUnit: _optStr(json['progressUnit']),
       progressValue: _optInt(json['progressValue']) ?? 0,
       progressMax: _optInt(json['progressMax']),
       progressLabel: _optStr(json['progressLabel']),
@@ -363,23 +610,24 @@ class TmdbSearchCandidate {
   }
 }
 
-String? _optStr(Object? raw) {
-  if (raw is! String) return null;
-  final t = raw.trim();
+String? _optStr(Object? v) {
+  if (v is! String) return null;
+  final t = v.trim();
   return t.isEmpty ? null : t;
 }
 
-int? _optInt(Object? raw) {
-  if (raw is int) return raw;
-  if (raw is num) return raw.toInt();
+int? _optInt(Object? v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  if (v is String) return int.tryParse(v.trim());
   return null;
 }
 
-List<String> _strList(Object? raw) {
-  if (raw is! List<dynamic>) return const <String>[];
-  return raw
+List<String> _strList(Object? v) {
+  if (v is! List<dynamic>) return const <String>[];
+  return v
       .whereType<String>()
-      .map((s) => s.trim())
-      .where((s) => s.isNotEmpty)
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
       .toList(growable: false);
 }

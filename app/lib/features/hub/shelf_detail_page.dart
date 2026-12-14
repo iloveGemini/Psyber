@@ -50,6 +50,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   final Map<String, HubPlotEntryView> _revealedPlots = <String, HubPlotEntryView>{};
   final Set<String> _resynthesizingPlotIds = <String>{};
   final Set<String> _deletingPlotIds = <String>{};
+  bool _playingMusic = false;
+  bool _lyricsExpanded = false;
+  bool _loadingLyrics = false;
+  HubMusicLyricsView? _lyrics;
+  String? _lyricsError;
 
   @override
   void initState() {
@@ -123,6 +128,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   }
 
   Future<void> _runEnrich({int? tmdbId, String? mediaType}) async {
+    final isMusic = _detail?.item.isMusic == true;
     setState(() => _busyAction = true);
     try {
       final updated = await widget.controller.enrichHubItem(
@@ -133,7 +139,15 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       await _load(silent: true);
       if (!mounted) return;
       final status = updated?.enrichStatus ?? '';
-      if (status == 'done') {
+      if (isMusic) {
+        if (status == 'done') {
+          _toast('已同步网易云最新资料');
+        } else if (status == 'not_found') {
+          _toast('网易云未查到该条目信息');
+        } else {
+          _toast('网易云同步失败，请稍后重试');
+        }
+      } else if (status == 'done') {
         _toast('已更新 TMDB 资料（手改过的字段未覆盖）');
       } else if (status == 'no_key') {
         _toast('尚未配置 TMDB API Key，请在架子右上角填入');
@@ -146,6 +160,219 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       if (mounted) _toast(e.message);
     } finally {
       if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Future<void> _playMusic({String? trackId, String? trackTitle}) async {
+    if (_playingMusic) return;
+    setState(() => _playingMusic = true);
+    try {
+      await widget.controller.playHubMusicItem(widget.itemId, trackId: trackId);
+      if (mounted) {
+        final label = trackTitle ?? _detail?.item.title ?? '音乐';
+        _toast('已在唱片角开始播放《$label》');
+      }
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('播放失败，请稍后重试');
+    } finally {
+      if (mounted) setState(() => _playingMusic = false);
+    }
+  }
+
+  Future<void> _toggleLyrics() async {
+    if (_lyricsExpanded) {
+      setState(() => _lyricsExpanded = false);
+      return;
+    }
+    setState(() => _lyricsExpanded = true);
+    if (_lyrics != null || _loadingLyrics) return;
+    setState(() {
+      _loadingLyrics = true;
+      _lyricsError = null;
+    });
+    try {
+      final res = await widget.controller.getHubMusicLyrics(widget.itemId);
+      if (!mounted) return;
+      setState(() {
+        _lyrics = res;
+        _loadingLyrics = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingLyrics = false;
+        _lyricsError = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loadingLyrics = false;
+        _lyricsError = '获取歌词失败';
+      });
+    }
+  }
+
+  Future<void> _openAddPlaylistTrackDialog() async {
+    final queryCtrl = TextEditingController();
+    List<HubMusicSearchCandidate> results = const <HubMusicSearchCandidate>[];
+    bool searching = false;
+    String? err;
+
+    final picked = await showDialog<HubMusicSearchCandidate>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final colors = ctx.colors;
+          Future<void> doSearch() async {
+            final q = queryCtrl.text.trim();
+            if (q.isEmpty) return;
+            setDialogState(() {
+              searching = true;
+              err = null;
+            });
+            try {
+              final list = await widget.controller.searchHubMusic(q, type: 'track');
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                results = list;
+                searching = false;
+                if (list.isEmpty) err = '未找到匹配的网易云单曲';
+              });
+            } on ApiException catch (e) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                searching = false;
+                err = e.message;
+              });
+            } catch (_) {
+              if (!ctx.mounted) return;
+              setDialogState(() {
+                searching = false;
+                err = '搜索失败';
+              });
+            }
+          }
+
+          return AlertDialog(
+            backgroundColor: colors.letterSurface,
+            title: Text('往主题歌单添一首歌', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+            content: SizedBox(
+              width: 440,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          key: const Key('playlist_add_track_input'),
+                          controller: queryCtrl,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            labelText: '搜网易云单曲',
+                            hintText: '输入歌名或歌手',
+                            isDense: true,
+                          ),
+                          onSubmitted: (_) => unawaited(doSearch()),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        key: const Key('playlist_add_track_search_btn'),
+                        onPressed: searching ? null : () => unawaited(doSearch()),
+                        child: Text(searching ? '搜中…' : '搜索'),
+                      ),
+                    ],
+                  ),
+                  if (err != null) ...[
+                    const SizedBox(height: 8),
+                    Text(err!, style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+                  ],
+                  if (results.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 240),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: results.length,
+                        separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                        itemBuilder: (_, i) {
+                          final c = results[i];
+                          return ListTile(
+                            dense: true,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                            title: Text(
+                              c.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                            ),
+                            subtitle: Text(
+                              [c.artist, if (c.album != null) '《${c.album}》'].join(' · '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                            ),
+                            trailing: FilledButton.tonal(
+                              key: Key('playlist_pick_track_${c.neteaseId}'),
+                              onPressed: () => Navigator.of(ctx).pop(c),
+                              style: FilledButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: const Text('添加', style: TextStyle(fontSize: 12)),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('关闭')),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (picked != null && mounted) {
+      try {
+        await widget.controller.addHubPlaylistTrack(
+          widget.itemId,
+          neteaseId: picked.neteaseId,
+          title: picked.title,
+          artist: picked.artist,
+          album: picked.album,
+          durationSec: picked.durationSec,
+          coverUrl: picked.coverUrl,
+        );
+        await _load(silent: true);
+        if (mounted) _toast('已加入《${picked.title}》');
+      } on ApiException catch (e) {
+        if (mounted) _toast(e.message);
+      } catch (_) {
+        if (mounted) _toast('添加歌曲失败');
+      }
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => queryCtrl.dispose());
+  }
+
+  Future<void> _removePlaylistTrack(HubMusicTrackEntry track) async {
+    try {
+      await widget.controller.removeHubPlaylistTrack(widget.itemId, track.neteaseId);
+      await _load(silent: true);
+      if (mounted) _toast('已从歌单移除《${track.title}》');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('移除失败');
     }
   }
 
@@ -286,6 +513,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final detail = _detail;
     if (detail == null) return;
     final item = detail.item;
+    final isMusic = item.isMusic;
     final titleCtrl = TextEditingController(text: item.title);
     final subtitleCtrl = TextEditingController(text: item.subtitle ?? '');
     final creatorCtrl = TextEditingController(text: item.creator ?? '');
@@ -298,7 +526,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         final colors = ctx.colors;
         return AlertDialog(
           backgroundColor: colors.letterSurface,
-          title: Text('编辑作品资料', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+          title: Text(isMusic ? '编辑音乐资料' : '编辑作品资料', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
           content: SizedBox(
             width: 440,
             child: SingleChildScrollView(
@@ -307,18 +535,20 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '你手改过的字段会自动锁定，以后 TMDB 补全不会覆盖。',
+                    isMusic
+                        ? '你手改过的字段会自动锁定，以后网易云同步不会覆盖。'
+                        : '你手改过的字段会自动锁定，以后 TMDB 补全不会覆盖。',
                     style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                   ),
                   const SizedBox(height: 10),
                   TextField(
                     controller: titleCtrl,
-                    decoration: const InputDecoration(labelText: '片名', isDense: true),
+                    decoration: InputDecoration(labelText: isMusic ? '名称' : '片名', isDense: true),
                   ),
                   const SizedBox(height: 8),
                   TextField(
                     controller: subtitleCtrl,
-                    decoration: const InputDecoration(labelText: '原名 / 副标题', isDense: true),
+                    decoration: InputDecoration(labelText: isMusic ? '副标题 / 收录信息' : '原名 / 副标题', isDense: true),
                   ),
                   const SizedBox(height: 8),
                   Row(
@@ -327,7 +557,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                         flex: 2,
                         child: TextField(
                           controller: creatorCtrl,
-                          decoration: const InputDecoration(labelText: '导演 / 主创', isDense: true),
+                          decoration: InputDecoration(labelText: isMusic ? '歌手 / 创建者' : '导演 / 主创', isDense: true),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -345,7 +575,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                     controller: overviewCtrl,
                     minLines: 3,
                     maxLines: 6,
-                    decoration: const InputDecoration(labelText: '无剧透简介', isDense: true),
+                    decoration: InputDecoration(labelText: isMusic ? '简介' : '无剧透简介', isDense: true),
                   ),
                 ],
               ),
@@ -406,8 +636,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   Future<void> _openEditUserStatusDialog() async {
     final detail = _detail;
     if (detail == null) return;
+    final kind = detail.item.kind;
+    final isMusic = detail.item.isMusic;
     final cur = detail.userParticipant;
-    String status = cur?.status ?? 'doing';
+    String status = cur?.status ?? (isMusic ? 'done' : 'doing');
     String? stance = cur?.stance;
     final progressCtrl = TextEditingController(text: cur?.progressLabel ?? '');
     final impressionCtrl = TextEditingController(text: cur?.impression ?? '');
@@ -419,7 +651,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           final colors = ctx.colors;
           return AlertDialog(
             backgroundColor: colors.letterSurface,
-            title: Text('更新我的观看记录', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+            title: Text(
+              isMusic ? '更新我的听歌记录' : '更新我的观看记录',
+              style: TextStyle(fontSize: 16, color: colors.inkDeep),
+            ),
             content: SizedBox(
               width: 420,
               child: SingleChildScrollView(
@@ -435,21 +670,23 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       children: hubParticipantStatuses.map((s) {
                         final selected = status == s;
                         return ChoiceChip(
-                          label: Text(hubStatusLabel(s)),
+                          label: Text(hubStatusLabel(s, kind: kind)),
                           selected: selected,
                           onSelected: (_) => setDialogState(() => status = s),
                         );
                       }).toList(growable: false),
                     ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: progressCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '当前进度（选填）',
-                        hintText: '例如 S1E04 23:40 或 第 5 集',
-                        isDense: true,
+                    if (!isMusic) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: progressCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '当前进度（选填）',
+                          hintText: '例如 S1E04 23:40 或 第 5 集',
+                          isDense: true,
+                        ),
                       ),
-                    ),
+                    ],
                     const SizedBox(height: 12),
                     Text('态度（选填）', style: TextStyle(fontSize: 12.5, color: colors.inkQuiet)),
                     const SizedBox(height: 6),
@@ -471,9 +708,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       controller: impressionCtrl,
                       minLines: 2,
                       maxLines: 4,
-                      decoration: const InputDecoration(
-                        labelText: '一句话感想（选填）',
-                        hintText: '随手记一句整体感受，长心得写到下面批注里',
+                      decoration: InputDecoration(
+                        labelText: isMusic ? '一句话听后感（选填）' : '一句话感想（选填）',
+                        hintText: isMusic
+                            ? '随手记一句整体感受，歌词摘录和长乐评写到下面'
+                            : '随手记一句整体感受，长心得写到下面批注里',
                         isDense: true,
                       ),
                     ),
@@ -494,7 +733,8 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       try {
         await widget.controller.updateHubUserParticipant(widget.itemId, <String, Object?>{
           'status': status,
-          'progressLabel': progressCtrl.text.trim().isEmpty ? null : progressCtrl.text.trim(),
+          if (!isMusic)
+            'progressLabel': progressCtrl.text.trim().isEmpty ? null : progressCtrl.text.trim(),
           'stance': stance,
           'impression': impressionCtrl.text.trim().isEmpty ? null : impressionCtrl.text.trim(),
         });
@@ -508,13 +748,20 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     impressionCtrl.dispose();
   }
 
-  Future<void> _openAddOrEditNoteDialog({HubNoteView? existing}) async {
+  Future<void> _openAddOrEditNoteDialog({
+    HubNoteView? existing,
+    String? prefillQuote,
+    String? prefillAnchor,
+  }) async {
+    final isMusic = _detail?.item.isMusic == true;
     final bodyCtrl = TextEditingController(text: existing?.body ?? '');
-    final quoteCtrl = TextEditingController(text: existing?.quoteText ?? '');
+    final quoteCtrl = TextEditingController(text: existing?.quoteText ?? prefillQuote ?? '');
     final anchorCtrl = TextEditingController(
-      text: existing?.anchorLabel ?? _detail?.userParticipant?.progressLabel ?? '',
+      text: existing?.anchorLabel ??
+          prefillAnchor ??
+          (isMusic ? '' : (_detail?.userParticipant?.progressLabel ?? '')),
     );
-    bool spoilerGuard = existing?.spoilerGuard ?? true;
+    bool spoilerGuard = existing?.spoilerGuard ?? (!isMusic);
 
     final saved = await showDialog<bool>(
       context: context,
@@ -524,7 +771,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           return AlertDialog(
             backgroundColor: colors.letterSurface,
             title: Text(
-              existing == null ? '写一条批注 / 心得' : '编辑批注',
+              existing == null
+                  ? (isMusic ? '写一条乐评 / 歌词摘录' : '写一条批注 / 心得')
+                  : (isMusic ? '编辑乐评' : '编辑批注'),
               style: TextStyle(fontSize: 16, color: colors.inkDeep),
             ),
             content: SizedBox(
@@ -535,9 +784,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                   children: [
                     TextField(
                       controller: anchorCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '位置锚点（选填，用于防剧透比对）',
-                        hintText: '例如 S1E03 / 第 5 集 / 结局',
+                      decoration: InputDecoration(
+                        labelText: isMusic ? '位置标记（选填）' : '位置锚点（选填，用于防剧透比对）',
+                        hintText: isMusic ? '例如 副歌 / 尾奏 / 第 3 首' : '例如 S1E03 / 第 5 集 / 结局',
                         isDense: true,
                       ),
                     ),
@@ -546,8 +795,8 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       controller: quoteCtrl,
                       minLines: 1,
                       maxLines: 3,
-                      decoration: const InputDecoration(
-                        labelText: '台词摘录（选填）',
+                      decoration: InputDecoration(
+                        labelText: isMusic ? '歌词摘录（选填）' : '台词摘录（选填）',
                         isDense: true,
                       ),
                     ),
@@ -557,22 +806,24 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       minLines: 3,
                       maxLines: 8,
                       autofocus: true,
-                      decoration: const InputDecoration(
-                        labelText: '你的想法或心得',
+                      decoration: InputDecoration(
+                        labelText: isMusic ? '你的听后感或乐评' : '你的想法或心得',
                         isDense: true,
                       ),
                     ),
-                    const SizedBox(height: 6),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      dense: true,
-                      title: Text(
-                        '对进度落后的${_residentName()}折叠防剧透',
-                        style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                    if (!isMusic) ...[
+                      const SizedBox(height: 6),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        title: Text(
+                          '对进度落后的${_residentName()}折叠防剧透',
+                          style: TextStyle(fontSize: 13, color: colors.inkDeep),
+                        ),
+                        value: spoilerGuard,
+                        onChanged: (v) => setDialogState(() => spoilerGuard = v),
                       ),
-                      value: spoilerGuard,
-                      onChanged: (v) => setDialogState(() => spoilerGuard = v),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -756,13 +1007,16 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final colors = context.colors;
     final detail = _detail;
     final titleText = detail?.item.title ?? widget.initialTitle ?? '作品详情';
+    final isMusic = detail?.item.isMusic == true;
+    final isCustomPlaylist = detail?.item.isCustomPlaylist == true;
     final detailActions = <Widget>[
       if (detail != null) ...[
-        IconButton(
-          tooltip: '重拉 TMDB 资料',
-          onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
-          icon: Icon(PhosphorIconsLight.arrowsClockwise, size: 19, color: colors.inkQuiet),
-        ),
+        if (!isCustomPlaylist)
+          IconButton(
+            tooltip: isMusic ? '同步网易云资料' : '重拉 TMDB 资料',
+            onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
+            icon: Icon(PhosphorIconsLight.arrowsClockwise, size: 19, color: colors.inkQuiet),
+          ),
         PopupMenuButton<String>(
           icon: Icon(PhosphorIconsLight.dotsThreeVertical, size: 20, color: colors.inkQuiet),
           onSelected: (value) {
@@ -770,10 +1024,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             if (value == 'tmdb') unawaited(_openTmdbPicker());
             if (value == 'delete') unawaited(_confirmDeleteItem());
           },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'edit', child: Text('编辑客观资料')),
-            PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
-            PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'edit', child: Text('编辑资料')),
+            if (!isMusic) const PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
+            const PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
           ],
         ),
       ],
@@ -804,7 +1058,15 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                         const SizedBox(height: 16),
                         _buildDualStatusSection(detail),
                         const SizedBox(height: 18),
-                        _buildPlotsSection(detail),
+                        if (detail.item.isMusic) ...[
+                          if (detail.item.musicType == 'track')
+                            _buildMusicLyricsSection(detail)
+                          else
+                            _buildMusicTracksSection(detail),
+                        ] else if (detail.item.isScreen) ...[
+                          _buildPlotsSection(detail),
+                        ],
+                        // 下一轮书房 Phase 2（detail.item.isBook）直接在此插入章节目录与暖纸阅读器入口
                         const SizedBox(height: 18),
                         _buildNotesSection(detail),
                       ],
@@ -880,7 +1142,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final item = detail.item;
     final coverUrl = _resolveCoverUrl(item);
     final token = widget.controller.profileNotifier.value?.token;
-    final enrichLabel = hubEnrichStatusLabel(item.enrichStatus);
+    final isMusic = item.isMusic;
+    final enrichLabel = hubEnrichStatusLabel(item.enrichStatus, kind: item.kind);
+    final canPlay = isMusic && (item.musicType == 'track' || item.tracks.isNotEmpty);
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -893,11 +1157,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            width: 86,
-            height: 124,
+            width: isMusic ? 96 : 86,
+            height: isMusic ? 96 : 124,
             decoration: BoxDecoration(
               color: colors.celadonWash,
-              borderRadius: BorderRadius.circular(8),
+              borderRadius: BorderRadius.circular(isMusic ? 10 : 8),
               border: Border.all(color: colors.hairline),
             ),
             clipBehavior: Clip.antiAlias,
@@ -906,10 +1170,17 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                     coverUrl,
                     headers: {'Authorization': 'Bearer $token'},
                     fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) =>
-                        Icon(PhosphorIconsLight.filmSlate, size: 28, color: colors.inkFaint),
+                    errorBuilder: (_, __, ___) => Icon(
+                      isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                      size: 28,
+                      color: colors.inkFaint,
+                    ),
                   )
-                : Icon(PhosphorIconsLight.filmSlate, size: 28, color: colors.inkFaint),
+                : Icon(
+                    isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                    size: 28,
+                    color: colors.inkFaint,
+                  ),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -936,12 +1207,26 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                   spacing: 6,
                   runSpacing: 4,
                   children: [
+                    if (isMusic)
+                      _tagChip(
+                        hubMusicTypeLabel(
+                          item.musicType,
+                          isCustomPlaylist: item.isCustomPlaylist,
+                        ),
+                        accent: item.isCustomPlaylist,
+                      ),
                     if (item.year != null) _tagChip('${item.year}'),
-                    if (item.mediaType == 'tv')
+                    if (isMusic && item.durationSec != null && item.durationSec! > 0)
+                      _tagChip(hubFormatDuration(item.durationSec)),
+                    if (isMusic &&
+                        item.musicType != 'track' &&
+                        (item.trackCount ?? item.tracks.length) > 0)
+                      _tagChip('共 ${item.trackCount ?? item.tracks.length} 首'),
+                    if (!isMusic && item.mediaType == 'tv')
                       _tagChip(
                         item.episodes != null ? '剧集 · 共 ${item.episodes} 集' : '剧集',
                       ),
-                    if (item.mediaType == 'movie')
+                    if (!isMusic && item.mediaType == 'movie')
                       _tagChip(
                         item.runtimeMin != null ? '电影 · ${item.runtimeMin} 分钟' : '电影',
                       ),
@@ -953,11 +1238,20 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 if (item.creator != null) ...[
                   const SizedBox(height: 8),
                   Text(
-                    '主创 / 导演：${item.creator}',
+                    isMusic
+                        ? '${item.musicType == 'playlist' ? '创建者' : '歌手'}：${item.creator}'
+                        : '主创 / 导演：${item.creator}',
                     style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
                   ),
                 ],
-                if (item.cast.isNotEmpty) ...[
+                if (isMusic && item.albumName != null) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    '所属专辑：《${item.albumName}》',
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                ],
+                if (!isMusic && item.cast.isNotEmpty) ...[
                   const SizedBox(height: 4),
                   Text(
                     '主演：${item.cast.join(' / ')}',
@@ -973,6 +1267,24 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                     style: TextStyle(fontSize: 13, height: 1.5, color: colors.inkDeep),
                   ),
                 ],
+                if (canPlay) ...[
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    key: const Key('hub_detail_play_music_button'),
+                    onPressed: _playingMusic ? null : () => unawaited(_playMusic()),
+                    icon: _playingMusic
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 1.8),
+                          )
+                        : const Icon(PhosphorIconsLight.play, size: 15),
+                    label: Text(
+                      item.musicType == 'track' ? '在唱片角播放' : '整张送唱片角播放',
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -982,16 +1294,19 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   }
 
   Widget _buildDualStatusSection(HubItemDetail detail) {
+    final kind = detail.item.kind;
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 560;
         final userCard = _buildParticipantCard(
           label: '我',
+          kind: kind,
           participant: detail.userParticipant,
           editable: true,
         );
         final residentCard = _buildParticipantCard(
           label: _residentName(),
+          kind: kind,
           participant: detail.residentParticipant,
           editable: false,
         );
@@ -1018,10 +1333,12 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
 
   Widget _buildParticipantCard({
     required String label,
+    required String kind,
     required HubParticipantRecord? participant,
     required bool editable,
   }) {
     final colors = context.colors;
+    final isMusic = kind == 'music';
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -1044,7 +1361,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               ),
               const SizedBox(width: 8),
               _tagChip(
-                hubStatusLabel(participant?.status),
+                hubStatusLabel(participant?.status, kind: kind),
                 accent: participant?.status == 'doing' || participant?.status == 'done',
               ),
               if (participant?.stance != null) ...[
@@ -1069,14 +1386,16 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           if (participant?.progressLabel != null) ...[
             const SizedBox(height: 6),
             Text(
-              '进度：${participant!.progressLabel}',
+              isMusic ? '记录：${participant!.progressLabel}' : '进度：${participant!.progressLabel}',
               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
             ),
           ],
           const SizedBox(height: 6),
           Text(
             participant?.impression ??
-                (editable ? '点右上角「编辑」记下你的状态和一句话感想' : '还没有写感想'),
+                (editable
+                    ? (isMusic ? '点右上角「编辑」记下你的状态和一句话听后感' : '点右上角「编辑」记下你的状态和一句话感想')
+                    : '还没有写感想'),
             style: TextStyle(
               fontSize: 13,
               height: 1.45,
@@ -1085,6 +1404,223 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildMusicLyricsSection(HubItemDetail detail) {
+    final colors = context.colors;
+    return Column(
+      key: const Key('hub_music_lyrics_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '歌词与一键摘录',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
+            ),
+            const Spacer(),
+            TextButton.icon(
+              key: const Key('hub_toggle_lyrics_button'),
+              onPressed: () => unawaited(_toggleLyrics()),
+              icon: Icon(
+                _lyricsExpanded ? PhosphorIconsLight.caretUp : PhosphorIconsLight.musicNotes,
+                size: 15,
+              ),
+              label: Text(_lyricsExpanded ? '收起歌词' : '展开歌词'),
+            ),
+          ],
+        ),
+        if (_lyricsExpanded) ...[
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: _loadingLyrics
+                ? const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                  )
+                : _lyricsError != null
+                    ? Text(_lyricsError!, style: TextStyle(fontSize: 12.5, color: colors.inkQuiet))
+                    : (_lyrics == null || _lyrics!.lines.isEmpty)
+                        ? Text('暂无歌词（可能是纯音乐或网易云未收录歌词）',
+                            style: TextStyle(fontSize: 12.5, color: colors.inkQuiet))
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '点任意一句歌词可直接摘录并写一句乐评：',
+                                style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
+                              ),
+                              const SizedBox(height: 8),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxHeight: 280),
+                                child: ListView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: _lyrics!.lines.length,
+                                  itemBuilder: (_, idx) {
+                                    final line = _lyrics!.lines[idx];
+                                    return InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: () => unawaited(
+                                        _openAddOrEditNoteDialog(
+                                          prefillQuote: line.text,
+                                          prefillAnchor: line.timeSec > 0
+                                              ? hubFormatDuration(line.timeSec.round())
+                                              : null,
+                                        ),
+                                      ),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 4,
+                                        ),
+                                        child: Text(
+                                          line.text,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            height: 1.45,
+                                            color: colors.inkDeep,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildMusicTracksSection(HubItemDetail detail) {
+    final colors = context.colors;
+    final item = detail.item;
+    final tracks = item.tracks;
+    final isCustom = item.isCustomPlaylist;
+    return Column(
+      key: const Key('hub_music_tracks_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              '曲目表（${tracks.length}）',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
+            ),
+            const Spacer(),
+            if (isCustom)
+              FilledButton.tonalIcon(
+                key: const Key('hub_playlist_add_track_button'),
+                onPressed: () => unawaited(_openAddPlaylistTrackDialog()),
+                icon: const Icon(PhosphorIconsLight.plus, size: 15),
+                label: const Text('添一首歌'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (tracks.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Text(
+              isCustom ? '歌单里还没有歌，点右上角「添一首歌」搜网易云加进来。' : '暂未读取到曲目表，可点右上角刷新同步。',
+              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+            ),
+          )
+        else
+          Material(
+            color: colors.letterSurface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: colors.hairline),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: tracks.length,
+              separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+              itemBuilder: (_, idx) {
+                final t = tracks[idx];
+                final addedByLabel = t.addedBy == 'resident'
+                    ? '${_residentName()}添加'
+                    : t.addedBy == 'user'
+                        ? '我添加'
+                        : null;
+                final sub = <String>[
+                  t.artist,
+                  if (t.durationSec != null && t.durationSec! > 0) hubFormatDuration(t.durationSec),
+                  if (addedByLabel != null) addedByLabel,
+                ].join(' · ');
+                return ListTile(
+                  key: Key('hub_track_row_${t.neteaseId}'),
+                  dense: true,
+                  leading: SizedBox(
+                    width: 24,
+                    child: Text(
+                      '${idx + 1}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, color: colors.inkFaint),
+                    ),
+                  ),
+                  title: Text(
+                    t.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                  ),
+                  subtitle: Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: '从这首开始播',
+                        constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(PhosphorIconsLight.playCircle, size: 19, color: colors.accent),
+                        onPressed: _playingMusic
+                            ? null
+                            : () => unawaited(_playMusic(trackId: t.neteaseId, trackTitle: t.title)),
+                      ),
+                      if (isCustom)
+                        IconButton(
+                          key: Key('hub_track_remove_${t.neteaseId}'),
+                          tooltip: '从歌单移除',
+                          constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                          padding: EdgeInsets.zero,
+                          icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
+                          onPressed: () => unawaited(_removePlaylistTrack(t)),
+                        ),
+                    ],
+                  ),
+                  onTap: _playingMusic
+                      ? null
+                      : () => unawaited(_playMusic(trackId: t.neteaseId, trackTitle: t.title)),
+                );
+              },
+            ),
+          ),
+      ],
     );
   }
 
@@ -1262,13 +1798,16 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
 
   Widget _buildNotesSection(HubItemDetail detail) {
     final colors = context.colors;
+    final isMusic = detail.item.isMusic;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           children: [
             Text(
-              '双人批注与摘录（${detail.notes.length}）',
+              isMusic
+                  ? '双人乐评与歌词摘录（${detail.notes.length}）'
+                  : '双人批注与摘录（${detail.notes.length}）',
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
             ),
             const Spacer(),
@@ -1276,7 +1815,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               key: const Key('add_hub_note_button'),
               onPressed: () => unawaited(_openAddOrEditNoteDialog()),
               icon: const Icon(PhosphorIconsLight.plus, size: 15),
-              label: const Text('写批注'),
+              label: Text(isMusic ? '写乐评' : '写批注'),
             ),
           ],
         ),
@@ -1291,7 +1830,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               border: Border.all(color: colors.hairline),
             ),
             child: Text(
-              '还没有批注。可以记下喜欢的台词、追剧心得，带进度的批注会自动防剧透。',
+              isMusic
+                  ? '还没有乐评。可以摘两句喜欢的歌词，或者写下第一次听这首歌的心情。'
+                  : '还没有批注。可以记下喜欢的台词、追剧心得，带进度的批注会自动防剧透。',
               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
             ),
           )

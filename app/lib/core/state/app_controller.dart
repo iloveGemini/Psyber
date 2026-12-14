@@ -1562,33 +1562,60 @@ class AppController {
     }
   }
 
-  // ── 架子（Activity Hub Phase 1a · 影视） ────────────────────────────────
+  // ── 架子（Activity Hub Phase 1a 影视 + Phase 1b 音乐，底层预留 book） ────
 
   Future<List<HubItemSummary>> listHubItems({
+    String kind = 'screen',
     String? status,
     String? actor,
     String? query,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return const <HubItemSummary>[];
-    return _api.listHubItems(profile, status: status, actor: actor, query: query);
+    return _api.listHubItems(
+      profile,
+      kind: kind,
+      status: status,
+      actor: actor,
+      query: query,
+    );
   }
 
   Future<HubItemSummary?> createHubItem({
+    String kind = 'screen',
     required String title,
     String? status,
     int? tmdbId,
     String? mediaType,
+    String? musicType,
+    String? neteaseId,
+    bool isCustomPlaylist = false,
+    String? creator,
+    String? overview,
+    String? albumName,
+    int? durationSec,
+    String? coverUrl,
+    List<HubMusicTrackEntry>? tracks,
     bool autoEnrich = true,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
     return _api.createHubItem(
       profile,
+      kind: kind,
       title: title,
       status: status,
       tmdbId: tmdbId,
       mediaType: mediaType,
+      musicType: musicType,
+      neteaseId: neteaseId,
+      isCustomPlaylist: isCustomPlaylist,
+      creator: creator,
+      overview: overview,
+      albumName: albumName,
+      durationSec: durationSec,
+      coverUrl: coverUrl,
+      tracks: tracks,
       autoEnrich: autoEnrich,
     );
   }
@@ -1633,6 +1660,71 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return const <TmdbSearchCandidate>[];
     return _api.searchHubTmdb(profile, query);
+  }
+
+  Future<List<HubMusicSearchCandidate>> searchHubMusic(
+    String query, {
+    String type = 'track',
+    int limit = 15,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <HubMusicSearchCandidate>[];
+    return _api.searchHubMusic(profile, query, type: type, limit: limit);
+  }
+
+  Future<List<MusicPlaylistSummaryView>> listHubNeteasePlaylists() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <MusicPlaylistSummaryView>[];
+    return _api.listHubNeteasePlaylists(profile);
+  }
+
+  Future<MusicPlaybackStateView?> playHubMusicItem(
+    String itemId, {
+    String? trackId,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final state = await _api.playHubMusicItem(profile, itemId, trackId: trackId);
+    await musicController.playFromServerState(state);
+    return state;
+  }
+
+  Future<HubMusicLyricsView?> getHubMusicLyrics(String itemId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getHubMusicLyrics(profile, itemId);
+  }
+
+  Future<HubItemRecord?> addHubPlaylistTrack(
+    String itemId, {
+    required String neteaseId,
+    String? title,
+    String? artist,
+    String? album,
+    int? durationSec,
+    String? coverUrl,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.addHubPlaylistTrack(
+      profile,
+      itemId,
+      neteaseId: neteaseId,
+      title: title,
+      artist: artist,
+      album: album,
+      durationSec: durationSec,
+      coverUrl: coverUrl,
+    );
+  }
+
+  Future<HubItemRecord?> removeHubPlaylistTrack(
+    String itemId,
+    String trackId,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.removeHubPlaylistTrack(profile, itemId, trackId);
   }
 
   Future<bool> getHubTmdbKeyConfigured() async {

@@ -495,6 +495,32 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   cinema.registerTools(registry);
 
+  let onMusicStateUpdatedHook: (
+    state: ReturnType<MusicService["getState"]>,
+    prev: ReturnType<MusicService["getState"]>,
+  ) => Promise<void> = async () => {};
+  let onMusicPlaybackHubSyncHook: (
+    state: ReturnType<MusicService["getState"]>,
+    prev: ReturnType<MusicService["getState"]>,
+  ) => void = () => {};
+  const music = new MusicService({
+    dataDir,
+    clock,
+    cursors: events,
+    getConfig: () => config,
+    ncmClient: opts.ncmClient,
+    onStateBroadcast: (state) => {
+      sse.emit("music.updated", { state });
+    },
+    onPerceptionSync: async (state, prev) => {
+      await onMusicStateUpdatedHook(state, prev);
+    },
+    onPlaybackSync: (state, prev) => {
+      onMusicPlaybackHubSyncHook(state, prev);
+    },
+  });
+  registerMusicTools(registry, music);
+
   let hubPlotSynthesizerHook: HubPlotSynthesizerFn | undefined;
   let hubDigestConfiguredHook: (() => boolean) | undefined;
   const hub = new HubService({
@@ -503,6 +529,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     clock,
     media,
     getConfig: () => config,
+    music,
     fetchImpl: opts.fetchImpl,
     synthesizePlot: (input) =>
       hubPlotSynthesizerHook ? hubPlotSynthesizerHook(input) : Promise.resolve(null),
@@ -518,25 +545,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   onCinemaEndedHubHook = (summary) => {
     hub.onCinemaSessionEnded(summary);
   };
-
-  let onMusicStateUpdatedHook: (
-    state: ReturnType<MusicService["getState"]>,
-    prev: ReturnType<MusicService["getState"]>,
-  ) => Promise<void> = async () => {};
-  const music = new MusicService({
-    dataDir,
-    clock,
-    cursors: events,
-    getConfig: () => config,
-    ncmClient: opts.ncmClient,
-    onStateBroadcast: (state) => {
-      sse.emit("music.updated", { state });
-    },
-    onPerceptionSync: async (state, prev) => {
-      await onMusicStateUpdatedHook(state, prev);
-    },
-  });
-  registerMusicTools(registry, music);
+  onMusicPlaybackHubSyncHook = (state, prev) => {
+    hub.syncMusicPlayback(state, prev);
+  };
 
   registry.setDisabledTools(config.disabledTools ?? []);
 
