@@ -215,7 +215,7 @@ export interface ModelRef {
 1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期，及 `bedtime` 的日梗概目标路径 `gists/days/YYYY-MM-DD.md` 与 8,000 字水位）；`formatTidyTranscript` 按粗时段与 `≥30m` 间隔分组（去除逐行精确时刻，冷写与回放统一附 `media/<hash>` 及图片/附件摘要提示）渲染游标后 `status IN ('active', 'retracted')` 对话；额外注入按当日过滤后的 `core/state.md`、`daily_wrapup` 防重用 `core/glossary.md` 与 `core/dates.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`、`favorite/`/`lessons/` 现存子目录清单与 `favoriteWatermarkHint`。
 2. **获取 `MemoryWriteMutex` 并开启 `MemoryTx`**：仅记录 `memory/` 下触碰路径（`touchedMemoryPaths`）及其写前字节备份；主对话只读（`read`/`glob`/`grep`）无锁放行；`checkTidyStageWritePath` 按阶段白名单执行代码级路径守卫（`daily_wrapup` 拦截 `gists/`、`reflections/`、`lessons/` 与 `core/{self,user,boundaries,mirror,open}.md`；无日反思的 `bedtime` 拦截 `reflections/` 与核心常驻画像）。
 3. **两段式执行（`daily_wrapup` / `bedtime`）**：
-   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v20，内嵌 `_memory-schema.md` v6 机制透明说明与最小 Schema），冷写额外注入批量写卡工具 `write_episodes` 完成情景切片、长期专卡分流与过期修订；
+   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v20，内嵌 `_memory-schema.md` v7 机制透明说明与最小 Schema），冷写额外注入批量写卡工具 `write_episodes`、热写复用主会话 `tools[]` 支持单轮并行多次 `write`，完成情景切片、长期专卡分流与过期修订；
    - **`bedtime` 拆分**：先排空当日未整理对话 → 若触发深度日反思或 `<memory_radar>` 扫出线索，先跑一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，禁写 `gists/`；触发日反思与独立日/周反思轮均注入共享 `buildCoreBudgetWatermark` 常驻核心区与偏长经验卡篇幅水位，且非周日顺延补跑周反思时统一将 `targetDay` 锚定回最近已完结周日防周号错位） → 最后进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅加载 `<self>` + `prompts/gist.md` v4 与 `read`/`write`/`edit` 3 工具，强制执行硬字数与格式门禁）。
 4. **精准提交与游标推进**：
    - 若写作/梗概轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
@@ -437,7 +437,7 @@ export interface RegisteredTool {
 | `prompts/main.md` | v24 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / 书桌与双向抽屉工具及安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v20 | 静默整理轮（系统第二人称派发、第一人称落笔；四个核心整理问题，区分 `warmth: cold` 降温与 `status: obsolete` 废止，附 `<memory_radar>` 只读线索） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
-| `prompts/_memory-schema.md` | v6 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块检索、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
+| `prompts/_memory-schema.md` | v7 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
 | `prompts/reflect.md` | v10 | 每日睡前合流反思与周日独立反思（系统第二人称派发；含 `<memory_radar>` 线索核实、区分 `warmth: cold` 降温与 `status: obsolete` 废止、去掉 `kind` 必填约束） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
 | `prompts/review.md` | v4 | C2.7 写后独立复核轮（Ring 1.5 规划未接入） | memory_task 复核轮（无历史只读，当前不调用） |
 | `prompts/revision.md` | v4 | C2.7 Psyber 复核修订轮（Ring 1.5 规划未接入，系统第二人称派发） | memory_task 修订轮（延续写作轮会话，当前不调用） |

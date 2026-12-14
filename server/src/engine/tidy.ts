@@ -178,10 +178,10 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export const STAGE_RULES_BLOCKS: Record<TidyTaskType, string> = {
   daily_wrapup: [
     "# 本阶段操作提示",
-    "- **批量写切片**：若本轮提供了 `write_episodes` 工具，可一次写入多张独立的 `episodes/YYYY/MM/DD/ep-*.md`（自动补全 frontmatter、`felt` 与 `source_seq`）；若本轮使用原生 `write`，同一天互不相关的主题同样建议各自成卡，便于日后按单卡精准召回。",
+    "- **切片分卡与并行写入**：若本轮提供了 `write_episodes` 工具，可一次批量写入多张独立的 `episodes/YYYY/MM/DD/ep-*.md`（自动补全 frontmatter、`felt` 与 `source_seq`）；若本轮使用原生 `write`，可在同一轮连续并发调用多次 `write` 分别落盘——同一天互不相关的独立主题各自成卡、不做多事件拼盘，避免标题失焦与 1 跳双链串味。",
     "- **长期专卡与注册表**：归档到 `threads/` 或 `entities/` 前先看对应的 `REGISTRY.yaml` 避免建重；已有 `space` 的 `card_style` 是你之前定下的建卡习惯，可以遵循，也可以根据实际使用体验或对方的新反馈随时修订，或直接注册新 `space`。",
     "- **看板与常驻清单**：同步更新 `core/state.md`（短期状态带 `[至 YYYY-MM-DD]`，已恢复/取消/过期直接清理；进行中的长线留精简结论与 `[[短标题]]` 指针）；有新的重要周期日子或里程碑记入 `core/dates.md`，有处出来的专属暗语/内部梗记入 `core/glossary.md`（一行一条写清意思与出处）。",
-    "- **自由度**：篇幅、结构与建卡粒度都由你自己拿捏，服务于“以后好找、不重复、不串味”，不必为凑字数或追求固定模板硬改自然表达。",
+    "- **自由度**：单件事的篇幅深浅与行文结构由你自己拿捏，同一主题不硬卡字数也不必套固定模板；分卡服务于“以后找得到、记得准、不串味”。",
   ].join("\n"),
   bedtime: [
     "# 层级时间梗概与睡前兜底规则",
