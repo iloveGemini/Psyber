@@ -829,12 +829,12 @@ private struct CinemaOverlayRootView: View {
           }
         }
         if !st.text.isEmpty {
+          // 浮窗不启用 .textSelection(.enabled)：macOS SwiftUI 可划词 Text 在高频流式更新时会触发 TextKit 排版缓存错乱与重复拼接
           Text(st.text)
             .font(.system(size: 13))
             .lineSpacing(3)
             .foregroundColor(Color.white.opacity(0.94))
             .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
         }
         if !st.stickers.isEmpty {
           HStack(spacing: 8) {
@@ -863,7 +863,6 @@ private struct CinemaOverlayRootView: View {
             .lineSpacing(3)
             .foregroundColor(Color.white.opacity(0.94))
             .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
         }
         if !msg.stickers.isEmpty {
           HStack(spacing: 8) {
@@ -899,7 +898,6 @@ private struct CinemaOverlayRootView: View {
               RoundedRectangle(cornerRadius: 12)
                 .fill(isUser ? Color.white.opacity(0.18) : Color.white.opacity(0.08))
             )
-            .textSelection(.enabled)
         }
         if !msg.stickers.isEmpty {
           HStack(spacing: 6) {
@@ -1284,6 +1282,13 @@ final class PsyberCinemaOverlayController {
     originY = min(max(bounds.minY + 12, originY), bounds.maxY - targetSize.height - 28)
 
     let newFrame = NSRect(origin: NSPoint(x: originX, y: originY), size: targetSize)
+    let cur = p.frame
+    if abs(cur.origin.x - newFrame.origin.x) < 0.5 &&
+      abs(cur.origin.y - newFrame.origin.y) < 0.5 &&
+      abs(cur.size.width - newFrame.size.width) < 0.5 &&
+      abs(cur.size.height - newFrame.size.height) < 0.5 {
+      return
+    }
     if animated {
       NSAnimationContext.runAnimationGroup { ctx in
         ctx.duration = 0.14
