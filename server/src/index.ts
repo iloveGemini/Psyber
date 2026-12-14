@@ -101,6 +101,7 @@ import { MemoryTools, isAllowedWritePath } from "./memory/tools.ts";
 import {
   evaluateHeartbeat,
   getLogicalNightDate,
+  getSleepWindowEndMs,
   getSleepWindowStatus,
   type HeartbeatDecision,
 } from "./mood/circadian.ts";
@@ -114,6 +115,10 @@ import {
 } from "./mood/pulse.ts";
 import {
   AWAKE_WINDOW_MS,
+  PENDING_NOTIFICATION_MAX_RETRIES,
+  PENDING_NOTIFICATION_RETRY_BACKOFF_MS,
+  PENDING_TRIGGER_MAX_RETRIES,
+  PENDING_TRIGGER_RETRY_BACKOFF_MS,
   ResidentScheduleStore,
   computeNextScheduleDelayMs,
   evaluateDnd,
@@ -122,13 +127,20 @@ import {
   formatCompactTime,
   renderDeliveredDueBlock,
   renderScheduleContextLine,
+  type PendingTriggerItem,
+  type PendingTriggerReason,
+  type TriggerSignalInput,
 } from "./mood/schedule.ts";
 import {
   NotificationHub,
   type NotificationPayload,
 } from "./notifications/hub.ts";
 import { PerceptionHub } from "./perception/hub.ts";
-import type { DeskSample, PerceptionSignalEvent } from "./perception/types.ts";
+import type {
+  DeskSample,
+  PerceptionSignalEvent,
+  PerceptionSnapshot,
+} from "./perception/types.ts";
 import { EventStore } from "./store/events.ts";
 import { ToolRegistry, registerCoreTier1Tools } from "./tools/registry.ts";
 
@@ -240,6 +252,13 @@ export interface PsyberRuntime {
     | HeartbeatDecision
     | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
     | { action: "dnd_release"; count: number; reason: string }
+    | {
+        action: "trigger_catchup";
+        triggerId: string;
+        firedKey: string;
+        reason: string;
+        mergedTriggerIds?: string[];
+      }
   >;
   /** 手动触发一次观影防溢出静默接力与可选主动搭话巡检（用于测试或 CLI 调试） */
   tickCinemaRelay: () => Promise<CinemaRelayTickResult>;
@@ -883,6 +902,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         },
         {
           taskType: "daily_wrapup",
+          nightDate: getLogicalNightDate(clock.now(), config.timezone, config.circadian),
           maxSeq: ctx.cutoffSeq,
           excludeEventIds: ctx.excludeEventIds,
           hotSession: useHot ? ctx.hotSession : null,
@@ -931,7 +951,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       if (dailyWrapupQueued) return Promise.resolve(null);
       dailyWrapupQueued = true;
     } else if (taskType === "bedtime") {
-      const targetNight = nightDate ?? localDay(clock.now(), config.timezone);
+      const targetNight = nightDate ?? getLogicalNightDate(clock.now(), config.timezone, config.circadian);
       if (lastBedtimeNightDate === targetNight || queuedBedtimeNightDate === targetNight) {
         return Promise.resolve(null);
       }
@@ -939,8 +959,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
 
     const job = (async () => {
-      const targetNight =
-        taskType === "bedtime" ? nightDate ?? localDay(clock.now(), config.timezone) : undefined;
+      const resolvedLogicalNight =
+        nightDate ?? getLogicalNightDate(clock.now(), config.timezone, config.circadian);
+      const targetNight = taskType === "bedtime" ? resolvedLogicalNight : undefined;
       const reason = taskType === "bedtime" ? "bedtime" : "background";
       let completedBedtimeNight: string | null = null;
       let coldBedtimeDigestedEventId: string | null | undefined;
@@ -988,7 +1009,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
                     getConfig: () => config,
                     ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
                   },
-                  { taskType, nightDate: targetNight, maxSeq, hotSession, signal },
+                  { taskType, nightDate: resolvedLogicalNight, maxSeq, hotSession, signal },
                 );
               });
               return {
@@ -1086,7 +1107,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
               },
               {
                 taskType,
-                nightDate: targetNight,
+                nightDate: resolvedLogicalNight,
                 maxSeq,
                 excludeEventIds: engineRef?.getQueuedUserEventIds(),
               },
@@ -1415,15 +1436,64 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             const st = wakeBlocks.find((b) => b.type === "sticker");
             return st ? `[贴纸：${st.label || st.id || "表情"}]` : "有一条新消息";
           })();
-      await notifications.notify(
-        {
-          kind: "wake",
-          title: identity.residentName || "Psyber",
-          body: wakeRes.text.trim().slice(0, 140) || fallbackWakeBody,
-          turnId: wakeRes.turnId,
-        },
-        { bypassSleepWindow: wakeOpts.bypassSleepWindow },
-      );
+      const notifPayload: NotificationPayload = {
+        kind: "wake",
+        title: identity.residentName || "Psyber",
+        body: wakeRes.text.trim().slice(0, 140) || fallbackWakeBody,
+        turnId: wakeRes.turnId,
+      };
+      const notifRes = await notifications.notify(notifPayload, {
+        bypassSleepWindow: wakeOpts.bypassSleepWindow,
+      });
+      if (
+        notifRes.suppressedReason === "user_undisturbed" ||
+        notifRes.suppressedReason === "sleep_window"
+      ) {
+        const queuedAt = clock.now();
+        scheduleStore.enqueuePendingNotification(
+          {
+            id: wakeRes.turnId,
+            payload: {
+              kind: "wake",
+              title: notifPayload.title,
+              body: notifPayload.body,
+              turnId: notifPayload.turnId,
+            },
+            bypassSleepWindow: wakeOpts.bypassSleepWindow,
+            reason: notifRes.suppressedReason,
+            createdAt: queuedAt,
+            retryCount: 0,
+            nextRetryAt: queuedAt,
+          },
+          queuedAt,
+        );
+        onScheduleUpdatedHook();
+      } else if (notifRes.failedChannels.length > 0) {
+        console.warn(
+          "[psyber] wake notification channel(s) failed, queuing retry:",
+          notifRes.failedChannels.join(", "),
+        );
+        const queuedAt = clock.now();
+        scheduleStore.enqueuePendingNotification(
+          {
+            id: wakeRes.turnId,
+            payload: {
+              kind: "wake",
+              title: notifPayload.title,
+              body: notifPayload.body,
+              turnId: notifPayload.turnId,
+            },
+            bypassSleepWindow: wakeOpts.bypassSleepWindow,
+            channels: notifRes.failedChannels,
+            reason: "channel_error",
+            createdAt: queuedAt,
+            retryCount: 1,
+            nextRetryAt: queuedAt + PENDING_NOTIFICATION_RETRY_BACKOFF_MS,
+          },
+          queuedAt,
+        );
+        onScheduleUpdatedHook();
+      }
     }
     return { ok, silent: wakeRes.silent, replied };
   };
@@ -1432,18 +1502,259 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let perceptionWakeInFlight = false;
   let alarmBackoffMinMs = 0;
 
+  const DEFER_TRIGGER_BLOCK_REASONS = new Set<PendingTriggerReason>([
+    "in_sleep_window",
+    "in_resident_dnd",
+    "user_undisturbed",
+    "wake_in_flight",
+  ]);
+
+  const toTriggerSignalInput = (sig: PerceptionSignalEvent): TriggerSignalInput => ({
+    eventType: sig.eventType,
+    summary: sig.summary,
+    ...(sig.value !== undefined ? { value: sig.value } : {}),
+    ...(sig.minutes !== undefined ? { minutes: sig.minutes } : {}),
+    ...(sig.fromBusyMin !== undefined ? { fromBusyMin: sig.fromBusyMin } : {}),
+    ...(sig.category !== undefined ? { category: sig.category } : {}),
+    ...(sig.dominantCategory !== undefined ? { dominantCategory: sig.dominantCategory } : {}),
+    ...(sig.weatherKinds !== undefined ? { weatherKinds: [...sig.weatherKinds] } : {}),
+    at: sig.at,
+  });
+
+  const isPendingTriggerStaleBySnapshot = (
+    sig: TriggerSignalInput,
+    snap: PerceptionSnapshot,
+    nowMs: number,
+    inSleepWindow: boolean,
+  ): boolean => {
+    switch (sig.eventType) {
+      case "place.entered":
+        return Boolean(
+          snap.place &&
+            snap.place.updatedAt > sig.at &&
+            sig.value &&
+            snap.place.value !== sig.value,
+        );
+      case "place.left":
+        return Boolean(
+          snap.place &&
+            snap.place.updatedAt > sig.at &&
+            sig.value &&
+            snap.place.value === sig.value,
+        );
+      case "desk.locked":
+        return Boolean(snap.desk && snap.desk.updatedAt > sig.at && snap.desk.state !== "locked");
+      case "desk.unlocked":
+        return Boolean(snap.desk && snap.desk.updatedAt > sig.at && snap.desk.state === "locked");
+      case "desk.call_started":
+        return Boolean(snap.desk && snap.desk.updatedAt > sig.at && snap.desk.inCall === false);
+      case "desk.call_ended":
+        return Boolean(snap.desk && snap.desk.updatedAt > sig.at && snap.desk.inCall === true);
+      case "phone.focus_started":
+        return Boolean(snap.phone && snap.phone.updatedAt > sig.at && snap.phone.focus === "off");
+      case "phone.focus_ended":
+        return Boolean(snap.phone && snap.phone.updatedAt > sig.at && snap.phone.focus !== "off");
+      case "music.started":
+        return Boolean(snap.music && snap.music.updatedAt > sig.at && snap.music.state !== "playing");
+      case "music.stopped":
+        return Boolean(snap.music && snap.music.updatedAt > sig.at && snap.music.state === "playing");
+      case "calendar.busy_started":
+        return Boolean(
+          snap.calendarBusy && snap.calendarBusy.updatedAt > sig.at && !snap.calendarBusy.inBusy,
+        );
+      case "calendar.busy_ended":
+        return Boolean(
+          snap.calendarBusy && snap.calendarBusy.updatedAt > sig.at && snap.calendarBusy.inBusy,
+        );
+      case "routine.woke_up":
+        return Boolean(snap.routine?.bedtimeReadyAt && snap.routine.bedtimeReadyAt > sig.at);
+      case "routine.bedtime_ready":
+        if (snap.routine?.wokeUpAt && snap.routine.wokeUpAt > sig.at) return true;
+        return !inSleepWindow && nowMs - sig.at > 15 * 60_000;
+      default:
+        return false;
+    }
+  };
+
+  const formatDeferredReasonLabel = (reason: PendingTriggerReason): string => {
+    switch (reason) {
+      case "in_sleep_window":
+        return "夜间睡眠窗";
+      case "in_resident_dnd":
+        return "自设勿扰时段";
+      case "user_undisturbed":
+        return "对方勿扰模式";
+      case "wake_in_flight":
+        return "当时正有唤醒进行中";
+      case "wake_error":
+        return "唤醒调用异常重试";
+    }
+  };
+
+  const buildTriggerWakeReason = (
+    sig: TriggerSignalInput,
+    note: string,
+    nowMs: number,
+    deferredReason?: PendingTriggerReason,
+  ): string => {
+    const delayed = deferredReason && nowMs - sig.at >= 60_000;
+    if (deferredReason && delayed) {
+      const when = formatCompactTime(sig.at, nowMs, config.timezone);
+      return `感知条件触发（${when} ${sig.summary}，此前因${formatDeferredReasonLabel(deferredReason)}暂缓）｜当时留给自己的提示：${note}`;
+    }
+    if (deferredReason === "wake_error") {
+      return `感知条件触发（${sig.summary}，此前因唤醒异常重试）｜当时留给自己的提示：${note}`;
+    }
+    return `感知条件触发（${sig.summary}）｜当时留给自己的提示：${note}`;
+  };
+
+  const flushPendingNotifications = async (nowMs: number): Promise<void> => {
+    const pending = scheduleStore.readPendingNotifications(nowMs);
+    if (pending.length === 0) return;
+    if (sse.foregroundSubscriberCount > 0) {
+      scheduleStore.clearPendingNotifications();
+      return;
+    }
+    const lastUserMs = events.getLastUserMessageMs();
+    const inSleep = getSleepWindowStatus(
+      nowMs,
+      config.timezone,
+      mergeCircadianConfig(config.circadian),
+    ).inSleepWindow;
+    let mutated = false;
+    const dueFullChannelItems: typeof pending = [];
+    const dueScopedItems: typeof pending = [];
+
+    for (const item of pending) {
+      if (lastUserMs !== null && lastUserMs >= item.createdAt) {
+        scheduleStore.removePendingNotification(item.id);
+        mutated = true;
+        continue;
+      }
+      if (inSleep && !item.bypassSleepWindow) continue;
+      if (item.nextRetryAt > nowMs) continue;
+      if (!item.channels || item.channels.length === 0) {
+        dueFullChannelItems.push(item);
+      } else {
+        dueScopedItems.push(item);
+      }
+    }
+
+    const processNotifGroup = async (
+      group: typeof pending,
+      channels?: readonly string[],
+    ): Promise<void> => {
+      if (group.length === 0) return;
+      const ordered = [...group].sort((a, b) => a.createdAt - b.createdAt);
+      const latest = ordered[ordered.length - 1]!;
+      const mergedPayload: NotificationPayload =
+        ordered.length === 1
+          ? latest.payload
+          : {
+              ...latest.payload,
+              body: ordered
+                .map((x) => x.payload.body)
+                .filter(Boolean)
+                .join(" / ")
+                .slice(0, 140),
+            };
+      const bypassSleep = ordered.every((x) => Boolean(x.bypassSleepWindow));
+      const res = await notifications.notify(mergedPayload, {
+        bypassSleepWindow: bypassSleep,
+        ...(channels ? { channels } : {}),
+      });
+      if (res.suppressedReason === "foreground_active" || res.suppressedReason === "no_channels") {
+        for (const x of ordered) scheduleStore.removePendingNotification(x.id);
+        mutated = true;
+      } else if (
+        res.suppressedReason === "user_undisturbed" ||
+        res.suppressedReason === "sleep_window"
+      ) {
+        for (const x of ordered) {
+          if (x.reason !== res.suppressedReason) {
+            scheduleStore.enqueuePendingNotification(
+              { ...x, reason: res.suppressedReason },
+              nowMs,
+            );
+            mutated = true;
+          }
+        }
+      } else if (res.failedChannels.length > 0) {
+        // 多条合并后如遇通道失败，收敛为最新一条承载合并摘要，避免后续重复拆弹
+        for (let i = 0; i < ordered.length - 1; i++) {
+          scheduleStore.removePendingNotification(ordered[i]!.id);
+        }
+        const nextRetryCount = latest.retryCount + 1;
+        if (nextRetryCount <= PENDING_NOTIFICATION_MAX_RETRIES) {
+          scheduleStore.enqueuePendingNotification(
+            {
+              ...latest,
+              payload: {
+                kind: "wake",
+                title: mergedPayload.title,
+                body: mergedPayload.body,
+                ...(mergedPayload.turnId ? { turnId: mergedPayload.turnId } : {}),
+              },
+              bypassSleepWindow: bypassSleep,
+              channels: res.failedChannels,
+              reason: "channel_error",
+              retryCount: nextRetryCount,
+              nextRetryAt: nowMs + PENDING_NOTIFICATION_RETRY_BACKOFF_MS,
+            },
+            nowMs,
+          );
+        } else {
+          console.warn(
+            "[psyber] wake notification retry exhausted on channels:",
+            res.failedChannels.join(", "),
+          );
+          scheduleStore.removePendingNotification(latest.id);
+        }
+        mutated = true;
+      } else {
+        for (const x of ordered) scheduleStore.removePendingNotification(x.id);
+        mutated = true;
+      }
+    };
+
+    await processNotifGroup(dueFullChannelItems);
+    // 局部失败通道按同通道集合分组，避免串扰已成功通道
+    const scopedGroups = new Map<string, typeof pending>();
+    for (const item of dueScopedItems) {
+      const key = [...(item.channels ?? [])].sort().join(",");
+      const list = scopedGroups.get(key) ?? [];
+      list.push(item);
+      scopedGroups.set(key, list);
+    }
+    for (const group of scopedGroups.values()) {
+      await processNotifGroup(group, group[0]!.channels);
+    }
+
+    if (mutated) {
+      onScheduleUpdatedHook();
+    }
+  };
+
   onPerceptionSignalsHook = async (signals: PerceptionSignalEvent[]): Promise<void> => {
     if (stopped || isMemoryMcpActive() || signals.length === 0) return;
     const nowMs = clock.now();
+    for (const sig of signals) {
+      if (!sig.ephemeral) {
+        scheduleStore.supersedePendingTriggersBySignal(toTriggerSignalInput(sig), nowMs);
+      }
+    }
     const record = scheduleStore.readRecord();
     if (!record || !record.schedule.triggers?.length) return;
     const firedKeys = scheduleStore.readFiredKeys(nowMs);
 
-    let chosen: {
-      signal: PerceptionSignalEvent;
-      rule: ReturnType<typeof evaluateMatchingTriggers>[number]["rule"];
-      firedKey: string;
-    } | null = null;
+    const matchedMap = new Map<
+      string,
+      {
+        signal: PerceptionSignalEvent;
+        rule: ReturnType<typeof evaluateMatchingTriggers>[number]["rule"];
+        firedKey: string;
+      }
+    >();
 
     for (const signal of signals) {
       const decisions = evaluateMatchingTriggers({
@@ -1455,9 +1766,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       });
       for (const d of decisions) {
         if (d.matched) {
-          if (!chosen) {
-            chosen = { signal, rule: d.rule, firedKey: d.firedKey };
-          }
+          matchedMap.set(d.rule.id, { signal, rule: d.rule, firedKey: d.firedKey });
         } else if (
           !(
             signal.ephemeral &&
@@ -1475,8 +1784,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       }
     }
 
-    if (!chosen) return;
-    const { signal, rule, firedKey } = chosen;
+    const matchedList = Array.from(matchedMap.values());
+    if (matchedList.length === 0) return;
 
     const circadianCfg = mergeCircadianConfig(config.circadian);
     const today = localDay(nowMs, config.timezone);
@@ -1510,19 +1819,62 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
 
     if (blockReason) {
-      await perception.appendDebugLog({
-        kind: "trigger_blocked",
-        triggerId: rule.id,
-        on: rule.on,
-        signalSummary: signal.summary,
-        note: rule.note,
-        blockReason,
-      });
+      let anyDeferred = false;
+      const canDeferReason = DEFER_TRIGGER_BLOCK_REASONS.has(blockReason as PendingTriggerReason);
+      for (const entry of matchedList) {
+        const deferred = !entry.signal.ephemeral && canDeferReason;
+        if (deferred) {
+          scheduleStore.enqueuePendingTrigger(
+            {
+              triggerId: entry.rule.id,
+              firedKey: entry.firedKey,
+              signal: toTriggerSignalInput(entry.signal),
+              reason: blockReason as PendingTriggerReason,
+              enqueuedAt: nowMs,
+              retryCount: 0,
+              nextRetryAt: nowMs,
+            },
+            nowMs,
+          );
+          anyDeferred = true;
+        }
+        await perception.appendDebugLog({
+          kind: "trigger_blocked",
+          triggerId: entry.rule.id,
+          on: entry.rule.on,
+          signalSummary: entry.signal.summary,
+          note: entry.rule.note,
+          blockReason,
+          ...(deferred ? { deferred: true } : {}),
+        });
+      }
+      if (anyDeferred) {
+        onScheduleUpdatedHook();
+      }
       return;
     }
 
+    const chosen = matchedList[0]!;
+    for (const extra of matchedList.slice(1)) {
+      if (!extra.signal.ephemeral) {
+        scheduleStore.enqueuePendingTrigger(
+          {
+            triggerId: extra.rule.id,
+            firedKey: extra.firedKey,
+            signal: toTriggerSignalInput(extra.signal),
+            reason: "wake_in_flight",
+            enqueuedAt: nowMs,
+            retryCount: 0,
+            nextRetryAt: nowMs,
+          },
+          nowMs,
+        );
+      }
+    }
+
+    const { signal, rule, firedKey } = chosen;
     perceptionWakeInFlight = true;
-    const wakeReason = `感知条件触发（${signal.summary}）｜当时留给自己的提示：${rule.note}`;
+    const wakeReason = buildTriggerWakeReason(toTriggerSignalInput(signal), rule.note, nowMs);
     const job = (async () => {
       try {
         const wakeOutcome = await executeWakeTurn(wakeReason, {
@@ -1534,6 +1886,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
         );
         if (wakeOutcome.ok) {
+          scheduleStore.removePendingTrigger(rule.id, signal.at);
           scheduleStore.markFired(firedKey, clock.now());
           if (!wakeOutcome.silent) {
             scheduleStore.incrementBudgetUsedToday(localDay(clock.now(), config.timezone));
@@ -1548,16 +1901,39 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             budgeted: !wakeOutcome.silent,
           });
         } else {
+          const latestUserMs = events.getLastUserMessageMs();
+          const userRepliedMeanwhile = latestUserMs !== null && latestUserMs >= signal.at;
+          const retryQueued = !signal.ephemeral && !stopped && !userRepliedMeanwhile;
+          if (retryQueued) {
+            const failAt = clock.now();
+            scheduleStore.enqueuePendingTrigger(
+              {
+                triggerId: rule.id,
+                firedKey,
+                signal: toTriggerSignalInput(signal),
+                reason: "wake_error",
+                enqueuedAt: nowMs,
+                retryCount: 1,
+                nextRetryAt: failAt + PENDING_TRIGGER_RETRY_BACKOFF_MS,
+              },
+              failAt,
+            );
+            onScheduleUpdatedHook();
+          }
           await perception.appendDebugLog({
             kind: "trigger_wake_error",
             triggerId: rule.id,
             on: rule.on,
             signalSummary: signal.summary,
             note: rule.note,
+            ...(retryQueued ? { retryQueued: true } : {}),
           });
         }
       } finally {
         perceptionWakeInFlight = false;
+        if (scheduleStore.readPendingTriggers(clock.now()).length > 0) {
+          onScheduleUpdatedHook();
+        }
       }
     })();
     void trackBackground(job);
@@ -1703,6 +2079,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     | HeartbeatDecision
     | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
     | { action: "dnd_release"; count: number; reason: string }
+    | {
+        action: "trigger_catchup";
+        triggerId: string;
+        firedKey: string;
+        reason: string;
+        mergedTriggerIds?: string[];
+      }
   > => {
     if (stopped || heartbeatInFlight || perceptionWakeInFlight || isMemoryMcpActive()) {
       return { action: "idle" };
@@ -1722,6 +2105,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       const cinemaActive = Boolean(cinema.getActiveSession());
       const budgetLimit = circadianCfg.dailyWakeBudget ?? 5;
       const budgetUsed = scheduleStore.getBudgetUsedToday(today);
+
+      // 0) 补发因勿扰/睡眠窗/通道异常暂缓的离线 wake 推送（仅走通知通道，不占用唤醒流程）
+      await flushPendingNotifications(nowMs);
 
       // 1) 走出 Psyber 自设阻塞勿扰时段：合并唤醒回复暂缓的用户消息（成功后再按 latestEventId 清理游标，失败 5 分钟后重试，不扣额度）
       if (dndPending) {
@@ -1801,10 +2187,218 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         }
       }
 
-      const coverage = await resolveBedtimeCoverage(today);
+      // 3) 补发/重试因睡眠窗、勿扰或 API 异常暂缓的一次性感知条件触发器（TTL / 状态反转 / 用户已互动自动淘汰）
+      const pendingTriggers = scheduleStore.readPendingTriggers(nowMs);
+      if (pendingTriggers.length > 0) {
+        const lastUserMsForPending = events.getLastUserMessageMs();
+        const snap = perception.getSnapshot();
+        const validPending = scheduleStore.prunePendingTriggers(nowMs, (item) => {
+          if (lastUserMsForPending !== null && lastUserMsForPending >= item.signal.at) {
+            return false;
+          }
+          if (isPendingTriggerStaleBySnapshot(item.signal, snap, nowMs, sleepStatus.inSleepWindow)) {
+            return false;
+          }
+          if (!scheduleRecord) return false;
+          const matches = evaluateMatchingTriggers({
+            record: scheduleRecord,
+            firedKeys,
+            signal: item.signal,
+            nowMs,
+            timeZone: config.timezone,
+          });
+          return matches.some((d) => d.rule.id === item.triggerId && d.matched);
+        });
+
+        const dueTriggers = validPending
+          .filter((item) => item.nextRetryAt <= nowMs)
+          .sort((a, b) => a.signal.at - b.signal.at);
+        if (dueTriggers.length > 0) {
+          const dndEval = evaluateDnd(scheduleRecord?.schedule, nowMs, config.timezone);
+          const duePairs = dueTriggers
+            .map((item) => ({
+              item,
+              rule: scheduleRecord?.schedule.triggers?.find((r) => r.id === item.triggerId),
+            }))
+            .filter(
+              (pair): pair is { item: PendingTriggerItem; rule: NonNullable<typeof pair.rule> } => {
+                if (!pair.rule) {
+                  scheduleStore.removePendingTrigger(pair.item.triggerId, pair.item.signal.at);
+                  return false;
+                }
+                return true;
+              },
+            );
+
+          if (duePairs.length > 0) {
+            let blockReason: string | null = null;
+            if (config.door.state !== "open") {
+              blockReason = `door_${config.door.state}`;
+            } else if (!circadianCfg.proactiveEnabled) {
+              blockReason = "proactive_disabled";
+            } else if (config.userStatus?.undisturbed) {
+              blockReason = "user_undisturbed";
+            } else if (sleepStatus.inSleepWindow) {
+              blockReason = "in_sleep_window";
+            } else if (dndEval.inDnd) {
+              blockReason = "in_resident_dnd";
+            } else if (cinemaActive) {
+              blockReason = "cinema_active";
+            } else if (budgetUsed >= budgetLimit) {
+              blockReason = "budget_exhausted";
+            } else if (consecutiveUnansweredWakes >= 2) {
+              blockReason = "unanswered_cap";
+            } else if (
+              lastUserMsForPending !== null &&
+              nowMs - lastUserMsForPending < AWAKE_WINDOW_MS
+            ) {
+              blockReason = "user_in_active_chat";
+            }
+
+            if (blockReason) {
+              if (
+                blockReason === "in_sleep_window" ||
+                blockReason === "in_resident_dnd" ||
+                blockReason === "user_undisturbed" ||
+                blockReason === "cinema_active"
+              ) {
+                if (blockReason === "cinema_active") {
+                  for (const { item } of duePairs) {
+                    scheduleStore.enqueuePendingTrigger(
+                      { ...item, nextRetryAt: nowMs + 5 * 60_000 },
+                      nowMs,
+                    );
+                  }
+                } else {
+                  for (const { item } of duePairs) {
+                    if (item.reason !== blockReason) {
+                      scheduleStore.enqueuePendingTrigger(
+                        { ...item, reason: blockReason as PendingTriggerReason },
+                        nowMs,
+                      );
+                    }
+                  }
+                }
+              } else {
+                for (const { item, rule } of duePairs) {
+                  scheduleStore.removePendingTrigger(item.triggerId, item.signal.at);
+                  await perception.appendDebugLog({
+                    kind: "trigger_blocked",
+                    triggerId: rule.id,
+                    on: rule.on,
+                    signalSummary: item.signal.summary,
+                    note: rule.note,
+                    blockReason,
+                    droppedPending: true,
+                  });
+                }
+              }
+              rescheduleAlarmTimer();
+            } else {
+              const wakeReason =
+                duePairs.length === 1
+                  ? buildTriggerWakeReason(
+                      duePairs[0]!.item.signal,
+                      duePairs[0]!.rule.note,
+                      nowMs,
+                      duePairs[0]!.item.reason,
+                    )
+                  : [
+                      `合并感知条件触发（以下 ${duePairs.length} 条此前因暂缓或异常重试累计，合并为本次一次唤醒）：`,
+                      ...duePairs.map(({ item, rule }) => {
+                        const when = formatCompactTime(item.signal.at, nowMs, config.timezone);
+                        return `- ${when} ${item.signal.summary}（${formatDeferredReasonLabel(item.reason)}）｜当时留给自己的提示：${rule.note}`;
+                      }),
+                    ].join("\n");
+
+              const wakeOutcome = await executeWakeTurn(wakeReason, {
+                countTowardsUnanswered: true,
+              });
+              const doneMs = clock.now();
+              const summaryLabel =
+                duePairs.length === 1
+                  ? `感知触发（${duePairs[0]!.item.signal.summary}）`
+                  : `感知触发合并（${duePairs.map((p) => p.item.signal.summary).join("；")}）`;
+              recordTodayWake(
+                doneMs,
+                summaryLabel,
+                !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
+              );
+
+              if (wakeOutcome.ok) {
+                for (const { item, rule } of duePairs) {
+                  scheduleStore.removePendingTrigger(item.triggerId, item.signal.at);
+                  await perception.appendDebugLog({
+                    kind: "trigger_woke",
+                    triggerId: rule.id,
+                    on: rule.on,
+                    signalSummary: item.signal.summary,
+                    note: rule.note,
+                    outcome: wakeOutcome.silent ? "silent" : "replied",
+                    budgeted: !wakeOutcome.silent,
+                    deferredFromMs: item.signal.at,
+                    ...(duePairs.length > 1 ? { mergedCount: duePairs.length } : {}),
+                  });
+                }
+                scheduleStore.markFired(
+                  duePairs.map((p) => p.item.firedKey),
+                  doneMs,
+                );
+                if (!wakeOutcome.silent) {
+                  scheduleStore.incrementBudgetUsedToday(localDay(doneMs, config.timezone));
+                }
+                rescheduleAlarmTimer();
+                return {
+                  action: "trigger_catchup",
+                  triggerId: duePairs[0]!.item.triggerId,
+                  firedKey: duePairs[0]!.item.firedKey,
+                  reason: wakeReason,
+                  ...(duePairs.length > 1
+                    ? { mergedTriggerIds: duePairs.map((p) => p.item.triggerId) }
+                    : {}),
+                };
+              }
+
+              const retryAt = doneMs + PENDING_TRIGGER_RETRY_BACKOFF_MS;
+              const latestUserMsAfterWake = events.getLastUserMessageMs();
+              for (const { item, rule } of duePairs) {
+                const userRepliedMeanwhile =
+                  latestUserMsAfterWake !== null && latestUserMsAfterWake >= item.signal.at;
+                const nextRetryCount = item.retryCount + 1;
+                if (!userRepliedMeanwhile && nextRetryCount <= PENDING_TRIGGER_MAX_RETRIES) {
+                  scheduleStore.enqueuePendingTrigger(
+                    {
+                      ...item,
+                      reason: "wake_error",
+                      retryCount: nextRetryCount,
+                      nextRetryAt: retryAt,
+                    },
+                    doneMs,
+                  );
+                } else {
+                  scheduleStore.removePendingTrigger(item.triggerId, item.signal.at);
+                }
+                await perception.appendDebugLog({
+                  kind: "trigger_wake_error",
+                  triggerId: rule.id,
+                  on: rule.on,
+                  signalSummary: item.signal.summary,
+                  note: rule.note,
+                  retryCount: nextRetryCount,
+                });
+              }
+              rescheduleAlarmTimer();
+              return { action: "idle" };
+            }
+          }
+        }
+      }
+
+      const logicalToday = sleepStatus.nightDate;
+      const coverage = await resolveBedtimeCoverage(logicalToday);
       const unsettledPriorNightDate = sleepStatus.inSleepWindow
         ? null
-        : findUnsettledNightBefore(today, coverage);
+        : findUnsettledNightBefore(logicalToday, coverage);
       const hasUnsettledCurrentNight = sleepStatus.inSleepWindow
         ? hasUnsettledActivityForNight(sleepStatus.nightDate, coverage)
         : false;
@@ -1988,6 +2582,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       return { action: "idle" };
     } finally {
       heartbeatInFlight = false;
+      if (scheduleStore.readPendingTriggers(clock.now()).length > 0) {
+        rescheduleAlarmTimer();
+      }
     }
   };
 
@@ -2150,16 +2747,31 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
     if (stopped || opts.startHeartbeatTimer === false || isMemoryMcpActive()) return;
     const nowMs = clock.now();
+    const cCfg = mergeCircadianConfig(config.circadian);
+    const sleepSt = getSleepWindowStatus(nowMs, config.timezone, cCfg);
+    const sleepEndMs = sleepSt.inSleepWindow
+      ? getSleepWindowEndMs(nowMs, config.timezone, cCfg)
+      : null;
     const delayMs = computeNextScheduleDelayMs(
       scheduleStore.readRecord(),
       scheduleStore.readFiredKeys(nowMs),
       scheduleStore.readDndPending(),
       nowMs,
       config.timezone,
+      {
+        pendingTriggers: scheduleStore.readPendingTriggers(nowMs),
+        pendingNotifications: scheduleStore.readPendingNotifications(nowMs),
+        inSleepWindow: sleepSt.inSleepWindow,
+        sleepEndsAtMs: sleepEndMs,
+        userUndisturbed: Boolean(config.userStatus?.undisturbed),
+        proactiveEnabled: cCfg.proactiveEnabled,
+      },
     );
     if (delayMs === null) return;
+    // 若当前正有唤醒或心跳在执行，兜底定时器放宽至 15s（完成后会由 finally 立即重排），杜绝 1s 空转轮询
+    const minWaitMs = perceptionWakeInFlight || heartbeatInFlight ? 15_000 : 1_000;
     // 最长每小时重算一次，避开 setTimeout 溢出与夏令时偏移；+500ms 保证触发时已跨过目标时刻
-    const waitMs = Math.min(Math.max(1_000, alarmBackoffMinMs, delayMs + 500), 60 * 60_000);
+    const waitMs = Math.min(Math.max(minWaitMs, alarmBackoffMinMs, delayMs + 500), 60 * 60_000);
     alarmTimer = setTimeout(() => {
       alarmTimer = null;
       void tickHeartbeat()
@@ -2172,6 +2784,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }, waitMs);
   };
   onScheduleUpdatedHook = rescheduleAlarmTimer;
+  sse.setOnForegroundSubscribed(() => {
+    if (scheduleStore.readPendingNotifications(clock.now()).length > 0) {
+      scheduleStore.clearPendingNotifications();
+      rescheduleAlarmTimer();
+    }
+  });
   onPerceptionTimezoneChangedHook = async (newTz: string): Promise<void> => {
     if (stopped || config.timezone === newTz) return;
     config.timezone = newTz;
@@ -2217,9 +2835,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   if (opts.catchUpMissedBedtime !== false && !isMemoryMcpActive()) {
     const sleepStatus = getSleepWindowStatus(clock.now(), config.timezone, config.circadian);
     if (!sleepStatus.inSleepWindow) {
-      const today = localDay(clock.now(), config.timezone);
-      const coverage = await resolveBedtimeCoverage(today);
-      const missedNight = findUnsettledNightBefore(today, coverage);
+      const logicalToday = sleepStatus.nightDate;
+      const coverage = await resolveBedtimeCoverage(logicalToday);
+      const missedNight = findUnsettledNightBefore(logicalToday, coverage);
       if (missedNight !== null) {
         void enqueueTidy("bedtime", missedNight);
       }
@@ -2307,6 +2925,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       consecutiveUnansweredWakes = 0;
       consecutiveUnansweredCinemaWakes = 0;
       lastProactiveUnanswered = false;
+      const msgNow = clock.now();
+      scheduleStore.clearPendingNotifications();
+      scheduleStore.prunePendingTriggers(msgNow, (item) => item.signal.at > msgNow);
+      rescheduleAlarmTimer();
     },
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();

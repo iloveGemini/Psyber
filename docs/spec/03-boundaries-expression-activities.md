@@ -123,7 +123,8 @@
 1. **前台活跃抑制**：服务端维护当前活跃 SSE 连接的 `foreground` 状态（由客户端连接参数或心跳声明）。只要至少存在 1 个活跃前台客户端，`wake` 与 `door_updated` **不发离线推送**；`approval_required` 若无活跃前台端则立即推送，若有前台端但在 **15 秒**内未被处理则补发一次离线推送提醒；
 2. **深夜静默窗与用户勿扰尊重**：处于 `circadian` 睡眠静默窗内或用户状态签 `userStatus.undisturbed === true` 时，禁止发送非紧急 `wake` 推送（`approval_required` 与 `door_updated` 豁免）；
 3. **连续未回退避封顶**：记录 `consecutiveUnansweredWakes`（每次真正开口且非 `[SILENT]` 的 `wake` 后 `+1`；**一旦服务端收到任意新 `user` 消息或 `door_note`，立即重置为 0**）。当 `consecutiveUnansweredWakes >= 2` 时，停止继续触发主动 `wake` 与离线推送，安静等待用户重逢；
-4. **`[SILENT]` 零打扰**：`wake` 轮若最终产出 `[SILENT]`，绝不调用 `NotificationProvider`（与 `Spec 01` §5.1 一致）。
+4. **`[SILENT]` 零打扰**：`wake` 轮若最终产出 `[SILENT]`，绝不调用 `NotificationProvider`（与 `Spec 01` §5.1 一致）；
+5. **暂缓补发与通道失败重试**：若已成句的 `wake` 离线推送因 `user_undisturbed` / `sleep_window` 被暂缓，或因外部推送通道（`webhook` / `bark` / `ntfy`）返回错误/超时导致 `failedChannels` 非空，自动入队并在解除抑制或 5 分钟退避后补发（仅重投失败通道，最多 3 次、有效期 2 小时；若期间前端回到前台或用户已回复则立即取消）。
 
 ### 3.2 扁平作息心跳模块（`server/src/mood/circadian.ts`；主动唤醒门控由 Spec 06 `pulse.ts` 接管）
 
@@ -131,7 +132,7 @@
 
 | 参数名 | 单位 | 默认值 | 用途与调大 / 调小直观影响 |
 | :--- | :--- | :--- | :--- |
-| `sleepStart` | `HH:mm`（实例时区） | `"23:30"` | 睡眠静默窗开始时刻；调早会更早触发睡前 `bedtime` 整理并进入夜间安静 |
+| `sleepStart` | `HH:mm`（实例时区） | `"23:30"` | 睡眠静默窗开始时刻；调早会更早触发睡前 `bedtime` 整理并进入夜间安静。跨午夜窗口（如 `23:30–07:30`）与午夜后晚睡窗口（如 `01:30–07:30`，睡眠中点早于正午 `12:00`）均将次日 `00:00..sleepEnd` 归属前一逻辑作息日 |
 | `sleepEnd` | `HH:mm`（实例时区） | `"07:30"` | 睡眠静默窗结束时刻；调晚会延长早晨不打扰时间 |
 | `heartbeatIntervalMin` | 分钟 | `30` | 心跳巡检间隔；调小（如 `15`）响应更及时，调大（如 `60`）更省后台调度开销 |
 | `proactiveEnabled` | 布尔 | `true` | 是否允许定时心跳触发主动 `wake`；关掉后仅保留睡前整理与正常聊天 |
@@ -285,7 +286,7 @@ export interface McpServerConfig {
 1. **双层主权与零管家预设**：
    - 用户在 `config.json` 的 `perception` 节点配置采集上限（总开关 `enabled` + 分源开关 `desk` / `place` / `phone` / `weather`，全部默认 `false`，关闭即不采不存）；
    - 系统侧模块 `server/src/perception/`（仅依赖 `core/`，严禁反向依赖 `memory/` / `engine/`）只产出纯客观状态快照与变化边沿事件，**严禁内置任何“连续工作满 X 小时提醒喝水”之类的管家硬规则**；
-   - Psyber 侧通过 Tier 3 `schedule` 工具的 `triggers[]`（与 `daily`/`alarms`/`dnd` 并列，初始为空 `[]`）自主编写何时唤醒自己的条件规则（如 `place.entered`、`place.left`、`desk.locked`、`desk.unlocked`、`desk.idle`、`desk.active_streak`、`weather.changed`、`phone.focus_started`、`phone.focus_ended`，支持 `match` / `between` / `cooldownMin` / `once` / `note`）；命中后统一受睡眠窗、Psyber 自设 `dnd`、用户勿扰、观影活跃期、活跃对话窗口（30m 内不额外唤醒）、连续未回退避与 `dailyWakeBudget` 护栏约束。
+   - Psyber 侧通过 Tier 3 `schedule` 工具的 `triggers[]`（与 `daily`/`alarms`/`dnd` 并列，初始为空 `[]`）自主编写何时唤醒自己的条件规则（如 `place.entered`、`place.left`、`desk.locked`、`desk.unlocked`、`desk.idle`、`desk.active_streak`、`weather.changed`、`phone.focus_started`、`phone.focus_ended`，支持 `match` / `between` / `cooldownMin` / `once` / `note`）；命中后统一受睡眠窗、Psyber 自设 `dnd`、用户勿扰、观影活跃期、活跃对话窗口（30m 内不额外唤醒）、连续未回退避与 `dailyWakeBudget` 护栏约束。对于一次性边沿信号（`!ephemeral`），若命中的规则被睡眠窗（`in_sleep_window`）、勿扰（`in_resident_dnd` / `user_undisturbed`）、并发唤醒（`wake_in_flight`）拦截，或唤醒轮因模型 API 返回错误失败，自动持久化暂缓（`schedule:pending_triggers`，默认 2 小时有效、`routine.bedtime_ready` 1 小时、API 失败 5 分钟退避最多重试 3 次），并在出睡眠窗/解勿扰或退避到期后自动补发（若累计多条到期的暂缓/失败信号，合并为**单次**唤醒与**单条**推送，严禁连续多次唤醒；仅扣 1 次额度）；期间若用户主动发消息、出现对立反转信号（如锁屏后已解锁、到家后已出门）或规则失效则自动作废。
 2. **三轻重分级（第一批落地余光感知与条件触发）**：
    - **余光扫到（被动粗粒度 · 已落地）**：
      - `desk`：macOS 本机轻量轮询（`ioreg` 空闲/锁屏 + `lsappinfo` 前台应用名，绝不采窗口标题/URL/输入）或客户端上报，归一化为 `active`/`idle`/`locked`、连续活跃时长与 App 粗分类（`coding`/`meeting`/`browser`/`media`/`chat`/`writing`/`other`），活跃聊天期自动抑制自引用刷屏；

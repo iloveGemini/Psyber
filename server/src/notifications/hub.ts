@@ -79,7 +79,11 @@ export class NotificationHub {
 
   async notify(
     payload: NotificationPayload,
-    opts?: { bypassSuppression?: boolean; bypassSleepWindow?: boolean },
+    opts?: {
+      bypassSuppression?: boolean;
+      bypassSleepWindow?: boolean;
+      channels?: readonly string[];
+    },
   ): Promise<NotificationDispatchResult> {
     const cfg = this.deps.getConfig();
     if (!opts?.bypassSuppression) {
@@ -204,21 +208,28 @@ export class NotificationHub {
       });
     }
 
-    if (tasks.length === 0) {
+    const filteredTasks =
+      opts?.channels && opts.channels.length > 0
+        ? tasks.filter((t) => opts.channels!.includes(t.channel))
+        : opts?.channels
+          ? []
+          : tasks;
+
+    if (filteredTasks.length === 0) {
       return { suppressedReason: "no_channels", sentChannels: [], failedChannels: [] };
     }
 
     const settled = await Promise.allSettled(
-      tasks.map((t) => runWithTimeout(t.run, CHANNEL_TIMEOUT_MS)),
+      filteredTasks.map((t) => runWithTimeout(t.run, CHANNEL_TIMEOUT_MS)),
     );
 
     const sentChannels: string[] = [];
     const failedChannels: string[] = [];
     settled.forEach((res, idx) => {
       if (res.status === "fulfilled") {
-        sentChannels.push(tasks[idx].channel);
+        sentChannels.push(filteredTasks[idx]!.channel);
       } else {
-        failedChannels.push(tasks[idx].channel);
+        failedChannels.push(filteredTasks[idx]!.channel);
       }
     });
 

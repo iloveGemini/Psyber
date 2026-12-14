@@ -204,6 +204,80 @@ export const DEFAULT_TRIGGER_COOLDOWN_MIN = 180;
 export const MIN_TRIGGER_COOLDOWN_MIN = 30;
 export const MAX_TRIGGER_COOLDOWN_MIN = 1440;
 export const MAX_SCHEDULE_NOTE_CHARS = 240;
+export const PENDING_TRIGGER_TTL_MS = 2 * 60 * 60_000;
+export const PENDING_BEDTIME_TRIGGER_TTL_MS = 60 * 60_000;
+export const PENDING_TRIGGER_RETRY_BACKOFF_MS = 5 * 60_000;
+export const PENDING_TRIGGER_MAX_RETRIES = 3;
+export const MAX_PENDING_TRIGGERS = 10;
+export const PENDING_NOTIFICATION_TTL_MS = 2 * 60 * 60_000;
+export const PENDING_NOTIFICATION_RETRY_BACKOFF_MS = 5 * 60_000;
+export const PENDING_NOTIFICATION_MAX_RETRIES = 3;
+export const MAX_PENDING_NOTIFICATIONS = 10;
+
+export type PendingTriggerReason =
+  | "in_sleep_window"
+  | "in_resident_dnd"
+  | "user_undisturbed"
+  | "wake_in_flight"
+  | "wake_error";
+
+export interface PendingTriggerItem {
+  triggerId: string;
+  firedKey: string;
+  signal: TriggerSignalInput;
+  reason: PendingTriggerReason;
+  enqueuedAt: number;
+  retryCount: number;
+  nextRetryAt: number;
+}
+
+export type PendingNotificationReason = "sleep_window" | "user_undisturbed" | "channel_error";
+
+export interface PendingNotificationItem {
+  id: string;
+  payload: {
+    kind: "wake";
+    title: string;
+    body: string;
+    turnId?: string;
+  };
+  bypassSleepWindow?: boolean;
+  channels?: string[];
+  reason: PendingNotificationReason;
+  createdAt: number;
+  retryCount: number;
+  nextRetryAt: number;
+}
+
+const OPPOSING_TRIGGER_EVENTS: Readonly<
+  Record<ResidentTriggerEventKind, readonly ResidentTriggerEventKind[]>
+> = {
+  "place.entered": ["place.left"],
+  "place.left": ["place.entered"],
+  "desk.locked": ["desk.unlocked"],
+  "desk.unlocked": ["desk.locked"],
+  "desk.call_started": ["desk.call_ended"],
+  "desk.call_ended": ["desk.call_started"],
+  "phone.focus_started": ["phone.focus_ended"],
+  "phone.focus_ended": ["phone.focus_started"],
+  "music.started": ["music.stopped"],
+  "music.stopped": ["music.started"],
+  "calendar.busy_started": ["calendar.busy_ended"],
+  "calendar.busy_ended": ["calendar.busy_started"],
+  "routine.woke_up": ["routine.bedtime_ready"],
+  "routine.bedtime_ready": ["routine.woke_up"],
+  "desk.idle": [],
+  "desk.active_streak": [],
+  "weather.changed": [],
+  "routine.low_battery": [],
+  "ambient.timezone_changed": [],
+};
+
+export function pendingTriggerTtlMs(eventType: ResidentTriggerEventKind): number {
+  return eventType === "routine.bedtime_ready"
+    ? PENDING_BEDTIME_TRIGGER_TTL_MS
+    : PENDING_TRIGGER_TTL_MS;
+}
 
 const HH_MM_STRICT_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/;
@@ -213,6 +287,8 @@ const CURSOR_SCHEDULE = "schedule:resident";
 const CURSOR_FIRED = "schedule:fired_keys";
 const CURSOR_BUDGET = "schedule:wake_budget";
 const CURSOR_DND_PENDING = "schedule:dnd_pending";
+const CURSOR_PENDING_TRIGGERS = "schedule:pending_triggers";
+const CURSOR_PENDING_NOTIFICATIONS = "schedule:pending_notifications";
 
 export const alarmFiredKey = (id: string) => `alarm:${id}`;
 export const dailyFiredKey = (at: string, dayStr: string) => `daily:${at}:${dayStr}`;
@@ -867,21 +943,30 @@ export function computeNextWake(
   return candidates[0] ?? null;
 }
 
-/** 计算距离下一个调度事件（到点闹钟/定点，或有暂缓消息时的 dnd 结束时刻）的毫秒数 */
+/** 计算距离下一个调度事件（到点闹钟/定点、暂缓触发器/通知、或 dnd/睡眠窗结束时刻）的毫秒数 */
 export function computeNextScheduleDelayMs(
   record: ResidentScheduleRecord | null,
   firedKeys: Readonly<Record<string, number>>,
   dndPending: DndPendingState | null,
   nowMs: number,
   timeZone: string,
+  opts?: {
+    pendingTriggers?: readonly PendingTriggerItem[];
+    pendingNotifications?: readonly PendingNotificationItem[];
+    inSleepWindow?: boolean;
+    sleepEndsAtMs?: number | null;
+    userUndisturbed?: boolean;
+    proactiveEnabled?: boolean;
+  },
 ): number | null {
   let nearestMs: number | null = null;
   const consider = (ms: number) => {
     if (nearestMs === null || ms < nearestMs) nearestMs = ms;
   };
 
+  const dndEval = evaluateDnd(record?.schedule, nowMs, timeZone);
+
   if (dndPending) {
-    const dndEval = evaluateDnd(record?.schedule, nowMs, timeZone);
     if (!dndEval.blocked) {
       return 0;
     }
@@ -895,6 +980,43 @@ export function computeNextScheduleDelayMs(
     if (due.length > 0) return 0;
     const next = computeNextWake(record, firedKeys, nowMs, timeZone);
     if (next) consider(next.dueMs);
+  }
+
+  const inSleepWindow = Boolean(opts?.inSleepWindow);
+  const sleepEndsAtMs = opts?.sleepEndsAtMs ?? null;
+  const userUndisturbed = Boolean(opts?.userUndisturbed);
+  const proactiveEnabled = opts?.proactiveEnabled ?? true;
+
+  if (opts?.pendingTriggers && opts.pendingTriggers.length > 0 && proactiveEnabled) {
+    if (!userUndisturbed) {
+      if (inSleepWindow) {
+        if (sleepEndsAtMs !== null && sleepEndsAtMs > nowMs) {
+          consider(sleepEndsAtMs);
+        }
+      } else if (dndEval.inDnd) {
+        if (dndEval.endsAtMs !== null && dndEval.endsAtMs > nowMs) {
+          consider(dndEval.endsAtMs);
+        }
+      } else {
+        for (const item of opts.pendingTriggers) {
+          consider(Math.max(nowMs, item.nextRetryAt));
+        }
+      }
+    }
+  }
+
+  if (opts?.pendingNotifications && opts.pendingNotifications.length > 0) {
+    if (!userUndisturbed) {
+      for (const item of opts.pendingNotifications) {
+        if (inSleepWindow && !item.bypassSleepWindow) {
+          if (sleepEndsAtMs !== null && sleepEndsAtMs > nowMs) {
+            consider(sleepEndsAtMs);
+          }
+        } else {
+          consider(Math.max(nowMs, item.nextRetryAt));
+        }
+      }
+    }
   }
 
   if (nearestMs === null) return null;
@@ -1095,6 +1217,210 @@ export class ResidentScheduleStore {
     if (!cur || cur.latestEventId !== expectedLatestEventId) return false;
     this.clearDndPending();
     return true;
+  }
+
+  readPendingTriggers(nowMs: number): PendingTriggerItem[] {
+    const raw = this.cursors.getCursor(CURSOR_PENDING_TRIGGERS);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const valid: PendingTriggerItem[] = [];
+      let changed = false;
+      for (const item of parsed) {
+        if (!isPlainObject(item)) {
+          changed = true;
+          continue;
+        }
+        const triggerId = typeof item.triggerId === "string" ? item.triggerId : "";
+        const firedKey = typeof item.firedKey === "string" ? item.firedKey : "";
+        const sig = isPlainObject(item.signal) ? (item.signal as unknown as TriggerSignalInput) : null;
+        const reason = typeof item.reason === "string" ? (item.reason as PendingTriggerReason) : null;
+        const enqueuedAt = typeof item.enqueuedAt === "number" ? item.enqueuedAt : NaN;
+        const retryCount = typeof item.retryCount === "number" ? item.retryCount : 0;
+        const nextRetryAt = typeof item.nextRetryAt === "number" ? item.nextRetryAt : enqueuedAt;
+        if (
+          !triggerId ||
+          !firedKey ||
+          !sig ||
+          typeof sig.eventType !== "string" ||
+          typeof sig.at !== "number" ||
+          !reason ||
+          !Number.isFinite(enqueuedAt)
+        ) {
+          changed = true;
+          continue;
+        }
+        const ttl = pendingTriggerTtlMs(sig.eventType);
+        if (nowMs - sig.at > ttl || retryCount > PENDING_TRIGGER_MAX_RETRIES) {
+          changed = true;
+          continue;
+        }
+        valid.push({
+          triggerId,
+          firedKey,
+          signal: sig,
+          reason,
+          enqueuedAt,
+          retryCount,
+          nextRetryAt,
+        });
+      }
+      if (changed) {
+        this.writePendingTriggers(valid);
+      }
+      return valid;
+    } catch {
+      return [];
+    }
+  }
+
+  private writePendingTriggers(items: readonly PendingTriggerItem[]): void {
+    this.cursors.setCursor(CURSOR_PENDING_TRIGGERS, items.length > 0 ? JSON.stringify(items) : "");
+  }
+
+  enqueuePendingTrigger(item: PendingTriggerItem, nowMs: number): void {
+    const cur = this.readPendingTriggers(nowMs);
+    if (cur.some((x) => x.triggerId === item.triggerId && x.signal.at > item.signal.at)) {
+      return;
+    }
+    const opposing = OPPOSING_TRIGGER_EVENTS[item.signal.eventType] ?? [];
+    const next = cur.filter(
+      (x) => x.triggerId !== item.triggerId && !opposing.includes(x.signal.eventType),
+    );
+    next.push(item);
+    const trimmed = next.length > MAX_PENDING_TRIGGERS ? next.slice(-MAX_PENDING_TRIGGERS) : next;
+    this.writePendingTriggers(trimmed);
+  }
+
+  /** 新边沿信号到达时，剔除队列中已被对立信号反转（或同域位置变更）的过时暂缓项 */
+  supersedePendingTriggersBySignal(signal: TriggerSignalInput, nowMs: number): void {
+    const cur = this.readPendingTriggers(nowMs);
+    if (cur.length === 0) return;
+    const opposing = OPPOSING_TRIGGER_EVENTS[signal.eventType] ?? [];
+    const filtered = cur.filter((x) => {
+      if (x.signal.at > signal.at) return true;
+      if (opposing.includes(x.signal.eventType)) return false;
+      if (
+        signal.eventType === "place.entered" &&
+        x.signal.eventType === "place.entered" &&
+        signal.value &&
+        x.signal.value &&
+        signal.value !== x.signal.value
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (filtered.length !== cur.length) {
+      this.writePendingTriggers(filtered);
+    }
+  }
+
+  removePendingTrigger(triggerId: string, expectedSignalAt?: number): void {
+    const raw = this.cursors.getCursor(CURSOR_PENDING_TRIGGERS);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const filtered = parsed.filter((x) => {
+        if (!isPlainObject(x)) return false;
+        if (x.triggerId !== triggerId) return true;
+        if (
+          expectedSignalAt !== undefined &&
+          isPlainObject(x.signal) &&
+          x.signal.at !== expectedSignalAt
+        ) {
+          return true;
+        }
+        return false;
+      });
+      this.writePendingTriggers(filtered as PendingTriggerItem[]);
+    } catch {
+      this.writePendingTriggers([]);
+    }
+  }
+
+  prunePendingTriggers(nowMs: number, keep: (item: PendingTriggerItem) => boolean): PendingTriggerItem[] {
+    const cur = this.readPendingTriggers(nowMs);
+    if (cur.length === 0) return [];
+    const next = cur.filter(keep);
+    if (next.length !== cur.length) {
+      this.writePendingTriggers(next);
+    }
+    return next;
+  }
+
+  readPendingNotifications(nowMs: number): PendingNotificationItem[] {
+    const raw = this.cursors.getCursor(CURSOR_PENDING_NOTIFICATIONS);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const valid: PendingNotificationItem[] = [];
+      let changed = false;
+      for (const item of parsed) {
+        if (!isPlainObject(item) || !isPlainObject(item.payload)) {
+          changed = true;
+          continue;
+        }
+        const id = typeof item.id === "string" ? item.id : "";
+        const createdAt = typeof item.createdAt === "number" ? item.createdAt : NaN;
+        const retryCount = typeof item.retryCount === "number" ? item.retryCount : 0;
+        const nextRetryAt = typeof item.nextRetryAt === "number" ? item.nextRetryAt : createdAt;
+        const reason =
+          typeof item.reason === "string" ? (item.reason as PendingNotificationReason) : null;
+        if (
+          !id ||
+          !reason ||
+          !Number.isFinite(createdAt) ||
+          nowMs - createdAt > PENDING_NOTIFICATION_TTL_MS ||
+          retryCount > PENDING_NOTIFICATION_MAX_RETRIES
+        ) {
+          changed = true;
+          continue;
+        }
+        valid.push(item as unknown as PendingNotificationItem);
+      }
+      if (changed) {
+        this.writePendingNotifications(valid);
+      }
+      return valid;
+    } catch {
+      return [];
+    }
+  }
+
+  private writePendingNotifications(items: readonly PendingNotificationItem[]): void {
+    this.cursors.setCursor(
+      CURSOR_PENDING_NOTIFICATIONS,
+      items.length > 0 ? JSON.stringify(items) : "",
+    );
+  }
+
+  enqueuePendingNotification(item: PendingNotificationItem, nowMs: number): void {
+    const cur = this.readPendingNotifications(nowMs).filter((x) => x.id !== item.id);
+    cur.push(item);
+    const trimmed =
+      cur.length > MAX_PENDING_NOTIFICATIONS ? cur.slice(-MAX_PENDING_NOTIFICATIONS) : cur;
+    this.writePendingNotifications(trimmed);
+  }
+
+  removePendingNotification(id: string): void {
+    const raw = this.cursors.getCursor(CURSOR_PENDING_NOTIFICATIONS);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const filtered = parsed.filter((x) => isPlainObject(x) && x.id !== id);
+      this.writePendingNotifications(filtered as PendingNotificationItem[]);
+    } catch {
+      this.writePendingNotifications([]);
+    }
+  }
+
+  clearPendingNotifications(): void {
+    this.writePendingNotifications([]);
   }
 
   buildReadOnlyView(opts: {

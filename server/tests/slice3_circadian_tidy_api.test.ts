@@ -4,7 +4,13 @@ import path from "node:path";
 import { createApp } from "../src/api/app.ts";
 import { PairingManager } from "../src/api/pairing.ts";
 import { computeColdTidyBudgetChars, runMemoryTidyTask } from "../src/engine/tidy.ts";
-import { evaluateHeartbeat, getSleepWindowStatus, renderCircadianState } from "../src/mood/circadian.ts";
+import {
+  evaluateHeartbeat,
+  getLogicalNightDate,
+  getSleepWindowStatus,
+  groupByLogicalNight,
+  renderCircadianState,
+} from "../src/mood/circadian.ts";
 import { NotificationHub } from "../src/notifications/hub.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -172,6 +178,122 @@ describe("Ring 1 切片 3: 作息心跳、异步单轮整理、离线通知与�
       oldestUnreadDoorNoteMs: null,
     });
     expect(dSpecificPrior).toEqual({ action: "sleep_tidy", nightDate: "2026-11-20" });
+  });
+
+  test("circadian.ts: 午夜后晚睡窗（01:30–07:30）次日凌晨归属前一逻辑日，入睡前不提前补跑、入睡后不写未来日期", () => {
+    const tz = "Asia/Shanghai";
+    const lateNightCfg = {
+      sleepStart: "01:30",
+      sleepEnd: "07:30",
+      bedtimeIdleMin: 30,
+      bedtimeForceAfterSleepEndMin: 240,
+      heartbeatIntervalMin: 30,
+      proactiveEnabled: true,
+      dailyWakeBudget: 5,
+      proactiveMinGapMin: 240,
+      proactiveCooldownMin: 180,
+    };
+
+    // 2026-12-13 23:50 CST -> 仍在 12-13 清醒期
+    const t2350 = Date.UTC(2026, 11, 13, 15, 50, 0);
+    expect(getLogicalNightDate(t2350, tz, lateNightCfg)).toBe("2026-12-13");
+    expect(getSleepWindowStatus(t2350, tz, lateNightCfg)).toEqual({
+      inSleepWindow: false,
+      nightDate: "2026-12-13",
+    });
+
+    // 2026-12-14 00:40 CST -> 已过零点但尚未到 01:30 入睡时间，仍归属 12-13，且绝不误触发“昨夜漏跑”提前日结
+    const t0040 = Date.UTC(2026, 11, 13, 16, 40, 0);
+    expect(getLogicalNightDate(t0040, tz, lateNightCfg)).toBe("2026-12-13");
+    expect(getSleepWindowStatus(t0040, tz, lateNightCfg)).toEqual({
+      inSleepWindow: false,
+      nightDate: "2026-12-13",
+    });
+    const dBeforeSleep = evaluateHeartbeat({
+      nowMs: t0040,
+      timeZone: tz,
+      circadian: lateNightCfg,
+      doorState: "open",
+      lastBedtimeNightDate: "2026-12-12",
+      hasUnsettledPriorNight: true,
+      unsettledPriorNightDate: "2026-12-13",
+      lastInteractionMs: t0040 - 40 * 60_000,
+      lastWakeMs: null,
+      consecutiveUnansweredWakes: 0,
+      unreadDoorNotesCount: 0,
+      oldestUnreadDoorNoteMs: null,
+    });
+    expect(dBeforeSleep).toEqual({ action: "idle" });
+
+    // 2026-12-14 01:38 CST -> 进入 01:30–07:30 睡眠窗，日结日期必须是 2026-12-13（而非尚未过完的 2026-12-14）
+    const t0138 = Date.UTC(2026, 11, 13, 17, 38, 0);
+    expect(getLogicalNightDate(t0138, tz, lateNightCfg)).toBe("2026-12-13");
+    expect(getSleepWindowStatus(t0138, tz, lateNightCfg)).toEqual({
+      inSleepWindow: true,
+      nightDate: "2026-12-13",
+    });
+    const dInSleep = evaluateHeartbeat({
+      nowMs: t0138,
+      timeZone: tz,
+      circadian: lateNightCfg,
+      doorState: "open",
+      lastBedtimeNightDate: "2026-12-12",
+      hasUnsettledCurrentNight: true,
+      lastInteractionMs: t0138 - 35 * 60_000,
+      lastWakeMs: null,
+      consecutiveUnansweredWakes: 0,
+      unreadDoorNotesCount: 0,
+      oldestUnreadDoorNoteMs: null,
+    });
+    expect(dInSleep).toEqual({ action: "sleep_tidy", nightDate: "2026-12-13" });
+
+    // 2026-12-14 08:05 CST -> 已过 07:30 醒来，新的一天 2026-12-14 开始；若 12-13 通宵漏跑则正确补跑 2026-12-13
+    const t0805 = Date.UTC(2026, 11, 14, 0, 5, 0);
+    expect(getLogicalNightDate(t0805, tz, lateNightCfg)).toBe("2026-12-14");
+    expect(getSleepWindowStatus(t0805, tz, lateNightCfg)).toEqual({
+      inSleepWindow: false,
+      nightDate: "2026-12-14",
+    });
+    const dMorningCatchup = evaluateHeartbeat({
+      nowMs: t0805,
+      timeZone: tz,
+      circadian: lateNightCfg,
+      doorState: "open",
+      lastBedtimeNightDate: "2026-12-12",
+      hasUnsettledPriorNight: true,
+      unsettledPriorNightDate: "2026-12-13",
+      lastInteractionMs: t0805 - 35 * 60_000,
+      lastWakeMs: null,
+      consecutiveUnansweredWakes: 0,
+      unreadDoorNotesCount: 0,
+      oldestUnreadDoorNoteMs: null,
+    });
+    expect(dMorningCatchup).toEqual({ action: "sleep_tidy", nightDate: "2026-12-13" });
+
+    // groupByLogicalNight：12-13 22:00 与 12-14 00:45 归入同一逻辑日 2026-12-13，且 bedtime 对齐次日 01:30
+    const grouped = groupByLogicalNight(
+      [
+        { id: "a", at: Date.UTC(2026, 11, 13, 14, 0, 0) }, // 12-13 22:00
+        { id: "b", at: Date.UTC(2026, 11, 13, 16, 45, 0) }, // 12-14 00:45
+        { id: "c", at: Date.UTC(2026, 11, 14, 0, 0, 0) }, // 12-14 08:00
+      ],
+      (x) => x.at,
+      tz,
+      lateNightCfg,
+    );
+    expect(grouped.days).toEqual(["2026-12-13", "2026-12-14"]);
+    expect(grouped.byDay.get("2026-12-13")?.map((x) => x.id)).toEqual(["a", "b"]);
+    expect(grouped.byDay.get("2026-12-14")?.map((x) => x.id)).toEqual(["c"]);
+    expect(grouped.bedtimeByDay.get("2026-12-13")).toBe(Date.UTC(2026, 11, 13, 17, 30, 0)); // 12-14 01:30 CST
+
+    // 昼睡夜出（10:00–18:00，睡眠中点 >= 12:00）仍按当日结算，不回退前一日
+    const daySleepCfg = { ...lateNightCfg, sleepStart: "10:00", sleepEnd: "18:00" };
+    const t1200 = Date.UTC(2026, 11, 14, 4, 0, 0); // 12-14 12:00 CST
+    expect(getLogicalNightDate(t1200, tz, daySleepCfg)).toBe("2026-12-14");
+    expect(getSleepWindowStatus(t1200, tz, daySleepCfg)).toEqual({
+      inSleepWindow: true,
+      nightDate: "2026-12-14",
+    });
   });
 
   test("NotificationHub: 前台活跃抑制、睡眠窗回调拦截 wake、离线 desktop + webhook（含 headers/credentialKey）扇出", async () => {

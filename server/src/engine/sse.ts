@@ -69,6 +69,15 @@ export class SseHub {
   private nextSeq = 0;
   /** 因超过 MAX_SSE_REPLAY_FRAMES 真实淘汰的最大帧 id（与按轮清除敏感流式分片解耦，避免误报 buffer_overflow） */
   private evictedUntilSeq = 0;
+  private onForegroundSubscribed?: () => void;
+
+  constructor(opts?: { onForegroundSubscribed?: () => void }) {
+    this.onForegroundSubscribed = opts?.onForegroundSubscribed;
+  }
+
+  setOnForegroundSubscribed(cb: (() => void) | undefined): void {
+    this.onForegroundSubscribed = cb;
+  }
 
   subscribe(
     listener: Listener,
@@ -81,6 +90,13 @@ export class SseHub {
       onClose: opts.onClose,
     };
     this.subscriptions.add(entry);
+    if (entry.foreground) {
+      try {
+        this.onForegroundSubscribed?.();
+      } catch {
+        // 前台通知清理钩子异常不影响 SSE 建连
+      }
+    }
     return () => {
       this.subscriptions.delete(entry);
     };
