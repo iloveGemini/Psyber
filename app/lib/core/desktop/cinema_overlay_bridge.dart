@@ -24,6 +24,8 @@ abstract class CinemaOverlayBridge {
     Future<void> Function()? onToggleVoice,
     Future<void> Function()? onStopVoiceAndSend,
     Future<void> Function()? onCancelVoice,
+    Future<void> Function()? onCaptureCinemaAudio,
+    Future<void> Function()? onClearPendingCinemaAudio,
     Future<void> Function()? onCloseOverlay,
     Future<void> Function()? onBringMainWindowToFront,
   });
@@ -48,6 +50,8 @@ class NativeCinemaOverlayBridge implements CinemaOverlayBridge {
   Future<void> Function()? _onToggleVoice;
   Future<void> Function()? _onStopVoiceAndSend;
   Future<void> Function()? _onCancelVoice;
+  Future<void> Function()? _onCaptureCinemaAudio;
+  Future<void> Function()? _onClearPendingCinemaAudio;
   Future<void> Function()? _onCloseOverlay;
   Future<void> Function()? _onBringMainWindowToFront;
 
@@ -60,6 +64,8 @@ class NativeCinemaOverlayBridge implements CinemaOverlayBridge {
     Future<void> Function()? onToggleVoice,
     Future<void> Function()? onStopVoiceAndSend,
     Future<void> Function()? onCancelVoice,
+    Future<void> Function()? onCaptureCinemaAudio,
+    Future<void> Function()? onClearPendingCinemaAudio,
     Future<void> Function()? onCloseOverlay,
     Future<void> Function()? onBringMainWindowToFront,
   }) {
@@ -67,6 +73,8 @@ class NativeCinemaOverlayBridge implements CinemaOverlayBridge {
     _onToggleVoice = onToggleVoice;
     _onStopVoiceAndSend = onStopVoiceAndSend;
     _onCancelVoice = onCancelVoice;
+    _onCaptureCinemaAudio = onCaptureCinemaAudio;
+    _onClearPendingCinemaAudio = onClearPendingCinemaAudio;
     _onCloseOverlay = onCloseOverlay;
     _onBringMainWindowToFront = onBringMainWindowToFront;
   }
@@ -76,7 +84,7 @@ class NativeCinemaOverlayBridge implements CinemaOverlayBridge {
       case 'onSendMessage':
         final args = call.arguments;
         final text = args is Map ? (args['text'] as String? ?? '') : '';
-        if (text.trim().isNotEmpty && _onSendMessage != null) {
+        if (_onSendMessage != null) {
           await _onSendMessage!(text.trim());
         }
         return true;
@@ -93,6 +101,16 @@ class NativeCinemaOverlayBridge implements CinemaOverlayBridge {
       case 'onCancelVoice':
         if (_onCancelVoice != null) {
           await _onCancelVoice!();
+        }
+        return true;
+      case 'onCaptureCinemaAudio':
+        if (_onCaptureCinemaAudio != null) {
+          await _onCaptureCinemaAudio!();
+        }
+        return true;
+      case 'onClearPendingCinemaAudio':
+        if (_onClearPendingCinemaAudio != null) {
+          await _onClearPendingCinemaAudio!();
         }
         return true;
       case 'onCloseOverlay':

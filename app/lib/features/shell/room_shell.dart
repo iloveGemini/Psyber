@@ -339,46 +339,62 @@ class _RoomShellState extends State<RoomShell> {
                                             ValueListenableBuilder<String>(
                                           valueListenable: widget
                                               .controller.cinemaOverlay.hotkeyLabelNotifier,
-                                          builder: (context, hotkeyLabel, _) {
-                                            final banner = ActivityBannerSlot(
-                                              session: activity,
-                                              profile:
-                                                  widget.controller.profileNotifier.value,
-                                              onEndActivity:
-                                                  widget.controller.endActiveCinema,
-                                              pendingProposalsCount: proposals.length,
-                                              onOpenProposals: proposals.isEmpty
-                                                  ? null
-                                                  : () => unawaited(
-                                                        showCinemaProposalsDialog(
-                                                          context,
-                                                          widget.controller,
+                                          builder: (context, hotkeyLabel, _) =>
+                                              ValueListenableBuilder<bool>(
+                                            valueListenable: widget
+                                                .controller.capturingCinemaAudioNotifier,
+                                            builder: (context, capturingAudio, _) {
+                                              final audioRewindEnabled =
+                                                  activity.slug == 'cinema' &&
+                                                  activity.metadata['audioRewindEnabled'] != false;
+                                              final banner = ActivityBannerSlot(
+                                                session: activity,
+                                                profile:
+                                                    widget.controller.profileNotifier.value,
+                                                onEndActivity:
+                                                    widget.controller.endActiveCinema,
+                                                pendingProposalsCount: proposals.length,
+                                                onOpenProposals: proposals.isEmpty
+                                                    ? null
+                                                    : () => unawaited(
+                                                          showCinemaProposalsDialog(
+                                                            context,
+                                                            widget.controller,
+                                                          ),
                                                         ),
-                                                      ),
-                                              overlaySupported: widget
-                                                  .controller.cinemaOverlay.isSupported,
-                                              overlayActive: overlayActive,
-                                              overlayHotkeyLabel: hotkeyLabel,
-                                              onToggleOverlay: widget.controller
-                                                      .cinemaOverlay.isSupported
-                                                  ? () async {
-                                                      await widget
-                                                          .controller.cinemaOverlay
-                                                          .toggle();
-                                                    }
-                                                  : null,
-                                            );
-                                            if (isWide) return banner;
-                                            return SafeArea(
-                                              bottom: false,
-                                              child: Padding(
-                                                padding: EdgeInsets.only(
-                                                  top: isMacOs ? 24 : 0,
+                                                overlaySupported: widget
+                                                    .controller.cinemaOverlay.isSupported,
+                                                overlayActive: overlayActive,
+                                                overlayHotkeyLabel: hotkeyLabel,
+                                                onToggleOverlay: widget.controller
+                                                        .cinemaOverlay.isSupported
+                                                    ? () async {
+                                                        await widget
+                                                            .controller.cinemaOverlay
+                                                            .toggle();
+                                                      }
+                                                    : null,
+                                                audioRewindEnabled: audioRewindEnabled,
+                                                capturingAudio: capturingAudio,
+                                                onCaptureAudio: audioRewindEnabled
+                                                    ? () async {
+                                                        await widget.controller
+                                                            .captureCinemaAudioToDraft();
+                                                      }
+                                                    : null,
+                                              );
+                                              if (isWide) return banner;
+                                              return SafeArea(
+                                                bottom: false,
+                                                child: Padding(
+                                                  padding: EdgeInsets.only(
+                                                    top: isMacOs ? 24 : 0,
+                                                  ),
+                                                  child: banner,
                                                 ),
-                                                child: banner,
-                                              ),
-                                            );
-                                          },
+                                              );
+                                            },
+                                          ),
                                         ),
                                       ),
                                     ),

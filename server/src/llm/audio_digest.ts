@@ -16,7 +16,9 @@ import {
 } from "./router.ts";
 
 export const DEFAULT_AUDIO_DIGEST_TIMEOUT_MS = 20_000;
+export const FULL_SONG_AUDIO_DIGEST_TIMEOUT_MS = 60_000;
 export const MAX_AUDIO_DIGEST_CHARS = 360;
+export const MAX_FULL_SONG_AUDIO_DIGEST_CHARS = 750;
 const DEFAULT_VERTEX_EXPRESS_BASE_URL = "https://aiplatform.googleapis.com/v1/publishers/google";
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
@@ -30,11 +32,29 @@ const AUDIO_DIGEST_SYSTEM_PROMPT = [
   "4. 音频中若意外包含明文密码、API 密钥、验证码或银行卡号等敏感数字，严禁抄录原文，仅客观说明类别。",
 ].join("\n");
 
+const FULL_SONG_AUDIO_DIGEST_SYSTEM_PROMPT = [
+  "你是一个客观细致的整首歌曲听觉理解与摘要器。",
+  "请仅根据提供的完整（或试听）歌曲音频，用中文客观描述这首歌听起来的实际听感，供主对话模型在当前轮和后续回忆中参考。",
+  "要求：",
+  "1. 覆盖曲风、主要乐器与编曲层次、节奏律动、人声嗓音特点与唱腔情绪；",
+  "2. 交代歌曲结构起伏（前奏、主歌、副歌爆发/收束、间奏/桥段、尾奏氛围变化）；",
+  "3. 仅陈述客观可听事实，听不清的地方如实说明，不要编造未听到的内容；",
+  "4. 不要角色扮演、不要寒暄、不要以第一人称发表主观评价、不要加 Markdown 标题，总长度不超过 700 字。",
+].join("\n");
+
 export interface AudioDigestRequest {
   audioBase64: string;
   mimeType: string;
   durationSec: number;
-  source?: "mic" | "system_audio";
+  source?: "mic" | "system_audio" | "music_track";
+  /** "clip" 为短片段默认模式，"music_full" 为整首音乐模式（更长超时与更细段落描述） */
+  mode?: "clip" | "music_full";
+  /** 可选曲目标签（如「歌手 - 《歌名》」）供整首听歌摘要参考 */
+  trackLabel?: string;
+  /** 可选覆盖输出字数上限 */
+  maxChars?: number;
+  /** 可选覆盖单次调用超时（毫秒） */
+  timeoutMs?: number;
   userText?: string;
   signal?: AbortSignal;
 }
@@ -45,8 +65,36 @@ export interface AudioDigestClient {
   summarizeAudio(req: AudioDigestRequest): Promise<string | null>;
 }
 
+function selectAudioDigestSystemPrompt(req: AudioDigestRequest): string {
+  return req.mode === "music_full" ? FULL_SONG_AUDIO_DIGEST_SYSTEM_PROMPT : AUDIO_DIGEST_SYSTEM_PROMPT;
+}
+
+function resolveDigestTimeoutMs(req: AudioDigestRequest, fallbackMs: number): number {
+  if (typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0) {
+    return req.timeoutMs;
+  }
+  if (req.mode === "music_full") {
+    return Math.max(fallbackMs, FULL_SONG_AUDIO_DIGEST_TIMEOUT_MS);
+  }
+  return fallbackMs;
+}
+
+function resolveDigestMaxChars(req: AudioDigestRequest): number {
+  if (typeof req.maxChars === "number" && Number.isFinite(req.maxChars) && req.maxChars > 40) {
+    return Math.floor(req.maxChars);
+  }
+  return req.mode === "music_full" ? MAX_FULL_SONG_AUDIO_DIGEST_CHARS : MAX_AUDIO_DIGEST_CHARS;
+}
+
 function buildAudioInstruction(req: AudioDigestRequest): string {
-  const sec = Math.max(1, Math.round(req.durationSec || 1));
+  const hasSec = typeof req.durationSec === "number" && Number.isFinite(req.durationSec) && req.durationSec > 0;
+  const secPart = hasSec ? `约 ${Math.max(1, Math.round(req.durationSec))} 秒的` : "";
+  if (req.mode === "music_full" || req.source === "music_track") {
+    const labelPart = req.trackLabel?.trim()
+      ? `（曲目：${redactSecrets(req.trackLabel.trim().slice(0, 120)).text}）`
+      : "";
+    return `以下是一段${secPart}歌曲音频${labelPart}，请客观完整地描述它的曲风、配器层次、节奏、人声唱腔与情绪以及各段落的编曲起伏。`;
+  }
   const sourceDesc =
     req.source === "system_audio"
       ? "电脑正在播放的系统音频片段"
@@ -54,14 +102,14 @@ function buildAudioInstruction(req: AudioDigestRequest): string {
   const contextLine = req.userText?.trim()
     ? `用户附言（仅供参考语境，不要复述附言本身）：${redactSecrets(req.userText.trim().slice(0, 160)).text}\n`
     : "";
-  return `${contextLine}以下是一段约 ${sec} 秒的${sourceDesc}，请客观描述其中的音乐、人声、歌词/对白与听觉氛围。`;
+  return `${contextLine}以下是一段${secPart}${sourceDesc}，请客观描述其中的音乐、人声、歌词/对白与听觉氛围。`;
 }
 
-function cleanDigestOutput(raw: string): string | null {
+function cleanDigestOutput(raw: string, maxChars = MAX_AUDIO_DIGEST_CHARS): string | null {
   const cleaned = redactSecrets(raw.replace(/\s+/g, " ").trim()).text;
   if (!cleaned) return null;
-  return cleaned.length > MAX_AUDIO_DIGEST_CHARS
-    ? `${cleaned.slice(0, MAX_AUDIO_DIGEST_CHARS - 1)}…`
+  return cleaned.length > maxChars
+    ? `${cleaned.slice(0, maxChars - 1)}…`
     : cleaned;
 }
 
@@ -117,7 +165,7 @@ export class GoogleAudioDigestClient implements AudioDigestClient {
     const endpoint = `${this.baseUrl}/models/${encodeURIComponent(this.modelId)}:generateContent`;
     const body = {
       systemInstruction: {
-        parts: [{ text: AUDIO_DIGEST_SYSTEM_PROMPT }],
+        parts: [{ text: selectAudioDigestSystemPrompt(req) }],
       },
       contents: [
         {
@@ -139,7 +187,10 @@ export class GoogleAudioDigestClient implements AudioDigestClient {
       },
     };
 
-    const { signal, cleanup } = withTimeoutSignal(req.signal, this.timeoutMs);
+    const { signal, cleanup } = withTimeoutSignal(
+      req.signal,
+      resolveDigestTimeoutMs(req, this.timeoutMs),
+    );
     try {
       const res = await this.fetchImpl(endpoint, {
         method: "POST",
@@ -170,7 +221,7 @@ export class GoogleAudioDigestClient implements AudioDigestClient {
         .filter((p) => p && p.thought !== true && typeof p.text === "string")
         .map((p) => p.text!)
         .join(" ");
-      return cleanDigestOutput(text);
+      return cleanDigestOutput(text, resolveDigestMaxChars(req));
     } catch (err) {
       console.warn(
         `[psyber] audio digest error (${this.modelId}): ${redactSecrets(err instanceof Error ? err.message : String(err)).text}`,
@@ -216,7 +267,7 @@ export class OpenAiAudioDigestClient implements AudioDigestClient {
       max_tokens: 2048,
       temperature: 0.2,
       messages: [
-        { role: "system", content: AUDIO_DIGEST_SYSTEM_PROMPT },
+        { role: "system", content: selectAudioDigestSystemPrompt(req) },
         {
           role: "user",
           content: [
@@ -233,7 +284,10 @@ export class OpenAiAudioDigestClient implements AudioDigestClient {
       ],
     };
 
-    const { signal, cleanup } = withTimeoutSignal(req.signal, this.timeoutMs);
+    const { signal, cleanup } = withTimeoutSignal(
+      req.signal,
+      resolveDigestTimeoutMs(req, this.timeoutMs),
+    );
     try {
       const headers: Record<string, string> = {
         "content-type": "application/json",
@@ -259,7 +313,7 @@ export class OpenAiAudioDigestClient implements AudioDigestClient {
       } | null;
       const rawContent = json?.choices?.[0]?.message?.content;
       if (typeof rawContent === "string") {
-        return cleanDigestOutput(rawContent);
+        return cleanDigestOutput(rawContent, resolveDigestMaxChars(req));
       }
       if (Array.isArray(rawContent)) {
         const joined = rawContent
@@ -269,7 +323,7 @@ export class OpenAiAudioDigestClient implements AudioDigestClient {
               : "",
           )
           .join(" ");
-        return cleanDigestOutput(joined);
+        return cleanDigestOutput(joined, resolveDigestMaxChars(req));
       }
       return null;
     } catch (err) {
@@ -316,12 +370,12 @@ export class DynamicAudioDigestClient implements AudioDigestClient {
   ): Promise<string | null> {
     const { signal, cleanup } = withTimeoutSignal(
       req.signal,
-      this.deps.timeoutMs ?? DEFAULT_AUDIO_DIGEST_TIMEOUT_MS,
+      resolveDigestTimeoutMs(req, this.deps.timeoutMs ?? DEFAULT_AUDIO_DIGEST_TIMEOUT_MS),
     );
     try {
       let text = "";
       for await (const chunk of model.stream({
-        systemPrompt: AUDIO_DIGEST_SYSTEM_PROMPT,
+        systemPrompt: selectAudioDigestSystemPrompt(req),
         messages: [
           {
             role: "user",
@@ -347,7 +401,7 @@ export class DynamicAudioDigestClient implements AudioDigestClient {
           text += chunk.delta;
         }
       }
-      return cleanDigestOutput(text);
+      return cleanDigestOutput(text, resolveDigestMaxChars(req));
     } catch {
       return null;
     } finally {

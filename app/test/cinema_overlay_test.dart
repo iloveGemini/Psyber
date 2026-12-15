@@ -28,6 +28,8 @@ class _FakeCinemaOverlayBridge implements CinemaOverlayBridge {
   Future<void> Function()? onToggleVoice;
   Future<void> Function()? onStopVoiceAndSend;
   Future<void> Function()? onCancelVoice;
+  Future<void> Function()? onCaptureCinemaAudio;
+  Future<void> Function()? onClearPendingCinemaAudio;
   Future<void> Function()? onCloseOverlay;
   Future<void> Function()? onBringMainWindowToFront;
 
@@ -40,6 +42,8 @@ class _FakeCinemaOverlayBridge implements CinemaOverlayBridge {
     Future<void> Function()? onToggleVoice,
     Future<void> Function()? onStopVoiceAndSend,
     Future<void> Function()? onCancelVoice,
+    Future<void> Function()? onCaptureCinemaAudio,
+    Future<void> Function()? onClearPendingCinemaAudio,
     Future<void> Function()? onCloseOverlay,
     Future<void> Function()? onBringMainWindowToFront,
   }) {
@@ -47,6 +51,8 @@ class _FakeCinemaOverlayBridge implements CinemaOverlayBridge {
     this.onToggleVoice = onToggleVoice;
     this.onStopVoiceAndSend = onStopVoiceAndSend;
     this.onCancelVoice = onCancelVoice;
+    this.onCaptureCinemaAudio = onCaptureCinemaAudio;
+    this.onClearPendingCinemaAudio = onClearPendingCinemaAudio;
     this.onCloseOverlay = onCloseOverlay;
     this.onBringMainWindowToFront = onBringMainWindowToFront;
   }
@@ -390,5 +396,52 @@ void main() {
     expect(find.byKey(const Key('cinema_banner_proposals_button')), findsOneWidget);
     expect(find.byKey(const Key('end_activity_button')), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  test('全屏悬浮窗一键捞 15s 剧声挂待发区，并支持空文字直接发送附带 VoiceClipInfo 后清空', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage();
+    final overlayBridge = _FakeCinemaOverlayBridge(supported: true);
+    final voiceBridge = _FakeVoiceBridge();
+
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      cinemaOverlayBridge: overlayBridge,
+      voiceBridge: voiceBridge,
+    );
+    addTearDown(() {
+      controller.dispose();
+      voiceBridge.dispose();
+    });
+
+    await controller.pairAndConnect(
+      baseUrl: 'http://127.0.0.1:3847',
+      code: 'ABCD-1234',
+      deviceName: 'Mac',
+      platform: 'macos',
+    );
+    await controller.startCinemaActivity(title: '庆余年');
+    expect(await controller.cinemaOverlay.setEnabled(true), isTrue);
+
+    final initAudioRewind = overlayBridge.updates.last['audioRewind'] as Map<String, dynamic>;
+    expect(initAudioRewind['enabled'], isTrue);
+    expect(initAudioRewind['pendingDurationSec'], isNull);
+
+    // 浮窗内点击「捞剧声」-> 调用接口并挂入待发区
+    await overlayBridge.onCaptureCinemaAudio!();
+    expect(api.captureCinemaAudioCalls, 1);
+    expect(controller.pendingCinemaAudioNotifier.value?.mediaHash, 'cinema_audio_hash_1');
+    final afterCapture = overlayBridge.updates.last['audioRewind'] as Map<String, dynamic>;
+    expect(afterCapture['pendingDurationSec'], 15.0);
+
+    // 空文字直接发送 -> 带 voiceClip 发出并自动清空待发剧声
+    await overlayBridge.onSendMessage!('');
+    expect(controller.pendingCinemaAudioNotifier.value, isNull);
+    expect(api.sentPayloads.length, 1);
+    final sentVoiceClip = api.sentPayloads.last['voiceClip'] as Map<String, dynamic>?;
+    expect(sentVoiceClip, isNotNull);
+    expect(sentVoiceClip!['mediaHash'], 'cinema_audio_hash_1');
+    expect(sentVoiceClip['source'], 'system_audio');
   });
 }

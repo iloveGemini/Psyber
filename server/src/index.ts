@@ -79,6 +79,7 @@ import { registerScheduleTool } from "./extensions/schedule.ts";
 import { registerGenerateImageTool } from "./extensions/generate_image.ts";
 import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
+import { registerMusicListenTool } from "./extensions/music/listen.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
 import { syncWebSearchToolRegistration } from "./extensions/web_search.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
@@ -464,6 +465,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const sse = new SseHub();
   let digestCinemaRelayHook: CinemaRelayDigester | undefined;
+  let supportsAudioInputHook: () => boolean = () => false;
+  let audioDigestClientRef: AudioDigestClient | undefined;
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   let onCinemaSessionHubSyncHook: (session: ActivitySessionView | null) => void = () => {};
   let onCinemaEndedHubHook: (summary: CinemaEndedSummary) => void = () => {};
@@ -481,6 +484,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     killGraceMs: opts.cinemaKillGraceMs,
     digestRelaySegment: (o) =>
       digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
+    supportsAudioInput: () => supportsAudioInputHook(),
+    audioDigestClient: {
+      canSummarize: () => Boolean(audioDigestClientRef?.canSummarize ? audioDigestClientRef.canSummarize() : audioDigestClientRef),
+      summarizeAudio: (input) =>
+        audioDigestClientRef ? audioDigestClientRef.summarizeAudio(input) : Promise.resolve(null),
+    },
     onSessionUpdated: (session) => {
       onCinemaSessionChangedHook(session);
       onCinemaSessionHubSyncHook(session);
@@ -640,11 +649,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           digestModel,
           fetchImpl: opts.fetchImpl,
         }));
+  supportsAudioInputHook = () => Boolean(chatModel.supportsAudioInput);
+  audioDigestClientRef = audioDigestClient;
   registerViewMediaTool(registry, {
     media,
     supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
     audioDigestClient,
   });
+  registerMusicListenTool(registry, music, {
+    media,
+    clock,
+    supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
+    audioDigestClient,
+    onResidentTrackListened: (track) => {
+      const summary = hub.recordResidentMusicListen(track);
+      return summary ? { id: summary.item.id } : null;
+    },
+    fetchImpl: opts.fetchImpl,
+  });
+  // 新注册的 Tier 3 音频工具同步应用已保存的 disabledTools 列表
+  registry.setDisabledTools(config.disabledTools ?? []);
   digestCinemaRelayHook = async (o) => {
     const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
     if (!digestModel || !hasExplicitDigest) return null;
@@ -2960,6 +2984,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     onSettingsUpdated: () => {
       rescheduleHeartbeatTimer();
+      if (cinema.getActiveSession()) {
+        void cinema.syncBridgeAudioRewind(config.cinema?.audioRewindEnabled).catch(() => {});
+      }
       if (hub.isEnabled()) {
         if (!registry.get("hub.list")) {
           registerHubTools(registry, hub);

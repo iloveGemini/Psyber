@@ -2221,6 +2221,14 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           ),
           Divider(height: 1, color: colors.hairline),
           _QuietSwitchTile(
+            key: const Key('cinema_audio_rewind_switch'),
+            title: '伴看音频回溯（最近 60 秒内存缓存）',
+            subtitle: '伴看期间仅在内存中滚动缓存最近 60 秒剧声，支持一键捞回刚刚 15 秒与 AI 回看画面时顺带听剧声；伴看结束即清空',
+            value: cinema.audioRewindEnabled,
+            onChanged: (v) => unawaited(_patchCinemaSwitch({'audioRewindEnabled': v})),
+          ),
+          Divider(height: 1, color: colors.hairline),
+          _QuietSwitchTile(
             key: const Key('cinema_relay_enabled_switch'),
             title: '长时静默自动暂存台词',
             subtitle: '不说话期间队列接近上限（${cinema.relayThreshold} 条）时静默收拢到前情缓冲，不漏剧情',

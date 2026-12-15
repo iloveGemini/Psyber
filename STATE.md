@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-14（桌面系统音频主模型当轮直听、`digest` 摘要、`view_media` 历史音频重听与代码审查加固；后端 295/295、客户端 102/102 全量回归及 `flutter build macos --debug` 通过）。
+> 最后更新：2026-12-15（伴看 60 秒音频回溯 `screen-share` + `cinema.get_frame_at`、内置听歌 `music_listen` 片段回溯与伴看条/全屏浮窗一键捞剧声闭环，退役旧 `listen_system_audio` 现录通道；后端 300/300、客户端 106/106、伴看 24/24 全量通过且 macOS 编译通过）。
 
 ## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
 
 ### 已完成
+- **伴看 60 秒音频回溯、音乐进度片段回溯与伴看/浮窗一键捞剧声（`screen-share` + `Psyber`，2026-12-15）**：
+  - **契约与提示词**：升级 [`prompts/main.md`](prompts/main.md)（v28）与 [`prompts/README.md`](prompts/README.md)，同步 [docs/API.md](docs/API.md) 与 Spec 01/03/04/08；明确 AI 音画回溯收敛至 `cinema.get_frame_at(include_audio)` 与 `music_listen(recent_sec/start_sec)`，移除独立现录工具 `listen_system_audio`。
+  - **`screen-share` 伴看 60 秒内存音频环形缓存**：`youku_helper.swift` 新增线程安全 `AudioRingBuffer`（内存滚动留最近 60 秒 PCM、不落盘、停流即清）并在 `WindowStreamManager` 启用 `SCStream` `.audio` 采集（`excludesCurrentProcessAudio = true`），支持 `set_audio_enabled`/`audio_status`/`extract_audio` 守护指令；`frames.py` 返回 `matched_seconds_ago` 对齐回看时刻；`engine.py` 与 `http_server.py` 新增 `/set_audio_rewind` 与 `GET /api/audio_clip`（409/410 护栏 + 响应后清理临时文件）；重编译 `youku_helper` 并补齐 `test_core.py`（24/24 pass）。
+  - **Psyber 服务端收口与工具升级**：`core/config.ts` 新增默认开启的 `cinema.audioRewindEnabled` 并移除 `perception.systemAudio`；`cinema.ts` 升级 `cinema.get_frame_at` 支持 `include_audio`/`audio_duration_sec`（按 `matched_seconds_ago` 拉取、主模型直听或降级 `slots.digest`、超 60 秒温和回落保图）及 `captureAudioClipToMedia` / `POST /api/v1/activities/cinema/audio-clip`；`music/listen.ts` 升级 `music_listen` 支持全曲与 `recent_sec`/`start_sec`+`duration_sec`（`ffmpeg` 切片 + 窗口歌词，短片段不重复刷架子计次）；彻底移除 `listen_system_audio.ts`、`system_audio_hub.ts`、SSE 遥控采集事件与 `/perception/system-audio/captures/:requestId`；更新 `tests/audio_listening_tools.test.ts`（300/300 pass）。
+  - **Flutter 客户端与 macOS 全屏悬浮窗**：保留输入台手动「录电脑声音」按钮原状；新增 `PendingCinemaAudioDraft` 与 `captureCinemaAudioToDraft()`，在右上角伴看条（`ActivityBannerSlot`）、伴看侧栏（`app_drawers.dart`）与 macOS 全屏悬浮窗（`CinemaOverlayController.swift`）接入一键「捞 15s 剧声」挂到待发区（支持附言或空文字直发）及「伴看音频回溯」开关；`CinemaLookbackFrameCard` 附带剧声时内联展示 `VoiceTile` 回放条；清理旧顶部现录横条与设置页独立电脑声音卡；补齐 `system_audio_test.dart` 与 `cinema_overlay_test.dart`（106/106 pass，`flutter build macos --debug` 通过）。
 - **桌面系统音频按需截取与 `digest` 听觉理解（Step 1–2，2026-12-14）**：
   - **契约与后端**：更新 [docs/API.md](docs/API.md)、[docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)、[docs/spec/04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)、[`prompts/main.md`](prompts/main.md)（v26）与 [`prompts/README.md`](prompts/README.md)，扩展 `voiceClip.source?: "mic" | "system_audio"`；新增 `server/src/llm/audio_digest.ts`（`GoogleAudioDigestClient` / `OpenAiAudioDigestClient` / `DynamicAudioDigestClient` 复用 `slots.digest`）；`llm/client.ts` 与 `llm/router.ts` 通过随机 nonce `audioByToken` 占位符与 `onPayload` 原位替换，支持主消息与 `toolResult.audios` 临时注入、解决历史含 `toolResult` 时错位与正文碰撞，支持 `inputModalities` 覆盖热刷新、降级非音频模型提示重写与 `m4a` 兼容；跨轮历史保留 `[音频引用: media:<hash>]` 与 `attachmentDigest` 保缓存（`tidy.ts`/`chat_history.ts` 同步带 hash），`extensions/view_media.ts` 同步支持历史音频重听（支持音频主模型当轮直听并跨轮回收，纯文本主模型自动降级 `audioDigestClient`），审查修复 OpenRouter/Vertex 端点路由、不可用槽位 `409`/防误标 `failed`、图文+音频混发防重复与等待响应 `AbortSignal`，新增 `tests/system_audio.test.ts`（295/295 pass）。
   - **macOS 原生与客户端**：新增 `app/macos/Runner/SystemAudioController.swift`（macOS 14.2+ 沙盒 `CoreAudio Process Tap` 零虚拟声卡、用户主动录制默认含内置唱片角并预留 `excludeSelf` 参数、导出 96kbps AAC `.m4a`；审查修复交错 PCM `stride` 步进与整型兜底、高采样率声卡夹逼重采样、自动停止代次防串台、`Unmanaged<CFString>` 防泄漏与 `deinit` 清理）并配置 `NSAudioCaptureUsageDescription`；新增 `app/lib/core/media/system_audio_bridge.dart`，扩展 `VoiceClipInfo`、`VoiceTile`（「桌面音频」标识与回放）、`timeline_items.dart`（纯音频「听觉摘要」微标与重试入口）、`AdaptiveComposer`（录 15s 电脑声音按钮、实时波纹倒计时、无声原因提示与启动期取消防竞态）与 `ChatPage` / `RoomShell`，新增 `app/test/system_audio_test.dart`（102/102 pass，`flutter build macos --debug` 通过）。
@@ -80,7 +85,6 @@
 - **基座与早期阶段（2026-11-21–30，详情见 `git log`）**：完成官方白名单 OAuth（OpenAI/OpenRouter）、四层时间梗概独立写作轮（`gist_pass`）、`favorite/`/`lessons/`/`sensitive/` 2 层子目录与高敏物理隔离、`userPrompt` 版本注入、`chat_history`/`event_fts`、源头凭证脱敏（`redact.ts`）、对外记忆 MCP 两阶段、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
-- **桌面系统音频 Step 3（Psyber 主动听）**：按 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md) §6.2 `look_at_screen` 同款治理补齐 Tier 3 `listen_system_audio`、SSE 客户端采集闭环、`inCall` 避让与透明感知账本。
 - **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
 - **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
@@ -88,6 +92,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-14）**：`bun run typecheck` 零错误；全量 `bun test` **295/295 pass**（55 个文件，4,826 断言，含 `tests/system_audio.test.ts` 审查与 `view_media` 重听音频回归）。
-- **`app/`（2026-12-14）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **102/102 pass**（含 `test/system_audio_test.dart` 审查回归）；`flutter build macos --debug` 编译通过。
-- **`screen-share`（2026-12-10）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **21/21 pass**（含定妆栏视觉宽度别名判断与 650px 单行 / 666px 双行自适应拼图回归）。
+- **`server/`（2026-12-15）**：`bun run typecheck` 零错误；全量 `bun test` **300/300 pass**（56 个文件，4,914 断言，含 `tests/audio_listening_tools.test.ts` 全曲/片段回溯听歌与伴看音画回溯闭环回归）。
+- **`app/`（2026-12-15）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **106/106 pass**；`flutter build macos --debug` 编译通过（含伴看条/全屏悬浮窗捞剧声与回看剧声卡片回归）。
+- **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

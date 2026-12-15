@@ -777,6 +777,13 @@ abstract class PsyberApiClient {
     String requestId,
   );
 
+  /// 从伴看采集服务最近 60 秒内存环形缓存中截取一段伴看剧声并落盘 `media/`，供伴看条/全屏浮窗挂到待发区。
+  Future<PendingCinemaAudioDraft> captureCinemaAudioClip(
+    ConnectionProfile profile, {
+    int durationSec = 15,
+    double secondsAgo = 0,
+  });
+
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
@@ -3394,6 +3401,46 @@ class HttpPsyberApiClient implements PsyberApiClient {
     final raw = json['request'];
     return DrawerAccessRequestItem.fromJson(
       raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<PendingCinemaAudioDraft> captureCinemaAudioClip(
+    ConnectionProfile profile, {
+    int durationSec = 15,
+    double secondsAgo = 0,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/audio-clip',
+    );
+    final res = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, dynamic>{
+        'durationSec': durationSec,
+        if (secondsAgo > 0) 'secondsAgo': secondsAgo,
+      },
+    );
+    final hash = (res['hash'] as String? ?? '').trim();
+    final url = (res['url'] as String? ?? '').trim();
+    final dur = (res['durationSec'] as num?)?.toDouble() ?? durationSec.toDouble();
+    final mime = (res['mimeType'] as String? ?? 'audio/mp4').trim();
+    final src = (res['source'] as String? ?? 'system_audio').trim();
+    if (hash.isEmpty) {
+      throw const ApiException(
+        statusCode: 500,
+        code: 'EMPTY_AUDIO_CLIP',
+        message: '未能获取到有效的伴看音频片段',
+      );
+    }
+    return PendingCinemaAudioDraft(
+      mediaHash: hash,
+      url: url,
+      durationSec: dur > 0 ? dur : durationSec.toDouble(),
+      mimeType: mime.isNotEmpty ? mime : 'audio/mp4',
+      source: src.isNotEmpty ? src : 'system_audio',
+      label: '伴看剧声',
     );
   }
 

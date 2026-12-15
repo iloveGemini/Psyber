@@ -118,6 +118,7 @@ export interface ToolCatalogItem {
 
 function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.name.startsWith("mcp.")) return "外部 MCP";
+  if (tool.name === "look_at_screen") return "伴生感知";
   if (tool.name.startsWith("cinema.")) return "观影伴看";
   if (tool.name.startsWith("hub.")) return "架子";
   if (tool.name.startsWith("music_") || tool.tags.includes("music")) return "唱片与音乐";

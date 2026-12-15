@@ -2697,6 +2697,33 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
   }
 
+  int captureCinemaAudioCalls = 0;
+  PendingCinemaAudioDraft nextCinemaAudioDraft = const PendingCinemaAudioDraft(
+    mediaHash: 'cinema_audio_hash_1',
+    url: '/api/v1/media/cinema_audio_hash_1',
+    durationSec: 15,
+    mimeType: 'audio/mp4',
+    source: 'system_audio',
+    label: '伴看剧声',
+  );
+
+  @override
+  Future<PendingCinemaAudioDraft> captureCinemaAudioClip(
+    ConnectionProfile profile, {
+    int durationSec = 15,
+    double secondsAgo = 0,
+  }) async {
+    captureCinemaAudioCalls += 1;
+    return PendingCinemaAudioDraft(
+      mediaHash: nextCinemaAudioDraft.mediaHash,
+      url: nextCinemaAudioDraft.url,
+      durationSec: durationSec.toDouble(),
+      mimeType: nextCinemaAudioDraft.mimeType,
+      source: nextCinemaAudioDraft.source,
+      label: nextCinemaAudioDraft.label,
+    );
+  }
+
   @override
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {

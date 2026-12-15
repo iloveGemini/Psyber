@@ -93,8 +93,36 @@ export interface NcmApiClient {
   playlist_track_all?: (q: Record<string, unknown>) => Promise<{
     body?: { code?: number; songs?: NcmSongItem[] };
   }>;
-  song_url_v1: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: Array<{ id?: number; url?: string; level?: string; br?: number }> } }>;
-  song_url: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: Array<{ id?: number; url?: string; level?: string; br?: number }> } }>;
+  song_url_v1: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: Array<{
+        id?: number;
+        url?: string;
+        level?: string;
+        br?: number;
+        size?: number;
+        time?: number;
+        type?: string;
+        freeTrialInfo?: { start?: number; end?: number } | null;
+      }>;
+    };
+  }>;
+  song_url: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: Array<{
+        id?: number;
+        url?: string;
+        level?: string;
+        br?: number;
+        size?: number;
+        time?: number;
+        type?: string;
+        freeTrialInfo?: { start?: number; end?: number } | null;
+      }>;
+    };
+  }>;
   lyric_new: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; lrc?: { lyric?: string } } }>;
   top_song: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: NcmSongItem[] } }>;
   recommend_songs: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: { dailySongs?: NcmSongItem[] } } }>;
@@ -391,6 +419,133 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
       ...(resolvedMeta?.durationSec ? { durationSec: resolvedMeta.durationSec } : {}),
       streamUrl,
       ...(lrcText ? { lrcText } : {}),
+    };
+  }
+
+  /**
+   * 面向 AI 聆听整首歌的轻量音频解析：
+   * - 优先请求 standard（128kbps MP3），避免用户播放器配置了 lossless/hires 时把几十 MB FLAC 喂给模型；
+   * - 同时识别网易云 freeTrialInfo（VIP 试听片段），如实告知模型避免误以为听完了全曲。
+   */
+  async resolveTrackForListen(
+    trackId: string,
+    metaHint?: MusicTrack | null,
+  ): Promise<{
+    track: MusicTrack;
+    isTrial: boolean;
+    trialDurationSec?: number;
+    audioType?: string;
+  } | null> {
+    this.assertEnabled();
+    const rawId = normalizeNeteaseSongId(trackId);
+    if (!rawId || !/^\d+$/.test(rawId)) return null;
+    const cookie = await this.readCookie();
+    const ncm = this.getClient();
+
+    interface UrlEntry {
+      url?: string;
+      time?: number;
+      type?: string;
+      freeTrialInfo?: { start?: number; end?: number } | null;
+    }
+
+    const fetchLightStream = async (): Promise<UrlEntry | null> => {
+      const levels = ["standard", "higher", "exhigh"];
+      for (const level of levels) {
+        try {
+          const res = await ncm.song_url_v1({ id: rawId, level, cookie });
+          const item = res.body?.data?.[0];
+          if (item?.url) return item;
+        } catch {
+          // 继续回落下一档位
+        }
+      }
+      try {
+        const fb = await ncm.song_url({ id: rawId, br: 128000, cookie });
+        const item = fb.body?.data?.[0];
+        if (item?.url) return item;
+      } catch {
+        // 兜底失败
+      }
+      return null;
+    };
+
+    const fetchLyrics = async (): Promise<string | undefined> => {
+      try {
+        const lyricRes = await ncm.lyric_new({ id: rawId, cookie });
+        return lyricRes.body?.lrc?.lyric || undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const fetchMeta = async (): Promise<MusicTrack | null | undefined> => {
+      if (metaHint && metaHint.title && metaHint.artist && metaHint.durationSec) return metaHint;
+      if (!ncm.song_detail) return metaHint ?? null;
+      try {
+        const detail = await ncm.song_detail({ ids: rawId, cookie });
+        const first = detail.body?.songs?.[0];
+        if (!first) return metaHint ?? null;
+        const normalized = normalizeTrack(first);
+        return metaHint ? { ...metaHint, ...normalized } : normalized;
+      } catch {
+        return metaHint ?? null;
+      }
+    };
+
+    const [entry, lrcText, resolvedMeta] = await Promise.all([
+      fetchLightStream(),
+      fetchLyrics(),
+      fetchMeta(),
+    ]);
+
+    const streamUrl = forceHttps(entry?.url || "");
+    if (!streamUrl) {
+      throw new MusicError(
+        "TRACK_UNAVAILABLE",
+        "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片抽屉扫码登录网易云账号）",
+        404,
+      );
+    }
+
+    const trial = entry?.freeTrialInfo;
+    const isTrial = Boolean(
+      trial &&
+        typeof trial.end === "number" &&
+        Number.isFinite(trial.end) &&
+        trial.end > (typeof trial.start === "number" && Number.isFinite(trial.start) ? trial.start : 0),
+    );
+    const trialDurationSec = isTrial
+      ? Math.max(
+          1,
+          Math.round(
+            (trial!.end ?? 30) -
+              (typeof trial!.start === "number" && Number.isFinite(trial!.start) ? trial!.start : 0),
+          ),
+        )
+      : undefined;
+    const entryDurationSec =
+      typeof entry?.time === "number" && Number.isFinite(entry.time) && entry.time > 0
+        ? Math.round(entry.time / 1000)
+        : undefined;
+
+    return {
+      track: {
+        id: `netease:${rawId}`,
+        source: "netease",
+        title: resolvedMeta?.title || `曲目 ${rawId}`,
+        artist: resolvedMeta?.artist || "网易云音乐",
+        ...(resolvedMeta?.album ? { album: resolvedMeta.album } : {}),
+        ...(resolvedMeta?.coverUrl ? { coverUrl: resolvedMeta.coverUrl } : {}),
+        ...(resolvedMeta?.durationSec ?? entryDurationSec
+          ? { durationSec: resolvedMeta?.durationSec ?? entryDurationSec }
+          : {}),
+        streamUrl,
+        ...(lrcText ? { lrcText } : {}),
+      },
+      isTrial,
+      ...(trialDurationSec !== undefined ? { trialDurationSec } : {}),
+      ...(entry?.type ? { audioType: entry.type } : {}),
     };
   }
 

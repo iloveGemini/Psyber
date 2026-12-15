@@ -268,6 +268,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
             args: string[];
             startTimeoutMs: number;
             stopOnEnd: boolean;
+            audioRewindEnabled: boolean;
             relayEnabled: boolean;
             relayPollIntervalSec: number;
             relayThreshold: number;
@@ -286,6 +287,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         args: ["serve"],
         startTimeoutMs: 8000,
         stopOnEnd: true,
+        audioRewindEnabled: true,
         relayEnabled: true,
         relayPollIntervalSec: 20,
         relayThreshold: 75,

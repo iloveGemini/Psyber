@@ -6,6 +6,7 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/models/models.dart';
 import '../../../shared/theme.dart';
+import 'voice_tile.dart';
 
 /// 伴看观影卡：挂在用户消息气泡下方，默认以克制的微缩胶囊呈现本轮送给 AI 的画面与台词摘要；
 /// 轻点后展开完整观影卡弹窗，查看当轮 2×2 四宫格、时间轴台词与可折叠原始注入文本。
@@ -1063,21 +1064,34 @@ void _openCinemaMediaLightbox(
   );
 }
 
-/// 伴看历史帧回看胶囊：当 Psyber 调用 `cinema.get_frame_at` 回看历史画面时，
-/// 独立呈现在助手回复气泡上方，点击弹出全屏灯箱查看大图。
+/// 伴看历史帧（与可选回溯剧声）回看胶囊：当 Psyber 调用 `cinema.get_frame_at` 回看历史画面或同时回溯剧声时，
+/// 独立呈现在助手回复气泡上方，点击缩略图弹出全屏灯箱查看大图，附带音频时支持原地回放。
 class CinemaLookbackFrameCard extends StatelessWidget {
   const CinemaLookbackFrameCard({
     super.key,
     required this.label,
     this.previewImageUrl,
+    this.previewAudioUrl,
+    this.previewDurationSec,
     this.profile,
     this.isRunning = false,
   });
 
   final String label;
   final String? previewImageUrl;
+  final String? previewAudioUrl;
+  final int? previewDurationSec;
   final ConnectionProfile? profile;
   final bool isRunning;
+
+  static String _extractMediaHash(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return '';
+    final idx = trimmed.lastIndexOf('/');
+    final raw = idx >= 0 ? trimmed.substring(idx + 1) : trimmed;
+    final qIdx = raw.indexOf('?');
+    return (qIdx >= 0 ? raw.substring(0, qIdx) : raw).trim();
+  }
 
   void _openLightbox(BuildContext context, String mediaPath) {
     final activeProfile = profile;
@@ -1097,104 +1111,136 @@ class CinemaLookbackFrameCard extends StatelessWidget {
     final colors = context.colors;
     final mediaPath = previewImageUrl?.trim() ?? '';
     final hasImage = mediaPath.isNotEmpty;
+    final audioPath = previewAudioUrl?.trim() ?? '';
+    final audioHash = _extractMediaHash(audioPath);
+    final hasAudio = !isRunning && audioHash.isNotEmpty && profile != null;
     final canOpenLightbox = !isRunning && hasImage && profile != null;
     final displayTitle = label.trim().isNotEmpty ? label.trim() : '回看了刚才的画面';
 
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 320),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.letterSurface,
           borderRadius: BorderRadius.circular(10),
-          onTap: canOpenLightbox ? () => _openLightbox(context, mediaPath) : null,
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(8, 6.5, 9, 6.5),
-            decoration: BoxDecoration(
-              color: colors.letterSurface,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: colors.hairline),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (isRunning)
-                  Container(
-                    width: 34,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: colors.mineralCanvas,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: colors.hairline, width: 0.5),
-                    ),
-                    alignment: Alignment.center,
-                    child: SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 1.6,
-                        color: colors.inkQuiet,
-                      ),
-                    ),
-                  )
-                else if (hasImage && profile != null)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: Image.network(
-                      profile!.resolveMediaUrl(mediaPath),
-                      headers: {'Authorization': 'Bearer ${profile!.token}'},
-                      width: 54,
-                      height: 32,
-                      fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) =>
-                          const _ThumbFallback(connected: true),
-                    ),
-                  )
-                else
-                  const _ThumbFallback(connected: true),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+          border: Border.all(color: colors.hairline),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.vertical(
+                  top: const Radius.circular(10),
+                  bottom: Radius.circular(hasAudio ? 0 : 10),
+                ),
+                onTap: canOpenLightbox ? () => _openLightbox(context, mediaPath) : null,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 6.5, 9, 6.5),
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        displayTitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          color: colors.inkDeep,
-                          height: 1.25,
+                      if (isRunning)
+                        Container(
+                          width: 34,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            color: colors.mineralCanvas,
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: colors.hairline, width: 0.5),
+                          ),
+                          alignment: Alignment.center,
+                          child: SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.6,
+                              color: colors.inkQuiet,
+                            ),
+                          ),
+                        )
+                      else if (hasImage && profile != null)
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: Image.network(
+                            profile!.resolveMediaUrl(mediaPath),
+                            headers: {'Authorization': 'Bearer ${profile!.token}'},
+                            width: 54,
+                            height: 32,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) =>
+                                const _ThumbFallback(connected: true),
+                          ),
+                        )
+                      else
+                        const _ThumbFallback(connected: true),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: colors.inkDeep,
+                                height: 1.25,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              isRunning
+                                  ? '正在调取历史帧…'
+                                  : hasAudio
+                                      ? (canOpenLightbox ? '回看历史帧与剧声 · 点看大图' : '回看伴看剧声')
+                                      : (canOpenLightbox ? '回看历史帧 · 点看大图' : '回看历史帧'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: colors.inkQuiet,
+                                height: 1.2,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        isRunning
-                            ? '正在调取历史帧…'
-                            : (canOpenLightbox ? '回看历史帧 · 点看大图' : '回看历史帧'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: colors.inkQuiet,
-                          height: 1.2,
+                      if (canOpenLightbox) ...[
+                        const SizedBox(width: 6),
+                        Icon(
+                          PhosphorIconsLight.caretRight,
+                          size: 13,
+                          color: colors.inkFaint,
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
-                if (canOpenLightbox) ...[
-                  const SizedBox(width: 6),
-                  Icon(
-                    PhosphorIconsLight.caretRight,
-                    size: 13,
-                    color: colors.inkFaint,
-                  ),
-                ],
-              ],
+              ),
             ),
-          ),
+            if (hasAudio) ...[
+              Divider(height: 1, color: colors.hairline),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 5, 8, 6),
+                child: VoiceTile(
+                  key: const Key('cinema_lookback_audio_tile'),
+                  voiceClip: VoiceClipInfo(
+                    mediaHash: audioHash,
+                    durationSec: (previewDurationSec ?? 15).toDouble(),
+                    source: 'system_audio',
+                  ),
+                  profile: profile!,
+                  foregroundColor: colors.inkDeep,
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );

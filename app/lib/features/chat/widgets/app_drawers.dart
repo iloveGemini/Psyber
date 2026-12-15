@@ -765,6 +765,26 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     }
   }
 
+  Future<void> _toggleAudioRewind(bool next) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.patchSettings(<String, dynamic>{
+        'cinema': <String, dynamic>{'audioRewindEnabled': next},
+      });
+      await widget.controller.refreshCinemaBridgeStatus();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '更新伴看音频回溯开关失败：$e');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _toggleProactiveComment(bool next) async {
     if (_busy) return;
     setState(() {
@@ -1019,6 +1039,73 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           ),
                         ),
                       ],
+                      const SizedBox(height: 6),
+                      ValueListenableBuilder<SettingsSnapshot?>(
+                        valueListenable: widget.controller.settingsNotifier,
+                        builder: (context, settingsSnap, _) {
+                          final audioRewindOn =
+                              activity?.metadata['audioRewindEnabled'] is bool
+                                  ? activity!.metadata['audioRewindEnabled'] == true
+                                  : (settingsSnap?.cinema.audioRewindEnabled ?? true);
+                          return Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: colors.letterSurface,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: colors.hairline),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  PhosphorIconsLight.waveform,
+                                  size: 14,
+                                  color: audioRewindOn ? colors.accent : colors.inkQuiet,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '伴看音频回溯（60 秒缓存）',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: colors.inkDeep,
+                                        ),
+                                      ),
+                                      Text(
+                                        audioRewindOn
+                                            ? '已开启 · 仅内存中保留最近 60 秒剧声，伴看结束即清空'
+                                            : '已关闭 · 不缓存伴看音频，也不支持回溯剧声',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          color: colors.inkQuiet,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                SizedBox(
+                                  height: 26,
+                                  child: Transform.scale(
+                                    scale: 0.78,
+                                    alignment: Alignment.centerRight,
+                                    child: Switch.adaptive(
+                                      key: const Key('cinema_card_audio_rewind_switch'),
+                                      value: audioRewindOn,
+                                      onChanged: _busy
+                                          ? null
+                                          : (v) => unawaited(_toggleAudioRewind(v)),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
                       const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,
@@ -1147,18 +1234,67 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                             else
                               const SizedBox.shrink(),
                             if (isActive)
-                              FilledButton(
-                                key: const Key('end_activity_button'),
-                                onPressed: _busy ? null : _handleEnd,
-                                style: FilledButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (activity.metadata['audioRewindEnabled'] != false) ...[
+                                    ValueListenableBuilder<bool>(
+                                      valueListenable:
+                                          widget.controller.capturingCinemaAudioNotifier,
+                                      builder: (context, capturing, _) => Tooltip(
+                                        message: '捞回最近 15 秒伴看剧声并挂到输入框待发区',
+                                        child: OutlinedButton.icon(
+                                          key: const Key('cinema_panel_audio_rewind_button'),
+                                          onPressed: (_busy || capturing)
+                                              ? null
+                                              : () => unawaited(
+                                                    widget.controller
+                                                        .captureCinemaAudioToDraft(),
+                                                  ),
+                                          icon: capturing
+                                              ? SizedBox(
+                                                  width: 11,
+                                                  height: 11,
+                                                  child: CircularProgressIndicator(
+                                                    strokeWidth: 1.6,
+                                                    color: colors.accent,
+                                                  ),
+                                                )
+                                              : const Icon(
+                                                  PhosphorIconsLight.waveform,
+                                                  size: 13.5,
+                                                ),
+                                          label: Text(
+                                            capturing ? '回溯中…' : '捞剧声',
+                                            style: const TextStyle(fontSize: 11.5),
+                                          ),
+                                          style: OutlinedButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 6,
+                                            ),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  FilledButton(
+                                    key: const Key('end_activity_button'),
+                                    onPressed: _busy ? null : _handleEnd,
+                                    style: FilledButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 6,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
                                   ),
-                                  minimumSize: Size.zero,
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
+                                ],
                               )
                             else
                               FilledButton(

@@ -11,9 +11,13 @@ import 'package:psyber_app/core/network/api_client.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/chat/widgets/adaptive_composer.dart';
+import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/chat/widgets/voice_tile.dart';
+import 'package:psyber_app/features/shell/room_shell.dart';
 import 'package:psyber_app/shared/theme.dart';
+
+import 'psyber_app_test.dart' show FakePsyberApiClient;
 
 class _FakeSystemAudioBridge implements SystemAudioBridge {
   _FakeSystemAudioBridge({
@@ -58,6 +62,10 @@ class _FakeSystemAudioBridge implements SystemAudioBridge {
   @override
   Future<void> cancelCapture() async {
     cancelCount += 1;
+  }
+
+  void emitAutoStopped(SystemAudioCaptureResult result) {
+    _autoStoppedCtrl.add(result);
   }
 
   Future<void> dispose() async {
@@ -320,5 +328,148 @@ void main() {
     expect(find.text('轻快的木吉他伴奏，女声清唱。'), findsOneWidget);
 
     controller.dispose();
+  });
+
+  testWidgets('AudioToolCard 独立展示理由与回听按钮并调用 VoiceBridge 播放', (tester) async {
+    final voiceBridge = _FakeVoiceBridge();
+    const profile = ConnectionProfile(
+      baseUrl: 'http://127.0.0.1:3847',
+      token: 'tok',
+      deviceId: 'dev_1',
+      instanceId: 'inst_1',
+      deviceName: 'Mac',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: AudioToolCard(
+            label: '听了 12 秒电脑声音',
+            reason: '听一下这段伴看台词语气',
+            audioUrl: '/api/v1/media/abc123',
+            durationSec: 12,
+            profile: profile,
+            voiceBridge: voiceBridge,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('听了 12 秒电脑声音'), findsOneWidget);
+    expect(find.text('理由：听一下这段伴看台词语气'), findsOneWidget);
+    final playBtn = find.byKey(const Key('audio_tool_play_/api/v1/media/abc123'));
+    expect(playBtn, findsOneWidget);
+    await tester.tap(playBtn);
+    await tester.pump();
+    expect(voiceBridge.lastPlayedId, '/api/v1/media/abc123');
+  });
+
+  testWidgets('伴看条一键「捞 15s 剧声」挂入待发区并支持发送，CinemaLookbackFrameCard 附带剧声时展示回放条',
+      (tester) async {
+    final api = FakePsyberApiClient();
+    final sysBridge = _FakeSystemAudioBridge();
+    const profile = ConnectionProfile(
+      baseUrl: 'http://127.0.0.1:3847',
+      token: 'tok',
+      deviceId: 'dev_mac_1',
+      instanceId: 'inst-test-001',
+      deviceName: 'MacBook',
+    );
+    final storage = MemorySessionStorage(profile);
+
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      systemAudioBridge: sysBridge,
+    );
+    await controller.initialize();
+    await controller.startCinemaActivity(title: '漫长的季节');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: RoomShell(
+          controller: controller,
+          systemAudioBridge: sysBridge,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1) 右上角伴看条显示「捞 15s 剧声」按钮，点击后调用接口并挂入输入框待发区
+    final rewindBtn = find.byKey(const Key('cinema_banner_audio_rewind_button'));
+    expect(rewindBtn, findsOneWidget);
+    await tester.tap(rewindBtn);
+    await tester.pumpAndSettle();
+
+    expect(api.captureCinemaAudioCalls, 1);
+    expect(controller.pendingCinemaAudioNotifier.value?.mediaHash, 'cinema_audio_hash_1');
+    expect(find.byKey(const Key('pending_system_audio_chip')), findsOneWidget);
+    expect(find.text('伴看剧声'), findsOneWidget);
+
+    // 2) CinemaLookbackFrameCard 附带 previewAudioUrl 时渲染内联剧声回放条
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: const Scaffold(
+          body: CinemaLookbackFrameCard(
+            label: '回看 12:03 画面与剧声',
+            previewAudioUrl: '/api/v1/media/cinema_audio_hash_1',
+            previewDurationSec: 15,
+            profile: profile,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('回看 12:03 画面与剧声'), findsOneWidget);
+    expect(find.byKey(const Key('cinema_lookback_audio_tile')), findsOneWidget);
+
+    controller.dispose();
+    await sysBridge.dispose();
+  });
+
+  testWidgets('回归：录音中途卸载 AdaptiveComposer 自动释放占用标记并取消原生录音',
+      (tester) async {
+    final sysBridge = _FakeSystemAudioBridge();
+    final textCtrl = TextEditingController();
+    final recordingStates = <bool>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: AdaptiveComposer(
+            door: DoorStatus.initial,
+            controller: textCtrl,
+            pendingAttachments: const <PendingAttachment>[],
+            uploadingImage: false,
+            sending: false,
+            onPickImage: () {},
+            onOpenStickers: () {},
+            onRemoveAttachment: (_) {},
+            systemAudioBridge: sysBridge,
+            onSystemAudioRecordingChanged: recordingStates.add,
+            onCapturedSystemAudio: (_) {},
+            onSend: ({bool urgent = false, bool doorNote = false}) async => true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('capture_system_audio_button')));
+    await tester.pump();
+    expect(recordingStates, <bool>[true]);
+
+    // 直接销毁 composer（模拟切页）-> 必须同步回调 false 并取消原生录音
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(recordingStates, <bool>[true, false]);
+    expect(sysBridge.cancelCount, greaterThanOrEqualTo(1));
+
+    textCtrl.dispose();
+    await sysBridge.dispose();
   });
 }

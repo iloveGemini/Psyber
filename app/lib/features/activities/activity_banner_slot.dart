@@ -20,6 +20,9 @@ class ActivityBannerSlot extends StatelessWidget {
     this.overlayActive = false,
     this.overlayHotkeyLabel = '⌥ Space',
     this.onToggleOverlay,
+    this.audioRewindEnabled = false,
+    this.capturingAudio = false,
+    this.onCaptureAudio,
   });
 
   final ActivitySessionView session;
@@ -31,6 +34,9 @@ class ActivityBannerSlot extends StatelessWidget {
   final bool overlayActive;
   final String overlayHotkeyLabel;
   final Future<void> Function()? onToggleOverlay;
+  final bool audioRewindEnabled;
+  final bool capturingAudio;
+  final Future<void> Function()? onCaptureAudio;
 
   String _formatPosition(num? sec) {
     if (sec == null) return '';
@@ -152,7 +158,36 @@ class ActivityBannerSlot extends StatelessWidget {
                   ),
                 ];
 
+                final hasAudioRewindButton =
+                    audioRewindEnabled && onCaptureAudio != null && session.slug == 'cinema';
                 final actionWidgets = <Widget>[
+                  if (hasAudioRewindButton)
+                    Tooltip(
+                      message: '从伴看最近 60 秒缓存中捞回刚刚 15 秒剧声，挂到输入框待发区',
+                      child: OutlinedButton.icon(
+                        key: const Key('cinema_banner_audio_rewind_button'),
+                        onPressed: capturingAudio ? null : () => unawaited(onCaptureAudio!()),
+                        icon: capturingAudio
+                            ? SizedBox(
+                                width: 12,
+                                height: 12,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.6,
+                                  color: colors.accent,
+                                ),
+                              )
+                            : const Icon(PhosphorIconsLight.waveform, size: 13.5),
+                        label: Text(
+                          capturingAudio ? '回溯中…' : '捞 15s 剧声',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      ),
+                    ),
                   if (hasOverlayButton)
                     Tooltip(
                       message: overlayActive

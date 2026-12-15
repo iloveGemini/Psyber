@@ -30,6 +30,7 @@ const MIME_TO_EXT: Record<string, string> = {
   "audio/x-m4a": "m4a",
   "audio/aac": "aac",
   "audio/mpeg": "mp3",
+  "audio/flac": "flac",
   "audio/ogg": "ogg",
   "audio/wav": "wav",
   "audio/x-wav": "wav",
@@ -69,7 +70,14 @@ export class MediaStore {
   async save(opts: {
     bytes: Uint8Array;
     mimeType: string;
-    origin: "user_upload" | "creative" | "sticker" | "cinema_frame" | "hub_cover";
+    origin:
+      | "user_upload"
+      | "creative"
+      | "sticker"
+      | "cinema_frame"
+      | "hub_cover"
+      | "system_audio"
+      | "music_listen";
     nowMs: number;
     activitySessionId?: string | null;
     pinned?: boolean;

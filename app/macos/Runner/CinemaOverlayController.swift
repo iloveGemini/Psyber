@@ -39,6 +39,17 @@ struct OverlayVoiceState: Equatable {
   let commitSeq: Int
 }
 
+struct OverlayAudioRewindState: Equatable {
+  let enabled: Bool
+  let capturing: Bool
+  let pendingDurationSec: Double?
+  let pendingLabel: String
+
+  var hasPending: Bool {
+    (pendingDurationSec ?? 0) > 0
+  }
+}
+
 enum CinemaOverlayDisplayMode: Equatable {
   case idle
   case bubble
@@ -66,6 +77,12 @@ final class CinemaOverlayStore: ObservableObject {
     committedText: "",
     commitSeq: 0
   )
+  @Published var audioRewind: OverlayAudioRewindState = OverlayAudioRewindState(
+    enabled: false,
+    capturing: false,
+    pendingDurationSec: nil,
+    pendingLabel: ""
+  )
 
   @Published var mode: CinemaOverlayDisplayMode = .idle
   @Published var draftText: String = ""
@@ -76,6 +93,8 @@ final class CinemaOverlayStore: ObservableObject {
   var onToggleVoice: (() -> Void)?
   var onStopVoiceAndSend: (() -> Void)?
   var onCancelVoice: (() -> Void)?
+  var onCaptureCinemaAudio: (() -> Void)?
+  var onClearPendingCinemaAudio: (() -> Void)?
   var onCloseOverlay: (() -> Void)?
   var onBringMainWindowToFront: (() -> Void)?
   var onModeChanged: ((CinemaOverlayDisplayMode) -> Void)?
@@ -130,6 +149,9 @@ final class CinemaOverlayStore: ObservableObject {
 
     let nextVoice = Self.parseVoice(dict["voice"] as? [String: Any])
     voice = nextVoice
+
+    let nextAudioRewind = Self.parseAudioRewind(dict["audioRewind"] as? [String: Any])
+    audioRewind = nextAudioRewind
 
     let latestAssistantId = (dict["latestAssistantId"] as? String) ?? ""
     if !hasInitializedSnapshot {
@@ -252,7 +274,7 @@ final class CinemaOverlayStore: ObservableObject {
       return
     }
     let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
+    guard !text.isEmpty || audioRewind.hasPending else { return }
     draftText = ""
     onSendMessage?(text)
     if mode == .composer {
@@ -346,6 +368,24 @@ final class CinemaOverlayStore: ObservableObject {
       level: (raw["level"] as? NSNumber)?.doubleValue ?? 0.0,
       committedText: (raw["committedText"] as? String) ?? "",
       commitSeq: (raw["commitSeq"] as? NSNumber)?.intValue ?? 0
+    )
+  }
+
+  private static func parseAudioRewind(_ raw: [String: Any]?) -> OverlayAudioRewindState {
+    guard let raw else {
+      return OverlayAudioRewindState(
+        enabled: false,
+        capturing: false,
+        pendingDurationSec: nil,
+        pendingLabel: ""
+      )
+    }
+    let pendingDur = (raw["pendingDurationSec"] as? NSNumber)?.doubleValue
+    return OverlayAudioRewindState(
+      enabled: (raw["enabled"] as? Bool) ?? false,
+      capturing: (raw["capturing"] as? Bool) ?? false,
+      pendingDurationSec: (pendingDur != nil && pendingDur! > 0) ? pendingDur : nil,
+      pendingLabel: (raw["pendingLabel"] as? String) ?? ""
     )
   }
 }
@@ -923,6 +963,40 @@ private struct CinemaOverlayRootView: View {
 
   private var composerBar: some View {
     VStack(alignment: .leading, spacing: 6) {
+      if store.audioRewind.hasPending {
+        let sec = max(1, Int(round(store.audioRewind.pendingDurationSec ?? 15)))
+        let chipLabel = store.audioRewind.pendingLabel.isEmpty ? "伴看剧声" : store.audioRewind.pendingLabel
+        HStack(spacing: 6) {
+          Image(systemName: "waveform")
+            .font(.system(size: 11))
+            .foregroundColor(Color(red: 0.96, green: 0.78, blue: 0.45))
+          Text("已附 \(sec)s \(chipLabel) · 可附言或直接回车发")
+            .font(.system(size: 11.5))
+            .foregroundColor(Color.white.opacity(0.88))
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Button(action: { store.onClearPendingCinemaAudio?() }) {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundColor(Color.white.opacity(0.65))
+              .frame(width: 18, height: 18)
+              .background(Color.white.opacity(0.10))
+              .clipShape(Circle())
+          }
+          .buttonStyle(.plain)
+          .help("移除待发剧声")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+          RoundedRectangle(cornerRadius: 9)
+            .fill(Color(red: 0.96, green: 0.78, blue: 0.45).opacity(0.14))
+            .overlay(
+              RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(Color(red: 0.96, green: 0.78, blue: 0.45).opacity(0.36), lineWidth: 0.7)
+            )
+        )
+      }
       if store.voice.recording {
         HStack(spacing: 8) {
           Circle()
@@ -973,6 +1047,36 @@ private struct CinemaOverlayRootView: View {
           )
           .frame(height: 22)
 
+          if store.audioRewind.enabled {
+            Button(action: { store.onCaptureCinemaAudio?() }) {
+              Group {
+                if store.audioRewind.capturing {
+                  ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.7)
+                } else {
+                  Image(systemName: "waveform")
+                    .font(.system(size: 12))
+                    .foregroundColor(
+                      store.audioRewind.hasPending
+                        ? Color(red: 0.96, green: 0.78, blue: 0.45)
+                        : Color.white.opacity(0.76)
+                    )
+                }
+              }
+              .frame(width: 26, height: 26)
+              .background(
+                store.audioRewind.hasPending
+                  ? Color(red: 0.96, green: 0.78, blue: 0.45).opacity(0.20)
+                  : Color.white.opacity(0.10)
+              )
+              .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.audioRewind.capturing || store.isSending)
+            .help("捞回刚刚 15 秒剧声（挂到待发区）")
+          }
+
           if store.voice.supported {
             Button(action: { store.onToggleVoice?() }) {
               Image(systemName: "mic.fill")
@@ -986,24 +1090,25 @@ private struct CinemaOverlayRootView: View {
             .help("语音转文字输入")
           }
 
+          let canSubmit = !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.audioRewind.hasPending
           Button(action: { store.submitDraft() }) {
             Image(systemName: "arrow.up")
               .font(.system(size: 12, weight: .semibold))
               .foregroundColor(
-                store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                  ? Color.white.opacity(0.35)
-                  : Color.black.opacity(0.9)
+                canSubmit
+                  ? Color.black.opacity(0.9)
+                  : Color.white.opacity(0.35)
               )
               .frame(width: 26, height: 26)
               .background(
-                store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                  ? Color.white.opacity(0.08)
-                  : Color.white.opacity(0.92)
+                canSubmit
+                  ? Color.white.opacity(0.92)
+                  : Color.white.opacity(0.08)
               )
               .clipShape(Circle())
           }
           .buttonStyle(.plain)
-          .disabled(store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isSending)
+          .disabled(!canSubmit || store.isSending)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -1091,6 +1196,12 @@ final class PsyberCinemaOverlayController {
     }
     store.onCancelVoice = { [weak self] in
       self?.channel.invokeMethod("onCancelVoice", arguments: nil)
+    }
+    store.onCaptureCinemaAudio = { [weak self] in
+      self?.channel.invokeMethod("onCaptureCinemaAudio", arguments: nil)
+    }
+    store.onClearPendingCinemaAudio = { [weak self] in
+      self?.channel.invokeMethod("onClearPendingCinemaAudio", arguments: nil)
     }
     store.onCloseOverlay = { [weak self] in
       self?.hideOverlay()
