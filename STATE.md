@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-15（伴看 60 秒音频回溯 `screen-share` + `cinema.get_frame_at`、内置听歌 `music_listen` 片段回溯与伴看条/全屏浮窗一键捞剧声闭环，退役旧 `listen_system_audio` 现录通道；后端 300/300、客户端 106/106、伴看 24/24 全量通过且 macOS 编译通过）。
+> 最后更新：2026-12-15（完成 [Spec 11](docs/spec/11-multimodal-capabilities-and-routing.md) 多模态三层能力模型、分级实测探针、统一 `ModalityRouter`、`media_wire` + `MediaDigestClient` 收口、设置页能力徽章与原生视频双路线全量落地；后端 304/304、客户端 109/109 全量通过）。
 
 ## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
 
 ### 已完成
+- **Spec 11 · 多模态能力三层分层、分级探针、统一分流与原生视频双路线（Phase 1–4 全栈落地，2026-12-15）**：
+  - **契约与提示词**：同步 [docs/API.md](docs/API.md)、[Spec 01](docs/spec/01-engine-tools-prompts.md)、[Spec 04](docs/spec/04-api-and-flutter.md) 与 [Spec 11](docs/spec/11-multimodal-capabilities-and-routing.md)（v1.0）；新增 [`prompts/_multimodal-routing.md`](prompts/_multimodal-routing.md)（v1）并同步 [`prompts/README.md`](prompts/README.md)，以客观事实模板统一规范直传标记、同步摘要转述、降级占位与候选模型剥离文案。
+  - **后端底座与分流收口**：新增 `server/src/llm/capabilities.ts`（`CODE_ROUTE_MATRIX`、核对后的各协议内联原始字节上限、严格单调五级裁决 `code_limit > override > probe > catalog > heuristic`、`unknown` 固定路由与 `<dataDir>/model_probe_cache.json` 防误杀缓存）、`probe_fixtures.ts`（< 12 KB 内嵌纯红 PNG / spoken `"seven"` MP3·WAV·M4A / 2 帧红→蓝 MP4 与语义防假阳性校验器）、`probe.ts`（`text` 短路 + 并发度 2 分级探针）、`media_wire.ts`（统一 audio/video `onPayload` 协议编码，支持 Google/Vertex 原生视频 `inlineData`）、`media_digest.ts`（统一 `DynamicMediaDigestClient` 承接图/音/视摘要与 §4.1 严格 `digest` / 显式 `memory_task` 回落边界，绝不回落 `chat`，退役 `audio_digest.ts` 手写 Google/OpenAI HTTP 客户端与 Vertex ADC 特判）及 `modality_router.ts`（纯函数 `planModalityRoute` + `executeModalityRoute`，含无 `ffmpeg` 不硬发与视频 `direct` vs `decompose` 双路线）；移除废弃 `slots.vision`；升级 `llm/router.ts` 与 `admin_routes.ts`（`POST /api/v1/llm/test` 支持 `probe`/`force`，`GET /api/v1/llm/models` 透出 `resolvedCapabilities`，`DynamicChatModel` 全候选链对称剥离并由 `capabilitiesToPiAiInput` 控制纯文本 `Model.input = ["text"]`）；收口 `direct.ts`（纯文本主模型收图走 `sync_digest` 不再静默变瞎 + 原生视频 `videoClip.mediaHash` 双路线）、`view_media.ts`、`music/listen.ts`、`cinema.ts` 四处调用点；迁出 `core/cinema_format.ts` 达成 `extensions/` 零 `engine/` 反向依赖；新增 `server/tests/multimodal_capabilities_and_routing.test.ts`（304/304 pass）。
+  - **Flutter 设置页能力徽章与探针交互**：`models.dart`/`api_client.dart`/`app_controller.dart` 接入 `ModalityCapabilityView`/`ResolvedCapabilitiesView`/`ProbeCapabilityResult` 与 `testLlmModel(probe, force)`；`settings_panel.dart` 为每个模型芯片展示「图/音/视」三层能力徽章（实测通过/疑似丢块诊断/目录推测），新增服务商级「探测图/音能力」与模型弹窗内「探测多模态能力」及单模态重测入口，并禁用 `code_limit` 模态手动覆写；补齐 `app/test/multimodal_capabilities_test.dart` 与 `psyber_app_test.dart` Widget 回归（109/109 pass）。
 - **伴看 60 秒音频回溯、音乐进度片段回溯与伴看/浮窗一键捞剧声（`screen-share` + `Psyber`，2026-12-15）**：
   - **契约与提示词**：升级 [`prompts/main.md`](prompts/main.md)（v28）与 [`prompts/README.md`](prompts/README.md)，同步 [docs/API.md](docs/API.md) 与 Spec 01/03/04/08；明确 AI 音画回溯收敛至 `cinema.get_frame_at(include_audio)` 与 `music_listen(recent_sec/start_sec)`，移除独立现录工具 `listen_system_audio`。
   - **`screen-share` 伴看 60 秒内存音频环形缓存**：`youku_helper.swift` 新增线程安全 `AudioRingBuffer`（内存滚动留最近 60 秒 PCM、不落盘、停流即清）并在 `WindowStreamManager` 启用 `SCStream` `.audio` 采集（`excludesCurrentProcessAudio = true`），支持 `set_audio_enabled`/`audio_status`/`extract_audio` 守护指令；`frames.py` 返回 `matched_seconds_ago` 对齐回看时刻；`engine.py` 与 `http_server.py` 新增 `/set_audio_rewind` 与 `GET /api/audio_clip`（409/410 护栏 + 响应后清理临时文件）；重编译 `youku_helper` 并补齐 `test_core.py`（24/24 pass）。
@@ -92,6 +96,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-15）**：`bun run typecheck` 零错误；全量 `bun test` **300/300 pass**（56 个文件，4,914 断言，含 `tests/audio_listening_tools.test.ts` 全曲/片段回溯听歌与伴看音画回溯闭环回归）。
-- **`app/`（2026-12-15）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **106/106 pass**；`flutter build macos --debug` 编译通过（含伴看条/全屏悬浮窗捞剧声与回看剧声卡片回归）。
+- **`server/`（2026-12-15）**：`bun run typecheck` 零错误；全量 `bun test` **304/304 pass**（57 个文件，5,007 断言，含 `tests/multimodal_capabilities_and_routing.test.ts` 三层能力裁决、分级探针缓存、统一分流矩阵、原生视频双路线与依赖方向守卫）。
+- **`app/`（2026-12-15）**：`flutter analyze --no-pub` 零错误；全量 `flutter test --no-pub` **109/109 pass**（含 `test/multimodal_capabilities_test.dart` 与 `psyber_app_test.dart` Spec 11 设置页徽章与探针交互回归）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

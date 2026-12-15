@@ -315,11 +315,13 @@ abstract class PsyberApiClient {
   /// 手动触发 models.dev 模型元数据目录同步。
   Future<ModelCatalogSyncResult> syncModelCatalog(ConnectionProfile profile);
 
-  /// Ring 1.5：一键模型连通测试。
+  /// Ring 1.5 / Spec 11：一键模型连通测试与按需多模态能力探测。
   Future<LlmTestResult> testLlmModel(
     ConnectionProfile profile, {
     required String provider,
     required String model,
+    List<String>? probe,
+    bool force = false,
   });
 
   /// 官方白名单 OAuth 登录（仅 openai / openrouter）：发起授权会话。
@@ -1915,14 +1917,22 @@ class HttpPsyberApiClient implements PsyberApiClient {
     ConnectionProfile profile, {
     required String provider,
     required String model,
+    List<String>? probe,
+    bool force = false,
   }) async {
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/llm/test');
+    final hasProbe = probe != null && probe.isNotEmpty;
     final json = await _requestJson(
       method: 'POST',
       uri: uri,
       bearerToken: profile.token,
-      body: {'provider': provider, 'model': model},
-      timeout: const Duration(seconds: 20),
+      body: {
+        'provider': provider,
+        'model': model,
+        if (hasProbe) 'probe': probe,
+        if (hasProbe && force) 'force': true,
+      },
+      timeout: hasProbe ? const Duration(seconds: 60) : const Duration(seconds: 20),
     );
     return LlmTestResult.fromJson(json);
   }

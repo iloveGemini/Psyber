@@ -1256,25 +1256,35 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<UsageStatsSnapshot> getUsageStats(ConnectionProfile profile, {int? days}) async =>
       usageStats;
 
+  List<DiscoveredModelView> discoveredModels = const <DiscoveredModelView>[];
+
   @override
   Future<List<DiscoveredModelView>> listLlmModels(
     ConnectionProfile profile, {
     String? provider,
   }) async =>
-      const <DiscoveredModelView>[];
+      provider == null
+          ? discoveredModels
+          : discoveredModels.where((m) => m.provider == provider).toList(growable: false);
 
   @override
   Future<ModelCatalogSyncResult> syncModelCatalog(ConnectionProfile profile) async =>
       const ModelCatalogSyncResult(ok: true, count: 16, updatedAt: 1700000000000);
+
+  final List<List<String>?> llmTestProbeCalls = <List<String>?>[];
+  LlmTestResult? nextLlmTestResult;
 
   @override
   Future<LlmTestResult> testLlmModel(
     ConnectionProfile profile, {
     required String provider,
     required String model,
+    List<String>? probe,
+    bool force = false,
   }) async {
     llmTestCount += 1;
-    return const LlmTestResult(ok: true, latencyMs: 128);
+    llmTestProbeCalls.add(probe);
+    return nextLlmTestResult ?? const LlmTestResult(ok: true, latencyMs: 128);
   }
 
   final Map<String, OAuthSessionView> oauthSessions = <String, OAuthSessionView>{};
@@ -10524,6 +10534,125 @@ void main() {
       expect(find.text('编辑音乐资料'), findsOneWidget);
       expect(find.text('歌手 / 创建者'), findsOneWidget);
       expect(find.text('片名'), findsNothing);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Spec 11 Phase 3：设置页展示三层能力徽章、一键探测多模态并在弹窗标出协议受限与中转静默丢块诊断',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1200, 820));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final api = FakePsyberApiClient()
+        ..discoveredModels = const <DiscoveredModelView>[
+          DiscoveredModelView(
+            id: 'gpt-4o',
+            name: 'GPT-4o',
+            provider: 'openai',
+            contextWindow: 128000,
+            maxTokens: 16384,
+            inputModalities: ['text', 'image'],
+            resolvedCapabilities: ResolvedCapabilitiesView(
+              providerId: 'openai',
+              modelId: 'gpt-4o',
+              api: 'openai-responses',
+              image: ModalityCapabilityView(
+                status: 'supported',
+                source: 'probe',
+                verdict: 'pass',
+              ),
+              audio: ModalityCapabilityView(
+                status: 'unsupported',
+                source: 'probe',
+                verdict: 'silently_dropped',
+                reason: '网关返回 HTTP 200 但回复未识别出音频内容，疑似未透传 input_audio',
+              ),
+              video: ModalityCapabilityView(
+                status: 'unsupported',
+                source: 'code_limit',
+                reason: 'openai-responses 路线暂不支持原生视频输入，自动走抽帧降级',
+              ),
+            ),
+          ),
+        ]
+        ..nextLlmTestResult = const LlmTestResult(
+          ok: true,
+          latencyMs: 640,
+          capabilities: {
+            'text': ProbeCapabilityResult(status: 'supported', source: 'probe', verdict: 'pass'),
+            'image': ProbeCapabilityResult(status: 'supported', source: 'probe', verdict: 'pass'),
+            'audio': ProbeCapabilityResult(
+              status: 'unsupported',
+              source: 'probe',
+              verdict: 'silently_dropped',
+              detail: '网关返回 HTTP 200 但回复未识别出音频内容，疑似未透传 input_audio',
+            ),
+            'video': ProbeCapabilityResult(
+              status: 'unsupported',
+              source: 'code_limit',
+              detail: 'openai-responses 路线暂不支持原生视频输入，自动走抽帧降级',
+            ),
+          },
+        );
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'MacBook',
+        ),
+      );
+      final controller = AppController(
+        api: api,
+        storage: storage,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+      await controller.loadSettings();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: SettingsPanelContent(
+              controller: controller,
+              onClose: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 切到「模型服务商」页，拉取能力信息并核对「图✓ / 音✕」徽章
+      await tester.tap(find.byKey(const Key('settings_nav_modelProviders')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('拉取能力信息'));
+      await tester.pumpAndSettle();
+      expect(find.text('图✓'), findsOneWidget);
+      expect(find.text('音✕'), findsOneWidget);
+
+      // 点击服务商级「探测图/音能力」应发出带 probe 的 /llm/test 请求并展示静默丢块诊断
+      await tester.tap(find.byKey(const Key('probe_provider_capabilities_button')));
+      await tester.pumpAndSettle();
+      expect(api.llmTestProbeCalls, isNotEmpty);
+      expect(api.llmTestProbeCalls.last, containsAll(['text', 'image', 'audio', 'video']));
+      expect(find.textContaining('疑似未透传 input_audio'), findsWidgets);
+
+      // 点击模型芯片打开配置弹窗：显示多模态探针状态与协议受限提示，支持弹窗内重测
+      await tester.tap(find.text('gpt-4o').first);
+      await tester.pumpAndSettle();
+      expect(find.text('多模态能力实测（探针）'), findsOneWidget);
+      expect(find.textContaining('协议不支持'), findsWidgets);
+      await tester.tap(find.byKey(const Key('probe_model_capabilities_button')));
+      await tester.pumpAndSettle();
+      expect(api.llmTestProbeCalls.length, 2);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
     },

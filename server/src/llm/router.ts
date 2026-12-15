@@ -19,6 +19,16 @@ import type {
   ThinkingLevel,
 } from "../core/config.ts";
 import { loadCredentials, type StoredCredentials } from "../core/credentials.ts";
+import {
+  buildProbeCacheKey,
+  capabilitiesToPiAiInput,
+  isModalityDirectAllowed,
+  ModelProbeCacheStore,
+  resolveModelCapabilities,
+  resolveProviderApi,
+  type MediaModality,
+  type ResolvedModelCapabilities,
+} from "./capabilities.ts";
 import { ModelCatalogService, type ModelCostSpec } from "./catalog.ts";
 import {
   PiAiChatClient,
@@ -30,11 +40,17 @@ import {
 import { GeminiDecisionClient, isGeminiDecisionModel } from "./decision.ts";
 import { buildEmbeddingClient, isEmbeddingModelId } from "./embedding.ts";
 import { GoogleImageGenClient, isGoogleImageGenModel } from "./image_gen.ts";
+import { loadMultimodalRoutingTemplates } from "./modality_prompts.ts";
 import {
   isOfficialOAuthKind,
   resolveOAuthAccessToken,
   type OAuthAuthResolver,
 } from "./oauth.ts";
+import {
+  runModelCapabilitiesProbe,
+  type ProbeCapabilitiesReport,
+  type ProbeTargetModality,
+} from "./probe.ts";
 import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
 export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker" | "image_gen";
@@ -72,6 +88,8 @@ export interface DiscoveredModelInfo {
   cost?: ModelCostSpec;
   source?: "override" | "catalog" | "snapshot" | "pi-ai" | "fallback";
   thinkingLevels?: ThinkingLevel[];
+  /** Spec 11 三层裁决后的多模态能力视图（只读，供设置页渲染徽章与诊断） */
+  resolvedCapabilities?: ResolvedModelCapabilities;
 }
 
 const ZERO_COST = {
@@ -189,6 +207,68 @@ function resolveModelRef(
 }
 
 /**
+ * 严格解析显式配置的单个槽位（不做回落，未配置直接返回 ok: false）：
+ * - 后台异步历史归档摘要仅允许使用显式 `digest`；
+ * - 前台同步模态代理解析按 `digest` → 显式 `memory_task` 解析，绝不回落 `chat`。
+ */
+export function resolveExplicitByokSlot(
+  config: PsyberConfig,
+  creds: StoredCredentials,
+  slot: "chat" | "memory_task" | "digest",
+): ResolveSlotResult {
+  const ref = config.llm?.slots?.[slot];
+  if (!ref || !ref.provider?.trim() || !ref.model?.trim()) {
+    return { ok: false, reason: `尚未显式配置 ${slot} 槽位` };
+  }
+  return resolveModelRef(config, creds, ref);
+}
+
+/**
+ * 解析前台同步模态代理解析槽位（Spec 11 §4.1）：
+ * 优先显式 `digest`（要求能力视图支持目标模态）→ 可选回落显式 `memory_task`（要求支持目标模态）；
+ * 绝不回落至 `chat` 本身，避免死循环或无效调用。
+ */
+export function resolveForegroundProxySlot(opts: {
+  config: PsyberConfig;
+  creds: StoredCredentials;
+  modality: MediaModality;
+  catalog?: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
+}): { ok: true; slot: ResolvedByokSlot; slotName: "digest" | "memory_task"; capabilities: ResolvedModelCapabilities } | { ok: false; reason: string } {
+  const catalog = opts.catalog ?? defaultCatalog;
+  for (const slotName of ["digest", "memory_task"] as const) {
+    const resolved = resolveExplicitByokSlot(opts.config, opts.creds, slotName);
+    if (!resolved.ok) continue;
+    const builtin =
+      resolved.slot.kind === "anthropic" ||
+      resolved.slot.kind === "openai" ||
+      resolved.slot.kind === "google" ||
+      resolved.slot.kind === "google-vertex" ||
+      resolved.slot.kind === "openrouter"
+        ? getBuiltinModelsRegistry().getModel(resolved.slot.kind, resolved.slot.modelId)
+        : undefined;
+    const caps = resolveModelCapabilities({
+      providerId: resolved.slot.providerId,
+      kind: resolved.slot.kind,
+      modelId: resolved.slot.modelId,
+      baseUrl: resolved.slot.baseUrl,
+      override: resolved.slot.metadataOverride,
+      catalog,
+      builtinInputModalities: builtin?.input,
+      builtinReasoning: builtin?.reasoning,
+      probeCache: opts.probeCache,
+    });
+    if (caps[opts.modality].status === "supported") {
+      return { ok: true, slot: resolved.slot, slotName, capabilities: caps };
+    }
+  }
+  return {
+    ok: false,
+    reason: `显式 digest / memory_task 槽位均未启用 ${opts.modality} 输入能力`,
+  };
+}
+
+/**
  * 按当前配置与 0600 凭证解析目标槽位：
  * - memory_task 缺省共用 chat
  * - digest 缺省回落 memory_task -> chat
@@ -266,16 +346,10 @@ export const DEFAULT_FALLBACK_MAX_TOKENS = 16_384;
 
 const defaultCatalog = new ModelCatalogService();
 
-function toPiAiInputModalities(modalities?: string[]): Array<"text" | "image"> {
-  if (!modalities || modalities.length === 0) return ["text", "image"];
-  const out: Array<"text" | "image"> = ["text"];
-  if (modalities.includes("image")) out.push("image");
-  return out;
-}
-
 function buildFallbackModel(
   resolved: ResolvedByokSlot,
   catalog: ModelCatalogService = defaultCatalog,
+  resolvedInputOverride?: Array<"text" | "image">,
 ): Model<Api> {
   const meta = catalog.lookup(resolved.modelId, {
     providerHint:
@@ -296,7 +370,7 @@ function buildFallbackModel(
         cacheWrite: meta.cost.cacheWrite ?? 0,
       }
     : ZERO_COST;
-  const resolvedInput = toPiAiInputModalities(meta?.inputModalities);
+  const resolvedInput = resolvedInputOverride ?? ["text", "image"];
 
   if (resolved.kind === "anthropic") {
     return {
@@ -382,50 +456,81 @@ function buildFallbackModel(
   };
 }
 
+export interface BuildPiAiChatClientOptions {
+  probeCache?: ModelProbeCacheStore;
+  /** 仅探针实测图片能力时使用：强制放行 image 输入以测试上游真实行为 */
+  forceImageInput?: boolean;
+}
+
 /**
  * 基于 @earendil-works/pi-ai 构建可执行的流式模型客户端（支持 anthropic / openai / google / google-vertex / openrouter / openai-compat）。
  */
 export function buildPiAiChatClient(
   resolved: ResolvedByokSlot,
   catalog: ModelCatalogService = defaultCatalog,
+  opts?: BuildPiAiChatClientOptions,
 ): PiAiChatClient {
   const models = createModels();
   let model: Model<Api>;
+  let builtin: Model<Api> | undefined;
   const ov = resolved.metadataOverride;
+
+  if (resolved.kind === "anthropic") {
+    models.setProvider(anthropicProvider());
+    builtin = models.getModel("anthropic", resolved.modelId);
+  } else if (resolved.kind === "openai") {
+    models.setProvider(openaiProvider());
+    builtin = models.getModel("openai", resolved.modelId);
+  } else if (resolved.kind === "google") {
+    models.setProvider(googleProvider());
+    builtin = models.getModel("google", resolved.modelId);
+  } else if (resolved.kind === "google-vertex") {
+    models.setProvider(googleVertexProvider());
+    builtin = models.getModel("google-vertex", resolved.modelId);
+  } else if (resolved.kind === "openrouter") {
+    models.setProvider(openrouterProvider());
+    builtin = models.getModel("openrouter", resolved.modelId);
+  }
+
+  const capabilities = resolveModelCapabilities({
+    providerId: resolved.providerId,
+    kind: resolved.kind,
+    modelId: resolved.modelId,
+    baseUrl: resolved.baseUrl,
+    override: resolved.metadataOverride,
+    catalog,
+    builtinInputModalities: builtin?.input,
+    builtinReasoning: builtin?.reasoning,
+    probeCache: opts?.probeCache,
+  });
+
+  const piAiInput: Array<"text" | "image"> = opts?.forceImageInput
+    ? ["text", "image"]
+    : capabilitiesToPiAiInput(capabilities);
 
   const applyOverrides = (base: Model<Api>): Model<Api> => ({
     ...base,
     ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
     ...(ov?.contextWindow ? { contextWindow: ov.contextWindow } : {}),
     ...(ov?.reasoning !== undefined ? { reasoning: ov.reasoning } : {}),
-    ...(ov?.inputModalities ? { input: toPiAiInputModalities(ov.inputModalities) } : {}),
+    input: piAiInput,
     ...(resolved.maxTokens ?? ov?.maxTokens
       ? { maxTokens: resolved.maxTokens ?? ov?.maxTokens }
       : {}),
   });
 
-  if (resolved.kind === "anthropic") {
-    models.setProvider(anthropicProvider());
-    const builtin = models.getModel("anthropic", resolved.modelId);
-    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
-  } else if (resolved.kind === "openai") {
-    models.setProvider(openaiProvider());
-    const builtin = models.getModel("openai", resolved.modelId);
-    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
-  } else if (resolved.kind === "google") {
-    models.setProvider(googleProvider());
-    const builtin = models.getModel("google", resolved.modelId);
-    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
-  } else if (resolved.kind === "google-vertex") {
-    models.setProvider(googleVertexProvider());
-    const builtin = models.getModel("google-vertex", resolved.modelId);
-    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
-  } else if (resolved.kind === "openrouter") {
-    models.setProvider(openrouterProvider());
-    const builtin = models.getModel("openrouter", resolved.modelId);
-    model = builtin ? applyOverrides(builtin) : buildFallbackModel(resolved, catalog);
+  if (builtin) {
+    model = applyOverrides(builtin);
+  } else if (
+    resolved.kind === "anthropic" ||
+    resolved.kind === "openai" ||
+    resolved.kind === "google" ||
+    resolved.kind === "google-vertex" ||
+    resolved.kind === "openrouter"
+  ) {
+    model = buildFallbackModel(resolved, catalog, piAiInput);
   } else {
-    model = buildFallbackModel(resolved, catalog);
+    model = buildFallbackModel(resolved, catalog, piAiInput);
     models.setProvider(
       createProvider({
         id: resolved.providerId,
@@ -448,19 +553,13 @@ export function buildPiAiChatClient(
         }
       : undefined;
 
-  const supportsAudioInput = isAudioCapableSlotModel({
-    kind: resolved.kind,
-    modelId: resolved.modelId,
-    override: resolved.metadataOverride,
-    catalog,
-  });
-
   return new PiAiChatClient(
     models,
     model,
     resolved.apiKey || undefined,
     providerEnv,
-    supportsAudioInput,
+    isModalityDirectAllowed("audio", capabilities.audio),
+    capabilities,
   );
 }
 
@@ -493,8 +592,12 @@ export async function discoverProviderModels(
   providerFilter?: string,
   fetchImpl: typeof fetch = fetch,
   catalog: ModelCatalogService = defaultCatalog,
-  opts?: { dataDir?: string; oauthResolver?: OAuthAuthResolver },
+  opts?: { dataDir?: string; oauthResolver?: OAuthAuthResolver; probeCache?: ModelProbeCacheStore },
 ): Promise<DiscoveredModelInfo[]> {
+  const probeCache = opts?.probeCache ?? (opts?.dataDir ? new ModelProbeCacheStore(opts.dataDir) : undefined);
+  if (probeCache) {
+    await probeCache.loadFromDisk();
+  }
   const providers = config.llm?.providers ?? {};
   const entries = providerFilter
     ? Object.entries(providers).filter(([id]) => id === providerFilter)
@@ -518,6 +621,20 @@ export async function discoverProviderModels(
       override: pCfg?.modelOverrides?.[modelId],
     });
     const reasoning = meta?.reasoning ?? base?.reasoning ?? false;
+    const resolvedCapabilities = pCfg
+      ? resolveModelCapabilities({
+          providerId,
+          kind: pCfg.kind,
+          modelId,
+          baseUrl: pCfg.baseUrl,
+          override: pCfg.modelOverrides?.[modelId],
+          catalog,
+          builtinInputModalities: base?.source === "pi-ai" ? base.inputModalities : undefined,
+          builtinReasoning: base?.reasoning,
+          builtinToolCall: base?.toolCall,
+          probeCache,
+        })
+      : undefined;
     return {
       id: modelId,
       name: base?.name ?? meta?.name ?? modelId,
@@ -531,6 +648,7 @@ export async function discoverProviderModels(
       ...(meta?.cost ? { cost: meta.cost } : {}),
       source: meta?.source ?? base?.source ?? "fallback",
       thinkingLevels: reasoning ? ["off", "low", "medium", "high", "xhigh"] : ["off"],
+      ...(resolvedCapabilities ? { resolvedCapabilities } : {}),
     };
   };
 
@@ -808,7 +926,6 @@ export async function discoverProviderModels(
     ...(slots?.memory_task ? [slots.memory_task] : []),
     ...(slots?.digest ? [slots.digest] : []),
     ...(slots?.decision ? [slots.decision] : []),
-    ...(slots?.vision ? [slots.vision] : []),
     ...(slots?.embedding ? [slots.embedding] : []),
     ...(slots?.reranker ? [slots.reranker] : []),
     ...(slots?.image_gen ? [slots.image_gen] : []),
@@ -824,7 +941,9 @@ export async function discoverProviderModels(
 }
 
 /**
- * 一键模型连通测试（POST /api/v1/llm/test）：发极短探测请求并记录耗时。
+ * 一键模型连通测试与按需分级多模态能力探测（POST /api/v1/llm/test）：
+ * - 不传 probe 时仅跑极短文本/专用槽位探活，100% 向下兼容；
+ * - 传 probe（如 ["text", "image", "audio"]）时走 Spec 11 分级实测探针并缓存至 model_probe_cache.json。
  */
 export async function testModelConnection(opts: {
   config: PsyberConfig;
@@ -835,12 +954,24 @@ export async function testModelConnection(opts: {
   oauthResolver?: OAuthAuthResolver;
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  catalog?: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
+  probe?: ProbeTargetModality[];
+  force?: boolean;
+  perModalityTimeoutMs?: number;
+  nowMs?: () => number;
+}): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+  capabilities?: ProbeCapabilitiesReport;
+}> {
   const start = Date.now();
+  const isCapabilityProbe = Array.isArray(opts.probe) && opts.probe.length > 0;
   const resolved = resolveModelRef(opts.config, opts.creds, {
     provider: opts.providerId,
     model: opts.modelId,
-    maxTokens: 16,
+    maxTokens: isCapabilityProbe ? 256 : 16,
   });
   if (!resolved.ok) {
     return { ok: false, latencyMs: Date.now() - start, error: resolved.reason };
@@ -930,7 +1061,35 @@ export async function testModelConnection(opts: {
       };
     }
   }
-  const client = (opts.clientFactory ?? buildPiAiChatClient)(activeSlot);
+
+  if (isCapabilityProbe) {
+    const probeCache =
+      opts.probeCache ?? (opts.dataDir ? new ModelProbeCacheStore(opts.dataDir) : undefined);
+    return runModelCapabilitiesProbe({
+      providerId: activeSlot.providerId,
+      kind: activeSlot.kind,
+      modelId: activeSlot.modelId,
+      baseUrl: activeSlot.baseUrl,
+      modalities: opts.probe!,
+      force: opts.force,
+      probeCache,
+      perModalityTimeoutMs: opts.perModalityTimeoutMs,
+      nowMs: opts.nowMs,
+      createClient: ({ forceImageInput }) =>
+        opts.clientFactory
+          ? opts.clientFactory(activeSlot)
+          : buildPiAiChatClient(activeSlot, opts.catalog ?? defaultCatalog, {
+              probeCache,
+              forceImageInput,
+            }),
+    });
+  }
+
+  const client = opts.clientFactory
+    ? opts.clientFactory(activeSlot)
+    : buildPiAiChatClient(activeSlot, opts.catalog ?? defaultCatalog, {
+        probeCache: opts.probeCache,
+      });
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 15_000);
   try {
@@ -970,6 +1129,8 @@ export interface DynamicChatModelDeps {
   getConfig: () => PsyberConfig;
   slot?: LlmSlotName;
   catalog?: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
+  promptsDir?: string;
   oauthResolver?: OAuthAuthResolver;
   /** 可注入客户端构造工厂，供离线测试验证动态热更新与主备降级链而零外网调用 */
   clientFactory?: (resolved: ResolvedByokSlot) => ChatModelClient;
@@ -1055,101 +1216,176 @@ export function resolveConfiguredSlotContextWindow(
 }
 
 export function isAudioCapableSlotModel(opts: {
+  providerId?: string;
   kind: string;
   modelId: string;
+  baseUrl?: string;
   override?: ModelMetadataOverride;
   catalog: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
 }): boolean {
-  if (
-    opts.kind !== "google" &&
-    opts.kind !== "google-vertex" &&
-    opts.kind !== "openai-compat" &&
-    opts.kind !== "openrouter"
-  ) {
-    return false;
-  }
-  if (Array.isArray(opts.override?.inputModalities)) {
-    return opts.override.inputModalities.includes("audio");
-  }
-  const meta = opts.catalog.lookup(opts.modelId, {
-    providerHint:
-      opts.kind === "openai-compat" || opts.kind === "openrouter"
-        ? undefined
-        : opts.kind === "google-vertex"
-          ? "google"
-          : opts.kind,
+  const caps = resolveModelCapabilities({
+    providerId: opts.providerId ?? opts.kind,
+    kind: opts.kind,
+    modelId: opts.modelId,
+    baseUrl: opts.baseUrl,
     override: opts.override,
+    catalog: opts.catalog,
+    probeCache: opts.probeCache,
   });
-  if (meta?.inputModalities?.includes("audio")) {
-    return true;
-  }
-  const rawLower = opts.modelId.trim().toLowerCase();
-  const cleanId = rawLower.includes("/") ? rawLower.split("/").pop()! : rawLower;
-  const noModelsPrefix = cleanId.replace(/^models\//, "");
+  return isModalityDirectAllowed("audio", caps.audio);
+}
+
+/**
+ * 解析指定槽位当前配置模型的完整三层能力视图（无凭证 I/O，支持热读取）。
+ * - explicitOnly=true 时仅当该槽位显式配置才返回能力视图，不做回落（供后台异步 digest 与前台同步代理使用）。
+ */
+export function resolveConfiguredSlotCapabilities(
+  config: PsyberConfig,
+  slot: LlmSlotName,
+  opts?: {
+    catalog?: ModelCatalogService;
+    probeCache?: ModelProbeCacheStore;
+    explicitOnly?: boolean;
+  },
+): ResolvedModelCapabilities | null {
+  const slots = config.llm?.slots;
+  const ref = opts?.explicitOnly
+    ? (slot === "digest"
+        ? slots?.digest
+        : slot === "memory_task"
+          ? slots?.memory_task
+          : slot === "chat"
+            ? slots?.chat
+            : undefined)
+    : slot === "digest"
+      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+      : slot === "memory_task"
+        ? (slots?.memory_task ?? slots?.chat)
+        : slots?.chat;
+  if (!ref?.provider?.trim() || !ref?.model?.trim()) return null;
+  const providerId = ref.provider.trim();
+  const modelId = ref.model.trim();
+  const providerCfg = config.llm?.providers?.[providerId];
+  if (!providerCfg) return null;
+
+  let builtin: Model<Api> | undefined;
   if (
-    noModelsPrefix.startsWith("gemini-") &&
-    !noModelsPrefix.includes("embedding") &&
-    !noModelsPrefix.includes("decision") &&
-    !noModelsPrefix.includes("-image") &&
-    !noModelsPrefix.includes("nano-banana")
+    providerCfg.kind === "anthropic" ||
+    providerCfg.kind === "openai" ||
+    providerCfg.kind === "google" ||
+    providerCfg.kind === "google-vertex" ||
+    providerCfg.kind === "openrouter"
   ) {
-    return true;
+    builtin = getBuiltinModelsRegistry().getModel(providerCfg.kind, modelId);
   }
-  if (noModelsPrefix.startsWith("gpt-4o-audio") || noModelsPrefix.startsWith("gpt-audio")) {
-    return true;
-  }
-  return false;
+
+  return resolveModelCapabilities({
+    providerId,
+    kind: providerCfg.kind,
+    modelId,
+    baseUrl: providerCfg.baseUrl,
+    override: providerCfg.modelOverrides?.[modelId],
+    catalog: opts?.catalog ?? defaultCatalog,
+    builtinInputModalities: builtin?.input,
+    builtinReasoning: builtin?.reasoning,
+    probeCache: opts?.probeCache,
+  });
 }
 
 export function resolveConfiguredSlotSupportsAudio(
   config: PsyberConfig,
   slot: LlmSlotName,
   catalog: ModelCatalogService = defaultCatalog,
+  probeCache?: ModelProbeCacheStore,
 ): boolean {
-  const slots = config.llm?.slots;
-  const ref =
-    slot === "digest"
-      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
-      : slot === "memory_task"
-        ? (slots?.memory_task ?? slots?.chat)
-        : slots?.chat;
-  if (!ref?.provider || !ref?.model) return false;
-  const providerCfg = config.llm?.providers?.[ref.provider];
-  if (!providerCfg) return false;
-  return isAudioCapableSlotModel({
-    kind: providerCfg.kind,
-    modelId: ref.model,
-    override: providerCfg.modelOverrides?.[ref.model],
-    catalog,
-  });
+  const caps = resolveConfiguredSlotCapabilities(config, slot, { catalog, probeCache });
+  return caps ? isModalityDirectAllowed("audio", caps.audio) : false;
 }
 
-function stripAudioBlocksForNonAudioModel(messages: ChatMessage[]): ChatMessage[] {
+/**
+ * Spec 11 §4.4 候选链对称剥离：
+ * 对主模型与每个备用候选统一按其能力视图剥离不支持的音频 / 视频块（含当轮消息、历史消息与 toolResult），
+ * 图片块则由 pi-ai 依据候选 Model.input (["text"]) 自动降级，避免重复造轮子。
+ */
+export function stripUnsupportedMediaBlocks(
+  messages: ChatMessage[],
+  caps: Pick<ResolvedModelCapabilities, "audio" | "video">,
+  promptsDir?: string,
+): ChatMessage[] {
+  const allowAudio = isModalityDirectAllowed("audio", caps.audio);
+  const allowVideo = isModalityDirectAllowed("video", caps.video);
+  if (allowAudio && allowVideo) return messages;
+
+  const templates = loadMultimodalRoutingTemplates(promptsDir);
   let changed = false;
+
   const next = messages.map((msg) => {
-    if (msg.role === "toolResult" && msg.audios && msg.audios.length > 0) {
+    if (msg.role === "toolResult") {
+      const stripAud = !allowAudio && Boolean(msg.audios && msg.audios.length > 0);
+      const stripVid = !allowVideo && Boolean(msg.videos && msg.videos.length > 0);
+      if (!stripAud && !stripVid) return msg;
       changed = true;
-      const { audios: _removed, ...rest } = msg;
+      let content = msg.content;
+      if (stripAud) {
+        const before = content;
+        content = content
+          .replace(/已载入音频原声/g, templates.stripped_audio_tool)
+          .replace(
+            /原声已附在本轮工具返回中供亲耳聆听（下一轮自动回收以省上下文）。/g,
+            `${templates.stripped_audio_tool}。`,
+          )
+          .replace(
+            /已同步回溯对应时刻附近约\s*\d+\s*秒伴看原声（仅本轮附带供亲耳聆听，下轮自动回收）。/g,
+            `${templates.stripped_audio_tool}。`,
+          );
+        if (content === before) {
+          content = `${content}\n[${templates.stripped_audio_tool}]`;
+        }
+      }
+      if (stripVid) {
+        const before = content;
+        content = content.replace(/已载入视频原片/g, templates.stripped_video_tool);
+        if (content === before) {
+          content = `${content}\n[${templates.stripped_video_tool}]`;
+        }
+      }
+      const { audios: _aud, videos: _vid, ...rest } = msg;
       return {
         ...rest,
-        content: rest.content.replace(
-          /已载入音频原声/g,
-          "音频原声已省略（当前备用模型暂不支持直听）",
-        ),
+        content,
+        ...(!stripAud && msg.audios ? { audios: msg.audios } : {}),
+        ...(!stripVid && msg.videos ? { videos: msg.videos } : {}),
       };
     }
+
     if (msg.role !== "user" || typeof msg.content === "string") return msg;
-    const hadAudio = msg.content.some((part) => part.type === "audio");
-    if (!hadAudio) return msg;
+    const hadAudio = !allowAudio && msg.content.some((part) => part.type === "audio");
+    const hadVideo = !allowVideo && msg.content.some((part) => part.type === "video");
+    if (!hadAudio && !hadVideo) return msg;
     changed = true;
+
     const filtered = msg.content
-      .filter((part) => part.type !== "audio")
+      .filter((part) => {
+        if (!allowAudio && part.type === "audio") return false;
+        if (!allowVideo && part.type === "video") return false;
+        return true;
+      })
       .map((part) => {
         if (part.type !== "text") return part;
-        const rewritten = part.text.replace(
-          /\[附带了音频原声，可直接聆听：media:[a-f0-9]+\]/gi,
-          "[附带了音频原声，但当前备用模型暂不支持直听]",
-        );
+        let rewritten = part.text;
+        if (hadAudio) {
+          rewritten = rewritten.replace(
+            /\[附带了音频原声，可直接聆听：media:[a-f0-9]+\]/gi,
+            templates.stripped_audio_user,
+          );
+        }
+        if (hadVideo) {
+          rewritten = rewritten.replace(
+            /\[附带了视频原片，可直接观看：media:[a-f0-9]+\]/gi,
+            templates.stripped_video_user,
+          );
+        }
         return rewritten === part.text ? part : { ...part, text: rewritten };
       });
     return {
@@ -1171,7 +1407,9 @@ export class DynamicChatModel implements ChatModelClient {
   constructor(private readonly deps: DynamicChatModelDeps) {
     this.slot = deps.slot ?? "chat";
     this.clientFactory =
-      deps.clientFactory ?? ((resolved) => buildPiAiChatClient(resolved, deps.catalog));
+      deps.clientFactory ??
+      ((resolved) =>
+        buildPiAiChatClient(resolved, deps.catalog, { probeCache: deps.probeCache }));
   }
 
   private currentPrimarySlotSignature(): string {
@@ -1187,7 +1425,18 @@ export class DynamicChatModel implements ChatModelClient {
     const p = cfg.llm?.providers?.[ref.provider];
     const ovCtx = p?.modelOverrides?.[ref.model]?.contextWindow ?? "";
     const ovMod = p?.modelOverrides?.[ref.model]?.inputModalities?.join(",") ?? "";
-    return `${ref.provider}|${p?.kind ?? ""}|${ref.model}|${ovCtx}|${ovMod}`;
+    const probeStamp =
+      p && this.deps.probeCache
+        ? this.deps.probeCache.getFreshSignature(
+            buildProbeCacheKey({
+              providerId: ref.provider,
+              kind: p.kind,
+              baseUrl: p.baseUrl,
+              modelId: ref.model,
+            }),
+          )
+        : "";
+    return `${ref.provider}|${p?.kind ?? ""}|${ref.model}|${ovCtx}|${ovMod}|${probeStamp}`;
   }
 
   get contextWindow(): number {
@@ -1219,6 +1468,19 @@ export class DynamicChatModel implements ChatModelClient {
     return this.activeClient?.providerId;
   }
 
+  get capabilities(): ResolvedModelCapabilities | undefined {
+    const currentSig = this.currentPrimarySlotSignature();
+    if (this.activeClient?.capabilities && this.activeSlotSignature === currentSig) {
+      return this.activeClient.capabilities;
+    }
+    return (
+      resolveConfiguredSlotCapabilities(this.deps.getConfig(), this.slot, {
+        catalog: this.deps.catalog ?? defaultCatalog,
+        probeCache: this.deps.probeCache,
+      }) ?? undefined
+    );
+  }
+
   get supportsAudioInput(): boolean {
     const currentSig = this.currentPrimarySlotSignature();
     if (this.activeClient && this.activeSlotSignature === currentSig) {
@@ -1228,10 +1490,21 @@ export class DynamicChatModel implements ChatModelClient {
       this.deps.getConfig(),
       this.slot,
       this.deps.catalog ?? defaultCatalog,
+      this.deps.probeCache,
     );
   }
 
   private getOrCreateClient(s: ResolvedByokSlot): ChatModelClient {
+    const probeStamp = this.deps.probeCache
+      ? this.deps.probeCache.getFreshSignature(
+          buildProbeCacheKey({
+            providerId: s.providerId,
+            kind: s.kind,
+            baseUrl: s.baseUrl,
+            modelId: s.modelId,
+          }),
+        )
+      : "";
     const signature = [
       s.providerId,
       s.kind,
@@ -1245,6 +1518,7 @@ export class DynamicChatModel implements ChatModelClient {
       String(s.metadataOverride?.contextWindow ?? ""),
       String(s.metadataOverride?.maxTokens ?? ""),
       s.metadataOverride?.inputModalities?.join(",") ?? "",
+      probeStamp,
     ].join("|");
     let client = this.clientCache.get(signature);
     if (!client) {
@@ -1298,9 +1572,35 @@ export class DynamicChatModel implements ChatModelClient {
       let producedOutput = false;
       let retryableFail: Extract<ChatStreamChunk, { type: "error" }> | null = null;
 
-      const effectiveMessages = client.supportsAudioInput
-        ? request.messages
-        : stripAudioBlocksForNonAudioModel(request.messages);
+      const candidateCaps: Pick<ResolvedModelCapabilities, "audio" | "video"> =
+        client.capabilities ??
+        {
+          audio: {
+            status: client.supportsAudioInput ? "supported" : "unsupported",
+            source: "heuristic",
+          },
+          video: {
+            status:
+              resolveProviderApi(candidate.kind) === "google-generative-ai" ||
+              resolveProviderApi(candidate.kind) === "google-vertex"
+                ? resolveModelCapabilities({
+                    providerId: candidate.providerId,
+                    kind: candidate.kind,
+                    modelId: candidate.modelId,
+                    baseUrl: candidate.baseUrl,
+                    override: candidate.metadataOverride,
+                    catalog: this.deps.catalog ?? defaultCatalog,
+                    probeCache: this.deps.probeCache,
+                  }).video.status
+                : "unsupported",
+            source: "heuristic",
+          },
+        };
+      const effectiveMessages = stripUnsupportedMediaBlocks(
+        request.messages,
+        candidateCaps,
+        this.deps.promptsDir,
+      );
 
       for await (const chunk of client.stream({
         ...request,

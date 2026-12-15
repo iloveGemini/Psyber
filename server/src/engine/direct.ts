@@ -11,6 +11,12 @@ import { readPrompt, renderPromptVariables } from "../core/prompts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
+import type {
+  MediaModality,
+  ModelProbeCacheStore,
+  ResolvedModelCapabilities,
+} from "../llm/capabilities.ts";
+import type { ModelCatalogService } from "../llm/catalog.ts";
 import {
   ThinkingBlockAccumulator,
   type ChatAudioContent,
@@ -20,9 +26,18 @@ import {
   type ChatStopReason,
   type ChatToolCall,
   type ChatUserContent,
+  type ChatVideoContent,
   type LlmErrorCode,
 } from "../llm/client.ts";
-import { resolveEffectiveThinkingLevel } from "../llm/router.ts";
+import type { MediaDigestClient } from "../llm/media_digest.ts";
+import {
+  executeModalityRoute,
+  synthesizeLegacyCapabilities,
+} from "../llm/modality_router.ts";
+import {
+  resolveConfiguredSlotCapabilities,
+  resolveEffectiveThinkingLevel,
+} from "../llm/router.ts";
 import { renderUpcomingDatesBlock } from "../memory/dates.ts";
 import { splitStateMarkdown } from "../memory/frontmatter.ts";
 import {
@@ -67,6 +82,7 @@ import {
   isDigestSlotConfigured,
   shouldDigestCinemaSnapshot,
   type CinemaDigestSnapshotInput,
+  type VideoClipDigestInput,
   type VoiceClipDigestInput,
 } from "./digest.ts";
 import type { HotTidySessionContext } from "./tidy.ts";
@@ -630,8 +646,13 @@ export interface DirectEngineDeps {
   decisionClient?: DecisionClient;
   /** 可选附件摘要模型客户端（仅当配置了 llm.slots.digest 或 forceDigestModel=true 时并行触发） */
   digestModel?: ChatModelClient;
-  /** 可选音频摘要客户端（复用 digest 槽位解析结果理解系统音频/语音片段，不新增槽位） */
+  /** 可选统一多模态摘要客户端（Spec 11：收口图片 / 音频 / 视频同步代理与后台归档摘要） */
+  mediaDigestClient?: MediaDigestClient;
+  /** 可选音频摘要客户端（向下兼容单测注入） */
   audioDigestClient?: AudioDigestClient;
+  /** 可选模型目录与探针缓存（用于动态解析三层能力视图） */
+  modelCatalog?: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
   /** 可选活跃活动提供者（如内置 cinema 观影插件，用于在 Dynamic Tail 零延迟注入实时画面与时间轴） */
   activityProvider?: ActiveActivityProvider;
   /** 可选自主作息提供者（Dynamic Tail 客观展示下次唤醒/额度，聊着天到点时顺手递送并在成功落盘后确认消费） */
@@ -1398,11 +1419,15 @@ export class DirectEngine {
       typeof rawVideo === "object" &&
       !Array.isArray(rawVideo) &&
       typeof (rawVideo as { durationSec?: unknown }).durationSec === "number"
-        ? (rawVideo as { durationSec: number; frameHashes?: unknown })
+        ? (rawVideo as { durationSec: number; frameHashes?: unknown; mediaHash?: unknown })
         : null;
     const videoFrames = Array.isArray(videoClip?.frameHashes)
       ? videoClip!.frameHashes.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
+    const videoMediaHash =
+      typeof videoClip?.mediaHash === "string" && videoClip.mediaHash.trim().length > 0
+        ? videoClip.mediaHash.trim()
+        : null;
     const hasVisualMedia = attachments.length > 0 || Boolean(videoClip);
     // 图/视频与音频同发时，合并摘要仅在统一媒体注释中展示一次，避免重复注入并把画面摘要标成“听觉内容”
     const withVoice = this.formatUserTextWithVoice(
@@ -1420,9 +1445,9 @@ export class DirectEngine {
 
     const notes: string[] = [];
     if (attachments.length > 0 || videoClip || (digest && !voiceClip)) {
-      const allRefs = Array.from(new Set([...attachments, ...videoFrames])).map(
-        (h) => `media:${h.trim().toLowerCase()}`,
-      );
+      const allRefs = Array.from(
+        new Set([...attachments, ...videoFrames, ...(videoMediaHash ? [videoMediaHash] : [])]),
+      ).map((h) => `media:${h.trim().toLowerCase()}`);
       let head: string;
       if (videoClip) {
         const sec = Math.max(1, Math.round(videoClip.durationSec));
@@ -1646,7 +1671,7 @@ export class DirectEngine {
     recentTurns?: Array<{ role: "user" | "assistant"; content: string }>;
     stickerId?: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[] };
+    videoClip?: VideoClipDigestInput;
     voiceClip?: VoiceClipDigestInput;
     userShare?: { title: string; content: string; images?: string[] };
     urgent?: boolean;
@@ -1966,102 +1991,296 @@ export class DirectEngine {
       ctxBlocks.push(`<wake_mode>\n${wake.body}\n</wake_mode>`);
     }
 
+    const chatCaps = this.getEffectiveChatCapabilities();
+    const explicitDigestCaps = this.getExplicitDigestCapabilities();
+    const imageSyncProxyCaps = this.getSyncProxyCapabilities("image");
+    const audioSyncProxyCaps = this.getSyncProxyCapabilities("audio");
+    const videoSyncProxyCaps = this.getSyncProxyCapabilities("video");
+
     const imageBlocks: ChatImageContent[] = [];
+    const audioBlocks: ChatAudioContent[] = [];
+    const videoBlocks: ChatVideoContent[] = [];
     const loadedMediaRefs: string[] = [];
+    const modalityInjectedNotes: string[] = [];
     let unavailableAttachmentCount = 0;
+
+    // 若 videoClip 携带原始视频 mediaHash，其备用抽帧由 video 分支按 direct / decompose 统一裁决，避免重复加载
+    const videoOwnedFrames = new Set(
+      opts.videoClip?.mediaHash && Array.isArray(opts.videoClip.frameHashes)
+        ? opts.videoClip.frameHashes.map((h) => h.trim().toLowerCase())
+        : [],
+    );
+
+    const pendingImages: ChatImageContent[] = [];
     if (opts.attachments && opts.attachments.length > 0) {
       for (const hash of opts.attachments) {
+        const cleanHash = hash.trim().toLowerCase();
+        if (videoOwnedFrames.has(cleanHash)) continue;
         if (!this.deps.media) {
           unavailableAttachmentCount += 1;
           continue;
         }
-        const asset = await this.deps.media.readForLlm(hash);
+        const asset = await this.deps.media.readForLlm(cleanHash);
         if (!asset || asset.expired || !asset.mimeType.startsWith("image/")) {
           unavailableAttachmentCount += 1;
           continue;
         }
-        loadedMediaRefs.push(`media:${hash.trim().toLowerCase()}`);
-        imageBlocks.push({
+        loadedMediaRefs.push(`media:${cleanHash}`);
+        pendingImages.push({
           type: "image",
           data: asset.base64,
           mimeType: asset.mimeType,
         });
       }
     }
-    if (activeActivityCtx?.images && activeActivityCtx.images.length > 0) {
-      imageBlocks.push(...activeActivityCtx.images);
+    const hasActivityImages = Boolean(activeActivityCtx?.images && activeActivityCtx.images.length > 0);
+    if (hasActivityImages) {
+      pendingImages.push(...activeActivityCtx!.images!);
     }
-
-    const audioBlocks: ChatAudioContent[] = [];
-    const wantsDirectAudio = Boolean(
+    const hasVisualAttachments =
+      (Array.isArray(opts.attachments) && opts.attachments.length > 0) || Boolean(opts.videoClip);
+    const wantsAudioProcessing = Boolean(
       opts.voiceClip &&
-        this.deps.chatModel.supportsAudioInput &&
         this.deps.media &&
         (opts.voiceClip.source === "system_audio" || !opts.userText.trim()),
     );
-    if (wantsDirectAudio && opts.voiceClip && this.deps.media) {
-      const audioAsset = await this.deps.media.readForLlm(opts.voiceClip.mediaHash);
-      if (audioAsset && !audioAsset.expired && audioAsset.mimeType.startsWith("audio/")) {
-        const rawMime = (opts.voiceClip.mimeType?.trim() || audioAsset.mimeType).toLowerCase();
-        const normalizedMime =
-          rawMime === "audio/m4a" || rawMime === "audio/x-m4a"
-            ? "audio/mp4"
-            : rawMime === "audio/x-wav"
-              ? "audio/wav"
-              : rawMime;
-        audioBlocks.push({
-          type: "audio",
-          data: audioAsset.base64,
-          mimeType: normalizedMime,
-        });
+    const storedUserEv = opts.userEventId
+      ? this.deps.events.getById(opts.userEventId)
+      : null;
+    const existingAttachmentDigest =
+      storedUserEv?.metadata &&
+      typeof storedUserEv.metadata.attachmentDigest === "string" &&
+      storedUserEv.metadata.attachmentDigest.trim().length > 0
+        ? storedUserEv.metadata.attachmentDigest.trim()
+        : null;
+    const isPureImageTurn = Boolean(
+      opts.userEventId &&
+        !hasActivityImages &&
+        !opts.videoClip &&
+        !wantsAudioProcessing &&
+        loadedMediaRefs.length > 0,
+    );
+    const isPureVideoTurn = Boolean(
+      opts.userEventId &&
+        !hasActivityImages &&
+        !wantsAudioProcessing &&
+        (!opts.attachments ||
+          opts.attachments.every((h) => videoOwnedFrames.has(h.trim().toLowerCase()))),
+    );
+
+    if (pendingImages.length > 0) {
+      const imgResolution = await executeModalityRoute(
+        {
+          modality: "image",
+          mimeType: pendingImages[0]!.mimeType,
+          images: pendingImages,
+          mediaRefs: loadedMediaRefs,
+          contextHint: opts.userText ? redactSecrets(opts.userText).text : undefined,
+        },
+        {
+          chatCapabilities: chatCaps,
+          syncProxyCapabilities: imageSyncProxyCaps,
+          explicitDigestCapabilities: explicitDigestCaps,
+          summaryHandlers: {
+            summarizeImage: async (req) => {
+              if (isPureImageTurn) {
+                if (existingAttachmentDigest) return existingAttachmentDigest;
+                const job = this.scheduleAttachmentDigest({
+                  eventId: opts.userEventId!,
+                  attachments: opts.attachments,
+                  userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+                });
+                if (job) {
+                  return await this.awaitJobOrAbort(job, opts.signal);
+                }
+              }
+              const summary = await this.summarizeImagesForSyncProxy(req);
+              if (summary && isPureImageTurn) {
+                const doneEv = this.deps.events.setAttachmentDigestState(opts.userEventId!, {
+                  status: "done",
+                  digest: summary,
+                });
+                if (doneEv) this.deps.onAttachmentDigestUpdated?.(doneEv);
+              }
+              return summary;
+            },
+          },
+          promptsDir: this.deps.promptsDir,
+          signal: opts.signal,
+        },
+      );
+      imageBlocks.push(...imgResolution.images);
+      if (imgResolution.injectedText) {
+        modalityInjectedNotes.push(imgResolution.injectedText);
+      }
+    }
+
+    // Spec 11 Phase 4：若 videoClip 附带原生视频 mediaHash，统一走 ModalityRouter 的 direct vs decompose 双路线
+    let videoDirectNote = "";
+    let hasAttachedVideoKeyframes = Boolean(
+      opts.videoClip && !opts.videoClip.mediaHash && imageBlocks.length > 0,
+    );
+    if (opts.videoClip?.mediaHash && this.deps.media) {
+      const cleanVidHash = opts.videoClip.mediaHash.trim().toLowerCase();
+      const vidAsset = await this.deps.media.readForLlm(cleanVidHash);
+      const keyframes: Array<{ mimeType: string; base64: string }> = [];
+      const frameRefs: string[] = [];
+      for (const fh of opts.videoClip.frameHashes ?? []) {
+        const cleanFh = fh.trim().toLowerCase();
+        const frameAsset = await this.deps.media.readForLlm(cleanFh);
+        if (frameAsset && !frameAsset.expired && frameAsset.mimeType.startsWith("image/")) {
+          keyframes.push({ mimeType: frameAsset.mimeType, base64: frameAsset.base64 });
+          frameRefs.push(`media:${cleanFh}`);
+        }
+      }
+      if ((vidAsset && !vidAsset.expired) || keyframes.length > 0) {
+        const vidRes = await executeModalityRoute(
+          {
+            modality: "video",
+            mediaHash: cleanVidHash,
+            mediaRefs: frameRefs.length > 0 ? frameRefs : [`media:${cleanVidHash}`],
+            mimeType: opts.videoClip.mimeType?.trim() || vidAsset?.mimeType || "video/mp4",
+            base64: vidAsset && !vidAsset.expired ? vidAsset.base64 : undefined,
+            durationSec: opts.videoClip.durationSec,
+            keyframes,
+            contextHint: opts.userText ? redactSecrets(opts.userText).text : undefined,
+          },
+          {
+            chatCapabilities: chatCaps,
+            syncProxyCapabilities: videoSyncProxyCaps,
+            explicitDigestCapabilities: explicitDigestCaps,
+            summaryHandlers: {
+              summarizeImage: async (req) => {
+                if (isPureVideoTurn) {
+                  if (existingAttachmentDigest) return existingAttachmentDigest;
+                  const job = this.scheduleAttachmentDigest({
+                    eventId: opts.userEventId!,
+                    videoClip: opts.videoClip,
+                    userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+                  });
+                  if (job) {
+                    return await this.awaitJobOrAbort(job, opts.signal);
+                  }
+                }
+                const summary = await this.summarizeImagesForSyncProxy(req);
+                if (summary && isPureVideoTurn) {
+                  const doneEv = this.deps.events.setAttachmentDigestState(opts.userEventId!, {
+                    status: "done",
+                    digest: summary,
+                  });
+                  if (doneEv) this.deps.onAttachmentDigestUpdated?.(doneEv);
+                }
+                return summary;
+              },
+              summarizeAudio: (req) => this.summarizeAudioForSyncProxy(req),
+              summarizeVideo: this.deps.mediaDigestClient
+                ? async (req) => {
+                    if (isPureVideoTurn) {
+                      if (existingAttachmentDigest) return existingAttachmentDigest;
+                      const job = this.scheduleAttachmentDigest({
+                        eventId: opts.userEventId!,
+                        videoClip: opts.videoClip,
+                        userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+                      });
+                      if (job) {
+                        return await this.awaitJobOrAbort(job, opts.signal);
+                      }
+                    }
+                    const summary = await this.deps.mediaDigestClient!.summarizeVideo(
+                      req,
+                      "foreground",
+                    );
+                    if (summary && isPureVideoTurn) {
+                      const doneEv = this.deps.events.setAttachmentDigestState(
+                        opts.userEventId!,
+                        {
+                          status: "done",
+                          digest: summary,
+                        },
+                      );
+                      if (doneEv) this.deps.onAttachmentDigestUpdated?.(doneEv);
+                    }
+                    return summary;
+                  }
+                : undefined,
+            },
+            promptsDir: this.deps.promptsDir,
+            signal: opts.signal,
+          },
+        );
+        videoBlocks.push(...vidRes.videos);
+        imageBlocks.push(...vidRes.images);
+        audioBlocks.push(...vidRes.audios);
+        hasAttachedVideoKeyframes = vidRes.mode === "decompose" && vidRes.images.length > 0;
+        if (vidRes.mode === "direct" && vidRes.injectedText) {
+          videoDirectNote = vidRes.injectedText;
+        } else if (vidRes.injectedText) {
+          modalityInjectedNotes.push(vidRes.injectedText);
+        }
       }
     }
 
     let currentAudioDigest: string | null = null;
-    const hasVisualAttachments =
-      (Array.isArray(opts.attachments) && opts.attachments.length > 0) || Boolean(opts.videoClip);
-    if (
-      audioBlocks.length === 0 &&
-      opts.voiceClip &&
-      (opts.voiceClip.source === "system_audio" || !opts.userText.trim())
-    ) {
-      const storedAudioEv = opts.userEventId
-        ? this.deps.events.getById(opts.userEventId)
-        : null;
-      const existingAudioDigest =
-        !hasVisualAttachments &&
-        storedAudioEv?.metadata &&
-        typeof storedAudioEv.metadata.attachmentDigest === "string" &&
-        storedAudioEv.metadata.attachmentDigest.trim().length > 0
-          ? storedAudioEv.metadata.attachmentDigest.trim()
-          : null;
-      if (existingAudioDigest) {
-        currentAudioDigest = existingAudioDigest;
-      } else if (this.isAudioDigestAvailable() && this.deps.media) {
-        try {
-          if (opts.userEventId && !hasVisualAttachments) {
-            const job = this.scheduleAttachmentDigest({
-              eventId: opts.userEventId,
-              voiceClip: opts.voiceClip,
-              userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
-            });
-            if (job) {
-              currentAudioDigest = await this.awaitJobOrAbort(job, opts.signal);
-            }
-          } else {
-            // 图文+音频混发或无事件 ID 时，仅按需快速计算纯听觉摘要并直接透传 opts.signal，不阻塞等待视觉摘要
-            currentAudioDigest = await generateAttachmentDigest({
-              audioDigestClient: this.deps.audioDigestClient,
-              media: this.deps.media,
-              voiceClip: opts.voiceClip,
-              userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
-              timeoutMs: this.deps.digestTimeoutMs,
-              signal: opts.signal,
-            });
-          }
-        } catch {
-          currentAudioDigest = null;
+    if (wantsAudioProcessing && opts.voiceClip && this.deps.media) {
+      const existingAudioDigest = !hasVisualAttachments ? existingAttachmentDigest : null;
+
+      const audioAsset = await this.deps.media.readForLlm(opts.voiceClip.mediaHash);
+      if (audioAsset && !audioAsset.expired && audioAsset.mimeType.startsWith("audio/")) {
+        const rawMime = (opts.voiceClip.mimeType?.trim() || audioAsset.mimeType).toLowerCase();
+        const audioRes = await executeModalityRoute(
+          {
+            modality: "audio",
+            mediaHash: opts.voiceClip.mediaHash,
+            mimeType: rawMime,
+            base64: audioAsset.base64,
+            durationSec: opts.voiceClip.durationSec,
+            audioSource: opts.voiceClip.source,
+            contextHint: opts.userText ? redactSecrets(opts.userText).text : undefined,
+          },
+          {
+            chatCapabilities: chatCaps,
+            syncProxyCapabilities: audioSyncProxyCaps,
+            explicitDigestCapabilities: explicitDigestCaps,
+            summaryHandlers: {
+              summarizeAudio: async (req) => {
+                if (existingAudioDigest) return existingAudioDigest;
+                // 纯音频有事件 ID 且后台显式 digest 正在运行或可复用时，复用同一后台摘要任务防双倍调用
+                if (opts.userEventId && !hasVisualAttachments && this.isExplicitAudioDigestAvailable()) {
+                  const job = this.scheduleAttachmentDigest({
+                    eventId: opts.userEventId,
+                    voiceClip: opts.voiceClip,
+                    userText: opts.userText ? redactSecrets(opts.userText).text : undefined,
+                  });
+                  if (job) {
+                    return await this.awaitJobOrAbort(job, opts.signal);
+                  }
+                }
+                const summary = await this.summarizeAudioForSyncProxy(req);
+                if (summary && opts.userEventId && !hasVisualAttachments) {
+                  const doneEv = this.deps.events.setAttachmentDigestState(opts.userEventId, {
+                    status: "done",
+                    digest: summary,
+                  });
+                  if (doneEv) this.deps.onAttachmentDigestUpdated?.(doneEv);
+                }
+                return summary;
+              },
+            },
+            promptsDir: this.deps.promptsDir,
+            signal: opts.signal,
+          },
+        );
+        if (audioRes.mode === "direct" && audioRes.audios.length > 0) {
+          audioBlocks.push(...audioRes.audios);
+        } else if (audioRes.mode === "sync_digest" && audioRes.digestText) {
+          currentAudioDigest = audioRes.digestText;
+        } else if (existingAudioDigest) {
+          currentAudioDigest = existingAudioDigest;
+        } else if (audioRes.injectedText) {
+          modalityInjectedNotes.push(audioRes.injectedText);
         }
+      } else if (existingAudioDigest) {
+        currentAudioDigest = existingAudioDigest;
       }
     }
 
@@ -2071,9 +2290,11 @@ export class DirectEngine {
       currentAudioDigest,
     );
     const displayUserText = this.formatUserTextWithSticker(textWithVoice, opts.stickerId);
-    const videoNote = opts.videoClip
-      ? `[附带了一段约 ${Math.max(1, Math.round(opts.videoClip.durationSec))} 秒的短视频，以下是按时间提取的画面帧]`
-      : "";
+    const videoNote = videoDirectNote
+      ? videoDirectNote
+      : opts.videoClip && hasAttachedVideoKeyframes
+        ? `[附带了一段约 ${Math.max(1, Math.round(opts.videoClip.durationSec))} 秒的短视频，以下是按时间提取的画面帧]`
+        : "";
     const mediaRefNote =
       loadedMediaRefs.length > 0 ? `[图片引用: ${loadedMediaRefs.join(", ")}]` : "";
     const audioRefNote =
@@ -2096,6 +2317,7 @@ export class DirectEngine {
       displayUserText,
       userShareBlock,
       videoNote,
+      ...modalityInjectedNotes,
       mediaRefNote,
       audioRefNote,
       unavailableNote,
@@ -2105,7 +2327,11 @@ export class DirectEngine {
 
     const runtimeBlock = `<runtime_context>\n${ctxBlocks.join("\n")}\n</runtime_context>`;
     const fullText = topText ? `${topText}\n\n${runtimeBlock}` : runtimeBlock;
-    const mediaBlocks: Array<ChatImageContent | ChatAudioContent> = [...imageBlocks, ...audioBlocks];
+    const mediaBlocks: Array<ChatImageContent | ChatAudioContent | ChatVideoContent> = [
+      ...imageBlocks,
+      ...audioBlocks,
+      ...videoBlocks,
+    ];
     const content: ChatUserContent =
       mediaBlocks.length > 0 ? [{ type: "text", text: fullText }, ...mediaBlocks] : fullText;
     return {
@@ -2224,15 +2450,161 @@ export class DirectEngine {
     };
   }
 
+  private getEffectiveChatCapabilities(): ResolvedModelCapabilities {
+    if (this.deps.chatModel.capabilities) {
+      return this.deps.chatModel.capabilities;
+    }
+    const configured = resolveConfiguredSlotCapabilities(this.deps.getConfig(), "chat", {
+      catalog: this.deps.modelCatalog,
+      probeCache: this.deps.probeCache,
+      explicitOnly: true,
+    });
+    if (configured) return configured;
+    return synthesizeLegacyCapabilities({
+      supportsImage: true,
+      supportsAudio: Boolean(this.deps.chatModel.supportsAudioInput),
+      supportsVideo: false,
+    });
+  }
+
+  private getExplicitDigestCapabilities(): ResolvedModelCapabilities | null {
+    const cfg = this.deps.getConfig();
+    if (this.deps.forceDigestModel && this.deps.digestModel) {
+      return (
+        this.deps.digestModel.capabilities ??
+        synthesizeLegacyCapabilities({
+          supportsImage: true,
+          supportsAudio: Boolean(this.deps.digestModel.supportsAudioInput),
+          supportsVideo: false,
+        })
+      );
+    }
+    return resolveConfiguredSlotCapabilities(cfg, "digest", {
+      catalog: this.deps.modelCatalog,
+      probeCache: this.deps.probeCache,
+      explicitOnly: true,
+    });
+  }
+
+  private getSyncProxyCapabilities(modality: MediaModality): ResolvedModelCapabilities | null {
+    if (this.deps.mediaDigestClient) {
+      const caps = this.deps.mediaDigestClient.getCapabilities(modality, "foreground");
+      if (caps) return caps;
+    }
+    if (modality === "image" && this.deps.forceDigestModel && this.deps.digestModel) {
+      return (
+        this.deps.digestModel.capabilities ??
+        synthesizeLegacyCapabilities({ supportsImage: true })
+      );
+    }
+    if (modality === "audio" && this.deps.audioDigestClient) {
+      const ok = this.deps.audioDigestClient.canSummarize
+        ? this.deps.audioDigestClient.canSummarize()
+        : true;
+      if (ok) return synthesizeLegacyCapabilities({ supportsAudio: true });
+    }
+    const cfg = this.deps.getConfig();
+    for (const slotName of ["digest", "memory_task"] as const) {
+      const caps = resolveConfiguredSlotCapabilities(cfg, slotName, {
+        catalog: this.deps.modelCatalog,
+        probeCache: this.deps.probeCache,
+        explicitOnly: true,
+      });
+      if (caps && caps[modality].status === "supported") {
+        return caps;
+      }
+    }
+    return null;
+  }
+
+  private async summarizeImagesForSyncProxy(req: {
+    images: ChatImageContent[];
+    contextHint?: string;
+    isVideoKeyframes?: boolean;
+    durationSec?: number;
+    signal?: AbortSignal;
+  }): Promise<string | null> {
+    if (this.deps.mediaDigestClient) {
+      return this.deps.mediaDigestClient.summarizeImage(
+        {
+          images: req.images,
+          contextHint: req.contextHint,
+          isVideoKeyframes: req.isVideoKeyframes,
+          durationSec: req.durationSec,
+          timeoutMs: this.deps.digestTimeoutMs,
+          signal: req.signal,
+        },
+        "foreground",
+      );
+    }
+    if (!this.deps.digestModel || req.images.length === 0) return null;
+    try {
+      let text = "";
+      for await (const chunk of this.deps.digestModel.stream({
+        systemPrompt: "请用中文客观简洁概括图片内容（1-3句，不超过200字），不要角色扮演或使用第一人称。",
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: req.contextHint
+                  ? `用户附言（仅供参考）：${req.contextHint}\n请客观概括所附图片画面内容。`
+                  : "请客观概括所附图片画面内容。",
+              },
+              ...req.images,
+            ],
+            timestamp: Date.now(),
+          },
+        ],
+        tools: [],
+        maxTokens: 512,
+        thinkingLevel: "off",
+        signal: req.signal,
+      })) {
+        if (req.signal?.aborted || chunk.type === "error") return null;
+        if (chunk.type === "text_delta") text += chunk.delta;
+      }
+      const cleaned = redactSecrets(text.replace(/\s+/g, " ").trim()).text;
+      return cleaned || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async summarizeAudioForSyncProxy(req: {
+    audioBase64: string;
+    mimeType: string;
+    durationSec: number;
+    source?: "mic" | "system_audio" | "music_track";
+    mode?: "clip" | "music_full";
+    trackLabel?: string;
+    userText?: string;
+    signal?: AbortSignal;
+  }): Promise<string | null> {
+    const client = this.deps.mediaDigestClient ?? this.deps.audioDigestClient;
+    if (!client) return null;
+    return client.summarizeAudio({
+      ...req,
+      timeoutMs: this.deps.digestTimeoutMs,
+    });
+  }
+
   /**
-   * 并行触发已落盘用户消息的附件摘要（不阻塞当轮首字；由 digestInFlight 去重）：
-   * - 仅当配置了 llm.slots.digest（或测试显式 forceDigestModel）且存在图片/视频帧时运行；
-   * - 结果异步写入 events.metadata.attachmentDigest，供后续轮次（经会话前缀锁防缓存击穿）与 bedtime 整理读取。
+   * 后台异步音频摘要是否可用（严格对齐 Spec 11 §4.1：要求显式配置 slots.digest 或测试显式注入，绝不回落 chat）
    */
-  private isAudioDigestAvailable(): boolean {
+  private isExplicitAudioDigestAvailable(): boolean {
+    if (this.deps.mediaDigestClient) {
+      return this.deps.mediaDigestClient.canSummarizeModality("audio", "background");
+    }
     const client = this.deps.audioDigestClient;
     if (!client) return false;
     return client.canSummarize ? client.canSummarize() : true;
+  }
+
+  /** 检查显式后台视频摘要能力是否可用（绝不回落至 chat） */
+  private isExplicitVideoDigestAvailable(): boolean {
+    return Boolean(this.deps.mediaDigestClient?.canSummarizeModality("video", "background"));
   }
 
   /** 在不取消后台摘要落盘的前提下，让当前轮等待响应中止/编辑信号，防止卡死 turnMutex */
@@ -2255,19 +2627,23 @@ export class DirectEngine {
     });
   }
 
-  /** 当前是否具备可运行的附件摘要槽位（区分视觉/音频能力，避免仅配视觉槽位却放行纯音频重算） */
+  /** 当前是否具备可运行的附件摘要槽位（区分视觉/音频能力，严格遵循显式 digest 边界，绝不回落 chat） */
   canRunAttachmentDigest(opts?: { hasVisual?: boolean; hasAudio?: boolean }): boolean {
     if (!this.deps.media) return false;
+    const explicitDigestCaps = this.getExplicitDigestCapabilities();
     const visualConfigured = Boolean(
       this.deps.digestModel &&
-        (this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig())),
+        (this.deps.forceDigestModel ||
+          (isDigestSlotConfigured(this.deps.getConfig()) &&
+            (!explicitDigestCaps || explicitDigestCaps.image.status !== "unsupported"))),
     );
     if (opts && (opts.hasVisual !== undefined || opts.hasAudio !== undefined)) {
-      const canVisual = Boolean(opts.hasVisual) && visualConfigured;
-      const canAudio = Boolean(opts.hasAudio) && this.isAudioDigestAvailable();
+      const canVisual =
+        Boolean(opts.hasVisual) && (visualConfigured || this.isExplicitVideoDigestAvailable());
+      const canAudio = Boolean(opts.hasAudio) && this.isExplicitAudioDigestAvailable();
       return canVisual || canAudio;
     }
-    return visualConfigured;
+    return visualConfigured || this.isExplicitVideoDigestAvailable();
   }
 
   /** 当前是否具备可运行的伴看剧情摘要槽位（支持纯台词，不强依赖 media 仓） */
@@ -2279,25 +2655,37 @@ export class DirectEngine {
   scheduleAttachmentDigest(opts: {
     eventId: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[] };
+    videoClip?: VideoClipDigestInput;
     voiceClip?: VoiceClipDigestInput;
     userText?: string;
     force?: boolean;
   }): Promise<string | null> | null {
     const digestModel = this.deps.digestModel;
-    const audioDigestClient = this.deps.audioDigestClient;
+    const audioDigestClient = this.deps.mediaDigestClient
+      ? {
+          canSummarize: () => this.deps.mediaDigestClient!.canSummarizeModality("audio", "background"),
+          summarizeAudio: (req: Parameters<AudioDigestClient["summarizeAudio"]>[0]) =>
+            this.deps.mediaDigestClient!.summarizeAudio(req, "background"),
+        }
+      : this.deps.audioDigestClient;
     const media = this.deps.media;
     if (!media) return null;
+    const explicitDigestCaps = this.getExplicitDigestCapabilities();
     const visualConfigured = Boolean(
-      digestModel && (this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig())),
+      digestModel &&
+        (this.deps.forceDigestModel ||
+          (isDigestSlotConfigured(this.deps.getConfig()) &&
+            (!explicitDigestCaps || explicitDigestCaps.image.status !== "unsupported"))),
     );
     const hasImages =
       (Array.isArray(opts.attachments) && opts.attachments.length > 0) ||
       Boolean(opts.videoClip && opts.videoClip.frameHashes.length > 0);
+    const hasNativeVideo = Boolean(opts.videoClip?.mediaHash);
     const hasAudio = Boolean(opts.voiceClip?.mediaHash);
     const canVisual = hasImages && visualConfigured;
-    const canAudio = hasAudio && this.isAudioDigestAvailable();
-    if (!canVisual && !canAudio) return null;
+    const canNativeVideo = hasNativeVideo && this.isExplicitVideoDigestAvailable();
+    const canAudio = hasAudio && this.isExplicitAudioDigestAvailable();
+    if (!canVisual && !canNativeVideo && !canAudio) return null;
     if (this.digestInFlight.has(opts.eventId)) {
       return this.attachmentDigestJobs.get(opts.eventId) ?? null;
     }
@@ -2308,9 +2696,14 @@ export class DirectEngine {
       events: this.deps.events,
       digestModel: canVisual ? digestModel : undefined,
       audioDigestClient: canAudio ? audioDigestClient : undefined,
+      videoDigestClient: canNativeVideo
+        ? {
+            summarizeVideo: (req) => this.deps.mediaDigestClient!.summarizeVideo(req, "background"),
+          }
+        : undefined,
       media,
       attachments: canVisual ? opts.attachments : undefined,
-      videoClip: canVisual ? opts.videoClip : undefined,
+      videoClip: canVisual || canNativeVideo ? opts.videoClip : undefined,
       voiceClip: canAudio ? opts.voiceClip : undefined,
       userText: opts.userText,
       timeoutMs: this.deps.digestTimeoutMs,
@@ -2381,7 +2774,7 @@ export class DirectEngine {
     userEventId?: string;
     stickerId?: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[] };
+    videoClip?: VideoClipDigestInput;
     voiceClip?: VoiceClipDigestInput;
     urgent?: boolean;
     wakeReason?: string;
@@ -2428,7 +2821,7 @@ export class DirectEngine {
     userEventId?: string;
     stickerId?: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[] };
+    videoClip?: VideoClipDigestInput;
     voiceClip?: VoiceClipDigestInput;
     urgent?: boolean;
     wakeReason?: string;
@@ -3553,6 +3946,7 @@ export class DirectEngine {
               content: result.output,
               ...(result.images && result.images.length > 0 ? { images: result.images } : {}),
               ...(result.audios && result.audios.length > 0 ? { audios: result.audios } : {}),
+              ...(result.videos && result.videos.length > 0 ? { videos: result.videos } : {}),
               isError: !result.ok,
               timestamp: this.deps.clock.now(),
             });

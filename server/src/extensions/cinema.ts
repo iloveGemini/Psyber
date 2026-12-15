@@ -9,7 +9,13 @@ import { MAX_MEDIA_UPLOAD_BYTES, type MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { ulid } from "../core/ulid.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
+import type { MediaModality, ResolvedModelCapabilities } from "../llm/capabilities.ts";
 import { normalizeAudioMimeType } from "../llm/client.ts";
+import type { MediaDigestClient } from "../llm/media_digest.ts";
+import {
+  executeModalityRoute,
+  synthesizeLegacyCapabilities,
+} from "../llm/modality_router.ts";
 import type { EventStore } from "../store/events.ts";
 import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
 
@@ -289,10 +295,17 @@ export interface CinemaActivityPluginDeps {
   killGraceMs?: number;
   /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词） */
   digestRelaySegment?: CinemaRelayDigester;
-  /** 动态判断主模型是否支持直接聆听音频原声（供 cinema.get_frame_at 音频回溯使用） */
+  /** 动态读取主模型三层能力视图（Spec 11，供 cinema.get_frame_at 音频回溯分流） */
+  getChatCapabilities?: () => ResolvedModelCapabilities | null;
+  /** 动态读取前台同步代理解析槽位能力视图（digest -> 显式 memory_task） */
+  getSyncProxyCapabilities?: (modality: MediaModality) => ResolvedModelCapabilities | null;
+  /** 统一多模态摘要客户端（优先使用） */
+  mediaDigestClient?: MediaDigestClient;
+  /** 向下兼容：动态判断主模型是否支持直接聆听音频原声 */
   supportsAudioInput?: () => boolean;
-  /** 主模型不支持音频输入时复用 slots.digest 听觉理解通道 */
+  /** 向下兼容：主模型不支持音频输入时复用音频理解通道 */
   audioDigestClient?: AudioDigestClient;
+  promptsDir?: string;
   onSessionUpdated?: (session: ActivitySessionView | null) => void;
   onProposalsUpdated?: (proposals: CinemaCharacterProposal[]) => void;
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
@@ -3808,42 +3821,59 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                 }
               }
               const base64 = Buffer.from(clip.bytes).toString("base64");
-              if (this.deps.supportsAudioInput?.()) {
-                audios.push({
-                  type: "audio",
-                  data: base64,
-                  mimeType: normMime,
+              const chatCaps =
+                this.deps.getChatCapabilities?.() ??
+                synthesizeLegacyCapabilities({
+                  supportsImage: true,
+                  supportsAudio: Boolean(this.deps.supportsAudioInput?.()),
+                  supportsVideo: false,
                 });
+              const digestClient = this.deps.mediaDigestClient ?? this.deps.audioDigestClient;
+              const canLegacyAudioDigest = Boolean(
+                digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
+              );
+              const syncProxyCaps =
+                this.deps.getSyncProxyCapabilities?.("audio") ??
+                (this.deps.mediaDigestClient
+                  ? this.deps.mediaDigestClient.getCapabilities("audio", "foreground")
+                  : canLegacyAudioDigest
+                    ? synthesizeLegacyCapabilities({ supportsAudio: true })
+                    : null);
+              const audioRes = await executeModalityRoute(
+                {
+                  modality: "audio",
+                  mimeType: normMime,
+                  bytes: clip.bytes,
+                  base64,
+                  durationSec: actualSec,
+                  audioSource: "system_audio",
+                  audioMode: "clip",
+                },
+                {
+                  chatCapabilities: chatCaps,
+                  syncProxyCapabilities: syncProxyCaps,
+                  summaryHandlers: digestClient
+                    ? {
+                        summarizeAudio: (req) => digestClient.summarizeAudio(req),
+                      }
+                    : undefined,
+                  promptsDir: this.deps.promptsDir,
+                  signal: ctx.signal,
+                },
+              );
+              if (audioRes.mode === "direct" && audioRes.audios.length > 0) {
+                audios.push(...audioRes.audios);
                 outputParts.push(
                   `已同步回溯对应时刻附近约 ${actualSec} 秒伴看原声（仅本轮附带供亲耳聆听，下轮自动回收）。${savedRef ? `\n${savedRef}` : ""}`,
                 );
-              } else {
-                const digestClient = this.deps.audioDigestClient;
-                const canDigest = Boolean(
-                  digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
+              } else if (audioRes.mode === "sync_digest" && audioRes.digestText) {
+                outputParts.push(
+                  `已回溯约 ${actualSec} 秒伴看音频（当前主模型不支持直听原声，以下为听觉理解通道整理）：\n${audioRes.digestText}${savedRef ? `\n${savedRef}` : ""}`,
                 );
-                const summary =
-                  digestClient && canDigest
-                    ? await digestClient
-                        .summarizeAudio({
-                          audioBase64: base64,
-                          mimeType: normMime,
-                          durationSec: actualSec,
-                          source: "system_audio",
-                          mode: "clip",
-                          signal: ctx.signal,
-                        })
-                        .catch(() => null)
-                    : null;
-                if (summary) {
-                  outputParts.push(
-                    `已回溯约 ${actualSec} 秒伴看音频（当前主模型不支持直听原声，以下为听觉理解通道整理）：\n${summary}${savedRef ? `\n${savedRef}` : ""}`,
-                  );
-                } else {
-                  outputParts.push(
-                    `已回溯约 ${actualSec} 秒伴看音频${savedRef ? ` ${savedRef}` : ""}，但当前主模型与摘要槽位均未启用音频输入，暂无法解析声音内容。`,
-                  );
-                }
+              } else {
+                outputParts.push(
+                  `已回溯约 ${actualSec} 秒伴看音频${savedRef ? ` ${savedRef}` : ""}，但当前主模型与摘要槽位均未启用音频输入，暂无法解析声音内容。`,
+                );
               }
             }
           }

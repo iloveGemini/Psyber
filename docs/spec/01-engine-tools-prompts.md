@@ -30,9 +30,8 @@ export interface LlmConfig {
     chat: ModelRef;             // 主对话（必填）
     fallbacks?: ModelRef[];     // 可选主备模型降级链（主模型重试耗尽后按顺序切备用，切换点广播 turn.model_switched）
     memory_task?: ModelRef;     // 缺省自动继承 chat（整理轮 + 梗概轮共用）
-    digest?: ModelRef;          // 可选附件摘要模型（图片/短视频仅当轮传原件，回完后由本模型生成文字摘要替代历史原图省 Token；未配则每轮带原件）
+    digest?: ModelRef;          // 可选附件摘要模型（后台异步归档摘要严格要求显式配置不回落 chat；前台同步代理仅在主模型不支持该模态时按 digest -> 显式 memory_task 解析，绝不回落 chat；详见 Spec 11）
     decision?: ModelRef;        // 可选门控/精排/体检雷达分类器槽位（如 gemini-decision-1）
-    vision?: ModelRef;          // 预留配置占位；当前缺省回落 chat
     embedding?: ModelRef;       // 缺省启用 SQLite FTS5 2-gram 纯字面降级
     reranker?: ModelRef;        // 可选二阶段精排；缺省跳过
     image_gen?: ModelRef;       // 可选自主生图槽位（Google 原生生图模型与中转站；严禁隐式回落 chat）
@@ -446,6 +445,7 @@ export interface RegisteredTool {
 | `prompts/recall-gate.md` | v4 | 召回门控、精排（含 `[冷记忆]` 点名直击判据）与 1 跳双链早停指令（含双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |
 | `prompts/memory-radar.md` | v3 | 睡前整理与周反思前置只读体检雷达指令（含 `promote` 跨天规律与连续线索归拢判据及看板巡检双边判据） | `decision` 分类器槽位（产出 `<memory_radar>` 只读线索清单） |
 | `prompts/wake-gate.md` | v2 | 周期脉冲主动唤醒门控指令（Spec 06，`worth_reaching_out` 双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |
+| `prompts/_multimodal-routing.md` | v1 | 多模态分流与候选模型剥离客观事实模板（Spec 11 §4.3：直传标记、同步摘要转述、降级占位与候选剥离占位） | Dynamic Tail / 工具返回 / 候选链剥离 |
 
 ### 5.1 条件模式触发与退出协议
 

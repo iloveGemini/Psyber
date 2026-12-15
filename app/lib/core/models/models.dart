@@ -1842,6 +1842,159 @@ class ProviderSettingsView {
 }
 
 @immutable
+class ModalityCapabilityView {
+  const ModalityCapabilityView({
+    required this.status,
+    required this.source,
+    this.verdict,
+    this.verifiedFormats = const <String>[],
+    this.reason,
+    this.probedAt,
+  });
+
+  /// supported / unsupported / unknown
+  final String status;
+
+  /// code_limit / override / probe / catalog / heuristic
+  final String source;
+
+  /// pass / protocol_rejected / silently_dropped / transient_error / inconclusive
+  final String? verdict;
+  final List<String> verifiedFormats;
+  final String? reason;
+  final int? probedAt;
+
+  bool get isSupported => status == 'supported';
+  bool get isUnsupported => status == 'unsupported';
+  bool get isCodeLimited => source == 'code_limit';
+  bool get isProbed => source == 'probe';
+  bool get isOverridden => source == 'override';
+
+  factory ModalityCapabilityView.fromJson(Map<String, dynamic> json) {
+    final rawFormats = json['verifiedFormats'];
+    final formats = rawFormats is List<dynamic>
+        ? rawFormats.whereType<String>().toList(growable: false)
+        : const <String>[];
+    return ModalityCapabilityView(
+      status: json['status'] as String? ?? 'unknown',
+      source: json['source'] as String? ?? 'heuristic',
+      verdict: json['verdict'] as String?,
+      verifiedFormats: formats,
+      reason: (json['reason'] ?? json['detail']) as String?,
+      probedAt: (json['probedAt'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
+class ResolvedCapabilitiesView {
+  const ResolvedCapabilitiesView({
+    required this.providerId,
+    required this.modelId,
+    required this.api,
+    required this.image,
+    required this.audio,
+    required this.video,
+    this.toolCall = 'unknown',
+    this.reasoning = false,
+  });
+
+  final String providerId;
+  final String modelId;
+  final String api;
+  final ModalityCapabilityView image;
+  final ModalityCapabilityView audio;
+  final ModalityCapabilityView video;
+  final String toolCall;
+  final bool reasoning;
+
+  ModalityCapabilityView modality(String key) {
+    switch (key) {
+      case 'image':
+        return image;
+      case 'audio':
+        return audio;
+      case 'video':
+        return video;
+      default:
+        return const ModalityCapabilityView(status: 'unknown', source: 'heuristic');
+    }
+  }
+
+  factory ResolvedCapabilitiesView.fromJson(Map<String, dynamic> json) {
+    ModalityCapabilityView parseMod(Object? raw) {
+      if (raw is Map<String, dynamic>) {
+        return ModalityCapabilityView.fromJson(raw);
+      }
+      if (raw is Map) {
+        return ModalityCapabilityView.fromJson(Map<String, dynamic>.from(raw));
+      }
+      return const ModalityCapabilityView(status: 'unknown', source: 'heuristic');
+    }
+
+    return ResolvedCapabilitiesView(
+      providerId: json['providerId'] as String? ?? '',
+      modelId: json['modelId'] as String? ?? '',
+      api: json['api'] as String? ?? '',
+      image: parseMod(json['image']),
+      audio: parseMod(json['audio']),
+      video: parseMod(json['video']),
+      toolCall: json['toolCall'] as String? ?? 'unknown',
+      reasoning: json['reasoning'] == true,
+    );
+  }
+}
+
+@immutable
+class ProbeCapabilityResult {
+  const ProbeCapabilityResult({
+    required this.status,
+    this.source,
+    this.verdict,
+    this.verifiedFormats = const <String>[],
+    this.latencyMs,
+    this.detail,
+    this.probedAt,
+    this.cached = false,
+  });
+
+  final String status;
+  final String? source;
+  final String? verdict;
+  final List<String> verifiedFormats;
+  final int? latencyMs;
+  final String? detail;
+  final int? probedAt;
+  final bool cached;
+
+  ModalityCapabilityView toModalityView() => ModalityCapabilityView(
+        status: status,
+        source: source ?? 'probe',
+        verdict: verdict,
+        verifiedFormats: verifiedFormats,
+        reason: detail,
+        probedAt: probedAt,
+      );
+
+  factory ProbeCapabilityResult.fromJson(Map<String, dynamic> json) {
+    final rawFormats = json['verifiedFormats'];
+    final formats = rawFormats is List<dynamic>
+        ? rawFormats.whereType<String>().toList(growable: false)
+        : const <String>[];
+    return ProbeCapabilityResult(
+      status: json['status'] as String? ?? 'unknown',
+      source: json['source'] as String?,
+      verdict: json['verdict'] as String?,
+      verifiedFormats: formats,
+      latencyMs: (json['latencyMs'] as num?)?.toInt(),
+      detail: (json['detail'] ?? json['reason']) as String?,
+      probedAt: (json['probedAt'] as num?)?.toInt(),
+      cached: json['cached'] == true,
+    );
+  }
+}
+
+@immutable
 class DiscoveredModelView {
   const DiscoveredModelView({
     required this.id,
@@ -1854,6 +2007,7 @@ class DiscoveredModelView {
     this.reasoning = false,
     this.toolCall = true,
     this.source,
+    this.resolvedCapabilities,
   });
 
   final String id;
@@ -1866,6 +2020,7 @@ class DiscoveredModelView {
   final bool reasoning;
   final bool toolCall;
   final String? source;
+  final ResolvedCapabilitiesView? resolvedCapabilities;
 
   factory DiscoveredModelView.fromJson(Map<String, dynamic> json) {
     List<String> parseList(Object? raw, List<String> fallback) {
@@ -1873,6 +2028,15 @@ class DiscoveredModelView {
       final out = raw.whereType<String>().toList(growable: false);
       return out.isNotEmpty ? out : fallback;
     }
+
+    ResolvedCapabilitiesView? parsedCaps;
+    final rawCaps = json['resolvedCapabilities'];
+    if (rawCaps is Map<String, dynamic>) {
+      parsedCaps = ResolvedCapabilitiesView.fromJson(rawCaps);
+    } else if (rawCaps is Map) {
+      parsedCaps = ResolvedCapabilitiesView.fromJson(Map<String, dynamic>.from(rawCaps));
+    }
+
     return DiscoveredModelView(
       id: json['id'] as String? ?? '',
       name: json['name'] as String? ?? (json['id'] as String? ?? ''),
@@ -1884,6 +2048,7 @@ class DiscoveredModelView {
       reasoning: json['reasoning'] == true,
       toolCall: json['toolCall'] != false,
       source: json['source'] as String?,
+      resolvedCapabilities: parsedCaps,
     );
   }
 }
@@ -2565,7 +2730,6 @@ class SettingsSnapshot {
     this.decisionSlot,
     this.embeddingSlot,
     this.rerankerSlot,
-    this.visionSlot,
     this.imageGenSlot,
     this.thinkingEnabled = true,
     this.thinkingLevel = 'medium',
@@ -2616,7 +2780,6 @@ class SettingsSnapshot {
   final ModelSlotView? decisionSlot;
   final ModelSlotView? embeddingSlot;
   final ModelSlotView? rerankerSlot;
-  final ModelSlotView? visionSlot;
   final ModelSlotView? imageGenSlot;
   final bool thinkingEnabled;
   final String thinkingLevel;
@@ -2671,7 +2834,6 @@ class SettingsSnapshot {
       decisionSlot: decisionSlot,
       embeddingSlot: embeddingSlot,
       rerankerSlot: rerankerSlot,
-      visionSlot: visionSlot,
       imageGenSlot: imageGenSlot,
       thinkingEnabled: thinkingEnabled,
       thinkingLevel: thinkingLevel,
@@ -2822,7 +2984,6 @@ class SettingsSnapshot {
       decisionSlot: parseSlot('decision'),
       embeddingSlot: parseSlot('embedding'),
       rerankerSlot: parseSlot('reranker'),
-      visionSlot: parseSlot('vision'),
       imageGenSlot: parseSlot('image_gen'),
       thinkingEnabled: thinkingEnabled,
       thinkingLevel: thinkingLevel,
@@ -3244,16 +3405,35 @@ class UsageStatsSnapshot {
 
 @immutable
 class LlmTestResult {
-  const LlmTestResult({required this.ok, required this.latencyMs, this.error});
+  const LlmTestResult({
+    required this.ok,
+    required this.latencyMs,
+    this.error,
+    this.capabilities = const <String, ProbeCapabilityResult>{},
+  });
   final bool ok;
   final int latencyMs;
   final String? error;
+  final Map<String, ProbeCapabilityResult> capabilities;
 
-  factory LlmTestResult.fromJson(Map<String, dynamic> json) => LlmTestResult(
-        ok: json['ok'] == true,
-        latencyMs: (json['latencyMs'] as num?)?.toInt() ?? 0,
-        error: json['error'] as String?,
-      );
+  factory LlmTestResult.fromJson(Map<String, dynamic> json) {
+    final caps = <String, ProbeCapabilityResult>{};
+    final rawCaps = json['capabilities'];
+    if (rawCaps is Map) {
+      for (final entry in rawCaps.entries) {
+        final key = entry.key?.toString() ?? '';
+        final val = entry.value;
+        if (key.isEmpty || val is! Map) continue;
+        caps[key] = ProbeCapabilityResult.fromJson(Map<String, dynamic>.from(val));
+      }
+    }
+    return LlmTestResult(
+      ok: json['ok'] == true,
+      latencyMs: (json['latencyMs'] as num?)?.toInt() ?? 0,
+      error: json['error'] as String?,
+      capabilities: caps,
+    );
+  }
 }
 
 @immutable

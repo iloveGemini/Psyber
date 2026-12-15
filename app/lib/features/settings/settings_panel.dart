@@ -3390,6 +3390,7 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
   bool _obscureKey = true;
   bool _saving = false;
   bool _testing = false;
+  bool _probing = false;
   bool _discovering = false;
   String? _feedback;
   bool _feedbackOk = true;
@@ -3434,6 +3435,7 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
     _apiKeyCtrl.clear();
     _feedback = null;
     _discoveredById = const <String, DiscoveredModelView>{};
+    unawaited(_refreshDiscoveredSilently(id));
   }
 
   @override
@@ -3578,6 +3580,76 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
     }
   }
 
+  Future<void> _probeCapabilities(ProviderSettingsView p, {String? targetModel}) async {
+    final testModel = (targetModel != null && targetModel.trim().isNotEmpty)
+        ? targetModel.trim()
+        : (p.models.isNotEmpty
+            ? p.models.first
+            : (widget.snap?.chatSlot?.provider == p.id ? widget.snap!.chatSlot!.model : ''));
+    if (testModel.isEmpty) {
+      setState(() {
+        _feedbackOk = false;
+        _feedback = '请先为该服务商添加至少一个模型再探测能力';
+      });
+      return;
+    }
+    setState(() {
+      _probing = true;
+      _feedback = null;
+    });
+    try {
+      final res = await widget.controller.testLlmModel(
+        provider: p.id,
+        model: testModel,
+        probe: const <String>['text', 'image', 'audio', 'video'],
+        force: true,
+      );
+      if (!mounted || res == null) return;
+      final refreshed = await widget.controller
+          .loadLlmModels(provider: p.id)
+          .catchError((_) => const <DiscoveredModelView>[]);
+      if (!mounted) return;
+      final summaryBits = <String>[];
+      for (final entry in const [('image', '图'), ('audio', '音'), ('video', '视')]) {
+        final cap = res.capabilities[entry.$1];
+        if (cap == null) continue;
+        final label = _probeVerdictShortLabel(cap);
+        summaryBits.add('${entry.$2}:$label');
+      }
+      final dropDetails = res.capabilities.entries
+          .where((e) => e.value.verdict == 'silently_dropped' && (e.value.detail?.isNotEmpty ?? false))
+          .map((e) => '${_modalityShortLabel(e.key)}：${e.value.detail}')
+          .join('；');
+      setState(() {
+        _probing = false;
+        if (refreshed.isNotEmpty) {
+          _discoveredById = {for (final m in refreshed) m.id: m};
+        }
+        _feedbackOk = res.ok;
+        if (!res.ok) {
+          _feedback = res.error ?? '多模态能力探测失败';
+        } else {
+          final base = '能力探测完成 · ${res.latencyMs} ms ($testModel)${summaryBits.isNotEmpty ? ' · ${summaryBits.join(' / ')}' : ''}';
+          _feedback = dropDetails.isNotEmpty ? '$base\n$dropDetails' : base;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _probing = false;
+        _feedbackOk = false;
+        _feedback = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _probing = false;
+        _feedbackOk = false;
+        _feedback = '多模态能力探测失败';
+      });
+    }
+  }
+
   Future<void> _discoverModels(ProviderSettingsView p) async {
     setState(() {
       _discovering = true;
@@ -3706,8 +3778,21 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
         discovered: discovered,
         existing: existing,
         controller: widget.controller,
+        onProbed: () => unawaited(_refreshDiscoveredSilently(p.id)),
       ),
     );
+  }
+
+  Future<void> _refreshDiscoveredSilently(String providerId) async {
+    try {
+      final list = await widget.controller.loadLlmModels(provider: providerId);
+      if (!mounted || _selectedId != providerId) return;
+      setState(() {
+        _discoveredById = {for (final m in list) m.id: m};
+      });
+    } catch (_) {
+      // 刷新失败静默忽略，不影响主界面
+    }
   }
 
   Future<void> _openAddProviderDialog() async {
@@ -4088,18 +4173,32 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                 ),
               ],
               const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  key: const Key('test_llm_button'),
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton(
+                    key: const Key('test_llm_button'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: (_testing || _probing) ? null : () => unawaited(_testConnection(p)),
+                    child: Text(_testing ? '检测中…' : '检测连接', style: const TextStyle(fontSize: 12)),
                   ),
-                  onPressed: _testing ? null : () => unawaited(_testConnection(p)),
-                  child: Text(_testing ? '检测中…' : '检测连接', style: const TextStyle(fontSize: 12)),
-                ),
+                  TextButton(
+                    key: const Key('probe_provider_capabilities_button'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: (_testing || _probing) ? null : () => unawaited(_probeCapabilities(p)),
+                    child: Text(_probing ? '探测中…' : '探测图/音能力', style: const TextStyle(fontSize: 12)),
+                  ),
+                ],
               ),
               if (_feedback != null) ...[
                 const SizedBox(height: 4),
@@ -4144,15 +4243,44 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                           final ov = p.modelOverrides[modelId];
                           final disc = _discoveredById[modelId];
                           final ctx = ov?.contextWindow ?? disc?.contextWindow;
+                          final caps = disc?.resolvedCapabilities;
                           final mods = ov?.inputModalities ?? disc?.inputModalities ?? const <String>[];
-                          final hasVision = mods.contains('image');
-                          final hasAudio = mods.contains('audio');
-                          final hasVideo = mods.contains('video');
-                          final badges = <String>[
+                          final capBadges = <Widget>[];
+                          if (caps != null) {
+                            for (final mod in const ['image', 'audio', 'video']) {
+                              final st = caps.modality(mod);
+                              if (st.isSupported || (st.isProbed && st.isUnsupported)) {
+                                capBadges.add(_CapabilityMiniBadge(modality: mod, state: st));
+                              }
+                            }
+                          } else {
+                            if (mods.contains('image')) {
+                              capBadges.add(
+                                const _CapabilityMiniBadge(
+                                  modality: 'image',
+                                  state: ModalityCapabilityView(status: 'supported', source: 'catalog'),
+                                ),
+                              );
+                            }
+                            if (mods.contains('audio')) {
+                              capBadges.add(
+                                const _CapabilityMiniBadge(
+                                  modality: 'audio',
+                                  state: ModalityCapabilityView(status: 'supported', source: 'catalog'),
+                                ),
+                              );
+                            }
+                            if (mods.contains('video')) {
+                              capBadges.add(
+                                const _CapabilityMiniBadge(
+                                  modality: 'video',
+                                  state: ModalityCapabilityView(status: 'supported', source: 'catalog'),
+                                ),
+                              );
+                            }
+                          }
+                          final metaBits = <String>[
                             if (ctx != null) _formatTokenCount(ctx),
-                            if (hasVision) '识图',
-                            if (hasAudio) '音频',
-                            if (hasVideo) '视频',
                             if (ov != null) '已覆写',
                           ];
                           return InkWell(
@@ -4169,9 +4297,13 @@ class _ModelProvidersSectionState extends State<_ModelProvidersSection> {
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(modelId, style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkDeep)),
-                                  if (badges.isNotEmpty) ...[
+                                  if (metaBits.isNotEmpty) ...[
                                     const SizedBox(width: 5),
-                                    Text(badges.join('·'), style: TextStyle(fontSize: 10, color: colors.inkQuiet)),
+                                    Text(metaBits.join('·'), style: TextStyle(fontSize: 10, color: colors.inkQuiet)),
+                                  ],
+                                  if (capBadges.isNotEmpty) ...[
+                                    const SizedBox(width: 5),
+                                    ...capBadges.expand((w) => [w, const SizedBox(width: 3)]).take(capBadges.length * 2 - 1),
                                   ],
                                   if (p.models.contains(modelId)) ...[
                                     const SizedBox(width: 4),
@@ -5150,6 +5282,7 @@ class _ModelMetadataOverrideDialog extends StatefulWidget {
     required this.controller,
     this.discovered,
     this.existing,
+    this.onProbed,
   });
 
   final ProviderSettingsView provider;
@@ -5157,6 +5290,7 @@ class _ModelMetadataOverrideDialog extends StatefulWidget {
   final DiscoveredModelView? discovered;
   final ModelMetadataOverrideView? existing;
   final AppController controller;
+  final VoidCallback? onProbed;
 
   @override
   State<_ModelMetadataOverrideDialog> createState() => _ModelMetadataOverrideDialogState();
@@ -5169,6 +5303,9 @@ class _ModelMetadataOverrideDialogState extends State<_ModelMetadataOverrideDial
   late bool _reasoning;
   late bool _toolCall;
   bool _saving = false;
+  bool _probing = false;
+  String? _probeError;
+  Map<String, ProbeCapabilityResult> _liveProbe = const <String, ProbeCapabilityResult>{};
 
   @override
   void initState() {
@@ -5189,6 +5326,80 @@ class _ModelMetadataOverrideDialogState extends State<_ModelMetadataOverrideDial
     super.dispose();
   }
 
+  ModalityCapabilityView? _codeLimitFallbackForKind(String kind, String mod) {
+    if ((kind == 'anthropic' || kind == 'openai') && (mod == 'audio' || mod == 'video')) {
+      return const ModalityCapabilityView(
+        status: 'unsupported',
+        source: 'code_limit',
+        reason: '当前协议路线暂不支持该模态',
+      );
+    }
+    if ((kind == 'openai-compat' || kind == 'openrouter') && mod == 'video') {
+      return const ModalityCapabilityView(
+        status: 'unsupported',
+        source: 'code_limit',
+        reason: '当前协议路线暂不支持原生视频输入',
+      );
+    }
+    return null;
+  }
+
+  ModalityCapabilityView _effectiveModalityState(String mod) {
+    final live = _liveProbe[mod];
+    if (live != null) return live.toModalityView();
+    final caps = widget.discovered?.resolvedCapabilities;
+    if (caps != null) return caps.modality(mod);
+    final codeLimit = _codeLimitFallbackForKind(widget.provider.kind, mod);
+    if (codeLimit != null) return codeLimit;
+    final hasMod = _inputMods.contains(mod);
+    return ModalityCapabilityView(
+      status: hasMod ? 'supported' : 'unknown',
+      source: widget.existing != null ? 'override' : 'catalog',
+    );
+  }
+
+  Future<void> _runProbe(List<String> modalities) async {
+    if (_probing) return;
+    setState(() {
+      _probing = true;
+      _probeError = null;
+    });
+    try {
+      final res = await widget.controller.testLlmModel(
+        provider: widget.provider.id,
+        model: widget.modelId,
+        probe: modalities,
+        force: true,
+      );
+      if (!mounted || res == null) return;
+      setState(() {
+        _probing = false;
+        if (!res.ok) {
+          _probeError = res.error ?? '多模态能力探测失败';
+        }
+        if (res.capabilities.isNotEmpty) {
+          _liveProbe = <String, ProbeCapabilityResult>{
+            ..._liveProbe,
+            ...res.capabilities,
+          };
+        }
+      });
+      widget.onProbed?.call();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _probing = false;
+        _probeError = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _probing = false;
+        _probeError = '多模态能力探测失败';
+      });
+    }
+  }
+
   Future<void> _save({bool clear = false}) async {
     setState(() => _saving = true);
     final nextOverrides = Map<String, Map<String, dynamic>>.fromEntries(
@@ -5199,10 +5410,17 @@ class _ModelMetadataOverrideDialogState extends State<_ModelMetadataOverrideDial
     } else {
       final ctx = int.tryParse(_ctxCtrl.text.trim());
       final out = int.tryParse(_outCtrl.text.trim());
+      final allowedMods = _inputMods
+          .where(
+            (mod) =>
+                !((mod == 'image' || mod == 'audio' || mod == 'video') &&
+                    _effectiveModalityState(mod).isCodeLimited),
+          )
+          .toList();
       nextOverrides[widget.modelId] = {
         if (ctx != null && ctx > 0) 'contextWindow': ctx,
         if (out != null && out > 0) 'maxTokens': out,
-        'inputModalities': _inputMods.isEmpty ? ['text'] : _inputMods.toList(),
+        'inputModalities': allowedMods.isEmpty ? ['text'] : allowedMods,
         'reasoning': _reasoning,
         'toolCall': _toolCall,
       };
@@ -5278,23 +5496,95 @@ class _ModelMetadataOverrideDialogState extends State<_ModelMetadataOverrideDial
                 ],
               ),
               const SizedBox(height: 12),
-              Text('输入模态能力', style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+              Row(
+                children: [
+                  Text('多模态能力实测（探针）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: colors.inkDeep)),
+                  const Spacer(),
+                  OutlinedButton(
+                    key: const Key('probe_model_capabilities_button'),
+                    onPressed: _probing
+                        ? null
+                        : () => unawaited(_runProbe(const <String>['text', 'image', 'audio', 'video'])),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(_probing ? '探测中…' : '探测多模态能力', style: const TextStyle(fontSize: 11.5)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final mod in const ['image', 'audio', 'video'])
+                    Builder(
+                      builder: (context) {
+                        final st = _effectiveModalityState(mod);
+                        final canReprobe = !st.isCodeLimited && !_probing;
+                        return InkWell(
+                          key: Key('probe_modality_badge_$mod'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: canReprobe ? () => unawaited(_runProbe(<String>[mod])) : null,
+                          child: _CapabilityDetailPill(modality: mod, state: st),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              for (final mod in const ['image', 'audio', 'video'])
+                if (_effectiveModalityState(mod).reason?.isNotEmpty ?? false) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_modalityShortLabel(mod)}：${_effectiveModalityState(mod).reason}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: _effectiveModalityState(mod).verdict == 'silently_dropped'
+                          ? colors.dangerInk
+                          : colors.inkQuiet,
+                    ),
+                  ),
+                ],
+              if (_probeError != null) ...[
+                const SizedBox(height: 4),
+                Text(_probeError!, style: TextStyle(fontSize: 11.5, color: colors.dangerInk)),
+              ],
+              const SizedBox(height: 12),
+              Text('输入模态手动覆写（一次保存全部勾选）', style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
               const SizedBox(height: 6),
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
                 children: [
                   for (final mod in const ['text', 'image', 'audio', 'video', 'pdf'])
-                    FilterChip(
-                      label: Text(_modalityLabel(mod), style: const TextStyle(fontSize: 11.5)),
-                      selected: _inputMods.contains(mod),
-                      onSelected: (v) => setState(() {
-                        if (v) {
-                          _inputMods.add(mod);
-                        } else if (mod != 'text') {
-                          _inputMods.remove(mod);
-                        }
-                      }),
+                    Builder(
+                      builder: (context) {
+                        final blockedByCode = (mod == 'image' || mod == 'audio' || mod == 'video') &&
+                            _effectiveModalityState(mod).isCodeLimited;
+                        return Tooltip(
+                          message: blockedByCode
+                              ? (_effectiveModalityState(mod).reason ?? '当前协议路线暂不支持该模态')
+                              : _modalityLabel(mod),
+                          child: FilterChip(
+                            label: Text(
+                              blockedByCode ? '${_modalityLabel(mod)}(协议不支持)' : _modalityLabel(mod),
+                              style: const TextStyle(fontSize: 11.5),
+                            ),
+                            selected: !blockedByCode && _inputMods.contains(mod),
+                            onSelected: blockedByCode
+                                ? null
+                                : (v) => setState(() {
+                                      if (v) {
+                                        _inputMods.add(mod);
+                                      } else if (mod != 'text') {
+                                        _inputMods.remove(mod);
+                                      }
+                                    }),
+                          ),
+                        );
+                      },
                     ),
                 ],
               ),
@@ -5373,7 +5663,6 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
       addSlot(snap.decisionSlot);
       addSlot(snap.embeddingSlot);
       addSlot(snap.rerankerSlot);
-      addSlot(snap.visionSlot);
       addSlot(snap.imageGenSlot);
       for (final f in snap.fallbackSlots) {
         addSlot(f);
@@ -5865,14 +6154,6 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
                 subtitle: '记忆检索结果重排；不配则跳过重排',
                 current: snap?.rerankerSlot,
                 emptyLabel: '未配置',
-              ),
-              Divider(height: 1, color: colors.hairline),
-              buildSlotRow(
-                slotKey: 'vision',
-                title: '多模态识图',
-                subtitle: '主对话本身不支持识图时用于理解图片',
-                current: snap?.visionSlot,
-                emptyLabel: '默认跟随主对话模型',
               ),
               Divider(height: 1, color: colors.hairline),
               buildSlotRow(
@@ -8991,6 +9272,170 @@ class _PairNewDeviceQrDialogState extends State<_PairNewDeviceQrDialog> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+String _modalityShortLabel(String mod) => switch (mod) {
+      'image' => '图',
+      'audio' => '音',
+      'video' => '视',
+      'text' => '文',
+      _ => mod,
+    };
+
+String _probeVerdictShortLabel(ProbeCapabilityResult cap) {
+  if (cap.source == 'code_limit') return '协议受限';
+  if (cap.status == 'supported') return '实测支持';
+  return switch (cap.verdict) {
+    'silently_dropped' => '疑似丢块',
+    'protocol_rejected' => '协议拒绝',
+    'transient_error' => '临时错误',
+    'inconclusive' => '建议重测',
+    _ => '不支持',
+  };
+}
+
+String _capabilityStateTooltip(String modality, ModalityCapabilityView state) {
+  final name = _modalityLabel(modality);
+  final formats = state.verifiedFormats.isNotEmpty
+      ? '（已验格式：${state.verifiedFormats.join('/')}）'
+      : '';
+  if (state.isCodeLimited) {
+    return '$name · 协议受限：${state.reason ?? '当前协议路线暂不支持'}';
+  }
+  if (state.isProbed) {
+    if (state.isSupported) {
+      return '$name · 实测通过$formats';
+    }
+    return '$name · 实测不支持：${state.reason ?? '探测未通过'}';
+  }
+  if (state.isOverridden) {
+    return '$name · 已手动覆写（${state.isSupported ? '启用' : '关闭'}）';
+  }
+  if (state.isSupported) {
+    return '$name · 目录/规则推断支持（点开模型可实测验证）';
+  }
+  if (state.status == 'unknown') {
+    return '$name · 能力未知（点开模型可实测验证）';
+  }
+  return '$name · 目录标注不支持';
+}
+
+class _CapabilityMiniBadge extends StatelessWidget {
+  const _CapabilityMiniBadge({
+    required this.modality,
+    required this.state,
+  });
+
+  final String modality;
+  final ModalityCapabilityView state;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final short = _modalityShortLabel(modality);
+    final isVerifiedOk = state.isProbed && state.isSupported;
+    final isVerifiedFail = state.isProbed && state.isUnsupported;
+    final label = isVerifiedOk
+        ? '$short✓'
+        : isVerifiedFail
+            ? '$short✕'
+            : short;
+    final fg = isVerifiedOk
+        ? colors.statusSuccess
+        : isVerifiedFail
+            ? colors.dangerInk
+            : colors.inkQuiet;
+    final bg = isVerifiedOk
+        ? colors.statusSuccess.withValues(alpha: 0.12)
+        : isVerifiedFail
+            ? colors.dangerInk.withValues(alpha: 0.10)
+            : colors.hairline.withValues(alpha: 0.45);
+    return Tooltip(
+      message: _capabilityStateTooltip(modality, state),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w500, color: fg),
+        ),
+      ),
+    );
+  }
+}
+
+class _CapabilityDetailPill extends StatelessWidget {
+  const _CapabilityDetailPill({
+    required this.modality,
+    required this.state,
+  });
+
+  final String modality;
+  final ModalityCapabilityView state;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final short = _modalityShortLabel(modality);
+    final String statusText;
+    final Color fg;
+    final Color border;
+    if (state.isCodeLimited) {
+      statusText = '协议不支持';
+      fg = colors.inkFaint;
+      border = colors.hairline;
+    } else if (state.isProbed && state.isSupported) {
+      final fmts = state.verifiedFormats.isNotEmpty ? ' · ${state.verifiedFormats.join('/')}' : '';
+      statusText = '实测通过$fmts';
+      fg = colors.statusSuccess;
+      border = colors.statusSuccess.withValues(alpha: 0.45);
+    } else if (state.isProbed && state.isUnsupported) {
+      statusText = switch (state.verdict) {
+        'silently_dropped' => '疑似丢块',
+        'transient_error' => '临时错误',
+        'inconclusive' => '建议重测',
+        _ => '实测不支持',
+      };
+      fg = colors.dangerInk;
+      border = colors.dangerInk.withValues(alpha: 0.45);
+    } else if (state.isOverridden) {
+      statusText = state.isSupported ? '手动开启' : '手动关闭';
+      fg = colors.inkDeep;
+      border = colors.accentBorder;
+    } else if (state.isSupported) {
+      statusText = '推测支持';
+      fg = colors.inkQuiet;
+      border = colors.hairline;
+    } else if (state.status == 'unknown') {
+      statusText = '未探测';
+      fg = colors.inkQuiet;
+      border = colors.hairline;
+    } else {
+      statusText = '目录不支持';
+      fg = colors.inkQuiet;
+      border = colors.hairline;
+    }
+    return Tooltip(
+      message: state.isCodeLimited
+          ? _capabilityStateTooltip(modality, state)
+          : '${_capabilityStateTooltip(modality, state)}\n点击单独重测该模态',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: colors.mineralCanvas,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: border),
+        ),
+        child: Text(
+          '$short · $statusText',
+          style: TextStyle(fontSize: 11, color: fg, fontWeight: FontWeight.w500),
         ),
       ),
     );

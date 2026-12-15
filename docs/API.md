@@ -98,7 +98,7 @@
 | `GET /api/v1/activities` | Ring 1.5 | 列出已加载的 `ActivityPlugin` 当前状态（支持 `?probe=0` 跳过桥接探测；`spaces` 字段当前固定返回 `[]`） |
 | `GET /api/v1/stickers` / `POST /api/v1/stickers` | Ring 1.5 | `GET` 已落地读静态 `stickers/`；`POST` 动态上传为 Ring 1.5 规划待补（后端暂未实现） |
 | `POST /api/v1/devices/push-token` | Ring 1.5 | 注册或更新单设备离线推送令牌（Ring 1.5/2 规划待补；当前使用全局 `desktop` + `webhook`/`bark`/`ntfy`） |
-| `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` / `POST /api/v1/llm/test` | Ring 1.5 | 自动发现可用模型、手动刷新远端模型目录缓存及一键连通性测试 |
+| `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` / `POST /api/v1/llm/test` | Ring 1.5 → Spec 11 | 自动发现可用模型（透出三层裁决后的只读 `resolvedCapabilities`）、手动刷新远端模型目录缓存，以及一键连通性与按需分级多模态能力探测（`POST /llm/test` 支持可选 `probe?: ("text"\|"image"\|"audio"\|"video")[]` 与 `force?: boolean`，返回 `capabilities` 实测诊断并缓存至 `<dataDir>/model_probe_cache.json`） |
 | `GET /api/v1/usage/stats` | Ring 1.5 | 设置页消耗统计（支持 `?days=N` 过滤；返回今日/累计/按日/按模型 Token 消耗、估算费用与 Prompt Cache 命中率） |
 | `POST /api/v1/notifications/test` | Ring 1.5 | 向指定通道（`webhook` / `bark` / `ntfy` / `desktop`）发送一条测试通知 |
 | `GET /api/v1/mcp/presets` / `POST /api/v1/mcp/:id/reconnect` | Ring 1.5 | 读取内置开源 MCP 生态预设清单、手动重连指定外部 MCP 服务器 |

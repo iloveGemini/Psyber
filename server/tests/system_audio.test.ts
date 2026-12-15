@@ -7,13 +7,11 @@ import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CIRCADIAN_CONFIG, type PsyberConfig } from "../src/core/config.ts";
 import { saveCredentials } from "../src/core/credentials.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
-import {
-  DynamicAudioDigestClient,
-  GoogleAudioDigestClient,
-  OpenAiAudioDigestClient,
-  type AudioDigestClient,
-  type AudioDigestRequest,
+import type {
+  AudioDigestClient,
+  AudioDigestRequest,
 } from "../src/llm/audio_digest.ts";
+import { DynamicMediaDigestClient } from "../src/llm/media_digest.ts";
 import { injectAudioIntoProviderPayload, preparePiAiMessages } from "../src/llm/client.ts";
 import { ModelCatalogService } from "../src/llm/catalog.ts";
 import {
@@ -44,113 +42,7 @@ function makeBaseConfig(): PsyberConfig {
 }
 
 describe("系统音频摘要适配器与聊天全链路", () => {
-  test("GoogleAudioDigestClient 发送原生 inlineData、过滤 thought 并脱敏输出", async () => {
-    const captured: Array<{
-      url: string;
-      headers: Record<string, string>;
-      body: Record<string, unknown>;
-    }> = [];
-
-    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const headers: Record<string, string> = {};
-      if (init?.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
-        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-          headers[k.toLowerCase()] = v;
-        }
-      }
-      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-      captured.push({ url, headers, body });
-
-      return new Response(
-        JSON.stringify({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  { text: "internal thought ignored", thought: true },
-                  { text: "轻快的木吉他伴奏，女声清唱副歌“晚风吹过街角”。" },
-                ],
-              },
-            },
-          ],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const client = new GoogleAudioDigestClient({
-      apiKey: "AIza-fake-audio-key",
-      modelId: "models/gemini-2.5-flash",
-      baseUrl: "https://relay.example.test/v1",
-      fetchImpl: fakeFetch,
-    });
-
-    const summary = await client.summarizeAudio({
-      audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
-      mimeType: "audio/m4a",
-      durationSec: 12.2,
-      source: "system_audio",
-      userText: "听听这段副歌",
-    });
-
-    expect(summary).toBe("轻快的木吉他伴奏，女声清唱副歌“晚风吹过街角”。");
-    expect(captured).toHaveLength(1);
-    expect(captured[0]!.url).toBe(
-      "https://relay.example.test/v1beta/models/gemini-2.5-flash:generateContent",
-    );
-    expect(captured[0]!.headers["x-goog-api-key"]).toBe("AIza-fake-audio-key");
-    const contents = captured[0]!.body.contents as Array<{ parts: Array<Record<string, unknown>> }>;
-    expect(contents[0]!.parts[0]).toEqual({
-      inlineData: {
-        mimeType: "audio/mp4",
-        data: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
-      },
-    });
-  });
-
-  test("OpenAiAudioDigestClient 发送 input_audio 载荷并解析返回文本", async () => {
-    const captured: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-      captured.push({ url, body });
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { content: "钢琴独奏前奏，节奏缓慢温和。" } }],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const client = new OpenAiAudioDigestClient({
-      apiKey: "sk-fake",
-      modelId: "gpt-4o-audio-preview",
-      baseUrl: "https://api.example.test/v1/",
-      fetchImpl: fakeFetch,
-    });
-
-    const summary = await client.summarizeAudio({
-      audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
-      mimeType: "audio/mp4",
-      durationSec: 8,
-      source: "system_audio",
-    });
-
-    expect(summary).toBe("钢琴独奏前奏，节奏缓慢温和。");
-    expect(captured[0]!.url).toBe("https://api.example.test/v1/chat/completions");
-    const msgs = captured[0]!.body.messages as Array<{ content: unknown }>;
-    const userContent = msgs[1]!.content as Array<Record<string, unknown>>;
-    expect(userContent[1]).toEqual({
-      type: "input_audio",
-      input_audio: {
-        data: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
-        format: "m4a",
-      },
-    });
-  });
-
-  test("DynamicAudioDigestClient 复用 digest 槽位解析且对不支持音频的协议安全返回 null", async () => {
+  test("DynamicMediaDigestClient 通过统一协议层解析音频、脱敏输出且严格遵守 digest 回落边界", async () => {
     const dir = await makeTempDir("psyber-dyn-audio-");
     try {
       const providers = {
@@ -180,31 +72,41 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         channelTokens: {},
       });
 
-      let fetchCalls = 0;
-      const client = new DynamicAudioDigestClient({
+      const seenSlots: string[] = [];
+      const seenAudioMimes: string[] = [];
+      const client = new DynamicMediaDigestClient({
         dataDir: dir,
         getConfig: () => config,
-        fetchImpl: (async () => {
-          fetchCalls += 1;
-          return new Response(
-            JSON.stringify({
-              candidates: [{ content: { parts: [{ text: "雨声与合成器铺底。" }] } }],
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }) as unknown as typeof fetch,
+        clientFactory: (slot) => {
+          seenSlots.push(`${slot.providerId}:${slot.modelId}`);
+          const mock = new MockChatModel(1_000_000, true);
+          mock.queueStream((req) => {
+            const firstUser = req.messages[0];
+            if (firstUser && firstUser.role === "user" && Array.isArray(firstUser.content)) {
+              for (const part of firstUser.content) {
+                if (part.type === "audio") seenAudioMimes.push(part.mimeType);
+              }
+            }
+            return [
+              { type: "text_delta", delta: "雨声与合成器铺底。" },
+              { type: "usage", inputTokens: 10, outputTokens: 5, totalTokens: 15, stopReason: "stop" },
+            ];
+          });
+          return mock;
+        },
       });
 
       const okRes = await client.summarizeAudio({
         audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
-        mimeType: "audio/mp4",
+        mimeType: "audio/m4a",
         durationSec: 10,
         source: "system_audio",
       });
       expect(okRes).toBe("雨声与合成器铺底。");
-      expect(fetchCalls).toBe(1);
+      expect(seenSlots).toEqual(["google_digest:gemini-2.5-flash"]);
+      expect(seenAudioMimes).toEqual(["audio/mp4"]);
 
-      // 未配 digest 且 chat 为 anthropic 时安全跳过，不发网络请求
+      // 未配 digest 且 chat 为 anthropic 时安全跳过，绝不回落 chat
       config = {
         ...config,
         llm: {
@@ -220,7 +122,7 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         source: "system_audio",
       });
       expect(skipped).toBeNull();
-      expect(fetchCalls).toBe(1);
+      expect(seenSlots).toHaveLength(1);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
@@ -688,22 +590,6 @@ describe("系统音频摘要适配器与聊天全链路", () => {
   test("审查回归：OpenRouter/Vertex 路由、不可用槽位 409/免误报 failed、图文音频混发防重复与降级重写", async () => {
     const dir = await makeTempDir("psyber-sysaudio-review-");
     try {
-      const urls: string[] = [];
-      const fakeFetch = (async (input: string | URL | Request) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-        urls.push(url);
-        if (url.includes("openrouter.ai")) {
-          return new Response(
-            JSON.stringify({ choices: [{ message: { content: "OpenRouter 听觉摘要。" } }] }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(
-          JSON.stringify({ candidates: [{ content: { parts: [{ text: "Vertex Express 听觉摘要。" }] } }] }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }) as unknown as typeof fetch;
-
       let cfg: PsyberConfig = {
         ...makeBaseConfig(),
         llm: {
@@ -734,20 +620,33 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         channelTokens: {},
       });
 
-      const adcDigestMock = new MockChatModel(1_000_000, true);
-      adcDigestMock.queueStream(() => [
-        { type: "text_delta", delta: "Vertex ADC 听觉摘要。" },
-        { type: "usage", inputTokens: 10, outputTokens: 5, totalTokens: 15, stopReason: "stop" },
-      ]);
-
-      const dyn = new DynamicAudioDigestClient({
+      const routedSlots: Array<{ providerId: string; kind: string; modelId: string; hasVertexAdc: boolean }> = [];
+      const dyn = new DynamicMediaDigestClient({
         dataDir: dir,
         getConfig: () => cfg,
-        digestModel: adcDigestMock,
-        fetchImpl: fakeFetch,
+        clientFactory: (slot) => {
+          routedSlots.push({
+            providerId: slot.providerId,
+            kind: slot.kind,
+            modelId: slot.modelId,
+            hasVertexAdc: Boolean(slot.vertexProject && slot.vertexLocation && !slot.apiKey),
+          });
+          const mock = new MockChatModel(1_000_000, true);
+          const reply =
+            slot.providerId === "or"
+              ? "OpenRouter 听觉摘要。"
+              : slot.providerId === "vx"
+                ? "Vertex Express 听觉摘要。"
+                : "Vertex ADC 听觉摘要。";
+          mock.queueStream(() => [
+            { type: "text_delta", delta: reply },
+            { type: "usage", inputTokens: 10, outputTokens: 5, totalTokens: 15, stopReason: "stop" },
+          ]);
+          return mock;
+        },
       });
 
-      // 1) OpenRouter 未配 baseUrl 必须命中 openrouter.ai 而不是 api.openai.com
+      // 1) OpenRouter digest 槽位经统一协议层路由
       expect(dyn.canSummarize()).toBe(true);
       const orSummary = await dyn.summarizeAudio({
         audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
@@ -756,9 +655,14 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         source: "system_audio",
       });
       expect(orSummary).toBe("OpenRouter 听觉摘要。");
-      expect(urls[0]).toBe("https://openrouter.ai/api/v1/chat/completions");
+      expect(routedSlots[0]).toEqual({
+        providerId: "or",
+        kind: "openrouter",
+        modelId: "google/gemini-2.5-flash",
+        hasVertexAdc: false,
+      });
 
-      // 2) Vertex Express 未配 baseUrl 必须命中 aiplatform.googleapis.com 而不是 generativelanguage.googleapis.com
+      // 2) Vertex Express digest 槽位经统一协议层路由
       cfg.llm!.slots.digest = { provider: "vx", model: "gemini-2.5-flash" };
       const vxSummary = await dyn.summarizeAudio({
         audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
@@ -767,11 +671,14 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         source: "system_audio",
       });
       expect(vxSummary).toBe("Vertex Express 听觉摘要。");
-      expect(urls[1]).toBe(
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent",
-      );
+      expect(routedSlots[1]).toEqual({
+        providerId: "vx",
+        kind: "google-vertex",
+        modelId: "gemini-2.5-flash",
+        hasVertexAdc: false,
+      });
 
-      // 3) Vertex ADC（无 apiKey，走 project/location）复用 digestModel
+      // 3) Vertex ADC（无 apiKey，走 project/location）自然走同一 PiAiChatClient 路线，无需特判
       cfg.llm!.slots.digest = { provider: "vx_adc", model: "gemini-2.5-flash" };
       const adcSummary = await dyn.summarizeAudio({
         audioBase64: Buffer.from(FAKE_M4A_BYTES).toString("base64"),
@@ -780,9 +687,14 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         source: "system_audio",
       });
       expect(adcSummary).toBe("Vertex ADC 听觉摘要。");
-      expect(adcDigestMock.requests).toHaveLength(1);
+      expect(routedSlots[2]).toEqual({
+        providerId: "vx_adc",
+        kind: "google-vertex",
+        modelId: "gemini-2.5-flash",
+        hasVertexAdc: true,
+      });
 
-      // 4) 非音频 openai-compat 模型（deepseek-chat）应返回 canSummarize=false 且不发网络请求
+      // 4) 未配 digest 且 chat 为非音频模型（deepseek-chat）应返回 canSummarize=false 且不发请求
       cfg.llm!.slots.digest = undefined;
       expect(dyn.canSummarize()).toBe(false);
       const dsSummary = await dyn.summarizeAudio({
@@ -792,7 +704,7 @@ describe("系统音频摘要适配器与聊天全链路", () => {
         source: "system_audio",
       });
       expect(dsSummary).toBeNull();
-      expect(urls).toHaveLength(2);
+      expect(routedSlots).toHaveLength(3);
 
       // 5) DynamicChatModel 缓存签名感知 inputModalities 覆盖更新，且降级至非音频备用模型时重写“可直接聆听”提示
       let fallbackSeenText = "";

@@ -1,9 +1,6 @@
-import crypto from "node:crypto";
 import type {
   Api,
-  AssistantMessage,
   Context,
-  JsonObject,
   Message,
   Model,
   Models,
@@ -13,7 +10,21 @@ import type {
 
 import type { ThinkingLevel } from "../core/config.ts";
 import type { ToolDefinition } from "../tools/registry.ts";
+import {
+  isModalityDirectAllowed,
+  type ResolvedModelCapabilities,
+} from "./capabilities.ts";
+import {
+  injectMediaPartsIntoPayload,
+  normalizeAudioMimeType,
+  normalizeVideoMimeType,
+  prepareMediaWireMessages,
+  toOpenAiAudioFormat,
+  type MediaWireItem,
+} from "./media_wire.ts";
 import { debugLogChatPrompt } from "./prompt_debug.ts";
+
+export { normalizeAudioMimeType, normalizeVideoMimeType, toOpenAiAudioFormat };
 
 export type LlmErrorCode =
   | "AUTH_EXPIRED"
@@ -47,7 +58,15 @@ export interface ChatAudioContent {
   mimeType: string;
 }
 
-export type ChatUserContent = string | Array<ChatTextContent | ChatImageContent | ChatAudioContent>;
+export interface ChatVideoContent {
+  type: "video";
+  data: string;
+  mimeType: string;
+}
+
+export type ChatUserContent =
+  | string
+  | Array<ChatTextContent | ChatImageContent | ChatAudioContent | ChatVideoContent>;
 
 export interface ChatThinkingBlock {
   thinking: string;
@@ -76,6 +95,7 @@ export type ChatMessage =
       content: string;
       images?: ChatImageContent[];
       audios?: ChatAudioContent[];
+      videos?: ChatVideoContent[];
       isError: boolean;
       timestamp: number;
     };
@@ -129,6 +149,7 @@ export interface ChatModelClient {
   readonly contextWindow: number;
   readonly modelId?: string;
   readonly providerId?: string;
+  readonly capabilities?: ResolvedModelCapabilities;
   readonly supportsAudioInput?: boolean;
   stream(request: ChatStreamRequest): AsyncIterable<ChatStreamChunk>;
 }
@@ -269,156 +290,15 @@ export function classifyLlmError(message: string): { code: LlmErrorCode; retryab
   return { code: "PROVIDER_ERROR", retryable: true };
 }
 
-export function normalizeAudioMimeType(mimeType: string): string {
-  const clean = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!clean) return "audio/mp4";
-  if (clean === "audio/m4a" || clean === "audio/x-m4a") return "audio/mp4";
-  if (clean === "audio/x-wav") return "audio/wav";
-  return clean;
-}
-
-export function toOpenAiAudioFormat(mimeType: string): string {
-  const norm = normalizeAudioMimeType(mimeType);
-  if (norm === "audio/wav") return "wav";
-  if (norm === "audio/mpeg") return "mp3";
-  if (norm === "audio/ogg") return "ogg";
-  if (norm === "audio/aac") return "aac";
-  // OpenRouter 与多数 OpenAI-compat 音频端点（如 Gemini 兼容层）对 AAC/M4A 音频使用 "m4a"
-  return "m4a";
-}
-
 export function preparePiAiMessages(
   messages: ChatMessage[],
   model: Model<Api>,
-): { messages: Message[]; audioByToken: Map<string, ChatAudioContent> } {
-  const out: Message[] = [];
-  const audioByToken = new Map<string, ChatAudioContent>();
-  const nonce = crypto.randomBytes(6).toString("hex");
-  let audioSeq = 0;
-
-  for (let idx = 0; idx < messages.length; idx++) {
-    const msg = messages[idx]!;
-    if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        out.push({ role: "user", content: msg.content, timestamp: msg.timestamp });
-      } else {
-        const piAiBlocks: Array<ChatTextContent | ChatImageContent> = [];
-        for (const part of msg.content) {
-          if (part.type === "audio") {
-            const token = `__PSYBER_AUDIO_${nonce}_${audioSeq++}__`;
-            audioByToken.set(token, part);
-            piAiBlocks.push({ type: "text", text: token });
-          } else {
-            piAiBlocks.push(part);
-          }
-        }
-        if (piAiBlocks.length === 0) {
-          piAiBlocks.push({ type: "text", text: " " });
-        }
-        out.push({ role: "user", content: piAiBlocks, timestamp: msg.timestamp });
-      }
-    } else if (msg.role === "assistant") {
-      const blocks: AssistantMessage["content"] = [];
-      if (msg.thinkingBlocks && msg.thinkingBlocks.length > 0) {
-        for (const tb of msg.thinkingBlocks) {
-          if (tb.thinking || tb.signature || tb.redacted) {
-            blocks.push({
-              type: "thinking",
-              thinking: tb.thinking ?? "",
-              ...(tb.signature ? { thinkingSignature: tb.signature } : {}),
-              ...(tb.redacted ? { redacted: true } : {}),
-            });
-          }
-        }
-      } else if (msg.thinking || msg.thinkingSignature) {
-        blocks.push({
-          type: "thinking",
-          thinking: msg.thinking ?? "",
-          ...(msg.thinkingSignature ? { thinkingSignature: msg.thinkingSignature } : {}),
-          ...(msg.thinkingRedacted ? { redacted: true } : {}),
-        });
-      }
-      if (msg.content) {
-        blocks.push({ type: "text", text: msg.content });
-      }
-      if (msg.toolCalls) {
-        for (const tc of msg.toolCalls) {
-          blocks.push({
-            type: "toolCall",
-            id: tc.id,
-            name: tc.name,
-            arguments: tc.arguments as JsonObject,
-            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
-          });
-        }
-      }
-      const msgProvider = msg.provider?.trim() || model.provider;
-      const msgModelId = msg.model?.trim() || model.id;
-      out.push({
-        role: "assistant",
-        content: blocks,
-        api: model.api,
-        provider: msgProvider,
-        model: msgModelId,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-        stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
-        timestamp: msg.timestamp,
-      });
-    } else if (msg.role === "toolResult") {
-      // 连续多个并行 toolResult 必须紧挨在 assistant toolCalls 之后，整批输出完后再追加一条临时 user 音频消息
-      const pendingToolAudios: ChatAudioContent[] = [];
-      let lastToolTs = msg.timestamp;
-      let j = idx;
-      for (; j < messages.length; j++) {
-        const cur = messages[j]!;
-        if (cur.role !== "toolResult") break;
-        const blocks: Array<ChatTextContent | ChatImageContent> = [
-          { type: "text", text: cur.content },
-          ...(cur.images ?? []),
-        ];
-        out.push({
-          role: "toolResult",
-          toolCallId: cur.toolCallId,
-          toolName: cur.toolName,
-          content: blocks,
-          isError: cur.isError,
-          timestamp: cur.timestamp,
-        });
-        if (cur.audios && cur.audios.length > 0) {
-          pendingToolAudios.push(...cur.audios);
-        }
-        lastToolTs = cur.timestamp;
-      }
-      idx = j - 1;
-      if (pendingToolAudios.length > 0) {
-        const audioParts: ChatTextContent[] = [
-          { type: "text", text: "Attached audio(s) from tool result:" },
-        ];
-        for (const audio of pendingToolAudios) {
-          const token = `__PSYBER_AUDIO_${nonce}_${audioSeq++}__`;
-          audioByToken.set(token, audio);
-          audioParts.push({ type: "text", text: token });
-        }
-        out.push({
-          role: "user",
-          content: audioParts,
-          timestamp: lastToolTs,
-        });
-      }
-    }
-  }
-  return { messages: out, audioByToken };
+): { messages: Message[]; audioByToken: Map<string, ChatAudioContent>; mediaByToken: Map<string, MediaWireItem> } {
+  return prepareMediaWireMessages(messages, model);
 }
 
 export function toPiAiMessages(messages: ChatMessage[], model: Model<Api>): Message[] {
-  return preparePiAiMessages(messages, model).messages;
+  return prepareMediaWireMessages(messages, model).messages;
 }
 
 export function injectAudioIntoProviderPayload(
@@ -426,84 +306,23 @@ export function injectAudioIntoProviderPayload(
   api: string,
   audioByToken: Map<string, ChatAudioContent>,
 ): void {
-  if (!payload || typeof payload !== "object" || audioByToken.size === 0) return;
-  const obj = payload as Record<string, unknown>;
-
-  if (api === "google-generative-ai" || api === "google-vertex") {
-    const contents = obj.contents;
-    if (!Array.isArray(contents)) return;
-    for (const entry of contents) {
-      if (!entry || typeof entry !== "object") continue;
-      const rec = entry as { role?: unknown; parts?: unknown };
-      if (rec.role !== "user" || !Array.isArray(rec.parts)) continue;
-      for (let i = 0; i < rec.parts.length; i++) {
-        const part = rec.parts[i];
-        if (!part || typeof part !== "object") continue;
-        const text = (part as { text?: unknown }).text;
-        if (typeof text !== "string") continue;
-        const audio = audioByToken.get(text);
-        if (!audio) continue;
-        rec.parts[i] = {
-          inlineData: {
-            mimeType: normalizeAudioMimeType(audio.mimeType),
-            data: audio.data,
-          },
-        };
-      }
-    }
-    return;
+  if (audioByToken.size === 0) return;
+  const mediaByToken = new Map<string, MediaWireItem>();
+  for (const [token, audio] of audioByToken.entries()) {
+    mediaByToken.set(token, { kind: "audio", item: audio });
   }
-
-  if (api === "openai-completions") {
-    const messages = obj.messages;
-    if (!Array.isArray(messages)) return;
-    for (const entry of messages) {
-      if (!entry || typeof entry !== "object") continue;
-      const rec = entry as { role?: unknown; content?: unknown };
-      if (rec.role !== "user") continue;
-      if (typeof rec.content === "string") {
-        const audio = audioByToken.get(rec.content);
-        if (audio) {
-          rec.content = [
-            {
-              type: "input_audio",
-              input_audio: {
-                data: audio.data,
-                format: toOpenAiAudioFormat(audio.mimeType),
-              },
-            },
-          ];
-        }
-        continue;
-      }
-      if (!Array.isArray(rec.content)) continue;
-      for (let i = 0; i < rec.content.length; i++) {
-        const part = rec.content[i];
-        if (!part || typeof part !== "object") continue;
-        const p = part as { type?: unknown; text?: unknown };
-        if (p.type !== "text" || typeof p.text !== "string") continue;
-        const audio = audioByToken.get(p.text);
-        if (!audio) continue;
-        rec.content[i] = {
-          type: "input_audio",
-          input_audio: {
-            data: audio.data,
-            format: toOpenAiAudioFormat(audio.mimeType),
-          },
-        };
-      }
-    }
-  }
+  injectMediaPartsIntoPayload(payload, api, mediaByToken);
 }
 
 /**
- * 基于 @earendil-works/pi-ai 的多厂商流式协议适配器（对齐 Spec 01 §1）。
+ * 基于 @earendil-works/pi-ai 的多厂商流式协议适配器（对齐 Spec 01 §1 与 Spec 11 §5）。
  */
 export class PiAiChatClient implements ChatModelClient {
   readonly contextWindow: number;
   readonly maxTokens: number;
   readonly modelId: string;
   readonly providerId: string;
+  readonly capabilities?: ResolvedModelCapabilities;
   private readonly audioInputSupported: boolean;
 
   constructor(
@@ -512,17 +331,23 @@ export class PiAiChatClient implements ChatModelClient {
     private readonly apiKey?: string,
     private readonly providerEnv?: Record<string, string>,
     supportsAudioInput?: boolean,
+    capabilities?: ResolvedModelCapabilities,
   ) {
     this.contextWindow = model.contextWindow || 200_000;
     this.maxTokens = model.maxTokens || 16_384;
     this.modelId = model.id;
     this.providerId = String(model.provider);
+    this.capabilities = capabilities;
     const inputs = Array.isArray(this.model.input) ? (this.model.input as readonly string[]) : [];
     const apiOk =
       this.model.api === "google-generative-ai" ||
       this.model.api === "google-vertex" ||
       this.model.api === "openai-completions";
-    this.audioInputSupported = Boolean(apiOk && (supportsAudioInput ?? inputs.includes("audio")));
+    if (capabilities) {
+      this.audioInputSupported = Boolean(apiOk && isModalityDirectAllowed("audio", capabilities.audio));
+    } else {
+      this.audioInputSupported = Boolean(apiOk && (supportsAudioInput ?? inputs.includes("audio")));
+    }
   }
 
   get supportsAudioInput(): boolean {
@@ -536,7 +361,7 @@ export class PiAiChatClient implements ChatModelClient {
       parameters: t.parameters,
     }));
 
-    const prepared = preparePiAiMessages(request.messages, this.model);
+    const prepared = prepareMediaWireMessages(request.messages, this.model);
     const context: Context = {
       systemPrompt: request.systemPrompt,
       messages: prepared.messages,
@@ -562,13 +387,13 @@ export class PiAiChatClient implements ChatModelClient {
     );
 
     const onPayload =
-      prepared.audioByToken.size > 0 || promptDebug.wireHook
+      prepared.mediaByToken.size > 0 || promptDebug.wireHook
         ? (payload: unknown) => {
-            if (prepared.audioByToken.size > 0) {
-              injectAudioIntoProviderPayload(
+            if (prepared.mediaByToken.size > 0) {
+              injectMediaPartsIntoPayload(
                 payload,
                 String(this.model.api),
-                prepared.audioByToken,
+                prepared.mediaByToken,
               );
             }
             promptDebug.wireHook?.(payload);

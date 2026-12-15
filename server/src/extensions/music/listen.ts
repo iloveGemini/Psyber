@@ -5,7 +5,13 @@ import path from "node:path";
 import type { Clock } from "../../core/clock.ts";
 import type { MediaStore } from "../../core/media.ts";
 import type { AudioDigestClient } from "../../llm/audio_digest.ts";
+import type { MediaModality, ResolvedModelCapabilities } from "../../llm/capabilities.ts";
 import { normalizeAudioMimeType } from "../../llm/client.ts";
+import type { MediaDigestClient } from "../../llm/media_digest.ts";
+import {
+  executeModalityRoute,
+  synthesizeLegacyCapabilities,
+} from "../../llm/modality_router.ts";
 import { withTimeoutSignal } from "../../llm/router.ts";
 import type { ToolRegistry } from "../../tools/registry.ts";
 import { parseLrcLines } from "./lyrics.ts";
@@ -28,10 +34,17 @@ const MAX_LYRICS_CHARS = 4_000;
 export interface MusicListenToolDeps {
   media: MediaStore;
   clock: Clock;
-  /** 动态判断当前主对话模型是否支持直接聆听音频原声 */
+  /** 动态读取当前主对话模型的三层能力视图（Spec 11） */
+  getChatCapabilities?: () => ResolvedModelCapabilities | null;
+  /** 动态读取前台同步代理解析槽位的能力视图（digest -> 显式 memory_task） */
+  getSyncProxyCapabilities?: (modality: MediaModality) => ResolvedModelCapabilities | null;
+  /** 统一多模态摘要客户端（优先使用） */
+  mediaDigestClient?: MediaDigestClient;
+  /** 向下兼容：动态判断当前主对话模型是否支持直接聆听音频原声 */
   supportsAudioInput?: () => boolean;
-  /** 主模型不支持直听音频时，按整首音乐模式走音频理解摘要通道 */
+  /** 向下兼容：主模型不支持直听音频时，按整首音乐模式走音频理解摘要通道 */
   audioDigestClient?: AudioDigestClient;
+  promptsDir?: string;
   /** Psyber 独立听完歌曲后同步在音乐架子留痕（返回架子条目 ID，可选） */
   onResidentTrackListened?: (track: MusicTrack) => { id: string } | null | void;
   /** 可选自定义 fetch，供单测离线拦截外部音频下载 */
@@ -708,7 +721,51 @@ export function registerMusicListenTool(
         ? `回溯《${track.title}》${formatDurationLabel(clipStartSec)}–${formatDurationLabel(clipEndSec)}`
         : `听了《${track.title}》`;
 
-      if (deps.supportsAudioInput?.()) {
+      const chatCaps =
+        deps.getChatCapabilities?.() ??
+        synthesizeLegacyCapabilities({
+          supportsImage: true,
+          supportsAudio: Boolean(deps.supportsAudioInput?.()),
+          supportsVideo: false,
+        });
+      const digestClient = deps.mediaDigestClient ?? deps.audioDigestClient;
+      const canLegacyAudioDigest = Boolean(
+        digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
+      );
+      const syncProxyCaps =
+        deps.getSyncProxyCapabilities?.("audio") ??
+        (deps.mediaDigestClient
+          ? deps.mediaDigestClient.getCapabilities("audio", "foreground")
+          : canLegacyAudioDigest
+            ? synthesizeLegacyCapabilities({ supportsAudio: true })
+            : null);
+
+      const resolution = await executeModalityRoute(
+        {
+          modality: "audio",
+          mediaHash: saved.hash,
+          mimeType: audioMimeType,
+          bytes: audioBytes,
+          base64,
+          durationSec: effectiveDurationSec,
+          audioSource: "music_track",
+          audioMode: isClipped ? "clip" : "music_full",
+          trackLabel,
+        },
+        {
+          chatCapabilities: chatCaps,
+          syncProxyCapabilities: syncProxyCaps,
+          summaryHandlers: digestClient
+            ? {
+                summarizeAudio: (req) => digestClient.summarizeAudio(req),
+              }
+            : undefined,
+          promptsDir: deps.promptsDir,
+          signal: ctx.signal,
+        },
+      );
+
+      if (resolution.mode === "direct" && resolution.audios.length > 0) {
         const bodyParts = [
           ...headerLines,
           "原声已附在本轮工具返回中供亲耳聆听（下一轮自动回收以省上下文）。",
@@ -719,51 +776,28 @@ export function registerMusicListenTool(
         return {
           ok: true,
           output: bodyParts.join("\n"),
-          audios: [
-            {
-              type: "audio",
-              data: base64,
-              mimeType: audioMimeType,
-            },
-          ],
+          audios: resolution.audios,
           previewLabel,
           previewAudioUrl: saved.url,
           previewDurationSec: effectiveDurationSec,
         };
       }
 
-      const digestClient = deps.audioDigestClient;
-      const canDigestAudio = Boolean(
-        digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
-      );
-      if (digestClient && canDigestAudio) {
-        const summary = await digestClient
-          .summarizeAudio({
-            audioBase64: base64,
-            mimeType: audioMimeType,
-            durationSec: effectiveDurationSec,
-            source: "music_track",
-            mode: isClipped ? "clip" : "music_full",
-            trackLabel,
-            signal: ctx.signal,
-          })
-          .catch(() => null);
-        if (summary) {
-          const bodyParts = [
-            ...headerLines,
-            `听觉印象（由音频理解通道${isClipped ? "片段" : "完整"}聆听整理）：${summary}`,
-          ];
-          if (cleanedLyrics) {
-            bodyParts.push(`\n${isClipped ? "该段歌词参考" : "完整歌词参考"}：\n${cleanedLyrics}`);
-          }
-          return {
-            ok: true,
-            output: bodyParts.join("\n"),
-            previewLabel,
-            previewAudioUrl: saved.url,
-            previewDurationSec: effectiveDurationSec,
-          };
+      if (resolution.mode === "sync_digest" && resolution.digestText) {
+        const bodyParts = [
+          ...headerLines,
+          `听觉印象（由音频理解通道${isClipped ? "片段" : "完整"}聆听整理）：${resolution.digestText}`,
+        ];
+        if (cleanedLyrics) {
+          bodyParts.push(`\n${isClipped ? "该段歌词参考" : "完整歌词参考"}：\n${cleanedLyrics}`);
         }
+        return {
+          ok: true,
+          output: bodyParts.join("\n"),
+          previewLabel,
+          previewAudioUrl: saved.url,
+          previewDurationSec: effectiveDurationSec,
+        };
       }
 
       const fallbackParts = [
