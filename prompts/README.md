@@ -35,6 +35,7 @@
 | [`recall-gate.md`](recall-gate.md) | `decision` | 召回管线门控、精排与 1 跳早停 | 系统分类器指令（v4 含 `## true` / `## false` 双边判据与 `[冷记忆]` 点名直击约束）：首跳并行判定 `needs_memory` 与候选卡相关性；存在双链邻卡时按 `evidence_sufficient` 早停并筛查 `hop_neighbor_relevance`，不进入 Psyber 对话上下文 |
 | [`memory-radar.md`](memory-radar.md) | `decision` | 睡前整理与周反思前置只读体检雷达 | 系统只读分类器指令（v3 含 `noul` 双边判据与 `choice` 选项说明）：对比新卡与相似旧卡并行判定 `redundant`/`contradiction`/`obsolete`/`link`/`promote`/`representation`，并巡检 `core/state.md` 与 `core/open.md` 过时/冲突条目；绝不代写，仅输出 `<memory_radar>` 只读线索清单 |
 | [`wake-gate.md`](wake-gate.md) | `decision` | 周期脉冲主动唤醒门控（Spec 06） | 系统只读分类器指令（v2 含 `worth_reaching_out` `## true` / `## false` 双边判据，明确新处境变化/未读纸条优先于旧对话常规收尾）：结合 `<pulse_snapshot>` 客观处境清单判定此刻是否值得唤醒主模型，不进入 Psyber 对话上下文 |
+| [`_multimodal-routing.md`](_multimodal-routing.md) | `multimodal_routing` | Dynamic Tail / 工具返回 / 候选链剥离（Spec 11） | 多模态分流与候选模型剥离时的客观事实注入模板（v1）：统一定义图片/音频/视频直传标记、同步摘要转述、纯文本降级占位与备用模型剥离占位，仅报事实与来源、不预判感受 |
 
 ---
 

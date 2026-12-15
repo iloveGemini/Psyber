@@ -57,8 +57,8 @@ import {
   OFFICIAL_OAUTH_PROVIDERS,
   OAuthSessionManager,
 } from "../llm/oauth.ts";
+import type { ProbeTargetModality } from "../llm/probe.ts";
 import {
-  buildPiAiChatClient,
   discoverProviderModels,
   resolveEffectiveThinkingLevel,
   testModelConnection,
@@ -2092,7 +2092,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     });
   });
 
-  // Ring 1.5 模型自动发现与一键连通测试
+  // Ring 1.5 模型自动发现与一键连通测试（Spec 11 透出 resolvedCapabilities 与分级多模态探针）
   app.get("/api/v1/llm/models", async (c) => {
     const provider = c.req.query("provider")?.trim() || undefined;
     const creds: StoredCredentials = deps.dataDir
@@ -2104,7 +2104,11 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       provider,
       deps.fetchImpl,
       deps.modelCatalog,
-      { dataDir: deps.dataDir, oauthResolver: deps.oauthResolver },
+      {
+        dataDir: deps.dataDir,
+        oauthResolver: deps.oauthResolver,
+        probeCache: deps.probeCache,
+      },
     );
     return c.json({ models });
   });
@@ -2122,7 +2126,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
   });
 
   app.post("/api/v1/llm/test", async (c) => {
-    let body: { provider?: string; model?: string };
+    let body: { provider?: string; model?: string; probe?: unknown; force?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -2133,6 +2137,25 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (!providerId || !modelId) {
       return c.json({ error: { code: "INVALID_REQUEST", message: "缺少 provider 或 model" } }, 400);
     }
+    let probe: ProbeTargetModality[] | undefined;
+    if (body.probe !== undefined) {
+      if (!Array.isArray(body.probe)) {
+        return c.json({ error: { code: "INVALID_REQUEST", message: "probe 必须为字符串数组" } }, 400);
+      }
+      const allowed = new Set<ProbeTargetModality>(["text", "image", "audio", "video"]);
+      const parsed: ProbeTargetModality[] = [];
+      for (const item of body.probe) {
+        if (typeof item !== "string" || !allowed.has(item as ProbeTargetModality)) {
+          return c.json(
+            { error: { code: "INVALID_REQUEST", message: `probe 包含非法模态：${String(item)}` } },
+            400,
+          );
+        }
+        parsed.push(item as ProbeTargetModality);
+      }
+      if (parsed.length > 0) probe = parsed;
+    }
+    const force = body.force === true;
     const creds: StoredCredentials = deps.dataDir
       ? await loadCredentials(deps.dataDir)
       : { apiKeys: {}, channelTokens: {}, mcpSecrets: {} };
@@ -2143,9 +2166,11 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       modelId,
       dataDir: deps.dataDir,
       oauthResolver: deps.oauthResolver,
-      clientFactory:
-        deps.llmTestClientFactory ??
-        ((resolved) => buildPiAiChatClient(resolved, deps.modelCatalog)),
+      catalog: deps.modelCatalog,
+      probeCache: deps.probeCache,
+      probe,
+      force,
+      clientFactory: deps.llmTestClientFactory,
       fetchImpl: deps.fetchImpl,
     });
     return c.json(result);

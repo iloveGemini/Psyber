@@ -85,11 +85,18 @@ import { syncWebSearchToolRegistration } from "./extensions/web_search.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
 import type { NcmApiClient } from "./extensions/music/netease_provider.ts";
 import { MusicService, registerMusicTools } from "./extensions/music/service.ts";
+import {
+  ModelProbeCacheStore,
+  type MediaModality,
+  type ResolvedModelCapabilities,
+} from "./llm/capabilities.ts";
 import { ModelCatalogService } from "./llm/catalog.ts";
 import type { ChatModelClient } from "./llm/client.ts";
 import { DynamicDecisionClient, LlmFallbackDecisionClient } from "./llm/decision.ts";
 import { DynamicEmbeddingClient, type EmbeddingClient } from "./llm/embedding.ts";
-import { DynamicAudioDigestClient, type AudioDigestClient } from "./llm/audio_digest.ts";
+import type { AudioDigestClient } from "./llm/audio_digest.ts";
+import { DynamicMediaDigestClient, type MediaDigestClient } from "./llm/media_digest.ts";
+import { synthesizeLegacyCapabilities } from "./llm/modality_router.ts";
 import { DynamicImageGenClient, type ImageGenClient } from "./llm/image_gen.ts";
 import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
@@ -445,6 +452,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const modelCatalog = new ModelCatalogService(dataDir);
   await modelCatalog.loadFromDisk();
+  const probeCache = new ModelProbeCacheStore(dataDir);
+  await probeCache.loadFromDisk();
   // 仅在常规运行模式且缓存过期时异步静默刷新 models.dev 目录（单测关闭心跳时零外网请求）
   if (opts.startHeartbeatTimer !== false && modelCatalog.isStale(clock.now())) {
     void modelCatalog.syncFromRemote({ fetchImpl: opts.fetchImpl, nowMs: clock.now() });
@@ -466,7 +475,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const sse = new SseHub();
   let digestCinemaRelayHook: CinemaRelayDigester | undefined;
   let supportsAudioInputHook: () => boolean = () => false;
+  let getChatCapabilitiesHook: () => ResolvedModelCapabilities | null = () => null;
+  let getSyncProxyCapabilitiesHook: (modality: MediaModality) => ResolvedModelCapabilities | null = () => null;
   let audioDigestClientRef: AudioDigestClient | undefined;
+  let mediaDigestClientRef: MediaDigestClient | undefined;
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   let onCinemaSessionHubSyncHook: (session: ActivitySessionView | null) => void = () => {};
   let onCinemaEndedHubHook: (summary: CinemaEndedSummary) => void = () => {};
@@ -484,12 +496,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     killGraceMs: opts.cinemaKillGraceMs,
     digestRelaySegment: (o) =>
       digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
+    getChatCapabilities: () => getChatCapabilitiesHook(),
+    getSyncProxyCapabilities: (modality) => getSyncProxyCapabilitiesHook(modality),
     supportsAudioInput: () => supportsAudioInputHook(),
     audioDigestClient: {
-      canSummarize: () => Boolean(audioDigestClientRef?.canSummarize ? audioDigestClientRef.canSummarize() : audioDigestClientRef),
+      canSummarize: () =>
+        Boolean(
+          mediaDigestClientRef
+            ? mediaDigestClientRef.canSummarizeModality("audio", "foreground")
+            : audioDigestClientRef?.canSummarize
+              ? audioDigestClientRef.canSummarize()
+              : audioDigestClientRef,
+        ),
       summarizeAudio: (input) =>
-        audioDigestClientRef ? audioDigestClientRef.summarizeAudio(input) : Promise.resolve(null),
+        mediaDigestClientRef
+          ? mediaDigestClientRef.summarizeAudio(input, "foreground")
+          : audioDigestClientRef
+            ? audioDigestClientRef.summarizeAudio(input)
+            : Promise.resolve(null),
     },
+    promptsDir,
     onSessionUpdated: (session) => {
       onCinemaSessionChangedHook(session);
       onCinemaSessionHubSyncHook(session);
@@ -619,7 +645,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const chatModel =
     opts.chatModel ??
-    new DynamicChatModel({ dataDir, getConfig: () => config, slot: "chat", catalog: modelCatalog });
+    new DynamicChatModel({
+      dataDir,
+      getConfig: () => config,
+      slot: "chat",
+      catalog: modelCatalog,
+      probeCache,
+      promptsDir,
+    });
   const tidyModel =
     opts.chatModel ??
     new DynamicChatModel({
@@ -627,6 +660,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       getConfig: () => config,
       slot: "memory_task",
       catalog: modelCatalog,
+      probeCache,
+      promptsDir,
     });
   const digestModel: ChatModelClient | undefined =
     opts.digestModel ??
@@ -637,30 +672,61 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           getConfig: () => config,
           slot: "digest",
           catalog: modelCatalog,
+          probeCache,
+          promptsDir,
         }));
-  const audioDigestClient: AudioDigestClient | undefined =
-    opts.audioDigestClient ??
-    (opts.chatModel
+  const mediaDigestClient: MediaDigestClient | undefined =
+    opts.audioDigestClient || opts.chatModel
       ? undefined
-      : new DynamicAudioDigestClient({
+      : new DynamicMediaDigestClient({
           dataDir,
           getConfig: () => config,
           catalog: modelCatalog,
-          digestModel,
-          fetchImpl: opts.fetchImpl,
-        }));
+          probeCache,
+        });
+  const audioDigestClient: AudioDigestClient | undefined =
+    opts.audioDigestClient ?? mediaDigestClient;
+  const resolveChatCapsForTools = (): ResolvedModelCapabilities | null => {
+    if (chatModel.capabilities) return chatModel.capabilities;
+    return synthesizeLegacyCapabilities({
+      supportsImage: true,
+      supportsAudio: Boolean(chatModel.supportsAudioInput),
+      supportsVideo: false,
+    });
+  };
+  const resolveSyncProxyCapsForTools = (modality: MediaModality): ResolvedModelCapabilities | null => {
+    if (mediaDigestClient) {
+      return mediaDigestClient.getCapabilities(modality, "foreground");
+    }
+    if (modality === "audio" && audioDigestClient) {
+      const ok = audioDigestClient.canSummarize ? audioDigestClient.canSummarize() : true;
+      if (ok) return synthesizeLegacyCapabilities({ supportsAudio: true });
+    }
+    return null;
+  };
   supportsAudioInputHook = () => Boolean(chatModel.supportsAudioInput);
+  getChatCapabilitiesHook = resolveChatCapsForTools;
+  getSyncProxyCapabilitiesHook = resolveSyncProxyCapsForTools;
   audioDigestClientRef = audioDigestClient;
+  mediaDigestClientRef = mediaDigestClient;
   registerViewMediaTool(registry, {
     media,
+    getChatCapabilities: resolveChatCapsForTools,
+    getSyncProxyCapabilities: resolveSyncProxyCapsForTools,
+    mediaDigestClient,
     supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
     audioDigestClient,
+    promptsDir,
   });
   registerMusicListenTool(registry, music, {
     media,
     clock,
+    getChatCapabilities: resolveChatCapsForTools,
+    getSyncProxyCapabilities: resolveSyncProxyCapsForTools,
+    mediaDigestClient,
     supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
     audioDigestClient,
+    promptsDir,
     onResidentTrackListened: (track) => {
       const summary = hub.recordResidentMusicListen(track);
       return summary ? { id: summary.item.id } : null;
@@ -1232,7 +1298,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     reranker: rerankerClient,
     decisionClient: bedtimeDecisionClient,
     digestModel,
+    mediaDigestClient,
     audioDigestClient,
+    modelCatalog,
+    probeCache,
     forceDigestModel: Boolean(opts.digestModel),
     activityProvider: cinema,
     perceptionProvider: {
@@ -2971,6 +3040,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     perception,
     toolRegistry: registry,
     modelCatalog,
+    probeCache,
     notifications,
     approvalTimeoutMs: opts.approvalTimeoutMs,
     onUserMessagePersisted: () => {

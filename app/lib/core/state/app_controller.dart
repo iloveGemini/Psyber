@@ -2224,10 +2224,18 @@ class AppController {
   Future<LlmTestResult?> testLlmModel({
     required String provider,
     required String model,
+    List<String>? probe,
+    bool force = false,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.testLlmModel(profile, provider: provider, model: model);
+    return _api.testLlmModel(
+      profile,
+      provider: provider,
+      model: model,
+      probe: probe,
+      force: force,
+    );
   }
 
   Future<OAuthSessionView?> startLlmOAuth({

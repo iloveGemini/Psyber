@@ -36,6 +36,12 @@ export interface ToolResultAudio {
   mimeType: string;
 }
 
+export interface ToolResultVideo {
+  type: "video";
+  data: string;
+  mimeType: string;
+}
+
 export interface ToolResult {
   ok: boolean;
   output: string;
@@ -43,6 +49,8 @@ export interface ToolResult {
   images?: ToolResultImage[];
   /** 可选临时音频块（仅当轮多步工具循环内送给支持音频的主模型，跨轮不落盘 base64） */
   audios?: ToolResultAudio[];
+  /** 可选临时视频块（仅当轮多步工具循环内送给支持视频的主模型，跨轮不落盘 base64） */
+  videos?: ToolResultVideo[];
   /** 可选前端展示用媒体预览地址（如 cinema.get_frame_at 存入媒体仓后的 /api/v1/media/<hash>） */
   previewImageUrl?: string;
   /** 可选前端展示用音频回放地址（如 cinema.get_frame_at / music_listen 落盘媒体仓后的 /api/v1/media/<hash>） */

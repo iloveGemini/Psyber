@@ -34,6 +34,7 @@ import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
 import type { SpaceService } from "../extensions/space/service.ts";
 import type { UserSharePayload } from "../extensions/space/types.ts";
+import type { ModelProbeCacheStore } from "../llm/capabilities.ts";
 import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
 import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
@@ -299,6 +300,7 @@ export interface AppDeps {
   perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
+  probeCache?: ModelProbeCacheStore;
   notifications?: NotificationHub;
   /** 记忆 MCP 开关切换回调（用于出差互斥交接：停/启心跳与刷新索引） */
   onMemoryMcpTransition?: (prevEnabled: boolean, nextEnabled: boolean) => Promise<void> | void;
@@ -406,7 +408,7 @@ export function createApp(deps: AppDeps): Hono {
     liveUserText?: string;
     stickerId?: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[] };
+    videoClip?: { durationSec: number; frameHashes: string[]; mediaHash?: string; mimeType?: string };
     voiceClip?: VoiceClipMeta;
     urgent?: boolean;
     activityHint?: string;
@@ -826,25 +828,38 @@ export function createApp(deps: AppDeps): Hono {
     const urgentRequested = body.urgent === true;
     const doorNoteRequested = body.doorNote === true;
 
-    let videoClip: { durationSec: number; frameHashes: string[] } | undefined;
+    let videoClip: { durationSec: number; frameHashes: string[]; mediaHash?: string; mimeType?: string } | undefined;
     if (body.videoClip && typeof body.videoClip === "object" && !Array.isArray(body.videoClip)) {
-      const vc = body.videoClip as { durationSec?: unknown; frameHashes?: unknown };
+      const vc = body.videoClip as {
+        durationSec?: unknown;
+        frameHashes?: unknown;
+        mediaHash?: unknown;
+        mimeType?: unknown;
+      };
+      const rawMediaHash =
+        typeof vc.mediaHash === "string" && /^[a-f0-9]{64}$/i.test(vc.mediaHash.trim())
+          ? vc.mediaHash.trim().toLowerCase()
+          : undefined;
+      const rawFrameHashes = Array.isArray(vc.frameHashes)
+        ? vc.frameHashes.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+        : [];
       if (
         typeof vc.durationSec === "number" &&
         Number.isFinite(vc.durationSec) &&
-        Array.isArray(vc.frameHashes) &&
-        vc.frameHashes.every((h) => typeof h === "string" && h.trim().length > 0)
+        (rawFrameHashes.length > 0 || rawMediaHash !== undefined)
       ) {
         videoClip = {
           durationSec: vc.durationSec,
-          frameHashes: vc.frameHashes as string[],
+          frameHashes: rawFrameHashes,
+          ...(rawMediaHash ? { mediaHash: rawMediaHash } : {}),
+          ...(typeof vc.mimeType === "string" && vc.mimeType.trim() ? { mimeType: vc.mimeType.trim() } : {}),
         };
       }
     }
     const voiceClip = parseVoiceClip(body.voiceClip);
     const hasVoiceClip = voiceClip !== undefined;
 
-    if (!content.trim() && !hasAttachments && !hasSticker && !hasVoiceClip) {
+    if (!content.trim() && !hasAttachments && !hasSticker && !hasVoiceClip && !videoClip) {
       return c.json(
         { error: { code: "EMPTY_MESSAGE", message: "消息内容、图片、语音或贴纸不能同时为空" } },
         400,

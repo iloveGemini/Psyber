@@ -324,7 +324,7 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
       dummyCtx,
     );
     expect(unsupportedMime.ok).toBe(false);
-    expect(unsupportedMime.output).toContain("仅支持查看图片或重听音频");
+    expect(unsupportedMime.output).toContain("仅支持查看图片、视频或重听音频");
 
     // 正常调用 tool_call -> view_media：验证当轮 Step 2 收到 toolResult.images，Turn 2 历史不再带原图
     const chatModel = new MockChatModel();
@@ -541,5 +541,145 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
     expect(updated?.metadata?.attachmentDigestStatus).toBe("done");
     expect(updated?.metadata?.attachmentDigest).toBe("窗台上摆着一盆绿萝和一只白色马克杯。");
     expect(sseStatuses).toEqual(["pending", "failed", "pending", "done"]);
+  });
+
+  test("原生视频无关键帧时：后台异步摘要走 summarizeVideo、历史保留 media:<hash> 且降级不误注画面帧文案", async () => {
+    ctx = await createTestContext();
+    const media = new MediaStore(ctx.db, ctx.dataDir);
+    const savedVideo = await media.save({
+      bytes: new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+      mimeType: "video/mp4",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+
+    const baseChatModel = new MockChatModel();
+    const chatModel: ChatModelClient = Object.assign(baseChatModel, {
+      capabilities: {
+        providerId: "text-only",
+        modelId: "text-only-chat",
+        api: "openai-completions" as const,
+        text: { status: "supported" as const },
+        image: { status: "unsupported" as const, source: "probe" as const },
+        audio: { status: "unsupported" as const, source: "probe" as const },
+        video: { status: "unsupported" as const, source: "code_limit" as const },
+        toolCall: "supported" as const,
+        reasoning: false,
+      },
+    });
+
+    const bgCalls: Array<{ mimeType: string; durationSec?: number }> = [];
+    const mediaDigestClient = {
+      canSummarizeModality: (modality: "image" | "audio" | "video", mode: "foreground" | "background") =>
+        modality === "video" && mode === "background",
+      getCapabilities: () => null,
+      summarizeImage: async () => null,
+      summarizeAudio: async () => null,
+      summarizeVideo: async (req: { mimeType: string; durationSec?: number }) => {
+        bgCalls.push({ mimeType: req.mimeType, durationSec: req.durationSec });
+        return "一只橘猫跳上阳台围栏晒太阳。";
+      },
+    };
+
+    const memoryTools = new MemoryTools(ctx.dataDir, ctx.index, ctx.clock);
+    const registry = new ToolRegistry();
+    registerCoreTier1Tools(registry, {
+      memoryTools,
+      events: ctx.events,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      saveConfig: async () => {},
+    });
+    const engine = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry,
+      chatModel,
+      mediaDigestClient,
+      db: ctx.db,
+      media,
+      retryDelaysMs: [0, 0],
+    });
+
+    const { event: ev1 } = ctx.events.append({
+      sessionId: engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "看看这段视频",
+      metadata: {
+        videoClip: {
+          mediaHash: savedVideo.hash,
+          mimeType: "video/mp4",
+          durationSec: 8,
+          frameHashes: [],
+        },
+      },
+    });
+    expect(engine.canRunAttachmentDigest({ hasVisual: true })).toBe(true);
+    baseChatModel.queueStream(() => [{ type: "text_delta", delta: "收到啦" }]);
+
+    const job = engine.scheduleAttachmentDigest({
+      eventId: ev1.id,
+      videoClip: {
+        mediaHash: savedVideo.hash,
+        mimeType: "video/mp4",
+        durationSec: 8,
+        frameHashes: [],
+      },
+      userText: "看看这段视频",
+    });
+    expect(job).not.toBeNull();
+    await engine.runTurn({
+      mode: "chat",
+      userEventId: ev1.id,
+      userText: "看看这段视频",
+      videoClip: {
+        mediaHash: savedVideo.hash,
+        mimeType: "video/mp4",
+        durationSec: 8,
+        frameHashes: [],
+      },
+    });
+    await engine.waitForPendingDigests();
+
+    // #7 降级且无关键帧时不应出现误导性的“以下是按时间提取的画面帧”
+    const turn1UserMsg = baseChatModel.requests[0]!.messages.at(-1)!;
+    const turn1Text =
+      typeof turn1UserMsg.content === "string"
+        ? turn1UserMsg.content
+        : turn1UserMsg.content
+            .filter((p): p is { type: "text"; text: string } => p.type === "text")
+            .map((p) => p.text)
+            .join("\n");
+    expect(turn1Text).not.toContain("以下是按时间提取的画面帧");
+
+    // #3 异步视频摘要已走 background summarizeVideo 并落盘
+    expect(bgCalls).toEqual([{ mimeType: "video/mp4", durationSec: 8 }]);
+    const storedEv1 = ctx.events.getById(ev1.id);
+    expect(storedEv1?.metadata?.attachmentDigestStatus).toBe("done");
+    expect(storedEv1?.metadata?.attachmentDigest).toBe("一只橘猫跳上阳台围栏晒太阳。");
+
+    // #3 历史回放包含 media:<videoHash> 与摘要
+    const { event: ev2 } = ctx.events.append({
+      sessionId: engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "刚那段猫可爱吧",
+    });
+    baseChatModel.queueStream(() => [{ type: "text_delta", delta: "超可爱" }]);
+    await engine.runTurn({ mode: "chat", userEventId: ev2.id, userText: "刚那段猫可爱吧" });
+    const historyMsg = baseChatModel.requests[1]!.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("看看这段视频"),
+    );
+    expect(historyMsg && typeof historyMsg.content === "string" ? historyMsg.content : "").toContain(
+      `media:${savedVideo.hash}`,
+    );
+    expect(historyMsg && typeof historyMsg.content === "string" ? historyMsg.content : "").toContain(
+      "一只橘猫跳上阳台围栏晒太阳。",
+    );
   });
 });

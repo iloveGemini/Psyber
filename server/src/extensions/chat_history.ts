@@ -1,6 +1,6 @@
 import { addCalendarDays, localDateStartMs, localDateTime, type Clock } from "../core/clock.ts";
 import { redactSecrets } from "../core/redact.ts";
-import { formatCinemaRelayContent } from "../engine/digest.ts";
+import { formatCinemaRelayContent } from "../core/cinema_format.ts";
 import { parseMessageBlocks, renderBlocksReadable } from "../expression/express.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
 import type { ToolRegistry } from "../tools/registry.ts";

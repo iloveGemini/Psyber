@@ -51,12 +51,30 @@ export interface VoiceClipDigestInput {
   source?: "mic" | "system_audio";
 }
 
+export interface VideoClipDigestInput {
+  durationSec: number;
+  frameHashes: string[];
+  mediaHash?: string;
+  mimeType?: string;
+}
+
+export interface VideoDigestClient {
+  summarizeVideo(req: {
+    videoBase64: string;
+    mimeType: string;
+    durationSec?: number;
+    contextHint?: string;
+    signal?: AbortSignal;
+  }): Promise<string | null>;
+}
+
 export interface GenerateAttachmentDigestOptions {
   digestModel?: ChatModelClient;
   audioDigestClient?: AudioDigestClient;
+  videoDigestClient?: VideoDigestClient;
   media: MediaStore;
   attachments?: string[];
-  videoClip?: { durationSec: number; frameHashes: string[] };
+  videoClip?: VideoClipDigestInput;
   voiceClip?: VoiceClipDigestInput;
   userText?: string;
   timeoutMs?: number;
@@ -85,7 +103,36 @@ export async function generateAttachmentDigest(
   const uniqueHashes = Array.from(new Set(rawHashes)).slice(0, MAX_DIGEST_IMAGES);
 
   const visualPromise: Promise<string | null> = (async () => {
-    if (uniqueHashes.length === 0 || !opts.digestModel) return null;
+    if (uniqueHashes.length === 0 || !opts.digestModel) {
+      const rawVidHash = opts.videoClip?.mediaHash?.trim().toLowerCase();
+      if (!rawVidHash || !opts.videoDigestClient) return null;
+      const asset = await opts.media.readForLlm(rawVidHash);
+      if (!asset || asset.expired || !asset.mimeType.startsWith("video/")) return null;
+      const { signal, cleanup } = withTimeoutSignal(
+        opts.signal,
+        opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+      );
+      try {
+        const raw = await opts.videoDigestClient.summarizeVideo({
+          videoBase64: asset.base64,
+          mimeType: opts.videoClip?.mimeType?.trim() || asset.mimeType,
+          durationSec: opts.videoClip?.durationSec,
+          contextHint: opts.userText,
+          signal,
+        });
+        if (!raw) return null;
+        const cleaned = redactSecrets(raw.replace(/\s+/g, " ").trim()).text;
+        if (!cleaned) return null;
+        return cleaned.length > MAX_DIGEST_CHARS
+          ? `${cleaned.slice(0, MAX_DIGEST_CHARS - 1)}…`
+          : cleaned;
+      } catch {
+        return null;
+      } finally {
+        cleanup();
+      }
+    }
+    if (!opts.digestModel) return null;
     const images: ChatImageContent[] = [];
     for (const hash of uniqueHashes) {
       const asset = await opts.media.readForLlm(hash);
@@ -187,9 +234,10 @@ export interface RunEventDigestOptions {
   events: EventStore;
   digestModel?: ChatModelClient;
   audioDigestClient?: AudioDigestClient;
+  videoDigestClient?: VideoDigestClient;
   media: MediaStore;
   attachments?: string[];
-  videoClip?: { durationSec: number; frameHashes: string[] };
+  videoClip?: VideoClipDigestInput;
   voiceClip?: VoiceClipDigestInput;
   userText?: string;
   timeoutMs?: number;
@@ -225,6 +273,7 @@ export async function digestEventAttachments(
   const digest = await generateAttachmentDigest({
     digestModel: opts.digestModel,
     audioDigestClient: opts.audioDigestClient,
+    videoDigestClient: opts.videoDigestClient,
     media: opts.media,
     attachments: opts.attachments,
     videoClip: opts.videoClip,
@@ -569,53 +618,5 @@ export async function generateCinemaRelayDigest(
   }
 }
 
-/**
- * 统一渲染落库的 `cinema_relay` 事件（供 DirectEngine 历史回放、tidy 话单与 chat_history 共用）：
- * - 已走 digest 摘要时输出紧凑单行 `[伴看前情 · 《剧名》 15:00 · 剧情摘要：...]`；
- * - 未配置 digest 或摘要失败降级存原台词时输出 `[伴看前情 · 《剧名》 15:00]\n...`。
- */
-export function formatCinemaRelayContent(
-  content: string,
-  metadata?: Record<string, unknown> | null,
-): string {
-  const safeContent = redactSecrets(content).text.trim();
-  const meta = metadata && typeof metadata === "object" ? metadata : null;
-  const dramaName =
-    meta && typeof meta.dramaName === "string" && meta.dramaName.trim()
-      ? meta.dramaName.trim()
-      : meta && typeof meta.title === "string" && meta.title.trim()
-        ? meta.title.trim()
-        : "";
-  const episodeTitle =
-    meta && typeof meta.episodeTitle === "string" && meta.episodeTitle.trim()
-      ? meta.episodeTitle.trim()
-      : "";
-  const rawProgress =
-    meta && typeof meta.progress === "string" && meta.progress.trim()
-      ? meta.progress.split("/")[0]?.trim() ?? ""
-      : "";
-  const digest =
-    meta && typeof meta.cinemaDigest === "string" && meta.cinemaDigest.trim()
-      ? redactSecrets(meta.cinemaDigest.trim()).text
-      : meta?.summarized === true
-        ? safeContent
-        : "";
-
-  const labelBits: string[] = [];
-  if (dramaName) {
-    labelBits.push(`《${dramaName}》`);
-  } else if (episodeTitle) {
-    labelBits.push(episodeTitle);
-  }
-  if (rawProgress) {
-    labelBits.push(rawProgress);
-  }
-  const head = labelBits.length > 0 ? `伴看前情 · ${labelBits.join(" ")}` : "伴看前情";
-
-  if (digest) {
-    return `[${head} · 剧情摘要：${digest}]`;
-  }
-  if (!safeContent) return "";
-  return `[${head}]\n${safeContent}`;
-}
+export { formatCinemaRelayContent } from "../core/cinema_format.ts";
 
