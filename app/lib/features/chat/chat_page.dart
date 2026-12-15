@@ -97,6 +97,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.expressionNotifier.addListener(_onExpression);
     widget.controller.activeTurnNotifier.addListener(_onStreamOrTimelineUpdated);
     widget.controller.timelineNotifier.addListener(_onStreamOrTimelineUpdated);
+    widget.controller.pendingCinemaAudioNotifier.addListener(_onPendingCinemaAudioChanged);
+    _syncPendingCinemaAudio();
     _scrollController.addListener(_onScroll);
     _inputController.addListener(_onDraftChanged);
     if (widget.controller.timelineNotifier.value.isNotEmpty) {
@@ -245,6 +247,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.expressionNotifier.removeListener(_onExpression);
     widget.controller.activeTurnNotifier.removeListener(_onStreamOrTimelineUpdated);
     widget.controller.timelineNotifier.removeListener(_onStreamOrTimelineUpdated);
+    widget.controller.pendingCinemaAudioNotifier.removeListener(_onPendingCinemaAudioChanged);
     _scrollController.removeListener(_onScroll);
     _inputController.removeListener(_onDraftChanged);
     DesktopMediaBridge.clearDropEvents();
@@ -252,6 +255,27 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _scrollController.dispose();
     _voiceToggleTrigger.dispose();
     super.dispose();
+  }
+
+  void _syncPendingCinemaAudio() {
+    final draft = widget.controller.pendingCinemaAudioNotifier.value;
+    if (draft == null) {
+      if (_pendingSystemAudioClip?.hasUploadedMedia == true) {
+        _pendingSystemAudioClip = null;
+      }
+      return;
+    }
+    _pendingSystemAudioClip = PendingSystemAudioClip(
+      durationSec: draft.durationSec,
+      mediaHash: draft.mediaHash,
+      mimeType: draft.mimeType,
+      label: draft.label,
+    );
+  }
+
+  void _onPendingCinemaAudioChanged() {
+    if (!mounted) return;
+    setState(_syncPendingCinemaAudio);
   }
 
   Future<bool> _send({bool urgent = false, bool doorNote = false}) async {
@@ -278,22 +302,32 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               frameHashes: _pendingVideoClip!.frameHashes,
             );
       VoiceClipInfo? systemAudioVoiceClip;
-      if (_pendingSystemAudioClip != null && _pendingSystemAudioClip!.bytes.isNotEmpty) {
-        final uploaded = await widget.controller.uploadImage(
-          bytes: _pendingSystemAudioClip!.bytes,
-          filename: 'sysaudio_${DateTime.now().millisecondsSinceEpoch}.m4a',
-          mimeType: _pendingSystemAudioClip!.mimeType,
-        );
-        if (uploaded == null || uploaded.hash.isEmpty) {
-          widget.controller.turnErrorNotifier.value = '电脑音频上传失败，请重试';
-          return false;
+      if (_pendingSystemAudioClip != null) {
+        if (_pendingSystemAudioClip!.hasUploadedMedia) {
+          systemAudioVoiceClip = VoiceClipInfo(
+            mediaHash: _pendingSystemAudioClip!.mediaHash!,
+            durationSec: _pendingSystemAudioClip!.durationSec,
+            mimeType: _pendingSystemAudioClip!.mimeType,
+            source: 'system_audio',
+          );
+        } else if (_pendingSystemAudioClip!.bytes != null &&
+            _pendingSystemAudioClip!.bytes!.isNotEmpty) {
+          final uploaded = await widget.controller.uploadImage(
+            bytes: _pendingSystemAudioClip!.bytes!,
+            filename: 'sysaudio_${DateTime.now().millisecondsSinceEpoch}.m4a',
+            mimeType: _pendingSystemAudioClip!.mimeType,
+          );
+          if (uploaded == null || uploaded.hash.isEmpty) {
+            widget.controller.turnErrorNotifier.value = '电脑音频上传失败，请重试';
+            return false;
+          }
+          systemAudioVoiceClip = VoiceClipInfo(
+            mediaHash: uploaded.hash,
+            durationSec: _pendingSystemAudioClip!.durationSec,
+            mimeType: uploaded.mimeType,
+            source: 'system_audio',
+          );
         }
-        systemAudioVoiceClip = VoiceClipInfo(
-          mediaHash: uploaded.hash,
-          durationSec: _pendingSystemAudioClip!.durationSec,
-          mimeType: uploaded.mimeType,
-          source: 'system_audio',
-        );
       }
       await widget.controller.sendMessage(
         text,
@@ -304,6 +338,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         urgent: urgent,
         doorNote: doorNote,
       );
+      widget.controller.clearPendingCinemaAudio();
       _lastSavedDraft = '';
       _inputController.clear();
       unawaited(widget.controller.saveDraft(''));
@@ -1102,10 +1137,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                       setState(() => _pendingVideoClip = null);
                                                     },
                                                     onRemoveSystemAudioClip: () {
+                                                      widget.controller.clearPendingCinemaAudio();
                                                       setState(() => _pendingSystemAudioClip = null);
                                                     },
-                                                    systemAudioBridge: widget.systemAudioBridge,
+                                                    systemAudioBridge:
+                                                        widget.systemAudioBridge ??
+                                                        widget.controller.systemAudioBridge,
                                                     onCapturedSystemAudio: (clip) {
+                                                      widget.controller.clearPendingCinemaAudio();
                                                       setState(() => _pendingSystemAudioClip = clip);
                                                     },
                                                     onClearSticker: () {

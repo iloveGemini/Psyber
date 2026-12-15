@@ -93,11 +93,13 @@ export interface ToolProgressEvent {
   callId: string;
   name: string;
   label: string;
-  kind: "general" | "screen";
+  kind: "general" | "screen" | "audio";
   status: "running" | "done" | "error";
   step?: number;
   previewImageUrl?: string;
-  /** 仅对外发布/写入类外部 MCP 动作附带的简短脱敏预览（纯读/搜索类工具绝不透出） */
+  previewAudioUrl?: string;
+  previewDurationSec?: number;
+  /** 对外发布/写入类外部 MCP 动作的脱敏预览，或 look_at_screen 的理由 */
   detail?: string;
 }
 
@@ -105,8 +107,10 @@ export interface JournalStepTool {
   name: string;
   label: string;
   ok: boolean;
-  kind: "general" | "screen";
+  kind: "general" | "screen" | "audio";
   previewImageUrl?: string;
+  previewAudioUrl?: string;
+  previewDurationSec?: number;
   detail?: string;
 }
 
@@ -220,6 +224,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   "cinema.set_mode": "切换了伴看识别模式",
   music_search: "去曲库里淘了淘歌",
   music_play: "去唱片机前换了张碟",
+  music_listen: "戴上耳机听了一首歌",
   music_playlist: "翻了翻唱片架歌单",
   music_comments: "看了看歌曲下的热评",
   "hub.list": "翻了翻双人架子",
@@ -274,6 +279,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   "cinema.set_mode": "切换了伴看识别模式",
   music_search: "趁你不在，去曲库里翻了翻歌",
   music_play: "趁你不在，在唱片角放了点声音",
+  music_listen: "趁你不在，自己戴耳机听了一首歌",
   music_playlist: "趁你不在，翻了翻唱片架歌单",
   music_comments: "趁你不在，看了看歌曲下的热评",
   "hub.list": "趁你不在，翻了翻双人架子",
@@ -469,7 +475,11 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       add("search");
     } else if (name === "bash" || name.startsWith("fs_")) {
       add("workspace");
-    } else if (name === "look_at_screen" || name === "view_media" || name.startsWith("cinema.")) {
+    } else if (
+      name === "look_at_screen" ||
+      name === "view_media" ||
+      name.startsWith("cinema.")
+    ) {
       add("screen");
     } else if (name.startsWith("music_")) {
       add("music");
@@ -2837,7 +2847,7 @@ export class DirectEngine {
         });
       }
       for (const tp of liveToolProgress) {
-        if (tp.kind === "screen") continue;
+        if (tp.kind === "screen" || tp.kind === "audio") continue;
         const stepNum = tp.step ?? 0;
         let entry = stepMap.get(stepNum);
         if (!entry) {
@@ -3399,7 +3409,7 @@ export class DirectEngine {
                     !innerArgs.path.trim().startsWith("/") &&
                     !innerArgs.path.trim().startsWith("~")))) ||
               (innerName === "fs_move" && innerArgs.to_space === "desk");
-            const toolKind: "general" | "screen" =
+            const toolKind: "general" | "screen" | "audio" =
               innerName === "look_at_screen" ? "screen" : "general";
             const summaryToolName = isPrivateFsOp ? "drawer_private" : innerName;
             let toolLabel = formatToolActionLabel(innerName, opts.mode);
@@ -3424,10 +3434,14 @@ export class DirectEngine {
                 typeof innerArgs.seconds_ago === "number" && Number.isFinite(innerArgs.seconds_ago)
                   ? Math.max(0, Math.floor(innerArgs.seconds_ago))
                   : 0;
+              const wantAudio = innerArgs.include_audio === true;
+              const suffix = wantAudio ? "画面与剧声" : "画面";
               if (prog) {
-                toolLabel = `回看 ${prog} 画面`;
+                toolLabel = `回看 ${prog} ${suffix}`;
               } else if (secAgo > 0) {
-                toolLabel = `回看 ${secAgo} 秒前画面`;
+                toolLabel = `回看 ${secAgo} 秒前${suffix}`;
+              } else if (wantAudio) {
+                toolLabel = "回看了刚才的画面与剧声";
               }
             }
             const outboundMcpDetail = !isPrivateFsOp
@@ -3485,6 +3499,20 @@ export class DirectEngine {
                 result.previewImageUrl.trim()
                   ? result.previewImageUrl.trim()
                   : undefined;
+              const previewAudioUrl =
+                !isPrivateFsOp &&
+                result.ok &&
+                typeof result.previewAudioUrl === "string" &&
+                result.previewAudioUrl.trim()
+                  ? result.previewAudioUrl.trim()
+                  : undefined;
+              const previewDurationSec =
+                previewAudioUrl &&
+                typeof result.previewDurationSec === "number" &&
+                Number.isFinite(result.previewDurationSec) &&
+                result.previewDurationSec > 0
+                  ? Math.round(result.previewDurationSec)
+                  : undefined;
               // Spec 09：Psyber 写入/搬上共享书桌成功后直出可点开 DeskCard，不再藏入灰色工具手账折卡
               if (!emittedDeskCard) {
                 const summaryEntry: JournalStepTool = {
@@ -3493,6 +3521,8 @@ export class DirectEngine {
                   ok: result.ok,
                   kind: toolKind,
                   ...(previewImageUrl ? { previewImageUrl } : {}),
+                  ...(previewAudioUrl ? { previewAudioUrl } : {}),
+                  ...(previewDurationSec !== undefined ? { previewDurationSec } : {}),
                   ...(outboundMcpDetail ? { detail: outboundMcpDetail } : {}),
                 };
                 toolSummary.push(summaryEntry);
@@ -3507,6 +3537,8 @@ export class DirectEngine {
                 status: result.ok ? "done" : "error",
                 step,
                 ...(previewImageUrl ? { previewImageUrl } : {}),
+                ...(previewAudioUrl ? { previewAudioUrl } : {}),
+                ...(previewDurationSec !== undefined ? { previewDurationSec } : {}),
                 ...(outboundMcpDetail ? { detail: outboundMcpDetail } : {}),
               };
               upsertLiveToolProgress(doneProgress);

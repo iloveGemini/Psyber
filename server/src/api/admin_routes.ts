@@ -1238,6 +1238,15 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           400,
         );
       }
+      if (
+        body.cinema.audioRewindEnabled !== undefined &&
+        typeof body.cinema.audioRewindEnabled !== "boolean"
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "cinema.audioRewindEnabled 须为布尔值" } },
+          400,
+        );
+      }
       if (body.cinema.command !== undefined) {
         if (typeof body.cinema.command !== "string" || /[\0\r\n]/.test(body.cinema.command)) {
           return c.json(

@@ -46,13 +46,19 @@ class PendingVideoClip {
 class PendingSystemAudioClip {
   const PendingSystemAudioClip({
     required this.durationSec,
-    required this.bytes,
+    Uint8List? bytes,
+    this.mediaHash,
     this.mimeType = 'audio/mp4',
-  });
+    this.label,
+  }) : bytes = bytes;
 
   final double durationSec;
-  final Uint8List bytes;
+  final Uint8List? bytes;
+  final String? mediaHash;
   final String mimeType;
+  final String? label;
+
+  bool get hasUploadedMedia => mediaHash != null && mediaHash!.isNotEmpty;
 }
 
 /// 门态自适应输入台（Claude 双端交互架构）：
@@ -82,6 +88,7 @@ class AdaptiveComposer extends StatefulWidget {
     this.onRemoveVideoClip,
     this.onRemoveSystemAudioClip,
     this.onCapturedSystemAudio,
+    this.onSystemAudioRecordingChanged,
     this.systemAudioBridge,
     this.onClearSticker,
     this.onPasteClipboard,
@@ -125,6 +132,7 @@ class AdaptiveComposer extends StatefulWidget {
   final VoidCallback? onRemoveVideoClip;
   final VoidCallback? onRemoveSystemAudioClip;
   final ValueChanged<PendingSystemAudioClip>? onCapturedSystemAudio;
+  final ValueChanged<bool>? onSystemAudioRecordingChanged;
   final SystemAudioBridge? systemAudioBridge;
   final VoidCallback? onClearSticker;
   final Future<bool> Function()? onPasteClipboard;
@@ -734,8 +742,12 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   }
 
   void _resetSystemAudioState() {
+    final wasActive = _systemAudioMode != _SystemAudioCaptureMode.idle;
     _stopSystemAudioListeners();
     _sysAudioStartedAt = null;
+    if (wasActive) {
+      widget.onSystemAudioRecordingChanged?.call(false);
+    }
     if (mounted) {
       setState(() {
         _systemAudioMode = _SystemAudioCaptureMode.idle;
@@ -763,6 +775,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     }
 
     _inputFocusNode.unfocus();
+    widget.onSystemAudioRecordingChanged?.call(true);
     setState(() {
       _systemAudioMode = _SystemAudioCaptureMode.capturing;
       _sysAudioDurationSec = 0.0;
@@ -1442,6 +1455,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     unawaited(_sysAudioUpdateSub?.cancel());
     unawaited(_sysAudioAutoStopSub?.cancel());
     if (_isSystemAudioActive) {
+      widget.onSystemAudioRecordingChanged?.call(false);
       unawaited(_systemAudioBridge.cancelCapture());
     }
     _inputFocusNode.removeListener(_onFocusChanged);
@@ -2892,7 +2906,9 @@ class _PendingSystemAudioChip extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '电脑音频',
+                (clip.label != null && clip.label!.trim().isNotEmpty)
+                    ? clip.label!.trim()
+                    : '电脑音频',
                 style: TextStyle(fontSize: 12, color: colors.inkDeep),
               ),
               Text(

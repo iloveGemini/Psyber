@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/media/voice_bridge.dart';
 import '../../../core/models/models.dart';
 import '../../../core/translation/translation_bridge.dart';
 import '../../../shared/rich_message_text.dart';
@@ -1137,6 +1138,202 @@ class _JournalToolStep {
   final String label;
   final String status;
   final String? detail;
+}
+
+/// 主动电脑声音聆听（`listen_system_audio`）或全曲听歌回放（`music_listen`）独立卡片：
+/// - `listen_system_audio` 永不折叠进手账卡，清晰展示理由、状态与可回放音频；
+/// - 支持内联播放已落盘的 `/api/v1/media/<hash>` 原声片段。
+class AudioToolCard extends StatefulWidget {
+  const AudioToolCard({
+    super.key,
+    required this.label,
+    this.reason,
+    this.audioUrl,
+    this.durationSec,
+    this.profile,
+    this.isRunning = false,
+    this.isMusicTrack = false,
+    this.voiceBridge,
+  });
+
+  final String label;
+  final String? reason;
+  final String? audioUrl;
+  final int? durationSec;
+  final ConnectionProfile? profile;
+  final bool isRunning;
+  final bool isMusicTrack;
+  final VoiceBridge? voiceBridge;
+
+  @override
+  State<AudioToolCard> createState() => _AudioToolCardState();
+}
+
+class _AudioToolCardState extends State<AudioToolCard> {
+  bool _loading = false;
+
+  VoiceBridge get _bridge => widget.voiceBridge ?? NativeVoiceBridge.instance;
+
+  String _formatDur(int? sec) {
+    if (sec == null || sec <= 0) return '';
+    final m = sec ~/ 60;
+    final s = (sec % 60).toString().padLeft(2, '0');
+    return m > 0 ? '$m:$s' : '${sec}s';
+  }
+
+  Future<void> _togglePlay(bool isPlaying) async {
+    final url = widget.audioUrl?.trim();
+    final profile = widget.profile;
+    if (_loading || url == null || url.isEmpty || profile == null) return;
+    if (isPlaying) {
+      await _bridge.stopAudio();
+      return;
+    }
+    if (!_bridge.isSupported) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('当前平台暂不支持音频回放'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    setState(() => _loading = true);
+    try {
+      await _bridge.playAudio(
+        id: url,
+        url: profile.resolveMediaUrl(url),
+        token: profile.token,
+      );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('音频回放失败，请检查网络连接'),
+              duration: Duration(seconds: 2),
+            ),
+          );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final audioUrl = widget.audioUrl?.trim();
+    final canPlay = !widget.isRunning &&
+        audioUrl != null &&
+        audioUrl.isNotEmpty &&
+        widget.profile != null;
+    final durText = _formatDur(widget.durationSec);
+
+    return ValueListenableBuilder<VoicePlaybackState?>(
+      valueListenable: _bridge.playbackNotifier,
+      builder: (context, playback, _) {
+        final isPlaying = canPlay && playback != null && playback.id == audioUrl && playback.playing;
+        return Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: colors.celadonWash.withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colors.hairline),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                widget.isMusicTrack
+                    ? PhosphorIconsLight.headphones
+                    : PhosphorIconsLight.waveform,
+                size: 15,
+                color: colors.thresholdAmber,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.isRunning
+                          ? (widget.isMusicTrack ? '正在戴耳机听歌…' : '正在凑过来听电脑声音…')
+                          : widget.label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: colors.inkDeep,
+                      ),
+                    ),
+                    if (widget.reason != null && widget.reason!.trim().isNotEmpty)
+                      Text(
+                        '理由：${widget.reason!.trim()}',
+                        style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                      ),
+                  ],
+                ),
+              ),
+              if (canPlay) ...[
+                const SizedBox(width: 10),
+                InkWell(
+                  key: Key('audio_tool_play_$audioUrl'),
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => unawaited(_togglePlay(isPlaying)),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: isPlaying
+                          ? colors.thresholdAmber.withValues(alpha: 0.16)
+                          : colors.mineralCanvas.withValues(alpha: 0.9),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_loading)
+                          SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.5,
+                              color: colors.thresholdAmber,
+                            ),
+                          )
+                        else
+                          Icon(
+                            isPlaying ? PhosphorIconsFill.stop : PhosphorIconsFill.play,
+                            size: 12,
+                            color: colors.thresholdAmber,
+                          ),
+                        const SizedBox(width: 4),
+                        Text(
+                          isPlaying
+                              ? '停止'
+                              : (durText.isNotEmpty ? '回听 $durText' : '回听'),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colors.inkDeep,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
 }
 
 /// 隐私敏感工具（look_at_screen）独立卡片：永不混入聚合折叠卡，保障用户知情权。

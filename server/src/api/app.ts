@@ -2091,6 +2091,38 @@ export function createApp(deps: AppDeps): Hono {
       });
     });
 
+    app.post("/api/v1/activities/cinema/audio-clip", async (c) => {
+      let body: { durationSec?: unknown; secondsAgo?: unknown } = {};
+      try {
+        const raw = await c.req.text();
+        if (raw.trim()) {
+          body = JSON.parse(raw) as { durationSec?: unknown; secondsAgo?: unknown };
+        }
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      const durationSec =
+        typeof body.durationSec === "number" && Number.isFinite(body.durationSec)
+          ? Math.max(5, Math.min(30, Math.round(body.durationSec)))
+          : 15;
+      const secondsAgo =
+        typeof body.secondsAgo === "number" && Number.isFinite(body.secondsAgo) && body.secondsAgo >= 0
+          ? body.secondsAgo
+          : 0;
+      const res = await cinema.captureAudioClipToMedia({
+        durationSec,
+        secondsAgo,
+        signal: c.req.raw.signal,
+      });
+      if (!res.ok) {
+        return c.json(
+          { error: { code: res.code, message: res.error } },
+          res.status as 400 | 404 | 409 | 410 | 422 | 500 | 502,
+        );
+      }
+      return c.json(res);
+    });
+
     app.get("/api/v1/activities/cinema/characters", async (c) => {
       const drama = c.req.query("drama") ?? undefined;
       const result = await cinema.listCharacters(drama, c.req.raw.signal);

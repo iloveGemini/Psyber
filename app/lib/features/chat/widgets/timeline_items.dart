@@ -20,7 +20,7 @@ import 'turn_journal_card.dart';
 import 'video_tile.dart';
 import 'voice_tile.dart';
 
-export 'turn_journal_card.dart' show ModelSwitchDivider, ScreenToolCard, TurnJournalCard;
+export 'turn_journal_card.dart' show AudioToolCard, ModelSwitchDivider, ScreenToolCard, TurnJournalCard;
 
 /// 时间分隔线（当天内跨段 > 30 分钟或跨日出现）
 class TimelineDateDivider extends StatelessWidget {
@@ -644,11 +644,19 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     final screenTools = item.toolSummary
         .where((t) => t.isScreen)
         .toList(growable: false);
+    final audioTools = item.isAssistant
+        ? item.toolSummary.where((t) => t.isAudio).toList(growable: false)
+        : const <ToolSummaryItem>[];
+    final musicListenAudios = item.isAssistant
+        ? item.toolSummary
+            .where((t) => t.isMusicListen && t.hasPreviewAudio)
+            .toList(growable: false)
+        : const <ToolSummaryItem>[];
     // 服务端 journalSteps 保留 cinema.get_frame_at 以便无图/报错时自然回落进手账卡；
     // 正在调取或已携带预览图时由 isStandaloneCard 提拔为上方独立回看胶囊。
     final lookbackFrames = item.isAssistant
         ? item.toolSummary
-            .where((t) => t.isCinemaFrame && t.hasPreviewImage)
+            .where((t) => t.isCinemaFrame && (t.hasPreviewImage || t.hasPreviewAudio))
             .toList(growable: false)
         : const <ToolSummaryItem>[];
     final hasJournal = item.isAssistant &&
@@ -1144,6 +1152,28 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     screenshotUrl: st.screenshotUrl,
                     profile: profile,
                   ),
+                for (var i = 0; i < audioTools.length; i++)
+                  AudioToolCard(
+                    key: Key('audio_tool_${item.id}_$i'),
+                    label: audioTools[i].label.isNotEmpty
+                        ? audioTools[i].label
+                        : audioTools[i].name,
+                    reason: audioTools[i].reason ?? audioTools[i].detail,
+                    audioUrl: audioTools[i].previewAudioUrl,
+                    durationSec: audioTools[i].previewDurationSec,
+                    profile: profile,
+                  ),
+                for (var i = 0; i < musicListenAudios.length; i++)
+                  AudioToolCard(
+                    key: Key('music_listen_audio_${item.id}_$i'),
+                    label: musicListenAudios[i].label.isNotEmpty
+                        ? musicListenAudios[i].label
+                        : musicListenAudios[i].name,
+                    audioUrl: musicListenAudios[i].previewAudioUrl,
+                    durationSec: musicListenAudios[i].previewDurationSec,
+                    profile: profile,
+                    isMusicTrack: true,
+                  ),
                 if (lookbackFrames.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
@@ -1156,6 +1186,8 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                             key: Key('cinema_lookback_${item.id}_$i'),
                             label: lookbackFrames[i].label,
                             previewImageUrl: lookbackFrames[i].previewImageUrl,
+                            previewAudioUrl: lookbackFrames[i].previewAudioUrl,
+                            previewDurationSec: lookbackFrames[i].previewDurationSec,
                             profile: profile,
                           ),
                       ],
@@ -1727,8 +1759,16 @@ class StreamingAssistantBubble extends StatelessWidget {
     final colors = context.colors;
     final screenTools =
         active.tools.where((t) => t.isScreen).toList(growable: false);
+    final audioTools =
+        active.tools.where((t) => t.isAudio).toList(growable: false);
+    final musicListenAudios = active.tools
+        .where(
+          (t) => t.isMusicListen && (t.status == 'running' || t.hasPreviewAudio),
+        )
+        .toList(growable: false);
     final lookbackFrames = active.tools
-        .where((t) => t.isCinemaFrame && (t.status == 'running' || t.hasPreviewImage))
+        .where((t) =>
+            t.isCinemaFrame && (t.status == 'running' || t.hasPreviewImage || t.hasPreviewAudio))
         .toList(growable: false);
     final hasJournal = active.thinking.trim().isNotEmpty ||
         active.tools.any((t) => !t.isStandaloneCard) ||
@@ -1823,6 +1863,26 @@ class StreamingAssistantBubble extends StatelessWidget {
                         screenshotUrl: st.screenshotUrl,
                         isRunning: st.status == 'running',
                       ),
+                    for (final at in audioTools)
+                      AudioToolCard(
+                        key: Key('streaming_audio_tool_${at.callId}'),
+                        label: at.label,
+                        reason: at.reason ?? at.detail,
+                        audioUrl: at.previewAudioUrl,
+                        durationSec: at.previewDurationSec,
+                        profile: profile,
+                        isRunning: at.status == 'running',
+                      ),
+                    for (final ma in musicListenAudios)
+                      AudioToolCard(
+                        key: Key('streaming_music_listen_${ma.callId}'),
+                        label: ma.label,
+                        audioUrl: ma.previewAudioUrl,
+                        durationSec: ma.previewDurationSec,
+                        profile: profile,
+                        isRunning: ma.status == 'running',
+                        isMusicTrack: true,
+                      ),
                     if (lookbackFrames.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 8),
@@ -1835,6 +1895,8 @@ class StreamingAssistantBubble extends StatelessWidget {
                                 key: Key('streaming_cinema_lookback_${lf.callId}'),
                                 label: lf.label,
                                 previewImageUrl: lf.previewImageUrl,
+                                previewAudioUrl: lf.previewAudioUrl,
+                                previewDurationSec: lf.previewDurationSec,
                                 profile: profile,
                                 isRunning: lf.status == 'running',
                               ),

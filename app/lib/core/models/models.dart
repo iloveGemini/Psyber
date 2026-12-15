@@ -539,6 +539,8 @@ class ToolSummaryItem {
     this.kind = 'general',
     this.screenshotUrl,
     this.previewImageUrl,
+    this.previewAudioUrl,
+    this.previewDurationSec,
     this.reason,
     this.detail,
   });
@@ -549,13 +551,22 @@ class ToolSummaryItem {
   final String kind;
   final String? screenshotUrl;
   final String? previewImageUrl;
+  final String? previewAudioUrl;
+  final int? previewDurationSec;
   final String? reason;
   final String? detail;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
+  bool get isAudio => kind == 'audio';
   bool get isCinemaFrame => name == 'cinema.get_frame_at';
+  bool get isMusicListen => name == 'music_listen';
   bool get hasPreviewImage => (previewImageUrl?.trim().isNotEmpty ?? false);
-  bool get isStandaloneCard => isScreen || (isCinemaFrame && hasPreviewImage);
+  bool get hasPreviewAudio => (previewAudioUrl?.trim().isNotEmpty ?? false);
+  bool get isStandaloneCard =>
+      isScreen ||
+      isAudio ||
+      (isCinemaFrame && (hasPreviewImage || hasPreviewAudio)) ||
+      (isMusicListen && hasPreviewAudio);
 
   factory ToolSummaryItem.fromJson(Map<String, dynamic> json) {
     final rawDetail = json['detail'] as String?;
@@ -566,6 +577,8 @@ class ToolSummaryItem {
       kind: json['kind'] as String? ?? 'general',
       screenshotUrl: json['screenshotUrl'] as String?,
       previewImageUrl: json['previewImageUrl'] as String?,
+      previewAudioUrl: json['previewAudioUrl'] as String?,
+      previewDurationSec: (json['previewDurationSec'] as num?)?.toInt(),
       reason: json['reason'] as String?,
       detail: rawDetail != null && rawDetail.trim().isNotEmpty ? rawDetail.trim() : null,
     );
@@ -583,6 +596,8 @@ class ToolProgressItem {
     this.step,
     this.screenshotUrl,
     this.previewImageUrl,
+    this.previewAudioUrl,
+    this.previewDurationSec,
     this.reason,
     this.detail,
   });
@@ -595,14 +610,22 @@ class ToolProgressItem {
   final int? step;
   final String? screenshotUrl;
   final String? previewImageUrl;
+  final String? previewAudioUrl;
+  final int? previewDurationSec;
   final String? reason;
   final String? detail;
 
   bool get isScreen => kind == 'screen' || name == 'look_at_screen';
+  bool get isAudio => kind == 'audio';
   bool get isCinemaFrame => name == 'cinema.get_frame_at';
+  bool get isMusicListen => name == 'music_listen';
   bool get hasPreviewImage => (previewImageUrl?.trim().isNotEmpty ?? false);
+  bool get hasPreviewAudio => (previewAudioUrl?.trim().isNotEmpty ?? false);
   bool get isStandaloneCard =>
-      isScreen || (isCinemaFrame && (status == 'running' || hasPreviewImage));
+      isScreen ||
+      isAudio ||
+      (isCinemaFrame && (status == 'running' || hasPreviewImage || hasPreviewAudio)) ||
+      (isMusicListen && (status == 'running' || hasPreviewAudio));
 
   factory ToolProgressItem.fromJson(Map<String, dynamic> json) {
     final rawDetail = json['detail'] as String?;
@@ -615,10 +638,32 @@ class ToolProgressItem {
       step: (json['step'] as num?)?.toInt(),
       screenshotUrl: json['screenshotUrl'] as String?,
       previewImageUrl: json['previewImageUrl'] as String?,
+      previewAudioUrl: json['previewAudioUrl'] as String?,
+      previewDurationSec: (json['previewDurationSec'] as num?)?.toInt(),
       reason: json['reason'] as String?,
       detail: rawDetail != null && rawDetail.trim().isNotEmpty ? rawDetail.trim() : null,
     );
   }
+}
+
+/// 伴看条或全屏悬浮窗一键回溯剧声后暂存于待发区的伴看音频片段。
+@immutable
+class PendingCinemaAudioDraft {
+  const PendingCinemaAudioDraft({
+    required this.mediaHash,
+    required this.url,
+    required this.durationSec,
+    this.mimeType = 'audio/mp4',
+    this.source = 'system_audio',
+    this.label = '伴看剧声',
+  });
+
+  final String mediaHash;
+  final String url;
+  final double durationSec;
+  final String mimeType;
+  final String source;
+  final String label;
 }
 
 @immutable
@@ -3339,6 +3384,7 @@ class CinemaSettings {
     this.cwd,
     this.startTimeoutMs = 8000,
     this.stopOnEnd = true,
+    this.audioRewindEnabled = true,
     this.relayEnabled = true,
     this.relayPollIntervalSec = 20,
     this.relayThreshold = 75,
@@ -3356,6 +3402,7 @@ class CinemaSettings {
   final String? cwd;
   final int startTimeoutMs;
   final bool stopOnEnd;
+  final bool audioRewindEnabled;
   final bool relayEnabled;
   final int relayPollIntervalSec;
   final int relayThreshold;
@@ -3379,6 +3426,7 @@ class CinemaSettings {
           : null,
       startTimeoutMs: (json['startTimeoutMs'] as num?)?.toInt() ?? 8000,
       stopOnEnd: json['stopOnEnd'] != false,
+      audioRewindEnabled: json['audioRewindEnabled'] != false,
       relayEnabled: json['relayEnabled'] != false,
       relayPollIntervalSec: (json['relayPollIntervalSec'] as num?)?.toInt() ?? 20,
       relayThreshold: (json['relayThreshold'] as num?)?.toInt() ?? 75,
@@ -3400,6 +3448,7 @@ class CinemaBridgeInfo {
     this.canAutoStart = false,
     this.managedByServer = false,
     this.stopOnEnd = true,
+    this.audioRewindEnabled = true,
     this.relayEnabled = true,
     this.relaySegmentsCount = 0,
     this.relayChars = 0,
@@ -3419,6 +3468,7 @@ class CinemaBridgeInfo {
   final bool canAutoStart;
   final bool managedByServer;
   final bool stopOnEnd;
+  final bool audioRewindEnabled;
   final bool relayEnabled;
   final int relaySegmentsCount;
   final int relayChars;
@@ -3441,6 +3491,7 @@ class CinemaBridgeInfo {
       canAutoStart: json['canAutoStart'] == true,
       managedByServer: json['managedByServer'] == true,
       stopOnEnd: json['stopOnEnd'] != false,
+      audioRewindEnabled: json['audioRewindEnabled'] != false,
       relayEnabled: json['relayEnabled'] != false,
       relaySegmentsCount: (json['relaySegmentsCount'] as num?)?.toInt() ?? 0,
       relayChars: (json['relayChars'] as num?)?.toInt() ?? 0,

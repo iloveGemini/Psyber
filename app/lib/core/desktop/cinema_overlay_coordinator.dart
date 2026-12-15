@@ -34,7 +34,11 @@ class CinemaOverlayCoordinator {
     required ValueListenable<TurnFailureState?> turnFailureListenable,
     required ValueListenable<DoorStatus> doorListenable,
     required ValueListenable<String> voiceLocaleListenable,
-    required Future<SendMessageResult?> Function(String text) onSendMessage,
+    ValueListenable<PendingCinemaAudioDraft?>? pendingCinemaAudioListenable,
+    ValueListenable<bool>? capturingCinemaAudioListenable,
+    Future<PendingCinemaAudioDraft?> Function()? onCaptureCinemaAudio,
+    VoidCallback? onClearPendingCinemaAudio,
+    required Future<SendMessageResult?> Function(String text, {VoiceClipInfo? voiceClip}) onSendMessage,
   })  : _api = api,
         _bridge = bridge,
         _voiceBridge = voiceBridge,
@@ -47,12 +51,18 @@ class CinemaOverlayCoordinator {
         _turnFailureListenable = turnFailureListenable,
         _doorListenable = doorListenable,
         _voiceLocaleListenable = voiceLocaleListenable,
+        _pendingCinemaAudioListenable = pendingCinemaAudioListenable,
+        _capturingCinemaAudioListenable = capturingCinemaAudioListenable,
+        _onCaptureCinemaAudio = onCaptureCinemaAudio,
+        _onClearPendingCinemaAudio = onClearPendingCinemaAudio,
         _onSendMessage = onSendMessage {
     _bridge.setCallbacks(
       onSendMessage: _handleOverlaySendMessage,
       onToggleVoice: _handleToggleVoice,
       onStopVoiceAndSend: _handleStopVoiceAndSend,
       onCancelVoice: _handleCancelVoice,
+      onCaptureCinemaAudio: _handleCaptureCinemaAudio,
+      onClearPendingCinemaAudio: _handleClearPendingCinemaAudio,
       onCloseOverlay: () => setEnabled(false),
       onBringMainWindowToFront: _handleBringMainWindowToFront,
     );
@@ -72,7 +82,11 @@ class CinemaOverlayCoordinator {
   final ValueListenable<TurnFailureState?> _turnFailureListenable;
   final ValueListenable<DoorStatus> _doorListenable;
   final ValueListenable<String> _voiceLocaleListenable;
-  final Future<SendMessageResult?> Function(String text) _onSendMessage;
+  final ValueListenable<PendingCinemaAudioDraft?>? _pendingCinemaAudioListenable;
+  final ValueListenable<bool>? _capturingCinemaAudioListenable;
+  final Future<PendingCinemaAudioDraft?> Function()? _onCaptureCinemaAudio;
+  final VoidCallback? _onClearPendingCinemaAudio;
+  final Future<SendMessageResult?> Function(String text, {VoiceClipInfo? voiceClip}) _onSendMessage;
 
   final ValueNotifier<bool> activeNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<String> hotkeyLabelNotifier = ValueNotifier<String>('⌥ Space');
@@ -229,6 +243,8 @@ class CinemaOverlayCoordinator {
     _turnErrorListenable.addListener(_scheduleSync);
     _turnFailureListenable.addListener(_scheduleSync);
     _doorListenable.addListener(_scheduleSync);
+    _pendingCinemaAudioListenable?.addListener(_scheduleSync);
+    _capturingCinemaAudioListenable?.addListener(_scheduleSync);
   }
 
   void _detachStateListeners() {
@@ -240,6 +256,8 @@ class CinemaOverlayCoordinator {
     _turnErrorListenable.removeListener(_scheduleSync);
     _turnFailureListenable.removeListener(_scheduleSync);
     _doorListenable.removeListener(_scheduleSync);
+    _pendingCinemaAudioListenable?.removeListener(_scheduleSync);
+    _capturingCinemaAudioListenable?.removeListener(_scheduleSync);
   }
 
   void _scheduleSync({bool immediate = false}) {
@@ -261,18 +279,49 @@ class CinemaOverlayCoordinator {
 
   Future<void> _handleOverlaySendMessage(String rawText) async {
     final text = rawText.trim();
-    if (_disposed || text.isEmpty) return;
+    final pendingAudio = _pendingCinemaAudioListenable?.value;
+    if (_disposed || (text.isEmpty && pendingAudio == null)) return;
     _sending = true;
     _overlayErrorText = null;
     _scheduleSync(immediate: true);
     try {
-      await _onSendMessage(text);
+      final voiceClip = pendingAudio == null
+          ? null
+          : VoiceClipInfo(
+              mediaHash: pendingAudio.mediaHash,
+              durationSec: pendingAudio.durationSec,
+              mimeType: pendingAudio.mimeType,
+              source: pendingAudio.source,
+            );
+      final res = await _onSendMessage(text, voiceClip: voiceClip);
+      if (res != null && pendingAudio != null) {
+        _onClearPendingCinemaAudio?.call();
+      }
     } catch (e) {
       _overlayErrorText = '发送失败：$e';
     } finally {
       _sending = false;
       _scheduleSync(immediate: true);
     }
+  }
+
+  Future<void> _handleCaptureCinemaAudio() async {
+    if (_disposed || _onCaptureCinemaAudio == null) return;
+    _overlayErrorText = null;
+    _scheduleSync(immediate: true);
+    try {
+      await _onCaptureCinemaAudio();
+    } catch (e) {
+      _overlayErrorText = '回溯剧声失败：$e';
+    } finally {
+      _scheduleSync(immediate: true);
+    }
+  }
+
+  Future<void> _handleClearPendingCinemaAudio() async {
+    if (_disposed) return;
+    _onClearPendingCinemaAudio?.call();
+    _scheduleSync(immediate: true);
   }
 
   Future<void> _handleToggleVoice() async {
@@ -503,6 +552,15 @@ class CinemaOverlayCoordinator {
         'level': _voiceLevel,
         'committedText': _voiceCommittedText,
         'commitSeq': _voiceCommitSeq,
+      },
+      'audioRewind': <String, dynamic>{
+        'enabled': activity != null &&
+            activity.slug == 'cinema' &&
+            activity.metadata['audioRewindEnabled'] != false &&
+            _onCaptureCinemaAudio != null,
+        'capturing': _capturingCinemaAudioListenable?.value == true,
+        'pendingDurationSec': _pendingCinemaAudioListenable?.value?.durationSec,
+        'pendingLabel': _pendingCinemaAudioListenable?.value?.label ?? '',
       },
     };
   }

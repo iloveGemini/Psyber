@@ -408,7 +408,8 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
    - 按 `external_ref = "netease:song/<id>"` 查找或自动新建单曲档（异步补全封面、年份与专辑元信息），绝不重复建档；
    - 更新 `user` 参与记录：`progress_unit = 'plays'`，`progress_value = playCount`（单调递增），`progress_label = "听过 N 次"`；
    - 无记录或 `want` → 自动置为 `done`（若 `playCount >= frequentThreshold` 直接置为 `doing`）；`done` 且 `playCount >= frequentThreshold` → 自动晋升为 `doing`（常听）；用户手动标过 `paused` / `dropped` 时**尊重手动选择不覆写状态**，仅累加播放次数；
-   - 若该次播放由 Psyber 主动点歌（`emitter === 'agent'`），`mode` 记为 `together` 并同步为 `resident` 记一次收听。
+   - 若该次播放由 Psyber 主动点歌（`emitter === 'agent'`），`mode` 记为 `together` 并同步为 `resident` 记一次收听；
+   - 若 Psyber 通过 `music_listen` 自己戴耳机独立听完一首网易云单曲（不改动用户播放器），当 `hub.enabled && hub.music.autoArchiveEnabled` 时，同步为 `resident` 在架子上自动建档并记一条听过（`mode: "solo"`，若原为 `together` 则保留 `together`；同样遵循 `frequentThreshold` 晋升「常听」且不覆盖手动 `paused`/`dropped`）。
 
 **新增与扩展接口**（均在 `/api/v1/hub/*` 鉴权与 `hub.enabled` 守卫内）：
 

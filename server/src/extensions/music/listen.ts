@@ -1,0 +1,787 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { Clock } from "../../core/clock.ts";
+import type { MediaStore } from "../../core/media.ts";
+import type { AudioDigestClient } from "../../llm/audio_digest.ts";
+import { normalizeAudioMimeType } from "../../llm/client.ts";
+import { withTimeoutSignal } from "../../llm/router.ts";
+import type { ToolRegistry } from "../../tools/registry.ts";
+import { parseLrcLines } from "./lyrics.ts";
+import type { MusicService } from "./service.ts";
+import { MusicError, type MusicTrack } from "./types.ts";
+
+/** 单次整首聆听送往模型与落盘媒体仓的音频字节上限（15 MB，兼顾 Gemini 20 MB inlineData 上限与 base64 膨胀） */
+export const MAX_MUSIC_LISTEN_BYTES = 15 * 1024 * 1024;
+/** 本地无损/超大音频触发自动轻量压缩的阈值（12 MB） */
+const LOCAL_TRANSCODE_THRESHOLD_BYTES = 12 * 1024 * 1024;
+/** 允许参与本地转码的原始音频文件上限（120 MB，防止恶意超大文件拖垮磁盘/进程） */
+const MAX_LOCAL_RAW_FILE_BYTES = 120 * 1024 * 1024;
+/** 单首曲目时长硬护栏（12 分钟；屏蔽 1 小时播客/合集，覆盖常规与偏长曲目） */
+export const MAX_MUSIC_LISTEN_DURATION_SEC = 12 * 60;
+/** 远程音频拉取超时（毫秒） */
+const AUDIO_DOWNLOAD_TIMEOUT_MS = 30_000;
+/** 附带给模型的最大歌词字数 */
+const MAX_LYRICS_CHARS = 4_000;
+
+export interface MusicListenToolDeps {
+  media: MediaStore;
+  clock: Clock;
+  /** 动态判断当前主对话模型是否支持直接聆听音频原声 */
+  supportsAudioInput?: () => boolean;
+  /** 主模型不支持直听音频时，按整首音乐模式走音频理解摘要通道 */
+  audioDigestClient?: AudioDigestClient;
+  /** Psyber 独立听完歌曲后同步在音乐架子留痕（返回架子条目 ID，可选） */
+  onResidentTrackListened?: (track: MusicTrack) => { id: string } | null | void;
+  /** 可选自定义 fetch，供单测离线拦截外部音频下载 */
+  fetchImpl?: typeof fetch;
+  /** 可选自定义轻量转码器（默认在 macOS 尝试 afconvert，其次 ffmpeg） */
+  transcodeImpl?: (
+    inputPath: string,
+    signal?: AbortSignal,
+  ) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  /** 可选自定义时间段切片器（默认走 ffmpeg 按 startSec/durationSec 切出 96k AAC .m4a） */
+  clipImpl?: (
+    input: { filePath?: string; bytes?: Uint8Array; mimeType?: string },
+    startSec: number,
+    durationSec: number,
+    signal?: AbortSignal,
+  ) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+}
+
+function inferAudioMimeType(
+  contentType: string | null | undefined,
+  urlOrPath: string,
+  audioTypeHint?: string,
+): string {
+  const ct = (contentType || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (ct.startsWith("audio/")) {
+    return normalizeAudioMimeType(ct);
+  }
+  const hint = (audioTypeHint || "").trim().toLowerCase();
+  if (hint === "mp3") return "audio/mpeg";
+  if (hint === "m4a" || hint === "mp4") return "audio/mp4";
+  if (hint === "aac") return "audio/aac";
+  if (hint === "ogg") return "audio/ogg";
+  if (hint === "wav") return "audio/wav";
+  if (hint === "flac") return "audio/flac";
+
+  const cleanPath = urlOrPath.split("?")[0]?.toLowerCase() ?? "";
+  if (cleanPath.endsWith(".mp3")) return "audio/mpeg";
+  if (cleanPath.endsWith(".m4a") || cleanPath.endsWith(".mp4")) return "audio/mp4";
+  if (cleanPath.endsWith(".aac")) return "audio/aac";
+  if (cleanPath.endsWith(".ogg")) return "audio/ogg";
+  if (cleanPath.endsWith(".wav")) return "audio/wav";
+  if (cleanPath.endsWith(".flac")) return "audio/flac";
+  return "audio/mpeg";
+}
+
+function formatDurationLabel(sec?: number): string {
+  if (!sec || !Number.isFinite(sec) || sec <= 0) return "未知时长";
+  const rounded = Math.round(sec);
+  const m = Math.floor(rounded / 60);
+  const s = rounded % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function formatCleanLyrics(lrcText?: string, maxChars = MAX_LYRICS_CHARS): string | null {
+  if (!lrcText || !lrcText.trim()) return null;
+  const parsed = parseLrcLines(lrcText);
+  let text =
+    parsed.length > 0
+      ? parsed.map((line) => line.text).join("\n")
+      : lrcText
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join("\n");
+  text = text.trim();
+  if (!text) return null;
+  if (text.length > maxChars) {
+    return `${text.slice(0, maxChars - 1)}…`;
+  }
+  return text;
+}
+
+export function formatWindowedLyrics(
+  lrcText: string | undefined,
+  startSec: number,
+  endSec: number,
+): string | null {
+  if (!lrcText || !lrcText.trim()) return null;
+  const parsed = parseLrcLines(lrcText);
+  if (parsed.length === 0) return formatCleanLyrics(lrcText, 800);
+  const winStart = Math.max(0, startSec - 5);
+  const winEnd = endSec + 5;
+  const matched = parsed.filter((line) => line.timeSec >= winStart && line.timeSec <= winEnd);
+  if (matched.length === 0) return null;
+  return matched
+    .map((line) => `[${formatDurationLabel(line.timeSec)}] ${line.text}`)
+    .join("\n");
+}
+
+async function fetchAudioBytesWithLimit(
+  url: string,
+  opts: {
+    fetchImpl: typeof fetch;
+    signal?: AbortSignal;
+    maxBytes: number;
+    timeoutMs?: number;
+    audioTypeHint?: string;
+  },
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  const { signal, cleanup } = withTimeoutSignal(opts.signal, opts.timeoutMs ?? AUDIO_DOWNLOAD_TIMEOUT_MS);
+  try {
+    const res = await opts.fetchImpl(url, {
+      method: "GET",
+      redirect: "follow",
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`AUDIO_HTTP_${res.status}`);
+    }
+    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > opts.maxBytes) {
+      throw new Error("AUDIO_TOO_LARGE");
+    }
+
+    const mimeType = inferAudioMimeType(res.headers.get("content-type"), url, opts.audioTypeHint);
+    if (!res.body) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength === 0) throw new Error("AUDIO_EMPTY");
+      if (buf.byteLength > opts.maxBytes) throw new Error("AUDIO_TOO_LARGE");
+      return { bytes: buf, mimeType };
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > opts.maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error("AUDIO_TOO_LARGE");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (total === 0) throw new Error("AUDIO_EMPTY");
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { bytes: merged, mimeType };
+  } finally {
+    cleanup();
+  }
+}
+
+async function defaultTranscodeLocalAudioToAac(
+  inputPath: string,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  const tmpOut = path.join(
+    os.tmpdir(),
+    `psyber-music-${crypto.randomBytes(6).toString("hex")}.m4a`,
+  );
+  const runCmd = async (cmd: string[]): Promise<boolean> => {
+    try {
+      const proc = Bun.spawn(cmd, {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const onAbort = () => {
+        try {
+          proc.kill();
+        } catch {
+          // 忽略已退出
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const code = await proc.exited;
+        return code === 0 && !signal?.aborted;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    } catch {
+      return false;
+    }
+  };
+
+  try {
+    let ok = false;
+    if (process.platform === "darwin") {
+      ok = await runCmd([
+        "afconvert",
+        "-f",
+        "m4af",
+        "-d",
+        "aac",
+        "-b",
+        "96000",
+        inputPath,
+        tmpOut,
+      ]);
+    }
+    if (!ok && !signal?.aborted) {
+      ok = await runCmd([
+        "ffmpeg",
+        "-y",
+        "-i",
+        inputPath,
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        tmpOut,
+      ]);
+    }
+    if (!ok) return null;
+    const bytes = new Uint8Array(await fs.readFile(tmpOut));
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MUSIC_LISTEN_BYTES) {
+      return null;
+    }
+    return { bytes, mimeType: "audio/mp4" };
+  } catch {
+    return null;
+  } finally {
+    await fs.unlink(tmpOut).catch(() => {});
+  }
+}
+
+async function defaultClipAudioSegment(
+  input: { filePath?: string; bytes?: Uint8Array; mimeType?: string },
+  startSec: number,
+  durationSec: number,
+  signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+  if (signal?.aborted) return null;
+  const uid = crypto.randomBytes(6).toString("hex");
+  const tmpOut = path.join(os.tmpdir(), `psyber-music-clip-${uid}.m4a`);
+  let tmpIn: string | null = null;
+  try {
+    let sourcePath = input.filePath;
+    if (!sourcePath && input.bytes) {
+      const ext =
+        input.mimeType === "audio/mp4"
+          ? ".m4a"
+          : input.mimeType === "audio/flac"
+            ? ".flac"
+            : input.mimeType === "audio/wav"
+              ? ".wav"
+              : ".mp3";
+      tmpIn = path.join(os.tmpdir(), `psyber-music-src-${uid}${ext}`);
+      await fs.writeFile(tmpIn, input.bytes);
+      sourcePath = tmpIn;
+    }
+    if (!sourcePath) return null;
+
+    const proc = Bun.spawn(
+      [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        String(Math.max(0, Number(startSec.toFixed(2)))),
+        "-t",
+        String(Math.max(5, Math.min(60, Number(durationSec.toFixed(2))))),
+        "-i",
+        sourcePath,
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        tmpOut,
+      ],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    const onAbort = () => {
+      try {
+        proc.kill();
+      } catch {
+        // ignore
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((resolve) => {
+          timer = setTimeout(() => {
+            onAbort();
+            resolve(-1);
+          }, 25_000);
+        }),
+      ]);
+      if (code !== 0) return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    const bytes = new Uint8Array(await fs.readFile(tmpOut));
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MUSIC_LISTEN_BYTES) {
+      return null;
+    }
+    return { bytes, mimeType: "audio/mp4" };
+  } catch {
+    return null;
+  } finally {
+    await fs.unlink(tmpOut).catch(() => {});
+    if (tmpIn) {
+      await fs.unlink(tmpIn).catch(() => {});
+    }
+  }
+}
+
+/**
+ * 注册 Tier 3 音乐聆听与回溯工具 `music_listen`：
+ * - 默认在服务端拉取整首歌曲（网易云优先 standard 128k MP3，本地曲库按需轻量转码），绝不抢占或吵响用户播放器；
+ * - 支持传入 `recent_sec`（5..60）按唱片角当前实时播放进度回溯刚刚播过的那一段，或传入 `start_sec` + `duration_sec` 精准听某段副歌/间奏；
+ * - 音频落盘 MediaStore 保留 `media:<hash>`，支持前端回放与后续 `view_media` 重听；
+ * - 整首听完网易云曲目后自动在音乐架子为 `resident` 记一条听过（短片段回溯不重复刷计次）。
+ */
+export function registerMusicListenTool(
+  registry: ToolRegistry,
+  service: MusicService,
+  deps: MusicListenToolDeps,
+): void {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const transcodeImpl = deps.transcodeImpl ?? defaultTranscodeLocalAudioToAac;
+  const clipImpl = deps.clipImpl ?? defaultClipAudioSegment;
+
+  registry.register({
+    name: "music_listen",
+    tier: 3,
+    security: "auto",
+    description:
+      "自己戴耳机静静听完一整首歌（无需对方开启播放器，也不会改动唱片角正在播的音乐），或回溯正在播的刚刚那一段/指定段落。省略片段参数默认听全曲；传 recent_sec=15..30 可直接回溯唱片角当前歌曲刚刚播过的那一段；传 start_sec 与 duration_sec 可精准听某一小段。",
+    tags: [
+      "music",
+      "song",
+      "listen",
+      "audio",
+      "hear",
+      "track",
+      "clip",
+      "rewind",
+      "听歌",
+      "听一整首",
+      "回溯",
+      "刚刚那段",
+      "副歌",
+      "聆听",
+      "原声",
+      "旋律",
+      "音乐",
+      "唱片",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "要听的曲目 ID（如 netease:12345 或 local:xxx，可从 music_search / music_playlist / 架子获得）",
+        },
+        query: {
+          type: "string",
+          description: "未传 id 时按歌名或歌手关键词搜索并听首条匹配曲目",
+        },
+        recent_sec: {
+          type: "integer",
+          description: "可选：仅回溯唱片角当前正在播歌曲「刚刚播过的最近 N 秒」（5~60 秒），省略则听整首",
+        },
+        start_sec: {
+          type: "integer",
+          description: "可选：指定从歌曲第几秒开始切片聆听（≥0，配合 duration_sec 使用）",
+        },
+        duration_sec: {
+          type: "integer",
+          description: "可选：配合 start_sec 使用的切片时长（5~60 秒，默认 20 秒）",
+        },
+      },
+    },
+    execute: async (args, ctx) => {
+      if (!service.getMusicConfig().enabled) {
+        return { ok: false, output: "唱片角功能未开启，暂时无法拉取歌曲音频。" };
+      }
+
+      const rawId = typeof args.id === "string" ? args.id.trim() : "";
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      const rawRecentSec =
+        typeof args.recent_sec === "number" && Number.isFinite(args.recent_sec)
+          ? Math.max(5, Math.min(60, Math.round(args.recent_sec)))
+          : null;
+      const rawStartSec =
+        typeof args.start_sec === "number" && Number.isFinite(args.start_sec)
+          ? Math.max(0, Math.floor(args.start_sec))
+          : null;
+      const rawClipDurationSec =
+        typeof args.duration_sec === "number" && Number.isFinite(args.duration_sec)
+          ? Math.max(5, Math.min(60, Math.round(args.duration_sec)))
+          : 20;
+
+      const playbackState = service.getState();
+      let targetId = "";
+      let metaHint: MusicTrack | null = null;
+
+      if (rawId) {
+        if (service.isKnownTrack(rawId)) {
+          targetId = rawId;
+          metaHint = service.getKnownTrack(rawId);
+        } else if (/^netease:\d+$/.test(rawId)) {
+          targetId = rawId;
+        } else {
+          return {
+            ok: false,
+            output: `还不认识曲目 ID「${rawId}」，请先用 music_search 或 music_playlist 搜索确认，或直接传 query 关键词。`,
+          };
+        }
+      } else if (query) {
+        let found: MusicTrack[];
+        try {
+          found = await service.search(query, "all", 5);
+        } catch (err) {
+          const msg = err instanceof MusicError ? err.message : "搜歌失败";
+          return { ok: false, output: `搜索「${query}」时遇到问题：${msg}` };
+        }
+        if (found.length === 0) {
+          return { ok: false, output: `没有搜到和「${query}」相关的歌曲，换个关键词试试？` };
+        }
+        targetId = found[0]!.id;
+        metaHint = found[0]!;
+      } else {
+        const cur = playbackState.currentTrack;
+        if (!cur) {
+          return {
+            ok: false,
+            output: "唱片角当前没有正在播放的歌曲，请传入 id 或 query 指定想听的歌。",
+          };
+        }
+        targetId = cur.id;
+        metaHint = cur;
+      }
+
+      let track: MusicTrack | null = null;
+      let audioBytes: Uint8Array | null = null;
+      let audioMimeType = "audio/mpeg";
+      let localSourcePath: string | undefined;
+      let localFileSize = 0;
+      let localRawMimeType = "";
+      let isTrial = false;
+      let trialDurationSec: number | undefined;
+
+      const loadFullLocalAudio = async (): Promise<
+        { ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }
+      > => {
+        if (!localSourcePath) {
+          return { ok: false, error: "本地音频路径缺失，无法读取。" };
+        }
+        const needsTranscode =
+          localFileSize > LOCAL_TRANSCODE_THRESHOLD_BYTES ||
+          localRawMimeType === "audio/flac" ||
+          localRawMimeType === "audio/wav";
+        if (needsTranscode) {
+          const transcoded = await transcodeImpl(localSourcePath, ctx.signal);
+          if (transcoded) {
+            return { ok: true, bytes: transcoded.bytes, mimeType: transcoded.mimeType };
+          }
+        }
+        if (localFileSize > MAX_MUSIC_LISTEN_BYTES) {
+          const title = track?.title ?? targetId;
+          return {
+            ok: false,
+            error: `本地歌曲《${title}》体积较大（${(localFileSize / (1024 * 1024)).toFixed(1)} MB）且未能自动压成轻量格式，暂无法直接送入模型聆听。`,
+          };
+        }
+        return {
+          ok: true,
+          bytes: new Uint8Array(await fs.readFile(localSourcePath)),
+          mimeType: normalizeAudioMimeType(localRawMimeType),
+        };
+      };
+
+      // 是否属于片段回溯/指定段落模式
+      const wantRecent = rawRecentSec !== null;
+      const wantExplicitSlice = !wantRecent && rawStartSec !== null;
+      const wantClip = wantRecent || wantExplicitSlice;
+
+      try {
+        if (targetId.startsWith("local:")) {
+          const [localFile, resolved] = await Promise.all([
+            service.local.resolveLocalFile(targetId),
+            service.local.resolveTrack(targetId),
+          ]);
+          if (!localFile || !resolved) {
+            return { ok: false, output: `在本地曲库里找不到曲目 ${targetId}。` };
+          }
+          if (localFile.size > MAX_LOCAL_RAW_FILE_BYTES) {
+            return {
+              ok: false,
+              output: `本地歌曲《${resolved.title}》文件过大（${(localFile.size / (1024 * 1024)).toFixed(1)} MB），超出单次聆听上限。`,
+            };
+          }
+          track = resolved;
+          localSourcePath = localFile.filePath;
+          localFileSize = localFile.size;
+          localRawMimeType = localFile.mimeType;
+          audioMimeType = normalizeAudioMimeType(localFile.mimeType);
+          if (!wantClip) {
+            const fullLocal = await loadFullLocalAudio();
+            if (!fullLocal.ok) {
+              return { ok: false, output: fullLocal.error };
+            }
+            audioBytes = fullLocal.bytes;
+            audioMimeType = fullLocal.mimeType;
+          }
+        } else {
+          const listenResolved = await service.netease.resolveTrackForListen(targetId, metaHint);
+          if (!listenResolved || !listenResolved.track.streamUrl) {
+            return { ok: false, output: `暂时拿不到曲目 ${targetId} 的音频播放地址。` };
+          }
+          track = listenResolved.track;
+          isTrial = listenResolved.isTrial;
+          trialDurationSec = listenResolved.trialDurationSec;
+
+          if (!isTrial && !wantClip && track.durationSec && track.durationSec > MAX_MUSIC_LISTEN_DURATION_SEC) {
+            return {
+              ok: false,
+              output: `《${track.title}》时长约 ${formatDurationLabel(track.durationSec)}，超过单次全曲直听上限（${Math.floor(MAX_MUSIC_LISTEN_DURATION_SEC / 60)} 分钟），暂不整首下载。`,
+            };
+          }
+
+          const streamUrl = listenResolved.track.streamUrl;
+          const downloaded = await fetchAudioBytesWithLimit(streamUrl, {
+            fetchImpl,
+            signal: ctx.signal,
+            maxBytes: MAX_MUSIC_LISTEN_BYTES,
+            audioTypeHint: listenResolved.audioType,
+          });
+          audioBytes = downloaded.bytes;
+          audioMimeType = downloaded.mimeType;
+        }
+      } catch (err) {
+        if (ctx.signal?.aborted) {
+          return { ok: false, output: "本次听歌已取消。" };
+        }
+        if (err instanceof MusicError) {
+          return { ok: false, output: err.message };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "AUDIO_TOO_LARGE") {
+          return {
+            ok: false,
+            output: `这首歌的音频文件超过 ${Math.round(MAX_MUSIC_LISTEN_BYTES / (1024 * 1024))} MB 上限，暂无法整首送入模型聆听。`,
+          };
+        }
+        return { ok: false, output: `拉取歌曲音频失败（${msg}），稍后再试。` };
+      }
+
+      if (!track) {
+        return { ok: false, output: "未能读取到曲目信息。" };
+      }
+
+      let isClipped = false;
+      let clipStartSec = 0;
+      let clipEndSec = 0;
+      let clipFallbackNote = "";
+
+      if (wantClip) {
+        const isCurrentTrack = playbackState.currentTrack?.id === track.id;
+        const basePosSec = isCurrentTrack ? Math.max(0, Number(playbackState.positionSec ?? 0)) : 0;
+        const elapsedSinceUpdateSec =
+          isCurrentTrack && playbackState.isPlaying && playbackState.updatedAt > 0
+            ? Math.max(0, Math.min(300, (deps.clock.now() - playbackState.updatedAt) / 1000))
+            : 0;
+        const estimatedPosSec = basePosSec + elapsedSinceUpdateSec;
+        const maxTrackSec = isTrial
+          ? (trialDurationSec ?? 30)
+          : (track.durationSec && track.durationSec > 0 ? track.durationSec : undefined);
+        const clampedCurrentPos =
+          maxTrackSec !== undefined ? Math.min(maxTrackSec, estimatedPosSec) : estimatedPosSec;
+
+        let reqDur = wantRecent ? rawRecentSec! : rawClipDurationSec;
+        let reqStart = wantRecent
+          ? Math.max(0, clampedCurrentPos - reqDur)
+          : rawStartSec!;
+        if (maxTrackSec !== undefined && reqStart >= maxTrackSec) {
+          reqStart = Math.max(0, maxTrackSec - reqDur);
+        }
+        if (maxTrackSec !== undefined && reqStart + reqDur > maxTrackSec) {
+          reqDur = Math.max(5, Math.round(maxTrackSec - reqStart));
+        }
+
+        const clipped = await clipImpl(
+          localSourcePath
+            ? { filePath: localSourcePath, mimeType: audioMimeType }
+            : { bytes: audioBytes ?? undefined, mimeType: audioMimeType },
+          reqStart,
+          reqDur,
+          ctx.signal,
+        );
+        if (clipped && clipped.bytes.byteLength > 0) {
+          audioBytes = clipped.bytes;
+          audioMimeType = clipped.mimeType;
+          isClipped = true;
+          clipStartSec = Math.floor(reqStart);
+          clipEndSec = Math.round(reqStart + reqDur);
+        } else {
+          // 切片器不可用（如环境无 ffmpeg）时回退整首，保证不硬失败
+          if (!audioBytes && localSourcePath) {
+            const fullLocal = await loadFullLocalAudio();
+            if (!fullLocal.ok) {
+              return { ok: false, output: fullLocal.error };
+            }
+            audioBytes = fullLocal.bytes;
+            audioMimeType = fullLocal.mimeType;
+          }
+          clipFallbackNote = "（注：当前环境未能按时间段切片，已自动改为提供整首音频。）";
+        }
+      }
+
+      if (!audioBytes || audioBytes.byteLength === 0) {
+        return { ok: false, output: "未能读取到有效音频数据。" };
+      }
+
+      const saved = await deps.media.save({
+        bytes: audioBytes,
+        mimeType: audioMimeType,
+        origin: "music_listen",
+        nowMs: deps.clock.now(),
+        pinned: true,
+      });
+
+      // 记住该曲目以便后续顺手调用 music_play / music_comments
+      service.rememberTracks([track]);
+
+      let shelfItemId: string | null = null;
+      if (!isClipped) {
+        try {
+          const recorded = deps.onResidentTrackListened?.(track);
+          if (recorded && typeof recorded === "object" && typeof recorded.id === "string") {
+            shelfItemId = recorded.id;
+          }
+        } catch {
+          // 架子记账异常不影响听歌主流程
+        }
+      }
+
+      const effectiveDurationSec = isClipped
+        ? Math.max(1, clipEndSec - clipStartSec)
+        : isTrial
+          ? (trialDurationSec ?? 30)
+          : (track.durationSec ?? Math.max(1, Math.round(audioBytes.byteLength / 16_000)));
+      const trackLabel = `${track.artist} - 《${track.title}》`;
+      const cleanedLyrics = isClipped
+        ? (formatWindowedLyrics(track.lrcText, clipStartSec, clipEndSec) ?? formatCleanLyrics(track.lrcText, 1200))
+        : formatCleanLyrics(track.lrcText);
+      const headerLines: string[] = [
+        `曲目：${trackLabel}${track.album ? `（专辑《${track.album}》）` : ""}`,
+        `音频状态：${
+          isClipped
+            ? `回溯片段 ${formatDurationLabel(clipStartSec)}–${formatDurationLabel(clipEndSec)}（约 ${effectiveDurationSec} 秒）`
+            : isTrial
+              ? `仅获取到约 ${effectiveDurationSec} 秒试听片段（可能受版权或 VIP 限制，并非整首全曲）`
+              : `完整歌曲（约 ${formatDurationLabel(track.durationSec ?? effectiveDurationSec)}）`
+        }${clipFallbackNote ? ` ${clipFallbackNote}` : ""}`,
+        `[音频引用: media:${saved.hash}]（已留存媒体仓，后续可用 view_media 重听；未改动唱片角播放状态）`,
+      ];
+      if (shelfItemId) {
+        headerLines.push(`架子记录：已在音乐架子记为听过（psyber://hub/${shelfItemId}）`);
+      }
+
+      const base64 = Buffer.from(audioBytes).toString("base64");
+      const previewLabel = isClipped
+        ? `回溯《${track.title}》${formatDurationLabel(clipStartSec)}–${formatDurationLabel(clipEndSec)}`
+        : `听了《${track.title}》`;
+
+      if (deps.supportsAudioInput?.()) {
+        const bodyParts = [
+          ...headerLines,
+          "原声已附在本轮工具返回中供亲耳聆听（下一轮自动回收以省上下文）。",
+        ];
+        if (cleanedLyrics) {
+          bodyParts.push(`\n${isClipped ? "该段歌词参考" : "完整歌词参考"}：\n${cleanedLyrics}`);
+        }
+        return {
+          ok: true,
+          output: bodyParts.join("\n"),
+          audios: [
+            {
+              type: "audio",
+              data: base64,
+              mimeType: audioMimeType,
+            },
+          ],
+          previewLabel,
+          previewAudioUrl: saved.url,
+          previewDurationSec: effectiveDurationSec,
+        };
+      }
+
+      const digestClient = deps.audioDigestClient;
+      const canDigestAudio = Boolean(
+        digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
+      );
+      if (digestClient && canDigestAudio) {
+        const summary = await digestClient
+          .summarizeAudio({
+            audioBase64: base64,
+            mimeType: audioMimeType,
+            durationSec: effectiveDurationSec,
+            source: "music_track",
+            mode: isClipped ? "clip" : "music_full",
+            trackLabel,
+            signal: ctx.signal,
+          })
+          .catch(() => null);
+        if (summary) {
+          const bodyParts = [
+            ...headerLines,
+            `听觉印象（由音频理解通道${isClipped ? "片段" : "完整"}聆听整理）：${summary}`,
+          ];
+          if (cleanedLyrics) {
+            bodyParts.push(`\n${isClipped ? "该段歌词参考" : "完整歌词参考"}：\n${cleanedLyrics}`);
+          }
+          return {
+            ok: true,
+            output: bodyParts.join("\n"),
+            previewLabel,
+            previewAudioUrl: saved.url,
+            previewDurationSec: effectiveDurationSec,
+          };
+        }
+      }
+
+      const fallbackParts = [
+        ...headerLines,
+        "提示：当前主对话模型与摘要槽位均未启用音频输入，暂未能亲耳听到旋律与编曲，以下提供歌词供参考。",
+      ];
+      if (cleanedLyrics) {
+        fallbackParts.push(`\n${isClipped ? "该段歌词" : "完整歌词"}：\n${cleanedLyrics}`);
+      } else {
+        fallbackParts.push("（该曲目暂无歌词文本。）");
+      }
+      return {
+        ok: true,
+        output: fallbackParts.join("\n"),
+        previewLabel,
+        previewAudioUrl: saved.url,
+        previewDurationSec: effectiveDurationSec,
+      };
+    },
+  });
+}

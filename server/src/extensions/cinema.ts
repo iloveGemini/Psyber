@@ -5,11 +5,13 @@ import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
 import { mergeCinemaConfig, type CinemaConfig, type PsyberConfig } from "../core/config.ts";
 import { DEFAULT_LLM_IMAGE_HARD_BYTES } from "../core/image_compress.ts";
-import type { MediaStore } from "../core/media.ts";
+import { MAX_MEDIA_UPLOAD_BYTES, type MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
 import { ulid } from "../core/ulid.ts";
+import type { AudioDigestClient } from "../llm/audio_digest.ts";
+import { normalizeAudioMimeType } from "../llm/client.ts";
 import type { EventStore } from "../store/events.ts";
-import type { ToolRegistry, ToolResult, ToolResultImage } from "../tools/registry.ts";
+import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
 
 export type ActivitySessionStatus = "active" | "stale" | "ended";
 
@@ -158,6 +160,8 @@ export interface CinemaBridgeHealth {
   content_mode_override?: string;
   subtitles_buffered?: number;
   keyframes_buffered?: number;
+  audio_rewind_enabled?: boolean;
+  audio_rewind_supported?: boolean;
 }
 
 export interface CinemaBridgeWindow {
@@ -285,6 +289,10 @@ export interface CinemaActivityPluginDeps {
   killGraceMs?: number;
   /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词） */
   digestRelaySegment?: CinemaRelayDigester;
+  /** 动态判断主模型是否支持直接聆听音频原声（供 cinema.get_frame_at 音频回溯使用） */
+  supportsAudioInput?: () => boolean;
+  /** 主模型不支持音频输入时复用 slots.digest 听觉理解通道 */
+  audioDigestClient?: AudioDigestClient;
   onSessionUpdated?: (session: ActivitySessionView | null) => void;
   onProposalsUpdated?: (proposals: CinemaCharacterProposal[]) => void;
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
@@ -2015,6 +2023,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       ...(hasWindow !== undefined ? { hasWindow } : {}),
       ...(contentMode ? { contentMode } : {}),
       ...(contentModeOverride ? { contentModeOverride } : {}),
+      audioRewindEnabled: this.getCinemaConfig().audioRewindEnabled,
+      ...(typeof health?.audio_rewind_supported === "boolean"
+        ? { audioRewindSupported: health.audio_rewind_supported }
+        : {}),
       ...(bridge.reachable && opts.updateLatestFrameUrl
         ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` }
         : {}),
@@ -2028,7 +2040,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       (hasWindow !== undefined && hasWindow !== (active.metadata.hasWindow !== false)) ||
       (contentMode.length > 0 && contentMode !== String(active.metadata.contentMode ?? "")) ||
       (contentModeOverride.length > 0 &&
-        contentModeOverride !== String(active.metadata.contentModeOverride ?? ""));
+        contentModeOverride !== String(active.metadata.contentModeOverride ?? "")) ||
+      active.metadata.audioRewindEnabled !== this.getCinemaConfig().audioRewindEnabled;
 
     return this.updateSessionMetadata(active.id, {
       title: nextTitle,
@@ -2058,6 +2071,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
     if (bridge.reachable && cfg.syncPauseResume && base) {
       await this.bridgeJson("POST", "/resume", undefined, signal).catch(() => {});
+      await this.syncBridgeAudioRewind(cfg.audioRewindEnabled, signal).catch(() => {});
       if (this.shuttingDown || signal?.aborted) return { recovered: false };
       bridge = await this.probeBridgeStatus(signal);
     }
@@ -2117,6 +2131,249 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       signal,
     );
     return res.recovered;
+  }
+
+  async syncBridgeAudioRewind(
+    enabled?: boolean,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; enabled: boolean; error?: string }> {
+    const flag = typeof enabled === "boolean" ? enabled : this.getCinemaConfig().audioRewindEnabled;
+    const base = this.getBridgeBaseUrl();
+    if (!base) {
+      return { ok: false, enabled: flag, error: "未配置本地伴看采集服务地址" };
+    }
+    const res = await this.bridgeJson<{ ok?: boolean; audio_rewind_enabled?: boolean }>(
+      "POST",
+      "/set_audio_rewind",
+      { enabled: flag ? "1" : "0" },
+      signal,
+    );
+    const active = this.getActiveSession();
+    if (active && active.metadata.audioRewindEnabled !== flag) {
+      this.updateSessionMetadata(active.id, {
+        heartbeatAt: active.lastHeartbeatAt,
+        metaPatch: { audioRewindEnabled: flag },
+        broadcast: true,
+      });
+    }
+    if (!res.ok) {
+      return { ok: false, enabled: flag, error: res.error };
+    }
+    return { ok: true, enabled: flag };
+  }
+
+  async fetchBridgeAudioClip(opts: {
+    secondsAgo?: number;
+    durationSec?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<
+    | {
+        ok: true;
+        bytes: Uint8Array;
+        mimeType: string;
+        durationSec: number;
+        hasAudio: boolean;
+        bufferedSec: number;
+      }
+    | {
+        ok: false;
+        code: "DISABLED" | "UNCONFIGURED" | "OUT_OF_RANGE" | "UNAVAILABLE" | "EMPTY";
+        outOfRange?: boolean;
+        error: string;
+      }
+  > {
+    const cfg = this.getCinemaConfig();
+    if (!cfg.audioRewindEnabled) {
+      return { ok: false, code: "DISABLED", error: "伴看音频回溯当前已在设置中关闭" };
+    }
+    const base = this.getBridgeBaseUrl();
+    if (!base) {
+      return { ok: false, code: "UNCONFIGURED", error: "未配置本地伴看采集服务地址" };
+    }
+    const secondsAgo =
+      typeof opts.secondsAgo === "number" && Number.isFinite(opts.secondsAgo) && opts.secondsAgo >= 0
+        ? Math.round(opts.secondsAgo * 10) / 10
+        : 0;
+    const durationSec =
+      typeof opts.durationSec === "number" && Number.isFinite(opts.durationSec)
+        ? Math.max(5, Math.min(30, Math.round(opts.durationSec)))
+        : 15;
+    if (secondsAgo > 65) {
+      return {
+        ok: false,
+        code: "OUT_OF_RANGE",
+        outOfRange: true,
+        error: "伴看音频缓存仅保留最近 60 秒，请求时刻已超出范围",
+      };
+    }
+
+    const url = new URL(`${base}/api/audio_clip`);
+    url.searchParams.set("seconds_ago", String(secondsAgo));
+    url.searchParams.set("duration_sec", String(durationSec));
+
+    const ctrl = new AbortController();
+    const timeoutMs = Math.max(cfg.timeoutMs, 8000);
+    const timer = setTimeout(() => ctrl.abort(new Error("cinema audio clip timeout")), timeoutMs);
+    const onAbort = () => ctrl.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) ctrl.abort(opts.signal.reason);
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const resp = await this.fetchImpl(url.toString(), {
+        method: "GET",
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) {
+        let errMsg = `HTTP ${resp.status}`;
+        let outOfRange = resp.status === 410;
+        let code: "DISABLED" | "OUT_OF_RANGE" | "UNAVAILABLE" | "EMPTY" =
+          resp.status === 410 ? "OUT_OF_RANGE" : resp.status === 409 ? "DISABLED" : "EMPTY";
+        try {
+          const data = (await resp.json()) as {
+            error?: string;
+            out_of_range?: boolean;
+            code?: string;
+          };
+          if (typeof data.error === "string" && data.error.trim()) {
+            errMsg = data.error.trim();
+          }
+          if (data.out_of_range || data.code === "OUT_OF_RANGE") {
+            outOfRange = true;
+            code = "OUT_OF_RANGE";
+          } else if (data.code === "DISABLED" || data.code === "PAUSED") {
+            code = "DISABLED";
+          }
+        } catch {
+          // 忽略非 JSON 错误体
+        }
+        return {
+          ok: false,
+          code,
+          ...(outOfRange ? { outOfRange: true } : {}),
+          error: errMsg,
+        };
+      }
+
+      const contentLength = Number(resp.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > MAX_MEDIA_UPLOAD_BYTES) {
+        return { ok: false, code: "UNAVAILABLE", error: "伴看音频片段体积超出上限" };
+      }
+
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes.byteLength === 0) {
+        return { ok: false, code: "EMPTY", error: "伴看音频片段为空" };
+      }
+      if (bytes.byteLength > MAX_MEDIA_UPLOAD_BYTES) {
+        return { ok: false, code: "UNAVAILABLE", error: "伴看音频片段体积超出上限" };
+      }
+      const mimeType = normalizeAudioMimeType(resp.headers.get("content-type") || "audio/mp4");
+      const hdrDur = Number(resp.headers.get("x-audio-duration") ?? "");
+      const hdrBuffered = Number(resp.headers.get("x-audio-buffered-sec") ?? "");
+      const hdrHasSound = resp.headers.get("x-audio-has-sound");
+      return {
+        ok: true,
+        bytes,
+        mimeType,
+        durationSec: Number.isFinite(hdrDur) && hdrDur > 0 ? hdrDur : durationSec,
+        hasAudio: hdrHasSound === null ? true : hdrHasSound !== "0" && hdrHasSound !== "false",
+        bufferedSec: Number.isFinite(hdrBuffered) && hdrBuffered >= 0 ? hdrBuffered : 0,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: "UNAVAILABLE", error: `拉取伴看回溯音频失败：${msg}` };
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /** 供客户端伴看条与全屏悬浮窗一键捞回刚刚剧声并落盘 media/ 挂到待发区 */
+  async captureAudioClipToMedia(opts: {
+    secondsAgo?: number;
+    durationSec?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<
+    | {
+        ok: true;
+        hash: string;
+        url: string;
+        mimeType: string;
+        durationSec: number;
+        hasAudio: boolean;
+        bufferedSec: number;
+        source: "system_audio";
+      }
+    | {
+        ok: false;
+        status: number;
+        code: string;
+        error: string;
+      }
+  > {
+    const active = this.getActiveSession();
+    if (!active) {
+      return {
+        ok: false,
+        status: 409,
+        code: "NO_ACTIVE_CINEMA",
+        error: "当前没有开启观影伴看，无法回溯伴看剧声。",
+      };
+    }
+    if (!this.getCinemaConfig().audioRewindEnabled) {
+      return {
+        ok: false,
+        status: 409,
+        code: "AUDIO_REWIND_DISABLED",
+        error: "伴看音频回溯已在设置中关闭。",
+      };
+    }
+    if (!this.deps.media) {
+      return {
+        ok: false,
+        status: 500,
+        code: "MEDIA_UNAVAILABLE",
+        error: "媒体存储未就绪。",
+      };
+    }
+    const clip = await this.fetchBridgeAudioClip(opts);
+    if (!clip.ok) {
+      const status =
+        clip.code === "DISABLED"
+          ? 409
+          : clip.code === "OUT_OF_RANGE"
+            ? 410
+            : clip.code === "EMPTY"
+              ? 404
+              : 502;
+      return { ok: false, status, code: clip.code, error: clip.error };
+    }
+    if (!clip.hasAudio) {
+      return {
+        ok: false,
+        status: 422,
+        code: "SILENT_AUDIO",
+        error: "刚才这段伴看音频没有检测到明显声音（可能处于暂停或静音）。",
+      };
+    }
+    const saved = await this.deps.media.save({
+      bytes: clip.bytes,
+      mimeType: clip.mimeType,
+      origin: "system_audio",
+      nowMs: this.deps.clock.now(),
+      activitySessionId: active.id,
+      pinned: true,
+    });
+    return {
+      ok: true,
+      hash: saved.hash,
+      url: saved.url,
+      mimeType: clip.mimeType,
+      durationSec: Math.max(1, Math.round(clip.durationSec)),
+      hasAudio: true,
+      bufferedSec: clip.bufferedSec,
+      source: "system_audio",
+    };
   }
 
   async listBridgeWindows(signal?: AbortSignal): Promise<CinemaBridgeWindow[]> {
@@ -2345,6 +2602,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
     if (bridge.reachable && cfg.syncPauseResume && this.getBridgeBaseUrl()) {
       await this.bridgeJson("POST", "/resume", undefined, opts.signal).catch(() => {});
+      await this.syncBridgeAudioRewind(cfg.audioRewindEnabled, opts.signal).catch(() => {});
       if (opts.signal?.aborted || this.shuttingDown) {
         if (!hadManagedBefore && this.managedProc) {
           await this.terminateManagedProcOnly().catch(() => {});
@@ -2406,6 +2664,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
       ...(bridge.health?.content_mode_override
         ? { contentModeOverride: bridge.health.content_mode_override }
+        : {}),
+      audioRewindEnabled: cfg.audioRewindEnabled,
+      ...(typeof bridge.health?.audio_rewind_supported === "boolean"
+        ? { audioRewindSupported: bridge.health.audio_rewind_supported }
         : {}),
       bridgeUrl: bridge.bridgeUrl,
       bridgeConnected: bridge.reachable,
@@ -2961,7 +3223,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         "- 本轮可用观影专属工具（经 tool_call 调用）：",
         "  - cinema.save_character：更新已有角色文字备注会立即生效；新建角色或传 panel_progress/from_panel=1..4 抠剧照时，会生成人脸预览卡交由对方确认或编辑后再正式入表",
         "  - cinema.rename_character：将暂代称呼归并为真实姓名（提交给对方确认或编辑后生效并迁移头像）",
-        "  - cinema.get_frame_at：按进度时间（如 \"12:03\"）或 seconds_ago 回看漏掉的纯画面/字卡关键帧",
+        this.getCinemaConfig().audioRewindEnabled
+          ? "  - cinema.get_frame_at：按进度时间（如 \"12:03\"）或 seconds_ago 回看漏掉的纯画面/字卡关键帧；若想顺带亲耳听回溯最近 60 秒内的伴看原声（台词/BGM/声效），可传 include_audio=true（可选 audio_duration_sec=5..30，默认 15）"
+          : "  - cinema.get_frame_at：按进度时间（如 \"12:03\"）或 seconds_ago 回看漏掉的纯画面/字卡关键帧",
         "  - cinema.status / cinema.switch_window / cinema.set_mode：查看状态、切换锁定窗口或影视/综艺模式",
       ];
       if (bridgeNote) {
@@ -3366,14 +3630,22 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       tier: 2,
       security: "auto",
       description:
-        "按播放进度（如 \"12:03\"）或相对秒数（seconds_ago=30）回看本地环形缓存的历史关键帧，并以当轮临时图片返回",
-      tags: ["cinema", "cowatch", "frame", "回看", "历史帧", "画面"],
+        "按播放进度（如 \"12:03\"）或相对秒数（seconds_ago=30）回看本地环形缓存的历史关键帧，并以当轮临时图片返回；开启伴看音频回溯时，传入 include_audio=true 还可同时截取最近 60 秒内存缓存中的对应剧声片段（5~30 秒）亲耳聆听。",
+      tags: ["cinema", "cowatch", "frame", "audio", "回看", "历史帧", "画面", "听声音", "剧声", "台词", "bgm"],
       parameters: {
         type: "object",
         properties: {
           progress: { type: "string", description: "目标播放进度时间，如 12:03" },
-          seconds_ago: { type: "integer", description: "回看多少秒之前的画面，如 30" },
+          seconds_ago: { type: "integer", description: "回看多少秒之前的画面/声音，如 15 或 30" },
           count: { type: "integer", description: "最多返回几张合成图（1~4，默认 4）" },
+          include_audio: {
+            type: "boolean",
+            description: "是否同步回溯对应时刻附近的一段伴看原声（仅保留最近 60 秒内存缓存，默认 false）",
+          },
+          audio_duration_sec: {
+            type: "integer",
+            description: "当 include_audio=true 时要截取的伴看音频秒数（5~30，默认 15）",
+          },
           drama: { type: "string", description: "可选：指定剧名" },
         },
       },
@@ -3389,6 +3661,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           typeof args.count === "number" && Number.isFinite(args.count)
             ? Math.max(1, Math.min(4, Math.floor(args.count)))
             : 4;
+        const includeAudio = args.include_audio === true;
+        const audioDurationSec =
+          typeof args.audio_duration_sec === "number" && Number.isFinite(args.audio_duration_sec)
+            ? Math.max(5, Math.min(30, Math.round(args.audio_duration_sec)))
+            : 15;
         const res = await this.bridgeJson<{
           ok?: boolean;
           summary?: string;
@@ -3396,6 +3673,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           image_path?: string;
           image_base64?: string;
           image_mime?: string;
+          matched_seconds_ago?: number;
         }>(
           "GET",
           "/frame_at",
@@ -3478,17 +3756,120 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           }
         }
 
-        const previewLabel = progress
-          ? `回看 ${progress} 画面`
-          : secondsAgo > 0
-            ? `回看 ${secondsAgo} 秒前画面`
-            : "回看了刚才的画面";
+        const outputParts: string[] = [
+          res.data.summary || "已找到对应时刻的历史关键帧（图片仅本轮可见）。",
+        ];
+        const audios: ToolResultAudio[] = [];
+        let previewAudioUrl: string | undefined;
+        let previewDurationSec: number | undefined;
+
+        if (includeAudio) {
+          if (!this.getCinemaConfig().audioRewindEnabled) {
+            outputParts.push("（伴看音频回溯当前已在设置中关闭，本次仅返回历史画面。）");
+          } else {
+            const targetAudioAgo =
+              typeof res.data.matched_seconds_ago === "number" &&
+              Number.isFinite(res.data.matched_seconds_ago) &&
+              res.data.matched_seconds_ago >= 0
+                ? res.data.matched_seconds_ago
+                : secondsAgo;
+            const clip = await this.fetchBridgeAudioClip({
+              secondsAgo: targetAudioAgo,
+              durationSec: audioDurationSec,
+              signal: ctx.signal,
+            });
+            if (!clip.ok) {
+              outputParts.push(
+                clip.outOfRange
+                  ? `（伴看音频缓存仅保留最近 60 秒，该时刻已超出音频缓存范围，仅提供历史画面。）`
+                  : `（未能获取伴看回溯音频：${clip.error}，本次仅返回历史画面。）`,
+              );
+            } else if (!clip.hasAudio || clip.bytes.byteLength === 0) {
+              outputParts.push("（对应时刻的伴看音频缓存没有检测到明显声音，可能处于静音或暂停。）");
+            } else {
+              const normMime = normalizeAudioMimeType(clip.mimeType);
+              const actualSec = Math.max(1, Math.round(clip.durationSec || audioDurationSec));
+              let savedRef = "";
+              if (this.deps.media) {
+                try {
+                  const savedAudio = await this.deps.media.save({
+                    bytes: clip.bytes,
+                    mimeType: normMime,
+                    origin: "system_audio",
+                    nowMs: this.deps.clock.now(),
+                    activitySessionId: this.getActiveSession()?.id,
+                    pinned: true,
+                  });
+                  previewAudioUrl = savedAudio.url;
+                  previewDurationSec = actualSec;
+                  savedRef = `[音频引用: media:${savedAudio.hash}]`;
+                } catch {
+                  // 媒体落盘失败不阻断本轮听觉
+                }
+              }
+              const base64 = Buffer.from(clip.bytes).toString("base64");
+              if (this.deps.supportsAudioInput?.()) {
+                audios.push({
+                  type: "audio",
+                  data: base64,
+                  mimeType: normMime,
+                });
+                outputParts.push(
+                  `已同步回溯对应时刻附近约 ${actualSec} 秒伴看原声（仅本轮附带供亲耳聆听，下轮自动回收）。${savedRef ? `\n${savedRef}` : ""}`,
+                );
+              } else {
+                const digestClient = this.deps.audioDigestClient;
+                const canDigest = Boolean(
+                  digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
+                );
+                const summary =
+                  digestClient && canDigest
+                    ? await digestClient
+                        .summarizeAudio({
+                          audioBase64: base64,
+                          mimeType: normMime,
+                          durationSec: actualSec,
+                          source: "system_audio",
+                          mode: "clip",
+                          signal: ctx.signal,
+                        })
+                        .catch(() => null)
+                    : null;
+                if (summary) {
+                  outputParts.push(
+                    `已回溯约 ${actualSec} 秒伴看音频（当前主模型不支持直听原声，以下为听觉理解通道整理）：\n${summary}${savedRef ? `\n${savedRef}` : ""}`,
+                  );
+                } else {
+                  outputParts.push(
+                    `已回溯约 ${actualSec} 秒伴看音频${savedRef ? ` ${savedRef}` : ""}，但当前主模型与摘要槽位均未启用音频输入，暂无法解析声音内容。`,
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        const hasAttachedAudio = Boolean(previewAudioUrl || audios.length > 0);
+        const previewLabel = hasAttachedAudio
+          ? progress
+            ? `回看 ${progress} 画面与剧声`
+            : secondsAgo > 0
+              ? `回看 ${secondsAgo} 秒前画面与剧声`
+              : "回看了刚才的画面与剧声"
+          : progress
+            ? `回看 ${progress} 画面`
+            : secondsAgo > 0
+              ? `回看 ${secondsAgo} 秒前画面`
+              : "回看了刚才的画面";
 
         return {
           ok: true,
-          output: res.data.summary || "已找到对应时刻的历史关键帧（图片仅本轮可见）。",
+          output: outputParts.join("\n"),
           ...(images.length > 0 ? { images } : {}),
+          ...(audios.length > 0 ? { audios } : {}),
           ...(previewImageUrl ? { previewImageUrl } : {}),
+          ...(previewAudioUrl ? { previewAudioUrl } : {}),
+          ...(previewDurationSec ? { previewDurationSec } : {}),
           previewLabel,
         };
       },

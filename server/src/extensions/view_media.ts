@@ -125,12 +125,15 @@ export function registerViewMediaTool(
           digestClient && (digestClient.canSummarize ? digestClient.canSummarize() : true),
         );
         if (digestClient && canDigestAudio) {
+          const assetMeta = media.get(check.hash);
+          const isMusicListen = assetMeta?.origin === "music_listen";
           const summary = await digestClient
             .summarizeAudio({
               audioBase64: asset.base64,
               mimeType: normMime,
-              durationSec: 15,
-              source: "system_audio",
+              durationSec: 0,
+              source: isMusicListen ? "music_track" : "system_audio",
+              mode: isMusicListen ? "music_full" : "clip",
               signal: ctx.signal,
             })
             .catch(() => null);

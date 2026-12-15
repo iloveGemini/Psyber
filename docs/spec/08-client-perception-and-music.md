@@ -165,7 +165,7 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
     - Cookie 强制存于 `0600` 权限的 `<dataDir>/credentials.json`（`neteaseCookie`），绝不进 `config.json`、日志或 SSE；
     - 协议与主播放器和 UI **100% 解耦**：客户端只认统一的 `/api/v1/music/*` 接口、SSE `music.updated` 与 `MusicTrack` 结构。
   - **与 Psyber 互动（Tier 3 工具 + 3 句歌词窗，零破坏 Prompt Cache）**：
-    - Tier 3 注册 `music_search`、`music_play`、`music_playlist`、`music_comments`（仅在检索结果白名单内放行 ID，防止编造曲目）；
+    - Tier 3 注册 `music_search`、`music_play`、`music_listen`、`music_playlist`、`music_comments`（仅在检索结果白名单内放行 ID，防止编造曲目；其中 `music_listen` 由服务端直接拉取 `standard` 128kbps MP3 或本地轻量转码音频并落盘 `media/` 留 `media:<hash>`，支持听完整首歌，也支持传入 `recent_sec`（5..60s）按唱片角当前实时播放进度回溯刚刚播过的片段，或传入 `start_sec` + `duration_sec` 精准听指定段落并附对应歌词；整首听完同步在音乐架子为 `resident` 自动记一条听过，片段回溯不重复刷计次）；
     - 播放中在 Dynamic Tail 注入极薄 `<music>` 摘要（含曲名/白噪音模式与**前一句 / 当前句 / 下一句** 3 句实时歌词窗）；
     - 播放状态切换自动联动 `PerceptionHub`（若开启 `perception.music.enabled`），无需客户端再重复上报内置播放状态。
 
@@ -210,7 +210,7 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - `ambient.timezone_changed`
 - `calendar.busy_started` / `calendar.busy_ended`
 
-透明感知账本 `DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy`（`all` 仍一键清空全部）。
+透明感知账本 `DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `system_audio`（`all` 仍一键清空全部）。
 
 ---
 

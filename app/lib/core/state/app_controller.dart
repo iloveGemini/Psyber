@@ -9,6 +9,7 @@ import '../../features/space/space_models.dart';
 import '../../shared/theme.dart';
 import '../desktop/cinema_overlay_bridge.dart';
 import '../desktop/cinema_overlay_coordinator.dart';
+import '../media/system_audio_bridge.dart';
 import '../media/voice_bridge.dart';
 import '../models/models.dart';
 import '../music/music_controller.dart';
@@ -40,6 +41,7 @@ class AppController {
     MusicPlatformBridge? musicBridge,
     CinemaOverlayBridge? cinemaOverlayBridge,
     VoiceBridge? voiceBridge,
+    SystemAudioBridge? systemAudioBridge,
     Future<LocalPairHint?> Function()? localPairHintLoader,
     Duration offlineHintDelay = const Duration(seconds: 5),
     List<Duration> reconnectBackoff = const [
@@ -52,6 +54,7 @@ class AppController {
         _storage = storage,
         _localNotifier = localNotifier,
         _lanDiscovery = lanDiscovery ?? const UdpLanDiscoveryService(),
+        _systemAudioBridge = systemAudioBridge ?? NativeSystemAudioBridge.instance,
         _localPairHintLoader = localPairHintLoader ?? readLocalDesktopPairHint,
         _offlineHintDelay = offlineHintDelay,
         _reconnectBackoff = reconnectBackoff {
@@ -82,7 +85,11 @@ class AppController {
       turnFailureListenable: turnFailureNotifier,
       doorListenable: doorNotifier,
       voiceLocaleListenable: voiceLocaleNotifier,
-      onSendMessage: (text) => sendMessage(text),
+      pendingCinemaAudioListenable: pendingCinemaAudioNotifier,
+      capturingCinemaAudioListenable: capturingCinemaAudioNotifier,
+      onCaptureCinemaAudio: () => captureCinemaAudioToDraft(),
+      onClearPendingCinemaAudio: clearPendingCinemaAudio,
+      onSendMessage: (text, {voiceClip}) => sendMessage(text, voiceClip: voiceClip),
     );
   }
 
@@ -91,6 +98,8 @@ class AppController {
   final SessionStorage _storage;
   final LocalNotificationSender? _localNotifier;
   final LanDiscoveryService _lanDiscovery;
+  final SystemAudioBridge _systemAudioBridge;
+  SystemAudioBridge get systemAudioBridge => _systemAudioBridge;
   late final ClientPerceptionReporter perceptionReporter;
   late final MusicController musicController;
   late final CinemaOverlayCoordinator cinemaOverlay;
@@ -158,6 +167,11 @@ class AppController {
   final ValueNotifier<int> drawerRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> pendingIncomingDrawerRequestCountNotifier =
       ValueNotifier<int>(0);
+  /// 伴看条或全屏悬浮窗一键回溯的伴看剧声待发草稿（可附言后发送，或直接单发）。
+  final ValueNotifier<PendingCinemaAudioDraft?> pendingCinemaAudioNotifier =
+      ValueNotifier<PendingCinemaAudioDraft?>(null);
+  final ValueNotifier<bool> capturingCinemaAudioNotifier =
+      ValueNotifier<bool>(false);
 
   /// NG-4：召回评测浮条默认关闭，仅在用户主动开启评测模式后呈现。
   final ValueNotifier<bool> recallEvalModeNotifier = ValueNotifier<bool>(false);
@@ -2393,6 +2407,48 @@ class AppController {
     recallEvalModeNotifier.value = enabled;
   }
 
+  /// 一键从伴看采集服务最近 60 秒内存缓存捞回刚刚剧声并挂到待发区（供伴看条与全屏悬浮窗共用）。
+  Future<PendingCinemaAudioDraft?> captureCinemaAudioToDraft({
+    int durationSec = 15,
+    double secondsAgo = 0,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null || capturingCinemaAudioNotifier.value) return null;
+    capturingCinemaAudioNotifier.value = true;
+    turnErrorNotifier.value = null;
+    try {
+      final clip = await _api.captureCinemaAudioClip(
+        profile,
+        durationSec: durationSec,
+        secondsAgo: secondsAgo,
+      );
+      if (!_disposed) {
+        pendingCinemaAudioNotifier.value = clip;
+      }
+      return clip;
+    } on ApiException catch (e) {
+      if (!_disposed) {
+        turnErrorNotifier.value = e.message;
+      }
+      return null;
+    } catch (_) {
+      if (!_disposed) {
+        turnErrorNotifier.value = '回溯伴看剧声失败，请确认视频正在播放且伴看音频回溯已开启';
+      }
+      return null;
+    } finally {
+      if (!_disposed) {
+        capturingCinemaAudioNotifier.value = false;
+      }
+    }
+  }
+
+  void clearPendingCinemaAudio() {
+    if (!_disposed) {
+      pendingCinemaAudioNotifier.value = null;
+    }
+  }
+
   void _startSse(ConnectionProfile profile, {bool foreground = true}) {
     _sseSub = _api
         .openEventStream(
@@ -2604,7 +2660,7 @@ class AppController {
             nextTools.add(tool);
           }
           final steps = List<TurnJournalStep>.from(current.journalSteps);
-          if (!tool.isScreen) {
+          if (!tool.isScreen && !tool.isAudio) {
             final targetStep = tool.step ?? (steps.isEmpty ? 0 : steps.last.step);
             final sIdx = steps.indexWhere((s) => s.step == targetStep);
             if (sIdx >= 0) {
@@ -2799,6 +2855,7 @@ class AppController {
           if (parsed.isEnded) {
             cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
             cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+            pendingCinemaAudioNotifier.value = null;
           } else if (parsed.slug == 'cinema') {
             unawaited(refreshCinemaBridgeStatus());
           }
@@ -2806,6 +2863,7 @@ class AppController {
           activeActivityNotifier.value = null;
           cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
           cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          pendingCinemaAudioNotifier.value = null;
         }
         return;
       case 'cinema.proposals.updated':
@@ -3055,6 +3113,8 @@ class AppController {
   void dispose() {
     _disposed = true;
     _cancelSseAndTimers();
+    pendingCinemaAudioNotifier.dispose();
+    capturingCinemaAudioNotifier.dispose();
     cinemaOverlay.dispose();
     musicController.dispose();
     profileNotifier.dispose();

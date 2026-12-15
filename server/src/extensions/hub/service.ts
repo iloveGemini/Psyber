@@ -2714,15 +2714,32 @@ export class HubService {
       tracker.countedThisPlay = true;
       this.recordAutoListenedNeteaseTrack(tracker.track, {
         rawId: tracker.rawId,
-        isTogether: tracker.emitter === "agent",
+        actors: tracker.emitter === "agent" ? "together" : "user_only",
       });
     }
   }
 
+  /**
+   * 供 `music_listen` 在 Psyber 独立戴耳机听完一首歌后自动在音乐架子留痕：
+   * - 仅当架子总开关与音乐自动归档均开启且曲目为网易云单曲时生效；
+   * - 只更新 `resident` 参与记录（不篡改 user 听过次数），遵循常听晋升与手动搁置/暂放保护。
+   */
+  recordResidentMusicListen(track: MusicTrack): HubItemSummary | null {
+    const cfg = this.getHubConfig();
+    if (!cfg.enabled || !cfg.music.autoArchiveEnabled) return null;
+    if (track.source !== "netease") return null;
+    const rawId = normalizeNeteaseId(track.id);
+    if (!rawId || !/^\d+$/.test(rawId)) return null;
+    return this.recordAutoListenedNeteaseTrack(track, {
+      rawId,
+      actors: "resident_only",
+    });
+  }
+
   private recordAutoListenedNeteaseTrack(
     track: MusicTrack,
-    opts: { rawId: string; isTogether: boolean },
-  ): void {
+    opts: { rawId: string; actors: "user_only" | "together" | "resident_only" },
+  ): HubItemSummary | null {
     const cfg = this.getHubConfig().music;
     const externalRef = buildNeteaseExternalRef("track", opts.rawId);
     let item = this.findItemByExternalRef("music", externalRef);
@@ -2737,7 +2754,7 @@ export class HubService {
         albumName: track.album,
         durationSec: track.durationSec,
         coverUrl: track.coverUrl,
-        createdBy: opts.isTogether ? "resident" : "user",
+        createdBy: opts.actors === "user_only" ? "user" : "resident",
         autoEnrich: true,
       });
       item = created.item;
@@ -2768,9 +2785,15 @@ export class HubService {
       });
     };
 
-    applyListen("user", opts.isTogether ? "together" : "solo");
-    if (opts.isTogether) {
+    if (opts.actors === "user_only") {
+      applyListen("user", "solo");
+    } else if (opts.actors === "together") {
+      applyListen("user", "together");
       applyListen("resident", "together");
+    } else {
+      applyListen("resident", "solo");
     }
+
+    return this.getItemSummary(item.id);
   }
 }

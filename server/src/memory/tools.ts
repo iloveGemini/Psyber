@@ -45,6 +45,10 @@ export interface ToolResult {
   audios?: ToolResultAudio[];
   /** 可选前端展示用媒体预览地址（如 cinema.get_frame_at 存入媒体仓后的 /api/v1/media/<hash>） */
   previewImageUrl?: string;
+  /** 可选前端展示用音频回放地址（如 cinema.get_frame_at / music_listen 落盘媒体仓后的 /api/v1/media/<hash>） */
+  previewAudioUrl?: string;
+  /** 可选前端音频回放时长（秒） */
+  previewDurationSec?: number;
   /** 可选前端展示用精简标签（如「回看 12:03 画面」），覆盖默认通用工具文案 */
   previewLabel?: string;
 }

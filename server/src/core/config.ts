@@ -922,6 +922,8 @@ export interface CinemaConfig {
   startTimeoutMs: number;
   /** 结束伴看或超时自动结束时，是否关闭由 Psyber 自动拉起的采集子进程（默认 true；false 时仅发 /pause 休眠保留热进程，绝不误杀外部手动启动进程） */
   stopOnEnd: boolean;
+  /** 伴看期间是否默认开启 60 秒内存音频环形缓存与音频回溯（默认 true；关闭后 cowatch 停止缓存、隐藏伴看回溯按钮且 cinema.get_frame_at 不再附加音频） */
+  audioRewindEnabled: boolean;
   /** 观影活跃期间是否启用防溢出静默接力缓冲（默认 true；在 cowatch 队列满 100 句前自动收割纯文字时间轴，长时间不说话也不丢剧情） */
   relayEnabled: boolean;
   /** 观影活跃期间后台探查 cowatch /health 队列水位的间隔（单位：秒，默认 20，范围 5..120；调小更及时，调大更省本机轮询） */
@@ -1071,6 +1073,7 @@ export const DEFAULT_CINEMA_CONFIG: CinemaConfig = {
   args: ["serve"],
   startTimeoutMs: 8000,
   stopOnEnd: true,
+  audioRewindEnabled: true,
   relayEnabled: true,
   relayPollIntervalSec: 20,
   relayThreshold: 75,
@@ -1181,6 +1184,11 @@ export function mergeCinemaConfig(
     ...(env !== undefined ? { env } : {}),
     startTimeoutMs,
     stopOnEnd: pickBool(b?.stopOnEnd, p?.stopOnEnd, DEFAULT_CINEMA_CONFIG.stopOnEnd),
+    audioRewindEnabled: pickBool(
+      b?.audioRewindEnabled,
+      p?.audioRewindEnabled,
+      DEFAULT_CINEMA_CONFIG.audioRewindEnabled,
+    ),
     relayEnabled: pickBool(b?.relayEnabled, p?.relayEnabled, DEFAULT_CINEMA_CONFIG.relayEnabled),
     relayPollIntervalSec,
     relayThreshold,
