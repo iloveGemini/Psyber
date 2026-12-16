@@ -175,6 +175,8 @@ export interface BootOptions {
   chatModel?: ChatModelClient;
   /** 可注入附件摘要模型客户端（供离线测试验证 digest 槽位） */
   digestModel?: ChatModelClient;
+  /** 可注入写后独立复核模型客户端（C2.7 Stage B，供离线测试或覆盖配置槽位） */
+  reviewModel?: ChatModelClient;
   /** 可注入音频摘要客户端（供离线测试验证系统音频理解） */
   audioDigestClient?: AudioDigestClient;
   /** 整理与反思轮的单步瞬时错误退避延迟（离线测试注入 chatModel 时默认空数组不等待） */
@@ -964,6 +966,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const tidyRetryDelaysMs = opts.tidyRetryDelaysMs ?? (opts.chatModel ? [] : undefined);
   // 仅在生产环境或测试显式注入 decisionClient 时在 bedtime 中合并日反思门控，避免离线测试共用 MockChatModel 抢占队列
   const bedtimeDecisionClient = opts.decisionClient ?? (opts.chatModel ? undefined : decisionClient);
+  // C2.7 写后独立复核模型：生产默认复用 memory_task（tidyModel）；离线单测注入 chatModel 时除非显式注入 reviewModel，避免抢占单一 Mock 队列
+  const reviewModel = opts.reviewModel ?? (opts.chatModel ? undefined : tidyModel);
 
   const runPostBedtimeReflectAndBackup = async (targetNight: string): Promise<void> => {
     if (stopped) return;
@@ -1031,6 +1035,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           memoryIndex,
           memoryTools,
           chatModel: tidyModel,
+          ...(reviewModel ? { reviewModel } : {}),
           getConfig: () => config,
           ...(tidyRetryDelaysMs !== undefined ? { retryDelaysMs: tidyRetryDelaysMs } : {}),
         },
@@ -1138,6 +1143,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
                     memoryIndex,
                     memoryTools,
                     chatModel: tidyModel,
+                    ...(reviewModel ? { reviewModel } : {}),
                     ...(taskType === "bedtime" && bedtimeDecisionClient ? { decisionClient: bedtimeDecisionClient } : {}),
                     ...(taskType === "bedtime" && embeddingClient ? { embedding: embeddingClient } : {}),
                     getConfig: () => config,
@@ -1148,8 +1154,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
               });
               return {
                 result: res,
-                shouldRollover: Boolean(res?.ok && !res.deferred && taskType === "bedtime"),
+                shouldRollover: Boolean(res?.ok && !res.deferred && taskType === "bedtime" && !signal.aborted),
                 digestedUpToEventId: res?.lastProcessedEventId ?? null,
+                deferred: !res || Boolean(res.deferred),
               };
             },
           );
@@ -1234,6 +1241,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
                 memoryIndex,
                 memoryTools,
                 chatModel: tidyModel,
+                ...(reviewModel ? { reviewModel } : {}),
                 ...(taskType === "bedtime" && bedtimeDecisionClient ? { decisionClient: bedtimeDecisionClient } : {}),
                 ...(taskType === "bedtime" && embeddingClient ? { embedding: embeddingClient } : {}),
                 getConfig: () => config,

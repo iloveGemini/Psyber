@@ -443,6 +443,36 @@ export function mergeRadarConfig(
   };
 }
 
+/**
+ * 记忆整理写后独立复核与自主修订配置（C2.7，集中维护于 <dataDir>/config.json 的 review 节点）。
+ * 任何超时、异常或解析失败均非阻塞降级保留 Stage A 写入，绝不阻断整理提交。
+ */
+export interface ReviewConfig {
+  /** 是否启用写后独立复核与自主修订（默认 true；关闭后直通 Stage A 提交） */
+  enabled: boolean;
+  /** Stage B（复核）与 Stage C（修订）各自的超时上限（单位：毫秒，默认 60000，范围 5000..300000） */
+  timeoutMs: number;
+}
+
+export const DEFAULT_REVIEW_CONFIG: ReviewConfig = {
+  enabled: true,
+  timeoutMs: 60_000,
+};
+
+export function mergeReviewConfig(
+  base?: Partial<ReviewConfig>,
+  patch?: Partial<ReviewConfig>,
+): ReviewConfig {
+  const b = isPlainRecord(base) ? (base as Partial<ReviewConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<ReviewConfig>) : undefined;
+  const rawTimeout = pickFinite(b?.timeoutMs, p?.timeoutMs, DEFAULT_REVIEW_CONFIG.timeoutMs);
+  const timeoutMs = Math.max(5_000, Math.min(300_000, Math.floor(rawTimeout)));
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_REVIEW_CONFIG.enabled),
+    timeoutMs,
+  };
+}
+
 /** 作息免打扰与主动唤醒护栏可调参数（用户侧护栏，集中维护于 config.json 的 circadian 节点；Psyber 自主作息独立存库） */
 export interface CircadianConfig {
   /** 用户夜间免打扰开始时刻（HH:mm，实例本地时区，默认 "23:30"；抑制夜间离线推送与闲置招呼，并作为日结参考边界） */
@@ -1734,6 +1764,8 @@ export interface PsyberConfig {
   recall?: RecallConfig;
   /** 快脑只读体检雷达可调参数（缺失字段自动回落 DEFAULT_RADAR_CONFIG） */
   radar?: RadarConfig;
+  /** 记忆整理写后独立复核与自主修订配置（缺失字段自动回落 DEFAULT_REVIEW_CONFIG） */
+  review?: ReviewConfig;
   /** 作息静默窗与心跳参数 */
   circadian?: CircadianConfig;
   /** 周期脉冲主动唤醒门控参数（Spec 06） */
@@ -1877,6 +1909,7 @@ export async function loadOrCreateConfig(
       },
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
+      review: mergeReviewConfig(),
       circadian: mergeCircadianConfig(),
       pulse: mergePulseConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
@@ -1914,6 +1947,7 @@ export async function loadOrCreateConfig(
     },
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
+    review: mergeReviewConfig(cfg.review),
     circadian: mergeCircadianConfig(cfg.circadian),
     pulse: mergePulseConfig(cfg.pulse),
     notifications: {

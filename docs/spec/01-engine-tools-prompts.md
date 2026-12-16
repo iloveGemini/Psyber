@@ -212,20 +212,18 @@ export interface ModelRef {
 | **`ChatTurnLock`** | 单 Psyber 主对话（`chat` / `wake`） | 串行执行主对话轮；若上一轮仍在流式生成，新消息入待处理队列（或由用户显式 `abort` 中止旧轮）。 |
 | **`MemoryWriteMutex`** | `memory/` 磁盘写操作 | 保护 `write` / `edit` / 整理轮提交与回滚。`read` / `glob` / `grep` **不加写锁**（纯只读无阻塞）。 |
 
-### 3.2 整理轮极简原子协议（Ring 1 单轮写作 + Git 留痕；C2.7 复核延后至 Ring 1.5）
+### 3.2 整理轮原子协议与 C2.7 非阻塞写后复核
 
 静默整理轮按单队列串行消费 `events`（支持**热写**延续主会话上下文，或冷写按模型窗口动态计算 `computeColdTidyBudgetChars()` 字符预算，每批独立提交推进游标）：
 
 1. **材料装载（无锁）**：顶部注入 `<tidy_context>`（含目标日期 `YYYY-MM-DD`、中文星期，及 `bedtime` 的日梗概目标路径 `gists/days/YYYY-MM-DD.md` 与 8,000 字水位）；`formatTidyTranscript` 按粗时段与 `≥30m` 间隔分组（去除逐行精确时刻，冷写与回放统一附 `media/<hash>` 及图片/附件摘要提示）渲染游标后 `status IN ('active', 'retracted')` 对话；额外注入按当日过滤后的 `core/state.md`、`daily_wrapup` 防重用 `core/glossary.md` 与 `core/dates.md`、`threads/REGISTRY.yaml`、`entities/REGISTRY.yaml`、`lessons/REGISTRY.yaml`、`favorite/`/`lessons/` 现存子目录清单与 `favoriteWatermarkHint`。
 2. **获取 `MemoryWriteMutex` 并开启 `MemoryTx`**：仅记录 `memory/` 下触碰路径（`touchedMemoryPaths`）及其写前字节备份；主对话只读（`read`/`glob`/`grep`）无锁放行；`checkTidyStageWritePath` 按阶段白名单执行代码级路径守卫（`daily_wrapup` 拦截 `gists/`、`reflections/`、`lessons/` 与 `core/{self,user,boundaries,mirror,open}.md`；无日反思的 `bedtime` 拦截 `reflections/` 与核心常驻画像）。
-3. **两段式执行（`daily_wrapup` / `bedtime`）**：
-   - **`daily_wrapup`（或热写/冷写事实整理）**：加载 `<self>` + `<user>` + `prompts/tidy.md`（v20，内嵌 `_memory-schema.md` v7 机制透明说明与最小 Schema），冷写额外注入批量写卡工具 `write_episodes`、热写复用主会话 `tools[]` 支持单轮并行多次 `write`，完成情景切片、长期专卡分流与过期修订；
+3. **两段式执行（`daily_wrapup` / `bedtime`）与 C2.7 非阻塞复核（阶段 B/C）**：
+   - **`daily_wrapup`（或热写/冷写事实整理）**：阶段 A 加载 `<self>` + `<user>` + `prompts/tidy.md`（v20，内嵌 `_memory-schema.md` v7 机制透明说明与最小 Schema），冷写额外注入批量写卡工具 `write_episodes`、热写复用主会话 `tools[]` 支持单轮并行多次 `write`，完成情景切片、长期专卡分流与过期修订；阶段 A 成功后若 `config.review.enabled`（默认 `true`）且已注入 `reviewModel`，执行 `server/src/engine/review.ts` 阶段 B（无历史只读 `tools: []` 加载 `prompts/review.md` v4，按新建全文/旧卡 unified diff 构建审查输入，经 `filterReviewIssues` 确定性出处/路径硬过滤）；若有通过过滤的实质问题，在阶段 A 会话上续接阶段 C（加载 `prompts/revision.md` v4）由 Psyber 自主改卡或驳回（阶段 C 异常仅回滚阶段 C 增量，绝不回滚阶段 A）；
    - **`bedtime` 拆分**：先排空当日未整理对话 → 若触发深度日反思或 `<memory_radar>` 扫出线索，先跑一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，禁写 `gists/`；触发日反思与独立日/周反思轮均注入共享 `buildCoreBudgetWatermark` 常驻核心区与偏长经验卡篇幅水位，且非周日顺延补跑周反思时统一将 `targetDay` 锚定回最近已完结周日防周号错位） → 最后进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅加载 `<self>` + `prompts/gist.md` v4 与 `read`/`write`/`edit` 3 工具，强制执行硬字数与格式门禁）。
 4. **精准提交与游标推进**：
-   - 若写作/梗概轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
-   - 正常完成且 `touchedMemoryPaths` 非空 → 仅执行 `git add -- <...touchedMemoryPaths>` 与 `git commit -m "memory(<task>): <summary>"`，随后在同一 SQLite 事务更新 `task_cursors`、刷新增量索引并释放锁。
-
-> **Ring 1.5 可选扩展（C2.7 独立复核）**：真机运行积累真实对话后，若 Git diff 抽检显示单轮幻觉率确实需要治理，再启用 `prompts/review.md` / `revision.md` 作为**非阻塞辅助检查**——复核失败或格式异常仅打告警日志，**绝不回滚已写好的合法卡片**。
+   - 若阶段 A 写作/梗概轮因模型报错/超时失败 → 按内存备份恢复 `touchedMemoryPaths` 并刷新索引，**不推进游标**，待下次重试；
+   - 正常完成且 `touchedMemoryPaths` 非空 → 仅执行 `git add -- <...touchedMemoryPaths>` 与 `git commit -m "memory(<task>): <summary> [review: ...]"`（复核后缀按实际结果附 `[review: fixed=N, rejected=M]` / `[review: fixed=0, rejected=0]` / `[review: skipped]` / `[review: unparsed]`），随后在同一 SQLite 事务更新 `task_cursors`、刷新增量索引并释放锁。
 
 ---
 
@@ -444,8 +442,8 @@ export interface RegisteredTool {
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v7 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
 | `prompts/reflect.md` | v10 | 每日睡前合流反思与周日独立反思（系统第二人称派发；含 `<memory_radar>` 线索核实、区分 `warmth: cold` 降温与 `status: obsolete` 废止、去掉 `kind` 必填约束） | memory_task 反思轮（或合流进 `bedtime` Step 2） |
-| `prompts/review.md` | v4 | C2.7 写后独立复核轮（Ring 1.5 规划未接入） | memory_task 复核轮（无历史只读，当前不调用） |
-| `prompts/revision.md` | v4 | C2.7 Psyber 复核修订轮（Ring 1.5 规划未接入，系统第二人称派发） | memory_task 修订轮（延续写作轮会话，当前不调用） |
+| `prompts/review.md` | v4 | C2.7 写后独立复核轮（无历史只读 `tools: []`，仅报带出处实质问题） | memory_task 阶段 B（`config.review.enabled` 默认开启） |
+| `prompts/revision.md` | v4 | C2.7 Psyber 复核修订轮（系统第二人称派发，自主改卡或驳回） | memory_task 阶段 C（延续阶段 A 写作轮会话） |
 | `prompts/genesis.md` | v8 | 创世中性开局（系统第二人称触发） | Dynamic Tail（`core/self.md` `name` 为空时拼入） |
 | `prompts/wake.md` | v5 | 主动唤醒（系统第二人称触发；承接自留提示与 `[SILENT]` 沉默协议） | Dynamic Tail（`wake` 模式拼入） |
 | `prompts/recall-gate.md` | v4 | 召回门控、精排（含 `[冷记忆]` 点名直击判据）与 1 跳双链早停指令（含双边判据） | `decision` 分类器槽位（不进入 Psyber 主对话上下文） |

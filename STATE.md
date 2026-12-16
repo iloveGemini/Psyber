@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（`extensions -> memory` 依赖解耦、`app.ts` 旧抽屉强拆 fallback 清理与第一类契约文档对齐；后端 321/321 + 客户端 130/130）。
+> 最后更新：2026-12-16（C2.7 写后独立复核与冲突对账全栈后端落地；后端 331/331 + 客户端 130/130）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **C2.7 写后独立复核（阶段 B/C）与冲突对账（`server/` + `docs/`，2026-12-16）**：
+  - **非阻塞写后复核与自主修订引擎**：新增 `server/src/engine/review.ts`，实现 `buildUnifiedDiff`（±3 行 LCS diff，剔除纯 `updated:` 日期行防假阳性）、`buildReviewDiffInput`（新建卡全文 / 修改旧卡 unified diff）、`normalizeForQuoteMatch` 与 `filterReviewIssues`（`INVALID_CATEGORY`/`INVALID_PATH`/`QUOTE_TOO_SHORT`/`QUOTE_NOT_IN_DIFF`/`QUOTE_NOT_IN_TRANSCRIPT` 确定性硬过滤，保留无匹配可选 `transcriptQuote` 的 `attribution`/`no_bleed`），以及无历史只读阶段 B（`prompts/review.md` v4，`tools: []`）与延续阶段 A 会话的阶段 C（`prompts/revision.md` v4，独立 `stageCBackups` 增量回滚）。
+  - **整理轮接入、配置与降级矩阵**：`core/config.ts` 新增 `review: { enabled: true, timeoutMs: 60_000 }`（`5_000..300_000ms` 夹逼）；`api/admin_routes.ts` 接入 `GET/PATCH /api/v1/settings` 透出与校验；`engine/tidy.ts` 与 `index.ts` 将阶段 B/C 接入 `daily_wrapup`（热写/冷写）与 `bedtime`，严格遵守非阻塞红线（阶段 B/C 异常绝不回滚阶段 A）并附 Git Commit 后缀（`[review: fixed=N, rejected=M]` / `[review: fixed=0, rejected=0]` / `[review: skipped]` / `[review: unparsed]`）。
+  - **冲突对账回归与契约同步**：新增 `server/tests/tidy_review_and_reconcile.test.ts`（10 组离线单测与集成用例，覆盖 diff/过滤、A→B→C 端到端、无刺跳过、阶段 B/C 降级与隔离回滚、设置持久化、`disputed` 免 TTL 过期与 `Memory Radar` `contradiction` 检出）；同步 `CAPABILITIES.md`、`ROADMAP.md`、`Spec 01/02/05`。
 - **架构依赖解耦、旧抽屉清理与契约文档对齐（`server/` + `docs/`，2026-12-16）**：
   - **消除 `extensions/ -> memory/` 反向依赖**：抽离 `core/text.ts`（`sliceTextByLines`）与 `core/legacy_sealed.ts`（`PSYBER-SEALED-V1` 纯解码），解除 `fs_tools.ts`/`space/service.ts` 对 `memory/` 的引用；`memory_schema.ts` 改为 `index.ts` 依赖注入 `getMemorySubdirsSummary`；加固 `multimodal_capabilities_and_routing.test.ts` 红线测试（覆盖静态 `from` 与动态 `import()`），硬禁 `extensions/` 反向依赖 `/engine/`、`/memory/`、`/api/`。
   - **清理退役旧抽屉残留**：移除 `app.ts` 旧 `GET /api/v1/drawer` 与强拆 `POST /api/v1/drawer/:id/open` fallback（统一由 `space_routes.ts` 返 `410 DRAWER_DIRECT_OPEN_RETIRED`），同步清理 `index.ts` 与 `core_tools.ts` 中无用的 `DrawerStore` 装配。
@@ -84,7 +88,7 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **321/321 pass**（58 个文件，5,238 断言，含章节注释同段/跨章解析、`hub.add_note` 统一锚点、嵌套 NCX 目录、按字数加权进度、行内小图不断段、上下标与插图提取、双向防剧透与单向依赖红线回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **331/331 pass**（59 个文件，5,331 断言，新增 C2.7 写后独立复核与冲突对账全链路离线回归）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
 - **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **130/130 pass**（含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

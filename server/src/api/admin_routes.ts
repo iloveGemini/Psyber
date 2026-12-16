@@ -16,6 +16,7 @@ import {
   mergePulseConfig,
   mergeRadarConfig,
   mergeRecallConfig,
+  mergeReviewConfig,
   mergeWebSearchConfig,
   saveConfig,
   type BashToolConfig,
@@ -34,6 +35,7 @@ import {
   type PulseConfig,
   type RadarConfig,
   type RecallConfig,
+  type ReviewConfig,
   type WebSearchConfig,
 } from "../core/config.ts";
 import { readPulseDebugView } from "../mood/pulse.ts";
@@ -213,6 +215,7 @@ function sanitizeSettings(
     },
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
+    review: mergeReviewConfig(cfg.review),
     bash: {
       allowedDirs: cfg.bash?.allowedDirs ?? [],
       timeoutMs: cfg.bash?.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
@@ -661,6 +664,16 @@ function validateRadarPatch(patch: Partial<RadarConfig>): string | null {
         return `radar.thresholds.${k} 须在 0..1 之间`;
       }
     }
+  }
+  return null;
+}
+
+function validateReviewPatch(patch: Partial<ReviewConfig>): string | null {
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+    return "review.enabled 须为布尔值";
+  }
+  if (patch.timeoutMs !== undefined && !isNumInRange(patch.timeoutMs, 5_000, 300_000)) {
+    return "review.timeoutMs 须在 5000..300000 之间";
   }
   return null;
 }
@@ -1119,6 +1132,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       notificationSecrets?: { barkDeviceKey?: string; ntfyToken?: string };
       recall?: Partial<RecallConfig>;
       radar?: Partial<RadarConfig>;
+      review?: Partial<ReviewConfig>;
       llm?: Partial<LlmConfig> & {
         deleteProviderIds?: string[];
         apiKeys?: Record<string, string>;
@@ -1172,6 +1186,13 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "radar 配置必须为对象" } }, 400);
       }
       const err = validateRadarPatch(body.radar);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.review !== undefined) {
+      if (!body.review || typeof body.review !== "object" || Array.isArray(body.review)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "review 配置必须为对象" } }, 400);
+      }
+      const err = validateReviewPatch(body.review);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
     if (body.notifications !== undefined) {
@@ -1619,6 +1640,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.radar && typeof body.radar === "object" && !Array.isArray(body.radar)) {
       cfg.radar = mergeRadarConfig(cfg.radar, body.radar);
+    }
+    if (body.review && typeof body.review === "object" && !Array.isArray(body.review)) {
+      cfg.review = mergeReviewConfig(cfg.review, body.review);
     }
     if (validatedBash !== null) {
       cfg.bash = {
