@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（书房暖纸阅读器沉浸顶栏/划词选段修复与全端验证通过；后端 319/319 + 客户端 128/128）。
+> 最后更新：2026-12-16（书房章节注释弹窗、跨角标高亮、批注锚点统一与居民署名修复；后端 321/321 + 客户端 130/130）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **「架子」书房章节注释解析与弹窗、批注锚点统一及居民署名显示（`server/` + `app/`，2026-12-16）**：
+  - **章节注释解析与行内弹窗**：`extensions/hub/types.ts` 与 `service.ts` 在章节详情新增可选 `footnotes`（`resolveBookChapterFootnotes` 支持 `[1]`/`〔1〕` 同段拼接、`<br/>` 换行与书末集中「注释/尾注/译注/Notes」章按需回退）；客户端 `hub_models.dart` 与 `book_reader_page.dart` 将正文角标渲染为可点击胶囊弹出注释卡，并兼容跨越角标划词保存的 `quoteText` 暖色下划线高亮。
+  - **批注锚点统一与居民署名**：`types.ts`/`service.ts` 新增 `formatBookNoteAnchorLabel`，在 `addNote`/`updateNote` 强制按结构化章/段生成统一「第 X 章 · 第 Y 段」标签；`tools.ts` 收敛 `hub.add_note` 的 `note_type` 默认归 `note` 与 `anchor_label` 描述；`book_reader_page.dart` 改由 `identityNotifier` 动态显示居民名（未取名回退 `Psyber`）；补齐 `hub_book_and_reading.test.ts` 与 `hub_book_reader_test.dart` 回归用例。
 - **EPUB 清洗器 `skills/epub-clean` 全量加固（P0/P1/P2）与书房嵌套 NCX 目录修复（`skills/epub-clean/` + `server/` + `.gitignore`，2026-12-16）**：
   - **P0 防误删与防误判**：修复整章推广页仅凭关键词次数误删含章尾水印的正文「尾声」问题（改按推广字数占比 ≥55% 且保护正文标题），在 `clean_epub.py` 新增大章误删硬门禁（待删 >1500 字非目录/非纯推广页强制拦截）；修复多卷重启编号（卷/部切段）与落款/日期/原注结尾误报，以及高清生僻字图（`kindle-cn-inline-character`、≤240×240 紧凑方字图与 ≤64px 短条图）被尺寸阈值错覆为插图的问题。
   - **P1 杂页补全与水印放宽**：补齐 CIP/版权/出品卡、超 800 字与书中分卷目录页、书末二维码宣传页识别（保护「译者简介」等辅助页），并将多信号边界水印段放宽至 450 字。
@@ -83,24 +86,9 @@
 - **「架子」分集剧情自动重试、手动重新总结与删除（`docs/` + `server/` + `app/`，2026-12-09）**：
   - **契约与后端**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 与 [docs/API.md](docs/API.md)；`extensions/hub/plot_synthesizer.ts` 将单次摘要超时放宽至 45s 并内置 1 次短退避（3s）可中止自动重试（`retryable=false` 快速失败）；`extensions/hub/service.ts` 与 `api/hub_routes.ts` 新增 `POST /api/v1/hub/items/:id/plots/:plotId/resynthesize`（直接回读 `events` 原场原始片段重算并支持改名后回退会话原标题匹配，仅成功才覆盖 `body` 与 `source='cinema_digest'`，失败保留原样并防并发重复提交）及 `DELETE /api/v1/hub/items/:id/plots/:plotId`（删除单条剧情不动原始伴看记录并中止在途重跑），补齐 `tests/hub_shelf.test.ts` 端到端与审查回归用例。
   - **Flutter 客户端**：`api_client.dart`（120s 超时）/ `app_controller.dart` 接通重跑与删除接口；`shelf_detail_page.dart` 对降级条高亮标注「伴看实录 · 未总结」并提供一键「重新总结」按钮（摘要条保留轻量重跑图标）及确认删除按钮，顶栏改用 `Expanded + Wrap` 防止窄屏长标签溢出，补齐 `test/psyber_app_test.dart` Widget 与窄屏回归用例。
-- **伴看主演表导入（`screen-share` + `Psyber/server` + `Psyber/app`，2026-12-08）**：
-  - **`cowatch` 采集端**：`character_book.py` 新增 `import_characters`（256×256 上偏 15% 人像裁剪、无损合并：保留已有 `still` 剧照与手写外貌/装扮/关系、合并别名，上限 30 人）与 `POST /api/characters/import`，写入后自动刷新四宫格参考栏；补齐单元测试（20/20 pass）。
-  - **Psyber 服务端**：`extensions/hub/tmdb.ts` 新增 `fetchTmdbCast`（剧集优先 `/aggregate_credits` 按出场集数排序、过滤非演员与全 `(uncredited)` 角色，中止时不再回退重试）与 `fetchTmdbProfileImage`（限制光栅图 MIME 与 `..` 路径防穿越）；`api/app.ts` 新增 `/api/v1/activities/cinema/cast/{candidates,photo,import}`（复用 `HubService.findItemByTitle`、占位剧名隔离、报错 `redactSecrets` 脱敏、4 路并发导入）；`cinema.ts` 抽取 `mapBridgeCharacters` 去重；补齐 `tests/hub_shelf.test.ts` 端到端与审查回归测试（7/7 pass）。
-  - **Flutter 客户端**：伴看角色表区块新增「导入主演」按钮与弹窗（默认预选前 6 位未入表主演、>8 人温和提示、支持搜剧/切换候选剧目保持切换条/行内改名改别名与缺失 TMDB Key 快捷配置，含请求序号防乱序与部分失败提示），修复全选判断与文案选择器冲突并补齐 `test/psyber_app_test.dart` 回归用例。
-- **位置感知与触发器对齐修复（`server/`，2026-12-07）**：
-  - 新增 `server/src/core/perception_aliases.ts` 抽离位置/手机专注态语义别名映射，打通 `mood/schedule.ts` 解析与求值时的中文别名归一化（修复已有 `match.value: "在家"` 无法命中 `"home"` 信号的 `value_mismatch`）；同步修复 `perception/hub.ts` 在具体地点切 `"out"` 时仅发 `place.left`（不重复发 `到达「外出」`）、离开 `"out"`/`"transit"` 时不发 `离开了「外出」`，并将无前值的 `"out"`/`"transit"` 改为 `"外出了"`/`"在路上了"`；补齐 `tests/perception_triggers.test.ts` 回归用例。
-- **「架子」Phase 1a：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（`docs/` + `server/` + `app/`，2026-12-07）**：
-  - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.2 §7.1）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v10 建表 `hub_items` / `hub_participants` / `hub_notes` / `hub_plot_entries` / `hub_activity_links`；`core/config.ts` 新增 `hub` 节点（`enabled`/`tmdb`/`plotDelaySec`）；`core/credentials.ts` 新增 `tmdbApiKey`（`0600 credentials.json`，绝不进 `config.json`）；`core/media.ts` 扩展 `hub_cover`；`engine/sse.ts` 新增 `hub.updated`。
-  - **客观建档与 `cinema` 归档**：新增 `server/src/extensions/hub/`（`types.ts`/`tmdb.ts`/`plot_synthesizer.ts`/`service.ts`/`tools.ts`）与 `server/src/api/hub_routes.ts`；支持 TMDB v3/v4 自动建档与海报落盘 `media/`（含并发序号中止防晚到覆盖与剧/影切换清理旧类型字段）、User 手改字段进 `locked_fields` 永不覆盖、对称双向进度防剧透（编辑批注锚点与清空进度同步重算防剧透坐标；批注留拆阅回执，分集剧情单次提前展开）；接入 `CinemaActivityPlugin` 的 `onSessionUpdated` / `onActivityEnded`，自动按片名建档、单调推进双方进度（仅明确 `movie` 达 90% 标 `done`，剧集缺集号不误标），伴看结束后由无记忆 `digest` 槽位仅按实录合成分集剧情（幂等、兜底严格按 `activitySessionId` 隔离）；注册 5 个 Tier 3 `hub.*` 工具并随 `hub.enabled` 实时联控路由/工具/侧栏；新增 `server/tests/hub_shelf.test.ts`（5 组 113 断言）。
-  - **Flutter「架子」页面**：左侧边栏新增「架子」入口，落地 `app/lib/features/hub/`（`hub_models.dart`/`shelf_page.dart`/`shelf_detail_page.dart`），支持影视列表筛选/搜索、TMDB Key 配置、手动新建与 TMDB 候选挑选、手改客观资料、双人状态卡、防剧透折叠分集剧情与双人批注拆阅，并实时响应 `hub.updated` SSE；补齐 `app/test/psyber_app_test.dart` 回归用例。
-- **记忆系统三项升级与审查全项修复（`prompts/` + `docs/` + `server/`，2026-12-07）**：
-  - **契约与提示词同步**：升级 [`prompts/_memory-schema.md`](prompts/_memory-schema.md)（v6）、[`prompts/tidy.md`](prompts/tidy.md)（v20）、[`prompts/reflect.md`](prompts/reflect.md)（v10）、[`prompts/gist.md`](prompts/gist.md)（v4）、[`prompts/recall-gate.md`](prompts/recall-gate.md)（v4），对齐 [`prompts/README.md`](prompts/README.md)、[`docs/MEMORY.md`](docs/MEMORY.md)（v1.1）与 Spec 01/02。
-  - **`kind` 精简与 `threads/` 放开**：`memory/frontmatter.ts` 改为由固定目录推导 `kind`（`threads/` 省略默认 `note`、填写放开自由分类词）；`memory/tools.ts` 移除缺 `kind` 提醒并放宽 `threads/<space>/[<子目录>/]<topic>.md` 最多 2 层；`memory/radar.ts` 移除 `kind === "work"` 硬豁免改由 `decay: none` 与冷热控制。
-  - **冷热（`warmth`）与有效性（`status`）双维解耦**：`core/db.ts` Migration v8 为 `card_index` 加 `warmth` 列；`status` 聚焦内容有效性（`active | disputed | obsolete`，仅 `obsolete` 彻底屏蔽自动召回与默认 `grep`，`read` 醒目标注已废止）；历史 `faded`/`resolved`/`archived` 与超 90 天普通 `episodes/` 统一归入「内容有效 + 冷态」；`core/config.ts` 新增 `recall.cold`（`admin_routes.ts` 补齐 `PATCH /settings` 校验），`memory/recall.ts` 落地冷卡平时隐身、点名直呼或高分精准匹配经 `cold_direct` 秒捞（被点名的 90 天旧 `episodes/` 自动回温，且 `maxCandidates=0` 严格禁入含高敏冷卡）。
-  - **端到端 Markdown Chunk 分块检索与 MCP 对齐**：新增 `server/src/memory/chunks.ts`（≤1,000 字单块零膨胀，>1,000 字按 `##`/`###` 与段落分块，护栏跳过代码围栏 `#` 注释与精确前导空白偏移）；`core/db.ts` Migration v8/v9 重建 `card_embeddings(path, model_key, chunk_index)` 并记录 `total_chunks`/`chunk_hash`/`heading`/`char_start`/`char_end`；`memory/embeddings.ts` 实现按 `chunk_hash` 增量复用与 `total_chunks` 完整校验（杜绝追加新段超时后误命中快路径）；`memory/recall.ts`、`memory/radar.ts` 与 `api/memory_mcp.ts`（`memory_search` 同步 `obsolete` 屏蔽、冷卡点名 `[冷记忆]` 与分块聚焦摘录）全链路贯通；新增 `tests/memory_warmth_chunks_and_kind.test.ts`（4 组端到端与审查回归用例）。
-- **`decision -> digest` 运行时降级加固（`docs/` + `server/`，2026-12-07）**：`llm/decision.ts` `DynamicDecisionClient` 在显式 `slots.decision` 超时/报错且调用方未中止时自动降级至独立轻量 `slots.digest`（绝不回落昂贵 `chat`），防网络波动导致日/周反思门控静默跳过；同步 Spec 01 §1.3 与 `tests/reflect_and_decision.test.ts`。
-- **近期关键里程碑（2026-12-01–07，详情见 `git log`）**：
-  - **伴看体验全链路**（12-02–07）：跨桌面/全屏丢窗修复与 `hasWindow` 透传、纯锚点无图防误摘要、历史帧回看胶囊/大图灯箱与 `/health` 即时同步、伴看主动搭话唤醒卡、`cinema_relay` 独立落库、当轮剧情摘要与角色变更预抠图待确认闭环、采集自愈与三态内容模式。
+- **近期关键里程碑（2026-12-01–08，详情见 `git log`）**：
+  - **架子 Phase 1a 与伴看进阶**（12-07–08）：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（[Spec 07](docs/spec/07-activity-hub.md)）、伴看主演表导入；跨桌面/全屏丢窗修复、历史帧回看与主动搭话、`cinema_relay` 独立落库、角色预抠图与采集自愈。
+  - **记忆与模型韧性**（12-07）：记忆 `kind` 精简与 `threads/` 放开、冷热（`warmth`）与有效性（`status`）双维解耦、Markdown Chunk 分块检索与 MCP 对齐、`decision -> digest` 运行时降级加固、位置别名归一化与触发器对齐。
   - **客户端与多端互联**（12-02–07）：iOS 免费签名无线自动续签与 `launchd` 定时脚本（`docs/howto/ios-auto-resign.md`）、iOS 地理围栏/快捷指令 ATS 修复与局域网↔Tailscale 双路无感回退、原生相册选图/短视频抽帧、Apple 原生离线翻译与流式思绪预览、定位反解时区。
   - **消息与上下文稳定性**（12-01–04）：未编辑消息重试/重摇复用召回、排队保序与多步唤醒中途同步、单轮断流互斥重试、`core/state.md` 拆层保缓存与时间感升级、本段容量水位修复、`<stickers>` 迁入 Static Prefix、轻重分层 `[sticker:id]` 与 `set_mood`/`door`/`customize` 分层。
   - **感知、脉冲、音乐与模型接入**（12-01）：Spec 06 周期脉冲两层门控与 `schedule.triggers`、Spec 08 Slice 1–3 & 5（macOS 桌面采样、iOS 地理围栏/`AppIntent`、内置迷你唱片胶囊 + 本地/网易云双音源与音质档位）、Google Vertex AI（Express Key + ADC）与精简搬家（`auto`/`lite`）双任务对齐。
@@ -114,7 +102,7 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **319/319 pass**（58 个文件，5,220 断言，含嵌套 NCX 目录、按全书字数加权进度、行内脚注/生僻字/微缩图标不断段、上下标与正文插图提取/伴读转写、全品类 `hub.upsert`、双向防剧透与单向依赖红线回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **321/321 pass**（58 个文件，5,238 断言，含章节注释同段/跨章解析、`hub.add_note` 统一锚点、嵌套 NCX 目录、按字数加权进度、行内小图不断段、上下标与插图提取、双向防剧透与单向依赖红线回归）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **128/128 pass**（含 `BookReaderPage` 沉浸式顶栏滑动收起/轻点唤出、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **130/130 pass**（含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

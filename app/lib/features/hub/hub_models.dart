@@ -754,6 +754,7 @@ class HubBookChapterDetail {
     this.totalChapters = 1,
     this.paragraphs = const <String>[],
     this.notes = const <HubNoteView>[],
+    this.footnotes = const <String, String>{},
   });
 
   final String itemId;
@@ -764,6 +765,7 @@ class HubBookChapterDetail {
   final int totalChapters;
   final List<String> paragraphs;
   final List<HubNoteView> notes;
+  final Map<String, String> footnotes;
 
   factory HubBookChapterDetail.fromJson(Map<String, dynamic> json) {
     final rawParas = json['paragraphs'] is List<dynamic>
@@ -772,6 +774,17 @@ class HubBookChapterDetail {
     final rawNotes = json['notes'] is List<dynamic>
         ? json['notes'] as List<dynamic>
         : const <dynamic>[];
+    final rawFootnotes = json['footnotes'];
+    final footnotes = <String, String>{};
+    if (rawFootnotes is Map) {
+      for (final e in rawFootnotes.entries) {
+        final k = e.key?.toString().trim() ?? '';
+        final v = e.value is String ? (e.value as String).trim() : '';
+        if (k.isNotEmpty && v.isNotEmpty) {
+          footnotes[k] = v;
+        }
+      }
+    }
     return HubBookChapterDetail(
       itemId: (json['itemId'] ?? '').toString(),
       chapterIndex: _optInt(json['chapterIndex']) ?? 1,
@@ -784,6 +797,7 @@ class HubBookChapterDetail {
           .whereType<Map<String, dynamic>>()
           .map(HubNoteView.fromJson)
           .toList(growable: false),
+      footnotes: footnotes,
     );
   }
 }

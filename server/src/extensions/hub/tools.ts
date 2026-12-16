@@ -560,14 +560,19 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
         note_type: {
           type: "string",
           enum: [...HUB_NOTE_TYPES],
-          description: "note（批注/心得，默认）或 excerpt（原文/台词/歌词摘录）",
+          description:
+            "note（批注/心得/吐槽/回应对方批注，默认；只要是在写评论或感想，即使附带了 quote_text 引用原文也一律用 note）或 excerpt（仅当你纯粹想收藏/摘录某句经典原文、台词或歌词本身时才用）",
         },
         quote_text: { type: "string", description: "引用的原文句子、台词或歌词（可选）" },
         season: { type: "integer", description: "锚点季数（影视可选）" },
         episode: { type: "integer", description: "锚点集数（影视可选）" },
         chapter: { type: "integer", description: "锚点章号，从 1 开始（书籍可选）" },
         para: { type: "integer", description: "锚点段落索引，从 0 开始（书籍可选）" },
-        anchor_label: { type: "string", description: "锚点标签，如 第 3 章 / 第 3 集 / 副歌（可选）" },
+        anchor_label: {
+          type: "string",
+          description:
+            "锚点标签（可选；书籍传入 chapter/para 时会自动生成统一的「第 X 章 · 第 Y 段」标签，无需填写自定义标题；影视/音乐或无章号纸质书可填，如 第 3 集 / 副歌 / 序言）",
+        },
         spoiler_guard: { type: "boolean", description: "是否对进度落后的对方折叠防剧透（影视/书籍有锚点默认 true；音乐默认 false）" },
       },
       required: ["item_id", "body"],

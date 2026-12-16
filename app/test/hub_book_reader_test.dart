@@ -753,6 +753,189 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('reader_multiselect_bar')), findsNothing);
   });
+
+  testWidgets('BookReaderPage 已取名时显示居民名，未取名时回退显示 Psyber', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_resident_name_test';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '月亮和六便士',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 7,
+      totalChars: 700,
+      residentCoord: HubBookParticipantCoord(
+        status: 'doing',
+        chapterIndex: 7,
+        paraIndex: 1,
+      ),
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 7, title: '四', charCount: 100, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      7: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 7,
+        totalChapters: 7,
+        title: '四',
+        paragraphs: <String>[
+          '四',
+          '她既有男性的才智又有女人的怪脾气。',
+        ],
+        notes: <HubNoteView>[
+          HubNoteView(
+            id: 'note_res_1',
+            itemId: bookId,
+            actor: 'resident',
+            noteType: 'excerpt',
+            anchorOrder: 700001,
+            anchorLabel: '第 7 章 · 第 2 段',
+            quoteText: '她既有男性的才智又有女人的怪脾气。',
+            body: '毛姆这老头真是一张嘴就暴露百年出厂设置。',
+            locked: false,
+          ),
+        ],
+      ),
+    };
+
+    // 1. 未取名时回退显示 Psyber
+    controller.identityNotifier.value = IdentityInfo.empty;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '月亮和六便士',
+          initialChapter: 7,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Psyber 第 7 章'), findsOneWidget);
+    expect(find.text('Psyber · 摘录'), findsOneWidget);
+    expect(find.text('Psyber'), findsOneWidget);
+
+    // 2. 取名后实时切换为居民名（Nova），不再出现 Psyber
+    controller.identityNotifier.value = const IdentityInfo(
+      residentName: 'Nova',
+      named: true,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Nova 第 7 章'), findsOneWidget);
+    expect(find.text('Nova · 摘录'), findsOneWidget);
+    expect(find.text('Nova'), findsOneWidget);
+    expect(find.text('Psyber 第 7 章'), findsNothing);
+    expect(find.text('Psyber · 摘录'), findsNothing);
+    expect(find.text('Psyber'), findsNothing);
+  });
+
+  testWidgets('BookReaderPage 正文角标可点击弹出注释提示卡', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_footnote_popup_test';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '月亮和六便士',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 300,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '四', charCount: 300, paraCount: 3),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '四',
+        paragraphs: <String>[
+          '他谈到了委拉斯凯兹[1]和格列柯[2]的画作。',
+          '[1]迪埃戈·罗德里盖斯·德·西尔瓦·委拉斯凯兹（1599—1660），参见注释[2]的背景。\n[2]埃尔·格列柯（1541？—1614？），西班牙画家，生于克里特岛。',
+        ],
+        notes: <HubNoteView>[
+          HubNoteView(
+            id: 'note_across_fn',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'note',
+            anchorOrder: 100000,
+            anchorLabel: '第 1 章 · 第 1 段',
+            // 模拟用户跨越角标划词保存的不含 [1]/[2] 的原文引用
+            quoteText: '委拉斯凯兹和格列柯的画作',
+            body: '这两位画家的对比很妙。',
+            locked: false,
+          ),
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '月亮和六便士',
+          initialChapter: 1,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('footnote_ref_1')), findsOneWidget);
+    expect(find.byKey(const Key('footnote_ref_2')), findsOneWidget);
+
+    // 跨越角标的不含 [1]/[2] 的 quoteText 依然能命中高亮（下划线装饰）
+    final highlightedRichText = tester
+        .widgetList<RichText>(find.byType(RichText))
+        .any((rt) {
+      bool foundUnderline = false;
+      rt.text.visitChildren((span) {
+        if (span is TextSpan && span.style?.decoration == TextDecoration.underline) {
+          foundUnderline = true;
+        }
+        return !foundUnderline;
+      });
+      return foundUnderline;
+    });
+    expect(highlightedRichText, isTrue);
+
+    await tester.tap(find.byKey(const Key('footnote_ref_1')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('注释 [1]'), findsOneWidget);
+    expect(
+      find.text('迪埃戈·罗德里盖斯·德·西尔瓦·委拉斯凯兹（1599—1660），参见注释[2]的背景。'),
+      findsOneWidget,
+    );
+  });
 }
 
 class _FlakyBookImportApiClient extends FakePsyberApiClient {

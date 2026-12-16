@@ -160,6 +160,7 @@ export interface HubBookChapterDetail {
   totalChapters: number;
   paragraphs: string[];
   notes: HubNoteView[];
+  footnotes?: Record<string, string>;
 }
 
 export type HubItemMeta = HubScreenMeta & HubMusicMeta & HubBookMeta;
@@ -559,6 +560,19 @@ export function decodeBookProgress(progressValue: number): { chapterIndex: numbe
     chapterIndex: Math.floor(v / BOOK_CHAPTER_STRIDE),
     paraIndex: v % BOOK_CHAPTER_STRIDE,
   };
+}
+
+/** 统一书房批注锚点标签，保证用户与 Psyber 对同一章/段的批注显示完全一致 */
+export function formatBookNoteAnchorLabel(
+  chapterIndex: number,
+  paraIndex?: number,
+): string | null {
+  if (!Number.isFinite(chapterIndex) || chapterIndex <= 0) return null;
+  const c = Math.floor(chapterIndex);
+  if (typeof paraIndex === "number" && Number.isFinite(paraIndex) && paraIndex >= 0) {
+    return `第 ${c} 章 · 第 ${Math.floor(paraIndex) + 1} 段`;
+  }
+  return `第 ${c} 章`;
 }
 
 export function formatBookProgressLabel(

@@ -41,6 +41,7 @@ import {
   BOOK_CHAPTER_STRIDE,
   decodeBookProgress,
   encodeBookProgress,
+  formatBookNoteAnchorLabel,
   formatBookProgressLabel,
   HubError,
   isPlaceholderCinemaTitle,
@@ -1634,18 +1635,14 @@ export class HubService {
         typeof input.chapter === "number" && Number.isFinite(input.chapter)
           ? Math.max(0, Math.floor(input.chapter))
           : fallbackChapter;
-      const para =
-        typeof input.para === "number" && Number.isFinite(input.para)
-          ? Math.max(0, Math.floor(input.para))
-          : 0;
+      const hasPara = typeof input.para === "number" && Number.isFinite(input.para);
+      const para = hasPara ? Math.max(0, Math.floor(input.para!)) : 0;
       anchorOrder = encodeBookProgress(chapter, para);
+      // 书籍带结构化章/段坐标时强制使用统一标签，避免自定义 anchor_label 导致同一句批注进度显示不一致
       anchorLabel =
-        input.anchorLabel?.trim() ||
-        (chapter > 0
-          ? para > 0
-            ? `第 ${chapter} 章 · 第 ${para + 1} 段`
-            : `第 ${chapter} 章`
-          : null);
+        chapter > 0
+          ? formatBookNoteAnchorLabel(chapter, hasPara ? para : undefined)
+          : input.anchorLabel?.trim().slice(0, 80) || null;
     } else if (
       item.kind === "screen" &&
       (input.season !== undefined ||
@@ -1662,18 +1659,36 @@ export class HubService {
       anchorLabel = input.anchorLabel?.trim() || parsed.progressLabel || null;
     } else if (typeof input.anchorOrder === "number" && Number.isFinite(input.anchorOrder) && input.anchorOrder >= 0) {
       anchorOrder = Math.floor(input.anchorOrder);
-      anchorLabel = input.anchorLabel?.trim() || null;
+      if (item.kind === "book" && anchorOrder >= BOOK_CHAPTER_STRIDE) {
+        const decoded = decodeBookProgress(anchorOrder);
+        anchorLabel = formatBookNoteAnchorLabel(decoded.chapterIndex, decoded.paraIndex);
+      } else {
+        anchorLabel = input.anchorLabel?.trim().slice(0, 80) || null;
+      }
     } else if (input.anchorLabel && input.anchorLabel.trim()) {
       anchorLabel = input.anchorLabel.trim().slice(0, 80);
       if (item.kind === "book") {
-        anchorOrder = parseBookProgressLabel(anchorLabel).progressValue;
+        const parsed = parseBookProgressLabel(anchorLabel);
+        anchorOrder = parsed.progressValue;
+        if (parsed.chapterIndex > 0) {
+          const hasExplicitPara = /第\s*\d{1,5}\s*段|\bP\d{1,5}\b/i.test(anchorLabel);
+          anchorLabel = formatBookNoteAnchorLabel(
+            parsed.chapterIndex,
+            hasExplicitPara ? parsed.paraIndex : undefined,
+          );
+        }
       } else {
         const parsed = parseScreenProgress({ title: item.title, episodeTitle: anchorLabel, progress: anchorLabel });
         anchorOrder = parsed.progressValue;
       }
     } else if (actorPart && actorPart.progressValue > 0) {
       anchorOrder = actorPart.progressValue;
-      anchorLabel = actorPart.progressLabel;
+      if (item.kind === "book" && actorPart.progressValue >= BOOK_CHAPTER_STRIDE) {
+        const decoded = decodeBookProgress(actorPart.progressValue);
+        anchorLabel = formatBookNoteAnchorLabel(decoded.chapterIndex, decoded.paraIndex);
+      } else {
+        anchorLabel = actorPart.progressLabel;
+      }
     }
 
     const spoilerGuard =
@@ -1744,34 +1759,44 @@ export class HubService {
           ? redactSecrets(patch.quoteText.trim()).text.slice(0, 600)
           : null
         : existing.quoteText;
-    const anchorLabel =
+    let anchorLabel =
       patch.anchorLabel !== undefined
         ? typeof patch.anchorLabel === "string" && patch.anchorLabel.trim()
           ? patch.anchorLabel.trim().slice(0, 80)
           : null
         : existing.anchorLabel;
     let anchorOrder = existing.anchorOrder;
+    const item = this.getItemById(itemId);
     if (
       typeof patch.anchorOrder === "number" &&
       Number.isFinite(patch.anchorOrder) &&
       patch.anchorOrder >= 0
     ) {
       anchorOrder = Math.floor(patch.anchorOrder);
+      if (item?.kind === "book" && anchorOrder >= BOOK_CHAPTER_STRIDE) {
+        const decoded = decodeBookProgress(anchorOrder);
+        anchorLabel = formatBookNoteAnchorLabel(decoded.chapterIndex, decoded.paraIndex);
+      }
     } else if (patch.anchorLabel !== undefined) {
       // 修改或清空位置标签时同步重算防剧透坐标，避免 S1E01 改为 S1E08 后仍沿用旧坐标漏剧透
       if (!anchorLabel) {
         anchorOrder = 0;
-      } else {
-        const item = this.getItemById(itemId);
-        if (item?.kind === "screen") {
-          const parsed = parseScreenProgress({
-            title: item.title,
-            episodeTitle: anchorLabel,
-            progress: anchorLabel,
-          });
-          anchorOrder = parsed.progressValue;
-        } else if (item?.kind === "book") {
-          anchorOrder = parseBookProgressLabel(anchorLabel).progressValue;
+      } else if (item?.kind === "screen") {
+        const parsed = parseScreenProgress({
+          title: item.title,
+          episodeTitle: anchorLabel,
+          progress: anchorLabel,
+        });
+        anchorOrder = parsed.progressValue;
+      } else if (item?.kind === "book") {
+        const parsed = parseBookProgressLabel(anchorLabel);
+        anchorOrder = parsed.progressValue;
+        if (parsed.chapterIndex > 0) {
+          const hasExplicitPara = /第\s*\d{1,5}\s*段|\bP\d{1,5}\b/i.test(anchorLabel);
+          anchorLabel = formatBookNoteAnchorLabel(
+            parsed.chapterIndex,
+            hasExplicitPara ? parsed.paraIndex : undefined,
+          );
         }
       }
     }
@@ -3560,6 +3585,8 @@ export class HubService {
       };
     });
 
+    const footnotes = this.resolveBookChapterFootnotes(itemId, chapterIndex, paragraphs);
+
     return {
       itemId,
       chapterIndex: row.chapter_index,
@@ -3569,7 +3596,103 @@ export class HubService {
       totalChapters: totalRow?.cnt ?? row.chapter_index,
       paragraphs,
       notes,
+      ...(Object.keys(footnotes).length > 0 ? { footnotes } : {}),
     };
+  }
+
+  /**
+   * 提取电子书章节内注释（[1]... / 〔1〕...），若正文含本章未定义的角标，
+   * 自动回退查询同书的集中注释章（如「注释」「译注」「尾注」）。
+   */
+  private resolveBookChapterFootnotes(
+    itemId: string,
+    chapterIndex: number,
+    paragraphs: string[],
+  ): Record<string, string> {
+    // 使用 [\s\S]+ 兼容 <br/> 产生的段内换行；仅在句末标点/空白/换行后切分同段拼接注释，避免误切正文内交叉引用（如「参见注释[2]」）
+    const defStartRe = /^\s*(?:\[(\d{1,3})\]|〔(\d{1,3})〕)\s*([\s\S]+)$/;
+    const defSplitRe = /(?<=[。！？；.!?）)”"」』\n\r\s])(?=\[\d{1,3}\]|〔\d{1,3}〕)/;
+    const inlineRefRe = /\[(\d{1,3})\]|〔(\d{1,3})〕/g;
+
+    const parseDefs = (paras: string[]): { defs: Record<string, string>; defParaSet: Set<number> } => {
+      const defs: Record<string, string> = {};
+      const defParaSet = new Set<number>();
+      for (let i = 0; i < paras.length; i++) {
+        const trimmed = paras[i]!.trim();
+        if (!defStartRe.test(trimmed)) continue;
+        defParaSet.add(i);
+        for (const seg of trimmed.split(defSplitRe)) {
+          const m = seg.trim().match(defStartRe);
+          if (!m) continue;
+          const num = m[1] ?? m[2];
+          const body = m[3]?.trim();
+          if (num && body) defs[num] = body;
+        }
+      }
+      return { defs, defParaSet };
+    };
+
+    const { defs: sameChapterDefs, defParaSet } = parseDefs(paragraphs);
+    const missingRefs = new Set<string>();
+    for (let i = 0; i < paragraphs.length; i++) {
+      if (defParaSet.has(i)) continue;
+      const p = paragraphs[i]!;
+      inlineRefRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = inlineRefRe.exec(p)) !== null) {
+        const num = m[1] ?? m[2];
+        if (num && !(num in sameChapterDefs)) {
+          missingRefs.add(num);
+        }
+      }
+    }
+
+    if (missingRefs.size === 0) {
+      return sameChapterDefs;
+    }
+
+    // 先只查轻量目录标题，命中集中注释章后再按需读取 content_json，避免把整本书正文全量读进内存
+    const titleRows = this.deps.db
+      .query(
+        "SELECT chapter_index, title FROM hub_book_chapters WHERE item_id = ? AND chapter_index != ?",
+      )
+      .all(itemId, chapterIndex) as Array<{
+      chapter_index: number;
+      title: string;
+    }>;
+
+    const endnoteTitleRe = /^(?:注释|注解|尾注|脚注|全书注释|译注|notes?)$/i;
+    const candidateChapters = titleRows
+      .filter((r) => endnoteTitleRe.test(r.title.trim()))
+      .map((r) => r.chapter_index);
+    if (candidateChapters.length === 0) {
+      return sameChapterDefs;
+    }
+
+    const merged: Record<string, string> = { ...sameChapterDefs };
+    const loadChapterStmt = this.deps.db.query(
+      "SELECT content_json FROM hub_book_chapters WHERE item_id = ? AND chapter_index = ?",
+    );
+    for (const targetCh of candidateChapters) {
+      const row = loadChapterStmt.get(itemId, targetCh) as { content_json: string } | null;
+      if (!row) continue;
+      let otherParas: string[] = [];
+      try {
+        const parsed = JSON.parse(row.content_json);
+        if (Array.isArray(parsed)) {
+          otherParas = parsed.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        continue;
+      }
+      const { defs: otherDefs } = parseDefs(otherParas);
+      for (const num of missingRefs) {
+        if (otherDefs[num] && !(num in merged)) {
+          merged[num] = otherDefs[num]!;
+        }
+      }
+    }
+    return merged;
   }
 
   /** 供 Psyber 的 hub.book_read_chapter 工具使用：带字数预算分页读取 + 防剧透批注 */
