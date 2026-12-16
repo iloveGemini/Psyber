@@ -2777,6 +2777,7 @@ class SettingsSnapshot {
     this.mcpServers = const <McpServerView>[],
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
+    this.mediaCleanup = const MediaCleanupSettings(),
     this.hubEnabled = true,
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
@@ -2827,6 +2828,7 @@ class SettingsSnapshot {
   final List<McpServerView> mcpServers;
   final CinemaSettings cinema;
   final MusicSettings music;
+  final MediaCleanupSettings mediaCleanup;
   final bool hubEnabled;
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
@@ -2881,6 +2883,7 @@ class SettingsSnapshot {
       mcpServers: mcpServers,
       cinema: cinema,
       music: music,
+      mediaCleanup: mediaCleanup,
       hubEnabled: hubEnabled,
       tools: tools,
       disabledTools: disabledTools,
@@ -3054,6 +3057,9 @@ class SettingsSnapshot {
       music: json['music'] is Map<String, dynamic>
           ? MusicSettings.fromJson(json['music'] as Map<String, dynamic>)
           : const MusicSettings(),
+      mediaCleanup: json['mediaCleanup'] is Map<String, dynamic>
+          ? MediaCleanupSettings.fromJson(json['mediaCleanup'] as Map<String, dynamic>)
+          : const MediaCleanupSettings(),
       hubEnabled: json['hub'] is Map<String, dynamic>
           ? (json['hub'] as Map<String, dynamic>)['enabled'] != false
           : true,
@@ -4245,6 +4251,33 @@ class MusicSettings {
       neteaseEnabled: json['neteaseEnabled'] != false,
       neteaseQuality: (rawQuality != null && rawQuality.isNotEmpty) ? rawQuality : 'exhigh',
       localEnabled: json['localEnabled'] != false,
+    );
+  }
+}
+
+@immutable
+class MediaCleanupSettings {
+  const MediaCleanupSettings({
+    this.enabled = true,
+    this.transientTtlHours = 24,
+    this.chatMediaTtlDays = 30,
+  });
+
+  final bool enabled;
+  final int transientTtlHours;
+  final int chatMediaTtlDays;
+
+  factory MediaCleanupSettings.fromJson(Map<String, dynamic> json) {
+    final rawTransient = (json['transientTtlHours'] as num?)?.toInt();
+    final rawChatDays = (json['chatMediaTtlDays'] as num?)?.toInt();
+    return MediaCleanupSettings(
+      enabled: json['enabled'] != false,
+      transientTtlHours: (rawTransient != null && rawTransient >= 0 && rawTransient <= 8760)
+          ? rawTransient
+          : 24,
+      chatMediaTtlDays: (rawChatDays != null && rawChatDays >= 0 && rawChatDays <= 3650)
+          ? rawChatDays
+          : 30,
     );
   }
 }

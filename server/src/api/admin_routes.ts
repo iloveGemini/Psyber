@@ -14,6 +14,7 @@ import {
   mergeMusicConfig,
   mergePerceptionConfig,
   mergePulseConfig,
+  mergeMediaCleanupConfig,
   mergeRadarConfig,
   mergeRecallConfig,
   mergeReviewConfig,
@@ -25,6 +26,7 @@ import {
   type HubConfig,
   type LlmConfig,
   type McpServerConfig,
+  type MediaCleanupConfig,
   type MemoryMcpAccessMode,
   type MemoryMcpConfig,
   type ModelMetadataOverride,
@@ -216,6 +218,7 @@ function sanitizeSettings(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
+    mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
     bash: {
       allowedDirs: cfg.bash?.allowedDirs ?? [],
       timeoutMs: cfg.bash?.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
@@ -678,6 +681,25 @@ function validateReviewPatch(patch: Partial<ReviewConfig>): string | null {
   return null;
 }
 
+function validateMediaCleanupPatch(patch: Partial<MediaCleanupConfig>): string | null {
+  if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+    return "mediaCleanup.enabled 须为布尔值";
+  }
+  if (
+    patch.transientTtlHours !== undefined &&
+    (!isNumInRange(patch.transientTtlHours, 0, 8_760) || !Number.isInteger(patch.transientTtlHours))
+  ) {
+    return "mediaCleanup.transientTtlHours 须为 0..8760 之间的整数小时";
+  }
+  if (
+    patch.chatMediaTtlDays !== undefined &&
+    (!isNumInRange(patch.chatMediaTtlDays, 0, 3_650) || !Number.isInteger(patch.chatMediaTtlDays))
+  ) {
+    return "mediaCleanup.chatMediaTtlDays 须为 0..3650 之间的整数天";
+  }
+  return null;
+}
+
 function validateNotificationsPatch(patch: Partial<NotificationsConfig>): string | null {
   if (patch.webhook?.url !== undefined && patch.webhook.url !== "" && !isValidHttpUrl(patch.webhook.url)) {
     return "notifications.webhook.url 必须为合法的 http:// 或 https:// 地址";
@@ -1081,7 +1103,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       return c.json({ error: { code: "NOT_FOUND", message: "媒体文件不存在" } }, 404);
     }
     if (item.expired) {
-      return c.json({ error: { code: "MEDIA_EXPIRED", message: "该临时帧已过期清理" } }, 410);
+      return c.json({ error: { code: "MEDIA_EXPIRED", message: "该媒体文件已过期清理" } }, 410);
     }
     const etag = `"${hash.toLowerCase()}"`;
     if (c.req.header("if-none-match") === etag) {
@@ -1133,6 +1155,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       recall?: Partial<RecallConfig>;
       radar?: Partial<RadarConfig>;
       review?: Partial<ReviewConfig>;
+      mediaCleanup?: Partial<MediaCleanupConfig>;
       llm?: Partial<LlmConfig> & {
         deleteProviderIds?: string[];
         apiKeys?: Record<string, string>;
@@ -1193,6 +1216,13 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "review 配置必须为对象" } }, 400);
       }
       const err = validateReviewPatch(body.review);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.mediaCleanup !== undefined) {
+      if (!body.mediaCleanup || typeof body.mediaCleanup !== "object" || Array.isArray(body.mediaCleanup)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "mediaCleanup 配置必须为对象" } }, 400);
+      }
+      const err = validateMediaCleanupPatch(body.mediaCleanup);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
     }
     if (body.notifications !== undefined) {
@@ -1643,6 +1673,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (body.review && typeof body.review === "object" && !Array.isArray(body.review)) {
       cfg.review = mergeReviewConfig(cfg.review, body.review);
+    }
+    if (body.mediaCleanup && typeof body.mediaCleanup === "object" && !Array.isArray(body.mediaCleanup)) {
+      cfg.mediaCleanup = mergeMediaCleanupConfig(cfg.mediaCleanup, body.mediaCleanup);
     }
     if (validatedBash !== null) {
       cfg.bash = {
@@ -2238,6 +2271,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       mimeType,
       origin: "user_upload",
       nowMs: deps.clock.now(),
+      pinned: true,
     });
     const cfg = deps.getConfig();
     cfg.avatars = {

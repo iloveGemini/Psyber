@@ -33,6 +33,7 @@ import {
   recoverUncommittedTrackedCards,
 } from "./core/git.ts";
 import { MediaStore } from "./core/media.ts";
+import { runMediaCleanup, type MediaCleanupResult } from "./core/media_cleanup.ts";
 import { AsyncMutex } from "./core/mutex.ts";
 import { stripFrontmatter } from "./core/prompts.ts";
 import { ulid } from "./core/ulid.ts";
@@ -282,6 +283,8 @@ export interface PsyberRuntime {
   triggerReflect: (scope: ReflectScope, targetDay?: string) => Promise<ReflectTaskOutcome>;
   /** 手动触发一次 SQLite VACUUM INTO 本地日原子热备 */
   triggerBackup: () => Promise<string | null>;
+  /** 手动触发一次引用感知的媒体仓分级清理 */
+  triggerMediaCleanup: () => Promise<MediaCleanupResult | null>;
   /** 等待当前队列中的异步整理与备份任务收尾（可选超时毫秒，避免停机无限阻塞） */
   waitForIdle: (timeoutMs?: number) => Promise<boolean>;
   /** 从磁盘 config.json 重新加载 memoryMcp 配置并应用出差/回家状态交接（供 CLI 热重载使用） */
@@ -954,6 +957,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
+  const triggerMediaCleanup = async (): Promise<MediaCleanupResult | null> => {
+    if (stopped) return null;
+    try {
+      return await runMediaCleanup({ db, dataDir, clock, config });
+    } catch (err) {
+      console.warn("[psyber] media cleanup failed:", err);
+      return null;
+    }
+  };
+
   /** 判断整理槽位是否与主对话共用同一模型（共用时才启用会话尾部热写以命中 Prompt Cache） */
   const canUseHotTidyModel = (): boolean => {
     if (opts.chatModel) return true;
@@ -1001,8 +1014,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         const identity = await readIdentityProfile(dataDir, clock.now(), config.timezone);
         sse.emit("identity.updated", { ...identity });
       }
-      // Spec 05 §4.1：bedtime 睡前整理与反思完成后自动触发一次 VACUUM INTO 本地日原子热备
+      // Spec 05 §4.1：bedtime 睡前整理与反思完成后自动触发一次 VACUUM INTO 本地日原子热备与媒体仓引用感知清理
       await triggerBackup();
+      await triggerMediaCleanup();
     });
   };
 
@@ -3232,6 +3246,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         ),
       ),
     triggerBackup,
+    triggerMediaCleanup,
     waitForIdle,
     reloadMemoryMcpConfigFromDisk,
     stop,

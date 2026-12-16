@@ -473,6 +473,51 @@ export function mergeReviewConfig(
   };
 }
 
+/**
+ * 引用感知媒体仓分级清理配置（集中维护于 <dataDir>/config.json 的 mediaCleanup 节点）。
+ * 永远保护贴纸、架子封面/书内插图、双人头像及被记忆/书桌/私密/抽屉/收藏/笔记引用的媒体；
+ * 淘汰仅删磁盘文件并将 media_assets.expired 置 1（返回 410 MEDIA_EXPIRED），保留消息摘要。
+ */
+export interface MediaCleanupConfig {
+  /** 是否启用睡后自动媒体清理（默认 true；关闭后不自动删除任何媒体文件） */
+  enabled: boolean;
+  /** 瞬态媒体（观影帧 cinema_frame、听歌切片 music_listen、系统音频 system_audio）未被引用的保留时长（单位：小时，默认 24，范围 0..8760；设为 0 不清理） */
+  transientTtlHours: number;
+  /** 聊天上传图（user_upload）与创作生图（creative）未被记忆/收藏/空间引用时的保留天数（单位：天，默认 30，范围 0..3650；设为 0 永不清理） */
+  chatMediaTtlDays: number;
+}
+
+export const DEFAULT_MEDIA_CLEANUP_CONFIG: MediaCleanupConfig = {
+  enabled: true,
+  transientTtlHours: 24,
+  chatMediaTtlDays: 30,
+};
+
+export function mergeMediaCleanupConfig(
+  base?: Partial<MediaCleanupConfig>,
+  patch?: Partial<MediaCleanupConfig>,
+): MediaCleanupConfig {
+  const b = isPlainRecord(base) ? (base as Partial<MediaCleanupConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<MediaCleanupConfig>) : undefined;
+  const rawTransient = pickFinite(
+    b?.transientTtlHours,
+    p?.transientTtlHours,
+    DEFAULT_MEDIA_CLEANUP_CONFIG.transientTtlHours,
+  );
+  const transientTtlHours = Math.max(0, Math.min(8_760, Math.floor(rawTransient)));
+  const rawChatDays = pickFinite(
+    b?.chatMediaTtlDays,
+    p?.chatMediaTtlDays,
+    DEFAULT_MEDIA_CLEANUP_CONFIG.chatMediaTtlDays,
+  );
+  const chatMediaTtlDays = Math.max(0, Math.min(3_650, Math.floor(rawChatDays)));
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_MEDIA_CLEANUP_CONFIG.enabled),
+    transientTtlHours,
+    chatMediaTtlDays,
+  };
+}
+
 /** 作息免打扰与主动唤醒护栏可调参数（用户侧护栏，集中维护于 config.json 的 circadian 节点；Psyber 自主作息独立存库） */
 export interface CircadianConfig {
   /** 用户夜间免打扰开始时刻（HH:mm，实例本地时区，默认 "23:30"；抑制夜间离线推送与闲置招呼，并作为日结参考边界） */
@@ -1766,6 +1811,8 @@ export interface PsyberConfig {
   radar?: RadarConfig;
   /** 记忆整理写后独立复核与自主修订配置（缺失字段自动回落 DEFAULT_REVIEW_CONFIG） */
   review?: ReviewConfig;
+  /** 引用感知媒体仓分级清理配置（缺失字段自动回落 DEFAULT_MEDIA_CLEANUP_CONFIG） */
+  mediaCleanup?: MediaCleanupConfig;
   /** 作息静默窗与心跳参数 */
   circadian?: CircadianConfig;
   /** 周期脉冲主动唤醒门控参数（Spec 06） */
@@ -1910,6 +1957,7 @@ export async function loadOrCreateConfig(
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
       review: mergeReviewConfig(),
+      mediaCleanup: mergeMediaCleanupConfig(),
       circadian: mergeCircadianConfig(),
       pulse: mergePulseConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
@@ -1948,6 +1996,7 @@ export async function loadOrCreateConfig(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
+    mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
     circadian: mergeCircadianConfig(cfg.circadian),
     pulse: mergePulseConfig(cfg.pulse),
     notifications: {

@@ -362,7 +362,7 @@ describe("generate_image 工具与 DirectEngine 端到端出图流", () => {
       const generatedHash = hashMatch![1]!;
       const meta = rt.media.get(generatedHash);
       expect(meta?.origin).toBe("creative");
-      expect(meta?.pinned).toBe(true);
+      expect(meta?.pinned).toBe(false);
 
       // 2. preview: false + referenceMediaIds
       const res2 = await rt.registry.invoke(

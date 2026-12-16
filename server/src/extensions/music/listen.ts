@@ -674,7 +674,6 @@ export function registerMusicListenTool(
         mimeType: audioMimeType,
         origin: "music_listen",
         nowMs: deps.clock.now(),
-        pinned: true,
       });
 
       // 记住该曲目以便后续顺手调用 music_play / music_comments

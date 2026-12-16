@@ -7562,7 +7562,377 @@ class _AboutDataSectionState extends State<_AboutDataSection> {
           const SizedBox(height: 8),
           Text(_syncMsg!, style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
         ],
+        const SizedBox(height: 20),
+        const _SectionLabel('媒体缓存与自动清理'),
+        _MediaCleanupCard(controller: widget.controller, snap: widget.snap),
       ],
+    );
+  }
+}
+
+/// 引用感知的媒体缓存清理设置：保护记忆、收藏、书桌、抽屉与架子引用，仅清理超期未引用磁盘文件。
+class _MediaCleanupCard extends StatefulWidget {
+  const _MediaCleanupCard({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_MediaCleanupCard> createState() => _MediaCleanupCardState();
+}
+
+class _MediaCleanupCardState extends State<_MediaCleanupCard> {
+  static const List<int> _chatDaysPresets = <int>[7, 14, 30, 90, 0];
+  static const List<int> _transientHoursPresets = <int>[12, 24, 48, 72, 0];
+
+  final TextEditingController _customDaysCtrl = TextEditingController();
+
+  bool _enabled = true;
+  int _chatMediaTtlDays = 30;
+  int _transientTtlHours = 24;
+  bool _saving = false;
+  String? _feedback;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromSnap(widget.snap);
+  }
+
+  @override
+  void didUpdateWidget(covariant _MediaCleanupCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_saving && oldWidget.snap?.mediaCleanup != widget.snap?.mediaCleanup) {
+      _syncFromSnap(widget.snap);
+    }
+  }
+
+  @override
+  void dispose() {
+    _customDaysCtrl.dispose();
+    super.dispose();
+  }
+
+  void _syncFromSnap(SettingsSnapshot? snap) {
+    final cfg = snap?.mediaCleanup ?? const MediaCleanupSettings();
+    _enabled = cfg.enabled;
+    _chatMediaTtlDays = cfg.chatMediaTtlDays;
+    _transientTtlHours = cfg.transientTtlHours;
+    _customDaysCtrl.text = '$_chatMediaTtlDays';
+  }
+
+  Future<void> _savePatch(Map<String, dynamic> patch) async {
+    if (_saving) return;
+    final prevEnabled = _enabled;
+    final prevChatDays = _chatMediaTtlDays;
+    final prevTransientHours = _transientTtlHours;
+    setState(() {
+      if (patch.containsKey('enabled')) {
+        _enabled = patch['enabled'] as bool;
+      }
+      if (patch.containsKey('chatMediaTtlDays')) {
+        _chatMediaTtlDays = patch['chatMediaTtlDays'] as int;
+        _customDaysCtrl.text = '$_chatMediaTtlDays';
+      }
+      if (patch.containsKey('transientTtlHours')) {
+        _transientTtlHours = patch['transientTtlHours'] as int;
+      }
+      _saving = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      final updated = await widget.controller.patchSettings(<String, dynamic>{
+        'mediaCleanup': patch,
+      });
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        if (updated != null) {
+          _syncFromSnap(updated);
+        }
+        _feedback = '已保存';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _enabled = prevEnabled;
+        _chatMediaTtlDays = prevChatDays;
+        _transientTtlHours = prevTransientHours;
+        _customDaysCtrl.text = '$prevChatDays';
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _enabled = prevEnabled;
+        _chatMediaTtlDays = prevChatDays;
+        _transientTtlHours = prevTransientHours;
+        _customDaysCtrl.text = '$prevChatDays';
+        _error = '保存失败，请稍后重试';
+      });
+    }
+  }
+
+  Future<void> _applyCustomChatDays() async {
+    final parsed = int.tryParse(_customDaysCtrl.text.trim());
+    if (parsed == null || parsed < 0 || parsed > 3650) {
+      setState(() {
+        _feedback = null;
+        _error = '请输入 0–3650 之间的整数天数（0 表示永不清理）';
+      });
+      return;
+    }
+    if (parsed == _chatMediaTtlDays) {
+      setState(() {
+        _error = null;
+        _feedback = '当前已是该设置';
+      });
+      return;
+    }
+    await _savePatch(<String, dynamic>{'chatMediaTtlDays': parsed});
+  }
+
+  Widget _buildOptionChip({
+    required BuildContext context,
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback? onTap,
+  }) {
+    final colors = context.colors;
+    return InkWell(
+      key: key,
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? colors.accent : colors.mineralCanvas,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? colors.accent : colors.hairline,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+            color: selected ? colors.onAccent : colors.inkDeep,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return _SurfaceBox(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _QuietSwitchTile(
+            key: const Key('media_cleanup_enabled_switch'),
+            title: '自动清理过期未引用媒体',
+            subtitle: '每日睡后自动扫描；仅清理超期且未被引用的磁盘文件，文字摘要与记忆始终保留',
+            value: _enabled,
+            onChanged: (next) {
+              if (_saving) return;
+              unawaited(_savePatch(<String, dynamic>{'enabled': next}));
+            },
+          ),
+          if (_enabled) ...[
+            Divider(height: 1, color: colors.hairline),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '聊天与创作媒体保留',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        _chatMediaTtlDays == 0 ? '永不清理' : '$_chatMediaTtlDays 天',
+                        key: const Key('media_cleanup_chat_days_value'),
+                        style: PsyberTheme.monoStyle.copyWith(
+                          fontSize: 12,
+                          color: colors.accent,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '包含聊天图片、语音、视频与生图原件；被记忆、书桌、抽屉、收藏或架子引用的文件永久保留。',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _chatDaysPresets.map((days) {
+                      final label = days == 0 ? '永不清理' : '$days 天';
+                      return _buildOptionChip(
+                        context: context,
+                        key: Key('media_cleanup_chat_days_$days'),
+                        label: label,
+                        selected: _chatMediaTtlDays == days,
+                        onTap: _saving
+                            ? null
+                            : () => unawaited(
+                                  _savePatch(<String, dynamic>{'chatMediaTtlDays': days}),
+                                ),
+                      );
+                    }).toList(growable: false),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Text(
+                        '自定义天数',
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 78,
+                        child: TextField(
+                          key: const Key('media_cleanup_chat_days_input'),
+                          controller: _customDaysCtrl,
+                          enabled: !_saving,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: <TextInputFormatter>[
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
+                          style: PsyberTheme.monoStyle.copyWith(
+                            fontSize: 12,
+                            color: colors.inkDeep,
+                          ),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            hintText: '0–3650',
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 7,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: BorderSide(color: colors.hairline),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              borderSide: BorderSide(color: colors.hairline),
+                            ),
+                          ),
+                          onSubmitted: (_) => unawaited(_applyCustomChatDays()),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '天（0 为永不清理）',
+                        style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                      ),
+                      const Spacer(),
+                      OutlinedButton(
+                        key: const Key('media_cleanup_chat_days_apply'),
+                        onPressed: _saving ? null : () => unawaited(_applyCustomChatDays()),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text('应用', style: TextStyle(fontSize: 11.5)),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, color: colors.hairline),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '伴看帧与瞬态音频保留',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        _transientTtlHours == 0 ? '永不清理' : '$_transientTtlHours 小时',
+                        key: const Key('media_cleanup_transient_hours_value'),
+                        style: PsyberTheme.monoStyle.copyWith(
+                          fontSize: 12,
+                          color: colors.accent,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '放映伴看画面帧与系统伴音切片等临时媒体；到期后自动释放空间。',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _transientHoursPresets.map((hours) {
+                      final label = hours == 0 ? '永不清理' : '$hours 小时';
+                      return _buildOptionChip(
+                        context: context,
+                        key: Key('media_cleanup_transient_hours_$hours'),
+                        label: label,
+                        selected: _transientTtlHours == hours,
+                        onTap: _saving
+                            ? null
+                            : () => unawaited(
+                                  _savePatch(<String, dynamic>{'transientTtlHours': hours}),
+                                ),
+                      );
+                    }).toList(growable: false),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_feedback != null || _error != null) ...[
+            Divider(height: 1, color: colors.hairline),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Text(
+                _error ?? _feedback!,
+                key: const Key('media_cleanup_status_text'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: _error != null ? colors.dangerInk : colors.statusSuccess,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

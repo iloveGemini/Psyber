@@ -277,18 +277,18 @@ CREATE TABLE task_cursors (
 );
 
 -- 注：stickers（v1）、activity_sessions（v3）、perception_events（v5）、event_fts（v6）详见 core/db.ts；
--- digested_activity_spans 为 Ring 1.5 观影专题整理预留表，当前尚未建表。
+-- 原规划的 digested_activity_spans 与 activity:cinema 专题整理轮已退役（客观剧情由「架子」onActivityEnded 归档，主观闲聊统一走标准 daily_wrapup/bedtime）。
 
--- 7. 媒体内容寻址账本（支撑临时观影帧淘汰；activity_session_id 关联 Spec 03 活动会话表或 activity_event 判定结束时刻）
+-- 7. 媒体内容寻址账本（支撑引用感知分级清理；activity_session_id 关联活跃活动会话防观影中途误删）
 CREATE TABLE media_assets (
   hash                TEXT PRIMARY KEY,        -- SHA-256 hex
   ext                 TEXT NOT NULL,
   mime_type           TEXT NOT NULL,
   size_bytes          INTEGER NOT NULL,
-  origin              TEXT NOT NULL,           -- user_upload | creative | cinema_frame | sticker
+  origin              TEXT NOT NULL,           -- user_upload | creative | cinema_frame | music_listen | system_audio | sticker | hub_cover | hub_book_image
   activity_session_id TEXT,
   pinned              INTEGER NOT NULL DEFAULT 0, -- 1 = 永久保留，禁自动清理
-  expired             INTEGER NOT NULL DEFAULT 0, -- 1 = 临时帧已淘汰释放磁盘
+  expired             INTEGER NOT NULL DEFAULT 0, -- 1 = 磁盘文件已过期清理（保留账本行，GET 返回 410 MEDIA_EXPIRED）
   created_at          INTEGER NOT NULL
 );
 CREATE INDEX idx_media_cleanup ON media_assets(origin, pinned, expired, created_at);
@@ -337,23 +337,10 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 | **主对话当轮即时写卡** | 聊天中顺手改 `daily/` `state`、记 `favorite/`、收 `entities/` 或 `edit` `self`/`user`/`shelf` | 在 `ChatTurnLock` 内按需短持 `MemoryWriteMutex` 完成写盘与索引刷新，路径记入本轮 `turnTouchedMemoryPaths`（排除 `private/`） | **若本轮未触碰任何记忆文件（`turnTouchedMemoryPaths.size === 0`，占日常闲聊 95%+），直接推送 `turn.done` 并释放 `ChatTurnLock`，绝对不争抢 `MemoryWriteMutex`，彻底杜绝前台闲聊被后台整理轮（C2.7 复核 15~30s）无故阻塞**；仅当当轮产生了实际写卡（`turnTouchedMemoryPaths.size > 0`）时，才在释放 `ChatTurnLock` 前短持 `MemoryWriteMutex` 执行精准提交 | **否**（不阻塞前台聊天；由后续整理轮做 `state` 对账兜底） |
 | **静默整理轮（`MemoryTx`）** | `activity:<slug>` / `daily_wrapup` / `bedtime`（按 `10_000` 字分批） | **仅在 `ChatTurnLock` 空闲时启动批次**（杜绝与进行中主对话的未提交 `turnTouchedMemoryPaths` 交叉改写）；单批持 `MemoryWriteMutex` 完成 A→B→C→commit；多批期间若检测到新主对话排队等锁，当前批提交释放后自动让出一次事件循环给主对话先运行 | 每批正常结束后执行 `git add -- <...touchedMemoryPaths>`；若 `git diff --cached --quiet` 非空则 `git commit -m "memory(<task>): <summary> [review: fixed=<N>, rejected=<M>]"` | **是**（C2.7 单轮只读 diff 复核） |
 
-### 5.2 单队列游标查询（Ring 1 极简版；`digested_activity_spans` 于 Ring 1.5 启用）
+### 5.2 单队列游标查询（统一主链路；原 `digested_activity_spans` 与 `activity:cinema` 专题整理轮已退役）
 
-- **Ring 1 单队列连续消费**：`daily_wrapup`（75% 自动异步换段或 Ring 1.5 手动「存记忆换段」触发）与 `bedtime`（每日睡眠窗触发）共享同一单调游标 `task_cursors['daily_wrapup']`，按 `seq ASC` 连续拉取 `status = 'active'`（Ring 1.5 对 `status = 'retracted'` 执行不对称转录：用户撤回的仅转录为`（<userLabel>撤回了一条消息）`不露原文，Psyber撤回的保留原话并标注`[我随后撤回了这条消息]`）的 `chat / wake / door_note`（显式标注门缝纸条且**绝不推进 `door_notes_read`**），按 `TASK_BUDGET = 10_000` 字分批提交推进游标；**Ring 1 暂不建 `digested_activity_spans`、不做进行中活动前沿截断**，待 Ring 1.5 接入 `ActivityPlugin` 时启用下列完整 span 过滤 SQL：
-  ```sql
-  SELECT * FROM events e
-  WHERE e.status = 'active'
-    AND e.role IN ('user', 'assistant')
-    AND e.kind IN ('chat', 'wake', 'door_note')
-    AND e.id > COALESCE((SELECT last_event_id FROM task_cursors WHERE task_key = 'daily_wrapup'), '')
-    AND (? IS NULL OR e.id < ?) -- 可选连续前沿上限：min(最早进行中活跃活动 event.id, 忙态待回复首条 event.id)
-    AND NOT EXISTS (
-      SELECT 1 FROM digested_activity_spans s
-      WHERE e.activity = s.slug AND e.id BETWEEN s.start_event_id AND s.end_event_id
-    )
-  ORDER BY e.seq ASC;
-  ```
-  - **切批防卡死**：按累计字符数达到 `TASK_BUDGET = 10_000` 字切批，严格不断开同一 `turn_id` 的 user/assistant 对；若首个完整 `turn_id` 即超过 `10_000` 字，仍整轮纳入本批（保证每批至少推进 1 个 `turn_id`）；每批提交后立即将 `task_cursors['daily_wrapup']` 推进至本批末条 `event.id`（ULID 单调递增与 `seq` 同序）；若本批中恰包含已结束但未建 span 的历史残留活动事件，同步补记其 `digested_activity_spans`；
+- **单队列连续消费**：`daily_wrapup`（75% 自动异步换段或手动「存记忆换段」触发）与 `bedtime`（每日睡眠窗触发）共享同一单调游标 `task_cursors['daily_wrapup']`，按 `seq ASC` 连续拉取 `status = 'active'`（对 `status = 'retracted'` 执行不对称转录：用户撤回的仅转录为`（<userLabel>撤回了一条消息）`不露原文，Psyber 撤回的保留原话并标注`[我随后撤回了这条消息]`）的 `chat / wake / door_note`（显式标注门缝纸条且**绝不推进 `door_notes_read`**），按 `TASK_BUDGET = 10_000` 字分批提交推进游标；**不再设立独立 `activity:cinema` 专题整理轮与 `digested_activity_spans` 表**（伴看客观分集剧情已由「架子」`onActivityEnded` 归档，观影期间的主观吐槽与聊天自然由标准 `daily_wrapup`/`bedtime` 单队列消费）。
+  - **切批防卡死**：按累计字符数达到 `TASK_BUDGET = 10_000` 字切批，严格不断开同一 `turn_id` 的 user/assistant 对；若首个完整 `turn_id` 即超过 `10_000` 字，仍整轮纳入本批（保证每批至少推进 1 个 `turn_id`）；每批提交后立即将 `task_cursors['daily_wrapup']` 推进至本批末条 `event.id`（ULID 单调递增与 `seq` 同序）；
 - **`bedtime` 执行顺序（两步拆分，与 `Spec 01` §3.2 一致）**：
   1. 先循环调用 `daily_wrapup` 排空游标之后剩余未整理对话（每条对话按粗时段与 `≥30m` 间隔分组，去除逐行精确时刻，含图片/附件摘要提示，冷写注入 `write_episodes`）；
   2. 若触发日反思门控或 `<memory_radar>` 扫出线索，先运行一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，**禁写 `gists/`**）；
@@ -574,10 +561,16 @@ const FILLER_EXACT = new Set([
 | $181 \le \Delta d \le 400$ | `大半年/去年`（跨日历年输出 `去年`，同年输出 `大半年以前`） |
 | $\Delta d > 400$ | `很久以前` |
 
-### 8.3 `media/` 内容寻址仓（Ring 1 仅做 SHA-256 存取；观影临时帧 24h 淘汰于 Ring 1.5 启用）
+### 8.3 `media/` 内容寻址仓与引用感知分级清理（Mark-and-Sweep GC，已落地 `server/src/core/media_cleanup.ts`）
 
-- **内容寻址落盘**：所有二进制资产按 SHA-256 去重存入 `<dataDir>/media/<hash[0..1]>/<hash>.<ext>`，同步写 `media_assets`。
-- **`media/` 永久保留判定（`pinned = 1`）**：当前 `origin IN ('user_upload', 'creative', 'sticker')` 与用户头像等直接传 `pinned = true` 入库；扫描正文 `media/<hash>` 自动置 `pinned = 1` 及睡前 `cinema_frame` 24 小时淘汰任务当前尚未落地，留待 Ring 1.5 专题整理闭环时补齐。
+- **内容寻址落盘与重传复活**：所有二进制资产按 SHA-256 去重存入 `<dataDir>/media/<hash[0..1]>/<hash>.<ext>`，同步写 `media_assets`；若曾被过期清理的同一字节文件被重新上传，`MediaStore.save` 自动重建磁盘文件并重置 `expired = 0` 与 `created_at`。
+- **来源分级与可配 TTL（`config.mediaCleanup`，支持 `GET/PATCH /api/v1/settings` 热改）**：
+  - `enabled`（默认 `true`）：总开关，关闭时跳过全部磁盘清理；
+  - **结构性资产（永不清理）**：`origin IN ('sticker', 'hub_cover', 'hub_book_image')` 及显式 `pinned = 1`；
+  - **瞬态捕获资产（`transientTtlHours`，默认 `24` 小时，`0..8760`、`0` 关闭）**：`origin IN ('cinema_frame', 'music_listen', 'system_audio')`；其中关联活跃活动会话（`activity_sessions.status IN ('active', 'stale')`）的帧在活动结束前豁免清理；
+  - **聊天与创作资产（`chatMediaTtlDays`，默认 `30` 天，`0..3650`、`0` 表示永不清理）**：`origin IN ('user_upload', 'creative')`。
+- **全量 GC Roots 保护（Mark 阶段）**：清理前扫描并保护全部被引用哈希——`config.avatars`（双人头像）、SQLite `stickers.media_hash` / `hub_items.cover_media_hash` / `hub_notes.quote_text` & `body` / `hub_book_chapters.content_json` / `user_collections.media_hash` & `excerpt` & `note`，以及文件系统 `memory/`、`desk/`、`private/`、`user_drawer/` 下所有文本文件中出现的 `media:<hash>`、`/api/v1/media/<hash>` 与 `media/(<xx>/)?<hash>.<ext>` 引用。
+- **触发时机与温和降级（Sweep 阶段）**：每次 `bedtime` 睡前整理与 SQLite 热备完成后自动串行触发（亦可由运行时 `triggerMediaCleanup()` 手动调用）；对未受保护且超过对应 TTL 的资产删除磁盘文件并置 `media_assets.expired = 1`（保留数据库行与 `events` 文本/摘要），客户端后续请求 `GET /api/v1/media/:hash` 返回 `410 MEDIA_EXPIRED`。
 
 ---
 
@@ -647,4 +640,5 @@ bun run eval:recall-replay --data-dir ~/.psyber/test-replay <prepare|grade|apply
 ### Ring 1.5 扩展验收
 - [x] `private/` 隔离与迁移（已由 `Spec 09` 升级取代：历史 `.sealed` 自动平滑迁移为普通文件，统一收拢至 `fs_*` `space="private"` 并保持手账脱敏与 `memory/.git`/SQLite 零记录；旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆已退役）；
 - [x] C2.7 冲突对账（只读体检雷达 `memory/radar.ts` + `core/state.md` 注入 + `disputed` 免 TTL 过期）与非阻塞独立复核（`engine/review.ts` 新建全审/旧卡 diff 审、引用/路径硬过滤、阶段 B/C 异常绝不回滚阶段 A）全绿（`tidy_review_and_reconcile.test.ts` + `memory_radar.test.ts`）；
-- [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿 + `Reranker` 2.5s 降级）、`digested_activity_spans` 活动前沿门禁、`gist/months` & `years`、观影临时帧 24h 淘汰与 `eval:recall --baseline` 全绿。
+- [x] 引用感知 `media/` 分级自动清理（`core/media_cleanup.ts` + `config.mediaCleanup` + 睡前自动触发 + 重传复活 + `410 MEDIA_EXPIRED`）全绿（`media_cleanup.test.ts`）；原 `digested_activity_spans` 与 `activity:cinema` 专题整理轮已确认退役；
+- [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿 + `Reranker` 2.5s 降级）、`gist/months` & `years` 与 `eval:recall --baseline` 全绿。

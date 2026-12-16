@@ -468,4 +468,11 @@ export function runMigrations(db: Database, nowMs: number): void {
     db.exec(MIGRATION_012_HUB_BOOKS);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (12, ?)").run(nowMs);
   }
+  const v13 = db.query("SELECT 1 FROM _migrations WHERE version = 13").get();
+  if (!v13) {
+    db.exec(
+      "UPDATE media_assets SET pinned = 0 WHERE origin NOT IN ('sticker', 'hub_cover', 'hub_book_image') AND pinned = 1;",
+    );
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (13, ?)").run(nowMs);
+  }
 }
