@@ -15,6 +15,13 @@ import {
 export const MAX_MEDIA_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 const LLM_IMAGE_CACHE_MAX_ENTRIES = 16;
 
+/** 结构性资产：默认 pinned = 1，永远不参与过期清理 */
+export const STRUCTURAL_MEDIA_ORIGINS = new Set<string>([
+  "sticker",
+  "hub_cover",
+  "hub_book_image",
+]);
+
 const MIME_TO_EXT: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -102,12 +109,52 @@ export class MediaStore {
       await atomicWriteBytes(this.dataDir, targetPath, opts.bytes);
     }
 
-    const pinnedVal = opts.pinned === false ? 0 : 1;
+    const pinnedVal =
+      opts.pinned !== undefined
+        ? opts.pinned
+          ? 1
+          : 0
+        : STRUCTURAL_MEDIA_ORIGINS.has(opts.origin)
+          ? 1
+          : 0;
     this.db
       .query(
         `INSERT INTO media_assets (hash, ext, mime_type, size_bytes, origin, activity_session_id, pinned, expired, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-         ON CONFLICT(hash) DO UPDATE SET pinned = MAX(pinned, excluded.pinned)`,
+         ON CONFLICT(hash) DO UPDATE SET
+           ext = CASE WHEN media_assets.expired = 1 THEN excluded.ext ELSE media_assets.ext END,
+           mime_type = CASE WHEN media_assets.expired = 1 THEN excluded.mime_type ELSE media_assets.mime_type END,
+           origin = CASE
+             WHEN media_assets.expired = 1 THEN excluded.origin
+             WHEN (
+               CASE excluded.origin
+                 WHEN 'sticker' THEN 3 WHEN 'hub_cover' THEN 3 WHEN 'hub_book_image' THEN 3
+                 WHEN 'user_upload' THEN 2 WHEN 'creative' THEN 2
+                 WHEN 'cinema_frame' THEN 1 WHEN 'music_listen' THEN 1 WHEN 'system_audio' THEN 1
+                 ELSE 0
+               END
+             ) > (
+               CASE media_assets.origin
+                 WHEN 'sticker' THEN 3 WHEN 'hub_cover' THEN 3 WHEN 'hub_book_image' THEN 3
+                 WHEN 'user_upload' THEN 2 WHEN 'creative' THEN 2
+                 WHEN 'cinema_frame' THEN 1 WHEN 'music_listen' THEN 1 WHEN 'system_audio' THEN 1
+                 ELSE 0
+               END
+             ) THEN excluded.origin
+             ELSE media_assets.origin
+           END,
+           activity_session_id = CASE
+             WHEN media_assets.expired = 1 THEN excluded.activity_session_id
+             WHEN media_assets.origin IN ('sticker', 'hub_cover', 'hub_book_image', 'user_upload', 'creative')
+               OR excluded.origin IN ('sticker', 'hub_cover', 'hub_book_image', 'user_upload', 'creative') THEN NULL
+             ELSE COALESCE(media_assets.activity_session_id, excluded.activity_session_id)
+           END,
+           pinned = CASE
+             WHEN media_assets.expired = 1 THEN excluded.pinned
+             ELSE MAX(media_assets.pinned, excluded.pinned)
+           END,
+           expired = 0,
+           created_at = CASE WHEN media_assets.expired = 1 THEN excluded.created_at ELSE media_assets.created_at END`,
       )
       .run(
         hash,

@@ -11,7 +11,7 @@
 严格遵守 [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2 的单向依赖图：
 
 - `expression/`、`extensions/` 仅允许依赖 `core/`、`store/`（通过注册接口与回调接入 `tools/`、`engine/`、`api/`），**严禁直接 import `engine/`、`memory/` 或 `api/`**；
-- `extensions/cinema/` 仅通过 `ActivityPlugin` 返回 `{ active, activityHint: "cinema", topicHint, promptBlock }` 与 Tier 2 工具，并在结束时通过 `onActivityEnded` 回调通知 `engine/` 派发 `activity:cinema` 静默整理轮；
+- `extensions/cinema/` 仅通过 `ActivityPlugin` 返回 `{ active, activityHint: "cinema", topicHint, promptBlock }` 与 Tier 2 工具，并在结束时通过 `onActivityEnded` 回调通知「架子」执行分集剧情归档（原 `activity:cinema` 专题整理轮已退役，主观观影闲聊统一走标准 `daily_wrapup`/`bedtime`）；
 - `notifications/` 仅依赖 `core/`，多通道发送全部做超时隔离，绝不反向依赖 `engine/` 或 `memory/`；
 - `mood/` 仅依赖 `core/` 与只读状态快照，**严禁直接读写 `memory/` 磁盘文件**，且严禁向陪伴面输出内部浮点数（NG-4）；
 - 所有时间判定全部通过 `Clock.now()` 注入，确保虚拟时钟与三时区回归测试确定性。
@@ -200,7 +200,7 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
 
 1. **单活跃活动约束**：单Psyber同一时刻最多允许 **1 个** `status IN ('active', 'stale')` 的活动会话；若尝试开启新活动而旧活动尚未结束，接口返回 `409 ACTIVITY_ALREADY_ACTIVE`（附当前活跃会话 `id` 与 `slug`），避免 `activityHint` 与 `daily_wrapup` 前沿门禁产生歧义；
 2. **与 `daily_wrapup` 前沿门禁联动**：只要存在 `status IN ('active', 'stale')` 的活动会话，常规 `daily_wrapup` 自动跳过；若触发 75% / `CONTEXT_OVERFLOW` 强换段，`Spec 02` §5.2 使用 `minActiveActivityEventId = session.start_event_id` 截断拉取上限，确保游标绝不跨过进行中的活动；
-3. **活动结束与整理派发**：活动转为 `ended` 时，同步写入 `ended_at = Clock.now()` 与 `end_event_id`，触发 `onActivityEnded({ sessionId: id, slug, topicHint, sinceEventId: start_event_id, untilEventId: end_event_id })` 由 Direct Engine 异步派发 `activity:<slug>` 静默整理轮；整理轮严格按 `e.id BETWEEN sinceEventId AND untilEventId` 拉取（杜绝紧接着开启下一场同 `slug` 活动时串场），完成后原样写入 `digested_activity_spans(slug, sinceEventId, untilEventId)`。
+3. **活动结束与归档派发**：活动转为 `ended` 时，同步写入 `ended_at = Clock.now()` 与 `end_event_id`，触发 `onActivityEnded({ sessionId: id, slug, topicHint, sinceEventId: start_event_id, untilEventId: end_event_id })` 通知「架子」异步执行分集剧情客观归档（原 `activity:cinema` 专题记忆整理轮与 `digested_activity_spans` 已退役，观影期间的主观闲聊统一由标准 `daily_wrapup`/`bedtime` 消费）。
 
 ### 4.3 首个内置扩展：观影伴看（`cinema` · `server/src/extensions/cinema/`）
 
@@ -210,7 +210,7 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
   - 若不可达、且 `cinema.autoStart === true`、`bridgeUrl` 为本机回环地址（`127.0.0.1` / `localhost` / `::1`）且 `cinema.command` 非空，则由服务端通过 `Bun.spawn` 按需拉起采集子进程（自动按 `bridgeUrl` 注入默认 `COWATCH_HOST`/`COWATCH_PORT`，支持 `cwd` 与 `~/` 展开），短轮询 `/health` 直至就绪（上限 `cinema.startTimeoutMs`，默认 `8000ms`）；若命令缺失、早退或超时则安全降级并以 `bridge.reachable = false` 附可读 `bridge.error` 继续开启纯对话观影；
   - 采集就绪后按 `cinema.syncPauseResume` 最佳努力唤醒 `/resume` 并探测 `/health` 自动补全剧名/集数/进度；若 `topicHint` 未传，由服务端对 `title` + `season` 做确定性 slug 归一化（保留小写字母/数字/中文短词并用 `-` 连接，最大 48 字符）；写入 `events (role='system', kind='activity_event', activity='cinema')` 与 `activity_sessions (status='active')`，广播 SSE `activity.updated`；
 - **`POST /api/v1/activities/cinema/frame`**：接收 `{ sessionId?, positionSec, playbackState: "playing" | "paused", frameBase64?, mediaHash?, subtitle?, characters?: Array<{ name: string; aliases?: string; outfit?: string; relation?: string }> }`（`sessionId` 可选，缺省自动命中当前唯一活跃 `cinema` 会话；支持外部推入单帧或 **2×2 四宫格分镜图**，并同步维护防脸盲角色定妆小抄）。更新 `last_heartbeat_at = Clock.now()` 与 `metadata`（若原为 `stale`，自动恢复为 `active`），并广播 `activity.updated`；
-- **`POST /api/v1/activities/cinema/end`**：接收 `{ sessionId?, reason?: "user_ended" | "finished" | "timeout" }`（`sessionId` 可选，缺省命中当前活跃 `cinema` 会话）。若该采集进程为 Psyber 本次自动拉起且 `cinema.stopOnEnd === true`（默认），优先执行 `SIGTERM`（超时 `SIGKILL`）优雅关闭释放端口与权限占用；若 `stopOnEnd === false` 或采集源为外部预先启动，则在启用 `cinema.syncPauseResume` 时最佳努力通知 `/pause` 休眠（绝不误杀外部手动启动的进程）。随后将 `status` 置为 `ended`、写入 `ended_at` 与 `end_event_id`、写结束 `activity_event`、广播 `activity.updated`（`onActivityEnded` 回调预留用于后续 `activity:cinema` 专题整理）；主服务停机时亦统一清理全部由 Psyber 拉起的采集子进程。
+- **`POST /api/v1/activities/cinema/end`**：接收 `{ sessionId?, reason?: "user_ended" | "finished" | "timeout" }`（`sessionId` 可选，缺省命中当前活跃 `cinema` 会话）。若该采集进程为 Psyber 本次自动拉起且 `cinema.stopOnEnd === true`（默认），优先执行 `SIGTERM`（超时 `SIGKILL`）优雅关闭释放端口与权限占用；若 `stopOnEnd === false` 或采集源为外部预先启动，则在启用 `cinema.syncPauseResume` 时最佳努力通知 `/pause` 休眠（绝不误杀外部手动启动的进程）。随后将 `status` 置为 `ended`、写入 `ended_at` 与 `end_event_id`、写结束 `activity_event`、广播 `activity.updated` 并触发 `onActivityEnded`（接入「架子」分集剧情归档）；主服务停机时亦统一清理全部由 Psyber 拉起的采集子进程。
 - **本地 HTTP `/pull` 零延迟前置桥接、防溢出接力缓冲与可选主动搭话**：
   - 观影活跃期间，用户每次发送消息时 `DirectEngine` 自动请求 `<bridgeUrl>/pull?clear=1`（超时默认 `2500ms`，异常自动降级不阻塞聊天），将 `<video_cowatch_context>` 图文时间轴注入 Dynamic Tail，并经 `<bridgeUrl>/api/grid.jpg` 拉取最新 2×2 四宫格作为**仅当轮可见的临时多模态图片块**（绝不落盘 base64 进 `events`，下一轮自动回收保护 Prompt Cache），同时自动同步剧名切换与进度到 `activity_sessions`；
   - **第 1 层 · 防溢出静默接力（默认开启 `cinema.relayEnabled=true`）**：观影活跃期间，后端定时轻探 `<bridgeUrl>/health`（间隔 `cinema.relayPollIntervalSec`，默认 `20s`）；当非暂停态且 `subtitles_buffered >= cinema.relayThreshold`（默认 `75`，提前于 `cowatch` 的 `maxlen=100` 队列上限）时，静默调用 `/pull?clear=1` 仅收割清洗后的文本时间轴存入当前会话接力缓冲（不落盘旧大图，不刷新 `last_heartbeat_at` 以防破坏防误结束巡检；切剧或结束伴看自动清空）。若累计字符超过 `cinema.relayMaxChars`（默认 `3600`），配齐 `digest` 槽位时后台自动将较早分段压缩为客观前情提要，未配时按预算滚动保留最新段；用户下次发言时与最新台词及四宫格一并注入 `<cowatch_relay>` 后清空；
@@ -224,13 +224,13 @@ CREATE INDEX idx_stickers_recent ON stickers(last_used_at DESC, use_count DESC);
 - **采样节流由 `cowatch` 自控**：抽帧频率、静音/暂停去重与环形帧缓存均由本地采集端 `cowatch` 自主控制，服务端 `/pull` 按需拉取最新 2×2 四宫格而不缓存旧大图；若外部调用手动推流端点 `POST /api/v1/activities/cinema/frame`，服务端不再做额外 15 秒时间节流；
 - **体积与格式约束**：客户端上报前缩放至长边 `≤ 1024px`（JPEG/WebP）；服务端校验单帧解码后 `≤ 512 KB`（超限返回 `413 PAYLOAD_TOO_LARGE`），按 SHA-256 去重存入 `media/`（`origin = 'cinema_frame'`, `activity_session_id = session.id`, `pinned = 0`）；
 - **单帧 / 四宫格注入红线**：主对话 Dynamic Tail 的 `<active_activity>` 仅展示当前片名、集数、播放进度、已登记的角色定妆小抄、近期台词与**当轮最新 2×2 四宫格分镜图**（仅当轮以临时多模态图像块送入模型，跨轮绝不落盘 base64，采集离线时自动降级为纯文字进度与台词描述）；
-- **24h 淘汰衔接（待补）**：`cinema.bookmark` 工具与结束满 24 小时的冗余 `cinema_frame` 定时淘汰任务当前尚未实现，留待 Ring 1.5 专题整理闭环时一并补齐。
+- **媒体清理衔接（已落地，见 `Spec 02` §8.3）**：`cinema_frame` 纳入通用引用感知分级清理（默认 `transientTtlHours = 24`）；活跃/暂停态伴看会话中的帧自动豁免，任何被 `memory/`、`hub_notes`、`user_collections`、`desk/`、`private/` 或 `user_drawer/` 引用的帧均自动作为 GC Root 永久保留，不再单独依赖 `cinema.bookmark` 工具。
 
 #### 防误结束机制（Anti-Premature-End）
 - 客户端切后台、断网重连或暂停倒水**绝不自动结束观影**；
 - 服务端在定时心跳中巡检活跃 `cinema` 会话的 `last_heartbeat_at`（任何新帧、进度心跳或带 `activity='cinema'` 的聊天消息都会刷新它）：
   1. **停更 `≥ 30 分钟`**：将 `status` 置为 `stale` 并广播 `activity.updated`，前端观影卡出现温和提示“暂停有一会儿了，要结束这场观影吗？”（用户发新帧或聊观影即自动恢复 `active`）；
-  2. **停更 `≥ 4 小时`**（或已进入 `bedtime` 睡眠窗且停更 `≥ 1 小时`）：服务端自动执行软结束（`reason: "timeout"`），置 `ended_at` 并派发 `activity:cinema` 整理轮，防止僵尸活动永久锁死 `daily_wrapup` 门禁。
+  2. **停更 `≥ 4 小时`**（或已进入 `bedtime` 睡眠窗且停更 `≥ 1 小时`）：服务端自动执行软结束（`reason: "timeout"`），置 `ended_at` 并触发 `onActivityEnded`（「架子」分集剧情归档），防止僵尸活动长期占用活跃活动槽位。
 
 #### 观影专属 Tier 2 工具（观影活跃时在 Dynamic Tail 暴露，经 `tool_call` 执行）
 - **`cinema.status`**（`security: "auto"`）：返回当前片名、集数、精确进度、播放/暂停态、内容模式与采集源状态；
@@ -315,6 +315,6 @@ export interface McpServerConfig {
 
 ### Ring 1.5 / Ring 2 扩展验收
 - [ ] （Ring 1.5 / Spec 09）`private/` 抽屉清单（`GET /drawer/resident` / `/drawer`）绝不返回正文（旧 `POST /drawer/:id/open` 强拆已随 Spec 09 退役返回 `410 GONE`）；Bark / ntfy 独立通道与单设备推送令牌扇出（单设备令牌待补）；
-- [ ] （Ring 1.5）`activity_sessions` 建表、单活跃活动互斥、`cinema`（`cowatch` 自控采样与 512KB 上限 + 当轮临时四宫格注入 + 30m `stale`/4h 软结束防误结束）；`cinema.bookmark` 与 24h 清理衔接待补；
+- [x] （Ring 1.5）`activity_sessions` 建表、单活跃活动互斥、`cinema`（`cowatch` 自控采样与 512KB 上限 + 当轮临时四宫格注入 + 30m `stale`/4h 软结束防误结束）及引用感知 `media/` 分级自动清理（见 `Spec 02` §8.3）；
 - [ ] （Ring 1.5）外部 MCP 桥接全部归入 Tier 3 `mcp.<serverId>.<toolName>`、凭证分离、单服宕机零阻塞主服务、8000 字截断与热重载子进程清理；
 - [ ] （Ring 2）冷静期 24–72h 时间锁与超时自然退回 `closed`、`DEPARTED.md` 原子写出诚实声明并转为只读 `410 GONE`。

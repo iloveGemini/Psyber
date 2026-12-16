@@ -26,7 +26,7 @@ export interface RegisterGenerateImageToolDeps {
 
 /**
  * 注册 Tier 3 自主生图工具 `generate_image`：
- * - 生成结果持久化存入 MediaStore（origin = "creative"，pinned = true，防自动清理）；
+ * - 生成结果持久化存入 MediaStore（origin = "creative"，按 chatMediaTtlDays 自动清理，被引用或设为头像时受 GC Roots / pinned 保护）；
  * - 始终返回 `media:<hash>` 与访问地址，由 Psyber 自主决定是否在回复中写 `[image:media:<hash>]` 发出，
  *   或留作笔记插图、绘本分镜、更换头像（customize）等创作素材；
  * - 默认（preview !== false）附带本轮临时视觉预览（ToolResult.images，跨轮自动回收，零 Prompt Cache 污染）。
@@ -214,7 +214,6 @@ export function registerGenerateImageTool(
             mimeType: img.mimeType,
             origin: "creative",
             nowMs: clock.now(),
-            pinned: true,
           });
           savedAssets.push(saved);
 

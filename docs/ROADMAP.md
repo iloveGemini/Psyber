@@ -32,7 +32,7 @@
 
 ### Ring 0 + Ring 1 · 极简开源全栈可实测 MVP（✅ 已完成，详见 `STATE.md`）
 
-### Ring 1.5 · 实测驱动的体验深化与独立功能包（主体 ✅ 已落地，剩余 3 项尾项）
+### Ring 1.5 · 实测驱动的体验深化与独立功能包（主体 ✅ 已落地，剩余 2 项尾项）
 - **✅ 已落地**：
   - `gists/{days,weeks,months,years}` 四层分形 + 独立纯净梗概轮 `gist_pass`、`reranker` 二阶段精排、`access_count` 召回保活、冷热（`warmth`）与有效性（`status`）解耦、长卡 Markdown 分块检索、手动「存记忆换段」（`/chat/wrap-up`）与评测透明告知；
   - **C2.7 写后独立复核与冲突对账**（`server/src/engine/review.ts` + `tidy.ts` 非阻塞阶段 B/C、确定性引用/路径硬过滤、阶段 C 增量隔离回滚、Git Commit 复核后缀、`config.review` 开关与 `PATCH /api/v1/settings` 校验，配合 `memory/radar.ts` 只读雷达与 `disputed` 状态卡保护）；
@@ -42,7 +42,7 @@
   - 观影伴看 `cinema`（`cowatch` 自控采样、四宫格、角色定妆与预抠图待确认闭环、自动拉起、双层接力、历史帧回看与可选主动搭话）、外部 MCP（含预设与图片透传）、SSE 500 帧环形缓冲与 `streamSeq`/`sync.reset`、Bark/ntfy 独立通道与设备吊销、对外记忆 MCP（含两步式 `memory_replay` 搬家）。
 - **⏳ 待补尾项**：
   - [x] 非阻塞 C2.7 写后复核修订轮接入（`server/src/engine/review.ts` + `config.review` + `tidy_review_and_reconcile.test.ts` 已落地）；
-  - [ ] 观影结束自动触发 `activity:cinema` 专题整理轮（`onActivityEnded` 现已接入「架子」分集剧情归档）与 `cinema_frame` 24 小时淘汰；
+  - [x] 引用感知 `media/` 分级自动清理（`server/src/core/media_cleanup.ts` + `config.mediaCleanup` + `PATCH /api/v1/settings` + 睡前热备后自动执行，瞬态默认 24h / 聊天媒体默认 30d，保护结构资产、活跃活动会话与全量 GC Roots，淘汰后返回 `410 MEDIA_EXPIRED`；原 `activity:cinema` 专题整理轮已确认退役，由「架子」分集剧情归档 + 标准 `daily_wrapup`/`bedtime` 承接）；
   - [ ] Flutter 多地址并发竞速、`POST /api/v1/stickers` 后端上传接口、`GET /api/v1/recall/stats`、`POST /api/v1/devices/push-token`；
   - [ ] GFS 三级备份轮转与 `export`/`restore` CLI；结合 [`DESIGN.md`](../DESIGN.md) 与 `Spec 10` 完成剩余低优先级 UI 细节收口（历史草稿 [`UI-POLISH-BRIEF-20261120.md`](UI-POLISH-BRIEF-20261120.md) 主体已由 `DESIGN.md` 承接）。
 

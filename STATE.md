@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（C2.7 写后独立复核与冲突对账全栈后端落地；后端 331/331 + 客户端 130/130）。
+> 最后更新：2026-12-16（引用感知 `media/` 分级自动清理全栈落地并退役 `activity:cinema` 专题整理轮；后端 339/339 + 客户端 133/133）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **引用感知 `media/` 分级自动清理与观影专题整理轮退役（`server/` + `app/` + `docs/`，2026-12-16）**：
+  - **Mark-and-Sweep 媒体清理引擎**：新增 `server/src/core/media_cleanup.ts`，按资产来源分级淘汰（结构资产 `sticker`/`hub_cover`/`hub_book_image` 与 `pinned=1` 永不清理；瞬态 `cinema_frame`/`music_listen`/`system_audio` 默认 24h；聊天与创作 `user_upload`/`creative` 默认 30d、`0` 表示永不清理），自动豁免活跃伴看会话并保护全量 GC Roots（`config.avatars`、SQLite `stickers`/`hub_items`/`hub_notes`/`hub_book_chapters`/`user_collections` 以及 `memory/`/`desk/`/`private/`/`user_drawer/` 文本引用）；淘汰时删除磁盘文件并标记 `media_assets.expired = 1`（`GET /api/v1/media/:hash` 返回 `410 MEDIA_EXPIRED`），`core/media.ts` 重传同字节文件时自动恢复并重置 `expired = 0`。
+  - **配置、接口与睡前自动触发**：`core/config.ts` 新增 `mediaCleanup: { enabled, transientTtlHours, chatMediaTtlDays }`；`api/admin_routes.ts` 接入 `GET/PATCH /api/v1/settings` 透出与校验；`index.ts` 暴露 `triggerMediaCleanup()` 并在 `runPostBedtimeReflectAndBackup` 热备完成后自动串行触发；新增 `server/tests/media_cleanup.test.ts`（8 组离线单测与集成用例，全量 339/339 pass）。
+  - **Flutter 设置页可视化控制**：`app/lib/core/models/models.dart` 新增 `MediaCleanupSettings` 并接入 `SettingsSnapshot`；`app/lib/features/settings/settings_panel.dart` 在「关于与数据」页新增「媒体缓存与自动清理」卡片（总开关、聊天与创作媒体保留天数预设 `7/14/30/90 天/永不清理` + `0–3650` 自定义天数输入、伴看帧与瞬态音频保留时长预设 `12/24/48/72 小时/永不清理`）；补齐 `app/test/media_cleanup_settings_test.dart` 离线单测与组件测试。
+  - **契约对齐**：同步 `ROADMAP.md` 与 `Spec 02/03/05`，正式退役原规划的 `activity:cinema` 专题整理轮与 `digested_activity_spans`（客观剧情由「架子」`onActivityEnded` 归档，主观闲聊统一走标准 `daily_wrapup`/`bedtime`）。
 - **C2.7 写后独立复核（阶段 B/C）与冲突对账（`server/` + `docs/`，2026-12-16）**：
   - **非阻塞写后复核与自主修订引擎**：新增 `server/src/engine/review.ts`，实现 `buildUnifiedDiff`（±3 行 LCS diff，剔除纯 `updated:` 日期行防假阳性）、`buildReviewDiffInput`（新建卡全文 / 修改旧卡 unified diff）、`normalizeForQuoteMatch` 与 `filterReviewIssues`（`INVALID_CATEGORY`/`INVALID_PATH`/`QUOTE_TOO_SHORT`/`QUOTE_NOT_IN_DIFF`/`QUOTE_NOT_IN_TRANSCRIPT` 确定性硬过滤，保留无匹配可选 `transcriptQuote` 的 `attribution`/`no_bleed`），以及无历史只读阶段 B（`prompts/review.md` v4，`tools: []`）与延续阶段 A 会话的阶段 C（`prompts/revision.md` v4，独立 `stageCBackups` 增量回滚）。
   - **整理轮接入、配置与降级矩阵**：`core/config.ts` 新增 `review: { enabled: true, timeoutMs: 60_000 }`（`5_000..300_000ms` 夹逼）；`api/admin_routes.ts` 接入 `GET/PATCH /api/v1/settings` 透出与校验；`engine/tidy.ts` 与 `index.ts` 将阶段 B/C 接入 `daily_wrapup`（热写/冷写）与 `bedtime`，严格遵守非阻塞红线（阶段 B/C 异常绝不回滚阶段 A）并附 Git Commit 后缀（`[review: fixed=N, rejected=M]` / `[review: fixed=0, rejected=0]` / `[review: skipped]` / `[review: unparsed]`）。
@@ -88,7 +93,7 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **331/331 pass**（59 个文件，5,331 断言，新增 C2.7 写后独立复核与冲突对账全链路离线回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **339/339 pass**（60 个文件，5,430 断言，新增引用感知 `media/` 分级清理全链路离线回归）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **130/130 pass**（含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **133/133 pass**（新增媒体清理设置单测与组件测试，含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

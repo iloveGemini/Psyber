@@ -2375,7 +2375,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       origin: "system_audio",
       nowMs: this.deps.clock.now(),
       activitySessionId: active.id,
-      pinned: true,
     });
     return {
       ok: true,
@@ -3811,7 +3810,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                     origin: "system_audio",
                     nowMs: this.deps.clock.now(),
                     activitySessionId: this.getActiveSession()?.id,
-                    pinned: true,
                   });
                   previewAudioUrl = savedAudio.url;
                   previewDurationSec = actualSec;
