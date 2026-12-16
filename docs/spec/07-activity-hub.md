@@ -446,7 +446,9 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - 封面：EPUB 解析出封面自动落盘 `media/`（`origin='hub_cover'`，`pinned=true`）；任意作品（含纸质书/TXT）均支持通过 `POST /api/v1/hub/items/:id/cover` 上传自定义封面图。
 
 **确定性电子书解析器（`server/src/extensions/hub/book_parser.ts`）**：
-- **EPUB**：使用 Bun 原生 `node:zlib`（`inflateRawSync`）纯 TypeScript 解包 ZIP（带路径穿越与 zip-bomb 解压体积上限护栏），读取 `META-INF/container.xml` → `content.opf`（元数据、封面、`spine` 顺序）→ EPUB3 `nav` / EPUB2 `toc.ncx` 目录，清洗各章 XHTML 块级元素为纯文本段落数组。
+- **EPUB**：使用 Bun 原生 `node:zlib`（`inflateRawSync`）纯 TypeScript 解包 ZIP（带路径穿越与 zip-bomb 解压体积上限护栏），读取 `META-INF/container.xml` → `content.opf`（元数据、封面、`spine` 顺序）→ EPUB3 `nav` / EPUB2 `toc.ncx` 目录，清洗各章 XHTML 块级元素为段落数组：
+  - **上下标保留**：清洗标签前将 `<sup>` / `<sub>` 内可映射的数字、运算符号与常见字母转换为 Unicode 上下标字符（如 `10²`、`H₂O`、`xₙ`），不可映射的脚注标记（如 `[1]`、`注1`）保持纯文本可读；
+  - **正文插图提取**：提取章节 `<img src>` 与 `<svg><image href/xlink:href>` 中的本地插图（支持 JPG/PNG/WebP/GIF，单图上限 10 MB、单书去重上限 200 张），按 SHA-256 落盘至 `media/`（`origin='hub_book_image'`，`pinned=true`），并在原段落位置输出独立段落标记 `[image:media:<sha256>]` 或 `[image:media:<sha256>|<alt>]`（不改动数据库表结构与 `(chapterIndex, paraIndex)` 坐标）；传给 Psyber 的正文窗口与逐章阅读工具自动转写为 `[插图：… (media:<hash>)]` 便于理解与按需看图。
 - **TXT**：优先严格 UTF-8 解码，失败自动回退 `gb18030`（兼容 GBK/GB2312 中文电子书）并支持 UTF-16 BOM；按中英文章节正则切章，命中不足 2 章时按约 4,000 字自然段边界切分虚拟节。
 - **MD**：按一级/二级 Markdown 标题切章，无标题时同 TXT 按自然段切分。
 
@@ -454,6 +456,10 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - `progress_unit = 'chapter'`（无章节的纸质手账也可手工填章号或百分比）；
 - 统一可比较锚点：`progress_value = chapterIndex * 100000 + clamp(paraIndex, 0, 99999)`（`chapterIndex` 1-based，`paraIndex` 0-based；未开始读为 `0`）；
 - `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`，与影视共享同一套双向防剧透过滤与 `opened_by_other_at` 拆阅回执逻辑。
+
+**暖纸阅读器交互补充（`app/lib/features/hub/book_reader_page.dart`）**：
+- **无感连续切章**：阅读器采用双向无限滚动视口（以当前锚点章为中心向上/向下按需加载相邻章节，并预取下一章），滚到章末无需点击「下一章」按钮即可无缝滑入下一章，向上回滚亦保持视口零跳动；顶栏进度、伴读视口与边栏「本章批注」随当前可视章节与段落实时同步；
+- **正文插图渲染**：识别 `[image:media:<hash>(|<alt>)?]` 段落标记，以鉴权媒体流渲染暖纸边框插图与可选图注，支持点击大图灯箱查看及选中段落摘录/批注/发给 Psyber 聊。
 
 **新增与扩展接口（`/api/v1/hub/*` 与 `/api/v1/activities/reading/*`）**：
 

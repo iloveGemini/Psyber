@@ -10,7 +10,19 @@ import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
 import 'hub_models.dart';
 
-/// 暖纸上下滚动电子书阅读器 + 选段摘录/双向防剧透批注 + 「一起读」实时伴读（Spec 07 §7.3）。
+final RegExp _bookImageTokenRe = RegExp(
+  r'^\[image:media:([a-fA-F0-9]{64})(?:\|([^\]]+))?\]$',
+);
+
+({String hash, String? alt})? parseBookImageToken(String paragraph) {
+  final match = _bookImageTokenRe.firstMatch(paragraph.trim());
+  if (match == null) return null;
+  final hash = match.group(1)!.toLowerCase();
+  final rawAlt = match.group(2)?.trim();
+  return (hash: hash, alt: (rawAlt != null && rawAlt.isNotEmpty) ? rawAlt : null);
+}
+
+/// 暖纸无感连续上下滚动电子书阅读器 + 正文插图 + 选段摘录/双向防剧透批注 + 「一起读」实时伴读（Spec 07 §7.3）。
 class BookReaderPage extends StatefulWidget {
   const BookReaderPage({
     super.key,
@@ -37,13 +49,27 @@ class _BookReaderPageState extends State<BookReaderPage> {
   final ScrollController _scrollController = ScrollController();
   final TextEditingController _chatInputCtrl = TextEditingController();
   final ScrollController _chatScrollCtrl = ScrollController();
+  final GlobalKey _viewportKey = GlobalKey();
 
   HubBookTocView? _toc;
-  HubBookChapterDetail? _chapter;
+  final Map<int, HubBookChapterDetail> _loadedChapters = <int, HubBookChapterDetail>{};
+  final Map<int, GlobalKey> _chapterHeaderKeys = <int, GlobalKey>{};
+  final Map<({int chapter, int para}), GlobalKey> _paraKeys = <({int chapter, int para}), GlobalKey>{};
+
+  int _anchorChapter = 1;
+  int _minLoadedChapter = 1;
+  int _maxLoadedChapter = 1;
+  Key _centerKey = const ValueKey<String>('reader_center_1_0');
+
   int _chapterIndex = 1;
   int _currentParaIndex = 0;
-  int? _selectedParaIndex;
+  ({int chapterIndex, int paraIndex})? _selectedPara;
+
   bool _loading = true;
+  bool _loadingNextChapter = false;
+  bool _loadingPrevChapter = false;
+  String? _nextChapterError;
+  String? _prevChapterError;
   String? _error;
   bool _readingActionBusy = false;
   bool _sendingChat = false;
@@ -61,6 +87,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
   int _lastSyncedChapter = -1;
   int _lastSyncedPara = -1;
   DateTime? _lastLocalSyncAt;
+
+  HubBookChapterDetail? get _activeChapter => _loadedChapters[_chapterIndex];
+
+  int get _totalChapters => _toc?.chapterCount ?? _activeChapter?.totalChapters ?? 1;
 
   bool get _isCoReadingThisBook {
     final active = widget.controller.activeActivityNotifier.value;
@@ -82,7 +112,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   @override
   void dispose() {
     _syncDebounce?.cancel();
-    if (_chapter != null &&
+    if (_loadedChapters.isNotEmpty &&
         (_chapterIndex != _lastSyncedChapter || _currentParaIndex != _lastSyncedPara)) {
       unawaited(_flushProgressSync(allowAfterDispose: true));
     }
@@ -95,13 +125,22 @@ class _BookReaderPageState extends State<BookReaderPage> {
     super.dispose();
   }
 
+  GlobalKey _headerKeyFor(int chapterIndex) =>
+      _chapterHeaderKeys.putIfAbsent(chapterIndex, () => GlobalKey(debugLabel: 'ch_hdr_$chapterIndex'));
+
+  GlobalKey _paraKeyFor(int chapterIndex, int paraIndex) =>
+      _paraKeys.putIfAbsent(
+        (chapter: chapterIndex, para: paraIndex),
+        () => GlobalKey(debugLabel: 'ch_${chapterIndex}_p_$paraIndex'),
+      );
+
   void _onHubUpdated() {
     if (!mounted) return;
     if (_lastLocalSyncAt != null &&
         DateTime.now().difference(_lastLocalSyncAt!) < const Duration(seconds: 2)) {
       return;
     }
-    unawaited(_refreshCurrentChapterSilent());
+    unawaited(_refreshActiveChapterSilent());
   }
 
   void _onActivityChanged() {
@@ -110,13 +149,18 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Future<void> _loadInitial() async {
+    final seq = ++_loadSeq;
     setState(() {
       _loading = true;
+      _loadingNextChapter = false;
+      _loadingPrevChapter = false;
       _error = null;
+      _nextChapterError = null;
+      _prevChapterError = null;
     });
     try {
       final toc = await widget.controller.getHubBookToc(widget.itemId);
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       if (toc == null || !toc.hasContent || toc.chapterCount == 0) {
         setState(() {
           _toc = toc;
@@ -127,27 +171,48 @@ class _BookReaderPageState extends State<BookReaderPage> {
       }
       final targetCh = _chapterIndex.clamp(1, toc.chapterCount);
       final detail = await widget.controller.getHubBookChapter(widget.itemId, targetCh);
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
+      if (detail == null) {
+        setState(() {
+          _toc = toc;
+          _loading = false;
+          _error = '加载电子书章节失败';
+        });
+        return;
+      }
+      final clampedPara = _currentParaIndex
+          .clamp(0, math.max(0, detail.paragraphs.length - 1))
+          .toInt();
       setState(() {
         _toc = toc;
-        _chapter = detail;
+        _loadedChapters
+          ..clear()
+          ..[targetCh] = detail;
+        _chapterHeaderKeys.clear();
+        _paraKeys.clear();
+        _anchorChapter = targetCh;
+        _minLoadedChapter = targetCh;
+        _maxLoadedChapter = targetCh;
+        _centerKey = ValueKey<String>('reader_center_${targetCh}_$seq');
         _chapterIndex = targetCh;
-        _currentParaIndex = _currentParaIndex.clamp(
-          0,
-          math.max(0, (detail?.paragraphs.length ?? 1) - 1),
-        );
+        _currentParaIndex = clampedPara;
+        _selectedPara = null;
         _loading = false;
       });
-      _scheduleInitialScrollOffset();
+      _scheduleScrollToParagraph(targetCh, clampedPara, detail.paragraphs.length);
       _scheduleProgressSync(immediate: true);
+      // 主动预取下一章，滚到章末无需等待即可无感滑入下一章
+      if (targetCh < toc.chapterCount) {
+        unawaited(_loadNextChapter(expectedSeq: seq, autoFillBudget: 3));
+      }
     } on ApiException catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _loading = false;
         _error = e.message;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq) return;
       setState(() {
         _loading = false;
         _error = '加载电子书章节失败';
@@ -155,20 +220,20 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  Future<void> _refreshCurrentChapterSilent() async {
-    final ch = _chapterIndex;
+  Future<void> _refreshActiveChapterSilent({int? chapterIndex}) async {
+    final ch = chapterIndex ?? _chapterIndex;
     try {
       final results = await Future.wait([
         widget.controller.getHubBookToc(widget.itemId),
         widget.controller.getHubBookChapter(widget.itemId, ch),
       ]);
-      if (!mounted || ch != _chapterIndex) return;
+      if (!mounted) return;
       final toc = results[0] as HubBookTocView?;
       final detail = results[1] as HubBookChapterDetail?;
-      if (detail != null) {
+      if (detail != null && _loadedChapters.containsKey(ch)) {
         setState(() {
           if (toc != null) _toc = toc;
-          _chapter = detail;
+          _loadedChapters[ch] = detail;
         });
       }
     } catch (_) {
@@ -177,28 +242,49 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Future<void> _goToChapter(int nextChapter, {int targetPara = 0}) async {
-    final total = _toc?.chapterCount ?? _chapter?.totalChapters ?? 1;
+    final total = _totalChapters;
     final clamped = nextChapter.clamp(1, total);
     final seq = ++_loadSeq;
     setState(() {
       _loading = true;
+      _loadingNextChapter = false;
+      _loadingPrevChapter = false;
       _error = null;
-      _selectedParaIndex = null;
+      _nextChapterError = null;
+      _prevChapterError = null;
+      _selectedPara = null;
     });
     try {
       final detail = await widget.controller.getHubBookChapter(widget.itemId, clamped);
       if (!mounted || seq != _loadSeq) return;
+      if (detail == null) {
+        setState(() {
+          _loading = false;
+          _error = '切换章节失败';
+        });
+        return;
+      }
+      final clampedPara =
+          targetPara.clamp(0, math.max(0, detail.paragraphs.length - 1)).toInt();
       setState(() {
+        _loadedChapters
+          ..clear()
+          ..[clamped] = detail;
+        _chapterHeaderKeys.clear();
+        _paraKeys.clear();
+        _anchorChapter = clamped;
+        _minLoadedChapter = clamped;
+        _maxLoadedChapter = clamped;
+        _centerKey = ValueKey<String>('reader_center_${clamped}_$seq');
         _chapterIndex = clamped;
-        _chapter = detail;
-        _currentParaIndex = targetPara.clamp(0, math.max(0, (detail?.paragraphs.length ?? 1) - 1));
+        _currentParaIndex = clampedPara;
         _loading = false;
       });
-      if (_scrollController.hasClients) {
-        _scrollController.jumpTo(0);
-      }
-      _scheduleInitialScrollOffset();
+      _scheduleScrollToParagraph(clamped, clampedPara, detail.paragraphs.length);
       _scheduleProgressSync(immediate: true);
+      if (clamped < total) {
+        unawaited(_loadNextChapter(expectedSeq: seq, autoFillBudget: 3));
+      }
     } on ApiException catch (e) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -214,28 +300,212 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  void _scheduleInitialScrollOffset() {
-    if (_currentParaIndex <= 0) return;
+  Future<void> _loadNextChapter({int? expectedSeq, int autoFillBudget = 0}) async {
+    final seq = expectedSeq ?? _loadSeq;
+    final nextCh = _maxLoadedChapter + 1;
+    if (_loadingNextChapter || nextCh > _totalChapters || _loadedChapters.containsKey(nextCh)) {
+      return;
+    }
+    setState(() {
+      _loadingNextChapter = true;
+      _nextChapterError = null;
+    });
+    try {
+      final detail = await widget.controller.getHubBookChapter(widget.itemId, nextCh);
+      if (!mounted || seq != _loadSeq) return;
+      if (detail != null) {
+        setState(() {
+          _loadedChapters[nextCh] = detail;
+          if (nextCh > _maxLoadedChapter) {
+            _maxLoadedChapter = nextCh;
+          }
+          _loadingNextChapter = false;
+        });
+        // 短章（如封面/扉页/版权页）连排后若仍未撑满视口，自动续载下一章避免滚不动卡死
+        if (autoFillBudget > 0 && _maxLoadedChapter < _totalChapters) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || seq != _loadSeq || !_scrollController.hasClients) return;
+            final pos = _scrollController.position;
+            if (pos.maxScrollExtent - pos.pixels < 600) {
+              unawaited(_loadNextChapter(expectedSeq: seq, autoFillBudget: autoFillBudget - 1));
+            }
+          });
+        }
+      } else {
+        setState(() => _loadingNextChapter = false);
+      }
+    } on ApiException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loadingNextChapter = false;
+        _nextChapterError = e.message;
+      });
+    } catch (_) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loadingNextChapter = false;
+        _nextChapterError = '加载下一章失败';
+      });
+    }
+  }
+
+  Future<void> _loadPrevChapter({int? expectedSeq}) async {
+    final seq = expectedSeq ?? _loadSeq;
+    final prevCh = _minLoadedChapter - 1;
+    if (_loadingPrevChapter || prevCh < 1 || _loadedChapters.containsKey(prevCh)) {
+      return;
+    }
+    setState(() {
+      _loadingPrevChapter = true;
+      _prevChapterError = null;
+    });
+    try {
+      final detail = await widget.controller.getHubBookChapter(widget.itemId, prevCh);
+      if (!mounted || seq != _loadSeq) return;
+      if (detail != null) {
+        setState(() {
+          _loadedChapters[prevCh] = detail;
+          if (prevCh < _minLoadedChapter) {
+            _minLoadedChapter = prevCh;
+          }
+          _loadingPrevChapter = false;
+        });
+      } else {
+        setState(() => _loadingPrevChapter = false);
+      }
+    } on ApiException catch (e) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loadingPrevChapter = false;
+        _prevChapterError = e.message;
+      });
+    } catch (_) {
+      if (!mounted || seq != _loadSeq) return;
+      setState(() {
+        _loadingPrevChapter = false;
+        _prevChapterError = '加载上一章失败';
+      });
+    }
+  }
+
+  void _scheduleScrollToParagraph(int chapterIndex, int paraIndex, int totalParas, {int attempt = 0}) {
+    if (paraIndex <= 0) return;
+    final seq = _loadSeq;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scrollController.hasClients) return;
-      final totalParas = _chapter?.paragraphs.length ?? 0;
-      if (totalParas <= 1) return;
-      final maxExtent = _scrollController.position.maxScrollExtent;
-      if (maxExtent <= 0) return;
-      final frac = (_currentParaIndex / (totalParas - 1)).clamp(0.0, 1.0);
-      _scrollController.jumpTo((maxExtent * frac).clamp(0.0, maxExtent));
+      if (!mounted || seq != _loadSeq) return;
+      final ctx = _paraKeys[(chapter: chapterIndex, para: paraIndex)]?.currentContext;
+      if (ctx != null) {
+        unawaited(
+          Scrollable.ensureVisible(
+            ctx,
+            alignment: 0.12,
+            duration: Duration.zero,
+          ),
+        );
+        return;
+      }
+      // 目标段落在首帧尚未被 SliverList 挂载时，按段落占比先粗跳再精确定位（最多重试 3 次）
+      if (attempt < 3 && _scrollController.hasClients && totalParas > 1) {
+        final pos = _scrollController.position;
+        final fraction = (paraIndex / totalParas).clamp(0.0, 1.0);
+        final targetOffset = (pos.maxScrollExtent * fraction).clamp(0.0, pos.maxScrollExtent);
+        if ((targetOffset - pos.pixels).abs() > 1.0) {
+          _scrollController.jumpTo(targetOffset);
+        }
+        _scheduleScrollToParagraph(chapterIndex, paraIndex, totalParas, attempt: attempt + 1);
+      }
     });
   }
 
   void _onScrollChanged() {
-    final detail = _chapter;
-    if (detail == null || detail.paragraphs.isEmpty || !_scrollController.hasClients) return;
+    if (!_scrollController.hasClients || _loadedChapters.isEmpty) return;
     final pos = _scrollController.position;
-    final maxExtent = pos.maxScrollExtent;
-    final frac = maxExtent <= 0 ? 0.0 : (pos.pixels / maxExtent).clamp(0.0, 1.0);
-    final estPara = (frac * (detail.paragraphs.length - 1)).round().clamp(0, detail.paragraphs.length - 1);
-    if (estPara != _currentParaIndex) {
-      _currentParaIndex = estPara;
+
+    // 1. 接近底部时无感预加载下一章
+    if (!_loadingNextChapter &&
+        _nextChapterError == null &&
+        _maxLoadedChapter < _totalChapters &&
+        pos.pixels >= pos.maxScrollExtent - 600) {
+      unawaited(_loadNextChapter(autoFillBudget: 2));
+    }
+    // 2. 接近顶部时无感向上预加载上一章（center 锚点保证 0px 跳动）
+    if (!_loadingPrevChapter &&
+        _prevChapterError == null &&
+        _minLoadedChapter > 1 &&
+        pos.pixels <= pos.minScrollExtent + 600) {
+      unawaited(_loadPrevChapter());
+    }
+
+    // 3. 根据当前视口位置实时识别可见章节与段落
+    _updateVisiblePosition();
+  }
+
+  void _updateVisiblePosition() {
+    final vpBox = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (vpBox == null || !vpBox.attached) return;
+    final vpTop = vpBox.localToGlobal(Offset.zero).dy;
+
+    int? visibleChapter;
+    int visiblePara = 0;
+    int? fallbackChapter;
+    int fallbackPara = 0;
+
+    // 直接扫描各已加载章节当前挂载的标题头与段落，避免长章标题头滑出卸载后进度冻结或误跳下一章
+    for (int ch = _minLoadedChapter; ch <= _maxLoadedChapter; ch++) {
+      final hdrBox = _chapterHeaderKeys[ch]?.currentContext?.findRenderObject() as RenderBox?;
+      if (hdrBox != null && hdrBox.attached) {
+        final top = hdrBox.localToGlobal(Offset.zero).dy - vpTop;
+        final bottom = top + hdrBox.size.height;
+        fallbackChapter = ch;
+        fallbackPara = 0;
+        if (bottom >= 48) {
+          visibleChapter = ch;
+          visiblePara = 0;
+          break;
+        }
+      }
+
+      final detail = _loadedChapters[ch];
+      if (detail == null) continue;
+      for (int p = 0; p < detail.paragraphs.length; p++) {
+        final pBox = _paraKeys[(chapter: ch, para: p)]?.currentContext?.findRenderObject() as RenderBox?;
+        if (pBox == null || !pBox.attached) continue;
+        final top = pBox.localToGlobal(Offset.zero).dy - vpTop;
+        final bottom = top + pBox.size.height;
+        fallbackChapter = ch;
+        fallbackPara = p;
+        if (bottom >= 48) {
+          visibleChapter = ch;
+          visiblePara = p;
+          break;
+        }
+      }
+      if (visibleChapter != null) break;
+    }
+
+    int? resolvedChapter = visibleChapter ?? fallbackChapter;
+    if (resolvedChapter == null) return;
+    int resolvedPara = visibleChapter != null ? visiblePara : fallbackPara;
+
+    // 末章短于一屏时，滚到底部仍会有上一章留在视口顶部；此时已无向下滚动余地，切到末章避免进度卡死
+    if (_scrollController.hasClients &&
+        _maxLoadedChapter >= _totalChapters &&
+        resolvedChapter < _maxLoadedChapter) {
+      final pos = _scrollController.position;
+      if (pos.maxScrollExtent > pos.minScrollExtent && pos.pixels >= pos.maxScrollExtent - 24) {
+        resolvedChapter = _maxLoadedChapter;
+        resolvedPara = 0;
+      }
+    }
+
+    final chapterChanged = resolvedChapter != _chapterIndex;
+    final paraChanged = resolvedPara != _currentParaIndex;
+    if (chapterChanged || paraChanged) {
+      _chapterIndex = resolvedChapter;
+      _currentParaIndex = resolvedPara;
+      if (chapterChanged && mounted) {
+        setState(() {});
+      }
       _scheduleProgressSync();
     }
   }
@@ -309,8 +579,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Future<void> _markBookFinished() async {
-    final total = _toc?.chapterCount ?? _chapter?.totalChapters ?? _chapterIndex;
-    final lastPara = (_chapter?.paragraphs.length ?? 1) - 1;
+    final total = _totalChapters;
+    final lastDetail = _loadedChapters[total] ?? _activeChapter;
+    final lastPara = (lastDetail?.paragraphs.length ?? 1) - 1;
     try {
       await widget.controller.updateHubUserParticipant(
         widget.itemId,
@@ -321,7 +592,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         },
       );
       _showToast('已标记为「读过」');
-      await _refreshCurrentChapterSilent();
+      await _refreshActiveChapterSilent(chapterIndex: total);
     } catch (_) {
       _showToast('更新状态失败');
     }
@@ -335,6 +606,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Future<void> _openNoteComposer({
+    required int chapterIndex,
     required int paraIndex,
     String? quoteText,
     String noteType = 'note',
@@ -342,7 +614,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final result = await showDialog<({String body, String quote, String noteType, bool spoilerGuard})?>(
       context: context,
       builder: (_) => _ReaderNoteDialog(
-        chapterIndex: _chapterIndex,
+        chapterIndex: chapterIndex,
         paraIndex: paraIndex,
         initialQuote: quoteText ?? '',
         initialNoteType: noteType,
@@ -355,13 +627,13 @@ class _BookReaderPageState extends State<BookReaderPage> {
         body: result.body,
         noteType: result.noteType,
         quoteText: result.quote.isEmpty ? null : result.quote,
-        chapter: _chapterIndex,
+        chapter: chapterIndex,
         para: paraIndex,
         spoilerGuard: result.spoilerGuard,
       );
       _showToast('已保存批注');
-      setState(() => _selectedParaIndex = null);
-      await _refreshCurrentChapterSilent();
+      setState(() => _selectedPara = null);
+      await _refreshActiveChapterSilent(chapterIndex: chapterIndex);
     } on ApiException catch (e) {
       _showToast(e.message);
     } catch (_) {
@@ -369,10 +641,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  Future<void> _openLockedNote(HubNoteView note) async {
+  Future<void> _openLockedNote(HubNoteView note, {int? chapterIndex}) async {
     try {
       await widget.controller.openHubNote(widget.itemId, note.id);
-      await _refreshCurrentChapterSilent();
+      await _refreshActiveChapterSilent(chapterIndex: chapterIndex ?? _chapterIndex);
     } on ApiException catch (e) {
       _showToast(e.message);
     } catch (_) {
@@ -380,15 +652,18 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  void _discussParagraph(int paraIndex, String paraText) {
-    final clipped = paraText.length > 180 ? '${paraText.substring(0, 180)}…' : paraText;
-    final prompt = '读到《${widget.bookTitle}》第 $_chapterIndex 章：\n「$clipped」\n';
+  void _discussParagraph(int chapterIndex, int paraIndex, String paraText) {
+    final img = parseBookImageToken(paraText);
+    final displayText = img != null
+        ? (img.alt != null ? '[插图：${img.alt}]' : '[插图]')
+        : (paraText.length > 180 ? '${paraText.substring(0, 180)}…' : paraText);
+    final prompt = '读到《${widget.bookTitle}》第 $chapterIndex 章：\n「$displayText」\n';
     final isWide = MediaQuery.sizeOf(context).width >= 920;
     if (isWide) {
       setState(() {
         _showSidePanel = true;
         _sideTab = 1;
-        _selectedParaIndex = null;
+        _selectedPara = null;
         _chatInputCtrl.text = prompt;
         _chatInputCtrl.selection = TextSelection.collapsed(offset: prompt.length);
       });
@@ -410,7 +685,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
     setState(() => _sendingChat = true);
     _chatInputCtrl.clear();
     try {
-      // 如果开着一起读，发消息前确保最新视口已同步
       if (_isCoReadingThisBook) {
         await widget.controller.updateReadingViewport(
           itemId: widget.itemId,
@@ -425,6 +699,67 @@ class _BookReaderPageState extends State<BookReaderPage> {
     } finally {
       if (mounted) setState(() => _sendingChat = false);
     }
+  }
+
+  void _showImageLightbox(String url, Map<String, String> headers, String? caption) {
+    final colors = context.colors;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: colors.letterSurface,
+        insetPadding: const EdgeInsets.all(20),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 880, maxHeight: 720),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        caption ?? '正文插图',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          color: colors.inkDeep,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const Icon(PhosphorIconsLight.x, size: 18),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: colors.hairline),
+              Flexible(
+                child: InteractiveViewer(
+                  minScale: 0.75,
+                  maxScale: 4.0,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Image.network(
+                      url,
+                      headers: headers,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text('插图加载失败', style: TextStyle(color: colors.inkQuiet)),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _showTocSheet() {
@@ -535,7 +870,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                       },
                     ),
                   ),
-                  Text('${_fontSize.toStringAsFixed(0)}', style: TextStyle(fontSize: 13, color: colors.inkDeep)),
+                  Text(_fontSize.toStringAsFixed(0), style: TextStyle(fontSize: 13, color: colors.inkDeep)),
                 ],
               ),
               Row(
@@ -580,21 +915,22 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  Map<int, List<HubNoteView>> _groupNotesByPara(List<HubNoteView> notes) {
+  Map<int, List<HubNoteView>> _groupNotesByPara(int chapterIndex, List<HubNoteView> notes) {
     final map = <int, List<HubNoteView>>{};
     for (final n in notes) {
       final decoded = decodeBookProgress(n.anchorOrder);
-      final pIdx = decoded.chapterIndex == _chapterIndex ? decoded.paraIndex : 0;
+      final pIdx = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
       map.putIfAbsent(pIdx, () => <HubNoteView>[]).add(n);
     }
     return map;
   }
 
   Widget _buildProgressStrip(PsyberColors colors) {
-    final total = _toc?.chapterCount ?? _chapter?.totalChapters ?? 1;
+    final total = _totalChapters;
     final userFrac = total > 0 ? (_chapterIndex / total).clamp(0.0, 1.0) : 0.0;
     final residentCh = _toc?.residentCoord?.chapterIndex ?? 0;
     final residentFrac = total > 0 && residentCh > 0 ? (residentCh / total).clamp(0.0, 1.0) : null;
+    final activeTitle = _activeChapter?.title;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
@@ -655,7 +991,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
             children: [
               Expanded(
                 child: Text(
-                  '第 $_chapterIndex / $total 章${_chapter != null ? ' · ${_chapter!.title}' : ''}',
+                  '第 $_chapterIndex / $total 章${activeTitle != null ? ' · $activeTitle' : ''}',
                   style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -667,6 +1003,394 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   style: TextStyle(fontSize: 11, color: colors.statusSuccess),
                 ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildChapterItems(PsyberColors colors, HubBookChapterDetail detail) {
+    final ch = detail.chapterIndex;
+    final notesByPara = _groupNotesByPara(ch, detail.notes);
+    final totalChapters = _totalChapters;
+    final items = <Widget>[];
+
+    // 章节标题头
+    items.add(
+      Padding(
+        key: _headerKeyFor(ch),
+        padding: EdgeInsets.fromLTRB(22, ch == _minLoadedChapter ? 26 : 12, 22, 0),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '第 $ch 章',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      letterSpacing: 1.2,
+                      color: colors.accent,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    detail.title,
+                    style: TextStyle(
+                      fontSize: _fontSize + 6,
+                      fontWeight: FontWeight.w700,
+                      height: 1.35,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                  if (ch == _anchorChapter) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      '点击任意段落可摘录、留批注或发给 Psyber 聊 · 向下滑动无缝续读下一章',
+                      style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  Divider(color: colors.hairline),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // 段落与插图
+    for (int paraIdx = 0; paraIdx < detail.paragraphs.length; paraIdx++) {
+      final text = detail.paragraphs[paraIdx];
+      final paraNotes = notesByPara[paraIdx] ?? const <HubNoteView>[];
+      final isSelected =
+          _selectedPara?.chapterIndex == ch && _selectedPara?.paraIndex == paraIdx;
+      final imgToken = parseBookImageToken(text);
+
+      items.add(
+        Padding(
+          key: _paraKeyFor(ch, paraIdx),
+          padding: const EdgeInsets.symmetric(horizontal: 22),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680),
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (imgToken != null)
+                      _buildInlineBookImage(
+                        colors: colors,
+                        chapterIndex: ch,
+                        paraIndex: paraIdx,
+                        hash: imgToken.hash,
+                        alt: imgToken.alt,
+                        isSelected: isSelected,
+                      )
+                    else
+                      InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () {
+                          setState(() {
+                            _selectedPara = isSelected ? null : (chapterIndex: ch, paraIndex: paraIdx);
+                            _chapterIndex = ch;
+                            _currentParaIndex = paraIdx;
+                          });
+                          _scheduleProgressSync();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? colors.accent.withValues(alpha: 0.08)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            text,
+                            style: TextStyle(
+                              fontSize: _fontSize,
+                              height: _lineHeight,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                        ),
+                      ),
+                    if (isSelected)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6, left: 10, right: 10),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            if (imgToken == null)
+                              ActionChip(
+                                avatar: Icon(PhosphorIconsLight.quotes, size: 15, color: colors.inkDeep),
+                                label: const Text('摘录', style: TextStyle(fontSize: 12)),
+                                onPressed: () => unawaited(
+                                  _openNoteComposer(
+                                    chapterIndex: ch,
+                                    paraIndex: paraIdx,
+                                    quoteText: text,
+                                    noteType: 'excerpt',
+                                  ),
+                                ),
+                              ),
+                            ActionChip(
+                              avatar: Icon(PhosphorIconsLight.notePencil, size: 15, color: colors.inkDeep),
+                              label: const Text('写批注', style: TextStyle(fontSize: 12)),
+                              onPressed: () => unawaited(
+                                _openNoteComposer(
+                                  chapterIndex: ch,
+                                  paraIndex: paraIdx,
+                                  quoteText: imgToken != null
+                                      ? (imgToken.alt != null ? '[插图：${imgToken.alt}]' : '[插图]')
+                                      : (text.length <= 120 ? text : null),
+                                  noteType: 'note',
+                                ),
+                              ),
+                            ),
+                            ActionChip(
+                              avatar: Icon(PhosphorIconsLight.chatCircleText, size: 15, color: colors.accent),
+                              label: Text(
+                                '带这段去聊',
+                                style: TextStyle(fontSize: 12, color: colors.accent),
+                              ),
+                              onPressed: () => _discussParagraph(ch, paraIdx, text),
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (paraNotes.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, left: 10, right: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: paraNotes
+                              .map((n) => _buildInlineParaNote(colors, n, chapterIndex: ch))
+                              .toList(growable: false),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    // 章末静默分隔或全书读完收尾
+    if (ch < totalChapters) {
+      items.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 34),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680),
+              child: Row(
+                children: [
+                  Expanded(child: Divider(color: colors.hairline)),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    child: Text(
+                      '· 第 $ch 章完 ·',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        letterSpacing: 1.4,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ),
+                  Expanded(child: Divider(color: colors.hairline)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    } else {
+      items.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 24, 22, 64),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 680),
+              child: Column(
+                children: [
+                  Divider(color: colors.hairline),
+                  const SizedBox(height: 18),
+                  Text(
+                    '已读至全书末尾',
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _showTocSheet,
+                        icon: const Icon(PhosphorIconsLight.listBullets, size: 16),
+                        label: Text('目录 ($totalChapters 章)'),
+                      ),
+                      FilledButton.icon(
+                        onPressed: _markBookFinished,
+                        icon: const Icon(PhosphorIconsLight.checkCircle, size: 16),
+                        label: const Text('读完了 · 标记读过'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return items;
+  }
+
+  Widget _buildInlineBookImage({
+    required PsyberColors colors,
+    required int chapterIndex,
+    required int paraIndex,
+    required String hash,
+    required String? alt,
+    required bool isSelected,
+  }) {
+    final profile = widget.controller.profileNotifier.value;
+    final resolvedUrl = profile?.resolveMediaUrl('/api/v1/media/$hash');
+    final headers = profile == null
+        ? const <String, String>{}
+        : <String, String>{'Authorization': 'Bearer ${profile.token}'};
+
+    return Container(
+      key: Key('book_inline_image_${chapterIndex}_$paraIndex'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: isSelected
+            ? colors.accent.withValues(alpha: 0.08)
+            : colors.letterSurface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isSelected ? colors.accent.withValues(alpha: 0.45) : colors.hairline,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GestureDetector(
+            onTap: () {
+              if (resolvedUrl != null) {
+                _showImageLightbox(resolvedUrl, headers, alt);
+              }
+            },
+            onLongPress: () {
+              setState(() {
+                _selectedPara =
+                    isSelected ? null : (chapterIndex: chapterIndex, paraIndex: paraIndex);
+                _chapterIndex = chapterIndex;
+                _currentParaIndex = paraIndex;
+              });
+              _scheduleProgressSync();
+            },
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 460),
+                child: resolvedUrl == null
+                    ? _buildImagePlaceholder(colors, alt ?? '正文插图')
+                    : Image.network(
+                        resolvedUrl,
+                        headers: headers,
+                        fit: BoxFit.contain,
+                        loadingBuilder: (ctx, child, progress) {
+                          if (progress == null) return child;
+                          return Container(
+                            height: 160,
+                            alignment: Alignment.center,
+                            color: colors.mineralCanvas,
+                            child: SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: colors.inkQuiet,
+                              ),
+                            ),
+                          );
+                        },
+                        errorBuilder: (_, __, ___) =>
+                            _buildImagePlaceholder(colors, '插图加载失败'),
+                      ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  alt ?? '正文插图 · 点图可放大',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontStyle: alt != null ? FontStyle.italic : FontStyle.normal,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+              ),
+              InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () {
+                  setState(() {
+                    _selectedPara =
+                        isSelected ? null : (chapterIndex: chapterIndex, paraIndex: paraIndex);
+                    _chapterIndex = chapterIndex;
+                    _currentParaIndex = paraIndex;
+                  });
+                  _scheduleProgressSync();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  child: Text(
+                    isSelected ? '收起' : '批注 / 聊聊',
+                    style: TextStyle(fontSize: 11.5, color: colors.accent),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildImagePlaceholder(PsyberColors colors, String label) {
+    return Container(
+      height: 120,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(12),
+      color: colors.mineralCanvas,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(PhosphorIconsLight.image, size: 24, color: colors.inkQuiet),
+          const SizedBox(height: 6),
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
           ),
         ],
       ),
@@ -695,214 +1419,132 @@ class _BookReaderPageState extends State<BookReaderPage> {
       );
     }
 
-    final detail = _chapter;
-    if (detail == null) return const SizedBox.shrink();
-    final notesByPara = _groupNotesByPara(detail.notes);
-    final totalChapters = _toc?.chapterCount ?? detail.totalChapters;
+    final anchorDetail = _loadedChapters[_anchorChapter];
+    if (anchorDetail == null) return const SizedBox.shrink();
 
-    return ListView.builder(
-      key: Key('book_reader_scroll_ch_${detail.chapterIndex}'),
-      controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(22, 26, 22, 64),
-      itemCount: detail.paragraphs.length + 2,
-      itemBuilder: (ctx, index) {
-        if (index == 0) {
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 680),
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '第 ${detail.chapterIndex} 章',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        letterSpacing: 1.2,
-                        color: colors.accent,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      detail.title,
-                      style: TextStyle(
-                        fontSize: _fontSize + 6,
-                        fontWeight: FontWeight.w700,
-                        height: 1.35,
-                        color: colors.inkDeep,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '点击任意段落可摘录、留批注或发给 Psyber 聊',
-                      style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                    ),
-                    const SizedBox(height: 12),
-                    Divider(color: colors.hairline),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }
+    final slivers = <Widget>[];
 
-        if (index == detail.paragraphs.length + 1) {
-          return Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 680),
-              child: Padding(
-                padding: const EdgeInsets.only(top: 28),
-                child: Column(
-                  children: [
-                    Divider(color: colors.hairline),
-                    const SizedBox(height: 18),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 10,
-                      alignment: WrapAlignment.center,
+    // 1. 锚点之前（逆向 growth）：Viewport 从 center 向上逆序排布，因此越靠前的 sliver 越靠近列表最顶部
+    if (_minLoadedChapter > 1) {
+      slivers.add(
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20),
+            child: Center(
+              child: _loadingPrevChapter
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        OutlinedButton.icon(
-                          onPressed: _chapterIndex > 1
-                              ? () => unawaited(_goToChapter(_chapterIndex - 1))
-                              : null,
-                          icon: const Icon(PhosphorIconsLight.arrowLeft, size: 16),
-                          label: const Text('上一章'),
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: colors.inkQuiet),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: _showTocSheet,
-                          icon: const Icon(PhosphorIconsLight.listBullets, size: 16),
-                          label: Text('目录 ($_chapterIndex/$totalChapters)'),
-                        ),
-                        if (_chapterIndex < totalChapters)
-                          FilledButton.icon(
-                            onPressed: () => unawaited(_goToChapter(_chapterIndex + 1)),
-                            icon: const Icon(PhosphorIconsLight.arrowRight, size: 16),
-                            label: const Text('下一章'),
-                          )
-                        else
-                          FilledButton.icon(
-                            onPressed: _markBookFinished,
-                            icon: const Icon(PhosphorIconsLight.checkCircle, size: 16),
-                            label: const Text('读完了 · 标记读过'),
-                          ),
+                        const SizedBox(width: 8),
+                        Text('正在载入上一章…', style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
                       ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }
-
-        final paraIdx = index - 1;
-        final text = detail.paragraphs[paraIdx];
-        final paraNotes = notesByPara[paraIdx] ?? const <HubNoteView>[];
-        final isSelected = _selectedParaIndex == paraIdx;
-
-        return Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 680),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: () {
-                      setState(() {
-                        _selectedParaIndex = isSelected ? null : paraIdx;
-                        _currentParaIndex = paraIdx;
-                      });
-                      _scheduleProgressSync();
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? colors.accent.withValues(alpha: 0.08)
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        text,
-                        style: TextStyle(
-                          fontSize: _fontSize,
-                          height: _lineHeight,
-                          color: colors.inkDeep,
+                    )
+                  : _prevChapterError != null
+                      ? OutlinedButton(
+                          onPressed: () => unawaited(_loadPrevChapter()),
+                          child: Text('$_prevChapterError · 点击重试'),
+                        )
+                      : TextButton(
+                          onPressed: () => unawaited(_loadPrevChapter()),
+                          child: Text(
+                            '继续上滑载入第 ${_minLoadedChapter - 1} 章',
+                            style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                          ),
                         ),
-                      ),
-                    ),
-                  ),
-                  if (isSelected)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 6, left: 10, right: 10),
-                      child: Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          ActionChip(
-                            avatar: Icon(PhosphorIconsLight.quotes, size: 15, color: colors.inkDeep),
-                            label: const Text('摘录', style: TextStyle(fontSize: 12)),
-                            onPressed: () => unawaited(
-                              _openNoteComposer(
-                                paraIndex: paraIdx,
-                                quoteText: text,
-                                noteType: 'excerpt',
-                              ),
-                            ),
-                          ),
-                          ActionChip(
-                            avatar: Icon(PhosphorIconsLight.notePencil, size: 15, color: colors.inkDeep),
-                            label: const Text('写批注', style: TextStyle(fontSize: 12)),
-                            onPressed: () => unawaited(
-                              _openNoteComposer(
-                                paraIndex: paraIdx,
-                                quoteText: text.length <= 120 ? text : null,
-                                noteType: 'note',
-                              ),
-                            ),
-                          ),
-                          ActionChip(
-                            avatar: Icon(PhosphorIconsLight.chatCircleText, size: 15, color: colors.accent),
-                            label: Text(
-                              '带这段去聊',
-                              style: TextStyle(fontSize: 12, color: colors.accent),
-                            ),
-                            onPressed: () => _discussParagraph(paraIdx, text),
-                          ),
-                        ],
-                      ),
-                    ),
-                  if (paraNotes.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, left: 10, right: 10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: paraNotes
-                            .map((n) => _buildInlineParaNote(colors, n))
-                            .toList(growable: false),
-                      ),
-                    ),
-                ],
-              ),
             ),
           ),
-        );
-      },
+        ),
+      );
+    }
+
+    // 前置章节按升序添加（_minLoadedChapter 在最顶，_anchorChapter - 1 紧贴 center 上方；章内反转保证 0px 跳动）
+    for (int ch = _minLoadedChapter; ch <= _anchorChapter - 1; ch++) {
+      final detail = _loadedChapters[ch];
+      if (detail == null) continue;
+      final reversedItems = _buildChapterItems(colors, detail).reversed.toList(growable: false);
+      slivers.add(
+        SliverList(
+          delegate: SliverChildListDelegate(reversedItems),
+        ),
+      );
+    }
+
+    // 2. 中心锚点章
+    slivers.add(
+      SliverList(
+        key: _centerKey,
+        delegate: SliverChildListDelegate(_buildChapterItems(colors, anchorDetail)),
+      ),
+    );
+
+    // 3. 锚点之后的章节（正常自上而下顺序）
+    for (int ch = _anchorChapter + 1; ch <= _maxLoadedChapter; ch++) {
+      final detail = _loadedChapters[ch];
+      if (detail == null) continue;
+      slivers.add(
+        SliverList(
+          delegate: SliverChildListDelegate(_buildChapterItems(colors, detail)),
+        ),
+      );
+    }
+
+    // 4. 底部续读状态指示（未到全书末章时）
+    if (_maxLoadedChapter < _totalChapters) {
+      slivers.add(
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(22, 8, 22, 56),
+            child: Center(
+              child: _loadingNextChapter
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: colors.inkQuiet),
+                        ),
+                        const SizedBox(width: 8),
+                        Text('正在载入下一章…', style: TextStyle(fontSize: 12, color: colors.inkQuiet)),
+                      ],
+                    )
+                  : _nextChapterError != null
+                      ? OutlinedButton(
+                          onPressed: () => unawaited(_loadNextChapter()),
+                          child: Text('$_nextChapterError · 点击重试'),
+                        )
+                      : const SizedBox(height: 24),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return CustomScrollView(
+      key: _viewportKey,
+      controller: _scrollController,
+      center: _centerKey,
+      slivers: slivers,
     );
   }
 
-  Widget _buildInlineParaNote(PsyberColors colors, HubNoteView note) {
+  Widget _buildInlineParaNote(
+    PsyberColors colors,
+    HubNoteView note, {
+    required int chapterIndex,
+  }) {
     final who = note.actor == 'resident' ? 'Psyber' : '我';
     if (note.locked) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 6),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
-          onTap: () => unawaited(_openLockedNote(note)),
+          onTap: () => unawaited(_openLockedNote(note, chapterIndex: chapterIndex)),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             decoration: BoxDecoration(
@@ -965,7 +1607,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   Widget _buildNotesPane({bool inBottomSheet = false}) {
     final colors = context.colors;
-    final notes = _chapter?.notes ?? const <HubNoteView>[];
+    final notes = _activeChapter?.notes ?? const <HubNoteView>[];
     return Column(
       children: [
         Padding(
@@ -979,7 +1621,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 ),
               ),
               TextButton.icon(
-                onPressed: () => unawaited(_openNoteComposer(paraIndex: _currentParaIndex)),
+                onPressed: () => unawaited(
+                  _openNoteComposer(
+                    chapterIndex: _chapterIndex,
+                    paraIndex: _currentParaIndex,
+                  ),
+                ),
                 icon: const Icon(PhosphorIconsLight.plus, size: 15),
                 label: const Text('记一笔', style: TextStyle(fontSize: 12.5)),
               ),

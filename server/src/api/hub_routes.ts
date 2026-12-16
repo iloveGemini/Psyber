@@ -290,9 +290,9 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
     }
   });
 
-  app.post("/api/v1/hub/items/:id/book/reindex", (c) => {
+  app.post("/api/v1/hub/items/:id/book/reindex", async (c) => {
     try {
-      const toc = hub.reindexBook(c.req.param("id"));
+      const toc = await hub.reindexBook(c.req.param("id"));
       return c.json(toc);
     } catch (err) {
       const e = hubErrorResponse(err);
