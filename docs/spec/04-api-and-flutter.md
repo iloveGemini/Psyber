@@ -43,9 +43,9 @@
 
 ---
 
-## 2. 全部 REST 端点精确 JSON Schema（全量 42+3 路由；**Ring 1 仅落 `API.md` 标注的 15 个 REST + 1 个 SSE = 16 个核心端点**，其余按 Ring 1.5 / Ring 2 分期启用）
+## 2. 全部 REST 端点精确 JSON Schema（**Ring 1 仅落 `API.md` 标注的 15 个 REST + 1 个 SSE = 16 个核心端点**，其余按 Ring 1.5 / Spec 06–11 分期扩展）
 
-### 2.1 健康检查、配对、OAuth、门状态与初生引导（7 端点）
+### 2.1 健康检查、配对、OAuth、门状态与初生引导
 
 | 端点 | 请求载荷 / Query | 响应 `200 OK` 精确结构 |
 | :--- | :--- | :--- |
@@ -60,7 +60,7 @@
 | `GET /api/v1/genesis` | 无 | `{ "initialized": boolean, "named": boolean, "residentName": string \| null, "residentPronoun": string \| null, "userName": string \| null, "userPronoun": string \| null, "hasChatProvider": boolean, "timezone": string, "sleepWindow": { "start": string, "end": string } }` |
 | `POST /api/v1/genesis` | `{ "residentName"?: string, "userName"?: string, "userPronoun"?: string, "timezone": string, "sleepWindow"?: { "start": string, "end": string }, "llm"?: Partial<LlmConfig>, "credentials"?: Record<string, { "apiKey": string }> }` | `{ "ok": true, "named": boolean, "residentName": string \| null, "residentPronoun": string \| null, "userName": string \| null, "userPronoun": string \| null }`（`credentials` 中的 BYOK `apiKey` 直落 `credentials.json` 0600，绝不写入 `config.json`；`self.md` 以 `name` 与可选 `pronoun: ""` 初始化（不再设 `named` 字段），若填 `residentName` 则写入 `name` 并直接完成定名，留空保持 `name: ""` 进入中性初生；同步初始化 `user.md` `name` 与 `pronoun`） |
 
-### 2.2 聊天、门缝留言、版本控制、分享与审批（14 端点）
+### 2.2 聊天、门缝留言、版本控制、分享与审批
 
 ```ts
 // 统一时间线条目视图（供 /chat/history 与 message.created / message.updated 共用）
@@ -111,7 +111,7 @@ export interface TimelineItem {
 | 端点 | 请求载荷 / Query | 响应结构与关键状态码 |
 | :--- | :--- | :--- |
 | `GET /api/v1/chat/history` | `?before=<eventId>&limit=50`（`limit` 夹逼 `1..100`） | `200`: `{ "items": TimelineItem[], "hasMore": boolean, "nextBefore": string \| null, "latestEventSeq": number, "activeSessionId": string, "activeTurnId": string \| null, "activeTurn"?: ActiveTurnSnapshot, "latestStreamSeq"?: number, "rolloverInProgress": boolean, "identity"?: { "residentName": string \| null, "residentPronoun": string \| null, "named": boolean, "userName": string \| null, "userPronoun": string \| null }, "contextUsage"?: ContextUsageSnapshot }`（返回 `status IN ('active', 'retracted')` 且排除中间 `tool_step`/`tool_result` 的项，其中 `retracted` 项剥除正文与思考；按 `seq DESC` 截取 `limit` 条后翻转为 `seq ASC` 旧→新返回；若当前有在途可见轮次，同步返回截至 `latestStreamSeq` 的 `activeTurn` 实时快照供中途打开客户端无损衔接） |
-| `POST /api/v1/chat/messages` | `{ "clientMessageId": string, "content": string, "activityHint"?: string, "attachments"?: string[], "stickerId"?: string, "videoClip"?: object, "voiceClip"?: { "mediaHash": string, "durationSec": number, "mimeType"?: string, "source"?: "mic" \| "system_audio" }, "urgent"?: boolean }`（`attachments` 为已上传的 media hash 数组；纯图/纯贴纸/纯音频允许 `content` 为 `""`；`urgent: true` 仅于 `closed` 态一次性直达，`cooling_off` 返 `409 DOOR_COOLING_OFF`） | `202 Accepted`: `{ "message": TimelineItem, "deliveredAs": "chat" \| "door_note", "turnId": string \| null, "deferredByDnd"?: true }`；重复 `clientMessageId` 幂等返回原记录；落盘新消息时立即重置 `consecutiveUnansweredWakes = 0`；出差互斥态返 `409 MCP_ACTIVE`；上下文达阈值时先同步整理旧会话再切新段；空消息返 `400 EMPTY_MESSAGE`；无效附件/贴纸返 `400 INVALID_ATTACHMENTS` / `400 INVALID_STICKER`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
+| `POST /api/v1/chat/messages` | `{ "clientMessageId": string, "content": string, "activityHint"?: string, "attachments"?: string[], "stickerId"?: string, "videoClip"?: object, "voiceClip"?: { "mediaHash": string, "durationSec": number, "mimeType"?: string, "source"?: "mic" \| "system_audio" }, "urgent"?: boolean, "doorNote"?: boolean }`（`attachments` 为已上传的 media hash 数组；纯图/纯贴纸/纯音频允许 `content` 为 `""`；`urgent: true` 仅于 `closed` 态一次性直达，`cooling_off` 返 `409 DOOR_COOLING_OFF`） | `202 Accepted`: `{ "message": TimelineItem, "deliveredAs": "chat" \| "door_note", "turnId": string \| null, "deferredByDnd"?: true }`；重复 `clientMessageId` 幂等返回原记录；落盘新消息时立即重置 `consecutiveUnansweredWakes = 0`；出差互斥态返 `409 MCP_ACTIVE`；上下文达阈值时先同步整理旧会话再切新段；空消息返 `400 EMPTY_MESSAGE`；无效附件/贴纸返 `400 INVALID_ATTACHMENTS` / `400 INVALID_STICKER`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
 | `POST /api/v1/chat/messages/:id/digest` | 可选 `?kind=attachment\|cinema` | `202`: `{ "ok": true, "messageId": string, "kind": "attachment"\|"cinema", "status": "pending" }`（未配 `digest` 槽位返 `409 DIGEST_NOT_CONFIGURED`；无对应媒体或伴看摘要来源返 `400`） |
 | `POST /api/v1/chat/messages/:id/edit` | `{ "content": string, "clientMessageId"?: string }` | `202`: `{ "message": TimelineItem, "turnId": string \| null, "deferredByDnd"?: true }`（静默修对话，见 §4 状态机）；出差态返 `409 MCP_ACTIVE`；旧会话或非末条活跃用户消息返 `409 NOT_LATEST_USER_MESSAGE`；关门态编辑 `chat` 返 `409 DOOR_CLOSED`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
 | `POST /api/v1/chat/messages/:id/reroll` | `{}` | `202`: `{ "turnId": string, "groupId": string, "nextVersion": number, "discardedAfterIds"?: string[] }`（静默修对话，仅限当前会话 `kind='chat'` 活跃助手回复，级联弃用同会话其后轮次，绝不告知Psyber）；旧会话或非目标类型返 `409 INVALID_REROLL_TARGET`；出差态返 `409 MCP_ACTIVE`；`closed`/`cooling_off` 返 `409 DOOR_CLOSED`；流式生成中返 `409 TURN_IN_PROGRESS`；`departed` 返 `410 RELATIONSHIP_DEPARTED` |
@@ -158,30 +158,33 @@ export interface SanitizedSettings {
   };
   avatars?: { userUrl?: string; residentUrl?: string };
   identity?: { residentName: string | null; residentPronoun: string | null; named: boolean; userName: string | null; userPronoun: string | null };
-  userStatus?: { moodText?: string; undisturbed: boolean; updatedAt: number };
+  userStatus?: { moodText: string | null; undisturbed: boolean; updatedAt: number };
   residentStatus?: { moodText: string | null; updatedAt: number };
   recallEvalNoticeResident?: boolean; // 可选：开启召回评测检视时是否坦诚告知Psyber
   recall: RecallConfig;
   radar: RadarConfig;
   circadian: { sleepStart: string; sleepEnd: string; bedtimeIdleMin: number; bedtimeForceAfterSleepEndMin: number; heartbeatIntervalMin: number; proactiveEnabled: boolean; proactiveMinGapMin: number; proactiveCooldownMin: number; dailyWakeBudget: number };
+  pulse?: PulseConfig;
   residentSchedule?: ResidentScheduleView;
   notifications: { desktop?: { enabled: boolean }; webhook?: { enabled: boolean; url?: string }; bark?: { enabled: boolean; serverUrl?: string }; ntfy?: { enabled: boolean; serverUrl?: string; topic?: string }; hasBarkKey: boolean; hasNtfyToken: boolean };
-  bash?: { enabled: boolean; deskDir: string; allowedDirs: string[]; timeoutMs: number };
+  bash?: { deskDir?: string; allowedDirs: string[]; timeoutMs: number; maxOutputChars: number };
   webSearch?: { enabled: boolean; provider: "tavily"; defaultMaxResults: number; timeoutMs: number; tavilyKeyConfigured: boolean };
   memoryMcp?: SanitizedMemoryMcpConfig;
   cinema?: CinemaConfig;
   perception?: PerceptionConfig;
+  music?: MusicConfig;
+  hub?: HubConfig;
   tools: ToolCatalogItem[];
   disabledTools?: string[];
   mcpServers: Array<{ id: string; enabled: boolean; transport: "stdio" | "streamable_http"; trustLevel: "confirm" | "auto"; status: "connected" | "degraded" | "disabled" }>;
   devices: Array<{ deviceId: string; deviceName: string; platform: string; createdAt: number; lastSeenAt: number }>;
-  system?: { platform: string; arch: string; dataDir: string };
+  system?: { version: string; dataDir?: string; configPath?: string; memoryDir?: string; catalogUpdatedAt?: number; catalogModelCount?: number };
 }
 ```
 
 | 端点 | 请求载荷 | 响应 `200 OK` 精确结构与关键错误码 |
 | :--- | :--- | :--- |
-| `GET /api/v1/turns/:turnId/recall` | 无 | `{ "turnId": string, "items": Array<{ "cardPath": string, "title": string, "track": "same_activity"\|"cross_vector"\|"daily_recent", "semScore": number, "kwScore": number, "rerankScore": number \| null, "finalScore": number, "feedback"?: "useful"\|"noisy"\|"missed" }> }`（**严禁包含 `private/`**） |
+| `GET /api/v1/turns/:turnId/recall` | 无 | `{ "turnId": string, "items": Array<{ "cardPath": string, "title": string, "track": "same_activity"\|"cross_vector"\|"daily_recent"\|"cold_direct"\|"linked_hop", "semScore": number, "kwScore": number, "rerankScore": number \| null, "finalScore": number, "feedback"?: "useful"\|"noisy"\|"missed" }> }`（**严禁包含 `private/`**） |
 | `POST /api/v1/recall/feedback` | `{ "turnId": string, "cardPath"?: string, "verdict": "useful"\|"noisy"\|"missed", "note"?: string }` | `{ "id": number, "ok": true }`（`useful`/`noisy` 必填 `cardPath`） |
 | `GET /api/v1/recall/stats` | 无 | `{ "total": number, "useful": number, "noisy": number, "missed": number, "precision": number \| null, "byTrack": Record<string, { "hits": number, "useful": number, "noisy": number }> }` |
 | `GET /api/v1/drawer` | 无 | `{ "items": Array<{ "id": string, "title": string, "createdAt": number, "updatedAt": number, "peeked": boolean, "lastPeekedAt"?: number }> }`（**绝不返回正文**；随 [Spec 09](09-desk-and-drawer.md) 演进为 `GET /api/v1/drawer/resident` + `/api/v1/drawer/mine/*` + `/api/v1/drawer/requests/*`） |
@@ -331,7 +334,7 @@ export interface SanitizedSettings {
    - **折叠分享卡（`ShareCard`）**：默认只展标题与「点开看」，首次点开上报 `/shares/:id/open` 拆阅回执。
 3. **输入台手感与多模态体验（Ring 1.5）**：
    - 本地草稿自动持久化；桌面端支持 `⌘V` 剪贴板粘图、文件拖拽、`Enter` 发送 / `Shift+Enter` 换行 / `⌘+Enter` 必发；移动端虚拟键盘 `Enter` 永远换行、按钮发送；
-   - 贴纸选择后暂存输入台预览胶囊，支持继续配文/配图一并发送；随手发送短视频时前端抽帧 + 提取音轨，时间线渲染可点击音画同步播放的 `VideoTile`；左侧栏底部提供轻量化上下文水位与手动「存记忆换段」入口。
+   - 贴纸选择后暂存输入台预览胶囊，支持继续配文/配图一并发送；随手发送短视频时支持原生压缩上传原片（或温和回落前端抽帧），时间线渲染原生 AVKit 播放（或 4 帧轮播回退）的 `VideoTile`；输入框 `/` 命令面板（`/wrap`）提供轻量化上下文水位与手动「存记忆换段」入口。
 4. **可开关召回评测浮条（默认关闭 · NG-4）**：
    - 仅当用户在设置页开启「召回评测模式」后，在 `recallCount > 0` 的助手气泡下方渲染单行折叠胶囊 `想起 N 张卡`；点击才懒加载 `GET /api/v1/turns/:turnId/recall`，支持单点标 `准 / 噪声` 及补充 `漏召` 备注（设置页可选开启“评测检视对Psyber透明告知”）。
 5. **审批卡、异步申请卡与活动伴看槽（Ring 1.5 / Ring 2）**：
@@ -339,7 +342,7 @@ export interface SanitizedSettings {
    - RP 舞台（`rp` · Ring 2）：开戏时同窗平滑覆盖主聊天区（顶栏一键「回到聊天」，普通流内折为一行），支持 `(( ))` 双括号戏外吐槽；音乐模块提供可拖拽迷你唱片/氛围白噪音悬浮胶囊；
    - 高风险同步审批卡（120s 倒计时，多端同步销除）与异步健康/目录申请卡（「同意 / 今天都允许 / 不了」）。
 6. **设置中心、个性化与性能红线**：
-   - 外观支持 **5 套克制阅读/手账色板**（暖纸白、曜夜暖黑、旧书暖纸、岸线·晨、岸线·夜 + 跟随系统；其中旧书暖纸与岸线日/夜自带无字纯纸纤维/胶片颗粒微纹理）与**双人头像本地上传**；桌面端远期提供可选极窄轻量浮窗模式（Float）；
+   - 外观支持 **2 套暖纸日夜双态色板**（暖纸白 `warmPaper`、曜夜暖黑 `obsidianNight` + 跟随系统，均配极克制无字纯纸微颗粒 `PaperGrainOverlay`，详见 `DESIGN.md`）与**双人头像本地上传**；桌面端远期提供可选极窄轻量浮窗模式（Float）；
    - 设置页独立提供「消耗统计」分区（今日/累计/按日/按模型费用与 Prompt Cache 命中率，严禁常驻主聊天面）与 Ring 2「透明感知账本」（逐项展示 + 分项一键擦除）；
    - 聊天时间线列表使用 `ListView.builder` 虚拟化与分页预取，单页 50 条响应严格 `< 200 KB`。
 

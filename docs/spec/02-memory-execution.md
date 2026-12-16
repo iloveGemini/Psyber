@@ -358,7 +358,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 - **`bedtime` 执行顺序（两步拆分，与 `Spec 01` §3.2 一致）**：
   1. 先循环调用 `daily_wrapup` 排空游标之后剩余未整理对话（每条对话按粗时段与 `≥30m` 间隔分组，去除逐行精确时刻，含图片/附件摘要提示，冷写注入 `write_episodes`）；
   2. 若触发日反思门控或 `<memory_radar>` 扫出线索，先运行一轮「反思与看板核实」（`BEDTIME_HOUSEKEEPING_STAGE_RULES`，**禁写 `gists/`**）；
-  3. 进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅 `<self>` + `prompts/gist.md` v2 + `read`/`write`/`edit` 3 工具），写 `gists/days/YYYY-MM-DD.md` 并按待写周/月清单与 8,000 字软水位滚动上层梗概；
+  3. 进入**独立纯净时间梗概轮**（`server/src/engine/gist_pass.ts`，仅 `<self>` + `prompts/gist.md` v4 + `read`/`write`/`edit` 3 工具），写 `gists/days/YYYY-MM-DD.md` 并按待写周/月清单与 8,000 字软水位滚动上层梗概；
   4. 成功后将 `task_cursors['bedtime']` 推进至当前最新 `event.id`，并在 `meta_json` 记下 `{ last_gist_date, last_run_at, last_commit_sha }`（MCP 搬家 `memory_replay` 在完整模式下同样按 `wrapup` → 按需 `bedtime` 核实/反思 → 独立纯净 `gist` 两步结算）。
 
 ### 5.3 异常回滚与崩溃自愈
@@ -646,6 +646,6 @@ bun run eval:recall-replay --data-dir ~/.psyber/test-replay <prepare|grade|apply
 - [ ] 极简 3 步召回与状态闭环：活动目录触发词直挂 + Embedding 余弦（降级 FTS5 2-gram）+ 2h 会话去重；`daily/` `state` 10 天仅在索引层标 `faded`（不篡改 Markdown）/ 康复 `resolved` 立即退出；`gist/days` 与 `gist/weeks` 组装与 `recall_traces`/`recall_feedback` 落库全绿。
 
 ### Ring 1.5 扩展验收
-- [ ] `private/` 独立工具（`drawer_read`/`drawer_write`）与 `.sealed` 三道隔离全绿：磁盘无明文中文、SQLite/`memory/.git` 零记录、`drawer/:id/open` 强制先写 `privacy.peeked` 与 `events_notice` 游标；
+- [x] `private/` 隔离与迁移（已由 `Spec 09` 升级取代：历史 `.sealed` 自动平滑迁移为普通文件，统一收拢至 `fs_*` `space="private"` 并保持手账脱敏与 `memory/.git`/SQLite 零记录；旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆已退役）；
 - [ ] C2.7 冲突对账（启动两两扫描 + 写时 tag 重叠提醒 + `disputed`）与非阻塞独立复核（新建全审/旧卡 diff 审、阶段 B/C 异常绝不回滚阶段 A）全绿；
 - [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿 + `Reranker` 2.5s 降级）、`digested_activity_spans` 活动前沿门禁、`gist/months` & `years`、观影临时帧 24h 淘汰与 `eval:recall --baseline` 全绿。

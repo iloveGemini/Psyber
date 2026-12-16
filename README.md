@@ -146,7 +146,7 @@ Psyber/
 ├── memory_template/      # 新实例记忆模板（core/self.md、core/user.md）
 ├── docs/                 # 系统架构、能力总纲、记忆模型与执行契约
 │   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知、iOS 自动续签）
-│   └── spec/             # 详细工程执行规程（Spec 01–08）
+│   └── spec/             # 详细工程执行规程（Spec 01–11）
 └── STATE.md              # 进展追踪与开发交接
 ```
 
@@ -157,12 +157,12 @@ Psyber/
 遵循契约先行与可验证原则，前后端均包含完整的离线测试套件：
 
 ```bash
-# 后端测试与类型检查（49 个测试文件，254 项测试）
+# 后端测试与类型检查（57 个测试文件，310 项测试）
 cd server
 bun test
 bun run typecheck
 
-# 客户端测试与静态代码分析（61 项测试）
+# 客户端测试与静态代码分析（119 项测试）
 cd app
 flutter analyze
 flutter test

@@ -202,9 +202,9 @@ export async function createTestContext(opts: { timeZone?: string; initialTimeMs
 
 ---
 
-## 3. 核心契约自动化回归用例清单（当前已落地 39 个离线测试文件）
+## 3. 核心契约自动化回归用例清单（当前已落地 57 个离线测试文件）
 
-下表列出最初规划的 T01–T15 契约主题与当前 `server/tests/` 实际测试文件的对应关系（另含 `llm_oauth.test.ts`、`perception_triggers.test.ts`、`chat_history.test.ts`、`episode_p1_quality_and_batch.test.ts`、`gist_p0_layers_and_gates.test.ts`、`replay_mcp.test.ts`、`voice_clip.test.ts`、`redact.test.ts` 等扩展套件，全量 39 文件共 187 项测试）：
+下表列出最初规划的 T01–T15 契约主题与当前 `server/tests/` 实际测试文件的对应关系（另含 `llm_oauth.test.ts`、`perception_triggers.test.ts`、`pulse_wake_gate.test.ts`、`hub_screen.test.ts`、`hub_music.test.ts`、`space_desk_drawer.test.ts`、`multimodal_capabilities_and_routing.test.ts`、`attachment_digest.test.ts`、`chat_history.test.ts`、`episode_p1_quality_and_batch.test.ts`、`gist_p0_layers_and_gates.test.ts`、`replay_mcp.test.ts`、`voice_clip.test.ts`、`redact.test.ts` 等扩展套件，全量 57 文件共 310 项测试）：
 
 | 编号 | 原规划主题 | 实际测试文件（`server/tests/`）与当前状态 |
 | :--- | :--- | :--- |
@@ -363,8 +363,9 @@ bun run start    # 首次无已配对设备时自动打印 8 位一次性配对�
 | `bun run replay` | `scripts/replay.ts` | 历史对话导入与自动化整理回放（支持 `--status`/`--init`/`--import-only`/`--mode`/`--all`） |
 | `bun run eval:recall-replay` | `scripts/eval_recall_replay.ts` | 闲聊回放离线召回评测（`prepare` / `grade` / `apply-review` / `run`） |
 | `bun run radar:dryrun` | `scripts/dryrun_radar.ts` | 只读记忆体检雷达离线试跑 |
+| `bun run pulse:dryrun` | `scripts/dryrun_pulse.ts` | 周期脉冲唤醒门控离线试跑 |
 | `bun run audit:secrets` | `scripts/audit_secrets.ts` | 只读审计 `memory/` 与 `events` 中的疑似明文凭证 |
-| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（39 文件 / 187 项）与 TS 静态类型检查 |
+| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（57 文件 / 310 项）与 TS 静态类型检查 |
 
 ---
 

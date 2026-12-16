@@ -14,7 +14,7 @@
 
 ---
 
-## 2. 端点总览（全量 43 个核心端点：42 REST + 1 SSE；**Ring 1 极简 MVP 仅落标 `Ring 1` 的 15 个 REST + 1 个 SSE = 16 个核心端点**）
+## 2. 端点总览（**Ring 1 极简 MVP 仅落标 `Ring 1` 的 15 个 REST + 1 个 SSE = 16 个核心端点**；后续随 Ring 1.5 与 Spec 06–11 持续扩展至全量 REST + 1 SSE）
 
 ### 2.1 健康检查、设备配对、OAuth 授权、门状态与初生引导（Onboarding / Genesis）
 
@@ -55,7 +55,7 @@
 
 ### 2.3 实时事件流（SSE）
 
-- `GET /api/v1/stream`（**Ring 1** 仅需单连接实时推流，断线重连后由客户端直接拉 `/api/v1/chat/history` 与 `/api/v1/door` 补齐；`streamSeq` 500 条内存环形缓冲与 `sync.reset` 延后至 **Ring 1.5**；macOS 14.2+ 客户端可附带 `?systemAudio=1` 宣告支持电脑系统音频按需采集）：
+- `GET /api/v1/stream`（**Ring 1** 仅需单连接实时推流，断线重连后由客户端直接拉 `/api/v1/chat/history` 与 `/api/v1/door` 补齐；`streamSeq` 500 条内存环形缓冲与 `sync.reset` 延后至 **Ring 1.5**）：
 - **Ring 1 核心事件（8 类 + `ping`）**：
   - `message.created` — 新消息 / 门缝纸条 / 助手落盘同步
   - `door.updated` — 门状态与门牌便签变更
@@ -66,7 +66,7 @@
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度，其中 `kind: "audio"` 支持 `previewAudioUrl`/`previewDurationSec` 独立渲染听觉卡片）、`turn.desk_card`（Psyber 写入/搬上书桌直出可点开书桌卡，Spec 09）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`desk.updated` / `drawer.updated` / `drawer.request.updated`（共享书桌与双向抽屉实时同步，Spec 09）、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`system_audio.capture_requested` / `system_audio.capture_cancelled`（实时指令，不进重放缓冲：通知在线 macOS 客户端按需录制电脑正在播放音频或立即停止）、`activity.updated`、`cinema.proposals.updated`、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId }`）、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执）、`turn.tool`（同轮手账聚合工具进度，其中 `kind: "audio"` 支持 `previewAudioUrl`/`previewDurationSec` 独立渲染听觉卡片）、`turn.desk_card`（Psyber 写入/搬上书桌直出可点开书桌卡，Spec 09）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`desk.updated` / `drawer.updated` / `drawer.request.updated`（共享书桌与双向抽屉实时同步，Spec 09）、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`music.updated`（唱片角播放状态与队列变更）、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId }`）、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 
@@ -109,7 +109,7 @@
 | `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `mobile` / `all`；擦除权永久归用户） |
 | `GET /api/v1/pulse` | Ring 2 | 只读调试接口（Spec 06）：返回当前 `pulse` 配置、`<dataDir>/logs/pulse.jsonl` 最近 `limit` 条（默认 20，最大 100）脉冲门控判定记录与统计摘要（`total`/`passed`/`blocked`/`skipped`/`shadowPassed`/`replied`/`silent`/`errors`/`fallbacks`），严禁在主聊天 UI 暴露内部打分（NG-4） |
 | `GET/POST /api/v1/music/state` | Ring 2 | 读取或同步内置唱片角播放状态（音乐/白噪音模式、当前曲目、队列、播放模式、进度与 `emitter: "client" \| "agent"` 防回环标识；变更广播 `music.updated` SSE） |
-| `GET/POST /api/v1/hub/items*` 等 | Ring 2 | 「架子」Phase 1a + 1b（影视 + 音乐，底层预留 `book`）：影视/音乐多品类增删改查（列表带 `hasUnreadUpdate` / `unreadReason` 与 `unseenCount` 未看提醒，点开详情自动消红点）、User 状态卡与批注、影视按进度防剧透拆阅与分集剧情重跑/删除、TMDB 补全与 Key 管理、网易云单曲/专辑/歌单搜索与导入、双人主题歌单增删曲目、单曲歌词展阅、一键送唱片胶囊播放及听歌自动归档/晋升「常听」；变更广播 `hub.updated`；完整端点表见 [Spec 07 §7.1–7.2](spec/07-activity-hub.md) |
+| `GET/POST /api/v1/hub/items*` 等 | Ring 2 | 「架子」Phase 1a + 1b + 2（影视 + 音乐 + 书房）：多品类增删改查（列表带 `hasUnreadUpdate` / `unreadReason` 与 `unseenCount` 未看提醒，点开详情自动消红点）、User 状态卡与双向防剧透批注、影视 TMDB 补全与分集剧情重跑/删除、网易云单曲/专辑/歌单搜索导入与双人主题歌单、听歌自动归档、电子书（`.epub`/`.txt`/`.md`）上传/本地导入与章节段落读取、封面上传及全品类 `hub.upsert` 工具；变更广播 `hub.updated`；完整端点表见 [Spec 07 §7.1–7.3](spec/07-activity-hub.md) |
 | `GET /api/v1/music/*` | Ring 2 | 唱片角可插拔音源接口：`search`、`parse`（播放链与 LRC 歌词）、`local/:id/stream`（本地曲库 HTTP `Range` 流）、`playlists`、`recommend`、`fm`、`intelligence`、`like` 与网易云可选扫码鉴权 `/auth/*`（Cookie 强制 `0600` 存 `credentials.json`） |
 
 ---
@@ -130,6 +130,13 @@
 - `GET /api/v1/activities/cinema/cast/candidates` — 拉取当前剧集 TMDB 主演候选列表（支持 `drama`/`q`/`tmdbId`/`mediaType`/`limit`；优先复用「架子」`hub_items` 已绑定的 TMDB 条目，剧集走 `/tv/{id}/aggregate_credits` 按出场集数排序，并对照当前角色表标注 `alreadyExists`）
 - `GET /api/v1/activities/cinema/cast/photo` — 带 Bearer 鉴权与路径正则校验代理 TMDB 演员头像缩略图（`w185` / `w342`），避免客户端直连外部图床
 - `POST /api/v1/activities/cinema/cast/import` — 批量导入勾选的主演到当前剧集角色表（4 路并发拉取 `w342` 头像转发至本地 `cowatch` `POST /api/characters/import`，默认 `overwriteAvatar: false` 绝不覆盖已有剧照 `still` 与手写备注）
+
+### 3.1 书房伴读扩展子路由（`ActivityPlugin`: `reading`）
+
+挂载于 `/api/v1/activities/reading/*`，与 `cinema` 通过 `CompositeActivityProvider` 共用 `activity_sessions` 与 `activity.updated` SSE（同一时间仅允许一项沉浸活动活跃）：
+- `POST /api/v1/activities/reading/start` — 开启「一起读」伴读会话（`{ itemId, chapterIndex?, paraIndex? }`；若伴看 `cinema` 正在进行则返回 `409 ACTIVITY_CONFLICT`），激活 `activityHint: "reading"`
+- `POST /api/v1/activities/reading/viewport` — 阅读器滚动节流上报当前章节与段落（`{ itemId, chapterIndex, paraIndex }`），服务端按坐标实时切出前后可视原文窗注入 Dynamic Tail `<active_activity type="reading">`
+- `POST /api/v1/activities/reading/end` — 结束「一起读」伴读会话，广播 `activity.updated`
 
 ---
 

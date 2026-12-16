@@ -210,7 +210,7 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - `ambient.timezone_changed`
 - `calendar.busy_started` / `calendar.busy_ended`
 
-透明感知账本 `DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `system_audio`（`all` 仍一键清空全部）。
+透明感知账本 `DELETE /api/v1/perception/ledger/:scope` 同步支持新作用域 `music` / `routine` / `ambient` / `presence` / `calendar_busy`（`all` 仍一键清空全部）。
 
 ---
 

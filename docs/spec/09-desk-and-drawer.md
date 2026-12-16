@@ -123,7 +123,7 @@ updated: 2026-12-09T21:35:00+08:00
 
 ## 3. 统一文件工具协议（取代 `drawer_read` / `drawer_write`）
 
-**废弃并移除**旧专用工具 `drawer_read` / `drawer_write`，统一收敛到 Tier 3 `fs_*` 工具族（Static Prefix 9 个 Tier 1 工具零变更）：
+**废弃并移除**旧专用工具 `drawer_read` / `drawer_write`，统一收敛到 `fs_*` 工具族（高频 `fs_read` / `fs_write` / `fs_edit` 与 `share` 位于 Tier 1，低频清单/搬移 `fs_list` / `fs_move` 位于 Tier 3）：
 
 ### 3.1 `fs_*` 空间参数 `space` 与工具清单
 
@@ -140,7 +140,7 @@ updated: 2026-12-09T21:35:00+08:00
 > 2. **聊天手账脱敏（`space === "private"`）**：在 `DirectEngine` 聚合聊天时间线手账折卡与 `metadata.journalSteps` 时，凡涉及 `space: "private"` 的 `fs_list`/`fs_read`/`fs_write`/`fs_edit`（及 `fs_move` 的 `private` 端路径），归入 `drawer` 分类并强制脱敏文案（如 `翻看了自己的抽屉` / `往抽屉里写了一点东西`），**绝不暴露私密路径、标题、参数或正文**。
 > 3. **共享书桌直出 `DeskCard`（`space === "desk"`）**：凡在 `chat` 或非静默 `wake` 轮中成功执行 `fs_write(space="desk")`、`fs_edit(space="desk")` 或 `fs_move(to_space="desk")`，服务端将该操作记录至该轮助手消息的 `metadata.deskCards[]` 并实时广播 SSE `turn.desk_card` 与 `desk.updated`（同轮同路径去重，单轮最多直出 5 张，超出折叠为「以及其余 N 个书桌文件」）。客户端在聊天流中直接将其渲染为可点开阅读的暖纸书桌卡，不再隐藏于灰色工具手账里。
 
-### 3.2 `share` 与双向抽屉请求工具（Tier 3）
+### 3.2 `share`（Tier 1）与双向抽屉请求工具（Tier 3）
 
 | 工具名 | 安全级 | 关键参数 | 行为规程 |
 | :--- | :--- | :--- | :--- |

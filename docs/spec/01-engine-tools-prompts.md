@@ -20,14 +20,17 @@
 ```ts
 export interface LlmConfig {
   providers: Record<string, {
-    kind: "anthropic" | "openai" | "google" | "openrouter" | "openai-compat";
+    kind: "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
     authMode: "oauth" | "api_key";
     baseUrl?: string;           // 自建或兼容网关必填
+    vertexProject?: string;     // Google Vertex AI 可选 GCP Project ID（未填 Express Key 时走本机 ADC）
+    vertexLocation?: string;    // Google Vertex AI 可选区域（如 global / us-central1）
     models?: string[];
     modelOverrides?: Record<string, Partial<ModelCapabilities>>;
   }>;
   slots: {
     chat: ModelRef;             // 主对话（必填）
+    chatCandidates?: ModelRef[]; // 可选聊天框下拉快捷切换池（区别于自动降级链 fallbacks）
     fallbacks?: ModelRef[];     // 可选主备模型降级链（主模型重试耗尽后按顺序切备用，切换点广播 turn.model_switched）
     memory_task?: ModelRef;     // 缺省自动继承 chat（整理轮 + 梗概轮共用）
     digest?: ModelRef;          // 可选附件摘要模型（后台异步归档摘要严格要求显式配置不回落 chat；前台同步代理仅在主模型不支持该模态时按 digest -> 显式 memory_task 解析，绝不回落 chat；详见 Spec 11）
@@ -86,14 +89,16 @@ export interface ModelRef {
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ [Segment 1 · Static Prefix] —— 整会话快照锁定，严禁盘中回改              │
-│   · 请求参数 tools[]：固定 9 个 Tier 1 工具（按 TIER1_TOOL_ORDER 冻结： │
-│     glob, grep, read, write, edit, express, set_mood, tool_search, tool_call）│
+│   · 请求参数 tools[]：固定 Tier 1 工具（按 TIER1_TOOL_ORDER 冻结，常规 12 │
+│     工具，启用内置 web_search 后 13 工具：glob, grep, read, write, edit,│
+│     express, share, fs_read, fs_write, fs_edit, [web_search],           │
+│     tool_search, tool_call）                                            │
 │   · 请求参数 system：                                                   │
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
 │     2. <core> `memory/core/{boundaries,mirror,open,glossary}.md` 与     │
 │        `core/state.md` 长期主线（短期状态拆至 Dynamic Tail 保缓存）      │
-│     3. <stickers> 可用贴纸稳定快照（id + 语义，≤30 条 / ≤500 字，进缓存） │
+│     3. <stickers> 可用贴纸稳定快照（id + 语义，≤32 条 / ≤560 字，进缓存） │
 │     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤
@@ -252,24 +257,24 @@ export interface RegisteredTool {
 - **内置联网搜索（`web_search`）**：原生对接 Tavily REST API（`POST https://api.tavily.com/search`，密钥仅存 `0600 credentials.json` 的 `tavilyApiKey`，绝不进 `config.json` 或日志，预留 `webSearch.provider` 供未来扩展其他搜索引擎），与 `web_fetch`（Tier 3）形成“搜索 → 读正文”原生闭环，避免外部 MCP 抖动重连击穿主对话 Prompt Cache；
 - **动态继承**：`tool_call` 按被调目标工具声明的 `security`（`auto` / `guarded` / `confirm`）走对应守卫或审批流；需动态判定是否升级审批的工具（如 `bash`、`fs_*`）在 `execute` 内部调用 `ctx.requestApproval()`。
 
-> 注：为控制 Static Prefix Token，代码中 Tier 1 工具参数字段省略了冗余子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留核心工具参数类型供契约查阅。
+> 注：为控制 Static Prefix Token，代码中 Tier 1 工具参数字段省略了冗余子属性 `description`，改由 `prompts/main.md` 与工具顶层 `description` 统一说明；下表保留部分核心工具参数示例供契约查阅（完整 Tier 1 为记忆 5 工具 + `express` + `share` + `fs_{read,write,edit}` + 可选 `web_search` + `tool_search`/`tool_call`；`set_mood` 已移至 Tier 3，参数格式如下）。
 
 ```ts
-// 1. tool_call
+// Tier 1: tool_call
 {
   name: "tool_call",
   description: "调用扩展工具库中的具体工具（通过 tool_search 检索后获得）",
   parameters: {
     type: "object",
     properties: {
-      name: { type: "string", description: "工具唯一名称，如 door, customize, cinema.status" },
+      name: { type: "string", description: "工具唯一名称，如 set_mood, door, customize, cinema.status" },
       arguments: { type: "object", description: "工具参数载荷" }
     },
     required: ["name", "arguments"]
   }
 }
 
-// 2. set_mood
+// Tier 3（低频个签）: set_mood
 {
   name: "set_mood",
   description: "更新挂在界面左上角的个签/心绪短句（最多 60 字；传空字符串清空），聊天、独处或闹着玩时都可以随时改",
@@ -433,7 +438,7 @@ export interface RegisteredTool {
 
 | 文件 | 版本 | 内容 | 载入位置 |
 | :--- | :--- | :--- | :--- |
-| `prompts/main.md` | v25 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / 书桌与双向抽屉工具、正文可点链接 `https://` / `psyber://desk/<path>` / `psyber://hub/<id>` 及安全红线） | Static Prefix（单遍代入变量） |
+| `prompts/main.md` | v28 | 主对话 Static System Prompt（三层优先级结构 + 单遍变量代入；Tier 1 含记忆 5 工具 / `express` / `share` / `fs_{read,write,edit}` / `web_search`，Tier 3 含 `set_mood` / `door` / `customize` / `generate_image`（`[image:media:<hash>]`）/ `memory_schema` / `chat_history` / `user_prompt_history` / `memory_history` / `schedule` / `view_media` / `music_listen` / `cinema.get_frame_at` / 书桌与双向抽屉工具、正文可点链接 `https://` / `psyber://desk/<path>` / `psyber://hub/<id>` 及安全红线） | Static Prefix（单遍代入变量） |
 | `prompts/tidy.md` | v20 | 静默整理轮（系统第二人称派发、第一人称落笔；四个核心整理问题，区分 `warmth: cold` 降温与 `status: obsolete` 废止，附 `<memory_radar>` 只读线索） | memory_task 写作轮（紧随 `<self>`/`<user>` 之后） |
 | `prompts/gist.md` | v4 | 独立纯净时间梗概写作轮（系统第二人称派发、第一人称落笔；日→周→月→年四层压缩与硬字数/格式门禁，去掉 `kind` 必填约束） | memory_task 睡前独立梗概轮（紧随 `<self>` 之后） |
 | `prompts/_memory-schema.md` | v7 | 共享记忆运行机制与最小 Schema 底座（透明讲清长卡分块适用边界与单卡粒度代价、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型与 `threads/` 自由组织、1 跳双链与安全红线） | 由 `tidy.md` / `reflect.md` 通过 `{{> ...}}` 引入 |
