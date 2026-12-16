@@ -5,7 +5,6 @@ import {
   MAX_EXPRESSIONS_PER_TURN,
   normalizeExpressionPayload,
 } from "../expression/express.ts";
-import type { DrawerStore } from "../memory/drawer.ts";
 import type { MemoryTools } from "../memory/tools.ts";
 import type { EventStore } from "../store/events.ts";
 import type { ToolDefinition, ToolRegistry } from "./registry.ts";
@@ -135,8 +134,6 @@ export function registerCoreTier1Tools(
     clock: Clock;
     getConfig: () => PsyberConfig;
     saveConfig: (cfg: PsyberConfig) => Promise<void>;
-    /** @deprecated Spec 09 起抽屉读写统一由 fs_* (space="private") 处理，保留字段向下兼容 */
-    drawer?: DrawerStore;
     /** Spec 09: 供 share(from_private_path) 读取 Psyber 抽屉单篇正文 */
     readPrivateFile?: (
       relPath: string,

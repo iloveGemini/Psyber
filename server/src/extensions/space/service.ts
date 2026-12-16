@@ -3,8 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Clock } from "../../core/clock.ts";
+import { readLegacySealedDrawerEntry } from "../../core/legacy_sealed.ts";
 import { ulid } from "../../core/ulid.ts";
-import { DrawerStore } from "../../memory/drawer.ts";
 import type { EventStore } from "../../store/events.ts";
 import { resolveRealPathSafe } from "../bash.ts";
 import {
@@ -281,11 +281,7 @@ export class SpaceService {
     if (sealedFiles.length === 0) {
       return { migrated: 0, skipped: 0, failed: 0 };
     }
-    const legacyStore = new DrawerStore(
-      this.deps.dataDir,
-      this.deps.getInstanceId,
-      this.deps.clock,
-    );
+    const instanceId = this.deps.getInstanceId();
     await fs.mkdir(this.legacyBackupDir, { recursive: true });
     let migrated = 0;
     let skipped = 0;
@@ -307,7 +303,7 @@ export class SpaceService {
           skipped += 1;
           continue;
         }
-        const entry = await legacyStore.readEntryForResident(id);
+        const entry = await readLegacySealedDrawerEntry(this.privateDir, id, instanceId);
         if (!entry) {
           failed += 1;
           continue;

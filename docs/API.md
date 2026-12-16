@@ -1,6 +1,6 @@
 # Psyber 前后端 API 契约（API）
 
-> **版本**：v1.0（2026-12-09，同步 Spec 09 共享书桌与双向对称抽屉契约：新增 `/api/v1/desk/*`、`/api/v1/drawer/mine/*`、`/api/v1/drawer/resident` 与 `/api/v1/drawer/requests/*` 端点及 `turn.desk_card` / `desk.updated` / `drawer.updated` / `drawer.request.updated` SSE，标明旧强拆接口 `/api/v1/drawer/:id/open` 随 Spec 09 退役）
+> **版本**：v1.1（2026-12-16，同步书房 Phase 2a+2b 路由与阅读伴读子路由、Spec 09 全量落地状态及唱片角 `/api/v1/music/*` 全量路由）
 > **原则**：极简、版本化、面向 Flutter 多端（支持本机/局域网/公网选路、断线重连与离线安全降级），严禁泄露底层内部字段。
 
 ---
@@ -76,7 +76,7 @@
 | `POST /api/v1/recall/feedback` | **Ring 1** | 提交单条标注：`{ turnId, cardPath?, verdict: "useful" \| "noisy" \| "missed", note? }` |
 | `GET /api/v1/recall/stats` | Ring 1.5 | 获取累计标注统计与各轨道命中率摘要 |
 
-### 2.5 共享书桌与双向对称抽屉（Spec 09 规划 · 详契见 [Spec 09 §5](spec/09-desk-and-drawer.md)）
+### 2.5 共享书桌与双向对称抽屉（Spec 09 已落地 · 详契见 [Spec 09 §5](spec/09-desk-and-drawer.md)）
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
@@ -110,7 +110,7 @@
 | `GET /api/v1/pulse` | Ring 2 | 只读调试接口（Spec 06）：返回当前 `pulse` 配置、`<dataDir>/logs/pulse.jsonl` 最近 `limit` 条（默认 20，最大 100）脉冲门控判定记录与统计摘要（`total`/`passed`/`blocked`/`skipped`/`shadowPassed`/`replied`/`silent`/`errors`/`fallbacks`），严禁在主聊天 UI 暴露内部打分（NG-4） |
 | `GET/POST /api/v1/music/state` | Ring 2 | 读取或同步内置唱片角播放状态（音乐/白噪音模式、当前曲目、队列、播放模式、进度与 `emitter: "client" \| "agent"` 防回环标识；变更广播 `music.updated` SSE） |
 | `GET/POST /api/v1/hub/items*` 等 | Ring 2 | 「架子」Phase 1a + 1b + 2（影视 + 音乐 + 书房）：多品类增删改查（列表带 `hasUnreadUpdate` / `unreadReason` 与 `unseenCount` 未看提醒，点开详情自动消红点）、User 状态卡与双向防剧透批注、影视 TMDB 补全与分集剧情重跑/删除、网易云单曲/专辑/歌单搜索导入与双人主题歌单、听歌自动归档、电子书（`.epub`/`.txt`/`.md`）上传/本地导入与章节段落读取、封面上传及全品类 `hub.upsert` 工具；变更广播 `hub.updated`；完整端点表见 [Spec 07 §7.1–7.3](spec/07-activity-hub.md) |
-| `GET /api/v1/music/*` | Ring 2 | 唱片角可插拔音源接口：`search`、`parse`（播放链与 LRC 歌词）、`local/:id/stream`（本地曲库 HTTP `Range` 流）、`playlists`、`recommend`、`fm`、`intelligence`、`like` 与网易云可选扫码鉴权 `/auth/*`（Cookie 强制 `0600` 存 `credentials.json`） |
+| `GET/POST /api/v1/music/*` | Ring 2 | 唱片角可插拔音源全量接口：`GET /search`、`GET /parse`（播放链与 LRC 歌词）、`GET /local/:id/stream`（本地曲库 HTTP `Range` 流）、`GET /playlists`、`GET/POST /playlists/:id/tracks`、`GET /recommend`、`GET /fm`、`POST /fm/trash`、`GET /intelligence`、`GET/POST /like` 及网易云可选扫码鉴权 `GET /auth/status`、`POST /auth/qr`、`GET /auth/qr/check`、`POST /auth/logout`（Cookie 强制 `0600` 存 `credentials.json`） |
 
 ---
 

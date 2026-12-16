@@ -102,11 +102,11 @@ import { DynamicImageGenClient, type ImageGenClient } from "./llm/image_gen.ts";
 import { DynamicRerankerClient, type RerankerClient } from "./llm/reranker.ts";
 import { DynamicChatModel, type ResolvedByokSlot } from "./llm/router.ts";
 import { findUpcomingCoreDates } from "./memory/dates.ts";
-import { DrawerStore } from "./memory/drawer.ts";
 import { filterActiveStateMarkdown } from "./memory/frontmatter.ts";
 import { readIdentityProfile } from "./memory/genesis.ts";
 import { scanEpisodeIndexes } from "./memory/gist.ts";
 import { MemoryIndex } from "./memory/index.ts";
+import { listMemorySubdirsSummary } from "./memory/radar.ts";
 import { MemoryTools, isAllowedWritePath } from "./memory/tools.ts";
 import {
   evaluateHeartbeat,
@@ -246,7 +246,6 @@ export interface PsyberRuntime {
   db: Database;
   events: EventStore;
   memoryIndex: MemoryIndex;
-  drawer: DrawerStore;
   media: MediaStore;
   mcp: McpManager;
   cinema: CinemaActivityPlugin;
@@ -327,7 +326,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   // Stage 7: 装配事件仓、媒体仓、配对管理器、记忆工具、SSE 与离线通知中心
   const events = new EventStore(db, clock);
   const media = new MediaStore(db, dataDir);
-  const drawer = new DrawerStore(dataDir, () => config.instanceId, clock);
   const pairing = new PairingManager(clock);
   const localSecret = pairing.issueLocalSecret();
   const localPairPath = path.join(dataDir, "local_pair.json");
@@ -377,7 +375,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     clock,
     getConfig: () => config,
     saveConfig: (cfg) => saveConfig(dataDir, cfg),
-    drawer,
     readPrivateFile: (relPath) => space.readResidentPrivateFile(relPath),
   });
   registerCustomizeTool(registry, {
@@ -408,7 +405,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   registerMemorySchemaTool(registry, {
     promptsDir,
-    dataDir,
+    getMemorySubdirsSummary: () => listMemorySubdirsSummary(path.join(dataDir, "memory")),
   });
   registerChatHistoryTool(registry, {
     events,
@@ -3047,7 +3044,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     decisionClient: bedtimeDecisionClient,
     embedding: embeddingClient,
     memoryGitMutex,
-    drawer,
     sse,
     engine,
     pairing,
@@ -3193,7 +3189,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     db,
     events,
     memoryIndex,
-    drawer,
     media,
     mcp,
     cinema,
