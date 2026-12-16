@@ -143,10 +143,17 @@ export class ReadingActivityPlugin implements ActiveActivityProvider {
       ),
     );
 
+    const charsBeforeChapter = toc.chapters.reduce(
+      (sum, ch) => (ch.chapterIndex < targetChapter ? sum + ch.charCount : sum),
+      0,
+    );
     const progressLabel = formatBookProgressLabel(targetChapter, {
       totalChapters: toc.chapterCount || undefined,
       paraIndex: targetPara,
       paraCount: chSummary?.paraCount,
+      charsBeforeChapter,
+      chapterChars: chSummary?.charCount,
+      totalChars: toc.totalChars,
     });
     const meta: ReadingActivityMetadata = {
       itemId: item.id,
@@ -228,10 +235,17 @@ export class ReadingActivityPlugin implements ActiveActivityProvider {
       Math.min(Math.max(0, (chSummary?.paraCount ?? 1) - 1), Math.floor(input.paraIndex)),
     );
 
+    const charsBeforeChapter = toc.chapters.reduce(
+      (sum, ch) => (ch.chapterIndex < chapterIndex ? sum + ch.charCount : sum),
+      0,
+    );
     const progressLabel = formatBookProgressLabel(chapterIndex, {
       totalChapters: toc.chapterCount || undefined,
       paraIndex,
       paraCount: chSummary?.paraCount,
+      charsBeforeChapter,
+      chapterChars: chSummary?.charCount,
+      totalChars: toc.totalChars,
     });
     const meta: ReadingActivityMetadata = {
       itemId: item.id,
