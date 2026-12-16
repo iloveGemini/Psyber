@@ -11,9 +11,11 @@ import type { ActivitySessionView, CinemaEndedSummary } from "../cinema.ts";
 import type { MusicService } from "../music/service.ts";
 import type { MusicPlaybackState, MusicPlaylistSummary, MusicTrack } from "../music/types.ts";
 import {
+  formatBookParagraphForLlm,
   inferBookFormatFromFilename,
   parseBookBytes,
   type BookFormat,
+  type ParsedBookImage,
   type ParsedBookResult,
 } from "./book_parser.ts";
 import {
@@ -3146,6 +3148,22 @@ export class HubService {
     tx();
   }
 
+  private async persistParsedBookImages(images: ParsedBookImage[], nowMs: number): Promise<void> {
+    for (const img of images) {
+      try {
+        await this.deps.media.save({
+          bytes: img.bytes,
+          mimeType: img.mimeType,
+          origin: "hub_book_image",
+          pinned: true,
+          nowMs,
+        });
+      } catch {
+        // 单张插图入库失败不阻断正文导入
+      }
+    }
+  }
+
   /**
    * 导入电子书（.epub / .txt / .md）：
    * - 支持客户端上传 bytes（托管至 <dataDir>/library/books/<itemId>/source.<ext>）
@@ -3253,8 +3271,11 @@ export class HubService {
       storedLocalPath = path.posix.join("library", "books", item.id, `source.${format}`);
     }
 
-    // 写入章节派生索引
+    // 写入章节派生索引与正文插图
     this.persistParsedBookChapters(item.id, parsed);
+    if (parsed.images.length > 0) {
+      await this.persistParsedBookImages(parsed.images, nowMs);
+    }
 
     // 封面提取（未锁定封面或新书时写入 media/）
     const locked = new Set(item.lockedFields);
@@ -3327,8 +3348,8 @@ export class HubService {
     return this.getItemSummary(item.id)!;
   }
 
-  /** 从磁盘源文件重新解析并重建 hub_book_chapters 派生索引 */
-  reindexBook(itemId: string): HubBookTocView {
+  /** 从磁盘源文件重新解析并重建 hub_book_chapters 派生索引（同时补落正文插图） */
+  async reindexBook(itemId: string): Promise<HubBookTocView> {
     const item = this.getItemById(itemId);
     if (!item) {
       throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
@@ -3361,6 +3382,9 @@ export class HubService {
     this.persistParsedBookChapters(itemId, parsed);
 
     const nowMs = this.deps.clock.now();
+    if (parsed.images.length > 0) {
+      await this.persistParsedBookImages(parsed.images, nowMs);
+    }
     const nextMeta: HubBookMeta = {
       ...(item.meta as HubBookMeta),
       format: parsed.format,
@@ -3553,7 +3577,7 @@ export class HubService {
     let usedChars = 0;
     let cursor = startPara;
     while (cursor < detail.paragraphs.length) {
-      const pText = detail.paragraphs[cursor]!;
+      const pText = formatBookParagraphForLlm(detail.paragraphs[cursor]!);
       if (sliced.length > 0 && usedChars + pText.length > maxChars) {
         break;
       }
@@ -3623,16 +3647,16 @@ export class HubService {
     const beforeBudget = Math.floor(maxChars * 0.3);
     const beforeIndices: number[] = [];
     for (let i = safePara - 1; i >= 0 && used < beforeBudget; i--) {
-      const len = detail.paragraphs[i]!.length;
+      const len = formatBookParagraphForLlm(detail.paragraphs[i]!).length;
       if (used + len > beforeBudget && beforeIndices.length > 0) break;
       beforeIndices.unshift(i);
       used += len;
     }
     for (const idx of beforeIndices) {
-      collected.push({ index: idx, text: detail.paragraphs[idx]! });
+      collected.push({ index: idx, text: formatBookParagraphForLlm(detail.paragraphs[idx]!) });
     }
     for (let i = safePara; i < totalParas; i++) {
-      const pText = detail.paragraphs[i]!;
+      const pText = formatBookParagraphForLlm(detail.paragraphs[i]!);
       if (collected.length > 0 && used + pText.length > maxChars) {
         if (i === safePara) {
           collected.push({ index: i, text: `${pText.slice(0, Math.max(200, maxChars - used))}…` });

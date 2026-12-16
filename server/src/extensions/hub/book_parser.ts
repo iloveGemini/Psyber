@@ -20,6 +20,13 @@ export interface ParsedBookCover {
   ext: string;
 }
 
+export interface ParsedBookImage {
+  hash: string;
+  bytes: Uint8Array;
+  mimeType: string;
+  ext: string;
+}
+
 export interface ParsedBookResult {
   format: BookFormat;
   sourceHash: string;
@@ -32,8 +39,27 @@ export interface ParsedBookResult {
   publisher?: string;
   tags: string[];
   cover?: ParsedBookCover;
+  /** 从 EPUB 章节正文提取并去重后的插图资源（与段落中的 [image:media:<hash>(|<alt>)?] 一一对应） */
+  images: ParsedBookImage[];
   chapters: ParsedBookChapter[];
   totalChars: number;
+}
+
+const BOOK_IMAGE_TOKEN_RE = /^\[image:media:([a-f0-9]{64})(?:\|([^\]]+))?\]$/i;
+
+export function parseBookImageToken(paragraph: string): { hash: string; alt?: string } | null {
+  const m = paragraph.trim().match(BOOK_IMAGE_TOKEN_RE);
+  if (!m) return null;
+  const hash = m[1]!.toLowerCase();
+  const alt = m[2]?.trim() || undefined;
+  return { hash, ...(alt ? { alt } : {}) };
+}
+
+/** 将书籍段落中的插图标记转写为更易理解的文本描述，供 LLM 阅读或伴读上下文使用 */
+export function formatBookParagraphForLlm(paragraph: string): string {
+  const img = parseBookImageToken(paragraph);
+  if (!img) return paragraph;
+  return img.alt ? `[插图：${img.alt} (media:${img.hash})]` : `[插图 (media:${img.hash})]`;
 }
 
 // ── ZIP 解包防线（零第三方 npm 依赖，纯 Bun node:zlib 实现） ──────────────────
@@ -160,6 +186,13 @@ export class SimpleZipArchive {
     return Array.from(this.entries.keys());
   }
 
+  getEntryUncompressedSize(name: string): number | null {
+    const norm = normalizeZipPath(name);
+    const actualKey = this.entries.has(norm) ? norm : this.lowerMap.get(norm.toLowerCase());
+    if (!actualKey) return null;
+    return this.entries.get(actualKey)!.uncompressedSize;
+  }
+
   readEntry(name: string): Uint8Array | null {
     const norm = normalizeZipPath(name);
     const actualKey = this.entries.has(norm) ? norm : this.lowerMap.get(norm.toLowerCase());
@@ -258,6 +291,11 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
   rsquo: "’",
   middot: "·",
   copy: "©",
+  minus: "−",
+  times: "×",
+  divide: "÷",
+  plusmn: "±",
+  deg: "°",
 };
 
 export function decodeHtmlEntities(input: string): string {
@@ -314,30 +352,225 @@ function stripTagsToLine(html: string): string {
     .trim();
 }
 
+const SUPERSCRIPT_CHAR_MAP: Record<string, string> = {
+  "0": "⁰",
+  "1": "¹",
+  "2": "²",
+  "3": "³",
+  "4": "⁴",
+  "5": "⁵",
+  "6": "⁶",
+  "7": "⁷",
+  "8": "⁸",
+  "9": "⁹",
+  "+": "⁺",
+  "-": "⁻",
+  "−": "⁻",
+  "=": "⁼",
+  "(": "⁽",
+  ")": "⁾",
+  n: "ⁿ",
+  i: "ⁱ",
+};
+
+const SUBSCRIPT_CHAR_MAP: Record<string, string> = {
+  "0": "₀",
+  "1": "₁",
+  "2": "₂",
+  "3": "₃",
+  "4": "₄",
+  "5": "₅",
+  "6": "₆",
+  "7": "₇",
+  "8": "₈",
+  "9": "₉",
+  "+": "₊",
+  "-": "₋",
+  "−": "₋",
+  "=": "₌",
+  "(": "₍",
+  ")": "₎",
+  a: "ₐ",
+  e: "ₑ",
+  h: "ₕ",
+  i: "ᵢ",
+  j: "ⱼ",
+  k: "ₖ",
+  l: "ₗ",
+  m: "ₘ",
+  n: "ₙ",
+  o: "ₒ",
+  p: "ₚ",
+  r: "ᵣ",
+  s: "ₛ",
+  t: "ₜ",
+  u: "ᵤ",
+  v: "ᵥ",
+  x: "ₓ",
+};
+
+function escapeHtmlForPipeline(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function mapUnicodeScript(rawInnerHtml: string, table: Record<string, string>): string {
+  // 若上下标标签内已替换出正文插图占位符，保留其独立段落边界，避免黏连进普通句子
+  if (/\[image:media:[a-f0-9]{64}/i.test(rawInnerHtml)) {
+    return rawInnerHtml;
+  }
+  const plain = stripTagsToLine(rawInnerHtml).replace(/\s+/g, " ").trim();
+  if (!plain) return "";
+  let converted = "";
+  for (const ch of plain) {
+    if (ch === " ") {
+      converted += " ";
+      continue;
+    }
+    const mapped = table[ch];
+    if (!mapped) {
+      // 含不可映射字符（如 [1]、注1、<1>）时保留干净纯文本，并转义以避免后续标签剥离误删
+      return escapeHtmlForPipeline(plain);
+    }
+    converted += mapped;
+  }
+  return converted;
+}
+
+function convertSupSubTags(html: string): string {
+  return html
+    .replace(/<sup\b[^>]*>([\s\S]*?)<\/sup>/gi, (_, inner: string) =>
+      mapUnicodeScript(inner, SUPERSCRIPT_CHAR_MAP),
+    )
+    .replace(/<sub\b[^>]*>([\s\S]*?)<\/sub>/gi, (_, inner: string) =>
+      mapUnicodeScript(inner, SUBSCRIPT_CHAR_MAP),
+    );
+}
+
+const MAX_BOOK_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_BOOK_INLINE_IMAGES = 200;
+
+interface InlineImageContext {
+  chapterZipPath: string;
+  zip: SimpleZipArchive;
+  manifestMediaTypes: Map<string, string>;
+  imagesByHash: Map<string, ParsedBookImage>;
+  pathHashCache: Map<string, string | null>;
+}
+
+function extractInlineImageToken(
+  rawSrc: string | undefined,
+  rawAlt: string | undefined,
+  ctx: InlineImageContext,
+): string | null {
+  const src = (rawSrc ?? "").trim();
+  if (!src || /^(?:data:|https?:|mailto:|#)/i.test(src)) return null;
+  const targetPath = resolveZipRelativePath(ctx.chapterZipPath, src);
+  if (!targetPath) return null;
+
+  let hash: string | null;
+  if (ctx.pathHashCache.has(targetPath)) {
+    hash = ctx.pathHashCache.get(targetPath)!;
+  } else {
+    const mediaType =
+      ctx.manifestMediaTypes.get(targetPath) ?? ctx.manifestMediaTypes.get(targetPath.toLowerCase());
+    const imgInfo = inferImageExtAndMime(targetPath, mediaType);
+    if (!imgInfo) {
+      ctx.pathHashCache.set(targetPath, null);
+      return null;
+    }
+    // 提前校验单图未压缩体积，避免单张超大插图触发 ZIP 读取异常中断整书导入
+    const declaredSize = ctx.zip.getEntryUncompressedSize(targetPath);
+    if (declaredSize === null || declaredSize === 0 || declaredSize > MAX_BOOK_IMAGE_BYTES) {
+      ctx.pathHashCache.set(targetPath, null);
+      return null;
+    }
+    const bytes = ctx.zip.readEntry(targetPath);
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_BOOK_IMAGE_BYTES) {
+      ctx.pathHashCache.set(targetPath, null);
+      return null;
+    }
+    const computedHash = createHash("sha256").update(bytes).digest("hex");
+    if (!ctx.imagesByHash.has(computedHash)) {
+      if (ctx.imagesByHash.size >= MAX_BOOK_INLINE_IMAGES) {
+        ctx.pathHashCache.set(targetPath, null);
+        return null;
+      }
+      ctx.imagesByHash.set(computedHash, {
+        hash: computedHash,
+        bytes,
+        mimeType: imgInfo.mimeType,
+        ext: imgInfo.ext,
+      });
+    }
+    hash = computedHash;
+    ctx.pathHashCache.set(targetPath, hash);
+  }
+
+  if (!hash) return null;
+
+  const cleanAlt = (rawAlt ?? "")
+    .replace(/[\r\n|\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  // 转义 &/< /> 以防后续 XHTML 标签剥离与实体解码破坏 [image:media:...] 标记
+  const safeAlt = cleanAlt ? escapeHtmlForPipeline(cleanAlt) : "";
+  return safeAlt ? `[image:media:${hash}|${safeAlt}]` : `[image:media:${hash}]`;
+}
+
 /**
- * 将章节 XHTML 正文清洗为干净的纯文本段落数组，并尽可能顺带提取标题。
+ * 将章节 XHTML 正文清洗为段落数组（保留上下标 Unicode 与正文插图标记），并尽可能顺带提取标题。
  */
-function extractParagraphsFromXhtml(xhtml: string): { heading?: string; paragraphs: string[] } {
+function extractParagraphsFromXhtml(
+  xhtml: string,
+  imageCtx?: InlineImageContext,
+): { heading?: string; paragraphs: string[] } {
   const bodyMatch = xhtml.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
   let body = bodyMatch ? bodyMatch[1]! : xhtml;
   body = body
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "");
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+
+  // 提取 <svg> 中包裹的插图（常见于 EPUB 插图页/扉页），再移除其余矢量标签
+  body = body.replace(/<svg\b[^>]*>([\s\S]*?)<\/svg>/gi, (_, inner: string) => {
+    if (!imageCtx) return "";
+    const tokens: string[] = [];
+    const imgRe = /<image\b([^>]+?)\/?>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = imgRe.exec(inner)) !== null) {
+      const attrs = parseXmlAttrs(m[1]!);
+      const href = attrs["xlink:href"] || attrs.href;
+      const token = extractInlineImageToken(href, attrs.alt || attrs.title, imageCtx);
+      if (token) tokens.push(token);
+    }
+    return tokens.length > 0 ? `\n\n${tokens.join("\n\n")}\n\n` : "";
+  });
+
+  // 提取正文 <img> 插图为独立段落标记
+  if (imageCtx) {
+    body = body.replace(/<img\b([^>]+?)\/?>/gi, (_, attrStr: string) => {
+      const attrs = parseXmlAttrs(attrStr);
+      const token = extractInlineImageToken(attrs.src, attrs.alt || attrs.title, imageCtx);
+      return token ? `\n\n${token}\n\n` : "";
+    });
+  }
+
+  // 保留 <sup> / <sub> 上下标语义（先于通用标签剥离执行）
+  body = convertSupSubTags(body);
 
   let heading: string | undefined;
   const headingMatch = body.match(/<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]>/i);
   if (headingMatch) {
     const h = stripTagsToLine(headingMatch[1]!).replace(/\s+/g, " ").trim();
-    if (h && h.length <= 100) heading = h;
+    if (h && h.length <= 100 && !parseBookImageToken(h)) heading = h;
   }
 
   // 把块级标签边界转成统一段落分隔符，兼容嵌套 <div>/<section>/<p>/<blockquote>/<li>/<h1..h6>
   const withBreaks = body
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|div|h[1-6]|li|blockquote|pre|section|article|tr|dt|dd|figcaption|header|footer)>/gi, "\n\n")
-    .replace(/<(?:p|div|h[1-6]|li|blockquote|pre|hr)\b[^>]*>/gi, "\n\n")
+    .replace(/<\/(?:p|div|h[1-6]|li|blockquote|pre|section|article|tr|dt|dd|figcaption|header|footer|figure)>/gi, "\n\n")
+    .replace(/<(?:p|div|h[1-6]|li|blockquote|pre|hr|figure)\b[^>]*>/gi, "\n\n")
     .replace(/<[^>]+>/g, "");
 
   const decoded = decodeHtmlEntities(withBreaks).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -586,6 +819,14 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
     }
   }
 
+  const manifestMediaTypes = new Map<string, string>();
+  for (const m of manifestById.values()) {
+    manifestMediaTypes.set(m.fullPath, m.mediaType);
+    manifestMediaTypes.set(m.fullPath.toLowerCase(), m.mediaType);
+  }
+  const imagesByHash = new Map<string, ParsedBookImage>();
+  const pathHashCache = new Map<string, string | null>();
+
   const chapters: ParsedBookChapter[] = [];
   for (const item of spineItems) {
     // 跳过纯导航目录页（如果目录里没把它当作正文章节）
@@ -594,7 +835,13 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
     }
     const html = zip.readText(item.fullPath);
     if (!html) continue;
-    const extracted = extractParagraphsFromXhtml(html);
+    const extracted = extractParagraphsFromXhtml(html, {
+      chapterZipPath: item.fullPath,
+      zip,
+      manifestMediaTypes,
+      imagesByHash,
+      pathHashCache,
+    });
     if (extracted.paragraphs.length === 0) continue;
 
     const chapterIndex = chapters.length + 1;
@@ -621,6 +868,7 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
     publisher,
     tags: subjects,
     cover,
+    images: Array.from(imagesByHash.values()),
     chapters,
     totalChars,
   };
@@ -710,6 +958,7 @@ export function parseTxtBook(bytes: Uint8Array, fallbackFilename: string): Parse
     sourceHash,
     title: stripFileExt(fallbackFilename) || "未命名文本",
     tags: [],
+    images: [],
     chapters,
     totalChars,
   };
@@ -793,6 +1042,7 @@ export function parseMarkdownBook(bytes: Uint8Array, fallbackFilename: string): 
     sourceHash,
     title: detectedTitle || stripFileExt(fallbackFilename) || "未命名文档",
     tags: [],
+    images: [],
     chapters,
     totalChars,
   };

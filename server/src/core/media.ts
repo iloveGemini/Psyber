@@ -78,6 +78,7 @@ export class MediaStore {
       | "sticker"
       | "cinema_frame"
       | "hub_cover"
+      | "hub_book_image"
       | "system_audio"
       | "music_listen";
     nowMs: number;

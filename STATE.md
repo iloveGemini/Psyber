@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（落地「架子」Phase 2a+2b 书房、EPUB/TXT/MD 确定性解析、全品类 `hub.upsert`、上下滚动暖纸阅读器与「一起读」实时伴读；后端 315/315、客户端 122/122 全量通过）。
+> 最后更新：2026-12-16（书房阅读体验升级、短末章触底切章修复与全量验证：EPUB 上下标 Unicode 保留、正文插图提取落盘与阅读器内联灯箱渲染、暖纸阅读器无感连续上下切章；后端 317/317、客户端 124/124 全量通过）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **「架子」书房阅读体验增强：EPUB 上下标保留、正文插图提取渲染与无感连续切章（`docs/` + `server/` + `app/`，2026-12-16）**：
+  - **契约与后端解析**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) §7.3；`core/media.ts` 扩展 `hub_book_image` 来源；`extensions/hub/book_parser.ts` 新增 `<sup>`/`<sub>` 安全 Unicode 上下标转换（`10²`/`H₂O`/`10⁻³` 等，不可映射的 `[1]`/`注1` 保持干净文本且保留实体转义防误删）、`<img>`/`<svg><image>` 正文插图提取（按路径缓存免重复解压、单图 10 MiB / 单书 200 张上限，以 `[image:media:<hash>(|<alt>)?]` 占位保住 `(chapterIndex, paraIndex)` 坐标零迁移）与 `formatBookParagraphForLlm` 伴读转写；`hub/service.ts` 与 `api/hub_routes.ts` 接通导入/重建索引（`async reindexBook`）插图落盘与伴读视口转写；新增 `server/tests/hub_book_and_reading.test.ts` 端到端与清洗边界回归用例（317/317 pass）。
+  - **Flutter 暖纸阅读器**：`book_reader_page.dart` 导出 `parseBookImageToken`，将正文插图渲染为带 Bearer 鉴权的暖纸图卡（支持点击 `InteractiveViewer` 灯箱缩放与「批注 / 聊聊」选段）；正文滚动容器重构为基于 `CustomScrollView(center: _centerKey)` 的无感连续上下切章（开章主动预取下一章并自动补满短章视口、接近上下边界 ±600px 双向无缝拼接、前置章节按逆向 growth 顺序排布保 0px 跳动、扫描已挂载段落精准同步 `(chapterIndex, paraIndex)` 与伴读（含短末章滚至全书底部自动切至末章）、支持深段落分步定位与上滑失败重试、章末静默 `· 第 N 章完 ·` 分隔与全书末尾「读完了 · 标记读过」）；补齐 `app/test/hub_book_reader_test.dart` 插图、向下与向上拼章回归用例。
 - **「架子」Phase 2a + 2b：书房、EPUB/TXT/MD 确定性解析、全品类 `hub.upsert`、暖纸上下滚动阅读器与「一起读」实时伴读（`docs/` + `server/` + `app/`，2026-12-16）**：
   - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.4 §7.3）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v12 新增可重建派生表 `hub_book_chapters`；`core/config.ts` 新增 `hub.book`（`maxFileSizeMb`/`maxCharsPerRead`/`readingContextMaxChars`）与只读目录白名单 `hub.libraryDirs`。
   - **后端解析、全品类工具与实时伴读**：新增零第三方依赖 `extensions/hub/book_parser.ts`（Bun `node:zlib` 确定性 ZIP/EPUB 解包含 zip-bomb 与路径穿越护栏、OPF/NAV/NCX/封面提取、TXT UTF-8/GB18030 自动解码与中英文章节切分、Markdown 跳代码块切章）；`hub/types.ts`/`service.ts`/`hub_routes.ts` 开放 `book` 品类、统一 `(chapterIndex, paraIndex)` 坐标与双向防剧透、支持 multipart 上传托管 `<dataDir>/library/books/` 与白名单本地导入、封面上传 `POST /hub/items/:id/cover`、目录/章节读取与 `reindex`；`hub/tools.ts` 将 `hub.upsert_music` 通用化为全品类 `hub.upsert`（`screen`/`music`/`book`），新增 `hub.book_toc` 与 `hub.book_read_chapter`（字数预算分页+防剧透）；新增 `extensions/hub/reading.ts`（`ReadingActivityPlugin` + `CompositeActivityProvider`）接入 `DirectEngine` 与 `/api/v1/activities/reading/{start,viewport,end}`，开启「一起读」时在 Dynamic Tail 注入 `<active_activity type="reading">` 当前视口原文窗并严守防剧透；新增 `server/tests/hub_book_and_reading.test.ts`（315/315 pass）。
@@ -101,6 +104,6 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **315/315 pass**（58 个文件，5,170 断言，含 Phase 2a+2b 电子书解析、全品类 `hub.upsert`、双向防剧透、`ReadingActivityPlugin` 伴读与单向依赖红线回归）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **122/122 pass**（含 `hub_book_reader_test.dart` 书架导入、暖纸阅读器选段交互与 `ActivityBannerSlot` 伴读条回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **317/317 pass**（58 个文件，5,205 断言，含 Phase 2a+2b 电子书解析、上下标与正文插图提取/清洗边界/伴读转写、全品类 `hub.upsert`、双向防剧透、`ReadingActivityPlugin` 伴读与单向依赖红线回归）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **124/124 pass**（含无感连续上下切章、短末章触底切章、正文插图渲染与向上拼章回归）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

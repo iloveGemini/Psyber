@@ -685,4 +685,223 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("EPUB 上下标保留 + 正文插图提取落盘、鉴权读取、伴读转写与 reindex 恢复", async () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    // 1x1 纯蓝合法 PNG，区分于封面图
+    const INLINE_PNG = new Uint8Array(
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkWPjfDwAEfQHzbpFsPDAAAAAElFTkSuQmCC",
+        "base64",
+      ),
+    );
+    const richEpub = buildSyntheticZip([
+      { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+      {
+        name: "META-INF/container.xml",
+        data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>物理与插图手记</dc:title>
+    <dc:creator>合成作者乙</dc:creator>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="fig1" href="images/fig1.png" media-type="image/png"/>
+    <item id="fig2" href="images/fig2.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+  </spine>
+</package>`),
+      },
+      { name: "OEBPS/images/fig1.png", data: INLINE_PNG },
+      { name: "OEBPS/images/fig2.png", data: TINY_PNG },
+      {
+        name: "OEBPS/text/ch1.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第一章 公式与插图</h1>
+<p>能量公式写作 E = mc<sup>2</sup>，水的化学式是 H<sub>2</sub>O，步长为 10<sup>&minus;3</sup><sup><a href="#fn1">1</a></sup>，而脚注<sup>[1]</sup>保持可读。</p>
+<figure><img src="../images/fig1.png" alt="星图示意 | 局部" /></figure>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <image xlink:href="../images/fig2.png" title="轨道剖面" />
+</svg>
+<p>重复引用同一张图不应重复存盘：</p>
+<img src="../images/fig1.png" alt="星图复现" />
+</body></html>`),
+      },
+    ]);
+
+    // 1. 解析器单测
+    const parsed = parseBookBytes(richEpub, "physics.epub");
+    expect(parsed.images.length).toBe(2);
+    const paras = parsed.chapters[0]!.paragraphs;
+    expect(paras.some((p) => p.includes("E = mc²"))).toBe(true);
+    expect(paras.some((p) => p.includes("H₂O"))).toBe(true);
+    expect(paras.some((p) => p.includes("10⁻³¹"))).toBe(true);
+    expect(paras.some((p) => p.includes("脚注[1]保持可读"))).toBe(true);
+    const img1Token = paras.find((p) => p.includes("星图示意") && p.startsWith("[image:media:"));
+    const img2Token = paras.find((p) => p.includes("轨道剖面") && p.startsWith("[image:media:"));
+    expect(img1Token).toBeTruthy();
+    expect(img2Token).toBeTruthy();
+    // alt 中的 "|" 应被清洗，不破坏 token 分隔符
+    expect(img1Token?.split("|").length).toBe(2);
+
+    // 2. 全链路：导入落盘 media/、/api/v1/media/:hash 可取、LLM 工具与伴读视口自动转写、reindex 幂等
+    const capturedPrompts: string[] = [];
+    const { dir, rt, authHeaders, token } = await setupRuntime({
+      captureChat: (msg) => capturedPrompts.push(msg),
+    });
+    try {
+      const form = new FormData();
+      form.append("file", new File([Buffer.from(richEpub)], "physics.epub", { type: "application/epub+zip" }));
+      const importRes = await rt.app.request("/api/v1/hub/items/book/import", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      expect(importRes.status).toBe(201);
+      const imported = (await importRes.json()) as { item: { id: string } };
+      const bookId = imported.item.id;
+
+      // 校验两张正文插图均以 hub_book_image 落盘且可通过鉴权媒体接口读取
+      for (const img of parsed.images) {
+        const asset = rt.media.get(img.hash);
+        expect(asset).not.toBeNull();
+        expect(asset?.origin).toBe("hub_book_image");
+        const mediaRes = await rt.app.request(`/api/v1/media/${img.hash}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(mediaRes.status).toBe(200);
+        expect(mediaRes.headers.get("content-type")).toContain("image/png");
+      }
+
+      // hub.book_read_chapter 应将插图标记转写为 [插图：... (media:...)]
+      const toolRes = await rt.registry.invoke(
+        "hub.book_read_chapter",
+        { item_id: bookId, chapter: 1 },
+        {
+          turnId: "t-img-1",
+          sessionId: "s-img-1",
+          mode: "chat",
+          touchedMemoryPaths: new Set<string>(),
+          expressionCount: 0,
+          expressions: [],
+        },
+      );
+      expect(toolRes.ok).toBe(true);
+      expect(toolRes.output).toContain("E = mc²");
+      expect(toolRes.output).toContain("H₂O");
+      expect(toolRes.output).toContain("[插图：星图示意 局部 (media:");
+      expect(toolRes.output).toContain("[插图：轨道剖面 (media:");
+
+      // 一起读视口上下文同样转写插图描述
+      await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId, chapterIndex: 1, paraIndex: 1 }),
+      });
+      await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ content: "看看这张插图" }),
+      });
+      await rt.waitForIdle(5000);
+      expect(capturedPrompts[capturedPrompts.length - 1]).toContain("[插图：星图示意 局部 (media:");
+
+      // reindexBook 异步重建索引且保留插图资产
+      const reindexRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/reindex`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(reindexRes.status).toBe(200);
+      expect(rt.media.get(parsed.images[0]!.hash)).not.toBeNull();
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("EPUB 清洗管线回归：alt 含尖括号实体、sup 内含不可映射尖括号或行内插图、重复引用缓存", () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const edgeEpub = buildSyntheticZip([
+      { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+      {
+        name: "META-INF/container.xml",
+        data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>清洗边界回归集</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="fig1" href="images/fig1.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`),
+      },
+      { name: "OEBPS/images/fig1.png", data: TINY_PNG },
+      {
+        name: "OEBPS/text/ch1.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第一章 边界验证</h1>
+<p>条件写作 a &lt; b，上标注释<sup>&lt;注1&gt;</sup>应完整保留。</p>
+<p>插图说明含尖括号：<img src="../images/fig1.png" alt="条件 a &lt; b &gt; c &amp; d | 局部" /></p>
+<p>上标包裹插图：<sup><img src="../images/fig1.png" alt="行内小图" /></sup>后续文字。</p>
+</body></html>`),
+      },
+      {
+        name: "OEBPS/text/ch2.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第二章 跨章复用</h1>
+<figure><img src="../images/fig1.png" alt="跨章复用图" /></figure>
+</body></html>`),
+      },
+    ]);
+
+    const parsed = parseBookBytes(edgeEpub, "edge.epub");
+    // 同路径插图跨章多次引用仅去重存 1 份
+    expect(parsed.images.length).toBe(1);
+    const ch1Paras = parsed.chapters[0]!.paragraphs;
+    expect(ch1Paras.some((p) => p.includes("上标注释<注1>应完整保留"))).toBe(true);
+
+    // alt 含 < / > / & 时不破坏 [image:media:...] 结构且正确还原字符
+    const angleImg = ch1Paras.find((p) => p.includes("条件 a < b > c & d 局部"));
+    expect(angleImg).toBeTruthy();
+    expect(angleImg?.startsWith("[image:media:")).toBe(true);
+    expect(angleImg?.endsWith("]")).toBe(true);
+
+    // sup 包裹的 img 仍保持独立段落标记，不黏连进前后正文
+    const supImg = ch1Paras.find((p) => p.includes("行内小图"));
+    expect(supImg).toBeTruthy();
+    expect(supImg?.startsWith("[image:media:")).toBe(true);
+    expect(supImg?.endsWith("]")).toBe(true);
+    expect(ch1Paras.some((p) => p.includes("后续文字。") && !p.includes("[image:media:"))).toBe(true);
+
+    // 第二章跨章复用同路径插图正常产出标记
+    const ch2Paras = parsed.chapters[1]!.paragraphs;
+    expect(ch2Paras.some((p) => p.startsWith("[image:media:") && p.includes("跨章复用图"))).toBe(true);
+  });
 });
