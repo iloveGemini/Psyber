@@ -1,7 +1,7 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（书房阅读体验升级、短末章触底切章修复与全量验证：EPUB 上下标 Unicode 保留、正文插图提取落盘与阅读器内联灯箱渲染、暖纸阅读器无感连续上下切章；后端 317/317、客户端 124/124 全量通过）。
+> 最后更新：2026-12-16（书房阅读体验升级、短末章触底切章修复与全量验证：EPUB 上下标 Unicode 保留、正文插图提取落盘与阅读器内联灯箱渲染、暖纸阅读器无感连续上下切章；后端 317/317、客户端 126/126 全量通过）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
@@ -12,7 +12,7 @@
 - **「架子」Phase 2a + 2b：书房、EPUB/TXT/MD 确定性解析、全品类 `hub.upsert`、暖纸上下滚动阅读器与「一起读」实时伴读（`docs/` + `server/` + `app/`，2026-12-16）**：
   - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.4 §7.3）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v12 新增可重建派生表 `hub_book_chapters`；`core/config.ts` 新增 `hub.book`（`maxFileSizeMb`/`maxCharsPerRead`/`readingContextMaxChars`）与只读目录白名单 `hub.libraryDirs`。
   - **后端解析、全品类工具与实时伴读**：新增零第三方依赖 `extensions/hub/book_parser.ts`（Bun `node:zlib` 确定性 ZIP/EPUB 解包含 zip-bomb 与路径穿越护栏、OPF/NAV/NCX/封面提取、TXT UTF-8/GB18030 自动解码与中英文章节切分、Markdown 跳代码块切章）；`hub/types.ts`/`service.ts`/`hub_routes.ts` 开放 `book` 品类、统一 `(chapterIndex, paraIndex)` 坐标与双向防剧透、支持 multipart 上传托管 `<dataDir>/library/books/` 与白名单本地导入、封面上传 `POST /hub/items/:id/cover`、目录/章节读取与 `reindex`；`hub/tools.ts` 将 `hub.upsert_music` 通用化为全品类 `hub.upsert`（`screen`/`music`/`book`），新增 `hub.book_toc` 与 `hub.book_read_chapter`（字数预算分页+防剧透）；新增 `extensions/hub/reading.ts`（`ReadingActivityPlugin` + `CompositeActivityProvider`）接入 `DirectEngine` 与 `/api/v1/activities/reading/{start,viewport,end}`，开启「一起读」时在 Dynamic Tail 注入 `<active_activity type="reading">` 当前视口原文窗并严守防剧透；新增 `server/tests/hub_book_and_reading.test.ts`（315/315 pass）。
-  - **Flutter 书架子、暖纸滚动阅读器与跨端伴读**：`hub_models.dart`/`api_client.dart`/`app_controller.dart` 接通书房、封面上传与一起读接口；新增 `book_file_picker.dart` 与 `book_reader_page.dart`（暖纸上下滚动按章阅读、字号/行距调节、双人进度标、点选段落内联「摘录 / 写批注 / 带这段去聊」、段内防剧透折叠拆阅、宽屏右侧「本章批注 / 边读边聊」分栏与「一起读」开关）；`shelf_page.dart`/`shelf_detail_page.dart` 开放「书」分栏、导入电子书/纸质建档双 Tab 弹窗、换封面与目录展开直跳阅读器；`activity_banner_slot.dart`/`room_shell.dart`/`chat_page.dart` 适配 `reading` 顶部「回到书页 / 结束共读」条与引用草稿预填；新增 `app/test/hub_book_reader_test.dart`（122/122 pass）。
+  - **Flutter 书架子、暖纸滚动阅读器与跨端伴读**：`hub_models.dart`/`api_client.dart`/`app_controller.dart` 接通书房、封面上传与一起读接口；新增 `book_file_picker.dart`（支持 macOS 原生选文件窗单选与多选批量导入）与 `book_reader_page.dart`（暖纸上下滚动按章阅读、字号/行距调节、双人进度标、点选段落内联「摘录 / 写批注 / 带这段去聊」、段内防剧透折叠拆阅、宽屏右侧「本章批注 / 边读边聊」分栏与「一起读」开关）；`shelf_page.dart`/`shelf_detail_page.dart` 开放「书」分栏、导入电子书（支持多选批量导入、继续添加去重、单项移除与导入进度/部分失败保留重试）/纸质建档双 Tab 弹窗、换封面与目录展开直跳阅读器；`activity_banner_slot.dart`/`room_shell.dart`/`chat_page.dart` 适配 `reading` 顶部「回到书页 / 结束共读」条与引用草稿预填；新增 `app/test/hub_book_reader_test.dart`（含多选批量导入回归用例）。
 - **契约文档全量核对与对齐（`README.md` + `docs/`，2026-12-16）**：对齐 Tier 1 工具清单（12 基线 / 13 含 `web_search`，`share` 与 `fs_{read,write,edit}` 升入 Tier 1、`set_mood` 归 Tier 3）、移除废弃 `slots.vision` 与 `?systemAudio=1`/`system_audio.capture_*` 残留、统一暖纸日夜双态色板与移动端 `RoomShell` 设计（对齐 `DESIGN.md`）、同步 `SanitizedSettings`/`LlmConfig`/`recall` 轨道枚举/Prompt 版本号（`main.md` v28、`gist.md` v4）与 57 文件 310 项测试基线，并理清 `extensions/ -> memory/` 解耦及 `POST /stickers` 等代码/尾项清单。
 - **Spec 11 · 多模态能力三层分层、分级探针、统一分流与原生视频双路线（Phase 1–4 全栈落地 + 客户端原片上传接通，2026-12-15）**：
   - **契约与提示词**：同步 [docs/API.md](docs/API.md)、[Spec 01](docs/spec/01-engine-tools-prompts.md)、[Spec 04](docs/spec/04-api-and-flutter.md) 与 [Spec 11](docs/spec/11-multimodal-capabilities-and-routing.md)（v1.0）；新增 [`prompts/_multimodal-routing.md`](prompts/_multimodal-routing.md)（v1）并同步 [`prompts/README.md`](prompts/README.md)，以客观事实模板统一规范直传标记、同步摘要转述、降级占位与候选模型剥离文案。
@@ -105,5 +105,5 @@
 
 ## 2. 验证结果
 - **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **317/317 pass**（58 个文件，5,205 断言，含 Phase 2a+2b 电子书解析、上下标与正文插图提取/清洗边界/伴读转写、全品类 `hub.upsert`、双向防剧透、`ReadingActivityPlugin` 伴读与单向依赖红线回归）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **124/124 pass**（含无感连续上下切章、短末章触底切章、正文插图渲染与向上拼章回归）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **126/126 pass**（含无感连续上下切章、短末章触底切章、正文插图渲染、向上拼章与书架多选批量导入/部分失败重试回归）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。
