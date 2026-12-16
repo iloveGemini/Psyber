@@ -245,9 +245,12 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   music_comments: "看了看歌曲下的热评",
   "hub.list": "翻了翻双人架子",
   "hub.get": "查看了架子上的作品详情",
+  "hub.upsert": "往双人架子里收了件新作品",
   "hub.update_progress": "更新了架子上的进度与感想",
   "hub.add_note": "在架子上留了一条批注",
   "hub.open_note": "拆开了架子上的剧透批注",
+  "hub.book_toc": "翻了翻电子书目录",
+  "hub.book_read_chapter": "在书房里读了一段书",
   "hub.upsert_music": "往音乐架子里收歌或添歌单",
 };
 
@@ -300,9 +303,12 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   music_comments: "趁你不在，看了看歌曲下的热评",
   "hub.list": "趁你不在，翻了翻双人架子",
   "hub.get": "趁你不在，查看了架子作品详情",
+  "hub.upsert": "趁你不在，往架子里添了件作品",
   "hub.update_progress": "趁你不在，更新了架子上的记录",
   "hub.add_note": "趁你不在，在架子上写了一条批注",
   "hub.open_note": "趁你不在，拆开了你留的剧透批注",
+  "hub.book_toc": "趁你不在，翻了翻书房目录",
+  "hub.book_read_chapter": "趁你不在，自己往下翻了会儿书",
   "hub.upsert_music": "趁你不在，往音乐架子里挑了首歌",
 };
 

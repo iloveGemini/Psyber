@@ -965,6 +965,17 @@ export interface HubConfig {
     /** 累计有效听满几次自动从「听过」晋升为「常听」（单位：次，默认 3，范围 2..50；调小更快进常听，调大只留真爱曲） */
     frequentThreshold: number;
   };
+  /** 书房电子书导入与伴读参数（Spec 07 §7.3） */
+  book: {
+    /** 单本电子书上传/导入体积上限（单位：MB，默认 50，范围 1..200；调大支持多图重型 EPUB，调小更省磁盘与解析内存） */
+    maxFileSizeMb: number;
+    /** Psyber 每次调用 hub.book_read_chapter 最多返回的正文字数（单位：字符，默认 8000，范围 1000..30000；调大单次读得更连贯但更费上下文，调小更省额度） */
+    maxCharsPerRead: number;
+    /** 开启「一起读」时每轮在 Dynamic Tail 注入的当前可视原文窗口字符上限（单位：字符，默认 1200，范围 300..4000；调大伴读视野更宽，调小更轻量） */
+    readingContextMaxChars: number;
+  };
+  /** 额外挂载的本机只读书库目录白名单（默认空，仅使用 <dataDir>/library/books/） */
+  libraryDirs: string[];
 }
 
 export const DEFAULT_HUB_CONFIG: HubConfig = {
@@ -981,6 +992,12 @@ export const DEFAULT_HUB_CONFIG: HubConfig = {
     autoArchiveMinSec: 30,
     frequentThreshold: 3,
   },
+  book: {
+    maxFileSizeMb: 50,
+    maxCharsPerRead: 8000,
+    readingContextMaxChars: 1200,
+  },
+  libraryDirs: [],
 };
 
 export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubConfig>): HubConfig {
@@ -990,12 +1007,26 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
   const pt = isPlainRecord(p?.tmdb) ? (p!.tmdb as Partial<HubConfig["tmdb"]>) : undefined;
   const bm = isPlainRecord(b?.music) ? (b!.music as Partial<HubConfig["music"]>) : undefined;
   const pm = isPlainRecord(p?.music) ? (p!.music as Partial<HubConfig["music"]>) : undefined;
+  const bb = isPlainRecord(b?.book) ? (b!.book as Partial<HubConfig["book"]>) : undefined;
+  const pb = isPlainRecord(p?.book) ? (p!.book as Partial<HubConfig["book"]>) : undefined;
   const str = (a: unknown, c: unknown, d: string) =>
     typeof c === "string" && c.trim()
       ? c.trim()
       : typeof a === "string" && a.trim()
         ? a.trim()
         : d;
+  const cleanDirList = (raw: unknown): string[] | undefined => {
+    if (!Array.isArray(raw)) return undefined;
+    return Array.from(
+      new Set(
+        raw
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim()),
+      ),
+    );
+  };
+  const libraryDirs =
+    cleanDirList(p?.libraryDirs) ?? cleanDirList(b?.libraryDirs) ?? DEFAULT_HUB_CONFIG.libraryDirs;
   return {
     enabled:
       typeof p?.enabled === "boolean"
@@ -1060,6 +1091,44 @@ export function mergeHubConfig(base?: Partial<HubConfig>, patch?: Partial<HubCon
         ),
       ),
     },
+    book: {
+      maxFileSizeMb: Math.max(
+        1,
+        Math.min(
+          200,
+          Math.floor(
+            pickFinite(bb?.maxFileSizeMb, pb?.maxFileSizeMb, DEFAULT_HUB_CONFIG.book.maxFileSizeMb),
+          ),
+        ),
+      ),
+      maxCharsPerRead: Math.max(
+        1000,
+        Math.min(
+          30_000,
+          Math.floor(
+            pickFinite(
+              bb?.maxCharsPerRead,
+              pb?.maxCharsPerRead,
+              DEFAULT_HUB_CONFIG.book.maxCharsPerRead,
+            ),
+          ),
+        ),
+      ),
+      readingContextMaxChars: Math.max(
+        300,
+        Math.min(
+          4000,
+          Math.floor(
+            pickFinite(
+              bb?.readingContextMaxChars,
+              pb?.readingContextMaxChars,
+              DEFAULT_HUB_CONFIG.book.readingContextMaxChars,
+            ),
+          ),
+        ),
+      ),
+    },
+    libraryDirs,
   };
 }
 

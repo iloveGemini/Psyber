@@ -4,14 +4,16 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../core/models/models.dart';
 import '../../shared/theme.dart';
+import 'book_file_picker.dart';
 import 'hub_models.dart';
 import 'shelf_detail_page.dart';
 
-/// 「架子」首页（Spec 07 §7.1–7.2：影视 + 音乐双品类，底层已为下一轮 book 书房预留骨架）。
+/// 「架子」首页（Spec 07 §7.1–7.3：影视 + 音乐 + 书房三品类）。
 class ShelfPage extends StatefulWidget {
   const ShelfPage({
     super.key,
@@ -23,6 +25,9 @@ class ShelfPage extends StatefulWidget {
     this.onOpenMobileStatus,
     this.onOpenRightActivity,
     this.hasTopActivityBanner = false,
+    this.imagePicker,
+    this.bookFilePicker,
+    this.onDiscussInChat,
   });
 
   final AppController controller;
@@ -33,6 +38,9 @@ class ShelfPage extends StatefulWidget {
   final VoidCallback? onOpenMobileStatus;
   final VoidCallback? onOpenRightActivity;
   final bool hasTopActivityBanner;
+  final ImageFilePicker? imagePicker;
+  final BookFilePicker? bookFilePicker;
+  final VoidCallback? onDiscussInChat;
 
   @override
   State<ShelfPage> createState() => _ShelfPageState();
@@ -248,7 +256,25 @@ class _ShelfPageState extends State<ShelfPage> {
       await _openAddMusicDialog();
       return;
     }
+    if (_selectedKind == 'book') {
+      await _openAddBookDialog();
+      return;
+    }
     await _openAddScreenDialog();
+  }
+
+  Future<void> _openAddBookDialog() async {
+    final created = await showDialog<HubItemSummary?>(
+      context: context,
+      builder: (_) => _AddBookDialog(
+        controller: widget.controller,
+        bookFilePicker: widget.bookFilePicker,
+      ),
+    );
+    if (created != null && mounted) {
+      _toast('《${created.item.title}》已放上书架');
+      unawaited(_loadItems());
+    }
   }
 
   Future<void> _openAddScreenDialog() async {
@@ -892,6 +918,9 @@ class _ShelfPageState extends State<ShelfPage> {
           controller: widget.controller,
           itemId: summary.item.id,
           initialTitle: summary.item.title,
+          imagePicker: widget.imagePicker,
+          bookFilePicker: widget.bookFilePicker,
+          onDiscussInChat: widget.onDiscussInChat,
         ),
       ),
     );
@@ -914,6 +943,9 @@ class _ShelfPageState extends State<ShelfPage> {
         isWide: widget.isWide,
         desktopSidebarCollapsed: widget.desktopSidebarCollapsed,
         bottomClearance: widget.bottomClearance,
+        imagePicker: widget.imagePicker,
+        bookFilePicker: widget.bookFilePicker,
+        onDiscussInChat: widget.onDiscussInChat,
         onClose: (deleted) {
           if (!mounted) return;
           setState(() => _activeDetail = null);
@@ -923,6 +955,7 @@ class _ShelfPageState extends State<ShelfPage> {
     }
 
     final isMusic = _selectedKind == 'music';
+    final isBook = _selectedKind == 'book';
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -967,7 +1000,11 @@ class _ShelfPageState extends State<ShelfPage> {
     );
     final addBtn = IconButton(
       key: const Key('add_hub_item_button'),
-      tooltip: isMusic ? '添加音乐或主题歌单' : '添加影视',
+      tooltip: isMusic
+          ? '添加音乐或主题歌单'
+          : isBook
+              ? '导入电子书或手动建书档'
+              : '添加影视',
       onPressed: () => unawaited(_openAddItemDialog()),
       icon: Icon(PhosphorIconsLight.plus, size: 20, color: colors.accent),
     );
@@ -987,7 +1024,11 @@ class _ShelfPageState extends State<ShelfPage> {
                     builder: (context, searchVal, _) => TextField(
                       controller: _searchCtrl,
                       decoration: InputDecoration(
-                        hintText: isMusic ? '搜歌名、歌手、专辑或歌单…' : '搜片名、导演或类型…',
+                        hintText: isMusic
+                            ? '搜歌名、歌手、专辑或歌单…'
+                            : isBook
+                                ? '搜书名、作者或标签…'
+                                : '搜片名、导演或类型…',
                         prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
                         suffixIcon: searchVal.text.isNotEmpty
                             ? IconButton(
@@ -1107,7 +1148,7 @@ class _ShelfPageState extends State<ShelfPage> {
                         child: titleRow,
                       ),
                     ),
-                    if (!isMusic) tmdbBtn,
+                    if (!isMusic && !isBook) tmdbBtn,
                     addBtn,
                     if (showMobileActions && widget.onOpenRightActivity != null)
                       IconButton(
@@ -1139,7 +1180,7 @@ class _ShelfPageState extends State<ShelfPage> {
         surfaceTintColor: Colors.transparent,
         title: titleRow,
         actions: [
-          if (!isMusic) tmdbBtn,
+          if (!isMusic && !isBook) tmdbBtn,
           addBtn,
           const SizedBox(width: 4),
         ],
@@ -1200,6 +1241,7 @@ class _ShelfPageState extends State<ShelfPage> {
   Widget _buildEmptyState() {
     final colors = context.colors;
     final isMusic = _selectedKind == 'music';
+    final isBook = _selectedKind == 'book';
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
@@ -1207,20 +1249,30 @@ class _ShelfPageState extends State<ShelfPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(
-              isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+              isMusic
+                  ? PhosphorIconsLight.vinylRecord
+                  : isBook
+                      ? PhosphorIconsLight.bookOpenText
+                      : PhosphorIconsLight.filmSlate,
               size: 36,
               color: colors.inkFaint,
             ),
             const SizedBox(height: 10),
             Text(
-              isMusic ? '音乐架子上还是空的' : '架子上还是空的',
+              isMusic
+                  ? '音乐架子上还是空的'
+                  : isBook
+                      ? '书架上还是空的'
+                      : '架子上还是空的',
               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: colors.inkDeep),
             ),
             const SizedBox(height: 6),
             Text(
               isMusic
                   ? '在迷你唱片胶囊里听网易云歌曲会自动收进「听过」，反复听的会自动升为「常听」；也可以点右上角「+」搜歌、导入歌单或建一张双人主题歌单。'
-                  : '用观影伴看一起追剧时会自动归档到这里，也可以点右上角「+」手动放一部上来。',
+                  : isBook
+                      ? '点右上角「+」可导入 EPUB / TXT / MD 电子书在暖纸阅读器里一起读，也可以手动给纸质书建档记进度与防剧透批注。'
+                      : '用观影伴看一起追剧时会自动归档到这里，也可以点右上角「+」手动放一部上来。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
             ),
@@ -1228,7 +1280,13 @@ class _ShelfPageState extends State<ShelfPage> {
             FilledButton.tonalIcon(
               onPressed: () => unawaited(_openAddItemDialog()),
               icon: const Icon(PhosphorIconsLight.plus, size: 16),
-              label: Text(isMusic ? '往架子上加音乐' : '放一部影视上架子'),
+              label: Text(
+                isMusic
+                    ? '往架子上加音乐'
+                    : isBook
+                        ? '放一本书上架子'
+                        : '放一部影视上架子',
+              ),
             ),
           ],
         ),
@@ -1243,6 +1301,7 @@ class _ShelfPageState extends State<ShelfPage> {
     final token = widget.controller.profileNotifier.value?.token;
     final residentName = _residentName();
     final isMusic = item.isMusic;
+    final isBook = item.isBook;
     final isPlayingBusy = _playingItemId == item.id;
     final canQuickPlay = isMusic &&
         (item.musicType == 'track' || item.tracks.isNotEmpty);
@@ -1278,16 +1337,38 @@ class _ShelfPageState extends State<ShelfPage> {
                         headers: {'Authorization': 'Bearer $token'},
                         fit: BoxFit.cover,
                         errorBuilder: (_, __, ___) => Icon(
-                          isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                          isMusic
+                              ? PhosphorIconsLight.vinylRecord
+                              : isBook
+                                  ? PhosphorIconsLight.bookOpenText
+                                  : PhosphorIconsLight.filmSlate,
                           size: 22,
                           color: colors.inkFaint,
                         ),
                       )
-                    : Icon(
-                        isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
-                        size: 22,
-                        color: colors.inkFaint,
-                      ),
+                    : isBook
+                        ? Stack(
+                            children: [
+                              Positioned(
+                                left: 7,
+                                top: 0,
+                                bottom: 0,
+                                child: Container(width: 1, color: colors.hairlineWarm),
+                              ),
+                              Center(
+                                child: Icon(
+                                  PhosphorIconsLight.bookOpenText,
+                                  size: 22,
+                                  color: colors.inkFaint,
+                                ),
+                              ),
+                            ],
+                          )
+                        : Icon(
+                            isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                            size: 22,
+                            color: colors.inkFaint,
+                          ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -1309,6 +1390,24 @@ class _ShelfPageState extends State<ShelfPage> {
                                 item.musicType,
                                 isCustomPlaylist: item.isCustomPlaylist,
                               ),
+                              style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                            ),
+                          ),
+                        ] else if (isBook) ...[
+                          Container(
+                            margin: const EdgeInsets.only(right: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: item.bookHasContent ? colors.slipPaper : colors.celadonWash,
+                              borderRadius: BorderRadius.circular(5),
+                              border: item.bookHasContent
+                                  ? Border.all(color: colors.hairlineWarm)
+                                  : null,
+                            ),
+                            child: Text(
+                              item.bookHasContent
+                                  ? (item.bookFormat ?? 'TXT').toUpperCase()
+                                  : '手账',
                               style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
                             ),
                           ),
@@ -1403,8 +1502,10 @@ class _ShelfPageState extends State<ShelfPage> {
                       children: [
                         _actorBadge('我', item.kind, summary.userParticipant),
                         _actorBadge(residentName, item.kind, summary.residentParticipant),
-                        if (!isMusic && summary.plotCount > 0)
+                        if (!isMusic && !isBook && summary.plotCount > 0)
                           _metaPill('剧情 ${summary.plotCount}'),
+                        if (isBook && item.bookHasContent && (item.chapterCount ?? 0) > 0)
+                          _metaPill('${item.chapterCount} 章'),
                         if (summary.noteCount > 0)
                           _metaPill(isMusic ? '乐评 ${summary.noteCount}' : '批注 ${summary.noteCount}'),
                       ],
@@ -1466,6 +1567,296 @@ class _ShelfPageState extends State<ShelfPage> {
         borderRadius: BorderRadius.circular(6),
       ),
       child: Text(text, style: TextStyle(fontSize: 11, color: colors.inkQuiet)),
+    );
+  }
+}
+
+class _AddBookDialog extends StatefulWidget {
+  const _AddBookDialog({
+    required this.controller,
+    this.bookFilePicker,
+  });
+
+  final AppController controller;
+  final BookFilePicker? bookFilePicker;
+
+  @override
+  State<_AddBookDialog> createState() => _AddBookDialogState();
+}
+
+class _AddBookDialogState extends State<_AddBookDialog> {
+  int _tab = 0; // 0=导入电子书, 1=手动建档
+  final _titleCtrl = TextEditingController();
+  final _creatorCtrl = TextEditingController();
+  final _yearCtrl = TextEditingController();
+  final _publisherCtrl = TextEditingController();
+  final _overviewCtrl = TextEditingController();
+  final _localPathCtrl = TextEditingController();
+  String _status = 'want';
+  PickedBookFile? _pickedFile;
+  bool _submitting = false;
+  String? _errText;
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _creatorCtrl.dispose();
+    _yearCtrl.dispose();
+    _publisherCtrl.dispose();
+    _overviewCtrl.dispose();
+    _localPathCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickFile() async {
+    final picker = widget.bookFilePicker ?? defaultPlatformBookFilePicker;
+    final file = await picker();
+    if (file == null || !mounted) return;
+    setState(() {
+      _pickedFile = file;
+      _errText = null;
+    });
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    setState(() {
+      _submitting = true;
+      _errText = null;
+    });
+    try {
+      HubItemSummary? res;
+      if (_tab == 0) {
+        if (_pickedFile == null && _localPathCtrl.text.trim().isEmpty) {
+          setState(() {
+            _submitting = false;
+            _errText = '请先选择一本 EPUB / TXT / MD 电子书，或填写授权目录内的本地文件路径';
+          });
+          return;
+        }
+        res = await widget.controller.importHubBook(
+          bytes: _pickedFile?.bytes,
+          filename: _pickedFile?.filename,
+          localFilePath: _pickedFile == null ? _localPathCtrl.text.trim() : null,
+          title: _titleCtrl.text.trim().isEmpty ? null : _titleCtrl.text.trim(),
+          creator: _creatorCtrl.text.trim().isEmpty ? null : _creatorCtrl.text.trim(),
+          status: _status,
+        );
+      } else {
+        if (_titleCtrl.text.trim().isEmpty) {
+          setState(() {
+            _submitting = false;
+            _errText = '书名不能为空';
+          });
+          return;
+        }
+        final parsedYear = int.tryParse(_yearCtrl.text.trim());
+        res = await widget.controller.createHubItem(
+          kind: 'book',
+          title: _titleCtrl.text.trim(),
+          creator: _creatorCtrl.text.trim().isEmpty ? null : _creatorCtrl.text.trim(),
+          year: parsedYear,
+          publisher: _publisherCtrl.text.trim().isEmpty ? null : _publisherCtrl.text.trim(),
+          overview: _overviewCtrl.text.trim().isEmpty ? null : _overviewCtrl.text.trim(),
+          status: _status,
+          autoEnrich: false,
+        );
+      }
+      if (mounted) Navigator.of(context).pop(res);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errText = e.message;
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errText = '添加书籍失败';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      title: const Text('放一本书上架子'),
+      content: SizedBox(
+        width: 460,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SegmentedButton<int>(
+                segments: const <ButtonSegment<int>>[
+                  ButtonSegment<int>(value: 0, label: Text('导入电子书')),
+                  ButtonSegment<int>(value: 1, label: Text('手动建档（纸质/外站）')),
+                ],
+                selected: <int>{_tab},
+                onSelectionChanged: (s) => setState(() {
+                  _tab = s.first;
+                  _errText = null;
+                }),
+              ),
+              const SizedBox(height: 12),
+              if (_tab == 0) ...[
+                Row(
+                  children: [
+                    FilledButton.tonalIcon(
+                      key: const Key('hub_pick_book_file_button'),
+                      onPressed: _submitting ? null : _pickFile,
+                      icon: const Icon(PhosphorIconsLight.fileArrowUp, size: 16),
+                      label: Text(_pickedFile == null ? '选择 EPUB / TXT / MD' : '重新选择'),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _pickedFile != null
+                            ? '${_pickedFile!.filename}（${(_pickedFile!.bytes.length / 1024).ceil()} KB）'
+                            : 'EPUB 会自动提取封面、作者与目录',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _localPathCtrl,
+                  enabled: _pickedFile == null && !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: '或输入授权书库目录内本地路径（可选）',
+                    hintText: '需先在 config.json hub.libraryDirs 授权目录',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _titleCtrl,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: '自定义书名（留空自动读取）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _creatorCtrl,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: '作者（留空自动读取）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ] else ...[
+                TextField(
+                  controller: _titleCtrl,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: '书名（必填）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _creatorCtrl,
+                        enabled: !_submitting,
+                        decoration: const InputDecoration(
+                          labelText: '作者',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _yearCtrl,
+                        enabled: !_submitting,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '出版年',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _publisherCtrl,
+                  enabled: !_submitting,
+                  decoration: const InputDecoration(
+                    labelText: '出版社（可选）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _overviewCtrl,
+                  enabled: !_submitting,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: '简介（可选）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final s in const ['want', 'doing', 'done', 'paused'])
+                    ChoiceChip(
+                      label: Text(hubStatusLabel(s, kind: 'book')),
+                      selected: _status == s,
+                      onSelected: _submitting ? null : (_) => setState(() => _status = s),
+                    ),
+                ],
+              ),
+              if (_errText != null) ...[
+                const SizedBox(height: 10),
+                Text(_errText!, style: TextStyle(fontSize: 12, color: colors.dangerInk)),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(null),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('hub_confirm_add_book_button'),
+          onPressed: _submitting ? null : _submit,
+          child: _submitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(_tab == 0 ? '导入上架' : '保存上架'),
+        ),
+      ],
     );
   }
 }

@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../../core/clock.ts";
 import { mergeHubConfig, type HubConfig, type PsyberConfig } from "../../core/config.ts";
@@ -8,6 +10,12 @@ import { ulid } from "../../core/ulid.ts";
 import type { ActivitySessionView, CinemaEndedSummary } from "../cinema.ts";
 import type { MusicService } from "../music/service.ts";
 import type { MusicPlaybackState, MusicPlaylistSummary, MusicTrack } from "../music/types.ts";
+import {
+  inferBookFormatFromFilename,
+  parseBookBytes,
+  type BookFormat,
+  type ParsedBookResult,
+} from "./book_parser.ts";
 import {
   buildNeteaseExternalRef,
   downloadMusicCover,
@@ -28,6 +36,10 @@ import {
   searchTmdbMulti,
 } from "./tmdb.ts";
 import {
+  BOOK_CHAPTER_STRIDE,
+  decodeBookProgress,
+  encodeBookProgress,
+  formatBookProgressLabel,
   HubError,
   isPlaceholderCinemaTitle,
   isSpoilerLocked,
@@ -36,8 +48,13 @@ import {
   isValidParticipantStatus,
   isValidStance,
   normalizeMatchKey,
+  parseBookProgressLabel,
   parseScreenProgress,
   type HubActor,
+  type HubBookChapterDetail,
+  type HubBookChapterSummary,
+  type HubBookMeta,
+  type HubBookTocView,
   type HubEnrichStatus,
   type HubItemDetail,
   type HubItemKind,
@@ -128,6 +145,16 @@ interface HubPlotRow {
   source: string;
   activity_session_id: string | null;
   created_at: number;
+}
+
+interface HubBookChapterRow {
+  item_id: string;
+  chapter_index: number;
+  title: string;
+  char_count: number;
+  para_count: number;
+  content_json: string;
+  source_hash: string;
 }
 
 function safeParseStringArray(raw: string): string[] {
@@ -276,6 +303,7 @@ export interface HubServiceDeps {
   synthesizePlot?: HubPlotSynthesizerFn;
   isDigestConfigured?: () => boolean;
   onUpdated?: (itemId: string) => void;
+  onDeleted?: (itemId: string) => void;
 }
 
 interface ActiveMusicPlaybackTracker {
@@ -522,7 +550,7 @@ export class HubService {
     const rows =
       kind === "all"
         ? (this.deps.db
-            .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music') ORDER BY updated_at DESC LIMIT ?")
+            .query("SELECT * FROM hub_items WHERE kind IN ('screen', 'music', 'book') ORDER BY updated_at DESC LIMIT ?")
             .all(limit) as HubItemRow[])
         : (this.deps.db
             .query("SELECT * FROM hub_items WHERE kind = ? ORDER BY updated_at DESC LIMIT ?")
@@ -606,13 +634,12 @@ export class HubService {
     durationSec?: number;
     coverUrl?: string;
     tracks?: HubMusicTrackEntry[];
+    isbn?: string | null;
+    publisher?: string | null;
     autoEnrich?: boolean;
   }): HubItemSummary {
     const kind = input.kind ?? "screen";
-    if (kind === "book") {
-      throw new HubError("UNSUPPORTED_KIND", "书房品类将在下一轮开放（底层结构已预留）", 400);
-    }
-    if (kind !== "screen" && kind !== "music") {
+    if (kind !== "screen" && kind !== "music" && kind !== "book") {
       throw new HubError("UNSUPPORTED_KIND", `暂不支持品类：${String(kind)}`, 400);
     }
 
@@ -620,6 +647,9 @@ export class HubService {
 
     if (kind === "music") {
       return this.createMusicItemInternal({ ...input, createdBy });
+    }
+    if (kind === "book") {
+      return this.createBookItemInternal({ ...input, createdBy });
     }
 
     const title = (input.title ?? "").trim();
@@ -1014,8 +1044,9 @@ export class HubService {
       locked.add("creator");
     }
     if (patch.year !== undefined) {
+      const minYear = existing.kind === "book" ? 1400 : 1880;
       year =
-        typeof patch.year === "number" && Number.isFinite(patch.year) && patch.year >= 1880 && patch.year <= 2100
+        typeof patch.year === "number" && Number.isFinite(patch.year) && patch.year >= minYear && patch.year <= 2100
           ? Math.floor(patch.year)
           : null;
       locked.add("year");
@@ -1089,6 +1120,17 @@ export class HubService {
       }
     }
     this.deps.db.query("DELETE FROM hub_items WHERE id = ?").run(itemId);
+    if (existing.kind === "book") {
+      const managedDir = path.join(this.deps.dataDir, "library", "books", itemId);
+      try {
+        if (existsSync(managedDir)) {
+          rmSync(managedDir, { recursive: true, force: true });
+        }
+      } catch {
+        // 清理失败不影响已删除的数据库记录
+      }
+    }
+    this.deps.onDeleted?.(itemId);
     this.deps.onUpdated?.(itemId);
     return true;
   }
@@ -1299,6 +1341,8 @@ export class HubService {
       season?: number;
       episode?: number;
       positionSec?: number;
+      chapter?: number;
+      para?: number;
       progressValue?: number;
       progressMax?: number | null;
       progressLabel?: string | null;
@@ -1335,6 +1379,7 @@ export class HubService {
 
     let progressValue = existing?.progressValue ?? 0;
     let progressLabel = existing?.progressLabel ?? null;
+    let derivedProgressMax: number | null | undefined;
     if (
       item.kind === "screen" &&
       (patch.season !== undefined ||
@@ -1349,6 +1394,42 @@ export class HubService {
       });
       progressValue = parsed.progressValue;
       progressLabel = patch.progressLabel !== undefined ? patch.progressLabel : parsed.progressLabel || null;
+    } else if (
+      item.kind === "book" &&
+      (patch.chapter !== undefined || patch.para !== undefined)
+    ) {
+      const prevDecoded = decodeBookProgress(existing?.progressValue ?? 0);
+      const chapter =
+        typeof patch.chapter === "number" && Number.isFinite(patch.chapter)
+          ? Math.max(0, Math.floor(patch.chapter))
+          : prevDecoded.chapterIndex;
+      const para =
+        typeof patch.para === "number" && Number.isFinite(patch.para)
+          ? Math.max(0, Math.floor(patch.para))
+          : patch.chapter !== undefined && patch.chapter !== prevDecoded.chapterIndex
+            ? 0
+            : prevDecoded.paraIndex;
+      progressValue = encodeBookProgress(chapter, para);
+      const totalChapters =
+        typeof item.meta.chapterCount === "number" && item.meta.chapterCount > 0
+          ? item.meta.chapterCount
+          : undefined;
+      let paraCount: number | undefined;
+      if (chapter > 0 && item.meta.hasContent) {
+        const chRow = this.deps.db
+          .query("SELECT para_count FROM hub_book_chapters WHERE item_id = ? AND chapter_index = ?")
+          .get(itemId, chapter) as { para_count: number } | null;
+        if (chRow) paraCount = chRow.para_count;
+      }
+      if (totalChapters !== undefined) derivedProgressMax = totalChapters;
+      progressLabel =
+        patch.progressLabel !== undefined
+          ? typeof patch.progressLabel === "string" && patch.progressLabel.trim()
+            ? patch.progressLabel.trim().slice(0, 80)
+            : null
+          : chapter > 0
+            ? formatBookProgressLabel(chapter, { totalChapters, paraIndex: para, paraCount })
+            : null;
     } else {
       if (typeof patch.progressValue === "number" && Number.isFinite(patch.progressValue) && patch.progressValue >= 0) {
         progressValue = Math.floor(patch.progressValue);
@@ -1358,7 +1439,7 @@ export class HubService {
           typeof patch.progressLabel === "string" && patch.progressLabel.trim()
             ? patch.progressLabel.trim().slice(0, 80)
             : null;
-        // 影视未显式传 progressValue 时按标签重算防剧透坐标；音乐不按影视集数解析，避免误把「听过 N 次」归零
+        // 影视与书房未显式传 progressValue 时按标签重算防剧透坐标；音乐不按影视集数解析，避免误把「听过 N 次」归零
         if (item.kind === "screen" && patch.progressValue === undefined) {
           if (!progressLabel) {
             progressValue = 0;
@@ -1370,6 +1451,13 @@ export class HubService {
             });
             progressValue = parsed.progressValue;
           }
+        } else if (item.kind === "book" && patch.progressValue === undefined) {
+          if (!progressLabel) {
+            progressValue = 0;
+          } else {
+            const parsed = parseBookProgressLabel(progressLabel);
+            progressValue = parsed.progressValue;
+          }
         }
       }
     }
@@ -1379,7 +1467,9 @@ export class HubService {
         ? typeof patch.progressMax === "number" && Number.isFinite(patch.progressMax)
           ? Math.floor(patch.progressMax)
           : null
-        : existing?.progressMax ?? null;
+        : derivedProgressMax !== undefined
+          ? derivedProgressMax
+          : existing?.progressMax ?? null;
 
     const stance = patch.stance !== undefined ? patch.stance : existing?.stance ?? null;
     const impression =
@@ -1468,6 +1558,8 @@ export class HubService {
       season?: number;
       episode?: number;
       positionSec?: number;
+      chapter?: number;
+      para?: number;
       spoilerGuard?: boolean;
     },
   ): HubNoteRecord {
@@ -1499,9 +1591,34 @@ export class HubService {
       }
       anchorLabel = input.anchorLabel?.trim() ? input.anchorLabel.trim().slice(0, 80) : null;
     } else if (
-      input.season !== undefined ||
-      input.episode !== undefined ||
-      input.positionSec !== undefined
+      item.kind === "book" &&
+      (input.chapter !== undefined || input.para !== undefined)
+    ) {
+      const fallbackChapter =
+        actorPart && actorPart.progressValue >= BOOK_CHAPTER_STRIDE
+          ? decodeBookProgress(actorPart.progressValue).chapterIndex
+          : 0;
+      const chapter =
+        typeof input.chapter === "number" && Number.isFinite(input.chapter)
+          ? Math.max(0, Math.floor(input.chapter))
+          : fallbackChapter;
+      const para =
+        typeof input.para === "number" && Number.isFinite(input.para)
+          ? Math.max(0, Math.floor(input.para))
+          : 0;
+      anchorOrder = encodeBookProgress(chapter, para);
+      anchorLabel =
+        input.anchorLabel?.trim() ||
+        (chapter > 0
+          ? para > 0
+            ? `第 ${chapter} 章 · 第 ${para + 1} 段`
+            : `第 ${chapter} 章`
+          : null);
+    } else if (
+      item.kind === "screen" &&
+      (input.season !== undefined ||
+        input.episode !== undefined ||
+        input.positionSec !== undefined)
     ) {
       const parsed = parseScreenProgress({
         title: item.title,
@@ -1516,8 +1633,12 @@ export class HubService {
       anchorLabel = input.anchorLabel?.trim() || null;
     } else if (input.anchorLabel && input.anchorLabel.trim()) {
       anchorLabel = input.anchorLabel.trim().slice(0, 80);
-      const parsed = parseScreenProgress({ title: item.title, episodeTitle: anchorLabel, progress: anchorLabel });
-      anchorOrder = parsed.progressValue;
+      if (item.kind === "book") {
+        anchorOrder = parseBookProgressLabel(anchorLabel).progressValue;
+      } else {
+        const parsed = parseScreenProgress({ title: item.title, episodeTitle: anchorLabel, progress: anchorLabel });
+        anchorOrder = parsed.progressValue;
+      }
     } else if (actorPart && actorPart.progressValue > 0) {
       anchorOrder = actorPart.progressValue;
       anchorLabel = actorPart.progressLabel;
@@ -1617,6 +1738,8 @@ export class HubService {
             progress: anchorLabel,
           });
           anchorOrder = parsed.progressValue;
+        } else if (item?.kind === "book") {
+          anchorOrder = parseBookProgressLabel(anchorLabel).progressValue;
         }
       }
     }
@@ -2795,5 +2918,746 @@ export class HubService {
     }
 
     return this.getItemSummary(item.id);
+  }
+
+  // ── 书房（Phase 2：纯手账建档 + EPUB/TXT/MD 电子书解析与读取） ───────────
+
+  private createBookItemInternal(input: {
+    title: string;
+    subtitle?: string | null;
+    creator?: string | null;
+    year?: number | null;
+    overview?: string | null;
+    tags?: string[];
+    externalRef?: string | null;
+    memoryThreadPath?: string | null;
+    createdBy: HubActor;
+    status?: HubParticipantStatus;
+    recommendationNote?: string | null;
+    isbn?: string | null;
+    publisher?: string | null;
+  }): HubItemSummary {
+    const title = (input.title ?? "").trim();
+    if (!title) {
+      throw new HubError("INVALID_TITLE", "书名不能为空", 400);
+    }
+
+    const nowMs = this.deps.clock.now();
+    const id = ulid(nowMs);
+    const matchKey = normalizeMatchKey(title);
+    const locked = new Set<string>();
+    const subtitle = typeof input.subtitle === "string" && input.subtitle.trim() ? input.subtitle.trim() : null;
+    if (subtitle !== null) locked.add("subtitle");
+    const creator = typeof input.creator === "string" && input.creator.trim() ? input.creator.trim() : null;
+    if (creator !== null) locked.add("creator");
+    const year =
+      typeof input.year === "number" && Number.isFinite(input.year) && input.year >= 1400 && input.year <= 2100
+        ? Math.floor(input.year)
+        : null;
+    if (year !== null) locked.add("year");
+    const overview = typeof input.overview === "string" && input.overview.trim() ? input.overview.trim() : null;
+    if (overview !== null) locked.add("overview");
+    const tags = Array.isArray(input.tags)
+      ? input.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
+      : [];
+    if (tags.length > 0) locked.add("tags");
+    const externalRef =
+      typeof input.externalRef === "string" && input.externalRef.trim() ? input.externalRef.trim() : null;
+    if (externalRef !== null) locked.add("external_ref");
+    const memoryThreadPath =
+      typeof input.memoryThreadPath === "string" && input.memoryThreadPath.trim()
+        ? input.memoryThreadPath.trim()
+        : null;
+
+    const isbn = typeof input.isbn === "string" && input.isbn.trim() ? input.isbn.trim().slice(0, 40) : undefined;
+    const publisher =
+      typeof input.publisher === "string" && input.publisher.trim() ? input.publisher.trim().slice(0, 120) : undefined;
+    const meta: HubBookMeta = {
+      hasContent: false,
+      ...(isbn ? { isbn } : {}),
+      ...(publisher ? { publisher } : {}),
+    };
+
+    this.deps.db
+      .query(
+        `INSERT INTO hub_items
+         (id, kind, title, subtitle, creator, year, overview, cover_media_hash, tags_json, local_path, external_ref, memory_thread_path, meta_json, match_key, locked_fields_json, enrich_status, enriched_at, created_by, created_at, updated_at)
+         VALUES (?, 'book', ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, 'done', ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        title,
+        subtitle,
+        creator,
+        year,
+        overview,
+        JSON.stringify(tags),
+        externalRef,
+        memoryThreadPath,
+        JSON.stringify(meta),
+        matchKey,
+        JSON.stringify(Array.from(locked)),
+        nowMs,
+        input.createdBy,
+        nowMs,
+        nowMs,
+      );
+
+    if (input.status && isValidParticipantStatus(input.status)) {
+      this.upsertParticipant(id, input.createdBy, {
+        status: input.status,
+        ...(input.recommendationNote
+          ? { recommendedBy: input.createdBy, recommendationNote: input.recommendationNote }
+          : {}),
+      });
+    }
+
+    this.deps.onUpdated?.(id);
+    return this.getItemSummary(id)!;
+  }
+
+  /** 上传或更换任意作品的封面图（写入 media/ 并锁定 cover_media_hash） */
+  async uploadItemCover(
+    itemId: string,
+    bytes: Uint8Array,
+    mimeType: string,
+    filename?: string,
+  ): Promise<HubItemRecord> {
+    const existing = this.getItemById(itemId);
+    if (!existing) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这部作品", 404);
+    }
+    if (!bytes || bytes.byteLength === 0) {
+      throw new HubError("EMPTY_FILE", "封面图片不能为空", 400);
+    }
+    if (bytes.byteLength > 10 * 1024 * 1024) {
+      throw new HubError("COVER_TOO_LARGE", "封面图片不能超过 10 MB", 400);
+    }
+    const lowerMime = (mimeType || "").toLowerCase().trim();
+    const ext =
+      lowerMime === "image/png" || filename?.toLowerCase().endsWith(".png")
+        ? "png"
+        : lowerMime === "image/webp" || filename?.toLowerCase().endsWith(".webp")
+          ? "webp"
+          : lowerMime === "image/gif" || filename?.toLowerCase().endsWith(".gif")
+            ? "gif"
+            : lowerMime === "image/jpeg" ||
+                lowerMime === "image/jpg" ||
+                filename?.toLowerCase().endsWith(".jpg") ||
+                filename?.toLowerCase().endsWith(".jpeg")
+              ? "jpg"
+              : null;
+    if (!ext) {
+      throw new HubError("UNSUPPORTED_COVER_FORMAT", "封面仅支持 JPG、PNG、WebP 或 GIF 图片", 400);
+    }
+    const normalizedMime =
+      ext === "png"
+        ? "image/png"
+        : ext === "webp"
+          ? "image/webp"
+          : ext === "gif"
+            ? "image/gif"
+            : "image/jpeg";
+
+    const nowMs = this.deps.clock.now();
+    const asset = await this.deps.media.save({
+      bytes,
+      mimeType: normalizedMime,
+      origin: "hub_cover",
+      pinned: true,
+      nowMs,
+    });
+    const locked = new Set(existing.lockedFields);
+    locked.add("cover_media_hash");
+    this.deps.db
+      .query(
+        "UPDATE hub_items SET cover_media_hash = ?, locked_fields_json = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(asset.hash, JSON.stringify(Array.from(locked)), nowMs, itemId);
+    this.deps.onUpdated?.(itemId);
+    return this.getItemById(itemId)!;
+  }
+
+  private resolveAllowedLibraryFile(rawFilePath: string): string {
+    const trimmed = rawFilePath.trim();
+    if (!trimmed) {
+      throw new HubError("INVALID_PATH", "本地电子书路径不能为空", 400);
+    }
+    const allowedDirs = this.getHubConfig().libraryDirs;
+    if (allowedDirs.length === 0) {
+      throw new HubError(
+        "LIBRARY_DIR_NOT_CONFIGURED",
+        "尚未在配置 hub.libraryDirs 中授权本机电子书目录，请改用文件上传或先配置目录白名单",
+        403,
+      );
+    }
+    const resolvedTarget = path.resolve(trimmed);
+    if (!existsSync(resolvedTarget)) {
+      throw new HubError("FILE_NOT_FOUND", "找不到指定的本地电子书文件", 404);
+    }
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(resolvedTarget);
+    } catch {
+      throw new HubError("FILE_NOT_FOUND", "无法访问指定的本地电子书文件", 404);
+    }
+    let allowed = false;
+    for (const dir of allowedDirs) {
+      try {
+        const realDir = realpathSync(path.resolve(dir));
+        if (realTarget === realDir || realTarget.startsWith(`${realDir}${path.sep}`)) {
+          allowed = true;
+          break;
+        }
+      } catch {
+        // 忽略不存在的白名单目录
+      }
+    }
+    if (!allowed) {
+      throw new HubError("PATH_NOT_ALLOWED", "该文件不在 hub.libraryDirs 授权目录内，已拒绝访问", 403);
+    }
+    const st = statSync(realTarget);
+    if (!st.isFile()) {
+      throw new HubError("INVALID_PATH", "路径指向的不是普通文件", 400);
+    }
+    return realTarget;
+  }
+
+  private persistParsedBookChapters(itemId: string, parsed: ParsedBookResult): void {
+    const tx = this.deps.db.transaction(() => {
+      this.deps.db.query("DELETE FROM hub_book_chapters WHERE item_id = ?").run(itemId);
+      const stmt = this.deps.db.query(
+        `INSERT INTO hub_book_chapters
+         (item_id, chapter_index, title, char_count, para_count, content_json, source_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const ch of parsed.chapters) {
+        stmt.run(
+          itemId,
+          ch.chapterIndex,
+          ch.title,
+          ch.charCount,
+          ch.paraCount,
+          JSON.stringify(ch.paragraphs),
+          parsed.sourceHash,
+        );
+      }
+    });
+    tx();
+  }
+
+  /**
+   * 导入电子书（.epub / .txt / .md）：
+   * - 支持客户端上传 bytes（托管至 <dataDir>/library/books/<itemId>/source.<ext>）
+   * - 或从 config.hub.libraryDirs 授权目录直接按路径导入
+   * - 可新建作品，也可通过 itemId 挂载到已有纸质书档案
+   */
+  async importBookFile(input: {
+    itemId?: string;
+    bytes?: Uint8Array;
+    filename?: string;
+    localFilePath?: string;
+    title?: string;
+    creator?: string;
+    status?: HubParticipantStatus;
+    createdBy?: HubActor;
+  }): Promise<HubItemSummary> {
+    const cfg = this.getHubConfig().book;
+    const maxBytes = cfg.maxFileSizeMb * 1024 * 1024;
+    const createdBy: HubActor = input.createdBy === "resident" ? "resident" : "user";
+
+    let rawBytes: Uint8Array;
+    let filename: string;
+    let externalReadOnlyPath: string | null = null;
+
+    if (input.bytes) {
+      rawBytes = input.bytes;
+      filename = (input.filename ?? "").trim() || "book.txt";
+    } else if (input.localFilePath) {
+      const realPath = this.resolveAllowedLibraryFile(input.localFilePath);
+      const st = statSync(realPath);
+      if (st.size > maxBytes) {
+        throw new HubError("BOOK_TOO_LARGE", `电子书体积超过上限（最大 ${cfg.maxFileSizeMb} MB）`, 400);
+      }
+      rawBytes = new Uint8Array(readFileSync(realPath));
+      filename = path.basename(realPath);
+      externalReadOnlyPath = realPath;
+    } else {
+      throw new HubError("MISSING_FILE", "请上传电子书文件或提供授权目录内的本地路径", 400);
+    }
+
+    if (rawBytes.byteLength === 0) {
+      throw new HubError("EMPTY_FILE", "电子书文件为空", 400);
+    }
+    if (rawBytes.byteLength > maxBytes) {
+      throw new HubError("BOOK_TOO_LARGE", `电子书体积超过上限（最大 ${cfg.maxFileSizeMb} MB）`, 400);
+    }
+
+    const format = inferBookFormatFromFilename(filename);
+    if (!format) {
+      throw new HubError("UNSUPPORTED_BOOK_FORMAT", "目前仅支持导入 .epub、.txt 或 .md 电子书", 400);
+    }
+
+    const parsed = parseBookBytes(rawBytes, filename, format);
+    const nowMs = this.deps.clock.now();
+
+    let item: HubItemRecord;
+    let isNew = false;
+
+    if (input.itemId) {
+      const existing = this.getItemById(input.itemId);
+      if (!existing) {
+        throw new HubError("ITEM_NOT_FOUND", "找不到要挂载电子书的目标书籍", 404);
+      }
+      if (existing.kind !== "book") {
+        throw new HubError("INVALID_KIND", "只能给书房（book）品类作品挂载电子书", 400);
+      }
+      item = existing;
+    } else {
+      const resolvedTitle = (input.title ?? "").trim() || parsed.title;
+      const summary = this.createBookItemInternal({
+        title: resolvedTitle,
+        creator: (input.creator ?? "").trim() || parsed.creator || null,
+        year: parsed.year ?? null,
+        overview: parsed.overview ?? null,
+        tags: parsed.tags,
+        isbn: parsed.isbn ?? null,
+        publisher: parsed.publisher ?? null,
+        createdBy,
+        status: input.status ?? "want",
+      });
+      item = summary.item;
+      isNew = true;
+    }
+
+    // 落盘托管文件（若为上传模式）或记录外部白名单路径
+    let storedLocalPath: string;
+    if (externalReadOnlyPath) {
+      storedLocalPath = externalReadOnlyPath;
+    } else {
+      const bookDir = path.join(this.deps.dataDir, "library", "books", item.id);
+      mkdirSync(bookDir, { recursive: true });
+      // 清理旧格式托管文件（如原为 txt 替换为 epub）
+      for (const oldExt of ["epub", "txt", "md"]) {
+        const oldPath = path.join(bookDir, `source.${oldExt}`);
+        if (oldExt !== format && existsSync(oldPath)) {
+          try {
+            rmSync(oldPath, { force: true });
+          } catch {
+            // 忽略清理失败
+          }
+        }
+      }
+      const targetFile = path.join(bookDir, `source.${format}`);
+      writeFileSync(targetFile, rawBytes);
+      storedLocalPath = path.posix.join("library", "books", item.id, `source.${format}`);
+    }
+
+    // 写入章节派生索引
+    this.persistParsedBookChapters(item.id, parsed);
+
+    // 封面提取（未锁定封面或新书时写入 media/）
+    const locked = new Set(item.lockedFields);
+    let coverMediaHash = item.coverMediaHash;
+    if (parsed.cover && (!coverMediaHash || !locked.has("cover_media_hash"))) {
+      try {
+        const asset = await this.deps.media.save({
+          bytes: parsed.cover.bytes,
+          mimeType: parsed.cover.mimeType,
+          origin: "hub_cover",
+          pinned: true,
+          nowMs,
+        });
+        coverMediaHash = asset.hash;
+      } catch {
+        // 封面入库失败不阻断正文导入
+      }
+    }
+
+    const nextTitle = isNew || !locked.has("title") ? (input.title?.trim() || item.title || parsed.title) : item.title;
+    const nextCreator =
+      !locked.has("creator") && !item.creator && parsed.creator ? parsed.creator : item.creator;
+    const nextYear = !locked.has("year") && item.year === null && parsed.year ? parsed.year : item.year;
+    const nextOverview =
+      !locked.has("overview") && !item.overview && parsed.overview ? parsed.overview : item.overview;
+    const nextTags =
+      !locked.has("tags") && item.tags.length === 0 && parsed.tags.length > 0 ? parsed.tags : item.tags;
+
+    const nextMeta: HubBookMeta = {
+      ...(item.meta as HubBookMeta),
+      format: parsed.format,
+      hasContent: true,
+      chapterCount: parsed.chapters.length,
+      totalChars: parsed.totalChars,
+      sourceHash: parsed.sourceHash,
+      fileName: path.basename(filename),
+      ...(parsed.isbn && !item.meta.isbn ? { isbn: parsed.isbn } : {}),
+      ...(parsed.publisher && !item.meta.publisher ? { publisher: parsed.publisher } : {}),
+    };
+
+    this.deps.db
+      .query(
+        `UPDATE hub_items
+         SET title = ?, creator = ?, year = ?, overview = ?, cover_media_hash = ?,
+             tags_json = ?, local_path = ?, meta_json = ?, match_key = ?,
+             enrich_status = 'done', enriched_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextCreator,
+        nextYear,
+        nextOverview,
+        coverMediaHash,
+        JSON.stringify(nextTags),
+        storedLocalPath,
+        JSON.stringify(nextMeta),
+        normalizeMatchKey(nextTitle),
+        nowMs,
+        nowMs,
+        item.id,
+      );
+
+    // 若已有参与者进度，同步补齐 progressMax
+    this.deps.db
+      .query("UPDATE hub_participants SET progress_max = ? WHERE item_id = ? AND progress_unit = 'chapter'")
+      .run(parsed.chapters.length, item.id);
+
+    this.deps.onUpdated?.(item.id);
+    return this.getItemSummary(item.id)!;
+  }
+
+  /** 从磁盘源文件重新解析并重建 hub_book_chapters 派生索引 */
+  reindexBook(itemId: string): HubBookTocView {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
+    }
+    if (item.kind !== "book") {
+      throw new HubError("INVALID_KIND", "仅书房（book）品类支持章节重建", 400);
+    }
+    if (!item.localPath) {
+      throw new HubError("NO_BOOK_CONTENT", "这本书还没有导入电子书源文件", 400);
+    }
+
+    let absPath: string;
+    if (path.isAbsolute(item.localPath)) {
+      absPath = this.resolveAllowedLibraryFile(item.localPath);
+    } else {
+      const candidate = path.resolve(this.deps.dataDir, item.localPath);
+      const managedRoot = path.resolve(this.deps.dataDir, "library", "books");
+      if (!candidate.startsWith(`${managedRoot}${path.sep}`)) {
+        throw new HubError("PATH_NOT_ALLOWED", "电子书路径越界，已拒绝读取", 403);
+      }
+      if (!existsSync(candidate)) {
+        throw new HubError("FILE_NOT_FOUND", "托管电子书源文件已丢失，请重新上传导入", 404);
+      }
+      absPath = candidate;
+    }
+
+    const bytes = new Uint8Array(readFileSync(absPath));
+    const formatHint = item.meta.format as BookFormat | undefined;
+    const parsed = parseBookBytes(bytes, item.meta.fileName ?? path.basename(absPath), formatHint);
+    this.persistParsedBookChapters(itemId, parsed);
+
+    const nowMs = this.deps.clock.now();
+    const nextMeta: HubBookMeta = {
+      ...(item.meta as HubBookMeta),
+      format: parsed.format,
+      hasContent: true,
+      chapterCount: parsed.chapters.length,
+      totalChars: parsed.totalChars,
+      sourceHash: parsed.sourceHash,
+    };
+    this.deps.db
+      .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextMeta), nowMs, itemId);
+    this.deps.db
+      .query("UPDATE hub_participants SET progress_max = ? WHERE item_id = ? AND progress_unit = 'chapter'")
+      .run(parsed.chapters.length, itemId);
+
+    this.deps.onUpdated?.(itemId);
+    return this.getBookToc(itemId);
+  }
+
+  getBookToc(itemId: string): HubBookTocView {
+    const summary = this.getItemSummary(itemId);
+    if (!summary) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
+    }
+    if (summary.item.kind !== "book") {
+      throw new HubError("INVALID_KIND", "该作品不是书房（book）品类", 400);
+    }
+    const rows = this.deps.db
+      .query(
+        "SELECT chapter_index, title, char_count, para_count FROM hub_book_chapters WHERE item_id = ? ORDER BY chapter_index ASC",
+      )
+      .all(itemId) as Array<{
+      chapter_index: number;
+      title: string;
+      char_count: number;
+      para_count: number;
+    }>;
+
+    const chapters: HubBookChapterSummary[] = rows.map((r) => ({
+      chapterIndex: r.chapter_index,
+      title: r.title,
+      charCount: r.char_count,
+      paraCount: r.para_count,
+    }));
+    const totalChars = chapters.reduce((sum, c) => sum + c.charCount, 0);
+
+    const mapPartCoord = (p: HubParticipantRecord | null) => {
+      if (!p) return null;
+      const decoded = decodeBookProgress(p.progressValue);
+      return {
+        chapterIndex: decoded.chapterIndex,
+        paraIndex: decoded.paraIndex,
+        status: p.status,
+      };
+    };
+
+    return {
+      itemId,
+      title: summary.item.title,
+      format: (summary.item.meta.format as BookFormat | undefined) ?? null,
+      hasContent: chapters.length > 0,
+      chapterCount: chapters.length,
+      totalChars,
+      chapters,
+      participants: {
+        user: mapPartCoord(summary.participants.user),
+        resident: mapPartCoord(summary.participants.resident),
+      },
+    };
+  }
+
+  /** 读取单章完整段落数组与本章（按 viewer 视角过滤防剧透后的）批注 */
+  getBookChapter(itemId: string, chapterIndex: number, viewer: HubActor): HubBookChapterDetail {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
+    }
+    if (item.kind !== "book") {
+      throw new HubError("INVALID_KIND", "该作品不是书房（book）品类", 400);
+    }
+    if (!Number.isInteger(chapterIndex) || chapterIndex < 1) {
+      throw new HubError("INVALID_CHAPTER", "章号须为正整数（从 1 开始）", 400);
+    }
+
+    const row = this.deps.db
+      .query("SELECT * FROM hub_book_chapters WHERE item_id = ? AND chapter_index = ?")
+      .get(itemId, chapterIndex) as HubBookChapterRow | null;
+    if (!row) {
+      throw new HubError("CHAPTER_NOT_FOUND", `找不到第 ${chapterIndex} 章`, 404);
+    }
+
+    const totalRow = this.deps.db
+      .query("SELECT COUNT(*) AS cnt FROM hub_book_chapters WHERE item_id = ?")
+      .get(itemId) as { cnt: number } | null;
+
+    let paragraphs: string[] = [];
+    try {
+      const parsed = JSON.parse(row.content_json);
+      if (Array.isArray(parsed)) {
+        paragraphs = parsed.filter((x): x is string => typeof x === "string");
+      }
+    } catch {
+      paragraphs = [];
+    }
+
+    const minAnchor = encodeBookProgress(chapterIndex, 0);
+    const maxAnchor = encodeBookProgress(chapterIndex, BOOK_CHAPTER_STRIDE - 1);
+    const viewerPart = this.getParticipant(itemId, viewer);
+    const noteRows = this.deps.db
+      .query(
+        `SELECT * FROM hub_notes
+         WHERE item_id = ? AND anchor_order >= ? AND anchor_order <= ?
+         ORDER BY anchor_order ASC, created_at ASC`,
+      )
+      .all(itemId, minAnchor, maxAnchor) as HubNoteRow[];
+
+    const notes: HubNoteView[] = noteRows.map((nr) => {
+      const rec = mapNoteRow(nr);
+      const isOwn = rec.actor === viewer;
+      const locked =
+        !isOwn && rec.openedByOtherAt !== null
+          ? false
+          : isSpoilerLocked({
+              viewer: viewerPart,
+              anchorOrder: rec.anchorOrder,
+              spoilerGuard: rec.spoilerGuard,
+              isOwn,
+            });
+      return {
+        id: rec.id,
+        itemId: rec.itemId,
+        actor: rec.actor,
+        noteType: rec.noteType,
+        anchorOrder: rec.anchorOrder,
+        anchorLabel: rec.anchorLabel,
+        spoilerGuard: rec.spoilerGuard,
+        locked,
+        quoteText: locked ? null : rec.quoteText,
+        body: locked ? null : rec.body,
+        openedByOtherAt: rec.openedByOtherAt,
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+      };
+    });
+
+    return {
+      itemId,
+      chapterIndex: row.chapter_index,
+      title: row.title,
+      charCount: row.char_count,
+      paraCount: row.para_count,
+      totalChapters: totalRow?.cnt ?? row.chapter_index,
+      paragraphs,
+      notes,
+    };
+  }
+
+  /** 供 Psyber 的 hub.book_read_chapter 工具使用：带字数预算分页读取 + 防剧透批注 */
+  readBookChapterForResident(
+    itemId: string,
+    chapterIndex: number,
+    opts?: { offsetPara?: number; maxChars?: number },
+  ): {
+    bookTitle: string;
+    chapterIndex: number;
+    totalChapters: number;
+    chapterTitle: string;
+    startPara: number;
+    endPara: number;
+    totalParas: number;
+    hasMoreInChapter: boolean;
+    paragraphs: Array<{ index: number; text: string }>;
+    unlockedNotes: HubNoteView[];
+    lockedNotesCount: number;
+  } {
+    const item = this.getItemById(itemId);
+    if (!item) throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
+    const detail = this.getBookChapter(itemId, chapterIndex, "resident");
+    const cfgMax = this.getHubConfig().book.maxCharsPerRead;
+    const maxChars =
+      typeof opts?.maxChars === "number" && Number.isFinite(opts.maxChars) && opts.maxChars > 0
+        ? Math.max(500, Math.min(cfgMax, Math.floor(opts.maxChars)))
+        : cfgMax;
+    const startPara =
+      typeof opts?.offsetPara === "number" && Number.isFinite(opts.offsetPara) && opts.offsetPara > 0
+        ? Math.min(detail.paragraphs.length, Math.floor(opts.offsetPara))
+        : 0;
+
+    const sliced: Array<{ index: number; text: string }> = [];
+    let usedChars = 0;
+    let cursor = startPara;
+    while (cursor < detail.paragraphs.length) {
+      const pText = detail.paragraphs[cursor]!;
+      if (sliced.length > 0 && usedChars + pText.length > maxChars) {
+        break;
+      }
+      // 极端单段超长时做安全截断，保证永远不会返回空切片死循环
+      const safeText =
+        sliced.length === 0 && pText.length > maxChars
+          ? `${pText.slice(0, maxChars)}…（本段过长已截断）`
+          : pText;
+      sliced.push({ index: cursor, text: safeText });
+      usedChars += safeText.length;
+      cursor++;
+    }
+
+    const unlockedNotes = detail.notes.filter((n) => !n.locked);
+    const lockedNotesCount = detail.notes.length - unlockedNotes.length;
+
+    return {
+      bookTitle: item.title,
+      chapterIndex: detail.chapterIndex,
+      totalChapters: detail.totalChapters,
+      chapterTitle: detail.title,
+      startPara,
+      endPara: sliced.length > 0 ? sliced[sliced.length - 1]!.index : startPara,
+      totalParas: detail.paragraphs.length,
+      hasMoreInChapter: cursor < detail.paragraphs.length,
+      paragraphs: sliced,
+      unlockedNotes,
+      lockedNotesCount,
+    };
+  }
+
+  /** 供「一起读」伴读活动使用：截取用户当前屏幕前后可视原文窗 + 本章对 resident 已解锁批注 */
+  getBookViewportContext(
+    itemId: string,
+    chapterIndex: number,
+    paraIndex: number,
+    maxCharsOverride?: number,
+  ): {
+    item: HubItemRecord;
+    chapterIndex: number;
+    chapterTitle: string;
+    totalChapters: number;
+    paraIndex: number;
+    paraCount: number;
+    excerptParagraphs: Array<{ index: number; text: string }>;
+    unlockedNotes: HubNoteView[];
+    lockedNotesCount: number;
+    userParticipant: HubParticipantRecord | null;
+    residentParticipant: HubParticipantRecord | null;
+  } | null {
+    const item = this.getItemById(itemId);
+    if (!item || item.kind !== "book") return null;
+    const maxChars = maxCharsOverride ?? this.getHubConfig().book.readingContextMaxChars;
+    let detail: HubBookChapterDetail;
+    try {
+      detail = this.getBookChapter(itemId, Math.max(1, chapterIndex), "resident");
+    } catch {
+      return null;
+    }
+
+    const totalParas = detail.paragraphs.length;
+    const safePara = totalParas > 0 ? Math.max(0, Math.min(totalParas - 1, Math.floor(paraIndex))) : 0;
+
+    // 从当前段向上预留约 1/3 字符，向下展开到 maxChars，尽量还原用户屏幕前后语境
+    const collected: Array<{ index: number; text: string }> = [];
+    let used = 0;
+    const beforeBudget = Math.floor(maxChars * 0.3);
+    const beforeIndices: number[] = [];
+    for (let i = safePara - 1; i >= 0 && used < beforeBudget; i--) {
+      const len = detail.paragraphs[i]!.length;
+      if (used + len > beforeBudget && beforeIndices.length > 0) break;
+      beforeIndices.unshift(i);
+      used += len;
+    }
+    for (const idx of beforeIndices) {
+      collected.push({ index: idx, text: detail.paragraphs[idx]! });
+    }
+    for (let i = safePara; i < totalParas; i++) {
+      const pText = detail.paragraphs[i]!;
+      if (collected.length > 0 && used + pText.length > maxChars) {
+        if (i === safePara) {
+          collected.push({ index: i, text: `${pText.slice(0, Math.max(200, maxChars - used))}…` });
+        }
+        break;
+      }
+      collected.push({ index: i, text: pText });
+      used += pText.length;
+    }
+
+    const unlockedNotes = detail.notes.filter((n) => !n.locked);
+    const lockedNotesCount = detail.notes.length - unlockedNotes.length;
+
+    return {
+      item,
+      chapterIndex: detail.chapterIndex,
+      chapterTitle: detail.title,
+      totalChapters: detail.totalChapters,
+      paraIndex: safePara,
+      paraCount: totalParas,
+      excerptParagraphs: collected,
+      unlockedNotes,
+      lockedNotesCount,
+      userParticipant: this.getParticipant(itemId, "user"),
+      residentParticipant: this.getParticipant(itemId, "resident"),
+    };
   }
 }

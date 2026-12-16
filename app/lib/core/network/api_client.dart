@@ -481,7 +481,7 @@ abstract class PsyberApiClient {
     String? query,
   });
 
-  /// 架子：手动新建影视、网易云音乐或双人主题歌单。
+  /// 架子：手动新建影视、网易云音乐、双人主题歌单或书籍。
   Future<HubItemSummary> createHubItem(
     ConnectionProfile profile, {
     String kind = 'screen',
@@ -493,7 +493,11 @@ abstract class PsyberApiClient {
     String? neteaseId,
     bool isCustomPlaylist = false,
     String? creator,
+    int? year,
     String? overview,
+    List<String>? tags,
+    String? isbn,
+    String? publisher,
     String? albumName,
     int? durationSec,
     String? coverUrl,
@@ -595,6 +599,8 @@ abstract class PsyberApiClient {
     String? quoteText,
     int? season,
     int? episode,
+    int? chapter,
+    int? para,
     String? anchorLabel,
     bool? spoilerGuard,
   });
@@ -641,6 +647,60 @@ abstract class PsyberApiClient {
     String itemId,
     String plotId,
   );
+
+  /// 架子·书房：上传电子书（.epub/.txt/.md）或从白名单本地路径导入。
+  Future<HubItemSummary> importHubBook(
+    ConnectionProfile profile, {
+    List<int>? bytes,
+    String? filename,
+    String? localFilePath,
+    String? itemId,
+    String? title,
+    String? creator,
+    String? status,
+  });
+
+  /// 架子：上传或更换任意作品封面图。
+  Future<HubItemRecord> uploadHubItemCover(
+    ConnectionProfile profile,
+    String itemId, {
+    required List<int> bytes,
+    required String filename,
+    required String mimeType,
+  });
+
+  /// 架子·书房：读取电子书目录与双方进度坐标。
+  Future<HubBookTocView> getHubBookToc(ConnectionProfile profile, String itemId);
+
+  /// 架子·书房：读取单章完整段落数组与本章防剧透批注。
+  Future<HubBookChapterDetail> getHubBookChapter(
+    ConnectionProfile profile,
+    String itemId,
+    int chapterIndex,
+  );
+
+  /// 架子·书房：从磁盘原文件重新解析章节索引。
+  Future<HubBookTocView> reindexHubBook(ConnectionProfile profile, String itemId);
+
+  /// 书房伴读：开启「一起读」会话。
+  Future<ActivitySessionView> startReadingActivity(
+    ConnectionProfile profile, {
+    required String itemId,
+    int? chapterIndex,
+    int? paraIndex,
+  });
+
+  /// 书房伴读：节流上报阅读视口位置。
+  Future<ActivitySessionView> updateReadingViewport(
+    ConnectionProfile profile, {
+    required String itemId,
+    required int chapterIndex,
+    required int paraIndex,
+    bool syncProgress = true,
+  });
+
+  /// 书房伴读：结束「一起读」会话。
+  Future<void> endReadingActivity(ConnectionProfile profile);
 
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
 
@@ -2476,7 +2536,11 @@ class HttpPsyberApiClient implements PsyberApiClient {
     String? neteaseId,
     bool isCustomPlaylist = false,
     String? creator,
+    int? year,
     String? overview,
+    List<String>? tags,
+    String? isbn,
+    String? publisher,
     String? albumName,
     int? durationSec,
     String? coverUrl,
@@ -2498,7 +2562,11 @@ class HttpPsyberApiClient implements PsyberApiClient {
         if (neteaseId != null && neteaseId.isNotEmpty) 'neteaseId': neteaseId,
         if (isCustomPlaylist) 'isCustomPlaylist': true,
         if (creator != null && creator.trim().isNotEmpty) 'creator': creator.trim(),
+        if (year != null) 'year': year,
         if (overview != null && overview.trim().isNotEmpty) 'overview': overview.trim(),
+        if (tags != null && tags.isNotEmpty) 'tags': tags,
+        if (isbn != null && isbn.trim().isNotEmpty) 'isbn': isbn.trim(),
+        if (publisher != null && publisher.trim().isNotEmpty) 'publisher': publisher.trim(),
         if (albumName != null && albumName.trim().isNotEmpty) 'albumName': albumName.trim(),
         if (durationSec != null && durationSec > 0) 'durationSec': durationSec,
         if (coverUrl != null && coverUrl.trim().isNotEmpty) 'coverUrl': coverUrl.trim(),
@@ -2792,6 +2860,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
     String? quoteText,
     int? season,
     int? episode,
+    int? chapter,
+    int? para,
     String? anchorLabel,
     bool? spoilerGuard,
   }) async {
@@ -2808,6 +2878,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
         if (quoteText != null && quoteText.trim().isNotEmpty) 'quoteText': quoteText.trim(),
         if (season != null) 'season': season,
         if (episode != null) 'episode': episode,
+        if (chapter != null) 'chapter': chapter,
+        if (para != null) 'para': para,
         if (anchorLabel != null && anchorLabel.trim().isNotEmpty) 'anchorLabel': anchorLabel.trim(),
         if (spoilerGuard != null) 'spoilerGuard': spoilerGuard,
       },
@@ -2929,6 +3001,233 @@ class HttpPsyberApiClient implements PsyberApiClient {
     );
     await _requestJson(
       method: 'DELETE',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+  }
+
+  @override
+  Future<HubItemSummary> importHubBook(
+    ConnectionProfile profile, {
+    List<int>? bytes,
+    String? filename,
+    String? localFilePath,
+    String? itemId,
+    String? title,
+    String? creator,
+    String? status,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/book/import');
+    if (bytes == null) {
+      final json = await _requestJson(
+        method: 'POST',
+        uri: uri,
+        bearerToken: profile.token,
+        timeout: const Duration(seconds: 60),
+        body: <String, Object?>{
+          if (localFilePath != null && localFilePath.trim().isNotEmpty)
+            'localFilePath': localFilePath.trim(),
+          if (itemId != null && itemId.trim().isNotEmpty) 'itemId': itemId.trim(),
+          if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+          if (creator != null && creator.trim().isNotEmpty) 'creator': creator.trim(),
+          if (status != null && status.trim().isNotEmpty) 'status': status.trim(),
+        },
+      );
+      return HubItemSummary.fromJson(json);
+    }
+
+    final boundary = '----psyberbook${DateTime.now().microsecondsSinceEpoch}';
+    final client = _clientFactory();
+    client.connectionTimeout = const Duration(seconds: 20);
+    try {
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 20));
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
+      req.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'multipart/form-data; boundary=$boundary',
+      );
+      void addField(String name, String? val) {
+        if (val == null || val.trim().isEmpty) return;
+        req.add(utf8.encode(
+          '--$boundary\r\n'
+          'Content-Disposition: form-data; name="$name"\r\n\r\n'
+          '${val.trim()}\r\n',
+        ));
+      }
+
+      addField('itemId', itemId);
+      addField('title', title);
+      addField('creator', creator);
+      addField('status', status);
+
+      final safeName = (filename ?? 'book.epub').replaceAll('"', '_');
+      req.add(utf8.encode(
+        '--$boundary\r\n'
+        'Content-Disposition: form-data; name="file"; filename="$safeName"\r\n'
+        'Content-Type: application/octet-stream\r\n\r\n',
+      ));
+      req.add(bytes);
+      req.add(utf8.encode('\r\n--$boundary--\r\n'));
+
+      final res = await req.close().timeout(const Duration(seconds: 60));
+      final rawText = await utf8.decodeStream(res).timeout(const Duration(seconds: 60));
+      final map = _safeDecodeMap(rawText);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        final err = map['error'];
+        final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        throw ApiException(
+          statusCode: res.statusCode,
+          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+          message: errMap['message'] as String? ?? '导入电子书失败（HTTP ${res.statusCode}）',
+        );
+      }
+      return HubItemSummary.fromJson(map);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  @override
+  Future<HubItemRecord> uploadHubItemCover(
+    ConnectionProfile profile,
+    String itemId, {
+    required List<int> bytes,
+    required String filename,
+    required String mimeType,
+  }) async {
+    final boundary = '----psybercover${DateTime.now().microsecondsSinceEpoch}';
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/cover',
+    );
+    final client = _clientFactory();
+    client.connectionTimeout = const Duration(seconds: 20);
+    try {
+      final req = await client.postUrl(uri).timeout(const Duration(seconds: 20));
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
+      req.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'multipart/form-data; boundary=$boundary',
+      );
+      final safeName = filename.replaceAll('"', '_');
+      req.add(utf8.encode(
+        '--$boundary\r\n'
+        'Content-Disposition: form-data; name="file"; filename="$safeName"\r\n'
+        'Content-Type: $mimeType\r\n\r\n',
+      ));
+      req.add(bytes);
+      req.add(utf8.encode('\r\n--$boundary--\r\n'));
+      final res = await req.close().timeout(const Duration(seconds: 30));
+      final rawText = await utf8.decodeStream(res).timeout(const Duration(seconds: 30));
+      final map = _safeDecodeMap(rawText);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        final err = map['error'];
+        final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        throw ApiException(
+          statusCode: res.statusCode,
+          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+          message: errMap['message'] as String? ?? '上传封面失败（HTTP ${res.statusCode}）',
+        );
+      }
+      final raw = map['item'];
+      return HubItemRecord.fromJson(
+        raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  @override
+  Future<HubBookTocView> getHubBookToc(ConnectionProfile profile, String itemId) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/book/toc',
+    );
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return HubBookTocView.fromJson(json);
+  }
+
+  @override
+  Future<HubBookChapterDetail> getHubBookChapter(
+    ConnectionProfile profile,
+    String itemId,
+    int chapterIndex,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/book/chapters/$chapterIndex',
+    );
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return HubBookChapterDetail.fromJson(json);
+  }
+
+  @override
+  Future<HubBookTocView> reindexHubBook(ConnectionProfile profile, String itemId) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/book/reindex',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      timeout: const Duration(seconds: 60),
+    );
+    return HubBookTocView.fromJson(json);
+  }
+
+  @override
+  Future<ActivitySessionView> startReadingActivity(
+    ConnectionProfile profile, {
+    required String itemId,
+    int? chapterIndex,
+    int? paraIndex,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/reading/start');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'itemId': itemId,
+        if (chapterIndex != null) 'chapterIndex': chapterIndex,
+        if (paraIndex != null) 'paraIndex': paraIndex,
+      },
+    );
+    final raw = json['session'];
+    return ActivitySessionView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<ActivitySessionView> updateReadingViewport(
+    ConnectionProfile profile, {
+    required String itemId,
+    required int chapterIndex,
+    required int paraIndex,
+    bool syncProgress = true,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/reading/viewport');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, Object?>{
+        'itemId': itemId,
+        'chapterIndex': chapterIndex,
+        'paraIndex': paraIndex,
+        'syncProgress': syncProgress,
+      },
+    );
+    final raw = json['session'];
+    return ActivitySessionView.fromJson(
+      raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
+    );
+  }
+
+  @override
+  Future<void> endReadingActivity(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/reading/end');
+    await _requestJson(
+      method: 'POST',
       uri: uri,
       bearerToken: profile.token,
     );

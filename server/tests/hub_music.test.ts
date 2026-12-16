@@ -367,17 +367,19 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
       expect(importedPl.item.meta.isCustomPlaylist).toBe(false);
       expect(importedPl.item.meta.tracks?.length).toBe(2);
 
-      // 4. 书房 book 底层留坑：API 友好拦截不报错崩溃
-      const bookListRes = await rt.app.request("/api/v1/hub/items?kind=book", {
-        headers: authHeaders,
-      });
-      expect(bookListRes.status).toBe(400);
+      // 4. 书房 book 品类已于 Phase 2 正式开放
       const bookCreateRes = await rt.app.request("/api/v1/hub/items", {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ kind: "book", title: "三体" }),
+        body: JSON.stringify({ kind: "book", title: "三体", creator: "刘慈欣" }),
       });
-      expect(bookCreateRes.status).toBe(400);
+      expect(bookCreateRes.status).toBe(201);
+      const bookListRes = await rt.app.request("/api/v1/hub/items?kind=book", {
+        headers: authHeaders,
+      });
+      expect(bookListRes.status).toBe(200);
+      const bookListData = (await bookListRes.json()) as { items: Array<{ item: { title: string } }> };
+      expect(bookListData.items.some((x) => x.item.title === "三体")).toBe(true);
     } finally {
       await rt.stop();
       await fs.rm(dir, { recursive: true, force: true });
@@ -416,7 +418,7 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
       expect(afterFirst.meta.tracks?.[0]?.addedBy).toBe("user");
       expect(afterFirst.coverMediaHash).toBeTruthy();
 
-      // 3. Psyber 通过 Tier 3 工具 hub.upsert_music 往同一个双人歌单添第二首歌
+      // 3. Psyber 通过 Tier 3 工具 hub.upsert 往同一个双人歌单添第二首歌
       const toolCtx = {
         turnId: "t1",
         sessionId: "s1",
@@ -425,8 +427,8 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
         expressionCount: 0,
         expressions: [],
       };
-      const toolAdd = await rt.registry.get("hub.upsert_music")!.execute(
-        { action: "add_playlist_track", playlist_item_id: pl.item.id, netease_id: "25706282" },
+      const toolAdd = await rt.registry.get("hub.upsert")!.execute(
+        { kind: "music", music_action: "add_playlist_track", playlist_item_id: pl.item.id, netease_id: "25706282" },
         toolCtx,
       );
       expect(toolAdd.ok).toBe(true);

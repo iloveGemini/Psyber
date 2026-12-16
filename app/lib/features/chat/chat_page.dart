@@ -99,7 +99,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.activeTurnNotifier.addListener(_onStreamOrTimelineUpdated);
     widget.controller.timelineNotifier.addListener(_onStreamOrTimelineUpdated);
     widget.controller.pendingCinemaAudioNotifier.addListener(_onPendingCinemaAudioChanged);
+    widget.controller.pendingComposerQuoteNotifier.addListener(_onPendingComposerQuoteChanged);
     _syncPendingCinemaAudio();
+    _consumePendingComposerQuote();
     _scrollController.addListener(_onScroll);
     _inputController.addListener(_onDraftChanged);
     if (widget.controller.timelineNotifier.value.isNotEmpty) {
@@ -249,6 +251,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.activeTurnNotifier.removeListener(_onStreamOrTimelineUpdated);
     widget.controller.timelineNotifier.removeListener(_onStreamOrTimelineUpdated);
     widget.controller.pendingCinemaAudioNotifier.removeListener(_onPendingCinemaAudioChanged);
+    widget.controller.pendingComposerQuoteNotifier.removeListener(_onPendingComposerQuoteChanged);
     _scrollController.removeListener(_onScroll);
     _inputController.removeListener(_onDraftChanged);
     DesktopMediaBridge.clearDropEvents();
@@ -256,6 +259,22 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _scrollController.dispose();
     _voiceToggleTrigger.dispose();
     super.dispose();
+  }
+
+  void _onPendingComposerQuoteChanged() {
+    if (!mounted) return;
+    _consumePendingComposerQuote();
+  }
+
+  void _consumePendingComposerQuote() {
+    final quote = widget.controller.takeComposerQuote();
+    if (quote == null || quote.isEmpty) return;
+    final cur = _inputController.text;
+    final merged = cur.trim().isEmpty ? '$quote\n' : '$cur\n$quote\n';
+    _inputController.value = TextEditingValue(
+      text: merged,
+      selection: TextSelection.collapsed(offset: merged.length),
+    );
   }
 
   void _syncPendingCinemaAudio() {

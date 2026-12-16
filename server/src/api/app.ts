@@ -29,7 +29,8 @@ import {
   pickBestTmdbCandidate,
   searchTmdbMulti,
 } from "../extensions/hub/tmdb.ts";
-import { isPlaceholderCinemaTitle, normalizeMatchKey, type TmdbSearchCandidate } from "../extensions/hub/types.ts";
+import type { ReadingActivityPlugin } from "../extensions/hub/reading.ts";
+import { HubError, isPlaceholderCinemaTitle, normalizeMatchKey, type TmdbSearchCandidate } from "../extensions/hub/types.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
 import type { SpaceService } from "../extensions/space/service.ts";
@@ -333,6 +334,7 @@ export interface AppDeps {
   media?: MediaStore;
   mcp?: McpManager;
   cinema?: CinemaActivityPlugin;
+  reading?: ReadingActivityPlugin;
   music?: MusicService;
   hub?: HubService;
   space?: SpaceService;
@@ -1871,7 +1873,11 @@ export function createApp(deps: AppDeps): Hono {
 
     app.get("/api/v1/activities", async (c) => {
       const probe = c.req.query("probe") !== "0";
-      const activeSession = cinema.getAnyActiveSession();
+      const activeSession =
+        cinema.getActiveSession() ??
+        deps.reading?.getActiveSession() ??
+        cinema.getAnyActiveSession() ??
+        null;
       const bridge = probe ? await cinema.probeBridgeStatus() : undefined;
       return c.json({
         activeSession,
@@ -2573,6 +2579,91 @@ export function createApp(deps: AppDeps): Hono {
         characters: imported.characters,
       });
     });
+
+    // ── 书房「一起读」伴读活动子路由（Spec 07 §7.3） ──
+    if (deps.reading) {
+      const reading = deps.reading;
+
+      app.post("/api/v1/activities/reading/start", async (c) => {
+        let body: { itemId?: unknown; chapterIndex?: unknown; paraIndex?: unknown } = {};
+        try {
+          const text = await c.req.text();
+          if (text.trim()) body = JSON.parse(text) as typeof body;
+        } catch {
+          return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+        }
+        const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+        if (!itemId) {
+          return c.json({ error: { code: "INVALID_ARGUMENT", message: "请提供 itemId" } }, 400);
+        }
+        try {
+          const session = reading.start({
+            itemId,
+            chapterIndex: typeof body.chapterIndex === "number" ? body.chapterIndex : undefined,
+            paraIndex: typeof body.paraIndex === "number" ? body.paraIndex : undefined,
+          });
+          return c.json({ ok: true, session });
+        } catch (err) {
+          if (err instanceof HubError) {
+            return c.json({ error: { code: err.code, message: err.message } }, err.status);
+          }
+          return c.json(
+            { error: { code: "READING_ERROR", message: err instanceof Error ? err.message : "开启一起读失败" } },
+            500,
+          );
+        }
+      });
+
+      app.post("/api/v1/activities/reading/viewport", async (c) => {
+        let body: {
+          itemId?: unknown;
+          chapterIndex?: unknown;
+          paraIndex?: unknown;
+          syncProgress?: unknown;
+        } = {};
+        try {
+          const text = await c.req.text();
+          if (text.trim()) body = JSON.parse(text) as typeof body;
+        } catch {
+          return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+        }
+        const itemId = typeof body.itemId === "string" ? body.itemId.trim() : "";
+        if (
+          !itemId ||
+          typeof body.chapterIndex !== "number" ||
+          !Number.isFinite(body.chapterIndex) ||
+          typeof body.paraIndex !== "number" ||
+          !Number.isFinite(body.paraIndex)
+        ) {
+          return c.json(
+            { error: { code: "INVALID_ARGUMENT", message: "请提供 itemId、chapterIndex 与 paraIndex" } },
+            400,
+          );
+        }
+        try {
+          const session = reading.updateViewport({
+            itemId,
+            chapterIndex: body.chapterIndex,
+            paraIndex: body.paraIndex,
+            syncProgress: typeof body.syncProgress === "boolean" ? body.syncProgress : true,
+          });
+          return c.json({ ok: true, session });
+        } catch (err) {
+          if (err instanceof HubError) {
+            return c.json({ error: { code: err.code, message: err.message } }, err.status);
+          }
+          return c.json(
+            { error: { code: "READING_ERROR", message: err instanceof Error ? err.message : "同步阅读视口失败" } },
+            500,
+          );
+        }
+      });
+
+      app.post("/api/v1/activities/reading/end", (c) => {
+        const res = reading.end();
+        return c.json({ ok: true, ended: res.ended, session: res.session });
+      });
+    }
   }
 
   if (deps.music) {

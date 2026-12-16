@@ -72,15 +72,9 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   app.get("/api/v1/hub/items", (c) => {
     try {
       const rawKind = (c.req.query("kind") ?? "screen").trim().toLowerCase();
-      if (rawKind === "book") {
+      if (rawKind && rawKind !== "screen" && rawKind !== "music" && rawKind !== "book" && rawKind !== "all") {
         return c.json(
-          { error: { code: "UNSUPPORTED_KIND", message: "书房品类将在下一轮开放（底层结构已预留）" } },
-          400,
-        );
-      }
-      if (rawKind && rawKind !== "screen" && rawKind !== "music" && rawKind !== "all") {
-        return c.json(
-          { error: { code: "UNSUPPORTED_KIND", message: "当前支持影视（screen）、音乐（music）或全部（all）" } },
+          { error: { code: "UNSUPPORTED_KIND", message: "当前支持影视（screen）、音乐（music）、书（book）或全部（all）" } },
           400,
         );
       }
@@ -160,6 +154,8 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         durationSec,
         coverUrl: shouldSyncMusicEnrich ? undefined : coverUrl,
         tracks,
+        isbn: typeof body.isbn === "string" ? body.isbn : undefined,
+        publisher: typeof body.publisher === "string" ? body.publisher : undefined,
         autoEnrich: shouldSyncMusicEnrich ? false : autoEnrich,
       });
 
@@ -177,6 +173,127 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
       }
 
       return c.json(created, 201);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 书房：导入电子书（multipart 上传或授权本地目录路径） ──
+  app.post("/api/v1/hub/items/book/import", async (c) => {
+    try {
+      const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+      if (contentType.includes("multipart/form-data")) {
+        const formData = await c.req.formData().catch(() => null);
+        if (!formData) {
+          return c.json({ error: { code: "INVALID_FORM_DATA", message: "无效的表单数据" } }, 400);
+        }
+        const file = formData.get("file");
+        if (!file || typeof file === "string") {
+          return c.json({ error: { code: "MISSING_FILE", message: "缺少 multipart file 字段" } }, 400);
+        }
+        if (file.size === 0) {
+          return c.json({ error: { code: "EMPTY_FILE", message: "电子书文件为空" } }, 400);
+        }
+        const maxMb = hub.getHubConfig().book.maxFileSizeMb;
+        if (file.size > maxMb * 1024 * 1024) {
+          return c.json(
+            { error: { code: "BOOK_TOO_LARGE", message: `电子书体积超过上限（最大 ${maxMb} MB）` } },
+            400,
+          );
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const rawItemId = formData.get("itemId");
+        const rawTitle = formData.get("title");
+        const rawCreator = formData.get("creator");
+        const rawStatus = formData.get("status");
+        const summary = await hub.importBookFile({
+          bytes,
+          filename: file.name || "book.txt",
+          itemId: typeof rawItemId === "string" && rawItemId.trim() ? rawItemId.trim() : undefined,
+          title: typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : undefined,
+          creator: typeof rawCreator === "string" && rawCreator.trim() ? rawCreator.trim() : undefined,
+          status: isValidParticipantStatus(rawStatus) ? rawStatus : undefined,
+          createdBy: "user",
+        });
+        return c.json(summary, 201);
+      }
+
+      const body = await parseJsonObject(c);
+      if (!body) {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 multipart/form-data 或 JSON 对象" } }, 400);
+      }
+      const localFilePath = typeof body.localFilePath === "string" ? body.localFilePath.trim() : "";
+      if (!localFilePath) {
+        return c.json({ error: { code: "MISSING_FILE", message: "请上传电子书文件或提供 localFilePath" } }, 400);
+      }
+      const summary = await hub.importBookFile({
+        localFilePath,
+        itemId: typeof body.itemId === "string" && body.itemId.trim() ? body.itemId.trim() : undefined,
+        title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : undefined,
+        creator: typeof body.creator === "string" && body.creator.trim() ? body.creator.trim() : undefined,
+        status: isValidParticipantStatus(body.status) ? body.status : undefined,
+        createdBy: "user",
+      });
+      return c.json(summary, 201);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 上传或更换作品封面图 ──
+  app.post("/api/v1/hub/items/:id/cover", async (c) => {
+    try {
+      const formData = await c.req.formData().catch(() => null);
+      const file = formData?.get("file");
+      if (!file || typeof file === "string") {
+        return c.json({ error: { code: "MISSING_FILE", message: "缺少 multipart file 字段" } }, 400);
+      }
+      if (file.size === 0) {
+        return c.json({ error: { code: "EMPTY_FILE", message: "封面图片不能为空" } }, 400);
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        return c.json({ error: { code: "COVER_TOO_LARGE", message: "封面图片不能超过 10 MB" } }, 400);
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const item = await hub.uploadItemCover(c.req.param("id"), bytes, file.type || "image/jpeg", file.name);
+      return c.json({ item });
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ── 书房：目录、章节正文与重建章节索引 ──
+  app.get("/api/v1/hub/items/:id/book/toc", (c) => {
+    try {
+      const toc = hub.getBookToc(c.req.param("id"));
+      return c.json(toc);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/hub/items/:id/book/chapters/:chapterIndex", (c) => {
+    try {
+      const ch = Number(c.req.param("chapterIndex"));
+      if (!Number.isInteger(ch) || ch < 1) {
+        return c.json({ error: { code: "INVALID_CHAPTER", message: "章号须为正整数" } }, 400);
+      }
+      const detail = hub.getBookChapter(c.req.param("id"), ch, "user");
+      return c.json(detail);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/hub/items/:id/book/reindex", (c) => {
+    try {
+      const toc = hub.reindexBook(c.req.param("id"));
+      return c.json(toc);
     } catch (err) {
       const e = hubErrorResponse(err);
       return c.json(e.body, e.status);
@@ -420,6 +537,8 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         ...(typeof body.season === "number" ? { season: body.season } : {}),
         ...(typeof body.episode === "number" ? { episode: body.episode } : {}),
         ...(typeof body.positionSec === "number" ? { positionSec: body.positionSec } : {}),
+        ...(typeof body.chapter === "number" ? { chapter: body.chapter } : {}),
+        ...(typeof body.para === "number" ? { para: body.para } : {}),
         ...(typeof body.progressValue === "number" ? { progressValue: body.progressValue } : {}),
         ...(body.progressMax === null || typeof body.progressMax === "number"
           ? { progressMax: body.progressMax as number | null }
@@ -458,6 +577,8 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         ...(typeof body.season === "number" ? { season: body.season } : {}),
         ...(typeof body.episode === "number" ? { episode: body.episode } : {}),
         ...(typeof body.positionSec === "number" ? { positionSec: body.positionSec } : {}),
+        ...(typeof body.chapter === "number" ? { chapter: body.chapter } : {}),
+        ...(typeof body.para === "number" ? { para: body.para } : {}),
         ...(typeof body.spoilerGuard === "boolean" ? { spoilerGuard: body.spoilerGuard } : {}),
       });
       return c.json({ note }, 201);
