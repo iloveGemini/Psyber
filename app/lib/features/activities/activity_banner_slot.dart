@@ -23,6 +23,7 @@ class ActivityBannerSlot extends StatelessWidget {
     this.audioRewindEnabled = false,
     this.capturingAudio = false,
     this.onCaptureAudio,
+    this.onResumeReading,
   });
 
   final ActivitySessionView session;
@@ -37,6 +38,7 @@ class ActivityBannerSlot extends StatelessWidget {
   final bool audioRewindEnabled;
   final bool capturingAudio;
   final Future<void> Function()? onCaptureAudio;
+  final VoidCallback? onResumeReading;
 
   String _formatPosition(num? sec) {
     if (sec == null) return '';
@@ -49,6 +51,7 @@ class ActivityBannerSlot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final isReading = session.slug == 'reading';
     final meta = session.metadata;
     final season = meta['season'];
     final episode = meta['episode'];
@@ -61,23 +64,37 @@ class ActivityBannerSlot extends StatelessWidget {
     final frameUrl = meta['latestFrameUrl'] as String?;
 
     final subtitleParts = <String>[];
-    if (season != null || episode != null) {
-      subtitleParts.add(
-        '${season != null ? 'S$season' : ''}${episode != null ? 'E$episode' : ''}',
-      );
-    }
-    if (progressText != null && progressText.isNotEmpty) {
-      subtitleParts.add(progressText);
-    } else if (posSec != null) {
-      subtitleParts.add(_formatPosition(posSec));
-    }
-    if (isPaused) {
-      subtitleParts.add('已暂停');
-    }
-    if (bridgeConnected == false) {
-      subtitleParts.add('采集服务未连');
-    } else if (hasWindow == false) {
-      subtitleParts.add('暂未检测到视频窗口');
+    if (isReading) {
+      final ch = meta['chapterIndex'];
+      final chTitle = (meta['chapterTitle'] as String?)?.trim();
+      final pLabel = (meta['progressLabel'] as String?)?.trim();
+      if (chTitle != null && chTitle.isNotEmpty) {
+        subtitleParts.add(chTitle);
+      } else if (ch != null) {
+        subtitleParts.add('第 $ch 章');
+      }
+      if (pLabel != null && pLabel.isNotEmpty) {
+        subtitleParts.add(pLabel);
+      }
+    } else {
+      if (season != null || episode != null) {
+        subtitleParts.add(
+          '${season != null ? 'S$season' : ''}${episode != null ? 'E$episode' : ''}',
+        );
+      }
+      if (progressText != null && progressText.isNotEmpty) {
+        subtitleParts.add(progressText);
+      } else if (posSec != null) {
+        subtitleParts.add(_formatPosition(posSec));
+      }
+      if (isPaused) {
+        subtitleParts.add('已暂停');
+      }
+      if (bridgeConnected == false) {
+        subtitleParts.add('采集服务未连');
+      } else if (hasWindow == false) {
+        subtitleParts.add('暂未检测到视频窗口');
+      }
     }
 
     return Container(
@@ -93,13 +110,15 @@ class ActivityBannerSlot extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
             child: LayoutBuilder(
               builder: (context, constraints) {
-                final hasOverlayButton = overlaySupported && onToggleOverlay != null;
-                final hasProposalsButton = pendingProposalsCount > 0 && onOpenProposals != null;
-                final hasSecondaryActions = hasOverlayButton || hasProposalsButton;
+                final hasOverlayButton = !isReading && overlaySupported && onToggleOverlay != null;
+                final hasProposalsButton = !isReading && pendingProposalsCount > 0 && onOpenProposals != null;
+                final hasResumeReadingButton = isReading && onResumeReading != null;
+                final hasSecondaryActions =
+                    hasOverlayButton || hasProposalsButton || hasResumeReadingButton;
                 final stackActions = hasSecondaryActions && constraints.maxWidth < 500;
 
                 final headerChildren = <Widget>[
-                  if (frameUrl != null && frameUrl.isNotEmpty && profile != null) ...[
+                  if (!isReading && frameUrl != null && frameUrl.isNotEmpty && profile != null) ...[
                     ClipRRect(
                       borderRadius: BorderRadius.circular(6),
                       child: Image.network(
@@ -117,7 +136,11 @@ class ActivityBannerSlot extends StatelessWidget {
                     ),
                     const SizedBox(width: 10),
                   ] else ...[
-                    Icon(PhosphorIconsLight.filmStrip, size: 18, color: colors.inkDeep),
+                    Icon(
+                      isReading ? PhosphorIconsLight.bookOpenText : PhosphorIconsLight.filmStrip,
+                      size: 18,
+                      color: colors.inkDeep,
+                    ),
                     const SizedBox(width: 8),
                   ],
                   Expanded(
@@ -125,7 +148,9 @@ class ActivityBannerSlot extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          session.title.isEmpty ? '伴看进行中' : '正在一起看：${session.title}',
+                          isReading
+                              ? (session.title.isEmpty ? '一起读进行中' : '正在一起读：${session.title}')
+                              : (session.title.isEmpty ? '伴看进行中' : '正在一起看：${session.title}'),
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w600,
@@ -136,7 +161,7 @@ class ActivityBannerSlot extends StatelessWidget {
                         ),
                         if (session.isStale)
                           Text(
-                            '暂停有一会儿了，要结束这场观影吗？',
+                            isReading ? '有一会儿没翻页了，要结束一起读吗？' : '暂停有一会儿了，要结束这场观影吗？',
                             style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -146,7 +171,7 @@ class ActivityBannerSlot extends StatelessWidget {
                             subtitleParts.join(' · '),
                             style: TextStyle(
                               fontSize: 11.5,
-                              color: (bridgeConnected == false || hasWindow == false)
+                              color: (!isReading && (bridgeConnected == false || hasWindow == false))
                                   ? colors.thresholdAmber
                                   : colors.inkQuiet,
                             ),
@@ -232,6 +257,18 @@ class ActivityBannerSlot extends StatelessWidget {
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
                     ),
+                  if (hasResumeReadingButton)
+                    FilledButton.tonalIcon(
+                      key: const Key('reading_banner_resume_button'),
+                      onPressed: onResumeReading,
+                      icon: const Icon(PhosphorIconsLight.bookOpen, size: 13.5),
+                      label: const Text('回到书页', style: TextStyle(fontSize: 11.5)),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
                   TextButton(
                     key: const Key('end_activity_button'),
                     onPressed: () => unawaited(onEndActivity()),
@@ -240,7 +277,7 @@ class ActivityBannerSlot extends StatelessWidget {
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
+                    child: Text(isReading ? '结束共读' : '结束伴看', style: const TextStyle(fontSize: 12)),
                   ),
                 ];
 

@@ -1,7 +1,7 @@
-/** 架子作品大类：Phase 1a 影视，Phase 1b 音乐，同步预留 book 供下一轮书房无缝接入 */
+/** 架子作品大类：影视、音乐与书房 */
 export type HubItemKind = "screen" | "music" | "book";
-/** 本期正式开放给 API 与界面的品类（book 底层结构已留好，待下一轮书房开启） */
-export const HUB_ACTIVE_KINDS: readonly HubItemKind[] = ["screen", "music"] as const;
+/** 正式开放给 API 与界面的品类 */
+export const HUB_ACTIVE_KINDS: readonly HubItemKind[] = ["screen", "music", "book"] as const;
 export const HUB_ALL_KINDS: readonly HubItemKind[] = ["screen", "music", "book"] as const;
 export type HubMusicType = "track" | "album" | "playlist";
 export const HUB_MUSIC_TYPES: readonly HubMusicType[] = ["track", "album", "playlist"] as const;
@@ -48,8 +48,8 @@ export function isValidHubKind(v: unknown): v is HubItemKind {
   return typeof v === "string" && (HUB_ALL_KINDS as readonly string[]).includes(v);
 }
 
-export function isActiveHubKind(v: unknown): v is "screen" | "music" {
-  return v === "screen" || v === "music";
+export function isActiveHubKind(v: unknown): v is HubItemKind {
+  return v === "screen" || v === "music" || v === "book";
 }
 
 export function isValidHubMusicType(v: unknown): v is HubMusicType {
@@ -117,14 +117,49 @@ export interface HubMusicMeta {
   [key: string]: unknown;
 }
 
-/** 预留电子书元数据结构（下一轮书房 Phase 2 直接填充） */
+/** 书房电子书元数据结构（Spec 07 §7.3） */
 export interface HubBookMeta {
   format?: "epub" | "txt" | "md";
+  hasContent?: boolean;
   chapterCount?: number;
   totalChars?: number;
+  sourceHash?: string;
+  fileName?: string;
   isbn?: string;
   publisher?: string;
   [key: string]: unknown;
+}
+
+export interface HubBookChapterSummary {
+  chapterIndex: number;
+  title: string;
+  charCount: number;
+  paraCount: number;
+}
+
+export interface HubBookTocView {
+  itemId: string;
+  title: string;
+  format: "epub" | "txt" | "md" | null;
+  hasContent: boolean;
+  chapterCount: number;
+  totalChars: number;
+  chapters: HubBookChapterSummary[];
+  participants: {
+    user: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
+    resident: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
+  };
+}
+
+export interface HubBookChapterDetail {
+  itemId: string;
+  chapterIndex: number;
+  title: string;
+  charCount: number;
+  paraCount: number;
+  totalChapters: number;
+  paragraphs: string[];
+  notes: HubNoteView[];
 }
 
 export type HubItemMeta = HubScreenMeta & HubMusicMeta & HubBookMeta;
@@ -498,6 +533,80 @@ export function parseScreenProgress(input: {
     progressValue,
     progressLabel,
     episodeGroupLabel,
+  };
+}
+
+/**
+ * 书房单调进度坐标（Spec 07 §7.3）：
+ * progress_value = chapterIndex * 100_000 + clamp(paraIndex, 0..99_999)
+ * chapterIndex 为 1-based（第 1 章起）；0 表示尚未开始阅读。
+ */
+export const BOOK_CHAPTER_STRIDE = 100_000;
+
+export function encodeBookProgress(chapterIndex: number, paraIndex = 0): number {
+  const c = Number.isFinite(chapterIndex) ? Math.max(0, Math.floor(chapterIndex)) : 0;
+  if (c <= 0) return 0;
+  const p = Number.isFinite(paraIndex) ? Math.max(0, Math.min(BOOK_CHAPTER_STRIDE - 1, Math.floor(paraIndex))) : 0;
+  return c * BOOK_CHAPTER_STRIDE + p;
+}
+
+export function decodeBookProgress(progressValue: number): { chapterIndex: number; paraIndex: number } {
+  if (!Number.isFinite(progressValue) || progressValue < BOOK_CHAPTER_STRIDE) {
+    return { chapterIndex: 0, paraIndex: 0 };
+  }
+  const v = Math.floor(progressValue);
+  return {
+    chapterIndex: Math.floor(v / BOOK_CHAPTER_STRIDE),
+    paraIndex: v % BOOK_CHAPTER_STRIDE,
+  };
+}
+
+export function formatBookProgressLabel(
+  chapterIndex: number,
+  opts?: { totalChapters?: number; paraIndex?: number; paraCount?: number },
+): string {
+  if (!Number.isFinite(chapterIndex) || chapterIndex <= 0) return "";
+  const c = Math.floor(chapterIndex);
+  const total =
+    typeof opts?.totalChapters === "number" && Number.isFinite(opts.totalChapters) && opts.totalChapters > 0
+      ? Math.floor(opts.totalChapters)
+      : undefined;
+  if (total) {
+    const paraFrac =
+      typeof opts?.paraIndex === "number" &&
+      typeof opts?.paraCount === "number" &&
+      opts.paraCount > 0
+        ? Math.min(1, Math.max(0, opts.paraIndex / opts.paraCount))
+        : 0;
+    const pct = Math.min(100, Math.max(0, Math.round(((c - 1 + paraFrac) / total) * 100)));
+    return `第 ${c} 章 · ${pct}%`;
+  }
+  return `第 ${c} 章`;
+}
+
+export function parseBookProgressLabel(raw?: string | null): {
+  chapterIndex: number;
+  paraIndex: number;
+  progressValue: number;
+} {
+  const text = (raw ?? "").trim();
+  if (!text) return { chapterIndex: 0, paraIndex: 0, progressValue: 0 };
+  let chapterIndex = 0;
+  const cnCh = text.match(/第\s*(\d{1,5})\s*[章节回卷部篇]/);
+  const enCh = text.match(/\b(?:ch(?:apter)?|part)\s*\.?\s*(\d{1,5})\b/i);
+  if (cnCh) chapterIndex = Number(cnCh[1]);
+  else if (enCh) chapterIndex = Number(enCh[1]);
+
+  let paraIndex = 0;
+  const cnPara = text.match(/第\s*(\d{1,5})\s*段/);
+  const enPara = text.match(/\bP(\d{1,5})\b/i);
+  if (cnPara) paraIndex = Math.max(0, Number(cnPara[1]) - 1);
+  else if (enPara) paraIndex = Math.max(0, Number(enPara[1]));
+
+  return {
+    chapterIndex,
+    paraIndex,
+    progressValue: encodeBookProgress(chapterIndex, paraIndex),
   };
 }
 

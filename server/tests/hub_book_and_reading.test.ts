@@ -1,0 +1,688 @@
+import { describe, expect, test } from "bun:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { deflateRawSync } from "node:zlib";
+import { hashBearerToken } from "../src/api/pairing.ts";
+import { VirtualClock } from "../src/core/clock.ts";
+import { bootPsyberRuntime } from "../src/index.ts";
+import { parseBookBytes } from "../src/extensions/hub/book_parser.ts";
+import type { ChatModelClient } from "../src/llm/client.ts";
+
+/** 用纯标准 ZIP 格式在内存中打包合成测试 EPUB（零外部依赖） */
+function buildSyntheticZip(files: Array<{ name: string; data: Uint8Array; compress?: boolean }>): Uint8Array {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  // 简易 CRC32 表
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf: Uint8Array): number => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+      c = crcTable[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  };
+
+  for (const f of files) {
+    const nameBuf = Buffer.from(f.name, "utf8");
+    const rawBuf = Buffer.from(f.data);
+    const useDeflate = f.compress !== false;
+    const compBuf = useDeflate ? deflateRawSync(rawBuf) : rawBuf;
+    const method = useDeflate ? 8 : 0;
+    const crc = crc32(rawBuf);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compBuf.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, compBuf);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compBuf.length, 20);
+    cdh.writeUInt32LE(rawBuf.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + compBuf.length;
+  }
+
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return new Uint8Array(Buffer.concat([...localParts, cdBuf, eocd]));
+}
+
+// 1x1 纯红合法 PNG
+const TINY_PNG = new Uint8Array(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+
+function buildSyntheticEpub(): Uint8Array {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  return buildSyntheticZip([
+    { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+    {
+      name: "META-INF/container.xml",
+      data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+    },
+    {
+      name: "OEBPS/content.opf",
+      data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>星海漫游手记</dc:title>
+    <dc:creator>合成作者甲</dc:creator>
+    <dc:publisher>暖纸出版社</dc:publisher>
+    <dc:date>2024-06-01</dc:date>
+    <dc:identifier>978-7-111-12345-6</dc:identifier>
+    <dc:description>一部用于离线单测的合成科幻小品。</dc:description>
+    <dc:subject>科幻</dc:subject>
+    <dc:subject>短篇</dc:subject>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+  </spine>
+</package>`),
+    },
+    {
+      name: "OEBPS/nav.xhtml",
+      data: enc(`<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<body><nav epub:type="toc"><ol>
+  <li><a href="text/ch1.xhtml">第一章 启程的雨夜</a></li>
+  <li><a href="text/ch2.xhtml">第二章 轨道灯塔</a></li>
+</ol></nav></body></html>`),
+    },
+    { name: "OEBPS/images/cover.png", data: TINY_PNG },
+    {
+      name: "OEBPS/text/ch1.xhtml",
+      data: enc(`<!DOCTYPE html><html><body>
+<h1>第一章 启程的雨夜</h1>
+<p>窗外的雨敲在老旧舷窗上，像一封迟到十年的信。</p>
+<p>她把保温杯搁在控制台边上，盯着绿色的航线光点发呆。</p>
+<p>远方星港的汽笛拉响，&ldquo;该出发了&rdquo;，广播里传来沙哑的声音。</p>
+</body></html>`),
+    },
+    {
+      name: "OEBPS/text/ch2.xhtml",
+      data: enc(`<!DOCTYPE html><html><body>
+<h1>第二章 轨道灯塔</h1>
+<p>跃迁结束后，整片星区安静得能听见冷却泵的低鸣。</p>
+<p>灯塔守望员在日志最后一页写下了真相：信号来自未来的自己。</p>
+</body></html>`),
+    },
+  ]);
+}
+
+async function setupRuntime(opts?: { captureChat?: (userMsg: string) => void; libraryDirs?: string[] }) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-hub-book-"));
+  const clock = new VirtualClock(Date.parse("2026-12-16T09:00:00+08:00"));
+  const promptsDir = path.resolve(import.meta.dir, "../../prompts");
+  const mockChatModel: ChatModelClient = {
+    contextWindow: 128_000,
+    async *stream(req) {
+      if (opts?.captureChat) {
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+        const text =
+          typeof lastUser?.content === "string"
+            ? lastUser.content
+            : Array.isArray(lastUser?.content)
+              ? lastUser.content
+                  .filter((p) => p.type === "text")
+                  .map((p) => p.text)
+                  .join("\n")
+              : "";
+        opts.captureChat(text);
+      }
+      yield { type: "text_delta", delta: "这段舷窗听雨的画面写得真静。" };
+      yield {
+        type: "usage",
+        inputTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        stopReason: "stop",
+      };
+    },
+  };
+
+  const rt = await bootPsyberRuntime({
+    dataDir: dir,
+    promptsDir,
+    clock,
+    chatModel: mockChatModel,
+    startHeartbeatTimer: false,
+    catchUpMissedBedtime: false,
+    cinemaAllowAutoSpawn: false,
+    writeLocalPairFile: false,
+    fetchImpl: (async () => new Response("offline", { status: 503 })) as unknown as typeof fetch,
+  });
+
+  if (opts?.libraryDirs && opts.libraryDirs.length > 0) {
+    rt.config.hub = {
+      ...rt.config.hub!,
+      libraryDirs: opts.libraryDirs,
+    };
+  }
+
+  const token = "hub-book-test-token";
+  rt.config.auth.devices.push({
+    deviceId: "dev-hub-book",
+    deviceName: "BookTestDevice",
+    platform: "macos",
+    tokenHash: hashBearerToken(token),
+    createdAt: clock.now(),
+    lastSeenAt: clock.now(),
+  });
+  const authHeaders = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+  };
+  return { dir, rt, clock, authHeaders, token };
+}
+
+describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upsert、暖纸伴读与双向防剧透", () => {
+  test("确定性解析器：EPUB 元数据/封面/目录/段落 + TXT 章节切分与无标题分节 + Markdown 跳代码块", () => {
+    const epubRes = parseBookBytes(buildSyntheticEpub(), "star.epub");
+    expect(epubRes.format).toBe("epub");
+    expect(epubRes.title).toBe("星海漫游手记");
+    expect(epubRes.creator).toBe("合成作者甲");
+    expect(epubRes.publisher).toBe("暖纸出版社");
+    expect(epubRes.year).toBe(2024);
+    expect(epubRes.isbn).toBe("978-7-111-12345-6");
+    expect(epubRes.cover?.mimeType).toBe("image/png");
+    expect(epubRes.chapters.length).toBe(2);
+    expect(epubRes.chapters[0]?.title).toBe("第一章 启程的雨夜");
+    expect(epubRes.chapters[0]?.paragraphs.some((p) => p.includes("“该出发了”"))).toBe(true);
+    expect(epubRes.chapters[1]?.title).toBe("第二章 轨道灯塔");
+
+    const txtRaw = [
+      "第一章 初见",
+      "春风拂过老街的青石板。",
+      "茶馆门口挂着一只纸灯笼。",
+      "",
+      "第二章 重逢",
+      "秋天的时候他又路过这里。",
+    ].join("\n");
+    const txtRes = parseBookBytes(new TextEncoder().encode(txtRaw), "old-street.txt");
+    expect(txtRes.format).toBe("txt");
+    expect(txtRes.title).toBe("old-street");
+    expect(txtRes.chapters.length).toBe(2);
+    expect(txtRes.chapters[0]?.title).toBe("第一章 初见");
+    expect(txtRes.chapters[1]?.title).toBe("第二章 重逢");
+
+    const mdRaw = [
+      "# 手记标题",
+      "",
+      "## 第一节 笔记",
+      "```bash",
+      "# 代码注释不应切章",
+      "echo hi",
+      "```",
+      "普通正文段落。",
+      "",
+      "## 第二节 续篇",
+      "第二段内容。",
+    ].join("\n");
+    const mdRes = parseBookBytes(new TextEncoder().encode(mdRaw), "note.md");
+    expect(mdRes.format).toBe("md");
+    expect(mdRes.title).toBe("手记标题");
+    expect(mdRes.chapters.length).toBe(2);
+    expect(mdRes.chapters[0]?.title).toBe("第一节 笔记");
+    expect(mdRes.chapters[0]?.paragraphs.join("\n")).toContain("# 代码注释不应切章");
+  });
+
+  test("书房全链路：multipart EPUB 导入、封面落盘、白名单本地导入护栏、双向防剧透、reindex 与删除清理", async () => {
+    const allowedDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-lib-allowed-"));
+    const forbiddenDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-lib-forbid-"));
+    const { dir, rt, authHeaders, token } = await setupRuntime({ libraryDirs: [allowedDir] });
+    try {
+      // 1. multipart 上传 EPUB 建档
+      const form = new FormData();
+      form.append("file", new File([Buffer.from(buildSyntheticEpub())], "star-log.epub", { type: "application/epub+zip" }));
+      form.append("status", "doing");
+      const importRes = await rt.app.request("/api/v1/hub/items/book/import", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      });
+      expect(importRes.status).toBe(201);
+      const imported = (await importRes.json()) as {
+        item: { id: string; kind: string; title: string; coverMediaHash: string | null; meta: { chapterCount?: number; hasContent?: boolean } };
+      };
+      expect(imported.item.kind).toBe("book");
+      expect(imported.item.title).toBe("星海漫游手记");
+      expect(imported.item.coverMediaHash).toBeTruthy();
+      expect(imported.item.meta.hasContent).toBe(true);
+      expect(imported.item.meta.chapterCount).toBe(2);
+      const bookId = imported.item.id;
+
+      // 2. 查目录与章节正文
+      const tocRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/toc`, { headers: authHeaders });
+      expect(tocRes.status).toBe(200);
+      const toc = (await tocRes.json()) as { chapterCount: number; chapters: Array<{ chapterIndex: number; title: string }> };
+      expect(toc.chapterCount).toBe(2);
+      expect(toc.chapters[1]?.title).toBe("第二章 轨道灯塔");
+
+      // 3. User 在第 1 章，Psyber 在第 2 章留一条防剧透批注 -> User 读第 2 章时该批注应锁定折叠
+      await rt.app.request(`/api/v1/hub/items/${bookId}/participants/user`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ status: "doing", chapter: 1, para: 0 }),
+      });
+      rt.hub.upsertParticipant(bookId, "resident", { status: "doing", chapter: 2, para: 1 });
+      rt.hub.addNote(bookId, "resident", {
+        body: "原来信号来自未来的自己！",
+        chapter: 2,
+        para: 1,
+      });
+
+      const ch2LockedRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/chapters/2`, {
+        headers: authHeaders,
+      });
+      expect(ch2LockedRes.status).toBe(200);
+      const ch2Locked = (await ch2LockedRes.json()) as {
+        notes: Array<{ locked: boolean; body: string | null; anchorLabel: string | null }>;
+      };
+      expect(ch2Locked.notes.length).toBe(1);
+      expect(ch2Locked.notes[0]?.locked).toBe(true);
+      expect(ch2Locked.notes[0]?.body).toBeNull();
+
+      // User 追到第 2 章第 1 段后自动解锁
+      await rt.app.request(`/api/v1/hub/items/${bookId}/participants/user`, {
+        method: "PUT",
+        headers: authHeaders,
+        body: JSON.stringify({ status: "doing", chapter: 2, para: 1 }),
+      });
+      const ch2OpenRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/chapters/2`, {
+        headers: authHeaders,
+      });
+      const ch2Open = (await ch2OpenRes.json()) as { notes: Array<{ locked: boolean; body: string | null }> };
+      expect(ch2Open.notes[0]?.locked).toBe(false);
+      expect(ch2Open.notes[0]?.body).toContain("未来的自己");
+
+      // 4. 手动更换封面 & 重建章节索引
+      const coverForm = new FormData();
+      coverForm.append("file", new File([Buffer.from(TINY_PNG)], "custom.png", { type: "image/png" }));
+      const coverRes = await rt.app.request(`/api/v1/hub/items/${bookId}/cover`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: coverForm,
+      });
+      expect(coverRes.status).toBe(200);
+      const reindexRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/reindex`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(reindexRes.status).toBe(200);
+
+      // 5. 白名单本地目录导入（允许目录成功，未授权目录 403）
+      const okTxt = path.join(allowedDir, "allowed-story.txt");
+      const badTxt = path.join(forbiddenDir, "secret.txt");
+      await fs.writeFile(okTxt, "第一章 开始\n第一段文字。\n第二章 结束\n最后一段。", "utf8");
+      await fs.writeFile(badTxt, "第一章 机密\n禁止越权读取。", "utf8");
+
+      const badImport = await rt.app.request("/api/v1/hub/items/book/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ localFilePath: badTxt }),
+      });
+      expect(badImport.status).toBe(403);
+
+      const okImport = await rt.app.request("/api/v1/hub/items/book/import", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ localFilePath: okTxt }),
+      });
+      expect(okImport.status).toBe(201);
+
+      // 6. 删除托管书籍同时清理磁盘托管目录，但不删外部白名单原文件
+      const managedBookDir = path.join(dir, "library", "books", bookId);
+      expect(await fs.stat(managedBookDir).then(() => true).catch(() => false)).toBe(true);
+      const delRes = await rt.app.request(`/api/v1/hub/items/${bookId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delRes.status).toBe(200);
+      expect(await fs.stat(managedBookDir).then(() => true).catch(() => false)).toBe(false);
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+      await fs.rm(allowedDir, { recursive: true, force: true });
+      await fs.rm(forbiddenDir, { recursive: true, force: true });
+    }
+  });
+
+  test("统一全品类 hub.upsert 与书房 Tier 3 工具（hub.book_toc / hub.book_read_chapter 分页与防剧透）", async () => {
+    const { dir, rt } = await setupRuntime();
+    try {
+      const toolCtx = {
+        turnId: "t-book-1",
+        sessionId: "s-book-1",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      // 1. hub.upsert 支持书、影视、音乐三类统一入架并按名去重
+      const upsertBook = await rt.registry.invoke(
+        "hub.upsert",
+        {
+          kind: "book",
+          title: "看不见的城市",
+          creator: "卡尔维诺",
+          status: "want",
+          impression: "一直想和你一起翻翻看",
+        },
+        toolCtx,
+      );
+      expect(upsertBook.ok).toBe(true);
+      expect(upsertBook.output).toContain("书架子");
+
+      const upsertBookDup = await rt.registry.invoke(
+        "hub.upsert",
+        { kind: "book", title: "《看不见的城市》", status: "doing" },
+        toolCtx,
+      );
+      expect(upsertBookDup.ok).toBe(true);
+      expect(upsertBookDup.output).toContain("已有这本书");
+      expect(rt.hub.listItems({ kind: "book" }).length).toBe(1);
+
+      const upsertScreen = await rt.registry.invoke(
+        "hub.upsert",
+        { kind: "screen", title: "星际穿越", media_type: "movie", status: "want" },
+        toolCtx,
+      );
+      expect(upsertScreen.ok).toBe(true);
+      expect(rt.hub.listItems({ kind: "screen" }).length).toBe(1);
+
+      const upsertPl = await rt.registry.invoke(
+        "hub.upsert",
+        { kind: "music", music_action: "create_playlist", title: "看书背景音" },
+        toolCtx,
+      );
+      expect(upsertPl.ok).toBe(true);
+      expect(rt.hub.listItems({ kind: "music" }).length).toBe(1);
+
+      // 2. 给书挂载电子书正文并测试 hub.book_toc / hub.book_read_chapter
+      const bookItem = rt.hub.listItems({ kind: "book" })[0]!.item;
+      await rt.hub.importBookFile({
+        itemId: bookItem.id,
+        bytes: buildSyntheticEpub(),
+        filename: "cities.epub",
+      });
+      // User 在第 2 章留批注，而 Psyber 还没读到第 2 章 -> 读取第 2 章正文时批注应折叠防剧透
+      rt.hub.upsertParticipant(bookItem.id, "user", { status: "doing", chapter: 2, para: 1 });
+      rt.hub.addNote(bookItem.id, "user", {
+        body: "高能剧透：灯塔其实是回声！",
+        chapter: 2,
+        para: 1,
+      });
+
+      const tocRes = await rt.registry.invoke("hub.book_toc", { item_id: bookItem.id }, toolCtx);
+      expect(tocRes.ok).toBe(true);
+      expect(tocRes.output).toContain("第一章 启程的雨夜");
+      expect(tocRes.output).toContain("第二章 轨道灯塔");
+
+      const readCh2 = await rt.registry.invoke(
+        "hub.book_read_chapter",
+        { item_id: bookItem.id, chapter: 2 },
+        toolCtx,
+      );
+      expect(readCh2.ok).toBe(true);
+      expect(readCh2.output).toContain("跃迁结束后");
+      expect(readCh2.output).not.toContain("高能剧透");
+      expect(readCh2.output).toContain("防剧透暂未解锁");
+
+      // Psyber 更新进度到第 2 章第 1 段后，批注解锁可见
+      const updRes = await rt.registry.invoke(
+        "hub.update_progress",
+        { item_id: bookItem.id, status: "doing", chapter: 2, para: 1 },
+        toolCtx,
+      );
+      expect(updRes.ok).toBe(true);
+      const readCh2Unlocked = await rt.registry.invoke(
+        "hub.book_read_chapter",
+        { item_id: bookItem.id, chapter: 2 },
+        toolCtx,
+      );
+      expect(readCh2Unlocked.output).toContain("高能剧透：灯塔其实是回声");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Phase 2b 一起读伴读活动：开启/视口同步/与伴看互斥/Dynamic Tail 视口注入且严守防剧透", async () => {
+    const capturedPrompts: string[] = [];
+    const { dir, rt, authHeaders } = await setupRuntime({
+      captureChat: (msg) => capturedPrompts.push(msg),
+    });
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: buildSyntheticEpub(),
+        filename: "star.epub",
+      });
+      const bookId = imported.item.id;
+
+      // User 在第 1 章写一条批注，但 Psyber 尚未开始读（progress=0）-> 该批注应受防剧透保护
+      rt.hub.upsertParticipant(bookId, "user", { status: "doing", chapter: 1, para: 2 });
+      rt.hub.addNote(bookId, "user", {
+        body: "隐藏批注不应泄露给未解锁的 resident",
+        chapter: 1,
+        para: 2,
+      });
+
+      // 1. 开启一起读
+      const startRes = await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId, chapterIndex: 1, paraIndex: 1 }),
+      });
+      expect(startRes.status).toBe(200);
+      const startData = (await startRes.json()) as {
+        session: { slug: string; title: string; metadata: { itemId: string; chapterIndex: number; paraIndex: number } };
+      };
+      expect(startData.session.slug).toBe("reading");
+      expect(startData.session.title).toBe("星海漫游手记");
+      expect(startData.session.metadata.chapterIndex).toBe(1);
+
+      // 2. GET /api/v1/activities 返回当前共读会话
+      const actRes = await rt.app.request("/api/v1/activities?probe=0", { headers: authHeaders });
+      const actData = (await actRes.json()) as { activeSession: { slug: string; title: string } | null };
+      expect(actData.activeSession?.slug).toBe("reading");
+
+      // 3. 更新视口到第 1 章第 2 段
+      const vpRes = await rt.app.request("/api/v1/activities/reading/viewport", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId, chapterIndex: 1, paraIndex: 2 }),
+      });
+      expect(vpRes.status).toBe(200);
+
+      // 4. 发一条对话验证 Dynamic Tail 注入了 <active_activity type="reading"> 和视口原文，且不泄露未解锁批注
+      const chatRes = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ content: "你觉得这一段怎么样？" }),
+      });
+      expect(chatRes.status).toBe(202);
+      await rt.waitForIdle(5000);
+      expect(capturedPrompts.length).toBeGreaterThanOrEqual(1);
+      const lastPrompt = capturedPrompts[capturedPrompts.length - 1]!;
+      expect(lastPrompt).toContain('<active_activity type="reading">');
+      expect(lastPrompt).toContain("星海漫游手记");
+      expect(lastPrompt).toContain("保温杯搁在控制台边上");
+      expect(lastPrompt).not.toContain("隐藏批注不应泄露");
+      expect(lastPrompt).toContain("防剧透暂未解锁");
+
+      // 5. 结束共读后再发消息，不再注入 <active_activity type="reading">
+      const endRes = await rt.app.request("/api/v1/activities/reading/end", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(endRes.status).toBe(200);
+      const actAfterEnd = (await (
+        await rt.app.request("/api/v1/activities?probe=0", { headers: authHeaders })
+      ).json()) as { activeSession: unknown };
+      expect(actAfterEnd.activeSession).toBeNull();
+
+      // 6. 开启 cinema 伴看时，再开一起读应返回 409 ACTIVITY_CONFLICT
+      const cinemaStart = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ title: "测试电影" }),
+      });
+      expect(cinemaStart.status).toBe(200);
+      const conflictRes = await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId }),
+      });
+      expect(conflictRes.status).toBe(409);
+      await rt.app.request("/api/v1/activities/cinema/end", {
+        method: "POST",
+        headers: authHeaders,
+      });
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("回归修复：删批注不误关共读、stale 互斥与状态上报、古籍年份 1400 下限", async () => {
+    const { dir, rt, clock, authHeaders } = await setupRuntime();
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: buildSyntheticEpub(),
+        filename: "don-quixote.epub",
+      });
+      const bookId = imported.item.id;
+
+      // 1. 书籍 patchItem 支持 1880 之前的出版年（如 1605）
+      const patchRes = await rt.app.request(`/api/v1/hub/items/${bookId}`, {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({ year: 1605 }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as { item: { year: number | null } };
+      expect(patched.item.year).toBe(1605);
+
+      // 2. 开启一起读后，添加并删除批注不应中断当前共读会话
+      const startRes = await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId, chapterIndex: 1, paraIndex: 0 }),
+      });
+      expect(startRes.status).toBe(200);
+
+      const note = rt.hub.addNote(bookId, "user", {
+        body: "临时测试批注",
+        chapter: 1,
+        para: 0,
+      });
+      const delNoteRes = await rt.app.request(`/api/v1/hub/items/${bookId}/notes/${note.id}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delNoteRes.status).toBe(200);
+
+      const actAfterNoteDel = (await (
+        await rt.app.request("/api/v1/activities?probe=0", { headers: authHeaders })
+      ).json()) as { activeSession: { slug: string; status: string } | null };
+      expect(actAfterNoteDel.activeSession?.slug).toBe("reading");
+      expect(actAfterNoteDel.activeSession?.status).toBe("active");
+
+      // 3. 超过 45 分钟无翻页后，GET /api/v1/activities 应正确返回 reading 的 stale 状态
+      clock.advance(46 * 60_000);
+      const actStale = (await (
+        await rt.app.request("/api/v1/activities?probe=0", { headers: authHeaders })
+      ).json()) as { activeSession: { slug: string; status: string } | null };
+      expect(actStale.activeSession?.slug).toBe("reading");
+      expect(actStale.activeSession?.status).toBe("stale");
+
+      // 4. 删除整本书仍会结束当前共读会话
+      const delBookRes = await rt.app.request(`/api/v1/hub/items/${bookId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delBookRes.status).toBe(200);
+      const actAfterBookDel = (await (
+        await rt.app.request("/api/v1/activities?probe=0", { headers: authHeaders })
+      ).json()) as { activeSession: unknown };
+      expect(actAfterBookDel.activeSession).toBeNull();
+
+      // 5. 当 cinema 会话处于 stale 状态时，启动 reading 仍应返回 409 互斥冲突
+      const book2 = await rt.hub.importBookFile({
+        bytes: buildSyntheticEpub(),
+        filename: "second.epub",
+      });
+      const cinemaStart = await rt.app.request("/api/v1/activities/cinema/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ title: "旧放映" }),
+      });
+      expect(cinemaStart.status).toBe(200);
+      rt.db.query("UPDATE activity_sessions SET status = 'stale' WHERE slug = 'cinema' AND status = 'active'").run();
+
+      const conflictRes = await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: book2.item.id }),
+      });
+      expect(conflictRes.status).toBe(409);
+      await rt.app.request("/api/v1/activities/cinema/end", {
+        method: "POST",
+        headers: authHeaders,
+      });
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

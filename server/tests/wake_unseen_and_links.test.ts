@@ -279,10 +279,10 @@ describe("感知唤醒细化、工具语义兜底、共享空间未看提醒与�
       expect(seenRes.status).toBe(200);
       expect(((await seenRes.json()) as { unseenCount: number }).unseenCount).toBe(0);
 
-      // 4) Psyber 通过 hub.upsert_music 与 hub.add_note 产出新内容 -> 架子未看更新亮标，用户点开详情自动消标
+      // 4) Psyber 通过 hub.upsert 与 hub.add_note 产出新内容 -> 架子未看更新亮标，用户点开详情自动消标
       const createPlaylistRes = await rt.registry.invoke(
-        "hub.upsert_music",
-        { action: "create_playlist", title: "深夜开车歌单" },
+        "hub.upsert",
+        { kind: "music", music_action: "create_playlist", title: "深夜开车歌单" },
         {
           turnId: "turn-3",
           sessionId: sid,

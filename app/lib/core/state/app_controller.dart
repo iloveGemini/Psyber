@@ -160,6 +160,8 @@ class AppController {
   /// 架子（Activity Hub）实时变更版本号（收到 hub.updated SSE 时自增，触发已打开的架子页自动刷新）。
   final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> hubUnseenCountNotifier = ValueNotifier<int>(0);
+  /// 从阅读器「带这段去聊」带回的待填引用草稿（对话页消费后自动清零）。
+  final ValueNotifier<String?> pendingComposerQuoteNotifier = ValueNotifier<String?>(null);
 
   /// Spec 09：共享书桌与双向对称抽屉实时变更版本号与未看提醒/待回应查阅请求角标。
   final ValueNotifier<int> deskRevisionNotifier = ValueNotifier<int>(0);
@@ -1623,7 +1625,11 @@ class AppController {
     String? neteaseId,
     bool isCustomPlaylist = false,
     String? creator,
+    int? year,
     String? overview,
+    List<String>? tags,
+    String? isbn,
+    String? publisher,
     String? albumName,
     int? durationSec,
     String? coverUrl,
@@ -1643,7 +1649,11 @@ class AppController {
       neteaseId: neteaseId,
       isCustomPlaylist: isCustomPlaylist,
       creator: creator,
+      year: year,
       overview: overview,
+      tags: tags,
+      isbn: isbn,
+      publisher: publisher,
       albumName: albumName,
       durationSec: durationSec,
       coverUrl: coverUrl,
@@ -1789,6 +1799,8 @@ class AppController {
     String? quoteText,
     int? season,
     int? episode,
+    int? chapter,
+    int? para,
     String? anchorLabel,
     bool? spoilerGuard,
   }) async {
@@ -1802,6 +1814,8 @@ class AppController {
       quoteText: quoteText,
       season: season,
       episode: episode,
+      chapter: chapter,
+      para: para,
       anchorLabel: anchorLabel,
       spoilerGuard: spoilerGuard,
     );
@@ -1845,6 +1859,130 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return;
     await _api.deleteHubPlot(profile, itemId, plotId);
+  }
+
+  Future<HubItemSummary?> importHubBook({
+    List<int>? bytes,
+    String? filename,
+    String? localFilePath,
+    String? itemId,
+    String? title,
+    String? creator,
+    String? status,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.importHubBook(
+      profile,
+      bytes: bytes,
+      filename: filename,
+      localFilePath: localFilePath,
+      itemId: itemId,
+      title: title,
+      creator: creator,
+      status: status,
+    );
+    hubRevisionNotifier.value += 1;
+    return res;
+  }
+
+  Future<HubItemRecord?> uploadHubItemCover(
+    String itemId, {
+    required List<int> bytes,
+    required String filename,
+    required String mimeType,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.uploadHubItemCover(
+      profile,
+      itemId,
+      bytes: bytes,
+      filename: filename,
+      mimeType: mimeType,
+    );
+    hubRevisionNotifier.value += 1;
+    return res;
+  }
+
+  Future<HubBookTocView?> getHubBookToc(String itemId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getHubBookToc(profile, itemId);
+  }
+
+  Future<HubBookChapterDetail?> getHubBookChapter(
+    String itemId,
+    int chapterIndex,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getHubBookChapter(profile, itemId, chapterIndex);
+  }
+
+  Future<HubBookTocView?> reindexHubBook(String itemId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.reindexHubBook(profile, itemId);
+    hubRevisionNotifier.value += 1;
+    return res;
+  }
+
+  Future<ActivitySessionView?> startReadingActivity({
+    required String itemId,
+    int? chapterIndex,
+    int? paraIndex,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final session = await _api.startReadingActivity(
+      profile,
+      itemId: itemId,
+      chapterIndex: chapterIndex,
+      paraIndex: paraIndex,
+    );
+    activeActivityNotifier.value = session;
+    return session;
+  }
+
+  Future<ActivitySessionView?> updateReadingViewport({
+    required String itemId,
+    required int chapterIndex,
+    required int paraIndex,
+    bool syncProgress = true,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final session = await _api.updateReadingViewport(
+      profile,
+      itemId: itemId,
+      chapterIndex: chapterIndex,
+      paraIndex: paraIndex,
+      syncProgress: syncProgress,
+    );
+    activeActivityNotifier.value = session;
+    return session;
+  }
+
+  Future<void> endReadingActivity() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    await _api.endReadingActivity(profile);
+    if (activeActivityNotifier.value?.slug == 'reading') {
+      activeActivityNotifier.value = null;
+    }
+  }
+
+  void stageComposerQuote(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    pendingComposerQuoteNotifier.value = trimmed;
+  }
+
+  String? takeComposerQuote() {
+    final v = pendingComposerQuoteNotifier.value;
+    pendingComposerQuoteNotifier.value = null;
+    return v;
   }
 
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================

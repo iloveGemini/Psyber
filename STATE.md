@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（完成 `README.md` 与 `docs/` 全量契约文档与现行代码对齐；后端 310/310、客户端 119/119 全量通过）。
+> 最后更新：2026-12-16（落地「架子」Phase 2a+2b 书房、EPUB/TXT/MD 确定性解析、全品类 `hub.upsert`、上下滚动暖纸阅读器与「一起读」实时伴读；后端 315/315、客户端 122/122 全量通过）。
 
-## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
+## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **「架子」Phase 2a + 2b：书房、EPUB/TXT/MD 确定性解析、全品类 `hub.upsert`、暖纸上下滚动阅读器与「一起读」实时伴读（`docs/` + `server/` + `app/`，2026-12-16）**：
+  - **契约与存储**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md)（v0.4 §7.3）与 [docs/API.md](docs/API.md)；`core/db.ts` Migration v12 新增可重建派生表 `hub_book_chapters`；`core/config.ts` 新增 `hub.book`（`maxFileSizeMb`/`maxCharsPerRead`/`readingContextMaxChars`）与只读目录白名单 `hub.libraryDirs`。
+  - **后端解析、全品类工具与实时伴读**：新增零第三方依赖 `extensions/hub/book_parser.ts`（Bun `node:zlib` 确定性 ZIP/EPUB 解包含 zip-bomb 与路径穿越护栏、OPF/NAV/NCX/封面提取、TXT UTF-8/GB18030 自动解码与中英文章节切分、Markdown 跳代码块切章）；`hub/types.ts`/`service.ts`/`hub_routes.ts` 开放 `book` 品类、统一 `(chapterIndex, paraIndex)` 坐标与双向防剧透、支持 multipart 上传托管 `<dataDir>/library/books/` 与白名单本地导入、封面上传 `POST /hub/items/:id/cover`、目录/章节读取与 `reindex`；`hub/tools.ts` 将 `hub.upsert_music` 通用化为全品类 `hub.upsert`（`screen`/`music`/`book`），新增 `hub.book_toc` 与 `hub.book_read_chapter`（字数预算分页+防剧透）；新增 `extensions/hub/reading.ts`（`ReadingActivityPlugin` + `CompositeActivityProvider`）接入 `DirectEngine` 与 `/api/v1/activities/reading/{start,viewport,end}`，开启「一起读」时在 Dynamic Tail 注入 `<active_activity type="reading">` 当前视口原文窗并严守防剧透；新增 `server/tests/hub_book_and_reading.test.ts`（315/315 pass）。
+  - **Flutter 书架子、暖纸滚动阅读器与跨端伴读**：`hub_models.dart`/`api_client.dart`/`app_controller.dart` 接通书房、封面上传与一起读接口；新增 `book_file_picker.dart` 与 `book_reader_page.dart`（暖纸上下滚动按章阅读、字号/行距调节、双人进度标、点选段落内联「摘录 / 写批注 / 带这段去聊」、段内防剧透折叠拆阅、宽屏右侧「本章批注 / 边读边聊」分栏与「一起读」开关）；`shelf_page.dart`/`shelf_detail_page.dart` 开放「书」分栏、导入电子书/纸质建档双 Tab 弹窗、换封面与目录展开直跳阅读器；`activity_banner_slot.dart`/`room_shell.dart`/`chat_page.dart` 适配 `reading` 顶部「回到书页 / 结束共读」条与引用草稿预填；新增 `app/test/hub_book_reader_test.dart`（122/122 pass）。
 - **契约文档全量核对与对齐（`README.md` + `docs/`，2026-12-16）**：对齐 Tier 1 工具清单（12 基线 / 13 含 `web_search`，`share` 与 `fs_{read,write,edit}` 升入 Tier 1、`set_mood` 归 Tier 3）、移除废弃 `slots.vision` 与 `?systemAudio=1`/`system_audio.capture_*` 残留、统一暖纸日夜双态色板与移动端 `RoomShell` 设计（对齐 `DESIGN.md`）、同步 `SanitizedSettings`/`LlmConfig`/`recall` 轨道枚举/Prompt 版本号（`main.md` v28、`gist.md` v4）与 57 文件 310 项测试基线，并理清 `extensions/ -> memory/` 解耦及 `POST /stickers` 等代码/尾项清单。
 - **Spec 11 · 多模态能力三层分层、分级探针、统一分流与原生视频双路线（Phase 1–4 全栈落地 + 客户端原片上传接通，2026-12-15）**：
   - **契约与提示词**：同步 [docs/API.md](docs/API.md)、[Spec 01](docs/spec/01-engine-tools-prompts.md)、[Spec 04](docs/spec/04-api-and-flutter.md) 与 [Spec 11](docs/spec/11-multimodal-capabilities-and-routing.md)（v1.0）；新增 [`prompts/_multimodal-routing.md`](prompts/_multimodal-routing.md)（v1）并同步 [`prompts/README.md`](prompts/README.md)，以客观事实模板统一规范直传标记、同步摘要转述、降级占位与候选模型剥离文案。
@@ -93,10 +97,10 @@
 - **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
 - **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
-- **「架子」后续分期**：Phase 1a（影视）与 Phase 1b（音乐）已落地且 `book` 底层结构已留好，下一轮按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 接入 **Phase 2 书房（EPUB/TXT 解析、暖纸阅读器与伴读）**，再按需扩展本地影音与轻游戏。
+- **「架子」后续分期**：Phase 1a（影视）、Phase 1b（音乐）与 Phase 2a+2b（书房、EPUB/TXT/MD 暖纸滚动阅读器与「一起读」实时伴读）已全栈落地；下一轮按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 视需要接 **Phase 2c（日常 `<activity_hub>` 线索 + 对接 Spec 06 独处翻书脉冲）**，再按需扩展本地影音与轻游戏。
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-15）**：`bun run typecheck` 零错误；全量 `bun test` **310/310 pass**（57 个文件，5,079 断言，含 Spec 11 原生视频双路线、`digest` 按模型能力分档路由、`.mov`/`.webm` 媒体存储及 `videoClip` 重试/摘要/编辑/重摇保真回归）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **119/119 pass**（含 `VideoClipInfo` 与 `PendingVideoClip` 原片字段及多模态回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **315/315 pass**（58 个文件，5,170 断言，含 Phase 2a+2b 电子书解析、全品类 `hub.upsert`、双向防剧透、`ReadingActivityPlugin` 伴读与单向依赖红线回归）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **122/122 pass**（含 `hub_book_reader_test.dart` 书架导入、暖纸阅读器选段交互与 `ActivityBannerSlot` 伴读条回归）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

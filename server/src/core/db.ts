@@ -324,6 +324,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5(
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at, seq);
 `;
 
+const MIGRATION_012_HUB_BOOKS = `
+-- 电子书章节派生索引（Spec 07 §7.3，可随时从源文件重建；chapter_index 为 1-based）
+CREATE TABLE IF NOT EXISTS hub_book_chapters (
+  item_id       TEXT NOT NULL,
+  chapter_index INTEGER NOT NULL,
+  title         TEXT NOT NULL,
+  char_count    INTEGER NOT NULL,
+  para_count    INTEGER NOT NULL,
+  content_json  TEXT NOT NULL,
+  source_hash   TEXT NOT NULL,
+  PRIMARY KEY (item_id, chapter_index),
+  FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
+);
+`;
+
 /**
  * 打开 SQLite 数据库并启用 WAL + 外键 + 忙等待，保证单进程并发读写稳定。
  */
@@ -447,5 +462,10 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!v11) {
     db.exec(MIGRATION_011_SPACE);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (11, ?)").run(nowMs);
+  }
+  const v12 = db.query("SELECT 1 FROM _migrations WHERE version = 12").get();
+  if (!v12) {
+    db.exec(MIGRATION_012_HUB_BOOKS);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (12, ?)").run(nowMs);
   }
 }

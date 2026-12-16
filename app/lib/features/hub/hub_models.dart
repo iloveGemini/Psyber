@@ -1,10 +1,27 @@
-/// 「架子」（Activity Hub Phase 1a 影视 + Phase 1b 音乐，底层预留 book 书房）数据模型
-/// 对应 docs/spec/07-activity-hub.md §7.1–7.2。
+/// 「架子」（Activity Hub Phase 1a 影视 + Phase 1b 音乐 + Phase 2 书房）数据模型
+/// 对应 docs/spec/07-activity-hub.md §7.1–7.3。
 library;
 
-const List<String> hubActiveKinds = <String>['screen', 'music'];
+const List<String> hubActiveKinds = <String>['screen', 'music', 'book'];
 const List<String> hubAllKinds = <String>['screen', 'music', 'book'];
 const List<String> hubMusicTypes = <String>['track', 'album', 'playlist'];
+const int hubBookChapterStride = 100000;
+
+int encodeBookProgress(int chapterIndex, [int paraIndex = 0]) {
+  if (chapterIndex <= 0) return 0;
+  final p = paraIndex.clamp(0, hubBookChapterStride - 1);
+  return chapterIndex * hubBookChapterStride + p;
+}
+
+({int chapterIndex, int paraIndex}) decodeBookProgress(int progressValue) {
+  if (progressValue < hubBookChapterStride) {
+    return (chapterIndex: 0, paraIndex: 0);
+  }
+  return (
+    chapterIndex: progressValue ~/ hubBookChapterStride,
+    paraIndex: progressValue % hubBookChapterStride,
+  );
+}
 
 const List<String> hubParticipantStatuses = <String>[
   'want',
@@ -267,7 +284,12 @@ class HubItemRecord {
     this.isCustomPlaylist = false,
     this.tracks = const <HubMusicTrackEntry>[],
     this.bookFormat,
+    this.bookHasContent = false,
     this.chapterCount,
+    this.bookTotalChars,
+    this.bookFileName,
+    this.bookIsbn,
+    this.bookPublisher,
     this.lockedFields = const <String>[],
     this.enrichStatus = 'none',
     this.createdBy = 'user',
@@ -303,9 +325,14 @@ class HubItemRecord {
   final int? trackCount;
   final bool isCustomPlaylist;
   final List<HubMusicTrackEntry> tracks;
-  // 书房预留字段（下一轮 Phase 2）
+  // 书房专属字段（Phase 2）
   final String? bookFormat;
+  final bool bookHasContent;
   final int? chapterCount;
+  final int? bookTotalChars;
+  final String? bookFileName;
+  final String? bookIsbn;
+  final String? bookPublisher;
   final List<String> lockedFields;
   final String enrichStatus;
   final String createdBy;
@@ -354,7 +381,12 @@ class HubItemRecord {
           .map(HubMusicTrackEntry.fromJson)
           .toList(growable: false),
       bookFormat: _optStr(meta['format']),
+      bookHasContent: meta['hasContent'] == true,
       chapterCount: _optInt(meta['chapterCount']),
+      bookTotalChars: _optInt(meta['totalChars']),
+      bookFileName: _optStr(meta['fileName']),
+      bookIsbn: _optStr(meta['isbn']),
+      bookPublisher: _optStr(meta['publisher']),
       lockedFields: _strList(json['lockedFields']),
       enrichStatus: (json['enrichStatus'] ?? 'none').toString(),
       createdBy: (json['createdBy'] ?? 'user').toString(),
@@ -612,6 +644,146 @@ class TmdbSearchCandidate {
       year: _optInt(json['year']),
       overview: _optStr(json['overview']),
       posterUrl: _optStr(json['posterUrl']),
+    );
+  }
+}
+
+class HubBookChapterSummary {
+  const HubBookChapterSummary({
+    required this.chapterIndex,
+    required this.title,
+    this.charCount = 0,
+    this.paraCount = 0,
+  });
+
+  final int chapterIndex;
+  final String title;
+  final int charCount;
+  final int paraCount;
+
+  factory HubBookChapterSummary.fromJson(Map<String, dynamic> json) {
+    return HubBookChapterSummary(
+      chapterIndex: _optInt(json['chapterIndex']) ?? 1,
+      title: (json['title'] ?? '').toString(),
+      charCount: _optInt(json['charCount']) ?? 0,
+      paraCount: _optInt(json['paraCount']) ?? 0,
+    );
+  }
+}
+
+class HubBookParticipantCoord {
+  const HubBookParticipantCoord({
+    required this.chapterIndex,
+    required this.paraIndex,
+    required this.status,
+  });
+
+  final int chapterIndex;
+  final int paraIndex;
+  final String status;
+
+  factory HubBookParticipantCoord.fromJson(Map<String, dynamic> json) {
+    return HubBookParticipantCoord(
+      chapterIndex: _optInt(json['chapterIndex']) ?? 0,
+      paraIndex: _optInt(json['paraIndex']) ?? 0,
+      status: (json['status'] ?? 'want').toString(),
+    );
+  }
+}
+
+class HubBookTocView {
+  const HubBookTocView({
+    required this.itemId,
+    required this.title,
+    this.format,
+    this.hasContent = false,
+    this.chapterCount = 0,
+    this.totalChars = 0,
+    this.chapters = const <HubBookChapterSummary>[],
+    this.userCoord,
+    this.residentCoord,
+  });
+
+  final String itemId;
+  final String title;
+  final String? format;
+  final bool hasContent;
+  final int chapterCount;
+  final int totalChars;
+  final List<HubBookChapterSummary> chapters;
+  final HubBookParticipantCoord? userCoord;
+  final HubBookParticipantCoord? residentCoord;
+
+  factory HubBookTocView.fromJson(Map<String, dynamic> json) {
+    final rawChapters = json['chapters'] is List<dynamic>
+        ? json['chapters'] as List<dynamic>
+        : const <dynamic>[];
+    final parts = json['participants'] is Map<String, dynamic>
+        ? json['participants'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    final rawUser = parts['user'];
+    final rawResident = parts['resident'];
+    return HubBookTocView(
+      itemId: (json['itemId'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      format: _optStr(json['format']),
+      hasContent: json['hasContent'] == true,
+      chapterCount: _optInt(json['chapterCount']) ?? rawChapters.length,
+      totalChars: _optInt(json['totalChars']) ?? 0,
+      chapters: rawChapters
+          .whereType<Map<String, dynamic>>()
+          .map(HubBookChapterSummary.fromJson)
+          .toList(growable: false),
+      userCoord: rawUser is Map<String, dynamic>
+          ? HubBookParticipantCoord.fromJson(rawUser)
+          : null,
+      residentCoord: rawResident is Map<String, dynamic>
+          ? HubBookParticipantCoord.fromJson(rawResident)
+          : null,
+    );
+  }
+}
+
+class HubBookChapterDetail {
+  const HubBookChapterDetail({
+    required this.itemId,
+    required this.chapterIndex,
+    required this.title,
+    this.charCount = 0,
+    this.paraCount = 0,
+    this.totalChapters = 1,
+    this.paragraphs = const <String>[],
+    this.notes = const <HubNoteView>[],
+  });
+
+  final String itemId;
+  final int chapterIndex;
+  final String title;
+  final int charCount;
+  final int paraCount;
+  final int totalChapters;
+  final List<String> paragraphs;
+  final List<HubNoteView> notes;
+
+  factory HubBookChapterDetail.fromJson(Map<String, dynamic> json) {
+    final rawParas = json['paragraphs'] is List<dynamic>
+        ? json['paragraphs'] as List<dynamic>
+        : const <dynamic>[];
+    final rawNotes = json['notes'] is List<dynamic>
+        ? json['notes'] as List<dynamic>
+        : const <dynamic>[];
+    return HubBookChapterDetail(
+      itemId: (json['itemId'] ?? '').toString(),
+      chapterIndex: _optInt(json['chapterIndex']) ?? 1,
+      title: (json['title'] ?? '').toString(),
+      charCount: _optInt(json['charCount']) ?? 0,
+      paraCount: _optInt(json['paraCount']) ?? rawParas.length,
+      totalChapters: _optInt(json['totalChapters']) ?? 1,
+      paragraphs: rawParas.whereType<String>().toList(growable: false),
+      notes: rawNotes
+          .whereType<Map<String, dynamic>>()
+          .map(HubNoteView.fromJson)
+          .toList(growable: false),
     );
   }
 }

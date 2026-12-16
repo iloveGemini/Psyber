@@ -67,6 +67,7 @@ import {
   type HubPlotSynthesizerFn,
 } from "./extensions/hub/plot_synthesizer.ts";
 import { HubService } from "./extensions/hub/service.ts";
+import { CompositeActivityProvider, ReadingActivityPlugin } from "./extensions/hub/reading.ts";
 import { registerHubTools } from "./extensions/hub/tools.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
 import { registerCustomizeTool } from "./extensions/customize.ts";
@@ -249,6 +250,7 @@ export interface PsyberRuntime {
   media: MediaStore;
   mcp: McpManager;
   cinema: CinemaActivityPlugin;
+  reading: ReadingActivityPlugin;
   music: MusicService;
   hub: HubService;
   space: SpaceService;
@@ -558,6 +560,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   let hubPlotSynthesizerHook: HubPlotSynthesizerFn | undefined;
   let hubDigestConfiguredHook: (() => boolean) | undefined;
+  let onHubItemDeletedHook: ((itemId: string) => void) | undefined;
   const hub = new HubService({
     db,
     dataDir,
@@ -572,7 +575,24 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onUpdated: (itemId) => {
       sse.emit("hub.updated", { itemId });
     },
+    onDeleted: (itemId) => {
+      onHubItemDeletedHook?.(itemId);
+    },
   });
+  const reading = new ReadingActivityPlugin({
+    db,
+    clock,
+    hub,
+    onSessionUpdated: (session) => {
+      sse.emit("activity.updated", { session });
+    },
+  });
+  onHubItemDeletedHook = (itemId) => {
+    const active = reading.getActiveSession();
+    if (active && (active.metadata.itemId as string | undefined) === itemId) {
+      reading.end();
+    }
+  };
   registerHubTools(registry, hub);
   onCinemaSessionHubSyncHook = (session) => {
     hub.syncCinemaSession(session);
@@ -1303,7 +1323,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     modelCatalog,
     probeCache,
     forceDigestModel: Boolean(opts.digestModel),
-    activityProvider: cinema,
+    activityProvider: new CompositeActivityProvider([cinema, reading]),
     perceptionProvider: {
       getContextLine: (o) => perception.renderContextLine(o),
     },
@@ -3034,6 +3054,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    reading,
     music,
     hub,
     space,
@@ -3063,6 +3084,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           registry.setDisabledTools(config.disabledTools ?? []);
         }
       } else {
+        reading.end();
         registry.unregisterByPrefix("hub.");
       }
     },
@@ -3175,6 +3197,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     media,
     mcp,
     cinema,
+    reading,
     music,
     hub,
     space,

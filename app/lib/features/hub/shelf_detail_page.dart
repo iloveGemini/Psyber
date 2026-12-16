@@ -4,16 +4,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
+import 'book_file_picker.dart';
+import 'book_reader_page.dart';
 import 'hub_models.dart';
 
-/// 「架子」影视作品详情页（Spec 07 §7.1）：
-/// - 作品客观资料（TMDB 补全 + 手改即锁定不覆盖 + 手动换 TMDB 匹配）
-/// - 双人状态卡（我可改状态/进度/态度/一句话；Psyber 只读由它自己写）
-/// - 已归档分集剧情（来自 cinema 伴看实录 digest，超进度折叠防剧透，支持单次提前看）
-/// - 双人批注与摘录（对称防剧透折叠，拆阅记录回执）
+/// 「架子」作品详情页（Spec 07 §7.1–7.3：影视 / 音乐 / 书房）。
 class ShelfDetailPage extends StatefulWidget {
   const ShelfDetailPage({
     super.key,
@@ -25,6 +24,9 @@ class ShelfDetailPage extends StatefulWidget {
     this.desktopSidebarCollapsed = false,
     this.bottomClearance = 0,
     this.onClose,
+    this.imagePicker,
+    this.bookFilePicker,
+    this.onDiscussInChat,
   });
 
   final AppController controller;
@@ -35,6 +37,9 @@ class ShelfDetailPage extends StatefulWidget {
   final bool desktopSidebarCollapsed;
   final double bottomClearance;
   final ValueChanged<bool>? onClose;
+  final ImageFilePicker? imagePicker;
+  final BookFilePicker? bookFilePicker;
+  final VoidCallback? onDiscussInChat;
 
   @override
   State<ShelfDetailPage> createState() => _ShelfDetailPageState();
@@ -55,6 +60,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   bool _loadingLyrics = false;
   HubMusicLyricsView? _lyrics;
   String? _lyricsError;
+  HubBookTocView? _bookToc;
+  bool _loadingBookToc = false;
+  bool _tocExpanded = false;
 
   @override
   void initState() {
@@ -89,6 +97,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         _loading = false;
         _error = null;
       });
+      if (d != null && d.item.isBook && d.item.bookHasContent) {
+        unawaited(_loadBookToc());
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -514,6 +525,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     if (detail == null) return;
     final item = detail.item;
     final isMusic = item.isMusic;
+    final isBook = item.isBook;
     final titleCtrl = TextEditingController(text: item.title);
     final subtitleCtrl = TextEditingController(text: item.subtitle ?? '');
     final creatorCtrl = TextEditingController(text: item.creator ?? '');
@@ -526,7 +538,14 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         final colors = ctx.colors;
         return AlertDialog(
           backgroundColor: colors.letterSurface,
-          title: Text(isMusic ? '编辑音乐资料' : '编辑作品资料', style: TextStyle(fontSize: 16, color: colors.inkDeep)),
+          title: Text(
+            isMusic
+                ? '编辑音乐资料'
+                : isBook
+                    ? '编辑书籍资料'
+                    : '编辑作品资料',
+            style: TextStyle(fontSize: 16, color: colors.inkDeep),
+          ),
           content: SizedBox(
             width: 440,
             child: SingleChildScrollView(
@@ -537,18 +556,30 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                   Text(
                     isMusic
                         ? '你手改过的字段会自动锁定，以后网易云同步不会覆盖。'
-                        : '你手改过的字段会自动锁定，以后 TMDB 补全不会覆盖。',
+                        : isBook
+                            ? '手改字段会自动锁定，重新导入电子书时不会覆盖。'
+                            : '你手改过的字段会自动锁定，以后 TMDB 补全不会覆盖。',
                     style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                   ),
                   const SizedBox(height: 10),
                   TextField(
                     controller: titleCtrl,
-                    decoration: InputDecoration(labelText: isMusic ? '名称' : '片名', isDense: true),
+                    decoration: InputDecoration(
+                      labelText: isMusic
+                          ? '名称'
+                          : isBook
+                              ? '书名'
+                              : '片名',
+                      isDense: true,
+                    ),
                   ),
                   const SizedBox(height: 8),
                   TextField(
                     controller: subtitleCtrl,
-                    decoration: InputDecoration(labelText: isMusic ? '副标题 / 收录信息' : '原名 / 副标题', isDense: true),
+                    decoration: InputDecoration(
+                      labelText: isMusic ? '副标题 / 收录信息' : '原名 / 副标题',
+                      isDense: true,
+                    ),
                   ),
                   const SizedBox(height: 8),
                   Row(
@@ -557,7 +588,14 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                         flex: 2,
                         child: TextField(
                           controller: creatorCtrl,
-                          decoration: InputDecoration(labelText: isMusic ? '歌手 / 创建者' : '导演 / 主创', isDense: true),
+                          decoration: InputDecoration(
+                            labelText: isMusic
+                                ? '歌手 / 创建者'
+                                : isBook
+                                    ? '作者'
+                                    : '导演 / 主创',
+                            isDense: true,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -600,8 +638,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       final yrStr = yearCtrl.text.trim();
       if (yrStr.isNotEmpty) {
         final parsedYr = int.tryParse(yrStr);
-        if (parsedYr == null || parsedYr < 1880 || parsedYr > 2100) {
-          _toast('年份格式无效（请填 1880–2100 的四位数字，或留空）');
+        final minYear = isBook ? 1400 : 1880;
+        if (parsedYr == null || parsedYr < minYear || parsedYr > 2100) {
+          _toast('年份格式无效（请填 $minYear–2100 的四位数字，或留空）');
           titleCtrl.dispose();
           subtitleCtrl.dispose();
           creatorCtrl.dispose();
@@ -638,6 +677,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     if (detail == null) return;
     final kind = detail.item.kind;
     final isMusic = detail.item.isMusic;
+    final isBook = detail.item.isBook;
     final cur = detail.userParticipant;
     String status = cur?.status ?? (isMusic ? 'done' : 'doing');
     String? stance = cur?.stance;
@@ -652,7 +692,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           return AlertDialog(
             backgroundColor: colors.letterSurface,
             title: Text(
-              isMusic ? '更新我的听歌记录' : '更新我的观看记录',
+              isMusic
+                  ? '更新我的听歌记录'
+                  : isBook
+                      ? '更新我的阅读记录'
+                      : '更新我的观看记录',
               style: TextStyle(fontSize: 16, color: colors.inkDeep),
             ),
             content: SizedBox(
@@ -680,9 +724,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       const SizedBox(height: 12),
                       TextField(
                         controller: progressCtrl,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: '当前进度（选填）',
-                          hintText: '例如 S1E04 23:40 或 第 5 集',
+                          hintText: isBook ? '例如 第 5 章 或 第 3 章 第 12 段' : '例如 S1E04 23:40 或 第 5 集',
                           isDense: true,
                         ),
                       ),
@@ -1008,10 +1052,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final detail = _detail;
     final titleText = detail?.item.title ?? widget.initialTitle ?? '作品详情';
     final isMusic = detail?.item.isMusic == true;
+    final isBook = detail?.item.isBook == true;
     final isCustomPlaylist = detail?.item.isCustomPlaylist == true;
     final detailActions = <Widget>[
       if (detail != null) ...[
-        if (!isCustomPlaylist)
+        if (!isCustomPlaylist && !isBook)
           IconButton(
             tooltip: isMusic ? '同步网易云资料' : '重拉 TMDB 资料',
             onPressed: _busyAction ? null : () => unawaited(_runEnrich()),
@@ -1021,12 +1066,23 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           icon: Icon(PhosphorIconsLight.dotsThreeVertical, size: 20, color: colors.inkQuiet),
           onSelected: (value) {
             if (value == 'edit') unawaited(_openEditObjectiveDialog());
+            if (value == 'cover') unawaited(_changeCover());
             if (value == 'tmdb') unawaited(_openTmdbPicker());
+            if (value == 'attach_book') unawaited(_attachBookFile());
+            if (value == 'reindex_book') unawaited(_reindexBook());
             if (value == 'delete') unawaited(_confirmDeleteItem());
           },
           itemBuilder: (_) => [
             const PopupMenuItem(value: 'edit', child: Text('编辑资料')),
-            if (!isMusic) const PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
+            const PopupMenuItem(value: 'cover', child: Text('上传 / 更换封面')),
+            if (isBook)
+              PopupMenuItem(
+                value: 'attach_book',
+                child: Text(detail.item.bookHasContent ? '更换电子书文件' : '导入电子书（EPUB/TXT/MD）'),
+              ),
+            if (isBook && detail.item.bookHasContent)
+              const PopupMenuItem(value: 'reindex_book', child: Text('重新解析章节目录')),
+            if (!isMusic && !isBook) const PopupMenuItem(value: 'tmdb', child: Text('换一个 TMDB 匹配')),
             const PopupMenuItem(value: 'delete', child: Text('从架子上删除')),
           ],
         ),
@@ -1063,10 +1119,11 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                             _buildMusicLyricsSection(detail)
                           else
                             _buildMusicTracksSection(detail),
+                        ] else if (detail.item.isBook) ...[
+                          _buildBookSection(detail),
                         ] else if (detail.item.isScreen) ...[
                           _buildPlotsSection(detail),
                         ],
-                        // 下一轮书房 Phase 2（detail.item.isBook）直接在此插入章节目录与暖纸阅读器入口
                         const SizedBox(height: 18),
                         _buildNotesSection(detail),
                       ],
@@ -1143,6 +1200,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     final coverUrl = _resolveCoverUrl(item);
     final token = widget.controller.profileNotifier.value?.token;
     final isMusic = item.isMusic;
+    final isBook = item.isBook;
     final enrichLabel = hubEnrichStatusLabel(item.enrichStatus, kind: item.kind);
     final canPlay = isMusic && (item.musicType == 'track' || item.tracks.isNotEmpty);
 
@@ -1171,13 +1229,21 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                     headers: {'Authorization': 'Bearer $token'},
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Icon(
-                      isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                      isMusic
+                          ? PhosphorIconsLight.vinylRecord
+                          : isBook
+                              ? PhosphorIconsLight.bookOpenText
+                              : PhosphorIconsLight.filmSlate,
                       size: 28,
                       color: colors.inkFaint,
                     ),
                   )
                 : Icon(
-                    isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                    isMusic
+                        ? PhosphorIconsLight.vinylRecord
+                        : isBook
+                            ? PhosphorIconsLight.bookOpenText
+                            : PhosphorIconsLight.filmSlate,
                     size: 28,
                     color: colors.inkFaint,
                   ),
@@ -1215,6 +1281,13 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                         ),
                         accent: item.isCustomPlaylist,
                       ),
+                    if (isBook)
+                      _tagChip(
+                        item.bookHasContent
+                            ? '${(item.bookFormat ?? 'TXT').toUpperCase()} · 共 ${item.chapterCount ?? 0} 章'
+                            : '纸质 / 外站手账',
+                        accent: item.bookHasContent,
+                      ),
                     if (item.year != null) _tagChip('${item.year}'),
                     if (isMusic && item.durationSec != null && item.durationSec! > 0)
                       _tagChip(hubFormatDuration(item.durationSec)),
@@ -1240,7 +1313,16 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                   Text(
                     isMusic
                         ? '${item.musicType == 'playlist' ? '创建者' : '歌手'}：${item.creator}'
-                        : '主创 / 导演：${item.creator}',
+                        : isBook
+                            ? '作者：${item.creator}'
+                            : '主创 / 导演：${item.creator}',
+                    style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                  ),
+                ],
+                if (isBook && item.bookPublisher != null) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    '出版社：${item.bookPublisher}',
                     style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
                   ),
                 ],
@@ -1955,6 +2037,248 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             );
           }),
       ],
+    );
+  }
+
+  Future<void> _loadBookToc() async {
+    if (_loadingBookToc) return;
+    setState(() => _loadingBookToc = true);
+    try {
+      final toc = await widget.controller.getHubBookToc(widget.itemId);
+      if (mounted) {
+        setState(() {
+          _bookToc = toc;
+          _loadingBookToc = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingBookToc = false);
+    }
+  }
+
+  Future<void> _openBookReader({int? chapter, int? para}) async {
+    final detail = _detail;
+    if (detail == null) return;
+    final userPart = detail.userParticipant;
+    final decoded = userPart != null
+        ? decodeBookProgress(userPart.progressValue)
+        : (chapterIndex: 0, paraIndex: 0);
+    final startCh = chapter ?? (decoded.chapterIndex > 0 ? decoded.chapterIndex : 1);
+    final startPara = para ?? (chapter == null ? decoded.paraIndex : 0);
+
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => BookReaderPage(
+          controller: widget.controller,
+          itemId: detail.item.id,
+          bookTitle: detail.item.title,
+          initialChapter: startCh,
+          initialPara: startPara,
+          onDiscussInChat: widget.onDiscussInChat,
+        ),
+      ),
+    );
+    if (mounted) {
+      unawaited(_load(silent: true));
+    }
+  }
+
+  Future<void> _attachBookFile() async {
+    if (_busyAction) return;
+    final picker = widget.bookFilePicker ?? defaultPlatformBookFilePicker;
+    final picked = await picker();
+    if (picked == null || !mounted) return;
+    setState(() => _busyAction = true);
+    try {
+      await widget.controller.importHubBook(
+        itemId: widget.itemId,
+        bytes: picked.bytes,
+        filename: picked.filename,
+      );
+      await _load(silent: true);
+      if (mounted) _toast('已导入电子书《${picked.filename}》');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('导入电子书失败');
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Future<void> _reindexBook() async {
+    if (_busyAction) return;
+    setState(() => _busyAction = true);
+    try {
+      final toc = await widget.controller.reindexHubBook(widget.itemId);
+      if (mounted) {
+        setState(() => _bookToc = toc);
+        await _load(silent: true);
+        _toast('已重新解析目录（共 ${toc?.chapterCount ?? 0} 章）');
+      }
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('重新解析失败');
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Future<void> _changeCover() async {
+    if (_busyAction) return;
+    final picker = widget.imagePicker ?? defaultPlatformImagePicker;
+    final picked = await picker();
+    if (picked == null || picked.bytes.isEmpty || !mounted) return;
+    setState(() => _busyAction = true);
+    try {
+      await widget.controller.uploadHubItemCover(
+        widget.itemId,
+        bytes: picked.bytes,
+        filename: picked.filename,
+        mimeType: picked.mimeType,
+      );
+      await _load(silent: true);
+      if (mounted) _toast('封面已更新');
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('上传封面失败');
+    } finally {
+      if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Widget _buildBookSection(HubItemDetail detail) {
+    final colors = context.colors;
+    final item = detail.item;
+    final hasContent = item.bookHasContent;
+    final userPart = detail.userParticipant;
+    final decodedUser = userPart != null
+        ? decodeBookProgress(userPart.progressValue)
+        : (chapterIndex: 0, paraIndex: 0);
+    final chapters = _bookToc?.chapters ?? const <HubBookChapterSummary>[];
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(PhosphorIconsLight.bookOpenText, size: 17, color: colors.inkDeep),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  hasContent
+                      ? '暖纸书房 · ${item.chapterCount ?? chapters.length} 章${item.bookTotalChars != null ? ' · 约 ${(item.bookTotalChars! / 10000).toStringAsFixed(1)} 万字' : ''}'
+                      : '纸质 / 外站书手账',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: colors.inkDeep),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (hasContent) ...[
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  key: const Key('hub_book_open_reader_button'),
+                  onPressed: _busyAction ? null : () => unawaited(_openBookReader()),
+                  icon: const Icon(PhosphorIconsLight.bookOpen, size: 16),
+                  label: Text(
+                    decodedUser.chapterIndex > 0
+                        ? '继续阅读（第 ${decodedUser.chapterIndex} 章）'
+                        : '开始阅读',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _loadingBookToc
+                      ? null
+                      : () {
+                          setState(() => _tocExpanded = !_tocExpanded);
+                          if (_tocExpanded && _bookToc == null) {
+                            unawaited(_loadBookToc());
+                          }
+                        },
+                  icon: Icon(
+                    _tocExpanded ? PhosphorIconsLight.caretUp : PhosphorIconsLight.listBullets,
+                    size: 16,
+                  ),
+                  label: Text(_tocExpanded ? '收起目录' : '展开目录'),
+                ),
+              ],
+            ),
+            if (_tocExpanded) ...[
+              const SizedBox(height: 12),
+              Divider(height: 1, color: colors.hairline),
+              if (_loadingBookToc)
+                const Padding(
+                  padding: EdgeInsets.all(14),
+                  child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                )
+              else if (chapters.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text('暂无章节', style: TextStyle(fontSize: 12.5, color: colors.inkQuiet)),
+                )
+              else
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: chapters.length,
+                    separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                    itemBuilder: (ctx, idx) {
+                      final ch = chapters[idx];
+                      final isUserCh = decodedUser.chapterIndex == ch.chapterIndex;
+                      final isResidentCh = _bookToc?.residentCoord?.chapterIndex == ch.chapterIndex;
+                      return ListTile(
+                        dense: true,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                        title: Text(
+                          '${ch.chapterIndex}. ${ch.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: isUserCh ? FontWeight.w600 : FontWeight.w400,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${ch.charCount} 字${isUserCh ? ' · 我在这里' : ''}${isResidentCh ? ' · ${_residentName()} 在这里' : ''}',
+                          style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                        ),
+                        trailing: Icon(PhosphorIconsLight.caretRight, size: 14, color: colors.inkFaint),
+                        onTap: () => unawaited(_openBookReader(chapter: ch.chapterIndex, para: 0)),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ] else ...[
+            Text(
+              '目前只记录了书目与进度；如果你手头有 EPUB / TXT / MD 电子书文件，可以随时导入进书房，解锁暖纸阅读器与「一起读」伴读。',
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.tonalIcon(
+              key: const Key('hub_book_attach_file_button'),
+              onPressed: _busyAction ? null : () => unawaited(_attachBookFile()),
+              icon: const Icon(PhosphorIconsLight.fileArrowUp, size: 16),
+              label: const Text('导入电子书（EPUB / TXT / MD）'),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

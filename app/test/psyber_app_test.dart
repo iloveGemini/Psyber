@@ -1768,7 +1768,11 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? neteaseId,
     bool isCustomPlaylist = false,
     String? creator,
+    int? year,
     String? overview,
+    List<String>? tags,
+    String? isbn,
+    String? publisher,
     String? albumName,
     int? durationSec,
     String? coverUrl,
@@ -1782,7 +1786,11 @@ class FakePsyberApiClient implements PsyberApiClient {
         kind: kind,
         title: title,
         creator: creator,
+        year: year,
         overview: overview,
+        tags: tags ?? const <String>[],
+        bookIsbn: isbn,
+        bookPublisher: publisher,
         musicType: musicType,
         neteaseId: neteaseId,
         isCustomPlaylist: isCustomPlaylist,
@@ -2012,19 +2020,36 @@ class FakePsyberApiClient implements PsyberApiClient {
     String? quoteText,
     int? season,
     int? episode,
+    int? chapter,
+    int? para,
     String? anchorLabel,
     bool? spoilerGuard,
   }) async {
-    return HubNoteView(
-      id: 'note_new',
+    final note = HubNoteView(
+      id: 'note_${DateTime.now().microsecondsSinceEpoch}',
       itemId: itemId,
       actor: 'user',
       noteType: noteType,
+      anchorOrder: chapter != null ? encodeBookProgress(chapter, para ?? 0) : 0,
       body: body,
       quoteText: quoteText,
-      anchorLabel: anchorLabel,
+      anchorLabel: anchorLabel ??
+          (chapter != null
+              ? (para != null ? '第 $chapter 章 · 第 ${para + 1} 段' : '第 $chapter 章')
+              : null),
       spoilerGuard: spoilerGuard ?? true,
     );
+    final detail = hubDetails[itemId];
+    if (detail != null) {
+      hubDetails[itemId] = HubItemDetail(
+        item: detail.item,
+        userParticipant: detail.userParticipant,
+        residentParticipant: detail.residentParticipant,
+        notes: <HubNoteView>[...detail.notes, note],
+        plots: detail.plots,
+      );
+    }
+    return note;
   }
 
   @override
@@ -2163,6 +2188,205 @@ class FakePsyberApiClient implements PsyberApiClient {
         notes: detail.notes,
         plots: detail.plots.where((p) => p.id != plotId).toList(growable: false),
       );
+    }
+  }
+
+  final Map<String, HubBookTocView> hubBookTocs = <String, HubBookTocView>{};
+  final Map<String, Map<int, HubBookChapterDetail>> hubBookChapters =
+      <String, Map<int, HubBookChapterDetail>>{};
+  int readingStartCalls = 0;
+  int readingViewportCalls = 0;
+  int readingEndCalls = 0;
+
+  @override
+  Future<HubItemSummary> importHubBook(
+    ConnectionProfile profile, {
+    List<int>? bytes,
+    String? filename,
+    String? localFilePath,
+    String? itemId,
+    String? title,
+    String? creator,
+    String? status,
+  }) async {
+    final id = itemId ?? 'book_${hubItems.length + 1}';
+    final strippedFilename = (filename ?? '')
+        .replaceFirst(RegExp(r'\.(epub|txt|md)$', caseSensitive: false), '')
+        .trim();
+    final resolvedTitle = (title != null && title.trim().isNotEmpty)
+        ? title.trim()
+        : (strippedFilename.isNotEmpty ? strippedFilename : '导入的电子书');
+    final rec = HubItemRecord(
+      id: id,
+      kind: 'book',
+      title: resolvedTitle,
+      creator: creator,
+      bookFormat: (filename ?? localFilePath ?? '').toLowerCase().endsWith('.txt') ? 'txt' : 'epub',
+      bookHasContent: true,
+      chapterCount: 2,
+      bookTotalChars: 320,
+      bookFileName: filename ?? 'book.epub',
+    );
+    final summary = HubItemSummary(
+      item: rec,
+      userParticipant: HubParticipantRecord(
+        itemId: id,
+        actor: 'user',
+        status: status ?? 'want',
+      ),
+    );
+    hubItems.removeWhere((e) => e.item.id == id);
+    hubItems.insert(0, summary);
+    hubDetails[id] = HubItemDetail(
+      item: rec,
+      userParticipant: summary.userParticipant,
+    );
+    hubBookTocs[id] = HubBookTocView(
+      itemId: id,
+      title: resolvedTitle,
+      format: rec.bookFormat,
+      hasContent: true,
+      chapterCount: 2,
+      totalChars: 320,
+      chapters: const <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 启程', charCount: 160, paraCount: 2),
+        HubBookChapterSummary(chapterIndex: 2, title: '第二章 灯塔', charCount: 160, paraCount: 2),
+      ],
+    );
+    hubBookChapters[id] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: id,
+        chapterIndex: 1,
+        title: '第一章 启程',
+        charCount: 160,
+        paraCount: 2,
+        totalChapters: 2,
+        paragraphs: const <String>[
+          '窗外的雨敲在老旧舷窗上，像一封迟到十年的信。',
+          '她把保温杯搁在控制台边上，盯着绿色的航线光点发呆。',
+        ],
+      ),
+      2: HubBookChapterDetail(
+        itemId: id,
+        chapterIndex: 2,
+        title: '第二章 灯塔',
+        charCount: 160,
+        paraCount: 2,
+        totalChapters: 2,
+        paragraphs: const <String>[
+          '跃迁结束后，整片星区安静得能听见冷却泵的低鸣。',
+          '灯塔守望员在日志最后一页写下了真相。',
+        ],
+      ),
+    };
+    return summary;
+  }
+
+  @override
+  Future<HubItemRecord> uploadHubItemCover(
+    ConnectionProfile profile,
+    String itemId, {
+    required List<int> bytes,
+    required String filename,
+    required String mimeType,
+  }) async {
+    final existing = hubDetails[itemId]?.item;
+    return existing ??
+        HubItemRecord(id: itemId, kind: 'book', title: '封面测试书籍', coverUrl: '/api/v1/media/fake');
+  }
+
+  @override
+  Future<HubBookTocView> getHubBookToc(ConnectionProfile profile, String itemId) async {
+    return hubBookTocs[itemId] ??
+        HubBookTocView(itemId: itemId, title: hubDetails[itemId]?.item.title ?? '书');
+  }
+
+  @override
+  Future<HubBookChapterDetail> getHubBookChapter(
+    ConnectionProfile profile,
+    String itemId,
+    int chapterIndex,
+  ) async {
+    final ch = hubBookChapters[itemId]?[chapterIndex];
+    if (ch != null) return ch;
+    return HubBookChapterDetail(
+      itemId: itemId,
+      chapterIndex: chapterIndex,
+      title: '第 $chapterIndex 章',
+      totalChapters: 1,
+      paragraphs: const <String>['测试段落内容。'],
+    );
+  }
+
+  @override
+  Future<HubBookTocView> reindexHubBook(ConnectionProfile profile, String itemId) async {
+    return getHubBookToc(profile, itemId);
+  }
+
+  @override
+  Future<ActivitySessionView> startReadingActivity(
+    ConnectionProfile profile, {
+    required String itemId,
+    int? chapterIndex,
+    int? paraIndex,
+  }) async {
+    readingStartCalls += 1;
+    final title = hubDetails[itemId]?.item.title ?? '共读书籍';
+    final session = ActivitySessionView(
+      id: 'read_sess_1',
+      slug: 'reading',
+      title: title,
+      topicHint: '共读《$title》',
+      status: 'active',
+      startedAt: DateTime.now().millisecondsSinceEpoch,
+      lastHeartbeatAt: DateTime.now().millisecondsSinceEpoch,
+      metadata: <String, Object?>{
+        'itemId': itemId,
+        'chapterIndex': chapterIndex ?? 1,
+        'paraIndex': paraIndex ?? 0,
+        'chapterTitle': '第 ${chapterIndex ?? 1} 章',
+        'progressLabel': '第 ${chapterIndex ?? 1} 章',
+      },
+    );
+    activeActivity = session;
+    return session;
+  }
+
+  @override
+  Future<ActivitySessionView> updateReadingViewport(
+    ConnectionProfile profile, {
+    required String itemId,
+    required int chapterIndex,
+    required int paraIndex,
+    bool syncProgress = true,
+  }) async {
+    readingViewportCalls += 1;
+    final prev = activeActivity;
+    final session = ActivitySessionView(
+      id: prev?.id ?? 'read_sess_1',
+      slug: 'reading',
+      title: prev?.title ?? (hubDetails[itemId]?.item.title ?? '共读书籍'),
+      topicHint: prev?.topicHint ?? '共读',
+      status: 'active',
+      startedAt: prev?.startedAt ?? DateTime.now().millisecondsSinceEpoch,
+      lastHeartbeatAt: DateTime.now().millisecondsSinceEpoch,
+      metadata: <String, Object?>{
+        'itemId': itemId,
+        'chapterIndex': chapterIndex,
+        'paraIndex': paraIndex,
+        'chapterTitle': '第 $chapterIndex 章',
+        'progressLabel': '第 $chapterIndex 章',
+      },
+    );
+    activeActivity = session;
+    return session;
+  }
+
+  @override
+  Future<void> endReadingActivity(ConnectionProfile profile) async {
+    readingEndCalls += 1;
+    if (activeActivity?.slug == 'reading') {
+      activeActivity = null;
     }
   }
 

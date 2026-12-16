@@ -43,10 +43,11 @@ function formatParticipantLine(
 
 /**
  * 注册架子 Tier 3 工具（全部按需搜索加载，不碰 Tier 1 Static Prefix）：
- * - hub.list / hub.get：查架子与详情（覆盖影视 + 音乐，底层预留 book；影视按自己进度防剧透）
+ * - hub.list / hub.get：查架子与详情（影视 / 音乐 / 书房；影视与书房按自己进度防剧透）
+ * - hub.upsert：全品类统一入架/建档/补录（影视、书籍、网易云音乐与双人主题歌单添歌）
  * - hub.update_progress / hub.add_note：仅允许写 actor='resident'
  * - hub.open_note：显式拆阅对方一条剧透折叠批注并记录回执
- * - hub.upsert_music：把网易云单曲/专辑/歌单收上架子，或新建/往双人主题歌单添歌
+ * - hub.book_toc / hub.book_read_chapter：查电子书目录、按字数预算逐章阅读电子书
  */
 export function registerHubTools(registry: ToolRegistry, hub: HubService): void {
   if (!hub.isEnabled()) return;
@@ -60,34 +61,57 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "查看双方共享的架子列表（影视与音乐），可按品类（all/screen/music）、状态（want/doing/done/paused/dropped）、参与者（user/resident）或关键词筛选。",
-    tags: ["hub", "shelf", "movie", "tv", "screen", "music", "song", "album", "playlist", "架子", "影视", "音乐", "歌单", "常听", "看过的"],
+      "查看双方共享的架子列表（影视、音乐、书房），可按品类（all/screen/music/book）、状态（want/doing/done/paused/dropped）、参与者（user/resident）或关键词筛选。",
+    tags: [
+      "hub",
+      "shelf",
+      "movie",
+      "tv",
+      "screen",
+      "music",
+      "song",
+      "album",
+      "playlist",
+      "book",
+      "reading",
+      "架子",
+      "书架",
+      "影视",
+      "音乐",
+      "书",
+      "歌单",
+      "常听",
+      "在读",
+      "看过的",
+    ],
     parameters: {
       type: "object",
       properties: {
         kind: {
           type: "string",
-          enum: ["all", "screen", "music"],
-          description: "筛选品类：all（全部，默认）、screen（影视）、music（音乐）",
+          enum: ["all", "screen", "music", "book"],
+          description: "筛选品类：all（全部，默认）、screen（影视）、music（音乐）、book（书）",
         },
         status: {
           type: "string",
           enum: [...HUB_PARTICIPANT_STATUSES],
-          description: "按状态筛选（影视：想看/在看/看过；音乐：想听/常听/听过）",
+          description: "按状态筛选（影视：想看/在看/看过；音乐：想听/常听/听过；书：想读/在读/读过）",
         },
         actor: {
           type: "string",
           enum: ["user", "resident"],
           description: "筛选谁的记录（可选）",
         },
-        query: { type: "string", description: "标题、歌手、主创或标签关键词（可选）" },
+        query: { type: "string", description: "标题、作者、歌手、主创或标签关键词（可选）" },
         limit: { type: "integer", description: "返回条数（1..50，默认 20）" },
       },
     },
     execute: async (args) => {
       const rawKind = typeof args.kind === "string" ? args.kind.trim().toLowerCase() : "all";
       const kind: HubItemKind | "all" =
-        rawKind === "screen" || rawKind === "music" || rawKind === "all" ? rawKind : "all";
+        rawKind === "screen" || rawKind === "music" || rawKind === "book" || rawKind === "all"
+          ? rawKind
+          : "all";
       const status = isValidParticipantStatus(args.status) ? args.status : undefined;
       const actor: HubActor | undefined =
         args.actor === "user" || args.actor === "resident" ? args.actor : undefined;
@@ -108,8 +132,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
         const kindTag =
           it.kind === "music"
             ? `[音乐·${it.meta.isCustomPlaylist ? "主题歌单" : MUSIC_TYPE_LABEL[(it.meta.musicType as HubMusicType) ?? "track"] ?? "单曲"}]`
-            : "[影视]";
-        const creatorPart = it.kind === "music" && it.creator ? ` - ${it.creator}` : "";
+            : it.kind === "book"
+              ? `[书${it.meta.hasContent && it.meta.format ? `·${String(it.meta.format).toUpperCase()}` : ""}]`
+              : "[影视]";
+        const creatorPart = (it.kind === "music" || it.kind === "book") && it.creator ? ` - ${it.creator}` : "";
         const u = s.participants.user
           ? `对方:${getHubStatusLabel(it.kind, s.participants.user.status)}${s.participants.user.progressLabel ? ` ${s.participants.user.progressLabel}` : ""}`
           : "对方:未标";
@@ -121,12 +147,16 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             ? it.meta.tracks && it.meta.tracks.length > 0
               ? ` · ${it.meta.tracks.length} 首`
               : ""
-            : ` · 剧情 ${s.plotCount}`;
+            : it.kind === "book"
+              ? it.meta.hasContent && typeof it.meta.chapterCount === "number"
+                ? ` · ${it.meta.chapterCount} 章可阅读`
+                : " · 手账"
+              : ` · 剧情 ${s.plotCount}`;
         return `${idx + 1}. ${kindTag} [${it.id}] 《${it.title}》${creatorPart}${yr} | ${u} / ${r} | 批注 ${s.noteCount}${extraCount}`;
       });
       return {
         ok: true,
-        output: `架子列表（共 ${items.length} 项）：\n${lines.join("\n")}\n\n可用 hub.get(item_id="...") 查看详情、曲目表与批注。`,
+        output: `架子列表（共 ${items.length} 项）：\n${lines.join("\n")}\n\n可用 hub.get(item_id="...") 查看详情、目录/曲目表与批注；有电子书正文的书可用 hub.book_toc / hub.book_read_chapter 阅读。`,
       };
     },
   });
@@ -137,8 +167,8 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "查看架子上某部影视或音乐作品的客观资料、双方状态与感想，以及批注/歌词摘录/曲目表（影视超出你进度的剧透内容会自动折叠隐藏正文）。",
-    tags: ["hub", "shelf", "detail", "spoiler", "music", "架子", "作品详情", "剧情", "曲目", "批注"],
+      "查看架子上某部影视、音乐或书籍作品的客观资料、双方状态与感想，以及批注/摘录/曲目表（影视与书籍超出你进度的剧透内容会自动折叠隐藏正文）。",
+    tags: ["hub", "shelf", "detail", "spoiler", "music", "book", "架子", "作品详情", "剧情", "曲目", "书籍", "批注"],
     parameters: {
       type: "object",
       properties: {
@@ -163,6 +193,20 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           if (item.meta.albumName) lines.push(`所属专辑：《${item.meta.albumName}》`);
           if (item.tags.length > 0) lines.push(`标签：${item.tags.join(" / ")}`);
           if (item.overview) lines.push(`简介：${item.overview}`);
+        } else if (item.kind === "book") {
+          const hasContent = item.meta.hasContent === true;
+          const fmt = item.meta.format ? String(item.meta.format).toUpperCase() : null;
+          lines.push(
+            `形态：书房 · ${hasContent ? `已导入电子书（${fmt ?? "文本"}，共 ${item.meta.chapterCount ?? 0} 章，约 ${item.meta.totalChars ?? 0} 字）` : "纸质/外站手账（无电子书正文）"}`,
+          );
+          if (item.creator) lines.push(`作者：${item.creator}`);
+          if (item.meta.publisher) lines.push(`出版社：${item.meta.publisher}`);
+          if (item.meta.isbn) lines.push(`ISBN：${item.meta.isbn}`);
+          if (item.tags.length > 0) lines.push(`标签：${item.tags.join(" / ")}`);
+          if (item.overview) lines.push(`简介：${item.overview}`);
+          if (hasContent) {
+            lines.push(`阅读工具：可用 hub.book_toc(item_id="${item.id}") 看目录，hub.book_read_chapter(item_id="${item.id}", chapter=1) 逐章阅读。`);
+          }
         } else {
           if (item.creator) lines.push(`主创/导演：${item.creator}`);
           if (item.tags.length > 0) lines.push(`类型：${item.tags.join(" / ")}`);
@@ -223,13 +267,231 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
   });
 
   registry.register({
+    name: "hub.upsert",
+    tier: 3,
+    security: "auto",
+    guard: ensureHubEnabled,
+    description:
+      "往共享架子里添加或补录任意品类的作品目录（影视 screen、音乐 music、书籍 book）：可把聊到的电影/剧集或书收进想看/想读，把网易云单曲/专辑/歌单收上架子，或新建双人主题歌单、往主题歌单添歌（网易云 ID 请先用 music_search 查得，不要凭印象编造）。",
+    tags: [
+      "hub",
+      "shelf",
+      "upsert",
+      "add",
+      "screen",
+      "movie",
+      "book",
+      "music",
+      "playlist",
+      "recommend",
+      "架子",
+      "书架",
+      "加书",
+      "加剧",
+      "加歌",
+      "主题歌单",
+      "安利",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["screen", "music", "book"],
+          description: "作品品类：screen（影视）、music（音乐）、book（书）",
+        },
+        title: { type: "string", description: "作品名/书名/歌单名（screen/book/新建主题歌单必填）" },
+        subtitle: { type: "string", description: "副标题或原名（可选）" },
+        creator: { type: "string", description: "作者 / 导演 / 主创（可选）" },
+        year: { type: "integer", description: "出版/上映年份（可选）" },
+        overview: { type: "string", description: "简短客观简介（可选）" },
+        tags: {
+          type: "array",
+          items: { type: "string" },
+          description: "类型或主题标签数组（可选）",
+        },
+        isbn: { type: "string", description: "书籍 ISBN（book 可选）" },
+        publisher: { type: "string", description: "出版社（book 可选）" },
+        media_type: {
+          type: "string",
+          enum: ["tv", "movie"],
+          description: "影视类型 tv 或 movie（screen 可选）",
+        },
+        music_action: {
+          type: "string",
+          enum: ["add_item", "create_playlist", "add_playlist_track"],
+          description:
+            "kind=music 时使用：add_item（收网易云单曲/专辑/歌单上架，默认）、create_playlist（新建双人主题歌单）、add_playlist_track（往双人主题歌单添歌）",
+        },
+        music_type: {
+          type: "string",
+          enum: [...HUB_MUSIC_TYPES],
+          description: "kind=music 且 add_item 时使用：track（默认）/ album / playlist",
+        },
+        netease_id: { type: "string", description: "网易云数字 ID（kind=music 收歌或添歌时必填）" },
+        playlist_item_id: { type: "string", description: "目标双人主题歌单的 item_id（往歌单添歌时必填）" },
+        status: {
+          type: "string",
+          enum: [...HUB_PARTICIPANT_STATUSES],
+          description: "你自己的初始状态（默认 want；新建主题歌单默认 doing）",
+        },
+        impression: { type: "string", description: "你的一句话感想或安利理由（可选）" },
+      },
+      required: ["kind"],
+    },
+    execute: async (args) => {
+      const kindRaw = typeof args.kind === "string" ? args.kind.trim().toLowerCase() : "";
+      if (kindRaw !== "screen" && kindRaw !== "music" && kindRaw !== "book") {
+        return { ok: false, output: "kind 必须是 screen、music 或 book。" };
+      }
+      const kind: HubItemKind = kindRaw;
+      const title = typeof args.title === "string" ? args.title.trim() : "";
+      const subtitle = typeof args.subtitle === "string" ? args.subtitle.trim() : undefined;
+      const creator = typeof args.creator === "string" ? args.creator.trim() : undefined;
+      const year = typeof args.year === "number" && Number.isFinite(args.year) ? Math.floor(args.year) : undefined;
+      const overview = typeof args.overview === "string" ? args.overview.trim() : undefined;
+      const tags = Array.isArray(args.tags)
+        ? args.tags.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+        : undefined;
+      const status = isValidParticipantStatus(args.status) ? args.status : undefined;
+      const impression = typeof args.impression === "string" && args.impression.trim() ? args.impression.trim() : undefined;
+
+      try {
+        if (kind === "music") {
+          const explicitAction = typeof args.music_action === "string" ? args.music_action.trim() : "";
+          const playlistItemId = typeof args.playlist_item_id === "string" ? args.playlist_item_id.trim() : "";
+          const neteaseId = typeof args.netease_id === "string" ? args.netease_id.trim() : "";
+          const action =
+            explicitAction ||
+            (playlistItemId ? "add_playlist_track" : !neteaseId && title ? "create_playlist" : "add_item");
+
+          if (action === "create_playlist") {
+            if (!title) return { ok: false, output: "新建双人主题歌单请提供 title。" };
+            const created = hub.createItem({
+              kind: "music",
+              musicType: "playlist",
+              isCustomPlaylist: true,
+              title,
+              overview,
+              tags,
+              createdBy: "resident",
+              status: status ?? "doing",
+            });
+            if (impression) {
+              hub.upsertParticipant(created.item.id, "resident", { impression });
+            }
+            hub.markResidentUpdate(created.item.id, "item", { emit: false });
+            return {
+              ok: true,
+              output: `已新建双人主题歌单 [${created.item.id}] 《${created.item.title}》，可用 hub.upsert(kind="music", music_action="add_playlist_track", playlist_item_id="${created.item.id}", netease_id="...") 往里添歌。`,
+            };
+          }
+
+          if (action === "add_playlist_track") {
+            if (!playlistItemId || !neteaseId) {
+              return { ok: false, output: "往双人主题歌单添歌请提供 playlist_item_id 与 netease_id。" };
+            }
+            const updated = await hub.addMusicPlaylistTrack(
+              playlistItemId,
+              { neteaseId, title: title || undefined },
+              "resident",
+            );
+            hub.markResidentUpdate(updated.id, "track", { emit: false });
+            return {
+              ok: true,
+              output: `已把曲目 ${neteaseId} 加入双人主题歌单《${updated.title}》（当前共 ${updated.meta.tracks?.length ?? 0} 首）。`,
+            };
+          }
+
+          if (action === "add_item") {
+            if (!neteaseId) return { ok: false, output: "收网易云音乐上架子请提供 netease_id。" };
+            const musicType: HubMusicType = isValidHubMusicType(args.music_type) ? args.music_type : "track";
+            const created = hub.createItem({
+              kind: "music",
+              musicType,
+              neteaseId,
+              title,
+              createdBy: "resident",
+              status: status ?? "want",
+              autoEnrich: false,
+            });
+            await hub.enrichMusicItem(created.item.id).catch(() => null);
+            if (impression) {
+              hub.upsertParticipant(created.item.id, "resident", { impression });
+            }
+            const latest = hub.getItemById(created.item.id) ?? created.item;
+            hub.markResidentUpdate(latest.id, "item");
+            return {
+              ok: true,
+              output: `已收进音乐架子 [${latest.id}] 《${latest.title}》${latest.creator ? ` - ${latest.creator}` : ""}（${MUSIC_TYPE_LABEL[musicType]}）。`,
+            };
+          }
+
+          return { ok: false, output: "不支持的 music_action，请使用 add_item / create_playlist / add_playlist_track。" };
+        }
+
+        // screen / book：按标题 matchKey 去重，已有则复用并更新自己的状态/感想，否则新建
+        if (!title) {
+          return { ok: false, output: kind === "book" ? "请提供书名 title。" : "请提供作品名 title。" };
+        }
+
+        const existing = hub.findItemByTitle(kind, title);
+        if (existing) {
+          const patchPart: Parameters<HubService["upsertParticipant"]>[2] = {};
+          if (status) patchPart.status = status;
+          if (impression) patchPart.impression = impression;
+          if (Object.keys(patchPart).length > 0) {
+            hub.upsertParticipant(existing.id, "resident", patchPart);
+            hub.markResidentUpdate(existing.id, "progress", { emit: false });
+          }
+          return {
+            ok: true,
+            output: `架子上已有${kind === "book" ? "这本书" : "这部影视"} [${existing.id}] 《${existing.title}》${existing.creator ? ` - ${existing.creator}` : ""}，已直接关联${Object.keys(patchPart).length > 0 ? "并更新了你的记录" : ""}。`,
+          };
+        }
+
+        const created = hub.createItem({
+          kind,
+          title,
+          subtitle,
+          creator,
+          year,
+          overview,
+          tags,
+          ...(kind === "book"
+            ? {
+                isbn: typeof args.isbn === "string" ? args.isbn.trim() : undefined,
+                publisher: typeof args.publisher === "string" ? args.publisher.trim() : undefined,
+              }
+            : {
+                mediaType: args.media_type === "tv" || args.media_type === "movie" ? args.media_type : undefined,
+              }),
+          createdBy: "resident",
+          status: status ?? "want",
+          recommendationNote: impression,
+        });
+        if (impression) {
+          hub.upsertParticipant(created.item.id, "resident", { impression });
+        }
+        hub.markResidentUpdate(created.item.id, "item", { emit: false });
+        return {
+          ok: true,
+          output: `已收进${kind === "book" ? "书" : "影视"}架子 [${created.item.id}] 《${created.item.title}》${created.item.creator ? ` - ${created.item.creator}` : ""}（${getHubStatusLabel(kind, status ?? "want")}）。`,
+        };
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : "操作架子失败" };
+      }
+    },
+  });
+
+  registry.register({
     name: "hub.update_progress",
     tier: 3,
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "更新你自己（resident）在架子上某部影视或音乐作品的状态（影视：想看/在看/看过；音乐：想听/常听/听过）、进度、态度标签或一句话感想。只能修改自己的记录，不能改对方记录。",
-    tags: ["hub", "shelf", "progress", "impression", "music", "架子", "更新进度", "写感想", "打标签"],
+      "更新你自己（resident）在架子上某部影视、音乐或书籍作品的状态、进度（影视支持 season/episode/position_sec；书籍支持 chapter/para）、态度标签或一句话感想。只能修改自己的记录，不能改对方记录。",
+    tags: ["hub", "shelf", "progress", "impression", "music", "book", "架子", "更新进度", "写感想", "打标签"],
     parameters: {
       type: "object",
       properties: {
@@ -239,10 +501,12 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           enum: [...HUB_PARTICIPANT_STATUSES],
           description: "你的状态：want / doing / done / paused / dropped",
         },
-        season: { type: "integer", description: "当前看到的季数（剧集可选）" },
-        episode: { type: "integer", description: "当前看到的集数（剧集可选）" },
+        season: { type: "integer", description: "当前看到的季数（影视可选）" },
+        episode: { type: "integer", description: "当前看到的集数（影视可选）" },
         position_sec: { type: "integer", description: "当前播放秒数（影视可选）" },
-        progress_label: { type: "string", description: "人类可读进度，如 S1E03 23:40（可选）" },
+        chapter: { type: "integer", description: "当前读到的章号，从 1 开始（书房可选）" },
+        para: { type: "integer", description: "当前读到的段落索引，从 0 开始（书房可选）" },
+        progress_label: { type: "string", description: "人类可读进度，如 S1E03 23:40 或 第 5 章（可选）" },
         stance: {
           type: "string",
           enum: [...HUB_STANCES],
@@ -262,6 +526,8 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.season === "number" ? { season: args.season } : {}),
           ...(typeof args.episode === "number" ? { episode: args.episode } : {}),
           ...(typeof args.position_sec === "number" ? { positionSec: args.position_sec } : {}),
+          ...(typeof args.chapter === "number" ? { chapter: args.chapter } : {}),
+          ...(typeof args.para === "number" ? { para: args.para } : {}),
           ...(typeof args.progress_label === "string" ? { progressLabel: args.progress_label } : {}),
           ...(isValidStance(args.stance) ? { stance: args.stance } : {}),
           ...(typeof args.impression === "string" ? { impression: args.impression } : {}),
@@ -284,23 +550,25 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "为你自己（resident）在架子上某部影视或音乐作品添加一条第一人称心得批注、台词摘录或歌词摘录（影视默认附进度锚点并防剧透；音乐默认不防剧透）。",
-    tags: ["hub", "shelf", "note", "excerpt", "lyrics", "架子", "写批注", "乐评", "歌词摘录", "台词摘录"],
+      "为你自己（resident）在架子上某部影视、音乐或书籍作品添加一条第一人称心得批注或原文/台词/歌词摘录（影视与书籍默认附进度锚点并防剧透；音乐默认不防剧透）。",
+    tags: ["hub", "shelf", "note", "excerpt", "lyrics", "book", "架子", "写批注", "乐评", "书摘", "台词摘录"],
     parameters: {
       type: "object",
       properties: {
         item_id: { type: "string", description: "作品 ID" },
-        body: { type: "string", description: "你的批注、乐评或心得正文" },
+        body: { type: "string", description: "你的批注、书评、乐评或心得正文" },
         note_type: {
           type: "string",
           enum: [...HUB_NOTE_TYPES],
-          description: "note（批注/心得，默认）或 excerpt（台词/歌词摘录）",
+          description: "note（批注/心得，默认）或 excerpt（原文/台词/歌词摘录）",
         },
-        quote_text: { type: "string", description: "引用的原台词或原歌词（可选）" },
+        quote_text: { type: "string", description: "引用的原文句子、台词或歌词（可选）" },
         season: { type: "integer", description: "锚点季数（影视可选）" },
         episode: { type: "integer", description: "锚点集数（影视可选）" },
-        anchor_label: { type: "string", description: "锚点标签，如 第 3 集 / 副歌 / 第 4 首（可选）" },
-        spoiler_guard: { type: "boolean", description: "是否对进度落后的对方折叠防剧透（影视有锚点默认 true；音乐默认 false）" },
+        chapter: { type: "integer", description: "锚点章号，从 1 开始（书籍可选）" },
+        para: { type: "integer", description: "锚点段落索引，从 0 开始（书籍可选）" },
+        anchor_label: { type: "string", description: "锚点标签，如 第 3 章 / 第 3 集 / 副歌（可选）" },
+        spoiler_guard: { type: "boolean", description: "是否对进度落后的对方折叠防剧透（影视/书籍有锚点默认 true；音乐默认 false）" },
       },
       required: ["item_id", "body"],
     },
@@ -315,6 +583,8 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.quote_text === "string" ? { quoteText: args.quote_text } : {}),
           ...(typeof args.season === "number" ? { season: args.season } : {}),
           ...(typeof args.episode === "number" ? { episode: args.episode } : {}),
+          ...(typeof args.chapter === "number" ? { chapter: args.chapter } : {}),
+          ...(typeof args.para === "number" ? { para: args.para } : {}),
           ...(typeof args.anchor_label === "string" ? { anchorLabel: args.anchor_label } : {}),
           ...(typeof args.spoiler_guard === "boolean" ? { spoilerGuard: args.spoiler_guard } : {}),
         });
@@ -363,117 +633,138 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
   });
 
   registry.register({
-    name: "hub.upsert_music",
+    name: "hub.book_toc",
     tier: 3,
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "把网易云单曲/专辑/歌单收进架子（如安利给对方、标为想听/常听/听过），或新建双人主题歌单、往已有双人主题歌单添加一首网易云单曲。网易云 ID 可先经 music_search 查得，不要凭印象编造 ID。",
-    tags: ["hub", "shelf", "music", "playlist", "recommend", "架子", "加歌", "主题歌单", "安利音乐"],
+      "查看架子上某本已导入电子书的章节目录、每章字数与段落数，以及双方当前读到的章号。",
+    tags: ["hub", "book", "toc", "chapters", "reading", "书架", "目录", "章节", "读书"],
     parameters: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["add_item", "create_playlist", "add_playlist_track"],
-          description: "add_item（收网易云单曲/专辑/歌单上架）、create_playlist（新建双人主题歌单）、add_playlist_track（往双人主题歌单添歌）",
-        },
-        music_type: {
-          type: "string",
-          enum: [...HUB_MUSIC_TYPES],
-          description: "add_item 时使用：track（默认）/ album / playlist",
-        },
-        netease_id: { type: "string", description: "网易云数字 ID（add_item 与 add_playlist_track 必填）" },
-        playlist_item_id: { type: "string", description: "add_playlist_track 时必填：目标双人主题歌单的 item_id" },
-        title: { type: "string", description: "歌单名（create_playlist 必填）或曲目标题（可选）" },
-        overview: { type: "string", description: "歌单简介（create_playlist 可选）" },
-        status: {
-          type: "string",
-          enum: [...HUB_PARTICIPANT_STATUSES],
-          description: "你自己的初始状态（默认 want 想听）",
-        },
-        impression: { type: "string", description: "你的一句话听后感或安利理由（可选）" },
+        item_id: { type: "string", description: "书籍 ID（来自 hub.list）" },
+        offset: { type: "integer", description: "目录分页起始索引（从 0 开始，默认 0）" },
+        limit: { type: "integer", description: "每次返回章数（1..100，默认 60）" },
       },
-      required: ["action"],
+      required: ["item_id"],
     },
     execute: async (args) => {
-      const action = typeof args.action === "string" ? args.action.trim() : "";
+      const itemId = typeof args.item_id === "string" ? args.item_id.trim() : "";
+      if (!itemId) return { ok: false, output: "请提供 item_id。" };
       try {
-        if (action === "create_playlist") {
-          const title = typeof args.title === "string" ? args.title.trim() : "";
-          if (!title) return { ok: false, output: "请提供主题歌单名称 title。" };
-          const created = hub.createItem({
-            kind: "music",
-            musicType: "playlist",
-            isCustomPlaylist: true,
-            title,
-            overview: typeof args.overview === "string" ? args.overview.trim() : undefined,
-            createdBy: "resident",
-            status: isValidParticipantStatus(args.status) ? args.status : "doing",
-          });
-          if (typeof args.impression === "string" && args.impression.trim()) {
-            hub.upsertParticipant(created.item.id, "resident", {
-              impression: args.impression.trim(),
-            });
-          }
-          hub.markResidentUpdate(created.item.id, "item", { emit: false });
+        const toc = hub.getBookToc(itemId);
+        if (!toc.hasContent) {
           return {
             ok: true,
-            output: `已新建双人主题歌单 [${created.item.id}] 《${created.item.title}》，可用 hub.upsert_music(action="add_playlist_track", playlist_item_id="${created.item.id}", netease_id="...") 往里添歌。`,
+            output: `《${toc.title}》目前是纸质/外站手账，还没有导入电子书正文，因此没有章节目录。`,
           };
         }
-
-        if (action === "add_playlist_track") {
-          const playlistItemId = typeof args.playlist_item_id === "string" ? args.playlist_item_id.trim() : "";
-          const neteaseId = typeof args.netease_id === "string" ? args.netease_id.trim() : "";
-          if (!playlistItemId || !neteaseId) {
-            return { ok: false, output: "请提供 playlist_item_id 与 netease_id。" };
-          }
-          const updated = await hub.addMusicPlaylistTrack(
-            playlistItemId,
-            {
-              neteaseId,
-              title: typeof args.title === "string" ? args.title.trim() : undefined,
-            },
-            "resident",
-          );
-          hub.markResidentUpdate(updated.id, "track", { emit: false });
-          return {
-            ok: true,
-            output: `已把曲目 ${neteaseId} 加入双人主题歌单《${updated.title}》（当前共 ${updated.meta.tracks?.length ?? 0} 首）。`,
-          };
+        const offset =
+          typeof args.offset === "number" && Number.isFinite(args.offset) && args.offset > 0
+            ? Math.floor(args.offset)
+            : 0;
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(100, Math.floor(args.limit)))
+            : 60;
+        const slice = toc.chapters.slice(offset, offset + limit);
+        const lines: string[] = [];
+        lines.push(`《${toc.title}》目录（共 ${toc.chapterCount} 章，约 ${toc.totalChars} 字）：`);
+        const uPos = toc.participants.user
+          ? toc.participants.user.chapterIndex > 0
+            ? `第 ${toc.participants.user.chapterIndex} 章`
+            : getHubStatusLabel("book", toc.participants.user.status)
+          : "未标记";
+        const rPos = toc.participants.resident
+          ? toc.participants.resident.chapterIndex > 0
+            ? `第 ${toc.participants.resident.chapterIndex} 章`
+            : getHubStatusLabel("book", toc.participants.resident.status)
+          : "未标记";
+        lines.push(`当前进度：对方 ${uPos} / 自己 ${rPos}`);
+        lines.push("");
+        for (const ch of slice) {
+          lines.push(`${ch.chapterIndex}. ${ch.title}（${ch.charCount} 字 · ${ch.paraCount} 段）`);
         }
-
-        if (action === "add_item") {
-          const neteaseId = typeof args.netease_id === "string" ? args.netease_id.trim() : "";
-          if (!neteaseId) return { ok: false, output: "请提供网易云 netease_id。" };
-          const musicType: HubMusicType = isValidHubMusicType(args.music_type) ? args.music_type : "track";
-          const created = hub.createItem({
-            kind: "music",
-            musicType,
-            neteaseId,
-            title: typeof args.title === "string" ? args.title.trim() : "",
-            createdBy: "resident",
-            status: isValidParticipantStatus(args.status) ? args.status : "want",
-            autoEnrich: false,
-          });
-          await hub.enrichMusicItem(created.item.id).catch(() => null);
-          if (typeof args.impression === "string" && args.impression.trim()) {
-            hub.upsertParticipant(created.item.id, "resident", {
-              impression: args.impression.trim(),
-            });
-          }
-          const latest = hub.getItemById(created.item.id) ?? created.item;
-          hub.markResidentUpdate(latest.id, "item");
-          return {
-            ok: true,
-            output: `已收进音乐架子 [${latest.id}] 《${latest.title}》${latest.creator ? ` - ${latest.creator}` : ""}（${MUSIC_TYPE_LABEL[musicType]}）。`,
-          };
+        if (offset + slice.length < toc.chapters.length) {
+          lines.push(`\n（还有 ${toc.chapters.length - offset - slice.length} 章，可传 offset=${offset + slice.length} 继续查看）`);
         }
-
-        return { ok: false, output: "不支持的 action，请使用 add_item / create_playlist / add_playlist_track。" };
+        return { ok: true, output: lines.join("\n") };
       } catch (err) {
-        return { ok: false, output: err instanceof Error ? err.message : "操作音乐架子失败" };
+        return { ok: false, output: err instanceof Error ? err.message : "读取目录失败" };
+      }
+    },
+  });
+
+  registry.register({
+    name: "hub.book_read_chapter",
+    tier: 3,
+    security: "auto",
+    guard: ensureHubEnabled,
+    description:
+      "读取架子上某本电子书的指定章节正文（带段落编号 [P0]、[P1]... 与单次字数上限），并附本章对你已解锁的批注；超长章节可用 offset_para 继续往下读。读完后可用 hub.update_progress(chapter=...) 更新自己的进度，或用 hub.add_note(chapter=..., para=...) 留批注/摘录。",
+    tags: ["hub", "book", "read", "chapter", "reading", "书架", "读书", "看书", "章节正文"],
+    parameters: {
+      type: "object",
+      properties: {
+        item_id: { type: "string", description: "书籍 ID（来自 hub.list）" },
+        chapter: { type: "integer", description: "要读的章号（从 1 开始）" },
+        offset_para: { type: "integer", description: "起始段落号（从 0 开始，默认 0，超长章翻页续读时传入）" },
+        max_chars: { type: "integer", description: "本次最多读取字符数（可选，受系统单次字数上限约束）" },
+      },
+      required: ["item_id", "chapter"],
+    },
+    execute: async (args) => {
+      const itemId = typeof args.item_id === "string" ? args.item_id.trim() : "";
+      const chapter =
+        typeof args.chapter === "number" && Number.isFinite(args.chapter) ? Math.floor(args.chapter) : 0;
+      if (!itemId || chapter < 1) {
+        return { ok: false, output: "请提供有效的 item_id 和正整数 chapter（从 1 开始）。" };
+      }
+      try {
+        const res = hub.readBookChapterForResident(itemId, chapter, {
+          ...(typeof args.offset_para === "number" ? { offsetPara: args.offset_para } : {}),
+          ...(typeof args.max_chars === "number" ? { maxChars: args.max_chars } : {}),
+        });
+        const lines: string[] = [];
+        lines.push(
+          `《${res.bookTitle}》第 ${res.chapterIndex}/${res.totalChapters} 章：${res.chapterTitle}（展示 P${res.startPara}–P${res.endPara} / 共 ${res.totalParas} 段）`,
+        );
+        lines.push("");
+        for (const p of res.paragraphs) {
+          lines.push(`[P${p.index}] ${p.text}`);
+        }
+        if (res.hasMoreInChapter) {
+          lines.push("");
+          lines.push(
+            `（本章尚未读完，可继续调用 hub.book_read_chapter(item_id="${itemId}", chapter=${res.chapterIndex}, offset_para=${res.endPara + 1}) 续读）`,
+          );
+        } else if (res.chapterIndex < res.totalChapters) {
+          lines.push("");
+          lines.push(`（本章已读完，下一章是第 ${res.chapterIndex + 1} 章）`);
+        } else {
+          lines.push("");
+          lines.push("（已是全书最后一章末尾）");
+        }
+
+        if (res.unlockedNotes.length > 0 || res.lockedNotesCount > 0) {
+          lines.push("");
+          lines.push("本章批注：");
+          for (const n of res.unlockedNotes) {
+            const who = n.actor === "resident" ? "自己" : "对方";
+            const loc = n.anchorLabel ? ` @${n.anchorLabel}` : "";
+            const q = n.quoteText ? `「${n.quoteText}」— ` : "";
+            lines.push(`- [${n.id}] ${who}${loc}：${q}${n.body}`);
+          }
+          if (res.lockedNotesCount > 0) {
+            lines.push(
+              `- 另有 ${res.lockedNotesCount} 条对方在本章留下的批注因防剧透暂未解锁（更新自己的进度到此章/段后自动解锁）`,
+            );
+          }
+        }
+        return { ok: true, output: lines.join("\n") };
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : "读取章节失败" };
       }
     },
   });

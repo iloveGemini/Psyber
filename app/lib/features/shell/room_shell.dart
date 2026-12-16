@@ -17,6 +17,7 @@ import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
 import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
 import '../chat/chat_page.dart';
 import '../chat/widgets/app_drawers.dart';
+import '../hub/book_reader_page.dart';
 import '../hub/shelf_page.dart';
 import '../music/music_drawer_sheet.dart';
 import '../music/music_mini_capsule.dart';
@@ -311,6 +312,10 @@ class _RoomShellState extends State<RoomShell> {
                                     hasTopActivityBanner: hasTopActivityBanner,
                                     bottomClearance:
                                         mobileSolitudeBottomClearance,
+                                    imagePicker: widget.imagePicker,
+                                    onDiscussInChat: () => _selectDestination(
+                                      RoomNavDestination.chat,
+                                    ),
                                     onOpenMobileStatus:
                                         isWide ? null : _openMobileLeftDrawer,
                                     onOpenRightActivity:
@@ -344,15 +349,46 @@ class _RoomShellState extends State<RoomShell> {
                                             valueListenable: widget
                                                 .controller.capturingCinemaAudioNotifier,
                                             builder: (context, capturingAudio, _) {
+                                              final isReading = activity.slug == 'reading';
                                               final audioRewindEnabled =
                                                   activity.slug == 'cinema' &&
                                                   activity.metadata['audioRewindEnabled'] != false;
+                                              final readingItemId =
+                                                  (activity.metadata['itemId'] as String?)?.trim();
+                                              final readingChapter =
+                                                  (activity.metadata['chapterIndex'] as num?)?.toInt() ?? 1;
+                                              final readingPara =
+                                                  (activity.metadata['paraIndex'] as num?)?.toInt() ?? 0;
                                               final banner = ActivityBannerSlot(
                                                 session: activity,
                                                 profile:
                                                     widget.controller.profileNotifier.value,
-                                                onEndActivity:
-                                                    widget.controller.endActiveCinema,
+                                                onEndActivity: isReading
+                                                    ? widget.controller.endReadingActivity
+                                                    : widget.controller.endActiveCinema,
+                                                onResumeReading: (isReading &&
+                                                        readingItemId != null &&
+                                                        readingItemId.isNotEmpty)
+                                                    ? () {
+                                                        unawaited(
+                                                          Navigator.of(context).push<void>(
+                                                            MaterialPageRoute<void>(
+                                                              builder: (_) => BookReaderPage(
+                                                                controller: widget.controller,
+                                                                itemId: readingItemId,
+                                                                bookTitle: activity.title,
+                                                                initialChapter: readingChapter,
+                                                                initialPara: readingPara,
+                                                                onDiscussInChat: () =>
+                                                                    _selectDestination(
+                                                                  RoomNavDestination.chat,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        );
+                                                      }
+                                                    : null,
                                                 pendingProposalsCount: proposals.length,
                                                 onOpenProposals: proposals.isEmpty
                                                     ? null
@@ -469,7 +505,9 @@ class _RoomShellState extends State<RoomShell> {
                                         children: [
                                           Icon(
                                             activity != null
-                                                ? PhosphorIconsLight.filmStrip
+                                                ? (activity.slug == 'reading'
+                                                    ? PhosphorIconsLight.bookOpenText
+                                                    : PhosphorIconsLight.filmStrip)
                                                 : PhosphorIconsLight.squaresFour,
                                             size: _isFullBleed ? 18 : 19,
                                             color: _isFullBleed
