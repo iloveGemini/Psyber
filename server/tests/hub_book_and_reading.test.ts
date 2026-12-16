@@ -1112,4 +1112,192 @@ ${longBodyParas}
     expect(parsed.chapters[1]!.paragraphs.some((p) => p === "每月所得可以[字]口。")).toBe(true);
     expect(parsed.images.length).toBe(0);
   });
+
+  test("书房批注锚点标签统一：同一章/段忽略自定义 anchor_label，用户与 resident 显示完全一致", async () => {
+    const { dir, rt } = await setupRuntime();
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: buildSyntheticEpub(),
+        filename: "same-anchor.epub",
+      });
+      const bookId = imported.item.id;
+      const toolCtx = {
+        turnId: "t-anchor-1",
+        sessionId: "s-anchor-1",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      const userNote = rt.hub.addNote(bookId, "user", {
+        body: "用户批注",
+        quoteText: "跃迁结束后，整片星区安静得能听见冷却泵的低鸣。",
+        chapter: 2,
+        para: 1,
+      });
+      expect(userNote.anchorLabel).toBe("第 2 章 · 第 2 段");
+
+      const residentRes = await rt.registry.invoke(
+        "hub.add_note",
+        {
+          item_id: bookId,
+          body: "resident 批注",
+          note_type: "excerpt",
+          quote_text: "跃迁结束后，整片星区安静得能听见冷却泵的低鸣。",
+          chapter: 2,
+          para: 1,
+          anchor_label: "第二章 · 自定义吐槽标题",
+        },
+        toolCtx,
+      );
+      expect(residentRes.ok).toBe(true);
+      expect(residentRes.output).toContain("第 2 章 · 第 2 段");
+
+      const para0Note = rt.hub.addNote(bookId, "user", {
+        body: "首段批注",
+        chapter: 2,
+        para: 0,
+      });
+      expect(para0Note.anchorLabel).toBe("第 2 章 · 第 1 段");
+
+      const chapterOnlyNote = rt.hub.addNote(bookId, "resident", {
+        body: "整章批注",
+        chapter: 2,
+        anchorLabel: "自定义整章标题",
+      });
+      expect(chapterOnlyNote.anchorLabel).toBe("第 2 章");
+
+      const updatedUserNote = rt.hub.updateNote(bookId, userNote.id, "user", {
+        anchorLabel: "第2章 第2段 自定义尾巴",
+      });
+      expect(updatedUserNote.anchorLabel).toBe("第 2 章 · 第 2 段");
+      expect(updatedUserNote.anchorOrder).toBe(200_001);
+
+      const detail = rt.hub.getItemDetail(bookId, "resident");
+      const sameParaNotes = detail.notes.filter((n) => n.anchorOrder === 200_001);
+      expect(sameParaNotes.length).toBe(2);
+      expect(sameParaNotes.map((n) => n.anchorLabel)).toEqual([
+        "第 2 章 · 第 2 段",
+        "第 2 章 · 第 2 段",
+      ]);
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("章节注释解析（章末独立段、同段拼接、跨章《注释》回退）与 hub.add_note 默认 note", async () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const footnoteEpub = buildSyntheticZip([
+      { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+      {
+        name: "META-INF/container.xml",
+        data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>带注释示例</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch3" href="text/ch3.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch1"/>
+    <itemref idref="ch2"/>
+    <itemref idref="ch3"/>
+  </spine>
+</package>`),
+      },
+      {
+        name: "OEBPS/text/ch1.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第一章 画廊</h1>
+<p>他谈到了委拉斯凯兹[1]和格列柯[2]的画作，以及另一位大师[3]。</p>
+<p>[1]迪埃戈·罗德里盖斯·德·西尔瓦·委拉斯凯兹（1599—1660），西班牙画家。[2]埃尔·格列柯（1541？—1614？），参见注释[3]的背景。</p>
+<p>[3]第一行说明。<br/>第二行补充。</p>
+</body></html>`),
+      },
+      {
+        name: "OEBPS/text/ch2.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第二章 跨章引用</h1>
+<p>这里引用了全书尾注[1]和[2]的内容。</p>
+</body></html>`),
+      },
+      {
+        name: "OEBPS/text/ch3.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>注释</h1>
+<p>[1]这是放在书末独立注释章中的第一条解释。<br/>[2]同一段内由换行分隔的第二条解释。</p>
+</body></html>`),
+      },
+    ]);
+
+    const { dir, rt, authHeaders } = await setupRuntime();
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: footnoteEpub,
+        filename: "footnotes.epub",
+      });
+      const bookId = imported.item.id;
+
+      // 1. 同章同段拼接、注释内交叉引用 [3] 不误切、以及含 <br/> 换行的注释段均正确解析
+      const ch1Res = await rt.app.request(`/api/v1/hub/items/${bookId}/book/chapters/1`, {
+        headers: authHeaders,
+      });
+      expect(ch1Res.status).toBe(200);
+      const ch1 = (await ch1Res.json()) as { footnotes?: Record<string, string> };
+      expect(ch1.footnotes?.["1"]).toBe(
+        "迪埃戈·罗德里盖斯·德·西尔瓦·委拉斯凯兹（1599—1660），西班牙画家。",
+      );
+      expect(ch1.footnotes?.["2"]).toBe("埃尔·格列柯（1541？—1614？），参见注释[3]的背景。");
+      expect(ch1.footnotes?.["3"]).toBe("第一行说明。\n第二行补充。");
+
+      // 2. 正文有 [1]/[2] 但本章无定义时，自动回退到独立「注释」章解析（含 <br/> 换行拆分）
+      const ch2Res = await rt.app.request(`/api/v1/hub/items/${bookId}/book/chapters/2`, {
+        headers: authHeaders,
+      });
+      expect(ch2Res.status).toBe(200);
+      const ch2 = (await ch2Res.json()) as { footnotes?: Record<string, string> };
+      expect(ch2.footnotes?.["1"]).toBe("这是放在书末独立注释章中的第一条解释。");
+      expect(ch2.footnotes?.["2"]).toBe("同一段内由换行分隔的第二条解释。");
+
+      // 3. hub.add_note 带 quote_text 但不传 note_type 时默认记为批注 (note)
+      const addRes = await rt.registry.invoke(
+        "hub.add_note",
+        {
+          item_id: bookId,
+          body: "这段画廊描写很有意思。",
+          quote_text: "他谈到了委拉斯凯兹[1]和格列柯[2]的画作。",
+          chapter: 1,
+          para: 0,
+        },
+        {
+          turnId: "t-fn-1",
+          sessionId: "s-fn-1",
+          mode: "chat",
+          touchedMemoryPaths: new Set<string>(),
+          expressionCount: 0,
+          expressions: [],
+        },
+      );
+      expect(addRes.ok).toBe(true);
+      const detail = rt.hub.getItemDetail(bookId, "resident");
+      expect(detail.notes[0]?.noteType).toBe("note");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

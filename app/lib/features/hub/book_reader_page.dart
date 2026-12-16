@@ -15,6 +15,17 @@ final RegExp _bookImageTokenRe = RegExp(
   r'^\[image:media:([a-fA-F0-9]{64})(?:\|([^\]]+))?\]$',
 );
 
+final RegExp _footnoteDefStartRe = RegExp(
+  r'^\s*(?:\[(\d{1,3})\]|〔(\d{1,3})〕)\s*(.+)$',
+  dotAll: true,
+);
+final RegExp _footnoteDefSplitRe = RegExp(
+  r'(?<=[。！？；.!?）)”"」』\n\r\s])(?=\[\d{1,3}\]|〔\d{1,3}〕)',
+);
+final RegExp _footnoteInlineRefRe = RegExp(
+  r'\[(\d{1,3})\]|〔(\d{1,3})〕',
+);
+
 ({String hash, String? alt})? parseBookImageToken(String paragraph) {
   final match = _bookImageTokenRe.firstMatch(paragraph.trim());
   if (match == null) return null;
@@ -54,6 +65,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   HubBookTocView? _toc;
   final Map<int, HubBookChapterDetail> _loadedChapters = <int, HubBookChapterDetail>{};
+  final Map<int, ({Map<String, String> notes, Set<int> defParaIndices})> _chapterFootnotesCache =
+      <int, ({Map<String, String> notes, Set<int> defParaIndices})>{};
   final Map<int, GlobalKey> _chapterHeaderKeys = <int, GlobalKey>{};
   final Map<({int chapter, int para}), GlobalKey> _paraKeys = <({int chapter, int para}), GlobalKey>{};
 
@@ -113,6 +126,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     return (active.metadata['itemId'] as String?) == widget.itemId;
   }
 
+  String _residentName() => widget.controller.identityNotifier.value.displayResidentName;
+
   @override
   void initState() {
     super.initState();
@@ -121,6 +136,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     _scrollController.addListener(_onScrollChanged);
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.addListener(_onActivityChanged);
+    widget.controller.identityNotifier.addListener(_onActivityChanged);
     unawaited(_loadInitial());
   }
 
@@ -138,6 +154,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     _hasSelectionNotifier.dispose();
     widget.controller.hubRevisionNotifier.removeListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.removeListener(_onActivityChanged);
+    widget.controller.identityNotifier.removeListener(_onActivityChanged);
     super.dispose();
   }
 
@@ -204,6 +221,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         _loadedChapters
           ..clear()
           ..[targetCh] = detail;
+        _chapterFootnotesCache.clear();
         _chapterHeaderKeys.clear();
         _paraKeys.clear();
         _anchorChapter = targetCh;
@@ -254,6 +272,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         setState(() {
           if (toc != null) _toc = toc;
           _loadedChapters[ch] = detail;
+          _chapterFootnotesCache.remove(ch);
         });
       }
     } catch (_) {
@@ -296,6 +315,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         _loadedChapters
           ..clear()
           ..[clamped] = detail;
+        _chapterFootnotesCache.clear();
         _chapterHeaderKeys.clear();
         _paraKeys.clear();
         _anchorChapter = clamped;
@@ -342,6 +362,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (detail != null) {
         setState(() {
           _loadedChapters[nextCh] = detail;
+          _chapterFootnotesCache.remove(nextCh);
           if (nextCh > _maxLoadedChapter) {
             _maxLoadedChapter = nextCh;
           }
@@ -391,6 +412,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (detail != null) {
         setState(() {
           _loadedChapters[prevCh] = detail;
+          _chapterFootnotesCache.remove(prevCh);
           if (prevCh < _minLoadedChapter) {
             _minLoadedChapter = prevCh;
           }
@@ -576,6 +598,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         .firstWhere((s) => s.isNotEmpty, orElse: () => selected.trim());
     if (firstLine.isNotEmpty) {
       final probe = firstLine.length > 40 ? firstLine.substring(0, 40) : firstLine;
+      final strippedProbe = probe.replaceAll(_footnoteInlineRefRe, '');
       final searchOrder = <int>[
         _chapterIndex,
         for (int ch = _minLoadedChapter; ch <= _maxLoadedChapter; ch++)
@@ -585,7 +608,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
         final detail = _loadedChapters[ch];
         if (detail == null) continue;
         for (int p = 0; p < detail.paragraphs.length; p++) {
-          if (detail.paragraphs[p].contains(probe)) {
+          final para = detail.paragraphs[p];
+          if (para.contains(probe)) {
+            return (chapterIndex: ch, paraIndex: p);
+          }
+          if (strippedProbe.isNotEmpty &&
+              para.replaceAll(_footnoteInlineRefRe, '').contains(strippedProbe)) {
             return (chapterIndex: ch, paraIndex: p);
           }
         }
@@ -794,7 +822,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
           chapterIndex: _chapterIndex,
           paraIndex: _currentParaIndex,
         );
-        _showToast('已开启「一起读」，Psyber 此刻能看见你正在看的段落');
+        _showToast('已开启「一起读」，${_residentName()} 此刻能看见你正在看的段落');
       }
     } on ApiException catch (e) {
       _showToast(e.message);
@@ -1059,7 +1087,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                       ),
                     ),
                     subtitle: Text(
-                      '${ch.charCount} 字${isResident ? ' · Psyber 读到这里' : ''}',
+                      '${ch.charCount} 字${isResident ? ' · ${_residentName()} 读到这里' : ''}',
                       style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
                     ),
                     trailing: isCur
@@ -1236,7 +1264,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                       Positioned(
                         left: (w * residentFrac - 4).clamp(0.0, (w - 8).clamp(0.0, w)),
                         child: Tooltip(
-                          message: 'Psyber 在第 $residentCh 章（$residentPct%）',
+                          message: '${_residentName()} 在第 $residentCh 章（$residentPct%）',
                           child: Container(
                             width: 8,
                             height: 8,
@@ -1266,7 +1294,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               ),
               if (residentCh > 0)
                 Text(
-                  'Psyber 第 $residentCh 章',
+                  '${_residentName()} 第 $residentCh 章',
                   style: TextStyle(fontSize: 11, color: colors.statusSuccess),
                 ),
             ],
@@ -1276,16 +1304,248 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
+  ({Map<String, String> notes, Set<int> defParaIndices}) _getChapterFootnotes(
+    HubBookChapterDetail detail,
+  ) {
+    return _chapterFootnotesCache.putIfAbsent(detail.chapterIndex, () {
+      final notes = <String, String>{...detail.footnotes};
+      final defParaIndices = <int>{};
+      for (int i = 0; i < detail.paragraphs.length; i++) {
+        final trimmed = detail.paragraphs[i].trim();
+        if (!_footnoteDefStartRe.hasMatch(trimmed)) continue;
+        defParaIndices.add(i);
+        for (final seg in trimmed.split(_footnoteDefSplitRe)) {
+          final m = _footnoteDefStartRe.firstMatch(seg.trim());
+          if (m == null) continue;
+          final num = m.group(1) ?? m.group(2);
+          final body = m.group(3)?.trim();
+          if (num != null && body != null && body.isNotEmpty) {
+            notes[num] = body;
+          }
+        }
+      }
+      return (notes: notes, defParaIndices: defParaIndices);
+    });
+  }
+
+  /// 在忽略已解析角标（如 [1] / 〔1〕）的文本上定位子串，并映射回原段落字符区间，
+  /// 解决用户跨越角标划词时 quoteText 不含角标导致无法高亮的问题。
+  ({int start, int end})? _findQuoteRangeIgnoringFootnotes(
+    String text,
+    String quote,
+    Map<String, String> activeFootnotes,
+  ) {
+    if (activeFootnotes.isEmpty) return null;
+    final strippedQuote = quote.replaceAll(_footnoteInlineRefRe, '');
+    if (strippedQuote.isEmpty) return null;
+    final buf = StringBuffer();
+    final indexMap = <int>[];
+    var cursor = 0;
+    for (final m in _footnoteInlineRefRe.allMatches(text)) {
+      final num = m.group(1) ?? m.group(2);
+      if (num == null || !activeFootnotes.containsKey(num)) continue;
+      for (int i = cursor; i < m.start; i++) {
+        buf.writeCharCode(text.codeUnitAt(i));
+        indexMap.add(i);
+      }
+      cursor = m.end;
+    }
+    for (int i = cursor; i < text.length; i++) {
+      buf.writeCharCode(text.codeUnitAt(i));
+      indexMap.add(i);
+    }
+    final strippedText = buf.toString();
+    final idx = strippedText.indexOf(strippedQuote);
+    if (idx < 0 || idx + strippedQuote.length > indexMap.length) return null;
+    return (
+      start: indexMap[idx],
+      end: indexMap[idx + strippedQuote.length - 1] + 1,
+    );
+  }
+
+  void _showFootnoteSheet(String number, String content) {
+    final colors = context.colors;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      shape: const RoundedRectangleBorder(),
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          padding: const EdgeInsets.fromLTRB(18, 14, 14, 18),
+          decoration: BoxDecoration(
+            color: colors.letterSurface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: colors.hairline),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.10),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: colors.accent.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      '注释 [$number]',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.accent,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: '关闭',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    icon: Icon(PhosphorIconsLight.x, size: 17, color: colors.inkQuiet),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    content,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.7,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFootnoteChip(
+    PsyberColors colors,
+    String number,
+    String content, {
+    required bool interactive,
+  }) {
+    final badge = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+      child: Transform.translate(
+        offset: const Offset(0, -4),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4.5, vertical: 0.5),
+          decoration: BoxDecoration(
+            color: colors.accent.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(
+              color: colors.accent.withValues(alpha: 0.35),
+              width: 0.8,
+            ),
+          ),
+          child: Text(
+            number,
+            style: TextStyle(
+              fontSize: math.max(10.0, _fontSize * 0.64),
+              height: 1.15,
+              fontWeight: FontWeight.w600,
+              color: colors.accent,
+            ),
+          ),
+        ),
+      ),
+    );
+    // 角标不参与正文自由划词复制，避免复制出孤立数字破坏选段与批注原文
+    if (!interactive) return SelectionContainer.disabled(child: badge);
+    return SelectionContainer.disabled(
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          key: Key('footnote_ref_$number'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _showFootnoteSheet(number, content),
+          child: badge,
+        ),
+      ),
+    );
+  }
+
+  void _appendTextWithFootnotes(
+    List<InlineSpan> spans,
+    String segment,
+    TextStyle? segmentStyle,
+    Map<String, String> footnotes,
+    PsyberColors colors, {
+    required bool interactive,
+  }) {
+    if (segment.isEmpty) return;
+    if (footnotes.isEmpty) {
+      spans.add(TextSpan(text: segment, style: segmentStyle));
+      return;
+    }
+    var cursor = 0;
+    for (final m in _footnoteInlineRefRe.allMatches(segment)) {
+      final num = m.group(1) ?? m.group(2);
+      final noteContent = num != null ? footnotes[num] : null;
+      if (num == null || noteContent == null) continue;
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: segment.substring(cursor, m.start), style: segmentStyle));
+      }
+      spans.add(
+        WidgetSpan(
+          alignment: PlaceholderAlignment.aboveBaseline,
+          baseline: TextBaseline.alphabetic,
+          child: _buildFootnoteChip(
+            colors,
+            num,
+            noteContent,
+            interactive: interactive,
+          ),
+        ),
+      );
+      cursor = m.end;
+    }
+    if (cursor < segment.length) {
+      spans.add(TextSpan(text: segment.substring(cursor), style: segmentStyle));
+    }
+  }
+
   Widget _buildParagraphText(
     PsyberColors colors,
     String text,
-    List<HubNoteView> highlightNotes,
-  ) {
-    final baseStyle = TextStyle(
-      fontSize: _fontSize,
-      height: _lineHeight,
-      color: colors.inkDeep,
-    );
+    List<HubNoteView> highlightNotes, {
+    Map<String, String> footnotes = const <String, String>{},
+    bool isFootnoteDef = false,
+    bool interactiveFootnotes = true,
+  }) {
+    final baseStyle = isFootnoteDef
+        ? TextStyle(
+            fontSize: math.max(12.5, _fontSize - 2.5),
+            height: 1.65,
+            color: colors.inkQuiet,
+          )
+        : TextStyle(
+            fontSize: _fontSize,
+            height: _lineHeight,
+            color: colors.inkDeep,
+          );
+    final activeFootnotes = isFootnoteDef ? const <String, String>{} : footnotes;
 
     final ranges = <({int start, int end, bool isResident})>[];
     for (final note in highlightNotes) {
@@ -1298,6 +1558,11 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ranges.add((start: directIdx, end: directIdx + q.length, isResident: isResident));
         continue;
       }
+      final fallbackRange = _findQuoteRangeIgnoringFootnotes(text, q, activeFootnotes);
+      if (fallbackRange != null) {
+        ranges.add((start: fallbackRange.start, end: fallbackRange.end, isResident: isResident));
+        continue;
+      }
       if (q.contains('\n')) {
         for (final line in q.split('\n')) {
           final trimmed = line.trim();
@@ -1305,12 +1570,27 @@ class _BookReaderPageState extends State<BookReaderPage> {
           final idx = text.indexOf(trimmed);
           if (idx >= 0) {
             ranges.add((start: idx, end: idx + trimmed.length, isResident: isResident));
+            continue;
+          }
+          final lineFallback = _findQuoteRangeIgnoringFootnotes(text, trimmed, activeFootnotes);
+          if (lineFallback != null) {
+            ranges.add((
+              start: lineFallback.start,
+              end: lineFallback.end,
+              isResident: isResident,
+            ));
           }
         }
       }
     }
 
-    if (ranges.isEmpty) {
+    final hasFootnoteMatch = activeFootnotes.isNotEmpty &&
+        _footnoteInlineRefRe.allMatches(text).any((m) {
+          final num = m.group(1) ?? m.group(2);
+          return num != null && activeFootnotes.containsKey(num);
+        });
+
+    if (ranges.isEmpty && !hasFootnoteMatch) {
       return Text(text, style: baseStyle);
     }
 
@@ -1329,24 +1609,40 @@ class _BookReaderPageState extends State<BookReaderPage> {
     var cursor = 0;
     for (final r in merged) {
       if (r.start > cursor) {
-        spans.add(TextSpan(text: text.substring(cursor, r.start)));
+        _appendTextWithFootnotes(
+          spans,
+          text.substring(cursor, r.start),
+          null,
+          activeFootnotes,
+          colors,
+          interactive: interactiveFootnotes,
+        );
       }
       final hlColor = r.isResident ? colors.statusSuccess : colors.accent;
-      spans.add(
-        TextSpan(
-          text: text.substring(r.start, r.end),
-          style: TextStyle(
-            backgroundColor: hlColor.withValues(alpha: 0.14),
-            decoration: TextDecoration.underline,
-            decorationColor: hlColor.withValues(alpha: 0.72),
-            decorationThickness: 1.4,
-          ),
+      _appendTextWithFootnotes(
+        spans,
+        text.substring(r.start, r.end),
+        TextStyle(
+          backgroundColor: hlColor.withValues(alpha: 0.14),
+          decoration: TextDecoration.underline,
+          decorationColor: hlColor.withValues(alpha: 0.72),
+          decorationThickness: 1.4,
         ),
+        activeFootnotes,
+        colors,
+        interactive: interactiveFootnotes,
       );
       cursor = r.end;
     }
     if (cursor < text.length) {
-      spans.add(TextSpan(text: text.substring(cursor)));
+      _appendTextWithFootnotes(
+        spans,
+        text.substring(cursor),
+        null,
+        activeFootnotes,
+        colors,
+        interactive: interactiveFootnotes,
+      );
     }
 
     return Text.rich(
@@ -1357,6 +1653,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   List<Widget> _buildChapterItems(PsyberColors colors, HubBookChapterDetail detail) {
     final ch = detail.chapterIndex;
     final notesByPara = _groupNotesByPara(ch, detail.notes);
+    final chapterFootnotes = _getChapterFootnotes(detail);
     final multiLineHighlightsByPara = <int, List<HubNoteView>>{};
     for (final n in detail.notes) {
       if (n.locked) continue;
@@ -1498,7 +1795,14 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               isSelected: false,
                             ),
                           )
-                        : _buildParagraphText(colors, text, highlightNotes),
+                        : _buildParagraphText(
+                            colors,
+                            text,
+                            highlightNotes,
+                            footnotes: chapterFootnotes.notes,
+                            isFootnoteDef: chapterFootnotes.defParaIndices.contains(paraIdx),
+                            interactiveFootnotes: false,
+                          ),
                   ),
                 ],
               ),
@@ -1519,7 +1823,13 @@ class _BookReaderPageState extends State<BookReaderPage> {
       } else {
         paragraphWidget = Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: _buildParagraphText(colors, text, highlightNotes),
+          child: _buildParagraphText(
+            colors,
+            text,
+            highlightNotes,
+            footnotes: chapterFootnotes.notes,
+            isFootnoteDef: chapterFootnotes.defParaIndices.contains(paraIdx),
+          ),
         );
       }
 
@@ -1980,7 +2290,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     HubNoteView note, {
     required int chapterIndex,
   }) {
-    final who = note.actor == 'resident' ? 'Psyber' : '我';
+    final who = note.actor == 'resident' ? _residentName() : '我';
     if (note.locked) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 6),
@@ -2096,7 +2406,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   separatorBuilder: (_, __) => const SizedBox(height: 10),
                   itemBuilder: (ctx, idx) {
                     final n = notes[idx];
-                    final who = n.actor == 'resident' ? 'Psyber' : '我';
+                    final who = n.actor == 'resident' ? _residentName() : '我';
                     if (n.locked) {
                       return InkWell(
                         borderRadius: BorderRadius.circular(10),
@@ -2199,7 +2509,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               children: [
                 Expanded(
                   child: Text(
-                    '开启「一起读」后，Psyber 能直接看见你此刻屏幕上的段落',
+                    '开启「一起读」后，${_residentName()} 能直接看见你此刻屏幕上的段落',
                     style: TextStyle(fontSize: 11.5, color: colors.statusSuccess),
                   ),
                 ),
