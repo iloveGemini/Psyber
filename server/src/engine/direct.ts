@@ -1018,7 +1018,13 @@ export class DirectEngine {
       sessionId: string;
       hotSession: HotTidySessionContext | null;
       signal: AbortSignal;
-    }) => Promise<{ result: T; shouldRollover: boolean; digestedUpToEventId?: string | null }>,
+    }) => Promise<{
+      result: T;
+      shouldRollover: boolean;
+      digestedUpToEventId?: string | null;
+      /** 显式标明本次整理是否因让路未完成；省略时回落检查 signal.aborted */
+      deferred?: boolean;
+    }>,
   ): Promise<
     | { deferred: true; sessionId: string }
     | { deferred: false; sessionId: string; result: T; rolledOver: boolean }
@@ -1039,11 +1045,12 @@ export class DirectEngine {
           return { deferred: true as const, sessionId };
         }
         const out = await fn({ sessionId, hotSession, signal: ac.signal });
-        if (ac.signal.aborted) {
+        const isDeferred = out.deferred ?? ac.signal.aborted;
+        if (isDeferred) {
           return { deferred: true as const, sessionId };
         }
         let rolledOver = false;
-        if (out.shouldRollover) {
+        if (out.shouldRollover && !ac.signal.aborted) {
           const latest = this.deps.events.getLatestChatEvent();
           const cutoffId =
             out.digestedUpToEventId ??

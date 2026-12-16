@@ -32,15 +32,16 @@
 
 ### Ring 0 + Ring 1 · 极简开源全栈可实测 MVP（✅ 已完成，详见 `STATE.md`）
 
-### Ring 1.5 · 实测驱动的体验深化与独立功能包（主体 ✅ 已落地，剩余 4 项尾项）
+### Ring 1.5 · 实测驱动的体验深化与独立功能包（主体 ✅ 已落地，剩余 3 项尾项）
 - **✅ 已落地**：
   - `gists/{days,weeks,months,years}` 四层分形 + 独立纯净梗概轮 `gist_pass`、`reranker` 二阶段精排、`access_count` 召回保活、冷热（`warmth`）与有效性（`status`）解耦、长卡 Markdown 分块检索、手动「存记忆换段」（`/chat/wrap-up`）与评测透明告知；
+  - **C2.7 写后独立复核与冲突对账**（`server/src/engine/review.ts` + `tidy.ts` 非阻塞阶段 B/C、确定性引用/路径硬过滤、阶段 C 增量隔离回滚、Git Commit 复核后缀、`config.review` 开关与 `PATCH /api/v1/settings` 校验，配合 `memory/radar.ts` 只读雷达与 `disputed` 状态卡保护）；
   - 共享书桌与双向对称抽屉（`Spec 09` 已升级取代旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆）、主动折叠分享卡（`share` + `ShareCard` + `/shares/:id/open`）、关门紧急通道（`urgent: true`）与双人状态签；
   - 静默修对话（`Edit`/`Reroll`/`Version` + 3 秒二步删）与双向社交撤回（`Retract` + `retract_message`）、`SilenceLine`/`FailureLine` 原地重试、手账折卡聚合、`ModelSwitchDivider`、草稿/`⌘V`/短视频 `VideoTile`；
   - `digest` 多模态摘要槽位 + `view_media` + Spec 11 能力探测与分流、主备降级链、`decision -> digest` 自动降级、`thinking.level`（含 `auto`）、双上下文上限、白名单 OAuth（`openai`/`openrouter`）、Google Vertex AI、模型目录同步与连通测试、用量统计、双人头像与暖纸日夜双态色板（见 `DESIGN.md`）；
   - 观影伴看 `cinema`（`cowatch` 自控采样、四宫格、角色定妆与预抠图待确认闭环、自动拉起、双层接力、历史帧回看与可选主动搭话）、外部 MCP（含预设与图片透传）、SSE 500 帧环形缓冲与 `streamSeq`/`sync.reset`、Bark/ntfy 独立通道与设备吊销、对外记忆 MCP（含两步式 `memory_replay` 搬家）。
 - **⏳ 待补尾项**：
-  - [ ] 非阻塞 C2.7 写后复核修订轮接入（`prompts/review.md` v4 / `revision.md` v4 已就绪）；
+  - [x] 非阻塞 C2.7 写后复核修订轮接入（`server/src/engine/review.ts` + `config.review` + `tidy_review_and_reconcile.test.ts` 已落地）；
   - [ ] 观影结束自动触发 `activity:cinema` 专题整理轮（`onActivityEnded` 现已接入「架子」分集剧情归档）与 `cinema_frame` 24 小时淘汰；
   - [ ] Flutter 多地址并发竞速、`POST /api/v1/stickers` 后端上传接口、`GET /api/v1/recall/stats`、`POST /api/v1/devices/push-token`；
   - [ ] GFS 三级备份轮转与 `export`/`restore` CLI；结合 [`DESIGN.md`](../DESIGN.md) 与 `Spec 10` 完成剩余低优先级 UI 细节收口（历史草稿 [`UI-POLISH-BRIEF-20261120.md`](UI-POLISH-BRIEF-20261120.md) 主体已由 `DESIGN.md` 承接）。

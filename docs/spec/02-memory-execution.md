@@ -369,9 +369,9 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 
 ---
 
-## 6. C2.7 冲突对账与写后独立复核协议（Ring 1 仅注入未关闭 `state` 清单；下列细则于 Ring 1.5 按实测按需启用）
+## 6. C2.7 冲突对账与写后独立复核协议（已落地，可通过 `config.review` 开关与配超时）
 
-> **Ring 1 极简边界**：Ring 1 整理轮默认注入全部未关闭的 `daily/` `state` 卡清单供Psyber第一人称改 `resolved`，**暂不启用写时 tag 重叠拦截与 B/C 复核修订轮**；Ring 1.5 若启用复核，复核异常仅记告警日志，**绝不回滚阶段 A 已落盘的合法卡片**。
+> **实现落点**：冲突对账由只读体检雷达（`server/src/memory/radar.ts`）+ `core/state.md` 注入 + `disputed` 状态卡免 TTL 过期（`server/src/memory/frontmatter.ts`）构成；非阻塞写后独立复核（阶段 B）与 Psyber 自主修订（阶段 C）落地于 `server/src/engine/review.ts` 并接入 `server/src/engine/tidy.ts`（默认 `config.review = { enabled: true, timeoutMs: 60_000 }`），阶段 B/C 任一异常仅记告警日志并隔离回滚阶段 C 增量，**绝不回滚阶段 A 已落盘的合法卡片**。
 
 ### 6.1 快脑只读体检雷达（Memory Radar · 升级版 C2.7 冲突对账与跨天提炼前置）
 
@@ -411,7 +411,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
        .replace(/[\p{P}\p{S}\s]+/gu, "");
    }
    ```
-   - 解析 `prompts/review.md`（v3）返回的 JSON（允许剥离外层 ```` ```json ... ``` ```` 代码围栏或简要前导提示，提取最外层 `{ ... }`）；若仍无法解析为合法 `{ issues: ReviewIssue[] }` 数组，判定为**复核调用异常 → 仅记录告警日志并跳过修订，绝不回滚阶段 A 已落盘的合法卡片**；
+   - 解析 `prompts/review.md`（v4）返回的 JSON（允许剥离外层 ```` ```json ... ``` ```` 代码围栏或简要前导提示，提取最外层 `{ ... }`）；若仍无法解析为合法 `{ issues: ReviewIssue[] }` 数组，判定为**复核调用异常 → 仅记录告警日志并跳过修订，绝不回滚阶段 A 已落盘的合法卡片**；
    - 逐条校验 `issues`（`MIN_QUOTE_LEN = 4`）：
      - **`attribution` / `no_bleed`**：必须满足 ① `cardPath ∈ touchedMemoryPaths`；② `normCardQuote = normalizeForQuoteMatch(cardQuote)` 长度 `≥ 4` 且 `normalizeForQuoteMatch(checkableText[cardPath]).includes(normCardQuote)`；③ 若提供非空可选 `transcriptQuote`，校验其归一化后是否出现在 `normalizedTranscript`——**若未命中，仅剥除该可选 `transcriptQuote` 字段并保留该条问题**（防止无原文对照的纯捏造被误杀）；
      - **`omission`**：`cardPath` 可为 `null` 或建议路径；必须满足 `normTranscriptQuote = normalizeForQuoteMatch(transcriptQuote)` 长度 `≥ 4` 且 `normalizedTranscript.includes(normTranscriptQuote)`；
@@ -646,5 +646,5 @@ bun run eval:recall-replay --data-dir ~/.psyber/test-replay <prepare|grade|apply
 
 ### Ring 1.5 扩展验收
 - [x] `private/` 隔离与迁移（已由 `Spec 09` 升级取代：历史 `.sealed` 自动平滑迁移为普通文件，统一收拢至 `fs_*` `space="private"` 并保持手账脱敏与 `memory/.git`/SQLite 零记录；旧 `drawer_read`/`drawer_write` 与 `/drawer/:id/open` 强拆已退役）；
-- [ ] C2.7 冲突对账（启动两两扫描 + 写时 tag 重叠提醒 + `disputed`）与非阻塞独立复核（新建全审/旧卡 diff 审、阶段 B/C 异常绝不回滚阶段 A）全绿；
+- [x] C2.7 冲突对账（只读体检雷达 `memory/radar.ts` + `core/state.md` 注入 + `disputed` 免 TTL 过期）与非阻塞独立复核（`engine/review.ts` 新建全审/旧卡 diff 审、引用/路径硬过滤、阶段 B/C 异常绝不回滚阶段 A）全绿（`tidy_review_and_reconcile.test.ts` + `memory_radar.test.ts`）；
 - [ ] 进阶召回（IDF + 单字 `LIKE` + `access_count` 延寿 + `Reranker` 2.5s 降级）、`digested_activity_spans` 活动前沿门禁、`gist/months` & `years`、观影临时帧 24h 淘汰与 `eval:recall --baseline` 全绿。

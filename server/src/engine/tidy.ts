@@ -4,7 +4,7 @@ import type { Database } from "bun:sqlite";
 import YAML from "yaml";
 import type { Clock } from "../core/clock.ts";
 import { localDateStartMs, localDateTime, localDay, weekdayOfDay } from "../core/clock.ts";
-import { mergeRadarConfig, type PsyberConfig } from "../core/config.ts";
+import { mergeRadarConfig, mergeReviewConfig, type PsyberConfig } from "../core/config.ts";
 import type { EmbeddingClient } from "../core/embedding.ts";
 import { commitMemoryPaths, getMemoryHeadCommit } from "../core/git.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
@@ -23,6 +23,11 @@ import { filterActiveStateMarkdown } from "../memory/frontmatter.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import { formatCinemaRelayContent } from "./digest.ts";
 import { runMemoryGistPass } from "./gist_pass.ts";
+import {
+  runTidyReviewPass,
+  runTidyRevisionPass,
+  type TidyReviewSummary,
+} from "./review.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import {
   buildCoreBudgetWatermark,
@@ -75,6 +80,8 @@ export interface TidyTaskDeps {
   memoryIndex: MemoryIndex;
   memoryTools: MemoryTools;
   chatModel: ChatModelClient;
+  /** 可选写后独立复核模型客户端（C2.7 Stage B，未传入时不触发复核） */
+  reviewModel?: ChatModelClient;
   /** 可选决策客户端：bedtime 排空对话后用于只读体检雷达与日反思门控，通过时直接合并进本轮 bedtime */
   decisionClient?: DecisionClient;
   /** 可选向量客户端：供 bedtime 前置只读体检雷达按余弦相似度匹配历史旧卡（缺失时平滑降级 FTS5） */
@@ -110,6 +117,8 @@ export interface TidyTaskOutcome {
     pairsEvaluated: number;
     findingsCount: number;
   };
+  /** C2.7 写后独立复核与自主修订执行摘要（仅启用且传入 reviewModel 时填充） */
+  review?: TidyReviewSummary;
   error?: string;
 }
 
@@ -987,6 +996,63 @@ async function executeSingleTidyPass(
     }
   };
 
+  const executeWriteEpisodesBatch = async (
+    rawEntries: unknown,
+    recordBackupFn: (rawPath: string) => Promise<string | null>,
+    onWritten: (relPath: string) => void,
+  ): Promise<{ ok: boolean; output: string }> => {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+      return { ok: false, output: "write_episodes 缺少非空 entries 数组" };
+    }
+    const writtenPaths: string[] = [];
+    const seenBatchPaths = new Set<string>();
+    const warnings: string[] = [];
+    const errs: string[] = [];
+    for (let i = 0; i < rawEntries.length; i++) {
+      const item = rawEntries[i];
+      if (!item || typeof item !== "object") {
+        errs.push(`第 ${i + 1} 条不是对象`);
+        continue;
+      }
+      const built = buildEpisodeMarkdownFromEntry(
+        item as BatchEpisodeEntryInput,
+        targetDay,
+        batchSourceSeq,
+      );
+      if (!built.ok) {
+        errs.push(`第 ${i + 1} 条: ${built.error}`);
+        continue;
+      }
+      if (seenBatchPaths.has(built.relPath)) {
+        errs.push(`第 ${i + 1} 条: 同批次重复路径 ${built.relPath}，请使用不同 slug`);
+        continue;
+      }
+      seenBatchPaths.add(built.relPath);
+      const safeRel = await recordBackupFn(built.relPath);
+      const wRes = await memoryTools.write(built.relPath, built.markdown);
+      if (wRes.ok && safeRel) {
+        onWritten(safeRel);
+        writtenPaths.push(safeRel);
+        const noteIdx = wRes.output.indexOf("（");
+        if (noteIdx !== -1) {
+          warnings.push(`${safeRel}${wRes.output.slice(noteIdx)}`);
+        }
+      } else {
+        errs.push(`${built.relPath}: ${wRes.output}`);
+      }
+    }
+    const warnSuffix = warnings.length > 0 ? `\n提醒：${warnings.join("；")}` : "";
+    return errs.length === 0
+      ? {
+          ok: true,
+          output: `已批量写入 ${writtenPaths.length} 张情景切片：${writtenPaths.join("、")}${warnSuffix}`,
+        }
+      : {
+          ok: writtenPaths.length > 0,
+          output: `成功写入 ${writtenPaths.length} 张（${writtenPaths.join("、") || "无"}）；失败 ${errs.length} 张：${errs.join("；")}${warnSuffix}`,
+        };
+  };
+
   const cfgForTidy = deps.getConfig?.();
   const effectiveThinkingLevel = cfgForTidy ? resolveEffectiveThinkingLevel(cfgForTidy) : undefined;
   const effectiveThinkingBudget = cfgForTidy?.llm?.thinking?.budgetTokens;
@@ -1185,59 +1251,11 @@ async function executeSingleTidyPass(
             if (res.ok && safeRel) touched.add(safeRel);
           }
         } else if (tc.name === "write_episodes") {
-          const rawEntries = tc.arguments.entries;
-          if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
-            res = { ok: false, output: "write_episodes 缺少非空 entries 数组" };
-          } else {
-            const writtenPaths: string[] = [];
-            const seenBatchPaths = new Set<string>();
-            const warnings: string[] = [];
-            const errs: string[] = [];
-            for (let i = 0; i < rawEntries.length; i++) {
-              const item = rawEntries[i];
-              if (!item || typeof item !== "object") {
-                errs.push(`第 ${i + 1} 条不是对象`);
-                continue;
-              }
-              const built = buildEpisodeMarkdownFromEntry(
-                item as BatchEpisodeEntryInput,
-                targetDay,
-                batchSourceSeq,
-              );
-              if (!built.ok) {
-                errs.push(`第 ${i + 1} 条: ${built.error}`);
-                continue;
-              }
-              if (seenBatchPaths.has(built.relPath)) {
-                errs.push(`第 ${i + 1} 条: 同批次重复路径 ${built.relPath}，请使用不同 slug`);
-                continue;
-              }
-              seenBatchPaths.add(built.relPath);
-              const safeRel = await recordBackupIfSafe(built.relPath);
-              const wRes = await memoryTools.write(built.relPath, built.markdown);
-              if (wRes.ok && safeRel) {
-                touched.add(safeRel);
-                writtenPaths.push(safeRel);
-                const noteIdx = wRes.output.indexOf("（");
-                if (noteIdx !== -1) {
-                  warnings.push(`${safeRel}${wRes.output.slice(noteIdx)}`);
-                }
-              } else {
-                errs.push(`${built.relPath}: ${wRes.output}`);
-              }
-            }
-            const warnSuffix = warnings.length > 0 ? `\n提醒：${warnings.join("；")}` : "";
-            res =
-              errs.length === 0
-                ? {
-                    ok: true,
-                    output: `已批量写入 ${writtenPaths.length} 张情景切片：${writtenPaths.join("、")}${warnSuffix}`,
-                  }
-                : {
-                    ok: writtenPaths.length > 0,
-                    output: `成功写入 ${writtenPaths.length} 张（${writtenPaths.join("、") || "无"}）；失败 ${errs.length} 张：${errs.join("；")}${warnSuffix}`,
-                  };
-          }
+          res = await executeWriteEpisodesBatch(
+            tc.arguments.entries,
+            recordBackupIfSafe,
+            (relPath) => touched.add(relPath),
+          );
         }
 
         messages.push({
@@ -1276,12 +1294,129 @@ async function executeSingleTidyPass(
     };
   }
 
+  let summary = parseOptionalSummary(finalText, Array.from(touched));
+  let reviewSummary: TidyReviewSummary | undefined;
+  let reviewCommitSuffix = "";
+  const reviewCfg = mergeReviewConfig(cfgForTidy?.review);
+
+  // C2.7 Stage B（写后独立只读复核）+ Stage C（Psyber 自主修订）：仅对带原始对话的整理轮执行，全程非阻塞降级
+  if (opts.batch.length > 0 && reviewCfg.enabled && deps.reviewModel && !opts.signal?.aborted) {
+    const stageATouched = Array.from(touched);
+    const transcriptText = formatTidyTranscript(opts.batch, clock.timeZone, userLabel, {
+      includeMediaHashes: true,
+    });
+    const reviewRes = await runTidyReviewPass({
+      promptsDir,
+      memoryDir,
+      clock,
+      reviewModel: deps.reviewModel,
+      transcriptText,
+      touchedMemoryPaths: stageATouched,
+      backups,
+      timeoutMs: reviewCfg.timeoutMs,
+      config: cfgForTidy,
+      signal: opts.signal,
+    });
+
+    if (!reviewRes.ok) {
+      console.warn(`[tidy:review] Stage B 复核降级跳过，保留 Stage A 写入: ${reviewRes.error ?? "unknown"}`);
+      reviewSummary = {
+        status: "skipped",
+        rawIssuesCount: reviewRes.rawIssuesCount,
+        filteredIssuesCount: 0,
+        droppedIssuesCount: reviewRes.droppedIssues.length,
+        fixed: 0,
+        rejected: 0,
+        reason: reviewRes.error,
+      };
+      reviewCommitSuffix = " [review: skipped]";
+    } else if (reviewRes.validIssues.length === 0) {
+      reviewSummary = {
+        status: "passed",
+        rawIssuesCount: reviewRes.rawIssuesCount,
+        filteredIssuesCount: 0,
+        droppedIssuesCount: reviewRes.droppedIssues.length,
+        fixed: 0,
+        rejected: 0,
+      };
+      reviewCommitSuffix = " [review: fixed=0, rejected=0]";
+    } else {
+      const revRes = await runTidyRevisionPass({
+        promptsDir,
+        memoryDir,
+        clock,
+        activeModel,
+        activeTools,
+        ...(hot ? { sessionId: hot.sessionId } : {}),
+        systemPrompt,
+        stageAMessages: messages,
+        validIssues: reviewRes.validIssues,
+        memoryTools,
+        memoryIndex,
+        checkWritePath: (rawPath) =>
+          checkTidyStageWritePath(rawPath, {
+            taskType: opts.taskType,
+            includeDailyReflect: opts.includeDailyReflect,
+            forbidGistIndexWrite: opts.forbidGistIndexWrite,
+          }),
+        executeWriteEpisodes: executeWriteEpisodesBatch,
+        timeoutMs: reviewCfg.timeoutMs,
+        config: cfgForTidy,
+        signal: opts.signal,
+      });
+
+      if (!revRes.ok) {
+        console.warn(`[tidy:review] Stage C 修订异常，已仅回滚 Stage C 并保留 Stage A: ${revRes.error ?? "unknown"}`);
+        reviewSummary = {
+          status: "skipped",
+          rawIssuesCount: reviewRes.rawIssuesCount,
+          filteredIssuesCount: reviewRes.validIssues.length,
+          droppedIssuesCount: reviewRes.droppedIssues.length,
+          fixed: 0,
+          rejected: 0,
+          reason: revRes.error,
+        };
+        reviewCommitSuffix = " [review: skipped]";
+      } else {
+        for (const relPath of revRes.touchedPaths) touched.add(relPath);
+        messages = revRes.messages;
+        if (revRes.unparsed || !revRes.parsedSummary) {
+          reviewSummary = {
+            status: "unparsed",
+            rawIssuesCount: reviewRes.rawIssuesCount,
+            filteredIssuesCount: reviewRes.validIssues.length,
+            droppedIssuesCount: reviewRes.droppedIssues.length,
+            fixed: 0,
+            rejected: 0,
+          };
+          reviewCommitSuffix = " [review: unparsed]";
+        } else {
+          if (revRes.parsedSummary.fixed > 0 && revRes.parsedSummary.summary) {
+            summary = revRes.parsedSummary.summary;
+          }
+          reviewSummary = {
+            status: "revised",
+            rawIssuesCount: reviewRes.rawIssuesCount,
+            filteredIssuesCount: reviewRes.validIssues.length,
+            droppedIssuesCount: reviewRes.droppedIssues.length,
+            fixed: revRes.parsedSummary.fixed,
+            rejected: revRes.parsedSummary.rejected,
+            ...(revRes.parsedSummary.summary ? { summary: revRes.parsedSummary.summary } : {}),
+          };
+          reviewCommitSuffix = ` [review: fixed=${revRes.parsedSummary.fixed}, rejected=${revRes.parsedSummary.rejected}]`;
+        }
+      }
+    }
+  }
+
   const touchedList = Array.from(touched);
-  const summary = parseOptionalSummary(finalText, touchedList);
+  if (summary === "无新增记忆" && touchedList.length > 0) {
+    summary = `update ${touchedList.join(", ")}`;
+  }
   const commitTag = opts.taskType === "bedtime" && opts.includeDailyReflect ? "bedtime+reflect" : opts.taskType;
   const committed =
     touchedList.length > 0
-      ? await commitMemoryPaths(dataDir, touchedList, `memory(${commitTag}): ${summary}`)
+      ? await commitMemoryPaths(dataDir, touchedList, `memory(${commitTag}): ${summary}${reviewCommitSuffix}`)
       : false;
 
   const lastProcessedId = opts.batch.length > 0 ? opts.batch[opts.batch.length - 1].id : cursorId;
@@ -1304,6 +1439,7 @@ async function executeSingleTidyPass(
     committed,
     summary,
     lastProcessedEventId: lastProcessedId || null,
+    ...(reviewSummary ? { review: reviewSummary } : {}),
     conversation: { systemPrompt, messages },
   };
 }
@@ -1411,6 +1547,37 @@ function queryAllPendingEvents(
   return queryPendingEventRows(db, cursorId, maxSeq, excludeEventIds);
 }
 
+const REVIEW_STATUS_PRIORITY: Record<TidyReviewSummary["status"], number> = {
+  passed: 0,
+  revised: 1,
+  unparsed: 2,
+  skipped: 3,
+};
+
+function mergeTidyReviewSummary(
+  prev: TidyReviewSummary | undefined,
+  next: TidyReviewSummary | undefined,
+): TidyReviewSummary | undefined {
+  if (!next) return prev;
+  if (!prev) return next;
+  const status =
+    REVIEW_STATUS_PRIORITY[next.status] >= REVIEW_STATUS_PRIORITY[prev.status]
+      ? next.status
+      : prev.status;
+  const summary = next.summary ?? prev.summary;
+  const reason = next.reason ?? prev.reason;
+  return {
+    status,
+    rawIssuesCount: prev.rawIssuesCount + next.rawIssuesCount,
+    filteredIssuesCount: prev.filteredIssuesCount + next.filteredIssuesCount,
+    droppedIssuesCount: prev.droppedIssuesCount + next.droppedIssuesCount,
+    fixed: prev.fixed + next.fixed,
+    rejected: prev.rejected + next.rejected,
+    ...(summary ? { summary } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
 export async function runMemoryTidyTask(
   deps: TidyTaskDeps,
   opts: {
@@ -1433,6 +1600,7 @@ export async function runMemoryTidyTask(
     let anyCommitted = false;
     let lastSummary = "无新增记忆";
     let lastProcessedEventId = deps.events.getCursor("daily_wrapup");
+    let lastReview: TidyReviewSummary | undefined;
 
     // 优先尝试会话尾部热写（吃满 KV Cache）；仅在 CONTEXT_OVERFLOW 时自动降级回 10k 分批冷写
     if (activeHotSession) {
@@ -1467,6 +1635,7 @@ export async function runMemoryTidyTask(
           committed: hotRes.committed,
           summary: hotRes.summary,
           lastProcessedEventId: hotRes.lastProcessedEventId,
+          ...(hotRes.review ? { review: hotRes.review } : {}),
         };
       }
       if (hotRes.deferred || !hotRes.overflowed) {
@@ -1526,6 +1695,7 @@ export async function runMemoryTidyTask(
       if (passRes.committed) anyCommitted = true;
       lastSummary = passRes.summary;
       lastProcessedEventId = passRes.lastProcessedEventId ?? lastProcessedEventId;
+      lastReview = mergeTidyReviewSummary(lastReview, passRes.review);
     }
 
     return {
@@ -1537,6 +1707,7 @@ export async function runMemoryTidyTask(
       committed: anyCommitted,
       summary: lastSummary,
       lastProcessedEventId,
+      ...(lastReview ? { review: lastReview } : {}),
     };
   }
 
@@ -1546,6 +1717,7 @@ export async function runMemoryTidyTask(
   let anyCommitted = false;
   let usedMode: "hot" | "cold" = activeHotSession ? "hot" : "cold";
   let continuedConv: ContinuedTidyConversation | null = null;
+  let lastReview: TidyReviewSummary | undefined;
 
   if (activeHotSession) {
     const cursorId = deps.events.getCursor("daily_wrapup") ?? "";
@@ -1562,6 +1734,7 @@ export async function runMemoryTidyTask(
         totalDrained += hotDrain.processedEvents;
         for (const p of hotDrain.touchedMemoryPaths) allTouched.add(p);
         if (hotDrain.committed) anyCommitted = true;
+        if (hotDrain.review) lastReview = hotDrain.review;
         continuedConv = hotDrain.conversation ?? null;
       } else if (hotDrain.deferred || !hotDrain.overflowed) {
         return {
@@ -1617,6 +1790,7 @@ export async function runMemoryTidyTask(
       totalDrained += drainRes.processedEvents;
       for (const p of drainRes.touchedMemoryPaths) allTouched.add(p);
       if (drainRes.committed) anyCommitted = true;
+      lastReview = mergeTidyReviewSummary(lastReview, drainRes.review);
       // 仅当整个待整理队列在单批内一次排空时，保留会话供 bedtime 步骤 2 续接；多批切分则走独立冷写防上下文不全
       continuedConv = coldPassCount === 1 ? (drainRes.conversation ?? null) : null;
     }
@@ -1894,5 +2068,6 @@ export async function runMemoryTidyTask(
     lastProcessedEventId: finalCursorId || null,
     ...(dailyReflectMeta ? { dailyReflect: dailyReflectMeta } : {}),
     ...(radarMeta ? { radar: radarMeta } : {}),
+    ...(lastReview ? { review: lastReview } : {}),
   };
 }
