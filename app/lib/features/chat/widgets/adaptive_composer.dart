@@ -34,12 +34,18 @@ class PendingVideoClip {
     required this.frameHashes,
     required this.filename,
     this.previewBytes = const <int>[],
+    this.mediaHash,
+    this.mimeType,
   });
 
   final double durationSec;
   final List<String> frameHashes;
   final String filename;
   final List<int> previewBytes;
+  final String? mediaHash;
+  final String? mimeType;
+
+  bool get hasRawVideo => mediaHash != null && mediaHash!.isNotEmpty;
 }
 
 @immutable
@@ -895,8 +901,13 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         widget.door.state != DoorState.coolingOff;
     final useDoorNote = sentModifier == ComposerMessageModifier.note;
     final sent = await widget.onSend(urgent: useUrgent, doorNote: useDoorNote);
-    if (sent && mounted && _activeModifier == sentModifier) {
-      setState(() => _activeModifier = null);
+    if (sent && mounted) {
+      if (_activeModifier == sentModifier) {
+        setState(() => _activeModifier = null);
+      }
+      if (!_isDesktopOrWeb) {
+        _inputFocusNode.unfocus();
+      }
     }
   }
 
@@ -2325,7 +2336,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                   final showSingleLineMobilePill = !isDesktopLayout &&
                       !_inputFocused &&
                       !hasDraft &&
-                      !widget.isReplying &&
                       !widget.isDraggingFiles &&
                       !_isVoiceActive &&
                       !_isSystemAudioActive &&
@@ -2772,7 +2782,9 @@ class _PendingVideoChip extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
                 Text(
-                  '视频 · $durationLabel',
+                  clip.hasRawVideo
+                      ? '视频 · $durationLabel · 原片'
+                      : '视频 · $durationLabel · 抽帧',
                   style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
                 ),
               ],

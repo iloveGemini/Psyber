@@ -20,6 +20,66 @@ class ExtractedVideoClip {
 }
 
 @immutable
+class CompressedVideoResult {
+  const CompressedVideoResult({
+    required this.path,
+    required this.mimeType,
+    required this.sizeBytes,
+    required this.durationSec,
+    this.tooLong = false,
+  });
+
+  final String path;
+  final String mimeType;
+  final int sizeBytes;
+  final double durationSec;
+  final bool tooLong;
+
+  bool get hasFile => path.isNotEmpty && sizeBytes > 0;
+}
+
+/// 判断是否应先走原生 AVFoundation 压缩为 720p/Medium H.264 MP4：
+/// - 超过 8 MB（为 Gemini 14 MiB 内联上限留足余量）；或
+/// - 非 `video/mp4`（如 iPhone 默认 `.mov` QuickTime，转 mp4 体积更小且兼容性更稳）。
+bool shouldCompressVideoBeforeUpload({
+  required int rawSizeBytes,
+  required String mimeType,
+  int compressThresholdBytes = 8 * 1024 * 1024,
+}) {
+  if (rawSizeBytes <= 0) return false;
+  if (rawSizeBytes > compressThresholdBytes) return true;
+  return mimeType.trim().toLowerCase() != 'video/mp4';
+}
+
+/// 判断是否采用压缩产物替代原片上传：
+/// - 压缩后超过上传上限（20 MB）时一律不采用（由调用方决定保留合法原片或回落抽帧）；
+/// - 原片本就是 `video/mp4` 且压缩反而变大或持平时，保留原片。
+bool shouldUseCompressedVideo({
+  required int rawSizeBytes,
+  required String rawMimeType,
+  required int compressedSizeBytes,
+  int maxRawVideoBytes = 20 * 1024 * 1024,
+}) {
+  if (compressedSizeBytes <= 0 || compressedSizeBytes > maxRawVideoBytes) {
+    return false;
+  }
+  final rawIsMp4 = rawMimeType.trim().toLowerCase() == 'video/mp4';
+  if (rawIsMp4 && compressedSizeBytes >= rawSizeBytes) {
+    return false;
+  }
+  return true;
+}
+
+/// 将压缩后的文件名后缀规整为 `.mp4`。
+String normalizeCompressedVideoFilename(String filename) {
+  final trimmed = filename.trim();
+  if (trimmed.isEmpty) return 'video.mp4';
+  final dot = trimmed.lastIndexOf('.');
+  if (dot <= 0) return '$trimmed.mp4';
+  return '${trimmed.substring(0, dot)}.mp4';
+}
+
+@immutable
 class DesktopClipboardResult {
   const DesktopClipboardResult({
     this.image,
@@ -30,7 +90,7 @@ class DesktopClipboardResult {
   final List<String> filePaths;
 }
 
-/// 零第三方依赖的原生媒体桥接（macOS 剪贴板粘贴/拖拽/抽帧；iOS 支持短视频本地抽帧）。
+/// 零第三方依赖的原生媒体桥接（macOS 剪贴板粘贴/拖拽/抽帧/压缩；iOS 支持短视频抽帧与压缩）。
 class DesktopMediaBridge {
   static const MethodChannel _channel = MethodChannel('psyber/desktop_media');
   static const MethodChannel _iosMediaChannel = MethodChannel('psyber/media');
@@ -42,6 +102,8 @@ class DesktopMediaBridge {
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.macOS ||
           defaultTargetPlatform == TargetPlatform.iOS);
+
+  static bool get supportsNativeVideoPlayer => supportsVideoFrameExtraction;
 
   static void listenDropEvents({
     required void Function(bool active) onDragStateChanged,
@@ -98,9 +160,55 @@ class DesktopMediaBridge {
     }
   }
 
+  /// 调用 macOS / iOS 原生 AVFoundation 将短视频压为 720p/Medium H.264 `.mp4` 临时文件；
+  /// 调用方上传完毕后须自行删除返回的临时文件。
+  static Future<CompressedVideoResult?> compressVideo(
+    String path, {
+    int targetMaxBytes = 13 * 1024 * 1024,
+    double maxDurationSec = 90.0,
+  }) async {
+    if (!supportsVideoFrameExtraction) return null;
+    final ch = defaultTargetPlatform == TargetPlatform.iOS
+        ? _iosMediaChannel
+        : _channel;
+    try {
+      final res = await ch.invokeMethod<dynamic>('compressVideo', {
+        'path': path,
+        'targetMaxBytes': targetMaxBytes,
+        'maxDurationSec': maxDurationSec,
+      });
+      if (res is! Map<dynamic, dynamic>) return null;
+      if (res['tooLong'] == true) {
+        return CompressedVideoResult(
+          path: '',
+          mimeType: 'video/mp4',
+          sizeBytes: 0,
+          durationSec: (res['durationSec'] as num?)?.toDouble() ?? 0.0,
+          tooLong: true,
+        );
+      }
+      final outPath = (res['path'] as String?)?.trim() ?? '';
+      final sizeBytes = (res['sizeBytes'] as num?)?.toInt() ?? 0;
+      if (outPath.isEmpty || sizeBytes <= 0) return null;
+      return CompressedVideoResult(
+        path: outPath,
+        mimeType: (res['mimeType'] as String?)?.trim().isNotEmpty == true
+            ? (res['mimeType'] as String).trim()
+            : 'video/mp4',
+        sizeBytes: sizeBytes,
+        durationSec: (res['durationSec'] as num?)?.toDouble() ?? 0.0,
+      );
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<ExtractedVideoClip?> extractVideoFrames(
     String path, {
     int maxFrames = 4,
+    bool keepTempFile = false,
   }) async {
     if (!supportsVideoFrameExtraction) return null;
     final ch = defaultTargetPlatform == TargetPlatform.iOS
@@ -110,6 +218,7 @@ class DesktopMediaBridge {
       final res = await ch.invokeMethod<dynamic>('extractVideoFrames', {
         'path': path,
         'maxFrames': maxFrames,
+        'keepTempFile': keepTempFile,
       });
       if (res is! Map<dynamic, dynamic>) return null;
       final duration = (res['durationSec'] as num?)?.toDouble() ?? 0.0;
@@ -135,6 +244,32 @@ class DesktopMediaBridge {
       return null;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 调用 macOS / iOS 原生 AVKit 播放已上传的完整短视频（自动缓存至本地）。
+  static Future<bool> playVideo({
+    required String url,
+    required String token,
+    required String mediaHash,
+    String? mimeType,
+  }) async {
+    if (!supportsNativeVideoPlayer) return false;
+    final ch = defaultTargetPlatform == TargetPlatform.iOS
+        ? _iosMediaChannel
+        : _channel;
+    try {
+      final ok = await ch.invokeMethod<dynamic>('playVideo', {
+        'url': url,
+        'token': token,
+        'mediaHash': mediaHash,
+        if (mimeType != null && mimeType.trim().isNotEmpty) 'mimeType': mimeType.trim(),
+      });
+      return ok == true;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
     }
   }
 }

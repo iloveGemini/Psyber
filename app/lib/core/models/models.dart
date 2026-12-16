@@ -716,10 +716,16 @@ class VideoClipInfo {
   const VideoClipInfo({
     required this.durationSec,
     required this.frameHashes,
+    this.mediaHash,
+    this.mimeType,
   });
 
   final double durationSec;
   final List<String> frameHashes;
+  final String? mediaHash;
+  final String? mimeType;
+
+  bool get hasRawVideo => mediaHash != null && mediaHash!.isNotEmpty;
 
   factory VideoClipInfo.fromJson(Map<String, dynamic> json) {
     final rawHashes = json['frameHashes'];
@@ -729,15 +735,27 @@ class VideoClipInfo {
         if (h is String && h.isNotEmpty) hashes.add(h);
       }
     }
+    final rawMediaHash = json['mediaHash'];
+    final mediaHash = rawMediaHash is String && rawMediaHash.trim().isNotEmpty
+        ? rawMediaHash.trim()
+        : null;
+    final rawMimeType = json['mimeType'];
+    final mimeType = rawMimeType is String && rawMimeType.trim().isNotEmpty
+        ? rawMimeType.trim()
+        : null;
     return VideoClipInfo(
       durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0.0,
       frameHashes: hashes,
+      mediaHash: mediaHash,
+      mimeType: mimeType,
     );
   }
 
   Map<String, dynamic> toJson() => {
         'durationSec': durationSec,
         'frameHashes': frameHashes,
+        if (mediaHash != null && mediaHash!.isNotEmpty) 'mediaHash': mediaHash,
+        if (mimeType != null && mimeType!.isNotEmpty) 'mimeType': mimeType,
       };
 }
 

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Cocoa
 import CoreAudio
 import CoreMediaIO
@@ -20,6 +21,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
   private var musicController: PsyberMacMusicPlayerController?
   private var translationController: PsyberMacTranslationController?
   private var cinemaOverlayController: PsyberCinemaOverlayController?
+  private var videoPlayerController: PsyberMacVideoPlayerController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -132,11 +134,31 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
     self.cinemaOverlayController = cinemaOverlayCtrl
 
     super.awakeFromNib()
+    cleanupStaleTempVideos()
     self.title = "Psyber"
     self.titleVisibility = .hidden
     self.titlebarAppearsTransparent = true
     self.styleMask.insert(.fullSizeContentView)
     self.minSize = NSSize(width: 420, height: 560)
+  }
+
+  private func cleanupStaleTempVideos(olderThanSec: TimeInterval = 300) {
+    DispatchQueue.global(qos: .utility).async {
+      let fm = FileManager.default
+      let tmpDir = fm.temporaryDirectory
+      guard let urls = try? fm.contentsOfDirectory(
+        at: tmpDir,
+        includingPropertiesForKeys: [.contentModificationDateKey],
+        options: [.skipsHiddenFiles]
+      ) else { return }
+      let cutoff = Date().addingTimeInterval(-olderThanSec)
+      for url in urls where url.lastPathComponent.hasPrefix("psyber_video_cmp_") {
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        if mtime < cutoff {
+          try? fm.removeItem(at: url)
+        }
+      }
+    }
   }
 
   private func handleDesktopMediaCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -151,6 +173,31 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
       }
       let maxFrames = (args["maxFrames"] as? Int) ?? 4
       extractVideoFrames(path: path, maxFrames: maxFrames, result: result)
+    case "compressVideo":
+      guard let args = call.arguments as? [String: Any],
+            let path = args["path"] as? String,
+            !path.isEmpty else {
+        result(nil)
+        return
+      }
+      let targetMaxBytes = (args["targetMaxBytes"] as? NSNumber)?.intValue ?? (13 * 1024 * 1024)
+      let maxDurationSec = (args["maxDurationSec"] as? NSNumber)?.doubleValue ?? 90.0
+      compressVideo(path: path, targetMaxBytes: targetMaxBytes, maxDurationSec: maxDurationSec, result: result)
+    case "playVideo":
+      guard let args = call.arguments as? [String: Any],
+            let urlStr = args["url"] as? String,
+            let mediaHash = args["mediaHash"] as? String,
+            !urlStr.isEmpty, !mediaHash.isEmpty else {
+        result(false)
+        return
+      }
+      let token = (args["token"] as? String) ?? ""
+      let mimeType = args["mimeType"] as? String
+      let ctrl = self.videoPlayerController ?? PsyberMacVideoPlayerController(parentWindow: self) { [weak self] in
+        self?.musicController?.pauseForExternalAudio()
+      }
+      self.videoPlayerController = ctrl
+      ctrl.playVideo(urlString: urlStr, token: token, mediaHash: mediaHash, mimeType: mimeType, result: result)
     case "openExternalUrl":
       guard let args = call.arguments as? [String: Any],
             let raw = args["url"] as? String,
@@ -234,6 +281,100 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
           ])
         }
       }
+    }
+  }
+
+  private func compressVideo(
+    path: String,
+    targetMaxBytes: Int,
+    maxDurationSec: Double,
+    result: @escaping FlutterResult
+  ) {
+    cleanupStaleTempVideos()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let srcUrl = URL(fileURLWithPath: path)
+      guard FileManager.default.fileExists(atPath: srcUrl.path) else {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      let asset = AVURLAsset(url: srcUrl)
+      let durationSec = CMTimeGetSeconds(asset.duration)
+      guard durationSec.isFinite, durationSec > 0 else {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      if durationSec > maxDurationSec {
+        DispatchQueue.main.async {
+          result(["tooLong": true, "durationSec": durationSec])
+        }
+        return
+      }
+
+      let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetMediumQuality]
+
+      func tryExport(presetIndex: Int, bestUrl: URL?, bestSize: Int) {
+        if presetIndex >= presets.count {
+          DispatchQueue.main.async {
+            if let finalUrl = bestUrl, bestSize > 0 {
+              result([
+                "path": finalUrl.path,
+                "mimeType": "video/mp4",
+                "sizeBytes": bestSize,
+                "durationSec": durationSec,
+              ])
+            } else {
+              result(nil)
+            }
+          }
+          return
+        }
+
+        let preset = presets[presetIndex]
+        guard let session = AVAssetExportSession(asset: asset, presetName: preset),
+              session.supportedFileTypes.contains(.mp4) else {
+          tryExport(presetIndex: presetIndex + 1, bestUrl: bestUrl, bestSize: bestSize)
+          return
+        }
+        let outUrl = FileManager.default.temporaryDirectory
+          .appendingPathComponent("psyber_video_cmp_\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: outUrl)
+        session.outputURL = outUrl
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+        session.exportAsynchronously {
+          guard session.status == .completed,
+                let size = (try? outUrl.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                size > 0 else {
+            try? FileManager.default.removeItem(at: outUrl)
+            tryExport(presetIndex: presetIndex + 1, bestUrl: bestUrl, bestSize: bestSize)
+            return
+          }
+          if size <= targetMaxBytes {
+            if let prev = bestUrl { try? FileManager.default.removeItem(at: prev) }
+            DispatchQueue.main.async {
+              result([
+                "path": outUrl.path,
+                "mimeType": "video/mp4",
+                "sizeBytes": size,
+                "durationSec": durationSec,
+              ])
+            }
+            return
+          }
+          var nextBestUrl = bestUrl
+          var nextBestSize = bestSize
+          if nextBestUrl == nil || size < nextBestSize {
+            if let prev = nextBestUrl { try? FileManager.default.removeItem(at: prev) }
+            nextBestUrl = outUrl
+            nextBestSize = size
+          } else {
+            try? FileManager.default.removeItem(at: outUrl)
+          }
+          tryExport(presetIndex: presetIndex + 1, bestUrl: nextBestUrl, bestSize: nextBestSize)
+        }
+      }
+
+      tryExport(presetIndex: 0, bestUrl: nil, bestSize: 0)
     }
   }
 
@@ -1873,3 +2014,145 @@ private final class PsyberMacTranslationBackend {
   }
 }
 #endif
+
+// MARK: - 原生 AVKit 视频弹窗播放（零第三方插件）
+
+private final class PsyberMacVideoPlayerController: NSObject, NSWindowDelegate {
+  private weak var parentWindow: NSWindow?
+  private let onAudioTakeover: (() -> Void)?
+  private var playerWindow: NSWindow?
+  private var playerView: AVPlayerView?
+  private var player: AVPlayer?
+  private var downloadTask: URLSessionDataTask?
+
+  init(parentWindow: NSWindow?, onAudioTakeover: (() -> Void)? = nil) {
+    self.parentWindow = parentWindow
+    self.onAudioTakeover = onAudioTakeover
+    super.init()
+  }
+
+  func playVideo(
+    urlString: String,
+    token: String,
+    mediaHash: String,
+    mimeType: String?,
+    result: @escaping FlutterResult
+  ) {
+    downloadTask?.cancel()
+    downloadTask = nil
+
+    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+      .appendingPathComponent("psyber_videos", isDirectory: true)
+    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let safeHash = mediaHash.replacingOccurrences(of: "/", with: "_")
+    let ext = Self.fileExtension(for: mimeType)
+    let localFile = cacheDir.appendingPathComponent("\(safeHash).\(ext)")
+
+    if FileManager.default.fileExists(atPath: localFile.path),
+       let size = (try? localFile.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+       size > 0 {
+      presentLocalVideo(fileUrl: localFile, result: result)
+      return
+    }
+
+    guard let remoteUrl = URL(string: urlString) else {
+      result(false)
+      return
+    }
+    var request = URLRequest(url: remoteUrl)
+    if !token.isEmpty {
+      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    downloadTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        if error != nil {
+          result(false)
+          return
+        }
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+          result(false)
+          return
+        }
+        guard let data = data, !data.isEmpty else {
+          result(false)
+          return
+        }
+        do {
+          try data.write(to: localFile, options: .atomic)
+          self.presentLocalVideo(fileUrl: localFile, result: result)
+        } catch {
+          result(false)
+        }
+      }
+    }
+    downloadTask?.resume()
+  }
+
+  private func presentLocalVideo(fileUrl: URL, result: @escaping FlutterResult) {
+    onAudioTakeover?()
+    player?.pause()
+
+    let newPlayer = AVPlayer(url: fileUrl)
+    self.player = newPlayer
+
+    let window: NSWindow
+    let pv: AVPlayerView
+    if let existingWindow = playerWindow, let existingView = playerView {
+      window = existingWindow
+      pv = existingView
+    } else {
+      let rect = NSRect(x: 0, y: 0, width: 780, height: 500)
+      let win = NSWindow(
+        contentRect: rect,
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+      )
+      win.title = "视频"
+      win.isReleasedWhenClosed = false
+      win.backgroundColor = .black
+      win.minSize = NSSize(width: 360, height: 240)
+      win.delegate = self
+      let view = AVPlayerView(frame: rect)
+      view.autoresizingMask = [.width, .height]
+      view.controlsStyle = .floating
+      view.showsFullScreenToggleButton = true
+      win.contentView = view
+      if let parent = parentWindow {
+        let pf = parent.frame
+        let origin = NSPoint(
+          x: pf.midX - rect.width / 2,
+          y: pf.midY - rect.height / 2
+        )
+        win.setFrameOrigin(origin)
+      } else {
+        win.center()
+      }
+      self.playerWindow = win
+      self.playerView = view
+      window = win
+      pv = view
+    }
+
+    pv.player = newPlayer
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    newPlayer.play()
+    result(true)
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    player?.pause()
+    player?.replaceCurrentItem(with: nil)
+    playerView?.player = nil
+    player = nil
+  }
+
+  private static func fileExtension(for mimeType: String?) -> String {
+    let lower = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.contains("quicktime") || lower.contains("mov") { return "mov" }
+    if lower.contains("webm") { return "webm" }
+    return "mp4"
+  }
+}

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import CoreLocation
 import Flutter
 import MediaPlayer
@@ -2572,7 +2573,29 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
         return
       }
       let maxFrames = max(1, min(6, (args["maxFrames"] as? NSNumber)?.intValue ?? 4))
-      extractVideoFrames(path: path, maxFrames: maxFrames, result: result)
+      let keepTempFile = (args["keepTempFile"] as? Bool) ?? false
+      extractVideoFrames(path: path, maxFrames: maxFrames, keepTempFile: keepTempFile, result: result)
+    case "compressVideo":
+      guard let args = call.arguments as? [String: Any],
+            let path = args["path"] as? String,
+            !path.isEmpty else {
+        result(nil)
+        return
+      }
+      let targetMaxBytes = (args["targetMaxBytes"] as? NSNumber)?.intValue ?? (13 * 1024 * 1024)
+      let maxDurationSec = (args["maxDurationSec"] as? NSNumber)?.doubleValue ?? 90.0
+      compressVideo(path: path, targetMaxBytes: targetMaxBytes, maxDurationSec: maxDurationSec, result: result)
+    case "playVideo":
+      guard let args = call.arguments as? [String: Any],
+            let urlStr = args["url"] as? String,
+            let mediaHash = args["mediaHash"] as? String,
+            !urlStr.isEmpty, !mediaHash.isEmpty else {
+        result(false)
+        return
+      }
+      let token = (args["token"] as? String) ?? ""
+      let mimeType = (args["mimeType"] as? String) ?? "video/mp4"
+      playVideo(urlString: urlStr, token: token, mediaHash: mediaHash, mimeType: mimeType, result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -2712,7 +2735,12 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
     return (data, "jpg", "image/jpeg")
   }
 
-  private func extractVideoFrames(path: String, maxFrames: Int, result: @escaping FlutterResult) {
+  private func extractVideoFrames(
+    path: String,
+    maxFrames: Int,
+    keepTempFile: Bool = false,
+    result: @escaping FlutterResult
+  ) {
     DispatchQueue.global(qos: .userInitiated).async {
       let url = URL(fileURLWithPath: path)
       let asset = AVURLAsset(url: url)
@@ -2747,9 +2775,9 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
         }
       }
 
-      // 清理本控制器生成的临时视频副本
+      // 清理本控制器生成的临时视频副本（调用方若后续仍需读取原片可传 keepTempFile=true 自行清理）
       let tmpPrefix = FileManager.default.temporaryDirectory.path
-      if path.hasPrefix(tmpPrefix) && url.lastPathComponent.hasPrefix("psyber_video_") {
+      if !keepTempFile && path.hasPrefix(tmpPrefix) && url.lastPathComponent.hasPrefix("psyber_video_") {
         try? FileManager.default.removeItem(at: url)
       }
 
@@ -2764,5 +2792,163 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
         }
       }
     }
+  }
+
+  private func compressVideo(
+    path: String,
+    targetMaxBytes: Int,
+    maxDurationSec: Double,
+    result: @escaping FlutterResult
+  ) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      let srcUrl = URL(fileURLWithPath: path)
+      guard FileManager.default.fileExists(atPath: srcUrl.path) else {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      let asset = AVURLAsset(url: srcUrl)
+      let durationSec = CMTimeGetSeconds(asset.duration)
+      guard durationSec.isFinite, durationSec > 0 else {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      if durationSec > maxDurationSec {
+        DispatchQueue.main.async {
+          result(["tooLong": true, "durationSec": durationSec])
+        }
+        return
+      }
+
+      let presets = [AVAssetExportPreset1280x720, AVAssetExportPresetMediumQuality]
+
+      func tryExport(presetIndex: Int, bestUrl: URL?, bestSize: Int) {
+        if presetIndex >= presets.count {
+          DispatchQueue.main.async {
+            if let finalUrl = bestUrl, bestSize > 0 {
+              result([
+                "path": finalUrl.path,
+                "mimeType": "video/mp4",
+                "sizeBytes": bestSize,
+                "durationSec": durationSec,
+              ])
+            } else {
+              result(nil)
+            }
+          }
+          return
+        }
+
+        let preset = presets[presetIndex]
+        guard let session = AVAssetExportSession(asset: asset, presetName: preset),
+              session.supportedFileTypes.contains(.mp4) else {
+          tryExport(presetIndex: presetIndex + 1, bestUrl: bestUrl, bestSize: bestSize)
+          return
+        }
+        let outUrl = FileManager.default.temporaryDirectory
+          .appendingPathComponent("psyber_video_cmp_\(UUID().uuidString).mp4")
+        try? FileManager.default.removeItem(at: outUrl)
+        session.outputURL = outUrl
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = true
+        session.exportAsynchronously {
+          guard session.status == .completed,
+                let size = (try? outUrl.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                size > 0 else {
+            try? FileManager.default.removeItem(at: outUrl)
+            tryExport(presetIndex: presetIndex + 1, bestUrl: bestUrl, bestSize: bestSize)
+            return
+          }
+          if size <= targetMaxBytes {
+            if let prev = bestUrl { try? FileManager.default.removeItem(at: prev) }
+            DispatchQueue.main.async {
+              result([
+                "path": outUrl.path,
+                "mimeType": "video/mp4",
+                "sizeBytes": size,
+                "durationSec": durationSec,
+              ])
+            }
+            return
+          }
+          var nextBestUrl = bestUrl
+          var nextBestSize = bestSize
+          if nextBestUrl == nil || size < nextBestSize {
+            if let prev = nextBestUrl { try? FileManager.default.removeItem(at: prev) }
+            nextBestUrl = outUrl
+            nextBestSize = size
+          } else {
+            try? FileManager.default.removeItem(at: outUrl)
+          }
+          tryExport(presetIndex: presetIndex + 1, bestUrl: nextBestUrl, bestSize: nextBestSize)
+        }
+      }
+
+      tryExport(presetIndex: 0, bestUrl: nil, bestSize: 0)
+    }
+  }
+
+  private func playVideo(
+    urlString: String,
+    token: String,
+    mediaHash: String,
+    mimeType: String,
+    result: @escaping FlutterResult
+  ) {
+    let ext: String
+    switch mimeType.lowercased() {
+    case "video/quicktime": ext = "mov"
+    case "video/webm": ext = "webm"
+    default: ext = "mp4"
+    }
+    let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+      .appendingPathComponent("psyber_videos", isDirectory: true)
+    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let safeHash = mediaHash.replacingOccurrences(of: "/", with: "_")
+    let localFile = cacheDir.appendingPathComponent("\(safeHash).\(ext)")
+
+    let presentFile: (URL) -> Void = { [weak self] fileUrl in
+      DispatchQueue.main.async {
+        guard let rootVc = self?.topViewControllerProvider() else {
+          result(false)
+          return
+        }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let player = AVPlayer(url: fileUrl)
+        let playerVc = AVPlayerViewController()
+        playerVc.player = player
+        rootVc.present(playerVc, animated: true) {
+          player.play()
+        }
+        result(true)
+      }
+    }
+
+    if FileManager.default.fileExists(atPath: localFile.path) {
+      presentFile(localFile)
+      return
+    }
+
+    guard let remoteUrl = URL(string: urlString) else {
+      result(false)
+      return
+    }
+    var req = URLRequest(url: remoteUrl)
+    if !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    URLSession.shared.dataTask(with: req) { data, response, error in
+      let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+      guard error == nil, (200..<300).contains(statusCode), let data, !data.isEmpty else {
+        DispatchQueue.main.async { result(false) }
+        return
+      }
+      do {
+        try data.write(to: localFile, options: .atomic)
+        presentFile(localFile)
+      } catch {
+        DispatchQueue.main.async { result(false) }
+      }
+    }.resume()
   }
 }

@@ -3,6 +3,7 @@ import { loadCredentials } from "../core/credentials.ts";
 import { redactSecrets } from "../core/redact.ts";
 import type { AudioDigestClient, AudioDigestRequest } from "./audio_digest.ts";
 import {
+  getCodeRouteMaxInlineBytes,
   ModelProbeCacheStore,
   type MediaModality,
   type ResolvedModelCapabilities,
@@ -341,6 +342,13 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     scope: "background" | "foreground" = "foreground",
   ): Promise<string | null> {
     if (!req.videoBase64.trim()) return null;
+    const caps = this.getCapabilities("video", scope);
+    if (!caps) return null;
+    const maxInlineBytes = getCodeRouteMaxInlineBytes(caps.api, "video");
+    if (maxInlineBytes) {
+      const rawBytes = Math.floor((req.videoBase64.replace(/=+$/, "").length * 3) / 4);
+      if (rawBytes > maxInlineBytes) return null;
+    }
     const client = await this.resolveClientForModality("video", scope, req.signal);
     if (!client) return null;
     const contextLine = req.contextHint?.trim()
