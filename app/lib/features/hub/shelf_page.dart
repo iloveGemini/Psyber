@@ -27,6 +27,7 @@ class ShelfPage extends StatefulWidget {
     this.hasTopActivityBanner = false,
     this.imagePicker,
     this.bookFilePicker,
+    this.bookFilesPicker,
     this.onDiscussInChat,
   });
 
@@ -40,6 +41,7 @@ class ShelfPage extends StatefulWidget {
   final bool hasTopActivityBanner;
   final ImageFilePicker? imagePicker;
   final BookFilePicker? bookFilePicker;
+  final BookFilesPicker? bookFilesPicker;
   final VoidCallback? onDiscussInChat;
 
   @override
@@ -264,16 +266,21 @@ class _ShelfPageState extends State<ShelfPage> {
   }
 
   Future<void> _openAddBookDialog() async {
-    final created = await showDialog<HubItemSummary?>(
+    final created = await showDialog<List<HubItemSummary>?>(
       context: context,
       builder: (_) => _AddBookDialog(
         controller: widget.controller,
         bookFilePicker: widget.bookFilePicker,
+        bookFilesPicker: widget.bookFilesPicker,
       ),
     );
-    if (created != null && mounted) {
-      _toast('《${created.item.title}》已放上书架');
-      unawaited(_loadItems());
+    if (created != null && created.isNotEmpty && mounted) {
+      if (created.length == 1) {
+        _toast('《${created.first.item.title}》已放上书架');
+      } else {
+        _toast('已导入 ${created.length} 本书到书架');
+      }
+      unawaited(_loadItems(silent: true));
     }
   }
 
@@ -1575,10 +1582,12 @@ class _AddBookDialog extends StatefulWidget {
   const _AddBookDialog({
     required this.controller,
     this.bookFilePicker,
+    this.bookFilesPicker,
   });
 
   final AppController controller;
   final BookFilePicker? bookFilePicker;
+  final BookFilesPicker? bookFilesPicker;
 
   @override
   State<_AddBookDialog> createState() => _AddBookDialogState();
@@ -1593,8 +1602,13 @@ class _AddBookDialogState extends State<_AddBookDialog> {
   final _overviewCtrl = TextEditingController();
   final _localPathCtrl = TextEditingController();
   String _status = 'want';
-  PickedBookFile? _pickedFile;
+  final List<PickedBookFile> _pickedFiles = <PickedBookFile>[];
+  final List<HubItemSummary> _alreadyImported = <HubItemSummary>[];
+  bool _picking = false;
   bool _submitting = false;
+  int _importDoneCount = 0;
+  int _importTotalCount = 0;
+  String? _importingFilename;
   String? _errText;
 
   @override
@@ -1608,40 +1622,147 @@ class _AddBookDialogState extends State<_AddBookDialog> {
     super.dispose();
   }
 
-  Future<void> _pickFile() async {
-    final picker = widget.bookFilePicker ?? defaultPlatformBookFilePicker;
-    final file = await picker();
-    if (file == null || !mounted) return;
-    setState(() {
-      _pickedFile = file;
-      _errText = null;
-    });
+  String _fileDedupeKey(PickedBookFile f) => f.localPath ?? f.filename;
+
+  String _formatBytes(int byteCount) {
+    if (byteCount >= 1024 * 1024) {
+      return '${(byteCount / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(byteCount / 1024).ceil()} KB';
+  }
+
+  Future<void> _pickFiles() async {
+    if (_picking || _submitting) return;
+    setState(() => _picking = true);
+    try {
+      final List<PickedBookFile> newlyPicked;
+      if (widget.bookFilesPicker != null) {
+        newlyPicked = await widget.bookFilesPicker!();
+      } else if (widget.bookFilePicker != null) {
+        final single = await widget.bookFilePicker!();
+        newlyPicked = single != null ? <PickedBookFile>[single] : const <PickedBookFile>[];
+      } else {
+        newlyPicked = await defaultPlatformBookFilesPicker();
+      }
+      if (!mounted || newlyPicked.isEmpty) return;
+      setState(() {
+        final existingKeys = _pickedFiles.map(_fileDedupeKey).toSet();
+        for (final f in newlyPicked) {
+          if (existingKeys.add(_fileDedupeKey(f))) {
+            _pickedFiles.add(f);
+          }
+        }
+        if (_pickedFiles.length > 1) {
+          _titleCtrl.clear();
+          _creatorCtrl.clear();
+        }
+        _errText = null;
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _picking = false);
+      }
+    }
   }
 
   Future<void> _submit() async {
-    if (_submitting) return;
+    if (_submitting || _picking) return;
     setState(() {
       _submitting = true;
       _errText = null;
     });
     try {
-      HubItemSummary? res;
       if (_tab == 0) {
-        if (_pickedFile == null && _localPathCtrl.text.trim().isEmpty) {
+        if (_pickedFiles.isEmpty && _localPathCtrl.text.trim().isEmpty) {
           setState(() {
             _submitting = false;
-            _errText = '请先选择一本 EPUB / TXT / MD 电子书，或填写授权目录内的本地文件路径';
+            _errText = '请先选择 EPUB / TXT / MD 电子书，或填写授权目录内的本地文件路径';
           });
           return;
         }
-        res = await widget.controller.importHubBook(
-          bytes: _pickedFile?.bytes,
-          filename: _pickedFile?.filename,
-          localFilePath: _pickedFile == null ? _localPathCtrl.text.trim() : null,
-          title: _titleCtrl.text.trim().isEmpty ? null : _titleCtrl.text.trim(),
-          creator: _creatorCtrl.text.trim().isEmpty ? null : _creatorCtrl.text.trim(),
-          status: _status,
-        );
+        if (_pickedFiles.length <= 1) {
+          final single = _pickedFiles.isEmpty ? null : _pickedFiles.first;
+          final res = await widget.controller.importHubBook(
+            bytes: single?.bytes,
+            filename: single?.filename,
+            localFilePath: single == null ? _localPathCtrl.text.trim() : null,
+            title: _titleCtrl.text.trim().isEmpty ? null : _titleCtrl.text.trim(),
+            creator: _creatorCtrl.text.trim().isEmpty ? null : _creatorCtrl.text.trim(),
+            status: _status,
+          );
+          if (res == null) {
+            if (mounted) {
+              setState(() {
+                _submitting = false;
+                _errText = '未连接服务器，导入失败';
+              });
+            }
+            return;
+          }
+          _alreadyImported.add(res);
+          if (mounted) {
+            Navigator.of(context).pop(List<HubItemSummary>.unmodifiable(_alreadyImported));
+          }
+          return;
+        }
+
+        final batch = List<PickedBookFile>.from(_pickedFiles);
+        final failedFiles = <PickedBookFile>[];
+        final failedReasons = <String>[];
+        var batchSuccess = 0;
+        setState(() {
+          _importDoneCount = 0;
+          _importTotalCount = batch.length;
+          _importingFilename = batch.first.filename;
+        });
+        for (var i = 0; i < batch.length; i++) {
+          final file = batch[i];
+          if (mounted) {
+            setState(() {
+              _importDoneCount = i;
+              _importingFilename = file.filename;
+            });
+          }
+          try {
+            final res = await widget.controller.importHubBook(
+              bytes: file.bytes,
+              filename: file.filename,
+              status: _status,
+            );
+            if (res != null) {
+              _alreadyImported.add(res);
+              batchSuccess += 1;
+            } else {
+              failedFiles.add(file);
+              failedReasons.add('${file.filename}（未连接服务器）');
+            }
+          } on ApiException catch (e) {
+            failedFiles.add(file);
+            failedReasons.add('${file.filename}（${e.message}）');
+          } catch (_) {
+            failedFiles.add(file);
+            failedReasons.add('${file.filename}（导入失败）');
+          }
+        }
+        if (!mounted) return;
+        if (failedFiles.isEmpty) {
+          Navigator.of(context).pop(List<HubItemSummary>.unmodifiable(_alreadyImported));
+          return;
+        }
+        setState(() {
+          _pickedFiles
+            ..clear()
+            ..addAll(failedFiles);
+          _titleCtrl.clear();
+          _creatorCtrl.clear();
+          _submitting = false;
+          _importDoneCount = 0;
+          _importTotalCount = 0;
+          _importingFilename = null;
+          _errText = batchSuccess > 0
+              ? '已导入 $batchSuccess 本，${failedFiles.length} 本失败：${failedReasons.join('；')}'
+              : '导入失败：${failedReasons.join('；')}';
+        });
       } else {
         if (_titleCtrl.text.trim().isEmpty) {
           setState(() {
@@ -1651,7 +1772,7 @@ class _AddBookDialogState extends State<_AddBookDialog> {
           return;
         }
         final parsedYear = int.tryParse(_yearCtrl.text.trim());
-        res = await widget.controller.createHubItem(
+        final res = await widget.controller.createHubItem(
           kind: 'book',
           title: _titleCtrl.text.trim(),
           creator: _creatorCtrl.text.trim().isEmpty ? null : _creatorCtrl.text.trim(),
@@ -1661,8 +1782,20 @@ class _AddBookDialogState extends State<_AddBookDialog> {
           status: _status,
           autoEnrich: false,
         );
+        if (res == null) {
+          if (mounted) {
+            setState(() {
+              _submitting = false;
+              _errText = '未连接服务器，添加书籍失败';
+            });
+          }
+          return;
+        }
+        _alreadyImported.add(res);
+        if (mounted) {
+          Navigator.of(context).pop(List<HubItemSummary>.unmodifiable(_alreadyImported));
+        }
       }
-      if (mounted) Navigator.of(context).pop(res);
     } on ApiException catch (e) {
       if (mounted) {
         setState(() {
@@ -1683,8 +1816,18 @@ class _AddBookDialogState extends State<_AddBookDialog> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return AlertDialog(
-      title: const Text('放一本书上架子'),
+    final isMulti = _pickedFiles.length > 1;
+    final totalBytes = _pickedFiles.fold<int>(0, (sum, f) => sum + f.bytes.length);
+    return PopScope<List<HubItemSummary>?>(
+      canPop: !_submitting && _alreadyImported.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || _submitting) return;
+        if (_alreadyImported.isNotEmpty) {
+          Navigator.of(context).pop(List<HubItemSummary>.unmodifiable(_alreadyImported));
+        }
+      },
+      child: AlertDialog(
+        title: const Text('放书上架子'),
       content: SizedBox(
         width: 460,
         child: SingleChildScrollView(
@@ -1698,10 +1841,12 @@ class _AddBookDialogState extends State<_AddBookDialog> {
                   ButtonSegment<int>(value: 1, label: Text('手动建档（纸质/外站）')),
                 ],
                 selected: <int>{_tab},
-                onSelectionChanged: (s) => setState(() {
-                  _tab = s.first;
-                  _errText = null;
-                }),
+                onSelectionChanged: _submitting
+                    ? null
+                    : (s) => setState(() {
+                        _tab = s.first;
+                        _errText = null;
+                      }),
               ),
               const SizedBox(height: 12),
               if (_tab == 0) ...[
@@ -1709,54 +1854,148 @@ class _AddBookDialogState extends State<_AddBookDialog> {
                   children: [
                     FilledButton.tonalIcon(
                       key: const Key('hub_pick_book_file_button'),
-                      onPressed: _submitting ? null : _pickFile,
+                      onPressed: (_submitting || _picking) ? null : _pickFiles,
                       icon: const Icon(PhosphorIconsLight.fileArrowUp, size: 16),
-                      label: Text(_pickedFile == null ? '选择 EPUB / TXT / MD' : '重新选择'),
+                      label: Text(_pickedFiles.isEmpty ? '选择 EPUB / TXT / MD（可多选）' : '继续添加'),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        _pickedFile != null
-                            ? '${_pickedFile!.filename}（${(_pickedFile!.bytes.length / 1024).ceil()} KB）'
+                        _pickedFiles.isNotEmpty
+                            ? '已选 ${_pickedFiles.length} 本（${_formatBytes(totalBytes)}）'
                             : 'EPUB 会自动提取封面、作者与目录',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                       ),
                     ),
+                    if (_pickedFiles.isNotEmpty)
+                      TextButton(
+                        key: const Key('hub_clear_picked_books_button'),
+                        onPressed: _submitting
+                            ? null
+                            : () => setState(() {
+                                _pickedFiles.clear();
+                                _errText = null;
+                              }),
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text('清空', style: TextStyle(fontSize: 12)),
+                      ),
                   ],
                 ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _localPathCtrl,
-                  enabled: _pickedFile == null && !_submitting,
-                  decoration: const InputDecoration(
-                    labelText: '或输入授权书库目录内本地路径（可选）',
-                    hintText: '需先在 config.json hub.libraryDirs 授权目录',
-                    isDense: true,
-                    border: OutlineInputBorder(),
+                if (_pickedFiles.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: colors.celadonWash,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 160),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: _pickedFiles.length,
+                        separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                        itemBuilder: (_, i) {
+                          final f = _pickedFiles[i];
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            child: Row(
+                              children: [
+                                Icon(PhosphorIconsLight.bookOpenText, size: 14, color: colors.inkQuiet),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    f.filename,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12.5, color: colors.inkDeep),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  _formatBytes(f.bytes.length),
+                                  style: TextStyle(fontSize: 11, color: colors.inkFaint),
+                                ),
+                                const SizedBox(width: 4),
+                                IconButton(
+                                  key: Key('hub_remove_picked_book_$i'),
+                                  tooltip: '移除',
+                                  onPressed: _submitting
+                                      ? null
+                                      : () => setState(() {
+                                          _pickedFiles.removeAt(i);
+                                          _errText = null;
+                                        }),
+                                  icon: Icon(PhosphorIconsLight.x, size: 13, color: colors.inkQuiet),
+                                  constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+                                  padding: EdgeInsets.zero,
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _titleCtrl,
-                  enabled: !_submitting,
-                  decoration: const InputDecoration(
-                    labelText: '自定义书名（留空自动读取）',
-                    isDense: true,
-                    border: OutlineInputBorder(),
+                ],
+                if (isMulti) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '批量导入时将自动读取每本书的书名、作者与封面，下方阅读状态会统一应用。',
+                    style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                   ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _creatorCtrl,
-                  enabled: !_submitting,
-                  decoration: const InputDecoration(
-                    labelText: '作者（留空自动读取）',
-                    isDense: true,
-                    border: OutlineInputBorder(),
+                ] else ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _localPathCtrl,
+                    enabled: _pickedFiles.isEmpty && !_submitting,
+                    decoration: const InputDecoration(
+                      labelText: '或输入授权书库目录内本地路径（可选）',
+                      hintText: '需先在 config.json hub.libraryDirs 授权目录',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
                   ),
-                ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _titleCtrl,
+                    enabled: !_submitting,
+                    decoration: const InputDecoration(
+                      labelText: '自定义书名（留空自动读取）',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _creatorCtrl,
+                    enabled: !_submitting,
+                    decoration: const InputDecoration(
+                      labelText: '作者（留空自动读取）',
+                      isDense: true,
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+                if (_submitting && _importTotalCount > 1) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    value: (_importDoneCount / _importTotalCount).clamp(0.0, 1.0),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '正在导入 ${_importDoneCount + 1}/$_importTotalCount：${_importingFilename ?? ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  ),
+                ],
               ] else ...[
                 TextField(
                   controller: _titleCtrl,
@@ -1842,8 +2081,14 @@ class _AddBookDialogState extends State<_AddBookDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _submitting ? null : () => Navigator.of(context).pop(null),
-          child: const Text('取消'),
+          onPressed: _submitting
+              ? null
+              : () => Navigator.of(context).pop(
+                    _alreadyImported.isEmpty
+                        ? null
+                        : List<HubItemSummary>.unmodifiable(_alreadyImported),
+                  ),
+          child: Text(_alreadyImported.isEmpty ? '取消' : '关闭'),
         ),
         FilledButton(
           key: const Key('hub_confirm_add_book_button'),
@@ -1854,9 +2099,14 @@ class _AddBookDialogState extends State<_AddBookDialog> {
                   height: 16,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : Text(_tab == 0 ? '导入上架' : '保存上架'),
+              : Text(
+                  _tab == 0
+                      ? (isMulti ? '导入全部（${_pickedFiles.length}）' : '导入上架')
+                      : '保存上架',
+                ),
         ),
       ],
+    ),
     );
   }
 }

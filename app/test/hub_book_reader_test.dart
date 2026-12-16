@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:psyber_app/core/models/models.dart';
+import 'package:psyber_app/core/network/api_client.dart' show ApiException;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/activities/activity_banner_slot.dart';
@@ -412,4 +413,208 @@ void main() {
       );
     }
   });
+
+  testWidgets('书架导入电子书支持多选批量导入与列表移除', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    var pickCall = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: ShelfPage(
+          controller: controller,
+          bookFilesPicker: () async {
+            pickCall += 1;
+            if (pickCall == 1) {
+              return <PickedBookFile>[
+                PickedBookFile(
+                  bytes: utf8.encode('第一章\n内容一'),
+                  filename: '三体.epub',
+                  localPath: '/tmp/三体.epub',
+                ),
+                PickedBookFile(
+                  bytes: utf8.encode('第一章\n内容二'),
+                  filename: '流浪地球.txt',
+                  localPath: '/tmp/流浪地球.txt',
+                ),
+                PickedBookFile(
+                  bytes: utf8.encode('第一章\n内容三'),
+                  filename: '球状闪电.md',
+                  localPath: '/tmp/球状闪电.md',
+                ),
+              ];
+            }
+            // 二次点击「继续添加」返回重复文件 + 1 个新文件，验证去重与追加
+            return <PickedBookFile>[
+              PickedBookFile(
+                bytes: utf8.encode('第一章\n内容一'),
+                filename: '三体.epub',
+                localPath: '/tmp/三体.epub',
+              ),
+              PickedBookFile(
+                bytes: utf8.encode('第一章\n内容四'),
+                filename: '乡村教师.epub',
+                localPath: '/tmp/乡村教师.epub',
+              ),
+            ];
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 切换到「书」分栏并打开导入弹窗
+    await tester.tap(find.text('书'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add_hub_item_button')));
+    await tester.pumpAndSettle();
+
+    // 2. 一次多选 3 本，弹窗显示文件列表与「导入全部（3）」，隐藏单本自定义书名输入框
+    await tester.tap(find.byKey(const Key('hub_pick_book_file_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('三体.epub'), findsOneWidget);
+    expect(find.text('流浪地球.txt'), findsOneWidget);
+    expect(find.text('球状闪电.md'), findsOneWidget);
+    expect(find.text('导入全部（3）'), findsOneWidget);
+    expect(find.text('自定义书名（留空自动读取）'), findsNothing);
+
+    // 3. 从待导入列表移除第 2 本（流浪地球.txt）
+    await tester.tap(find.byKey(const Key('hub_remove_picked_book_1')));
+    await tester.pumpAndSettle();
+    expect(find.text('流浪地球.txt'), findsNothing);
+    expect(find.text('导入全部（2）'), findsOneWidget);
+
+    // 4. 点「继续添加」：重复的三体.epub 自动去重，新书乡村教师.epub 追加进去
+    await tester.tap(find.byKey(const Key('hub_pick_book_file_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('乡村教师.epub'), findsOneWidget);
+    expect(find.text('导入全部（3）'), findsOneWidget);
+
+    // 5. 确认批量导入，三本书全部上架且提示批量结果
+    await tester.tap(find.byKey(const Key('hub_confirm_add_book_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('三体'), findsOneWidget);
+    expect(find.text('球状闪电'), findsOneWidget);
+    expect(find.text('乡村教师'), findsOneWidget);
+    expect(find.text('流浪地球'), findsNothing);
+  });
+
+  testWidgets('书架批量导入支持清空列表与部分失败保留重试', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = _FlakyBookImportApiClient(failOnceFilenames: <String>{'坏档.epub'});
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: ShelfPage(
+          controller: controller,
+          bookFilesPicker: () async => <PickedBookFile>[
+            PickedBookFile(
+              bytes: utf8.encode('第一章\n内容一'),
+              filename: '好书.epub',
+              localPath: '/tmp/好书.epub',
+            ),
+            PickedBookFile(
+              bytes: utf8.encode('第一章\n坏档内容'),
+              filename: '坏档.epub',
+              localPath: '/tmp/坏档.epub',
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 切到书分栏并打开弹窗
+    await tester.tap(find.text('书'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('add_hub_item_button')));
+    await tester.pumpAndSettle();
+
+    // 2. 先选 2 本再点「清空」，确认列表清空后重新选择
+    await tester.tap(find.byKey(const Key('hub_pick_book_file_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('导入全部（2）'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('hub_clear_picked_books_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('好书.epub'), findsNothing);
+    expect(find.text('坏档.epub'), findsNothing);
+
+    // 3. 重新选择 2 本并提交：1 本成功、1 本失败，弹窗停留在失败书并显示「关闭」
+    await tester.tap(find.byKey(const Key('hub_pick_book_file_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('hub_confirm_add_book_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('已导入 1 本，1 本失败'), findsOneWidget);
+    expect(find.text('好书.epub'), findsNothing);
+    expect(find.text('坏档.epub'), findsOneWidget);
+    expect(find.text('关闭'), findsOneWidget);
+    expect(find.text('导入上架'), findsOneWidget);
+
+    // 4. 再次点击确认重试剩余 1 本，成功后自动关闭弹窗且两本书均上架
+    await tester.tap(find.byKey(const Key('hub_confirm_add_book_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('好书'), findsOneWidget);
+    expect(find.text('坏档'), findsOneWidget);
+    expect(find.text('已导入 2 本书到书架'), findsOneWidget);
+  });
+}
+
+class _FlakyBookImportApiClient extends FakePsyberApiClient {
+  _FlakyBookImportApiClient({required Set<String> failOnceFilenames})
+      : _remainingFailures = Set<String>.from(failOnceFilenames);
+
+  final Set<String> _remainingFailures;
+
+  @override
+  Future<HubItemSummary> importHubBook(
+    ConnectionProfile profile, {
+    List<int>? bytes,
+    String? filename,
+    String? localFilePath,
+    String? itemId,
+    String? title,
+    String? creator,
+    String? status,
+  }) async {
+    if (filename != null && _remainingFailures.remove(filename)) {
+      throw const ApiException(
+        statusCode: 422,
+        code: 'INVALID_BOOK',
+        message: '解析失败',
+      );
+    }
+    return super.importHubBook(
+      profile,
+      bytes: bytes,
+      filename: filename,
+      localFilePath: localFilePath,
+      itemId: itemId,
+      title: title,
+      creator: creator,
+      status: status,
+    );
+  }
 }
