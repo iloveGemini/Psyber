@@ -3,11 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/media/desktop_media.dart';
 import '../../../core/models/models.dart';
 import '../../../shared/theme.dart';
 
-/// 随手短视频帧播渲染卡（Spec 04 §5.4）：
-/// 播放由前端提取的短视频关键帧并标示时长，兼容普通视觉模型与无原生视频依赖。
+/// 随手短视频渲染卡：
+/// - 若已上传原始视频（`mediaHash` 非空）且当前端支持原生 AVKit 播放器，展示封面与「视频」徽章，点击直接弹出原生视频播放器；
+/// - 否则（旧消息 / 超限回落抽帧 / 非苹果端）降级为关键帧轮播并标示帧数。
 class VideoTile extends StatefulWidget {
   const VideoTile({
     super.key,
@@ -24,7 +26,8 @@ class VideoTile extends StatefulWidget {
 
 class _VideoTileState extends State<VideoTile> {
   Timer? _timer;
-  bool _playing = false;
+  bool _playingFrames = false;
+  bool _openingNativePlayer = false;
   int _frameIndex = 0;
 
   @override
@@ -33,17 +36,42 @@ class _VideoTileState extends State<VideoTile> {
     super.dispose();
   }
 
-  void _togglePlay() {
+  Future<void> _handleTap() async {
+    final rawHash = widget.videoClip.mediaHash?.trim();
+    if (rawHash != null &&
+        rawHash.isNotEmpty &&
+        DesktopMediaBridge.supportsNativeVideoPlayer) {
+      if (_openingNativePlayer) return;
+      setState(() => _openingNativePlayer = true);
+      bool opened = false;
+      try {
+        opened = await DesktopMediaBridge.playVideo(
+          url: widget.profile.resolveMediaUrl('/api/v1/media/$rawHash'),
+          token: widget.profile.token,
+          mediaHash: rawHash,
+          mimeType: widget.videoClip.mimeType,
+        );
+      } finally {
+        if (mounted) {
+          setState(() => _openingNativePlayer = false);
+        }
+      }
+      if (opened || !mounted) return;
+    }
+    _toggleFrameSlideshow();
+  }
+
+  void _toggleFrameSlideshow() {
     final total = widget.videoClip.frameHashes.length;
     if (total <= 1) return;
-    if (_playing) {
+    if (_playingFrames) {
       _timer?.cancel();
       _timer = null;
-      setState(() => _playing = false);
+      setState(() => _playingFrames = false);
       return;
     }
     setState(() {
-      _playing = true;
+      _playingFrames = true;
       _frameIndex = 0;
     });
     final intervalMs =
@@ -55,7 +83,7 @@ class _VideoTileState extends State<VideoTile> {
       }
       setState(() {
         if (_frameIndex >= total - 1) {
-          _playing = false;
+          _playingFrames = false;
           _frameIndex = 0;
           timer.cancel();
           _timer = null;
@@ -76,13 +104,16 @@ class _VideoTileState extends State<VideoTile> {
   @override
   Widget build(BuildContext context) {
     final hashes = widget.videoClip.frameHashes;
-    if (hashes.isEmpty) return const SizedBox.shrink();
-    final activeHash = hashes[_frameIndex.clamp(0, hashes.length - 1)];
+    final hasRaw = widget.videoClip.hasRawVideo;
+    if (hashes.isEmpty && !hasRaw) return const SizedBox.shrink();
+    final activeHash = hashes.isNotEmpty
+        ? hashes[_frameIndex.clamp(0, hashes.length - 1)]
+        : null;
     final colors = context.colors;
 
     return GestureDetector(
       key: const Key('video_tile_card'),
-      onTap: _togglePlay,
+      onTap: () => unawaited(_handleTap()),
       child: Container(
         width: 240,
         height: 160,
@@ -95,19 +126,28 @@ class _VideoTileState extends State<VideoTile> {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            Image.network(
-              widget.profile.resolveMediaUrl('/api/v1/media/$activeHash'),
-              headers: {'Authorization': 'Bearer ${widget.profile.token}'},
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => const Center(
+            if (activeHash != null)
+              Image.network(
+                widget.profile.resolveMediaUrl('/api/v1/media/$activeHash'),
+                headers: {'Authorization': 'Bearer ${widget.profile.token}'},
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => const Center(
+                  child: Icon(
+                    PhosphorIconsLight.filmStrip,
+                    size: 28,
+                    color: Colors.white70,
+                  ),
+                ),
+              )
+            else
+              const Center(
                 child: Icon(
                   PhosphorIconsLight.filmStrip,
                   size: 28,
                   color: Colors.white70,
                 ),
               ),
-            ),
-            if (!_playing)
+            if (!_playingFrames)
               Center(
                 child: Container(
                   width: 44,
@@ -116,11 +156,19 @@ class _VideoTileState extends State<VideoTile> {
                     color: Colors.black54,
                     shape: BoxShape.circle,
                   ),
-                  child: const Icon(
-                    PhosphorIconsLight.play,
-                    color: Colors.white,
-                    size: 22,
-                  ),
+                  child: _openingNativePlayer
+                      ? const Padding(
+                          padding: EdgeInsets.all(11),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(
+                          PhosphorIconsFill.play,
+                          color: Colors.white,
+                          size: 20,
+                        ),
                 ),
               ),
             Positioned(
@@ -133,7 +181,9 @@ class _VideoTileState extends State<VideoTile> {
                   borderRadius: BorderRadius.circular(6),
                 ),
                 child: Text(
-                  '${_frameIndex + 1}/${hashes.length} 帧',
+                  hasRaw && !_playingFrames
+                      ? '视频'
+                      : '${_frameIndex + 1}/${hashes.length} 帧',
                   style: const TextStyle(fontSize: 10.5, color: Colors.white),
                 ),
               ),

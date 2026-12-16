@@ -682,4 +682,399 @@ describe("附件并行摘要（digest）、会话前缀锁与 view_media 按需�
       "一只橘猫跳上阳台围栏晒太阳。",
     );
   });
+
+  test("video/quicktime 与 video/webm 保留正确扩展名，且 /digest 重试保留 videoClip.mediaHash 与 mimeType", async () => {
+    ctx = await createTestContext();
+    const { createApp } = await import("../src/api/app.ts");
+    const media = new MediaStore(ctx.db, ctx.dataDir);
+    const savedMov = await media.save({
+      bytes: new Uint8Array([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74]),
+      mimeType: "video/quicktime",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+    const savedWebm = await media.save({
+      bytes: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02]),
+      mimeType: "video/webm",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+    expect(savedMov.ext).toBe("mov");
+    expect(savedWebm.ext).toBe("webm");
+
+    const bgCalls: Array<{ mimeType: string; durationSec?: number }> = [];
+    const mediaDigestClient = {
+      canSummarizeModality: (modality: "image" | "audio" | "video", mode: "foreground" | "background") =>
+        modality === "video" && mode === "background",
+      getCapabilities: () => null,
+      summarizeImage: async () => null,
+      summarizeAudio: async () => null,
+      summarizeVideo: async (req: { mimeType: string; durationSec?: number }) => {
+        bgCalls.push({ mimeType: req.mimeType, durationSec: req.durationSec });
+        return "一段 QuickTime 实拍窗外下雨。";
+      },
+    };
+    const chatModel = new MockChatModel();
+    const registry = new ToolRegistry();
+    const engine = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry,
+      chatModel,
+      mediaDigestClient,
+      db: ctx.db,
+      media,
+      retryDelaysMs: [0, 0],
+    });
+    const app = createApp({
+      version: "0.1.0-test",
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      getActiveSessionId: () => engine.getActiveSessionId(),
+      dataDir: ctx.dataDir,
+      db: ctx.db,
+      memoryIndex: ctx.index,
+      engine,
+      media,
+    });
+
+    const { event: ev } = ctx.events.append({
+      sessionId: engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "外面下雨了",
+      metadata: {
+        videoClip: {
+          mediaHash: savedMov.hash,
+          mimeType: "video/quicktime",
+          durationSec: 6,
+          frameHashes: [],
+        },
+      },
+    });
+    const retryRes = await app.request(`/api/v1/chat/messages/${ev.id}/digest`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ctx.authToken}` },
+    });
+    expect(retryRes.status).toBe(202);
+    await engine.waitForPendingDigests();
+
+    expect(bgCalls).toEqual([{ mimeType: "video/quicktime", durationSec: 6 }]);
+    expect(ctx.events.getById(ev.id)?.metadata?.attachmentDigest).toBe("一段 QuickTime 实拍窗外下雨。");
+  });
+
+  test("digest 按模型能力分档：支持视频时即使带 frameHashes 也优先直发原视频，不支持或失败时回落关键帧", async () => {
+    ctx = await createTestContext();
+    const media = new MediaStore(ctx.db, ctx.dataDir);
+    const savedVideo = await media.save({
+      bytes: new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+      mimeType: "video/mp4",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+    const savedFrame1 = await media.save({
+      bytes: TINY_PNG,
+      mimeType: "image/png",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+    const savedFrame2 = await media.save({
+      bytes: new Uint8Array([...TINY_PNG, 0x02]),
+      mimeType: "image/png",
+      origin: "user_upload",
+      nowMs: ctx.clock.now(),
+    });
+
+    // 档位 1：digest 模型支持视频 → 即使 attachments + frameHashes 都有抽帧，仍优先走 summarizeVideo，不触发看图模型
+    let videoCalls = 0;
+    const digestModel1 = new MockChatModel();
+    const mediaDigestClient1 = {
+      canSummarizeModality: (modality: "image" | "audio" | "video", mode: "foreground" | "background") =>
+        (modality === "video" || modality === "image") && mode === "background",
+      getCapabilities: () => null,
+      summarizeImage: async () => null,
+      summarizeAudio: async () => null,
+      summarizeVideo: async () => {
+        videoCalls += 1;
+        return "完整短视频：小女孩在白墙前跳敦煌飞天影子舞，伴随古风音乐。";
+      },
+    };
+    const engine1 = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry: new ToolRegistry(),
+      chatModel: new MockChatModel(),
+      digestModel: digestModel1,
+      forceDigestModel: true,
+      mediaDigestClient: mediaDigestClient1,
+      db: ctx.db,
+      media,
+      retryDelaysMs: [0, 0],
+    });
+
+    const { event: ev1 } = ctx.events.append({
+      sessionId: engine1.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "看看这个视频",
+      metadata: {
+        attachments: [savedFrame1.hash, savedFrame2.hash],
+        videoClip: {
+          mediaHash: savedVideo.hash,
+          mimeType: "video/mp4",
+          durationSec: 12,
+          frameHashes: [savedFrame1.hash, savedFrame2.hash],
+        },
+      },
+    });
+    engine1.scheduleAttachmentDigest({
+      eventId: ev1.id,
+      attachments: [savedFrame1.hash, savedFrame2.hash],
+      videoClip: {
+        mediaHash: savedVideo.hash,
+        mimeType: "video/mp4",
+        durationSec: 12,
+        frameHashes: [savedFrame1.hash, savedFrame2.hash],
+      },
+      userText: "看看这个视频",
+    });
+    await engine1.waitForPendingDigests();
+
+    expect(videoCalls).toBe(1);
+    expect(digestModel1.requests.length).toBe(0);
+    expect(ctx.events.getById(ev1.id)?.metadata?.attachmentDigest).toBe(
+      "完整短视频：小女孩在白墙前跳敦煌飞天影子舞，伴随古风音乐。",
+    );
+
+    // 档位 2：digest 模型仅支持图片（不支持视频）→ 自动降级把关键帧发给 digestModel
+    const digestModel2 = new MockChatModel();
+    digestModel2.queueStream(() => [
+      { type: "text_delta", delta: "关键帧显示白墙前的舞蹈剪影画面。" },
+    ]);
+    const mediaDigestClient2 = {
+      canSummarizeModality: (modality: "image" | "audio" | "video", mode: "foreground" | "background") =>
+        modality === "image" && mode === "background",
+      getCapabilities: () => null,
+      summarizeImage: async () => null,
+      summarizeAudio: async () => null,
+      summarizeVideo: async () => {
+        throw new Error("should not call summarizeVideo when digest lacks video capability");
+      },
+    };
+    const engine2 = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry: new ToolRegistry(),
+      chatModel: new MockChatModel(),
+      digestModel: digestModel2,
+      forceDigestModel: true,
+      mediaDigestClient: mediaDigestClient2,
+      db: ctx.db,
+      media,
+      retryDelaysMs: [0, 0],
+    });
+
+    const { event: ev2 } = ctx.events.append({
+      sessionId: engine2.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "看看这个视频2",
+      metadata: {
+        attachments: [savedFrame1.hash, savedFrame2.hash],
+        videoClip: {
+          mediaHash: savedVideo.hash,
+          mimeType: "video/mp4",
+          durationSec: 12,
+          frameHashes: [savedFrame1.hash, savedFrame2.hash],
+        },
+      },
+    });
+    engine2.scheduleAttachmentDigest({
+      eventId: ev2.id,
+      attachments: [savedFrame1.hash, savedFrame2.hash],
+      videoClip: {
+        mediaHash: savedVideo.hash,
+        mimeType: "video/mp4",
+        durationSec: 12,
+        frameHashes: [savedFrame1.hash, savedFrame2.hash],
+      },
+      userText: "看看这个视频2",
+    });
+    await engine2.waitForPendingDigests();
+
+    expect(digestModel2.requests.length).toBe(1);
+    expect(ctx.events.getById(ev2.id)?.metadata?.attachmentDigest).toBe(
+      "关键帧显示白墙前的舞蹈剪影画面。",
+    );
+
+    // 档位 2b：digest 虽支持视频但原视频摘要返回 null（如超内联字节上限）→ 自动回落关键帧
+    const digestModel3 = new MockChatModel();
+    digestModel3.queueStream(() => [
+      { type: "text_delta", delta: "超限回落关键帧摘要。" },
+    ]);
+    const mediaDigestClient3 = {
+      canSummarizeModality: (modality: "image" | "audio" | "video", mode: "foreground" | "background") =>
+        (modality === "video" || modality === "image") && mode === "background",
+      getCapabilities: () => null,
+      summarizeImage: async () => null,
+      summarizeAudio: async () => null,
+      summarizeVideo: async () => null,
+    };
+    const engine3 = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry: new ToolRegistry(),
+      chatModel: new MockChatModel(),
+      digestModel: digestModel3,
+      forceDigestModel: true,
+      mediaDigestClient: mediaDigestClient3,
+      db: ctx.db,
+      media,
+      retryDelaysMs: [0, 0],
+    });
+
+    const { event: ev3 } = ctx.events.append({
+      sessionId: engine3.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "看看这个视频3",
+      metadata: {
+        attachments: [savedFrame1.hash, savedFrame2.hash],
+        videoClip: {
+          mediaHash: savedVideo.hash,
+          mimeType: "video/mp4",
+          durationSec: 12,
+          frameHashes: [savedFrame1.hash, savedFrame2.hash],
+        },
+      },
+    });
+    engine3.scheduleAttachmentDigest({
+      eventId: ev3.id,
+      attachments: [savedFrame1.hash, savedFrame2.hash],
+      videoClip: {
+        mediaHash: savedVideo.hash,
+        mimeType: "video/mp4",
+        durationSec: 12,
+        frameHashes: [savedFrame1.hash, savedFrame2.hash],
+      },
+      userText: "看看这个视频3",
+    });
+    await engine3.waitForPendingDigests();
+
+    expect(digestModel3.requests.length).toBe(1);
+    expect(ctx.events.getById(ev3.id)?.metadata?.attachmentDigest).toBe("超限回落关键帧摘要。");
+  });
+
+  test("parseVideoClip 裁剪 frameHashes 空白且 toTimelineItem 过滤畸形 videoClip", async () => {
+    ctx = await createTestContext();
+    const { createApp, toTimelineItem } = await import("../src/api/app.ts");
+    const media = new MediaStore(ctx.db, ctx.dataDir);
+    const chatModel = new MockChatModel();
+    chatModel.queueStream(() => [{ type: "text_delta", delta: "收到" }]);
+    const registry = new ToolRegistry();
+    const engine = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry,
+      chatModel,
+      db: ctx.db,
+      media,
+    });
+    const app = createApp({
+      version: "0.1.0-test",
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      getActiveSessionId: () => engine.getActiveSessionId(),
+      dataDir: ctx.dataDir,
+      db: ctx.db,
+      memoryIndex: ctx.index,
+      engine,
+      media,
+    });
+
+    const postRes = await app.request("/api/v1/chat/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ctx.authToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        clientMessageId: "cm_video_trim_1",
+        content: "",
+        videoClip: {
+          durationSec: 4.5,
+          frameHashes: ["  frame_hash_1  ", "   ", "\tframe_hash_2\n"],
+        },
+      }),
+    });
+    expect(postRes.status).toBe(202);
+    await engine.waitForTurnIdle();
+    const postJson = (await postRes.json()) as {
+      message?: { videoClip?: { durationSec: number; frameHashes: string[] } };
+    };
+    expect(postJson.message?.videoClip).toEqual({
+      durationSec: 4.5,
+      frameHashes: ["frame_hash_1", "frame_hash_2"],
+    });
+
+    const { event: badEv } = ctx.events.append({
+      sessionId: engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "畸形 videoClip",
+      metadata: {
+        videoClip: {
+          durationSec: -3,
+          frameHashes: ["   "],
+        },
+      },
+    });
+    const badItem = toTimelineItem(badEv, ctx.events);
+    expect("videoClip" in badItem ? badItem.videoClip : undefined).toBeUndefined();
+
+    const rawHexHash = "A".repeat(64);
+    const { event: untrimmedEv } = ctx.events.append({
+      sessionId: engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "带空白的 videoClip",
+      metadata: {
+        videoClip: {
+          durationSec: 5,
+          frameHashes: ["  legacy_frame_1 "],
+          mediaHash: `  ${rawHexHash} `,
+          mimeType: " video/mp4 ",
+        },
+      },
+    });
+    const untrimmedItem = toTimelineItem(untrimmedEv, ctx.events);
+    expect("videoClip" in untrimmedItem ? untrimmedItem.videoClip : undefined).toEqual({
+      durationSec: 5,
+      frameHashes: ["legacy_frame_1"],
+      mediaHash: rawHexHash.toLowerCase(),
+      mimeType: "video/mp4",
+    });
+  });
 });

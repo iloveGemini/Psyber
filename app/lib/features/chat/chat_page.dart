@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -300,6 +301,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           : VideoClipInfo(
               durationSec: _pendingVideoClip!.durationSec,
               frameHashes: _pendingVideoClip!.frameHashes,
+              mediaHash: _pendingVideoClip!.mediaHash,
+              mimeType: _pendingVideoClip!.mimeType,
             );
       VoiceClipInfo? systemAudioVoiceClip;
       if (_pendingSystemAudioClip != null) {
@@ -417,32 +420,158 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             '当前平台暂不支持自动抽帧短视频，请优先发送截图或图片';
         return;
       }
-      final clip = await DesktopMediaBridge.extractVideoFrames(path);
-      if (clip == null || clip.frames.isEmpty) {
-        widget.controller.turnErrorNotifier.value =
-            '短视频读取失败，请确认格式为 mp4 / mov / m4v';
-        return;
-      }
-      final frameHashes = <String>[];
-      for (var i = 0; i < clip.frames.length; i++) {
-        final uploaded = await widget.controller.uploadImage(
-          bytes: clip.frames[i],
-          filename: 'video_frame_${i + 1}.jpg',
-          mimeType: 'image/jpeg',
+      const maxRawVideoBytes = 20 * 1024 * 1024;
+      const targetCompressedBytes = 13 * 1024 * 1024;
+      const maxRawVideoDurationSec = 90.0;
+      String? rawMediaHash;
+      String? rawMimeType;
+      var rawVideoTooLarge = false;
+      var rawVideoTooLong = false;
+      String? compressedTempPath;
+      try {
+        // 先抽帧获取视频可读性与准确时长，同时保留 iOS 临时原片供后续按需压缩上传
+        final clip = await DesktopMediaBridge.extractVideoFrames(
+          path,
+          keepTempFile: true,
         );
-        if (uploaded != null) {
-          frameHashes.add(uploaded.hash);
+        if (!mounted) return;
+        if (clip == null || clip.frames.isEmpty) {
+          widget.controller.turnErrorNotifier.value =
+              '短视频读取失败，请确认格式为 mp4 / mov / m4v';
+          return;
+        }
+
+        if (clip.durationSec > maxRawVideoDurationSec) {
+          rawVideoTooLong = true;
+        } else {
+          try {
+            final file = File(path);
+            final rawSize = picked.bytes.isNotEmpty
+                ? picked.bytes.length
+                : (await file.exists() ? await file.length() : 0);
+            if (!mounted) return;
+            if (rawSize > 0) {
+              String uploadPath = path;
+              String uploadFilename = picked.filename;
+              String uploadMimeType = picked.mimeType;
+              int uploadSize = rawSize;
+              bool usePickedBytes = picked.bytes.isNotEmpty;
+
+              if (shouldCompressVideoBeforeUpload(
+                rawSizeBytes: rawSize,
+                mimeType: picked.mimeType,
+              )) {
+                final compressed = await DesktopMediaBridge.compressVideo(
+                  path,
+                  targetMaxBytes: targetCompressedBytes,
+                  maxDurationSec: maxRawVideoDurationSec,
+                );
+                if (!mounted) return;
+                if (compressed?.tooLong == true) {
+                  rawVideoTooLong = true;
+                } else if (compressed != null && compressed.hasFile) {
+                  compressedTempPath = compressed.path;
+                  if (shouldUseCompressedVideo(
+                    rawSizeBytes: rawSize,
+                    rawMimeType: picked.mimeType,
+                    compressedSizeBytes: compressed.sizeBytes,
+                    maxRawVideoBytes: maxRawVideoBytes,
+                  )) {
+                    uploadPath = compressed.path;
+                    uploadFilename = normalizeCompressedVideoFilename(picked.filename);
+                    uploadMimeType = compressed.mimeType;
+                    uploadSize = compressed.sizeBytes;
+                    usePickedBytes = false;
+                  }
+                }
+              }
+
+              if (!rawVideoTooLong) {
+                if (uploadSize > maxRawVideoBytes) {
+                  rawVideoTooLarge = true;
+                } else {
+                  final uploadBytes = usePickedBytes
+                      ? picked.bytes
+                      : await File(uploadPath).readAsBytes();
+                  if (!mounted) return;
+                  final uploadedRaw = await widget.controller.uploadImage(
+                    bytes: uploadBytes,
+                    filename: uploadFilename,
+                    mimeType: uploadMimeType,
+                  );
+                  if (!mounted) return;
+                  if (uploadedRaw != null && uploadedRaw.hash.isNotEmpty) {
+                    rawMediaHash = uploadedRaw.hash;
+                    rawMimeType = uploadedRaw.mimeType;
+                  }
+                }
+              }
+            }
+          } catch (_) {
+            // 原片压缩或上传失败时不阻断发送，温和回落为关键帧模式
+          }
+        }
+
+        final frameHashes = <String>[];
+        for (var i = 0; i < clip.frames.length; i++) {
+          if (!mounted) return;
+          final uploaded = await widget.controller.uploadImage(
+            bytes: clip.frames[i],
+            filename: 'video_frame_${i + 1}.jpg',
+            mimeType: 'image/jpeg',
+          );
+          if (!mounted) return;
+          if (uploaded != null) {
+            frameHashes.add(uploaded.hash);
+          }
+        }
+        if (!mounted || frameHashes.isEmpty) return;
+        setState(() {
+          _pendingVideoClip = PendingVideoClip(
+            durationSec: clip.durationSec,
+            frameHashes: frameHashes,
+            filename: clip.filename,
+            previewBytes: clip.frames.first,
+            mediaHash: rawMediaHash,
+            mimeType: rawMimeType,
+          );
+        });
+        if (rawVideoTooLong && mounted) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              const SnackBar(
+                content: Text('视频超过 90 秒，已按关键帧模式附上'),
+                duration: Duration(seconds: 3),
+              ),
+            );
+        } else if (rawVideoTooLarge && mounted) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              const SnackBar(
+                content: Text('视频超过 20 MB，已按关键帧模式附上'),
+                duration: Duration(seconds: 3),
+              ),
+            );
+        }
+      } finally {
+        if (compressedTempPath != null && compressedTempPath != path) {
+          try {
+            await File(compressedTempPath).delete();
+          } catch (_) {}
+        }
+        final srcFile = File(path);
+        final srcName = srcFile.uri.pathSegments.isNotEmpty
+            ? srcFile.uri.pathSegments.last
+            : '';
+        if (srcName.startsWith('psyber_video_') &&
+            path.startsWith(Directory.systemTemp.path)) {
+          try {
+            await srcFile.delete();
+          } catch (_) {}
         }
       }
-      if (!mounted || frameHashes.isEmpty) return;
-      setState(() {
-        _pendingVideoClip = PendingVideoClip(
-          durationSec: clip.durationSec,
-          frameHashes: frameHashes,
-          filename: clip.filename,
-          previewBytes: clip.frames.first,
-        );
-      });
       return;
     }
 

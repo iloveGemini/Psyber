@@ -81,60 +81,49 @@ export interface GenerateAttachmentDigestOptions {
   signal?: AbortSignal;
 }
 
+export const DEFAULT_VIDEO_DIGEST_TIMEOUT_MS = 30_000;
+
 /**
  * 调用轻量 digest 视觉/音频模型生成客观文字摘要：
- * - 支持图片附件、短视频抽帧与电脑/语音音频片段；
+ * - 按 digest 模型实际能力分档路由：
+ *   - 视频：若 digest 支持原生视频（videoDigestClient 可用）且原视频有效，优先直发原视频；超限/失败或 digest 仅支持看图时自动降级到关键帧；
+ *   - 独立图片附件：走视觉模型摘要；
+ *   - 音频片段：走音频摘要客户端；
  * - 任何超时、缺媒体或模型异常均静默返回 null，绝不阻塞或影响主对话。
  */
 export async function generateAttachmentDigest(
   opts: GenerateAttachmentDigestOptions,
 ): Promise<string | null> {
-  const rawHashes: string[] = [];
-  if (Array.isArray(opts.attachments)) {
-    for (const h of opts.attachments) {
-      if (typeof h === "string" && h.trim()) rawHashes.push(h.trim().toLowerCase());
-    }
-  }
-  if (opts.videoClip && Array.isArray(opts.videoClip.frameHashes)) {
-    for (const h of opts.videoClip.frameHashes) {
-      if (typeof h === "string" && h.trim()) rawHashes.push(h.trim().toLowerCase());
-    }
-  }
-  const uniqueHashes = Array.from(new Set(rawHashes)).slice(0, MAX_DIGEST_IMAGES);
+  const videoFrameHashes =
+    opts.videoClip && Array.isArray(opts.videoClip.frameHashes)
+      ? Array.from(
+          new Set(
+            opts.videoClip.frameHashes
+              .filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+              .map((h) => h.trim().toLowerCase()),
+          ),
+        ).slice(0, MAX_DIGEST_IMAGES)
+      : [];
+  const videoFrameSet = new Set(videoFrameHashes);
 
-  const visualPromise: Promise<string | null> = (async () => {
-    if (uniqueHashes.length === 0 || !opts.digestModel) {
-      const rawVidHash = opts.videoClip?.mediaHash?.trim().toLowerCase();
-      if (!rawVidHash || !opts.videoDigestClient) return null;
-      const asset = await opts.media.readForLlm(rawVidHash);
-      if (!asset || asset.expired || !asset.mimeType.startsWith("video/")) return null;
-      const { signal, cleanup } = withTimeoutSignal(
-        opts.signal,
-        opts.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
-      );
-      try {
-        const raw = await opts.videoDigestClient.summarizeVideo({
-          videoBase64: asset.base64,
-          mimeType: opts.videoClip?.mimeType?.trim() || asset.mimeType,
-          durationSec: opts.videoClip?.durationSec,
-          contextHint: opts.userText,
-          signal,
-        });
-        if (!raw) return null;
-        const cleaned = redactSecrets(raw.replace(/\s+/g, " ").trim()).text;
-        if (!cleaned) return null;
-        return cleaned.length > MAX_DIGEST_CHARS
-          ? `${cleaned.slice(0, MAX_DIGEST_CHARS - 1)}…`
-          : cleaned;
-      } catch {
-        return null;
-      } finally {
-        cleanup();
-      }
-    }
-    if (!opts.digestModel) return null;
+  const standaloneImageHashes = Array.isArray(opts.attachments)
+    ? Array.from(
+        new Set(
+          opts.attachments
+            .filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+            .map((h) => h.trim().toLowerCase())
+            .filter((h) => !videoFrameSet.has(h)),
+        ),
+      ).slice(0, MAX_DIGEST_IMAGES)
+    : [];
+
+  const summarizeImagesWithModel = async (
+    hashes: string[],
+    isVideoKeyframes: boolean,
+  ): Promise<string | null> => {
+    if (hashes.length === 0 || !opts.digestModel) return null;
     const images: ChatImageContent[] = [];
-    for (const hash of uniqueHashes) {
+    for (const hash of hashes) {
       const asset = await opts.media.readForLlm(hash);
       if (!asset || asset.expired || !asset.mimeType.startsWith("image/")) continue;
       images.push({
@@ -144,11 +133,10 @@ export async function generateAttachmentDigest(
       });
     }
     if (images.length === 0) return null;
-    const isVideo = Boolean(opts.videoClip && opts.videoClip.frameHashes.length > 0);
     const contextLine = opts.userText?.trim()
       ? `用户附言（仅供参考上下文，不要复述附言本身）：${redactSecrets(opts.userText.trim().slice(0, 160)).text}\n`
       : "";
-    const instruction = isVideo
+    const instruction = isVideoKeyframes
       ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(opts.videoClip!.durationSec))} 秒短视频按时间顺序提取的 ${images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
       : `${contextLine}请客观概括以下 ${images.length} 张图片的画面内容。`;
 
@@ -192,7 +180,49 @@ export async function generateAttachmentDigest(
     } finally {
       cleanup();
     }
+  };
+
+  // 视频摘要按 digest 模型能力分档：1) 原生视频直传 → 2) 关键帧图像降级
+  const videoPromise: Promise<string | null> = (async () => {
+    if (!opts.videoClip) return null;
+    const rawVidHash = opts.videoClip.mediaHash?.trim().toLowerCase();
+    if (rawVidHash && opts.videoDigestClient) {
+      const asset = await opts.media.readForLlm(rawVidHash);
+      if (asset && !asset.expired && asset.mimeType.startsWith("video/")) {
+        const { signal, cleanup } = withTimeoutSignal(
+          opts.signal,
+          opts.timeoutMs ?? DEFAULT_VIDEO_DIGEST_TIMEOUT_MS,
+        );
+        try {
+          const raw = await opts.videoDigestClient.summarizeVideo({
+            videoBase64: asset.base64,
+            mimeType: opts.videoClip.mimeType?.trim() || asset.mimeType,
+            durationSec: opts.videoClip.durationSec,
+            contextHint: opts.userText,
+            signal,
+          });
+          if (raw) {
+            const cleaned = redactSecrets(raw.replace(/\s+/g, " ").trim()).text;
+            if (cleaned) {
+              return cleaned.length > MAX_DIGEST_CHARS
+                ? `${cleaned.slice(0, MAX_DIGEST_CHARS - 1)}…`
+                : cleaned;
+            }
+          }
+        } catch {
+          // 原生视频摘要失败时平滑回落到关键帧档
+        } finally {
+          cleanup();
+        }
+      }
+    }
+    return summarizeImagesWithModel(videoFrameHashes, true);
   })();
+
+  const standaloneImagesPromise: Promise<string | null> =
+    standaloneImageHashes.length > 0
+      ? summarizeImagesWithModel(standaloneImageHashes, false)
+      : Promise.resolve(null);
 
   const audioPromise: Promise<string | null> = (async () => {
     if (!opts.voiceClip || !opts.audioDigestClient) return null;
@@ -220,9 +250,15 @@ export async function generateAttachmentDigest(
     }
   })();
 
-  const [visualDigest, audioDigest] = await Promise.all([visualPromise, audioPromise]);
+  const [standaloneImageDigest, videoDigest, audioDigest] = await Promise.all([
+    standaloneImagesPromise,
+    videoPromise,
+    audioPromise,
+  ]);
 
-  const combined = [visualDigest, audioDigest].filter((s): s is string => Boolean(s && s.trim())).join("；");
+  const combined = [standaloneImageDigest, videoDigest, audioDigest]
+    .filter((s): s is string => Boolean(s && s.trim()))
+    .join("；");
   if (!combined) return null;
   return combined.length > MAX_DIGEST_CHARS
     ? `${combined.slice(0, MAX_DIGEST_CHARS - 1)}…`

@@ -10657,6 +10657,328 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets(
+    'macOS 桌面端并发 connectAndSync 与 onAppPaused 竞态不泄漏重复 SSE 订阅，流式输出不重复拼接',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      final api = _MultiStreamFakeApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://127.0.0.1:3721',
+          token: 'tok-sse-race',
+          deviceId: 'dev-mac-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await controller.connectAndSync();
+      expect(api.activeControllers.length, 1);
+
+      // 场景 1：connectAndSync 挂在 await checkHealth 时触发桌面端 onAppPaused（切后台流）
+      final gate1 = Completer<HealthInfo>();
+      api.checkHealthHandler = (_) => gate1.future;
+      final staleConnect = controller.connectAndSync();
+      await tester.pump();
+
+      controller.onAppPaused();
+      expect(api.activeControllers.length, 1);
+
+      gate1.complete(
+        const HealthInfo(
+          ok: true,
+          version: '0.1.0',
+          instanceId: 'inst-test-001',
+          serverTimeMs: 1795046400000,
+        ),
+      );
+      await staleConnect;
+      expect(api.activeControllers.length, 1);
+
+      // 场景 2：两次 connectAndSync 并发重叠，先发起的慢请求后完成时必须丢弃，不得再开第二条 SSE
+      final gate2 = Completer<HealthInfo>();
+      var calls = 0;
+      api.checkHealthHandler = (_) {
+        calls += 1;
+        if (calls == 1) return gate2.future;
+        return Future<HealthInfo>.value(
+          const HealthInfo(
+            ok: true,
+            version: '0.1.0',
+            instanceId: 'inst-test-001',
+            serverTimeMs: 1795046400000,
+          ),
+        );
+      };
+      final slowConnect = controller.connectAndSync();
+      await tester.pump();
+      await controller.connectAndSync();
+      expect(api.activeControllers.length, 1);
+
+      gate2.complete(
+        const HealthInfo(
+          ok: true,
+          version: '0.1.0',
+          instanceId: 'inst-test-001',
+          serverTimeMs: 1795046400000,
+        ),
+      );
+      await slowConnect;
+      expect(api.activeControllers.length, 1);
+
+      // 向所有未取消的 SSE 订阅广播流式分片，验证文本只拼接一次
+      api.broadcastToAllOpenStreams(
+        'turn.start',
+        {'turnId': 'turn_race_1', 'mode': 'chat'},
+        id: '100',
+      );
+      api.broadcastToAllOpenStreams(
+        'turn.text',
+        {'turnId': 'turn_race_1', 'delta': '哈哈'},
+        id: '101',
+      );
+      api.broadcastToAllOpenStreams(
+        'turn.text',
+        {'turnId': 'turn_race_1', 'delta': '这口快乐肥宅水'},
+        id: '102',
+      );
+      expect(controller.activeTurnNotifier.value?.text, '哈哈这口快乐肥宅水');
+    },
+  );
+
+  test('SSE 帧按单调递增数字 id 去重，且 sync.reset 后允许重新从较小序号接收', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok-sse-dedup',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    api.emitSse('turn.start', {'turnId': 'turn_dedup_1', 'mode': 'chat'}, id: '10');
+    api.emitSse('turn.text', {'turnId': 'turn_dedup_1', 'delta': '你好'}, id: '11');
+    // 重复 id 与更小 id 的帧必须被丢弃
+    api.emitSse('turn.text', {'turnId': 'turn_dedup_1', 'delta': '你好'}, id: '11');
+    api.emitSse('turn.text', {'turnId': 'turn_dedup_1', 'delta': '旧消息'}, id: '9');
+    expect(controller.activeTurnNotifier.value?.text, '你好');
+
+    api.emitSse('turn.text', {'turnId': 'turn_dedup_1', 'delta': '，世界'}, id: '12');
+    expect(controller.activeTurnNotifier.value?.text, '你好，世界');
+
+    // 服务端重启发送 sync.reset 后，允许从重置后的新序号继续接收
+    api.emitSse('sync.reset', {'latestStreamSeq': 0});
+    api.emitSse('turn.text', {'turnId': 'turn_dedup_1', 'delta': '！'}, id: '1');
+    expect(controller.activeTurnNotifier.value?.text, '你好，世界！');
+  });
+
+  testWidgets(
+    '手机端发送消息后清空输入框并立刻收起为单行胶囊，回复中保留停止按钮且不遮挡正在回复占位',
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(393, 852);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://127.0.0.1:3721',
+          token: 'tok-mobile-pill',
+          deviceId: 'dev-ios-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'iPhone',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await controller.connectAndSync();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 初始空输入为单行胶囊
+      final initialField = tester.widget<TextField>(find.byKey(const Key('chat_input_field')));
+      expect(initialField.minLines, 1);
+      expect(initialField.maxLines, 1);
+
+      // 聚焦输入时展开为多行输入台
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '晚上吃什么');
+      await tester.pump();
+      final expandedField = tester.widget<TextField>(find.byKey(const Key('chat_input_field')));
+      expect(expandedField.minLines, 2);
+
+      // 发送并进入回复中：输入框清空后应立刻收起回单行胶囊，且右侧显示停止按钮、列表展示正在回复占位
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      api.emitSse('turn.start', {'turnId': 'turn_mobile_1', 'mode': 'chat'}, id: '1');
+      await tester.pump();
+
+      final replyingField = tester.widget<TextField>(find.byKey(const Key('chat_input_field')));
+      expect(replyingField.minLines, 1);
+      expect(replyingField.maxLines, 1);
+      expect(find.byKey(const Key('chat_stop_button')), findsOneWidget);
+      expect(find.byKey(const Key('streaming_replying_placeholder')), findsOneWidget);
+    },
+  );
+
+  test('sendMessage 支持仅包含原始视频（无关键帧）的 VideoClipInfo', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok-raw-video-only',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    final res = await controller.sendMessage(
+      '',
+      videoClip: const VideoClipInfo(
+        durationSec: 8.5,
+        frameHashes: <String>[],
+        mediaHash: 'raw_video_hash_only_1',
+        mimeType: 'video/mp4',
+      ),
+    );
+    expect(res, isNotNull);
+    expect(res!.message.videoClip?.mediaHash, 'raw_video_hash_only_1');
+    expect(res.message.videoClip?.frameHashes, isEmpty);
+  });
+
+  test('sync.reset 缺少 latestStreamSeq 时也会清空去重序号并接收后续帧', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok-sync-reset-null',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    api.emitSse('turn.start', {'turnId': 'turn_reset_1', 'mode': 'chat'}, id: '20');
+    api.emitSse('turn.text', {'turnId': 'turn_reset_1', 'delta': '前半段'}, id: '21');
+    expect(controller.activeTurnNotifier.value?.text, '前半段');
+
+    // sync.reset 不携带 latestStreamSeq 时也必须清空 _lastStreamSeq
+    api.emitSse('sync.reset', const <String, dynamic>{});
+    api.emitSse('turn.text', {'turnId': 'turn_reset_1', 'delta': '后半段'}, id: '1');
+    expect(controller.activeTurnNotifier.value?.text, '前半段后半段');
+  });
+
+  test('SSE 连接在 connecting 态收到帧后立刻收敛为 connected', () async {
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3721',
+        token: 'tok-sse-connecting-recover',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await controller.connectAndSync();
+    controller.connectionNotifier.value = ConnectionPhase.connecting;
+
+    api.emitSse('ping', const <String, dynamic>{}, id: '5');
+    expect(controller.connectionNotifier.value, ConnectionPhase.connected);
+    expect(controller.showReconnectingHintNotifier.value, isFalse);
+  });
+}
+
+class _MultiStreamFakeApiClient extends FakePsyberApiClient {
+  final Set<StreamController<SseEventFrame>> activeControllers =
+      <StreamController<SseEventFrame>>{};
+
+  @override
+  Stream<SseEventFrame> openEventStream(
+    ConnectionProfile profile, {
+    required bool foreground,
+    String? lastEventId,
+  }) {
+    streamOpenCount += 1;
+    lastOpenedEventId = lastEventId;
+    late final StreamController<SseEventFrame> controller;
+    controller = StreamController<SseEventFrame>(
+      sync: true,
+      onCancel: () {
+        activeControllers.remove(controller);
+      },
+    );
+    activeControllers.add(controller);
+    return controller.stream;
+  }
+
+  void broadcastToAllOpenStreams(
+    String event,
+    Map<String, dynamic> data, {
+    String? id,
+  }) {
+    final frame = SseEventFrame(event: event, data: data, id: id);
+    for (final c in activeControllers.toList(growable: false)) {
+      if (!c.isClosed) {
+        c.add(frame);
+      }
+    }
+  }
+
+  @override
+  Future<void> closeStream() async {
+    final copy = activeControllers.toList(growable: false);
+    activeControllers.clear();
+    for (final c in copy) {
+      if (!c.isClosed) {
+        await c.close();
+      }
+    }
+    await super.closeStream();
+  }
 }
 
 class _DelayedHubMusicApiClient extends FakePsyberApiClient {

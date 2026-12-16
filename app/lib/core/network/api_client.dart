@@ -1156,10 +1156,13 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }) async {
     final boundary = '----psyber${DateTime.now().microsecondsSinceEpoch}';
     final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/media');
+    final timeout = bytes.length > 2 * 1024 * 1024
+        ? const Duration(seconds: 60)
+        : const Duration(seconds: 20);
     final client = _clientFactory();
-    client.connectionTimeout = const Duration(seconds: 20);
+    client.connectionTimeout = timeout;
     try {
-      final req = await client.postUrl(uri).timeout(const Duration(seconds: 20));
+      final req = await client.postUrl(uri).timeout(timeout);
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
       req.headers.set(
         HttpHeaders.contentTypeHeader,
@@ -1172,8 +1175,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
       req.add(utf8.encode(header));
       req.add(bytes);
       req.add(utf8.encode(footer));
-      final res = await req.close().timeout(const Duration(seconds: 20));
-      final rawText = await utf8.decodeStream(res).timeout(const Duration(seconds: 20));
+      final res = await req.close().timeout(timeout);
+      final rawText = await utf8.decodeStream(res).timeout(timeout);
       final map = _safeDecodeMap(rawText);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         final err = map['error'];

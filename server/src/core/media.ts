@@ -25,6 +25,8 @@ const MIME_TO_EXT: Record<string, string> = {
   "image/bmp": "bmp",
   "image/tiff": "tiff",
   "video/mp4": "mp4",
+  "video/webm": "webm",
+  "video/quicktime": "mov",
   "audio/mp4": "m4a",
   "audio/m4a": "m4a",
   "audio/x-m4a": "m4a",

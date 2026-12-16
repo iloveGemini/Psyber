@@ -291,6 +291,8 @@ class AppController {
   }
 
   StreamSubscription<SseEventFrame>? _sseSub;
+  int _connectionEpoch = 0;
+  int _sseGeneration = 0;
   Timer? _reconnectTimer;
   Timer? _offlineHintTimer;
   int _reconnectAttempt = 0;
@@ -769,6 +771,8 @@ class AppController {
     var profile = initialProfile;
 
     _cancelSseAndTimers();
+    final epoch = _connectionEpoch;
+    bool isStale() => _disposed || _isPaused || epoch != _connectionEpoch;
     connectionNotifier.value = ConnectionPhase.connecting;
 
     void resetInMemorySessionState() {
@@ -791,20 +795,23 @@ class AppController {
       } on CanceledException {
         rethrow;
       } catch (err) {
+        if (isStale()) return;
         final recovered = await _tryRecoverBaseUrl(profile);
+        if (isStale()) return;
         if (recovered == null) {
           Error.throwWithStackTrace(err, StackTrace.current);
         }
         profile = recovered.profile;
         health = recovered.health;
       }
-      if (_disposed || _isPaused) return;
+      if (isStale()) return;
       if (profile.instanceId.isNotEmpty &&
           health.instanceId.isNotEmpty &&
           health.instanceId != profile.instanceId) {
         // 1. 优先复用本地多实例凭证缓存（切回曾经配对过的实例无需重新配对，也不增加重复设备）
         final cached = await _storage.loadForInstance(health.instanceId);
-        if (!_disposed && cached != null) {
+        if (isStale()) return;
+        if (cached != null) {
           final switched = ConnectionProfile(
             baseUrl: profile.baseUrl,
             token: cached.token,
@@ -814,7 +821,7 @@ class AppController {
           ).withMergedBackupUrls(cached.backupUrls);
           resetInMemorySessionState();
           await _storage.save(switched);
-          if (_disposed) return;
+          if (isStale()) return;
           profileNotifier.value = switched;
           await connectAndSync();
           return;
@@ -822,7 +829,8 @@ class AppController {
         // 2. 本地未缓存该实例凭证时，若为本机桌面端回环地址且 0600 local_pair.json 匹配，自动免码切入
         if (_isDesktopPlatform && isLoopbackUrl(profile.baseUrl)) {
           final hint = await _localPairHintLoader();
-          if (!_disposed && hint != null && hint.instanceId == health.instanceId) {
+          if (isStale()) return;
+          if (hint != null && hint.instanceId == health.instanceId) {
             try {
               resetInMemorySessionState();
               await localPairAndConnect(
@@ -837,6 +845,7 @@ class AppController {
             }
           }
         }
+        if (isStale()) return;
         instanceMismatchNotifier.value = true;
         turnErrorNotifier.value = '当前地址对应的实例 ID 与配对记录不一致，请检查后端地址或重新配对';
         connectionNotifier.value = ConnectionPhase.reconnecting;
@@ -850,7 +859,7 @@ class AppController {
       }
 
       final genesis = await _api.getGenesis(profile);
-      if (_disposed || _isPaused) return;
+      if (isStale()) return;
       genesisNotifier.value = genesis;
       identityNotifier.value = genesis.toIdentityInfo();
 
@@ -866,7 +875,7 @@ class AppController {
       }
 
       await refreshSnapshot();
-      if (_disposed || _isPaused) return;
+      if (isStale()) return;
 
       unawaited(loadSettings());
       unawaited(_refreshActivitySlot(profile));
@@ -880,13 +889,15 @@ class AppController {
     } on CanceledException {
       // 预期内取消，静默忽略
     } on ApiException catch (e) {
-      if (_disposed || _isPaused) return;
+      if (isStale()) return;
       if (e.statusCode == 401) {
         await _storage.removeInstance(profile.instanceId);
+        if (isStale()) return;
         // 若本机桌面端旧令牌已被吊销，自动尝试用 0600 local_pair.json 重新免码恢复
         if (_isDesktopPlatform && isLoopbackUrl(profile.baseUrl)) {
           final hint = await _localPairHintLoader();
-          if (!_disposed && hint != null && hint.instanceId == profile.instanceId) {
+          if (isStale()) return;
+          if (hint != null && hint.instanceId == profile.instanceId) {
             try {
               await localPairAndConnect(
                 baseUrl: profile.baseUrl,
@@ -900,12 +911,13 @@ class AppController {
             }
           }
         }
+        if (isStale()) return;
         await disconnect(notifyServer: false);
         return;
       }
       _scheduleReconnect();
     } catch (_) {
-      if (_disposed || _isPaused) return;
+      if (isStale()) return;
       _scheduleReconnect();
     }
   }
@@ -1170,7 +1182,7 @@ class AppController {
     final text = rawText.trim();
     final hasAttachments = attachments != null && attachments.isNotEmpty;
     final hasSticker = stickerId != null && stickerId.trim().isNotEmpty;
-    final hasVideo = videoClip != null && videoClip.frameHashes.isNotEmpty;
+    final hasVideo = videoClip != null && (videoClip.frameHashes.isNotEmpty || videoClip.hasRawVideo);
     final hasVoice = voiceClip != null && voiceClip.mediaHash.isNotEmpty;
     if (profile == null ||
         (text.isEmpty && !hasAttachments && !hasSticker && !hasVideo && !hasVoice)) {
@@ -2458,6 +2470,9 @@ class AppController {
   }
 
   void _startSse(ConnectionProfile profile, {bool foreground = true}) {
+    unawaited(_sseSub?.cancel());
+    _sseSub = null;
+    final gen = ++_sseGeneration;
     _sseSub = _api
         .openEventStream(
           profile,
@@ -2465,13 +2480,18 @@ class AppController {
           lastEventId: _lastStreamSeq,
         )
         .listen(
-      _handleSseFrame,
+      (frame) {
+        if (_disposed || gen != _sseGeneration) return;
+        _handleSseFrame(frame);
+      },
       onError: (Object err) {
-        if (_disposed || _isPaused || err is CanceledException) return;
+        if (_disposed || _isPaused || gen != _sseGeneration || err is CanceledException) {
+          return;
+        }
         _scheduleReconnect();
       },
       onDone: () {
-        if (_disposed || _isPaused) return;
+        if (_disposed || _isPaused || gen != _sseGeneration) return;
         _scheduleReconnect();
       },
     );
@@ -2492,7 +2512,21 @@ class AppController {
 
   void _handleSseFrame(SseEventFrame frame) {
     if (_disposed) return;
+    if (connectionNotifier.value != ConnectionPhase.connected) {
+      _reconnectAttempt = 0;
+      _offlineHintTimer?.cancel();
+      _offlineHintTimer = null;
+      showReconnectingHintNotifier.value = false;
+      connectionNotifier.value = ConnectionPhase.connected;
+    }
     if (frame.id != null && frame.id!.isNotEmpty) {
+      if (frame.event != 'ping' && frame.event != 'sync.reset') {
+        final incomingId = int.tryParse(frame.id!);
+        final lastId = _lastStreamSeq != null ? int.tryParse(_lastStreamSeq!) : null;
+        if (incomingId != null && lastId != null && incomingId <= lastId) {
+          return;
+        }
+      }
       _lastStreamSeq = frame.id;
     }
     switch (frame.event) {
@@ -2914,6 +2948,8 @@ class AppController {
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
           _lastStreamSeq = '$latestSeq';
+        } else {
+          _lastStreamSeq = null;
         }
         unawaited(refreshSnapshot());
         return;
@@ -3104,6 +3140,8 @@ class AppController {
   }
 
   void _cancelSseAndTimers() {
+    _connectionEpoch += 1;
+    _sseGeneration += 1;
     unawaited(_sseSub?.cancel());
     _sseSub = null;
     _reconnectTimer?.cancel();

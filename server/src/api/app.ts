@@ -94,6 +94,46 @@ function parseVoiceClip(raw: unknown): VoiceClipMeta | undefined {
   };
 }
 
+export interface VideoClipMeta {
+  durationSec: number;
+  frameHashes: string[];
+  mediaHash?: string;
+  mimeType?: string;
+}
+
+function parseVideoClip(raw: unknown): VideoClipMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const vc = raw as {
+    durationSec?: unknown;
+    frameHashes?: unknown;
+    mediaHash?: unknown;
+    mimeType?: unknown;
+  };
+  if (typeof vc.durationSec !== "number" || !Number.isFinite(vc.durationSec) || vc.durationSec < 0) {
+    return undefined;
+  }
+  const rawMediaHash =
+    typeof vc.mediaHash === "string" && /^[a-f0-9]{64}$/i.test(vc.mediaHash.trim())
+      ? vc.mediaHash.trim().toLowerCase()
+      : undefined;
+  const rawFrameHashes = Array.isArray(vc.frameHashes)
+    ? vc.frameHashes
+        .filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+        .map((h) => h.trim())
+    : [];
+  if (rawFrameHashes.length === 0 && rawMediaHash === undefined) {
+    return undefined;
+  }
+  const mimeType =
+    typeof vc.mimeType === "string" && vc.mimeType.trim() ? vc.mimeType.trim() : undefined;
+  return {
+    durationSec: vc.durationSec,
+    frameHashes: rawFrameHashes,
+    ...(rawMediaHash ? { mediaHash: rawMediaHash } : {}),
+    ...(mimeType ? { mimeType } : {}),
+  };
+}
+
 export { hashBearerToken };
 
 export function toTimelineItem(ev: StoredEvent, events: EventStore) {
@@ -175,8 +215,7 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     : undefined;
   const model = typeof meta.model === "string" ? meta.model : undefined;
   const usage = meta.usage && typeof meta.usage === "object" ? meta.usage : undefined;
-  const videoClip =
-    meta.videoClip && typeof meta.videoClip === "object" ? meta.videoClip : undefined;
+  const videoClip = parseVideoClip(meta.videoClip);
   const voiceClip = parseVoiceClip(meta.voiceClip);
   const attachmentDigest =
     typeof meta.attachmentDigest === "string" && meta.attachmentDigest.trim().length > 0
@@ -408,7 +447,7 @@ export function createApp(deps: AppDeps): Hono {
     liveUserText?: string;
     stickerId?: string;
     attachments?: string[];
-    videoClip?: { durationSec: number; frameHashes: string[]; mediaHash?: string; mimeType?: string };
+    videoClip?: VideoClipMeta;
     voiceClip?: VoiceClipMeta;
     urgent?: boolean;
     activityHint?: string;
@@ -828,34 +867,7 @@ export function createApp(deps: AppDeps): Hono {
     const urgentRequested = body.urgent === true;
     const doorNoteRequested = body.doorNote === true;
 
-    let videoClip: { durationSec: number; frameHashes: string[]; mediaHash?: string; mimeType?: string } | undefined;
-    if (body.videoClip && typeof body.videoClip === "object" && !Array.isArray(body.videoClip)) {
-      const vc = body.videoClip as {
-        durationSec?: unknown;
-        frameHashes?: unknown;
-        mediaHash?: unknown;
-        mimeType?: unknown;
-      };
-      const rawMediaHash =
-        typeof vc.mediaHash === "string" && /^[a-f0-9]{64}$/i.test(vc.mediaHash.trim())
-          ? vc.mediaHash.trim().toLowerCase()
-          : undefined;
-      const rawFrameHashes = Array.isArray(vc.frameHashes)
-        ? vc.frameHashes.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
-        : [];
-      if (
-        typeof vc.durationSec === "number" &&
-        Number.isFinite(vc.durationSec) &&
-        (rawFrameHashes.length > 0 || rawMediaHash !== undefined)
-      ) {
-        videoClip = {
-          durationSec: vc.durationSec,
-          frameHashes: rawFrameHashes,
-          ...(rawMediaHash ? { mediaHash: rawMediaHash } : {}),
-          ...(typeof vc.mimeType === "string" && vc.mimeType.trim() ? { mimeType: vc.mimeType.trim() } : {}),
-        };
-      }
-    }
+    const videoClip = parseVideoClip(body.videoClip);
     const voiceClip = parseVoiceClip(body.voiceClip);
     const hasVoiceClip = voiceClip !== undefined;
 
@@ -1118,18 +1130,7 @@ export function createApp(deps: AppDeps): Hono {
       ? (meta.attachments.filter((x): x is string => typeof x === "string"))
       : undefined;
     const stickerId = typeof meta.stickerId === "string" ? meta.stickerId : undefined;
-    const rawVc = meta.videoClip;
-    const videoClip =
-      rawVc &&
-      typeof rawVc === "object" &&
-      !Array.isArray(rawVc) &&
-      typeof (rawVc as { durationSec?: unknown }).durationSec === "number" &&
-      Array.isArray((rawVc as { frameHashes?: unknown }).frameHashes)
-        ? {
-            durationSec: (rawVc as { durationSec: number }).durationSec,
-            frameHashes: (rawVc as { frameHashes: string[] }).frameHashes,
-          }
-        : undefined;
+    const videoClip = parseVideoClip(meta.videoClip);
 
     const voiceClip = parseVoiceClip(meta.voiceClip);
     const resolvedActivityHint =
@@ -1231,18 +1232,7 @@ export function createApp(deps: AppDeps): Hono {
     const attachments = Array.isArray(meta.attachments)
       ? meta.attachments.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : [];
-    const rawVc = meta.videoClip;
-    const videoClip =
-      rawVc &&
-      typeof rawVc === "object" &&
-      !Array.isArray(rawVc) &&
-      typeof (rawVc as { durationSec?: unknown }).durationSec === "number" &&
-      Array.isArray((rawVc as { frameHashes?: unknown }).frameHashes)
-        ? {
-            durationSec: (rawVc as { durationSec: number }).durationSec,
-            frameHashes: (rawVc as { frameHashes: string[] }).frameHashes,
-          }
-        : undefined;
+    const videoClip = parseVideoClip(meta.videoClip);
     const voiceClip = parseVoiceClip(meta.voiceClip);
     const rawCinemaSnap = meta.cinemaSnapshot;
     const cinemaSnapshot =
@@ -1429,6 +1419,7 @@ export function createApp(deps: AppDeps): Hono {
         ? meta.attachments.filter((x): x is string => typeof x === "string")
         : undefined;
       const stickerId = typeof meta.stickerId === "string" ? meta.stickerId : undefined;
+      const videoClip = parseVideoClip(meta.videoClip);
       const voiceClip = parseVoiceClip(meta.voiceClip);
       retryOrigins.set(res.event.turnId, {
         userEventId: res.event.id,
@@ -1440,6 +1431,7 @@ export function createApp(deps: AppDeps): Hono {
         liveUserText: content,
         stickerId,
         attachments: attachments && attachments.length > 0 ? attachments : undefined,
+        videoClip,
         voiceClip,
         urgent: meta.urgent === true ? true : undefined,
         activityHint: res.event.activity ?? undefined,
@@ -1496,6 +1488,7 @@ export function createApp(deps: AppDeps): Hono {
       ? meta.attachments.filter((x): x is string => typeof x === "string")
       : undefined;
     const stickerId = typeof meta.stickerId === "string" ? meta.stickerId : undefined;
+    const videoClip = parseVideoClip(meta.videoClip);
     const voiceClip = parseVoiceClip(meta.voiceClip);
     const resolvedActivityHint =
       (typeof meta.activityHint === "string" && meta.activityHint.trim()
@@ -1525,6 +1518,7 @@ export function createApp(deps: AppDeps): Hono {
       userEvent: prep.userEvent,
       stickerId,
       attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      videoClip,
       voiceClip,
       activityHint: resolvedActivityHint,
       groupId: prep.groupId,

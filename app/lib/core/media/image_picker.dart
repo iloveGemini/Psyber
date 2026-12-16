@@ -63,10 +63,11 @@ Future<PickedImage?> loadPickedFileFromPath(String filePath) async {
   final filename = file.uri.pathSegments.isNotEmpty
       ? file.uri.pathSegments.last
       : 'image.png';
-  if (!isImageFilename(filename) && !isVideoFilename(filename)) {
+  final isVideo = isVideoFilename(filename);
+  if (!isImageFilename(filename) && !isVideo) {
     return null;
   }
-  final bytes = await file.readAsBytes();
+  final bytes = isVideo ? const <int>[] : await file.readAsBytes();
   return PickedImage(
     bytes: bytes,
     filename: filename,
