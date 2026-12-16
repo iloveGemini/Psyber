@@ -7,6 +7,7 @@ import { initDataDir } from "../src/core/config.ts";
 import { openDatabase, runMigrations } from "../src/core/db.ts";
 import { registerMemorySchemaTool } from "../src/extensions/memory_schema.ts";
 import { MemoryIndex } from "../src/memory/index.ts";
+import { listMemorySubdirsSummary } from "../src/memory/radar.ts";
 import { MemoryTools, sliceTextByLines } from "../src/memory/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
@@ -28,7 +29,10 @@ describe("Tier 3 memory_schema 规范查阅工具与写卡轻提醒", () => {
       );
 
       const registry = new ToolRegistry();
-      registerMemorySchemaTool(registry, { promptsDir: PROMPTS_DIR, dataDir });
+      registerMemorySchemaTool(registry, {
+        promptsDir: PROMPTS_DIR,
+        getMemorySubdirsSummary: () => listMemorySubdirsSummary(path.join(dataDir, "memory")),
+      });
 
       // 不污染 Tier 1
       expect(registry.getTier1Definitions().some((t) => t.name === "memory_schema")).toBe(false);
@@ -138,7 +142,10 @@ describe("Tier 3 memory_schema 规范查阅工具与写卡轻提醒", () => {
     try {
       await initDataDir(dataDir);
       const registry = new ToolRegistry();
-      registerMemorySchemaTool(registry, { promptsDir: PROMPTS_DIR, dataDir });
+      registerMemorySchemaTool(registry, {
+        promptsDir: PROMPTS_DIR,
+        getMemorySubdirsSummary: () => listMemorySubdirsSummary(path.join(dataDir, "memory")),
+      });
 
       const res = await registry.invoke(
         "memory_schema",

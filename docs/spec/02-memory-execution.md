@@ -81,9 +81,8 @@ PSYBER-SEALED-V1
 
 1. **物理与 Git 隔离**：存放于 `<dataDir>/private/*.sealed`，与 `<dataDir>/memory/` 平级，永远不在 `memory/.git` 仓库内，`MemoryTx` 的 `touchedPrivatePaths` 绝不进入 `git add`。
 2. **SQLite 零明文零向量**：`card_index`、`card_fts`、`card_embeddings`、`recall_traces`、`recall_feedback` 严禁出现任何 `private/` 记录，彻底杜绝向量检索或评测浮条意外透出私密日记。
-3. **拆封留痕边界与通知游标**：
-   - AI 本人通过 Ring 1.5 独立工具 `drawer_read` / `drawer_write` 在内存中透明读写 `private/<name>.md`：**不写** `privacy.peeked` 事件；
-   - 用户通过 `POST /api/v1/drawer/:id/open` 或 CLI `psyber export --include-private` 拆封：**先**在同一事务内写入 `events (role='system', kind='privacy.peeked', session_id=activeSessionId || 'system', content='拆封了上锁抽屉「' + title + '」'（CLI 为 '在备份导出时拆封了上锁抽屉「' + title + '」'）, metadata={ drawerId, title, channel: 'app' | 'cli' })`，**再**返回解封正文；
+3. **拆封留痕边界与通知游标（Ring 1.5 历史基线 → Spec 09 已退役）**：
+   - Ring 1.5 原先通过独立工具 `drawer_read` / `drawer_write` 读写 `private/<name>.sealed` 且用户可经 `POST /api/v1/drawer/:id/open` 强拆并写 `privacy.peeked`；**随 [Spec 09](09-desk-and-drawer.md) 落地后，上述工具与强拆端点已退役**（`POST /api/v1/drawer/:id/open` 返 `410 DRAWER_DIRECT_OPEN_RETIRED`），改由 Tier 3 `fs_*` `space="private"` 与双向查阅请求替代，仅 CLI `psyber export --include-private`（规划）保留 `privacy.peeked` 留痕；
    - **消费游标（`task_cursors['events_notice']`）**：每次 `chat` 或 `wake` 轮读取 `kind IN ('privacy.peeked', 'share.opened', 'request.decided') AND id > lastNoticedId` 组装 `<events_notice>`（以 `user.md` 中的称呼/代词填充主语，例如 `系统事实：<userLabel>在 <vagueWhen> 拆封查看了上锁抽屉中的「<title>」`、`系统事实：<userLabel>在 <vagueWhen> 打开阅读了你分享的「<title>」`；若用户开启了评测透明告知，则按状态每轮客观注明`系统事实：<userLabel>当前开启了召回评测检视模式`），绝不替Psyber预设情绪判断；仅当该轮**非静默结束**（即正常发送了回复/具身表达，或调用了 `door` 等工具；`wake` 纯 `[SILENT]` 且无工具调用时不推进）才将 `task_cursors['events_notice']` 推进至已注入的最大 `event.id`。
 
 ### 2.3 多尺度自传连续性 `<continuity>` 读取与拼装规程

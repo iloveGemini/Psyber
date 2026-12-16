@@ -852,8 +852,8 @@ describe("Spec 11 · 多模态三层能力模型、分级探针、统一分流�
     }
   });
 
-  test("6) 单向依赖红线与 DynamicMediaDigestClient 回落语义：extensions/ 下零 engine/ import，前台代理绝不回落 chat", async () => {
-    // 递归扫描 server/src/extensions/ 下所有 .ts 文件，禁止反向导入 engine/
+  test("6) 单向依赖红线与 DynamicMediaDigestClient 回落语义：extensions/ 禁止反向依赖 engine/、memory/、api/，前台代理绝不回落 chat", async () => {
+    // 递归扫描 server/src/extensions/ 下所有 .ts 文件，禁止反向导入 engine/、memory/、api/
     const extRoot = path.resolve(import.meta.dir, "../src/extensions");
     const violations: string[] = [];
     async function walk(dirPath: string): Promise<void> {
@@ -864,8 +864,11 @@ describe("Spec 11 · 多模态三层能力模型、分级探针、统一分流�
           await walk(full);
         } else if (entry.name.endsWith(".ts")) {
           const content = await fs.readFile(full, "utf8");
-          if (/from\s+["'][^"']*\/engine\//.test(content)) {
-            violations.push(path.relative(extRoot, full));
+          const match = content.match(
+            /(?:from|import\s*\(?)\s*["'][^"']*\/(engine|memory|api)(?:\/|["'])/,
+          );
+          if (match) {
+            violations.push(`${path.relative(extRoot, full)} -> ${match[1]}/`);
           }
         }
       }

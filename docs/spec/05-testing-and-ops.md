@@ -1,6 +1,6 @@
 # Spec 05 · 测试矩阵、虚拟时钟、SQLite 灾备与运维编排规程
 
-> **版本**：v0.5（2026-11-30，同步实际测试文件矩阵、`core/db.ts` 内联迁移、`bootPsyberRuntime` 启动流程、`rotateDailyBackups` 7 份日备现状与 `server/package.json` 实际脚本映射）
+> **版本**：v0.6（2026-12-16，同步全量测试基线 58 文件 / 321 项后端 + 130 项 Flutter + 5 项 `epub-clean` 与单向依赖红线）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6 · [`04-api-and-flutter.md`](04-api-and-flutter.md) v0.6
 > **负责模块**：`server/src/core/`（`clock.ts`, `backup.ts`）、`server/src/index.ts`、`server/tests/`、`server/scripts/`
 
@@ -202,9 +202,9 @@ export async function createTestContext(opts: { timeZone?: string; initialTimeMs
 
 ---
 
-## 3. 核心契约自动化回归用例清单（当前已落地 57 个离线测试文件）
+## 3. 核心契约自动化回归用例清单（当前已落地 58 个离线测试文件）
 
-下表列出最初规划的 T01–T15 契约主题与当前 `server/tests/` 实际测试文件的对应关系（另含 `llm_oauth.test.ts`、`perception_triggers.test.ts`、`pulse_wake_gate.test.ts`、`hub_screen.test.ts`、`hub_music.test.ts`、`space_desk_drawer.test.ts`、`multimodal_capabilities_and_routing.test.ts`、`attachment_digest.test.ts`、`chat_history.test.ts`、`episode_p1_quality_and_batch.test.ts`、`gist_p0_layers_and_gates.test.ts`、`replay_mcp.test.ts`、`voice_clip.test.ts`、`redact.test.ts` 等扩展套件，全量 57 文件共 310 项测试）：
+下表列出最初规划的 T01–T15 契约主题与当前 `server/tests/` 实际测试文件的对应关系（另含 `llm_oauth.test.ts`、`perception_triggers.test.ts`、`pulse_wake_gate.test.ts`、`hub_shelf.test.ts`、`hub_music.test.ts`、`hub_book_and_reading.test.ts`、`desk_and_drawer.test.ts`、`multimodal_capabilities_and_routing.test.ts`、`attachment_digest.test.ts`、`chat_history.test.ts`、`episode_p1_quality_and_batch.test.ts`、`gist_p0_layers_and_gates.test.ts`、`replay_mcp.test.ts`、`voice_clip.test.ts`、`redact.test.ts` 等扩展套件，全量 58 文件共 321 项后端测试，另配 Flutter 130 项与 `skills/epub-clean` 5 项离线回归）：
 
 | 编号 | 原规划主题 | 实际测试文件（`server/tests/`）与当前状态 |
 | :--- | :--- | :--- |
@@ -212,7 +212,7 @@ export async function createTestContext(opts: { timeZone?: string; initialTimeMs
 | **T03** | C2.7 独立复核协议 | 规划待接（当前仅落地前置只读雷达 `memory_radar.test.ts`） |
 | **T04–T06** | FTS5 中文切分、双轨召回与淡出 | `index_fts_and_lifecycle.test.ts`、`recall_and_tools.test.ts`、`memory_fading.test.ts`、`memory_p1_zones.test.ts`（已落地） |
 | **T07** | 一扇门状态机与闹钟作息 | `slice3_circadian_tidy_api.test.ts`、`alarms_schedule.test.ts`（已落地 3 态；`cooling_off`/`departed` 留待 Ring 2） |
-| **T08** | 上锁抽屉 `.sealed` | `edit_reroll_version_drawer.test.ts`（已落地） |
+| **T08** | 共享书桌与双向对称抽屉（含旧 `.sealed` 迁移） | `edit_reroll_version_drawer.test.ts`、`desk_and_drawer.test.ts`（已落地，旧强拆已退役返 `410`） |
 | **T09** | 并发锁与引擎主循环 | `direct_engine.test.ts`、`reflect_and_decision.test.ts`（已落地） |
 | **T10** | 观影伴看与临时帧 | `cinema_activity.test.ts`（已落地；`cinema.bookmark` 与 24h 淘汰待补） |
 | **T11** | 消息操作与社交撤回 | `events_and_api.test.ts`、`edit_reroll_version_drawer.test.ts`、`retract_share_urgent_status.test.ts`、`chat_ux_and_retry.test.ts`（已落地） |
@@ -365,7 +365,7 @@ bun run start    # 首次无已配对设备时自动打印 8 位一次性配对�
 | `bun run radar:dryrun` | `scripts/dryrun_radar.ts` | 只读记忆体检雷达离线试跑 |
 | `bun run pulse:dryrun` | `scripts/dryrun_pulse.ts` | 周期脉冲唤醒门控离线试跑 |
 | `bun run audit:secrets` | `scripts/audit_secrets.ts` | 只读审计 `memory/` 与 `events` 中的疑似明文凭证 |
-| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（57 文件 / 310 项）与 TS 静态类型检查 |
+| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（58 文件 / 321 项）与 TS 静态类型检查 |
 
 ---
 

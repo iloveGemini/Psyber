@@ -1,11 +1,10 @@
-import path from "node:path";
 import { readPrompt } from "../core/prompts.ts";
-import { listMemorySubdirsSummary } from "../memory/radar.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 
 export interface RegisterMemorySchemaToolDeps {
   promptsDir: string;
-  dataDir?: string;
+  /** 可选注入：由装配层（index.ts）提供 memory/ 自定义子目录速览，避免 extensions/ 反向依赖 memory/ */
+  getMemorySubdirsSummary?: () => Promise<string | null>;
 }
 
 /**
@@ -17,7 +16,7 @@ export function registerMemorySchemaTool(
   registry: ToolRegistry,
   deps: RegisterMemorySchemaToolDeps,
 ): void {
-  const { promptsDir, dataDir } = deps;
+  const { promptsDir, getMemorySubdirsSummary } = deps;
 
   registry.register({
     name: "memory_schema",
@@ -33,10 +32,8 @@ export function registerMemorySchemaTool(
     execute: async () => {
       const schemaPrompt = await readPrompt(promptsDir, "_memory-schema.md");
       const sections: string[] = [schemaPrompt.body.trim()];
-      if (dataDir) {
-        const subdirs = await listMemorySubdirsSummary(path.join(dataDir, "memory")).catch(
-          () => null,
-        );
+      if (getMemorySubdirsSummary) {
+        const subdirs = await getMemorySubdirsSummary().catch(() => null);
         if (subdirs && subdirs.trim()) {
           sections.push(`# 当前已有自定义子目录\n\n${subdirs.trim()}`);
         }

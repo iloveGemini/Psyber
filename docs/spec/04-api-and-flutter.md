@@ -1,6 +1,6 @@
 # Spec 04 · REST/SSE 精确契约、多端同步、消息版本状态机与 Flutter 客户端架构规程
 
-> **版本**：v0.6（2026-11-30，同步 API v0.9 / ARCHITECTURE v0.9：修正 `/health`、`pair`、官方 OAuth `/llm/oauth/*`、`TimelineItem` 新字段、`SanitizedSettings` 真实结构、`perception/ledger` 响应、`cinema` 响应与全量 SSE 事件载荷）
+> **版本**：v0.7（2026-12-16，同步 API v1.1：补齐 `sse.ts` 已落地的 7 个扩展 SSE 事件、更新 §2.3 标题与 Spec 09 旧强拆接口退役说明）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md) v1.4 · [`ARCHITECTURE.md`](../ARCHITECTURE.md) v0.9 · [`MEMORY.md`](../MEMORY.md) v1.0 · [`API.md`](../API.md) v0.9 · [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) v1.3 · [`02-memory-execution.md`](02-memory-execution.md) v0.9 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) v0.6
 > **负责模块**：`server/src/api/`、`server/src/store/`、`app/lib/`
 
@@ -127,7 +127,7 @@ export interface TimelineItem {
 | `GET /api/v1/requests` | 无（Ring 2 异步申请卡列表） | `200`: `{ "pending": AsyncRequestView[], "recent": AsyncRequestView[] }`（健康细节、未授权目录等异步申请） |
 | `POST /api/v1/requests/:id/decide` | `{ "decision": "approve" \| "allow_today" \| "decline" }`（Ring 2） | `200`: `{ "ok": true, "id": string, "state": string }`（记录决定并写入 `request.decided` 通知Psyber） |
 
-### 2.3 召回评测、上锁抽屉、活动、媒体、贴纸、模型用量、用户状态、感知账本与设置（21 端点）
+### 2.3 召回评测、抽屉、活动、媒体、贴纸、模型用量、用户状态、感知账本与设置
 
 ```ts
 // 活跃活动视图（供 /activities、/activities/cinema/* 与 activity.updated 共用）
@@ -188,7 +188,7 @@ export interface SanitizedSettings {
 | `POST /api/v1/recall/feedback` | `{ "turnId": string, "cardPath"?: string, "verdict": "useful"\|"noisy"\|"missed", "note"?: string }` | `{ "id": number, "ok": true }`（`useful`/`noisy` 必填 `cardPath`） |
 | `GET /api/v1/recall/stats` | 无 | `{ "total": number, "useful": number, "noisy": number, "missed": number, "precision": number \| null, "byTrack": Record<string, { "hits": number, "useful": number, "noisy": number }> }` |
 | `GET /api/v1/drawer` | 无 | `{ "items": Array<{ "id": string, "title": string, "createdAt": number, "updatedAt": number, "peeked": boolean, "lastPeekedAt"?: number }> }`（**绝不返回正文**；随 [Spec 09](09-desk-and-drawer.md) 演进为 `GET /api/v1/drawer/resident` + `/api/v1/drawer/mine/*` + `/api/v1/drawer/requests/*`） |
-| `POST /api/v1/drawer/:id/open` | `{ "confirmed": true }`（防误触显式确认字段） | Ring 1.5 现行拆封接口（先写 `privacy.peeked` 再返回）；**随 [Spec 09](09-desk-and-drawer.md) Phase 2 退役返回 `410 GONE`**，改由双向查阅请求替代 |
+| `POST /api/v1/drawer/:id/open` | — | **已随 [Spec 09](09-desk-and-drawer.md) Phase 2 退役**，统一返回 `410 DRAWER_DIRECT_OPEN_RETIRED`，改由 `/api/v1/drawer/requests` 双向查阅请求替代 |
 | `GET /api/v1/activities` | `?probe=0` 可选 | `{ "activeSession": ActivitySessionView \| null, "spaces": [], "cinema"?: CinemaBridgeStatus }` |
 | `POST /api/v1/media` | `multipart/form-data`（字段 `file`，上限 `20 MB`） | `{ "hash": string, "url": string, "mimeType": string, "size": number }`；超 `20 MB` 返 `413 PAYLOAD_TOO_LARGE` |
 | `GET /api/v1/media/:hash` | 无（支持 `If-None-Match`） | 二进制流 + `ETag` + `Cache-Control: public, max-age=31536000, immutable`；已淘汰临时观影帧返 `410 GONE` |
@@ -244,17 +244,24 @@ export interface SanitizedSettings {
 | `turn.thinking` | `{ "turnId": string, "delta": string, "step"?: number }` | `wake` 模式下随 `turn.start` 一并暂缓；`step` 区分单轮多步思考归属 |
 | `turn.expression` | `{ "turnId": string, "haptic"?: string, "atmosphere"?: object, "motion"?: string, "sticker"?: { "id": string, "label": string, "url": string }, "image"?: { "hash": string, "url": string } }` | 客户端 Expression Renderer 与流式气泡实时消费 |
 | `turn.tool` | `{ "turnId": string, "callId": string, "name": string, "label": string, "kind"?: "general"\|"screen"\|"audio", "status": "running"\|"done"\|"error", "step"?: number, "screenshotUrl"?: string, "previewImageUrl"?: string, "previewAudioUrl"?: string, "previewDurationSec"?: number, "reason"?: string }` | 前端同轮手账按 `step` 聚合工具进度（`kind === 'screen'` 独立渲染 `ScreenCard`；`cinema.get_frame_at` 携带 `previewImageUrl`/`previewAudioUrl` 或处于 `running` 时独立渲染回看胶囊，支持点看大图与内联播放回溯剧声；`music_listen` 落盘后渲染独立回听胶囊） |
+| `turn.desk_card` | `{ "turnId": string, "card": { "path": string, "title": string, "action": "created"\|"updated"\|"moved", "excerpt"?: string, "kind"?: "note"\|"checklist", "isMarkdown": boolean, "unlockAt"?: string, "capsuleState"?: "none"\|"sealed"\|"ready"\|"unsealed" } }` | Psyber 写入/搬上共享书桌时直出可点开 `DeskCard`（Spec 09） |
 | `turn.rollover` | `{ "phase": "wrapping"\|"done"\|"error", "reason": "threshold"\|"overflow"\|"manual"\|"bedtime", "oldSessionId"?: string, "newSessionId"?: string, "contextUsage"?: ContextUsageSnapshot, "message"?: string }` | 同步收尾换段状态；`phase === "wrapping"` 时前端展示「正在收拢这段记忆…」轻提示 |
 | `turn.silence` | `{ "turnId": string, "ownTime": boolean }` | 独处/唤醒轮Psyber主动选择沉默时的极轻呼吸痕（与 `turn.error` 视觉语域严格隔离，Ring 1.5） |
 | `turn.model_switched` | `{ "turnId": string, "model": string, "reason"?: string }` | 相对上一条助手回复发生模型切换时广播，仅于切换点渲染 `ModelSwitchDivider`（Ring 1.5） |
 | `share.opened` | `{ "shareId": string, "openedAt": number }` | 折叠分享卡首次拆阅多端同步（Ring 1.5） |
+| `desk.updated` | `{ "action"?: string, "path"?: string }` | 共享书桌文件/便利贴/时间胶囊/已看状态变更时多端同步（Spec 09） |
+| `drawer.updated` | `{ "scope"?: "mine"\|"resident"\|"collections", "id"?: string }` | 我的抽屉随手记、私藏匣或 TA 的抽屉目录变更时多端同步（Spec 09） |
+| `drawer.request.updated` | `{ "request": DrawerAccessRequestRecord }` | 双向抽屉查阅请求创建、审批或撤回时多端同步（Spec 09） |
 | `turn.approval_required` | `{ "approvalId": string, "turnId": string, "toolName": string, "summary": string, "arguments": object, "expiresAt": number }` | 同步高风险工具挂起审批卡（Ring 2） |
 | `turn.approval_resolved` | `{ "approvalId": string, "turnId": string, "decision": "allow"\|"deny", "scope"?: "once"\|"session", "reason"?: string, "resolvedByDevice"?: string }` | 多端同步自动销除待审批弹窗（Ring 2） |
 | `request.created` / `request.decided` | `{ "request": AsyncRequestView }` | 异步健康/目录申请卡创建与用户响应同步（Ring 2） |
 | `turn.text` | `{ "turnId": string, "delta": string }` | 流式回复增量 |
 | `turn.error` | `{ "turnId": string \| null, "code": "AUTH_EXPIRED"\|"RATE_LIMITED"\|"PROVIDER_ERROR"\|"CONTEXT_OVERFLOW", "message": string, "retryable": boolean }` | 结构化错误提示 |
 | `turn.done` | `{ "turnId": string, "mode": string, "messageId"?: string, "recallCount"?: number, "aborted"?: boolean, "silent"?: boolean, "rolledOver"?: boolean, "contextUsage"?: ContextUsageSnapshot }` | 本轮结束 |
-| `activity.updated` | `{ "session": ActivitySessionView \| null }` | 观影开始、进度/帧刷新、`stale` 提醒或结束 |
+| `activity.updated` | `{ "session": ActivitySessionView \| null }` | 伴看/伴读等沉浸活动开始、进度/帧/视口刷新、`stale` 提醒或结束 |
+| `cinema.proposals.updated` | `{ "proposals": CinemaCharacterProposal[] }` | 伴看剧集角色变更提案新增或审批后广播（Ring 1.5） |
+| `music.updated` | `{ "state": MusicPlaybackState }` | 唱片角播放状态、曲目或队列变更时多端同步（Spec 08） |
+| `hub.updated` | `{ "itemId"?: string }` | 「架子」作品、双方进度、批注、剧情或未看状态变更时多端同步（Spec 07） |
 | `sync.reset` | `{ "reason": "buffer_overflow"\|"server_restarted", "latestStreamSeq": number }` | 客户端收到后记录 `latestStreamSeq` 作为新游标，并全量重拉 `/chat/history`、`/door`、`/activities` |
 | `ping` | `{ "ts": number }` | 每 `25s` 发送一次保活心跳（不递增 `streamSeq`） |
 

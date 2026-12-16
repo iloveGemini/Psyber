@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { PsyberConfig } from "../core/config.ts";
 import { detectSecrets } from "../core/redact.ts";
-import { sliceTextByLines } from "../memory/tools.ts";
+import { sliceTextByLines } from "../core/text.ts";
 import type { DeskCardRecord, ToolExecutionContext, ToolRegistry } from "../tools/registry.ts";
 import {
   buildBashPolicy,

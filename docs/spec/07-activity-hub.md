@@ -426,7 +426,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 
 **Psyber 工具扩展（全部 Tier 3，Prompt Cache 零破坏）**：
 - `hub.list` / `hub.get` / `hub.update_progress` / `hub.add_note` / `hub.open_note` 全面适配 `kind: 'screen' | 'music'`（`hub.list` 支持 `kind` 筛选，默认 `'all'` 以便 Psyber 一次看到架子上的影视与音乐）；
-- 新增 `hub.upsert_music`（Tier 3、`auto`）：允许 Psyber 将网易云单曲/专辑收上架子（如安利进 `want`）或向双人主题歌单添加曲目。
+- 新增 `hub.upsert_music`（Tier 3、`auto`，已在 Phase 2 统一收敛为全品类 `hub.upsert`）：允许 Psyber 将网易云单曲/专辑收上架子（如安利进 `want`）或向双人主题歌单添加曲目。
 
 **新增参数（`config.json` `hub.music` 节点）**：
 
@@ -453,9 +453,9 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - **MD**：按一级/二级 Markdown 标题切章，无标题时同 TXT 按自然段切分。
 
 **书房坐标与双向防剧透**：
-- `progress_unit = 'chapter'`（无章节的纸质手账也可手工填章号或百分比）；
-- 统一可比较锚点：`progress_value = chapterIndex * 100000 + clamp(paraIndex, 0, 99999)`（`chapterIndex` 1-based，`paraIndex` 0-based；未开始读为 `0`）；
-- `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`，与影视共享同一套双向防剧透过滤与 `opened_by_other_at` 拆阅回执逻辑。
+- `progress_unit = 'chapter'`（无章节的纸质手账也可手工填章号或百分比）；阅读进度文案按全书字符权重百分比计算（`formatBookProgressLabel`）；
+- 统一可比较锚点：`progress_value = chapterIndex * 100000 + clamp(paraIndex, 0, 99999)`（`chapterIndex` 1-based，`paraIndex` 0-based；未开始读为 `0`）；批注位置标签统一格式化为 `第 X 章 · 第 Y 段`；
+- `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`（`hub.add_note` 缺省 `note_type` 为 `"note"`），与影视共享同一套双向防剧透过滤与 `opened_by_other_at` 拆阅回执逻辑。
 
 **暖纸阅读器交互补充（`app/lib/features/hub/book_reader_page.dart`）**：
 - **无感连续切章**：阅读器采用双向无限滚动视口（以当前锚点章为中心向上/向下按需加载相邻章节，并预取下一章），滚到章末无需点击「下一章」按钮即可无缝滑入下一章，向上回滚亦保持视口零跳动；顶栏进度、伴读视口与边栏「本章批注」随当前可视章节与段落实时同步；
@@ -470,7 +470,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `POST /api/v1/hub/items/book/import` | 上传电子书（`multipart/form-data` `file`）或按 `hub.libraryDirs` 本地路径导入，自动解析封面、元数据与章节建档；支持传入 `itemId` 为已有纸质书档案挂载/替换电子书 |
 | `POST /api/v1/hub/items/:id/cover` | 上传或更换作品封面图（`multipart/form-data` `file`，写入 `media/` `hub_cover` 并锁定 `cover_media_hash`） |
 | `GET /api/v1/hub/items/:id/book/toc` | 返回电子书目录（章号、标题、字数、段数）及双方当前章节/段落坐标 |
-| `GET /api/v1/hub/items/:id/book/chapters/:chapterIndex` | 返回指定章节完整段落数组与该章（按 User 视角防剧透处理后的）批注列表 |
+| `GET /api/v1/hub/items/:id/book/chapters/:chapterIndex` | 返回指定章节完整段落数组、章节内/书末自动解析的交互式脚注表（`footnotes`）与该章（按 User 视角防剧透处理后的）批注列表 |
 | `POST /api/v1/hub/items/:id/book/reindex` | 从原文件重新解析重建 `hub_book_chapters` 派生索引 |
 | `POST /api/v1/activities/reading/start` | 开启「一起读」实时伴读会话（`{ itemId, chapterIndex?, paraIndex? }`；若已有伴看 `cinema` 活跃则返回 `409 ACTIVITY_CONFLICT`），广播 `activity.updated` |
 | `POST /api/v1/activities/reading/viewport` | 节流同步用户当前正在看的章节与段落位置（`{ itemId, chapterIndex, paraIndex }`），服务端按坐标自动截取前后可视原文窗 |

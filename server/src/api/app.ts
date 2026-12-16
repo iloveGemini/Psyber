@@ -40,7 +40,6 @@ import type { ModelCatalogService } from "../llm/catalog.ts";
 import type { ChatModelClient } from "../llm/client.ts";
 import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
 import type { ResolvedByokSlot } from "../llm/router.ts";
-import { isValidDrawerId, type DrawerStore } from "../memory/drawer.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import type { MemoryIndex } from "../memory/index.ts";
 import { getTurnRecallTraces, saveRecallFeedback } from "../memory/recall.ts";
@@ -327,7 +326,6 @@ export interface AppDeps {
   decisionClient?: import("../engine/reflect.ts").DecisionClient;
   embedding?: EmbeddingClient;
   memoryGitMutex?: AsyncMutex;
-  drawer?: DrawerStore;
   sse?: SseHub;
   engine?: DirectEngine;
   pairing?: PairingManager;
@@ -1637,58 +1635,6 @@ export function createApp(deps: AppDeps): Hono {
       firstOpen: res.firstOpen,
     });
   });
-
-  if (!deps.space) {
-    app.get("/api/v1/drawer", async (c) => {
-      if (!deps.drawer) {
-        return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
-      }
-      const items = await deps.drawer.listEntries(deps.events);
-      return c.json({ items });
-    });
-
-    app.post("/api/v1/drawer/:id/open", async (c) => {
-      if (!deps.drawer) {
-        return c.json({ error: { code: "NOT_ENABLED", message: "上锁抽屉未启用" } }, 404);
-      }
-      const id = decodeURIComponent(c.req.param("id"));
-      if (!isValidDrawerId(id)) {
-        return c.json({ error: { code: "INVALID_ID", message: "非法抽屉条目 ID" } }, 400);
-      }
-      let body: { confirmed?: unknown } = {};
-      try {
-        body = await c.req.json();
-      } catch {
-        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
-      }
-      if (body.confirmed !== true) {
-        return c.json(
-          { error: { code: "CONFIRMATION_REQUIRED", message: "拆封上锁抽屉须显式确认 confirmed: true" } },
-          400,
-        );
-      }
-      const opened = await deps.drawer.openEntryForUser({
-        id,
-        events: deps.events,
-        sessionId: deps.getActiveSessionId(),
-        channel: "app",
-      });
-      if (!opened) {
-        return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的上锁抽屉条目" } }, 404);
-      }
-      deps.sse?.emit("message.created", {
-        message: toTimelineItem(opened.peekedEvent, deps.events),
-      });
-      return c.json({
-        id: opened.id,
-        title: opened.title,
-        content: opened.content,
-        createdAt: opened.createdAt,
-        updatedAt: opened.updatedAt,
-        peekedEventId: opened.peekedEventId,
-      });
-    });
-  }
 
   app.post("/api/v1/turns/:turnId/approval", async (c) => {
     const turnId = c.req.param("turnId");
