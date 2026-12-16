@@ -32,5 +32,9 @@ app/macos/.symlinks/
 app/macos/Flutter/ephemeral/
 app/ios/Flutter/ephemeral/
 
+# Python
+__pycache__/
+*.py[cod]
+
 # Raw uncropped sticker sprite sheets
 stickers/raw/
