@@ -904,4 +904,212 @@ describe("架子 Phase 2（2a + 2b）：书房电子书解析、统一 hub.upser
     const ch2Paras = parsed.chapters[1]!.paragraphs;
     expect(ch2Paras.some((p) => p.startsWith("[image:media:") && p.includes("跨章复用图"))).toBe(true);
   });
+
+  test("按全书字数加权算进度 + 行内脚注/生僻字/微缩图标不断段", async () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    // 构造一个带合法 PNG 头（24x24）的小图，验证按位图尺寸识别行内微缩图标
+    const ICON_24_PNG = new Uint8Array(TINY_PNG);
+    new DataView(ICON_24_PNG.buffer).setUint32(16, 24, false);
+    new DataView(ICON_24_PNG.buffer).setUint32(20, 24, false);
+    // 构造一个带合法 PNG 头（400x300）的大图，验证含 note1.png / iconic-photo 类名的独立插图不被误杀
+    const BIG_FIG_PNG = new Uint8Array(TINY_PNG);
+    new DataView(BIG_FIG_PNG.buffer).setUint32(16, 400, false);
+    new DataView(BIG_FIG_PNG.buffer).setUint32(20, 300, false);
+
+    const longBodyParas = Array.from(
+      { length: 20 },
+      (_, idx) =>
+        `<p>正文第 ${idx + 1} 段：${"阳光斜斜地洒在橱窗上，把街道与行人的影子拉得很长。".repeat(5)}</p>`,
+    ).join("\n");
+
+    const epubBytes = buildSyntheticZip([
+      { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+      {
+        name: "META-INF/container.xml",
+        data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>字数进度与行内小图回归集</dc:title>
+  </metadata>
+  <manifest>
+    <item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="text/c2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="text/c3.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c4" href="text/c4.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c5" href="text/c5.xhtml" media-type="application/xhtml+xml"/>
+    <item id="note" href="images/note.png" media-type="image/png"/>
+    <item id="glyph" href="images/glyph.png" media-type="image/png"/>
+    <item id="tiny" href="images/tiny.png" media-type="image/png"/>
+    <item id="fig" href="images/fig.png" media-type="image/png"/>
+    <item id="note1" href="images/note1.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+    <itemref idref="c3"/>
+    <itemref idref="c4"/>
+    <itemref idref="c5"/>
+  </spine>
+</package>`),
+      },
+      { name: "OEBPS/images/note.png", data: ICON_24_PNG },
+      { name: "OEBPS/images/glyph.png", data: ICON_24_PNG },
+      { name: "OEBPS/images/tiny.png", data: ICON_24_PNG },
+      { name: "OEBPS/images/fig.png", data: TINY_PNG },
+      { name: "OEBPS/images/note1.png", data: BIG_FIG_PNG },
+      { name: "OEBPS/text/c1.xhtml", data: enc("<html><body><p>封面页</p></body></html>") },
+      { name: "OEBPS/text/c2.xhtml", data: enc("<html><body><p>版权信息</p></body></html>") },
+      { name: "OEBPS/text/c3.xhtml", data: enc("<html><body><p>制作说明</p></body></html>") },
+      { name: "OEBPS/text/c4.xhtml", data: enc("<html><body><p>简短题记。</p></body></html>") },
+      {
+        name: "OEBPS/text/c5.xhtml",
+        data: enc(`<!DOCTYPE html><html><body>
+<h1>第一部</h1>
+<p>橱窗外阳光明亮<a class="duokan-footnote" epub:type="noteref" href="#fn1"><img src="../images/note.png" alt="note" class="duokan-footnote-icon"/></a>。</p>
+<p>山乡圪<img src="../images/glyph.png" alt="01" class="kindle-cn-inline-character"/>里的晚风很轻。</p>
+<p>句中无类名小图标<img src="../images/tiny.png" alt="" />不断段。</p>
+<figure><img src="../images/fig.png" alt="独立大图插图" /></figure>
+<figure><img src="../images/note1.png" class="iconic-photo" alt="乐谱音符示意" /></figure>
+${longBodyParas}
+</body></html>`),
+      },
+    ]);
+
+    // 1. 解析器校验：行内脚注、生僻字图、24x24 微缩图标均不拆段、不产生孤立句号、不污染 images 资产池
+    const parsed = parseBookBytes(epubBytes, "weighted.epub");
+    const ch5Paras = parsed.chapters[4]!.paragraphs;
+    expect(ch5Paras.some((p) => p === "橱窗外阳光明亮[注]。")).toBe(true);
+    expect(ch5Paras.some((p) => p === "山乡圪[字]里的晚风很轻。")).toBe(true);
+    expect(ch5Paras.some((p) => p === "句中无类名小图标[图]不断段。")).toBe(true);
+    expect(ch5Paras.some((p) => p === "。")).toBe(false);
+    // 仅独立大图插图 fig.png 与 note1.png（含 iconic-photo 类名且 400x300）入库
+    expect(parsed.images.length).toBe(2);
+    expect(ch5Paras.some((p) => p.startsWith("[image:media:") && p.includes("独立大图插图"))).toBe(true);
+    expect(ch5Paras.some((p) => p.startsWith("[image:media:") && p.includes("乐谱音符示意"))).toBe(true);
+
+    // 2. 服务端进度标签校验：前 4 章合计不到 20 字，第 5 章开头不应被算成 80%
+    const { dir, rt, authHeaders } = await setupRuntime();
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: epubBytes,
+        filename: "weighted.epub",
+      });
+      const bookId = imported.item.id;
+
+      const part = rt.hub.upsertParticipant(bookId, "user", {
+        status: "doing",
+        chapter: 5,
+        para: 0,
+      });
+      expect(part.progressLabel).toBe("第 5 章 · 1%");
+
+      // 一起读会话同样按字数加权汇报进度
+      const startRes = await rt.app.request("/api/v1/activities/reading/start", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ itemId: bookId, chapterIndex: 5, paraIndex: 0 }),
+      });
+      expect(startRes.status).toBe(200);
+      const startData = (await startRes.json()) as { session: { metadata: { progressLabel: string } } };
+      expect(startData.session.metadata.progressLabel).toBe("第 5 章 · 1%");
+
+      // 无正文纸质书仍优雅回退
+      const paper = rt.hub.createItem({ kind: "book", title: "纸质手记", status: "doing" });
+      const paperPart = rt.hub.upsertParticipant(paper.item.id, "user", {
+        status: "doing",
+        chapter: 2,
+      });
+      expect(paperPart.progressLabel).toBe("第 2 章");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("EPUB2 嵌套 navPoint 不吞首个子标题 + alt=\"alt\" 行内字图转 [字]", () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const epubBytes = buildSyntheticZip([
+      { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+      {
+        name: "META-INF/container.xml",
+        data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`),
+      },
+      {
+        name: "OEBPS/content.opf",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>嵌套目录回归样本</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="p1" href="Text/part1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="g1" href="Images/glyph.png" media-type="image/png"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="p1"/>
+    <itemref idref="c1"/>
+  </spine>
+</package>`),
+      },
+      {
+        name: "OEBPS/toc.ncx",
+        data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np-1" playOrder="1">
+      <navLabel><text>卷一</text></navLabel>
+      <content src="Text/part1.xhtml"/>
+      <navPoint id="np-2" playOrder="2">
+        <navLabel><text>第一部</text></navLabel>
+        <content src="Text/ch1.xhtml#s1"/>
+        <navPoint id="np-3" playOrder="3">
+          <navLabel><text>一</text></navLabel>
+          <content src="Text/ch1.xhtml#s1-1"/>
+        </navPoint>
+        <navPoint id="np-4" playOrder="4">
+          <navLabel><text>二</text></navLabel>
+          <content src="Text/ch1.xhtml#s1-2"/>
+        </navPoint>
+      </navPoint>
+    </navPoint>
+  </navMap>
+</ncx>`),
+      },
+      { name: "OEBPS/Images/glyph.png", data: TINY_PNG },
+      { name: "OEBPS/Text/part1.xhtml", data: enc("<html><body><h1>卷一</h1></body></html>") },
+      {
+        name: "OEBPS/Text/ch1.xhtml",
+        data: enc(`<html><body>
+<h2 id="s1">第一部</h2>
+<h3 id="s1-1">一</h3>
+<p>每月所得可以<img src="../Images/glyph.png" alt="alt" class="kindle-cn-inline-character"/>口。</p>
+<h3 id="s1-2">二</h3>
+<p>次日微风吹过院子。</p>
+</body></html>`),
+      },
+    ]);
+
+    const parsed = parseBookBytes(epubBytes, "nested-ncx.epub");
+    expect(parsed.chapters[0]!.title).toBe("卷一");
+    // 嵌套 navPoint 不应吞掉 "第一部" 而误取 "二"
+    expect(parsed.chapters[1]!.title).toBe("第一部");
+    expect(parsed.chapters[1]!.paragraphs.some((p) => p === "每月所得可以[字]口。")).toBe(true);
+    expect(parsed.images.length).toBe(0);
+  });
 });

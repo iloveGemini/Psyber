@@ -1,11 +1,21 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（书房阅读体验升级、短末章触底切章修复与全量验证：EPUB 上下标 Unicode 保留、正文插图提取落盘与阅读器内联灯箱渲染、暖纸阅读器无感连续上下切章；后端 317/317、客户端 126/126 全量通过）。
+> 最后更新：2026-12-16（书房暖纸阅读器沉浸顶栏/划词选段修复与全端验证通过；后端 319/319 + 客户端 128/128）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **EPUB 清洗器 `skills/epub-clean` 全量加固（P0/P1/P2）与书房嵌套 NCX 目录修复（`skills/epub-clean/` + `server/` + `.gitignore`，2026-12-16）**：
+  - **P0 防误删与防误判**：修复整章推广页仅凭关键词次数误删含章尾水印的正文「尾声」问题（改按推广字数占比 ≥55% 且保护正文标题），在 `clean_epub.py` 新增大章误删硬门禁（待删 >1500 字非目录/非纯推广页强制拦截）；修复多卷重启编号（卷/部切段）与落款/日期/原注结尾误报，以及高清生僻字图（`kindle-cn-inline-character`、≤240×240 紧凑方字图与 ≤64px 短条图）被尺寸阈值错覆为插图的问题。
+  - **P1 杂页补全与水印放宽**：补齐 CIP/版权/出品卡、超 800 字与书中分卷目录页、书末二维码宣传页识别（保护「译者简介」等辅助页），并将多信号边界水印段放宽至 450 字。
+  - **P2 生僻字映射与无损拆章**：体检按图片路径去重导出只读预览图到 `glyphs/` 并输出 `【🖼】` 上下文与 `glyph_replacements`（支持真字替换+孤儿字图清理或 `__mark_inline__` 防拆段）；新增默认关闭的 `split_oversized_chapters` 按已有 `<h1>`~`<h3>` 无损拆章（自动闭合/重开容器、合并连续父子空标题、同步 OPF/NAV/NCX/跨章锚点并做 0 字符误差守恒校验）；前导/分部 0 字纯图扉页默认建议剔除。
+  - **书房解析器与验证**：顺手修复 `server/src/extensions/hub/book_parser.ts` 多层嵌套 `<navPoint>` 吞掉首个子标题及 `alt="alt"` 泛用占位问题；新增零依赖合成回归测试 `skills/epub-clean/tests/test_epub_clean.py`（5/5 pass）与 `server/tests/hub_book_and_reading.test.ts` 用例（`tsc --noEmit` 通过，后端 319/319 pass），同步更新 `SKILL.md`、`psyber-parser-rules.md` 与 `.gitignore`（忽略 `__pycache__/`）。
+- **「架子」书房沉浸式阅读、自由划线与多段复选（`app/`，2026-12-16）**：
+  - `app/lib/features/hub/book_reader_page.dart` 将顶部书名栏与进度条改为悬浮沉浸层（`Stack` + `AnimatedSlide`/`AnimatedOpacity`），开始滑动阅读超过阈值自动收起、单击正文重新唤出（隐藏/唤出零正文跳动）；正文接入 `SelectionArea` 自由拖选划词（支持跨段、非正文元素 `SelectionContainer.disabled` 隔离）与自定义工具栏（「摘录 / 写批注 / 带这段去聊 / 多选段落 / 复制」），并将已保存的未锁定摘录 `quoteText` 在段内以暖色下划线与淡底渲染；新增「多选段落」模式（顶栏入口与底部批量操作条），支持复选多段按阅读顺序合并摘录、写批注或带去聊；同步更新 `app/test/hub_book_reader_test.dart` 回归用例。
+- **「架子」书房按字数加权进度与行内小图不断段优化（`server/` + `app/` + `skills/epub-clean/`，2026-12-16）**：
+  - **按全书字数加权算进度**：升级 `extensions/hub/types.ts`（`formatBookProgressLabel`）、`hub/service.ts`（`upsertParticipant` 单次 SQLite 聚合）、`hub/reading.ts`（伴读会话 `start`/`updateViewport`）与 `app/lib/features/hub/book_reader_page.dart`（`_computeBookProgressFraction` + 进度条实时展示百分比与双人字数位置），优先按 `(charsBeforeChapter + chapterChars * paraFrac) / totalChars` 计算百分比，无正文/字数时回退按章数均分，彻底解决短前导章（封面/版权/序）把阅读进度拉偏的问题。
+  - **行内小图标/生僻字图不断段**：升级 `extensions/hub/book_parser.ts`（`extractParagraphsFromXhtml` + 零依赖位图头尺寸探测），将显式脚注图标（`<a epub:type="noteref"><img></a>`、`duokan-footnote-icon`、`note.png`）转为行内 `[注]`/数字上标、将行内生僻字与微缩图标（`kindle-cn-inline-character`、`class="inline"` 及文本段内 `≤ 64×64px` 位图）保持在段内不拆段（避免把句尾 `。` 劈成孤立段落、也不污染插图资产池），独立正文插图继续保留 `[image:media:<hash>(|<alt>)?]` 灯箱渲染；同步 `skills/epub-clean/references/psyber-parser-rules.md` 并补齐 `server/tests/hub_book_and_reading.test.ts`（318/318 pass）与 `app/test/hub_book_reader_test.dart` 回归用例。
 - **「架子」书房阅读体验增强：EPUB 上下标保留、正文插图提取渲染与无感连续切章（`docs/` + `server/` + `app/`，2026-12-16）**：
   - **契约与后端解析**：更新 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) §7.3；`core/media.ts` 扩展 `hub_book_image` 来源；`extensions/hub/book_parser.ts` 新增 `<sup>`/`<sub>` 安全 Unicode 上下标转换（`10²`/`H₂O`/`10⁻³` 等，不可映射的 `[1]`/`注1` 保持干净文本且保留实体转义防误删）、`<img>`/`<svg><image>` 正文插图提取（按路径缓存免重复解压、单图 10 MiB / 单书 200 张上限，以 `[image:media:<hash>(|<alt>)?]` 占位保住 `(chapterIndex, paraIndex)` 坐标零迁移）与 `formatBookParagraphForLlm` 伴读转写；`hub/service.ts` 与 `api/hub_routes.ts` 接通导入/重建索引（`async reindexBook`）插图落盘与伴读视口转写；新增 `server/tests/hub_book_and_reading.test.ts` 端到端与清洗边界回归用例（317/317 pass）。
   - **Flutter 暖纸阅读器**：`book_reader_page.dart` 导出 `parseBookImageToken`，将正文插图渲染为带 Bearer 鉴权的暖纸图卡（支持点击 `InteractiveViewer` 灯箱缩放与「批注 / 聊聊」选段）；正文滚动容器重构为基于 `CustomScrollView(center: _centerKey)` 的无感连续上下切章（开章主动预取下一章并自动补满短章视口、接近上下边界 ±600px 双向无缝拼接、前置章节按逆向 growth 顺序排布保 0px 跳动、扫描已挂载段落精准同步 `(chapterIndex, paraIndex)` 与伴读（含短末章滚至全书底部自动切至末章）、支持深段落分步定位与上滑失败重试、章末静默 `· 第 N 章完 ·` 分隔与全书末尾「读完了 · 标记读过」）；补齐 `app/test/hub_book_reader_test.dart` 插图、向下与向上拼章回归用例。
@@ -104,6 +114,7 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **317/317 pass**（58 个文件，5,205 断言，含 Phase 2a+2b 电子书解析、上下标与正文插图提取/清洗边界/伴读转写、全品类 `hub.upsert`、双向防剧透、`ReadingActivityPlugin` 伴读与单向依赖红线回归）。
-- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **126/126 pass**（含无感连续上下切章、短末章触底切章、正文插图渲染、向上拼章与书架多选批量导入/部分失败重试回归）。
+- **`server/`（2026-12-16）**：`bun run typecheck` 零错误；全量 `bun test` **319/319 pass**（58 个文件，5,220 断言，含嵌套 NCX 目录、按全书字数加权进度、行内脚注/生僻字/微缩图标不断段、上下标与正文插图提取/伴读转写、全品类 `hub.upsert`、双向防剧透与单向依赖红线回归）。
+- **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
+- **`app/`（2026-12-16）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **128/128 pass**（含 `BookReaderPage` 沉浸式顶栏滑动收起/轻点唤出、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

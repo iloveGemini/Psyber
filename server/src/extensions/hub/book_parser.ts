@@ -448,6 +448,112 @@ function convertSupSubTags(html: string): string {
 
 const MAX_BOOK_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
 const MAX_BOOK_INLINE_IMAGES = 200;
+const INLINE_ICON_MAX_DIMENSION_PX = 64;
+
+const FOOTNOTE_ANCHOR_RE =
+  /(?:epub:type\s*=\s*["'][^"']*noteref[^"']*["']|role\s*=\s*["'][^"']*doc-noteref[^"']*["']|class\s*=\s*["'][^"']*(?:duokan-footnote|footnote|noteref|endnote)[^"']*["'])/i;
+const FOOTNOTE_IMG_CLASS_RE =
+  /(?:duokan-footnote-icon|footnote[-_]?icon|noteref|endnote|note[-_]?icon|comment[-_]?icon|zy-note)/i;
+const FOOTNOTE_IMG_SRC_RE =
+  /(?:^|\/)(?:note|footnote|noteref|endnote|zhushi|icon[_-]?note)\d*\.(?:png|gif|jpe?g|webp|svg)$/i;
+const FOOTNOTE_ALT_RE = /^(?:note|注|注释|脚注|footnote)$/i;
+const INLINE_CHAR_CLASS_RE =
+  /(?:kindle-cn-inline-character|inline[-_](?:char|character|glyph|hanzi|zi)|zy-inline-char)/i;
+const INLINE_IMG_CLASS_RE =
+  /(?:^|[\s_-])(?:inline(?:[-_](?:icon|img|image|symbol|pic))?|duokan-inline|icon|emoji|smiley|bullet|ornament|decor|design-icon)(?:$|[\s_-])/i;
+const GENERIC_ALT_RE = /^(?:alt|image|img|pic|picture|icon|note|photo|figure|fig|cover|\d{1,4}|image\d+|img\d+)$/i;
+
+/** 从常见位图头快速读取像素宽高（PNG / GIF / JPEG / WebP），零外部依赖 */
+function readImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.byteLength < 10) return null;
+  if (
+    bytes.byteLength >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+  }
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < bytes.byteLength) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset < bytes.byteLength && bytes[offset] === 0xff) offset++;
+      if (offset >= bytes.byteLength) break;
+      const marker = bytes[offset]!;
+      offset++;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > bytes.byteLength) break;
+      const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
+      if (segLen < 2 || offset + segLen > bytes.byteLength) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 7 <= bytes.byteLength) {
+          const height = (bytes[offset + 3]! << 8) | bytes[offset + 4]!;
+          const width = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+          return { width, height };
+        }
+        break;
+      }
+      offset += segLen;
+    }
+    return null;
+  }
+  if (
+    bytes.byteLength >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (chunk === "VP8 " && bytes.byteLength >= 30) {
+      return {
+        width: view.getUint16(26, true) & 0x3fff,
+        height: view.getUint16(28, true) & 0x3fff,
+      };
+    }
+    if (chunk === "VP8L" && bytes.byteLength >= 25) {
+      const b0 = bytes[21]!;
+      const b1 = bytes[22]!;
+      const b2 = bytes[23]!;
+      const b3 = bytes[24]!;
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      return { width, height };
+    }
+    if (chunk === "VP8X" && bytes.byteLength >= 30) {
+      const width = 1 + (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16));
+      const height = 1 + (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16));
+      return { width, height };
+    }
+  }
+  return null;
+}
 
 interface InlineImageContext {
   chapterZipPath: string;
@@ -455,12 +561,122 @@ interface InlineImageContext {
   manifestMediaTypes: Map<string, string>;
   imagesByHash: Map<string, ParsedBookImage>;
   pathHashCache: Map<string, string | null>;
+  pathDimCache: Map<string, { width: number; height: number } | null>;
+}
+
+function probeZipImageDimensions(
+  rawSrc: string | undefined,
+  ctx: InlineImageContext,
+): { dims: { width: number; height: number } | null; bytes?: Uint8Array } {
+  const src = (rawSrc ?? "").trim();
+  if (!src || /^(?:data:|https?:|mailto:|#)/i.test(src)) return { dims: null };
+  const targetPath = resolveZipRelativePath(ctx.chapterZipPath, src);
+  if (!targetPath) return { dims: null };
+  if (ctx.pathDimCache.has(targetPath)) {
+    return { dims: ctx.pathDimCache.get(targetPath)! };
+  }
+  const declaredSize = ctx.zip.getEntryUncompressedSize(targetPath);
+  if (declaredSize === null || declaredSize === 0 || declaredSize > MAX_BOOK_IMAGE_BYTES) {
+    ctx.pathDimCache.set(targetPath, null);
+    return { dims: null };
+  }
+  const bytes = ctx.zip.readEntry(targetPath) ?? undefined;
+  const dims = bytes ? readImageDimensions(bytes) : null;
+  ctx.pathDimCache.set(targetPath, dims);
+  return { dims, bytes };
+}
+
+function isTinyBitmap(dims: { width: number; height: number } | null): boolean {
+  return (
+    dims !== null &&
+    (dims.width > 1 || dims.height > 1) &&
+    dims.width <= INLINE_ICON_MAX_DIMENSION_PX &&
+    dims.height <= INLINE_ICON_MAX_DIMENSION_PX
+  );
+}
+
+function formatFootnoteReplacement(alt?: string): string {
+  const trimmed = (alt ?? "").trim();
+  if (/^\d{1,3}$/.test(trimmed)) {
+    return `<sup>${trimmed}</sup>`;
+  }
+  if (/^[\[(（]\d{1,3}[\])）]$/.test(trimmed)) {
+    return escapeHtmlForPipeline(trimmed);
+  }
+  return "[注]";
+}
+
+function formatInlineGlyphReplacement(alt: string | undefined, isRareChar: boolean): string {
+  const trimmed = (alt ?? "").trim();
+  if (trimmed && !GENERIC_ALT_RE.test(trimmed)) {
+    if (trimmed.length <= 2) {
+      return escapeHtmlForPipeline(trimmed);
+    }
+    return `[${escapeHtmlForPipeline(trimmed.slice(0, 12))}]`;
+  }
+  return isRareChar ? "[字]" : "[图]";
+}
+
+/**
+ * 判定 <img> 是否为行内小图标/生僻字图（不应拆断段落）：
+ * 1) 显式脚注类（duokan-footnote-icon / noteref 等）或文本段内 note.png / alt="note" → 行内 [注]；
+ * 2) 显式行内生僻字（kindle-cn-inline-character 等）或文本段内小图标类名 → 行内 [字]/[图]；
+ * 3) 嵌入在有文字的 <p> 中且真实位图尺寸 <= 64x64（排除 1x1 占位/单测图）→ 行内不拆段；
+ * 4) 独立插图（<figure>/<div>）避免仅凭宽泛文件名/类名误杀大图，且透传已读字节避免二次解压。
+ */
+function classifyInlineImg(
+  attrs: Record<string, string>,
+  inTextParagraph: boolean,
+  ctx?: InlineImageContext,
+): { kind: "footnote" | "inline-char" | "inline-icon" | "block"; preloadedBytes?: Uint8Array } {
+  const cls = attrs.class ?? "";
+  const src = attrs.src ?? "";
+  const alt = attrs.alt ?? "";
+
+  if (FOOTNOTE_IMG_CLASS_RE.test(cls)) {
+    return { kind: "footnote" };
+  }
+  if (INLINE_CHAR_CLASS_RE.test(cls)) {
+    return { kind: "inline-char" };
+  }
+  if (inTextParagraph) {
+    if (FOOTNOTE_IMG_SRC_RE.test(src) || FOOTNOTE_ALT_RE.test(alt)) {
+      return { kind: "footnote" };
+    }
+    if (INLINE_IMG_CLASS_RE.test(cls)) {
+      return { kind: "inline-icon" };
+    }
+    if (ctx) {
+      const { dims, bytes } = probeZipImageDimensions(src, ctx);
+      if (isTinyBitmap(dims)) {
+        return { kind: "inline-icon" };
+      }
+      return { kind: "block", preloadedBytes: bytes };
+    }
+    return { kind: "block" };
+  }
+
+  // 独立 <img>（<figure>/<div>）：仅当命中脚注文件名且无描述性 alt、或命中行内小图标类名且实测 <= 64px 时降级
+  if (ctx && (FOOTNOTE_IMG_SRC_RE.test(src) || INLINE_IMG_CLASS_RE.test(cls))) {
+    const { dims, bytes } = probeZipImageDimensions(src, ctx);
+    if (isTinyBitmap(dims)) {
+      if (FOOTNOTE_IMG_SRC_RE.test(src) && (!alt.trim() || FOOTNOTE_ALT_RE.test(alt.trim()))) {
+        return { kind: "footnote" };
+      }
+      if (INLINE_IMG_CLASS_RE.test(cls)) {
+        return { kind: "inline-icon" };
+      }
+    }
+    return { kind: "block", preloadedBytes: bytes };
+  }
+  return { kind: "block" };
 }
 
 function extractInlineImageToken(
   rawSrc: string | undefined,
   rawAlt: string | undefined,
   ctx: InlineImageContext,
+  preloadedBytes?: Uint8Array,
 ): string | null {
   const src = (rawSrc ?? "").trim();
   if (!src || /^(?:data:|https?:|mailto:|#)/i.test(src)) return null;
@@ -484,7 +700,7 @@ function extractInlineImageToken(
       ctx.pathHashCache.set(targetPath, null);
       return null;
     }
-    const bytes = ctx.zip.readEntry(targetPath);
+    const bytes = preloadedBytes ?? ctx.zip.readEntry(targetPath);
     if (!bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_BOOK_IMAGE_BYTES) {
       ctx.pathHashCache.set(targetPath, null);
       return null;
@@ -547,11 +763,65 @@ function extractParagraphsFromXhtml(
     return tokens.length > 0 ? `\n\n${tokens.join("\n\n")}\n\n` : "";
   });
 
-  // 提取正文 <img> 插图为独立段落标记
+  // 1. 先处理显式脚注链接包裹的小图标：<a epub:type="noteref" ...><img .../></a> → 行内角标，不拆段
+  body = body.replace(
+    /<a\b([^>]*)>\s*<img\b([^>]+?)\/?>\s*<\/a>/gi,
+    (fullMatch, aAttrStr: string, imgAttrStr: string) => {
+      if (!FOOTNOTE_ANCHOR_RE.test(aAttrStr)) return fullMatch;
+      const imgAttrs = parseXmlAttrs(imgAttrStr);
+      return formatFootnoteReplacement(imgAttrs.alt || imgAttrs.title);
+    },
+  );
+
+  // 2. 在 <p> 内按上下文区分行内小图标/生僻字图 vs 独立大图插图，避免把句尾标点劈成孤立段落
+  body = body.replace(/<p\b([^>]*)>([\s\S]*?)<\/p>/gi, (fullP, pAttrStr: string, inner: string) => {
+    if (!/<img\b/i.test(inner)) return fullP;
+    const textWithoutImgs = stripTagsToLine(inner.replace(/<img\b[^>]*\/?>/gi, ""));
+    const inTextParagraph = textWithoutImgs.length > 0;
+    const replacedInner = inner.replace(/<img\b([^>]+?)\/?>/gi, (_, attrStr: string) => {
+      const attrs = parseXmlAttrs(attrStr);
+      const cls = classifyInlineImg(attrs, inTextParagraph, imageCtx);
+      if (cls.kind === "footnote") {
+        return formatFootnoteReplacement(attrs.alt || attrs.title);
+      }
+      if (cls.kind === "inline-char") {
+        return formatInlineGlyphReplacement(attrs.alt || attrs.title, true);
+      }
+      if (cls.kind === "inline-icon") {
+        return formatInlineGlyphReplacement(attrs.alt || attrs.title, false);
+      }
+      if (!imageCtx) return "";
+      const token = extractInlineImageToken(
+        attrs.src,
+        attrs.alt || attrs.title,
+        imageCtx,
+        cls.preloadedBytes,
+      );
+      return token ? `\n\n${token}\n\n` : "";
+    });
+    return `<p${pAttrStr}>${replacedInner}</p>`;
+  });
+
+  // 3. 提取剩余独立 <img>（如 <figure>/<div> 中的正文大图插图）为独立段落标记
   if (imageCtx) {
     body = body.replace(/<img\b([^>]+?)\/?>/gi, (_, attrStr: string) => {
       const attrs = parseXmlAttrs(attrStr);
-      const token = extractInlineImageToken(attrs.src, attrs.alt || attrs.title, imageCtx);
+      const cls = classifyInlineImg(attrs, false, imageCtx);
+      if (cls.kind === "footnote") {
+        return formatFootnoteReplacement(attrs.alt || attrs.title);
+      }
+      if (cls.kind === "inline-char") {
+        return formatInlineGlyphReplacement(attrs.alt || attrs.title, true);
+      }
+      if (cls.kind === "inline-icon") {
+        return formatInlineGlyphReplacement(attrs.alt || attrs.title, false);
+      }
+      const token = extractInlineImageToken(
+        attrs.src,
+        attrs.alt || attrs.title,
+        imageCtx,
+        cls.preloadedBytes,
+      );
       return token ? `\n\n${token}\n\n` : "";
     });
   }
@@ -779,7 +1049,8 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
   if (ncxItem) {
     const ncxXml = zip.readText(ncxItem.fullPath);
     if (ncxXml) {
-      const npRe = /<navPoint\b[^>]*>([\s\S]*?)<\/navPoint>/gi;
+      // 仅匹配每个 <navPoint> 自身头部（止于下一个嵌套 <navPoint 或 </navPoint>），防止多层嵌套 NCX 吞掉首个子章节标题
+      const npRe = /<navPoint\b[^>]*>((?:(?!<\/?navPoint\b)[\s\S])*)/gi;
       let nm: RegExpExecArray | null;
       while ((nm = npRe.exec(ncxXml)) !== null) {
         const block = nm[1]!;
@@ -826,6 +1097,7 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
   }
   const imagesByHash = new Map<string, ParsedBookImage>();
   const pathHashCache = new Map<string, string | null>();
+  const pathDimCache = new Map<string, { width: number; height: number } | null>();
 
   const chapters: ParsedBookChapter[] = [];
   for (const item of spineItems) {
@@ -841,6 +1113,7 @@ export function parseEpubBook(bytes: Uint8Array, fallbackFilename: string): Pars
       manifestMediaTypes,
       imagesByHash,
       pathHashCache,
+      pathDimCache,
     });
     if (extracted.paragraphs.length === 0) continue;
 

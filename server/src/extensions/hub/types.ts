@@ -563,21 +563,53 @@ export function decodeBookProgress(progressValue: number): { chapterIndex: numbe
 
 export function formatBookProgressLabel(
   chapterIndex: number,
-  opts?: { totalChapters?: number; paraIndex?: number; paraCount?: number },
+  opts?: {
+    totalChapters?: number;
+    paraIndex?: number;
+    paraCount?: number;
+    charsBeforeChapter?: number;
+    chapterChars?: number;
+    totalChars?: number;
+  },
 ): string {
   if (!Number.isFinite(chapterIndex) || chapterIndex <= 0) return "";
   const c = Math.floor(chapterIndex);
+  const paraFrac =
+    typeof opts?.paraIndex === "number" &&
+    typeof opts?.paraCount === "number" &&
+    opts.paraCount > 0
+      ? Math.min(1, Math.max(0, opts.paraIndex / opts.paraCount))
+      : 0;
+
+  // 优先按全书字数加权算进度，避免封面/版权/序言等短章把进度拉偏
+  const totalChars =
+    typeof opts?.totalChars === "number" && Number.isFinite(opts.totalChars) && opts.totalChars > 0
+      ? opts.totalChars
+      : undefined;
+  if (
+    totalChars !== undefined &&
+    typeof opts?.charsBeforeChapter === "number" &&
+    Number.isFinite(opts.charsBeforeChapter)
+  ) {
+    const charsBefore = Math.max(0, opts.charsBeforeChapter);
+    const chapterChars =
+      typeof opts?.chapterChars === "number" &&
+      Number.isFinite(opts.chapterChars) &&
+      opts.chapterChars >= 0
+        ? opts.chapterChars
+        : 0;
+    const pct = Math.min(
+      100,
+      Math.max(0, Math.round(((charsBefore + chapterChars * paraFrac) / totalChars) * 100)),
+    );
+    return `第 ${c} 章 · ${pct}%`;
+  }
+
   const total =
     typeof opts?.totalChapters === "number" && Number.isFinite(opts.totalChapters) && opts.totalChapters > 0
       ? Math.floor(opts.totalChapters)
       : undefined;
   if (total) {
-    const paraFrac =
-      typeof opts?.paraIndex === "number" &&
-      typeof opts?.paraCount === "number" &&
-      opts.paraCount > 0
-        ? Math.min(1, Math.max(0, opts.paraIndex / opts.paraCount))
-        : 0;
     const pct = Math.min(100, Math.max(0, Math.round(((c - 1 + paraFrac) / total) * 100)));
     return `第 ${c} 章 · ${pct}%`;
   }

@@ -86,16 +86,22 @@ void main() {
     await tester.tap(find.byKey(const Key('hub_book_open_reader_button')));
     await tester.pumpAndSettle();
 
-    // 5. 阅读器展示第 1 章正文，点段落展示摘录/批注/带这段去聊
+    // 5. 阅读器展示第 1 章正文（带自由划词 SelectionArea），进入多选段落可复选并展示摘录/批注/带这段去聊
     expect(find.byType(BookReaderPage), findsOneWidget);
+    expect(find.byType(SelectionArea), findsOneWidget);
     expect(find.text('第一章 启程'), findsWidgets);
     expect(find.textContaining('窗外的雨敲在老旧舷窗上'), findsOneWidget);
 
+    await tester.tap(find.byKey(const Key('reader_multiselect_toggle')));
+    await tester.pumpAndSettle();
     await tester.tap(find.textContaining('窗外的雨敲在老旧舷窗上'));
     await tester.pumpAndSettle();
+    expect(find.text('已选 1 段'), findsOneWidget);
     expect(find.text('摘录'), findsOneWidget);
     expect(find.text('写批注'), findsOneWidget);
     expect(find.text('带这段去聊'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_multiselect_done')));
+    await tester.pumpAndSettle();
 
     // 6. 开启并关闭「一起读」
     await tester.tap(find.byKey(const Key('reader_coread_toggle')));
@@ -579,6 +585,173 @@ void main() {
     expect(find.text('好书'), findsOneWidget);
     expect(find.text('坏档'), findsOneWidget);
     expect(find.text('已导入 2 本书到书架'), findsOneWidget);
+  });
+
+  testWidgets('BookReaderPage 进度条按全书字数加权而非按章数均分', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_weighted_progress';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '短序长正文示例',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 5,
+      totalChars: 10000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '封面', charCount: 20, paraCount: 1),
+        HubBookChapterSummary(chapterIndex: 2, title: '版权', charCount: 20, paraCount: 1),
+        HubBookChapterSummary(chapterIndex: 3, title: '制作说明', charCount: 20, paraCount: 1),
+        HubBookChapterSummary(chapterIndex: 4, title: '序', charCount: 40, paraCount: 1),
+        HubBookChapterSummary(chapterIndex: 5, title: '第一部', charCount: 9900, paraCount: 10),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      5: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 5,
+        totalChapters: 5,
+        title: '第一部',
+        paragraphs: <String>[
+          '正文第一段，前四章合计仅占全书 1% 字数。',
+          '正文第二段。',
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '短序长正文示例',
+          initialChapter: 5,
+          initialPara: 0,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 若按章数均分会显示 80% / 100%，按全书字数加权应为 1%
+    expect(find.textContaining('第 5 / 5 章 · 1%'), findsOneWidget);
+  });
+
+  testWidgets('BookReaderPage 滑动隐藏顶栏单击唤出、多段复选与已保存摘录划线高亮', (tester) async {
+    tester.view.physicalSize = const Size(430, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_immersive_highlight';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '沉浸阅读测试',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 2000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 晨光', charCount: 2000, paraCount: 6),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章 晨光',
+        paragraphs: <String>[
+          '太阳的图案就在那里，要是担心的话，摸摸那里就会有力气。',
+          '第二段用于测试多段复选与合并摘录，保留干净的暖纸段落间距。',
+          '第三段长文用于撑开滚动高度，确保滑动阅读时能够超过隐藏顶栏的阈值。' * 4,
+          '第四段长文用于撑开滚动高度，确认滑动后顶栏平滑收起且正文不跳动。' * 4,
+          '第五段长文用于撑开滚动高度，方便测试轻点正文重新唤出顶栏。' * 4,
+          '第六段长文用于撑开滚动高度。' * 4,
+        ],
+        notes: const <HubNoteView>[
+          HubNoteView(
+            id: 'note_hl_1',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'excerpt',
+            anchorOrder: 100000,
+            quoteText: '太阳的图案就在那里',
+            body: '很温柔的一句',
+            locked: false,
+          ),
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '沉浸阅读测试',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 初始顶栏可见，已保存的摘录在正文中以 Text.rich 划线高亮
+    AnimatedSlide topChrome() => tester.widget<AnimatedSlide>(find.byKey(const Key('reader_top_chrome')));
+    expect(topChrome().offset, Offset.zero);
+    expect(find.byType(SelectionArea), findsOneWidget);
+    final highlightedText = tester.widget<Text>(find.textContaining('太阳的图案就在那里'));
+    expect(highlightedText.textSpan, isNotNull);
+
+    // 2. 向下滑动阅读后，顶栏自动隐藏
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
+    await tester.pumpAndSettle();
+    expect(topChrome().offset, const Offset(0, -1));
+
+    // 3. 单击正文区域，顶栏重新唤出
+    await tester.tap(find.byKey(const Key('reader_body_tap_area')));
+    await tester.pumpAndSettle();
+    expect(topChrome().offset, Offset.zero);
+
+    // 4. 滑回顶部后进入多选段落模式，连选两段验证「已选 2 段」与「带这 2 段去聊」
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 220));
+    await tester.pumpAndSettle();
+    if (topChrome().offset != Offset.zero) {
+      await tester.tap(find.byKey(const Key('reader_body_tap_area')));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.byKey(const Key('reader_multiselect_toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('太阳的图案就在那里'));
+    await tester.tap(find.textContaining('第二段用于测试多段复选'));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 2 段'), findsOneWidget);
+    expect(find.text('带这 2 段去聊'), findsOneWidget);
+
+    // 5. 清空并退出多选模式
+    await tester.tap(find.byKey(const Key('reader_multiselect_clear')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选 0 段'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_multiselect_done')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_multiselect_bar')), findsNothing);
   });
 }
 

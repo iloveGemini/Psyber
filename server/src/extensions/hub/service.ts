@@ -1417,11 +1417,34 @@ export class HubService {
           ? item.meta.chapterCount
           : undefined;
       let paraCount: number | undefined;
+      let charsBeforeChapter: number | undefined;
+      let chapterChars: number | undefined;
+      let totalChars: number | undefined;
       if (chapter > 0 && item.meta.hasContent) {
-        const chRow = this.deps.db
-          .query("SELECT para_count FROM hub_book_chapters WHERE item_id = ? AND chapter_index = ?")
-          .get(itemId, chapter) as { para_count: number } | null;
-        if (chRow) paraCount = chRow.para_count;
+        const statsRow = this.deps.db
+          .query(
+            `SELECT
+               SUM(CASE WHEN chapter_index < ? THEN char_count ELSE 0 END) AS chars_before,
+               SUM(CASE WHEN chapter_index = ? THEN char_count ELSE 0 END) AS chapter_chars,
+               SUM(CASE WHEN chapter_index = ? THEN para_count ELSE 0 END) AS para_count,
+               SUM(char_count) AS total_chars
+             FROM hub_book_chapters
+             WHERE item_id = ?`,
+          )
+          .get(chapter, chapter, chapter, itemId) as {
+          chars_before: number | null;
+          chapter_chars: number | null;
+          para_count: number | null;
+          total_chars: number | null;
+        } | null;
+        if (statsRow) {
+          paraCount = statsRow.para_count ?? undefined;
+          if ((statsRow.total_chars ?? 0) > 0) {
+            charsBeforeChapter = statsRow.chars_before ?? 0;
+            chapterChars = statsRow.chapter_chars ?? 0;
+            totalChars = statsRow.total_chars ?? 0;
+          }
+        }
       }
       if (totalChapters !== undefined) derivedProgressMax = totalChapters;
       progressLabel =
@@ -1430,7 +1453,14 @@ export class HubService {
             ? patch.progressLabel.trim().slice(0, 80)
             : null
           : chapter > 0
-            ? formatBookProgressLabel(chapter, { totalChapters, paraIndex: para, paraCount })
+            ? formatBookProgressLabel(chapter, {
+                totalChapters,
+                paraIndex: para,
+                paraCount,
+                charsBeforeChapter,
+                chapterChars,
+                totalChars,
+              })
             : null;
     } else {
       if (typeof patch.progressValue === "number" && Number.isFinite(patch.progressValue) && patch.progressValue >= 0) {
