@@ -40,7 +40,7 @@ Psyber/
 │       ├── mood/                  # 作息心跳 (circadian.ts)、自主日程/条件触发器 (schedule.ts) 与周期脉冲唤醒门控 (pulse.ts)
 │       ├── notifications/         # 离线通知 Hub（desktop/webhook/bark/ntfy 已落地；Ring 2 扩展 APNs/FCM）
 │       ├── perception/            # 伴生余光感知汇聚中心（客户端 desk 优先级仲裁、气象/AQI/日落、节假日与透明账本 PerceptionHub）
-│       ├── extensions/            # 内置活动 (cinema) + 共享架子 (hub/) + 双轨听歌 (music/) + 共享书桌与抽屉 (space/ · Spec 09 规划) + 外部 MCP + Tier 3 工具；Ring 2 预留 browser/creative/rp
+│       ├── extensions/            # 内置活动 (cinema) + 共享架子 (hub/) + 双轨听歌 (music/) + 共享书桌与抽屉 (space/) + 外部 MCP + Tier 3 工具；Ring 2 预留 browser/video_gen/rp
 │       └── api/                   # Hono HTTP + SSE 路由、Token 鉴权、静态媒体流、架子/音乐/书桌抽屉路由与对外记忆 MCP 服务 (memory_mcp.ts)
 └── app/                           # Flutter 全端客户端（Dart）
     └── lib/
@@ -54,7 +54,7 @@ Psyber/
         │   ├── hub/               # 「架子」双人共享活动中心（Phase 1a：影视列表/详情、TMDB 建档、双向防剧透剧情与批注拆阅）
         │   ├── music/             # 全端内置迷你唱片胶囊与唱片抽屉（本地曲库/原生白噪音/网易云扫码/LRC 同步）
         │   ├── genesis/           # 初生引导与模型配置
-        │   └── settings/          # 5 套手账色板、官方 OAuth、消耗统计、MCP 预设、脉冲门控与感知账本、iOS 地理围栏与双人头像
+        │   └── settings/          # 暖纸日夜双态色板、官方 OAuth、模型能力探测、消耗统计、MCP 预设、脉冲门控与感知账本、iOS 地理围栏与双人头像
         └── shared/                # 纸感手账主题 token、通用组件
 ```
 
@@ -105,7 +105,7 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 - **模型槽位与防爆配置**（统一在 `config.json` 配置）：
   - **Ring 1** 仅需落 `chat`（主对话与静默整理共用，保持第一人称一致）与可选 `embedding`（向量召回）；
-  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（用户发送的图片/短视频仅在当轮向主模型传原件，回复结束后由 `digest` 轻量模型生成文字描述替代历史原件，大幅降低多模态 Token 消耗；留空则每轮带原件）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）、**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）与 **`image_gen` 自主生图槽位**（Google 原生生图模型与中转站，严禁隐式回落 `chat`）；`vision` 槽位预留配置占位；
+  - **Ring 1.5** 扩展 `reranker`、`decision`、独立 `memory_task` 覆盖位、**`digest` 附件摘要槽位**（按能力分档路由图/音/视多模态附件，回复结束后生成文字描述替代历史原件以大幅降低 Token 消耗；后台异步摘要严格要求显式配置不回落 `chat`；详见 Spec 11）、**`fallbacks` 主/备模型降级链**（主模型重试耗尽后自动切换备用模型并在时间线仅于切换点插入 `ModelSwitchDivider`；按候选模型能力对称剥离不支持的多模态块）、**思考深度离散档位**（`thinking.level: "auto" | "off" | "low" | "medium" | "high"`）、**聊天 / 独处双上下文上限**（`contextLimits: { chat, solo }`）与 **`image_gen` 自主生图槽位**（Google 原生生图模型与中转站，严禁隐式回落 `chat`）；历史废弃字段 `slots.vision` 已随 Spec 11 移除；
   - **消耗统计落盘（严守 NG-4）**：每轮助手回复在 `events.metadata.usage` 记录真实输入/输出/缓存读写 Token 与估算费用，仅在设置页独立「消耗统计」视图（及悬停单条消息元数据）中呈现，绝不常驻污染主聊天面。
 - **异常安全降级**：`embedding` 不可用时召回自动降级为 SQLite FTS5；静默整理轮写作阶段遇模型错误或超时时回滚未提交磁盘改动且不推进游标；上下文超阈值（默认 75% 或 `contextLimits.chat`）或用户手动触发「存记忆换段」时**先同步执行 `daily_wrapup` 收尾整理旧会话（前端提示「正在收拢这段记忆…」）再切新 `session_id`**，整理失败保留旧段不硬切防失忆；主对话遇鉴权过期或限流通过 SSE `turn.error` 返回标准错误码并支持原地无痕重试（不重复插入用户消息）。
 
@@ -117,14 +117,14 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 
 | 层级 | 暴露方式 | 包含工具 | Prompt Cache 影响 |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（9 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `set_mood`（左上角个签/心情）+ `tool_search` + `tool_call` | **零变动，100% 稳态缓存** |
+| **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（常规 12 个；启用内置联网搜索 `web_search` 时 13 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `share` + 书桌/抽屉/本机文件读写（`fs_read`/`fs_write`/`fs_edit`）+ 可选内置联网搜索（`web_search`）+ `tool_search` + `tool_call` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `tool_call` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`drawer_read`/`drawer_write`（Spec 09 落地后并入 `fs_*` `space="private"` 并退役）、`share`、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_read`/`fs_write`/`fs_edit`、`web_fetch`、`view_media`、`generate_image`（Google 原生生图 + 流式 `[image:media:<hash>]`）、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（5 个影视架子工具）、`music_*`（4 个听歌工具）、外部 `mcp.*`；Spec 09 规划：`fs_*` 扩展 `space: "desk" \| "private" \| "host"` + `fs_list`/`fs_move`、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`；其他 Ring 2 预留：`browser`、`look_at_screen`、`ask_user`、生视频、RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`set_mood`（左上角个签/心情）、`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_list`/`fs_move`（与 Tier 1 `fs_read`/`fs_write`/`fs_edit` 协同，支持 `space: "desk" \| "private" \| "host"`，已取代旧 `drawer_read`/`drawer_write`）、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`、`web_fetch`、`view_media`、`generate_image`（Google 原生生图 + 流式 `[image:media:<hash>]`）、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（架子读写与书房章节工具，详见 Spec 07）、`music_*`（5 个听歌与聆听工具）、外部 `mcp.*`；Ring 2 预留：`browser`、`look_at_screen`、`ask_user`、生视频、RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 
 每个注册工具必须声明安全级别：
-- **`auto`**（Ring 1）：只读或温和表达工具（`glob`/`grep`/`read`、`express`、`set_mood`、`tool_search`、`share`），直接执行。
+- **`auto`**（Ring 1）：只读或温和表达工具（`glob`/`grep`/`read`、`express`、`share`、`tool_search`，以及 Tier 3 `set_mood`、`leave_door_note` 等），直接执行。
 - **`guarded`**（Ring 1）：经由服务端确定性守卫校验后放行（`write`/`edit` 路径沙箱与 `REGISTRY.yaml` 校验、`door` 状态守卫、`customize` 来源与内网/沙箱守卫、`retract_message` 原文精确引用守卫；Ring 2 `bash` 遵循**「拦 `rm` 不拦删除」**——日常文件删除重定向至系统废纸篓 100% 可逆免频繁弹窗，且守卫严禁通过命令行绕路调用 `screencapture` 偷截屏或读取 RP 幕后区）。
 - **`confirm` 与异步申请卡**（Ring 2）：同步高风险命令挂起工具循环并推送 120s 实时审批卡；高敏健康数据（详细睡眠分期/心率）或未授权目录访问采用**不阻塞主线的异步申请卡（`ask_user`）**，支持用户选「同意 / 今天都允许 / 不了」。
 
@@ -177,7 +177,7 @@ export interface ExpressionPayload {
 
 - **哲学边界**：从单向“强拆留痕”升级为**双向对称的互相尊重**——双方各有一个私密抽屉、共用一张开放书桌；App 内**谁都不能强行翻看对方抽屉**，只能对对方露标题的条目发起查阅请求，由主人决定「给看这一次（一次性分享卡）/ 搬上书桌（永久共享）/ 先不给看」（本机 CLI 导出继续保障用户换机迁移的数据主权）。
 - **存储与工具统一隔离**：
-  - `<dataDir>/desk/` 为双方共享书桌（永久共享），`<dataDir>/private/` 为 Psyber 私密抽屉（历史 `.sealed` 自动平滑迁移为普通文件），均由 Psyber 经 Tier 3 `fs_list`/`fs_read`/`fs_write`/`fs_edit`/`fs_move`（显式 `space: "desk" | "private"`）访问；`space="private"` 在聊天手账折卡强制脱敏，`space="desk"` 写入在聊天流直接渲染为可点开的暖纸 `DeskCard`；
+  - `<dataDir>/desk/` 为双方共享书桌（永久共享），`<dataDir>/private/` 为 Psyber 私密抽屉（历史 `.sealed` 自动平滑迁移为普通文件），均由 Psyber 经 Tier 1 `fs_read`/`fs_write`/`fs_edit` 与 Tier 3 `fs_list`/`fs_move`（显式 `space: "desk" | "private"`）访问；`space="private"` 在聊天手账折卡强制脱敏，`space="desk"` 写入在聊天流直接渲染为可点开的暖纸 `DeskCard`；
   - `<dataDir>/user_drawer/`（用户随手记/日记/私人清单）与 SQLite `user_collections`（用户私藏匣）物理列入 `bash`/`fs_*` 硬拦截名单，Psyber 绝不可直读；
   - 三处空间均与 `memory/.git` 及 SQLite 记忆索引完全隔离，严守 NG-2。
 

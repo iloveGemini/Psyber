@@ -1,6 +1,6 @@
 # Spec 10 · 「静室」空间壳（RoomShell）、材质分层与 `/ command` 交互规范
 
-> **状态**：已落地（v0.2，2026-12-14 · Phase 1–3 全量完成）
+> **状态**：主干已落地（v0.3，2026-12-16 · Phase 1–2 与星图插槽已落地，对齐 `DESIGN.md` 移动端抽屉与独处悬浮胶囊设计；宽屏 `DeskPage`/`DrawerPage` Master-Detail 分栏待补）
 > **目标**：将 Flutter 客户端从「以聊天为唯一根页、其他功能藏在侧栏二级跳转」演进为「**对话 / 空间 / 架子**」三足鼎立的静室空间壳，确立「纸做内容底、玻璃做浮层器皿」的材质分层，并将低频对话动作统一收拢进 `/ command`，同时为后续「记忆星图」预留沉浸画布插槽。
 
 ---
@@ -41,17 +41,18 @@
 - **右侧主画布**：
   - 使用 `IndexedStack` 承载一级/二级核心页，切空间**不再 `Navigator.push` 覆盖侧边栏**，聊天滚动位置、输入草稿、流式输出全程保活。
   - 二级详情（如 `ShelfDetailPage`）仅在右侧主画布区域内推入或展开，保持左侧导航感。
-  - **Phase 2 体验升级**：`DeskPage` 与 `DrawerPage` 在宽屏下将 `showModalBottomSheet` 逐步替换为「左侧列表 + 右侧阅读/编辑分栏（Master-Detail）」。
+  - **后续体验升级（待补）**：`DeskPage` 与 `DrawerPage` 在宽屏下将 `showModalBottomSheet` 逐步替换为「左侧列表 + 右侧阅读/编辑分栏（Master-Detail）」。
 
-### 2.2 移动端（iOS `< 920px`）
+### 2.2 移动端（iOS `< 920px`，与 `DESIGN.md` §4.3 对齐）
 
+- **跨端同构左抽屉**：保留左侧滑出抽屉（`LeftArchiveDrawer`，支持左边缘右滑与左上角按钮呼出），收拢「双人状态 + 外观 + 设置 + 一级空间导航」。
 - **顶部轻量浮栏**：
-  - 左侧：**门态/头像入口**（点击弹出「双人状态 + 外观 + 设置」轻面板，彻底替代旧版汉堡菜单左抽屉）。
-  - 中央：当前空间标题（对话页保留紧凑门态胶囊；空间页承载 `书桌 · 抽屉 · 星图` 二级分段胶囊；架子页显示标题与搜索/添加动作）。
+  - 左侧：**门态/头像入口**（点击呼出 `LeftArchiveDrawer`）。
+  - 中央：当前空间标题（对话页保留紧凑玻璃门态胶囊；空间页承载 `书桌 · 抽屉 · 星图` 二级分段胶囊；架子页显示标题与搜索/添加动作）。
   - 右侧：**常用活动入口**（伴看 / 一起听，带活跃绿点）。
-- **底部 3 格纯粹浮感导航栏（`对话 / 空间 / 架子`）**：
-  - 居中悬浮胶囊形态，贴合安全区，采用轻玻璃材质（见 §3）。
-  - **自动隐身规则**：弹出软键盘（`viewInsets.bottom > 0`）或进入二级全屏详情页（如 `ShelfDetailPage`）时平滑收起，不与 `AdaptiveComposer` 抢高度。
+- **分场景底部导航**：
+  - **对话页**不放底栏，把完整底部留给 `AdaptiveComposer` 与长阅读空间；
+  - **独处页**（`空间` / `架子`）居中悬浮 3 格轻玻璃切换胶囊（`_SolitudeBottomSwitcher`，软键盘弹出时自动隐身）。
 
 ### 2.3 未来「记忆星图」沉浸插槽
 
@@ -63,7 +64,7 @@
 
 | 层级 | 适用范围 | 材质策略 |
 | :--- | :--- | :--- |
-| **内容承载面** | 聊天正文、书桌便签、抽屉随手记/私藏匣、火漆时间胶囊、架子详情 | **严格保持纸质风**：沿用 5 套 `PsyberPalette`、`PaperGrainOverlay` 与衬线排版，保证长阅读安静耐看 |
+| **内容承载面** | 聊天正文、书桌便签、抽屉随手记/私藏匣、火漆时间胶囊、架子详情 | **严格保持纸质风**：沿用 2 套暖纸日夜双态 `PsyberPalette`（`warmPaper` / `obsidianNight`）、`PaperGrainOverlay` 与衬线排版，保证长阅读安静耐看 |
 | **浮层与控件器皿** | 移动浮动底栏、顶部浮栏、`MusicMiniCapsule`、`/` 命令浮层、未来星图浮控条 | **克制玻璃感**：新增 `PsyberGlassSurface`（轻度 `BackdropFilter` 模糊 + 对应色板高透明底色 + 0.5–1px 微高光描边），仅用于小面积悬浮控件，避免大面积滚动列表掉帧 |
 | **原生系统浮层** | macOS `CinemaOverlayController.swift` 全屏影院悬浮窗 | 直接使用 SwiftUI 原生系统玻璃材质（`.ultraThinMaterial` / 系统 Liquid Glass 适配） |
 
@@ -97,27 +98,26 @@
 ## 5. 涉及文件与组件拆分清单
 
 ### 新增文件（Flutter `app/lib/`）
-- `features/shell/room_shell.dart`：顶层空间壳（桌面左栏 + 移动 3 格玻璃底栏 + `IndexedStack` + 全局快捷键 + `ActivityBannerSlot` + `MusicMiniCapsule`）
-- `features/shell/mobile_bottom_nav.dart`：移动端 3 格浮感玻璃胶囊底栏（含键盘避让动画与角标）
-- `features/shell/mobile_status_sheet.dart`：移动端左上角门态/头像点击弹出的轻面板（`DualStatusCard` + 外观色板 + 设置入口）
+- `features/shell/room_shell.dart`：顶层空间壳（桌面左栏 + 移动左抽屉 `LeftArchiveDrawer` + 独处悬浮切换胶囊 `_SolitudeBottomSwitcher` + `IndexedStack` + 全局快捷键 + `ActivityBannerSlot` + `MusicMiniCapsule`）
 - `features/space/space_hub_page.dart`：「空间」容器页（承接 `书桌 / 抽屉 / 星图占位` 二级切换与沉浸模式标记）
+- `features/space/starmap_slot.dart`：未来记忆星图沉浸画布占位插槽（`StarMapCanvasSlot`）
 - `features/chat/widgets/slash_command_menu.dart`：`/` 命令浮层与输入框胶囊态组件（`/wrap`、`/note`、`/urgent`）
-- `shared/glass_surface.dart`：`PsyberGlassSurface` 统一轻玻璃容器（适配 5 套色板）
+- `shared/glass_surface.dart`：`PsyberGlassSurface` 统一轻玻璃容器（适配暖纸日夜双态色板）
 
 ### 改造文件
 - `main.dart`：登录并完成创世后根页由 `ChatPage` 切换为 `RoomShell`
 - `features/chat/chat_page.dart`：剥离壳层职责（`Scaffold`/侧栏/快捷键/`ActivityBannerSlot`/`MusicMiniCapsule`），专注聊天时间线与输入区
 - `features/chat/widgets/adaptive_composer.dart`：接入 `SlashCommandMenu` 与消息修饰胶囊，精简关门态顶部按钮条，更新 placeholder 提示
 - `features/chat/widgets/app_drawers.dart`：精简为桌面空间侧栏（展开 `空间` 子项、移除 `_ContextSessionFooter` 与 `door_notes_archive_entry`）与活动浮层
-- `features/chat/widgets/door_threshold_bar.dart`：移动端顶栏适配玻璃材质，左侧按钮改为打开 `MobileStatusSheet`
+- `features/chat/widgets/door_threshold_bar.dart`：移动端顶栏适配玻璃材质，左侧按钮呼出 `LeftArchiveDrawer`
 - `features/space/desk_page.dart`、`features/space/drawer_page.dart`、`features/hub/shelf_page.dart`：增加 `embedded: bool` 嵌入模式（去掉重复 `AppBar` 返回键）；`DrawerPage` 内部拍平为单行 3 项（`随手记 / 私藏匣 / TA 的抽屉`）
 
 ---
 
 ## 6. 分期落地计划
 
-- **Phase 1 · 空间壳与信息架构落地（低风险骨架切换）**
-  - 新建 `RoomShell`、`SpaceHubPage`、`MobileBottomNav`、`MobileStatusSheet`、`PsyberGlassSurface`；
+- **Phase 1 · 空间壳与信息架构落地（已落地）**
+  - 新建 `RoomShell`、`SpaceHubPage`、`StarMapCanvasSlot`、`PsyberGlassSurface`（移动端采用左抽屉 `LeftArchiveDrawer` + 非对话页 `_SolitudeBottomSwitcher`）；
   - `ChatPage` / `DeskPage` / `DrawerPage` / `ShelfPage` 接入 `IndexedStack` 嵌入模式；
   - `DrawerPage` 内部拍平为单行 3 项；清理侧栏冗余「门缝纸条归档」。
 - **Phase 2 · `/ command` 落地与对话页减负**
@@ -125,8 +125,8 @@
   - 移除侧栏 `_ContextSessionFooter` 与关门态常驻「有急事」条；
   - 视需要补齐后端 `POST /api/v1/chat/messages` 的可选 `doorNote?: boolean` 支持。
 - **Phase 3 · 桌面端体验打磨与星图插槽就绪**
-  - 宽屏下 `DeskPage` / `DrawerPage` 升级为列表 + 右侧分栏阅读/编辑；
-  - 完善 `fullBleed` 沉浸模式与星图入口占位，待记忆星图开发时直接接入。
+  - [x] 完善 `fullBleed` 沉浸模式与星图入口占位（`StarMapCanvasSlot`），待记忆星图开发时直接接入；
+  - [ ] 宽屏下 `DeskPage` / `DrawerPage` 升级为列表 + 右侧分栏阅读/编辑（当前仍使用 `showModalBottomSheet`）。
 
 ### 验证基线
 - 同步更新 `app/test/psyber_app_test.dart` 与 `app/test/cinema_overlay_test.dart` 中涉及侧栏/换段/紧急按钮 Key 的用例；

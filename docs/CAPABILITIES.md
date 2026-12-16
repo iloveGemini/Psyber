@@ -61,7 +61,7 @@
 - **C6.1 窗不跑生活，全端随时触达**：单进程后端常驻，Flutter 客户端覆盖 macOS / iOS / Android / Windows / Web（桌面端可选极窄轻量浮窗模式 Float），支持新设备扫码/配对码鉴权、本机/局域网/公网无缝选路、多端实时状态同步（含幂等防重）与断线静默重连。
 - **C6.2 本地数据主权与前世可迁移**：全部原始事件与 Markdown 记忆仓归本地磁盘所有（Git + 整库自动备份），支持导入外部平台或旧系统历史记忆。
 - **C6.3 尊重主体隐私边界**：常规陪伴面不做“裸奔式记忆管理后台”；私密内容收在双向对称的各自抽屉里（谁都不能在 App 内直接翻看对方抽屉，须经查阅请求由主人决定），同时保留 CLI 导出命令保障用户换机备份的数据主权。
-- **C6.4 模型自由、成本可控与个性化氛围**：协议层统一支持订阅 OAuth 与 BYOK API Key（含模型自动发现、一键连通测试与主备降级链），提供**附件摘要模型（`digest`，图片/视频仅当轮看原件、历史转文字大幅省 Token）**、思考深度离散档位（`off`/`low`/`medium`/`high`）与聊天/独处双上下文上限；在**设置页独立提供「消耗统计」**（今日/累计/按日/按模型费用与 Prompt Cache 命中率，绝不裸露在主聊天面，严守 NG-4）；支持双方头像本地上传与 5 套克制低饱和阅读/手账色板。
+- **C6.4 模型自由、成本可控与个性化氛围**：协议层统一支持订阅 OAuth 与 BYOK API Key（含模型自动发现、一键连通测试与主备降级链），提供**附件摘要模型（`digest`，图片/视频仅当轮看原件、历史转文字大幅省 Token）**、思考深度离散档位（`off`/`low`/`medium`/`high`）与聊天/独处双上下文上限；在**设置页独立提供「消耗统计」**（今日/累计/按日/按模型费用与 Prompt Cache 命中率，绝不裸露在主聊天面，严守 NG-4）；支持双方头像本地上传与暖纸日夜双态色板（`warmPaper` / `obsidianNight`，见 `DESIGN.md`）。
 
 ---
 
@@ -141,4 +141,4 @@
 | C3.1–C3.7 | 三层工具治理（Tier 1 常驻工具分组冻结 12 基线 / 启用原生联网搜索 13 工具 + `tool_search`/`tool_call` 保 Prompt Cache 零失效）+ `ActivityPlugin`（观影四宫格/角色定妆小抄/分屏网页、RP 同窗舞台、音乐悬浮胶囊）+ MCP 预设 + `media/` 内容寻址仓 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C3.5, C3.6, C5.2 | 统一工具安全分级（`auto`/`guarded`/`confirm`）+ `bash` 废纸篓可逆守卫 + 三层轻重伴生感知（余光 / `look_at_screen` 留账即删 / 异步申请卡）+ 设置页透明感知账本 | `ARCHITECTURE.md`, `API.md`, `Spec 03` |
 | C4.1–C4.3 | 扁平作息心跳（`circadian.ts`）+ 自主日程与条件触发器（`schedule.ts`）+ 周期脉冲唤醒门控（Spec 06 `pulse.ts`，与 `memory/` 零耦合）+ `NotificationProvider` 离线推送触达（尊重睡眠窗与用户勿扰） | `ARCHITECTURE.md`, `API.md`, `Spec 03`, `Spec 06` |
-| C6.1, C6.4 | Bun 单进程 + `@earendil-works/pi-ai`（OAuth/BYOK + 模型发现测试 + 主备降级链 + `digest` 附件摘要槽位 + 思考档位 + 双上下文上限）+ 设置页消耗统计 + 双人头像与 5 套暖调色板 + 桌面轻量浮窗 | `ARCHITECTURE.md`, `API.md`, `Spec 01`, `Spec 04` |
+| C6.1, C6.4 | Bun 单进程 + `@earendil-works/pi-ai`（OAuth/BYOK + 模型发现测试 + 主备降级链 + `digest` 附件摘要槽位 + 思考档位 + 双上下文上限）+ 设置页消耗统计 + 双人头像与暖纸日夜双态色板（`warmPaper` / `obsidianNight`） + 桌面轻量浮窗 | `ARCHITECTURE.md`, `API.md`, `Spec 01`, `Spec 04` |

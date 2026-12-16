@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-16（接通 Flutter 原生视频原片上传、AVKit 原生播放与后端 `digest` 按能力分档视频摘要；后端 310/310、客户端 119/119 全量通过）。
+> 最后更新：2026-12-16（完成 `README.md` 与 `docs/` 全量契约文档与现行代码对齐；后端 310/310、客户端 119/119 全量通过）。
 
 ## 1. 当前阶段：「架子」Phase 1b（音乐）、音乐体验优化与共享空间互动升级
 
 ### 已完成
+- **契约文档全量核对与对齐（`README.md` + `docs/`，2026-12-16）**：对齐 Tier 1 工具清单（12 基线 / 13 含 `web_search`，`share` 与 `fs_{read,write,edit}` 升入 Tier 1、`set_mood` 归 Tier 3）、移除废弃 `slots.vision` 与 `?systemAudio=1`/`system_audio.capture_*` 残留、统一暖纸日夜双态色板与移动端 `RoomShell` 设计（对齐 `DESIGN.md`）、同步 `SanitizedSettings`/`LlmConfig`/`recall` 轨道枚举/Prompt 版本号（`main.md` v28、`gist.md` v4）与 57 文件 310 项测试基线，并理清 `extensions/ -> memory/` 解耦及 `POST /stickers` 等代码/尾项清单。
 - **Spec 11 · 多模态能力三层分层、分级探针、统一分流与原生视频双路线（Phase 1–4 全栈落地 + 客户端原片上传接通，2026-12-15）**：
   - **契约与提示词**：同步 [docs/API.md](docs/API.md)、[Spec 01](docs/spec/01-engine-tools-prompts.md)、[Spec 04](docs/spec/04-api-and-flutter.md) 与 [Spec 11](docs/spec/11-multimodal-capabilities-and-routing.md)（v1.0）；新增 [`prompts/_multimodal-routing.md`](prompts/_multimodal-routing.md)（v1）并同步 [`prompts/README.md`](prompts/README.md)，以客观事实模板统一规范直传标记、同步摘要转述、降级占位与候选模型剥离文案。
   - **后端底座与分流收口**：新增 `server/src/llm/capabilities.ts`（`CODE_ROUTE_MATRIX`、核对后的各协议内联原始字节上限、严格单调五级裁决 `code_limit > override > probe > catalog > heuristic`、`unknown` 固定路由与 `<dataDir>/model_probe_cache.json` 防误杀缓存）、`probe_fixtures.ts`（< 12 KB 内嵌纯红 PNG / spoken `"seven"` MP3·WAV·M4A / 2 帧红→蓝 MP4 与语义防假阳性校验器）、`probe.ts`（`text` 短路 + 并发度 2 分级探针）、`media_wire.ts`（统一 audio/video `onPayload` 协议编码，支持 Google/Vertex 原生视频 `inlineData`）、`media_digest.ts`（统一 `DynamicMediaDigestClient` 承接图/音/视摘要与 §4.1 严格 `digest` / 显式 `memory_task` 回落边界，绝不回落 `chat`，退役 `audio_digest.ts` 手写 Google/OpenAI HTTP 客户端与 Vertex ADC 特判）及 `modality_router.ts`（纯函数 `planModalityRoute` + `executeModalityRoute`，含无 `ffmpeg` 不硬发与视频 `direct` vs `decompose` 双路线）；移除废弃 `slots.vision`；升级 `llm/router.ts` 与 `admin_routes.ts`（`POST /api/v1/llm/test` 支持 `probe`/`force`，`GET /api/v1/llm/models` 透出 `resolvedCapabilities`，`DynamicChatModel` 全候选链对称剥离并由 `capabilitiesToPiAiInput` 控制纯文本 `Model.input = ["text"]`）；收口 `direct.ts`、`view_media.ts`、`music/listen.ts`、`cinema.ts` 四处调用点；迁出 `core/cinema_format.ts` 达成 `extensions/` 零 `engine/` 反向依赖；补齐 `core/media.ts` `.mov`/`.webm` 扩展名映射与 `api/app.ts` `parseVideoClip` 统一解析（在 `retry`/`digest`/`edit`/`reroll` 全链路保真 `videoClip.mediaHash`/`mimeType`）；新增 `server/tests/multimodal_capabilities_and_routing.test.ts` 与 `attachment_digest.test.ts` 回归（308/308 pass）。

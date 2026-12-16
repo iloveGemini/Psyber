@@ -1,6 +1,6 @@
 # Spec 07 · 双人活动中心与沉浸体验规程（Activity Hub）
 
-> **版本**：v0.3（2026-12-14 拍板 Phase 1b：架子新增「音乐」`music`——网易云单曲/专辑/歌单与双人主题歌单一步到位、唱片胶囊听歌自动归档「听过」并按次自动晋升「常听」，底层同步预留「书」`book` 结构与接口供下一轮接入，见 §7.2）
+> **版本**：v0.4（2026-12-16 拍板 Phase 2 书房 2a + 2b：开放「书」`book` 品类、零重依赖 EPUB/TXT/MD 确定性章节引擎、上下滚动暖纸阅读器与「一起读」实时伴读上下文，并将 `hub.upsert_music` 通用化为全品类 `hub.upsert`，见 §7.3）
 > **地位**：Ring 2 独立扩展规划文档，先推演全局自洽、再按切片落地，绝不破坏既有陪伴主链路。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C1.5, C2.2–C2.3, C3.1–C3.3, C4.1, C6.1–C6.2, NG-1–NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2–§4 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §4/§6.3 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)
 > **规划模块**：`server/src/extensions/hub/`、`server/src/api/hub_routes.ts`、`app/lib/features/hub/`
@@ -106,7 +106,7 @@
   - TXT 按常见中英文章节正则切分（无章节标题时按 ~4000 字自然段边界切分为虚拟节）；
   - 章节索引存入可随时重建的 `hub_book_chapters` 表，保证 User 端阅读器、批注锚点与 Psyber 阅读工具使用**完全一致的 `(chapterIndex, paraIndex)` 坐标**。
 - **User 端体验（Flutter 暖纸阅读器）**：
-  - 直接复用 Psyber 现有的 5 套暖调手账色板、纸纤维纹理与衬线阅读体；
+  - 直接复用 Psyber 现有的暖纸日夜双态色板、纸面微颗粒纹理与衬线阅读体；
   - **桌面宽屏**：左 62% 暖纸书页 + 右 38% 可收起「伴读/批注栏」（可切「这一章的双方批注」或「直接和 Psyber 聊这页」）；
   - **移动端**：全屏阅读 + 顶边轻进度条（带双人小书签位置）+ 选中段落浮条（「摘录」「留批注」「发给 Psyber 聊」）。
 - **Psyber 端体验**：
@@ -258,7 +258,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | :--- | :--- | :--- | :--- |
 | Tier 3 | `hub.list` | `auto` | 按类型（书/影视/音乐/游戏）、参与者、状态查看共享架子 |
 | Tier 3 | `hub.get` | `auto` | 查看单部作品详情、双人进度与**已解锁可见批注**（自动屏蔽超前剧透！） |
-| Tier 3 | `hub.upsert_item` | `guarded` | 新增或补充作品档案、将作品安利进对方「想看」、软链 `memory/threads/` |
+| Tier 3 | `hub.upsert` | `auto` | 全品类建档/入架工具（替代早期 `hub.upsert_item` 规划与 Phase 1b `hub.upsert_music`，支持 `screen`/`music`/`book` 建档、主题歌单添曲与软链 `memory/threads/`） |
 | Tier 3 | `hub.update_progress` | `auto` | 更新 Psyber 自己的状态（想看/在看/看过）、进度与简短感想（仅限 `actor='resident'` 免审，避免异步独处卡死） |
 | Tier 3 | `hub.add_note` | `auto` | 为作品添加第一人称摘录、批注或阶段短评（自动附进度防剧透锚点；仅限 `actor='resident'` 免审） |
 | Tier 3 | `hub.open_note` | `auto` | 显式拆开对方某条剧透折叠批注（记录拆阅回执） |
@@ -436,10 +436,66 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `hub.music.autoArchiveMinSec` | 秒 | `30` | 播满多少秒算有效听过一次（范围 `5..300`，短曲自动按片长 50% 取较小值）；调小更容易收录短试听，调大更能过滤切歌噪音 |
 | `hub.music.frequentThreshold` | 次 | `3` | 同一首歌累计有效听满几次自动从「听过」晋升为「常听」（范围 `2..50`）；调小更快进常听，调大只留真爱单曲 |
 
-## 8. 已拍板事项（2026-12-07 / 2026-12-14）
+### 7.3 Phase 2 落地契约（2026-12-16 拍板 · 书房 2a 底座 + 2b 暖纸阅读器与实时伴读）
+
+**目标**：正式开放架子第三品类 **「书」（`book`）**，同时支持「纯手账建档（纸质书 / 外站书）」与「电子书导入（`.epub` / `.txt` / `.md`）」；服务端零第三方重依赖解析出统一 `(chapterIndex, paraIndex)` 章节与段落索引，前端提供**上下滚动暖纸阅读器**（不做左右仿真翻页）、段落级摘录/防剧透批注及**「一起读」实时伴读活动**（`reading`）；并将 Psyber 的加架子工具统一收敛为全品类 `hub.upsert`。**不做**：外部在线书库自动搜书（纸质书手动填/上传封面或由 Psyber 按需补充）、左右仿真翻页、日常 `<activity_hub>` 注入与 Spec 06 独处自动翻书脉冲（均留后续 Phase 2c）。
+
+**数据表（SQLite 迁移 `v12`）与文件存储**：
+- 新增可随时重建的派生表 `hub_book_chapters(item_id, chapter_index, title, char_count, para_count, content_json, source_hash)`，主键 `(item_id, chapter_index)`，`chapter_index` 为 **1-based**（`1, 2, 3...`），`FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE`。
+- 电子书原文件存于 `<dataDir>/library/books/<itemId>/source.<ext>`（仅允许 `.epub` / `.txt` / `.md`，单文件上限 50 MB）；`hub_items.local_path` 存相对路径；亦支持从 `hub.libraryDirs` 白名单只读目录按本地路径导入（严格路径穿越校验）。删除作品时级联删除派生章节，并仅清理 `<dataDir>/library/books/<itemId>/` 托管副本（绝不删外部只读目录原件）。
+- 封面：EPUB 解析出封面自动落盘 `media/`（`origin='hub_cover'`，`pinned=true`）；任意作品（含纸质书/TXT）均支持通过 `POST /api/v1/hub/items/:id/cover` 上传自定义封面图。
+
+**确定性电子书解析器（`server/src/extensions/hub/book_parser.ts`）**：
+- **EPUB**：使用 Bun 原生 `node:zlib`（`inflateRawSync`）纯 TypeScript 解包 ZIP（带路径穿越与 zip-bomb 解压体积上限护栏），读取 `META-INF/container.xml` → `content.opf`（元数据、封面、`spine` 顺序）→ EPUB3 `nav` / EPUB2 `toc.ncx` 目录，清洗各章 XHTML 块级元素为纯文本段落数组。
+- **TXT**：优先严格 UTF-8 解码，失败自动回退 `gb18030`（兼容 GBK/GB2312 中文电子书）并支持 UTF-16 BOM；按中英文章节正则切章，命中不足 2 章时按约 4,000 字自然段边界切分虚拟节。
+- **MD**：按一级/二级 Markdown 标题切章，无标题时同 TXT 按自然段切分。
+
+**书房坐标与双向防剧透**：
+- `progress_unit = 'chapter'`（无章节的纸质手账也可手工填章号或百分比）；
+- 统一可比较锚点：`progress_value = chapterIndex * 100000 + clamp(paraIndex, 0, 99999)`（`chapterIndex` 1-based，`paraIndex` 0-based；未开始读为 `0`）；
+- `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`，与影视共享同一套双向防剧透过滤与 `opened_by_other_at` 拆阅回执逻辑。
+
+**新增与扩展接口（`/api/v1/hub/*` 与 `/api/v1/activities/reading/*`）**：
+
+| 端点 | 作用 |
+| :--- | :--- |
+| `GET /api/v1/hub/items?kind=screen\|music\|book\|all` | 正式开放 `book` 品类列表与筛选 |
+| `POST /api/v1/hub/items` | 扩展 `kind='book'` 手动建档（支持 `title`/`subtitle`/`creator`/`year`/`overview`/`tags`/`isbn`/`publisher`/`status`） |
+| `POST /api/v1/hub/items/book/import` | 上传电子书（`multipart/form-data` `file`）或按 `hub.libraryDirs` 本地路径导入，自动解析封面、元数据与章节建档；支持传入 `itemId` 为已有纸质书档案挂载/替换电子书 |
+| `POST /api/v1/hub/items/:id/cover` | 上传或更换作品封面图（`multipart/form-data` `file`，写入 `media/` `hub_cover` 并锁定 `cover_media_hash`） |
+| `GET /api/v1/hub/items/:id/book/toc` | 返回电子书目录（章号、标题、字数、段数）及双方当前章节/段落坐标 |
+| `GET /api/v1/hub/items/:id/book/chapters/:chapterIndex` | 返回指定章节完整段落数组与该章（按 User 视角防剧透处理后的）批注列表 |
+| `POST /api/v1/hub/items/:id/book/reindex` | 从原文件重新解析重建 `hub_book_chapters` 派生索引 |
+| `POST /api/v1/activities/reading/start` | 开启「一起读」实时伴读会话（`{ itemId, chapterIndex?, paraIndex? }`；若已有伴看 `cinema` 活跃则返回 `409 ACTIVITY_CONFLICT`），广播 `activity.updated` |
+| `POST /api/v1/activities/reading/viewport` | 节流同步用户当前正在看的章节与段落位置（`{ itemId, chapterIndex, paraIndex }`），服务端按坐标自动截取前后可视原文窗 |
+| `POST /api/v1/activities/reading/end` | 结束「一起读」伴读会话，广播 `activity.updated` |
+
+**「一起读」实时伴读上下文（`ReadingActivityPlugin` + `CompositeActivityProvider`）**：
+- 复用 `activity_sessions` 表（`slug = "reading"`）与 `ActiveActivityProvider` 协议，通过 `CompositeActivityProvider` 与 `CinemaActivityPlugin` 组合接入 `DirectEngine`（零侵入现有伴看逻辑）；
+- 开启「一起读」后，每轮对话在 Dynamic Tail 自动注入 `<active_activity type="reading">`：书名、作者、双方进度、用户当前屏幕可视段落窗（上限 `hub.book.readingContextMaxChars`，默认 1,200 字）及本章对 Psyber 已解锁批注（超前章节批注依然严守防剧透）。
+
+**Psyber 工具扩展与统一（全部 Tier 3，Prompt Cache 零破坏）**：
+- `hub.upsert`（Tier 3、`auto`，替代原 `hub.upsert_music`）：全品类统一建档/入架工具，支持 `kind: "screen" | "music" | "book"`：
+  - `screen`：按片名去重建档并可选异步触发 TMDB 补全；
+  - `book`：按书名去重建档或安利书籍（填作者、年份、简介、标签、状态、一句话感想）；
+  - `music`：支持网易云单曲/专辑/歌单导入、新建双人主题歌单与往主题歌单添歌；
+- `hub.book_toc`（Tier 3、`auto`）：查看电子书目录、每章字数与双方当前章节；
+- `hub.book_read_chapter`（Tier 3、`auto`）：按单次字数预算（默认 `hub.book.maxCharsPerRead = 8000`，支持 `offset_para` 翻页续读）读取指定章节正文，同时返回该章对 Psyber 已解锁的批注与未解锁条数提示；
+- `hub.list` / `hub.get` / `hub.update_progress` / `hub.add_note` / `hub.open_note` 全面适配 `book`（支持 `chapter` / `para` 参数自动换算锚点与防剧透）。
+
+**新增参数（`config.json` `hub.book` 节点）**：
+
+| 参数 | 单位 | 默认 | 调大 / 调小 |
+| :--- | :--- | :--- | :--- |
+| `hub.book.maxFileSizeMb` | MB | `50` | 允许上传/导入的单本电子书体积上限；调大支持带大量插图的重型 EPUB，调小更省磁盘与解析内存 |
+| `hub.book.maxCharsPerRead` | 字符 | `8000` | Psyber 每次调用 `hub.book_read_chapter` 最多返回的正文字数；调大一次读得更连贯但更费上下文，调小更省额度 |
+| `hub.book.readingContextMaxChars` | 字符 | `1200` | 开启「一起读」时每轮在 Dynamic Tail 注入的当前可视原文窗口字符上限；调大伴读上下文更宽，调小更轻量 |
+| `hub.libraryDirs` | 路径数组 | `[]` | 额外允许导入电子书的本机只读目录白名单 |
+
+## 8. 已拍板事项（2026-12-07 / 2026-12-14 / 2026-12-16）
 
 1. **命名与入口**：界面叫「**架子**」，入口放左侧边栏 / RoomShell 顶栏。
-2. **顺序**：Phase 1a（影视 + `cinema` 归档）→ Phase 1b（音乐 + 网易云全形态 + 自动听歌归档，同步预留书房底层结构）→ 下一轮 Phase 2（书房与阅读器）→ 本地影音 / 游戏。
-3. **客观资料来源**：影视只接 **TMDB**，音乐一期只接现成**网易云音乐**（本地/手动建档后续按需补）；查不到时不让 LLM 凭印象补全。
+2. **顺序**：Phase 1a（影视 + `cinema` 归档）→ Phase 1b（音乐 + 网易云全形态 + 自动听歌归档）→ Phase 2a + 2b（书房建档 + EPUB/TXT/MD 解析 + 全品类 `hub.upsert` + 上下滚动暖纸阅读器与实时伴读）→ 后续按需补 Phase 2c（日常线索 + 独处翻书脉冲）、本地影音 / 游戏。
+3. **客观资料来源**：影视接 **TMDB**，音乐一期接现成**网易云音乐**，书房一期**不接外部在线书库**（EPUB 自带元数据 + 纸质书手动填/上传封面）；查不到时不让 LLM 凭印象编造。
 4. **分集剧情**：digest 只基于伴看实录合并；双方都能看，超过各自进度自动折叠。
-5. **跨端资源来源**（上传 + 只读挂载）留到 Phase 2 书房再定。
+5. **阅读器形态与导入**：采用**按章上下滚动 + 精准段落锚点**（不做左右仿真翻页）；支持客户端上传托管至 `<dataDir>/library/books/` 与 `hub.libraryDirs` 只读本地目录导入。

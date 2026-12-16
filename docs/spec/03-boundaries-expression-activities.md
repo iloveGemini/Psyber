@@ -75,7 +75,7 @@
 ### 1.4 主动折叠分享卡（`ShareCard` · Ring 1.5 → Spec 09 语义聚焦）
 
 遵循「分享是一个动作，被看完不是」的关系对称边界（随 [`09-desk-and-drawer.md`](09-desk-and-drawer.md) 与共享书桌 `desk/` 明确分工：**放进 `desk/` 为永久共享并直出可点开 `DeskCard`**；**`ShareCard` 专用于从各自抽屉拿出来「只给看这一次」的会话级递阅，原件仍留在抽屉**）：
-- **工具定义**：Tier 3 工具 `share({ from_private_path?: string, title?: string, content?: string, note?: string })`（`security: "auto"`，Spec 09 支持直接从 `private/` 指定一篇递出，亦兼容直接传 `title` + `content` 临时递纸）；落盘于助手消息 `metadata.shares[]`（分配唯一 `shareId`）；
+- **工具定义**：Tier 1 常驻工具 `share({ from_private_path?: string, title?: string, content?: string, note?: string })`（`security: "auto"`，Spec 09 支持直接从 `private/` 指定一篇递出，亦兼容直接传 `title` + `content` 临时递纸）；落盘于助手消息 `metadata.shares[]`（分配唯一 `shareId`）；
 - **默认折叠与首次拆阅回执**：客户端在聊天流渲染暖黄折纸卡，默认仅显示 `title` 与「点开看」，划过不算阅读；当用户首次点开展开时，客户端调用 `POST /api/v1/shares/:id/open`（服务端幂等仅记录首次），写入 `events (role='system', kind='share.opened', content='点开看了你分享的「' + title + '」', metadata={ shareId, title })` 并通过 `task_cursors['events_notice']` 在后续轮次客观告知 Psyber。
 
 ---
@@ -310,11 +310,11 @@ export interface McpServerConfig {
 
 ### Ring 1 必过验收
 - [ ] 门状态机 5 态 Schema 冻结、Ring 1 `guard` 暂拒 `cooling_off`/`departed`、`closed` 期间发消息仅存 `door_note` 不唤醒 AI、`door_notes_read` 与 `daily_wrapup` 游标彻底解耦（整理轮连续收且不推进 `door_notes_read`，`wake` 含 `[SILENT]` 正常完成后推进）；
-- [ ] `express` 单轮 3 次节流、`durationSec` 夹逼、静态 `stickers/` 启动同步入表与无效 `stickerId` 自救报错、`<stickers>` 注入严格 `≤ 30 条 / 500 字`；
+- [ ] `express` 单轮 3 次节流、`durationSec` 夹逼、静态 `stickers/` 启动同步入表与无效 `stickerId` 自救报错、`<stickers>` 注入严格 `≤ 32 条 / 560 字符`；
 - [ ] `desktop` + `webhook` 离线推送 5s 超时隔离、前台活跃抑制、睡眠窗静默、`wake` 连续 2 次未回退避停发、扁平 `circadian.ts` 跨午夜 `bedtime` 不重复触发且零内部浮点数泄露。
 
 ### Ring 1.5 / Ring 2 扩展验收
-- [ ] （Ring 1.5）`private/` 上锁抽屉 `GET /drawer` 绝不解封正文、`POST /drawer/:id/open` 严格先写 `privacy.peeked` 再返回明文；Bark / ntfy 独立通道与单设备推送令牌扇出；
+- [ ] （Ring 1.5 / Spec 09）`private/` 抽屉清单（`GET /drawer/resident` / `/drawer`）绝不返回正文（旧 `POST /drawer/:id/open` 强拆已随 Spec 09 退役返回 `410 GONE`）；Bark / ntfy 独立通道与单设备推送令牌扇出（单设备令牌待补）；
 - [ ] （Ring 1.5）`activity_sessions` 建表、单活跃活动互斥、`cinema`（`cowatch` 自控采样与 512KB 上限 + 当轮临时四宫格注入 + 30m `stale`/4h 软结束防误结束）；`cinema.bookmark` 与 24h 清理衔接待补；
 - [ ] （Ring 1.5）外部 MCP 桥接全部归入 Tier 3 `mcp.<serverId>.<toolName>`、凭证分离、单服宕机零阻塞主服务、8000 字截断与热重载子进程清理；
 - [ ] （Ring 2）冷静期 24–72h 时间锁与超时自然退回 `closed`、`DEPARTED.md` 原子写出诚实声明并转为只读 `410 GONE`。
