@@ -2476,6 +2476,7 @@ class PerceptionSettings {
     this.deskPollIntervalSec = 60,
     this.deskIdleThresholdMin = 5,
     this.deskStreakGraceMin = 10,
+    this.deskAppCategories = const <String, String>{},
     this.placeEnabled = false,
     this.phoneEnabled = false,
     this.weatherEnabled = false,
@@ -2501,6 +2502,7 @@ class PerceptionSettings {
   final int deskPollIntervalSec;
   final int deskIdleThresholdMin;
   final int deskStreakGraceMin;
+  final Map<String, String> deskAppCategories;
   final bool placeEnabled;
   final bool phoneEnabled;
   final bool weatherEnabled;
@@ -2563,6 +2565,17 @@ class PerceptionSettings {
         ? Map<String, dynamic>.from(json['calendarBusy'] as Map)
         : const <String, dynamic>{};
     final rawRegion = (ambient['region'] as String? ?? 'CN').trim().toUpperCase();
+    final rawAppCats = desk['appCategories'];
+    final deskAppCategories = <String, String>{};
+    if (rawAppCats is Map) {
+      for (final e in rawAppCats.entries) {
+        final k = e.key is String ? (e.key as String).trim() : '';
+        final v = e.value is String ? (e.value as String).trim().toLowerCase() : '';
+        if (k.isNotEmpty && v.isNotEmpty) {
+          deskAppCategories[k] = v;
+        }
+      }
+    }
     return PerceptionSettings(
       enabled: json['enabled'] == true,
       deskEnabled: desk['enabled'] == true,
@@ -2570,6 +2583,7 @@ class PerceptionSettings {
       deskPollIntervalSec: (desk['pollIntervalSec'] as num?)?.toInt() ?? 60,
       deskIdleThresholdMin: (desk['idleThresholdMin'] as num?)?.toInt() ?? 5,
       deskStreakGraceMin: (desk['streakGraceMin'] as num?)?.toInt() ?? 10,
+      deskAppCategories: Map<String, String>.unmodifiable(deskAppCategories),
       placeEnabled: place['enabled'] == true,
       phoneEnabled: phone['enabled'] == true,
       weatherEnabled: weather['enabled'] == true,
@@ -2622,6 +2636,33 @@ class PerceptionLedgerEntryView {
 }
 
 @immutable
+class UnclassifiedDeskAppView {
+  const UnclassifiedDeskAppView({
+    required this.appName,
+    required this.count,
+    required this.lastSeenAt,
+  });
+
+  final String appName;
+  final int count;
+  final int lastSeenAt;
+
+  factory UnclassifiedDeskAppView.fromJson(Map<String, dynamic> json) {
+    final rawTs = json['lastSeenAt'];
+    final lastSeenAt = rawTs is num
+        ? rawTs.toInt()
+        : (rawTs is String
+              ? (DateTime.tryParse(rawTs.trim())?.millisecondsSinceEpoch ?? 0)
+              : 0);
+    return UnclassifiedDeskAppView(
+      appName: (json['appName'] as String? ?? '').trim(),
+      count: (json['count'] as num?)?.toInt() ?? 1,
+      lastSeenAt: lastSeenAt,
+    );
+  }
+}
+
+@immutable
 class PerceptionLedgerView {
   const PerceptionLedgerView({
     this.enabled = false,
@@ -2630,6 +2671,7 @@ class PerceptionLedgerView {
     this.counts = const <String, int>{},
     this.recentEvents = const <PerceptionLedgerEntryView>[],
     this.triggerCount = 0,
+    this.unclassifiedDeskApps = const <UnclassifiedDeskAppView>[],
   });
 
   final bool enabled;
@@ -2638,6 +2680,7 @@ class PerceptionLedgerView {
   final Map<String, int> counts;
   final List<PerceptionLedgerEntryView> recentEvents;
   final int triggerCount;
+  final List<UnclassifiedDeskAppView> unclassifiedDeskApps;
 
   int countOf(String domain) => counts[domain] ?? 0;
   int get totalCount => counts.values.fold(0, (a, b) => a + b);
@@ -2670,6 +2713,14 @@ class PerceptionLedgerView {
               .map((e) => PerceptionLedgerEntryView.fromJson(Map<String, dynamic>.from(e)))
               .toList(growable: false)
         : const <PerceptionLedgerEntryView>[];
+    final rawUnclassified = json['unclassifiedDeskApps'];
+    final unclassifiedDeskApps = rawUnclassified is List
+        ? rawUnclassified
+              .whereType<Map<dynamic, dynamic>>()
+              .map((e) => UnclassifiedDeskAppView.fromJson(Map<String, dynamic>.from(e)))
+              .where((e) => e.appName.isNotEmpty)
+              .toList(growable: false)
+        : const <UnclassifiedDeskAppView>[];
     return PerceptionLedgerView(
       enabled: json['enabled'] == true,
       sources: sources,
@@ -2677,6 +2728,7 @@ class PerceptionLedgerView {
       counts: counts,
       recentEvents: recentEvents,
       triggerCount: (json['triggerCount'] as num?)?.toInt() ?? 0,
+      unclassifiedDeskApps: unclassifiedDeskApps,
     );
   }
 }

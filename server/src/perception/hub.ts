@@ -19,6 +19,8 @@ import {
   DESK_CATEGORY_LABELS,
   classifyDeskApp,
   isPsyberSelfApp,
+  isSystemIgnoredDeskApp,
+  lookupCustomDeskCategory,
   sampleMacDesk,
 } from "./desk_mac.ts";
 import {
@@ -41,6 +43,7 @@ import {
   type PresenceActivity,
   type PresenceSnapshot,
   type RoutineSnapshot,
+  type UnclassifiedDeskApp,
   type WeatherSnapshot,
 } from "./types.ts";
 import {
@@ -52,6 +55,10 @@ import {
 
 const CURSOR_STATE = "perception:state";
 const CURSOR_WEATHER_GEO = "perception:weather_geo";
+const CURSOR_UNCLASSIFIED_DESK_APPS = "perception:unclassified_desk_apps";
+const UNCLASSIFIED_MIN_HITS = 2;
+const UNCLASSIFIED_MAX_ITEMS = 20;
+const UNCLASSIFIED_TRACK_CAP = 40;
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const DESK_STALE_MS = 15 * 60_000;
 const PLACE_STALE_MS = 48 * 3600_000;
@@ -243,6 +250,7 @@ function normalizeCalendarWindows(
 export class PerceptionHub {
   private snapshot: PerceptionSnapshot;
   private cachedWeatherGeo: ResolvedWeatherGeo | null = null;
+  private unclassifiedDeskApps: Map<string, UnclassifiedDeskApp>;
   private deskTimer: ReturnType<typeof setInterval> | null = null;
   private weatherTimer: ReturnType<typeof setInterval> | null = null;
   private calendarTimer: ReturnType<typeof setInterval> | null = null;
@@ -253,6 +261,7 @@ export class PerceptionHub {
   constructor(private readonly deps: PerceptionHubDeps) {
     this.snapshot = this.loadSnapshotFromCursor();
     this.cachedWeatherGeo = this.loadGeoFromCursor();
+    this.unclassifiedDeskApps = this.loadUnclassifiedFromCursor();
   }
 
   getConfig(): PerceptionConfig {
@@ -324,6 +333,62 @@ export class PerceptionHub {
 
   private persistSnapshot(): void {
     this.deps.cursors.setCursor(CURSOR_STATE, JSON.stringify(this.snapshot));
+  }
+
+  private loadUnclassifiedFromCursor(): Map<string, UnclassifiedDeskApp> {
+    const map = new Map<string, UnclassifiedDeskApp>();
+    const raw = this.deps.cursors.getCursor(CURSOR_UNCLASSIFIED_DESK_APPS);
+    if (!raw) return map;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return map;
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Partial<UnclassifiedDeskApp>;
+        const appName = typeof rec.appName === "string" ? rec.appName.trim().slice(0, 64) : "";
+        const count = typeof rec.count === "number" && Number.isFinite(rec.count) ? Math.max(1, Math.floor(rec.count)) : 0;
+        const lastSeenAt = typeof rec.lastSeenAt === "number" && Number.isFinite(rec.lastSeenAt) ? rec.lastSeenAt : 0;
+        if (!appName || count <= 0) continue;
+        map.set(appName.toLowerCase(), { appName, count, lastSeenAt });
+      }
+    } catch {
+      return map;
+    }
+    return map;
+  }
+
+  private persistUnclassified(): void {
+    const list = Array.from(this.unclassifiedDeskApps.values());
+    this.deps.cursors.setCursor(CURSOR_UNCLASSIFIED_DESK_APPS, JSON.stringify(list));
+  }
+
+  private recordUnclassifiedDeskApp(appName: string, nowMs: number): void {
+    const key = appName.trim().toLowerCase();
+    if (!key) return;
+    const existing = this.unclassifiedDeskApps.get(key);
+    if (existing) {
+      existing.appName = appName.trim().slice(0, 64);
+      existing.count += 1;
+      existing.lastSeenAt = nowMs;
+    } else {
+      this.unclassifiedDeskApps.set(key, {
+        appName: appName.trim().slice(0, 64),
+        count: 1,
+        lastSeenAt: nowMs,
+      });
+      if (this.unclassifiedDeskApps.size > UNCLASSIFIED_TRACK_CAP) {
+        let oldestKey: string | null = null;
+        let oldestTs = Infinity;
+        for (const [k, v] of this.unclassifiedDeskApps.entries()) {
+          if (v.lastSeenAt < oldestTs) {
+            oldestTs = v.lastSeenAt;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey) this.unclassifiedDeskApps.delete(oldestKey);
+      }
+    }
+    this.persistUnclassified();
   }
 
   private loadGeoFromCursor(): ResolvedWeatherGeo | null {
@@ -495,10 +560,24 @@ export class PerceptionHub {
         ? "idle"
         : "active";
     const appName = sample.locked ? null : sample.appName?.trim() || null;
-    const category: DeskAppCategory =
-      sample.category && VALID_DESK_CATEGORIES.has(sample.category)
+    const customCategories = cfg.desk.appCategories;
+    const customHit = appName ? lookupCustomDeskCategory(appName, customCategories) : null;
+    // 优先命中用户自定义分类；否则当客户端未分类或落入 other 时，用服务端最新内置规则重算
+    const serverClassified = appName ? classifyDeskApp(appName, customCategories) : "other";
+    const category: DeskAppCategory = customHit
+      ? customHit
+      : sample.category && VALID_DESK_CATEGORIES.has(sample.category) && sample.category !== "other"
         ? sample.category
-        : classifyDeskApp(appName);
+        : serverClassified;
+    if (
+      nextState === "active" &&
+      appName &&
+      category === "other" &&
+      !customHit &&
+      !isSystemIgnoredDeskApp(appName)
+    ) {
+      this.recordUnclassifiedDeskApp(appName, nowMs);
+    }
     const inCall = sample.inCall === true;
     const source = sample.source ?? "local_mac";
     const deviceId = sample.deviceId?.trim().slice(0, 48) || null;
@@ -688,7 +767,13 @@ export class PerceptionHub {
 
     // 持续活跃心跳信号（ephemeral：不刷屏写 ledger，与 schedule.ts 的 minMinutes>=5 门槛对齐）
     if (nextState === "active" && activeStreakMin >= 5) {
-      const catLabel = DESK_CATEGORY_LABELS[dominantCategory] ?? dominantCategory;
+      const catLabel =
+        dominantCategory === "other" &&
+        category === "other" &&
+        appName &&
+        !isSystemIgnoredDeskApp(appName)
+          ? appName
+          : (DESK_CATEGORY_LABELS[dominantCategory] ?? dominantCategory);
       signals.push({
         id: ulid(nowMs),
         domain: "desk",
@@ -1787,6 +1872,20 @@ export class PerceptionHub {
       };
     });
 
+    const customCategories = cfg.desk.appCategories;
+    const unclassifiedDeskApps: UnclassifiedDeskApp[] = Array.from(
+      this.unclassifiedDeskApps.values(),
+    )
+      .filter(
+        (item) =>
+          item.count >= UNCLASSIFIED_MIN_HITS &&
+          !isSystemIgnoredDeskApp(item.appName) &&
+          !lookupCustomDeskCategory(item.appName, customCategories) &&
+          classifyDeskApp(item.appName, customCategories) === "other",
+      )
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .slice(0, UNCLASSIFIED_MAX_ITEMS);
+
     return {
       enabled: cfg.enabled,
       sources: {
@@ -1803,6 +1902,7 @@ export class PerceptionHub {
       snapshot: this.getSnapshot(),
       counts,
       recentEvents,
+      unclassifiedDeskApps,
       ...(opts?.triggerCount !== undefined ? { triggerCount: opts.triggerCount } : {}),
     };
   }
@@ -1839,6 +1939,10 @@ export class PerceptionHub {
       }
     }
     this.persistSnapshot();
+    if (scope === "desk" || scope === "all") {
+      this.unclassifiedDeskApps.clear();
+      this.persistUnclassified();
+    }
 
     if (scope === "all") {
       const logPath = path.join(this.deps.dataDir, "logs", "perception.jsonl");

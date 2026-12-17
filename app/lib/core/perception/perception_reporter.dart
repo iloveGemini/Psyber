@@ -321,7 +321,7 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   (
     'coding',
     RegExp(
-      r'\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b',
+      r'\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|gemini|chatgpt|cc\s*switch|cherry\s*studio|ollama|lm\s*studio|opencode|cline|aider|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b',
       caseSensitive: false,
     ),
   ),
@@ -335,7 +335,7 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   (
     'chat',
     RegExp(
-      r'\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣',
+      r'\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber(?:_app)?|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣',
       caseSensitive: false,
     ),
   ),
@@ -362,10 +362,67 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   ),
 ];
 
-/// 客户端本地 7 粗分类映射（与服务端 desk_mac.ts 对齐，便于就地脱敏，不传具体 App 名）。
-String classifyDesktopApp(String? appName) {
+const Set<String> _kValidDesktopCategories = <String>{
+  'coding',
+  'writing',
+  'browser',
+  'chat',
+  'meeting',
+  'media',
+  'other',
+};
+
+const Set<String> _kSystemIgnoredDesktopApps = <String>{
+  'loginwindow',
+  'screensaverengine',
+  'usernotificationcenter',
+  'windowserver',
+  'dock',
+  'controlcenter',
+  'notificationcenter',
+  'spotlight',
+  'coreservicesuiagent',
+  'securityagent',
+  'universalcontrol',
+  'airplayuiagent',
+  'finder',
+  '访达',
+  'system settings',
+  '系统设置',
+  'system preferences',
+  '系统偏好设置',
+  'osascript',
+  'explorer',
+  'searchhost',
+  'shellexperiencehost',
+  'lockapp',
+};
+
+String? lookupCustomDesktopCategory(
+  String? appName,
+  Map<String, String>? customCategories,
+) {
+  if (customCategories == null || customCategories.isEmpty) return null;
+  final target = appName?.trim().toLowerCase() ?? '';
+  if (target.isEmpty) return null;
+  for (final entry in customCategories.entries) {
+    if (entry.key.trim().toLowerCase() == target) {
+      final value = entry.value.trim().toLowerCase();
+      if (_kValidDesktopCategories.contains(value)) return value;
+    }
+  }
+  return null;
+}
+
+/// 客户端本地 7 粗分类映射（优先命中用户自定义映射，再匹配内置规则，与服务端 desk_mac.ts 对齐）。
+String classifyDesktopApp(
+  String? appName, {
+  Map<String, String>? customCategories,
+}) {
   final trimmed = appName?.trim() ?? '';
   if (trimmed.isEmpty) return 'other';
+  final custom = lookupCustomDesktopCategory(trimmed, customCategories);
+  if (custom != null) return custom;
   for (final entry in _kDesktopCategoryPatterns) {
     if (entry.$2.hasMatch(trimmed)) return entry.$1;
   }
@@ -375,7 +432,14 @@ String classifyDesktopApp(String? appName) {
 bool _isPsyberSelfApp(String? appName) {
   final trimmed = appName?.trim() ?? '';
   if (trimmed.isEmpty) return false;
-  return RegExp(r'\bpsyber\b', caseSensitive: false).hasMatch(trimmed);
+  return RegExp(r'\bpsyber(?:_app)?\b', caseSensitive: false).hasMatch(trimmed);
+}
+
+bool _isSystemIgnoredDesktopApp(String? appName) {
+  final trimmed = appName?.trim() ?? '';
+  if (trimmed.isEmpty) return true;
+  if (_isPsyberSelfApp(trimmed)) return true;
+  return _kSystemIgnoredDesktopApps.contains(trimmed.toLowerCase());
 }
 
 /// Spec 08 Slice 2：客户端伴生余光感知上报器。
@@ -438,6 +502,11 @@ class ClientPerceptionReporter {
   String? _lastReportedInAppActivity;
   String? _lastReportedInAppActivityDetail;
 
+  // 本机探测到但未命中任何内置/自定义分类的桌面应用（即使关闭「上传具体 App 名」也能在设置页供用户一键归类）
+  final Map<String, UnclassifiedDeskAppView> _localUnclassified = <String, UnclassifiedDeskAppView>{};
+  final ValueNotifier<List<UnclassifiedDeskAppView>> localUnclassifiedDeskAppsNotifier =
+      ValueNotifier<List<UnclassifiedDeskAppView>>(const <UnclassifiedDeskAppView>[]);
+
   bool get supportsIosGeofence => _bridge.supportsIosGeofence;
 
   Future<IosGeofenceState?> loadIosGeofenceState() => _bridge.getIosGeofenceState();
@@ -463,6 +532,7 @@ class ClientPerceptionReporter {
     if (_disposed) return;
     final profile = _getProfile();
     final settings = _getSettings();
+    refreshLocalUnclassifiedApps();
 
     if (_bridge.supportsIosGeofence) {
       unawaited(
@@ -566,9 +636,53 @@ class ClientPerceptionReporter {
     }
   }
 
+  void refreshLocalUnclassifiedApps() {
+    if (_disposed) return;
+    final customCategories = _getSettings().deskAppCategories;
+    final filtered = _localUnclassified.values
+        .where((item) =>
+            item.count >= 2 &&
+            !_isSystemIgnoredDesktopApp(item.appName) &&
+            lookupCustomDesktopCategory(item.appName, customCategories) == null &&
+            classifyDesktopApp(item.appName) == 'other')
+        .toList()
+      ..sort((a, b) => b.lastSeenAt.compareTo(a.lastSeenAt));
+    final top = filtered.length > 20 ? filtered.sublist(0, 20) : filtered;
+    localUnclassifiedDeskAppsNotifier.value = List<UnclassifiedDeskAppView>.unmodifiable(top);
+  }
+
+  void clearLocalUnclassifiedApps() {
+    _localUnclassified.clear();
+    if (!_disposed) {
+      localUnclassifiedDeskAppsNotifier.value = const <UnclassifiedDeskAppView>[];
+    }
+  }
+
+  void _recordLocalUnclassifiedApp(String rawAppName) {
+    final cleaned = rawAppName.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+    if (cleaned.isEmpty || cleaned.length > 64) return;
+    final key = cleaned.toLowerCase();
+    final existing = _localUnclassified[key];
+    final nowMs = _now().millisecondsSinceEpoch;
+    _localUnclassified[key] = UnclassifiedDeskAppView(
+      appName: cleaned,
+      count: (existing?.count ?? 0) + 1,
+      lastSeenAt: nowMs,
+    );
+    if (_localUnclassified.length > 40) {
+      final entries = _localUnclassified.entries.toList()
+        ..sort((a, b) => b.value.lastSeenAt.compareTo(a.value.lastSeenAt));
+      _localUnclassified
+        ..clear()
+        ..addEntries(entries.take(40));
+    }
+    refreshLocalUnclassifiedApps();
+  }
+
   void dispose() {
     _disposed = true;
     stop();
+    localUnclassifiedDeskAppsNotifier.dispose();
   }
 
   /// 执行一次桌面感知采样与增量上报（可由测试直接驱动）。
@@ -740,7 +854,20 @@ class ClientPerceptionReporter {
     NativeDesktopPerceptionSample sample,
     String clientId,
   ) async {
-    final category = sample.locked ? 'other' : classifyDesktopApp(sample.appName);
+    final settings = _getSettings();
+    final customCategories = settings.deskAppCategories;
+    final idleThresholdSec = settings.deskIdleThresholdMin * 60;
+    final category = sample.locked
+        ? 'other'
+        : classifyDesktopApp(sample.appName, customCategories: customCategories);
+    if (!sample.locked &&
+        sample.idleSec < idleThresholdSec &&
+        sample.appName != null &&
+        category == 'other' &&
+        lookupCustomDesktopCategory(sample.appName, customCategories) == null &&
+        !_isSystemIgnoredDesktopApp(sample.appName)) {
+      _recordLocalUnclassifiedApp(sample.appName!);
+    }
     final sendAppName = _getSendAppName();
     // 若用户未开启上传具体 App 名，则在本地完成 7 粗分类后丢弃 appName；
     // 仅当前台为 Psyber 自身时传 "Psyber"，便于服务端在活跃对话期抑制“正在使用电脑”自引用。

@@ -4,7 +4,7 @@ const CATEGORY_PATTERNS: Array<{ category: DeskAppCategory; patterns: RegExp[] }
   {
     category: "coding",
     patterns: [
-      /\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b/i,
+      /\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|gemini|chatgpt|cc\s*switch|cherry\s*studio|ollama|lm\s*studio|opencode|cline|aider|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b/i,
     ],
   },
   {
@@ -16,7 +16,7 @@ const CATEGORY_PATTERNS: Array<{ category: DeskAppCategory; patterns: RegExp[] }
   {
     category: "chat",
     patterns: [
-      /\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣/i,
+      /\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber(?:_app)?|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣/i,
     ],
   },
   {
@@ -49,11 +49,62 @@ export const DESK_CATEGORY_LABELS: Record<DeskAppCategory, string> = {
   other: "其他",
 };
 
-/** 仅按应用展示名归类粗粒度类别，绝不读取窗口标题或 URL */
-export function classifyDeskApp(appName: string | null | undefined): DeskAppCategory {
+const SYSTEM_IGNORED_DESK_APPS = new Set([
+  "loginwindow",
+  "screensaverengine",
+  "usernotificationcenter",
+  "windowserver",
+  "dock",
+  "controlcenter",
+  "notificationcenter",
+  "spotlight",
+  "coreservicesuiagent",
+  "securityagent",
+  "universalcontrol",
+  "airplayuiagent",
+  "finder",
+  "访达",
+  "system settings",
+  "系统设置",
+  "system preferences",
+  "系统偏好设置",
+  "osascript",
+  "explorer",
+  "searchhost",
+  "shellexperiencehost",
+  "lockapp",
+]);
+
+/** 按大小写不敏感查找用户自定义的桌面应用分类映射 */
+export function lookupCustomDeskCategory(
+  appName: string | null | undefined,
+  customCategories?: Record<string, DeskAppCategory>,
+): DeskAppCategory | null {
+  if (!appName || !customCategories) return null;
+  const trimmed = appName.trim();
+  if (!trimmed) return null;
+  if (Object.prototype.hasOwnProperty.call(customCategories, trimmed)) {
+    return customCategories[trimmed] ?? null;
+  }
+  const lower = trimmed.toLowerCase();
+  for (const [k, v] of Object.entries(customCategories)) {
+    if (k.trim().toLowerCase() === lower) {
+      return v;
+    }
+  }
+  return null;
+}
+
+/** 仅按应用展示名归类粗粒度类别（优先命中用户自定义映射），绝不读取窗口标题或 URL */
+export function classifyDeskApp(
+  appName: string | null | undefined,
+  customCategories?: Record<string, DeskAppCategory>,
+): DeskAppCategory {
   if (!appName) return "other";
   const trimmed = appName.trim();
   if (!trimmed) return "other";
+  const custom = lookupCustomDeskCategory(trimmed, customCategories);
+  if (custom) return custom;
   for (const entry of CATEGORY_PATTERNS) {
     if (entry.patterns.some((re) => re.test(trimmed))) {
       return entry.category;
@@ -65,7 +116,16 @@ export function classifyDeskApp(appName: string | null | undefined): DeskAppCate
 /** 判断前台应用是否为 Psyber 本身（用于活跃聊天时抑制自引用刷屏） */
 export function isPsyberSelfApp(appName: string | null | undefined): boolean {
   if (!appName) return false;
-  return /\bpsyber\b/i.test(appName.trim());
+  return /\bpsyber(?:_app)?\b/i.test(appName.trim());
+}
+
+/** 判断是否为系统壳进程或 Psyber 自身（不进入“未分类待认领应用”列表） */
+export function isSystemIgnoredDeskApp(appName: string | null | undefined): boolean {
+  if (!appName) return true;
+  const trimmed = appName.trim();
+  if (!trimmed) return true;
+  if (isPsyberSelfApp(trimmed)) return true;
+  return SYSTEM_IGNORED_DESK_APPS.has(trimmed.toLowerCase());
 }
 
 /** 从 `ioreg -c IOHIDSystem -d 4` 输出中解析 HIDIdleTime（纳秒 → 秒） */

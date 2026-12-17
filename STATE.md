@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-17（`cowatch` 并入主仓并彻底去 Python 化：纯 Bun/TS 进程内直连原生 Swift `youku_helper --daemon` + 伴看摘要全链路修复）。
+> 最后更新：2026-12-17（桌面未分类应用发现与自定义分类映射全链路落地 + 审查修复）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **桌面未分类应用发现与自定义应用分类映射（`server/` + `app/`，2026-12-17）**：扩展 `desk_mac.ts` 与客户端 `perception_reporter.dart` 内置 AI/开发应用正则及系统壳进程过滤；`core/config.ts` & `api/admin_routes.ts` 新增 `perception.desk.appCategories`（大小写不敏感去重、上限 200 条、7 粗分类校验）；`perception/hub.ts` 记录活跃态命中 ≥2 次的未分类应用并在 `GET /api/v1/perception/ledger` 透出 `unclassifiedDeskApps`（清空 `desk`/`all` 账本同步清理清单、保留已确认映射）；客户端 `models.dart`/`perception_reporter.dart`/`app_controller.dart`/`settings_panel.dart` 支持本机离线收集（活跃态过滤、毫秒时间戳统一）与设置页一键归类/修改/移除；回归 `bun run typecheck`、`perception_triggers.test.ts`（15/15 pass）及 `flutter analyze`、`app/test/perception_unclassified_apps_test.dart` 全部通过。
 - **`cowatch` 并入主仓、彻底去 Python 化与伴看摘要全链路升级（`cowatch/` + `server/` + `docs/`，2026-12-17）**：
   - **彻底去 Python 化与进程内直连**：将全部 10 个核心模块以纯 TypeScript 迁入 `server/src/extensions/cinema/cowatch/`（`config`/`text_utils`/`helper_client`/`windows`/`adapters`/`character_book`/`frames`/`timeline`/`engine`/`in_process_bridge`），由 `CinemaActivityPlugin` 默认在 Bun 进程内通过 `stdio NDJSON` 直连原生 Swift `cowatch/youku_helper --daemon`（零 Python 依赖、零本地 HTTP 转发，默认数据落盘 `<dataDir>/cowatch` 隔离实例，同时保留外部 HTTP bridge 回退路径）；主仓 `cowatch/` 清理所有 Python 文件与 `LICENSE` 后仅保留 `youku_helper.swift` 与 `.gitignore` 忽略的 `youku_helper` 编译产物。
   - **源头去噪与角色表贯通**：`cinema/cowatch/text_utils.ts` 实现双语字幕中文优先过滤与片尾演职员表/下集预告噪声拦截；`cinema.ts` 在 `/pull` 与主演表导入后将已核实角色表自动同步至活跃会话 `metadata.verifiedCharacters` 并落盘至「架子」`hub_items.meta.verifiedCharacters`；`engine/digest.ts` 同步收紧当轮伴看摘要与前情接力的中文标准人名及去噪约束。

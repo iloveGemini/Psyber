@@ -1397,6 +1397,50 @@ export function mergeCinemaConfig(
   };
 }
 
+export type PerceptionDeskAppCategory =
+  | "coding"
+  | "meeting"
+  | "browser"
+  | "media"
+  | "chat"
+  | "writing"
+  | "other";
+
+const VALID_DESK_APP_CATEGORIES = new Set<PerceptionDeskAppCategory>([
+  "coding",
+  "meeting",
+  "browser",
+  "media",
+  "chat",
+  "writing",
+  "other",
+]);
+
+function sanitizeDeskAppCategories(
+  raw: unknown,
+): Record<string, PerceptionDeskAppCategory> | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const out: Record<string, PerceptionDeskAppCategory> = {};
+  const lowerToKey = new Map<string, string>();
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    if (!key || key.length > 64 || /[\0\r\n]/.test(key)) continue;
+    if (typeof v !== "string" || !VALID_DESK_APP_CATEGORIES.has(v as PerceptionDeskAppCategory)) {
+      continue;
+    }
+    const lower = key.toLowerCase();
+    const prevKey = lowerToKey.get(lower);
+    if (prevKey !== undefined) {
+      delete out[prevKey];
+    } else if (lowerToKey.size >= 200) {
+      break;
+    }
+    lowerToKey.set(lower, key);
+    out[key] = v as PerceptionDeskAppCategory;
+  }
+  return out;
+}
+
 /** 伴生余光感知：桌面忙闲采集配置（仅 macOS/桌面端空闲/锁屏/前台应用分类，绝不抓窗口标题或按键） */
 export interface PerceptionDeskConfig {
   /** 是否开启桌面忙闲感知（默认 false；关闭时停止本机采样并拒收桌面端上报） */
@@ -1409,6 +1453,8 @@ export interface PerceptionDeskConfig {
   idleThresholdMin: number;
   /** 两次活跃间隔小于多少分钟时仍算作同一段连续工作（单位：分钟，默认 10，范围 1..60；调大容忍中途倒水不断开计数） */
   streakGraceMin: number;
+  /** 用户自定义的桌面应用分类映射（App 展示名 -> 粗分类，含 other 表示忽略/保持其他） */
+  appCategories?: Record<string, PerceptionDeskAppCategory>;
 }
 
 /** 伴生余光感知：语义地点（仅收 home/work/out 等语义标签，硬拦截 GPS 坐标） */
@@ -1609,6 +1655,11 @@ export function mergePerceptionConfig(
   const latitude = pickCoord(bWeather?.latitude, pWeather?.latitude, -90, 90);
   const longitude = pickCoord(bWeather?.longitude, pWeather?.longitude, -180, 180);
 
+  const appCategories =
+    pDesk && Object.prototype.hasOwnProperty.call(pDesk, "appCategories")
+      ? sanitizeDeskAppCategories(pDesk.appCategories)
+      : sanitizeDeskAppCategories(bDesk?.appCategories);
+
   return {
     enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_PERCEPTION_CONFIG.enabled),
     desk: {
@@ -1657,6 +1708,7 @@ export function mergePerceptionConfig(
           ),
         ),
       ),
+      ...(appCategories && Object.keys(appCategories).length > 0 ? { appCategories } : {}),
     },
     place: {
       enabled: pickBool(bPlace?.enabled, pPlace?.enabled, DEFAULT_PERCEPTION_CONFIG.place.enabled),

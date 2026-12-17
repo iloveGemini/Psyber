@@ -274,6 +274,12 @@ export interface PerceptionLedgerEntry {
   createdAt: number;
 }
 
+export interface UnclassifiedDeskApp {
+  appName: string;
+  count: number;
+  lastSeenAt: number;
+}
+
 export interface PerceptionLedgerView {
   enabled: boolean;
   sources: {
@@ -290,6 +296,7 @@ export interface PerceptionLedgerView {
   snapshot: PerceptionSnapshot;
   counts: Record<PerceptionDomain, number>;
   recentEvents: PerceptionLedgerEntry[];
+  unclassifiedDeskApps?: UnclassifiedDeskApp[];
   triggerCount?: number;
 }
 

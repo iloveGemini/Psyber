@@ -8136,10 +8136,29 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   bool _presenceEnabled = false;
   bool _calendarBusyEnabled = false;
   bool _logEnabled = true;
+  Map<String, String> _deskAppCategories = <String, String>{};
 
   bool _saving = false;
+  bool _savingAppCategory = false;
   String? _feedback;
   String? _error;
+
+  static const List<(String, String)> _kDeskCategoryOptions = <(String, String)>[
+    ('coding', '开发'),
+    ('writing', '写作文档'),
+    ('browser', '浏览'),
+    ('chat', '聊天'),
+    ('meeting', '会议'),
+    ('media', '影音'),
+    ('other', '保持其他'),
+  ];
+
+  static String _deskCategoryLabel(String category) {
+    for (final opt in _kDeskCategoryOptions) {
+      if (opt.$1 == category) return opt.$2;
+    }
+    return category;
+  }
 
   PerceptionLedgerView? _ledger;
   bool _loadingLedger = false;
@@ -8267,6 +8286,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     _deskPollIntervalSec = p.deskPollIntervalSec;
     _deskIdleThresholdMin = p.deskIdleThresholdMin;
     _deskStreakGraceMin = p.deskStreakGraceMin;
+    _deskAppCategories = Map<String, String>.from(p.deskAppCategories);
     _placeEnabled = p.placeEnabled;
     _phoneEnabled = p.phoneEnabled;
     _weatherEnabled = p.weatherEnabled;
@@ -8346,6 +8366,106 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
       setState(() {
         _saving = false;
         _error = '保存感知配置失败，请检查网络连接';
+      });
+    }
+  }
+
+  List<UnclassifiedDeskAppView> _mergedUnclassifiedDeskApps(
+    List<UnclassifiedDeskAppView> localItems,
+  ) {
+    final configuredLower = _deskAppCategories.keys
+        .map((k) => k.trim().toLowerCase())
+        .toSet();
+    final merged = <String, UnclassifiedDeskAppView>{};
+    void ingest(UnclassifiedDeskAppView item) {
+      final key = item.appName.trim().toLowerCase();
+      if (key.isEmpty || configuredLower.contains(key)) return;
+      final prev = merged[key];
+      if (prev == null) {
+        merged[key] = item;
+      } else {
+        merged[key] = UnclassifiedDeskAppView(
+          appName: prev.appName,
+          count: item.count > prev.count ? item.count : prev.count,
+          lastSeenAt: item.lastSeenAt > prev.lastSeenAt ? item.lastSeenAt : prev.lastSeenAt,
+        );
+      }
+    }
+    for (final item in _ledger?.unclassifiedDeskApps ?? const <UnclassifiedDeskAppView>[]) {
+      ingest(item);
+    }
+    for (final item in localItems) {
+      ingest(item);
+    }
+    final list = merged.values.toList()
+      ..sort((a, b) => b.lastSeenAt.compareTo(a.lastSeenAt));
+    return list.length > 20 ? list.sublist(0, 20) : list;
+  }
+
+  Future<void> _assignDeskAppCategory(String appName, String category) async {
+    if (_savingAppCategory) return;
+    final trimmed = appName.trim();
+    if (trimmed.isEmpty) return;
+    final next = Map<String, String>.from(_deskAppCategories)
+      ..removeWhere((k, _) => k.trim().toLowerCase() == trimmed.toLowerCase());
+    next[trimmed] = category;
+    setState(() {
+      _savingAppCategory = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      await widget.controller.updateDeskAppCategories(next);
+      if (!mounted) return;
+      setState(() {
+        _deskAppCategories = next;
+        _savingAppCategory = false;
+        _feedback = '已将「$trimmed」归类为「${_deskCategoryLabel(category)}」';
+      });
+      unawaited(_loadLedger());
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _savingAppCategory = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _savingAppCategory = false;
+        _error = '保存应用分类失败，请检查网络连接';
+      });
+    }
+  }
+
+  Future<void> _removeDeskAppCategory(String appName) async {
+    if (_savingAppCategory) return;
+    final next = Map<String, String>.from(_deskAppCategories)..remove(appName);
+    setState(() {
+      _savingAppCategory = true;
+      _feedback = null;
+      _error = null;
+    });
+    try {
+      await widget.controller.updateDeskAppCategories(next);
+      if (!mounted) return;
+      setState(() {
+        _deskAppCategories = next;
+        _savingAppCategory = false;
+        _feedback = '已移除「$appName」的自定义分类';
+      });
+      unawaited(_loadLedger());
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _savingAppCategory = false;
+        _error = e.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _savingAppCategory = false;
+        _error = '移除应用分类失败，请检查网络连接';
       });
     }
   }
@@ -8682,6 +8802,234 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
                                     setState(() => _deskPollIntervalSec = (_deskPollIntervalSec + 15).clamp(15, 600));
                                     unawaited(_savePerception());
                                   },
+                          ),
+                          const SizedBox(height: 8),
+                          ValueListenableBuilder<List<UnclassifiedDeskAppView>>(
+                            valueListenable: widget.controller.localUnclassifiedDeskAppsNotifier,
+                            builder: (context, localUnclassified, _) {
+                              final unclassified = _mergedUnclassifiedDeskApps(localUnclassified);
+                              final customEntries = _deskAppCategories.entries.toList()
+                                ..sort((a, b) => a.key.toLowerCase().compareTo(b.key.toLowerCase()));
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (unclassified.isNotEmpty)
+                                    Container(
+                                      key: const Key('perception_unclassified_apps_card'),
+                                      margin: const EdgeInsets.only(bottom: 8),
+                                      padding: const EdgeInsets.all(10),
+                                      decoration: BoxDecoration(
+                                        color: colors.mineralCanvas,
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(color: colors.hairline),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          Text(
+                                            '探测到未分类的桌面应用（点选归类）',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: colors.inkDeep,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 3),
+                                          Text(
+                                            '归类后即时生效；选「保持其他」可不再提醒。',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              color: colors.inkQuiet,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          ...unclassified.map((item) => Padding(
+                                                padding: const EdgeInsets.only(bottom: 8),
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    Row(
+                                                      children: [
+                                                        Flexible(
+                                                          child: Text(
+                                                            item.appName,
+                                                            overflow: TextOverflow.ellipsis,
+                                                            style: TextStyle(
+                                                              fontSize: 12.5,
+                                                              fontWeight: FontWeight.w600,
+                                                              color: colors.inkDeep,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        const SizedBox(width: 6),
+                                                        Text(
+                                                          '命中 ${item.count} 次',
+                                                          style: TextStyle(
+                                                            fontSize: 11,
+                                                            color: colors.inkFaint,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    const SizedBox(height: 5),
+                                                    Wrap(
+                                                      spacing: 5,
+                                                      runSpacing: 5,
+                                                      children: _kDeskCategoryOptions.map((opt) {
+                                                        return InkWell(
+                                                          borderRadius: BorderRadius.circular(6),
+                                                          onTap: _savingAppCategory
+                                                              ? null
+                                                              : () => unawaited(
+                                                                    _assignDeskAppCategory(
+                                                                      item.appName,
+                                                                      opt.$1,
+                                                                    ),
+                                                                  ),
+                                                          child: Container(
+                                                            padding: const EdgeInsets.symmetric(
+                                                              horizontal: 8,
+                                                              vertical: 3.5,
+                                                            ),
+                                                            decoration: BoxDecoration(
+                                                              color: colors.letterSurface,
+                                                              borderRadius: BorderRadius.circular(6),
+                                                              border: Border.all(color: colors.hairline),
+                                                            ),
+                                                            child: Text(
+                                                              opt.$2,
+                                                              style: TextStyle(
+                                                                fontSize: 11.5,
+                                                                color: opt.$1 == 'other'
+                                                                    ? colors.inkQuiet
+                                                                    : colors.inkDeep,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        );
+                                                      }).toList(growable: false),
+                                                    ),
+                                                  ],
+                                                ),
+                                              )),
+                                        ],
+                                      ),
+                                    )
+                                  else if (customEntries.isEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                      child: Text(
+                                        '未命中内置分类的常用桌面应用会自动出现在这里，供你一键归类。',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: colors.inkFaint,
+                                        ),
+                                      ),
+                                    ),
+                                  if (customEntries.isNotEmpty)
+                                    Container(
+                                      key: const Key('perception_custom_app_categories_card'),
+                                      padding: const EdgeInsets.all(10),
+                                      decoration: BoxDecoration(
+                                        color: colors.mineralCanvas,
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(color: colors.hairline),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          Text(
+                                            '已自定义应用分类（${customEntries.length}）',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: colors.inkDeep,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 6,
+                                            children: customEntries.map((entry) {
+                                              return Container(
+                                                padding: const EdgeInsets.fromLTRB(8, 3, 4, 3),
+                                                decoration: BoxDecoration(
+                                                  color: colors.letterSurface,
+                                                  borderRadius: BorderRadius.circular(7),
+                                                  border: Border.all(color: colors.hairline),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Text(
+                                                      entry.key,
+                                                      style: TextStyle(
+                                                        fontSize: 12,
+                                                        fontWeight: FontWeight.w500,
+                                                        color: colors.inkDeep,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    PopupMenuButton<String>(
+                                                      tooltip: '修改分类',
+                                                      enabled: !_savingAppCategory,
+                                                      onSelected: (cat) => unawaited(
+                                                        _assignDeskAppCategory(entry.key, cat),
+                                                      ),
+                                                      itemBuilder: (_) => _kDeskCategoryOptions
+                                                          .map(
+                                                            (opt) => PopupMenuItem<String>(
+                                                              value: opt.$1,
+                                                              child: Text(opt.$2),
+                                                            ),
+                                                          )
+                                                          .toList(growable: false),
+                                                      child: Container(
+                                                        padding: const EdgeInsets.symmetric(
+                                                          horizontal: 5,
+                                                          vertical: 1,
+                                                        ),
+                                                        decoration: BoxDecoration(
+                                                          color: colors.mineralCanvas,
+                                                          borderRadius: BorderRadius.circular(4),
+                                                        ),
+                                                        child: Text(
+                                                          _deskCategoryLabel(entry.value),
+                                                          style: TextStyle(
+                                                            fontSize: 11,
+                                                            color: colors.inkQuiet,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 2),
+                                                    InkWell(
+                                                      borderRadius: BorderRadius.circular(10),
+                                                      onTap: _savingAppCategory
+                                                          ? null
+                                                          : () => unawaited(
+                                                                _removeDeskAppCategory(entry.key),
+                                                              ),
+                                                      child: Padding(
+                                                        padding: const EdgeInsets.all(2),
+                                                        child: Icon(
+                                                          Icons.close_rounded,
+                                                          size: 13,
+                                                          color: colors.inkFaint,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              );
+                                            }).toList(growable: false),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
                           ),
                         ],
                       ),
