@@ -486,4 +486,52 @@ export function runMigrations(db: Database, nowMs: number): void {
     }
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (14, ?)").run(nowMs);
   }
+  const v15 = db.query("SELECT 1 FROM _migrations WHERE version = 15").get();
+  if (!v15) {
+    db.exec(`
+      -- 13. 召回全量路由日志（含跳过/拦截/空池轮次，便于复盘为何未浮出）
+      CREATE TABLE IF NOT EXISTS recall_logs (
+        turn_id                TEXT PRIMARY KEY,
+        session_id             TEXT NOT NULL,
+        query                  TEXT NOT NULL,
+        outcome                TEXT NOT NULL,
+        gate_score             REAL,
+        used_decision_gate     INTEGER NOT NULL DEFAULT 0,
+        callback_bypassed_gate INTEGER NOT NULL DEFAULT 0,
+        timed_out              INTEGER NOT NULL DEFAULT 0,
+        time_filter_json       TEXT,
+        top_candidates_json    TEXT,
+        recalled_count         INTEGER NOT NULL DEFAULT 0,
+        created_at             INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_recall_logs_session ON recall_logs(session_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_recall_logs_outcome ON recall_logs(outcome, created_at DESC);
+
+      -- 14. 召回错题快照集（noisy/missed 反馈自动冻结现场，不随后续记忆改动漂移）
+      CREATE TABLE IF NOT EXISTS recall_mistakes (
+        id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_id                TEXT NOT NULL,
+        session_id             TEXT,
+        query                  TEXT NOT NULL,
+        recent_turns_json      TEXT NOT NULL DEFAULT '[]',
+        card_path              TEXT NOT NULL DEFAULT '',
+        card_title             TEXT NOT NULL DEFAULT '',
+        card_excerpt_snapshot  TEXT NOT NULL DEFAULT '',
+        snapshot_commit        TEXT,
+        verdict                TEXT NOT NULL,
+        note                   TEXT,
+        turn_created_at        INTEGER,
+        created_at             INTEGER NOT NULL,
+        UNIQUE(turn_id, card_path, verdict)
+      );
+      CREATE INDEX IF NOT EXISTS idx_recall_mistakes_created ON recall_mistakes(created_at DESC);
+    `);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (15, ?)").run(nowMs);
+  }
+  const hasTurnCreatedAt = db
+    .query("SELECT 1 FROM pragma_table_info('recall_mistakes') WHERE name = 'turn_created_at'")
+    .get();
+  if (!hasTurnCreatedAt) {
+    db.exec("ALTER TABLE recall_mistakes ADD COLUMN turn_created_at INTEGER;");
+  }
 }

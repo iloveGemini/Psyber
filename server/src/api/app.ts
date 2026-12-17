@@ -42,7 +42,12 @@ import type { OAuthAuthResolver, OAuthSessionManager } from "../llm/oauth.ts";
 import type { ResolvedByokSlot } from "../llm/router.ts";
 import { readIdentityProfile } from "../memory/genesis.ts";
 import type { MemoryIndex } from "../memory/index.ts";
-import { getTurnRecallTraces, saveRecallFeedback } from "../memory/recall.ts";
+import {
+  getTurnRecallLog,
+  getTurnRecallTraces,
+  listRecallMistakes,
+  saveRecallFeedback,
+} from "../memory/recall.ts";
 import type { MemoryTools } from "../memory/tools.ts";
 import type { ResidentScheduleView } from "../mood/schedule.ts";
 import type { NotificationHub } from "../notifications/hub.ts";
@@ -1695,11 +1700,12 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ error: { code: "INVALID_ID", message: "非法 turnId" } }, 400);
     }
     if (!deps.db) {
-      return c.json({ turnId, items: [] });
+      return c.json({ turnId, items: [], log: null });
     }
     return c.json({
       turnId,
       items: getTurnRecallTraces(deps.db, turnId),
+      log: getTurnRecallLog(deps.db, turnId),
     });
   });
 
@@ -1719,14 +1725,39 @@ export function createApp(deps: AppDeps): Hono {
     if ((body.verdict === "useful" || body.verdict === "noisy") && !body.cardPath) {
       return c.json({ error: { code: "MISSING_CARD_PATH", message: "useful/noisy 标注必填 cardPath" } }, 400);
     }
+    if (body.cardPath !== undefined) {
+      const cp = typeof body.cardPath === "string" ? body.cardPath.trim() : "";
+      const badCardPath =
+        typeof body.cardPath !== "string" ||
+        (cp.length > 0 &&
+          (cp.includes("\0") ||
+            cp.includes("\\") ||
+            path.isAbsolute(cp) ||
+            cp.split("/").some((seg) => seg === "..")));
+      if (badCardPath) {
+        return c.json({ error: { code: "INVALID_CARD_PATH", message: "非法的 cardPath" } }, 400);
+      }
+    }
     const id = saveRecallFeedback(deps.db, {
       turnId: body.turnId,
       cardPath: body.cardPath,
       verdict: body.verdict as "useful" | "noisy" | "missed",
       note: body.note,
       nowMs: deps.clock.now(),
+      dataDir: deps.dataDir,
     });
     return c.json({ id, ok: true });
+  });
+
+  app.get("/api/v1/recall/mistakes", (c) => {
+    if (!deps.db) {
+      return c.json({ items: [] });
+    }
+    const rawLimit = Number(c.req.query("limit") ?? "50");
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    return c.json({
+      items: listRecallMistakes(deps.db, limit),
+    });
   });
 
   app.get("/api/v1/stream", (c) => {

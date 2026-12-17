@@ -220,5 +220,10 @@ describe("闲聊回放召回评测框架（离线合成夹具）", () => {
     expect(report.metrics.quietCount).toBe(1);
     const table = formatComparisonTable([report]);
     expect(table).toContain("baseline");
+
+    // 5. 验证 review.md 候选卡正文摘要输出且不破坏 applyReviewMarkdown 解析
+    const reviewMdWithExcerpt = await fs.readFile(reviewPath, "utf8");
+    expect(reviewMdWithExcerpt).toContain("  > 摘要：");
+    expect(reviewMdWithExcerpt).toContain("色萨利国王砍倒了圣林的老橡树");
   });
 });

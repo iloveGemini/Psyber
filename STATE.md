@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-17（Spec 06 实机校准修复 + 双轨独处脉冲 `worth_solo_action` + `schedule.addAlarm` + `core/open.md` 升级 + Flutter 端内活动感知全链路落地）。
+> 最后更新：2026-12-17（召回增强 1–5 全量落地：时间过滤/三层停用词/回指兜底、专名直通、`recall_logs` 路由日志、`recall_mistakes` 错题快照回归、纯函数 RRF 与 `review.md` 候选摘要）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **召回链路 5 项增强与 `review.md` 摘要落地（`server/` + `docs/`，2026-12-17）**：新增 `server/src/memory/recall_query.ts`，升级 `core/db.ts`（Migration v15）、`core/fts.ts`、`memory/index.ts`、`memory/recall.ts`、`memory/recall_eval.ts` 与 `api/app.ts`：① **时间词结构化过滤**（`parseStructuredTimeFilter`/`matchesTimeFilter` 解析绝对/相对时间并前后各放宽 1 天，收窄候选池并在空窗/无过线命中时自动回落全集，同时剥离纯时间词）；② **三层查询侧停用词**（通用虚词 + 双方称呼 + 有效卡 ≥10 时高 DF ≥60% 词元，带安全退化链）；③ **过去线索正则兜底**（`PAST_CALLBACK_TRIGGERS` 豁免空档短路并兜底放行低分 `needs_memory`）；④ **专名直通轨道**（`loadEntityDirectMatches` 读 `entities/REGISTRY.yaml` `name`+`aliases`，单非 emoji 字忽略、emoji 允许，豁免空档短路与门控拒判，按「专名在前、记忆在后」注入 `[专名直通]`）；⑤ **可观测日志 + 不可变错题快照 + 纯函数 RRF**（`recall_logs` 记录每轮路由/跳过原因并通过 `GET /api/v1/turns/:turnId/recall` 返回 `log`；`saveRecallFeedback` 标 `noisy`/`missed` 时冻结问句/近 4 轮上下文/卡片摘要/Git `HEAD` 至 `recall_mistakes`，新增 `GET /api/v1/recall/mistakes` 与 `runMistakesRegression` 离线回归；抽离纯函数 `fuseRankListsRrf`）；⑥ **`review.md` 候选卡正文摘要**（`GoldCandidate.excerpt` 复用已读正文并在 `writeReviewMarkdown` 渲染 `  > 摘要：...`，不影响 `applyReviewMarkdown` 解析）；同步 `docs/MEMORY.md` 与 `docs/API.md`，并完成代码审查加固（`cardPath` 路径穿越拦截、`recall_mistakes.turn_created_at` 原轮次时钟回放、FTS 纯停用词防退化与 DF 缓存、时间解析跨年/旬/二十天前修复、纯 emoji 专名零门控开销与 `recall_logs` 精排分数/时间窗观测修复），全量回归 **355/355 pass**。
 - **Spec 06 实机校准修复、双轨独处脉冲、`schedule.addAlarm`、`core/open.md` 升级与端内活动感知（`server/` + `app/` + `prompts/` + `docs/`，2026-12-17）**：
   - **实机感知与复核校准修复**：`perception/weather.ts` 补齐双语/分隔地名解析回退（如 `Chongqing / 重庆`、`Portland, OR`）与 5xx/429/偶发断连重试；`perception/ambient.ts` 新增 `areTimeZonesEquivalent` 全年等价时区防抖（`Asia/Shanghai` ↔ `Asia/Taipei` 不误触发切换）；`engine/review.ts` & `tidy.ts` 新增 `<dataDir>/logs/review.jsonl` 结构化日志并将 `review.timeoutMs` 默认上限调至 `180s`。
   - **Slice 1（桌面 `appName` + 双轨独处脉冲 + 临时增量闹钟）**：扩展 `desk_mac.ts` 分类正则并在 `<perception>` 与脉冲快照透出已上报的 `appName`；`core/config.ts` / `admin_routes.ts` / `mood/pulse.ts` / `prompts/wake-gate.md` 落地 `pulse.solitude`（`enabled`/`dailyBudget`/`minCooldownMin`/`threshold`）与 `# worth_solo_action` 独处轨（对方忙碌/勿扰/关门时独立预算冷却静默唤醒、绝不发离线推送）；`extensions/schedule.ts` & `mood/schedule.ts` 新增 `addAlarm: { inMinutes?, at?, note, mode?: "chat" | "solitude" }` 增量一次性闹钟。
@@ -98,7 +99,7 @@
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-17）**：全量 `bun test` **347/347 pass**（60 个文件，5,556 断言，新增实机感知校准、双轨独处脉冲、`addAlarm`、`core/open.md` 升级与 `presence.activity` 回归）；`bun run typecheck` 零错误。
+- **`server/`（2026-12-17）**：全量 `bun test` **355/355 pass**（61 个文件，5664 断言；覆盖召回 5 项增强、Migration v15 `recall_logs`/`recall_mistakes`、`runMistakesRegression`、`review.md` 候选摘要与审查回归用例）；`bun run typecheck` 零错误。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
 - **`app/`（2026-12-17）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **133/133 pass**（新增媒体清理设置单测与组件测试，含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

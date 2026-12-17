@@ -1,3 +1,4 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
@@ -26,10 +27,31 @@ import {
   isCardContentValid,
 } from "./frontmatter.ts";
 import type { CardIndexRow, MemoryIndex } from "./index.ts";
+import {
+  fuseRankListsRrf,
+  hasPastCallbackCue,
+  loadAliasStopTokens,
+  loadEntityDirectMatches,
+  matchesTimeFilter,
+  parseStructuredTimeFilter,
+  type EntityDirectMatch,
+  type RrfFusedItem,
+  type RrfRankList,
+  type StructuredTimeFilter,
+} from "./recall_query.ts";
 
-export type { EmbeddingClient, RerankerClient };
+export type {
+  EmbeddingClient,
+  EntityDirectMatch,
+  RerankerClient,
+  RrfFusedItem,
+  RrfRankList,
+  StructuredTimeFilter,
+};
+export { fuseRankListsRrf, hasPastCallbackCue, loadEntityDirectMatches, parseStructuredTimeFilter };
 
 export type RecallTrack =
+  | "entity_direct"
   | "same_activity"
   | "cross_vector"
   | "daily_recent"
@@ -71,6 +93,10 @@ export interface RecallResult {
   hopStoppedReason?: string;
   /** 证据充分性早停得分（0..1，未触发早停检查时为 null） */
   sufficiencyScore?: number | null;
+  /** 是否因命中明确过去回指线索而兜底放行低分 needs_memory 门控 */
+  callbackBypassedGate?: boolean;
+  /** 本轮是否命中结构化时间过滤及是否发生空窗回落全集 */
+  timeFilterApplied?: { startDay: string; endDay: string; fallbackToFull: boolean } | null;
 }
 
 const CONTINUE_TRIGGERS = /(接着讲|继续讲|接着说|继续|后来呢|然后呢|再讲一遍|刚才说的)/;
@@ -181,7 +207,7 @@ async function loadResidentContextForGate(memoryDir: string): Promise<string | n
 }
 
 export function isBlankTurn(query: string): boolean {
-  if (CONTINUE_TRIGGERS.test(query)) return false;
+  if (CONTINUE_TRIGGERS.test(query) || hasPastCallbackCue(query)) return false;
   const cleaned = query
     .replace(/[\p{P}\p{S}\s]+/gu, "")
     .trim()
@@ -411,25 +437,67 @@ export async function recallMemories(opts: {
     return th;
   };
 
-  if (!opts.activityHint && isBlankTurn(query)) {
+  type RecallLogCandidate = {
+    path: string;
+    title: string;
+    track: string;
+    semScore: number;
+    kwScore: number;
+    rerankScore: number | null;
+  };
+  let lastTopCandidates: RecallLogCandidate[] = [];
+
+  const persistRecallLog = (logInput: {
+    outcome: RecallOutcome;
+    gateScore: number | null;
+    usedDecisionGate: boolean;
+    callbackBypassedGate: boolean;
+    timedOut: boolean;
+    timeFilterApplied: RecallResult["timeFilterApplied"];
+    recalledCount: number;
+  }) => {
+    try {
+      db.query(
+        `INSERT OR REPLACE INTO recall_logs (
+          turn_id, session_id, query, outcome, gate_score,
+          used_decision_gate, callback_bypassed_gate, timed_out,
+          time_filter_json, top_candidates_json, recalled_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        turnId,
+        sessionId,
+        query,
+        logInput.outcome,
+        logInput.gateScore,
+        logInput.usedDecisionGate ? 1 : 0,
+        logInput.callbackBypassedGate ? 1 : 0,
+        logInput.timedOut ? 1 : 0,
+        logInput.timeFilterApplied ? JSON.stringify(logInput.timeFilterApplied) : null,
+        lastTopCandidates.length > 0 ? JSON.stringify(lastTopCandidates.slice(0, 8)) : null,
+        logInput.recalledCount,
+        nowMs,
+      );
+    } catch (err) {
+      // 路由日志落盘失败只警告，绝不阻断主召回
+      console.warn("[psyber] recall_logs write failed:", (err as Error).message);
+    }
+  };
+
+  if (!opts.activityHint && !query.trim()) {
+    persistRecallLog({
+      outcome: "skipped_blank",
+      gateScore: null,
+      usedDecisionGate: false,
+      callbackBypassedGate: false,
+      timedOut: false,
+      timeFilterApplied: null,
+      recalledCount: 0,
+    });
     return { skipped: true, items: [], renderedBlock: null, gateScore: null, usedDecisionGate: false };
   }
 
   index.expireOverdueStateCards();
   const memoryDir = path.join(dataDir, "memory");
-
-  const recentSlice =
-    queryWindowTurns > 0 && opts.recentTurns && opts.recentTurns.length > 0
-      ? opts.recentTurns.slice(-queryWindowTurns)
-      : [];
-  const retrievalQuery =
-    recentSlice.length > 0
-      ? `${recentSlice
-          .slice(-2)
-          .map((m) => clipForGate(m.content, 120))
-          .join(" ")} ${query}`.trim()
-      : query;
-
   const exemptDedup = CONTINUE_TRIGGERS.test(query);
   const recentPaths = new Set<string>();
   if (!exemptDedup) {
@@ -468,6 +536,55 @@ export async function recallMemories(opts: {
     return isCardContentValid(r.status);
   });
 
+  // 专名直通（Entity Direct-Match Lane）：先于空档短路检测，支持 emoji 别名直达，且遵守会话近期去重
+  const entityDirectHits = (await loadEntityDirectMatches(memoryDir, query, allValidNonCore)).filter(
+    (m) => !recentPaths.has(m.row.path),
+  );
+  const entityDirectCandidates: CandidateEntry[] = entityDirectHits.map((m) => ({
+    row: m.row,
+    track: "entity_direct",
+    semScore: 0,
+    kwScore: 1,
+    rerankScore: null,
+    finalScore: 1.0,
+    directTitleHit: true,
+  }));
+
+  if (!opts.activityHint && isBlankTurn(query) && entityDirectCandidates.length === 0) {
+    persistRecallLog({
+      outcome: "skipped_blank",
+      gateScore: null,
+      usedDecisionGate: false,
+      callbackBypassedGate: false,
+      timedOut: false,
+      timeFilterApplied: null,
+      recalledCount: 0,
+    });
+    return { skipped: true, items: [], renderedBlock: null, gateScore: null, usedDecisionGate: false };
+  }
+
+  const pastCallbackCue = hasPastCallbackCue(query);
+  const timeFilter = parseStructuredTimeFilter(query, nowMs, clock.timeZone);
+  // 时间词走结构化过滤，不混进语义/FTS 检索词；裁判模型看到的 <conversation> 仍保留原话
+  const searchQuery = timeFilter ? timeFilter.semanticQuery : query;
+  const aliasStopTokens = await loadAliasStopTokens(memoryDir);
+  const ftsBaseOpts = {
+    extraStopTokens: aliasStopTokens,
+    filterHighDf: true,
+  };
+
+  const recentSlice =
+    queryWindowTurns > 0 && opts.recentTurns && opts.recentTurns.length > 0
+      ? opts.recentTurns.slice(-queryWindowTurns)
+      : [];
+  const retrievalQuery =
+    recentSlice.length > 0
+      ? `${recentSlice
+          .slice(-2)
+          .map((m) => clipForGate(m.content, 120))
+          .join(" ")} ${searchQuery}`.trim()
+      : searchQuery;
+
   const allActive: CardIndexRow[] = [];
   const coldRows: CardIndexRow[] = [];
   const coldPathSet = new Set<string>();
@@ -494,7 +611,7 @@ export async function recallMemories(opts: {
       const regText = await fs.readFile(path.join(memoryDir, "threads/REGISTRY.yaml"), "utf8");
       const spaces = loadActivityTriggers(regText);
       for (const sp of spaces) {
-        if (sp.triggers.some((t) => t && retrievalQuery.includes(t))) {
+        if (sp.triggers.some((t) => t && (retrievalQuery.includes(t) || query.includes(t)))) {
           matchedActivitySlug = sp.slug;
           break;
         }
@@ -508,6 +625,7 @@ export async function recallMemories(opts: {
   let gateScore: number | null = null;
   let timedOut = false;
   let usedDecisionGate = false;
+  let callbackBypassedGate = false;
   let hopCount = 0;
   let hopStoppedReason: string | undefined;
   let sufficiencyScore: number | null = null;
@@ -563,8 +681,31 @@ export async function recallMemories(opts: {
   };
 
   const rowByPath = new Map<string, CardIndexRow>(allValidNonCore.map((r) => [r.path, r]));
-  const eligibleForCatalog = allActive.filter((r) => !recentPaths.has(r.path));
-  const eligibleColdRows = coldRows.filter((r) => !recentPaths.has(r.path));
+
+  /**
+   * 执行单次检索流程（可作用于时间窗收窄子集，或全量记忆池）：
+   * 返回非 null 表示被门控主动拦截（skipped），否则结果写入外层 selected/gateScore 等状态。
+   */
+  const runRetrievalPass = async (
+    activePool: CardIndexRow[],
+    coldPool: CardIndexRow[],
+  ): Promise<RecallResult | null> => {
+    selected = [];
+    gateScore = null;
+    timedOut = false;
+    usedDecisionGate = false;
+    callbackBypassedGate = false;
+    lastTopCandidates = [];
+    hop0PoolAnchors = [];
+    hopQueryVec = null;
+    hopCardChunks = null;
+
+    const allowedPaths = new Set<string>();
+    for (const r of activePool) allowedPaths.add(r.path);
+    for (const r of coldPool) allowedPaths.add(r.path);
+
+    const eligibleForCatalog = activePool.filter((r) => !recentPaths.has(r.path));
+    const eligibleColdRows = coldPool.filter((r) => !recentPaths.has(r.path));
 
   /**
    * 收集目录直扫 / 非向量模式下的冷记忆点名候选：
@@ -588,11 +729,13 @@ export async function recallMemories(opts: {
       }
     }
     const rawHits = [
-      ...index.searchFts(query, 12, { includeCold: true }),
-      ...(retrievalQuery !== query ? index.searchFts(retrievalQuery, 12, { includeCold: true }) : []),
+      ...index.searchFts(searchQuery, 12, { ...ftsBaseOpts, includeCold: true }),
+      ...(retrievalQuery !== searchQuery
+        ? index.searchFts(retrievalQuery, 12, { ...ftsBaseOpts, includeCold: true })
+        : []),
     ];
     for (const hit of rawHits) {
-      if (!coldPathSet.has(hit.path) || recentPaths.has(hit.path)) continue;
+      if (!allowedPaths.has(hit.path) || !coldPathSet.has(hit.path) || recentPaths.has(hit.path)) continue;
       const row = rowByPath.get(hit.path);
       if (!row) continue;
       const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
@@ -630,10 +773,11 @@ export async function recallMemories(opts: {
     if (!sensitiveAllowExternalEmbedding && eligibleForCatalog.some((r) => r.space === "sensitive")) {
       const localSensHitPaths = new Set<string>();
       const rawHits = [
-        ...index.searchFts(query, 12),
-        ...(retrievalQuery !== query ? index.searchFts(retrievalQuery, 12) : []),
+        ...index.searchFts(searchQuery, 12, ftsBaseOpts),
+        ...(retrievalQuery !== searchQuery ? index.searchFts(retrievalQuery, 12, ftsBaseOpts) : []),
       ];
       for (const hit of rawHits) {
+        if (!allowedPaths.has(hit.path)) continue;
         const row = rowByPath.get(hit.path);
         if (!row || row.space !== "sensitive" || coldPathSet.has(row.path)) continue;
         const kwScore = Math.min(1, Math.max(0.1, -hit.rank / (-hit.rank + 1.2)));
@@ -695,14 +839,18 @@ export async function recallMemories(opts: {
       usedDecisionGate = true;
       gateScore = res.answers.needs_memory?.noul ?? 0.5;
       if (gateScore < gateThreshold) {
-        return {
-          skipped: true,
-          items: [],
-          renderedBlock: null,
-          gateScore,
-          timedOut: false,
-          usedDecisionGate: true,
-        };
+        if (pastCallbackCue) {
+          callbackBypassedGate = true;
+        } else {
+          return {
+            skipped: true,
+            items: [],
+            renderedBlock: null,
+            gateScore,
+            timedOut: false,
+            usedDecisionGate: true,
+          };
+        }
       }
 
       const spaceKey = matchedActivitySlug ? `thread:${matchedActivitySlug}` : null;
@@ -733,6 +881,14 @@ export async function recallMemories(opts: {
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
       scoredCatalog.sort((a, b) => b.score - a.score);
+      lastTopCandidates = scoredCatalog.slice(0, 8).map((x) => ({
+        path: x.row.path,
+        title: x.row.title,
+        track: x.isCold ? "cold_direct" : "cross_vector",
+        semScore: 0,
+        kwScore: 0,
+        rerankScore: x.score,
+      }));
       hop0PoolAnchors = scoredCatalog
         .filter((x) => !x.isCold)
         .slice(0, 2)
@@ -770,7 +926,7 @@ export async function recallMemories(opts: {
 
     if (matchedActivitySlug) {
       const spaceKey = `thread:${matchedActivitySlug}`;
-      const activityCards = allActive
+      const activityCards = activePool
         .filter((r) => r.space === spaceKey && !recentPaths.has(r.path))
         .slice(0, gateEnabled && !timedOut ? 4 : 3);
       for (const row of activityCards) {
@@ -787,7 +943,7 @@ export async function recallMemories(opts: {
     }
 
     // Step 2: 全局相关性召回（优先 Embedding 余弦 + 可选 FTS5 RRF 混合；超时/报错/未配置自动降级纯 FTS5 2-gram）
-    const remaining = allActive.filter((r) => !selectedPaths.has(r.path) && !recentPaths.has(r.path));
+    const remaining = activePool.filter((r) => !selectedPaths.has(r.path) && !recentPaths.has(r.path));
     let usedEmbedding = false;
     const hasSecondStage = (gateEnabled && !timedOut) || rerankerActive;
     const globalLimit = hasSecondStage ? Math.max(6, candidatePoolLimit) : 5;
@@ -796,10 +952,10 @@ export async function recallMemories(opts: {
     const hybridFtsWithEmbedding = cfg.hybridFtsWithEmbedding === true;
 
     const collectFtsHits = () => {
-      const ftsHits = index.searchFts(query, globalLimit + 6, { includeCold: true });
-      if (retrievalQuery !== query) {
+      const ftsHits = index.searchFts(searchQuery, globalLimit + 6, { ...ftsBaseOpts, includeCold: true });
+      if (retrievalQuery !== searchQuery) {
         const seenFts = new Set(ftsHits.map((h) => h.path));
-        for (const hit of index.searchFts(retrievalQuery, globalLimit + 6, { includeCold: true })) {
+        for (const hit of index.searchFts(retrievalQuery, globalLimit + 6, { ...ftsBaseOpts, includeCold: true })) {
           if (!seenFts.has(hit.path)) {
             ftsHits.push(hit);
             seenFts.add(hit.path);
@@ -808,7 +964,7 @@ export async function recallMemories(opts: {
       }
       const list: Array<{ row: CardIndexRow; kwScore: number; isCold: boolean }> = [];
       for (const hit of ftsHits) {
-        if (selectedPaths.has(hit.path) || recentPaths.has(hit.path)) {
+        if (!allowedPaths.has(hit.path) || selectedPaths.has(hit.path) || recentPaths.has(hit.path)) {
           continue;
         }
         const row = rowByPath.get(hit.path);
@@ -914,60 +1070,40 @@ export async function recallMemories(opts: {
         }
 
         if (hybridFtsWithEmbedding) {
-          // 倒排秩融合（RRF）：同时保住向量语义联想与 FTS5 专名/原话精确字面命中
-          const ftsList = collectFtsHits().filter((x) => !x.isCold);
-          const rrfK = 60;
-          const fused = new Map<
-            string,
-            { row: CardIndexRow; semScore: number; kwScore: number; rrf: number; matchedChunk?: CardChunk }
-          >();
-          for (let i = 0; i < semScored.length && i < globalLimit * 2; i++) {
-            const item = semScored[i]!;
-            fused.set(item.row.path, {
-              row: item.row,
-              semScore: item.score,
-              kwScore: 0,
-              rrf: 1.15 / (rrfK + i + 1),
-              matchedChunk: item.matchedChunk,
-            });
-          }
-          for (let i = 0; i < ftsList.length && i < globalLimit * 2; i++) {
-            const item = ftsList[i]!;
-            if (
-              item.row.space === "sensitive" &&
-              allActive.length >= 10 &&
-              item.kwScore < sensitiveFtsMinScore
-            ) {
-              continue;
-            }
-            const prev = fused.get(item.row.path);
-            const boost = 1.0 / (rrfK + i + 1);
-            if (prev) {
-              prev.kwScore = item.kwScore;
-              prev.rrf += boost;
-            } else {
-              fused.set(item.row.path, {
-                row: item.row,
-                semScore: 0,
-                kwScore: item.kwScore,
-                rrf: boost,
-              });
-            }
-          }
-          const rankedFused = Array.from(fused.values()).sort(
-            (a, b) => b.rrf - a.rrf || b.semScore - a.semScore,
+          // 倒排秩融合（RRF）：复用纯函数 fuseRankListsRrf，生产与离线调参共用同一套逻辑
+          const semTop = semScored.slice(0, globalLimit * 2);
+          const ftsTop = collectFtsHits()
+            .filter(
+              (x) =>
+                !x.isCold &&
+                !(x.row.space === "sensitive" && allActive.length >= 10 && x.kwScore < sensitiveFtsMinScore),
+            )
+            .slice(0, globalLimit * 2);
+          const semByPath = new Map(semTop.map((x) => [x.row.path, x]));
+          const ftsByPath = new Map(ftsTop.map((x) => [x.row.path, x]));
+          const rankedFused = fuseRankListsRrf<CardIndexRow>(
+            [
+              { items: semTop.map((x) => x.row), weight: 1.15 },
+              { items: ftsTop.map((x) => x.row), weight: 1.0 },
+            ],
+            (row) => row.path,
+            { k: 60, limit: globalLimit },
           );
-          for (const item of rankedFused.slice(0, globalLimit)) {
+          for (const fusedItem of rankedFused) {
+            const semHit = semByPath.get(fusedItem.id);
+            const ftsHit = ftsByPath.get(fusedItem.id);
+            const semScore = semHit?.score ?? 0;
+            const kwScore = ftsHit?.kwScore ?? 0;
             candidates.push({
-              row: item.row,
+              row: fusedItem.item,
               track: "cross_vector",
-              semScore: item.semScore,
-              kwScore: item.kwScore,
+              semScore,
+              kwScore,
               rerankScore: null,
-              finalScore: item.semScore > 0 ? item.semScore : item.kwScore,
-              matchedChunk: item.matchedChunk ?? null,
+              finalScore: semScore > 0 ? semScore : kwScore,
+              matchedChunk: semHit?.matchedChunk ?? null,
             });
-            selectedPaths.add(item.row.path);
+            selectedPaths.add(fusedItem.id);
           }
         } else {
           for (const item of semScored.slice(0, globalLimit)) {
@@ -1098,7 +1234,7 @@ export async function recallMemories(opts: {
 
     // 非特定线索闲聊时，补近 72h 活跃 episodes/ 最多 2 条
     if (!usedDecisionGate && !matchedActivitySlug) {
-      const recentDaily = allActive
+      const recentDaily = activePool
         .filter(
           (r) =>
             r.space === "episodes" &&
@@ -1258,14 +1394,18 @@ export async function recallMemories(opts: {
       if (includeNeedsMemory) {
         gateScore = res.answers.needs_memory?.noul ?? 0.5;
         if (gateScore < gateThreshold) {
-          return {
-            skipped: true,
-            items: [],
-            renderedBlock: null,
-            gateScore,
-            timedOut: false,
-            usedDecisionGate: true,
-          };
+          if (pastCallbackCue) {
+            callbackBypassedGate = true;
+          } else {
+            return {
+              skipped: true,
+              items: [],
+              renderedBlock: null,
+              gateScore,
+              timedOut: false,
+              usedDecisionGate: true,
+            };
+          }
         }
       }
 
@@ -1286,12 +1426,31 @@ export async function recallMemories(opts: {
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
       scoredPool.sort((a, b) => b.score - a.score);
+      lastTopCandidates = scoredPool.slice(0, 8).map((x) => ({
+        path: x.entry.row.path,
+        title: x.entry.row.title,
+        track: x.entry.track,
+        semScore: x.entry.semScore,
+        kwScore: x.entry.kwScore,
+        rerankScore: x.score,
+      }));
       hop0PoolAnchors = scoredPool
         .filter((x) => !x.entry.isCold)
         .slice(0, 2)
         .map((x) => x.entry.row.path);
       return null;
     };
+
+    if (candidates.length > 0) {
+      lastTopCandidates = candidates.slice(0, 8).map((c) => ({
+        path: c.row.path,
+        title: c.row.title,
+        track: c.track,
+        semScore: c.semScore,
+        kwScore: c.kwScore,
+        rerankScore: c.rerankScore,
+      }));
+    }
 
     // Step 2.5: 候选池二阶段门控与精排
     if (!usedDecisionGate && rerankerActive && opts.reranker && candidates.length > 0) {
@@ -1354,14 +1513,18 @@ export async function recallMemories(opts: {
         usedDecisionGate = true;
         gateScore = gateOutcome.value.answers.needs_memory?.noul ?? 0.5;
         if (gateScore < gateThreshold) {
-          return {
-            skipped: true,
-            items: [],
-            renderedBlock: null,
-            gateScore,
-            timedOut: false,
-            usedDecisionGate: true,
-          };
+          if (pastCallbackCue) {
+            callbackBypassedGate = true;
+          } else {
+            return {
+              skipped: true,
+              items: [],
+              renderedBlock: null,
+              gateScore,
+              timedOut: false,
+              usedDecisionGate: true,
+            };
+          }
         }
       } else if (gateOutcome.status === "rejected") {
         // 门控超时/异常时绝不绕过门控直接放行精排卡，回落规则阈值
@@ -1393,6 +1556,21 @@ export async function recallMemories(opts: {
             }
           }
           selected = passed.slice(0, 5);
+          lastTopCandidates = orderedItems
+            .map((item): RecallLogCandidate | null => {
+              const c = poolSlice[item.index];
+              if (!c) return null;
+              return {
+                path: c.row.path,
+                title: c.row.title,
+                track: c.track,
+                semScore: c.semScore,
+                kwScore: c.kwScore,
+                rerankScore: item.relevanceScore,
+              };
+            })
+            .filter((x): x is RecallLogCandidate => x !== null)
+            .slice(0, 8);
           hop0PoolAnchors = orderedItems
             .map((item) => poolSlice[item.index])
             .filter((c): c is CandidateEntry => Boolean(c) && !c.isCold)
@@ -1438,6 +1616,92 @@ export async function recallMemories(opts: {
       selected = applyRuleFallback(candidates);
     }
   }
+  return null;
+  };
+
+  // 结构化时间过滤：优先在时间窗（前后各放宽 1 天）内收窄检索，窗口内无记忆或无过线命中时自动回落全集
+  let timeFilterApplied: RecallResult["timeFilterApplied"] = null;
+  let skippedByGateRes: RecallResult | null = null;
+  const blankEntityOnly = !opts.activityHint && isBlankTurn(query) && entityDirectCandidates.length > 0;
+  if (blankEntityOnly) {
+    // 纯 emoji 等空档句命中专名直通时，直接注入专名卡，免去无效的向量/门控模型开销
+    selected = [...entityDirectCandidates];
+  } else if (timeFilter) {
+    const scopedWarm = allActive.filter((r) => matchesTimeFilter(r, timeFilter, clock.timeZone));
+    const scopedCold = coldRows.filter((r) => matchesTimeFilter(r, timeFilter, clock.timeZone));
+    if (scopedWarm.length > 0 || scopedCold.length > 0) {
+      const skippedScoped = await runRetrievalPass(scopedWarm, scopedCold);
+      if (skippedScoped) {
+        skippedByGateRes = skippedScoped;
+        timeFilterApplied = {
+          startDay: timeFilter.startDay,
+          endDay: timeFilter.endDay,
+          fallbackToFull: false,
+        };
+      } else if (selected.length > 0) {
+        timeFilterApplied = {
+          startDay: timeFilter.startDay,
+          endDay: timeFilter.endDay,
+          fallbackToFull: false,
+        };
+      } else {
+        const skippedFull = await runRetrievalPass(allActive, coldRows);
+        if (skippedFull) skippedByGateRes = skippedFull;
+        timeFilterApplied = {
+          startDay: timeFilter.startDay,
+          endDay: timeFilter.endDay,
+          fallbackToFull: true,
+        };
+      }
+    } else {
+      const skippedFull = await runRetrievalPass(allActive, coldRows);
+      if (skippedFull) skippedByGateRes = skippedFull;
+      timeFilterApplied = {
+        startDay: timeFilter.startDay,
+        endDay: timeFilter.endDay,
+        fallbackToFull: true,
+      };
+    }
+  } else {
+    const skippedFull = await runRetrievalPass(allActive, coldRows);
+    if (skippedFull) skippedByGateRes = skippedFull;
+  }
+
+  if (skippedByGateRes) {
+    if (entityDirectCandidates.length === 0) {
+      persistRecallLog({
+        outcome: "skipped_gate",
+        gateScore: skippedByGateRes.gateScore ?? gateScore,
+        usedDecisionGate: Boolean(skippedByGateRes.usedDecisionGate),
+        callbackBypassedGate: false,
+        timedOut: Boolean(skippedByGateRes.timedOut),
+        timeFilterApplied,
+        recalledCount: 0,
+      });
+      return {
+        ...skippedByGateRes,
+        ...(timeFilterApplied ? { timeFilterApplied } : {}),
+      };
+    }
+    // 专名直通绕过 needs_memory 门控拦截：主干记忆不浮出，仅浮出命中的专名卡片
+    selected = [...entityDirectCandidates];
+  } else if (!blankEntityOnly && entityDirectCandidates.length > 0) {
+    // 专名在前，记忆在后（按 path 去重，总上限保持 5 张）
+    const entityPaths = new Set(entityDirectCandidates.map((c) => c.row.path));
+    const rest = selected.filter((c) => !entityPaths.has(c.row.path));
+    selected = [...entityDirectCandidates, ...rest].slice(0, 5);
+  }
+
+  if (lastTopCandidates.length === 0 && selected.length > 0) {
+    lastTopCandidates = selected.slice(0, 8).map((c) => ({
+      path: c.row.path,
+      title: c.row.title,
+      track: c.track,
+      semScore: c.semScore,
+      kwScore: c.kwScore,
+      rerankScore: c.rerankScore,
+    }));
+  }
 
   const renderEntryForCandidate = async (
     cand: CandidateEntry,
@@ -1450,15 +1714,17 @@ export async function recallMemories(opts: {
     const whenMs = cand.row.space === "episodes" ? cand.row.created_at : cand.row.updated_at;
     const whenLabel = vagueWhen(whenMs, nowMs, clock.timeZone);
     const trackLabel =
-      cand.track === "same_activity"
-        ? "同活动"
-        : cand.track === "daily_recent"
-          ? "近期日常"
-          : cand.track === "linked_hop"
-            ? "关联延伸"
-            : cand.track === "cold_direct"
-              ? "点名回忆"
-              : "相关记忆";
+      cand.track === "entity_direct"
+        ? "专名直通"
+        : cand.track === "same_activity"
+          ? "同活动"
+          : cand.track === "daily_recent"
+            ? "近期日常"
+            : cand.track === "linked_hop"
+              ? "关联延伸"
+              : cand.track === "cold_direct"
+                ? "点名回忆"
+                : "相关记忆";
     const customKindTag =
       cand.row.space.startsWith("thread:") && cand.row.kind && cand.row.kind !== "note"
         ? ` · ${cand.row.kind}`
@@ -1498,7 +1764,7 @@ export async function recallMemories(opts: {
     !timedOut &&
     opts.decisionClient &&
     gateScore !== null &&
-    gateScore >= gateThreshold &&
+    (gateScore >= gateThreshold || callbackBypassedGate) &&
     selected.length < 5 &&
     budget - hop0EstimatedChars >= 160
   ) {
@@ -1668,7 +1934,7 @@ export async function recallMemories(opts: {
     usedDecisionGate &&
     !timedOut &&
     gateScore !== null &&
-    gateScore >= gateThreshold &&
+    (gateScore >= gateThreshold || callbackBypassedGate) &&
     budget - hop0EstimatedChars < 160
   ) {
     hopStoppedReason = "budget_full";
@@ -1744,6 +2010,22 @@ export async function recallMemories(opts: {
       ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
       : null;
 
+  const outcome: RecallOutcome =
+    recalled.length > 0
+      ? "recalled"
+      : allValidNonCore.length === 0 || lastTopCandidates.length === 0
+        ? "empty_pool"
+        : "filtered_out";
+  persistRecallLog({
+    outcome,
+    gateScore,
+    usedDecisionGate,
+    callbackBypassedGate,
+    timedOut,
+    timeFilterApplied,
+    recalledCount: recalled.length,
+  });
+
   return {
     skipped: false,
     items: recalled,
@@ -1754,6 +2036,8 @@ export async function recallMemories(opts: {
     hopCount,
     hopStoppedReason,
     sufficiencyScore,
+    ...(callbackBypassedGate ? { callbackBypassedGate: true } : {}),
+    ...(timeFilterApplied ? { timeFilterApplied } : {}),
   };
 }
 
@@ -1860,6 +2144,305 @@ export function getTurnRecallTraces(db: Database, turnId: string): Array<{
   }));
 }
 
+export type RecallOutcome =
+  | "recalled"
+  | "skipped_blank"
+  | "skipped_gate"
+  | "empty_pool"
+  | "filtered_out";
+
+export interface TurnRecallLog {
+  turnId: string;
+  sessionId: string;
+  query: string;
+  outcome: RecallOutcome;
+  gateScore: number | null;
+  usedDecisionGate: boolean;
+  callbackBypassedGate: boolean;
+  timedOut: boolean;
+  timeFilter: { startDay: string; endDay: string; fallbackToFull: boolean } | null;
+  topCandidates: Array<{
+    path: string;
+    title: string;
+    track: string;
+    semScore: number;
+    kwScore: number;
+    rerankScore: number | null;
+  }>;
+  recalledCount: number;
+  createdAt: number;
+}
+
+export function getTurnRecallLog(db: Database, turnId: string): TurnRecallLog | null {
+  type RecallLogRow = {
+    turn_id: string;
+    session_id: string;
+    query: string;
+    outcome: string;
+    gate_score: number | null;
+    used_decision_gate: number;
+    callback_bypassed_gate: number;
+    timed_out: number;
+    time_filter_json: string | null;
+    top_candidates_json: string | null;
+    recalled_count: number;
+    created_at: number;
+  };
+  let row: RecallLogRow | null = null;
+  try {
+    row = db
+      .query(
+        `SELECT turn_id, session_id, query, outcome, gate_score,
+                used_decision_gate, callback_bypassed_gate, timed_out,
+                time_filter_json, top_candidates_json, recalled_count, created_at
+         FROM recall_logs
+         WHERE turn_id = ?`,
+      )
+      .get(turnId) as RecallLogRow | null;
+  } catch {
+    return null;
+  }
+  if (!row) return null;
+  let timeFilter: TurnRecallLog["timeFilter"] = null;
+  if (row.time_filter_json) {
+    try {
+      timeFilter = JSON.parse(row.time_filter_json) as TurnRecallLog["timeFilter"];
+    } catch {
+      timeFilter = null;
+    }
+  }
+  let topCandidates: TurnRecallLog["topCandidates"] = [];
+  if (row.top_candidates_json) {
+    try {
+      const parsed = JSON.parse(row.top_candidates_json);
+      if (Array.isArray(parsed)) topCandidates = parsed;
+    } catch {
+      topCandidates = [];
+    }
+  }
+  return {
+    turnId: row.turn_id,
+    sessionId: row.session_id,
+    query: row.query,
+    outcome: row.outcome as RecallOutcome,
+    gateScore: row.gate_score,
+    usedDecisionGate: row.used_decision_gate === 1,
+    callbackBypassedGate: row.callback_bypassed_gate === 1,
+    timedOut: row.timed_out === 1,
+    timeFilter,
+    topCandidates,
+    recalledCount: row.recalled_count,
+    createdAt: row.created_at,
+  };
+}
+
+export interface RecallMistakeRecord {
+  id: number;
+  turnId: string;
+  sessionId: string | null;
+  query: string;
+  recentTurns: RecallTurnContext[];
+  cardPath: string;
+  cardTitle: string;
+  cardExcerptSnapshot: string;
+  snapshotCommit: string | null;
+  verdict: "noisy" | "missed";
+  note: string | null;
+  /** 原对话轮次时间戳（回放时钟基准；旧记录缺省回落至 createdAt） */
+  turnCreatedAt: number;
+  createdAt: number;
+}
+
+function resolveMemoryGitHead(dataDir?: string): string | null {
+  if (!dataDir) return null;
+  try {
+    const proc = Bun.spawnSync(["git", "-C", path.join(dataDir, "memory"), "rev-parse", "HEAD"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) return null;
+    const head = new TextDecoder().decode(proc.stdout).trim();
+    return /^[0-9a-f]{7,40}$/i.test(head) ? head : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveSafeMemoryCardFile(dataDir: string, cardPath: string): string | null {
+  if (
+    !cardPath ||
+    cardPath.includes("\0") ||
+    cardPath.includes("\\") ||
+    path.isAbsolute(cardPath) ||
+    cardPath.split("/").some((seg) => seg === "..") ||
+    !cardPath.endsWith(".md")
+  ) {
+    return null;
+  }
+  const memoryRoot = path.resolve(dataDir, "memory");
+  const candidate = path.resolve(memoryRoot, cardPath);
+  if (!candidate.startsWith(memoryRoot + path.sep)) return null;
+  try {
+    const realRoot = fsSync.realpathSync(memoryRoot);
+    const realTarget = fsSync.realpathSync(candidate);
+    if (!realTarget.startsWith(realRoot + path.sep)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+function captureRecallMistakeSnapshot(
+  db: Database,
+  input: {
+    turnId: string;
+    cardPath?: string;
+    verdict: "noisy" | "missed";
+    note?: string;
+    nowMs: number;
+    dataDir?: string;
+  },
+): void {
+  try {
+    const logRow = db
+      .query("SELECT session_id, query, created_at FROM recall_logs WHERE turn_id = ? LIMIT 1")
+      .get(input.turnId) as { session_id: string; query: string; created_at: number } | null;
+    const traceRow = !logRow
+      ? (db
+          .query("SELECT session_id, query, created_at FROM recall_traces WHERE turn_id = ? LIMIT 1")
+          .get(input.turnId) as { session_id: string; query: string; created_at: number } | null)
+      : null;
+    const userEv = db
+      .query(
+        `SELECT seq, session_id, content, created_at FROM events
+         WHERE turn_id = ? AND role = 'user' AND status = 'active'
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(input.turnId) as { seq: number; session_id: string; content: string; created_at: number } | null;
+
+    const sessionId = logRow?.session_id ?? traceRow?.session_id ?? userEv?.session_id ?? null;
+    const queryText = logRow?.query ?? traceRow?.query ?? userEv?.content ?? "";
+    const turnCreatedAt = logRow?.created_at ?? traceRow?.created_at ?? userEv?.created_at ?? input.nowMs;
+
+    const recentTurns: RecallTurnContext[] = [];
+    if (userEv && sessionId) {
+      const prevRows = db
+        .query(
+          `SELECT role, content FROM events
+           WHERE session_id = ? AND seq < ? AND status = 'active'
+             AND kind = 'chat' AND role IN ('user', 'assistant')
+           ORDER BY seq DESC LIMIT 4`,
+        )
+        .all(sessionId, userEv.seq) as Array<{ role: "user" | "assistant"; content: string }>;
+      for (const r of prevRows.reverse()) {
+        recentTurns.push({ role: r.role, content: clipForGate(r.content, 240) });
+      }
+    }
+
+    const cardPath = (input.cardPath ?? "").trim();
+    let cardTitle = cardPath;
+    let cardExcerptSnapshot = "";
+    if (cardPath) {
+      const cardRow = db
+        .query("SELECT title FROM card_index WHERE path = ? LIMIT 1")
+        .get(cardPath) as { title: string } | null;
+      if (cardRow?.title) cardTitle = cardRow.title;
+      if (input.dataDir) {
+        const safeFile = resolveSafeMemoryCardFile(input.dataDir, cardPath);
+        if (safeFile) {
+          try {
+            const raw = fsSync.readFileSync(safeFile, "utf8");
+            cardExcerptSnapshot = clipForGate(stripFrontmatter(raw).replace(/\s+/g, " "), 400);
+          } catch {
+            cardExcerptSnapshot = "";
+          }
+        }
+      }
+    }
+
+    const snapshotCommit = resolveMemoryGitHead(input.dataDir);
+    db.query(
+      `INSERT OR IGNORE INTO recall_mistakes (
+        turn_id, session_id, query, recent_turns_json,
+        card_path, card_title, card_excerpt_snapshot, snapshot_commit,
+        verdict, note, turn_created_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.turnId,
+      sessionId,
+      queryText,
+      JSON.stringify(recentTurns),
+      cardPath,
+      cardTitle,
+      cardExcerptSnapshot,
+      snapshotCommit,
+      input.verdict,
+      input.note ?? null,
+      turnCreatedAt,
+      input.nowMs,
+    );
+  } catch (err) {
+    console.warn("[psyber] recall_mistakes snapshot failed:", (err as Error).message);
+  }
+}
+
+export function listRecallMistakes(db: Database, limit = 100): RecallMistakeRecord[] {
+  const capped = Math.max(1, Math.min(500, Math.floor(limit)));
+  let rows: Array<{
+    id: number;
+    turn_id: string;
+    session_id: string | null;
+    query: string;
+    recent_turns_json: string;
+    card_path: string;
+    card_title: string;
+    card_excerpt_snapshot: string;
+    snapshot_commit: string | null;
+    verdict: string;
+    note: string | null;
+    turn_created_at: number | null;
+    created_at: number;
+  }> = [];
+  try {
+    rows = db
+      .query(
+        `SELECT id, turn_id, session_id, query, recent_turns_json,
+                card_path, card_title, card_excerpt_snapshot, snapshot_commit,
+                verdict, note, turn_created_at, created_at
+         FROM recall_mistakes
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(capped) as typeof rows;
+  } catch {
+    return [];
+  }
+  return rows.map((r) => {
+    let recentTurns: RecallTurnContext[] = [];
+    try {
+      const parsed = JSON.parse(r.recent_turns_json);
+      if (Array.isArray(parsed)) recentTurns = parsed;
+    } catch {
+      recentTurns = [];
+    }
+    return {
+      id: r.id,
+      turnId: r.turn_id,
+      sessionId: r.session_id,
+      query: r.query,
+      recentTurns,
+      cardPath: r.card_path,
+      cardTitle: r.card_title,
+      cardExcerptSnapshot: r.card_excerpt_snapshot,
+      snapshotCommit: r.snapshot_commit,
+      verdict: r.verdict === "missed" ? "missed" : "noisy",
+      note: r.note,
+      turnCreatedAt: r.turn_created_at ?? r.created_at,
+      createdAt: r.created_at,
+    };
+  });
+}
+
 export function saveRecallFeedback(
   db: Database,
   input: {
@@ -1868,6 +2451,7 @@ export function saveRecallFeedback(
     verdict: "useful" | "noisy" | "missed";
     note?: string;
     nowMs: number;
+    dataDir?: string;
   },
 ): number {
   const res = db
@@ -1876,5 +2460,15 @@ export function saveRecallFeedback(
        VALUES (?, ?, ?, ?, ?)`,
     )
     .run(input.turnId, input.cardPath ?? null, input.verdict, input.note ?? null, input.nowMs);
+  if (input.verdict === "noisy" || input.verdict === "missed") {
+    captureRecallMistakeSnapshot(db, {
+      turnId: input.turnId,
+      cardPath: input.cardPath,
+      verdict: input.verdict,
+      note: input.note,
+      nowMs: input.nowMs,
+      dataDir: input.dataDir,
+    });
+  }
   return Number(res.lastInsertRowid);
 }

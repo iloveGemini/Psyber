@@ -7,7 +7,7 @@
 
 | 层级 | 载体 | 存储内容 | 修改方式 |
 | :--- | :--- | :--- | :--- |
-| **原始账本 + 派生索引** | SQLite (`psyber.sqlite`) | `events`（只追加对话、具身表达与系统事件）、`event_fts`（历史原文回查全文索引）、`media_assets`、`stickers`、`activity_sessions`、`perception_events`、`card_index`（卡片元信息缓存）、`card_embeddings`（分模型向量缓存）、`card_fts`（FTS5 全文）、`card_links`（`[[短标题]]` 与相对路径双向链接缓存）、`recall_traces`、`recall_feedback`、`task_cursors` | 系统程序确定性维护；除 `events`、`recall_feedback`、`media_assets` 与 `perception_events` 账本外，其余索引表随时可删可全量重建 |
+| **原始账本 + 派生索引** | SQLite (`psyber.sqlite`) | `events`（只追加对话、具身表达与系统事件）、`event_fts`（历史原文回查全文索引）、`media_assets`、`stickers`、`activity_sessions`、`perception_events`、`card_index`（卡片元信息缓存）、`card_embeddings`（分模型向量缓存）、`card_fts`（FTS5 全文）、`card_links`（`[[短标题]]` 与相对路径双向链接缓存）、`recall_traces`、`recall_logs`、`recall_feedback`、`recall_mistakes`、`task_cursors` | 系统程序确定性维护；除 `events`、`recall_feedback`、`recall_mistakes`、`media_assets` 与 `perception_events` 账本外，其余索引表随时可删可全量重建 |
 | **记忆卡片唯一真相** | 磁盘 Markdown (`memory/`) | 常驻成果（`core/`）、情景切片（`episodes/`）、四层时间梗概（`gists/`）、深度反思（`reflections/`）、跨天内容线（`threads/`）、有条件经验（`lessons/`）、实体档案（`entities/`）、逐字原话收藏（`favorite/`）、高敏私密记忆隔离区（`sensitive/`） | 由主 AI 通过原生 5 文件工具直接读写（冷写整理轮含批量写卡辅助工具 `write_episodes`，出差互斥模式下可经外部 `memory_mcp` 受控读写），每次整理任务结束及主对话当轮即时写卡自动 `git commit` 留痕 |
 | **用户自定义系统提示词** | 配置文件 (`config.json`) | 用户显式设定的偏好与约定注入槽（`userPrompt`，独立于 `memory/`，含版本与日期标注及近 5 版发送历史） | 由用户在设置中维护，不混入 AI 自主书写的 `memory/` 记忆库 |
 
@@ -125,9 +125,9 @@ source: live                      # live | import
    - **每日门控（`reflect_daily`）**：`bedtime` 完成后，对比 `memory/` 自上次日反思 commit 到 `HEAD` 的 Git 变更（忽略 `gists/`、`reflections/`、`core/state.md`）。无实质变更则 0 Token 跳过；有实质变更时交由决策槽位（`llm.slots.decision`，原生支持 Google `gemini-decision-1` 的 `POST /v1beta/decisions`，未配时自动降级至 `digest` / `memory_task` / `chat`）判断是否值得启动反思。
    - **周日门控（`reflect_weekly`）**：仅周日 `bedtime` 后额外对比自上周反思 commit 至今的 Git 变更（连同本周已写过的日反思 `reflections/days/*.md` 摘要一起送入决策模型），若新增内容已被日反思充分吸收且无跨天新规律则直接跳过。
    - **自主探索与分流**：反思一旦启动，AI 自主通过 `glob`/`grep`/`read` 扩大查证范围，心路历程写入 `reflections/{days,weeks}/*.md`，成果按作用范围分流至 `core/{self,user,boundaries,mirror,open}.md`、`lessons/`、`threads/` 或 `entities/`。
-3. **极简 3 步召回 + 长卡结构化 Chunk 分块、冷卡点名直击、Decision 联合门控精排与 1 跳双链早停扩展**：
-   - ① 过空档短路后，拼装「当前一句 + 最近 N 轮对话」作为查询窗口与 `<resident_context>` 常驻摘要；
+3. **极简 3 步召回 + 专名直通轨道、查询预处理（时间结构化过滤、三层停用词、回指正则兜底）、长卡 Chunk 分块、冷卡点名直击、Decision 联合门控精排、1 跳双链早停扩展与全量可观测/错题快照回归**：
+   - ① **专名直通与查询预处理（`memory/recall_query.ts`）**：先扫描 `entities/REGISTRY.yaml` 的实体本名与 `aliases`（单非 emoji 字符忽略、emoji 允许，ASCII 词边界校验），命中即走 `entity_direct` 轨道（豁免空档短路与 `needs_memory` 门控拒判，受本会话 2h 去重约束，最终「专名在前、记忆在后」并标注 `[专名直通]`）；其余查询过空档短路（豁免续接触发词与过去回指线索）后，解析显式/相对时间表达式（前后各放宽 1 天）结构化收窄候选池（空窗或无过线命中自动回落全集）并剥离纯时间词；FTS5 查询侧采用三层停用词（通用虚词 + `core/self.md`/`core/user.md` 双方称呼 + 有效卡数 ≥10 时的高 DF ≥60% 词元，带安全退化链）；语义榜与 FTS5 榜通过纯函数 `fuseRankListsRrf` 按名次融合；命中明确过去回指线索（如“上次/还记得/之前说过”）时兜底放行低分 `needs_memory` 门控防漏判；拼装「当前一句 + 最近 N 轮对话」作为查询窗口与 `<resident_context>` 常驻摘要；
    - ② **端到端长卡 Chunk 分块**：短卡（≤ 1,000 字）单块缓存零膨胀；长卡（> 1,000 字）按 Markdown `##`/`###` 小节与段落分块（~700 字/块，带 ~100 字重叠与小节标题头，按 `chunk_hash` 增量缓存至 `card_embeddings`）。粗筛按卡归并取最高分块，精排直接把命中片段（配简短导语）送给裁判，最终注入超预算时优先聚焦展示导语 + 命中片段；
    - ③ **冷热分层（热卡常规召回 + 冷卡点名秒捞 + `obsolete` 彻底隔离）**：`status: obsolete` 彻底退出所有自动召回；有效冷卡（显式 `warmth: cold`、历史 `faded`/`resolved`/`archived` 及 >90 天软淡出 `episodes/`）跳过 `daily_recent`、`same_activity` 与 1 跳联想，但当本轮对话**标题直呼**或跨过更高精准语义/FTS 门槛时，进入独立点名通道并附 `[冷记忆]` 提示经精排确认后精准捞出；
    - ④ **轻量 1 跳双链扩展 + 证据充分性早停**：若门控放行且 Top-5 尚有空位，从派生表 `card_links` 查锚点卡的双向 `[[短标题]]`/相对路径热态邻卡（排除冷卡与 `sensitive/`；无邻卡则 0 额外调用直接结束）；有邻卡时在严格预算内发起至多 1 次并行 `DecisionClient.decide` 判定 `evidence_sufficient` 与 `hop_neighbor_relevance`；
-   - ⑤ 2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断。
+   - ⑤ **2h 本会话去重、预算截断与全量复盘留痕**：2h 本会话去重（续接触发词豁免）并按 3200 字符预算截断；每轮召回决策（`recalled` / `skipped_blank` / `skipped_gate` / `empty_pool` / `filtered_out` 及门控分/过滤前候选）自动写入 `recall_logs`；用户对某轮标注 `noisy`/`missed` 时同步把当轮问句、近 4 轮上下文、卡片标题/摘要与记忆库 Git `HEAD` 冻结到 `recall_mistakes`（按 `(turn_id, card_path, verdict)` 去重），供 `recall_eval.ts` 的 `runMistakesRegression` 离线回归验错。
