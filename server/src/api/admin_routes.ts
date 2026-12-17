@@ -332,6 +332,37 @@ function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | nul
     ) {
       return "perception.desk.streakGraceMin 须在 1..60 分钟之间";
     }
+    if (patch.desk.appCategories !== undefined) {
+      if (
+        !patch.desk.appCategories ||
+        typeof patch.desk.appCategories !== "object" ||
+        Array.isArray(patch.desk.appCategories)
+      ) {
+        return "perception.desk.appCategories 须为键值对象";
+      }
+      const entries = Object.entries(patch.desk.appCategories);
+      if (entries.length > 200) {
+        return "perception.desk.appCategories 最多配置 200 条映射";
+      }
+      const allowedCats = new Set([
+        "coding",
+        "meeting",
+        "browser",
+        "media",
+        "chat",
+        "writing",
+        "other",
+      ]);
+      for (const [k, v] of entries) {
+        const trimmed = k.trim();
+        if (!trimmed || trimmed.length > 64 || /[\0\r\n]/.test(trimmed)) {
+          return "perception.desk.appCategories 应用名须为 1..64 字符的单行字符串";
+        }
+        if (typeof v !== "string" || !allowedCats.has(v)) {
+          return `perception.desk.appCategories 包含不支持的分类「${String(v)}」`;
+        }
+      }
+    }
   }
   if (patch.place !== undefined) {
     if (!patch.place || typeof patch.place !== "object" || Array.isArray(patch.place)) {

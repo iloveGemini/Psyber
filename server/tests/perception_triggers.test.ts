@@ -2541,4 +2541,168 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("未分类桌面应用发现、用户自定义分类映射与账本清空边界", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-unclassified-desk-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 7, 1, 6, 0, 0), tz);
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    try {
+      const token = "psyber-unclassified-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-unclassified",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+
+      const enableRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            enabled: true,
+            desk: { enabled: true },
+          },
+        }),
+      });
+      expect(enableRes.status).toBe(200);
+
+      // 1. 系统进程（Finder）与单次误切（OneShotApp）不进入待分类清单；命中 >= 2 次的未知应用才出现
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Finder" });
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "Finder" });
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "OneShotApp" });
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "MyNicheCAD" });
+      clock.advance(60_000);
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "MyNicheCAD" });
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "NoiseTool" });
+      clock.advance(60_000);
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "NoiseTool" });
+
+      const ledger1 = runtime.perception.getLedger();
+      const names1 = (ledger1.unclassifiedDeskApps ?? []).map((a) => a.appName);
+      expect(names1).toEqual(["NoiseTool", "MyNicheCAD"]);
+
+      // 2. 通过 PATCH /api/v1/settings 保存自定义分类（含 other 忽略），两项均从待分类清单消失，且后续采样按自定义分类生效
+      const patchRes = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            desk: {
+              appCategories: {
+                MyNicheCAD: "coding",
+                NoiseTool: "other",
+              },
+            },
+          },
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchBody = (await patchRes.json()) as {
+        settings: { perception: { desk: { appCategories?: Record<string, string> } } };
+      };
+      expect(patchBody.settings.perception.desk.appCategories).toEqual({
+        MyNicheCAD: "coding",
+        NoiseTool: "other",
+      });
+
+      const ledger2 = runtime.perception.getLedger();
+      expect(ledger2.unclassifiedDeskApps ?? []).toEqual([]);
+
+      clock.advance(60_000);
+      await runtime.perception.ingestDeskSample({
+        idleSec: 0,
+        locked: false,
+        appName: "mynichecad",
+        category: "other",
+      });
+      expect(runtime.perception.getSnapshot().desk?.category).toBe("coding");
+
+      // 3. 清空 desk 账本应清空待分类清单，但保留用户已确认的 appCategories
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "AnotherApp" });
+      clock.advance(60_000);
+      await runtime.perception.ingestDeskSample({ idleSec: 0, locked: false, appName: "AnotherApp" });
+      expect((runtime.perception.getLedger().unclassifiedDeskApps ?? []).map((a) => a.appName)).toEqual([
+        "AnotherApp",
+      ]);
+
+      await runtime.perception.clearLedger("desk");
+      expect(runtime.perception.getLedger().unclassifiedDeskApps ?? []).toEqual([]);
+      expect(runtime.config.perception?.desk?.appCategories).toEqual({
+        MyNicheCAD: "coding",
+        NoiseTool: "other",
+      });
+
+      // 4. 非法分类值被 400 拦截
+      const badPatch = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            desk: {
+              appCategories: { Foo: "invalid_cat" },
+            },
+          },
+        }),
+      });
+      expect(badPatch.status).toBe(400);
+
+      // 5. 大小写仅不同的重复键自动去重，不留幽灵旧键
+      const dupPatch = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            desk: {
+              appCategories: {
+                MyNicheCAD: "writing",
+                mynichecad: "coding",
+              },
+            },
+          },
+        }),
+      });
+      expect(dupPatch.status).toBe(200);
+      expect(runtime.config.perception?.desk?.appCategories).toEqual({
+        mynichecad: "coding",
+      });
+
+      // 6. dominantCategory 为 other 时，短暂切到 Safari/Finder 不应把 Safari/Finder 写成主要活动
+      for (let i = 0; i < 6; i++) {
+        clock.advance(60_000);
+        await runtime.perception.ingestDeskSample({
+          idleSec: 0,
+          locked: false,
+          appName: "UnmappedApp",
+        });
+      }
+      clock.advance(60_000);
+      const safariSigs = await runtime.perception.ingestDeskSample({
+        idleSec: 0,
+        locked: false,
+        appName: "Safari",
+      });
+      const streakAfterSafari = safariSigs.find((s) => s.eventType === "desk.active_streak");
+      expect(streakAfterSafari).toBeDefined();
+      expect(streakAfterSafari!.summary).toContain("主要为其他");
+      expect(streakAfterSafari!.summary).not.toContain("Safari");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

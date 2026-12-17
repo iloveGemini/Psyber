@@ -2506,10 +2506,27 @@ class AppController {
     return _api.getPerceptionLedger(profile, limit: limit);
   }
 
+  ValueNotifier<List<UnclassifiedDeskAppView>> get localUnclassifiedDeskAppsNotifier =>
+      perceptionReporter.localUnclassifiedDeskAppsNotifier;
+
+  Future<SettingsSnapshot?> updateDeskAppCategories(Map<String, String> categories) {
+    return patchSettings(<String, dynamic>{
+      'perception': <String, dynamic>{
+        'desk': <String, dynamic>{
+          'appCategories': categories,
+        },
+      },
+    });
+  }
+
   Future<int?> clearPerceptionLedger(String scope) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.clearPerceptionLedger(profile, scope);
+    final deleted = await _api.clearPerceptionLedger(profile, scope);
+    if (scope == 'desk' || scope == 'all') {
+      perceptionReporter.clearLocalUnclassifiedApps();
+    }
+    return deleted;
   }
 
   Future<void> respondToApproval({
