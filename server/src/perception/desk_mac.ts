@@ -4,33 +4,37 @@ const CATEGORY_PATTERNS: Array<{ category: DeskAppCategory; patterns: RegExp[] }
   {
     category: "coding",
     patterns: [
-      /\b(?:visual studio code|code|cursor|xcode|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|android studio|antigravity|windsurf|alacritty|kitty|wezterm|sublime|neovide|datagrip|tableplus|postman|insomnia|docker)\b/i,
+      /\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b/i,
     ],
   },
   {
     category: "meeting",
-    patterns: [/\b(?:zoom|tencent\s*meeting|facetime|webex|microsoft teams|google meet|voov)\b|腾讯会议/i],
+    patterns: [
+      /\b(?:zoom|tencent\s*meeting|facetime|webex|microsoft teams|google meet|voov|skype|whereby|loom|around|gather)\b|腾讯会议|飞书会议|钉钉会议/i,
+    ],
   },
   {
     category: "chat",
     patterns: [
-      /\b(?:wechat|telegram|slack|discord|messages|qq|dingtalk|lark|signal|whatsapp|psyber)\b|微信|信息|钉钉|飞书/i,
+      /\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣/i,
     ],
   },
   {
     category: "browser",
-    patterns: [/\b(?:safari|chrome|arc|firefox|brave|edge|opera|vivaldi|orion|dia|zen browser)\b/i],
+    patterns: [
+      /\b(?:safari|chrome|chromium|arc|firefox|brave|edge|opera|vivaldi|orion|dia|zen browser|tor browser|duckduckgo|comet|sigmaos|sidekick|floorp|librewolf|waterfox)\b|浏览器|夸克/i,
+    ],
   },
   {
     category: "media",
     patterns: [
-      /\b(?:music|spotify|netease|qqmusic|iina|vlc|quicktime|potplayer|infuse|tv|podcasts|bilibili|youtube)\b|音乐|网易云|qq音乐|播客/i,
+      /\b(?:music|spotify|netease|qqmusic|iina|vlc|mpv|quicktime|potplayer|infuse|plex|jellyfin|elmedia|movist|tv|podcasts|bilibili|youtube|photos|preview|audacity|garageband|logic pro|ableton|final cut|davinci resolve|premiere|after effects|capcut|steam|epic games|minecraft|twitch|douyin|tiktok)\b|音乐|网易云|qq音乐|汽水音乐|酷狗|酷我|播客|小宇宙|喜马拉雅|照片|预览|剪映|抖音|原神/i,
     ],
   },
   {
     category: "writing",
     patterns: [
-      /\b(?:obsidian|notion|bear|typora|pages|word|notes|ulysses|craft|logseq|roam|linear|figma|sketch|keynote|numbers|excel)\b|备忘录/i,
+      /\b(?:obsidian|notion|bear|typora|pages|word|notes|ulysses|craft|logseq|roam|linear|figma|sketch|canva|photoshop|illustrator|indesign|lightroom|affinity|pixelmator|miro|whimsical|freeform|keynote|numbers|excel|powerpoint|wps|libreoffice|calibre|kindle|books|ibooks|readwise|reeder|netnewswire|zotero|mendeley|marginnote|goodnotes|notability|xmind|mindnode|heptabase|flomo|cubox|anytype|capacities|remnote|anki|ia writer|scrivener|byword|mweb|yuque|wolai|flowus|reminders|calendar|things|omnifocus|todoist|ticktick|fantastical|pdf expert|adobe acrobat|skim)\b|备忘录|无边记|图书|语雀|提醒事项|日历|滴答清单/i,
     ],
   },
 ];

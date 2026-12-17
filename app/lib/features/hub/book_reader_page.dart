@@ -137,11 +137,18 @@ class _BookReaderPageState extends State<BookReaderPage> {
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.addListener(_onActivityChanged);
     widget.controller.identityNotifier.addListener(_onActivityChanged);
+    unawaited(
+      widget.controller.perceptionReporter.setInAppActivity(
+        'reading',
+        detail: widget.bookTitle,
+      ),
+    );
     unawaited(_loadInitial());
   }
 
   @override
   void dispose() {
+    unawaited(widget.controller.perceptionReporter.clearInAppActivity('reading'));
     _syncDebounce?.cancel();
     if (_loadedChapters.isNotEmpty &&
         (_chapterIndex != _lastSyncedChapter || _currentParaIndex != _lastSyncedPara)) {

@@ -508,6 +508,33 @@ function validatePulsePatch(patch: Partial<PulseConfig>): string | null {
   if (patch.logEnabled !== undefined && typeof patch.logEnabled !== "boolean") {
     return "pulse.logEnabled 须为布尔值";
   }
+  if (patch.solitude !== undefined) {
+    if (!patch.solitude || typeof patch.solitude !== "object" || Array.isArray(patch.solitude)) {
+      return "pulse.solitude 必须为对象";
+    }
+    if (patch.solitude.enabled !== undefined && typeof patch.solitude.enabled !== "boolean") {
+      return "pulse.solitude.enabled 须为布尔值";
+    }
+    if (
+      patch.solitude.dailyBudget !== undefined &&
+      (!isNumInRange(patch.solitude.dailyBudget, 0, 12) ||
+        !Number.isInteger(patch.solitude.dailyBudget))
+    ) {
+      return "pulse.solitude.dailyBudget 须为 0..12 之间的整数";
+    }
+    if (
+      patch.solitude.minCooldownMin !== undefined &&
+      !isNumInRange(patch.solitude.minCooldownMin, 30, 1440)
+    ) {
+      return "pulse.solitude.minCooldownMin 须在 30..1440 分钟之间";
+    }
+    if (
+      patch.solitude.threshold !== undefined &&
+      !isNumInRange(patch.solitude.threshold, 0, 1)
+    ) {
+      return "pulse.solitude.threshold 须在 0..1 之间";
+    }
+  }
   return null;
 }
 

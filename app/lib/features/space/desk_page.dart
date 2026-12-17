@@ -1484,6 +1484,17 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     _images = List<String>.of(d?.images ?? const <String>[]);
     _unlockAt = d?.unlockAt;
     _editing = d == null;
+    _syncWritingPresence();
+  }
+
+  void _syncWritingPresence() {
+    if (_editing) {
+      unawaited(
+        widget.controller.perceptionReporter.setInAppActivity('writing', detail: '书桌'),
+      );
+    } else {
+      unawaited(widget.controller.perceptionReporter.clearInAppActivity('writing'));
+    }
   }
 
   @override
@@ -1506,6 +1517,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
 
   @override
   void dispose() {
+    unawaited(widget.controller.perceptionReporter.clearInAppActivity('writing'));
     _folderCtrl.dispose();
     _titleCtrl.dispose();
     _contentCtrl.dispose();
@@ -1524,6 +1536,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
           _images = List<String>.of(_detail!.images);
           _unlockAt = _detail!.unlockAt;
         });
+        _syncWritingPresence();
       } else {
         widget.onClose?.call();
       }
@@ -1582,6 +1595,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
           _editing = false;
           _saving = false;
         });
+        _syncWritingPresence();
         if (saved != null) widget.onSavedDetail?.call(saved);
       } else {
         Navigator.of(context).pop();
@@ -1729,7 +1743,10 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
               if (!isNew && !_editing && !concealed)
                 IconButton(
                   tooltip: '编辑',
-                  onPressed: () => setState(() => _editing = true),
+                  onPressed: () {
+                    setState(() => _editing = true);
+                    _syncWritingPresence();
+                  },
                   icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
                 ),
               IconButton(

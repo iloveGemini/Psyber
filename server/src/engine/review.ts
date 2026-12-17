@@ -66,6 +66,54 @@ export interface TidyReviewSummary {
   reason?: string;
 }
 
+export interface ReviewLogEntry {
+  ts: string;
+  taskType: "daily_wrapup" | "bedtime";
+  mode: "hot" | "cold";
+  status: TidyReviewSummary["status"];
+  stage: "stage_b" | "stage_c";
+  model?: string;
+  timeoutMs: number;
+  stageBMs: number;
+  stageCMs?: number;
+  totalMs: number;
+  batchEvents: number;
+  stageATouchedCount: number;
+  stageCTouchedCount?: number;
+  rawIssuesCount: number;
+  filteredIssuesCount: number;
+  droppedIssuesCount: number;
+  droppedReasons?: ReviewDropReason[];
+  fixed: number;
+  rejected: number;
+  summary?: string;
+  error?: string;
+}
+
+const REVIEW_LOG_MAX_BYTES = 2 * 1024 * 1024;
+export const REVIEW_LOG_REL = path.join("logs", "review.jsonl");
+
+/** 追加写入 <dataDir>/logs/review.jsonl（单文件超过 2MB 自动轮转至 review.jsonl.1，异常绝不阻断整理） */
+export async function appendReviewLog(dataDir: string, entry: ReviewLogEntry): Promise<void> {
+  const logPath = path.join(dataDir, REVIEW_LOG_REL);
+  try {
+    await fs.mkdir(path.dirname(logPath), { recursive: true });
+    try {
+      const stat = await fs.stat(logPath);
+      if (stat.size >= REVIEW_LOG_MAX_BYTES) {
+        const rotated = `${logPath}.1`;
+        await fs.rm(rotated, { force: true }).catch(() => {});
+        await fs.rename(logPath, rotated);
+      }
+    } catch {
+      // 首次写入文件尚不存在
+    }
+    await fs.appendFile(logPath, `${JSON.stringify(entry)}\n`, "utf8");
+  } catch (err) {
+    console.warn("[tidy:review] 写入 review.jsonl 失败:", (err as Error).message);
+  }
+}
+
 export const MIN_QUOTE_LEN = 4;
 const MAX_REVISION_STEPS = 12;
 const MAX_LCS_CELLS = 250_000;

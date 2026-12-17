@@ -24,6 +24,59 @@ export function isValidIanaTimeZone(tz: string): boolean {
 }
 
 /**
+ * 计算指定 IANA 时区在给定时刻相对 UTC 的偏移分钟数（如 Asia/Shanghai 与 Asia/Taipei 均为 +480）。
+ * 用于识别同偏移量等价时区，防止跨端反复触发伪时区切换。
+ */
+export function getTimeZoneOffsetMinutes(timeZone: string, atMs: number): number | null {
+  if (!Number.isFinite(atMs)) return null;
+  try {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    const parts = dtf.formatToParts(new Date(atMs));
+    const map: Record<string, number> = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = Number(p.value);
+    }
+    const asUtcMs = Date.UTC(
+      map.year!,
+      (map.month! || 1) - 1,
+      map.day! || 1,
+      map.hour! || 0,
+      map.minute! || 0,
+      map.second! || 0,
+    );
+    return Math.round((asUtcMs - Math.floor(atMs / 1000) * 1000) / 60_000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断两个 IANA 时区在全年（当前时刻 + 当年冬夏两季）是否具有完全一致的 UTC 偏移。
+ * 既能防抖 Asia/Shanghai ↔ Asia/Taipei 等同偏移无夏令时别名，又不会误吞跨夏令时地区（如 Phoenix ↔ Denver）。
+ */
+export function areTimeZonesEquivalent(tzA: string, tzB: string, atMs: number): boolean {
+  if (tzA === tzB) return true;
+  if (!Number.isFinite(atMs)) return false;
+  const year = new Date(atMs).getUTCFullYear();
+  const samplePoints = [atMs, Date.UTC(year, 0, 1, 12, 0, 0), Date.UTC(year, 6, 1, 12, 0, 0)];
+  for (const ts of samplePoints) {
+    const offA = getTimeZoneOffsetMinutes(tzA, ts);
+    const offB = getTimeZoneOffsetMinutes(tzB, ts);
+    if (offA === null || offB === null || offA !== offB) return false;
+  }
+  return true;
+}
+
+/**
  * 中国法定节假日与调休补班日简表（按 YYYY-MM-DD 索引）。
  * 仅用于环境上下文标注“调休工作日 / 元旦假期”等，不承担严格政务合规逻辑。
  */

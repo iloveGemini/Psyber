@@ -159,7 +159,7 @@ const DEFAULT_GATE_HOP_NEIGHBOR_RELEVANCE: RecallGateQuestionSpec = {
  */
 async function loadResidentContextForGate(memoryDir: string): Promise<string | null> {
   const specs: Array<{ rel: string; label: string; maxChars: number }> = [
-    { rel: "core/open.md", label: "未完挂念", maxChars: 450 },
+    { rel: "core/open.md", label: "未完挂念与想做的事", maxChars: 800 },
     { rel: "core/state.md", label: "近期状态", maxChars: 400 },
     { rel: "core/user.md", label: "对方档案", maxChars: 350 },
     { rel: "core/self.md", label: "自我档案", maxChars: 220 },

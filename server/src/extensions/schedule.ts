@@ -67,7 +67,9 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
     out.push(
       `一次性闹钟：${
         sc.alarms.length
-          ? sc.alarms.map((a) => `[${a.id}] ${a.atText} ${a.note}`).join("；")
+          ? sc.alarms
+              .map((a) => `[${a.id}]${a.mode === "solitude" ? "[独处]" : ""} ${a.atText} ${a.note}`)
+              .join("；")
           : "没有"
       }`,
     );
@@ -174,9 +176,12 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
 
   out.push(
     "",
-    "排作息说明（传 schedule + why 全量替换，没写的会被清空）：",
+    "快捷增量闹钟（只传 addAlarm，不清空现有 daily / dnd / triggers / 其他闹钟）：",
+    "- addAlarm：{ inMinutes?: 1..10080, at?: \"YYYY-MM-DD HH:mm\", note, mode?: \"chat\" | \"solitude\" }；inMinutes 与 at 二选一；mode=\"solitude\" 为独处自约闹钟（到点安静忙自己的事，无视用户勿扰）。",
+    "",
+    "全量重排作息说明（传 schedule + why 全量替换，没写的会被清空）：",
     "- daily：每天定点 [{ at, note? }]，at 用 24 小时制 HH:mm（如 21:30）。",
-    "- alarms：一次性闹钟 [{ id?, at, note }]，at 用本地时间（如 2026-11-30 19:00 或 ISO 8601）；保留已有闹钟须原样带回 id。",
+    "- alarms：一次性闹钟 [{ id?, at, note, mode? }]，at 用本地时间（如 2026-11-30 19:00 或 ISO 8601）；mode 可选 chat（默认）或 solitude（独处）；保留已有闹钟须原样带回 id。",
     "- dnd：我的定时勿扰 [{ when: { time: { from, to } }, except?: { urgent?: boolean }, note? }]（HH:mm，可跨零点）。不写 except 表示勿扰时段内用户消息照常落盘但不立刻叫醒、出勿扰再醒来看；except: { urgent: true } 表示仅标急时立刻叫醒。",
     `- triggers：感知条件唤醒 [{ id?, on, match?, between?, cooldownMin?, once?, note }]；on 可选 ${RESIDENT_TRIGGER_EVENTS.join(" / ")}；match 可选 { value, minMinutes, fromBusyMin, category, weatherKinds }；desk.active_streak 必填 match.minMinutes；cooldownMin 默认 180（30..1440）；once: true 表示命中一次后自动失效；note 是留给醒来时的自己的提示便签（必填，写清为什么让这个信号叫醒自己、醒来打算做什么；暂时没想好也可以写“醒来看看再说”）；保留已有触发器须原样带回 id。`,
   );
@@ -186,8 +191,9 @@ function formatScheduleView(deps: RegisterScheduleToolDeps): string {
 
 /**
  * 注册 Tier 3 自主作息管理工具 `schedule`（参考 Psyche 设计）：
- * - 不传 schedule：查看现行作息、下次唤醒、今日额度、勿扰状态与字段说明；
- * - 传 schedule + why：全量替换 Psyber 自己的作息（daily / alarms / dnd），实时生效并重排精准定时器。
+ * - 不传 schedule 与 addAlarm：查看现行作息、下次唤醒、今日额度、勿扰状态与字段说明；
+ * - 传 addAlarm：轻量增量新增一条临时一次性闹钟（支持 inMinutes / at 与 mode="solitude"），不覆盖既有作息；
+ * - 传 schedule + why：全量替换 Psyber 自己的作息（daily / alarms / dnd / triggers），实时生效并重排精准定时器。
  */
 export function registerScheduleTool(
   registry: ToolRegistry,
@@ -198,7 +204,7 @@ export function registerScheduleTool(
     tier: 3,
     security: "auto",
     description:
-      "查看或重排我的自主作息与感知条件唤醒（每天定点 daily、一次性闹钟 alarms、我的勿扰时段 dnd、感知条件触发器 triggers）。不传 schedule 查看现行作息、已开启感知源与今日唤醒额度；传 schedule + why 全量替换。",
+      "查看或管理我的自主作息与临时唤醒（每天定点 daily、一次性闹钟 alarms、我的勿扰时段 dnd、感知条件触发器 triggers）。不传参查看现行作息；只传 addAlarm 轻量增量设一条临时闹钟（支持 inMinutes 与独处 mode）；传 schedule + why 全量替换。",
     tags: [
       "schedule",
       "alarm",
@@ -209,6 +215,7 @@ export function registerScheduleTool(
       "trigger",
       "perception",
       "circadian",
+      "solitude",
       "作息",
       "闹钟",
       "定时",
@@ -217,13 +224,40 @@ export function registerScheduleTool(
       "勿扰",
       "触发器",
       "感知",
+      "独处",
     ],
     parameters: {
       type: "object",
       properties: {
+        addAlarm: {
+          type: "object",
+          description:
+            "轻量增量新增一条临时一次性闹钟（不覆盖现有的 daily / dnd / triggers / 其他闹钟）。适合临时想过一会儿拉醒自己或给自己留一段独处时间。",
+          properties: {
+            inMinutes: {
+              type: "integer",
+              description: "多少分钟后唤醒自己（1..10080，与 at 二选一）",
+            },
+            at: {
+              type: "string",
+              description: "具体未来时刻：YYYY-MM-DD HH:mm 或 ISO 8601（与 inMinutes 二选一）",
+            },
+            note: {
+              type: "string",
+              description: "到点提醒自己的事由（必填，最多 240 字）",
+            },
+            mode: {
+              type: "string",
+              enum: ["chat", "solitude"],
+              description:
+                "chat=常规唤醒（默认）；solitude=独处自约闹钟（到点安静忙自己的事，即使对方挂勿扰也会准时醒来）",
+            },
+          },
+          required: ["note"],
+        },
         schedule: {
           type: "object",
-          description: "要重排作息时传入（全量替换，未传字段会清空）；省略表示仅查看现行作息",
+          description: "要全量重排作息时传入（未传字段会清空）；仅追加一条临时闹钟请改用 addAlarm；均省略表示查看现行作息",
           properties: {
             daily: {
               type: "array",
@@ -247,6 +281,11 @@ export function registerScheduleTool(
                     description: "未来时间：YYYY-MM-DD HH:mm 或 ISO 8601（如 2026-11-30T19:00）",
                   },
                   note: { type: "string", description: "到点提醒自己的事由（必填，最多 240 字）" },
+                  mode: {
+                    type: "string",
+                    enum: ["chat", "solitude"],
+                    description: "chat=常规唤醒（默认）；solitude=独处自约闹钟",
+                  },
                 },
                 required: ["at", "note"],
               },
@@ -352,12 +391,52 @@ export function registerScheduleTool(
         },
         why: {
           type: "string",
-          description: "重排作息时必填：为什么这么排",
+          description: "传 schedule 全量重排作息时必填：为什么这么排（使用 addAlarm 时可省略）",
         },
       },
     },
     execute: async (args) => {
-      if (args.schedule === undefined || args.schedule === null) {
+      const hasAddAlarm = args.addAlarm !== undefined && args.addAlarm !== null;
+      const hasSchedule = args.schedule !== undefined && args.schedule !== null;
+
+      if (hasAddAlarm && hasSchedule) {
+        return {
+          ok: false,
+          output: "addAlarm 与 schedule 请分开调用：只需加一条临时闹钟时只传 addAlarm 即可。",
+        };
+      }
+
+      if (hasAddAlarm) {
+        if (typeof args.addAlarm !== "object" || Array.isArray(args.addAlarm)) {
+          return { ok: false, output: "addAlarm 应为对象 { inMinutes? / at?, note, mode? }。" };
+        }
+        const a = args.addAlarm as Record<string, unknown>;
+        const cfg = deps.getConfig();
+        const nowMs = deps.clock.now();
+        try {
+          const created = deps.scheduleStore.addOneShotAlarm({
+            inMinutes: a.inMinutes as number | undefined,
+            at: a.at as string | number | undefined,
+            note: typeof a.note === "string" ? a.note : "",
+            mode: a.mode as "chat" | "solitude" | undefined,
+            nowMs,
+            timeZone: cfg.timezone,
+          });
+          deps.onScheduleUpdated();
+          const modeTag = created.mode === "solitude" ? "（独处自约）" : "";
+          return {
+            ok: true,
+            output: `已新增临时闹钟 [${created.id}]${modeTag}：${localDateTime(created.at, cfg.timezone)}｜${created.note}\n\n${formatScheduleView(deps)}`,
+          };
+        } catch (err) {
+          if (err instanceof ScheduleError) {
+            return { ok: false, output: err.message };
+          }
+          throw err;
+        }
+      }
+
+      if (!hasSchedule) {
         return { ok: true, output: formatScheduleView(deps) };
       }
 

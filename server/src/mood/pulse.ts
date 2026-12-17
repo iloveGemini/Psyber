@@ -58,7 +58,7 @@ export interface PulseSnapshotInput extends PulseHardGateInput {
   todayWakes?: PulseTodayWakeTrace[];
   /** core/state.md 过滤过期后的有效条目 */
   activeStateItems?: string[];
-  /** core/open.md 未闭环挂念 */
+  /** core/open.md 未完挂念与想做的事 */
   openItems?: string[];
   /** core/dates.md 今明两天重要日子 */
   upcomingDates?: string[];
@@ -70,11 +70,28 @@ export interface PulseSnapshotInput extends PulseHardGateInput {
   recentConversationTail?: string[];
   /** Psyber 当前个签或门牌便签 */
   residentMoodNote?: string | null;
+  /** 可选：独处轨当日剩余额度（仅独处门控快照注入） */
+  solitudeBudgetRemaining?: number;
+  /** 可选：上次独处唤醒完成时间（仅独处门控快照注入） */
+  lastSolitudeMs?: number | null;
+}
+
+export interface PulseSolitudeHardGateInput {
+  nowMs: number;
+  inSleepWindow: boolean;
+  inResidentDnd: boolean;
+  cinemaActive: boolean;
+  proactiveEnabled: boolean;
+  solitudeBudgetRemaining: number;
+  lastUserMessageMs: number | null;
+  lastSolitudeMs: number | null;
+  lastSolitudeEvalMs: number | null;
 }
 
 export interface PulseLogEntry {
   ts: string;
   mode: PulseMode;
+  track?: "reach_out" | "solitude";
   gatePassed: boolean;
   blockReason?: string;
   fallback?: string;
@@ -123,18 +140,32 @@ const DEFAULT_WAKE_GATE_SPEC: WakeGateQuestionSpec = {
     "对方正处于深度专注/开会/驾驶/睡眠/显疲惫勿扰，或今日已为同一件事唤醒过（含已选择沉默），或刚聊完不久，或属于无事找事式的机械打卡寒暄。",
 };
 
-/** 解析 `prompts/wake-gate.md` 的 `# worth_reaching_out` 与 `## true` / `## false` 双边判据 */
-export function parseWakeGatePrompt(body: string): WakeGateQuestionSpec {
-  const startMatch = /^#\s+worth_reaching_out[ \t]*\r?$/im.exec(body);
+const DEFAULT_SOLO_GATE_SPEC: WakeGateQuestionSpec = {
+  instructions:
+    "根据 `<pulse_snapshot>` 中的客观处境清单，判断此刻是否适合唤醒主模型进入一次安静的独处时间（不去打扰对方，自己看书、记笔记、查资料、整理抽屉或更新状态）。",
+  trueDescription:
+    "对方正在忙/开会/勿扰/关门或存在安静空档，且手头有自己想推进的事、没读完的书或近期挂念，适合安静独处。",
+  falseDescription:
+    "刚刚还在和对方高频对话，或刚结束一次独处不久、处于深夜睡眠窗或今日已多次独处。",
+};
+
+function parseGateSection(
+  body: string,
+  sectionName: string,
+  fallback: WakeGateQuestionSpec,
+): WakeGateQuestionSpec {
+  const startMatch = new RegExp(`^#\\s+${sectionName}[ \\t]*\\r?$`, "im").exec(body);
   let section: string;
   if (startMatch) {
     const afterHeading = body.slice(startMatch.index + startMatch[0].length);
     const nextH1 = /\r?\n#\s+\S/.exec(afterHeading);
     section = (nextH1 ? afterHeading.slice(0, nextH1.index) : afterHeading).trim();
-  } else {
+  } else if (sectionName === "worth_reaching_out") {
     section = body.trim();
+  } else {
+    return fallback;
   }
-  if (!section) return DEFAULT_WAKE_GATE_SPEC;
+  if (!section) return fallback;
 
   const subRe = /^##\s+(true|false)[ \t]*\r?$/gim;
   const matches: Array<{ key: "true" | "false"; start: number; contentStart: number }> = [];
@@ -148,14 +179,14 @@ export function parseWakeGatePrompt(body: string): WakeGateQuestionSpec {
   }
   if (matches.length === 0) {
     return {
-      ...DEFAULT_WAKE_GATE_SPEC,
-      instructions: section || DEFAULT_WAKE_GATE_SPEC.instructions,
+      ...fallback,
+      instructions: section || fallback.instructions,
     };
   }
 
-  const instructions = section.slice(0, matches[0]!.start).trim() || DEFAULT_WAKE_GATE_SPEC.instructions;
-  let trueDescription = DEFAULT_WAKE_GATE_SPEC.trueDescription;
-  let falseDescription = DEFAULT_WAKE_GATE_SPEC.falseDescription;
+  const instructions = section.slice(0, matches[0]!.start).trim() || fallback.instructions;
+  let trueDescription = fallback.trueDescription;
+  let falseDescription = fallback.falseDescription;
   for (let i = 0; i < matches.length; i++) {
     const cur = matches[i]!;
     const nextStart = i + 1 < matches.length ? matches[i + 1]!.start : section.length;
@@ -165,6 +196,65 @@ export function parseWakeGatePrompt(body: string): WakeGateQuestionSpec {
     else falseDescription = text;
   }
   return { instructions, trueDescription, falseDescription };
+}
+
+/** 解析 `prompts/wake-gate.md` 的 `# worth_reaching_out` 与 `## true` / `## false` 双边判据 */
+export function parseWakeGatePrompt(body: string): WakeGateQuestionSpec {
+  return parseGateSection(body, "worth_reaching_out", DEFAULT_WAKE_GATE_SPEC);
+}
+
+/** 解析 `prompts/wake-gate.md` 的 `# worth_solo_action` 与 `## true` / `## false` 双边判据 */
+export function parseSoloGatePrompt(body: string): WakeGateQuestionSpec {
+  return parseGateSection(body, "worth_solo_action", DEFAULT_SOLO_GATE_SPEC);
+}
+
+/** 独处轨第 1 层确定性硬门禁（0 Token）：允许对方勿扰或关门时安静独处，仅拦睡眠窗、自设勿扰、观影、热聊与额度/冷却 */
+export function evaluateSolitudeHardGate(
+  input: PulseSolitudeHardGateInput,
+  cfgInput?: Partial<PulseConfig>,
+): { allowed: true } | { allowed: false; blockReason: string } {
+  const cfg = mergePulseConfig(cfgInput);
+  if (cfg.mode === "off") {
+    return { allowed: false, blockReason: "pulse_off" };
+  }
+  const sol = cfg.solitude;
+  if (!sol?.enabled) {
+    return { allowed: false, blockReason: "solitude_disabled" };
+  }
+  if (input.inSleepWindow) {
+    return { allowed: false, blockReason: "in_sleep_window" };
+  }
+  if (input.inResidentDnd) {
+    return { allowed: false, blockReason: "in_resident_dnd" };
+  }
+  if (input.cinemaActive) {
+    return { allowed: false, blockReason: "cinema_active" };
+  }
+  if (!input.proactiveEnabled) {
+    return { allowed: false, blockReason: "proactive_disabled" };
+  }
+  if (input.solitudeBudgetRemaining <= 0) {
+    return { allowed: false, blockReason: "solitude_budget_exhausted" };
+  }
+  if (
+    input.lastUserMessageMs !== null &&
+    input.nowMs - input.lastUserMessageMs < PULSE_ACTIVE_CHAT_WINDOW_MS
+  ) {
+    return { allowed: false, blockReason: "user_in_active_chat" };
+  }
+  if (
+    input.lastSolitudeMs !== null &&
+    input.nowMs - input.lastSolitudeMs < sol.minCooldownMin * 60_000
+  ) {
+    return { allowed: false, blockReason: "solitude_cooldown" };
+  }
+  if (
+    input.lastSolitudeEvalMs !== null &&
+    input.nowMs - input.lastSolitudeEvalMs < cfg.intervalMin * 60_000
+  ) {
+    return { allowed: false, blockReason: "interval_not_due" };
+  }
+  return { allowed: true };
 }
 
 /** 第 1 层确定性硬门禁（0 Token）：拦住所有“肯定不该动”的时刻 */
@@ -263,6 +353,18 @@ export function renderPulseSnapshot(input: PulseSnapshotInput): string {
     `距上次互动：${gapText}`,
     `门状态：${input.doorState}（今日剩余主动唤醒额度：${input.wakeBudgetRemaining} 次）`,
   ];
+  if (input.userUndisturbed) {
+    lines.push("对方当前状态：已开启勿扰（想独处）");
+  }
+  if (typeof input.solitudeBudgetRemaining === "number") {
+    const soloGap =
+      input.lastSolitudeMs !== undefined &&
+      input.lastSolitudeMs !== null &&
+      input.lastSolitudeMs <= input.nowMs
+        ? `，距上次独处 ${formatDurationHours(input.nowMs - input.lastSolitudeMs)}`
+        : "";
+    lines.push(`今日剩余独处额度：${input.solitudeBudgetRemaining} 次${soloGap}`);
+  }
 
   if (typeof input.recent7dActiveDaysInSlot === "number") {
     lines.push(`过去 7 天此时段（±1h）对方活跃天数：${input.recent7dActiveDaysInSlot}/7 天`);
@@ -280,7 +382,7 @@ export function renderPulseSnapshot(input: PulseSnapshotInput): string {
 
   const opens = (input.openItems ?? []).slice(0, 5).map((s) => clipClean(s, 90)).filter(Boolean);
   if (opens.length > 0) {
-    lines.push("未闭环挂念（core/open.md）：");
+    lines.push("未完挂念与想做的事（core/open.md）：");
     for (const s of opens) lines.push(`- ${s}`);
   }
 
@@ -514,6 +616,192 @@ export async function evaluatePulseWakeGate(
     logEntry: {
       ts,
       mode: cfg.mode,
+      gatePassed: false,
+      fallback: lastFailureReason,
+      snapshotSummary,
+    },
+  };
+}
+
+/** 构造纯客观、引导主模型安静自处的独处轮唤醒原因 */
+export function buildSolitudeWakeReason(input: PulseSnapshotInput): string {
+  const summary = buildSnapshotSummary(input);
+  return `独处自处轮（${summary}），此刻适合安静忙自己的事，做完可直接 [SILENT]`;
+}
+
+/** 独处轨第 2 层门控（评估 `# worth_solo_action`），独立冷却与额度，与主动联系轨互补 */
+export async function evaluateSolitudeWakeGate(
+  deps: {
+    promptsDir: string;
+    decisionClient?: DecisionClient;
+    fallbackDecisionClient?: DecisionClient;
+    pulseConfig?: Partial<PulseConfig>;
+  },
+  input: PulseSnapshotInput & {
+    solitudeBudgetRemaining: number;
+    lastSolitudeMs: number | null;
+    lastSolitudeEvalMs: number | null;
+  },
+  opts?: { signal?: AbortSignal },
+): Promise<PulseEvaluationResult> {
+  const cfg = mergePulseConfig(deps.pulseConfig);
+  const solCfg = cfg.solitude!;
+  const ts = new Date(input.nowMs).toISOString();
+  const snapshotSummary = buildSnapshotSummary(input);
+
+  const hard = evaluateSolitudeHardGate(
+    {
+      nowMs: input.nowMs,
+      inSleepWindow: input.inSleepWindow,
+      inResidentDnd: input.inResidentDnd,
+      cinemaActive: input.cinemaActive,
+      proactiveEnabled: input.proactiveEnabled,
+      solitudeBudgetRemaining: input.solitudeBudgetRemaining,
+      lastUserMessageMs: input.lastUserMessageMs,
+      lastSolitudeMs: input.lastSolitudeMs,
+      lastSolitudeEvalMs: input.lastSolitudeEvalMs,
+    },
+    cfg,
+  );
+  if (!hard.allowed) {
+    return {
+      action: "blocked",
+      blockReason: hard.blockReason,
+      logEntry: {
+        ts,
+        mode: cfg.mode,
+        track: "solitude",
+        gatePassed: false,
+        blockReason: hard.blockReason,
+        snapshotSummary,
+      },
+    };
+  }
+
+  const candidates = [deps.decisionClient, deps.fallbackDecisionClient].filter(
+    (c): c is DecisionClient => Boolean(c),
+  );
+  if (candidates.length === 0) {
+    return {
+      action: "fallback",
+      fallbackReason: "decision_unconfigured",
+      logEntry: {
+        ts,
+        mode: cfg.mode,
+        track: "solitude",
+        gatePassed: false,
+        fallback: "decision_unconfigured",
+        snapshotSummary,
+      },
+    };
+  }
+
+  let spec = DEFAULT_SOLO_GATE_SPEC;
+  try {
+    const loaded = await readPrompt(deps.promptsDir, "wake-gate.md");
+    spec = parseSoloGatePrompt(loaded.body);
+  } catch {
+    spec = DEFAULT_SOLO_GATE_SPEC;
+  }
+
+  const snapshotText = renderPulseSnapshot(input);
+  const questions: Record<string, DecisionQuestion> = {
+    worth_solo_action: {
+      type: "noul",
+      instructions: spec.instructions,
+      criteria: {
+        true_description: spec.trueDescription,
+        false_description: spec.falseDescription,
+      },
+    },
+  };
+
+  let lastFailureReason = "decision_unconfigured";
+  for (let i = 0; i < candidates.length; i++) {
+    if (opts?.signal?.aborted) {
+      lastFailureReason = "aborted";
+      break;
+    }
+    const client = candidates[i]!;
+    try {
+      const res = await client.decide({
+        input: snapshotText,
+        questions,
+        signal: combineTimeoutSignal(opts?.signal, cfg.timeoutMs),
+      });
+      const rawScore = res.answers.worth_solo_action?.noul;
+      if (typeof rawScore !== "number" || !Number.isFinite(rawScore)) {
+        lastFailureReason = "invalid_decision_score";
+        continue;
+      }
+
+      const score = Math.max(0, Math.min(1, Number(rawScore.toFixed(4))));
+      const backend = res.backend || undefined;
+      const passed = score >= solCfg.threshold;
+      if (!passed) {
+        return {
+          action: "skip",
+          score,
+          logEntry: {
+            ts,
+            mode: cfg.mode,
+            track: "solitude",
+            gatePassed: false,
+            ...(backend ? { backend } : {}),
+            scores: { worth_solo_action: score },
+            snapshotSummary,
+          },
+        };
+      }
+
+      const wakeReason = buildSolitudeWakeReason(input);
+      if (cfg.mode === "shadow") {
+        return {
+          action: "shadow_pass",
+          score,
+          wakeReason,
+          logEntry: {
+            ts,
+            mode: cfg.mode,
+            track: "solitude",
+            gatePassed: true,
+            ...(backend ? { backend } : {}),
+            scores: { worth_solo_action: score },
+            snapshotSummary,
+            wakeReason,
+            outcome: "shadow_pass",
+          },
+        };
+      }
+
+      return {
+        action: "wake",
+        score,
+        wakeReason,
+        logEntry: {
+          ts,
+          mode: cfg.mode,
+          track: "solitude",
+          gatePassed: true,
+          ...(backend ? { backend } : {}),
+          scores: { worth_solo_action: score },
+          snapshotSummary,
+          wakeReason,
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastFailureReason = `decision_error: ${clipClean(msg, 120)}`;
+    }
+  }
+
+  return {
+    action: "fallback",
+    fallbackReason: lastFailureReason,
+    logEntry: {
+      ts,
+      mode: cfg.mode,
+      track: "solitude",
       gatePassed: false,
       fallback: lastFailureReason,
       snapshotSummary,

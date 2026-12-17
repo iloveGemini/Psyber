@@ -14,7 +14,7 @@ import {
   normalizeSemanticPlace as normalizeSemanticPlaceAlias,
 } from "../core/perception_aliases.ts";
 import { ulid } from "../core/ulid.ts";
-import { isValidIanaTimeZone, resolveAmbientDayStatus } from "./ambient.ts";
+import { areTimeZonesEquivalent, isValidIanaTimeZone, resolveAmbientDayStatus } from "./ambient.ts";
 import {
   DESK_CATEGORY_LABELS,
   classifyDeskApp,
@@ -38,6 +38,7 @@ import {
   type PerceptionSnapshot,
   type PhoneSnapshot,
   type PlaceSnapshot,
+  type PresenceActivity,
   type PresenceSnapshot,
   type RoutineSnapshot,
   type WeatherSnapshot,
@@ -54,7 +55,8 @@ const CURSOR_WEATHER_GEO = "perception:weather_geo";
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 const DESK_STALE_MS = 15 * 60_000;
 const PLACE_STALE_MS = 48 * 3600_000;
-const PHONE_STALE_MS = 18 * 3600_000;
+const PHONE_STALE_MS = 10 * 3600_000;
+const PHONE_WOKE_UP_CLEAR_MIN_AGE_MS = 2 * 3600_000;
 const WEATHER_STALE_MS = 6 * 3600_000;
 const MUSIC_PLAYING_STALE_MS = 2 * 3600_000;
 const MUSIC_STOPPED_AFTERGLOW_MS = 15 * 60_000;
@@ -110,6 +112,12 @@ const VALID_DESK_CATEGORIES = new Set<DeskAppCategory>([
   "chat",
   "writing",
   "other",
+]);
+
+const VALID_PRESENCE_ACTIVITIES = new Set<PresenceActivity>([
+  "reading",
+  "listening",
+  "writing",
 ]);
 
 export interface PerceptionCursorStorage {
@@ -1040,6 +1048,21 @@ export class PerceptionHub {
           return { recorded: true, changed: false, events: [] };
         }
         nextRoutine.wokeUpAt = nowMs;
+        // 若昨晚开启的手机专注态/勿扰漏报结束，次日早晨起床时自动静默归位，避免全天误判打扰状态
+        if (
+          this.snapshot.phone &&
+          this.snapshot.phone.focus !== "off" &&
+          nowMs - this.snapshot.phone.updatedAt >= PHONE_WOKE_UP_CLEAR_MIN_AGE_MS
+        ) {
+          this.snapshot.phone = {
+            focus: "off",
+            label: "正常",
+            previousFocus: this.snapshot.phone.focus,
+            changedAt: nowMs,
+            updatedAt: nowMs,
+            source: "routine:woke_up",
+          };
+        }
         signals.push({
           id: ulid(nowMs),
           domain: "routine",
@@ -1179,6 +1202,25 @@ export class PerceptionHub {
         return { recorded: true, changed: false, events: [] };
       }
 
+      // 全年同 UTC 偏移的等价 IANA 时区（如 Asia/Shanghai 与 Asia/Taipei 均为全年 UTC+8）不触发时区切换信号，防多端/定位来回抖动
+      if (prevTz !== tzVal && areTimeZonesEquivalent(prevTz, tzVal, nowMs)) {
+        this.snapshot.ambient = prev
+          ? { ...prev, updatedAt: nowMs, source }
+          : {
+              clientTimezone: prevTz,
+              previousTimezone: null,
+              timezoneChangedAt: null,
+              updatedAt: nowMs,
+              source,
+            };
+        this.persistSnapshot();
+        if (cfg.ambient.autoSyncTimezone && !areTimeZonesEquivalent(serverTz, prevTz, nowMs) && this.deps.onTimezoneChanged) {
+          await this.deps.onTimezoneChanged(prevTz);
+          return { recorded: true, changed: true, events: [] };
+        }
+        return { recorded: true, changed: false, events: [] };
+      }
+
       const nextAmbient: AmbientSnapshot = {
         clientTimezone: tzVal,
         previousTimezone: prevTz !== tzVal ? prevTz : (prev?.previousTimezone ?? null),
@@ -1247,8 +1289,49 @@ export class PerceptionHub {
           : null;
       const nowMs = this.deps.clock.now();
       const prev = this.snapshot.presence;
-      const changed = !prev || prev.state !== state || prev.platform !== platform;
-      this.snapshot.presence = { state, platform, deviceId, updatedAt: nowMs };
+      const hasActivityField = Object.prototype.hasOwnProperty.call(rawBody, "activity");
+      let activity: PresenceActivity | null = null;
+      let activityDetail: string | null = null;
+      if (state === "active") {
+        if (hasActivityField) {
+          if (rawBody.activity === null || rawBody.activity === "") {
+            activity = null;
+            activityDetail = null;
+          } else if (
+            typeof rawBody.activity === "string" &&
+            VALID_PRESENCE_ACTIVITIES.has(rawBody.activity.trim().toLowerCase() as PresenceActivity)
+          ) {
+            activity = rawBody.activity.trim().toLowerCase() as PresenceActivity;
+            const rawDetail =
+              typeof rawBody.activityDetail === "string"
+                ? rawBody.activityDetail.replace(/\s+/g, " ").trim().slice(0, 48)
+                : "";
+            activityDetail = rawDetail || null;
+          } else {
+            throw new PerceptionError(
+              "INVALID_VALUE",
+              "presence.activity 须为 reading / listening / writing 或 null",
+            );
+          }
+        } else if (prev && prev.state === "active" && nowMs - prev.updatedAt <= PRESENCE_STALE_MS) {
+          activity = prev.activity ?? null;
+          activityDetail = prev.activityDetail ?? null;
+        }
+      }
+      const changed =
+        !prev ||
+        prev.state !== state ||
+        prev.platform !== platform ||
+        (prev.activity ?? null) !== activity ||
+        (prev.activityDetail ?? null) !== activityDetail;
+      this.snapshot.presence = {
+        state,
+        platform,
+        deviceId,
+        activity,
+        activityDetail,
+        updatedAt: nowMs,
+      };
       this.persistSnapshot();
       // presence 仅更新内存/游标快照，不刷账本历史、不触发唤醒
       return { recorded: true, changed, events: [] };
@@ -1516,11 +1599,17 @@ export class PerceptionHub {
         } else {
           renderedDeskActive = true;
           const catLabel = DESK_CATEGORY_LABELS[d.dominantCategory] ?? d.dominantCategory;
+          const appTag = d.appName && !isPsyberSelfApp(d.appName) ? d.appName : null;
+          const detail = appTag
+            ? d.dominantCategory === "other"
+              ? appTag
+              : `${catLabel} · ${appTag}`
+            : catLabel;
           const streakStr =
             d.activeStreakMin >= 10
               ? `连续活跃约 ${formatDurationMinutes(d.activeStreakMin)}`
               : "活跃中";
-          parts.push(`桌面：${streakStr}（${catLabel}）`);
+          parts.push(`桌面：${streakStr}（${detail}）`);
         }
       }
     }
@@ -1555,9 +1644,11 @@ export class PerceptionHub {
       parts.push(`手机：${this.snapshot.phone.label}`);
     }
 
+    let renderedMusicPlaying = false;
     if (cfg.music.enabled && this.snapshot.music) {
       const m = this.snapshot.music;
       if (m.state === "playing" && nowMs - m.updatedAt <= MUSIC_PLAYING_STALE_MS) {
+        renderedMusicPlaying = true;
         if (cfg.music.includeTrackInfo && m.title) {
           parts.push(`听歌：${m.artist ? `《${m.title}》- ${m.artist}` : `《${m.title}》`}`);
         } else {
@@ -1588,13 +1679,28 @@ export class PerceptionHub {
 
     if (
       cfg.presence.enabled &&
-      !renderedDeskActive &&
       this.snapshot.presence &&
       this.snapshot.presence.state === "active" &&
       nowMs - this.snapshot.presence.updatedAt <= PRESENCE_STALE_MS
     ) {
-      const pLabel = PLATFORM_LABELS[this.snapshot.presence.platform] ?? this.snapshot.presence.platform;
-      parts.push(`当前端：${pLabel}`);
+      const pr = this.snapshot.presence;
+      const detail = pr.activityDetail?.trim() || null;
+      let renderedActivity = false;
+      if (pr.activity === "reading") {
+        const cleanTitle = detail?.replace(/^[《]+|[》]+$/g, "").trim() || null;
+        parts.push(cleanTitle ? `在 Psyber 内：正在看书《${cleanTitle}》` : "在 Psyber 内：正在看书");
+        renderedActivity = true;
+      } else if (pr.activity === "writing") {
+        parts.push(detail ? `在 Psyber 内：正在${detail}写东西` : "在 Psyber 内：正在写东西");
+        renderedActivity = true;
+      } else if (pr.activity === "listening" && !renderedMusicPlaying) {
+        parts.push(detail ? `在 Psyber 内：正在听歌（${detail}）` : "在 Psyber 内：正在听歌");
+        renderedActivity = true;
+      }
+      if (!renderedActivity && !renderedDeskActive) {
+        const pLabel = PLATFORM_LABELS[pr.platform] ?? pr.platform;
+        parts.push(`当前端：${pLabel}`);
+      }
     }
 
     if (

@@ -24,6 +24,7 @@ import { readIdentityProfile } from "../memory/genesis.ts";
 import { formatCinemaRelayContent } from "./digest.ts";
 import { runMemoryGistPass } from "./gist_pass.ts";
 import {
+  appendReviewLog,
   runTidyReviewPass,
   runTidyRevisionPass,
   type TidyReviewSummary,
@@ -1305,6 +1306,7 @@ async function executeSingleTidyPass(
     const transcriptText = formatTidyTranscript(opts.batch, clock.timeZone, userLabel, {
       includeMediaHashes: true,
     });
+    const reviewStartMs = Date.now();
     const reviewRes = await runTidyReviewPass({
       promptsDir,
       memoryDir,
@@ -1317,6 +1319,10 @@ async function executeSingleTidyPass(
       config: cfgForTidy,
       signal: opts.signal,
     });
+    const stageBMs = Math.max(0, Date.now() - reviewStartMs);
+    let stageCMs: number | undefined;
+    let stageCTouchedCount: number | undefined;
+    let reviewStage: "stage_b" | "stage_c" = "stage_b";
 
     if (!reviewRes.ok) {
       console.warn(`[tidy:review] Stage B 复核降级跳过，保留 Stage A 写入: ${reviewRes.error ?? "unknown"}`);
@@ -1341,6 +1347,8 @@ async function executeSingleTidyPass(
       };
       reviewCommitSuffix = " [review: fixed=0, rejected=0]";
     } else {
+      reviewStage = "stage_c";
+      const stageCStartMs = Date.now();
       const revRes = await runTidyRevisionPass({
         promptsDir,
         memoryDir,
@@ -1364,6 +1372,8 @@ async function executeSingleTidyPass(
         config: cfgForTidy,
         signal: opts.signal,
       });
+      stageCMs = Math.max(0, Date.now() - stageCStartMs);
+      stageCTouchedCount = revRes.touchedPaths.length;
 
       if (!revRes.ok) {
         console.warn(`[tidy:review] Stage C 修订异常，已仅回滚 Stage C 并保留 Stage A: ${revRes.error ?? "unknown"}`);
@@ -1407,6 +1417,34 @@ async function executeSingleTidyPass(
         }
       }
     }
+
+    const reviewModelLabel = [deps.reviewModel.providerId, deps.reviewModel.modelId]
+      .filter((s): s is string => Boolean(s && s.trim()))
+      .join("/");
+    const droppedReasons = reviewRes.droppedIssues.map((d) => d.reason);
+    await appendReviewLog(dataDir, {
+      ts: new Date(clock.now()).toISOString(),
+      taskType: opts.taskType,
+      mode: hot ? "hot" : "cold",
+      status: reviewSummary.status,
+      stage: reviewStage,
+      ...(reviewModelLabel ? { model: reviewModelLabel } : {}),
+      timeoutMs: reviewCfg.timeoutMs,
+      stageBMs,
+      ...(stageCMs !== undefined ? { stageCMs } : {}),
+      totalMs: Math.max(0, Date.now() - reviewStartMs),
+      batchEvents: opts.batch.length,
+      stageATouchedCount: stageATouched.length,
+      ...(stageCTouchedCount !== undefined ? { stageCTouchedCount } : {}),
+      rawIssuesCount: reviewSummary.rawIssuesCount,
+      filteredIssuesCount: reviewSummary.filteredIssuesCount,
+      droppedIssuesCount: reviewSummary.droppedIssuesCount,
+      ...(droppedReasons.length > 0 ? { droppedReasons } : {}),
+      fixed: reviewSummary.fixed,
+      rejected: reviewSummary.rejected,
+      ...(reviewSummary.summary ? { summary: reviewSummary.summary } : {}),
+      ...(reviewSummary.reason ? { error: reviewSummary.reason } : {}),
+    });
   }
 
   const touchedList = Array.from(touched);

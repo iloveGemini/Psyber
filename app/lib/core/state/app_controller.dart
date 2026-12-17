@@ -72,6 +72,7 @@ class AppController {
       getProfile: () => profileNotifier.value,
       bridge: musicBridge,
     );
+    musicController.addListener(_onMusicPlaybackChanged);
     cinemaOverlay = CinemaOverlayCoordinator(
       api: _api,
       bridge: cinemaOverlayBridge ?? NativeCinemaOverlayBridge.instance,
@@ -211,6 +212,19 @@ class AppController {
   final Set<String> _consumedMotionTurnIds = <String>{};
   bool _initialSnapshotLoaded = false;
   int _highestSeqSeen = 0;
+
+  void _onMusicPlaybackChanged() {
+    if (_disposed) return;
+    if (musicController.isPlaying) {
+      final mode = musicController.state.soundTrackMode;
+      final detail = mode == 'noise'
+          ? '白噪音'
+          : musicController.state.currentTrack?.title;
+      unawaited(perceptionReporter.setInAppActivity('listening', detail: detail));
+    } else {
+      unawaited(perceptionReporter.clearInAppActivity('listening'));
+    }
+  }
 
   void setAppForeground(bool foreground) {
     if (isAppForegroundNotifier.value == foreground) return;
@@ -3300,6 +3314,7 @@ class AppController {
     pendingCinemaAudioNotifier.dispose();
     capturingCinemaAudioNotifier.dispose();
     cinemaOverlay.dispose();
+    musicController.removeListener(_onMusicPlaybackChanged);
     musicController.dispose();
     profileNotifier.dispose();
     genesisNotifier.dispose();

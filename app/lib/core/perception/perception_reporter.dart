@@ -321,42 +321,42 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   (
     'coding',
     RegExp(
-      r'\b(?:visual studio code|code|cursor|xcode|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|android studio|antigravity|windsurf|alacritty|kitty|wezterm|sublime|neovide|datagrip|tableplus|postman|insomnia|docker)\b',
+      r'\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b',
       caseSensitive: false,
     ),
   ),
   (
     'meeting',
     RegExp(
-      r'\b(?:zoom|tencent\s*meeting|facetime|webex|microsoft teams|google meet|voov)\b|腾讯会议',
+      r'\b(?:zoom|tencent\s*meeting|facetime|webex|microsoft teams|google meet|voov|skype|whereby|loom|around|gather)\b|腾讯会议|飞书会议|钉钉会议',
       caseSensitive: false,
     ),
   ),
   (
     'chat',
     RegExp(
-      r'\b(?:wechat|telegram|slack|discord|messages|qq|dingtalk|lark|signal|whatsapp|psyber)\b|微信|信息|钉钉|飞书',
+      r'\b(?:wechat|wecom|telegram|slack|discord|messages|imessage|qq|dingtalk|lark|feishu|signal|whatsapp|messenger|line|kakaotalk|viber|element|zulip|mattermost|psyber|mail|spark|airmail|mimestream|thunderbird|outlook|foxmail|twitter|threads|mastodon|bluesky|xiaohongshu|weibo|douban)\b|微信|企业微信|信息|钉钉|飞书|邮件|小红书|微博|豆瓣',
       caseSensitive: false,
     ),
   ),
   (
     'browser',
     RegExp(
-      r'\b(?:safari|chrome|arc|firefox|brave|edge|opera|vivaldi|orion|dia|zen browser)\b',
+      r'\b(?:safari|chrome|chromium|arc|firefox|brave|edge|opera|vivaldi|orion|dia|zen browser|tor browser|duckduckgo|comet|sigmaos|sidekick|floorp|librewolf|waterfox)\b|浏览器|夸克',
       caseSensitive: false,
     ),
   ),
   (
     'media',
     RegExp(
-      r'\b(?:music|spotify|netease|qqmusic|iina|vlc|quicktime|potplayer|infuse|tv|podcasts|bilibili|youtube)\b|音乐|网易云|qq音乐|播客',
+      r'\b(?:music|spotify|netease|qqmusic|iina|vlc|mpv|quicktime|potplayer|infuse|plex|jellyfin|elmedia|movist|tv|podcasts|bilibili|youtube|photos|preview|audacity|garageband|logic pro|ableton|final cut|davinci resolve|premiere|after effects|capcut|steam|epic games|minecraft|twitch|douyin|tiktok)\b|音乐|网易云|qq音乐|汽水音乐|酷狗|酷我|播客|小宇宙|喜马拉雅|照片|预览|剪映|抖音|原神',
       caseSensitive: false,
     ),
   ),
   (
     'writing',
     RegExp(
-      r'\b(?:obsidian|notion|bear|typora|pages|word|notes|ulysses|craft|logseq|roam|linear|figma|sketch|keynote|numbers|excel)\b|备忘录',
+      r'\b(?:obsidian|notion|bear|typora|pages|word|notes|ulysses|craft|logseq|roam|linear|figma|sketch|canva|photoshop|illustrator|indesign|lightroom|affinity|pixelmator|miro|whimsical|freeform|keynote|numbers|excel|powerpoint|wps|libreoffice|calibre|kindle|books|ibooks|readwise|reeder|netnewswire|zotero|mendeley|marginnote|goodnotes|notability|xmind|mindnode|heptabase|flomo|cubox|anytype|capacities|remnote|anki|ia writer|scrivener|byword|mweb|yuque|wolai|flowus|reminders|calendar|things|omnifocus|todoist|ticktick|fantastical|pdf expert|adobe acrobat|skim)\b|备忘录|无边记|图书|语雀|提醒事项|日历|滴答清单',
       caseSensitive: false,
     ),
   ),
@@ -433,6 +433,10 @@ class ClientPerceptionReporter {
   // 时区与在场感去重状态
   String? _lastReportedTimezone;
   String? _lastReportedPresence;
+  // 按活动类型独立维护（避免看书/写东西/听歌并行时互相覆盖），上报按 writing > reading > listening 择优
+  final Map<String, String?> _activeInAppActivities = <String, String?>{};
+  String? _lastReportedInAppActivity;
+  String? _lastReportedInAppActivityDetail;
 
   bool get supportsIosGeofence => _bridge.supportsIosGeofence;
 
@@ -535,6 +539,9 @@ class ClientPerceptionReporter {
     _musicPausedSince = null;
     _lastReportedTimezone = null;
     _lastReportedPresence = null;
+    _activeInAppActivities.clear();
+    _lastReportedInAppActivity = null;
+    _lastReportedInAppActivityDetail = null;
     if (clearIosCredentials && _bridge.supportsIosGeofence) {
       unawaited(
         _bridge.syncIosNativeConfig(
@@ -600,6 +607,89 @@ class ClientPerceptionReporter {
     }
   }
 
+  static const List<String> _kInAppActivityPriority = <String>[
+    'writing',
+    'reading',
+    'listening',
+  ];
+
+  (String?, String?) _resolvePrimaryInAppActivity() {
+    for (final key in _kInAppActivityPriority) {
+      if (_activeInAppActivities.containsKey(key)) {
+        return (key, _activeInAppActivities[key]);
+      }
+    }
+    return (null, null);
+  }
+
+  Future<void> _syncInAppActivityIfChanged() async {
+    final (nextAct, nextDetail) = _resolvePrimaryInAppActivity();
+    if (_lastReportedInAppActivity == nextAct && _lastReportedInAppActivityDetail == nextDetail) {
+      return;
+    }
+    final profile = _getProfile();
+    final settings = _getSettings();
+    if (profile == null || !settings.enabled || !settings.presenceEnabled || !_getIsForeground()) {
+      _lastReportedInAppActivity = nextAct;
+      _lastReportedInAppActivityDetail = nextDetail;
+      return;
+    }
+    try {
+      final clientId = await _getClientId();
+      await _api.reportPerception(profile, <String, dynamic>{
+        'sensor': 'presence',
+        'value': 'active',
+        'platform': _bridge.platformLabel,
+        'deviceId': clientId,
+        'activity': nextAct,
+        if (nextAct != null && nextDetail != null) 'activityDetail': nextDetail,
+      });
+      _lastReportedPresence = 'active';
+      _lastReportedInAppActivity = nextAct;
+      _lastReportedInAppActivityDetail = nextDetail;
+    } catch (_) {
+      // 静默容错，不推进去重快照以便下次重报
+    }
+  }
+
+  /// 上报用户在 Psyber 端内正在进行的活动（reading / listening / writing），传入 null 清空全部。
+  Future<void> setInAppActivity(String? activity, {String? detail}) async {
+    if (_disposed) return;
+    final rawAct = activity?.trim().toLowerCase();
+    final normAct =
+        (rawAct == 'reading' || rawAct == 'listening' || rawAct == 'writing')
+            ? rawAct
+            : null;
+    if (normAct == null) {
+      if (_activeInAppActivities.isEmpty && _lastReportedInAppActivity == null) return;
+      _activeInAppActivities.clear();
+      await _syncInAppActivityIfChanged();
+      return;
+    }
+    final collapsedDetail = detail?.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final normDetail =
+        (collapsedDetail != null && collapsedDetail.isNotEmpty)
+            ? (collapsedDetail.length > 48
+                ? collapsedDetail.substring(0, 48)
+                : collapsedDetail)
+            : null;
+    if (_activeInAppActivities.containsKey(normAct) &&
+        _activeInAppActivities[normAct] == normDetail) {
+      return;
+    }
+    _activeInAppActivities[normAct] = normDetail;
+    await _syncInAppActivityIfChanged();
+  }
+
+  /// 仅清除指定类型的端内活动，若仍有其他并行活动（如听白噪音）则自动回退上报剩余最高优先级活动。
+  Future<void> clearInAppActivity(String activity) async {
+    if (_disposed) return;
+    final target = activity.trim().toLowerCase();
+    if (!_activeInAppActivities.containsKey(target)) return;
+    _activeInAppActivities.remove(target);
+    await _syncInAppActivityIfChanged();
+  }
+
   /// App 前后台切换时同步多端在场感（并顺手检查时区变化）。
   Future<void> onForegroundChanged(bool foreground) async {
     if (_disposed) return;
@@ -612,13 +702,21 @@ class ClientPerceptionReporter {
       if (_lastReportedPresence != nextState) {
         try {
           final clientId = await _getClientId();
+          final (primaryAct, primaryDetail) = _resolvePrimaryInAppActivity();
           await _api.reportPerception(profile, <String, dynamic>{
             'sensor': 'presence',
             'value': nextState,
             'platform': _bridge.platformLabel,
             'deviceId': clientId,
+            if (foreground && primaryAct != null) 'activity': primaryAct,
+            if (foreground && primaryAct != null && primaryDetail != null)
+              'activityDetail': primaryDetail,
           });
           _lastReportedPresence = nextState;
+          if (foreground) {
+            _lastReportedInAppActivity = primaryAct;
+            _lastReportedInAppActivityDetail = primaryDetail;
+          }
         } catch (_) {
           // 静默容错
         }

@@ -1,6 +1,6 @@
 # Psyber 前后端 API 契约（API）
 
-> **版本**：v1.1（2026-12-16，同步书房 Phase 2a+2b 路由与阅读伴读子路由、Spec 09 全量落地状态及唱片角 `/api/v1/music/*` 全量路由）
+> **版本**：v1.2（2026-12-17，同步 Spec 06 独处脉冲 `pulse.solitude` 配置校验、Spec 08 `presence` 端内活动字段与书房/唱片角全量路由）
 > **原则**：极简、版本化、面向 Flutter 多端（支持本机/局域网/公网选路、断线重连与离线安全降级），严禁泄露底层内部字段。
 
 ---
@@ -94,7 +94,7 @@
 | `POST /api/v1/media` | **Ring 1** | 上传用户图片/音频/多模态附件（含 `audio/mp4` / `audio/m4a` 等异步语音条音频，SHA-256 去重落盘 `media/`，返回 `{ hash, url, mimeType, size }`） |
 | `GET /api/v1/media/:hash` | **Ring 1** | 按 SHA-256 哈希拉取图片、头像与贴纸（带 `ETag` + `Cache-Control: immutable`） |
 | `GET /api/v1/settings` | **Ring 1** | 读取脱敏配置快照（模型槽位、召回与只读体检雷达 `recall`/`radar`、对外记忆 MCP `memoryMcp`、观影伴看采集 `cinema`、伴生余光感知 `perception`、周期脉冲唤醒门控 `pulse`、部署设备与用户自定义提示词及近 5 版发送历史 `serviceDevice`/`userPrompt`/`userPromptUpdatedAt`/`userPromptHistory`、用户免打扰与唤醒护栏 `circadian`、只读的 Psyber 自主作息视图 `residentSchedule`、通知与设备概览，严禁返回明文密钥或哈希） |
-| `PATCH /api/v1/settings` | **Ring 1** | 更新模型服务商与槽位（支持 `anthropic` / `openai` / `google` / `google-vertex` / `openrouter` / `openai-compat`，其中 `google-vertex` 支持 Express API Key 及可选 `vertexProject`/`vertexLocation` 走本机 ADC）、新 BYOK `apiKey`（落 `credentials.json`）、`recall`/`radar` 召回与体检参数、`webSearch`/`webSearchSecrets`（内置原生联网搜索开关、服务商与加密保存的 `tavilyApiKey`，配置后热注册 `web_search` 为 Tier 1）、`memoryMcp` 开关与权限配置、`cinema` 本地采集桥接、按需自启、伴看 60 秒音频回溯开关、防溢出静默接力与伴看主动搭话配置（`bridgeUrl`/`autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd`/`timeoutMs`/`syncPauseResume`/`audioRewindEnabled`/`relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）、`pulse` 周期脉冲唤醒门控参数（`mode`=`off`/`shadow`/`active`、`intervalMin`、`minCooldownMin`、`threshold`、`timeoutMs`、`logEnabled`）、`serviceDevice`/`userPrompt`（自动脱敏并失效静态前缀缓存）、用户免打扰窗与每日唤醒额度 `circadian.dailyWakeBudget` 及通知配置（Ring 1.5 补 `digest`/主备降级链/思考档位/双上下文上限/`bash`/MCP 与设备吊销；不直接篡改 Psyber 自主作息） |
+| `PATCH /api/v1/settings` | **Ring 1** | 更新模型服务商与槽位（支持 `anthropic` / `openai` / `google` / `google-vertex` / `openrouter` / `openai-compat`，其中 `google-vertex` 支持 Express API Key 及可选 `vertexProject`/`vertexLocation` 走本机 ADC）、新 BYOK `apiKey`（落 `credentials.json`）、`recall`/`radar` 召回与体检参数、`webSearch`/`webSearchSecrets`（内置原生联网搜索开关、服务商与加密保存的 `tavilyApiKey`，配置后热注册 `web_search` 为 Tier 1）、`memoryMcp` 开关与权限配置、`cinema` 本地采集桥接、按需自启、伴看 60 秒音频回溯开关、防溢出静默接力与伴看主动搭话配置（`bridgeUrl`/`autoStart`/`command`/`args`/`cwd`/`env`/`startTimeoutMs`/`stopOnEnd`/`timeoutMs`/`syncPauseResume`/`audioRewindEnabled`/`relayEnabled`/`relayPollIntervalSec`/`relayThreshold`/`relayMaxChars`/`proactiveCommentEnabled`/`proactiveCooldownMin`）、`pulse` 周期脉冲唤醒门控参数（`mode`=`off`/`shadow`/`active`、`intervalMin`、`minCooldownMin`、`threshold`、`timeoutMs`、`logEnabled` 及独处轨 `solitude: { enabled, dailyBudget, minCooldownMin, threshold }`）、`serviceDevice`/`userPrompt`（自动脱敏并失效静态前缀缓存）、用户免打扰窗与每日唤醒额度 `circadian.dailyWakeBudget` 及通知配置（Ring 1.5 补 `digest`/主备降级链/思考档位/双上下文上限/`bash`/MCP 与设备吊销；不直接篡改 Psyber 自主作息） |
 | `GET /api/v1/activities` | Ring 1.5 | 列出已加载的 `ActivityPlugin` 当前状态（支持 `?probe=0` 跳过桥接探测；`spaces` 字段当前固定返回 `[]`） |
 | `GET /api/v1/stickers` / `POST /api/v1/stickers` | Ring 1.5 | `GET` 已落地读静态 `stickers/`；`POST` 动态上传为 Ring 1.5 规划待补（后端暂未实现） |
 | `POST /api/v1/devices/push-token` | Ring 1.5 | 注册或更新单设备离线推送令牌（Ring 1.5/2 规划待补；当前使用全局 `desktop` + `webhook`/`bark`/`ntfy`） |
@@ -104,7 +104,7 @@
 | `GET /api/v1/mcp/presets` / `POST /api/v1/mcp/:id/reconnect` | Ring 1.5 | 读取内置开源 MCP 生态预设清单、手动重连指定外部 MCP 服务器 |
 | `GET /api/v1/user-status` / `PATCH /api/v1/user-status` | Ring 1.5 | 读取或更新用户侧双人状态签（手动心绪短句 + 勿扰开关，勿扰态抑制非紧急 `wake`） |
 | `POST /api/v1/avatars/:who` | Ring 1.5 | 上传用户或Psyber头像（`:who` 为 `user` 或 `resident`，SHA-256 落盘 `media/`） |
-| `POST /api/v1/perception/report` | Ring 2 | 外部设备/客户端/快捷指令上报脱敏语义感知（现行支持 `place` / `phone` / `desk`，Spec 08 扩展 `music` / `routine` / `timezone` / `presence` / `calendar_busy`；严格校验 `perception` 采集上限开关，硬拦截原始 GPS 坐标与日历明细字段，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
+| `POST /api/v1/perception/report` | Ring 2 | 外部设备/客户端/快捷指令上报脱敏语义感知（支持 `place` / `phone` / `desk` / `music` / `routine` / `timezone` / `presence`（含端内 `activity`: `reading`/`listening`/`writing` 与 `activityDetail`） / `calendar_busy`；严格校验 `perception` 采集上限开关，硬拦截原始 GPS 坐标与日历明细字段，命中 Psyber 自设 `schedule.triggers` 时经统一护栏触发唤醒） |
 | `GET /api/v1/perception/ledger` | Ring 2 | 读取「透明感知账本」（支持 `?limit=N`，列出 `perception` 开关状态、Psyber此刻可见的全部余光快照、近期状态变化与触发器计数） |
 | `DELETE /api/v1/perception/ledger/:scope` | Ring 2 | 分项一键彻底擦除感知账本（现行支持 `desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `mobile` / `all`；擦除权永久归用户） |
 | `GET /api/v1/pulse` | Ring 2 | 只读调试接口（Spec 06）：返回当前 `pulse` 配置、`<dataDir>/logs/pulse.jsonl` 最近 `limit` 条（默认 20，最大 100）脉冲门控判定记录与统计摘要（`total`/`passed`/`blocked`/`skipped`/`shadowPassed`/`replied`/`silent`/`errors`/`fallbacks`），严禁在主聊天 UI 暴露内部打分（NG-4） |

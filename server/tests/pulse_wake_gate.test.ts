@@ -12,6 +12,9 @@ import {
   appendPulseLog,
   evaluatePulseHardGate,
   evaluatePulseWakeGate,
+  evaluateSolitudeHardGate,
+  evaluateSolitudeWakeGate,
+  parseSoloGatePrompt,
   parseWakeGatePrompt,
   readPulseDebugView,
   renderPulseSnapshot,
@@ -774,5 +777,317 @@ describe("Spec 06 · 周期脉冲唤醒门控与自主触发自留提示", () =>
     expect(d1Afternoon.snapshotText).toContain("本周在准备重要评审");
     expect(d1Afternoon.snapshotText).toContain("记得问问周末看展计划");
     expect(d1Afternoon.snapshotText).toContain("在整理书桌");
+  });
+
+  test("Slice 1：独处轨 # worth_solo_action 双轨脉冲门控与 schedule.addAlarm 增量独处自约闹钟", async () => {
+    // 1) wake-gate.md 的 # worth_solo_action 解析与 wake.md 独处指引
+    const wakeGate = await readPrompt(PROMPTS_DIR, "wake-gate.md");
+    const soloSpec = parseSoloGatePrompt(wakeGate.body);
+    expect(soloSpec.trueDescription).toContain("独处");
+    expect(soloSpec.falseDescription).toContain("独处");
+    const wakePrompt = await readPrompt(PROMPTS_DIR, "wake.md");
+    expect(wakePrompt.body).toContain("独处");
+    expect(wakePrompt.body).toContain("addAlarm");
+
+    // 2) evaluateSolitudeHardGate：默认关闭拦截；开启后仅拦睡眠窗/自设勿扰/观影/热聊/独立额度/独立冷却
+    const nowMs = Date.UTC(2026, 10, 30, 6, 0, 0);
+    const soloBase = {
+      nowMs,
+      inSleepWindow: false,
+      inResidentDnd: false,
+      cinemaActive: false,
+      proactiveEnabled: true,
+      solitudeBudgetRemaining: 3,
+      lastUserMessageMs: nowMs - 2 * 3_600_000,
+      lastSolitudeMs: null,
+      lastSolitudeEvalMs: null,
+    };
+    expect(evaluateSolitudeHardGate(soloBase, { mode: "active" })).toEqual({
+      allowed: false,
+      blockReason: "solitude_disabled",
+    });
+    const soloOn = {
+      mode: "active" as const,
+      intervalMin: 30,
+      solitude: { enabled: true, dailyBudget: 3, minCooldownMin: 180, threshold: 0.6 },
+    };
+    expect(evaluateSolitudeHardGate(soloBase, soloOn)).toEqual({ allowed: true });
+    expect(evaluateSolitudeHardGate({ ...soloBase, inSleepWindow: true }, soloOn)).toEqual({
+      allowed: false,
+      blockReason: "in_sleep_window",
+    });
+    expect(evaluateSolitudeHardGate({ ...soloBase, inResidentDnd: true }, soloOn)).toEqual({
+      allowed: false,
+      blockReason: "in_resident_dnd",
+    });
+    expect(evaluateSolitudeHardGate({ ...soloBase, cinemaActive: true }, soloOn)).toEqual({
+      allowed: false,
+      blockReason: "cinema_active",
+    });
+    expect(evaluateSolitudeHardGate({ ...soloBase, solitudeBudgetRemaining: 0 }, soloOn)).toEqual({
+      allowed: false,
+      blockReason: "solitude_budget_exhausted",
+    });
+    expect(
+      evaluateSolitudeHardGate({ ...soloBase, lastUserMessageMs: nowMs - 10 * 60_000 }, soloOn),
+    ).toEqual({
+      allowed: false,
+      blockReason: "user_in_active_chat",
+    });
+    expect(
+      evaluateSolitudeHardGate({ ...soloBase, lastSolitudeMs: nowMs - 60 * 60_000 }, soloOn),
+    ).toEqual({
+      allowed: false,
+      blockReason: "solitude_cooldown",
+    });
+    expect(
+      evaluateSolitudeHardGate({ ...soloBase, lastSolitudeEvalMs: nowMs - 10 * 60_000 }, soloOn),
+    ).toEqual({
+      allowed: false,
+      blockReason: "interval_not_due",
+    });
+
+    // 3) evaluateSolitudeWakeGate 单元测试
+    const soloClient = new StubDecisionClient(async (req) => ({
+      answers: { worth_solo_action: { noul: req.questions.worth_solo_action ? 0.81 : 0.1 } },
+      backend: "stub-solo",
+    }));
+    const soloEval = await evaluateSolitudeWakeGate(
+      { promptsDir: PROMPTS_DIR, decisionClient: soloClient, pulseConfig: soloOn },
+      {
+        ...makeBaseSnapshot(nowMs, { userUndisturbed: true }),
+        solitudeBudgetRemaining: 3,
+        lastSolitudeMs: null,
+        lastSolitudeEvalMs: null,
+      },
+    );
+    expect(soloEval.action).toBe("wake");
+    expect(soloEval.logEntry.track).toBe("solitude");
+    expect(soloClient.calls[0]!.input).toContain("对方当前状态：已开启勿扰（想独处）");
+    expect(soloClient.calls[0]!.input).toContain("今日剩余独处额度：3 次");
+
+    // 4) Runtime 端到端：用户勿扰时联系轨被挡 -> 独处轨接管触发 [SILENT]，扣独处额度/冷却但不扣聊天唤醒额度；
+    //    再验证 schedule.addAlarm 增量追加独处闹钟不覆盖既有 daily/dnd，并在用户勿扰下准点触发
+    const dataDir = path.join(os.tmpdir(), `psyber-slice1-e2e-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 10, 30, 5, 0, 0), tz); // 13:00
+    const mockModel = new MockChatModel();
+    let reachOutScore = 0.2;
+    let soloScore = 0.85;
+    const stubDecision = new StubDecisionClient(async (req): Promise<DecisionResponse> => {
+      if (req.questions.worth_solo_action) {
+        return { answers: { worth_solo_action: { noul: soloScore } }, backend: "stub-solo" };
+      }
+      return { answers: { worth_reaching_out: { noul: reachOutScore } }, backend: "stub-reach" };
+    });
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel: mockModel,
+      decisionClient: stubDecision,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      desktopSender: async () => {},
+    });
+
+    try {
+      const rawToken = "psyber-slice1-token";
+      runtime.config.auth.devices = [
+        {
+          deviceId: "dev-s1",
+          deviceName: "Test",
+          platform: "macos",
+          tokenHash: hashBearerToken(rawToken),
+          createdAt: clock.now(),
+          lastSeenAt: clock.now(),
+        },
+      ];
+      runtime.config.circadian = {
+        ...runtime.config.circadian!,
+        proactiveEnabled: true,
+        dailyWakeBudget: 5,
+      };
+      await saveConfig(dataDir, runtime.config);
+      const authHeader = { Authorization: `Bearer ${rawToken}`, "Content-Type": "application/json" };
+
+      // 通过 PATCH /api/v1/settings 校验并开启 pulse.solitude
+      const badSolPatch = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: authHeader,
+        body: JSON.stringify({ pulse: { solitude: { dailyBudget: 99 } } }),
+      });
+      expect(badSolPatch.status).toBe(400);
+
+      const okSolPatch = await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: authHeader,
+        body: JSON.stringify({
+          pulse: {
+            mode: "active",
+            intervalMin: 30,
+            minCooldownMin: 120,
+            threshold: 0.65,
+            solitude: { enabled: true, dailyBudget: 3, minCooldownMin: 180, threshold: 0.6 },
+          },
+        }),
+      });
+      expect(okSolPatch.status).toBe(200);
+
+      // 写一条 2 小时前的聊天记录，然后开启用户勿扰
+      clock.setTime(Date.UTC(2026, 10, 30, 3, 0, 0)); // 11:00
+      runtime.events.append({
+        sessionId: runtime.engine.getActiveSessionId(),
+        role: "user",
+        kind: "chat",
+        content: "我去开个长会，先开勿扰",
+      });
+      clock.setTime(Date.UTC(2026, 10, 30, 5, 0, 0)); // 13:00
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers: authHeader,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+
+      // 用户勿扰下联系轨被硬拦 -> 独处轨接管 -> 模型在独处轮里调用 addAlarm 设 25 分钟后的独处自约闹钟并 [SILENT] 结束
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-solo-setup-daily",
+          name: "tool_call",
+          args: {
+            name: "schedule",
+            arguments: {
+              why: "先记一个日常巡检与午休勿扰",
+              schedule: {
+                daily: [{ id: "morning", at: "09:00", note: "早安" }],
+                dnd: [{ when: { time: { from: "12:00", to: "12:30" } }, note: "午休" }],
+              },
+            },
+          },
+        },
+      ]);
+      mockModel.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-solo-add-alarm",
+          name: "tool_call",
+          args: {
+            name: "schedule",
+            arguments: {
+              why: "25 分钟后回来接着整理笔记",
+              addAlarm: {
+                inMinutes: 25,
+                note: "继续读刚才那本书的下一章",
+                mode: "solitude",
+              },
+            },
+          },
+        },
+      ]);
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+
+      const soloTick = await runtime.tickHeartbeat();
+      expect(soloTick.action).toBe("proactive");
+      if (soloTick.action === "proactive") {
+        expect(soloTick.reason).toContain("独处自处轮");
+      }
+
+      // 独处轮 [SILENT] 不扣聊天唤醒额度，且 pulse.jsonl 记录 track: "solitude" 与 outcome: "silent"
+      const sAfterSolo = (await (
+        await runtime.app.request("/api/v1/settings", { headers: authHeader })
+      ).json()) as {
+        residentSchedule: {
+          budget: { used: number };
+          schedule: {
+            daily: Array<{ id: string }>;
+            dnd: Array<{ note?: string }>;
+            alarms: Array<{ note?: string; mode?: string }>;
+          };
+        };
+      };
+      expect(sAfterSolo.residentSchedule.budget.used).toBe(0);
+      // addAlarm 增量添加保留了原有 daily 与 dnd
+      expect(sAfterSolo.residentSchedule.schedule.daily.length).toBe(1);
+      expect(sAfterSolo.residentSchedule.schedule.dnd.length).toBe(1);
+      expect(sAfterSolo.residentSchedule.schedule.alarms.length).toBe(1);
+      expect(sAfterSolo.residentSchedule.schedule.alarms[0]!.mode).toBe("solitude");
+
+      const debugSolo = await readPulseDebugView(dataDir, runtime.config.pulse, 10);
+      expect(debugSolo.recent[0]!.track).toBe("solitude");
+      expect(debugSolo.recent[0]!.outcome).toBe("silent");
+
+      // 推进 26 分钟（仍在独处冷却 180m 内，且用户仍处于勿扰状态）-> 独处自约闹钟应准点触发！
+      clock.advance(26 * 60_000); // 13:26
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      const alarmTick = await runtime.tickHeartbeat();
+      expect(alarmTick.action).toBe("alarm");
+      if (alarmTick.action === "alarm") {
+        expect(alarmTick.reason).toContain("独处自约闹钟");
+        expect(alarmTick.reason).toContain("继续读刚才那本书的下一章");
+      }
+      // 独处自约闹钟 [SILENT] 也不扣聊天唤醒额度
+      const sAfterAlarm = (await (
+        await runtime.app.request("/api/v1/settings", { headers: authHeader })
+      ).json()) as { residentSchedule: { budget: { used: number } } };
+      expect(sAfterAlarm.residentSchedule.budget.used).toBe(0);
+
+      // 关闭勿扰后仅推进 35 分钟（仍在 120m 主动联系冷却窗内、180m 独处冷却窗内）：
+      // 前序静默独处轮与静默独处闹钟不应污染 lastWakeMs，因此联系轨仍应被正常评估（低分跳过）
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers: authHeader,
+        body: JSON.stringify({ undisturbed: false }),
+      });
+      clock.advance(35 * 60_000); // 14:01
+      reachOutScore = 0.15;
+      const reachEvalAfterSilentSolo = await runtime.tickHeartbeat();
+      expect(reachEvalAfterSilentSolo.action).toBe("idle");
+      expect(stubDecision.calls.some((c) => Boolean(c.questions.worth_reaching_out))).toBe(true);
+
+      // 再推进 155 分钟（距 13:26 跨过 180m 独处冷却），联系轨低分跳过 -> 独处轨再次补位触发
+      clock.advance(155 * 60_000); // 16:36
+      reachOutScore = 0.15;
+      soloScore = 0.82;
+      mockModel.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      const secondSolo = await runtime.tickHeartbeat();
+      expect(secondSolo.action).toBe("proactive");
+      if (secondSolo.action === "proactive") {
+        expect(secondSolo.reason).toContain("独处自处轮");
+      }
+    } finally {
+      await runtime.stop({ waitTimeoutMs: 2_000 });
+    }
+
+    // 5) 重启同数据目录（距上次独处仅 60 分钟，且当日独处额度仍有剩余）：
+    //    应从 SQLite events 回填 lastSolitudeMs，继续维持 180m 独处冷却，不会重启后立刻重触
+    const clockReboot = new VirtualClock(clock.now() + 60 * 60_000, tz); // 17:36
+    const rebootDecision = new StubDecisionClient(async (req): Promise<DecisionResponse> => {
+      if (req.questions.worth_solo_action) {
+        return { answers: { worth_solo_action: { noul: 0.9 } }, backend: "stub-solo" };
+      }
+      return { answers: { worth_reaching_out: { noul: 0.1 } }, backend: "stub-reach" };
+    });
+    const runtimeReboot = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: clockReboot,
+      chatModel: new MockChatModel(),
+      decisionClient: rebootDecision,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      desktopSender: async () => {},
+    });
+    try {
+      const rebootTick = await runtimeReboot.tickHeartbeat();
+      expect(rebootTick.action).toBe("idle");
+      // 联系轨评估了一次（低分跳过），独处轨因重启回填的 lastSolitudeMs 冷却未到期被硬拦，不调分类器
+      expect(rebootDecision.calls.some((c) => Boolean(c.questions.worth_reaching_out))).toBe(true);
+      expect(rebootDecision.calls.some((c) => Boolean(c.questions.worth_solo_action))).toBe(false);
+    } finally {
+      await runtimeReboot.stop({ waitTimeoutMs: 2_000 });
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

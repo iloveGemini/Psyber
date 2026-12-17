@@ -31,7 +31,7 @@ description: 深度反思写作 Prompt（支持独立周/日反思与 bedtime �
        - `core/glossary.md`（软上限 ≤ 600 字）与 `core/dates.md`：按需精简修订已固化的专属暗语或重要周期日子/里程碑。
        - **周反思瘦身职责**：当 `core/self.md`、`core/user.md`、`core/boundaries.md` 或重点 `entities/` 档案接近软上限时，顺手把已演进替代的旧阶段描述或早期流水合并提炼成一句自然结论，避免常驻前缀和大卡只增不减。
      - **有明确适用场景限制的经验** → 写入 `lessons/[<分类目录>/]<简短slug>.md`（支持平铺或最多 2 层子目录；若涉及随环境/阶段变化的分类，可顺手在 `lessons/REGISTRY.yaml` 登记 `title` 与 `decay`；`title` 格式 `经验·场景`，frontmatter **必填** `when_to_recall` 一句话触发提示，无需填 `kind`），或补充进对应的 `threads/`、`entities/` 档案。
-     - **还没想完 / 单次苗头待观察** → 挂一行简短问号到 `core/open.md`；同时顺手清理 `core/open.md` 中已经闭环、印证完毕或久无下文的旧条目，避免堆积。
+     - **还没想完 / 自己想做的事** → 写入 `core/open.md`（分 `## 想做的事` 记自己想推进的长期或阶段念头，与 `## 未完挂念` 记待观察的简短问号）；同时顺手清理 `core/open.md` 中已经完成、闭环或久无下文的旧条目，但不要把仍在进行中的个人计划误当成过时条目删掉。
 
 {{SHARED_SCHEMA_BLOCK}}
 

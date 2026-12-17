@@ -99,32 +99,61 @@ export function detectWeatherChanges(
   return changes;
 }
 
+function buildGeocodeCandidates(rawCity: string): string[] {
+  const q = rawCity.trim();
+  if (!q) return [];
+  const out: string[] = [];
+  const push = (s: string) => {
+    const t = s.trim();
+    if (t && !out.includes(t) && out.length < 4) out.push(t);
+  };
+  // 双语/别名分隔（如 "Chongqing / 重庆"）优先拆词；逗号层级写法（如 "Portland, OR"）先查完整串再回退拆词，避免丢失限定词
+  if (/[\/|｜]/.test(q)) {
+    for (const part of q.split(/[\/|｜]/)) {
+      push(part);
+    }
+    push(q);
+  } else if (/[,，]/.test(q)) {
+    push(q);
+    for (const part of q.split(/[,，]/)) {
+      push(part);
+    }
+  } else {
+    push(q);
+  }
+  return out;
+}
+
 export async function geocodeWeatherCity(
   city: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ResolvedWeatherGeo | null> {
   const q = city.trim();
   if (!q) return null;
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=1&language=zh&format=json`;
-  const res = await fetchImpl(url, { signal: AbortSignal.timeout(8_000) });
-  if (!res.ok) return null;
-  const data = (await res.json()) as {
-    results?: Array<{ name?: string; latitude?: number; longitude?: number }>;
-  };
-  const first = data.results?.[0];
-  if (
-    !first ||
-    typeof first.latitude !== "number" ||
-    typeof first.longitude !== "number"
-  ) {
-    return null;
+  const candidates = buildGeocodeCandidates(q);
+  for (const cand of candidates) {
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cand)}&count=1&language=zh&format=json`;
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) continue;
+    const data = (await res.json()) as {
+      results?: Array<{ name?: string; latitude?: number; longitude?: number }>;
+    };
+    const first = data.results?.[0];
+    if (
+      !first ||
+      typeof first.latitude !== "number" ||
+      typeof first.longitude !== "number"
+    ) {
+      continue;
+    }
+    return {
+      cityKey: q.toLowerCase(),
+      label: first.name?.trim() || cand,
+      latitude: Math.round(first.latitude * 100) / 100,
+      longitude: Math.round(first.longitude * 100) / 100,
+    };
   }
-  return {
-    cityKey: q.toLowerCase(),
-    label: first.name?.trim() || q,
-    latitude: Math.round(first.latitude * 100) / 100,
-    longitude: Math.round(first.longitude * 100) / 100,
-  };
+  return null;
 }
 
 function extractHhMm(isoLike: unknown): string | null {
@@ -192,8 +221,22 @@ export async function fetchOpenMeteoWeather(opts: {
     `&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,precipitation` +
     `&hourly=temperature_2m&daily=sunrise,sunset&past_days=1&forecast_days=1&timezone=auto`;
 
+  const fetchForecastWithRetry = async (): Promise<Response> => {
+    let retryDelayMs = 150;
+    try {
+      const r = await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
+      if (r.ok || (r.status < 500 && r.status !== 429)) return r;
+      if (r.status === 429) retryDelayMs = 300;
+      await r.body?.cancel().catch(() => {});
+    } catch {
+      // 偶发 socket 关闭/超时时短暂退避重试一次
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    return await fetchFn(url, { signal: AbortSignal.timeout(8_000) });
+  };
+
   const [res, usAqi] = await Promise.all([
-    fetchFn(url, { signal: AbortSignal.timeout(8_000) }),
+    fetchForecastWithRetry(),
     opts.fetchAqi === false ? Promise.resolve(null) : fetchOpenMeteoUsAqi(lat, lon, fetchFn),
   ]);
   if (!res.ok) return null;

@@ -2117,6 +2117,17 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
     _images = List<String>.of(d?.images ?? const <String>[]);
     _unlockAt = d?.unlockAt;
     _editing = d == null;
+    _syncWritingPresence();
+  }
+
+  void _syncWritingPresence() {
+    if (_editing) {
+      unawaited(
+        widget.controller.perceptionReporter.setInAppActivity('writing', detail: '抽屉'),
+      );
+    } else {
+      unawaited(widget.controller.perceptionReporter.clearInAppActivity('writing'));
+    }
   }
 
   @override
@@ -2139,6 +2150,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
 
   @override
   void dispose() {
+    unawaited(widget.controller.perceptionReporter.clearInAppActivity('writing'));
     _titleCtrl.dispose();
     _contentCtrl.dispose();
     super.dispose();
@@ -2156,6 +2168,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
           _images = List<String>.of(_detail!.images);
           _unlockAt = _detail!.unlockAt;
         });
+        _syncWritingPresence();
       } else {
         widget.onClose?.call();
       }
@@ -2212,6 +2225,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
           _editing = false;
           _busy = false;
         });
+        _syncWritingPresence();
         if (saved != null) widget.onSavedDetail?.call(saved);
       } else {
         Navigator.of(context).pop();
@@ -2383,7 +2397,10 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
               if (!isNew && !_editing && !concealed)
                 IconButton(
                   tooltip: '编辑',
-                  onPressed: () => setState(() => _editing = true),
+                  onPressed: () {
+                    setState(() => _editing = true);
+                    _syncWritingPresence();
+                  },
                   icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
                 ),
               IconButton(
