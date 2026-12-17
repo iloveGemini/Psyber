@@ -500,17 +500,30 @@ export function parseScreenProgress(input: {
   const progressValue = encodeScreenProgress(season, episode, sec);
   const timeStr = sec > 0 ? formatSecToClock(sec) : "";
 
+  const stripEditionAndMediaSuffix = (raw: string): string =>
+    raw
+      .replace(/\s+[—–-]\s+(?:~?\/|[a-zA-Z]:\\).*$/, "")
+      .replace(/^(?:~?\/|[a-zA-Z]:\\).*[/\\]/, "")
+      .replace(/\.(?:mp4|mkv|avi|mov|m4v|webm|flv|ts)$/i, "")
+      .replace(
+        /(?:\s*[（(\[【]\s*(?:原声|国语|粤语|英语|日语|韩语|中字|双语|双语字幕|高清|超清|蓝光|修复|4K修复|4K|1080P|720P|HDR|IMAX|Dolby|杜比|杜比视界|未删减|完整|导演剪辑|加长|重制|典藏|纪念|剧场|院线|公映|纯享|抢先|正片)(?:版|字幕)?\s*[）)\]】]\s*)+$/gi,
+        "",
+      )
+      .trim();
+
   let episodeGroupLabel = "正片";
   if (season > 0 && episode > 0) {
     episodeGroupLabel = `S${season}E${String(episode).padStart(2, "0")}`;
   } else if (episode > 0) {
     episodeGroupLabel = `第 ${episode} 集`;
-  } else if (
-    input.episodeTitle &&
-    input.episodeTitle.trim() &&
-    input.episodeTitle.trim() !== (input.title ?? "").trim()
-  ) {
-    episodeGroupLabel = input.episodeTitle.trim().slice(0, 40);
+  } else if (input.episodeTitle && input.episodeTitle.trim()) {
+    const cleanedEp = stripEditionAndMediaSuffix(input.episodeTitle.trim());
+    const cleanedTitle = stripEditionAndMediaSuffix((input.title ?? "").trim());
+    const epKey = normalizeMatchKey(cleanedEp);
+    const titleKey = normalizeMatchKey(cleanedTitle);
+    if (cleanedEp && epKey && epKey !== titleKey) {
+      episodeGroupLabel = cleanedEp.slice(0, 40);
+    }
   }
 
   let progressLabel = "";

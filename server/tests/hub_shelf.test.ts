@@ -1549,4 +1549,259 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       await cleanup();
     }
   });
+
+  test("伴看摘要链路升级：电影版本后缀归一化、Map-Reduce 全量合成、降级兜底、跨场次同集合并与删后状态同步", async () => {
+    // 1. 电影版本后缀与本地媒体扩展名归一化 -> 统一归为「正片」
+    for (const epTitle of [
+      "测试电影(原声版)",
+      "测试电影（国语版）",
+      "测试电影 (4K修复版)",
+      "测试电影 (4K修复版) (原声版)",
+      "测试电影.mp4",
+      "测试电影 (4K修复版).mp4 — ~/Downloads",
+      "/tmp/movies/测试电影.mkv",
+    ]) {
+      const parsed = parseScreenProgress({
+        title: "测试电影",
+        episodeTitle: epTitle,
+        progress: "42:10 / 02:00:00",
+      });
+      expect(parsed.episodeGroupLabel).toBe("正片");
+    }
+
+    // 2. 两阶段 Map-Reduce 分块合成：超过 3500 字时绝不硬截断尾部剧情，且注入已核实角色表
+    const mapReducePrompts: string[] = [];
+    const mrModel = {
+      id: "mock-mr-digest",
+      contextWindow: 128_000,
+      async *stream(req: { messages: Array<{ role: string; content: unknown }> }) {
+        const userText = String(req.messages[req.messages.length - 1]?.content ?? "");
+        mapReducePrompts.push(userText);
+        if (userText.includes("第 ") && userText.includes(" 组")) {
+          yield { type: "text_delta" as const, delta: `分段要点(${mapReducePrompts.length})：${userText.includes("终局关键伏笔") ? "含终局关键伏笔" : "前段剧情推进"}。` };
+          return;
+        }
+        yield {
+          type: "text_delta" as const,
+          delta: "汇总完整正片剧情：主角甲从开场一路追查到终局关键伏笔并完成收束。",
+        };
+      },
+    };
+    const mrSynth = createDigestPlotSynthesizer(mrModel, { maxAttempts: 1, timeoutMs: 2000 });
+    const longSnippets = Array.from(
+      { length: 24 },
+      (_, idx) => `[${String(idx * 5).padStart(2, "0")}:00] 第${idx + 1}段剧情实录：${"主角甲在调查旧案线索并与各方周旋。".repeat(12)}`,
+    );
+    longSnippets.push("[01:58:00] 终局关键伏笔：主角甲在戏台后找到了尘封二十年的真相。");
+    const mrResult = await mrSynth({
+      title: "测试电影",
+      anchorLabel: "正片",
+      snippets: longSnippets,
+      verifiedCharacters: ["主角甲（别称：小甲；主角）"],
+    });
+    expect(mrResult).toContain("终局关键伏笔");
+    // 至少触发 2 次 Map + 1 次 Reduce
+    expect(mapReducePrompts.length).toBeGreaterThanOrEqual(3);
+    expect(mapReducePrompts.some((p) => p.includes("终局关键伏笔"))).toBe(true);
+    expect(mapReducePrompts[mapReducePrompts.length - 1]).toContain("主角甲（别称：小甲；主角）");
+
+    // 3. 端到端：verifiedCharacters 同步 + 失败 digest/未摘要 relay 兜底 + 跨场次同集合并 + 删剧情同步 plot_status
+    const synthCalls: Array<{ snippets: string[]; verifiedCharacters: string[] }> = [];
+    const e2eDigestModel = new MockChatModel();
+    e2eDigestModel.stream = async function* (req) {
+      const userText = String(req.messages[req.messages.length - 1]?.content ?? "");
+      synthCalls.push({
+        snippets: userText.split("\n"),
+        verifiedCharacters: userText.includes("主角甲") ? ["主角甲"] : [],
+      });
+      if (userText.includes("后半段反转")) {
+        yield {
+          type: "text_delta" as const,
+          delta: "S1E05 完整合并剧情：主角甲先在前半段发现密信，随后在后半段反转中识破内鬼。",
+        };
+      } else {
+        yield {
+          type: "text_delta" as const,
+          delta: "S1E05 前半段剧情：主角甲在书房发现密信。",
+        };
+      }
+    };
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({
+      digestModel: e2eDigestModel,
+      plotDelaySec: 0,
+    });
+    try {
+      // 第一场伴看：仅看 S1E05 前半段，且模拟 1 条失败 cinemaDigest（回退 weavedTimeline）+ 1 条片尾演职员表噪声
+      const s1 = await rt.cinema.start({ title: "长篇剧" });
+      expect(s1.ok).toBe(true);
+      if (!s1.ok) return;
+      rt.hub.syncCinemaSession({
+        ...s1.session,
+        metadata: {
+          ...s1.session.metadata,
+          dramaName: "长篇剧",
+          episodeTitle: "S1E05",
+          progress: "18:00 / 45:00",
+          verifiedCharacters: ["主角甲（别称：小甲）"],
+        },
+      });
+      const itemId = rt.hub.findItemByTitle("screen", "长篇剧")!.id;
+      expect(rt.hub.getItemById(itemId)?.meta.verifiedCharacters).toEqual(["主角甲（别称：小甲）"]);
+      rt.hub.upsertParticipant(itemId, "user", { status: "doing", season: 1, episode: 6 });
+
+      const sid = rt.engine.getActiveSessionId();
+      const { event: u1 } = rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "这封信有问题",
+      });
+      rt.events.setCinemaSnapshot(u1.id, {
+        title: "长篇剧",
+        episodeTitle: "S1E05",
+        progress: "15:00 / 45:00",
+        weavedTimeline: ["[14:55] 「书房抽屉里藏着一封密信」"],
+      });
+      // 不写 cinemaDigest（模拟摘要模型该轮失败），应自动回退提取 weavedTimeline
+      const { event: uNoise } = rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "片尾了",
+      });
+      rt.events.setCinemaSnapshot(uNoise.id, {
+        title: "长篇剧",
+        episodeTitle: "S1E05",
+        progress: "44:30 / 45:00",
+      });
+      rt.events.setCinemaDigestState(uNoise.id, {
+        status: "done",
+        digest: "画面滚动播放片尾字幕、出品人、监制与总制片人名单，随后进入下集预告。",
+      });
+
+      await rt.cinema.end({ reason: "user_ended" });
+      await rt.hub.flushBackgroundTasks();
+
+      const afterS1 = rt.hub.getItemDetail(itemId, "user");
+      expect(afterS1.plots.length).toBe(1);
+      expect(afterS1.plots[0]!.anchorLabel).toBe("S1E05");
+      expect(afterS1.plots[0]!.body).toContain("前半段剧情");
+      // 确认片尾字幕噪声未喂给合成器，且回退提取的密信台词已进入合成器
+      expect(synthCalls[0]?.snippets.some((l) => l.includes("密信"))).toBe(true);
+      expect(synthCalls[0]?.snippets.some((l) => l.includes("出品人"))).toBe(false);
+      expect(synthCalls[0]?.verifiedCharacters).toEqual(["主角甲"]);
+
+      // 第二场伴看：同一集 S1E05 后半段，模拟一条未摘要（summarized: false）的 cinema_relay 兜底收录
+      const s2 = await rt.cinema.start({ title: "长篇剧" });
+      expect(s2.ok).toBe(true);
+      if (!s2.ok) return;
+      rt.hub.syncCinemaSession({
+        ...s2.session,
+        metadata: {
+          ...s2.session.metadata,
+          dramaName: "长篇剧",
+          episodeTitle: "S1E05",
+          progress: "38:00 / 45:00",
+        },
+      });
+      rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "cinema_relay",
+        activity: "cinema",
+        content: "[37:50] 「后半段反转：内鬼居然是副队长！」",
+        metadata: {
+          activitySessionId: s2.session.id,
+          title: "长篇剧",
+          episodeTitle: "S1E05",
+          progress: "38:00 / 45:00",
+          summarized: false,
+        },
+      });
+      await rt.cinema.end({ reason: "user_ended" });
+      await rt.hub.flushBackgroundTasks();
+
+      // 跨场次同集应合并为 1 条完整剧情，而非产生 2 条重复 S1E05
+      const afterS2 = rt.hub.getItemDetail(itemId, "user");
+      expect(afterS2.plots.length).toBe(1);
+      expect(afterS2.plots[0]!.anchorLabel).toBe("S1E05");
+      expect(afterS2.plots[0]!.body).toContain("完整合并剧情");
+      // 第二次合成输入同时包含第一场与第二场的片段
+      expect(synthCalls[1]?.snippets.some((l) => l.includes("密信"))).toBe(true);
+      expect(synthCalls[1]?.snippets.some((l) => l.includes("后半段反转"))).toBe(true);
+
+      // 删除该条剧情后，对应 hub_activity_links.plot_status 应同步回落为 'empty'
+      const plotId = afterS2.plots[0]!.id;
+      const delRes = await rt.app.request(`/api/v1/hub/items/${itemId}/plots/${plotId}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      expect(delRes.status).toBe(200);
+      const linkRows = rt.db
+        .query("SELECT activity_session_id, plot_status FROM hub_activity_links WHERE item_id = ?")
+        .all(itemId) as Array<{ activity_session_id: string; plot_status: string }>;
+      expect(linkRows).toHaveLength(2);
+      expect(linkRows.every((r) => r.plot_status === "empty")).toBe(true);
+
+      // 角色表权威覆盖同步：伴看删除误认角色 / 纯 characters 含 visualTraits 时同步落盘，不再残留脏角色
+      rt.hub.syncCinemaSession({
+        ...s2.session,
+        metadata: {
+          ...s2.session.metadata,
+          dramaName: "长篇剧",
+          characters: [
+            { name: "搭档乙", aliases: "老乙", visualTraits: "左眉有疤", verified: true },
+            { name: "路人甲", verified: false },
+          ],
+        },
+      });
+      expect(rt.hub.getItemById(itemId)?.meta.verifiedCharacters).toEqual([
+        "搭档乙（又称：老乙） - 左眉有疤",
+      ]);
+
+      // 伴看清空角色列表时，同步清除架子上的 verifiedCharacters
+      rt.hub.syncCinemaSession({
+        ...s2.session,
+        metadata: {
+          ...s2.session.metadata,
+          dramaName: "长篇剧",
+          verifiedCharacters: [],
+          characters: [],
+        },
+      });
+      expect(rt.hub.getItemById(itemId)?.meta.verifiedCharacters).toBeUndefined();
+
+      // 若场次已标记 done 且同分集剧情已存在，再次误重扫旧场次不再白跑合成模型
+      const s2SynthRes = await rt.hub.synthesizeSessionPlots({
+        sessionId: s2.session.id,
+        slug: "cinema",
+        title: "长篇剧",
+        topicHint: "长篇剧",
+        sinceEventId: s2.session.startEventId,
+        untilEventId: "",
+        reason: "user_ended",
+      });
+      expect(s2SynthRes).toBeGreaterThanOrEqual(1);
+      rt.db
+        .query("UPDATE hub_activity_links SET plot_status = 'done' WHERE activity_session_id = ?")
+        .run(s1.session.id);
+      const callsBeforeRescan = synthCalls.length;
+      const s1RescanRes = await rt.hub.synthesizeSessionPlots({
+        sessionId: s1.session.id,
+        slug: "cinema",
+        title: "长篇剧",
+        topicHint: "长篇剧",
+        sinceEventId: s1.session.startEventId,
+        untilEventId: "",
+        reason: "user_ended",
+      });
+      expect(s1RescanRes).toBe(0);
+      expect(synthCalls.length).toBe(callsBeforeRescan);
+    } finally {
+      await cleanup();
+    }
+  });
 });

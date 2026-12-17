@@ -804,6 +804,8 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
   bool _uploadingAvatar = false;
   String? _avatarHint;
   bool _mcpBusy = false;
+  bool _cinemaAdvancedExpanded = false;
+  bool _cinemaForceExternal = false;
 
   Future<void> _runMcpMutation(Future<void> Function() task) async {
     if (_mcpBusy) return;
@@ -2190,9 +2192,45 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
     }
   }
 
+  Widget _buildCinemaModeChip({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final colors = context.colors;
+    return Expanded(
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? colors.accentSoft : colors.mineralCanvas,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: selected ? colors.accentBorder : colors.hairline,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? colors.inkDeep : colors.inkQuiet,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildCinemaSection(BuildContext context, SettingsSnapshot? snap) {
     final colors = context.colors;
     final cinema = snap?.cinema ?? const CinemaSettings();
+    final useExternal = _cinemaForceExternal || !cinema.isBuiltinEngine;
     final cmdDisplay = [
       if (cinema.command.isNotEmpty) cinema.command else '(未设置命令)',
       ...cinema.args,
@@ -2204,22 +2242,6 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       child: Column(
         key: const Key('cinema_settings_section'),
         children: [
-          _QuietSwitchTile(
-            key: const Key('cinema_autostart_switch'),
-            title: '开启伴看时自动拉起本地采集服务',
-            subtitle: '当桥接地址为本机且尚未运行时，自动执行本地启动命令',
-            value: cinema.autoStart,
-            onChanged: (v) => unawaited(_patchCinemaSwitch({'autoStart': v})),
-          ),
-          Divider(height: 1, color: colors.hairline),
-          _QuietSwitchTile(
-            key: const Key('cinema_stop_on_end_switch'),
-            title: '结束伴看时关闭自启进程',
-            subtitle: '仅关闭由 Psyber 自动拉起的进程；外部手动开启的服务仅休眠不强杀',
-            value: cinema.stopOnEnd,
-            onChanged: (v) => unawaited(_patchCinemaSwitch({'stopOnEnd': v})),
-          ),
-          Divider(height: 1, color: colors.hairline),
           _QuietSwitchTile(
             key: const Key('cinema_audio_rewind_switch'),
             title: '伴看音频回溯（最近 60 秒内存缓存）',
@@ -2244,33 +2266,164 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
             onChanged: (v) => unawaited(_patchCinemaSwitch({'proactiveCommentEnabled': v})),
           ),
           Divider(height: 1, color: colors.hairline),
-          ListTile(
-            key: const Key('cinema_edit_config_tile'),
-            dense: true,
-            title: Text(
-              '采集命令与桥接地址',
-              style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
-            ),
-            subtitle: Text(
-              '${cinema.bridgeUrl.isEmpty ? '(未设地址)' : cinema.bridgeUrl} · $cmdDisplay$cwdDisplay',
-              style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkQuiet),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            trailing: OutlinedButton(
-              key: const Key('cinema_edit_config_button'),
-              onPressed: () => unawaited(
-                showDialog<void>(
-                  context: context,
-                  builder: (_) => _CinemaConfigDialog(
-                    controller: widget.controller,
-                    initial: cinema,
+          InkWell(
+            key: const Key('cinema_advanced_toggle'),
+            onTap: () => setState(() => _cinemaAdvancedExpanded = !_cinemaAdvancedExpanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '高级设置',
+                          style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          useExternal ? '当前：外部采集服务 · 可切换回内置引擎' : '当前：内置引擎（推荐）· 采集方式与参数微调',
+                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
+                  Icon(
+                    _cinemaAdvancedExpanded ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                    color: colors.inkQuiet,
+                  ),
+                ],
               ),
-              child: const Text('配置', style: TextStyle(fontSize: 12)),
             ),
           ),
+          if (_cinemaAdvancedExpanded) ...[
+            Divider(height: 1, color: colors.hairline),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '采集引擎',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      _buildCinemaModeChip(
+                        key: const Key('cinema_mode_builtin'),
+                        label: '内置（推荐）',
+                        selected: !useExternal,
+                        onTap: () {
+                          setState(() => _cinemaForceExternal = false);
+                          if (!cinema.isBuiltinEngine || !cinema.autoStart || !cinema.stopOnEnd) {
+                            unawaited(_patchCinemaSwitch({
+                              'command': 'cowatch',
+                              'args': const ['serve'],
+                              'cwd': '',
+                              'bridgeUrl': 'http://127.0.0.1:18765',
+                              'autoStart': true,
+                              'stopOnEnd': true,
+                            }));
+                          }
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      _buildCinemaModeChip(
+                        key: const Key('cinema_mode_external'),
+                        label: '外部服务',
+                        selected: useExternal,
+                        onTap: () {
+                          setState(() => _cinemaForceExternal = true);
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (!useExternal) ...[
+              Divider(height: 1, color: colors.hairline),
+              ListTile(
+                key: const Key('cinema_builtin_params_tile'),
+                dense: true,
+                title: Text(
+                  '内置采集参数',
+                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                ),
+                subtitle: Text(
+                  '由 Psyber 进程内直接采集画面、字幕与系统音频，无需外部桥接服务。',
+                  style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                ),
+                trailing: OutlinedButton(
+                  key: const Key('cinema_edit_params_button'),
+                  onPressed: () => unawaited(
+                    showDialog<void>(
+                      context: context,
+                      builder: (_) => _CinemaConfigDialog(
+                        controller: widget.controller,
+                        initial: cinema,
+                        externalMode: false,
+                      ),
+                    ),
+                  ),
+                  child: const Text('参数微调', style: TextStyle(fontSize: 12)),
+                ),
+              ),
+            ] else ...[
+              Divider(height: 1, color: colors.hairline),
+              _QuietSwitchTile(
+                key: const Key('cinema_autostart_switch'),
+                title: '开启伴看时自动拉起本地采集服务',
+                subtitle: '当桥接地址为本机且尚未运行时，自动执行本地启动命令',
+                value: cinema.autoStart,
+                onChanged: (v) => unawaited(_patchCinemaSwitch({'autoStart': v})),
+              ),
+              Divider(height: 1, color: colors.hairline),
+              _QuietSwitchTile(
+                key: const Key('cinema_stop_on_end_switch'),
+                title: '结束伴看时关闭自启进程',
+                subtitle: '仅关闭由 Psyber 自动拉起的进程；外部手动开启的服务仅休眠不强杀',
+                value: cinema.stopOnEnd,
+                onChanged: (v) => unawaited(_patchCinemaSwitch({'stopOnEnd': v})),
+              ),
+              Divider(height: 1, color: colors.hairline),
+              ListTile(
+                key: const Key('cinema_edit_config_tile'),
+                dense: true,
+                title: Text(
+                  '采集命令与桥接地址',
+                  style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+                ),
+                subtitle: Text(
+                  '${cinema.bridgeUrl.isEmpty ? '(未设地址)' : cinema.bridgeUrl} · $cmdDisplay$cwdDisplay',
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 11.5, color: colors.inkQuiet),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: OutlinedButton(
+                  key: const Key('cinema_edit_config_button'),
+                  onPressed: () => unawaited(
+                    showDialog<void>(
+                      context: context,
+                      builder: (_) => _CinemaConfigDialog(
+                        controller: widget.controller,
+                        initial: cinema,
+                        externalMode: true,
+                      ),
+                    ),
+                  ),
+                  child: const Text('配置', style: TextStyle(fontSize: 12)),
+                ),
+              ),
+            ],
+          ],
         ],
       ),
     );
@@ -2928,10 +3081,12 @@ class _CinemaConfigDialog extends StatefulWidget {
   const _CinemaConfigDialog({
     required this.controller,
     required this.initial,
+    this.externalMode = true,
   });
 
   final AppController controller;
   final CinemaSettings initial;
+  final bool externalMode;
 
   @override
   State<_CinemaConfigDialog> createState() => _CinemaConfigDialogState();
@@ -2975,10 +3130,13 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
   }
 
   Future<void> _save() async {
-    final startTimeout = int.tryParse(_startTimeoutCtrl.text.trim());
-    if (startTimeout == null || startTimeout < 1000 || startTimeout > 30000) {
-      setState(() => _errText = '拉起超时须为 1000..30000 之间的毫秒整数');
-      return;
+    int? startTimeout;
+    if (widget.externalMode) {
+      startTimeout = int.tryParse(_startTimeoutCtrl.text.trim());
+      if (startTimeout == null || startTimeout < 1000 || startTimeout > 30000) {
+        setState(() => _errText = '拉起超时须为 1000..30000 之间的毫秒整数');
+        return;
+      }
     }
     final relayThreshold = int.tryParse(_relayThresholdCtrl.text.trim());
     if (relayThreshold == null || relayThreshold < 10 || relayThreshold > 95) {
@@ -2995,22 +3153,25 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
       _errText = null;
     });
     try {
-      final rawArgs = _argsCtrl.text.trim();
-      final args = rawArgs.isEmpty
-          ? const <String>[]
-          : rawArgs.split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList(growable: false);
-      await widget.controller.patchSettings({
-        'cinema': {
+      final cinemaPatch = <String, dynamic>{
+        'relayThreshold': relayThreshold,
+        'proactiveCooldownMin': proactiveCooldownMin,
+        'syncPauseResume': _syncPauseResume,
+      };
+      if (widget.externalMode) {
+        final rawArgs = _argsCtrl.text.trim();
+        final args = rawArgs.isEmpty
+            ? const <String>[]
+            : rawArgs.split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList(growable: false);
+        cinemaPatch.addAll({
           'bridgeUrl': _urlCtrl.text.trim(),
           'command': _cmdCtrl.text.trim(),
           'args': args,
           'cwd': _cwdCtrl.text.trim(),
-          'startTimeoutMs': startTimeout,
-          'relayThreshold': relayThreshold,
-          'proactiveCooldownMin': proactiveCooldownMin,
-          'syncPauseResume': _syncPauseResume,
-        },
-      });
+          'startTimeoutMs': startTimeout!,
+        });
+      }
+      await widget.controller.patchSettings({'cinema': cinemaPatch});
       await widget.controller.refreshCinemaBridgeStatus();
       if (mounted) Navigator.of(context).pop();
     } on ApiException catch (e) {
@@ -3046,7 +3207,7 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '放映伴看采集配置',
+                widget.externalMode ? '放映伴看外部采集配置' : '放映伴看参数微调',
                 style: TextStyle(
                   fontSize: 16.5,
                   fontWeight: FontWeight.w600,
@@ -3055,61 +3216,65 @@ class _CinemaConfigDialogState extends State<_CinemaConfigDialog> {
               ),
               const SizedBox(height: 6),
               Text(
-                '指向本地采集服务（如 cowatch serve）；使用项目虚拟环境时可填 .venv/bin/python 并配合工作目录。',
+                widget.externalMode
+                    ? '指向外部本地或远程采集服务（如 cowatch serve）；使用项目虚拟环境时可填 .venv/bin/python 并配合工作目录。'
+                    : '调整静默暂存水位、主动搭话冷却与暂停同步行为。',
                 style: TextStyle(fontSize: 12, color: colors.inkQuiet),
               ),
               const SizedBox(height: 12),
-              TextField(
-                key: const Key('cinema_bridge_url_field'),
-                controller: _urlCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(
-                  labelText: '桥接服务地址（bridgeUrl）',
-                  hintText: 'http://127.0.0.1:18765',
+              if (widget.externalMode) ...[
+                TextField(
+                  key: const Key('cinema_bridge_url_field'),
+                  controller: _urlCtrl,
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                  decoration: const InputDecoration(
+                    labelText: '桥接服务地址（bridgeUrl）',
+                    hintText: 'http://127.0.0.1:18765',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('cinema_command_field'),
-                controller: _cmdCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(
-                  labelText: '启动命令（command）',
-                  hintText: 'cowatch 或 .venv/bin/python',
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('cinema_command_field'),
+                  controller: _cmdCtrl,
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                  decoration: const InputDecoration(
+                    labelText: '启动命令（command）',
+                    hintText: 'cowatch 或 .venv/bin/python',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('cinema_args_field'),
-                controller: _argsCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(
-                  labelText: '启动参数（args，空格分隔）',
-                  hintText: 'serve 或 -u -m cowatch.cli serve',
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('cinema_args_field'),
+                  controller: _argsCtrl,
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                  decoration: const InputDecoration(
+                    labelText: '启动参数（args，空格分隔）',
+                    hintText: 'serve 或 -u -m cowatch.cli serve',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('cinema_cwd_field'),
-                controller: _cwdCtrl,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(
-                  labelText: '工作目录（cwd，可选，支持 ~/...）',
-                  hintText: '~/workspace/screen-share',
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('cinema_cwd_field'),
+                  controller: _cwdCtrl,
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                  decoration: const InputDecoration(
+                    labelText: '工作目录（cwd，可选，支持 ~/...）',
+                    hintText: '~/workspace/screen-share',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                key: const Key('cinema_start_timeout_field'),
-                controller: _startTimeoutCtrl,
-                keyboardType: TextInputType.number,
-                style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
-                decoration: const InputDecoration(
-                  labelText: '自动拉起等待上限（毫秒，1000..30000）',
-                  hintText: '8000',
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('cinema_start_timeout_field'),
+                  controller: _startTimeoutCtrl,
+                  keyboardType: TextInputType.number,
+                  style: PsyberTheme.monoStyle.copyWith(fontSize: 13),
+                  decoration: const InputDecoration(
+                    labelText: '自动拉起等待上限（毫秒，1000..30000）',
+                    hintText: '8000',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
+                const SizedBox(height: 10),
+              ],
               Row(
                 children: [
                   Expanded(

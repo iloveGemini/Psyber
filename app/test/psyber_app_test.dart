@@ -5817,11 +5817,11 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1. 打开常用活动浮层：未运行时应提示可自动拉起
+      // 1. 打开常用活动浮层：内置/自动模式默认不展示「自动拉起」徽章与旧提示
       await tester.tap(find.byKey(const Key('right_drawer_button')));
       await tester.pumpAndSettle();
-      expect(find.text('自动拉起'), findsOneWidget);
-      expect(find.textContaining('会自动拉起本地采集服务'), findsOneWidget);
+      expect(find.text('自动拉起'), findsNothing);
+      expect(find.text('开启后，发消息时自动附带实时画面与字幕。'), findsOneWidget);
 
       // 点击「开始一起看」且自启失败：保留弹窗并展示服务端返回的精确 bridge.error，绝不被重新探测的 ECONNREFUSED 覆盖
       final probesBeforeStart = api.cinemaBridgeProbeCount;
@@ -5858,7 +5858,7 @@ void main() {
       Navigator.of(tester.element(find.byKey(const Key('activity_popover_card')))).pop();
       await tester.pumpAndSettle();
 
-      // 2. 打开设置 -> 工具与设备，调整自动拉起/防溢出/主动搭话开关与命令配置
+      // 2. 打开设置 -> 工具与设备，默认仅展示核心开关，高级设置折叠
       await tester.tap(find.byKey(const Key('settings_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
@@ -5870,19 +5870,14 @@ void main() {
           )
           .first;
       await tester.scrollUntilVisible(
-        find.byKey(const Key('cinema_edit_config_button')),
+        find.byKey(const Key('cinema_advanced_toggle')),
         200,
         scrollable: toolsScrollable,
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cinema_settings_section')), findsOneWidget);
-
-      final probesBeforeSwitch = api.cinemaBridgeProbeCount;
-      await tester.ensureVisible(find.byKey(const Key('cinema_stop_on_end_switch')));
-      await tester.tap(find.byKey(const Key('cinema_stop_on_end_switch')));
-      await tester.pumpAndSettle();
-      expect((api.settingsPatches.last['cinema'] as Map<String, dynamic>)['stopOnEnd'], isFalse);
-      expect(api.cinemaBridgeProbeCount, greaterThan(probesBeforeSwitch));
+      expect(find.byKey(const Key('cinema_stop_on_end_switch')), findsNothing);
+      expect(find.byKey(const Key('cinema_edit_config_button')), findsNothing);
 
       await tester.ensureVisible(find.byKey(const Key('cinema_relay_enabled_switch')));
       await tester.tap(find.byKey(const Key('cinema_relay_enabled_switch')));
@@ -5897,7 +5892,38 @@ void main() {
         isFalse,
       );
 
+      // 展开高级设置并切换到「外部服务」，再编辑采集命令与桥接地址
+      await tester.ensureVisible(find.byKey(const Key('cinema_advanced_toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('cinema_advanced_toggle')));
+      await tester.pumpAndSettle();
+      await tester.drag(toolsScrollable, const Offset(0, -240));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cinema_mode_builtin')), findsOneWidget);
+      expect(find.byKey(const Key('cinema_mode_external')), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('cinema_mode_external')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('cinema_mode_external')));
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('cinema_edit_config_button')),
+        200,
+        scrollable: toolsScrollable,
+      );
+      await tester.pumpAndSettle();
+
+      final probesBeforeSwitch = api.cinemaBridgeProbeCount;
+      await tester.ensureVisible(find.byKey(const Key('cinema_stop_on_end_switch')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('cinema_stop_on_end_switch')));
+      await tester.pumpAndSettle();
+      expect((api.settingsPatches.last['cinema'] as Map<String, dynamic>)['stopOnEnd'], isFalse);
+      expect(api.cinemaBridgeProbeCount, greaterThan(probesBeforeSwitch));
+
       await tester.ensureVisible(find.byKey(const Key('cinema_edit_config_button')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('cinema_edit_config_button')));
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('cinema_command_field')), '.venv/bin/python');
@@ -5920,6 +5946,18 @@ void main() {
       expect(savedCinema['cwd'], '~/workspace/screen-share');
       expect(savedCinema['relayThreshold'], 65);
       expect(savedCinema['proactiveCooldownMin'], 8);
+
+      // 切回「内置（推荐）」后恢复默认内置参数并隐藏外部配置项
+      await tester.ensureVisible(find.byKey(const Key('cinema_mode_builtin')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('cinema_mode_builtin')));
+      await tester.pumpAndSettle();
+      final builtinCinema = api.settingsPatches.last['cinema'] as Map<String, dynamic>;
+      expect(builtinCinema['command'], 'cowatch');
+      expect(builtinCinema['args'], ['serve']);
+      expect(builtinCinema['cwd'], '');
+      expect(builtinCinema['bridgeUrl'], 'http://127.0.0.1:18765');
+      expect(find.byKey(const Key('cinema_edit_config_button')), findsNothing);
     },
   );
 
