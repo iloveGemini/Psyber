@@ -98,7 +98,7 @@ export interface ModelRef {
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
 │     2. <core> `memory/core/{boundaries,mirror,open,glossary}.md` 与     │
 │        `core/state.md` 长期主线（短期状态拆至 Dynamic Tail 保缓存）      │
-│     3. <stickers> 可用贴纸稳定快照（id + 语义，≤32 条 / ≤560 字，进缓存） │
+│     3. <stickers> 可用贴纸稳定快照（id+语义与画面，≤32 条 / ≤1200 字） │
 │     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤

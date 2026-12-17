@@ -127,6 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_media_cleanup ON media_assets(origin, pinned, exp
 CREATE TABLE IF NOT EXISTS stickers (
   id           TEXT PRIMARY KEY,
   label        TEXT NOT NULL,
+  description  TEXT NOT NULL DEFAULT '',
   pack         TEXT NOT NULL DEFAULT 'default',
   media_hash   TEXT NOT NULL,
   use_count    INTEGER NOT NULL DEFAULT 0,
@@ -474,5 +475,15 @@ export function runMigrations(db: Database, nowMs: number): void {
       "UPDATE media_assets SET pinned = 0 WHERE origin NOT IN ('sticker', 'hub_cover', 'hub_book_image') AND pinned = 1;",
     );
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (13, ?)").run(nowMs);
+  }
+  const v14 = db.query("SELECT 1 FROM _migrations WHERE version = 14").get();
+  if (!v14) {
+    const hasDescription = db
+      .query("SELECT 1 FROM pragma_table_info('stickers') WHERE name = 'description'")
+      .get();
+    if (!hasDescription) {
+      db.exec("ALTER TABLE stickers ADD COLUMN description TEXT NOT NULL DEFAULT '';");
+    }
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (14, ?)").run(nowMs);
   }
 }

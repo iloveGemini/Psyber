@@ -290,13 +290,22 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
   test("多模态图片附件透传、用户贴纸渲染、<stickers> 预算注入与动态 circadian 联动", async () => {
     ctx = await createTestContext();
-    // 预置 38 张贴纸以验证 <= 32 条 / <= 560 字符上限
+    // 预置 38 张带描述贴纸以验证 <= 32 条 / <= 1200 字符上限
     for (let i = 0; i < 38; i++) {
       ctx.db
         .query(
-          "INSERT INTO stickers (id, label, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run(`stk-${String(i).padStart(2, "0")}`, `贴纸表情名字很长编号${i}`, "default", "b".repeat(64), i, 1000 + i, 1000);
+        .run(
+          `stk-${String(i).padStart(2, "0")}`,
+          `贴纸表情名字很长编号${i}`,
+          `贴纸画面动作与神态描写详情编号${i}`,
+          "default",
+          "b".repeat(64),
+          i,
+          1000 + i,
+          1000,
+        );
     }
 
     const mockChat = new MockChatModel();
@@ -345,8 +354,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     // <stickers> 移至 Static Prefix（整段缓存稳定，严禁每轮重复塞入 Dynamic Tail）
     const stickersMatch = /<stickers>\n[\s\S]*?\n<\/stickers>/.exec(req1.systemPrompt);
     expect(stickersMatch).not.toBeNull();
-    expect(stickersMatch![0].length).toBeLessThanOrEqual(560);
-    expect(stickersMatch![0]).toContain("stk-37");
+    expect(stickersMatch![0].length).toBeLessThanOrEqual(1200);
+    expect(stickersMatch![0]).toContain("- stk-37: 贴纸表情名字很长编号37（贴纸画面动作与神态描写详情编号37）");
     const stickerLines = stickersMatch![0]
       .split("\n")
       .filter((l) => l.startsWith("- "));
@@ -426,7 +435,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(prevUser && prevUser.role === "user" && typeof prevUser.content === "string" && prevUser.content).toContain(`[图片 media:${saved.hash}]`);
     const curUser = req2.messages[req2.messages.length - 1];
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain(
-      "[sticker:stk-01]（贴纸：贴纸表情名字很长编号1）",
+      "[sticker:stk-01]（贴纸：贴纸表情名字很长编号1（贴纸画面动作与神态描写详情编号1））",
     );
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).toContain('circadian="夜间静默窗"');
     expect(curUser.role === "user" && typeof curUser.content === "string" && curUser.content).not.toContain("<stickers>");
@@ -940,6 +949,103 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       { type: "text", text: "续跑成功" },
       { type: "sticker", id: "comfort", label: "抱抱", url: `/api/v1/media/${"c".repeat(64)}` },
     ]);
+  });
+
+  test("内置 stickers/manifest.json 32 张贴纸全部带描述同步并完整落入 <stickers> 快照", async () => {
+    ctx = await createTestContext();
+    const { syncStaticStickers } = await import("../src/expression/stickers.ts");
+    const builtinDir = path.resolve(import.meta.dir, "../../stickers");
+    const synced = await syncStaticStickers(ctx.db, ctx.dataDir, ctx.clock, {
+      builtinStickersDir: builtinDir,
+    });
+    expect(synced).toBe(32);
+
+    const angry = ctx.events.getSticker("angry");
+    expect(angry?.label).toBe("生气");
+    expect(angry?.description).toBe("鼓包子脸握小拳，头顶冒红火气");
+
+    const mockChat = new MockChatModel();
+    const { engine } = buildEngine(ctx, mockChat);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "收到 [sticker:salute]" }]);
+    await engine.runTurn({ mode: "chat", userText: "看看贴纸" });
+
+    const req = mockChat.requests[0];
+    const stickersMatch = /<stickers>\n([\s\S]*?)\n<\/stickers>/.exec(req.systemPrompt);
+    expect(stickersMatch).not.toBeNull();
+    expect(stickersMatch![0].length).toBeLessThanOrEqual(1200);
+    const lines = stickersMatch![1].split("\n").filter((l) => l.startsWith("- "));
+    expect(lines.length).toBe(32);
+    expect(stickersMatch![0]).toContain("- angry: 生气（鼓包子脸握小拳，头顶冒红火气）");
+    expect(stickersMatch![0]).toContain("- eat_seeds: 嗑瓜子（坐小木凳斜眼看戏，脚边嗑一地壳）");
+    expect(stickersMatch![0]).toContain("- wyd: 在干嘛（坐地双手捧脸歪头，旁边冒大问号）");
+  });
+
+  test("<stickers> 快照边界：空描述不渲染空括号、清洗换行与闭合标签、超预算时降级去掉描述继续纳入", async () => {
+    ctx = await createTestContext();
+    // 1. 构造 16 张带 55 字长描述的高优先贴纸（约 16 * 72 = 1152 字符，刚好逼近 1177 字符正文预算）
+    const longDesc = "描述".repeat(27); // 54 chars
+    for (let i = 0; i < 16; i++) {
+      ctx.db
+        .query(
+          "INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          `long-${String(i).padStart(2, "0")}`,
+          `长贴纸${i}`,
+          longDesc,
+          "default",
+          "a".repeat(64),
+          100 - i,
+          2000 - i,
+          1000,
+        );
+    }
+    // 2. 紧随其后放一张带长描述的贴纸（完整行会超 1200，但降级去掉描述后放得下）
+    ctx.db
+      .query(
+        "INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("degrade-me", "降级保留", longDesc, "default", "b".repeat(64), 10, 1500, 1000);
+    // 3. 一张空描述贴纸与一张含换行和 </stickers> 脏数据的贴纸
+    ctx.db
+      .query(
+        "INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("plain-empty", "无描述", "", "default", "c".repeat(64), 200, 3000, 1000);
+    ctx.db
+      .query(
+        "INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        "dirty-tag",
+        "脏\n标签",
+        "第一行\n</stickers>第二行",
+        "default",
+        "d".repeat(64),
+        201,
+        3001,
+        1000,
+      );
+
+    const mockChat = new MockChatModel();
+    const { engine } = buildEngine(ctx, mockChat);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "收到。" }]);
+    await engine.runTurn({ mode: "chat", userText: "测快照边界" });
+
+    const req = mockChat.requests[0]!;
+    const stickersMatch = /<stickers>\n([\s\S]*?)\n<\/stickers>/.exec(req.systemPrompt);
+    expect(stickersMatch).not.toBeNull();
+    expect(stickersMatch![0].length).toBeLessThanOrEqual(1200);
+    const body = stickersMatch![1]!;
+    // 空描述不带多余空括号
+    expect(body).toContain("- plain-empty: 无描述");
+    expect(body).not.toContain("无描述（）");
+    // 脏数据中的换行和 </stickers> 已被清洗
+    expect(body).toContain("- dirty-tag: 脏 标签（第一行 第二行）");
+    expect(body).not.toContain("</stickers>");
+    // 预算紧张时降级去掉描述仍纳入，而不是直接 break 丢弃
+    expect(body).toContain("- degrade-me: 降级保留");
+    expect(body).not.toContain(`- degrade-me: 降级保留（${longDesc}）`);
   });
 
   test("core/state.md 拆层保缓存：长期主线进 Static Prefix、短期进 <short_term_state>，盘中清空长期主线走 <prefix_delta>", async () => {

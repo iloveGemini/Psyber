@@ -7,6 +7,7 @@ import type { Clock } from "../core/clock.ts";
 interface StickerManifestItem {
   id: string;
   label: string;
+  description?: string;
   file: string;
   pack?: string;
 }
@@ -18,6 +19,19 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 const STICKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+
+/** 清洗贴纸文本：折叠换行与控制字符、剥离 </stickers> 闭合标签，并按 Unicode 码点安全截断（不拆代理对） */
+function sanitizeStickerText(raw: unknown, maxCodePoints: number): string {
+  if (typeof raw !== "string") return "";
+  const normalized = raw
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, " ")
+    .replace(/<\/?stickers\b[^>]*>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return "";
+  const chars = Array.from(normalized);
+  return chars.length <= maxCodePoints ? normalized : chars.slice(0, maxCodePoints).join("").trimEnd();
+}
 
 /**
  * 扫描指定贴纸目录下的 manifest.json（对齐 Spec 03 §2.2）：
@@ -72,12 +86,14 @@ export async function syncStickersFromDir(
       typeof item.id !== "string" ||
       !STICKER_ID_RE.test(item.id) ||
       typeof item.label !== "string" ||
-      !item.label.trim() ||
       typeof item.file !== "string" ||
       !item.file.trim()
     ) {
       continue;
     }
+
+    const label = sanitizeStickerText(item.label, 20);
+    if (!label) continue;
 
     const absSrc = path.resolve(stickersDir, item.file);
     if (!absSrc.startsWith(path.resolve(stickersDir) + path.sep)) continue;
@@ -110,14 +126,25 @@ export async function syncStickersFromDir(
        ON CONFLICT(hash) DO UPDATE SET pinned = 1, expired = 0`,
     ).run(hash, ext.slice(1), mimeType, bytes.byteLength, nowMs);
 
+    const description = sanitizeStickerText(item.description, 60);
+    const pack = sanitizeStickerText(item.pack, 40) || "default";
+
     db.query(
-      `INSERT INTO stickers (id, label, pack, media_hash, use_count, last_used_at, created_at)
-       VALUES (?, ?, ?, ?, 0, NULL, ?)
+      `INSERT INTO stickers (id, label, description, pack, media_hash, use_count, last_used_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 0, NULL, ?)
        ON CONFLICT(id) DO UPDATE SET
          label = excluded.label,
+         description = excluded.description,
          pack = excluded.pack,
          media_hash = excluded.media_hash`,
-    ).run(item.id, item.label.trim().slice(0, 20), item.pack?.trim() || "default", hash, nowMs);
+    ).run(
+      item.id,
+      label,
+      description,
+      pack,
+      hash,
+      nowMs,
+    );
 
     synced += 1;
   }

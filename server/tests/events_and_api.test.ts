@@ -3,9 +3,11 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createApp } from "../src/api/app.ts";
 import { saveConfig } from "../src/core/config.ts";
+import { openDatabase, runMigrations } from "../src/core/db.ts";
 import { DirectEngine } from "../src/engine/direct.ts";
 import { SseHub, type SseFrame } from "../src/engine/sse.ts";
 import { syncStaticStickers } from "../src/expression/stickers.ts";
+import { EventStore } from "../src/store/events.ts";
 import { ToolRegistry, registerCoreTier1Tools } from "../src/tools/registry.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -161,11 +163,25 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
     await fs.writeFile(path.join(ctx.dataDir, "stickers", "wave.png"), new Uint8Array([137, 80, 78, 71]));
     await fs.writeFile(
       path.join(ctx.dataDir, "stickers", "manifest.json"),
-      JSON.stringify([{ id: "wave-hi", label: "挥手打招呼", file: "wave.png" }]),
+      JSON.stringify([
+        {
+          id: "wave-hi",
+          label: "挥手打招呼",
+          description: "歪头笑眯眯举起小手挥挥",
+          file: "wave.png",
+        },
+      ]),
     );
     const synced = await syncStaticStickers(ctx.db, ctx.dataDir, ctx.clock);
     expect(synced).toBe(1);
     expect(ctx.events.getSticker("wave-hi")?.label).toBe("挥手打招呼");
+    expect(ctx.events.getSticker("wave-hi")?.description).toBe("歪头笑眯眯举起小手挥挥");
+    const stkRes = await app.request("/api/v1/stickers", {
+      headers: { authorization: `Bearer ${ctx.authToken}` },
+    });
+    expect(stkRes.status).toBe(200);
+    const stkJson = (await stkRes.json()) as { items: Array<{ id: string; description: string }> };
+    expect(stkJson.items.find((x) => x.id === "wave-hi")?.description).toBe("歪头笑眯眯举起小手挥挥");
 
     // 5. 助手通过 express 发送贴纸（metadata.expressions）时，history 须带出 sticker 对象供前端渲染
     ctx.events.append({
@@ -373,5 +389,80 @@ describe("T11 (Ring 1): Bearer 鉴权、幂等发消息、贴纸校验、door �
     expect(closedUrgentJson.deliveredAs).toBe("chat");
     expect(closedUrgentJson.turnId).toBeTruthy();
     expect(closedUrgentJson.message.kind).toBe("chat");
+  });
+
+  test("stickers 同步清洗换行/标签并按 Unicode 码点截断，旧库升级 v14 自动补齐 description 列", async () => {
+    ctx = await createTestContext();
+
+    // 1. 测试 syncStaticStickers 对换行、控制字符、</stickers> 闭合标签与超长 emoji 边界的清洗截断
+    await fs.writeFile(path.join(ctx.dataDir, "stickers", "edge.png"), new Uint8Array([137, 80, 78, 71]));
+    const emojiTailDesc = `${"啊".repeat(59)}🎉多余内容`; // 第 60 个码点为代理对 emoji，不应被拆坏
+    const emojiLabel = `${"笑".repeat(19)}😄尾巴`;
+    await fs.writeFile(
+      path.join(ctx.dataDir, "stickers", "manifest.json"),
+      JSON.stringify([
+        {
+          id: "edge-sanitize",
+          label: "第一行\n</stickers>第二行\t",
+          description: "抬头\r\n</stickers>偷笑\u0007一下",
+          file: "edge.png",
+        },
+        {
+          id: "edge-clip",
+          label: emojiLabel,
+          description: emojiTailDesc,
+          file: "edge.png",
+        },
+      ]),
+    );
+    const synced = await syncStaticStickers(ctx.db, ctx.dataDir, ctx.clock);
+    expect(synced).toBe(2);
+
+    const sanitized = ctx.events.getSticker("edge-sanitize");
+    expect(sanitized?.label).toBe("第一行 第二行");
+    expect(sanitized?.description).toBe("抬头 偷笑 一下");
+
+    const clipped = ctx.events.getSticker("edge-clip");
+    expect(Array.from(clipped?.label ?? "").length).toBe(20);
+    expect(clipped?.label).toBe(`${"笑".repeat(19)}😄`);
+    expect(Array.from(clipped?.description ?? "").length).toBe(60);
+    expect(clipped?.description).toBe(`${"啊".repeat(59)}🎉`);
+
+    // 2. 模拟 pre-v14 旧库（stickers 表不含 description 列，_migrations 记录到 13），验证 v14 迁移与回填
+    const legacyDbPath = path.join(ctx.dataDir, "legacy-v13.sqlite");
+    const legacyDb = openDatabase(legacyDbPath);
+    try {
+      runMigrations(legacyDb, ctx.clock.now());
+      legacyDb.exec(`
+        DROP TABLE stickers;
+        CREATE TABLE stickers (
+          id               TEXT PRIMARY KEY,
+          label            TEXT NOT NULL,
+          pack             TEXT NOT NULL DEFAULT 'default',
+          media_hash       TEXT NOT NULL,
+          use_count        INTEGER NOT NULL DEFAULT 0,
+          last_used_at     INTEGER,
+          created_at       INTEGER NOT NULL,
+          user_use_count   INTEGER NOT NULL DEFAULT 0,
+          user_last_used_at INTEGER
+        );
+        DELETE FROM _migrations WHERE version = 14;
+      `);
+      legacyDb
+        .query(
+          "INSERT INTO stickers (id, label, pack, media_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run("edge-sanitize", "旧标签", "default", "a".repeat(64), ctx.clock.now());
+
+      runMigrations(legacyDb, ctx.clock.now());
+      const legacyEvents = new EventStore(legacyDb, ctx.clock);
+      expect(legacyEvents.getSticker("edge-sanitize")?.description).toBe("");
+
+      // 重新同步后，旧行 description 被干净回填
+      await syncStaticStickers(legacyDb, ctx.dataDir, ctx.clock);
+      expect(legacyEvents.getSticker("edge-sanitize")?.description).toBe("抬头 偷笑 一下");
+    } finally {
+      legacyDb.close();
+    }
   });
 });
