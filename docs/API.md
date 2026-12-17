@@ -72,8 +72,9 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/turns/:turnId/recall` | **Ring 1** | 获取某轮回复实际命中的常规记忆召回清单，供客户端评测浮条按需展开 |
-| `POST /api/v1/recall/feedback` | **Ring 1** | 提交单条标注：`{ turnId, cardPath?, verdict: "useful" \| "noisy" \| "missed", note? }` |
+| `GET /api/v1/turns/:turnId/recall` | **Ring 1** | 获取某轮回复实际命中的常规记忆召回清单与路由日志（`{ turnId, items, log }`，含未浮出/跳过原因与门控分），供客户端评测浮条按需展开 |
+| `POST /api/v1/recall/feedback` | **Ring 1** | 提交单条标注：`{ turnId, cardPath?, verdict: "useful" \| "noisy" \| "missed", note? }`；标 `noisy`/`missed` 时自动冻结不可变错题快照至 `recall_mistakes` |
+| `GET /api/v1/recall/mistakes` | **Ring 1** | 获取冻结的召回错题快照列表（支持 `?limit=50`，范围 `1..200`，含当轮问句、近 4 轮上下文、卡片标题/摘要与当时记忆库 Git `HEAD`） |
 | `GET /api/v1/recall/stats` | Ring 1.5 | 获取累计标注统计与各轨道命中率摘要 |
 
 ### 2.5 共享书桌与双向对称抽屉（Spec 09 已落地 · 详契见 [Spec 09 §5](spec/09-desk-and-drawer.md)）

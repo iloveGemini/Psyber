@@ -12,7 +12,12 @@ import {
   isObsoleteStatus,
   parseCardMarkdown,
 } from "./frontmatter.ts";
-import { buildSafeFtsQuery, tokenizeForFts } from "./fts.ts";
+import {
+  buildSafeFtsQuery,
+  extractFtsTokens,
+  isBaseFtsStopword,
+  tokenizeForFts,
+} from "./fts.ts";
 
 export interface CardIndexRow {
   path: string;
@@ -260,6 +265,9 @@ export function validateRegistryYaml(
  * 记忆派生索引管理器：负责单文件增量同步、全量重建、到期 state 过期巡检与极简 FTS5 检索。
  */
 export class MemoryIndex {
+  private cachedTotalValidCards: number | null = null;
+  private readonly tokenDfCache = new Map<string, number>();
+
   constructor(
     private readonly db: Database,
     private readonly dataDir: string,
@@ -268,6 +276,11 @@ export class MemoryIndex {
 
   private get memoryDir(): string {
     return path.join(this.dataDir, "memory");
+  }
+
+  private invalidateDfCache(): void {
+    this.cachedTotalValidCards = null;
+    this.tokenDfCache.clear();
   }
 
   /** 增量同步单张 Markdown 卡片到 card_index + card_fts */
@@ -372,6 +385,7 @@ export class MemoryIndex {
       }
     });
     tx();
+    this.invalidateDfCache();
     return true;
   }
 
@@ -383,6 +397,7 @@ export class MemoryIndex {
       this.db.query("DELETE FROM card_links WHERE src_path = ?").run(relPath);
     });
     tx();
+    this.invalidateDfCache();
   }
 
   /** 启动对账 / 全量重建索引（跳过 .git 与非 .md 文件） */
@@ -696,11 +711,84 @@ export class MemoryIndex {
   /**
    * 极简 FTS5 2-gram 检索（自动过滤已废止 obsolete 与常驻前缀 / 梗概 / 反思文件）：
    * - 默认仅返回热态有效卡片（excludeCold），避免常规调用意外翻出冷记忆；
-   * - 具备冷热分层门槛与点名直击的召回管线传 `{ includeCold: true }` 获取含冷卡的候选命中。
+   * - 具备冷热分层门槛与点名直击的召回管线传 `{ includeCold: true }` 获取含冷卡的候选命中；
+   * - 支持三层查询侧停用词：第一层通用虚词（fts.ts）+ 第二层称呼停用词（extraStopTokens）
+   *   + 第三层库内高 DF 词元过滤（filterHighDf，仅在有效卡片数 >= 10 时启用，且具备安全退化链）。
    */
-  searchFts(query: string, limit = 5, opts?: { includeCold?: boolean }): FtsSearchHit[] {
+  searchFts(
+    query: string,
+    limit = 5,
+    opts?: {
+      includeCold?: boolean;
+      extraStopTokens?: ReadonlySet<string>;
+      filterHighDf?: boolean;
+      highDfRatio?: number;
+    },
+  ): FtsSearchHit[] {
     this.expireOverdueStateCards();
-    const ftsExpr = buildSafeFtsQuery(query);
+    let combinedExtra: Set<string> | undefined = opts?.extraStopTokens
+      ? new Set(opts.extraStopTokens)
+      : undefined;
+
+    if (opts?.filterHighDf) {
+      if (this.cachedTotalValidCards === null) {
+        const totalRow = this.db
+          .query(
+            `SELECT COUNT(*) AS cnt FROM card_index
+             WHERE space NOT IN ('self', 'user', 'core', 'gists', 'reflections')
+               AND status != 'obsolete'`,
+          )
+          .get() as { cnt: number } | null;
+        this.cachedTotalValidCards = totalRow?.cnt ?? 0;
+      }
+      const totalCards = this.cachedTotalValidCards;
+      if (totalCards >= 10) {
+        const ratio = opts.highDfRatio ?? 0.6;
+        const dfLimit = Math.ceil(totalCards * ratio);
+        const candidateTokens = extractFtsTokens(query).filter(
+          (t) => !isBaseFtsStopword(t) && !combinedExtra?.has(t),
+        );
+        if (candidateTokens.length > 1) {
+          let dfStmt: ReturnType<Database["query"]> | null = null;
+          const highDfTokens: string[] = [];
+          for (const tok of candidateTokens) {
+            let df = this.tokenDfCache.get(tok);
+            if (df === undefined) {
+              if (!dfStmt) {
+                dfStmt = this.db.query(
+                  `SELECT COUNT(*) AS cnt
+                   FROM card_fts f
+                   JOIN card_index c ON c.path = f.path
+                   WHERE card_fts MATCH ?
+                     AND c.space NOT IN ('self', 'user', 'core', 'gists', 'reflections')
+                     AND c.status != 'obsolete'`,
+                );
+              }
+              const expr = `"${tok.replace(/"/g, '""')}"`;
+              const hitRow = dfStmt.get(expr) as { cnt: number } | null;
+              df = hitRow?.cnt ?? 0;
+              if (this.tokenDfCache.size >= 4096) {
+                this.tokenDfCache.clear();
+              }
+              this.tokenDfCache.set(tok, df);
+            }
+            if (df >= dfLimit) {
+              highDfTokens.push(tok);
+            }
+          }
+          // 仅当过滤后至少还剩 1 个有区分度词元时才剔除高 DF 词，避免把整句清空
+          if (highDfTokens.length > 0 && highDfTokens.length < candidateTokens.length) {
+            if (!combinedExtra) combinedExtra = new Set<string>();
+            for (const tok of highDfTokens) combinedExtra.add(tok);
+          }
+        }
+      }
+    }
+
+    const ftsExpr = buildSafeFtsQuery(
+      query,
+      combinedExtra && combinedExtra.size > 0 ? { extraStopTokens: combinedExtra } : undefined,
+    );
     if (!ftsExpr) return [];
 
     const rows = this.db

@@ -19,7 +19,12 @@ import type { RerankerClient, RerankerOptions, RerankItem } from "../core/rerank
 import { stripFrontmatter } from "../core/prompts.ts";
 import { effectiveStatus } from "./frontmatter.ts";
 import { MemoryIndex, type CardIndexRow } from "./index.ts";
-import { recallMemories, type RecallResult } from "./recall.ts";
+import {
+  listRecallMistakes,
+  recallMemories,
+  type RecallMistakeRecord,
+  type RecallResult,
+} from "./recall.ts";
 
 export type MomentClass = "callback" | "continuation" | "resonance" | "quiet" | "fresh";
 
@@ -60,6 +65,8 @@ export interface GoldCandidate {
   path: string;
   title: string;
   space: string;
+  /** 候选卡正文单行摘要（供 review.md 人工抽查直接判读，无需翻原文件） */
+  excerpt?: string;
   grade: 0 | 1 | 2;
   /** 模型给出的 2 分概率或期望分，用于挑选临界抽查样本 */
   gradeConfidence: number;
@@ -1215,6 +1222,7 @@ async function gradeCandidatesForTurn(opts: {
   for (let start = 0; start < entries.length; start += GRADE_BATCH) {
     const slice = entries.slice(start, start + GRADE_BATCH);
     const cardBlocks: string[] = [];
+    const excerpts: string[] = [];
     const questions: Record<string, DecisionQuestion> = {};
 
     for (let i = 0; i < slice.length; i++) {
@@ -1226,6 +1234,7 @@ async function gradeCandidatesForTurn(opts: {
       } catch {
         body = "(无法读取正文)";
       }
+      excerpts.push(clipText(body.replace(/\s+/g, " "), 180));
       cardBlocks.push(
         `[k${i}] ${item.row.path} | 标题：${item.row.title} | 何时想起：${item.row.when_to_recall ?? "无"}\n正文：${body}`,
       );
@@ -1255,6 +1264,7 @@ async function gradeCandidatesForTurn(opts: {
         path: item.row.path,
         title: item.row.title,
         space: item.row.space,
+        ...(excerpts[i] ? { excerpt: excerpts[i] } : {}),
         grade,
         gradeConfidence,
         sources: Array.from(item.sources).sort(),
@@ -1418,6 +1428,9 @@ export async function writeReviewMarkdown(
         lines.push(
           `- [grade: ${c.grade}] \`${c.path}\` — ${c.title} (src=${c.sources.join("+")}, conf=${c.gradeConfidence.toFixed(2)})`,
         );
+        if (c.excerpt && c.excerpt.trim()) {
+          lines.push(`  > 摘要：${clipText(c.excerpt.replace(/\s+/g, " "), 180)}`);
+        }
       }
     }
     lines.push("");
@@ -1747,4 +1760,172 @@ export function formatComparisonTable(reports: readonly EvalReport[]): string {
     ...rows.map((r) => `| ${r.join(" | ")} |`),
   ];
   return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// 错题本回归（recall_mistakes）：改参数或调策略后一键重跑历史错题快照
+// ---------------------------------------------------------------------------
+
+export interface MistakeRegressionItem {
+  mistakeId: number;
+  turnId: string;
+  verdict: "noisy" | "missed";
+  cardPath: string;
+  query: string;
+  passed: boolean;
+  recalledPaths: string[];
+  skipped: boolean;
+  usedSnapshotCommit: string | null;
+}
+
+export interface MistakesRegressionReport {
+  total: number;
+  passed: number;
+  failed: number;
+  passRate: number;
+  items: MistakeRegressionItem[];
+}
+
+export async function runMistakesRegression(opts: {
+  dataDir: string;
+  timeZone: string;
+  db?: Database;
+  mistakes?: readonly RecallMistakeRecord[];
+  recallConfig?: Partial<RecallConfig>;
+  decisionClient?: DecisionClient;
+  embeddingClient?: EmbeddingClient;
+  rerankerClient?: RerankerClient;
+  promptsDir?: string;
+}): Promise<MistakesRegressionReport> {
+  let mistakes: readonly RecallMistakeRecord[];
+  if (opts.mistakes) {
+    mistakes = opts.mistakes;
+  } else if (opts.db) {
+    mistakes = listRecallMistakes(opts.db, 500);
+  } else {
+    const roDb = new Database(path.join(opts.dataDir, "psyber.sqlite"), { readonly: true });
+    try {
+      mistakes = listRecallMistakes(roDb, 500);
+    } finally {
+      roDb.close();
+    }
+  }
+
+  if (mistakes.length === 0) {
+    return { total: 0, passed: 0, failed: 0, passRate: 1, items: [] };
+  }
+
+  const pool = new SnapshotPool(opts.dataDir, opts.timeZone);
+  const fallbackRef: { current: { db: Database; clock: VirtualClock; index: MemoryIndex } | null } =
+    { current: null };
+  const getFallbackCtx = async (atMs: number) => {
+    if (!fallbackRef.current) {
+      const db = openDatabase(":memory:");
+      const clock = new VirtualClock(atMs, opts.timeZone);
+      runMigrations(db, atMs);
+      const index = new MemoryIndex(db, opts.dataDir, clock);
+      await index.reindexAll();
+      fallbackRef.current = { db, clock, index };
+    } else {
+      fallbackRef.current.clock.setTime(atMs);
+      fallbackRef.current.db.run("DELETE FROM recall_traces");
+      fallbackRef.current.db.run("DELETE FROM events");
+    }
+    return fallbackRef.current;
+  };
+
+  try {
+    // 按回放时间戳升序执行，确保复用同 commit 快照或 fallback 上下文时时钟只单调前进，
+    // 防止先跑晚轮次导致 state 卡提前过期后影响较早轮次的回放，最后再还原原始顺序返回。
+    const indexedMistakes = mistakes
+      .map((m, idx) => ({ m, idx, replayAtMs: m.turnCreatedAt || m.createdAt }))
+      .sort((a, b) => a.replayAtMs - b.replayAtMs || a.idx - b.idx);
+    const itemsByIdx = new Array<MistakeRegressionItem>(mistakes.length);
+    for (const { m, idx, replayAtMs } of indexedMistakes) {
+      let runDb: Database;
+      let runDataDir: string;
+      let runIndex: MemoryIndex;
+      let runClock: VirtualClock;
+      let usedSnapshotCommit: string | null = null;
+      if (m.snapshotCommit) {
+        try {
+          const snap = await pool.getSnapshot(m.snapshotCommit, replayAtMs);
+          snap.db.run("DELETE FROM recall_traces");
+          snap.db.run("DELETE FROM events");
+          runDb = snap.db;
+          runDataDir = snap.tempDataDir;
+          runIndex = snap.index;
+          runClock = snap.clock;
+          usedSnapshotCommit = m.snapshotCommit;
+        } catch {
+          const fb = await getFallbackCtx(replayAtMs);
+          runDb = fb.db;
+          runDataDir = opts.dataDir;
+          runIndex = fb.index;
+          runClock = fb.clock;
+        }
+      } else {
+        const fb = await getFallbackCtx(replayAtMs);
+        runDb = fb.db;
+        runDataDir = opts.dataDir;
+        runIndex = fb.index;
+        runClock = fb.clock;
+      }
+
+      const res = await recallMemories({
+        db: runDb,
+        dataDir: runDataDir,
+        index: runIndex,
+        clock: runClock,
+        sessionId: m.sessionId ?? `mistake-reg-${m.id}`,
+        turnId: `mistake-reg-${m.id}-${m.turnId}`,
+        query: m.query,
+        recentTurns: m.recentTurns,
+        embedding: opts.embeddingClient,
+        reranker: opts.rerankerClient,
+        decisionClient: opts.decisionClient,
+        promptsDir: opts.promptsDir,
+        recallConfig: opts.recallConfig,
+      });
+
+      const recalledPaths = res.items.map((it) => it.path);
+      const passed =
+        m.verdict === "noisy"
+          ? !recalledPaths.includes(m.cardPath)
+          : m.cardPath
+            ? recalledPaths.includes(m.cardPath)
+            : recalledPaths.length > 0;
+
+      itemsByIdx[idx] = {
+        mistakeId: m.id,
+        turnId: m.turnId,
+        verdict: m.verdict,
+        cardPath: m.cardPath,
+        query: m.query,
+        passed,
+        recalledPaths,
+        skipped: res.skipped,
+        usedSnapshotCommit,
+      };
+    }
+
+    const items = itemsByIdx;
+    const passedCount = items.filter((x) => x.passed).length;
+    return {
+      total: items.length,
+      passed: passedCount,
+      failed: items.length - passedCount,
+      passRate: items.length > 0 ? passedCount / items.length : 1,
+      items,
+    };
+  } finally {
+    if (fallbackRef.current) {
+      try {
+        fallbackRef.current.db.close();
+      } catch {
+        // ignore
+      }
+    }
+    await pool.cleanup();
+  }
 }
