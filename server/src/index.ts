@@ -120,6 +120,8 @@ import {
   appendPulseLog,
   evaluatePulseHardGate,
   evaluatePulseWakeGate,
+  evaluateSolitudeHardGate,
+  evaluateSolitudeWakeGate,
   type PulseHardGateInput,
   type PulseSnapshotInput,
   type PulseTodayWakeTrace,
@@ -822,6 +824,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let lastWakeMs = events.getLastWakeMs();
   let consecutiveUnansweredWakes = 0;
   let lastPulseEvalMs: number | null = null;
+  let lastSolitudeMs: number | null = null;
+  let lastSolitudeEvalMs: number | null = null;
   let lastProactiveWakeAtMs: number | null = null;
   let lastProactiveUnanswered = false;
   let todayWakesDay = "";
@@ -911,6 +915,44 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         }
       }
     }
+
+    // 启动回填上次独处唤醒时间，避免重启后独处最小冷却归零；同时排除静默独处轮对主动联系冷却 lastWakeMs 的干扰
+    const lastSolitudeRow = db
+      .query(
+        `SELECT w.created_at
+         FROM events w
+         JOIN events t
+           ON t.turn_id = w.turn_id AND t.kind = 'wake_trigger' AND t.status = 'active'
+         WHERE w.role = 'assistant'
+           AND w.kind = 'wake'
+           AND w.status = 'active'
+           AND (t.content LIKE '独处自处轮%' OR t.content LIKE '独处自约闹钟%')
+         ORDER BY w.seq DESC
+         LIMIT 1`,
+      )
+      .get() as { created_at: number } | null;
+    if (lastSolitudeRow) {
+      lastSolitudeMs = lastSolitudeRow.created_at;
+    }
+
+    const lastReachableWakeRow = db
+      .query(
+        `SELECT w.created_at
+         FROM events w
+         LEFT JOIN events t
+           ON t.turn_id = w.turn_id AND t.kind = 'wake_trigger' AND t.status = 'active'
+         WHERE w.role = 'assistant'
+           AND w.kind = 'wake'
+           AND w.status = 'active'
+           AND NOT (
+             COALESCE(json_extract(w.metadata, '$.silent'), 0) = 1
+             AND (t.content LIKE '独处自处轮%' OR t.content LIKE '独处自约闹钟%')
+           )
+         ORDER BY w.seq DESC
+         LIMIT 1`,
+      )
+      .get() as { created_at: number } | null;
+    lastWakeMs = lastReachableWakeRow ? lastReachableWakeRow.created_at : null;
   }
 
   const recordTodayWake = (
@@ -1504,11 +1546,17 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const executeWakeTurn = async (
     wakeReason: string,
-    wakeOpts: { countTowardsUnanswered: boolean; bypassSleepWindow?: boolean },
+    wakeOpts: {
+      countTowardsUnanswered: boolean;
+      bypassSleepWindow?: boolean;
+      updateLastWakeMs?: boolean;
+    },
   ): Promise<{ ok: boolean; silent: boolean; replied: boolean }> => {
     const wakeStartMs = clock.now();
     const lastUserMsBeforeWake = events.getLastUserMessageMs();
-    lastWakeMs = wakeStartMs;
+    if (wakeOpts.updateLastWakeMs !== false) {
+      lastWakeMs = wakeStartMs;
+    }
 
     const wakeTurnId = ulid(clock.now());
     const wakeRes = await engine.runTurn({
@@ -1578,6 +1626,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
     // 对齐 Spec 03 §3.1：仅在真正开口且非 [SILENT]、非报错时才发送通知；自约闹钟与出勿扰回复不计入闲置连续未回上限
     if (replied && wakeRes.message) {
+      if (wakeOpts.updateLastWakeMs === false) {
+        lastWakeMs = clock.now();
+      }
       if (wakeOpts.countTowardsUnanswered) {
         consecutiveUnansweredWakes += 1;
         // 仅统计发前 30m 无对方消息的主动发出，避免正常聊完收尾被误判为“超时未回”
@@ -1895,6 +1946,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
 
+  const EPHEMERAL_TRIGGER_BLOCK_LOG_COOLDOWN_MS = 30 * 60_000;
+  const lastEphemeralTriggerBlockLogMs = new Map<string, number>();
+
   onPerceptionSignalsHook = async (signals: PerceptionSignalEvent[]): Promise<void> => {
     if (stopped || isMemoryMcpActive() || signals.length === 0) return;
     const nowMs = clock.now();
@@ -1998,15 +2052,38 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           );
           anyDeferred = true;
         }
-        await perception.appendDebugLog({
-          kind: "trigger_blocked",
-          triggerId: entry.rule.id,
-          on: entry.rule.on,
-          signalSummary: entry.signal.summary,
-          note: entry.rule.note,
-          blockReason,
-          ...(deferred ? { deferred: true } : {}),
-        });
+        let shouldLogBlock = true;
+        if (entry.signal.ephemeral) {
+          const throttleKey = `${entry.rule.id}:${blockReason}`;
+          const prevLoggedAt = lastEphemeralTriggerBlockLogMs.get(throttleKey);
+          if (
+            prevLoggedAt !== undefined &&
+            nowMs >= prevLoggedAt &&
+            nowMs - prevLoggedAt < EPHEMERAL_TRIGGER_BLOCK_LOG_COOLDOWN_MS
+          ) {
+            shouldLogBlock = false;
+          } else {
+            lastEphemeralTriggerBlockLogMs.set(throttleKey, nowMs);
+            if (lastEphemeralTriggerBlockLogMs.size > 128) {
+              for (const [k, ts] of lastEphemeralTriggerBlockLogMs) {
+                if (nowMs - ts >= EPHEMERAL_TRIGGER_BLOCK_LOG_COOLDOWN_MS) {
+                  lastEphemeralTriggerBlockLogMs.delete(k);
+                }
+              }
+            }
+          }
+        }
+        if (shouldLogBlock) {
+          await perception.appendDebugLog({
+            kind: "trigger_blocked",
+            triggerId: entry.rule.id,
+            on: entry.rule.on,
+            signalSummary: entry.signal.summary,
+            note: entry.rule.note,
+            blockReason,
+            ...(deferred ? { deferred: true } : {}),
+          });
+        }
       }
       if (anyDeferred) {
         onScheduleUpdatedHook();
@@ -2303,31 +2380,47 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           events.getLastUserMessageMs(),
         );
         if (dueItems.length > 0) {
-          if (cinemaActive || config.userStatus?.undisturbed) {
-            // 观影活跃期或用户开勿扰时退避 5 分钟，杜绝 1 秒死循环空转
+          const userUndisturbedNow = Boolean(config.userStatus?.undisturbed);
+          const runnableDue = cinemaActive
+            ? undefined
+            : userUndisturbedNow
+              ? dueItems.find((d) => d.by === "alarm" && d.mode === "solitude")
+              : dueItems[0];
+          if (!runnableDue) {
+            // 观影活跃期或用户开勿扰（且无独处自约闹钟）时退避 5 分钟，杜绝 1 秒死循环空转
             alarmBackoffMinMs = 5 * 60_000;
           } else {
-            const due = dueItems[0]!;
-            const needsBudget = !due.awakeAtDue;
+            const due = runnableDue;
+            const isSolitudeAlarm = due.by === "alarm" && due.mode === "solitude";
+            const needsBudget = !due.awakeAtDue && !isSolitudeAlarm;
             if (!circadianCfg.proactiveEnabled || (needsBudget && budgetUsed >= budgetLimit)) {
               scheduleStore.markFired(due.key, nowMs);
               rescheduleAlarmTimer();
             } else {
-              const label = due.by === "alarm" ? "一次性闹钟" : "每日定点";
+              const label = isSolitudeAlarm
+                ? "独处自约闹钟"
+                : due.by === "alarm"
+                  ? "一次性闹钟"
+                  : "每日定点";
               const timeText = formatCompactTime(due.dueMs, nowMs, config.timezone);
               const reason = `${label}到点（${timeText}）${due.note ? `｜当时留给自己的提示：${due.note}` : ""}`;
               const wakeOutcome = await executeWakeTurn(reason, {
                 countTowardsUnanswered: false,
                 bypassSleepWindow: true,
+                updateLastWakeMs: !isSolitudeAlarm,
               });
+              const wakeDoneMs = clock.now();
               recordTodayWake(
-                clock.now(),
+                wakeDoneMs,
                 `${label}（${timeText}）${due.note ? `：${due.note}` : ""}`,
                 !wakeOutcome.ok ? "error" : wakeOutcome.silent ? "silent" : "replied",
               );
               if (wakeOutcome.ok) {
                 scheduleStore.markFired(due.key, nowMs);
-                if (needsBudget && !wakeOutcome.silent) {
+                if (isSolitudeAlarm) {
+                  lastSolitudeMs = wakeDoneMs;
+                }
+                if (!due.awakeAtDue && !wakeOutcome.silent) {
                   scheduleStore.incrementBudgetUsedToday(today);
                 }
                 rescheduleAlarmTimer();
@@ -2336,7 +2429,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
                   by: due.by,
                   key: due.key,
                   reason,
-                  budgeted: needsBudget && !wakeOutcome.silent,
+                  budgeted: !due.awakeAtDue && !wakeOutcome.silent,
                 };
               }
               alarmBackoffMinMs = 5 * 60_000;
@@ -2628,29 +2721,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         return await runCircadianProactiveFallback();
       }
 
-      // Spec 06 · 第 1 层确定性硬门禁（0 Token、零磁盘与全表扫描；睡眠窗/冷却/活跃对话等例行拦阻不刷 pulse.jsonl）
-      const dndEval = evaluateDnd(scheduleRecord?.schedule, nowMs, config.timezone);
-      const lastUserMessageMs = events.getLastUserMessageMs();
-      const hardGateInput: PulseHardGateInput = {
-        nowMs,
-        doorState: config.door.state,
-        unreadDoorNotesCount,
-        inSleepWindow: sleepStatus.inSleepWindow,
-        inResidentDnd: dndEval.inDnd,
-        userUndisturbed: Boolean(config.userStatus?.undisturbed),
-        cinemaActive,
-        proactiveEnabled: circadianCfg.proactiveEnabled,
-        wakeBudgetRemaining,
-        consecutiveUnansweredWakes,
-        lastUserMessageMs,
-        lastWakeMs,
-        lastPulseEvalMs,
-      };
-      const preHard = evaluatePulseHardGate(hardGateInput, pulseCfg);
-      if (!preHard.allowed) {
-        return pulseCfg.mode === "shadow" ? await runCircadianProactiveFallback() : { action: "idle" };
-      }
-
       // 仅当显式配置了 decision 或 digest 轻量槽位（或测试显式注入）时才进第 2 层；严禁悄悄回落至昂贵 chat 主模型
       const hasExplicitDecision = Boolean(
         opts.decisionClient ||
@@ -2671,6 +2741,122 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         : digestDecisionFallback;
       const pulseFallbackClient: DecisionClient | undefined =
         hasExplicitDecision && digestDecisionFallback ? digestDecisionFallback : undefined;
+
+      // Spec 06 · 第 1 层确定性硬门禁（0 Token、零磁盘与全表扫描；睡眠窗/冷却/活跃对话等例行拦阻不刷 pulse.jsonl）
+      const dndEval = evaluateDnd(scheduleRecord?.schedule, nowMs, config.timezone);
+      const lastUserMessageMs = events.getLastUserMessageMs();
+
+      const trySolitudeTrack = async (
+        existingSnapshot?: PulseSnapshotInput,
+      ): Promise<HeartbeatDecision | null> => {
+        const solCfg = pulseCfg.solitude;
+        if (!solCfg?.enabled) return null;
+        const solitudeBudgetRemaining = Math.max(
+          0,
+          solCfg.dailyBudget - scheduleStore.getSolitudeBudgetUsedToday(today),
+        );
+        const solHard = evaluateSolitudeHardGate(
+          {
+            nowMs,
+            inSleepWindow: sleepStatus.inSleepWindow,
+            inResidentDnd: dndEval.inDnd,
+            cinemaActive,
+            proactiveEnabled: circadianCfg.proactiveEnabled,
+            solitudeBudgetRemaining,
+            lastUserMessageMs,
+            lastSolitudeMs,
+            lastSolitudeEvalMs,
+          },
+          pulseCfg,
+        );
+        if (!solHard.allowed) return null;
+
+        const snap =
+          existingSnapshot ??
+          (await buildPulseSnapshotInput({
+            nowMs,
+            today,
+            inSleepWindow: sleepStatus.inSleepWindow,
+            inResidentDnd: dndEval.inDnd,
+            cinemaActive,
+            proactiveEnabled: circadianCfg.proactiveEnabled,
+            wakeBudgetRemaining,
+            unreadDoorNotesCount,
+          }));
+        const solRes = await evaluateSolitudeWakeGate(
+          {
+            promptsDir,
+            decisionClient: pulsePrimaryClient,
+            fallbackDecisionClient: pulseFallbackClient,
+            pulseConfig: pulseCfg,
+          },
+          {
+            ...snap,
+            solitudeBudgetRemaining,
+            lastSolitudeMs,
+            lastSolitudeEvalMs,
+          },
+          { signal: shutdownAc.signal },
+        );
+        if (solRes.action !== "blocked") {
+          lastSolitudeEvalMs = nowMs;
+        }
+        if (pulseCfg.mode === "shadow") {
+          if (solRes.action !== "blocked") {
+            await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled);
+          }
+          return null;
+        }
+        if (solRes.action === "wake") {
+          const wakeOutcome = await executeWakeTurn(solRes.wakeReason, {
+            countTowardsUnanswered: false,
+            updateLastWakeMs: false,
+          });
+          const wakeDoneMs = clock.now();
+          const outcome: "replied" | "silent" | "error" = !wakeOutcome.ok
+            ? "error"
+            : wakeOutcome.silent
+              ? "silent"
+              : "replied";
+          if (wakeOutcome.ok) {
+            lastSolitudeMs = wakeDoneMs;
+            scheduleStore.incrementSolitudeBudgetUsedToday(localDay(wakeDoneMs, config.timezone));
+          }
+          recordTodayWake(wakeDoneMs, solRes.wakeReason, outcome);
+          await appendPulseLog(
+            dataDir,
+            { ...solRes.logEntry, outcome },
+            pulseCfg.logEnabled,
+          );
+          return { action: "proactive", reason: solRes.wakeReason };
+        }
+        if (solRes.action !== "blocked") {
+          await appendPulseLog(dataDir, solRes.logEntry, pulseCfg.logEnabled);
+        }
+        return null;
+      };
+
+      const hardGateInput: PulseHardGateInput = {
+        nowMs,
+        doorState: config.door.state,
+        unreadDoorNotesCount,
+        inSleepWindow: sleepStatus.inSleepWindow,
+        inResidentDnd: dndEval.inDnd,
+        userUndisturbed: Boolean(config.userStatus?.undisturbed),
+        cinemaActive,
+        proactiveEnabled: circadianCfg.proactiveEnabled,
+        wakeBudgetRemaining,
+        consecutiveUnansweredWakes,
+        lastUserMessageMs,
+        lastWakeMs,
+        lastPulseEvalMs,
+      };
+      const preHard = evaluatePulseHardGate(hardGateInput, pulseCfg);
+      if (!preHard.allowed) {
+        const solDecision = await trySolitudeTrack();
+        if (solDecision) return solDecision;
+        return pulseCfg.mode === "shadow" ? await runCircadianProactiveFallback() : { action: "idle" };
+      }
 
       // Spec 06 · 第 2 层周期脉冲门控（shadow 仅打分落日志不接管，active 正式接管并在异常时平滑退回保底心跳）
       const snapshotInput = await buildPulseSnapshotInput({
@@ -2704,6 +2890,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         if (pulseRes.action !== "blocked") {
           await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
         }
+        await trySolitudeTrack(snapshotInput);
         return await runCircadianProactiveFallback();
       }
 
@@ -2739,6 +2926,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       if (pulseRes.action !== "blocked") {
         await appendPulseLog(dataDir, pulseRes.logEntry, pulseCfg.logEnabled);
       }
+      const solDecision = await trySolitudeTrack(snapshotInput);
+      if (solDecision) return solDecision;
       return { action: "idle" };
     } finally {
       heartbeatInFlight = false;

@@ -195,10 +195,16 @@ export interface AmbientSnapshot {
   source: string;
 }
 
+export type PresenceActivity = "reading" | "listening" | "writing";
+
 export interface PresenceSnapshot {
   state: "active" | "background";
   platform: string;
   deviceId: string | null;
+  /** 可选：用户在 Psyber 内部正在进行的轻量活动（看书 / 听歌 / 写东西） */
+  activity?: PresenceActivity | null;
+  /** 可选：活动简短补充（如书名、曲目或书桌/抽屉） */
+  activityDetail?: string | null;
   updatedAt: number;
 }
 

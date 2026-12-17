@@ -450,13 +450,13 @@ export function mergeRadarConfig(
 export interface ReviewConfig {
   /** 是否启用写后独立复核与自主修订（默认 true；关闭后直通 Stage A 提交） */
   enabled: boolean;
-  /** Stage B（复核）与 Stage C（修订）各自的超时上限（单位：毫秒，默认 60000，范围 5000..300000） */
+  /** Stage B（复核）与 Stage C（修订）各自的超时上限（单位：毫秒，默认 180000，范围 5000..300000） */
   timeoutMs: number;
 }
 
 export const DEFAULT_REVIEW_CONFIG: ReviewConfig = {
   enabled: true,
-  timeoutMs: 60_000,
+  timeoutMs: 180_000,
 };
 
 export function mergeReviewConfig(
@@ -575,6 +575,25 @@ export function mergeCircadianConfig(
 /** 周期脉冲主动唤醒门控模式（Spec 06）：off 维持原 4h 固定规则；shadow 仅跑 Gate 记日志不真唤醒；active 正式接管主动唤醒 */
 export type PulseMode = "off" | "shadow" | "active";
 
+/** 独处自处脉冲配置（Spec 06 Phase 2）：在适合 Psyber 独处做事的时机唤醒主模型自处，默认关闭以兼容既有实例 */
+export interface PulseSolitudeConfig {
+  /** 是否开启独处自处脉冲轨（默认 false；开启后在不适合打扰对方时经 # worth_solo_action 门控决定是否唤醒独处） */
+  enabled: boolean;
+  /** 每日独处唤醒独立额度上限（单位：次/天，默认 3，范围 0..12；独立于主动联系额度） */
+  dailyBudget: number;
+  /** 两次独处唤醒间的最小冷却（单位：分钟，默认 180，范围 30..1440） */
+  minCooldownMin: number;
+  /** worth_solo_action 放行门槛（0..1，默认 0.60） */
+  threshold: number;
+}
+
+export const DEFAULT_PULSE_SOLITUDE_CONFIG: PulseSolitudeConfig = {
+  enabled: false,
+  dailyBudget: 3,
+  minCooldownMin: 180,
+  threshold: 0.6,
+};
+
 /** 周期脉冲唤醒门控可调参数（集中维护于 config.json 的 pulse 节点，严守 NG-4 不进主聊天 UI） */
 export interface PulseConfig {
   /** 运行模式（默认 "off"；推荐先用 "shadow" 观测 2-3 天 logs/pulse.jsonl 再切 "active"） */
@@ -589,6 +608,8 @@ export interface PulseConfig {
   timeoutMs: number;
   /** 是否追加写入 <dataDir>/logs/pulse.jsonl（2MB 轮转，默认 true，仅供离线复盘与调试） */
   logEnabled: boolean;
+  /** 独处自处脉冲轨配置（默认关闭，开启后在对方忙碌/勿扰/关门或长静默空档里唤醒 Psyber 做自己的事） */
+  solitude?: PulseSolitudeConfig;
 }
 
 export const DEFAULT_PULSE_CONFIG: PulseConfig = {
@@ -598,6 +619,7 @@ export const DEFAULT_PULSE_CONFIG: PulseConfig = {
   threshold: 0.65,
   timeoutMs: 3000,
   logEnabled: true,
+  solitude: { ...DEFAULT_PULSE_SOLITUDE_CONFIG },
 };
 
 export function mergePulseConfig(
@@ -636,6 +658,35 @@ export function mergePulseConfig(
       : typeof b.logEnabled === "boolean"
         ? b.logEnabled
         : DEFAULT_PULSE_CONFIG.logEnabled;
+  const bSol = isPlainRecord(b.solitude) ? (b.solitude as Partial<PulseSolitudeConfig>) : undefined;
+  const pSol = isPlainRecord(p.solitude) ? (p.solitude as Partial<PulseSolitudeConfig>) : undefined;
+  const solitude: PulseSolitudeConfig = {
+    enabled: pickBool(bSol?.enabled, pSol?.enabled, DEFAULT_PULSE_SOLITUDE_CONFIG.enabled),
+    dailyBudget: Math.max(
+      0,
+      Math.min(
+        12,
+        Math.floor(pickFinite(bSol?.dailyBudget, pSol?.dailyBudget, DEFAULT_PULSE_SOLITUDE_CONFIG.dailyBudget)),
+      ),
+    ),
+    minCooldownMin: Math.max(
+      30,
+      Math.min(
+        1440,
+        Math.floor(
+          pickFinite(
+            bSol?.minCooldownMin,
+            pSol?.minCooldownMin,
+            DEFAULT_PULSE_SOLITUDE_CONFIG.minCooldownMin,
+          ),
+        ),
+      ),
+    ),
+    threshold: Math.max(
+      0,
+      Math.min(1, pickFinite(bSol?.threshold, pSol?.threshold, DEFAULT_PULSE_SOLITUDE_CONFIG.threshold)),
+    ),
+  };
   return {
     mode,
     intervalMin,
@@ -643,6 +694,7 @@ export function mergePulseConfig(
     threshold,
     timeoutMs,
     logEnabled,
+    solitude,
   };
 }
 

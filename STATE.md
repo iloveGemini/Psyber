@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-17（贴纸 `description` 画面描述全链路补齐、`<stickers>` 注入上限扩至 `1200` 字符；后端 343/343 + 客户端 133/133）。
+> 最后更新：2026-12-17（Spec 06 实机校准修复 + 双轨独处脉冲 `worth_solo_action` + `schedule.addAlarm` + `core/open.md` 升级 + Flutter 端内活动感知全链路落地）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **Spec 06 实机校准修复、双轨独处脉冲、`schedule.addAlarm`、`core/open.md` 升级与端内活动感知（`server/` + `app/` + `prompts/` + `docs/`，2026-12-17）**：
+  - **实机感知与复核校准修复**：`perception/weather.ts` 补齐双语/分隔地名解析回退（如 `Chongqing / 重庆`、`Portland, OR`）与 5xx/429/偶发断连重试；`perception/ambient.ts` 新增 `areTimeZonesEquivalent` 全年等价时区防抖（`Asia/Shanghai` ↔ `Asia/Taipei` 不误触发切换）；`engine/review.ts` & `tidy.ts` 新增 `<dataDir>/logs/review.jsonl` 结构化日志并将 `review.timeoutMs` 默认上限调至 `180s`。
+  - **Slice 1（桌面 `appName` + 双轨独处脉冲 + 临时增量闹钟）**：扩展 `desk_mac.ts` 分类正则并在 `<perception>` 与脉冲快照透出已上报的 `appName`；`core/config.ts` / `admin_routes.ts` / `mood/pulse.ts` / `prompts/wake-gate.md` 落地 `pulse.solitude`（`enabled`/`dailyBudget`/`minCooldownMin`/`threshold`）与 `# worth_solo_action` 独处轨（对方忙碌/勿扰/关门时独立预算冷却静默唤醒、绝不发离线推送）；`extensions/schedule.ts` & `mood/schedule.ts` 新增 `addAlarm: { inMinutes?, at?, note, mode?: "chat" | "solitude" }` 增量一次性闹钟。
+  - **Slice 2（`core/open.md` 升级 + Flutter 端内活动 `reading`/`listening`/`writing`）**：复用 `core/open.md` 为「未完挂念与想做的事」（`## 想做的事` + `## 未完挂念`），Gate 注入上限提至 `800` 字，对齐 `main.md`/`wake.md`/`reflect.md`/`_memory-schema.md`/`memory-radar.md`；`perception/types.ts` & `hub.ts` 扩展 `presence` 可选 `activity`/`activityDetail` 并在 `<perception>` 透出（与 `music` 播放态自动去重）；Flutter `PerceptionReporter`、`BookReaderPage`、`AppController`（`musicController`）、`DeskPage`、`DrawerPage` 接入全链路埋点；回归 `perception_triggers.test.ts` + `pulse_wake_gate.test.ts` **23/23 pass**（397 断言），同步 Spec 06/08、`API.md`、`MEMORY.md`、`ROADMAP.md` 与 `prompts/README.md`。
 - **贴纸画面描述 `description` 全链路与 `<stickers>` 快照扩容（`stickers/` + `server/` + `app/` + `docs/`，2026-12-17）**：`stickers/manifest.json` 32 张内置贴纸补齐动作与神态画面描述；SQLite `stickers` 新增 `description` 列（`v14` 迁移），`stickers.ts`/`events.ts`/`admin_routes.ts`/`StickerView` 全链路透传；`DirectEngine` 将 Static Prefix `<stickers>` 预算扩至 `32 条 / 1200 字符` 并按 `- <id>: <label>（<description>）` 注入（未入快照贴纸同步旁注），同步 Spec 01/03/04。
 - **引用感知 `media/` 分级自动清理与观影专题整理轮退役（`server/` + `app/` + `docs/`，2026-12-16）**：
   - **Mark-and-Sweep 媒体清理引擎**：新增 `server/src/core/media_cleanup.ts`，按资产来源分级淘汰（结构资产 `sticker`/`hub_cover`/`hub_book_image` 与 `pinned=1` 永不清理；瞬态 `cinema_frame`/`music_listen`/`system_audio` 默认 24h；聊天与创作 `user_upload`/`creative` 默认 30d、`0` 表示永不清理），自动豁免活跃伴看会话并保护全量 GC Roots（`config.avatars`、SQLite `stickers`/`hub_items`/`hub_notes`/`hub_book_chapters`/`user_collections` 以及 `memory/`/`desk/`/`private/`/`user_drawer/` 文本引用）；淘汰时删除磁盘文件并标记 `media_assets.expired = 1`（`GET /api/v1/media/:hash` 返回 `410 MEDIA_EXPIRED`），`core/media.ts` 重传同字节文件时自动恢复并重置 `expired = 0`。
@@ -89,12 +93,12 @@
 ### 下一步
 - **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
 - **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
-- **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；在实机按 Spec 06 先开 `pulse.mode = "shadow"` 试跑 2–3 天并结合 `GET /api/v1/pulse` 校准 `threshold` 后再切 `"active"`。
+- **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；实机重启服务端并重编 Flutter App 后持续观察 `pulse.solitude` 双轨独处、临时增量闹钟与端内活动感知的实机手感。
 - **「架子」后续分期**：Phase 1a（影视）、Phase 1b（音乐）与 Phase 2a+2b（书房、EPUB/TXT/MD 暖纸滚动阅读器与「一起读」实时伴读）已全栈落地；下一轮按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 视需要接 **Phase 2c（日常 `<activity_hub>` 线索 + 对接 Spec 06 独处翻书脉冲）**，再按需扩展本地影音与轻游戏。
 - **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-17）**：全量 `bun test` **343/343 pass**（60 个文件，5,511 断言，新增内置 32 张贴纸 `description` 同步与 `<stickers>` 注入回归；注：`tsc --noEmit` 存在非本次引入的 `tests/pulse_wake_gate.test.ts:875` 类型错误）。
+- **`server/`（2026-12-17）**：全量 `bun test` **347/347 pass**（60 个文件，5,556 断言，新增实机感知校准、双轨独处脉冲、`addAlarm`、`core/open.md` 升级与 `presence.activity` 回归）；`bun run typecheck` 零错误。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
 - **`app/`（2026-12-17）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **133/133 pass**（新增媒体清理设置单测与组件测试，含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
 - **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。

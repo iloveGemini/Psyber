@@ -1,8 +1,8 @@
 # Spec 06 · 周期脉冲唤醒门控与 Psyber 自主决策规程（Pulse & Wake Gate）
 
-> **版本**：v0.1（2026-11-29 草案，作为伴生余光感知与 `schedule.triggers` 落地后的下一阶段执行规程）
+> **版本**：v0.2（2026-12-17，同步实机校准修复、双轨独处脉冲 `worth_solo_action`、临时增量闹钟 `schedule.addAlarm` 与 `core/open.md` 升级）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C4.1–C4.3, C5.1–C5.2, NG-1, NG-2, NG-4）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §2/§6.2 · [`03-boundaries-expression-activities.md`](03-boundaries-expression-activities.md) §3/§6.2
-> **负责模块**：`server/src/mood/pulse.ts`、`prompts/wake-gate.md`、`server/src/index.ts`
+> **负责模块**：`server/src/mood/pulse.ts`、`prompts/wake-gate.md`、`server/src/extensions/schedule.ts`、`server/src/mood/schedule.ts`、`server/src/index.ts`
 
 ---
 
@@ -75,15 +75,16 @@
 | **环境（余光感知）** | 复用 `PerceptionHub.renderContextLine()`：当前位置（含停留时长）、桌面忙闲/连续活跃与主类别/锁屏、手机专注态、当地天气与剧变 | 判断对方此刻在不在忙、刚歇下来还是在外面变天，避免在深度工作/开会/驾驶时打断 |
 | **时空与互动节律** | 当前本地时刻与星期、距上次互动约几小时、过去 7 天此时段（±1h）对方活跃过几天、上次主动发话是否超时未回（0 误报版：发前 30m 无对方消息且发后未回） | 解决“无具体事件但久未联系”时 Gate 忽冷忽热的漂移问题 |
 | **防重复抖动轨迹** | 今日已触发唤醒记录列表（最多最近 5 条：时刻、当时放行原因摘要、Psyber 当时开口还是选择了 `[SILENT]`） | 防止同一件事每隔 30 分钟被 Gate 重复放行骚扰 |
-| **未了处境** | `core/state.md` 有效条目（过滤过期）、`core/open.md` 未闭环挂念/承诺、`core/dates.md` 今明两天重要日子、未读门缝纸条数、用户状态签 `userStatus.moodText`、未消费事件（`privacy.peeked`/`share.opened`） | 让 Gate 真正读懂具体语义（面试结束、生病近况、纪念日、拆阅回执） |
+| **未了处境** | `core/state.md` 有效条目（过滤过期）、`core/open.md`「未完挂念与想做的事」（注入上限 `800` 字，含 `## 想做的事` 与 `## 未完挂念`）、`core/dates.md` 今明两天重要日子、未读门缝纸条数、用户状态签 `userStatus.moodText`、未消费事件（`privacy.peeked`/`share.opened`） | 让 Gate 同时读懂具体互动语义（面试结束、生病近况、纪念日、拆阅回执）与 Psyber 自己的长期计划/挂念 |
 | **心境底色** | 最近 1~2 轮对话收尾的极简摘录（2~4 句，每句 ≤ 120 字，经脱敏）、当前门牌便签 | 自然承接情绪余波（C4.3），无需 11 维结转工具 |
 
 #### Gate 判据（`prompts/wake-gate.md`，走 `DecisionClient` `noul` 双边判据）
-- **一期启用 · `worth_reaching_out`**：
+- **主动联系轨 · `worth_reaching_out`**：
   - `## true`：存在清晰、自然且未在今日重复处理过的时机或缘由（如记挂的具体事项刚过关键时间点、对方刚从忙碌歇下来或到家、今明有重要日子、平时此时段常聊但已久未互动且对方当下空闲/适合轻声问候、或有待处理的门缝纸条/关系事件）。
   - `## false`：对方正深度专注/开会/驾驶/状态签显疲惫勿扰、今日已为同一件事唤醒过（含已选择沉默）、只是刚聊完不久、或纯粹无事找事式的打卡寒暄。
-- **二期预留（待 `browser` 等独居工具落地后启用）· `worth_solo_action`**：
-  - 评估是否存在不打扰对方的独处推进事项（查阅 `core/open.md` 问号、整理 `desk/`、自主浏览新事物沉淀次日分享素材），唤醒后走静默独处模式、绝不发离线推送。
+- **独处自处轨 · `worth_solo_action`（已启用，由 `pulse.solitude.enabled` 控制）**：
+  - 独立于主动联系额度与冷却；当对方正忙（工作/看书/听歌/写东西）、挂勿扰或门处于非 `open` 态（仍严守睡眠窗、Psyber 自设 `dnd`、活跃对话与观影伴看护栏）时，由 Gate 评估是否存在值得 Psyber 静默推进的独处事项（对照 `core/open.md` 的 `## 想做的事` / `## 未完挂念`、整理 `desk/`、`private/` 或架子/联网查资料）；
+  - 放行后走 `solitude` 唤醒模式，**绝不触发离线推送**，也不消耗主动联系额度。
 - **超时与无槽位降级**：优先使用显式配置的 `llm.slots.decision`；若未配置或调用超时/报错，自动降级尝试显式配置的轻量摘要模型 `llm.slots.digest` 判断一次（**绝不悄悄回落至昂贵 `chat` 主模型**）；两者均未配置或均失败时记录告警日志，平滑回退至 `circadian.ts` 现有规则判定，绝不阻塞心跳。
 
 ### 3.3 第 3 层：交给 Psyber 自主决策
@@ -106,6 +107,10 @@
 | `pulse.threshold` | `0..1` | `0.65` | `worth_reaching_out` 放行概率门槛；调高只在时机极佳时才醒，调低增加日常冒泡频率 |
 | `pulse.timeoutMs` | 毫秒 | `3000` | 单次 Decision Gate 硬超时；超时自动记录并平滑降级 |
 | `pulse.logEnabled` | 布尔 | `true` | 是否追加写入 `<dataDir>/logs/pulse.jsonl`（2MB 自动轮转，完全不进主聊天 UI） |
+| `pulse.solitude.enabled` | 布尔 | `false` | 是否开启独处自处脉冲轨（默认关闭以兼容既有实例；开启后经 `# worth_solo_action` 门控唤醒独处） |
+| `pulse.solitude.dailyBudget` | 次/天 | `3` | 每日独处唤醒独立额度上限（范围 `0..12`，独立于主动联系额度 `dailyWakeBudget`） |
+| `pulse.solitude.minCooldownMin` | 分钟 | `180` | 两次独处唤醒间的最小冷却（范围 `30..1440`） |
+| `pulse.solitude.threshold` | `0..1` | `0.60` | `worth_solo_action` 放行门槛 |
 
 ### 观测与后续离线调优
 - **结构化日志 `<dataDir>/logs/pulse.jsonl`**：每次心跳评估写一行 JSON（`ts`、`mode`、`gatePassed`、`blockReason?`、`scores`、`snapshotSummary`、`outcome?: "replied" | "silent" | "error"`、`userRepliedWithin60m?`）；
@@ -124,5 +129,9 @@
 
 ## 6. 实施切片清单（已完成）
 
-- [x] **Slice 1（底座 + 影子模式）**：`core/config.ts` 新增 `pulse` 配置与 `/settings` 校验；新增 `prompts/wake-gate.md`（v1，含 `noul` 双边判据），同步升级 `prompts/main.md`（v20）、`prompts/wake.md`（v5）与 `extensions/schedule.ts` 引导 Psyber 在自设 `triggers[].note` 留存唤醒事由与自留提示；实现 `server/src/mood/pulse.ts`（硬门禁 + `<pulse_snapshot>` 组装 + Decision Gate + 降级 + `pulse.jsonl` 日志）与只读 `GET /api/v1/pulse`；补齐全离线单测 `server/tests/pulse_wake_gate.test.ts`。
+- [x] **Slice 1（底座 + 影子模式）**：`core/config.ts` 新增 `pulse` 配置与 `/settings` 校验；新增 `prompts/wake-gate.md`（含 `noul` 双边判据），同步升级 `prompts/main.md`、`prompts/wake.md` 与 `extensions/schedule.ts` 引导 Psyber 在自设 `triggers[].note` 留存唤醒事由与自留提示；实现 `server/src/mood/pulse.ts`（硬门禁 + `<pulse_snapshot>` 组装 + Decision Gate + 降级 + `pulse.jsonl` 日志）与只读 `GET /api/v1/pulse`；补齐全离线单测 `server/tests/pulse_wake_gate.test.ts`。
 - [x] **Slice 2（正式接管与联调）**：`server/src/index.ts` 在 `pulse.mode === "active"` 时以 Pulse Gate 接管 `circadian` 4h 固定 `proactive`，共享全部护栏与 `dailyWakeBudget`，并在回写日志中记录唤醒最终动作；同时将 `triggers` 与闹钟唤醒的 `note` 以「当时留给自己的提示」递交 Psyber。
+- [x] **Slice 3（实机校准修复、双轨独处脉冲、临时增量闹钟与 `core/open.md` 升级）**：
+  - 新增双轨独处脉冲（`pulse.solitude` 配置 + `prompts/wake-gate.md` `# worth_solo_action` + 独立每日额度与冷却 + 静默无离线推送执行）；
+  - `extensions/schedule.ts` & `mood/schedule.ts` 新增轻量增量临时闹钟 `addAlarm: { inMinutes?, at?, note, mode?: "chat" | "solitude" }`，支持 Psyber 随时拉醒自己或预约独处而不覆写既有 `daily`/`dnd`/`triggers`；
+  - 复用 `core/open.md` 作为「未完挂念与想做的事」（`## 想做的事` + `## 未完挂念`），Gate 注入上限提至 `800` 字，同步对齐 `prompts/main.md`、`wake.md`、`reflect.md`、`_memory-schema.md` 与 `memory-radar.md`（避免跨周个人计划被误标过时）。

@@ -17,6 +17,7 @@ import {
   type ResidentScheduleRecord,
 } from "../src/mood/schedule.ts";
 import type { NotificationPayload } from "../src/notifications/hub.ts";
+import { areTimeZonesEquivalent } from "../src/perception/ambient.ts";
 import {
   classifyDeskApp,
   isPsyberSelfApp,
@@ -25,7 +26,11 @@ import {
   parseMacScreenLocked,
 } from "../src/perception/desk_mac.ts";
 import type { DeskSample, WeatherSnapshot } from "../src/perception/types.ts";
-import { detectWeatherChanges } from "../src/perception/weather.ts";
+import {
+  detectWeatherChanges,
+  fetchOpenMeteoWeather,
+  geocodeWeatherCity,
+} from "../src/perception/weather.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
 
 describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers）", () => {
@@ -2080,4 +2085,460 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("校准修复回归：全年等价时区防抖、起床自动清理旧勿扰、城市地理编码与天气重试、高频 ephemeral 拦截日志节流", async () => {
+    // 1) 全年等价时区判定：无夏令时同偏移（Shanghai/Taipei）等价；冬季同偏移但夏令时规则不同（Phoenix/Denver）不等价
+    const winterMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+    expect(areTimeZonesEquivalent("Asia/Shanghai", "Asia/Taipei", winterMs)).toBe(true);
+    expect(areTimeZonesEquivalent("America/Phoenix", "America/Denver", winterMs)).toBe(false);
+
+    // 2) 双语/斜杠分隔城市名（如 "Chongqing / 重庆"）优先拆分检索；逗号层级名（如 "Portland, OR"）先查完整串不丢限定词
+    const requestedUrls: string[] = [];
+    const geoFetch: typeof fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+      if (url.includes("name=Chongqing")) {
+        return new Response(
+          JSON.stringify({ results: [{ name: "重庆", latitude: 29.563, longitude: 106.551 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("name=Portland%2C%20OR")) {
+        return new Response(
+          JSON.stringify({ results: [{ name: "Portland", latitude: 45.523, longitude: -122.676 }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const geo = await geocodeWeatherCity("Chongqing / 重庆", geoFetch);
+    expect(geo).toEqual({
+      cityKey: "chongqing / 重庆",
+      label: "重庆",
+      latitude: 29.56,
+      longitude: 106.55,
+    });
+    expect(requestedUrls.length).toBe(1);
+
+    const commaGeo = await geocodeWeatherCity("Portland, OR", geoFetch);
+    expect(commaGeo).toEqual({
+      cityKey: "portland, or",
+      label: "Portland",
+      latitude: 45.52,
+      longitude: -122.68,
+    });
+    expect(requestedUrls[1]).toContain("name=Portland%2C%20OR");
+
+    // 3) 天气预报请求瞬时 502/异常时退避重试 1 次，400 客户端错误不重试
+    let retryCalls = 0;
+    const retry502Fetch = (async () => {
+      retryCalls += 1;
+      if (retryCalls === 1) return new Response("bad gateway", { status: 502 });
+      return new Response(
+        JSON.stringify({ current: { time: "2026-12-16T20:00", temperature_2m: 15, weather_code: 0 } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const retrySnap = await fetchOpenMeteoWeather({
+      cfg: { enabled: true, city: "上海", latitude: 31.23, longitude: 121.47, pollIntervalMin: 45, tempSwingThresholdC: 6 },
+      cachedGeo: null,
+      nowMs: winterMs,
+      fetchImpl: retry502Fetch,
+      fetchAqi: false,
+    });
+    expect(retryCalls).toBe(2);
+    expect(retrySnap?.temperatureC).toBe(15);
+
+    let badReqCalls = 0;
+    const bad400Fetch = (async () => {
+      badReqCalls += 1;
+      return new Response("bad request", { status: 400 });
+    }) as unknown as typeof fetch;
+    const badSnap = await fetchOpenMeteoWeather({
+      cfg: { enabled: true, city: "上海", latitude: 31.23, longitude: 121.47, pollIntervalMin: 45, tempSwingThresholdC: 6 },
+      cachedGeo: null,
+      nowMs: winterMs,
+      fetchImpl: bad400Fetch,
+      fetchAqi: false,
+    });
+    expect(badReqCalls).toBe(1);
+    expect(badSnap).toBeNull();
+
+    // 4) Runtime 端到端验证：同偏移时区、起床清旧 phone focus（含 <2h 保护）、ephemeral trigger_blocked 日志节流
+    const dataDir = path.join(os.tmpdir(), `psyber-calib-fix-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(winterMs, tz); // 2026-12-16 20:00 CST
+    const currentDeskSample: DeskSample = {
+      idleSec: 5,
+      locked: false,
+      appName: "Cursor",
+      source: "local_mac",
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => currentDeskSample,
+    });
+
+    try {
+      const token = "psyber-calib-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-calib-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Calib iPhone",
+        platform: "ios",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+            phone: { enabled: true },
+            routine: { enabled: true },
+            ambient: { enabled: true, region: "CN", autoSyncTimezone: true },
+            logEnabled: true,
+          },
+        }),
+      });
+
+      // 同 UTC+8 偏移（Asia/Shanghai -> Asia/Taipei）不触发 ambient.timezone_changed 且不改 config.timezone
+      const sameOffsetRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "timezone", value: "Asia/Taipei" }),
+      });
+      expect(sameOffsetRes.status).toBe(200);
+      const sameOffsetJson = (await sameOffsetRes.json()) as { changed: boolean; events: unknown[] };
+      expect(sameOffsetJson.changed).toBe(false);
+      expect(sameOffsetJson.events).toEqual([]);
+      expect(runtime.config.timezone).toBe("Asia/Shanghai");
+
+      // 跨偏移时区（Asia/Tokyo, UTC+9）仍正常触发
+      const diffOffsetRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "timezone", value: "Asia/Tokyo" }),
+      });
+      const diffOffsetJson = (await diffOffsetRes.json()) as {
+        changed: boolean;
+        events: Array<{ eventType: string }>;
+      };
+      expect(diffOffsetJson.changed).toBe(true);
+      expect(diffOffsetJson.events.map((e) => e.eventType)).toEqual(["ambient.timezone_changed"]);
+      expect(runtime.config.timezone).toBe("Asia/Tokyo");
+
+      // 刚开启的手机专注模式（< 2 小时）遇到 routine.woke_up 不应被误清
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "phone", value: "dnd" }),
+      });
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain("手机：勿扰");
+
+      clock.advance(30 * 60_000);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      expect(runtime.perception.getSnapshot().phone?.focus).toBe("dnd");
+
+      // 超过 2 小时后次晨 routine.woke_up 自动静默归位为 off
+      clock.advance(4 * 3600_000);
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "routine", value: "woke_up" }),
+      });
+      expect(runtime.perception.getSnapshot().phone?.focus).toBe("off");
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false }) ?? "").not.toContain("手机：勿扰");
+
+      // ephemeral 信号（desk.active_streak）连续被同一护栏拦截时：30 分钟内仅记 1 条、换原因立即记、过 30 分钟后恢复记录
+      runtime.events.setCursor(
+        "schedule:resident",
+        JSON.stringify({
+          schedule: {
+            daily: [],
+            alarms: [],
+            dnd: [],
+            triggers: [
+              { id: "streak-5m", on: "desk.active_streak", match: { minMinutes: 5 }, cooldownMin: 60, note: "连续活跃" },
+            ],
+          },
+          why: "测试节流",
+          updatedAt: clock.now(),
+        }),
+      );
+      await runtime.app.request("/api/v1/user-status", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ undisturbed: true }),
+      });
+      await runtime.perception.pollDesk();
+      for (let i = 0; i < 6; i++) {
+        clock.advance(2 * 60_000); // 2, 4, 6, 8, 10, 12 分钟（第 3~6 次均触发 desk.active_streak）
+        await runtime.perception.pollDesk();
+      }
+      // 切换 blockReason（关门）不受 user_undisturbed 节流键影响，立即记 1 条 door_closed
+      runtime.config.door = { state: "closed", note: "暂闭", updatedAt: clock.now() };
+      clock.advance(2 * 60_000);
+      await runtime.perception.pollDesk();
+      // 恢复开门并跨过 30 分钟冷却，再触发一次 user_undisturbed 应记录第 2 条
+      runtime.config.door = { state: "open", note: null, updatedAt: clock.now() };
+      for (let i = 0; i < 5; i++) {
+        clock.advance(6 * 60_000); // 每次 6m <= streakGraceMin(10m)，合计 30m 保持连续活跃并跨过 30m 日志冷却
+        await runtime.perception.pollDesk();
+      }
+      await runtime.waitForIdle();
+
+      const logText = await fs.readFile(path.join(dataDir, "logs", "perception.jsonl"), "utf8");
+      const blockedEntries = logText
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { kind?: string; triggerId?: string; blockReason?: string })
+        .filter((e) => e.kind === "trigger_blocked" && e.triggerId === "streak-5m");
+      expect(blockedEntries.filter((e) => e.blockReason === "user_undisturbed").length).toBe(2);
+      expect(blockedEntries.filter((e) => e.blockReason === "door_closed").length).toBe(1);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Slice 1：桌面应用分类扩充与余光行展示具体 appName（仍过滤 Psyber 自身）", async () => {
+    // 1) 扩充后的常见 macOS 应用分类
+    expect(classifyDeskApp("Claude")).toBe("coding");
+    expect(classifyDeskApp("Ghostty")).toBe("coding");
+    expect(classifyDeskApp("Docker Desktop")).toBe("coding");
+    expect(classifyDeskApp("Mail")).toBe("chat");
+    expect(classifyDeskApp("Feishu")).toBe("chat");
+    expect(classifyDeskApp("Dia")).toBe("browser");
+    expect(classifyDeskApp("Apple Books")).toBe("writing");
+    expect(classifyDeskApp("DaVinci Resolve")).toBe("media");
+    expect(classifyDeskApp("Steam")).toBe("media");
+    expect(classifyDeskApp("Raycast")).toBe("other");
+
+    // 2) PerceptionHub.renderContextLine 透出具体 appName，other 不再是黑盒，Psyber 自身热聊仍静默
+    const dataDir = path.join(os.tmpdir(), `psyber-appname-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 16, 6, 0, 0), tz); // 14:00 CST
+    let sample: DeskSample = { idleSec: 5, locked: false, appName: "Cursor", source: "local_mac" };
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => sample,
+    });
+    try {
+      const token = "psyber-appname-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-appname",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+          },
+        }),
+      });
+
+      await runtime.perception.pollDesk();
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain("开发 · Cursor");
+
+      sample = { idleSec: 5, locked: false, appName: "CustomTool", source: "local_mac" };
+      clock.advance(2 * 60_000);
+      await runtime.perception.pollDesk();
+      const otherLine = runtime.perception.renderContextLine({ activeChatRecent: false }) ?? "";
+      expect(otherLine).toContain("CustomTool");
+      expect(otherLine).not.toContain("其他 ·");
+
+      sample = { idleSec: 5, locked: false, appName: "Psyber", source: "local_mac" };
+      clock.advance(2 * 60_000);
+      await runtime.perception.pollDesk();
+      expect(runtime.perception.renderContextLine({ activeChatRecent: true })).toBeNull();
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Slice 2：presence 端内活动（reading/writing/listening）上报、余光透出、与 music 去重及生命周期清理", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-inapp-act-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 16, 7, 0, 0), tz); // 15:00 CST
+    const sample: DeskSample = { idleSec: 3, locked: false, appName: "Psyber", source: "local_mac" };
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      deskSampler: async () => sample,
+    });
+    try {
+      const token = "psyber-inapp-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-inapp",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+      await runtime.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          perception: {
+            enabled: true,
+            desk: { enabled: true, pollIntervalSec: 60, idleThresholdMin: 5, streakGraceMin: 10 },
+            music: { enabled: true, includeTrackInfo: true },
+            presence: { enabled: true },
+          },
+        }),
+      });
+
+      // 桌面活跃在 Psyber 时，端内 reading 依然在余光中透出，且剥离多余书名号
+      await runtime.perception.pollDesk();
+      const readRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sensor: "presence",
+          value: "active",
+          platform: "macos",
+          activity: "reading",
+          activityDetail: "《三体》",
+        }),
+      });
+      expect(readRes.status).toBe(200);
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain(
+        "在 Psyber 内：正在看书《三体》",
+      );
+
+      // 不带 activity 字段的保活 presence 心跳保留已有端内活动
+      clock.advance(2 * 60_000);
+      const keepRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "presence", value: "active", platform: "macos" }),
+      });
+      expect(keepRes.status).toBe(200);
+      expect(runtime.perception.getSnapshot().presence?.activity).toBe("reading");
+      expect(runtime.perception.getSnapshot().presence?.activityDetail).toBe("《三体》");
+
+      // writing（书桌/抽屉）
+      const writeRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sensor: "presence",
+          value: "active",
+          platform: "macos",
+          activity: "writing",
+          activityDetail: "书桌",
+        }),
+      });
+      expect(writeRes.status).toBe(200);
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain(
+        "在 Psyber 内：正在书桌写东西",
+      );
+
+      // listening 在无 music 快照时展示，在 music 正在播放时自动去重
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sensor: "presence",
+          value: "active",
+          platform: "macos",
+          activity: "listening",
+          activityDetail: "夜曲",
+        }),
+      });
+      expect(runtime.perception.renderContextLine({ activeChatRecent: false })).toContain(
+        "在 Psyber 内：正在听歌（夜曲）",
+      );
+
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "music", value: "playing", title: "夜曲" }),
+      });
+      const dedupLine = runtime.perception.renderContextLine({ activeChatRecent: false }) ?? "";
+      expect(dedupLine).toContain("听歌：《夜曲》");
+      expect(dedupLine).not.toContain("在 Psyber 内：正在听歌");
+
+      // activity: null 清空端内活动；background 也会清空；非法值返回 400
+      const clearRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "presence", value: "active", platform: "macos", activity: null }),
+      });
+      expect(clearRes.status).toBe(200);
+      expect(runtime.perception.getSnapshot().presence?.activity).toBeNull();
+
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sensor: "presence",
+          value: "active",
+          platform: "macos",
+          activity: "reading",
+          activityDetail: "活着",
+        }),
+      });
+      await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sensor: "presence", value: "background", platform: "macos" }),
+      });
+      expect(runtime.perception.getSnapshot().presence?.activity).toBeNull();
+      expect(runtime.perception.getSnapshot().presence?.activityDetail).toBeNull();
+
+      const badRes = await runtime.app.request("/api/v1/perception/report", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          sensor: "presence",
+          value: "active",
+          platform: "macos",
+          activity: "gaming",
+        }),
+      });
+      expect(badRes.status).toBe(400);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

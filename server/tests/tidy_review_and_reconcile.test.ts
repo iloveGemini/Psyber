@@ -3,14 +3,16 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createApp } from "../src/api/app.ts";
 import { PairingManager } from "../src/api/pairing.ts";
-import { mergeReviewConfig } from "../src/core/config.ts";
+import { DEFAULT_REVIEW_CONFIG, mergeReviewConfig } from "../src/core/config.ts";
 import {
+  REVIEW_LOG_REL,
   buildReviewDiffInput,
   buildUnifiedDiff,
   filterReviewIssues,
   normalizeForQuoteMatch,
   parseReviewIssuesJson,
   parseRevisionSummaryJson,
+  type ReviewLogEntry,
 } from "../src/engine/review.ts";
 import { runMemoryTidyTask } from "../src/engine/tidy.ts";
 import type { DecisionClient } from "../src/engine/reflect.ts";
@@ -1100,5 +1102,129 @@ describe("C2.7 写后独立复核（Stage B）、自主修订（Stage C）与冲
     expect(getLastMemoryCommitSubject(ctx.dataDir)).toBe(
       "memory(daily_wrapup): 记录冰美式偏好 [review: fixed=0, rejected=1]",
     );
+  });
+
+  test("默认 review.timeoutMs 为 180000，且每次复核追加结构化日志到 logs/review.jsonl", async () => {
+    expect(DEFAULT_REVIEW_CONFIG.timeoutMs).toBe(180_000);
+    ctx = await createTestContext();
+
+    // 1. passed 记录
+    ctx.events.append({
+      sessionId: "s-log-1",
+      turnId: "t-log-1",
+      role: "user",
+      kind: "chat",
+      content: "今天下雨没带伞。",
+    });
+    const mockTidy1 = new MockChatModel();
+    const mockReview1 = new MockChatModel();
+    mockTidy1.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-log-1",
+        name: "write",
+        args: {
+          path: "episodes/2026/11/20/ep-rain.md",
+          content: "---\ntitle: 下雨\nkind: episode\n---\n对方今天下雨没带伞。\n",
+        },
+      },
+    ]);
+    mockTidy1.queueStream(() => [{ type: "text_delta", delta: '{"summary": "记录下雨"}' }]);
+    mockReview1.queueStream(() => [{ type: "text_delta", delta: '{"issues": []}' }]);
+
+    await runMemoryTidyTask(
+      {
+        db: ctx.db,
+        dataDir: ctx.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: ctx.clock,
+        events: ctx.events,
+        memoryIndex: ctx.index,
+        memoryTools: ctx.tools,
+        chatModel: mockTidy1,
+        reviewModel: mockReview1,
+        getConfig: () => ctx!.config,
+        retryDelaysMs: [],
+      },
+      { taskType: "daily_wrapup", nightDate: "2026-11-20" },
+    );
+
+    // 2. skipped（Stage B 报错）记录
+    ctx.events.append({
+      sessionId: "s-log-2",
+      turnId: "t-log-2",
+      role: "user",
+      kind: "chat",
+      content: "晚上吃了热汤面。",
+    });
+    const mockTidy2 = new MockChatModel();
+    const mockReview2 = new MockChatModel();
+    mockTidy2.queueStream(() => [
+      {
+        type: "tool_call",
+        id: "tc-log-2",
+        name: "write",
+        args: {
+          path: "episodes/2026/11/20/ep-soup.md",
+          content: "---\ntitle: 热汤面\nkind: episode\n---\n对方晚上吃了热汤面。\n",
+        },
+      },
+    ]);
+    mockTidy2.queueStream(() => [{ type: "text_delta", delta: '{"summary": "记录热汤面"}' }]);
+    mockReview2.queueStream(() => [
+      { type: "error", code: "PROVIDER_ERROR", message: "timeout upstream", retryable: true },
+    ]);
+
+    await runMemoryTidyTask(
+      {
+        db: ctx.db,
+        dataDir: ctx.dataDir,
+        promptsDir: PROMPTS_DIR,
+        clock: ctx.clock,
+        events: ctx.events,
+        memoryIndex: ctx.index,
+        memoryTools: ctx.tools,
+        chatModel: mockTidy2,
+        reviewModel: mockReview2,
+        getConfig: () => ctx!.config,
+        retryDelaysMs: [],
+      },
+      { taskType: "daily_wrapup", nightDate: "2026-11-20" },
+    );
+
+    const rawLog = await fs.readFile(path.join(ctx.dataDir, REVIEW_LOG_REL), "utf8");
+    const entries = rawLog
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as ReviewLogEntry);
+    expect(entries.length).toBe(2);
+
+    expect(entries[0]).toMatchObject({
+      taskType: "daily_wrapup",
+      mode: "cold",
+      status: "passed",
+      stage: "stage_b",
+      timeoutMs: 180_000,
+      batchEvents: 1,
+      stageATouchedCount: 1,
+      rawIssuesCount: 0,
+      filteredIssuesCount: 0,
+      droppedIssuesCount: 0,
+      fixed: 0,
+      rejected: 0,
+    });
+    expect(typeof entries[0]!.stageBMs).toBe("number");
+    expect(entries[0]!.stageCMs).toBeUndefined();
+
+    expect(entries[1]).toMatchObject({
+      taskType: "daily_wrapup",
+      mode: "cold",
+      status: "skipped",
+      stage: "stage_b",
+      timeoutMs: 180_000,
+      batchEvents: 1,
+      stageATouchedCount: 1,
+      error: "PROVIDER_ERROR: timeout upstream",
+    });
   });
 });

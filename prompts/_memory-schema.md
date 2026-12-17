@@ -56,6 +56,7 @@ description: 记忆系统运行机制说明与最小 Schema 底座（端到端�
   - `covered_until`：仅月梗概（`YYYY-MM-DD`）与年梗概（`YYYY-MM`）必填
 - **看板与周期日子解析格式**：
   - `core/state.md` 固定分 `## 短期状态与待办`（每条带 `[至 YYYY-MM-DD]` 供系统自动过滤）与 `## 进行中的长线`（不带到期日，放当前状态与 `[[短标题]]` 指针）两节。
+  - `core/open.md` 建议分 `## 想做的事`（自己想推进的长期或阶段念头、书单/研究/创作计划）与 `## 未完挂念`（还没想完或待观察的简短问号）两节。
   - `core/dates.md` 每条一行：`- [MM-DD | celebrate] 标题`、`- [MM-DD | gentle] 标题`、`- [YYYY-MM-DD | milestone] 标题` 或 `- [YYYY-MM-DD | deadline] 标题`（供系统自动抽取临期 7 天）。
 - **注册表最小 YAML 结构**（系统写前会校验合法性；`card_style` 是你给该 `space` 定的建卡与分工约定，可随你们相处习惯随时调整）：
   - `threads/REGISTRY.yaml`（`triggers` 优先 2–3 字口语短词；长期不淡出的类型 `decay` 填 `none`）：

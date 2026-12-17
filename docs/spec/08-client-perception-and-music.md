@@ -1,6 +1,6 @@
 # Spec 08 · 客户端感知下沉、iOS 边界分工与双轨听歌规程（Client Perception & Music）
 
-> **版本**：v0.1（2026-12-01，基于远程部署实践与 iOS 平台边界确立）
+> **版本**：v0.2（2026-12-17，同步实机校准修复：桌面分类扩展与 `appName` 透出、天气双语地名回退重试、等价时区防抖，以及 `presence` 端内活动 `reading`/`listening`/`writing` 全链路埋点）
 > **地位**：Ring 2 伴生感知演进与双轨听歌执行规程，直接承接 [Spec 03 §6.2/§6.3](03-boundaries-expression-activities.md) 与 [Spec 07 §4.3 唱片角](07-activity-hub.md)。
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C3.3, C5.1–C5.2, C6.1, NG-1, NG-4, NG-6）· [`ARCHITECTURE.md`](../ARCHITECTURE.md) §1–§2 · [`API.md`](../API.md) §2.6 · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md)
 > **负责模块**：`server/src/perception/`、`server/src/mood/schedule.ts`、`app/lib/core/perception/`、`app/macos/Runner/`、`app/ios/Runner/`、`app/lib/features/music/`
@@ -65,13 +65,13 @@
 
 | 感知域 | 采集端 | 传给服务端的数据（严守就地脱敏） | 产出的客观边沿事件 | 典型体验价值 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`desk`**（已有增强） | 桌面客户端（优先）/ 服务端本机兜底 | `locked`、`idleSec`、`category`（7 粗分类）、可选 `appName`、新增可选 `inCall: boolean`（麦/摄像头占用态） | 已有 4 类 + `desk.call_started` / `desk.call_ended` | 远程部署可用；麦/摄像头占用比 App 名猜开会准得多，绝不打断语音/会议 |
+| **`desk`**（已有增强） | 桌面客户端（优先）/ 服务端本机兜底 | `locked`、`idleSec`、`category`（扩展后的 7 粗分类，覆盖飞书/AI 编程工具/常见读写与影音应用）、可选 `appName`（上报后透入 `<perception>` 与脉冲快照，消除 `other` 盲区）、可选 `inCall: boolean`（麦/摄像头占用态） | 已有 4 类 + `desk.call_started` / `desk.call_ended` | 远程部署可用；麦/摄像头占用比 App 名猜开会准得多，绝不打断语音/会议 |
 | **`place`**（已有升级） | **iOS App 内置地理围栏** / 快捷指令 | 仅语义标签 `home` / `work` / `out` / 自定义短标签（**硬拦截 GPS 经纬度**） | `place.entered` / `place.left` | 杀进程也能唤醒上报，坐标永不离机，扔掉繁琐的定位快捷指令 |
 | **`phone`**（已有） | iOS 快捷指令（经原生 `AppIntent`） | 专注态 `work` / `driving` / `sleep` / `personal` / `dnd` / `off` | `phone.focus_started` / `phone.focus_ended` | 10 秒下拉配完，绝不在开车/工作专注时冒失打扰 |
 | **`music`**（新增） | 桌面外部 App 余光 / 全端内置唱片胶囊 | 两态 `playing` / `stopped` + 可选 `title` / `artist` / `source`（暂停不刷屏） | `music.started` / `music.stopped`（切歌仅更新快照不刷屏，除非间隔 >30m） | 像同屋听见你在放歌，零隐私侵入的自然话题与回忆引子 |
 | **`routine`**（新增） | iOS 快捷指令（`AppIntent`）/ 客户端 | 极简生活节律事件：`woke_up`（闹钟停/起床）、`bedtime_ready`（深夜插电准备睡）、`low_battery`（外出低电量 <15% 边沿）、`sleep_summary`（可选昨晚睡眠粗档位 `short`/`normal`/`long` + 约几小时） | `routine.woke_up` / `routine.bedtime_ready` / `routine.low_battery` | 极轻的起床/入睡呼吸感，比瞎猜作息准百倍，零原始生理流 |
-| **`ambient`**（新增 · 零用户隐私） | 服务端 + 客户端时区同步 | 客户端仅报 IANA 时区名变化（如 `Asia/Shanghai` → `Asia/Tokyo`）；服务端顺手从 Open-Meteo 补齐**日落时刻**与 **AQI 显著恶化**，叠加地区**法定节假日 / 调休补班日** | `ambient.timezone_changed` / `weather.changed`（含 `aqi_bad`） | 出差跨时区睡眠窗自动对表；调休周六不乱祝“周末愉快”；雾霾/沙尘天有感 |
-| **`presence`**（新增） | 全端客户端前后台生命周期 | `active` / `background` + `platform`（`ios`/`macos`/`windows`/`android`） | 仅更新快照（不刷账本、不设触发器） | 让 Psyber 知道你在手机碎片看一眼还是电脑前方便长聊 |
+| **`ambient`**（新增 · 零用户隐私） | 服务端 + 客户端时区同步 | 客户端仅报 IANA 时区名变化（全年等价偏移防抖，如 `Asia/Shanghai` ↔ `Asia/Taipei` 不误报，跨夏令时地区保留判定）；服务端 Open-Meteo 支持双语/分隔地名回退与瞬态错误重试，补齐**日落时刻**与 **AQI 显著恶化**，叠加地区**法定节假日 / 调休补班日** | `ambient.timezone_changed` / `weather.changed`（含 `aqi_bad`） | 出差跨时区睡眠窗自动对表；调休周六不乱祝“周末愉快”；雾霾/沙尘天有感 |
+| **`presence`**（增强） | 全端客户端前后台生命周期 + 端内阅读/听歌/书写埋点 | `active` / `background` + `platform`（`ios`/`macos`/`windows`/`android`）+ 可选 `activity`（`reading` / `listening` / `writing`）与 `activityDetail`（≤ 48 字，如书名、曲名、「白噪音」、「书桌」/「抽屉」） | 仅更新快照（不刷账本、不设触发器）；切后台或传 `null` 自动清理，空前台心跳保留当前活动；`listening` 与 `music` 播放态自动去重 | 让 Psyber 知道你在端内看书、听歌还是写东西，即使桌面 `desk` 聚焦 Psyber 也能透出端内活动，便于结合独处脉冲或自然搭话 |
 | **`calendar_busy`**（新增 · 进阶） | iOS / macOS 客户端 `EventKit` | **客户端本地剥光标题/地点/参会人**，仅上传当日纯时间块 `[{ startMs, endMs }]` 或忙闲边沿 `busy` / `free` | `calendar.busy_started` / `calendar.busy_ended` | 知道你 14:00–16:00 有事、四点刚腾出空，但完全不知道你去见了谁 |
 
 > **防刷屏与新鲜度窗口（`<perception>` 单行注入）**：
@@ -198,7 +198,7 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - `music`：`{ "sensor": "music", "value": "playing" | "stopped", "title"?: string, "artist"?: string, "source"?: string }`；
 - `routine`：`{ "sensor": "routine", "value": "woke_up" | "bedtime_ready" | "low_battery" | "sleep_summary", "label"?: string, "hours"?: number, "quality"?: "short" | "normal" | "long", "batteryPct"?: number }`；
 - `timezone`：`{ "sensor": "timezone", "value": "Asia/Tokyo" }`（校验合法 IANA 时区名，并可按配置同步或记录漂移）；
-- `presence`：`{ "sensor": "presence", "value": "active" | "background", "platform"?: "ios" | "macos" | "windows" | "android", "deviceId"?: string }`；
+- `presence`：`{ "sensor": "presence", "value": "active" | "background", "platform"?: "ios" | "macos" | "windows" | "android", "deviceId"?: string, "activity"?: "reading" | "listening" | "writing" | null, "activityDetail"?: string | null }`（非法 `activity` 返 `400 INVALID_VALUE`；`activityDetail` 折叠空白并截断至 48 字；前台心跳省略 `activity` 键时保留当前端内活动，切后台或显式传 `null` 时清理）；
 - `calendar_busy`：`{ "sensor": "calendar_busy", "windows": [{ "startMs": number, "endMs": number }] }`（**服务端硬拦截**任何包含 `title` / `summary` / `description` / `location` / `attendees` 的敏感键名，返回 `400 CALENDAR_DETAIL_NOT_ALLOWED`）。
 
 ### 6.3 `schedule.triggers` 新增客观边沿事件（零管家预设）
@@ -229,7 +229,8 @@ iOS 系统明确不开放第三方 App 后台监听 API，因此保留给快捷�
 - [x] **Slice 3 · iOS 内置语义地理围栏 + 时区/在场感 + 原生 `AppIntent`（`app/`）**：
   - `app/ios/Runner/` 新增 `CoreLocation` 围栏管理桥接与本地坐标持久化（仅在手机本地存圆心半径，上报只发 `home`/`work`/`out`）；
   - 新增 Swift `ReportPsyberStatusIntent`（iOS 16+ `AppIntent`）暴露「向 Psyber 汇报状态」给系统快捷指令；
-  - 客户端接入自动时区检测、前后台 `presence` 上报、设置页「地点围栏管理」UI，并更新 [`docs/howto/perception-shortcuts.md`](../howto/perception-shortcuts.md)。
+  - 客户端接入自动时区检测、前后台 `presence` 上报、设置页「地点围栏管理」UI，并更新 [`docs/howto/perception-shortcuts.md`](../howto/perception-shortcuts.md)；
+  - 2026-12-17 实机校准与端内活动补齐：扩展 `desk_mac.ts` 分类规则并透出已上报的 `appName`；补齐 `weather.ts` 双语/分隔地名解析回退与 5xx/429 重试；新增 `ambient.ts` 全年等价时区防抖（`areTimeZonesEquivalent`）；打通 `presence` 端内活动（`reading` 阅读页书名 / `listening` 唱片角曲名或白噪音 / `writing` 书桌与抽屉编辑态）及 `<perception>` 去重渲染。
 - [ ] **Slice 4 · 客户端本地脱敏日程忙闲（`app/`）**：
   - iOS / macOS 接入 `EventKit` 只读查询，在本地剥离全部标题/参会人并合并当日忙闲区间后低频同步给服务端。
 - [x] **Slice 5 · 全端内置迷你唱片胶囊 + 可插拔音源接口（`server/` + `app/`）**：

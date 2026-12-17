@@ -10,6 +10,8 @@ export interface ResidentDailyItem {
   note?: string;
 }
 
+export type ResidentAlarmMode = "chat" | "solitude";
+
 export interface ResidentAlarmItem {
   /** 唯一标识（用于去重与保留已有闹钟） */
   id: string;
@@ -17,6 +19,8 @@ export interface ResidentAlarmItem {
   at: number;
   /** 到点事由（最多 240 字） */
   note: string;
+  /** 闹钟模式：chat=常规唤醒（默认）；solitude=独处自约闹钟（安静忙自己的事，无视用户勿扰） */
+  mode?: ResidentAlarmMode;
 }
 
 export interface ResidentDndRule {
@@ -153,6 +157,7 @@ export interface DueScheduleItem {
   key: string;
   dueMs: number;
   note?: string;
+  mode?: ResidentAlarmMode;
   /** 到点时是否正处于活跃对话窗口（30 分钟内有互动），醒着时不扣每日唤醒额度 */
   awakeAtDue: boolean;
 }
@@ -161,6 +166,7 @@ export interface NextWakeInfo {
   by: "alarm" | "daily";
   dueMs: number;
   note?: string;
+  mode?: ResidentAlarmMode;
 }
 
 export interface DndEvaluation {
@@ -175,13 +181,19 @@ export interface DndEvaluation {
 export interface ResidentScheduleView {
   schedule: {
     daily: ResidentDailyItem[];
-    alarms: Array<{ id: string; at: number; atText: string; note: string }>;
+    alarms: Array<{ id: string; at: number; atText: string; note: string; mode?: ResidentAlarmMode }>;
     dnd: ResidentDndRule[];
     triggers: Array<ResidentTriggerRule & { lastFiredAt?: number }>;
   } | null;
   why: string | null;
   updatedAt: number | null;
-  nextWake: { by: "alarm" | "daily"; dueMs: number; dueText: string; note?: string } | null;
+  nextWake: {
+    by: "alarm" | "daily";
+    dueMs: number;
+    dueText: string;
+    note?: string;
+    mode?: ResidentAlarmMode;
+  } | null;
   budget: { used: number; limit: number };
   inDnd: boolean;
   dndEndsAtMs: number | null;
@@ -286,6 +298,7 @@ const TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 const CURSOR_SCHEDULE = "schedule:resident";
 const CURSOR_FIRED = "schedule:fired_keys";
 const CURSOR_BUDGET = "schedule:wake_budget";
+const CURSOR_SOLITUDE_BUDGET = "schedule:solitude_budget";
 const CURSOR_DND_PENDING = "schedule:dnd_pending";
 const CURSOR_PENDING_TRIGGERS = "schedule:pending_triggers";
 const CURSOR_PENDING_NOTIFICATIONS = "schedule:pending_notifications";
@@ -445,7 +458,14 @@ export function parseResidentSchedule(
       if (alarms.some((x) => x.id === aid)) {
         throw new ScheduleError(`闹钟 id「${aid}」重复`);
       }
-      alarms.push({ id: aid, at: ms, note });
+      let mode: ResidentAlarmMode | undefined;
+      if (item.mode !== undefined) {
+        if (item.mode !== "chat" && item.mode !== "solitude") {
+          throw new ScheduleError(`第 ${idx + 1} 个闹钟的 mode 仅支持 chat 或 solitude`);
+        }
+        if (item.mode === "solitude") mode = "solitude";
+      }
+      alarms.push({ id: aid, at: ms, note, ...(mode ? { mode } : {}) });
     });
     alarms.sort((a, b) => a.at - b.at);
   }
@@ -874,6 +894,7 @@ export function findPendingDue(
         key: alarmFiredKey(a.id),
         dueMs: a.at,
         note: a.note,
+        ...(a.mode ? { mode: a.mode } : {}),
         awakeAtDue: isAwakeAt(a.at),
       });
     }
@@ -919,7 +940,12 @@ export function computeNextWake(
 
   for (const a of active.alarms) {
     if (a.at > nowMs) {
-      candidates.push({ by: "alarm", dueMs: a.at, note: a.note });
+      candidates.push({
+        by: "alarm",
+        dueMs: a.at,
+        note: a.note,
+        ...(a.mode ? { mode: a.mode } : {}),
+      });
     }
   }
 
@@ -1172,6 +1198,110 @@ export class ResidentScheduleStore {
     const next = this.getBudgetUsedToday(todayStr) + 1;
     this.cursors.setCursor(CURSOR_BUDGET, JSON.stringify({ day: todayStr, used: next }));
     return next;
+  }
+
+  getSolitudeBudgetUsedToday(todayStr: string): number {
+    const raw = this.cursors.getCursor(CURSOR_SOLITUDE_BUDGET);
+    if (!raw) return 0;
+    try {
+      const parsed = JSON.parse(raw) as { day?: unknown; used?: unknown };
+      if (parsed.day === todayStr && typeof parsed.used === "number" && Number.isFinite(parsed.used)) {
+        return Math.max(0, Math.floor(parsed.used));
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  incrementSolitudeBudgetUsedToday(todayStr: string): number {
+    const next = this.getSolitudeBudgetUsedToday(todayStr) + 1;
+    this.cursors.setCursor(CURSOR_SOLITUDE_BUDGET, JSON.stringify({ day: todayStr, used: next }));
+    return next;
+  }
+
+  /** 增量追加一条一次性闹钟（保留现有 daily / dnd / triggers / 其他未响闹钟，不重置 updatedAt） */
+  addOneShotAlarm(opts: {
+    inMinutes?: number;
+    at?: string | number;
+    note: string;
+    mode?: ResidentAlarmMode;
+    nowMs: number;
+    timeZone: string;
+  }): ResidentAlarmItem {
+    const note = typeof opts.note === "string" ? opts.note.trim().slice(0, MAX_SCHEDULE_NOTE_CHARS) : "";
+    if (!note) {
+      throw new ScheduleError("addAlarm 缺少 note（到点提醒自己的事由）");
+    }
+    const hasInMin = opts.inMinutes !== undefined && opts.inMinutes !== null;
+    const hasAt = opts.at !== undefined && opts.at !== null && String(opts.at).trim() !== "";
+    if (hasInMin && hasAt) {
+      throw new ScheduleError("addAlarm 的 inMinutes 与 at 只需填一个");
+    }
+    if (!hasInMin && !hasAt) {
+      throw new ScheduleError("addAlarm 须提供 inMinutes（几分钟后）或 at（具体未来时刻）");
+    }
+    let atMs: number;
+    if (hasInMin) {
+      if (
+        typeof opts.inMinutes !== "number" ||
+        !Number.isFinite(opts.inMinutes) ||
+        opts.inMinutes < 1 ||
+        opts.inMinutes > 10_080
+      ) {
+        throw new ScheduleError("addAlarm.inMinutes 须为 1..10080 分钟之间的数字（最多 7 天）");
+      }
+      atMs = opts.nowMs + Math.round(opts.inMinutes) * 60_000;
+    } else {
+      const parsed = parseAlarmTimeMs(opts.at, opts.timeZone);
+      if (parsed === null) {
+        throw new ScheduleError(
+          `addAlarm.at「${String(opts.at)}」看不懂：请用本地时间 YYYY-MM-DD HH:mm 或 ISO 8601`,
+        );
+      }
+      if (parsed <= opts.nowMs) {
+        throw new ScheduleError(`闹钟时间（${localDateTime(parsed, opts.timeZone)}）已经过去了`);
+      }
+      atMs = parsed;
+    }
+    let mode: ResidentAlarmMode | undefined;
+    if (opts.mode !== undefined) {
+      if (opts.mode !== "chat" && opts.mode !== "solitude") {
+        throw new ScheduleError("addAlarm.mode 仅支持 chat 或 solitude");
+      }
+      if (opts.mode === "solitude") mode = "solitude";
+    }
+
+    const existing = this.readRecord();
+    const fired = this.readFiredKeys(opts.nowMs);
+    const active = existing
+      ? filterActiveAlarms(existing.schedule, fired)
+      : { daily: [], alarms: [], dnd: [] };
+    if (active.alarms.length >= MAX_ALARM_ITEMS) {
+      throw new ScheduleError(`alarms 最多设 ${MAX_ALARM_ITEMS} 条，请先清理旧闹钟`);
+    }
+    let aid = `a${atMs.toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+    while (active.alarms.some((x) => x.id === aid)) {
+      aid = `a${atMs.toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    }
+    const item: ResidentAlarmItem = {
+      id: aid,
+      at: atMs,
+      note,
+      ...(mode ? { mode } : {}),
+    };
+    const nextAlarms = [...active.alarms, item].sort((a, b) => a.at - b.at);
+    this.saveRecord({
+      schedule: {
+        daily: active.daily,
+        alarms: nextAlarms,
+        dnd: active.dnd,
+        ...(active.triggers && active.triggers.length > 0 ? { triggers: active.triggers } : {}),
+      },
+      why: existing?.why || "临时自约闹钟",
+      updatedAt: existing ? existing.updatedAt : opts.nowMs,
+    });
+    return item;
   }
 
   readDndPending(): DndPendingState | null {
@@ -1460,6 +1590,7 @@ export class ResidentScheduleStore {
           at: a.at,
           atText: localDateTime(a.at, timeZone),
           note: a.note,
+          ...(a.mode ? { mode: a.mode } : {}),
         })),
         dnd: active.dnd,
         triggers: (active.triggers ?? []).map((t) => {
@@ -1478,6 +1609,7 @@ export class ResidentScheduleStore {
             dueMs: next.dueMs,
             dueText: formatCompactTime(next.dueMs, nowMs, timeZone),
             ...(next.note ? { note: next.note } : {}),
+            ...(next.mode ? { mode: next.mode } : {}),
           }
         : null,
       budget: { used, limit: dailyWakeBudget },
