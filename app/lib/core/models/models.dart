@@ -3617,6 +3617,17 @@ class CinemaSettings {
   final bool proactiveCommentEnabled;
   final int proactiveCooldownMin;
 
+  bool get isBuiltinEngine {
+    final cmd = command.trim().toLowerCase();
+    final isBuiltinCmd = cmd.isEmpty || cmd == 'cowatch' || cmd == 'in-process';
+    if (!isBuiltinCmd) return false;
+    final rawUrl = bridgeUrl.trim();
+    if (rawUrl.isEmpty) return true;
+    final uri = Uri.tryParse(rawUrl);
+    final host = uri?.host.trim().toLowerCase() ?? '';
+    return host == '127.0.0.1' || host == 'localhost' || host == '::1';
+  }
+
   factory CinemaSettings.fromJson(Map<String, dynamic> json) {
     final rawArgs = json['args'];
     return CinemaSettings(
@@ -3686,6 +3697,8 @@ class CinemaBridgeInfo {
   final String? progress;
   final String? contentMode;
   final String? contentModeOverride;
+
+  bool get isInProcess => bridgeUrl.trim().toLowerCase() == 'in-process';
 
   factory CinemaBridgeInfo.fromJson(Map<String, dynamic> json) {
     final rawHealth = json['health'];

@@ -833,11 +833,11 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 final detectedTitle = (bridge?.activeDrama?.isNotEmpty == true)
                     ? bridge!.activeDrama!
                     : (bridge?.episodeTitle?.isNotEmpty == true ? bridge!.episodeTitle! : null);
-                final statusBadge = isActive
+                final String? statusBadge = isActive
                     ? '伴看进行中'
                     : (bridgeReachable
                         ? '采集就绪'
-                        : (canAutoStart ? '自动拉起' : '待启动'));
+                        : (canAutoStart ? null : '待启动'));
                 final activeProgress = (activity?.metadata['progress'] as String?)?.trim();
                 final mode =
                     (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'drama';
@@ -868,7 +868,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                       ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}，开启后发消息会自动附带四宫格与台词。'
                       : '本地伴看服务已连通，开启后发消息会自动附带最新四宫格与台词。';
                 } else if (canAutoStart) {
-                  subtitle = '点击「开始一起看」会自动拉起本地采集服务，发消息时自动附带实时画面与字幕。';
+                  subtitle = '开启后，发消息时自动附带实时画面与字幕。';
                 } else if (autoStartEnabled && bridge?.configured == true) {
                   subtitle =
                       '未配置可用本地采集命令或当前为远程地址；可到「设置 → 工具与设备」配置，或手动运行 cowatch serve。';
@@ -901,29 +901,30 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                               ),
                             ),
                           ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: (isActive || bridgeReachable)
-                                  ? colors.statusSuccessSoft
-                                  : colors.letterSurface,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: colors.hairline),
-                            ),
-                            child: Text(
-                              statusBadge,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
+                          if (statusBadge != null)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
                                 color: (isActive || bridgeReachable)
-                                    ? colors.statusSuccess
-                                    : colors.inkQuiet,
+                                    ? colors.statusSuccessSoft
+                                    : colors.letterSurface,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(color: colors.hairline),
+                              ),
+                              child: Text(
+                                statusBadge,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w500,
+                                  color: (isActive || bridgeReachable)
+                                      ? colors.statusSuccess
+                                      : colors.inkQuiet,
+                                ),
                               ),
                             ),
-                          ),
                         ],
                       ),
                       const SizedBox(height: 8),
@@ -1309,9 +1310,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                 ),
                                 child: Text(
-                                  _busy
-                                      ? (!bridgeReachable && canAutoStart ? '拉起并开启…' : '开启中…')
-                                      : '开始一起看',
+                                  _busy ? '开启中…' : '开始一起看',
                                   style: const TextStyle(fontSize: 12),
                                 ),
                               ),

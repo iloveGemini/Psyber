@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-17（召回增强 1–5 全量落地：时间过滤/三层停用词/回指兜底、专名直通、`recall_logs` 路由日志、`recall_mistakes` 错题快照回归、纯函数 RRF 与 `review.md` 候选摘要）。
+> 最后更新：2026-12-17（`cowatch` 并入主仓并彻底去 Python 化：纯 Bun/TS 进程内直连原生 Swift `youku_helper --daemon` + 伴看摘要全链路修复）。
 
 ## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
 
 ### 已完成
+- **`cowatch` 并入主仓、彻底去 Python 化与伴看摘要全链路升级（`cowatch/` + `server/` + `docs/`，2026-12-17）**：
+  - **彻底去 Python 化与进程内直连**：将全部 10 个核心模块以纯 TypeScript 迁入 `server/src/extensions/cinema/cowatch/`（`config`/`text_utils`/`helper_client`/`windows`/`adapters`/`character_book`/`frames`/`timeline`/`engine`/`in_process_bridge`），由 `CinemaActivityPlugin` 默认在 Bun 进程内通过 `stdio NDJSON` 直连原生 Swift `cowatch/youku_helper --daemon`（零 Python 依赖、零本地 HTTP 转发，默认数据落盘 `<dataDir>/cowatch` 隔离实例，同时保留外部 HTTP bridge 回退路径）；主仓 `cowatch/` 清理所有 Python 文件与 `LICENSE` 后仅保留 `youku_helper.swift` 与 `.gitignore` 忽略的 `youku_helper` 编译产物。
+  - **源头去噪与角色表贯通**：`cinema/cowatch/text_utils.ts` 实现双语字幕中文优先过滤与片尾演职员表/下集预告噪声拦截；`cinema.ts` 在 `/pull` 与主演表导入后将已核实角色表自动同步至活跃会话 `metadata.verifiedCharacters` 并落盘至「架子」`hub_items.meta.verifiedCharacters`；`engine/digest.ts` 同步收紧当轮伴看摘要与前情接力的中文标准人名及去噪约束。
+  - **全量合成、跨场次合并与审查加固**：`hub/types.ts` 归一化电影叠加强制后缀、`~/...` 路径与扩展名（统一归为「正片」）；`hub/plot_synthesizer.ts` 以两阶段 Map-Reduce 分块合成替代 6000 字硬截断、补齐失败 `cinemaDigest`（回退 `weavedTimeline`）与未摘要 `cinema_relay` 兜底并过滤演职员表噪声；`hub/service.ts` 实现跨场次同集自动合并、权威角色表同步、`deletePlot` 同步回落关联场次状态及重扫防重复合成；`cinema.ts`/`cowatch/*` 修复并发 `start()` 互斥防误关引擎、英文台词首尾 `Nn0Oo` 保护、进程内超时/取消与 `env`/`cowatchDir` 透传、异步编译临时文件冲突及 `stop()` 秒停；同步 Spec 03/07 与 `.gitignore`。
 - **召回链路 5 项增强与 `review.md` 摘要落地（`server/` + `docs/`，2026-12-17）**：新增 `server/src/memory/recall_query.ts`，升级 `core/db.ts`（Migration v15）、`core/fts.ts`、`memory/index.ts`、`memory/recall.ts`、`memory/recall_eval.ts` 与 `api/app.ts`：① **时间词结构化过滤**（`parseStructuredTimeFilter`/`matchesTimeFilter` 解析绝对/相对时间并前后各放宽 1 天，收窄候选池并在空窗/无过线命中时自动回落全集，同时剥离纯时间词）；② **三层查询侧停用词**（通用虚词 + 双方称呼 + 有效卡 ≥10 时高 DF ≥60% 词元，带安全退化链）；③ **过去线索正则兜底**（`PAST_CALLBACK_TRIGGERS` 豁免空档短路并兜底放行低分 `needs_memory`）；④ **专名直通轨道**（`loadEntityDirectMatches` 读 `entities/REGISTRY.yaml` `name`+`aliases`，单非 emoji 字忽略、emoji 允许，豁免空档短路与门控拒判，按「专名在前、记忆在后」注入 `[专名直通]`）；⑤ **可观测日志 + 不可变错题快照 + 纯函数 RRF**（`recall_logs` 记录每轮路由/跳过原因并通过 `GET /api/v1/turns/:turnId/recall` 返回 `log`；`saveRecallFeedback` 标 `noisy`/`missed` 时冻结问句/近 4 轮上下文/卡片摘要/Git `HEAD` 至 `recall_mistakes`，新增 `GET /api/v1/recall/mistakes` 与 `runMistakesRegression` 离线回归；抽离纯函数 `fuseRankListsRrf`）；⑥ **`review.md` 候选卡正文摘要**（`GoldCandidate.excerpt` 复用已读正文并在 `writeReviewMarkdown` 渲染 `  > 摘要：...`，不影响 `applyReviewMarkdown` 解析）；同步 `docs/MEMORY.md` 与 `docs/API.md`，并完成代码审查加固（`cardPath` 路径穿越拦截、`recall_mistakes.turn_created_at` 原轮次时钟回放、FTS 纯停用词防退化与 DF 缓存、时间解析跨年/旬/二十天前修复、纯 emoji 专名零门控开销与 `recall_logs` 精排分数/时间窗观测修复），全量回归 **355/355 pass**。
 - **Spec 06 实机校准修复、双轨独处脉冲、`schedule.addAlarm`、`core/open.md` 升级与端内活动感知（`server/` + `app/` + `prompts/` + `docs/`，2026-12-17）**：
   - **实机感知与复核校准修复**：`perception/weather.ts` 补齐双语/分隔地名解析回退（如 `Chongqing / 重庆`、`Portland, OR`）与 5xx/429/偶发断连重试；`perception/ambient.ts` 新增 `areTimeZonesEquivalent` 全年等价时区防抖（`Asia/Shanghai` ↔ `Asia/Taipei` 不误触发切换）；`engine/review.ts` & `tidy.ts` 新增 `<dataDir>/logs/review.jsonl` 结构化日志并将 `review.timeoutMs` 默认上限调至 `180s`。
@@ -78,28 +82,18 @@
 - **`episodes/` 防多事件拼盘与长卡分块边界说明（`prompts/` + `docs/` + `server/`，2026-12-14）**：升级 [`prompts/_memory-schema.md`](prompts/_memory-schema.md)（v7）并同步 [`prompts/README.md`](prompts/README.md) 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)，透明写清长卡 chunk 分块仅解决同一主题纵向变长，而标题向量拼入、点名直呼、`felt`、冷热保活与 1 跳双链均为整卡粒度，明确 `episodes/` 按独立事件各自成卡、标题不做多事件拼盘；`server/src/engine/tidy.ts` `STAGE_RULES_BLOCKS.daily_wrapup` 补充热写单轮并行多次 `write` 拆卡说明（保持热写 `tools[]` 零变动以保住主会话 Prompt Cache）。
 - **午夜后晚睡睡眠窗逻辑日与 `bedtime` 归属修复（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `isPostMidnightNightSleep`（`startMin < endMin && startMin + endMin < 1440`，即睡眠中点早于正午 12:00 的午夜后晚睡窗如 `01:30–07:30`），修复 `getLogicalNightDate`、`getSleepWindowStatus`、`groupByLogicalNight` 与 `evaluateHeartbeat` 将次日 `00:00..sleepEnd` 正确归属前一逻辑日且避免 `00:00..sleepStart` 误触发白天漏跑补算；`index.ts` 对齐 `enqueueTidy`、`runSyncDailyWrapup`、心跳及开机补跑的逻辑日边界；补齐 `tests/slice3_circadian_tidy_api.test.ts` 回归用例并调整 `tests/perception_triggers.test.ts` 干扰窗口（279/279 pass）。
 - **一次性感知触发器与离线 `wake` 推送暂缓补发/失败重试（`docs/` + `server/`，2026-12-14）**：同步更新 [docs/spec/03-boundaries-expression-activities.md](docs/spec/03-boundaries-expression-activities.md)；`mood/circadian.ts` 新增 `getSleepWindowEndMs`；`mood/schedule.ts` 新增 `schedule:pending_triggers` / `schedule:pending_notifications` 持久化队列与 `computeNextScheduleDelayMs` 睡眠窗/勿扰/退避定时联动（2h TTL、`routine.bedtime_ready` 1h、对立反转与用户互动自动淘汰）；`notifications/hub.ts` 支持按失败通道 `channels` 精准重投；`index.ts` 打通被睡眠窗/`user_undisturbed`/`in_resident_dnd`/`wake_in_flight` 或模型/推送 API 错误拦住后的自动出窗补发与 5m 退避重试（最多 3 次；累计多条到期信号或推送时合并为单次唤醒与单条推送），补齐 `tests/perception_triggers.test.ts` 4 组回归用例，并完成审查加固（`wake_in_flight` 15s 兜底防 1s 空转、仅拉起到期项防跳过退避、`executeWakeTurn` 并发防覆写、`SseHub` 前台建连即清待发通知、满 3 次重试计数修正及睡眠窗隔离合包，280/280 pass）。
-- **近期关键里程碑（2026-12-09–11，详情见 `git log`）**：
-  - **macOS 全屏悬浮伴看与角色定妆栏**（12-10–11）：`NSPanel`（`.nonactivatingPanel` + `.fullScreenAuxiliary`）浮于全屏视频、`Option + Space` 快捷键、流式气泡与贴纸同步、`POST /api/v1/activities/cinema/overlay` 与 `<active_activity view="fullscreen_overlay">`；角色定妆栏按像素宽度自适应折行与东亚宽度判断。
-  - **Google 原生生图与内联发图**（12-11）：`slots.image_gen`（`GoogleImageGenClient`/`gemini-nano-banana-3`）、Tier 3 `generate_image`（图生图/预览）、流式与持久化 `[image:media:<hash>]` 内联块、Flutter 鉴权大图灯箱与内置 Pai 贴纸边缘修复。
-  - **Tier 1 重排、内置 `web_search` 与防挂钟污染**（12-09）：`share`/`fs_{read,write,edit}` 升入 Tier 1、`set_mood` 降 Tier 3、内置 Tavily `web_search` 与设置页独立「MCP 扩展」分栏；`cowatch` 与服务端补齐防挂钟时间污染与电影片长上限校验。
-  - **共享书桌、双向对称抽屉与分集剧情管理**（12-09）：[Spec 09](docs/spec/09-desk-and-drawer.md) Phase 1–3 全栈落地（`user_collections`/`drawer_access_requests`、时间胶囊三态防剧透、`DeskCard`/`UserShareCard`、物理隔离 `user_drawer/`、退役旧强拆）；架子分集剧情支持自动重试、手动重算与删除。
-- **近期关键里程碑（2026-12-01–08，详情见 `git log`）**：
-  - **架子 Phase 1a 与伴看进阶**（12-07–08）：影视共享架子、TMDB 客观建档与 `cinema` 分集剧情归档（[Spec 07](docs/spec/07-activity-hub.md)）、伴看主演表导入；跨桌面/全屏丢窗修复、历史帧回看与主动搭话、`cinema_relay` 独立落库、角色预抠图与采集自愈。
-  - **记忆与模型韧性**（12-07）：记忆 `kind` 精简与 `threads/` 放开、冷热（`warmth`）与有效性（`status`）双维解耦、Markdown Chunk 分块检索与 MCP 对齐、`decision -> digest` 运行时降级加固、位置别名归一化与触发器对齐。
-  - **客户端与多端互联**（12-02–07）：iOS 免费签名无线自动续签与 `launchd` 定时脚本（`docs/howto/ios-auto-resign.md`）、iOS 地理围栏/快捷指令 ATS 修复与局域网↔Tailscale 双路无感回退、原生相册选图/短视频抽帧、Apple 原生离线翻译与流式思绪预览、定位反解时区。
-  - **消息与上下文稳定性**（12-01–04）：未编辑消息重试/重摇复用召回、排队保序与多步唤醒中途同步、单轮断流互斥重试、`core/state.md` 拆层保缓存与时间感升级、本段容量水位修复、`<stickers>` 迁入 Static Prefix、轻重分层 `[sticker:id]` 与 `set_mood`/`door`/`customize` 分层。
-  - **感知、脉冲、音乐与模型接入**（12-01）：Spec 06 周期脉冲两层门控与 `schedule.triggers`、Spec 08 Slice 1–3 & 5（macOS 桌面采样、iOS 地理围栏/`AppIntent`、内置迷你唱片胶囊 + 本地/网易云双音源与音质档位）、Google Vertex AI（Express Key + ADC）与精简搬家（`auto`/`lite`）双任务对齐。
-- **基座与早期阶段（2026-11-21–30，详情见 `git log`）**：完成官方白名单 OAuth（OpenAI/OpenRouter）、四层时间梗概独立写作轮（`gist_pass`）、`favorite/`/`lessons/`/`sensitive/` 2 层子目录与高敏物理隔离、`userPrompt` 版本注入、`chat_history`/`event_fts`、源头凭证脱敏（`redact.ts`）、对外记忆 MCP 两阶段、快脑体检雷达与 1 跳双链召回。
+- **早期阶段归档（2026-11-21–12-11，详情见 `git log`）**：
+  - **12-09–11**：macOS 全屏悬浮伴看与自适应角色定妆栏、Google 原生生图与内联发图、Tier 1 重排（`share`/`fs_*` 升入）与内置 Tavily `web_search`、防挂钟污染、共享书桌与双向对称抽屉（[Spec 09](docs/spec/09-desk-and-drawer.md)）。
+  - **12-01–08**：架子 Phase 1a、记忆冷热/有效性双维与 Chunk 分块检索、iOS 无线续签与双路回退、Apple 离线翻译、消息排队与 Prompt Cache 拆分、Spec 06/08 感知脉冲与迷你唱片胶囊、Google Vertex AI 与 OAuth。
+  - **11-21–30**：`gist_pass` 四层梗概、高敏物理隔离、`chat_history`/`event_fts`、源头凭证脱敏、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
-- **Spec 09 实机手感试跑与未来媒介接入**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦作品上线时直接复用 `user_collections`（`voice`/`artwork`）与 `desk/` 渲染。
-- **梗概新规则真实试跑**：在测试副本 `~/.psyber/test/gist-trial` 上跑一轮 `bedtime`（强制软水位触发月梗概滚动）对比效果（需在部署者本机终端执行）。
-- **感知与脉冲后续**：按 [docs/spec/08-client-perception-and-music.md](docs/spec/08-client-perception-and-music.md) 视需要排期 **Slice 4**（`EventKit` 日程忙闲，暂缓）；实机重启服务端并重编 Flutter App 后持续观察 `pulse.solitude` 双轨独处、临时增量闹钟与端内活动感知的实机手感。
-- **「架子」后续分期**：Phase 1a（影视）、Phase 1b（音乐）与 Phase 2a+2b（书房、EPUB/TXT/MD 暖纸滚动阅读器与「一起读」实时伴读）已全栈落地；下一轮按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 视需要接 **Phase 2c（日常 `<activity_hub>` 线索 + 对接 Spec 06 独处翻书脉冲）**，再按需扩展本地影音与轻游戏。
-- **安全凭证库与低优先级 UI 收口**：随 Ring 2 内置 `browser` 落地 `0600` 安全凭证盲填；按 [docs/UI-POLISH-BRIEF-20261120.md](docs/UI-POLISH-BRIEF-20261120.md) 与 Spec 04 收口 `serviceDevice`/`memoryMcp`/`recallFeedback` UI 细节及 Ring 1.5 尾项。
+- **Spec 09 实机试跑与媒介扩展**：按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；后续语音条/涂鸦接入时复用 `user_collections` 与 `desk/`。
+- **梗概与感知实机观察**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；重启服务端并重编 Flutter App 后观察 `pulse.solitude`、临时闹钟与端内活动手感（Spec 08 Slice 4 暂缓）。
+- **「架子」与收口**：Phase 1–2b 已落地，后续按 [docs/spec/07-activity-hub.md](docs/spec/07-activity-hub.md) 视需要接 **Phase 2c（`<activity_hub>` 线索 + 独处翻书脉冲）**；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-17）**：全量 `bun test` **355/355 pass**（61 个文件，5664 断言；覆盖召回 5 项增强、Migration v15 `recall_logs`/`recall_mistakes`、`runMistakesRegression`、`review.md` 候选摘要与审查回归用例）；`bun run typecheck` 零错误。
-- **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**（覆盖大章误删门禁、分卷编号/落款结尾防误报、高清字图检测与映射还原、容器闭合与嵌套 NCX 无损拆章、长目录与译者简介边界）。
-- **`app/`（2026-12-17）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **133/133 pass**（新增媒体清理设置单测与组件测试，含 `BookReaderPage` 角标弹窗、跨角标高亮、居民署名动态显示、沉浸式顶栏、自由划线、`SelectionArea` 选段锚点、多段复选与按字数加权进度条回归用例）。
-- **`screen-share`（2026-12-15）**：`swiftc -O youku_helper.swift -o youku_helper` 编译通过；`unittest` **24/24 pass**（含 60 秒音频回溯开关、越界 410 与 `/api/audio_clip` 临时文件清理回归）。
+- **`server/`（2026-12-17）**：全量 `bun test` **367/367 pass**（62 个文件，5862 断言；覆盖全部纯 TS `cowatch` 模块、并发 `start()` 竞态、英文台词清洗、`stop()` 秒停、实机 `youku_helper --daemon` 通信、零 HTTP 进程内伴看端到端、角色表同步、Map-Reduce 全量合成、跨场次合并与电影叠加强制后缀归一化）；`bun run typecheck` 零错误。
+- **`cowatch/`（2026-12-17）**：已彻底去 Python 化，目录保留 `youku_helper.swift` 与 `.gitignore` 忽略的 `youku_helper`（`swiftc -O` 编译通过，守护进程实机联通；`LICENSE` 已移除）。
+- **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 `python3 -m unittest discover -s skills/epub-clean/tests -v` **5/5 pass**。
+- **`app/`（2026-12-17）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **133/133 pass**。

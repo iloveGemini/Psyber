@@ -320,7 +320,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | 层 | 字段 | 谁写 |
 | :--- | :--- | :--- |
 | 作品资料 | `title` / `subtitle`（原名）/ `creator`（主创/导演）/ `year` / `overview` / `cover_media_hash` / `tags_json`（类型）/ `meta_json.cast`（主演 ≤ 8）/ 季数集数片长 | **TMDB 确定性接口**（无 LLM）；User 手改过的字段进 `locked_fields_json`，以后补全永不覆盖 |
-| 分集剧情 | `hub_plot_entries` | **digest 槽位**（无记忆）只把本场伴看已落盘的逐轮 `cinemaDigest` 与已摘要的 `cinema_relay` 按集合并成客观梗概（内置 1 次短退避自动重试）；digest 不可用或仍失败时退化为逐条原文拼接（`cinema_concat`）；支持在架子上按原始伴看记录手动重跑总结（仅成功才覆盖）与删除单条剧情；**绝不凭模型印象补写未看过的剧情** |
+| 分集剧情 | `hub_plot_entries` | **digest 槽位**（无记忆）收集该作品同集全部伴看场次的 `cinemaDigest` 与 `cinema_relay`（单轮摘要缺失时回退提取 `weavedTimeline`，未摘要 relay 同步兜底，并过滤纯演职员表/下集预告噪声），按电影版本/媒体后缀归一化为「正片」；超长片段自动走两阶段 Map-Reduce 分块合成（彻底消除尾部硬截断），注入 `hub_items.meta.verifiedCharacters` 锁定标准中文人名，跨场次同集自动合并去重（内置 1 次短退避自动重试）；digest 不可用或仍失败时退化为逐条原文拼接（`cinema_concat`）；支持在架子上按原始伴看记录手动重跑总结（仅成功才覆盖）与删除单条剧情（同步回落 `hub_activity_links.plot_status`）；**绝不凭模型印象补写未看过的剧情** |
 | 个人记录 | `hub_participants`（状态、进度、`stance`、`impression` 一句话）+ `hub_notes`（批注/摘录） | User 走 REST；Psyber 走 `hub.*` 工具（仅能写 `actor='resident'`） |
 
 > 评价收敛：`review` 不再单列，长心得统一写 `hub_notes(note_type='note')`；状态卡只留 `stance` + `impression`。
@@ -358,8 +358,8 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `PUT /api/v1/hub/items/:id/participants/user` | User 更新自己的状态/进度/`stance`/`impression` |
 | `POST /api/v1/hub/items/:id/notes` · `PATCH/DELETE .../notes/:noteId` | User 写/改/删自己的批注 |
 | `POST .../notes/:noteId/open` · `POST .../plots/:plotId/reveal` | 拆阅防剧透内容 |
-| `POST /api/v1/hub/items/:id/plots/:plotId/resynthesize` | 从原场伴看记录重新用 `digest` 槽位总结单条分集剧情（仅成功才覆盖 `body` 与 `source='cinema_digest'`，失败保留原样并返错） |
-| `DELETE /api/v1/hub/items/:id/plots/:plotId` | 删除单条分集剧情（不动原始 `events` 伴看记录） |
+| `POST /api/v1/hub/items/:id/plots/:plotId/resynthesize` | 跨场次收集同作品同集原始伴看记录重新用 `digest` 槽位总结（仅成功才覆盖 `body` 与 `source='cinema_digest'` 并清理同集冗余重复行，失败保留原样并返错） |
+| `DELETE /api/v1/hub/items/:id/plots/:plotId` | 删除单条分集剧情（不动原始 `events` 伴看记录；若该场次已无剩余剧情则同步将 `hub_activity_links.plot_status` 回落为 `'empty'`） |
 | `GET/PUT /api/v1/hub/tmdb-key` | 查询是否已配置 / 设置或清除 TMDB Key（`PUT {key: null}` 清除；GET 只回 `configured`） |
 
 **Psyber 工具（全部 Tier 3，Prompt Cache 不动）**：`hub.list`、`hub.get`（按 Psyber 进度过滤剧透）、`hub.update_progress`（只改自己）、`hub.add_note`（只写自己）、`hub.open_note`。

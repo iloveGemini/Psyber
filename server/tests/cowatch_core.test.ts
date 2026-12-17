@@ -1,0 +1,734 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { VirtualClock } from "../src/core/clock.ts";
+import { loadOrCreateConfig } from "../src/core/config.ts";
+import { openDatabase, runMigrations } from "../src/core/db.ts";
+import { MediaStore } from "../src/core/media.ts";
+import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
+import { DeliveryTracker, GenericAdapter, createAdapter } from "../src/extensions/cinema/cowatch/adapters.ts";
+import {
+  CharacterBook,
+  displayWidth,
+  selectKeyframesForGrid,
+} from "../src/extensions/cinema/cowatch/character_book.ts";
+import { CoWatchConfig } from "../src/extensions/cinema/cowatch/config.ts";
+import { CoWatchEngine } from "../src/extensions/cinema/cowatch/engine.ts";
+import {
+  HelperDaemonClient,
+  ensureCompiled,
+  ensureCompiledAsync,
+  resolveHelperBin,
+} from "../src/extensions/cinema/cowatch/helper_client.ts";
+import { InProcessCoWatchBridge } from "../src/extensions/cinema/cowatch/in_process_bridge.ts";
+import {
+  DramaSwitchGuard,
+  ProgressTracker,
+  VarietySpeakerTracker,
+  cleanEpisodeTitle,
+  cleanSubtitleText,
+  cleanSubtitlesList,
+  detectBilingualSubtitles,
+  detectContentMode,
+  extractDramaName,
+  isNoiseSubtitle,
+  isOcrJitterVariant,
+  preferCleanerSubtitle,
+  resolveDetectedDrama,
+  shortProgressTag,
+} from "../src/extensions/cinema/cowatch/text_utils.ts";
+import {
+  type SubtitleRecord,
+  evaluateCaptureStep,
+  formatContextPack,
+} from "../src/extensions/cinema/cowatch/timeline.ts";
+import {
+  AutoWindowTracker,
+  type WindowInfo,
+  pickBestVideoWindow,
+  windowPlayerTier,
+} from "../src/extensions/cinema/cowatch/windows.ts";
+import { EventStore } from "../src/store/events.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "psyber-cowatch-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+});
+
+describe("cowatch pure-TS core: adapters & config", () => {
+  test("GenericAdapter is active by default and toggleable", () => {
+    const adapter = new GenericAdapter();
+    expect(adapter.isActive()).toBe(true);
+    expect(adapter.setActive(false)).toBe(false);
+    expect(adapter.isActive()).toBe(false);
+    expect(adapter.setActive(true)).toBe(true);
+    expect(adapter.isActive()).toBe(true);
+    expect(adapter.readCursor()).toBeNull();
+    expect(adapter.mirrorPackPaths()).toEqual([]);
+
+    const cfg = new CoWatchConfig({ dataDir: makeTempDir() });
+    const created = createAdapter(cfg);
+    expect(created.name).toBe("generic");
+    expect(created.isActive()).toBe(true);
+  });
+});
+
+describe("cowatch pure-TS core: text_utils & timeline", () => {
+  test("extractDramaName, cleanEpisodeTitle, and detectContentMode", () => {
+    expect(extractDramaName("护心 第12集 - 优酷")).toBe("护心");
+    expect(extractDramaName("唐朝诡事录 1-6")).toBe("唐朝诡事录");
+    expect(cleanEpisodeTitle("理智与情感.mp4")).toBe("理智与情感");
+    expect(cleanEpisodeTitle("理智与情感.mp4  —  /Users/demo/Downloads")).toBe("理智与情感");
+    expect(extractDramaName("理智与情感.mp4  —  /Users/demo/Downloads")).toBe("理智与情感");
+    expect(cleanEpisodeTitle("护心 第12集.mkv  —  /Users/demo/Movies/护心")).toBe("护心 第12集");
+    expect(extractDramaName("护心 第12集.mkv  —  /Users/demo/Movies/护心")).toBe("护心");
+    expect(cleanEpisodeTitle("唐朝诡事录.S01E05.1080p.WEB-DL.H265.mp4")).toBe("唐朝诡事录 S01E05");
+    expect(extractDramaName("唐朝诡事录.S01E05.1080p.WEB-DL.H265.mp4")).toBe("唐朝诡事录");
+    expect(cleanEpisodeTitle("2046.mp4")).toBe("2046");
+    expect(extractDramaName("2046.mp4")).toBe("2046");
+    expect(cleanEpisodeTitle("利刃出鞘(原声版)")).toBe("利刃出鞘");
+    expect(cleanEpisodeTitle("利刃出鞘（国语版）")).toBe("利刃出鞘");
+    expect(cleanEpisodeTitle("霸王别姬 (4K修复版)")).toBe("霸王别姬");
+    expect(cleanEpisodeTitle("更新亮点")).toBe("视频伴看");
+    expect(extractDramaName("Window — OpenSubtitles")).toBe("默认剧集");
+
+    expect(detectContentMode("花儿与少年 第3期 上篇", "花儿与少年")).toBe("variety");
+    expect(detectContentMode("花儿与少年2026 首映篇：花少团热舞集结亮相", "花儿与少年2026")).toBe("variety");
+    expect(detectContentMode("护心 第12集", "护心")).toBe("drama");
+    expect(detectContentMode("护心 第12集", "护心", "variety")).toBe("variety");
+    expect(
+      resolveDetectedDrama(
+        { drama_name: "现在就出发 第4季" },
+        "现在就出发 第4季 先导片上：沈腾沙滩十八滚",
+      ),
+    ).toBe("现在就出发 第4季");
+  });
+
+  test("subtitle cleaning, noise filtering, and bilingual language modes", () => {
+    expect(cleanSubtitleText("独家冠名：999感冒灵 你真的不记得我了吗")).toBe("你真的不记得我了吗");
+    expect(cleanSubtitleText("你还拿黄 黄正经压我呢。 只看Ta")).toBe("你还拿黄 黄正经压我呢。");
+    expect(cleanSubtitleText("0 你好，请进")).toBe("你好，请进");
+    expect(cleanSubtitleText("N 你好。n")).toBe("你好。");
+    expect(cleanSubtitleText("No way!")).toBe("No way");
+    expect(cleanSubtitleText("Oh, really?")).toBe("Oh, really");
+    expect(cleanSubtitleText("Let's go in")).toBe("Let's go in");
+    expect(isNoiseSubtitle("跳过片头")).toBe(true);
+    expect(isNoiseSubtitle("只看Ta")).toBe(true);
+    expect(isNoiseSubtitle("臻彩1080P")).toBe(true);
+    expect(isNoiseSubtitle("导演：张三")).toBe(true);
+    expect(isNoiseSubtitle("下集预告")).toBe(true);
+    expect(isNoiseSubtitle("导演说今天不拍了")).toBe(false);
+    expect(isNoiseSubtitle("I am so glad to be here")).toBe(false);
+    expect(shortProgressTag("~00:13:23 / 00:41:31")).toBe("~13:23");
+
+    const bilingual = ["别激动 爸爸 这对你没好处", "Calm yourself, Father, this cannot be good for you."];
+    const englishOnly = ["Calm yourself, Father, this cannot be good for you."];
+    expect(detectBilingualSubtitles(bilingual)).toBe(true);
+    expect(detectBilingualSubtitles(englishOnly)).toBe(false);
+
+    expect(cleanSubtitlesList(bilingual, { subtitleLang: "auto" })).toBe("别激动 爸爸 这对你没好处");
+    expect(cleanSubtitlesList(englishOnly, { subtitleLang: "auto" })).toBe("Calm yourself, Father, this cannot be good for you");
+    expect(cleanSubtitlesList(englishOnly, { subtitleLang: "zh" })).toBe("");
+    expect(cleanSubtitlesList(bilingual, { subtitleLang: "all" })).toBe(
+      "别激动 爸爸 这对你没好处 Calm yourself, Father, this cannot be good for you",
+    );
+  });
+
+  test("VarietySpeakerTracker normalization and OCR jitter dedup + bounce collapse", () => {
+    const tracker = new VarietySpeakerTracker();
+    expect(tracker.normalizeSubtitle("吴君如：好了", { nowT: 10.0 })).toEqual(["吴君如：好了", "吴君如"]);
+    expect(tracker.normalizeSubtitle("吳君如：应大家要求", { nowT: 12.0 })).toEqual(["吴君如：应大家要求", "吴君如"]);
+    expect(
+      tracker.normalizeSubtitle("我们为大家准备了一场", { nowT: 14.0, isSceneChange: false, visualDiff: 0.12 }),
+    ).toEqual(["吴君如：我们为大家准备了一场", "吴君如"]);
+    expect(
+      tracker.normalizeSubtitle("好难", { nowT: 15.0, isSceneChange: true, visualDiff: 0.65 }),
+    ).toEqual(["好难", ""]);
+
+    expect(isOcrJitterVariant("莫非是爹爹他有意身退", "募非是慾爹他有崽身遮")).toBe(true);
+    expect(isOcrJitterVariant("完子车也擦坏丁", "完了车也摔坏了")).toBe(true);
+    expect(isOcrJitterVariant("还是跟我走呢", "你再跟我走了")).toBe(false);
+    expect(isOcrJitterVariant("他来了", "她来了")).toBe(false);
+
+    expect(preferCleanerSubtitle("募非是慾爹他有崽身遮", "莫非是爹爹他有意身退")).toBe(true);
+    expect(preferCleanerSubtitle("莫非是爹爹他有意身退", "募非是慾爹他有崽身遮")).toBe(false);
+    expect(preferCleanerSubtitle("完子车也擦坏丁", "完了车也摔坏了", { oldConf: 0.3, newConf: 0.8 })).toBe(true);
+
+    const subsBuf: SubtitleRecord[] = [];
+    let lastSub = "";
+    let lastSubT = 0.0;
+    const stream: Array<[number, string, string, number]> = [
+      [100.0, "~32:41", "莫非是爹爹他有意身退", 0.85],
+      [101.0, "~32:42", "募非是慾爹他有崽身遮", 0.3],
+      [101.35, "~32:42", "莫非是爹爹他有意身退", 0.85],
+      [110.0, "~32:51", "寙货这", 0.3],
+      [111.0, "~32:52", "瓜货这", 0.85],
+      [120.0, "~33:01", "还是跟我走呢", 0.9],
+      [121.0, "~33:02", "你再跟我走了", 0.9],
+    ];
+    for (const [ts, prog, text, conf] of stream) {
+      const step = evaluateCaptureStep({
+        data: {
+          subtitles: [text],
+          visual_diff: 0.1,
+          all_ocr: [{ role: "subtitle", text, confidence: conf }],
+        },
+        nowStr: "12:42:00",
+        nowT: ts,
+        progress: prog,
+        epTitle: "主角 第1集",
+        isPaused: false,
+        lastSubtitle: lastSub,
+        lastSceneText: "",
+        lastKfTime: ts - 10.0,
+        subtitlesBuf: subsBuf,
+        contentMode: "drama",
+        lastSubTime: lastSubT,
+      });
+      lastSub = step.last_subtitle;
+      lastSubT = step.last_sub_time;
+    }
+    expect(subsBuf.map((s) => s.subtitle)).toEqual([
+      "莫非是爹爹他有意身退",
+      "瓜货这",
+      "还是跟我走呢",
+      "你再跟我走了",
+    ]);
+
+    const guard = new DramaSwitchGuard(3);
+    expect(guard.shouldSwitch("护心", "嫁金钗", true)).toBe(false);
+    expect(guard.shouldSwitch("护心", "嫁金钗", true)).toBe(false);
+    expect(guard.shouldSwitch("护心", "嫁金钗", true)).toBe(true);
+    expect(guard.shouldSwitch("护心", "嫁金钗", false)).toBe(true);
+  });
+
+  test("ProgressTracker ignores wall-clock timestamps without duration anchor", () => {
+    const pt = new ProgressTracker();
+    expect(pt.update("", false)).toBe("");
+    expect(pt.update("20:15:33", false)).toBe("");
+    expect(pt.update("16:47:12 / 02:16:16", false)).toBe("");
+    expect(pt.update("00:04:32 / 02:16:16", true)).toBe("00:04:32 / 02:16:16");
+    expect(pt.update("", true)).toBe("~00:04:32 / 02:16:16");
+  });
+});
+
+describe("cowatch pure-TS core: CharacterBook, windows & DeliveryTracker", () => {
+  test("CharacterBook CRUD, rename, displayWidth, and keyframe selection", () => {
+    const tmp = makeTempDir();
+    const cfg = new CoWatchConfig({ dataDir: tmp });
+    cfg.ensureDirs();
+    const book = new CharacterBook({ config: cfg, defaultDrama: "护心" });
+
+    const res = book.upsertCharacter({
+      name: "黑衣人",
+      visual_traits: "黑衣蒙面",
+      current_outfit: "黑斗篷",
+      speech_relations: "神秘反派",
+    });
+    expect(res.ok).toBe(true);
+    expect(book.listCharacters("护心").length).toBe(1);
+
+    const renamed = book.renameCharacter("黑衣人", "素影", "护心");
+    expect(renamed.ok).toBe(true);
+    expect((renamed.character as { aliases: string }).aliases).toContain("黑衣人");
+    expect(book.listDramas()).toEqual(["护心"]);
+
+    const removed = book.removeCharacter("素影", "护心");
+    expect(removed.ok).toBe(true);
+    expect(book.listCharacters("护心")).toEqual([]);
+
+    expect(displayWidth("天曜(阿福)")).toBe(10);
+    expect(displayWidth("Mi Lan")).toBe(6);
+
+    const kfs = Array.from({ length: 8 }, (_, i) => ({
+      path: `/tmp/f_${i}.jpg`,
+      wall_ts: 100.0 + i * 5.0,
+      event_type: "sub",
+      subtitle: `台词内容第${i}句测试`,
+    }));
+    const selected = selectKeyframesForGrid(kfs, 4);
+    expect(selected.length).toBe(4);
+    expect(selected.map((k) => k.wall_ts)).toEqual([...selected.map((k) => k.wall_ts)].sort((a, b) => a! - b!));
+
+    const dt = new DeliveryTracker({ adapter: new GenericAdapter() });
+    dt.recordPull([{ path: "/tmp/a.jpg", wall_ts: 10.0 }], {
+      clear: true,
+      gridImagePath: "/tmp/g.jpg",
+      nowTs: 12.0,
+    });
+    expect(dt.deliveredPathsSet().has("/tmp/a.jpg")).toBe(true);
+    const [resolved, src] = dt.resolveSavePanels();
+    expect(src).toBe("pull");
+    expect(resolved.length).toBe(1);
+  });
+
+  test("AutoWindowTracker debounce, IINA window priority, and formatContextPack", () => {
+    const tmp = makeTempDir();
+    const cfg = new CoWatchConfig({ dataDir: tmp });
+    cfg.ensureDirs();
+
+    const utilWin: WindowInfo = {
+      window_id: 35181,
+      owner: "IINA",
+      title: "更新亮点",
+      width: 740,
+      height: 620,
+      on_screen: true,
+      minimized: false,
+      is_video: true,
+      owner_match: true,
+      z_index: 5,
+    };
+    const playerWin: WindowInfo = {
+      window_id: 35200,
+      owner: "IINA",
+      title: "理智与情感.mp4  —  /Users/demo/Downloads",
+      width: 1104,
+      height: 621,
+      on_screen: true,
+      minimized: false,
+      is_video: true,
+      owner_match: true,
+      z_index: 50,
+    };
+    expect(windowPlayerTier(utilWin)).toBe(1);
+    expect(windowPlayerTier(playerWin)).toBe(0);
+    expect(pickBestVideoWindow([utilWin, playerWin])?.window_id).toBe(35200);
+
+    const initWin: WindowInfo = {
+      window_id: 24716,
+      owner: "哔哩哔哩",
+      title: "请回答1988十周年",
+      width: 1280,
+      height: 720,
+      on_screen: true,
+      minimized: false,
+      is_video: true,
+      owner_match: true,
+      z_index: 1,
+    };
+    const tracker = new AutoWindowTracker({
+      initialWin: initWin,
+      selectionMode: "auto",
+      config: cfg,
+      listWindowsFn: () => [],
+    });
+    const t0 = tracker.lastProbeTime;
+    const [w1, e1] = tracker.ensureWindow(t0 + 5.0);
+    expect(w1?.window_id).toBe(24716);
+    expect(e1).toBeNull();
+
+    tracker.noteCaptureAlive(24716);
+    const [w2, e2] = tracker.ensureWindow(t0 + 10.0);
+    expect(w2?.window_id).toBe(24716);
+    expect(e2).toBeNull();
+
+    const [w3, e3] = tracker.ensureWindow(t0 + 15.0);
+    expect(w3).toBeNull();
+    expect(e3?.reason).toBe("window_closed");
+
+    const book = new CharacterBook({ config: cfg, defaultDrama: "护心" });
+    const dummyKf = join(tmp, "kf_1.jpg");
+    writeFileSync(dummyKf, new Uint8Array([0xff, 0xd8, 0xff, 0xe0]));
+    const pack = formatContextPack({
+      episodeTitle: "护心 第2集",
+      progress: "00:12:03 / 00:45:00",
+      subtitles: [{ time: "09:30:00", progress: "00:12:03 / 00:45:00", subtitle: "你真的不记得我了吗？" }],
+      keyframes: [{ time: "09:30:00", wall_ts: 100.0, progress: "00:12:03 / 00:45:00", path: dummyKf }],
+      gridPath: dummyKf,
+      dramaName: "护心",
+      charBook: book,
+      config: cfg,
+    });
+    expect(String(pack.prompt_block)).toContain("<video_cowatch_context>");
+    expect(existsSync(cfg.packPath)).toBe(true);
+  });
+});
+
+describe("cowatch pure-TS core: HelperDaemonClient & CoWatchEngine + CinemaActivityPlugin in-process", () => {
+  test("HelperDaemonClient handles large NDJSON payload, timeout reset, and auto-recovery", async () => {
+    const tmp = makeTempDir();
+    const mockScript = join(tmp, "mock_daemon.sh");
+    const bunBin = process.execPath;
+    writeFileSync(
+      mockScript,
+      `#!/usr/bin/env bash
+exec "${bunBin}" -e '
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk, { stream: true });
+  let idx;
+  while ((idx = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const req = JSON.parse(line);
+    if (req.cmd === "quit") {
+      process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+      process.exit(0);
+    } else if (req.cmd === "big") {
+      process.stdout.write(JSON.stringify({ ok: true, blob: "x".repeat(120000) }) + "\\n");
+    } else if (req.cmd === "hang_partial") {
+      process.stdout.write("{\\"ok\\":");
+      await Bun.sleep(5000);
+    } else {
+      process.stdout.write(JSON.stringify({ ok: true, echo: req.cmd }) + "\\n");
+    }
+  }
+}
+'
+`,
+      "utf-8",
+    );
+    chmodSync(mockScript, 0o755);
+
+    const client = new HelperDaemonClient(mockScript);
+    try {
+      const bigResp = await client.request({ cmd: "big" }, 2.0);
+      expect(bigResp?.ok).toBe(true);
+      expect(String(bigResp?.blob).length).toBe(120000);
+
+      const t0 = Date.now();
+      const hangResp = await client.request({ cmd: "hang_partial" }, 0.25);
+      expect(hangResp).toBeNull();
+      expect(Date.now() - t0).toBeLessThan(1500);
+
+      const recResp = await client.request({ cmd: "ping" }, 2.0);
+      expect(recResp?.ok).toBe(true);
+      expect(recResp?.echo).toBe("ping");
+    } finally {
+      await client.close();
+    }
+
+    // If running on macOS with compiled Swift binary, verify real youku_helper --daemon ping
+    if (process.platform === "darwin") {
+      const cfg = new CoWatchConfig({ dataDir: tmp });
+      const helperBin = resolveHelperBin(cfg);
+      if (existsSync(helperBin)) {
+        const realDaemon = new HelperDaemonClient(ensureCompiled(cfg));
+        try {
+          const pong = await realDaemon.request({ cmd: "ping" }, 3.0);
+          expect(pong?.ok).toBe(true);
+          expect(pong?.pong).toBe(true);
+          const stopped = await realDaemon.request({ cmd: "stop_stream" }, 2.0);
+          expect(stopped?.ok).toBe(true);
+        } finally {
+          await realDaemon.close();
+        }
+      }
+    }
+  });
+
+  test("InProcessCoWatchBridge integrates directly with CinemaActivityPlugin without HTTP or Python", async () => {
+    const tmp = makeTempDir();
+    const cowatchDir = join(tmp, "cowatch");
+    const cfg = new CoWatchConfig({ dataDir: cowatchDir });
+    cfg.ensureDirs();
+
+    const engine = new CoWatchEngine({
+      config: cfg,
+      seedRecent: false,
+      helperBin: "/nonexistent/helper",
+      targetWin: {
+        window_id: 9001,
+        owner: "IINA",
+        title: "护心 第2集.mp4",
+        width: 1280,
+        height: 720,
+        on_screen: true,
+        minimized: false,
+        is_video: true,
+        owner_match: true,
+      },
+      logFn: () => {},
+    });
+    // Mark running without spawning real capture loop so test is 100% deterministic offline
+    engine.running = true;
+    engine.latestProgress = "00:12:03 / 00:45:00";
+    engine.subtitles.push({
+      time: "09:30:00",
+      progress: "00:12:03 / 00:45:00",
+      subtitle: "你真的不记得我了吗？",
+    });
+    const fakeJpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    writeFileSync(cfg.gridPath, fakeJpg);
+    engine.lastGridOut = cfg.gridPath;
+    engine.lastGridPanels = [
+      {
+        path: cfg.gridPath,
+        time: "09:30:00",
+        wall_ts: 100.0,
+        progress: "00:12:03 / 00:45:00",
+        reason: "台词",
+      },
+    ];
+
+    const bridge = new InProcessCoWatchBridge({ engine });
+
+    const db = openDatabase(":memory:");
+    const clock = new VirtualClock(1_760_000_000_000, "Asia/Shanghai");
+    runMigrations(db, clock.now());
+    const events = new EventStore(db, clock);
+    const media = new MediaStore(db, join(tmp, "media"));
+    const appCfg = await loadOrCreateConfig(tmp, clock.now(), clock.timeZone);
+
+    const plugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      getConfig: () => appCfg,
+      getActiveSessionId: () => "main",
+      dataDir: tmp,
+      media,
+      inProcessBridge: bridge,
+    });
+
+    const status = await plugin.probeBridgeStatus();
+    expect(status.bridgeUrl).toBe("in-process");
+    expect(status.reachable).toBe(true);
+    expect(status.managedByServer).toBe(true);
+    expect(status.health?.active_drama).toBe("护心");
+
+    const started = await plugin.start({ title: "护心" });
+    expect(started.ok).toBe(true);
+    if (!started.ok) throw new Error("expected start ok");
+    expect(started.bridge.bridgeUrl).toBe("in-process");
+    expect(started.bridge.reachable).toBe(true);
+
+    // Pull context directly in-process (zero HTTP)
+    const turnCtx = await plugin.getActiveTurnContext({ mode: "chat", consume: true });
+    expect(turnCtx).not.toBeNull();
+    expect(turnCtx?.promptBlock).toContain("你真的不记得我了吗");
+    expect(turnCtx?.images?.length).toBe(1);
+    expect(turnCtx?.images?.[0]?.mimeType).toBe("image/jpeg");
+
+    // Proxy grid image directly in-process
+    const gridImg = await plugin.proxyLatestGridImage();
+    expect(gridImg?.mimeType).toBe("image/jpeg");
+    expect(gridImg?.bytes.byteLength).toBeGreaterThan(0);
+
+    // Character import & list & remove directly in-process
+    const imported = await plugin.importCharacters({
+      drama: "护心",
+      items: [
+        {
+          name: "天曜",
+          aliases: "灵龙",
+          visualTraits: "黑发",
+          avatarBase64: Buffer.from(fakeJpg).toString("base64"),
+          avatarSource: "manual",
+        },
+      ],
+    });
+    expect(imported.ok).toBe(true);
+    expect(imported.created).toBe(1);
+
+    const avatar = await plugin.proxyCharacterAvatar("天曜", "护心");
+    expect(avatar?.mimeType).toBe("image/jpeg");
+
+    const listed = await plugin.listCharacters("护心");
+    expect(listed.bridgeOk).toBe(true);
+    expect(listed.characters.map((c) => c.name)).toEqual(["天曜"]);
+
+    // Audio rewind out-of-range guard in-process
+    const audioOor = await plugin.fetchBridgeAudioClip({ secondsAgo: 90, durationSec: 15 });
+    expect(audioOor.ok).toBe(false);
+    if (!audioOor.ok) {
+      expect(audioOor.code).toBe("OUT_OF_RANGE");
+    }
+
+    // End session stops the in-process bridge
+    const ended = await plugin.end({ reason: "user_ended" });
+    expect(ended.ok).toBe(true);
+    expect(bridge.isRunning()).toBe(false);
+    expect(readFileSync(cfg.packPath, "utf-8")).toContain("护心");
+
+    db.close();
+  });
+
+  test("review regressions: aborting start stops newly started inProcessBridge & ensureWindowAsync stays non-blocking", async () => {
+    // 1. ensureWindowAsync should not call synchronous listWindowsFn when no current window is locked
+    const cfg = new CoWatchConfig({ dataDir: join(makeTempDir(), "cw-win") });
+    cfg.ensureDirs();
+    let syncCalls = 0;
+    let asyncCalls = 0;
+    const winItem: WindowInfo = {
+      window_id: 7788,
+      owner: "IINA",
+      title: "长安十二时辰 第1集.mp4",
+      width: 1280,
+      height: 720,
+      on_screen: true,
+      minimized: false,
+      is_video: true,
+      owner_match: true,
+    };
+    const tracker = new AutoWindowTracker({
+      config: cfg,
+      listWindowsFn: () => {
+        syncCalls += 1;
+        return [winItem];
+      },
+      listWindowsAsyncFn: async () => {
+        asyncCalls += 1;
+        return [winItem];
+      },
+    });
+    const [firstWin, firstEvt] = tracker.ensureWindowAsync(Date.now() / 1000);
+    expect(firstWin).toBeNull();
+    expect(firstEvt).toBeNull();
+    expect(syncCalls).toBe(0);
+    expect(asyncCalls).toBe(1);
+    await Bun.sleep(10);
+    const [secondWin, secondEvt] = tracker.ensureWindowAsync(Date.now() / 1000);
+    expect(secondWin?.window_id).toBe(7788);
+    expect(secondEvt?.reason).toBe("auto_detected");
+    expect(syncCalls).toBe(0);
+
+    // 2. ensureCompiledAsync respects already-aborted signal
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    await expect(ensureCompiledAsync(cfg, abortedAc.signal)).rejects.toThrow("已取消编译");
+
+    // 3. Aborting CinemaActivityPlugin.start() during /resume cleans up newly started in-process engine
+    const tmp = makeTempDir();
+    const cwDir2 = join(tmp, "cowatch");
+    const cfg2 = new CoWatchConfig({ dataDir: cwDir2 });
+    cfg2.ensureDirs();
+    const engine2 = new CoWatchEngine({
+      config: cfg2,
+      seedRecent: false,
+      helperBin: "/nonexistent/helper",
+      targetWin: null,
+      logFn: () => {},
+    });
+    const bridge2 = new InProcessCoWatchBridge({ engine: engine2 });
+    const ac = new AbortController();
+    const origReq = bridge2.requestJson.bind(bridge2);
+    bridge2.requestJson = async (method, relPath, params, jsonBody) => {
+      if (relPath === "/resume") {
+        ac.abort();
+      }
+      return origReq(method, relPath, params, jsonBody);
+    };
+
+    const db = openDatabase(":memory:");
+    const clock = new VirtualClock(1_760_000_000_000, "Asia/Shanghai");
+    runMigrations(db, clock.now());
+    const events = new EventStore(db, clock);
+    const appCfg = await loadOrCreateConfig(tmp, clock.now(), clock.timeZone);
+    const plugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      getConfig: () => appCfg,
+      getActiveSessionId: () => "main",
+      dataDir: tmp,
+      inProcessBridge: bridge2,
+    });
+
+    const started = await plugin.start({ title: "护心", signal: ac.signal });
+    expect(started.ok).toBe(false);
+    if (!started.ok) {
+      expect(started.code).toBe("START_ABORTED");
+    }
+    expect(bridge2.isRunning()).toBe(false);
+    expect(plugin.getActiveSession()).toBeNull();
+    db.close();
+
+    // 4. Concurrent CinemaActivityPlugin.start() must serialize and NOT let the losing call stop the winning bridge
+    const tmp3 = makeTempDir();
+    const cfg3 = new CoWatchConfig({ dataDir: join(tmp3, "cowatch") });
+    cfg3.ensureDirs();
+    let startCount = 0;
+    let stopCount = 0;
+    const engine3 = new CoWatchEngine({
+      config: cfg3,
+      seedRecent: false,
+      helperBin: "/nonexistent/helper",
+      targetWin: null,
+      logFn: () => {},
+    });
+    const bridge3 = new InProcessCoWatchBridge({ engine: engine3 });
+    const origStartAsync = bridge3.startAsync.bind(bridge3);
+    bridge3.startAsync = async (sig) => {
+      startCount += 1;
+      await Bun.sleep(25);
+      return origStartAsync(sig);
+    };
+    const origStop = bridge3.stop.bind(bridge3);
+    bridge3.stop = async () => {
+      stopCount += 1;
+      return origStop();
+    };
+    // Prevent real capture loop background timer while still testing start/stop serialization
+    engine3.start = () => {
+      engine3.running = true;
+    };
+
+    const db3 = openDatabase(":memory:");
+    const clock3 = new VirtualClock(1_760_000_000_000, "Asia/Shanghai");
+    runMigrations(db3, clock3.now());
+    const events3 = new EventStore(db3, clock3);
+    const appCfg3 = await loadOrCreateConfig(tmp3, clock3.now(), clock3.timeZone);
+    const plugin3 = new CinemaActivityPlugin({
+      db: db3,
+      events: events3,
+      clock: clock3,
+      getConfig: () => appCfg3,
+      getActiveSessionId: () => "main",
+      dataDir: tmp3,
+      inProcessBridge: bridge3,
+    });
+
+    const [raceA, raceB] = await Promise.all([
+      plugin3.start({ title: "并发测试剧A" }),
+      plugin3.start({ title: "并发测试剧B" }),
+    ]);
+    expect(raceA.ok).toBe(true);
+    expect(raceB.ok).toBe(false);
+    if (!raceB.ok) {
+      expect(raceB.code).toBe("ACTIVITY_ALREADY_ACTIVE");
+    }
+    expect(startCount).toBe(1);
+    expect(stopCount).toBe(0);
+    expect(bridge3.isRunning()).toBe(true);
+
+    await plugin3.end({ reason: "user_ended" });
+    expect(bridge3.isRunning()).toBe(false);
+    db3.close();
+
+    // 5. CoWatchEngine.stop() interrupts sleeping captureLoop immediately (< 250ms)
+    const tmp4 = makeTempDir();
+    const cfg4 = new CoWatchConfig({ dataDir: join(tmp4, "cowatch") });
+    cfg4.ensureDirs();
+    const engine4 = new CoWatchEngine({
+      config: cfg4,
+      seedRecent: false,
+      helperBin: "/nonexistent/helper",
+      targetWin: null,
+      logFn: () => {},
+    });
+    engine4.start();
+    await Bun.sleep(20);
+    const tStop0 = Date.now();
+    await engine4.stop();
+    expect(Date.now() - tStop0).toBeLessThan(250);
+  });
+});

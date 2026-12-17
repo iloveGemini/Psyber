@@ -1946,10 +1946,74 @@ export class HubService {
     };
   }
 
+  /** 跨场次收集同一作品同一分集（anchorLabel）的全部原始伴看片段，按时间正序合并去重 */
+  private collectItemEpisodeSnippets(
+    itemId: string,
+    itemTitle: string,
+    anchorLabel: string,
+    extraSessionId?: string,
+  ): { anchorOrder: number; snippets: string[]; sessionIds: string[] } {
+    const linkedRows = this.deps.db
+      .query(
+        "SELECT activity_session_id FROM hub_activity_links WHERE item_id = ? ORDER BY created_at ASC",
+      )
+      .all(itemId) as Array<{ activity_session_id: string }>;
+    const sessionIds: string[] = [];
+    const seenSessions = new Set<string>();
+    for (const r of linkedRows) {
+      if (r.activity_session_id && !seenSessions.has(r.activity_session_id)) {
+        seenSessions.add(r.activity_session_id);
+        sessionIds.push(r.activity_session_id);
+      }
+    }
+    if (extraSessionId && !seenSessions.has(extraSessionId)) {
+      seenSessions.add(extraSessionId);
+      sessionIds.push(extraSessionId);
+    }
+
+    let maxOrder = 1;
+    const snippets: string[] = [];
+    const seenSnippets = new Set<string>();
+
+    for (const sid of sessionIds) {
+      const sessionCtx = this.readSessionPlotContext(sid, itemTitle);
+      let groups = collectCinemaSessionPlotGroups(this.deps.db, {
+        activitySessionId: sid,
+        title: itemTitle,
+        sinceEventId: sessionCtx.startEventId,
+        untilEventId: sessionCtx.endEventId,
+        fallbackProgressValue: sessionCtx.fallbackProgressValue,
+        fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+      });
+      let matched = groups.find((g) => g.anchorLabel === anchorLabel);
+      if ((!matched || matched.snippets.length === 0) && sessionCtx.sessionTitle !== itemTitle) {
+        groups = collectCinemaSessionPlotGroups(this.deps.db, {
+          activitySessionId: sid,
+          title: sessionCtx.sessionTitle,
+          sinceEventId: sessionCtx.startEventId,
+          untilEventId: sessionCtx.endEventId,
+          fallbackProgressValue: sessionCtx.fallbackProgressValue,
+          fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+        });
+        matched = groups.find((g) => g.anchorLabel === anchorLabel);
+      }
+      if (!matched) continue;
+      if (matched.anchorOrder > maxOrder) maxOrder = matched.anchorOrder;
+      for (const s of matched.snippets) {
+        if (!seenSnippets.has(s)) {
+          seenSnippets.add(s);
+          snippets.push(s);
+        }
+      }
+    }
+
+    return { anchorOrder: maxOrder, snippets, sessionIds };
+  }
+
   /**
    * 手动从原场伴看记录重新总结单条分集剧情：
-   * - 直接读取 events 里的完整原始片段重算（绝不拿已截断的实录正文二次压缩）
-   * - 仅在 digest 模型成功返回非空摘要时覆盖 body 与 source='cinema_digest'，失败保留原样并返错
+   * - 跨场次收集同作品同集的完整原始片段重算（绝不拿已截断的实录正文二次压缩）
+   * - 仅在 digest 模型成功返回非空摘要时覆盖 body 与 source='cinema_digest'，并合并清理同集重复条目
    */
   async resynthesizePlot(
     itemId: string,
@@ -1977,29 +2041,8 @@ export class HubService {
       throw new HubError("PLOT_SOURCE_NOT_FOUND", "这条分集剧情缺少关联伴看场次，无法重新总结", 400);
     }
 
-    const sessionCtx = this.readSessionPlotContext(sessionId, item.title);
-    let groups = collectCinemaSessionPlotGroups(this.deps.db, {
-      activitySessionId: sessionId,
-      title: item.title,
-      sinceEventId: sessionCtx.startEventId,
-      untilEventId: sessionCtx.endEventId,
-      fallbackProgressValue: sessionCtx.fallbackProgressValue,
-      fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
-    });
-    let matched = groups.find((g) => g.anchorLabel === row.anchor_label);
-    // 若作品后来被 TMDB 补全或手改过标题，回退按原伴看会话标题匹配一次，避免正片标签失配
-    if ((!matched || matched.snippets.length === 0) && sessionCtx.sessionTitle !== item.title) {
-      groups = collectCinemaSessionPlotGroups(this.deps.db, {
-        activitySessionId: sessionId,
-        title: sessionCtx.sessionTitle,
-        sinceEventId: sessionCtx.startEventId,
-        untilEventId: sessionCtx.endEventId,
-        fallbackProgressValue: sessionCtx.fallbackProgressValue,
-        fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
-      });
-      matched = groups.find((g) => g.anchorLabel === row.anchor_label);
-    }
-    if (!matched || matched.snippets.length === 0) {
+    const collected = this.collectItemEpisodeSnippets(itemId, item.title, row.anchor_label, sessionId);
+    if (collected.snippets.length === 0) {
       throw new HubError("PLOT_SOURCE_EMPTY", "找不到该集对应的原始伴看记录，无法重新总结", 400);
     }
 
@@ -2016,7 +2059,7 @@ export class HubService {
       merged = await this.deps.synthesizePlot({
         title: item.title,
         anchorLabel: row.anchor_label,
-        snippets: matched.snippets,
+        snippets: collected.snippets,
         verifiedCharacters: item.meta.verifiedCharacters,
         signal: localAc.signal,
       });
@@ -2037,7 +2080,7 @@ export class HubService {
       throw new HubError("PLOT_SYNTHESIS_FAILED", "重新总结失败：摘要模型超时或返回错误，已保留原内容", 502);
     }
 
-    const nextAnchorOrder = Math.max(row.anchor_order, matched.anchorOrder);
+    const nextAnchorOrder = Math.max(row.anchor_order, collected.anchorOrder);
     const updateRes = this.deps.db
       .query(
         `UPDATE hub_plot_entries
@@ -2048,6 +2091,10 @@ export class HubService {
     if (updateRes.changes === 0) {
       throw new HubError("PLOT_NOT_FOUND", "找不到这条分集剧情（可能已被删除）", 404);
     }
+    // 清理同作品同分集由历史跨场次产生的冗余重复行
+    this.deps.db
+      .query("DELETE FROM hub_plot_entries WHERE item_id = ? AND anchor_label = ? AND id != ?")
+      .run(itemId, row.anchor_label, plotId);
 
     const nowMs = this.deps.clock.now();
     this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
@@ -2078,21 +2125,74 @@ export class HubService {
     };
   }
 
-  /** 删除单条分集剧情（不动原始 events 伴看记录） */
+  /** 删除单条分集剧情（不动原始 events 伴看记录；若该场次已无剩余剧情则同步 plot_status='empty'） */
   deletePlot(itemId: string, plotId: string): boolean {
     const existing = this.deps.db
-      .query("SELECT id FROM hub_plot_entries WHERE id = ? AND item_id = ?")
-      .get(plotId, itemId) as { id: string } | null;
+      .query("SELECT id, anchor_label, activity_session_id FROM hub_plot_entries WHERE id = ? AND item_id = ?")
+      .get(plotId, itemId) as { id: string; anchor_label: string; activity_session_id: string | null } | null;
     if (!existing) return false;
     const ac = this.resynthControllers.get(plotId);
     if (ac) {
       ac.abort(new Error("PLOT_DELETED"));
       this.resynthControllers.delete(plotId);
     }
+    const nowMs = this.deps.clock.now();
     this.deps.db
       .query("DELETE FROM hub_plot_entries WHERE id = ? AND item_id = ?")
       .run(plotId, itemId);
-    this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(this.deps.clock.now(), itemId);
+    const remainingRows = this.deps.db
+      .query("SELECT anchor_label, activity_session_id FROM hub_plot_entries WHERE item_id = ?")
+      .all(itemId) as Array<{ anchor_label: string; activity_session_id: string | null }>;
+    const remainingSessionIds = new Set(
+      remainingRows.map((r) => r.activity_session_id).filter((id): id is string => Boolean(id)),
+    );
+    const remainingAnchorLabels = new Set(remainingRows.map((r) => r.anchor_label));
+    const doneLinks = this.deps.db
+      .query("SELECT activity_session_id FROM hub_activity_links WHERE item_id = ? AND plot_status = 'done'")
+      .all(itemId) as Array<{ activity_session_id: string }>;
+    if (doneLinks.length > 0) {
+      const itemTitle =
+        (
+          this.deps.db.query("SELECT title FROM hub_items WHERE id = ?").get(itemId) as {
+            title: string;
+          } | null
+        )?.title ?? "";
+      for (const link of doneLinks) {
+        if (remainingSessionIds.has(link.activity_session_id)) continue;
+        let shouldReset = remainingRows.length === 0 || link.activity_session_id === existing.activity_session_id;
+        if (!shouldReset && itemTitle) {
+          // 跨场次合并曾把旧场次剧情合并到其他场次 ID 上，检查其曾覆盖的分集是否均已不在剩余剧情里
+          const ctx = this.readSessionPlotContext(link.activity_session_id, itemTitle);
+          let groups = collectCinemaSessionPlotGroups(this.deps.db, {
+            activitySessionId: link.activity_session_id,
+            title: itemTitle,
+            sinceEventId: ctx.startEventId,
+            untilEventId: ctx.endEventId,
+            fallbackProgressValue: ctx.fallbackProgressValue,
+            fallbackEpisodeLabel: ctx.fallbackEpisodeLabel,
+          });
+          if (groups.length === 0 && ctx.sessionTitle !== itemTitle) {
+            groups = collectCinemaSessionPlotGroups(this.deps.db, {
+              activitySessionId: link.activity_session_id,
+              title: ctx.sessionTitle,
+              sinceEventId: ctx.startEventId,
+              untilEventId: ctx.endEventId,
+              fallbackProgressValue: ctx.fallbackProgressValue,
+              fallbackEpisodeLabel: ctx.fallbackEpisodeLabel,
+            });
+          }
+          if (groups.length > 0 && groups.every((g) => !remainingAnchorLabels.has(g.anchorLabel))) {
+            shouldReset = true;
+          }
+        }
+        if (shouldReset) {
+          this.deps.db
+            .query("UPDATE hub_activity_links SET plot_status = 'empty', updated_at = ? WHERE activity_session_id = ?")
+            .run(nowMs, link.activity_session_id);
+        }
+      }
+    }
+    this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
     this.deps.onUpdated?.(itemId);
     return true;
   }
@@ -2126,18 +2226,55 @@ export class HubService {
       )
       .run(session.id, item.id, nowMs, nowMs);
 
-    // 复用伴看已核实角色名单存入 meta.verifiedCharacters（不动 locked_fields）
-    if (Array.isArray(meta.characters) && meta.characters.length > 0) {
-      const names = (meta.characters as Array<{ name?: unknown }>)
-        .map((c) => (c && typeof c.name === "string" ? c.name.trim() : ""))
-        .filter((n) => n.length > 0)
-        .slice(0, 20);
-      if (names.length > 0) {
-        const merged = Array.from(new Set([...(item.meta.verifiedCharacters ?? []), ...names])).slice(0, 24);
-        const nextMeta: HubScreenMeta = { ...item.meta, verifiedCharacters: merged };
+    // 同步伴看权威角色快照（当会话明确携带 verifiedCharacters 或 characters 数组时覆盖同步，支持删除与改名纠偏）
+    const hasVerifiedField = Array.isArray(meta.verifiedCharacters);
+    const hasCharactersField = Array.isArray(meta.characters);
+    if (hasVerifiedField || hasCharactersField) {
+      const incomingCharEntries: string[] = [];
+      if (hasVerifiedField) {
+        for (const raw of meta.verifiedCharacters as unknown[]) {
+          if (typeof raw !== "string") continue;
+          const clean = raw.replace(/^\s*-\s*/, "").trim();
+          if (clean) incomingCharEntries.push(clean);
+        }
+      } else if (hasCharactersField) {
+        for (const c of meta.characters as Array<Record<string, unknown>>) {
+          if (!c || typeof c !== "object") continue;
+          if (c.verified === false) continue;
+          const name = typeof c.name === "string" ? c.name.trim() : "";
+          if (!name) continue;
+          const aliases = typeof c.aliases === "string" ? c.aliases.trim() : "";
+          const relRaw =
+            (typeof c.speechRelations === "string" && c.speechRelations.trim()) ||
+            (typeof c.speech_relations === "string" && c.speech_relations.trim()) ||
+            (typeof c.visualTraits === "string" && c.visualTraits.trim()) ||
+            (typeof c.visual_traits === "string" && c.visual_traits.trim()) ||
+            "";
+          const rel = relRaw ? relRaw.slice(0, 60) : "";
+          const entry = `${name}${aliases ? `（又称：${aliases}）` : ""}${rel ? ` - ${rel}` : ""}`;
+          incomingCharEntries.push(entry);
+        }
+      }
+      const extractBaseName = (entry: string): string =>
+        entry.replace(/^\s*-\s*/, "").split(/[（(]|\s-\s/)[0]?.trim() || entry.trim();
+      const byBase = new Map<string, string>();
+      for (const inc of incomingCharEntries) {
+        const key = extractBaseName(inc);
+        byBase.set(key, inc);
+      }
+      const nextList = Array.from(byBase.values()).slice(0, 24);
+      const prevList = item.meta.verifiedCharacters ?? [];
+      if (JSON.stringify(nextList) !== JSON.stringify(prevList)) {
+        const nextMeta: HubScreenMeta = { ...item.meta };
+        if (nextList.length > 0) {
+          nextMeta.verifiedCharacters = nextList;
+        } else {
+          delete nextMeta.verifiedCharacters;
+        }
         this.deps.db
           .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
           .run(JSON.stringify(nextMeta), nowMs, item.id);
+        item = { ...item, meta: nextMeta };
       }
     }
 
@@ -2267,8 +2404,8 @@ export class HubService {
   /** 立即执行某场伴看的分集剧情合成（幂等：同一场同一集只落一条） */
   async synthesizeSessionPlots(summary: CinemaEndedSummary): Promise<number> {
     const linkRow = this.deps.db
-      .query("SELECT item_id FROM hub_activity_links WHERE activity_session_id = ?")
-      .get(summary.sessionId) as { item_id: string } | null;
+      .query("SELECT item_id, plot_status FROM hub_activity_links WHERE activity_session_id = ?")
+      .get(summary.sessionId) as { item_id: string; plot_status: string } | null;
     if (!linkRow) return 0;
 
     const item = this.getItemById(linkRow.item_id);
@@ -2297,40 +2434,79 @@ export class HubService {
     let inserted = 0;
     try {
       for (const group of groups) {
-        const exists = this.deps.db
+        const existingRows = this.deps.db
           .query(
-            "SELECT id FROM hub_plot_entries WHERE activity_session_id = ? AND anchor_label = ?",
+            "SELECT id, anchor_order, activity_session_id FROM hub_plot_entries WHERE item_id = ? AND anchor_label = ? ORDER BY created_at ASC",
           )
-          .get(summary.sessionId, group.anchorLabel);
-        if (exists) continue;
+          .all(item.id, group.anchorLabel) as Array<{
+          id: string;
+          anchor_order: number;
+          activity_session_id: string | null;
+        }>;
+        if (
+          existingRows.some((r) => r.activity_session_id === summary.sessionId) ||
+          (existingRows.length > 0 && linkRow.plot_status === "done")
+        ) {
+          continue;
+        }
+
+        // 跨场次同集自动合并：若同一作品同一分集分多次观看，合并全部场次原始片段生成唯一完整梗概
+        const collected = this.collectItemEpisodeSnippets(
+          item.id,
+          item.title,
+          group.anchorLabel,
+          summary.sessionId,
+        );
+        const effectiveSnippets = collected.snippets.length > 0 ? collected.snippets : group.snippets;
+        const effectiveOrder = Math.max(group.anchorOrder, collected.anchorOrder);
 
         const built = await buildEpisodePlotBody({
           title: item.title,
           anchorLabel: group.anchorLabel,
-          snippets: group.snippets,
+          snippets: effectiveSnippets,
           verifiedCharacters: item.meta.verifiedCharacters,
           synthesizer: this.deps.synthesizePlot,
         });
         if (!built) continue;
 
         const plotNow = this.deps.clock.now();
-        this.deps.db
-          .query(
-            `INSERT OR IGNORE INTO hub_plot_entries
-             (id, item_id, anchor_order, anchor_label, body, source, activity_session_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            ulid(plotNow),
-            item.id,
-            group.anchorOrder,
-            group.anchorLabel,
-            built.body,
-            built.source,
-            summary.sessionId,
-            plotNow,
-          );
-        inserted += 1;
+        if (existingRows.length > 0) {
+          const primary = existingRows[0]!;
+          const nextOrder = Math.max(primary.anchor_order, effectiveOrder);
+          this.deps.db.transaction(() => {
+            if (existingRows.length > 1) {
+              this.deps.db
+                .query("DELETE FROM hub_plot_entries WHERE item_id = ? AND anchor_label = ? AND id != ?")
+                .run(item.id, group.anchorLabel, primary.id);
+            }
+            this.deps.db
+              .query(
+                `UPDATE hub_plot_entries
+                 SET body = ?, source = ?, anchor_order = ?, activity_session_id = ?
+                 WHERE id = ? AND item_id = ?`,
+              )
+              .run(built.body, built.source, nextOrder, summary.sessionId, primary.id, item.id);
+          })();
+          inserted += 1;
+        } else {
+          this.deps.db
+            .query(
+              `INSERT OR IGNORE INTO hub_plot_entries
+               (id, item_id, anchor_order, anchor_label, body, source, activity_session_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              ulid(plotNow),
+              item.id,
+              effectiveOrder,
+              group.anchorLabel,
+              built.body,
+              built.source,
+              summary.sessionId,
+              plotNow,
+            );
+          inserted += 1;
+        }
       }
 
       const doneAt = this.deps.clock.now();

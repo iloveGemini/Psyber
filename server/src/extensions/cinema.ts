@@ -18,6 +18,7 @@ import {
 } from "../llm/modality_router.ts";
 import type { EventStore } from "../store/events.ts";
 import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
+import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
 
 export type ActivitySessionStatus = "active" | "stale" | "ended";
 
@@ -281,6 +282,10 @@ export interface CinemaActivityPluginDeps {
   clock: Clock;
   getConfig: () => PsyberConfig;
   getActiveSessionId: () => string;
+  /** Psyber 数据目录（用于默认推导 COWATCH_DATA_DIR=<dataDir>/cowatch） */
+  dataDir?: string;
+  /** 可选：覆盖内置 cowatch/ 模块根目录（默认自动定位主仓根下的 cowatch/） */
+  cowatchDir?: string;
   media?: MediaStore;
   fetchImpl?: typeof fetch;
   /** 是否允许在 HTTP /api/grid.jpg 不可达时回退读取本机文件路径（默认 true） */
@@ -289,6 +294,10 @@ export interface CinemaActivityPluginDeps {
   allowAutoSpawn?: boolean;
   /** 可注入子进程启动器，供离线单测模拟 cowatch serve 生命周期 */
   spawnProcess?: CinemaProcessSpawner;
+  /** 可注入进程内伴看桥接实例（供测试或自定义引擎注入） */
+  inProcessBridge?: InProcessCoWatchBridge;
+  /** 可选：显式覆盖是否启用进程内纯 TS 伴看引擎（未设置时在 macOS 默认自动启用） */
+  useInProcessBridge?: boolean;
   /** 自动拉起后轮询 /health 的间隔（毫秒，默认 200） */
   startPollIntervalMs?: number;
   /** 停止自管子进程时等待 SIGTERM 的宽限期（毫秒，默认 2500） */
@@ -586,21 +595,71 @@ function extractRelayTimelineText(pack: CinemaPullPack): { text: string; entryCo
   };
 }
 
-function extractVerifiedCharacters(characters?: unknown[]): string[] {
+function extractStructuredCharacters(characters?: unknown[]): Array<{
+  name: string;
+  aliases?: string;
+  visualTraits?: string;
+  currentOutfit?: string;
+  speechRelations?: string;
+  verified: boolean;
+}> {
   if (!Array.isArray(characters)) return [];
-  return characters
-    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
-    .filter((c) => c.verified !== false && typeof c.name === "string" && c.name.trim().length > 0)
+  const out: Array<{
+    name: string;
+    aliases?: string;
+    visualTraits?: string;
+    currentOutfit?: string;
+    speechRelations?: string;
+    verified: boolean;
+  }> = [];
+  for (const raw of characters) {
+    if (!raw || typeof raw !== "object") continue;
+    const c = raw as Record<string, unknown>;
+    const name = typeof c.name === "string" ? c.name.trim() : "";
+    if (!name) continue;
+    const aliases = typeof c.aliases === "string" ? c.aliases.trim() : "";
+    const visualTraits =
+      typeof c.visual_traits === "string"
+        ? c.visual_traits.trim()
+        : typeof c.visualTraits === "string"
+          ? c.visualTraits.trim()
+          : "";
+    const currentOutfit =
+      typeof c.current_outfit === "string"
+        ? c.current_outfit.trim()
+        : typeof c.currentOutfit === "string"
+          ? c.currentOutfit.trim()
+          : "";
+    const speechRelations =
+      typeof c.speech_relations === "string"
+        ? c.speech_relations.trim()
+        : typeof c.speechRelations === "string"
+          ? c.speechRelations.trim()
+          : "";
+    out.push({
+      name,
+      ...(aliases ? { aliases } : {}),
+      ...(visualTraits ? { visualTraits } : {}),
+      ...(currentOutfit ? { currentOutfit } : {}),
+      ...(speechRelations ? { speechRelations } : {}),
+      verified: c.verified !== false,
+    });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function extractVerifiedCharacters(characters?: unknown[]): string[] {
+  return extractStructuredCharacters(characters)
+    .filter((c) => c.verified)
     .map((c) => {
-      const n = String(c.name).trim();
-      const al = typeof c.aliases === "string" && c.aliases.trim() ? `（又称：${c.aliases.trim()}）` : "";
-      const rel =
-        typeof c.speech_relations === "string" && c.speech_relations.trim()
-          ? ` - ${c.speech_relations.trim().slice(0, 60)}`
-          : typeof c.visual_traits === "string" && c.visual_traits.trim()
-            ? ` - ${c.visual_traits.trim().slice(0, 60)}`
-            : "";
-      return `- ${n}${al}${rel}`;
+      const al = c.aliases ? `（又称：${c.aliases}）` : "";
+      const rel = c.speechRelations
+        ? ` - ${c.speechRelations.slice(0, 60)}`
+        : c.visualTraits
+          ? ` - ${c.visualTraits.slice(0, 60)}`
+          : "";
+      return `- ${c.name}${al}${rel}`;
     })
     .slice(0, 20);
 }
@@ -677,9 +736,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private readonly startPollIntervalMs: number;
   private readonly killGraceMs: number;
   private readonly launchMutex = new AsyncMutex();
+  private readonly startMutex = new AsyncMutex();
   private readonly relayMutex = new AsyncMutex();
   private readonly proposalMutex = new AsyncMutex();
   private managedProc: CinemaManagedProcess | null = null;
+  private inProcessBridge: InProcessCoWatchBridge | null = null;
+  private readonly injectedInProcessBridge: boolean;
+  private readonly useInProcessBridgeOverride?: boolean;
   private managedStderrDone: Promise<void> = Promise.resolve();
   private launchAbort: AbortController | null = null;
   private shuttingDown = false;
@@ -701,10 +764,26 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     this.spawnProcess = deps.spawnProcess ?? defaultSpawnProcess;
     this.startPollIntervalMs = Math.max(10, Math.floor(deps.startPollIntervalMs ?? DEFAULT_START_POLL_INTERVAL_MS));
     this.killGraceMs = Math.max(10, Math.floor(deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS));
+    this.inProcessBridge = deps.inProcessBridge ?? null;
+    this.injectedInProcessBridge = Boolean(deps.inProcessBridge);
+    this.useInProcessBridgeOverride = deps.useInProcessBridge;
   }
 
   private getCinemaConfig(): CinemaConfig {
     return mergeCinemaConfig(this.deps.getConfig().cinema);
+  }
+
+  private shouldUseInProcessBridge(): boolean {
+    if (this.injectedInProcessBridge) return true;
+    if (this.useInProcessBridgeOverride !== undefined) return this.useInProcessBridgeOverride;
+    if (this.deps.fetchImpl || this.deps.spawnProcess) return false;
+    if (process.platform !== "darwin") return false;
+    const cfg = this.getCinemaConfig();
+    const cmd = cfg.command.trim().toLowerCase();
+    const isBuiltinCmd = cmd === "" || cmd === "cowatch" || cmd === "in-process";
+    const rawUrl = (cfg.bridgeUrl || "").trim();
+    const isLocalUrl = rawUrl === "" || isLoopbackBridgeUrl(rawUrl);
+    return isBuiltinCmd && isLocalUrl;
   }
 
   private getBridgeBaseUrl(): string | null {
@@ -713,7 +792,14 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return raw.replace(/\/+$/, "");
   }
 
+  private hasBridgeConfigured(): boolean {
+    return this.shouldUseInProcessBridge() || Boolean(this.getBridgeBaseUrl());
+  }
+
   private canAutoStart(cfg: CinemaConfig, baseUrl: string | null): boolean {
+    if (this.shouldUseInProcessBridge()) {
+      return this.allowAutoSpawn && cfg.autoStart;
+    }
     return (
       this.allowAutoSpawn &&
       cfg.autoStart &&
@@ -723,7 +809,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   }
 
   hasManagedProcess(): boolean {
-    return this.managedProc !== null;
+    return this.managedProc !== null || Boolean(this.inProcessBridge?.isRunning());
   }
 
   private async drainManagedStderr(timeoutMs = 100): Promise<void> {
@@ -778,6 +864,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
     this.launchAbort?.abort();
     await this.terminateManagedProcOnly();
+    if (this.inProcessBridge) {
+      await this.inProcessBridge.stop().catch(() => {});
+      if (!this.injectedInProcessBridge) {
+        this.inProcessBridge = null;
+      }
+    }
   }
 
   private async bridgeJson<T>(
@@ -788,6 +880,36 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     timeoutOverrideMs?: number,
     jsonBody?: Record<string, unknown>,
   ): Promise<{ ok: true; data: T } | { ok: false; error: string; status?: number }> {
+    if (this.shouldUseInProcessBridge()) {
+      if (!this.inProcessBridge) {
+        return { ok: false, error: "进程内伴看引擎未启动" };
+      }
+      if (signal?.aborted) {
+        return { ok: false, error: "已取消伴看采集请求" };
+      }
+      const timeoutMs = Math.max(100, timeoutOverrideMs ?? this.getCinemaConfig().timeoutMs);
+      const reqPromise = this.inProcessBridge.requestJson<T>(method, relPath, params, jsonBody, signal);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
+      try {
+        return await Promise.race([
+          reqPromise,
+          new Promise<{ ok: false; error: string }>((resolve) => {
+            timer = setTimeout(() => {
+              resolve({ ok: false, error: `进程内伴看采集请求超时（${timeoutMs}ms）` });
+            }, timeoutMs);
+            timer.unref?.();
+            if (signal) {
+              onAbort = () => resolve({ ok: false, error: "已取消伴看采集请求" });
+              signal.addEventListener("abort", onAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    }
     const base = this.getBridgeBaseUrl();
     if (!base) {
       return { ok: false, error: "未配置本地伴看采集服务地址（cinema.bridgeUrl）" };
@@ -825,6 +947,38 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     localFallbackPath?: string,
     signal?: AbortSignal,
   ): Promise<{ image: ToolResultImage; bytes: Uint8Array } | null> {
+    if (this.shouldUseInProcessBridge()) {
+      const res = await this.inProcessBridge?.readImage(relPath);
+      if (res && res.bytes.byteLength > 0 && res.bytes.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
+        return {
+          image: {
+            type: "image",
+            data: Buffer.from(res.bytes).toString("base64"),
+            mimeType: res.mimeType,
+          },
+          bytes: res.bytes,
+        };
+      }
+      if (this.allowLocalFileFallback && localFallbackPath && localFallbackPath.trim()) {
+        try {
+          const buf = new Uint8Array(await fs.readFile(localFallbackPath.trim()));
+          const strictMime = detectImageMimeStrict(buf);
+          if (strictMime && buf.byteLength > 0 && buf.byteLength <= DEFAULT_LLM_IMAGE_HARD_BYTES) {
+            return {
+              image: {
+                type: "image",
+                data: Buffer.from(buf).toString("base64"),
+                mimeType: strictMime,
+              },
+              bytes: buf,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return null;
+    }
     const base = this.getBridgeBaseUrl();
     const timeoutMs = this.getCinemaConfig().timeoutMs;
     if (base) {
@@ -879,6 +1033,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
   /** 代理拉取最新四宫格二进制（供 Flutter 跨端预览，免客户端直连 127.0.0.1:18765） */
   async proxyLatestGridImage(signal?: AbortSignal): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+    if (this.shouldUseInProcessBridge()) {
+      const res = await this.inProcessBridge?.readImage("/api/grid.jpg");
+      if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
+      return res;
+    }
     const base = this.getBridgeBaseUrl();
     if (!base) return null;
     try {
@@ -1038,6 +1197,32 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     };
   }
 
+  private syncCharactersIntoActiveSession(rawCharacters: unknown[], dramaHint?: string): void {
+    const active = this.getActiveSession();
+    if (!active) return;
+    const cleanDrama = (dramaHint ?? "").trim();
+    const activeDrama = typeof active.metadata.dramaName === "string" ? active.metadata.dramaName.trim() : "";
+    if (cleanDrama && activeDrama && cleanDrama !== activeDrama) return;
+    const structured = extractStructuredCharacters(rawCharacters);
+    const verified = extractVerifiedCharacters(structured);
+    const prevVerified = Array.isArray(active.metadata.verifiedCharacters)
+      ? (active.metadata.verifiedCharacters as unknown[]).map((x) => String(x))
+      : [];
+    const changed =
+      JSON.stringify(verified) !== JSON.stringify(prevVerified) ||
+      structured.length !== Number(active.metadata.charactersCount ?? -1);
+    if (!changed) return;
+    this.updateSessionMetadata(active.id, {
+      heartbeatAt: active.lastHeartbeatAt,
+      metaPatch: {
+        characters: structured,
+        verifiedCharacters: verified,
+        charactersCount: structured.length,
+      },
+      broadcast: true,
+    });
+  }
+
   async removeCharacter(
     name: string,
     drama?: string,
@@ -1058,6 +1243,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!res.ok) return { ok: false, error: res.error };
     if (res.data.ok === false) return { ok: false, error: res.data.error || "删除角色失败" };
     await this.clearProposalsForRemovedCharacter(cleanName, targetDrama);
+    const listed = await this.listCharacters(targetDrama, signal).catch(() => null);
+    if (listed?.bridgeOk) {
+      this.syncCharactersIntoActiveSession(listed.characters, listed.drama);
+    }
     return { ok: true };
   }
 
@@ -1148,6 +1337,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
     const resolvedDrama = (typeof res.data.drama === "string" && res.data.drama.trim()) || targetDrama;
     const characters = this.mapBridgeCharacters(res.data.characters, resolvedDrama);
+    this.syncCharactersIntoActiveSession(characters, resolvedDrama);
     return {
       ok: true,
       drama: resolvedDrama,
@@ -1165,8 +1355,17 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     drama?: string,
     signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    const base = this.getBridgeBaseUrl();
     const cleanName = name.trim();
+    if (!cleanName) return null;
+    if (this.shouldUseInProcessBridge()) {
+      const params = new URLSearchParams({ name: cleanName });
+      const targetDrama = this.resolveCurrentDramaName(drama);
+      if (targetDrama) params.set("drama", targetDrama);
+      const res = await this.inProcessBridge?.readImage(`/api/avatar?${params.toString()}`);
+      if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
+      return res;
+    }
+    const base = this.getBridgeBaseUrl();
     if (!base || !cleanName) return null;
     const u = new URL(`${base}/api/avatar`);
     u.searchParams.set("name", cleanName);
@@ -1345,6 +1544,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
         removeById();
         this.emitProposalsUpdated();
+        const listedAfterRename = await this.listCharacters(proposal.drama, signal).catch(() => null);
+        if (listedAfterRename?.bridgeOk) {
+          this.syncCharactersIntoActiveSession(listedAfterRename.characters, listedAfterRename.drama);
+        }
         return { ok: true, proposal, character: characterOut, proposals: this.listProposals() };
       }
 
@@ -1373,6 +1576,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
       removeById();
       this.emitProposalsUpdated();
+      const listedAfterCommit = await this.listCharacters(proposal.drama, signal).catch(() => null);
+      if (listedAfterCommit?.bridgeOk) {
+        this.syncCharactersIntoActiveSession(listedAfterCommit.characters, listedAfterCommit.drama);
+      }
       return {
         ok: true,
         proposal,
@@ -1522,8 +1729,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (!active) return { action: "idle" };
       const cfg = this.getCinemaConfig();
       if (!cfg.relayEnabled) return { action: "idle" };
-      const base = this.getBridgeBaseUrl();
-      if (!base) return { action: "idle" };
+      if (!this.hasBridgeConfigured()) return { action: "idle" };
 
       let healthRes = await this.bridgeJson<CinemaBridgeHealth>(
         "GET",
@@ -1693,6 +1899,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         contentModeOverride: healthModeOverride,
         onlyUpdateIfChanged: false,
       });
+      if (Array.isArray(pack.characters)) {
+        this.syncCharactersIntoActiveSession(pack.characters, dramaName);
+      }
 
       return {
         action: "harvested",
@@ -1751,6 +1960,33 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       relayChars: relayStats.totalChars,
       proactiveCommentEnabled: cfg.proactiveCommentEnabled,
     };
+    if (this.shouldUseInProcessBridge()) {
+      if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
+        return {
+          bridgeUrl: "in-process",
+          configured: true,
+          reachable: false,
+          ...common,
+        };
+      }
+      const res = await this.inProcessBridge.requestJson<CinemaBridgeHealth>("GET", "/health");
+      if (!res.ok) {
+        return {
+          bridgeUrl: "in-process",
+          configured: true,
+          reachable: false,
+          ...common,
+          error: res.error,
+        };
+      }
+      return {
+        bridgeUrl: "in-process",
+        configured: true,
+        reachable: Boolean(res.data?.ok !== false),
+        ...common,
+        health: res.data,
+      };
+    }
     if (!base) {
       return {
         bridgeUrl: cfg.bridgeUrl,
@@ -1798,6 +2034,52 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return initial;
       }
 
+      if (this.shouldUseInProcessBridge()) {
+        const cfg = this.getCinemaConfig();
+        try {
+          if (!this.inProcessBridge) {
+            const envDataDir = cfg.env?.COWATCH_DATA_DIR?.trim();
+            const dataDir =
+              envDataDir || (this.deps.dataDir ? path.join(this.deps.dataDir, "cowatch") : undefined);
+            this.inProcessBridge = new InProcessCoWatchBridge({
+              dataDir,
+              cowatchDir: this.deps.cowatchDir ? expandHomePath(this.deps.cowatchDir) : undefined,
+              stateFile: cfg.env?.COWATCH_STATE_FILE,
+              cursorFile: cfg.env?.COWATCH_CURSOR_FILE,
+              packFilename: cfg.env?.COWATCH_PACK_FILENAME,
+              helperBinOverride: cfg.env?.COWATCH_HELPER_BIN,
+              subtitleLang: cfg.env?.COWATCH_SUBTITLE_LANG,
+            });
+          }
+          await this.inProcessBridge.startAsync(signal);
+          if (this.shuttingDown || signal?.aborted) {
+            await this.inProcessBridge.stop().catch(() => {});
+            if (!this.injectedInProcessBridge) {
+              this.inProcessBridge = null;
+            }
+            return {
+              ...initial,
+              reachable: false,
+              managedByServer: false,
+              error: "已取消拉起伴看采集服务",
+            };
+          }
+          return await this.probeBridgeStatus(signal);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (this.inProcessBridge && !this.injectedInProcessBridge) {
+            await this.inProcessBridge.stop().catch(() => {});
+            this.inProcessBridge = null;
+          }
+          return {
+            ...initial,
+            reachable: false,
+            managedByServer: false,
+            error: `进程内伴看采集引擎启动失败：${msg}`,
+          };
+        }
+      }
+
       const cfg = this.getCinemaConfig();
       const base = this.getBridgeBaseUrl();
       if (!base) return initial;
@@ -1824,7 +2106,22 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           };
         }
 
+        const env: Record<string, string> = {};
+        for (const [k, v] of Object.entries(process.env)) {
+          if (v !== undefined) env[k] = v;
+        }
+        const u = new URL(base);
+        const port = u.port || (u.protocol === "https:" ? "443" : "80");
+        env.COWATCH_HOST = u.hostname === "[::1]" ? "::1" : u.hostname;
+        env.COWATCH_PORT = port;
+        if (this.deps.dataDir && !env.COWATCH_DATA_DIR) {
+          env.COWATCH_DATA_DIR = path.join(this.deps.dataDir, "cowatch");
+        }
+
         let resolvedCwd: string | undefined;
+        let resolvedCommand = expandHomePath(cfg.command);
+        let resolvedArgs = [...cfg.args];
+
         if (cfg.cwd && cfg.cwd.trim()) {
           resolvedCwd = path.resolve(expandHomePath(cfg.cwd));
           try {
@@ -1843,6 +2140,25 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               error: `自动拉起采集服务失败：工作目录不存在（${resolvedCwd}）`,
             };
           }
+        } else if (cfg.command.trim() === "cowatch") {
+          // 未显式配置 cwd 且使用默认 cowatch 命令时，优先自动发现主仓内置 cowatch/ 目录
+          const candidateCowatchDir = this.deps.cowatchDir
+            ? path.resolve(expandHomePath(this.deps.cowatchDir))
+            : path.resolve(import.meta.dir, "../../../cowatch");
+          const candidateHelper = path.join(candidateCowatchDir, "youku_helper.swift");
+          const candidateBin = path.join(candidateCowatchDir, "youku_helper");
+          const hasBuiltinCowatch =
+            (await fs
+              .stat(candidateHelper)
+              .then((st) => st.isFile())
+              .catch(() => false)) ||
+            (await fs
+              .stat(candidateBin)
+              .then((st) => st.isFile())
+              .catch(() => false));
+          if (hasBuiltinCowatch) {
+            resolvedCwd = candidateCowatchDir;
+          }
         }
 
         if (ac.signal.aborted || this.shuttingDown) {
@@ -1854,7 +2170,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           };
         }
 
-        let resolvedCommand = expandHomePath(cfg.command);
         if (
           resolvedCwd &&
           !path.isAbsolute(resolvedCommand) &&
@@ -1863,14 +2178,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           resolvedCommand = path.resolve(resolvedCwd, resolvedCommand);
         }
 
-        const env: Record<string, string> = {};
-        for (const [k, v] of Object.entries(process.env)) {
-          if (v !== undefined) env[k] = v;
-        }
-        const u = new URL(base);
-        const port = u.port || (u.protocol === "https:" ? "443" : "80");
-        env.COWATCH_HOST = u.hostname === "[::1]" ? "::1" : u.hostname;
-        env.COWATCH_PORT = port;
         if (cfg.env) {
           Object.assign(env, cfg.env);
         }
@@ -1883,7 +2190,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         try {
           proc = this.spawnProcess({
             command: resolvedCommand,
-            args: [...cfg.args],
+            args: resolvedArgs,
             ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
             env,
           });
@@ -2076,13 +2383,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   }> {
     if (this.shuttingDown || signal?.aborted) return { recovered: false };
     const cfg = this.getCinemaConfig();
-    const base = this.getBridgeBaseUrl();
     let bridge = await this.ensureBridgeStarted(signal);
     if (this.shuttingDown || signal?.aborted) return { recovered: false };
     if (opts.onlyWhenReachable && !bridge.reachable) {
       return { recovered: false, bridge };
     }
-    if (bridge.reachable && cfg.syncPauseResume && base) {
+    if (bridge.reachable && cfg.syncPauseResume && this.hasBridgeConfigured()) {
       await this.bridgeJson("POST", "/resume", undefined, signal).catch(() => {});
       await this.syncBridgeAudioRewind(cfg.audioRewindEnabled, signal).catch(() => {});
       if (this.shuttingDown || signal?.aborted) return { recovered: false };
@@ -2151,8 +2457,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; enabled: boolean; error?: string }> {
     const flag = typeof enabled === "boolean" ? enabled : this.getCinemaConfig().audioRewindEnabled;
-    const base = this.getBridgeBaseUrl();
-    if (!base) {
+    if (!this.hasBridgeConfigured()) {
       return { ok: false, enabled: flag, error: "未配置本地伴看采集服务地址" };
     }
     const res = await this.bridgeJson<{ ok?: boolean; audio_rewind_enabled?: boolean }>(
@@ -2199,10 +2504,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!cfg.audioRewindEnabled) {
       return { ok: false, code: "DISABLED", error: "伴看音频回溯当前已在设置中关闭" };
     }
-    const base = this.getBridgeBaseUrl();
-    if (!base) {
-      return { ok: false, code: "UNCONFIGURED", error: "未配置本地伴看采集服务地址" };
-    }
     const secondsAgo =
       typeof opts.secondsAgo === "number" && Number.isFinite(opts.secondsAgo) && opts.secondsAgo >= 0
         ? Math.round(opts.secondsAgo * 10) / 10
@@ -2218,6 +2519,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         outOfRange: true,
         error: "伴看音频缓存仅保留最近 60 秒，请求时刻已超出范围",
       };
+    }
+    if (this.shouldUseInProcessBridge()) {
+      if (!this.inProcessBridge) {
+        return { ok: false, code: "UNAVAILABLE", error: "进程内伴看引擎未启动" };
+      }
+      return this.inProcessBridge.extractAudioClip({ secondsAgo, durationSec });
+    }
+    const base = this.getBridgeBaseUrl();
+    if (!base) {
+      return { ok: false, code: "UNCONFIGURED", error: "未配置本地伴看采集服务地址" };
     }
 
     const url = new URL(`${base}/api/audio_clip`);
@@ -2598,117 +2909,129 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (opts.signal?.aborted || this.shuttingDown) {
       return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
     }
-    const existing = this.getAnyActiveSession();
-    if (existing) {
-      return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existing };
-    }
-
-    const hadManagedBefore = this.managedProc !== null;
-    const cfg = this.getCinemaConfig();
-    let bridge = await this.ensureBridgeStarted(opts.signal);
-    if (opts.signal?.aborted || this.shuttingDown) {
-      if (!hadManagedBefore && this.managedProc) {
-        await this.terminateManagedProcOnly().catch(() => {});
-      }
-      return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
-    }
-    if (bridge.reachable && cfg.syncPauseResume && this.getBridgeBaseUrl()) {
-      await this.bridgeJson("POST", "/resume", undefined, opts.signal).catch(() => {});
-      await this.syncBridgeAudioRewind(cfg.audioRewindEnabled, opts.signal).catch(() => {});
+    return this.startMutex.runExclusive(async () => {
       if (opts.signal?.aborted || this.shuttingDown) {
+        return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
+      }
+      const existing = this.getAnyActiveSession();
+      if (existing) {
+        return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existing };
+      }
+
+      const hadManagedBefore = this.managedProc !== null;
+      const hadInProcessBefore = Boolean(this.inProcessBridge?.isRunning());
+      const cleanupNewlyStartedBridge = async () => {
         if (!hadManagedBefore && this.managedProc) {
           await this.terminateManagedProcOnly().catch(() => {});
         }
+        if (!hadInProcessBefore && this.inProcessBridge?.isRunning()) {
+          await this.inProcessBridge.stop().catch(() => {});
+          if (!this.injectedInProcessBridge) {
+            this.inProcessBridge = null;
+          }
+        }
+      };
+      const cfg = this.getCinemaConfig();
+      let bridge = await this.ensureBridgeStarted(opts.signal);
+      if (opts.signal?.aborted || this.shuttingDown) {
+        await cleanupNewlyStartedBridge();
         return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
       }
-      bridge = await this.probeBridgeStatus(opts.signal);
-    }
-    if (opts.signal?.aborted || this.shuttingDown) {
-      if (!hadManagedBefore && this.managedProc) {
-        await this.terminateManagedProcOnly().catch(() => {});
+      if (bridge.reachable && cfg.syncPauseResume && this.hasBridgeConfigured()) {
+        await this.bridgeJson("POST", "/resume", undefined, opts.signal).catch(() => {});
+        await this.syncBridgeAudioRewind(cfg.audioRewindEnabled, opts.signal).catch(() => {});
+        if (opts.signal?.aborted || this.shuttingDown) {
+          await cleanupNewlyStartedBridge();
+          return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
+        }
+        bridge = await this.probeBridgeStatus(opts.signal);
       }
-      return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
-    }
+      if (opts.signal?.aborted || this.shuttingDown) {
+        await cleanupNewlyStartedBridge();
+        return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
+      }
 
-    const existingAfterBridge = this.getAnyActiveSession();
-    if (existingAfterBridge) {
-      return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existingAfterBridge };
-    }
+      const existingAfterBridge = this.getAnyActiveSession();
+      if (existingAfterBridge) {
+        await cleanupNewlyStartedBridge();
+        return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existingAfterBridge };
+      }
 
-    const detectedDrama = bridge.health?.active_drama?.trim() || "";
-    const detectedEp = bridge.health?.episode_title?.trim() || "";
-    const resolvedTitle =
-      (opts.title && opts.title.trim()) ||
-      detectedDrama ||
-      detectedEp ||
-      "一起看视频";
-    const topicHint =
-      (opts.topicHint && opts.topicHint.trim()) ||
-      normalizeTopicHint(resolvedTitle, opts.season);
+      const detectedDrama = bridge.health?.active_drama?.trim() || "";
+      const detectedEp = bridge.health?.episode_title?.trim() || "";
+      const resolvedTitle =
+        (opts.title && opts.title.trim()) ||
+        detectedDrama ||
+        detectedEp ||
+        "一起看视频";
+      const topicHint =
+        (opts.topicHint && opts.topicHint.trim()) ||
+        normalizeTopicHint(resolvedTitle, opts.season);
 
-    const nowMs = this.deps.clock.now();
-    const sessionId = ulid(nowMs);
-    const { event: startEvent } = this.deps.events.append({
-      sessionId: this.deps.getActiveSessionId(),
-      role: "system",
-      kind: "activity_event",
-      activity: this.slug,
-      content: `开启观影伴看：《${resolvedTitle}》`,
-      metadata: {
-        action: "start",
-        activitySessionId: sessionId,
-        slug: this.slug,
-        title: resolvedTitle,
-        topicHint,
-      },
+      const nowMs = this.deps.clock.now();
+      const sessionId = ulid(nowMs);
+      const { event: startEvent } = this.deps.events.append({
+        sessionId: this.deps.getActiveSessionId(),
+        role: "system",
+        kind: "activity_event",
+        activity: this.slug,
+        content: `开启观影伴看：《${resolvedTitle}》`,
+        metadata: {
+          action: "start",
+          activitySessionId: sessionId,
+          slug: this.slug,
+          title: resolvedTitle,
+          topicHint,
+        },
+      });
+
+      const posSec = parseProgressToSec(bridge.health?.progress);
+      const metadata: Record<string, unknown> = {
+        ...(opts.source ? { source: opts.source } : {}),
+        ...(opts.season !== undefined ? { season: opts.season } : {}),
+        ...(opts.episode !== undefined ? { episode: opts.episode } : {}),
+        ...(opts.durationSec !== undefined ? { durationSec: opts.durationSec } : {}),
+        ...(detectedDrama ? { dramaName: detectedDrama } : {}),
+        ...(detectedEp ? { episodeTitle: detectedEp } : {}),
+        ...(bridge.health?.progress ? { progress: bridge.health.progress } : {}),
+        ...(posSec !== undefined ? { positionSec: posSec } : {}),
+        ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
+        ...(bridge.health?.content_mode_override
+          ? { contentModeOverride: bridge.health.content_mode_override }
+          : {}),
+        audioRewindEnabled: cfg.audioRewindEnabled,
+        ...(typeof bridge.health?.audio_rewind_supported === "boolean"
+          ? { audioRewindSupported: bridge.health.audio_rewind_supported }
+          : {}),
+        bridgeUrl: bridge.bridgeUrl,
+        bridgeConnected: bridge.reachable,
+        ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
+        ...(bridge.reachable ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
+      };
+
+      this.deps.db
+        .query(
+          `INSERT INTO activity_sessions
+           (id, slug, title, topic_hint, status, start_event_id, started_at, last_heartbeat_at, metadata)
+           VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          this.slug,
+          resolvedTitle,
+          topicHint,
+          startEvent.id,
+          nowMs,
+          nowMs,
+          JSON.stringify(metadata),
+        );
+
+      this.lastSentGridHash = null;
+      this.resetRelayState(sessionId, detectedDrama);
+      const session = this.getSessionById(sessionId)!;
+      this.deps.onSessionUpdated?.(session);
+      return { ok: true, session, bridge };
     });
-
-    const posSec = parseProgressToSec(bridge.health?.progress);
-    const metadata: Record<string, unknown> = {
-      ...(opts.source ? { source: opts.source } : {}),
-      ...(opts.season !== undefined ? { season: opts.season } : {}),
-      ...(opts.episode !== undefined ? { episode: opts.episode } : {}),
-      ...(opts.durationSec !== undefined ? { durationSec: opts.durationSec } : {}),
-      ...(detectedDrama ? { dramaName: detectedDrama } : {}),
-      ...(detectedEp ? { episodeTitle: detectedEp } : {}),
-      ...(bridge.health?.progress ? { progress: bridge.health.progress } : {}),
-      ...(posSec !== undefined ? { positionSec: posSec } : {}),
-      ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
-      ...(bridge.health?.content_mode_override
-        ? { contentModeOverride: bridge.health.content_mode_override }
-        : {}),
-      audioRewindEnabled: cfg.audioRewindEnabled,
-      ...(typeof bridge.health?.audio_rewind_supported === "boolean"
-        ? { audioRewindSupported: bridge.health.audio_rewind_supported }
-        : {}),
-      bridgeUrl: bridge.bridgeUrl,
-      bridgeConnected: bridge.reachable,
-      ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
-      ...(bridge.reachable ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
-    };
-
-    this.deps.db
-      .query(
-        `INSERT INTO activity_sessions
-         (id, slug, title, topic_hint, status, start_event_id, started_at, last_heartbeat_at, metadata)
-         VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
-      )
-      .run(
-        sessionId,
-        this.slug,
-        resolvedTitle,
-        topicHint,
-        startEvent.id,
-        nowMs,
-        nowMs,
-        JSON.stringify(metadata),
-      );
-
-    this.lastSentGridHash = null;
-    this.resetRelayState(sessionId, detectedDrama);
-    const session = this.getSessionById(sessionId)!;
-    this.deps.onSessionUpdated?.(session);
-    return { ok: true, session, bridge };
   }
 
   /** 手动上报进度/帧元数据（兼容 Spec 03 §4.3 推模式接口） */
@@ -2757,9 +3080,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
 
     const cfg = this.getCinemaConfig();
-    if (this.managedProc && cfg.stopOnEnd) {
+    if (this.hasManagedProcess() && cfg.stopOnEnd) {
       await this.stopManagedBridge().catch(() => {});
-    } else if (cfg.syncPauseResume && this.getBridgeBaseUrl()) {
+    } else if (cfg.syncPauseResume && this.hasBridgeConfigured()) {
       await this.bridgeJson("POST", "/pause").catch(() => {});
     }
 
@@ -2922,8 +3245,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       let snapshot: CinemaTurnSnapshot | undefined;
       let relaySegmentsCount = 0;
 
-      const bridgeBase = this.getBridgeBaseUrl();
-      if (bridgeBase && opts.mode === "chat") {
+      const bridgeConfigured = this.hasBridgeConfigured();
+      if (bridgeConfigured && opts.mode === "chat") {
         let pullRes = await this.bridgeJson<CinemaPullPack>(
           "GET",
           "/pull",
@@ -3017,6 +3340,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const nextTitle = dramaName || episodeTitle || active.title;
           const nextTopic = dramaName ? normalizeTopicHint(dramaName) : active.topicHint;
           const postRelayStats = this.getRelayStats();
+          const hasPackChars = Array.isArray(pack.characters);
+          const structuredCharacters = hasPackChars ? extractStructuredCharacters(pack.characters) : [];
+          const verifiedCharacters = hasPackChars ? extractVerifiedCharacters(structuredCharacters) : [];
+          const prevVerifiedChars = Array.isArray(active.metadata.verifiedCharacters)
+            ? (active.metadata.verifiedCharacters as unknown[]).map((x) => String(x))
+            : [];
+          const charactersChanged =
+            hasPackChars &&
+            (JSON.stringify(verifiedCharacters) !== JSON.stringify(prevVerifiedChars) ||
+              structuredCharacters.length !== Number(active.metadata.charactersCount ?? -1));
           const changedVisually =
             nextTitle !== active.title ||
             active.status === "stale" ||
@@ -3024,6 +3357,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             isPaused !== Boolean(active.metadata.isPaused) ||
             (hasWindow !== undefined && hasWindow !== (active.metadata.hasWindow !== false)) ||
             active.metadata.bridgeConnected !== true ||
+            charactersChanged ||
             postRelayStats.segmentsCount !== Number(active.metadata.relaySegmentsCount ?? 0);
 
           const updated = this.updateSessionMetadata(active.id, {
@@ -3041,7 +3375,13 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               isPaused,
               ...(hasWindow !== undefined ? { hasWindow } : {}),
               ...(contentMode ? { contentMode } : {}),
-              ...(Array.isArray(pack.characters) ? { charactersCount: pack.characters.length } : {}),
+              ...(hasPackChars
+                ? {
+                    characters: structuredCharacters,
+                    verifiedCharacters,
+                    charactersCount: structuredCharacters.length,
+                  }
+                : {}),
               ...(gridPath ? { latestFrameUrl: `/api/v1/activities/cinema/grid?t=${nowMs}` } : {}),
               relaySegmentsCount: postRelayStats.segmentsCount,
               relayChars: postRelayStats.totalChars,
@@ -3049,8 +3389,6 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             broadcast: changedVisually,
           });
           if (updated) effectiveSession = updated;
-
-          const verifiedCharacters = extractVerifiedCharacters(pack.characters);
 
           snapshot = {
             sessionId: effectiveSession.id,
@@ -3153,7 +3491,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         relaySegmentsCount = this.pendingRelaySegments.length;
         let gridMediaHash: string | undefined;
         let gridMediaUrl: string | undefined;
-        if (bridgeBase && active.metadata.bridgeConnected !== false) {
+        if (bridgeConfigured && active.metadata.bridgeConnected !== false) {
           const fetched = await this.fetchBridgeImage("/api/grid.jpg", undefined, opts.signal);
           if (fetched) {
             images.push(fetched.image);
@@ -3269,7 +3607,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   /** 注册观影专属 Tier 2 工具（绝不进入 Tier 1 tools[]，零破坏 Prompt Cache） */
   registerTools(registry: ToolRegistry): void {
     const ensureBridgeReady = (): { ok: true } | { ok: false; output: string } => {
-      if (!this.getBridgeBaseUrl()) {
+      if (!this.hasBridgeConfigured()) {
         return { ok: false, output: "未配置本地伴看采集服务地址（cinema.bridgeUrl）。" };
       }
       return { ok: true };
@@ -3729,8 +4067,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           }
         } else if (
           this.allowLocalFileFallback &&
-          frameBridgeBase &&
-          isLoopbackBridgeUrl(frameBridgeBase) &&
+          (this.shouldUseInProcessBridge() || (frameBridgeBase && isLoopbackBridgeUrl(frameBridgeBase))) &&
           typeof res.data.image_path === "string" &&
           res.data.image_path.trim()
         ) {

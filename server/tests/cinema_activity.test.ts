@@ -3808,4 +3808,160 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("主仓内置 cowatch 自动发现、COWATCH_DATA_DIR 默认隔离与已核实角色表自动同步至会话和架子", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-inrepo-");
+    const clock = new VirtualClock(Date.parse("2026-12-16T10:00:00Z"), "Asia/Shanghai");
+
+    let bridgeAlive = false;
+    const spawnCalls: Array<{
+      command: string;
+      args: string[];
+      cwd?: string;
+      env: Record<string, string>;
+    }> = [];
+
+    const spawner: CinemaProcessSpawner = (opts) => {
+      spawnCalls.push({
+        command: opts.command,
+        args: [...opts.args],
+        cwd: opts.cwd,
+        env: { ...opts.env },
+      });
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      setTimeout(() => {
+        bridgeAlive = true;
+      }, 15);
+      return {
+        pid: 42001,
+        exited,
+        kill() {
+          bridgeAlive = false;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      if (!bridgeAlive) throw new Error("ECONNREFUSED");
+      const url = new URL(String(input));
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: "同步测试剧",
+            episode_title: "同步测试剧 第2集",
+            progress: "10:00 / 45:00",
+            content_mode: "drama",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/pull") {
+        return new Response(
+          JSON.stringify({
+            drama_name: "同步测试剧",
+            episode_title: "同步测试剧 第2集",
+            latest_playback_progress: "10:00 / 45:00",
+            is_paused: false,
+            content_mode: "drama",
+            characters: [
+              { name: "主角甲", aliases: "小甲", speech_relations: "主角", verified: true },
+              { name: "未确认路人", verified: false },
+            ],
+            weaved_timeline: ["[10:00] 主角甲：出发吧"],
+            prompt_block: "<video_cowatch_context>\n[10:00] 主角甲：出发吧\n</video_cowatch_context>",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/characters/import") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "同步测试剧",
+            imported: 1,
+            created: 1,
+            updated: 0,
+            skipped: 0,
+            errors: [],
+            characters: [
+              { name: "主角甲", aliases: "小甲", speech_relations: "主角", verified: true },
+              { name: "搭档乙", aliases: "老乙", speech_relations: "搭档", verified: true },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawner,
+      cinemaStartPollIntervalMs: 10,
+      cinemaKillGraceMs: 40,
+      startHeartbeatTimer: false,
+      chatModel: {
+        modelId: "mock-chat",
+        contextWindow: 100_000,
+        async *stream(): AsyncIterable<ChatStreamChunk> {
+          yield { type: "text_delta", delta: "ok" };
+        },
+      },
+    });
+
+    try {
+      // 未配置 cwd 时应自动发现主仓内置 cowatch/ 并默认注入 COWATCH_DATA_DIR=<dataDir>/cowatch
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        autoStart: true,
+        cwd: undefined,
+        startTimeoutMs: 2000,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      const started = await rt.cinema.start({});
+      expect(started.ok).toBe(true);
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0]?.cwd).toMatch(/cowatch$/);
+      expect(spawnCalls[0]?.env.COWATCH_DATA_DIR).toBe(path.join(dataDir, "cowatch"));
+
+      // /pull 拉取到角色表后，应同步写入会话 metadata 并级联同步至架子 hub_items.meta.verifiedCharacters
+      await rt.cinema.getActiveTurnContext({ mode: "chat", consume: true });
+      const sessAfterPull = rt.cinema.getActiveSession();
+      expect(sessAfterPull?.metadata.charactersCount).toBe(2);
+      expect(Array.isArray(sessAfterPull?.metadata.verifiedCharacters)).toBe(true);
+      expect((sessAfterPull?.metadata.verifiedCharacters as string[]).length).toBe(1);
+      expect((sessAfterPull?.metadata.verifiedCharacters as string[])[0]).toContain("主角甲");
+
+      const hubItemAfterPull = rt.hub.findItemByTitle("screen", "同步测试剧");
+      expect(hubItemAfterPull).not.toBeNull();
+      expect(hubItemAfterPull?.meta.verifiedCharacters).toEqual(["主角甲（又称：小甲） - 主角"]);
+
+      // importCharacters 后，应即时把新角色列表同步回活跃会话与架子
+      const impRes = await rt.cinema.importCharacters({
+        drama: "同步测试剧",
+        items: [{ name: "搭档乙", aliases: "老乙" }],
+      });
+      expect(impRes.ok).toBe(true);
+      const hubItemAfterImport = rt.hub.findItemByTitle("screen", "同步测试剧");
+      expect(hubItemAfterImport?.meta.verifiedCharacters).toEqual([
+        "主角甲（又称：小甲） - 主角",
+        "搭档乙（又称：老乙） - 搭档",
+      ]);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

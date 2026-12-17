@@ -492,6 +492,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     db,
     events,
     clock,
+    dataDir,
     getConfig: () => config,
     getActiveSessionId: () => engineRef?.getActiveSessionId() ?? events.getActiveSessionState()?.sessionId ?? ulid(clock.now()),
     media,

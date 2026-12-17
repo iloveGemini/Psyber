@@ -32,9 +32,11 @@ app/macos/.symlinks/
 app/macos/Flutter/ephemeral/
 app/ios/Flutter/ephemeral/
 
-# Python
+# Python & CoWatch native build artifacts
 __pycache__/
 *.py[cod]
+cowatch/youku_helper
+cowatch/output/
 
 # Raw uncropped sticker sprite sheets
 stickers/raw/

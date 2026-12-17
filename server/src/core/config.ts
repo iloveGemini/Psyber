@@ -1036,13 +1036,13 @@ export interface CinemaConfig {
   syncPauseResume: boolean;
   /** 当 bridgeUrl 指向本机且采集服务未运行时，是否在开启伴看时自动拉起本地采集子进程（默认 true） */
   autoStart: boolean;
-  /** 自动拉起本地采集服务的命令名或路径（默认 "cowatch"；若走项目虚拟环境可设 ".venv/bin/python" 等，支持 ~/...） */
+  /** 自动拉起本地采集服务的命令名或路径（默认 "cowatch"；留空 cwd 时会自动探测主仓内置 cowatch/ 目录及虚拟环境，支持 ~/...） */
   command: string;
   /** 自动拉起本地采集服务的命令行参数（默认 ["serve"]；如走 python 模块入口可设 ["-u", "-m", "cowatch.cli", "serve"]） */
   args: string[];
-  /** 可选：启动命令的工作目录（支持 ~/...；留空使用当前服务端工作目录） */
+  /** 可选：启动命令的工作目录（支持 ~/...；留空且 command 为 "cowatch" 时优先自动使用主仓内置 cowatch/ 目录） */
   cwd?: string;
-  /** 可选：附加给采集子进程的环境变量（默认按 bridgeUrl 注入 COWATCH_HOST 与 COWATCH_PORT，此处显式字段优先） */
+  /** 可选：附加给采集子进程的环境变量（默认按 bridgeUrl 注入 COWATCH_HOST/COWATCH_PORT，且未显式指定时自动注入 COWATCH_DATA_DIR=<dataDir>/cowatch，此处显式字段优先） */
   env?: Record<string, string>;
   /** 自动拉起后轮询等待 /health 就绪的超时上限（单位：毫秒，默认 8000，范围 1000..30000；调小更快降级，调大容忍冷启动较慢） */
   startTimeoutMs: number;
