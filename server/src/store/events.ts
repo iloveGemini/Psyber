@@ -44,6 +44,7 @@ export interface StoredEvent {
 export interface StickerRecord {
   id: string;
   label: string;
+  description: string;
   pack: string;
   mediaHash: string;
   useCount: number;
@@ -887,13 +888,14 @@ export class EventStore {
   getSticker(stickerId: string): StickerRecord | null {
     const row = this.db
       .query(
-        `SELECT id, label, pack, media_hash, use_count, last_used_at,
+        `SELECT id, label, description, pack, media_hash, use_count, last_used_at,
                 user_use_count, user_last_used_at, created_at
          FROM stickers WHERE id = ?`,
       )
       .get(stickerId) as {
       id: string;
       label: string;
+      description: string;
       pack: string;
       media_hash: string;
       use_count: number;
@@ -906,6 +908,7 @@ export class EventStore {
     return {
       id: row.id,
       label: row.label,
+      description: row.description ?? "",
       pack: row.pack,
       mediaHash: row.media_hash,
       useCount: row.use_count,
@@ -924,7 +927,7 @@ export class EventStore {
         : "ORDER BY last_used_at DESC, use_count DESC, id ASC";
     const rows = this.db
       .query(
-        `SELECT id, label, pack, media_hash, use_count, last_used_at,
+        `SELECT id, label, description, pack, media_hash, use_count, last_used_at,
                 user_use_count, user_last_used_at, created_at
          FROM stickers
          ${orderClause}
@@ -933,6 +936,7 @@ export class EventStore {
       .all(Math.max(1, limit)) as Array<{
       id: string;
       label: string;
+      description: string;
       pack: string;
       media_hash: string;
       use_count: number;
@@ -944,6 +948,7 @@ export class EventStore {
     return rows.map((r) => ({
       id: r.id,
       label: r.label,
+      description: r.description ?? "",
       pack: r.pack,
       mediaHash: r.media_hash,
       useCount: r.use_count,

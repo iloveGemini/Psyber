@@ -102,7 +102,7 @@ const WAKE_SILENT_PREFIX_BUFFER_LEN = 16;
 const ROLLOVER_RATIO = 0.75;
 const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];
 const STICKER_INJECT_LIMIT = 32;
-const STICKER_INJECT_MAX_CHARS = 560;
+const STICKER_INJECT_MAX_CHARS = 1200;
 
 export interface ToolProgressEvent {
   turnId: string;
@@ -336,6 +336,15 @@ function clipCodePoints(text: string, maxChars: number): string {
   const chars = Array.from(text);
   if (chars.length <= maxChars) return text;
   return `${chars.slice(0, Math.max(1, maxChars - 1)).join("")}…`;
+}
+
+function sanitizeInlineStickerField(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, " ")
+    .replace(/<\/?stickers\b[^>]*>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /** 对外发布/写入类外部 MCP 调用生成脱敏后的极简内容预览，防对外越界而不窥探纯读/搜索工具 */
@@ -1331,7 +1340,7 @@ export class DirectEngine {
   /**
    * 将用户消息与贴纸元数据渲染为与助手一致的 [sticker:id] 标签：
    * - 已在当前 <stickers> 快照中的贴纸仅输出 [sticker:id]；
-   * - 不在快照中时在旁注明（贴纸：<label>），既确保模型看懂语义，又让它能直接复用该 [sticker:id] 表情。
+   * - 不在快照中时在旁注明（贴纸：<label>）或（贴纸：<label>（<description>）），既确保模型看懂语义，又让它能直接复用该 [sticker:id] 表情。
    */
   private formatUserTextWithSticker(
     text: string,
@@ -1345,9 +1354,11 @@ export class DirectEngine {
     let marker = `[sticker:${sid}]`;
     if (!known.has(sid)) {
       const sticker = this.deps.events.getSticker(sid);
-      const label = sticker?.label?.trim();
+      const label = sanitizeInlineStickerField(sticker?.label);
+      const desc = sanitizeInlineStickerField(sticker?.description);
       if (label) {
-        marker = `[sticker:${sid}]（贴纸：${label}）`;
+        const semantic = desc ? `${label}（${desc}）` : label;
+        marker = `[sticker:${sid}]（贴纸：${semantic}）`;
       }
     }
     return trimmed ? `${marker}\n${text}` : marker;
@@ -1509,8 +1520,8 @@ export class DirectEngine {
   }
 
   /**
-   * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 32 条 / ≤ 560 字符）：
-   * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 32 时如预置 32 张全量纳入）；
+   * 拼装 Static Prefix 的 <stickers> 稳定快照（严格 ≤ 32 条 / ≤ 1200 字符）：
+   * - 先按近期/高频优先级挑出在字符预算内放得下的子集（总量 ≤ 32 时如预置 32 张附完整画面描述可全量纳入）；
    * - 再对入选子集按 pack ASC, id ASC 固定排序输出，保证整段及跨段字节级稳定命中 Prompt Cache；
    * - 同时返回入选 ID 集合，用于判断用户发来的贴纸是否需要在上下文旁注中文语义。
    */
@@ -1523,11 +1534,25 @@ export class DirectEngine {
     const selected: Array<{ pack: string; id: string; line: string }> = [];
     let bodyLen = 0;
     for (const s of stickers) {
-      const line = `- ${s.id}: ${s.label}`;
-      const nextLen = selected.length === 0 ? line.length : bodyLen + 1 + line.length;
-      if (nextLen > maxBodyChars) break;
-      selected.push({ pack: s.pack, id: s.id, line });
-      bodyLen = nextLen;
+      const label = sanitizeInlineStickerField(s.label);
+      if (!label) continue;
+      const desc = sanitizeInlineStickerField(s.description);
+      const fullLine = desc ? `- ${s.id}: ${label}（${desc}）` : `- ${s.id}: ${label}`;
+      const fullNextLen = selected.length === 0 ? fullLine.length : bodyLen + 1 + fullLine.length;
+      if (fullNextLen <= maxBodyChars) {
+        selected.push({ pack: s.pack, id: s.id, line: fullLine });
+        bodyLen = fullNextLen;
+        continue;
+      }
+      if (desc) {
+        const shortLine = `- ${s.id}: ${label}`;
+        const shortNextLen = selected.length === 0 ? shortLine.length : bodyLen + 1 + shortLine.length;
+        if (shortNextLen <= maxBodyChars) {
+          selected.push({ pack: s.pack, id: s.id, line: shortLine });
+          bodyLen = shortNextLen;
+          continue;
+        }
+      }
     }
     if (selected.length === 0) return { block: null, ids: new Set() };
     selected.sort((a, b) => a.pack.localeCompare(b.pack) || a.id.localeCompare(b.id));

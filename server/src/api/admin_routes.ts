@@ -1124,6 +1124,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     const items = deps.events.listStickers(200, "catalog").map((s) => ({
       id: s.id,
       label: s.label,
+      description: s.description,
       pack: s.pack,
       url: `/api/v1/media/${s.mediaHash}`,
       useCount: s.useCount,
