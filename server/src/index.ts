@@ -2020,7 +2020,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         } else if (
           !(
             signal.ephemeral &&
-            (d.skipReason === "min_minutes_not_met" || d.skipReason === "cooldown")
+            (d.skipReason === "min_minutes_not_met" ||
+              d.skipReason === "cooldown" ||
+              d.skipReason === "desk_away_shared_cooldown")
           )
         ) {
           await perception.appendDebugLog({
@@ -2890,6 +2892,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             lastUserMessageMs,
             lastSolitudeMs,
             lastSolitudeEvalMs,
+            lastWakeMs,
+            timeZone: config.timezone,
           },
           pulseCfg,
         );

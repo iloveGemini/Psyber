@@ -1090,4 +1090,53 @@ describe("Spec 06 · 周期脉冲唤醒门控与自主触发自留提示", () =>
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("审查回归：独处轨零点静默护栏（00:00–06:59）与跨轨 60 分钟防二连醒冷却", async () => {
+    const tz = "Asia/Shanghai";
+    const soloCfg = {
+      mode: "active" as const,
+      intervalMin: 30,
+      minCooldownMin: 120,
+      solitude: { enabled: true, dailyBudget: 3, minCooldownMin: 180, threshold: 0.6 },
+    };
+    const at0004 = Date.UTC(2026, 11, 18, 16, 4, 0); // 2026-12-19 00:04 CST
+    const at0804 = Date.UTC(2026, 11, 19, 0, 4, 0); // 2026-12-19 08:04 CST
+    const base = {
+      inSleepWindow: false,
+      inResidentDnd: false,
+      doorState: "open" as const,
+      cinemaActive: false,
+      proactiveEnabled: true,
+      solitudeBudgetRemaining: 3,
+      lastUserMessageMs: null,
+      lastSolitudeMs: null,
+      lastSolitudeEvalMs: null,
+      timeZone: tz,
+    };
+
+    // 1) 00:04 本地时间被 late_night_quiet 硬拦，绝不提前烧掉当天独处预算
+    expect(evaluateSolitudeHardGate({ ...base, nowMs: at0004 }, soloCfg)).toEqual({
+      allowed: false,
+      blockReason: "late_night_quiet",
+    });
+
+    // 2) 08:04 若 30 分钟前刚发生过主轨/触发器唤醒，被 recent_wake_cooldown 拦截（防 07:34 -> 08:04 二连醒）
+    expect(
+      evaluateSolitudeHardGate({ ...base, nowMs: at0804, lastWakeMs: at0804 - 30 * 60_000 }, soloCfg),
+    ).toEqual({
+      allowed: false,
+      blockReason: "recent_wake_cooldown",
+    });
+
+    // 3) 距离上次非独处唤醒满 60 分钟后放行
+    expect(
+      evaluateSolitudeHardGate({ ...base, nowMs: at0804, lastWakeMs: at0804 - 61 * 60_000 }, soloCfg),
+    ).toEqual({ allowed: true });
+
+    // 4) wake-gate.md 已明确写入深夜与锁屏未起床压分判据
+    const loaded = await readPrompt(PROMPTS_DIR, "wake-gate.md");
+    const spec = parseWakeGatePrompt(loaded.body);
+    expect(spec.falseDescription).toContain("00:00–07:30");
+    expect(spec.falseDescription).toContain("锁屏");
+  });
 });

@@ -792,6 +792,10 @@ export interface TriggerMatchDecision {
  * 评估一条感知信号是否命中 Psyber 自己写进 schedule.triggers 的条件规则（纯确定性，绝无内置管家规则）。
  * 返回每条同类型规则的判定明细，便于直接落盘到 perception.jsonl 调试日志。
  */
+const DESK_AWAY_TRIGGER_TYPES = new Set<ResidentTriggerEventKind>(["desk.idle", "desk.locked"]);
+/** 离桌同类触发器（desk.idle 与 desk.locked）共享短冷却，避免“先空闲后锁屏”几分钟内背靠背双醒 */
+const DESK_AWAY_SHARED_COOLDOWN_MS = 60 * 60_000;
+
 export function evaluateMatchingTriggers(opts: {
   record: ResidentScheduleRecord | null;
   firedKeys: Readonly<Record<string, number>>;
@@ -816,6 +820,18 @@ export function evaluateMatchingTriggers(opts: {
     if (lastFired !== undefined && nowMs - lastFired < rule.cooldownMin * 60_000) {
       decisions.push({ rule, firedKey: key, matched: false, skipReason: "cooldown" });
       continue;
+    }
+
+    if (DESK_AWAY_TRIGGER_TYPES.has(rule.on)) {
+      const siblingRecentlyFired = record.schedule.triggers.some((other) => {
+        if (other.id === rule.id || !DESK_AWAY_TRIGGER_TYPES.has(other.on)) return false;
+        const otherLast = firedKeys[triggerFiredKey(other.id)];
+        return otherLast !== undefined && nowMs - otherLast < DESK_AWAY_SHARED_COOLDOWN_MS;
+      });
+      if (siblingRecentlyFired) {
+        decisions.push({ rule, firedKey: key, matched: false, skipReason: "desk_away_shared_cooldown" });
+        continue;
+      }
     }
 
     if (rule.between && !isWithinHhMmRange(nowMs, timeZone, rule.between)) {
