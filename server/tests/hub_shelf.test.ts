@@ -8,6 +8,7 @@ import { VirtualClock } from "../src/core/clock.ts";
 import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials } from "../src/core/credentials.ts";
 import { createDigestPlotSynthesizer } from "../src/extensions/hub/plot_synthesizer.ts";
+import { normalizeMemoryThreadPath } from "../src/extensions/hub/service.ts";
 import { isValidTmdbProfilePath } from "../src/extensions/hub/tmdb.ts";
 import {
   encodeScreenProgress,
@@ -76,7 +77,7 @@ async function setupRuntime(opts: {
     await fs.rm(dataDir, { recursive: true, force: true });
   };
 
-  return { rt, dataDir, clock, token, authHeaders, cleanup };
+  return { rt, dataDir, clock, chatModel, token, authHeaders, cleanup };
 }
 
 describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自动归档（Spec 07 §7.1）", () => {
@@ -1800,6 +1801,276 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       });
       expect(s1RescanRes).toBe(0);
       expect(synthCalls.length).toBe(callsBeforeRescan);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("memory_thread_path 规范化、校验、工具读写与存活提示", async () => {
+    // 1. 纯路径规范化与非法拒绝
+    expect(normalizeMemoryThreadPath(null)).toBeNull();
+    expect(normalizeMemoryThreadPath(undefined)).toBeNull();
+    expect(normalizeMemoryThreadPath("   ")).toBeNull();
+    expect(normalizeMemoryThreadPath("threads/dune.md")).toBe("threads/dune.md");
+    expect(normalizeMemoryThreadPath("memory/threads/dune.md")).toBe("threads/dune.md");
+    expect(normalizeMemoryThreadPath("./threads\\sci-fi//dune.md")).toBe("threads/sci-fi/dune.md");
+
+    for (const bad of [
+      "../threads/a.md",
+      "threads/../secret.md",
+      "/threads/a.md",
+      "episodes/2026-12.md",
+      "threads/a.txt",
+      "threads/.md",
+      "threads/bad\x00.md",
+    ]) {
+      expect(() => normalizeMemoryThreadPath(bad)).toThrow();
+    }
+
+    const { rt, dataDir, cleanup } = await setupRuntime();
+    try {
+      // v16 部分索引已建立
+      const idxRow = rt.db
+        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_hub_items_memory_thread'")
+        .get() as { name: string } | null;
+      expect(idxRow?.name).toBe("idx_hub_items_memory_thread");
+
+      const toolCtx = {
+        turnId: "t-link-1",
+        sessionId: "s-link-1",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      // 2. hub.upsert 创建时直接绑定（此时文件尚不存在 -> 应带不存在提示）
+      const upsertRes = await rt.registry.invoke(
+        "hub.upsert",
+        {
+          kind: "screen",
+          title: "沙丘",
+          media_type: "movie",
+          status: "doing",
+          memory_thread_path: "memory/threads/dune-notes.md",
+        },
+        toolCtx,
+      );
+      expect(upsertRes.ok).toBe(true);
+      expect(upsertRes.output).toContain("threads/dune-notes.md");
+      expect(upsertRes.output).toContain("文件当前不存在");
+
+      const item = rt.hub.findItemByTitle("screen", "沙丘")!;
+      expect(item.memoryThreadPath).toBe("threads/dune-notes.md");
+
+      // hub.get 在文件不存在时给出存活提示
+      const getMissing = await rt.registry.invoke("hub.get", { item_id: item.id }, toolCtx);
+      expect(getMissing.ok).toBe(true);
+      expect(getMissing.output).toContain("关联笔记：threads/dune-notes.md（文件当前不存在，可能已移动或归档）（如需回看可调 read）");
+
+      // 创建真实笔记文件后，存活提示消失
+      await fs.mkdir(path.join(dataDir, "memory", "threads"), { recursive: true });
+      await fs.writeFile(
+        path.join(dataDir, "memory", "threads", "dune-notes.md"),
+        "# 沙丘追剧笔记\n\n保罗与厄拉科斯的世界观记录。\n",
+        "utf8",
+      );
+      const getAlive = await rt.registry.invoke("hub.get", { item_id: item.id }, toolCtx);
+      expect(getAlive.ok).toBe(true);
+      expect(getAlive.output).toContain("关联笔记：threads/dune-notes.md（如需回看可调 read）");
+      expect(getAlive.output).not.toContain("文件当前不存在");
+
+      // 3. hub.update_progress 仅传 memory_thread_path 解绑，再重新绑定
+      const unbindRes = await rt.registry.invoke(
+        "hub.update_progress",
+        { item_id: item.id, memory_thread_path: "" },
+        toolCtx,
+      );
+      expect(unbindRes.ok).toBe(true);
+      expect(unbindRes.output).toContain("已解除关联笔记");
+      expect(rt.hub.getItemById(item.id)?.memoryThreadPath).toBeNull();
+
+      const rebindRes = await rt.registry.invoke(
+        "hub.update_progress",
+        { item_id: item.id, status: "done", memory_thread_path: "threads/dune-notes.md" },
+        toolCtx,
+      );
+      expect(rebindRes.ok).toBe(true);
+      expect(rebindRes.output).toContain("关联笔记：threads/dune-notes.md");
+      expect(rt.hub.getItemById(item.id)?.memoryThreadPath).toBe("threads/dune-notes.md");
+
+      // 4. hub.upsert 命中已有作品时更新关联与非法路径报错
+      const badRes = await rt.registry.invoke(
+        "hub.update_progress",
+        { item_id: item.id, memory_thread_path: "episodes/nope.md" },
+        toolCtx,
+      );
+      expect(badRes.ok).toBe(false);
+      expect(badRes.output).toContain("threads/");
+
+      const existingUnbind = await rt.registry.invoke(
+        "hub.upsert",
+        { kind: "screen", title: "沙丘", memory_thread_path: "" },
+        toolCtx,
+      );
+      expect(existingUnbind.ok).toBe(true);
+      expect(existingUnbind.output).toContain("已解除关联笔记");
+      expect(rt.hub.getItemById(item.id)?.memoryThreadPath).toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("召回命中 threads 笔记时反查架子作品（含 N:1、上限 5 条与 DirectEngine 注入）", async () => {
+    const { rt, dataDir, chatModel, cleanup } = await setupRuntime();
+    try {
+      await fs.mkdir(path.join(dataDir, "memory", "threads"), { recursive: true });
+      await fs.writeFile(
+        path.join(dataDir, "memory", "threads", "sf-reading-list.md"),
+        "---\ntitle: 科幻长线追更总单\n---\n\n沙丘与海伯利安的对照阅读线索。\n",
+        "utf8",
+      );
+      await rt.memoryIndex.reindexAll();
+
+      // N:1：两部作品共用同一篇 threads 笔记
+      const b1 = rt.hub.createItem({
+        kind: "book",
+        title: "海伯利安",
+        createdBy: "resident",
+        status: "doing",
+        memoryThreadPath: "threads/sf-reading-list.md",
+      });
+      const s1 = rt.hub.createItem({
+        kind: "screen",
+        title: "沙丘2",
+        createdBy: "user",
+        status: "want",
+        memoryThreadPath: "threads/sf-reading-list.md",
+      });
+
+      // findItemsByMemoryThreadPaths 忽略非 threads/ 路径并返回两条
+      const found = rt.hub.findItemsByMemoryThreadPaths([
+        "episodes/2026-12-07.md",
+        "facts/self.md",
+        "memory/threads/sf-reading-list.md",
+      ]);
+      expect(found.length).toBe(2);
+      expect(found.map((f) => f.item.id).sort()).toEqual([b1.item.id, s1.item.id].sort());
+
+      // 非 threads/ 路径时返回 null
+      expect(rt.hub.buildRecallLinksContext(["episodes/2026-12-07.md"])).toBeNull();
+
+      const block = rt.hub.buildRecallLinksContext(["threads/sf-reading-list.md"]);
+      expect(block).not.toBeNull();
+      expect(block!).toContain("<hub_links");
+      expect(block!).toContain(b1.item.id);
+      expect(block!).toContain("《海伯利安》");
+      expect(block!).toContain(s1.item.id);
+      expect(block!).toContain("《沙丘2》");
+
+      // DirectEngine 真实一轮对话触发 recall 命中 threads/sf-reading-list.md，prompt 中应带 <hub_links>
+      chatModel.queueStream(() => [
+        { type: "text_delta", delta: "咱们可以接着聊海伯利安。" },
+      ]);
+      await rt.engine.runTurn({
+        mode: "chat",
+        userText: "最近那个科幻长线追更总单里海伯利安聊到哪了？",
+      });
+      const lastReq = chatModel.requests[chatModel.requests.length - 1];
+      const userMsgText = (lastReq?.messages ?? [])
+        .filter((m) => m.role === "user")
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+        .join("\n");
+      expect(userMsgText).toContain("<recalled_memories");
+      expect(userMsgText).toContain("<hub_links");
+      expect(userMsgText).toContain("《海伯利安》");
+      expect(userMsgText).toContain("《沙丘2》");
+
+      // 上限 5 条验证：再挂 5 部作品到同一篇笔记，总计 7 部，输出只保留 5 条
+      for (let i = 0; i < 5; i++) {
+        rt.hub.createItem({
+          kind: "book",
+          title: `科幻番外${i + 1}`,
+          createdBy: "resident",
+          status: "want",
+          memoryThreadPath: "threads/sf-reading-list.md",
+        });
+      }
+      const capped = rt.hub.buildRecallLinksContext(["threads/sf-reading-list.md"])!;
+      const itemLines = capped.split("\n").filter((l) => l.startsWith("- "));
+      expect(itemLines.length).toBe(5);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("hub.upsert 命中已有音乐作品时支持绑定、解绑及校验 memory_thread_path", async () => {
+    const { rt, cleanup } = await setupRuntime();
+    try {
+      const toolCtx = {
+        turnId: "t-music-link",
+        sessionId: "s-music-link",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      const created = rt.hub.createItem({
+        kind: "music",
+        title: "夜曲",
+        musicType: "track",
+        neteaseId: "186016",
+        createdBy: "user",
+        status: "done",
+        autoEnrich: false,
+      });
+      expect(created.item.memoryThreadPath).toBeNull();
+
+      // 1. 通过 hub.upsert 复用已有网易云单曲并绑定关联笔记
+      const bindRes = await rt.registry.invoke(
+        "hub.upsert",
+        {
+          kind: "music",
+          title: "夜曲",
+          music_type: "track",
+          netease_id: "186016",
+          memory_thread_path: "memory/threads/jay-songs.md",
+        },
+        toolCtx,
+      );
+      expect(bindRes.ok).toBe(true);
+      expect(rt.hub.getItemById(created.item.id)?.memoryThreadPath).toBe("threads/jay-songs.md");
+
+      // 2. 传空串解绑
+      const unbindRes = await rt.registry.invoke(
+        "hub.upsert",
+        {
+          kind: "music",
+          title: "夜曲",
+          music_type: "track",
+          netease_id: "186016",
+          memory_thread_path: "",
+        },
+        toolCtx,
+      );
+      expect(unbindRes.ok).toBe(true);
+      expect(rt.hub.getItemById(created.item.id)?.memoryThreadPath).toBeNull();
+
+      // 3. 传非法路径报错
+      const badRes = await rt.registry.invoke(
+        "hub.upsert",
+        {
+          kind: "music",
+          title: "夜曲",
+          music_type: "track",
+          netease_id: "186016",
+          memory_thread_path: "episodes/invalid.md",
+        },
+        toolCtx,
+      );
+      expect(badRes.ok).toBe(false);
+      expect(badRes.output).toContain("threads/");
     } finally {
       await cleanup();
     }

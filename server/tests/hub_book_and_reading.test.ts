@@ -1300,4 +1300,88 @@ ${longBodyParas}
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("hub.book_toc / hub.book_read_chapter 与共读上下文展示关联长线笔记", async () => {
+    const { dir, rt } = await setupRuntime();
+    try {
+      // 1. 电子书：包含多段文本用于测试 offset_para=0 与 offset_para>0
+      const txtContent = [
+        "第一章 初入迷宫",
+        "第一段：这是一段很长很长的开篇段落，用来测试分页读取时关联笔记只在章首出现一次。".repeat(8),
+        "第二段：这是第二段正文，继续推进剧情，用来触发第二页切片。".repeat(8),
+      ].join("\n\n");
+      const imported = await rt.hub.importBookFile({
+        bytes: Buffer.from(txtContent, "utf8"),
+        filename: "labyrinth.txt",
+      });
+      const bookId = imported.item.id;
+      rt.hub.setMemoryThreadPath(bookId, "threads/labyrinth-notes.md");
+
+      const toolCtx = {
+        turnId: "t-book-link",
+        sessionId: "s-book-link",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+
+      // 文件尚不存在时 hub.book_toc 展示存活提示
+      const tocMissing = await rt.registry.invoke("hub.book_toc", { item_id: bookId }, toolCtx);
+      expect(tocMissing.ok).toBe(true);
+      expect(tocMissing.output).toContain("关联笔记：threads/labyrinth-notes.md（文件当前不存在，可能已移动或归档）");
+
+      // 建好文件后 hub.book_toc 干净展示路径
+      await fs.mkdir(path.join(dir, "memory", "threads"), { recursive: true });
+      await fs.writeFile(
+        path.join(dir, "memory", "threads", "labyrinth-notes.md"),
+        "# 迷宫读书笔记\n",
+        "utf8",
+      );
+      const tocAlive = await rt.registry.invoke("hub.book_toc", { item_id: bookId }, toolCtx);
+      expect(tocAlive.ok).toBe(true);
+      expect(tocAlive.output).toContain("关联笔记：threads/labyrinth-notes.md");
+      expect(tocAlive.output).not.toContain("文件当前不存在");
+
+      // hub.book_read_chapter offset_para=0 展示关联笔记；offset_para=1 不重复展示
+      const chFirst = await rt.registry.invoke(
+        "hub.book_read_chapter",
+        { item_id: bookId, chapter: 1, offset_para: 0, max_chars: 500 },
+        toolCtx,
+      );
+      expect(chFirst.ok).toBe(true);
+      expect(chFirst.output).toContain("关联笔记：threads/labyrinth-notes.md");
+
+      const chSecond = await rt.registry.invoke(
+        "hub.book_read_chapter",
+        { item_id: bookId, chapter: 1, offset_para: 1, max_chars: 500 },
+        toolCtx,
+      );
+      expect(chSecond.ok).toBe(true);
+      expect(chSecond.output).not.toContain("关联笔记：");
+
+      // 2. 共读上下文：电子书分支
+      rt.reading.start({ itemId: bookId, chapterIndex: 1, paraIndex: 0 });
+      const ebookCtx = await rt.reading.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(ebookCtx).not.toBeNull();
+      expect(ebookCtx!.promptBlock).toContain("关联长线笔记：threads/labyrinth-notes.md");
+      rt.reading.end();
+
+      // 3. 共读上下文：纸质书（无电子书正文）分支
+      const paper = rt.hub.createItem({
+        kind: "book",
+        title: "纸质大部头",
+        createdBy: "user",
+        status: "doing",
+        memoryThreadPath: "threads/paper-notes.md",
+      });
+      rt.reading.start({ itemId: paper.item.id, chapterIndex: 3, paraIndex: 0 });
+      const paperCtx = await rt.reading.getActiveTurnContext({ mode: "chat", consume: false });
+      expect(paperCtx).not.toBeNull();
+      expect(paperCtx!.promptBlock).toContain("关联长线笔记：threads/paper-notes.md（文件当前不存在，可能已移动或归档）");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -435,6 +435,95 @@ export class SpaceService {
   // ==================== 1. 共享书桌（<dataDir>/desk/） ====================
 
   private static readonly DESK_UNSEEN_CURSOR = "desk:user_unseen";
+  private static readonly DESK_USER_TOUCHED_CURSOR = "desk:user_touched";
+  private static readonly DESK_RESIDENT_TOUCHED_CURSOR = "desk:resident_touched";
+
+  private readDeskUserTouchedMap(): Record<string, { updatedAt: number; action: string }> {
+    const raw = this.deps.events.getCursor(SpaceService.DESK_USER_TOUCHED_CURSOR);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, { updatedAt: number; action: string }> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const norm = normalizeRelPosix(k);
+        if (!norm || !v || typeof v !== "object" || Array.isArray(v)) continue;
+        const rec = v as Record<string, unknown>;
+        const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+        const action = typeof rec.action === "string" && rec.action.trim() ? rec.action.trim() : "updated";
+        out[norm] = { updatedAt, action };
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeDeskUserTouchedMap(map: Record<string, { updatedAt: number; action: string }>): void {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, 200);
+    this.deps.events.setCursor(
+      SpaceService.DESK_USER_TOUCHED_CURSOR,
+      JSON.stringify(Object.fromEntries(entries)),
+    );
+  }
+
+  private readDeskResidentTouchedMap(): Record<string, number> {
+    const raw = this.deps.events.getCursor(SpaceService.DESK_RESIDENT_TOUCHED_CURSOR);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        const norm = normalizeRelPosix(k);
+        if (!norm || typeof v !== "number" || !Number.isFinite(v)) continue;
+        out[norm] = v;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private writeDeskResidentTouchedMap(map: Record<string, number>): void {
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 200);
+    this.deps.events.setCursor(
+      SpaceService.DESK_RESIDENT_TOUCHED_CURSOR,
+      JSON.stringify(Object.fromEntries(entries)),
+    );
+  }
+
+  /** 记录用户在书桌上的新建/编辑/拆封/搬入操作（含共写 resident 条目与非 .md 文件） */
+  markDeskUserActivity(
+    relPath: string,
+    action: "created" | "updated" | "unsealed" | "moved" = "updated",
+  ): void {
+    const norm = normalizeRelPosix(relPath);
+    if (!norm) return;
+    const map = this.readDeskUserTouchedMap();
+    map[norm] = { updatedAt: this.deps.clock.now(), action };
+    this.writeDeskUserTouchedMap(map);
+  }
+
+  /** 当用户删除或移出书桌文件时清理对应触达记录 */
+  clearDeskUserActivity(relPath: string): void {
+    const norm = normalizeRelPosix(relPath);
+    if (!norm) return;
+    const map = this.readDeskUserTouchedMap();
+    if (norm in map) {
+      delete map[norm];
+      this.writeDeskUserTouchedMap(map);
+    }
+    const resMap = this.readDeskResidentTouchedMap();
+    if (norm in resMap) {
+      delete resMap[norm];
+      this.writeDeskResidentTouchedMap(resMap);
+    }
+  }
 
   private readDeskUnseenMap(): Record<string, { updatedAt: number; action: string }> {
     const raw = this.deps.events.getCursor(SpaceService.DESK_UNSEEN_CURSOR);
@@ -467,13 +556,17 @@ export class SpaceService {
     );
   }
 
-  /** 记录 Psyber 新写入/修改/搬上书桌的文件，供前端亮起轻量未看提醒 */
+  /** 记录 Psyber 新写入/修改/搬上书桌的文件，供前端亮起轻量未看提醒并避免其自身编辑误触发用户改动 */
   markDeskResidentUpdate(relPath: string, action: "created" | "updated" | "moved" = "updated"): void {
     const norm = normalizeRelPosix(relPath);
     if (!norm) return;
+    const nowMs = this.deps.clock.now();
     const map = this.readDeskUnseenMap();
-    map[norm] = { updatedAt: this.deps.clock.now(), action };
+    map[norm] = { updatedAt: nowMs, action };
     this.writeDeskUnseenMap(map);
+    const resMap = this.readDeskResidentTouchedMap();
+    resMap[norm] = nowMs;
+    this.writeDeskResidentTouchedMap(resMap);
   }
 
   /** 用户打开、编辑、拆封、删除或移出某个书桌文件后清除其未看提醒；返回是否确实清掉了标记 */
@@ -1015,19 +1108,67 @@ export class SpaceService {
   async buildDeskRuntimeContext(seenAtMs: number): Promise<DeskRuntimeSnippet> {
     const overview = await this.listDesk({ doorLimit: 1 });
     const pinnedItems = overview.items.filter((i) => i.pinned).slice(0, 3);
+    const touched = this.readDeskUserTouchedMap();
+    const residentTouched = this.readDeskResidentTouchedMap();
+    const existingPaths = new Set<string>([
+      ...overview.items.map((i) => i.path),
+      ...overview.files.map((f) => f.path),
+    ]);
+    let pruned = false;
+    for (const k of Object.keys(touched)) {
+      if (!existingPaths.has(k)) {
+        delete touched[k];
+        pruned = true;
+      }
+    }
+    if (pruned) this.writeDeskUserTouchedMap(touched);
+    let resPruned = false;
+    for (const k of Object.keys(residentTouched)) {
+      if (!existingPaths.has(k)) {
+        delete residentTouched[k];
+        resPruned = true;
+      }
+    }
+    if (resPruned) this.writeDeskResidentTouchedMap(residentTouched);
+
     const freshUserItems = overview.items
-      .filter((i) => i.author === "user" && i.updatedAt > seenAtMs)
+      .map((item) => {
+        const hasTouched = item.path in touched;
+        const touchedAt = touched[item.path]?.updatedAt ?? 0;
+        const fallbackAt =
+          !hasTouched && !(item.path in residentTouched) && item.author === "user"
+            ? item.updatedAt
+            : 0;
+        const effectiveAt = Math.max(touchedAt, fallbackAt);
+        return { item, effectiveAt };
+      })
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
       .slice(0, 5);
 
-    if (pinnedItems.length === 0 && freshUserItems.length === 0) {
+    const freshUserFiles = overview.files
+      .map((file) => ({
+        file,
+        effectiveAt: touched[file.path]?.updatedAt ?? 0,
+      }))
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
+      .slice(0, 3);
+
+    if (pinnedItems.length === 0 && freshUserItems.length === 0 && freshUserFiles.length === 0) {
       return { block: "", maxUserUpdatedAt: null };
     }
 
     const lines: string[] = [];
     let maxUserUpdatedAt: number | null = null;
-    for (const item of freshUserItems) {
-      if (maxUserUpdatedAt === null || item.updatedAt > maxUserUpdatedAt) {
-        maxUserUpdatedAt = item.updatedAt;
+    for (const entry of freshUserItems) {
+      if (maxUserUpdatedAt === null || entry.effectiveAt > maxUserUpdatedAt) {
+        maxUserUpdatedAt = entry.effectiveAt;
+      }
+    }
+    for (const entry of freshUserFiles) {
+      if (maxUserUpdatedAt === null || entry.effectiveAt > maxUserUpdatedAt) {
+        maxUserUpdatedAt = entry.effectiveAt;
       }
     }
 
@@ -1063,9 +1204,9 @@ export class SpaceService {
       }
     }
 
-    if (freshUserItems.length > 0) {
+    if (freshUserItems.length > 0 || freshUserFiles.length > 0) {
       lines.push("对方最近在书桌上放了或改动了以下内容：");
-      for (const item of freshUserItems) {
+      for (const { item } of freshUserItems) {
         const preview =
           item.capsuleState === "sealed"
             ? `—— 时间胶囊 · 封存至 ${item.unlockAt ?? "未来"}（到期前暂不展开正文）`
@@ -1076,6 +1217,9 @@ export class SpaceService {
                 : "";
         lines.push(`- [${item.path}] 《${item.title}》${preview}`);
       }
+      for (const { file } of freshUserFiles) {
+        lines.push(`- [${file.path}] ${file.name}（新文件）`);
+      }
     }
 
     lines.push('书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或便利贴用 fs_write/fs_edit(space="desk", ...)。');
@@ -1083,6 +1227,43 @@ export class SpaceService {
       block: lines.join("\n"),
       maxUserUpdatedAt,
     };
+  }
+
+  /** 供 Pulse 态势板读取的书桌未读用户变动信号（纯客观单行） */
+  async getDeskPulseSignals(seenAtMs: number): Promise<string[]> {
+    const overview = await this.listDesk({ doorLimit: 1 });
+    const touched = this.readDeskUserTouchedMap();
+    const residentTouched = this.readDeskResidentTouchedMap();
+    const freshTitles: string[] = [];
+    const freshItems = overview.items
+      .map((item) => {
+        const hasTouched = item.path in touched;
+        const touchedAt = touched[item.path]?.updatedAt ?? 0;
+        const fallbackAt =
+          !hasTouched && !(item.path in residentTouched) && item.author === "user"
+            ? item.updatedAt
+            : 0;
+        return {
+          item,
+          effectiveAt: Math.max(touchedAt, fallbackAt),
+        };
+      })
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
+      .slice(0, 3);
+    for (const { item } of freshItems) {
+      freshTitles.push(`《${item.title}》`);
+    }
+    const freshFiles = overview.files
+      .map((file) => ({ file, effectiveAt: touched[file.path]?.updatedAt ?? 0 }))
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
+      .slice(0, 2);
+    for (const { file } of freshFiles) {
+      freshTitles.push(file.name);
+    }
+    if (freshTitles.length === 0) return [];
+    return [`对方在书桌上放了或改动了 ${freshTitles.join("、")}`];
   }
 
   // ==================== 2. 我的抽屉 · 随手记/日记/私人清单 ====================
@@ -1190,6 +1371,44 @@ export class SpaceService {
         updatedAt: n.updatedAt,
         ...(pendingByTarget.has(n.id) ? { pendingRequestId: pendingByTarget.get(n.id) } : {}),
       }));
+  }
+
+  /**
+   * 仅汇总用户抽屉中显式开放标题（visibleTitle === true）且在 seenAtMs 后新建或更新的条目。
+   * 严格只暴露标题，绝不泄漏正文。
+   */
+  async buildVisibleUserDrawerTitlesContext(
+    seenAtMs: number,
+  ): Promise<{ block: string; maxUpdatedAt: number | null }> {
+    const visible = await this.listVisibleUserNotesForResident();
+    const fresh = visible
+      .filter((n) => n.updatedAt > seenAtMs)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 5);
+    if (fresh.length === 0) {
+      return { block: "", maxUpdatedAt: null };
+    }
+    let maxUpdatedAt = 0;
+    for (const n of fresh) {
+      if (n.updatedAt > maxUpdatedAt) maxUpdatedAt = n.updatedAt;
+    }
+    const titles = fresh.map((n) => `「${n.title}」`).join("、");
+    return {
+      block: `对方抽屉新露出或更新了开放标题的笔记：${titles}（仅标题可见，正文仍私密；如需查阅可调用 drawer_request_access）`,
+      maxUpdatedAt,
+    };
+  }
+
+  /** 供 Pulse 态势板读取的用户抽屉新露出或更新开放标题信号（严格仅标题，不漏正文） */
+  async getUserDrawerTitlePulseSignals(seenAtMs: number): Promise<string[]> {
+    const visible = await this.listVisibleUserNotesForResident();
+    const fresh = visible
+      .filter((n) => n.updatedAt > seenAtMs)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 3);
+    if (fresh.length === 0) return [];
+    const titles = fresh.map((n) => `「${n.title}」`).join("、");
+    return [`对方抽屉里新露出或更新了开放标题的笔记 ${titles}`];
   }
 
   async readUserNote(

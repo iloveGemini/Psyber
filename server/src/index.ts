@@ -583,6 +583,22 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onDeleted: (itemId) => {
       onHubItemDeletedHook?.(itemId);
     },
+    onNoteOpenedByUser: (info) => {
+      const anchor = info.anchorLabel?.trim() ? `（${info.anchorLabel.trim()}）` : "";
+      events.append({
+        sessionId: "system",
+        role: "system",
+        kind: "hub.note.opened",
+        content: `对方拆阅了你在《${info.itemTitle}》${anchor}的剧透折叠批注`,
+        metadata: {
+          itemId: info.itemId,
+          itemTitle: info.itemTitle,
+          noteId: info.noteId,
+          anchorLabel: info.anchorLabel,
+          openedAt: clock.now(),
+        },
+      });
+    },
   });
   const reading = new ReadingActivityPlugin({
     db,
@@ -1395,6 +1411,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     spaceProvider: {
       buildDeskRuntimeContext: (seenAtMs) => space.buildDeskRuntimeContext(seenAtMs),
       listPendingRequestsForResident: (limit) => space.listPendingRequestsForResident(limit),
+      buildVisibleUserDrawerTitlesContext: (seenAtMs) =>
+        space.buildVisibleUserDrawerTitlesContext(seenAtMs),
+    },
+    hubProvider: {
+      buildRuntimeContext: (seenAtMs) => hub.buildRuntimeContext(seenAtMs),
+      buildRecallLinksContext: (recalledPaths) => hub.buildRecallLinksContext(recalledPaths),
     },
     scheduleProvider: {
       getContextLine: () => {
@@ -2280,8 +2302,28 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         typeof meta.title === "string" && meta.title.trim() ? `「${meta.title.trim()}」` : "";
       if (ev.kind === "privacy.peeked") return `对方拆封查看了上锁抽屉条目${title}`;
       if (ev.kind === "share.opened") return `对方拆阅了之前分享的内容${title}`;
+      if (ev.kind === "hub.note.opened") {
+        const itemTitle =
+          typeof meta.itemTitle === "string" && meta.itemTitle.trim() ? `《${meta.itemTitle.trim()}》` : "架上作品";
+        const anchor =
+          typeof meta.anchorLabel === "string" && meta.anchorLabel.trim() ? `（${meta.anchorLabel.trim()}）` : "";
+        return `对方拆阅了你在${itemTitle}${anchor}的剧透折叠批注`;
+      }
       return ev.content.trim() || "存在未处理的系统关系事件";
     });
+    for (const req of space.listPendingRequestsForResident(3)) {
+      pendingRelationSignals.push(`对方请求查看你抽屉里的「${req.targetTitle}」`);
+    }
+    const deskSeenAtMs = Number(events.getCursor("desk_seen_at") ?? "0") || 0;
+    const deskPulseSignals = await space.getDeskPulseSignals(deskSeenAtMs).catch(() => []);
+    pendingRelationSignals.push(...deskPulseSignals);
+    const drawerTitlesSeenAtMs = Number(events.getCursor("user_drawer_titles_seen_at") ?? "0") || 0;
+    const drawerTitlePulseSignals = await space
+      .getUserDrawerTitlePulseSignals(drawerTitlesSeenAtMs)
+      .catch(() => []);
+    pendingRelationSignals.push(...drawerTitlePulseSignals);
+    const hubSeenAtMs = Number(events.getCursor("hub_seen_at") ?? "0") || 0;
+    pendingRelationSignals.push(...hub.getPulseSignals(hubSeenAtMs));
 
     return {
       nowMs: params.nowMs,
@@ -2307,7 +2349,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       openItems,
       upcomingDates,
       userMoodText: config.userStatus?.moodText ?? null,
-      pendingRelationSignals,
+      pendingRelationSignals: pendingRelationSignals.slice(0, 8),
       recentConversationTail: readRecentConversationTail(),
       residentMoodNote: config.residentStatus?.moodText ?? config.door.note ?? null,
     };

@@ -206,13 +206,14 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 仅在 `chat` / `wake` 轮的 `<runtime_context>` 动态尾巴中按需注入，无内容时完全省略（零 Token 浪费）：
 
 1. **`<desk>`（书桌余光与新变动）**：
-   - 追踪用户对 `desk/` 的最近写入时间戳与服务端游标 `task_cursors['desk_seen_at']`；
-   - 仅当存在**用户新放上/修改的书桌条目**（`updatedAt > desk_seen_at`，最多 5 条，每条展示相对路径、标题、前 120 字预览）或**置顶便利贴**（`pinned: true`，最多 3 条，总预算 ≤ 600 字）时注入；
-   - 正常非静默轮结束后推进 `desk_seen_at` 至本轮展示的最高时间戳，避免重复刷屏；
-   - 末尾客观提示：`书桌全文可用 fs_read(space="desk", path=...) 查看，整理或留言用 fs_write/fs_edit(space="desk", ...)。`
+   - 追踪用户对 `desk/` 的最近写入/编辑/拆封/搬入时间戳（`task_cursors['desk:user_touched']`，覆盖用户共写 resident 条目与非 `.md` 桌角文件，并向下兼容 `author === "user"` 的 `updatedAt`）与服务端游标 `task_cursors['desk_seen_at']`；
+   - 仅当存在**用户新放上/修改的书桌条目**（最多 5 条 `.md` + 最多 3 条非 `.md` 文件）或**置顶便利贴**（`pinned: true`，最多 3 条，总预算 ≤ 600 字）时注入；
+   - 正常非静默轮结束后推进 `desk_seen_at` 至本轮展示的最高时间戳，避免重复刷屏；未读用户变动亦同步喂入 Pulse `pendingRelationSignals`；
+   - 末尾客观提示：`书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或便利贴用 fs_write/fs_edit(space="desk", ...)。`
 2. **`<events_notice>` 扩展客观通知**：
-   - 用户发起查阅请求：`系统事实：<userLabel>请求查看你抽屉里的「<title>」（request_id=<id>[，附言：…]），你可用 drawer_respond_request 决定给看这一次、搬上书桌或婉拒。`（保持在待处理列表直至 Psyber 处理或用户撤回，单次注入最多 5 条 `pending` 请求）；
-   - 用户决定 Psyber 的查阅请求：`系统事实：<userLabel>对你查阅「<title>」的请求选择了「已搬上书桌（desk/<path>）」/「先不给看」`（`approve_once` 直接作为带 `userShare` 的分享卡消息送入对话流）。
+   - 用户发起查阅请求：`系统事实：<userLabel>请求查看你抽屉里的「<title>」（request_id=<id>[，附言：…]），你可用 drawer_respond_request 决定给看这一次、搬上书桌或婉拒。`（保持在待处理列表直至 Psyber 处理或用户撤回，单次注入最多 5 条 `pending` 请求，并同步喂入 Pulse `pendingRelationSignals`）；
+   - 用户决定 Psyber 的查阅请求：`系统事实：<userLabel>对你查阅「<title>」的请求选择了「已搬上书桌（desk/<path>）」/「先不给看」`（`approve_once` 直接作为带 `userShare` 的分享卡消息送入对话流）；
+   - 用户抽屉新露出标题：当用户将抽屉笔记设为 `visible_title: true` 或更新此类笔记（`updatedAt > task_cursors['user_drawer_titles_seen_at']`）时，仅以标题清单形式注入单行客观提示（严禁泄漏正文与未开放标题条目），非静默轮后推进 `user_drawer_titles_seen_at`，并同步喂入 Pulse `pendingRelationSignals`。
 
 ---
 

@@ -26,6 +26,50 @@ import {
   normalizeNeteaseId,
   searchNeteaseMusicCandidates,
 } from "./music_netease.ts";
+
+/**
+ * 规范化并校验架子作品绑定的 memory/threads 相对路径。
+ * - 传 null / undefined / 空串时返回 null（用于解绑）
+ * - 允许自动兼容 memory/threads/... 或 ./threads/... 及反斜杠
+ * - 拒绝路径穿越、绝对路径、控制字符、非 threads/ 前缀或非 .md 后缀
+ */
+export function normalizeMemoryThreadPath(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径必须是字符串或空值", 400);
+  }
+  let p = raw.trim().replace(/\\/g, "/");
+  if (!p) return null;
+  if (/[\x00-\x1f\x7f]/.test(p)) {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法控制字符", 400);
+  }
+  if (p.startsWith("/")) {
+    throw new HubError(
+      "INVALID_MEMORY_THREAD_PATH",
+      "关联笔记路径必须是相对于 memory/ 的路径（如 threads/foo.md）",
+      400,
+    );
+  }
+  while (p.startsWith("./")) {
+    p = p.slice(2);
+  }
+  if (p.startsWith("memory/")) {
+    p = p.slice("memory/".length);
+  }
+  p = p.replace(/\/+/g, "/");
+  const segments = p.split("/");
+  if (segments.some((seg) => seg === ".." || seg === "." || seg.length === 0)) {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法段或路径穿越", 400);
+  }
+  if (!p.startsWith("threads/") || !p.toLowerCase().endsWith(".md") || p.toLowerCase().endsWith("/.md")) {
+    throw new HubError(
+      "INVALID_MEMORY_THREAD_PATH",
+      "关联笔记路径必须指向 threads/ 下的 .md 文件（如 threads/xxx.md）",
+      400,
+    );
+  }
+  return p;
+}
 import {
   buildEpisodePlotBody,
   collectCinemaSessionPlotGroups,
@@ -43,6 +87,7 @@ import {
   encodeBookProgress,
   formatBookNoteAnchorLabel,
   formatBookProgressLabel,
+  getHubStatusLabel,
   HubError,
   isPlaceholderCinemaTitle,
   isSpoilerLocked,
@@ -307,6 +352,13 @@ export interface HubServiceDeps {
   isDigestConfigured?: () => boolean;
   onUpdated?: (itemId: string) => void;
   onDeleted?: (itemId: string) => void;
+  /** 当用户首次显式拆阅 Psyber 的剧透折叠批注时触发（用于写入 hub.note.opened 系统事实） */
+  onNoteOpenedByUser?: (info: {
+    itemId: string;
+    itemTitle: string;
+    noteId: string;
+    anchorLabel: string | null;
+  }) => void;
 }
 
 interface ActiveMusicPlaybackTracker {
@@ -689,10 +741,7 @@ export class HubService {
     const externalRef =
       typeof input.externalRef === "string" && input.externalRef.trim() ? input.externalRef.trim() : null;
     if (externalRef !== null) locked.add("external_ref");
-    const memoryThreadPath =
-      typeof input.memoryThreadPath === "string" && input.memoryThreadPath.trim()
-        ? input.memoryThreadPath.trim()
-        : null;
+    const memoryThreadPath = normalizeMemoryThreadPath(input.memoryThreadPath);
 
     const shouldAutoEnrich = input.autoEnrich !== false;
     const initialEnrichStatus: HubEnrichStatus = shouldAutoEnrich ? "pending" : "none";
@@ -781,6 +830,9 @@ export class HubService {
       const externalRef = buildNeteaseExternalRef(musicType, rawNeteaseId);
       const existing = this.findItemByExternalRef("music", externalRef);
       if (existing) {
+        if (input.memoryThreadPath !== undefined) {
+          this.setMemoryThreadPath(existing.id, input.memoryThreadPath);
+        }
         if (input.status && isValidParticipantStatus(input.status)) {
           const existingPart = this.getParticipant(existing.id, input.createdBy);
           if (!existingPart) {
@@ -829,10 +881,7 @@ export class HubService {
       ? input.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
       : [defaultTag];
     const externalRef = isCustomPlaylist ? null : buildNeteaseExternalRef(musicType, rawNeteaseId);
-    const memoryThreadPath =
-      typeof input.memoryThreadPath === "string" && input.memoryThreadPath.trim()
-        ? input.memoryThreadPath.trim()
-        : null;
+    const memoryThreadPath = normalizeMemoryThreadPath(input.memoryThreadPath);
 
     const cleanTracks = normalizeHubTrackEntries(input.tracks, 200);
 
@@ -1070,10 +1119,7 @@ export class HubService {
       locked.add("external_ref");
     }
     if (patch.memoryThreadPath !== undefined) {
-      memoryThreadPath =
-        typeof patch.memoryThreadPath === "string" && patch.memoryThreadPath.trim()
-          ? patch.memoryThreadPath.trim()
-          : null;
+      memoryThreadPath = normalizeMemoryThreadPath(patch.memoryThreadPath);
     }
     if (patch.meta && typeof patch.meta === "object" && !Array.isArray(patch.meta)) {
       meta = { ...meta, ...patch.meta };
@@ -1847,6 +1893,17 @@ export class HubService {
         .run(nowMs, nowMs, noteId);
       rec = { ...rec, openedByOtherAt: nowMs, updatedAt: nowMs };
       this.deps.onUpdated?.(itemId);
+      if (viewer === "user" && rec.actor === "resident") {
+        const itemRow = this.deps.db
+          .query("SELECT title FROM hub_items WHERE id = ?")
+          .get(itemId) as { title?: string } | null;
+        this.deps.onNoteOpenedByUser?.({
+          itemId,
+          itemTitle: itemRow?.title?.trim() || "架上作品",
+          noteId: rec.id,
+          anchorLabel: rec.anchorLabel,
+        });
+      }
     }
     return {
       id: rec.id,
@@ -3197,10 +3254,7 @@ export class HubService {
     const externalRef =
       typeof input.externalRef === "string" && input.externalRef.trim() ? input.externalRef.trim() : null;
     if (externalRef !== null) locked.add("external_ref");
-    const memoryThreadPath =
-      typeof input.memoryThreadPath === "string" && input.memoryThreadPath.trim()
-        ? input.memoryThreadPath.trim()
-        : null;
+    const memoryThreadPath = normalizeMemoryThreadPath(input.memoryThreadPath);
 
     const isbn = typeof input.isbn === "string" && input.isbn.trim() ? input.isbn.trim().slice(0, 40) : undefined;
     const publisher =
@@ -3679,6 +3733,7 @@ export class HubService {
       hasContent: chapters.length > 0,
       chapterCount: chapters.length,
       totalChars,
+      memoryThreadPath: summary.item.memoryThreadPath,
       chapters,
       participants: {
         user: mapPartCoord(summary.participants.user),
@@ -3885,6 +3940,7 @@ export class HubService {
     endPara: number;
     totalParas: number;
     hasMoreInChapter: boolean;
+    memoryThreadPath: string | null;
     paragraphs: Array<{ index: number; text: string }>;
     unlockedNotes: HubNoteView[];
     lockedNotesCount: number;
@@ -3932,6 +3988,7 @@ export class HubService {
       endPara: sliced.length > 0 ? sliced[sliced.length - 1]!.index : startPara,
       totalParas: detail.paragraphs.length,
       hasMoreInChapter: cursor < detail.paragraphs.length,
+      memoryThreadPath: item.memoryThreadPath,
       paragraphs: sliced,
       unlockedNotes,
       lockedNotesCount,
@@ -4012,5 +4069,294 @@ export class HubService {
       userParticipant: this.getParticipant(itemId, "user"),
       residentParticipant: this.getParticipant(itemId, "resident"),
     };
+  }
+
+  private listBookAndScreenItems(limit: number): HubItemSummary[] {
+    const books = this.listItems({ kind: "book", limit });
+    const screens = this.listItems({ kind: "screen", limit });
+    return [...books, ...screens]
+      .sort((a, b) => b.item.updatedAt - a.item.updatedAt)
+      .slice(0, limit);
+  }
+
+  /**
+   * Spec 07 Phase 2c：构建注入 Dynamic Tail `<activity_hub>` 的极薄客观线索（≤ 3–4 行、≤ ~280 字，严守防剧透）：
+   * - 当前在读/在看（doing）的书/影双人进度与批注数
+   * - 对方在 seenAtMs 之后新上架、推进进度或新写的批注（剧透折叠批注绝不泄漏正文/摘录）
+   */
+  buildRuntimeContext(seenAtMs: number): { block: string; maxUserUpdatedAt: number | null } {
+    if (!this.isEnabled()) {
+      return { block: "", maxUserUpdatedAt: null };
+    }
+    const items = this.listBookAndScreenItems(60);
+    if (items.length === 0) {
+      return { block: "", maxUserUpdatedAt: null };
+    }
+
+    const clipTitle = (title: string, maxLen = 18): string =>
+      title.length > maxLen ? `${title.slice(0, maxLen - 1)}…` : title;
+
+    const itemMap = new Map(items.map((it) => [it.item.id, it]));
+    let maxUserUpdatedAt: number | null = null;
+    const bumpMax = (ts: number | null | undefined) => {
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > seenAtMs) {
+        if (maxUserUpdatedAt === null || ts > maxUserUpdatedAt) {
+          maxUserUpdatedAt = ts;
+        }
+      }
+    };
+
+    // 1. 当前在读/在看（最多 2 部，优先有近期更新的）
+    const doingItems = items
+      .filter(
+        (it) => it.participants.user?.status === "doing" || it.participants.resident?.status === "doing",
+      )
+      .slice(0, 2);
+
+    const doingParts: string[] = [];
+    for (const it of doingItems) {
+      const u = it.participants.user;
+      const r = it.participants.resident;
+      const uProg = u?.progressLabel?.trim() || (u ? getHubStatusLabel(it.item.kind, u.status) : "未开");
+      const rProg = r?.progressLabel?.trim() || (r ? getHubStatusLabel(it.item.kind, r.status) : "未开");
+      const noteTag = it.noteCount > 0 ? `，批注${it.noteCount}条` : "";
+      doingParts.push(`《${clipTitle(it.item.title)}》（对方${uProg} / 我${rProg}${noteTag}）`);
+    }
+
+    // 2. 对方在 seenAtMs 之后的新动向（新上架 / 进度推进 / 新批注，严格不泄剧透正文）
+    const freshLines: string[] = [];
+    const freshItemSet = new Set<string>();
+
+    const freshUserNoteRows = this.deps.db
+      .query(
+        `SELECT * FROM hub_notes
+         WHERE actor = 'user' AND updated_at > ?
+         ORDER BY updated_at DESC
+         LIMIT 10`,
+      )
+      .all(seenAtMs) as HubNoteRow[];
+    const notesByItem = new Map<string, { unlocked: number; locked: number; latestTs: number }>();
+    for (const row of freshUserNoteRows) {
+      const it = itemMap.get(row.item_id);
+      if (!it) continue;
+      const rec = mapNoteRow(row);
+      bumpMax(rec.updatedAt);
+      const locked =
+        rec.openedByOtherAt !== null
+          ? false
+          : isSpoilerLocked({
+              viewer: it.participants.resident,
+              anchorOrder: rec.anchorOrder,
+              spoilerGuard: rec.spoilerGuard,
+              isOwn: false,
+            });
+      const stat = notesByItem.get(it.item.id) ?? { unlocked: 0, locked: 0, latestTs: 0 };
+      if (locked) stat.locked += 1;
+      else stat.unlocked += 1;
+      if (rec.updatedAt > stat.latestTs) stat.latestTs = rec.updatedAt;
+      notesByItem.set(it.item.id, stat);
+    }
+
+    for (const [itemId, stat] of notesByItem.entries()) {
+      const it = itemMap.get(itemId);
+      if (!it) continue;
+      freshItemSet.add(itemId);
+      const total = stat.unlocked + stat.locked;
+      const lockHint = stat.locked > 0 ? `（含${stat.locked}条剧透折叠）` : "";
+      freshLines.push(`《${clipTitle(it.item.title)}》新留${total}条批注${lockHint}`);
+      if (freshLines.length >= 2) break;
+    }
+
+    for (const it of items) {
+      const u = it.participants.user;
+      const uCreated = it.item.createdBy === "user" && it.item.createdAt > seenAtMs ? it.item.createdAt : 0;
+      const uPartUpdated = u && u.updatedAt > seenAtMs ? u.updatedAt : 0;
+      const eff = Math.max(uCreated, uPartUpdated);
+      if (eff <= seenAtMs) continue;
+      bumpMax(eff);
+      if (freshItemSet.has(it.item.id) || freshLines.length >= 3) continue;
+      freshItemSet.add(it.item.id);
+      if (uCreated > seenAtMs && (!u?.progressLabel || u.status === "want")) {
+        freshLines.push(`新上架《${clipTitle(it.item.title)}》`);
+      } else if (u?.progressLabel?.trim()) {
+        freshLines.push(`《${clipTitle(it.item.title)}》推到${u.progressLabel.trim()}`);
+      } else {
+        freshLines.push(`更新了《${clipTitle(it.item.title)}》状态`);
+      }
+    }
+
+    if (doingParts.length === 0 && freshLines.length === 0) {
+      return { block: "", maxUserUpdatedAt };
+    }
+
+    const footer = "详情与批注可用 hub.list / hub.get 查看。";
+    const contentLines: string[] = [];
+    if (doingParts.length > 0) {
+      contentLines.push(`在读/在看：${doingParts.join("；")}`);
+    }
+    if (freshLines.length > 0) {
+      contentLines.push(`对方近期架上动向：${freshLines.join("；")}`);
+    }
+
+    let block = [...contentLines, footer].join("\n");
+    if (block.length > 280) {
+      const budget = 280 - footer.length - 1;
+      if (contentLines.length === 2 && contentLines[1]!.length + 1 <= budget) {
+        const firstBudget = budget - contentLines[1]!.length - 1;
+        if (firstBudget >= 12) {
+          const clippedFirst = `${contentLines[0]!.slice(0, firstBudget - 1)}…`;
+          block = `${clippedFirst}\n${contentLines[1]!}\n${footer}`;
+        } else {
+          block = `${contentLines[1]!}\n${footer}`;
+        }
+      } else {
+        const joinedContent = contentLines.join("\n");
+        const clipped =
+          joinedContent.length > budget
+            ? `${joinedContent.slice(0, Math.max(0, budget - 1))}…`
+            : joinedContent;
+        block = `${clipped}\n${footer}`;
+      }
+    }
+    return { block, maxUserUpdatedAt };
+  }
+
+  /** 供 Pulse 态势板读取的书房/影单未读用户动向信号（严守防剧透） */
+  getPulseSignals(seenAtMs: number): string[] {
+    if (!this.isEnabled()) return [];
+    const items = this.listBookAndScreenItems(40);
+    if (items.length === 0) return [];
+    const itemMap = new Map(items.map((it) => [it.item.id, it]));
+    const signals: string[] = [];
+    const seenItemIds = new Set<string>();
+
+    const freshNotes = this.deps.db
+      .query(
+        `SELECT item_id, COUNT(*) AS cnt FROM hub_notes
+         WHERE actor = 'user' AND updated_at > ?
+         GROUP BY item_id
+         ORDER BY MAX(updated_at) DESC
+         LIMIT 2`,
+      )
+      .all(seenAtMs) as Array<{ item_id: string; cnt: number }>;
+    for (const r of freshNotes) {
+      const it = itemMap.get(r.item_id);
+      if (!it) continue;
+      seenItemIds.add(it.item.id);
+      signals.push(`对方在《${it.item.title}》留下了 ${r.cnt} 条新批注`);
+    }
+
+    for (const it of items) {
+      if (signals.length >= 2) break;
+      if (seenItemIds.has(it.item.id)) continue;
+      const u = it.participants.user;
+      const uCreated = it.item.createdBy === "user" && it.item.createdAt > seenAtMs;
+      const uPartUpdated = Boolean(u && u.updatedAt > seenAtMs);
+      if (!uCreated && !uPartUpdated) continue;
+      if (uCreated) {
+        signals.push(`对方在架上新添了《${it.item.title}》`);
+      } else if (u?.progressLabel?.trim()) {
+        signals.push(`对方把《${it.item.title}》进度推到了 ${u.progressLabel.trim()}`);
+      } else {
+        signals.push(`对方更新了《${it.item.title}》的状态`);
+      }
+    }
+    return signals;
+  }
+
+  /** 单独设置或解绑作品关联的 memory/threads 笔记路径（不动 locked_fields_json） */
+  setMemoryThreadPath(itemId: string, rawPath: string | null | undefined): HubItemRecord {
+    const existing = this.getItemById(itemId);
+    if (!existing) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到该作品", 404);
+    }
+    const normalized = normalizeMemoryThreadPath(rawPath);
+    const nowMs = this.deps.clock.now();
+    this.deps.db
+      .query("UPDATE hub_items SET memory_thread_path = ?, updated_at = ? WHERE id = ?")
+      .run(normalized, nowMs, itemId);
+    this.deps.onUpdated?.(itemId);
+    return this.getItemById(itemId)!;
+  }
+
+  /** 检查 memory/ 下的相对路径文件当前是否存在 */
+  checkMemoryThreadExists(relPath: string): boolean {
+    try {
+      const normalized = normalizeMemoryThreadPath(relPath);
+      if (!normalized) return false;
+      const fullPath = path.join(this.deps.dataDir, "memory", ...normalized.split("/"));
+      return existsSync(fullPath);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 生成带存活提示的关联笔记展示文本 */
+  formatMemoryThreadHint(relPath: string | null | undefined): string | null {
+    if (!relPath || !relPath.trim()) return null;
+    let normalized: string | null = null;
+    try {
+      normalized = normalizeMemoryThreadPath(relPath);
+    } catch {
+      return `${relPath.trim()}（路径格式异常）`;
+    }
+    if (!normalized) return null;
+    return this.checkMemoryThreadExists(normalized)
+      ? normalized
+      : `${normalized}（文件当前不存在，可能已移动或归档）`;
+  }
+
+  /** 按召回的 threads/ 路径反查关联的架子作品（支持 N:1，按更新时间倒序） */
+  findItemsByMemoryThreadPaths(paths: string[]): HubItemSummary[] {
+    const normalizedSet = new Set<string>();
+    for (const raw of paths) {
+      try {
+        const norm = normalizeMemoryThreadPath(raw);
+        if (norm) normalizedSet.add(norm);
+      } catch {
+        // 非 threads/*.md 路径（如 episodes/ 或 facts/）静默忽略
+      }
+    }
+    const normalizedPaths = Array.from(normalizedSet);
+    if (normalizedPaths.length === 0) return [];
+    const placeholders = normalizedPaths.map(() => "?").join(", ");
+    const rows = this.deps.db
+      .query(
+        `SELECT id FROM hub_items WHERE memory_thread_path IN (${placeholders}) ORDER BY updated_at DESC`,
+      )
+      .all(...normalizedPaths) as Array<{ id: string }>;
+    const results: HubItemSummary[] = [];
+    for (const row of rows) {
+      const summary = this.getItemSummary(row.id);
+      if (summary) results.push(summary);
+    }
+    return results;
+  }
+
+  /** 为召回命中的 threads 笔记生成轻量反查线索块（最多 5 条） */
+  buildRecallLinksContext(recalledPaths: string[]): string | null {
+    if (!this.isEnabled()) return null;
+    const summaries = this.findItemsByMemoryThreadPaths(recalledPaths);
+    if (summaries.length === 0) return null;
+    const kindLabel: Record<HubItemKind, string> = { book: "书", screen: "影", music: "乐" };
+    const lines: string[] = [];
+    for (const s of summaries.slice(0, 5)) {
+      const parts: string[] = [kindLabel[s.item.kind]];
+      const r = s.participants.resident;
+      const u = s.participants.user;
+      if (r) {
+        parts.push(`你:${r.progressLabel?.trim() || r.status}`);
+      }
+      if (u) {
+        parts.push(`对方:${u.progressLabel?.trim() || u.status}`);
+      }
+      if (s.noteCount > 0) {
+        parts.push(`${s.noteCount}条批注`);
+      }
+      lines.push(
+        `- ${s.item.memoryThreadPath} → [${s.item.id}]《${s.item.title}》（${parts.join("，")}）`,
+      );
+    }
+    return `<hub_links note="以上召回的 threads 笔记关联了架子作品，如需原批注/进度可调 hub.get">\n${lines.join("\n")}\n</hub_links>`;
   }
 }

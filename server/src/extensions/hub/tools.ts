@@ -215,6 +215,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           }
           if (item.overview) lines.push(`简介：${item.overview}`);
         }
+        const threadHint = hub.formatMemoryThreadHint(item.memoryThreadPath);
+        if (threadHint) {
+          lines.push(`关联笔记：${threadHint}（如需回看可调 read）`);
+        }
 
         lines.push("");
         lines.push("双方状态：");
@@ -336,8 +340,14 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           description: "你自己的初始状态（默认 want；新建主题歌单默认 doing）",
         },
         impression: { type: "string", description: "你的一句话感想或安利理由（可选）" },
+        memory_thread_path: {
+          type: "string",
+          description:
+            "可选：关联的 memory/threads 笔记相对路径（如 threads/xxx.md）；留空串可解绑已有作品的关联",
+        },
       },
       required: ["kind"],
+
     },
     execute: async (args) => {
       const kindRaw = typeof args.kind === "string" ? args.kind.trim().toLowerCase() : "";
@@ -355,6 +365,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
         : undefined;
       const status = isValidParticipantStatus(args.status) ? args.status : undefined;
       const impression = typeof args.impression === "string" && args.impression.trim() ? args.impression.trim() : undefined;
+      const hasMemoryThreadArg = Object.prototype.hasOwnProperty.call(args, "memory_thread_path");
+      const rawMemoryThreadPath = hasMemoryThreadArg
+        ? (args.memory_thread_path as string | null | undefined)
+        : undefined;
 
       try {
         if (kind === "music") {
@@ -374,6 +388,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
               title,
               overview,
               tags,
+              ...(hasMemoryThreadArg ? { memoryThreadPath: rawMemoryThreadPath } : {}),
               createdBy: "resident",
               status: status ?? "doing",
             });
@@ -381,9 +396,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
               hub.upsertParticipant(created.item.id, "resident", { impression });
             }
             hub.markResidentUpdate(created.item.id, "item", { emit: false });
+            const threadHint = hub.formatMemoryThreadHint(created.item.memoryThreadPath);
             return {
               ok: true,
-              output: `已新建双人主题歌单 [${created.item.id}] 《${created.item.title}》，可用 hub.upsert(kind="music", music_action="add_playlist_track", playlist_item_id="${created.item.id}", netease_id="...") 往里添歌。`,
+              output: `已新建双人主题歌单 [${created.item.id}] 《${created.item.title}》${threadHint ? `（关联笔记：${threadHint}）` : ""}，可用 hub.upsert(kind="music", music_action="add_playlist_track", playlist_item_id="${created.item.id}", netease_id="...") 往里添歌。`,
             };
           }
 
@@ -411,6 +427,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
               musicType,
               neteaseId,
               title,
+              ...(hasMemoryThreadArg ? { memoryThreadPath: rawMemoryThreadPath } : {}),
               createdBy: "resident",
               status: status ?? "want",
               autoEnrich: false,
@@ -421,9 +438,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             }
             const latest = hub.getItemById(created.item.id) ?? created.item;
             hub.markResidentUpdate(latest.id, "item");
+            const threadHint = hub.formatMemoryThreadHint(latest.memoryThreadPath);
             return {
               ok: true,
-              output: `已收进音乐架子 [${latest.id}] 《${latest.title}》${latest.creator ? ` - ${latest.creator}` : ""}（${MUSIC_TYPE_LABEL[musicType]}）。`,
+              output: `已收进音乐架子 [${latest.id}] 《${latest.title}》${latest.creator ? ` - ${latest.creator}` : ""}（${MUSIC_TYPE_LABEL[musicType]}${threadHint ? `，关联笔记：${threadHint}` : ""}）。`,
             };
           }
 
@@ -437,6 +455,12 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
 
         const existing = hub.findItemByTitle(kind, title);
         if (existing) {
+          let threadNote = "";
+          if (hasMemoryThreadArg) {
+            const updatedItem = hub.setMemoryThreadPath(existing.id, rawMemoryThreadPath);
+            const hint = hub.formatMemoryThreadHint(updatedItem.memoryThreadPath);
+            threadNote = hint ? `；已关联笔记 ${hint}` : "；已解除关联笔记";
+          }
           const patchPart: Parameters<HubService["upsertParticipant"]>[2] = {};
           if (status) patchPart.status = status;
           if (impression) patchPart.impression = impression;
@@ -446,7 +470,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           }
           return {
             ok: true,
-            output: `架子上已有${kind === "book" ? "这本书" : "这部影视"} [${existing.id}] 《${existing.title}》${existing.creator ? ` - ${existing.creator}` : ""}，已直接关联${Object.keys(patchPart).length > 0 ? "并更新了你的记录" : ""}。`,
+            output: `架子上已有${kind === "book" ? "这本书" : "这部影视"} [${existing.id}] 《${existing.title}》${existing.creator ? ` - ${existing.creator}` : ""}，已直接关联${Object.keys(patchPart).length > 0 ? "并更新了你的记录" : ""}${threadNote}。`,
           };
         }
 
@@ -458,6 +482,7 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           year,
           overview,
           tags,
+          ...(hasMemoryThreadArg ? { memoryThreadPath: rawMemoryThreadPath } : {}),
           ...(kind === "book"
             ? {
                 isbn: typeof args.isbn === "string" ? args.isbn.trim() : undefined,
@@ -474,9 +499,10 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           hub.upsertParticipant(created.item.id, "resident", { impression });
         }
         hub.markResidentUpdate(created.item.id, "item", { emit: false });
+        const threadHint = hub.formatMemoryThreadHint(created.item.memoryThreadPath);
         return {
           ok: true,
-          output: `已收进${kind === "book" ? "书" : "影视"}架子 [${created.item.id}] 《${created.item.title}》${created.item.creator ? ` - ${created.item.creator}` : ""}（${getHubStatusLabel(kind, status ?? "want")}）。`,
+          output: `已收进${kind === "book" ? "书" : "影视"}架子 [${created.item.id}] 《${created.item.title}》${created.item.creator ? ` - ${created.item.creator}` : ""}（${getHubStatusLabel(kind, status ?? "want")}${threadHint ? `，关联笔记：${threadHint}` : ""}）。`,
         };
       } catch (err) {
         return { ok: false, output: err instanceof Error ? err.message : "操作架子失败" };
@@ -490,8 +516,8 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
     security: "auto",
     guard: ensureHubEnabled,
     description:
-      "更新你自己（resident）在架子上某部影视、音乐或书籍作品的状态、进度（影视支持 season/episode/position_sec；书籍支持 chapter/para）、态度标签或一句话感想。只能修改自己的记录，不能改对方记录。",
-    tags: ["hub", "shelf", "progress", "impression", "music", "book", "架子", "更新进度", "写感想", "打标签"],
+      "更新你自己（resident）在架子上某部影视、音乐或书籍作品的状态、进度（影视支持 season/episode/position_sec；书籍支持 chapter/para）、态度标签、一句话感想，或绑定/解绑关联的 memory/threads 长线笔记路径（memory_thread_path）。只能修改自己的记录，不能改对方记录。",
+    tags: ["hub", "shelf", "progress", "impression", "music", "book", "thread", "架子", "更新进度", "写感想", "打标签", "关联笔记"],
     parameters: {
       type: "object",
       properties: {
@@ -513,6 +539,11 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           description: "轻量定性态度：loved / liked / mixed / meh（可选）",
         },
         impression: { type: "string", description: "你的一句话总感想（可选）" },
+        memory_thread_path: {
+          type: "string",
+          description:
+            "可选：绑定到某篇 memory/threads 笔记的相对路径（如 threads/xxx.md）；传空字符串 \"\" 可解绑",
+        },
       },
       required: ["item_id"],
     },
@@ -520,8 +551,17 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
       const itemId = typeof args.item_id === "string" ? args.item_id.trim() : "";
       if (!itemId) return { ok: false, output: "请提供 item_id。" };
       try {
-        const item = hub.getItemById(itemId);
-        const updated = hub.upsertParticipant(itemId, "resident", {
+        const hasMemoryThreadArg = Object.prototype.hasOwnProperty.call(args, "memory_thread_path");
+        let threadSuffix = "";
+        if (hasMemoryThreadArg) {
+          const updatedItem = hub.setMemoryThreadPath(
+            itemId,
+            args.memory_thread_path as string | null | undefined,
+          );
+          const hint = hub.formatMemoryThreadHint(updatedItem.memoryThreadPath);
+          threadSuffix = hint ? `关联笔记：${hint}` : "已解除关联笔记";
+        }
+        const participantPatch = {
           ...(isValidParticipantStatus(args.status) ? { status: args.status } : {}),
           ...(typeof args.season === "number" ? { season: args.season } : {}),
           ...(typeof args.episode === "number" ? { episode: args.episode } : {}),
@@ -531,12 +571,20 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.progress_label === "string" ? { progressLabel: args.progress_label } : {}),
           ...(isValidStance(args.stance) ? { stance: args.stance } : {}),
           ...(typeof args.impression === "string" ? { impression: args.impression } : {}),
-        });
+        };
+        if (hasMemoryThreadArg && Object.keys(participantPatch).length === 0) {
+          return {
+            ok: true,
+            output: `已更新作品关联：${threadSuffix}`,
+          };
+        }
+        const item = hub.getItemById(itemId);
+        const updated = hub.upsertParticipant(itemId, "resident", participantPatch);
         const kind = item?.kind ?? "screen";
         hub.markResidentUpdate(itemId, "progress", { emit: false });
         return {
           ok: true,
-          output: `已更新你的记录：${getHubStatusLabel(kind, updated.status)}${updated.progressLabel ? ` · ${updated.progressLabel}` : ""}${updated.stance ? ` · ${STANCE_LABEL[updated.stance]}` : ""}${updated.impression ? ` · 「${updated.impression}」` : ""}`,
+          output: `已更新你的记录：${getHubStatusLabel(kind, updated.status)}${updated.progressLabel ? ` · ${updated.progressLabel}` : ""}${updated.stance ? ` · ${STANCE_LABEL[updated.stance]}` : ""}${updated.impression ? ` · 「${updated.impression}」` : ""}${threadSuffix ? ` · ${threadSuffix}` : ""}`,
         };
       } catch (err) {
         return { ok: false, output: err instanceof Error ? err.message : "更新进度失败" };
@@ -659,10 +707,11 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
       if (!itemId) return { ok: false, output: "请提供 item_id。" };
       try {
         const toc = hub.getBookToc(itemId);
+        const threadHint = hub.formatMemoryThreadHint(toc.memoryThreadPath);
         if (!toc.hasContent) {
           return {
             ok: true,
-            output: `《${toc.title}》目前是纸质/外站手账，还没有导入电子书正文，因此没有章节目录。`,
+            output: `《${toc.title}》目前是纸质/外站手账，还没有导入电子书正文，因此没有章节目录。${threadHint ? `\n关联笔记：${threadHint}` : ""}`,
           };
         }
         const offset =
@@ -687,6 +736,9 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             : getHubStatusLabel("book", toc.participants.resident.status)
           : "未标记";
         lines.push(`当前进度：对方 ${uPos} / 自己 ${rPos}`);
+        if (threadHint) {
+          lines.push(`关联笔记：${threadHint}`);
+        }
         lines.push("");
         for (const ch of slice) {
           lines.push(`${ch.chapterIndex}. ${ch.title}（${ch.charCount} 字 · ${ch.paraCount} 段）`);
@@ -735,6 +787,12 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
         lines.push(
           `《${res.bookTitle}》第 ${res.chapterIndex}/${res.totalChapters} 章：${res.chapterTitle}（展示 P${res.startPara}–P${res.endPara} / 共 ${res.totalParas} 段）`,
         );
+        if (res.startPara === 0 && res.memoryThreadPath) {
+          const threadHint = hub.formatMemoryThreadHint(res.memoryThreadPath);
+          if (threadHint) {
+            lines.push(`关联笔记：${threadHint}`);
+          }
+        }
         lines.push("");
         for (const p of res.paragraphs) {
           lines.push(`[P${p.index}] ${p.text}`);

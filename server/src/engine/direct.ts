@@ -576,6 +576,8 @@ export interface TurnCheckpoint {
   injectedDoorNoteMaxId: string | null;
   injectedNoticeMaxId: string | null;
   injectedDeskMaxUpdatedAt?: number | null;
+  injectedHubMaxUpdatedAt?: number | null;
+  injectedDrawerTitlesMaxUpdatedAt?: number | null;
   recallCount: number;
   completedToolSteps: number;
   rolledOver: boolean;
@@ -693,6 +695,16 @@ export interface DirectEngineDeps {
     listPendingRequestsForResident: (
       limit?: number,
     ) => Array<{ id: string; targetTitle: string; reason: string; createdAt: number }>;
+    buildVisibleUserDrawerTitlesContext?: (
+      seenAtMs: number,
+    ) => Promise<{ block: string; maxUpdatedAt: number | null }>;
+  };
+  /** 可选 Spec 07 活动中心（书房/影单）轻量线索提供者（Dynamic Tail 注入 <activity_hub> 与召回反查 <hub_links>） */
+  hubProvider?: {
+    buildRuntimeContext: (
+      seenAtMs: number,
+    ) => { block: string; maxUserUpdatedAt: number | null };
+    buildRecallLinksContext?: (recalledPaths: string[]) => string | null;
   };
   /** 单次附件摘要超时（毫秒，默认 15000） */
   digestTimeoutMs?: number;
@@ -1723,6 +1735,8 @@ export class DirectEngine {
     injectedDoorNoteMaxId: string | null;
     injectedNoticeMaxId: string | null;
     injectedDeskMaxUpdatedAt: number | null;
+    injectedHubMaxUpdatedAt: number | null;
+    injectedDrawerTitlesMaxUpdatedAt: number | null;
     deliveredDueKeys: string[];
     recallCount: number;
     activitySnapshot?: object;
@@ -1855,8 +1869,25 @@ export class DirectEngine {
       injectedDeskMaxUpdatedAt = deskCtx.maxUserUpdatedAt;
     }
 
-    // Spec 02 §2.2 & Spec 09 §4.3：按 events_notice 游标注入未消费系统事实 + 待处理抽屉查阅请求
+    // Spec 07 Phase 2c：活动中心（书房/影单）极薄客观线索（非静默轮后推进 hub_seen_at）
+    let injectedHubMaxUpdatedAt: number | null = null;
+    if (this.deps.hubProvider) {
+      const hubSeenRaw = this.deps.events.getCursor("hub_seen_at");
+      const hubSeenAtMs = hubSeenRaw ? Number(hubSeenRaw) || 0 : 0;
+      try {
+        const hubCtx = this.deps.hubProvider.buildRuntimeContext(hubSeenAtMs);
+        if (hubCtx.block.trim()) {
+          ctxBlocks.push(`<activity_hub>\n${hubCtx.block}\n</activity_hub>`);
+        }
+        injectedHubMaxUpdatedAt = hubCtx.maxUserUpdatedAt;
+      } catch {
+        // 活动中心读取失败不阻断对话
+      }
+    }
+
+    // Spec 02 §2.2 & Spec 09 §4.3 & Spec 07 Phase 2c：按 events_notice 游标注入未消费系统事实 + 待处理抽屉查阅请求 + 对方抽屉新露出标题
     let injectedNoticeMaxId: string | null = null;
+    let injectedDrawerTitlesMaxUpdatedAt: number | null = null;
     const noticeLines: string[] = [];
     const unnoticedEvents = this.deps.events.listUnnoticedEvents(20);
     if (unnoticedEvents.length > 0) {
@@ -1869,6 +1900,16 @@ export class DirectEngine {
           noticeLines.push(`- 系统事实：${userLabel}在${when}拆封查看了上锁抽屉中的「${title || ev.content}」`);
         } else if (ev.kind === "share.opened") {
           noticeLines.push(`- 系统事实：${userLabel}在${when}打开阅读了你分享的「${title || ev.content}」`);
+        } else if (ev.kind === "hub.note.opened") {
+          const itemTitle =
+            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
+              ? `《${meta.itemTitle.trim()}》`
+              : "架上作品";
+          const anchor =
+            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
+              ? `（${meta.anchorLabel.trim()}）`
+              : "";
+          noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你在${itemTitle}${anchor}的剧透折叠批注`);
         } else {
           noticeLines.push(`- 系统事实（${when}）：${ev.content}`);
         }
@@ -1881,6 +1922,17 @@ export class DirectEngine {
       noticeLines.push(
         `- 系统事实：${userLabel}在${when}请求查看你抽屉里的「${req.targetTitle}」（request_id=${req.id}${reasonPart}），你可用 drawer_respond_request 决定给看这一次（approve_once）、搬上书桌（move_to_desk）或婉拒（decline）。`,
       );
+    }
+    if (this.deps.spaceProvider?.buildVisibleUserDrawerTitlesContext) {
+      const drawerTitlesSeenRaw = this.deps.events.getCursor("user_drawer_titles_seen_at");
+      const drawerTitlesSeenAtMs = drawerTitlesSeenRaw ? Number(drawerTitlesSeenRaw) || 0 : 0;
+      const drawerTitleCtx = await this.deps.spaceProvider
+        .buildVisibleUserDrawerTitlesContext(drawerTitlesSeenAtMs)
+        .catch(() => ({ block: "", maxUpdatedAt: null }));
+      if (drawerTitleCtx.block.trim()) {
+        noticeLines.push(`- 系统事实：${drawerTitleCtx.block}`);
+      }
+      injectedDrawerTitlesMaxUpdatedAt = drawerTitleCtx.maxUpdatedAt;
     }
     if (noticeLines.length > 0) {
       ctxBlocks.push(`<events_notice>\n${noticeLines.join("\n")}\n</events_notice>`);
@@ -1967,8 +2019,23 @@ export class DirectEngine {
           recallConfig: cfg.recall,
         });
         recallCount = recalled.items.length;
-        if (recalled.renderedBlock) {
-          ctxBlocks.push(recalled.renderedBlock);
+        let renderedBlock = recalled.renderedBlock;
+        if (renderedBlock && recalled.items.length > 0 && this.deps.hubProvider?.buildRecallLinksContext) {
+          try {
+            const hubLinks = this.deps.hubProvider.buildRecallLinksContext(
+              recalled.items.map((i) => i.path),
+            );
+            if (hubLinks) {
+              renderedBlock = renderedBlock.includes("</recalled_memories>")
+                ? renderedBlock.replace("</recalled_memories>", `${hubLinks}\n</recalled_memories>`)
+                : `${renderedBlock}\n${hubLinks}`;
+            }
+          } catch {
+            // 架子反查失败不阻断召回
+          }
+        }
+        if (renderedBlock) {
+          ctxBlocks.push(renderedBlock);
         }
         if (opts.userEventId && !recalled.timedOut) {
           if (this.turnRecallCache.size >= 32) {
@@ -1981,7 +2048,7 @@ export class DirectEngine {
             activityHint: normalizedHint,
             sourceTurnId: opts.turnId,
             recallCount,
-            renderedBlock: recalled.renderedBlock,
+            renderedBlock,
           });
         }
       } else {
@@ -1994,6 +2061,20 @@ export class DirectEngine {
               `- ${h.path}（${vagueWhen(h.space === "episodes" ? h.createdAt : h.updatedAt, nowMs, tz)}）：${h.title}`,
           );
           renderedBlock = `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考">\n${lines.join("\n")}\n</recalled_memories>`;
+          if (this.deps.hubProvider?.buildRecallLinksContext) {
+            try {
+              const hubLinks = this.deps.hubProvider.buildRecallLinksContext(
+                hits.map((h) => h.path),
+              );
+              if (hubLinks) {
+                renderedBlock = renderedBlock.includes("</recalled_memories>")
+                  ? renderedBlock.replace("</recalled_memories>", `${hubLinks}\n</recalled_memories>`)
+                  : `${renderedBlock}\n${hubLinks}`;
+              }
+            } catch {
+              // 架子反查失败不阻断召回
+            }
+          }
           ctxBlocks.push(renderedBlock);
         }
         if (opts.userEventId) {
@@ -2377,6 +2458,8 @@ export class DirectEngine {
       injectedDoorNoteMaxId,
       injectedNoticeMaxId,
       injectedDeskMaxUpdatedAt,
+      injectedHubMaxUpdatedAt,
+      injectedDrawerTitlesMaxUpdatedAt,
       deliveredDueKeys,
       recallCount,
       ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
@@ -2959,6 +3042,8 @@ export class DirectEngine {
     let injectedDoorNoteMaxId: string | null;
     let injectedNoticeMaxId: string | null;
     let injectedDeskMaxUpdatedAt: number | null = null;
+    let injectedHubMaxUpdatedAt: number | null = null;
+    let injectedDrawerTitlesMaxUpdatedAt: number | null = null;
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
@@ -2985,6 +3070,8 @@ export class DirectEngine {
       injectedDoorNoteMaxId = cp.injectedDoorNoteMaxId;
       injectedNoticeMaxId = cp.injectedNoticeMaxId;
       injectedDeskMaxUpdatedAt = cp.injectedDeskMaxUpdatedAt ?? null;
+      injectedHubMaxUpdatedAt = cp.injectedHubMaxUpdatedAt ?? null;
+      injectedDrawerTitlesMaxUpdatedAt = cp.injectedDrawerTitlesMaxUpdatedAt ?? null;
       recallCount = cp.recallCount;
       if (cp.recallCount > 0 && this.deps.db && cp.turnId !== turnId) {
         cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
@@ -3095,6 +3182,8 @@ export class DirectEngine {
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
       injectedNoticeMaxId = dynamic.injectedNoticeMaxId;
       injectedDeskMaxUpdatedAt = dynamic.injectedDeskMaxUpdatedAt;
+      injectedHubMaxUpdatedAt = dynamic.injectedHubMaxUpdatedAt;
+      injectedDrawerTitlesMaxUpdatedAt = dynamic.injectedDrawerTitlesMaxUpdatedAt;
       deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
       messages = [
@@ -3523,6 +3612,9 @@ export class DirectEngine {
         touchedMemoryPaths: Array.from(toolCtx.touchedMemoryPaths),
         injectedDoorNoteMaxId,
         injectedNoticeMaxId,
+        injectedDeskMaxUpdatedAt,
+        injectedHubMaxUpdatedAt,
+        injectedDrawerTitlesMaxUpdatedAt,
         recallCount,
         completedToolSteps,
         rolledOver: thresholdReached,
@@ -4252,6 +4344,15 @@ export class DirectEngine {
       }
       if (producedNonSilentTurn && injectedDeskMaxUpdatedAt !== null) {
         this.deps.events.setCursor("desk_seen_at", String(injectedDeskMaxUpdatedAt));
+      }
+      if (producedNonSilentTurn && injectedHubMaxUpdatedAt !== null) {
+        this.deps.events.setCursor("hub_seen_at", String(injectedHubMaxUpdatedAt));
+      }
+      if (producedNonSilentTurn && injectedDrawerTitlesMaxUpdatedAt !== null) {
+        this.deps.events.setCursor(
+          "user_drawer_titles_seen_at",
+          String(injectedDrawerTitlesMaxUpdatedAt),
+        );
       }
 
       let persisted: StoredEvent | null = null;

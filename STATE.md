@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-17（桌面未分类应用发现与自定义分类映射全链路落地 + 审查修复）。
+> 最后更新：2026-12-18（Spec 07 Phase 2c 精简感知闭环 + 书桌/抽屉感知补齐落地）。
 
-## 1. 当前阶段：「架子」Phase 2（书房与暖纸伴读）全栈落地
+## 1. 当前阶段：「架子」Phase 2c 与书桌/抽屉感知闭环全栈落地
 
 ### 已完成
+- **Spec 07 Phase 2c（精简版）+ Spec 09 书桌/抽屉感知补齐（`server/` + `docs/`，2026-12-18）**：
+  - **活动中心动态线索与拆阅回执**：`HubService` 新增 `buildRuntimeContext(seenAtMs)`（≤ 280 字极薄 `<activity_hub>` 注入：在读/在看双人进度与批注数 + `hub_seen_at` 后用户新上架/进度/批注，严守 `isSpoilerLocked` 绝不漏剧透正文）与 `getPulseSignals(seenAtMs)`；用户首次显式拆阅 Psyber 剧透折叠批注时触发 `onNoteOpenedByUser` 落盘 `events(kind='hub.note.opened')`，经 `<events_notice>` 与 Pulse 客观告知一次并由 `events_notice` 游标消费；刻意不引入冗余独处翻书配置（由 `pulse.solitude` + `core/open.md` 自然驱动）。
+  - **书桌共写/非 `.md` 文件与抽屉新露标题感知**：`SpaceService` 新增 `desk:user_touched` 游标（`space_routes.ts` 全量用户书桌写/改/拆封/搬入/删移端点同步维护），修复 `buildDeskRuntimeContext` 漏报用户编辑 resident 共写条目与非 `.md` 桌角文件的问题；新增 `buildVisibleUserDrawerTitlesContext` / `getUserDrawerTitlePulseSignals`（严格仅暴露 `visible_title: true` 标题，绝不漏正文与隐藏条目），经 `<events_notice>` 注入并在非静默轮推进 `user_drawer_titles_seen_at`；`index.ts` `buildPulseSnapshotInput` 将 `hub.note.opened`、待处理抽屉请求、未读用户书桌变动、抽屉新露标题与架上用户新动向统一接入 `pendingRelationSignals`；新增离线测试 `tests/hub_space_perception.test.ts`，服务端 `bun run typecheck` 0 错、`bun test` 370/370 全绿。
 - **桌面未分类应用发现与自定义应用分类映射（`server/` + `app/`，2026-12-17）**：扩展 `desk_mac.ts` 与客户端 `perception_reporter.dart` 内置 AI/开发应用正则及系统壳进程过滤；`core/config.ts` & `api/admin_routes.ts` 新增 `perception.desk.appCategories`（大小写不敏感去重、上限 200 条、7 粗分类校验）；`perception/hub.ts` 记录活跃态命中 ≥2 次的未分类应用并在 `GET /api/v1/perception/ledger` 透出 `unclassifiedDeskApps`（清空 `desk`/`all` 账本同步清理清单、保留已确认映射）；客户端 `models.dart`/`perception_reporter.dart`/`app_controller.dart`/`settings_panel.dart` 支持本机离线收集（活跃态过滤、毫秒时间戳统一）与设置页一键归类/修改/移除；回归 `bun run typecheck`、`perception_triggers.test.ts`（15/15 pass）及 `flutter analyze`、`app/test/perception_unclassified_apps_test.dart` 全部通过。
 - **`cowatch` 并入主仓、彻底去 Python 化与伴看摘要全链路升级（`cowatch/` + `server/` + `docs/`，2026-12-17）**：
   - **彻底去 Python 化与进程内直连**：将全部 10 个核心模块以纯 TypeScript 迁入 `server/src/extensions/cinema/cowatch/`（`config`/`text_utils`/`helper_client`/`windows`/`adapters`/`character_book`/`frames`/`timeline`/`engine`/`in_process_bridge`），由 `CinemaActivityPlugin` 默认在 Bun 进程内通过 `stdio NDJSON` 直连原生 Swift `cowatch/youku_helper --daemon`（零 Python 依赖、零本地 HTTP 转发，默认数据落盘 `<dataDir>/cowatch` 隔离实例，同时保留外部 HTTP bridge 回退路径）；主仓 `cowatch/` 清理所有 Python 文件与 `LICENSE` 后仅保留 `youku_helper.swift` 与 `.gitignore` 忽略的 `youku_helper` 编译产物。
