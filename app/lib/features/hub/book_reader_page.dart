@@ -9,6 +9,8 @@ import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
+import '../music/music_drawer_sheet.dart';
+import '../music/music_mini_capsule.dart';
 import 'hub_models.dart';
 
 final RegExp _bookImageTokenRe = RegExp(
@@ -119,6 +121,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
   HubBookChapterDetail? get _activeChapter => _loadedChapters[_chapterIndex];
 
   int get _totalChapters => _toc?.chapterCount ?? _activeChapter?.totalChapters ?? 1;
+
+  bool get _isWideViewport =>
+      mounted && MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
 
   bool get _isCoReadingThisBook {
     final active = widget.controller.activeActivityNotifier.value;
@@ -485,8 +490,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
     if (!_scrollController.hasClients || _loadedChapters.isEmpty) return;
     final pos = _scrollController.position;
 
-    // 0. 开始滑动阅读后自动收起顶部信息栏（多选、划词或初始定位跳转中保持常驻）
-    if (_showChrome && !_multiSelectMode && _selectedText.isEmpty && !_programmaticScrolling) {
+    // 0. 移动端开始滑动阅读后自动收起顶部信息栏（宽屏常驻不隐藏；多选、划词或初始定位跳转中保持常驻）
+    if (!_isWideViewport &&
+        _showChrome &&
+        !_multiSelectMode &&
+        _selectedText.isEmpty &&
+        !_programmaticScrolling) {
       final anchor = _chromeScrollAnchor ?? pos.pixels;
       _chromeScrollAnchor ??= anchor;
       if ((pos.pixels - anchor).abs() > 18) {
@@ -517,6 +526,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   void _handleReaderTap() {
+    if (_isWideViewport) return;
     if (_multiSelectMode) return;
     if (_selectedText.isNotEmpty) return;
     if (_selectionClearedAt != null &&
@@ -704,6 +714,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final vpBox = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
     if (vpBox == null || !vpBox.attached) return;
     final vpTop = vpBox.localToGlobal(Offset.zero).dy;
+    final topThreshold = (mounted ? MediaQuery.paddingOf(context).top : 0.0) + 48.0;
 
     int? visibleChapter;
     int visiblePara = 0;
@@ -718,7 +729,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         final bottom = top + hdrBox.size.height;
         fallbackChapter = ch;
         fallbackPara = 0;
-        if (bottom >= 48) {
+        if (bottom >= topThreshold) {
           visibleChapter = ch;
           visiblePara = 0;
           break;
@@ -734,7 +745,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         final bottom = top + pBox.size.height;
         fallbackChapter = ch;
         fallbackPara = p;
-        if (bottom >= 48) {
+        if (bottom >= topThreshold) {
           visibleChapter = ch;
           visiblePara = p;
           break;
@@ -924,7 +935,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ? (img.alt != null ? '[插图：${img.alt}]' : '[插图]')
         : (paraText.length > 600 ? '${paraText.substring(0, 600)}…' : paraText);
     final prompt = '读到《${widget.bookTitle}》第 $chapterIndex 章：\n「$displayText」\n';
-    final isWide = MediaQuery.sizeOf(context).width >= 920;
+    final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     if (isWide) {
       setState(() {
         _showSidePanel = true;
@@ -1719,7 +1730,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     if (ch == _anchorChapter) ...[
                       const SizedBox(height: 10),
                       Text(
-                        '长按或拖选文字可划线摘录与批注 · 滑动隐藏顶栏，轻点正文唤出',
+                        _isWideViewport
+                            ? '长按或拖选文字可划线摘录与批注'
+                            : '长按或拖选文字可划线摘录与批注 · 滑动隐藏顶栏，轻点正文唤出',
                         style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                       ),
                     ],
@@ -1938,10 +1951,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ),
       );
     } else {
+      final bottomSafe = MediaQuery.paddingOf(context).bottom;
+      final bottomInset = (_isWideViewport ? 88.0 : 124.0) + bottomSafe;
       items.add(
         SelectionContainer.disabled(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(22, 24, 22, 88),
+            padding: EdgeInsets.fromLTRB(22, 24, 22, bottomInset),
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 680),
@@ -2221,11 +2236,13 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
     // 4. 底部续读状态指示（未到全书末章时）
     if (_maxLoadedChapter < _totalChapters) {
+      final bottomSafe = MediaQuery.paddingOf(context).bottom;
+      final bottomInset = (_isWideViewport ? 88.0 : 124.0) + bottomSafe;
       slivers.add(
         SliverToBoxAdapter(
           child: SelectionContainer.disabled(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 8, 22, 88),
+              padding: EdgeInsets.fromLTRB(22, 8, 22, bottomInset),
               child: Center(
                 child: _loadingNextChapter
                     ? Row(
@@ -2605,7 +2622,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Widget _buildTopChrome(PsyberColors colors, bool isWide) {
-    final visible = _showChrome || _multiSelectMode;
+    final visible = isWide || _showChrome || _multiSelectMode;
     return Positioned(
       top: 0,
       left: 0,
@@ -2821,60 +2838,244 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final isWide = MediaQuery.sizeOf(context).width >= 920;
-    final topSafe = MediaQuery.paddingOf(context).top;
-    final chromeVisible = _showChrome || _multiSelectMode;
-
-    return Scaffold(
-      backgroundColor: colors.mineralCanvas,
-      body: Stack(
-        children: [
-          Row(
+  Widget _buildMobileSubtleHeader(PsyberColors colors) {
+    final headerTitle = _activeChapter?.title ?? widget.bookTitle;
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: IgnorePointer(
+        child: SelectionContainer.disabled(
+          child: Column(
+            key: const Key('reader_mobile_header'),
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Expanded(child: _buildReaderBody(colors)),
-              if (isWide && _showSidePanel) ...[
-                VerticalDivider(width: 1, color: colors.hairline),
-                SizedBox(
-                  width: 340,
+              Container(
+                width: double.infinity,
+                color: colors.mineralCanvas,
+                child: SafeArea(
+                  bottom: false,
                   child: Container(
-                    color: colors.letterSurface,
-                    child: AnimatedPadding(
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                      padding: EdgeInsets.only(
-                        top: chromeVisible ? topSafe + 98 : topSafe,
+                    height: 26,
+                    alignment: Alignment.centerLeft,
+                    padding: const EdgeInsets.symmetric(horizontal: 22),
+                    child: Text(
+                      headerTitle,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.inkQuiet.withValues(alpha: 0.72),
+                        letterSpacing: 0.2,
                       ),
-                      child: Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.all(10),
-                            child: SegmentedButton<int>(
-                              segments: const <ButtonSegment<int>>[
-                                ButtonSegment<int>(value: 0, label: Text('本章批注')),
-                                ButtonSegment<int>(value: 1, label: Text('边读边聊')),
-                              ],
-                              selected: <int>{_sideTab},
-                              onSelectionChanged: (s) => setState(() => _sideTab = s.first),
-                            ),
-                          ),
-                          Divider(height: 1, color: colors.hairline),
-                          Expanded(
-                            child: _sideTab == 0 ? _buildNotesPane() : _buildSideChatPane(),
-                          ),
-                        ],
-                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
                 ),
-              ],
+              ),
+              Container(
+                height: 10,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      colors.mineralCanvas,
+                      colors.mineralCanvas.withValues(alpha: 0.0),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
-          _buildTopChrome(colors, isWide),
-          if (_multiSelectMode) _buildMultiSelectBar(colors),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMobileSubtleFooter(PsyberColors colors) {
+    final total = _totalChapters;
+    final userFrac = _computeBookProgressFraction(_chapterIndex, _currentParaIndex);
+    final userPct = (userFrac * 100).round();
+    final residentCh = _toc?.residentCoord?.chapterIndex ?? 0;
+
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: IgnorePointer(
+        child: SelectionContainer.disabled(
+          child: Column(
+            key: const Key('reader_mobile_footer'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                height: 8,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: <Color>[
+                      colors.mineralCanvas.withValues(alpha: 0.0),
+                      colors.mineralCanvas,
+                    ],
+                  ),
+                ),
+              ),
+              Container(
+                width: double.infinity,
+                color: colors.mineralCanvas,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(22, 2, 22, 6),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(1),
+                          child: LinearProgressIndicator(
+                            value: userFrac,
+                            minHeight: 1.5,
+                            backgroundColor: colors.hairline.withValues(alpha: 0.65),
+                            valueColor: AlwaysStoppedAnimation<Color>(
+                              colors.accent.withValues(alpha: 0.55),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '第 $_chapterIndex / $total 章 · $userPct%',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colors.inkQuiet.withValues(alpha: 0.78),
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (_isCoReadingThisBook)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 6,
+                                    height: 6,
+                                    decoration: BoxDecoration(
+                                      color: colors.statusSuccess,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '一起读中',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: colors.statusSuccess.withValues(alpha: 0.88),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            else if (residentCh > 0)
+                              Text(
+                                '${_residentName()} 第 $residentCh 章',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: colors.statusSuccess.withValues(alpha: 0.85),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final topSafe = mediaPadding.top;
+    final bottomSafe = mediaPadding.bottom;
+    final chromeVisible = isWide || _showChrome || _multiSelectMode;
+    final showMobileChromeOverlays = !isWide && !_loading && _error == null;
+
+    return Scaffold(
+      backgroundColor: colors.mineralCanvas,
+      body: LayoutBuilder(
+        builder: (context, constraints) => Stack(
+          children: [
+            Row(
+              children: [
+                Expanded(child: _buildReaderBody(colors)),
+                if (isWide && _showSidePanel) ...[
+                  VerticalDivider(width: 1, color: colors.hairline),
+                  SizedBox(
+                    width: 340,
+                    child: Container(
+                      color: colors.letterSurface,
+                      child: AnimatedPadding(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        padding: EdgeInsets.only(
+                          top: chromeVisible ? topSafe + 98 : topSafe,
+                        ),
+                        child: Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: SegmentedButton<int>(
+                                segments: const <ButtonSegment<int>>[
+                                  ButtonSegment<int>(value: 0, label: Text('本章批注')),
+                                  ButtonSegment<int>(value: 1, label: Text('边读边聊')),
+                                ],
+                                selected: <int>{_sideTab},
+                                onSelectionChanged: (s) => setState(() => _sideTab = s.first),
+                              ),
+                            ),
+                            Divider(height: 1, color: colors.hairline),
+                            Expanded(
+                              child: _sideTab == 0 ? _buildNotesPane() : _buildSideChatPane(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            if (showMobileChromeOverlays) _buildMobileSubtleHeader(colors),
+            if (showMobileChromeOverlays && !_multiSelectMode)
+              _buildMobileSubtleFooter(colors),
+            _buildTopChrome(colors, isWide),
+            if (_multiSelectMode) _buildMultiSelectBar(colors),
+            MusicMiniCapsule(
+              controller: widget.controller.musicController,
+              viewportSize: constraints.biggest,
+              preferBottom: true,
+              bottomClearance: _multiSelectMode
+                  ? math.max(88.0, bottomSafe + 76.0)
+                  : (showMobileChromeOverlays ? bottomSafe + 46.0 : 20.0),
+              onOpenDrawer: () => unawaited(
+                showMusicDrawerSheet(
+                  context,
+                  controller: widget.controller,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

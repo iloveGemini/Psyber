@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-18（Spec 07 Phase 2c 精简感知闭环 + 书桌/抽屉感知补齐落地）。
+> 最后更新：2026-12-18（书房阅读器宽屏顶栏常驻与音乐胶囊接入 + Spec 07 Phase 2c 感知闭环）。
 
 ## 1. 当前阶段：「架子」Phase 2c 与书桌/抽屉感知闭环全栈落地
 
 ### 已完成
+- **书房阅读器宽屏顶栏常驻、音乐胶囊接入与移动端沉浸式结构（`app/`，2026-12-18）**：`BookReaderPage` 改为仅移动端（`< 920px`）滑动隐藏/轻点唤出顶栏，宽屏（`>= 920px`）顶栏全程常驻且不响应轻点隐藏；移动端新增常驻顶部安全区遮罩+低对比章名页眉（含 10px 渐隐）与底部极细进度条+章/百分比/伴读状态页脚（多选时自动隐藏）；在阅读器 `Stack` 中挂载 `MusicMiniCapsule`（新增 `preferBottom`/`bottomClearance` 参数，动态避让顶栏、移动端页脚与多选条）；同步修复并补齐 `app/test/hub_book_reader_test.dart` 回归用例（沙盒无 Homebrew Flutter 缓存写权限，需本机跑 `flutter test`）。
 - **Spec 07 Phase 2c（精简版）+ Spec 09 书桌/抽屉感知补齐（`server/` + `docs/`，2026-12-18）**：
   - **活动中心动态线索与拆阅回执**：`HubService` 新增 `buildRuntimeContext(seenAtMs)`（≤ 280 字极薄 `<activity_hub>` 注入：在读/在看双人进度与批注数 + `hub_seen_at` 后用户新上架/进度/批注，严守 `isSpoilerLocked` 绝不漏剧透正文）与 `getPulseSignals(seenAtMs)`；用户首次显式拆阅 Psyber 剧透折叠批注时触发 `onNoteOpenedByUser` 落盘 `events(kind='hub.note.opened')`，经 `<events_notice>` 与 Pulse 客观告知一次并由 `events_notice` 游标消费；刻意不引入冗余独处翻书配置（由 `pulse.solitude` + `core/open.md` 自然驱动）。
   - **书桌共写/非 `.md` 文件与抽屉新露标题感知**：`SpaceService` 新增 `desk:user_touched` 游标（`space_routes.ts` 全量用户书桌写/改/拆封/搬入/删移端点同步维护），修复 `buildDeskRuntimeContext` 漏报用户编辑 resident 共写条目与非 `.md` 桌角文件的问题；新增 `buildVisibleUserDrawerTitlesContext` / `getUserDrawerTitlePulseSignals`（严格仅暴露 `visible_title: true` 标题，绝不漏正文与隐藏条目），经 `<events_notice>` 注入并在非静默轮推进 `user_drawer_titles_seen_at`；`index.ts` `buildPulseSnapshotInput` 将 `hub.note.opened`、待处理抽屉请求、未读用户书桌变动、抽屉新露标题与架上用户新动向统一接入 `pendingRelationSignals`；新增离线测试 `tests/hub_space_perception.test.ts`，服务端 `bun run typecheck` 0 错、`bun test` 370/370 全绿。
