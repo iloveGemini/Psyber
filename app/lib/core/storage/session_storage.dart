@@ -50,6 +50,194 @@ class ThemePreferences {
   }
 }
 
+/// 书架子电子书阅读器纸色主题预设（独立于全局外观，默认跟随应用）。
+enum ReaderThemePreset {
+  followApp('跟随'),
+  warmPaper('素宣'),
+  vintagePaper('古籍'),
+  celadonPaper('松烟'),
+  obsidianNight('曜夜'),
+  deepInk('深夜');
+
+  const ReaderThemePreset(this.label);
+
+  final String label;
+}
+
+/// 书架子电子书阅读器中文字族偏好。
+enum ReaderFontFamily {
+  serif('宋体'),
+  sans('黑体'),
+  kai('楷体');
+
+  const ReaderFontFamily(this.label);
+
+  final String label;
+
+  List<String> get fontFamilyFallback => switch (this) {
+        ReaderFontFamily.serif => const <String>[
+            'Songti SC',
+            'Hiragino Mincho ProN',
+            'Noto Serif CJK SC',
+            'Source Han Serif SC',
+            'STSong',
+            'SimSun',
+            'Georgia',
+            'serif',
+          ],
+        ReaderFontFamily.sans => const <String>[
+            'PingFang SC',
+            'Noto Sans CJK SC',
+            'Source Han Sans SC',
+            'Microsoft YaHei',
+            'sans-serif',
+          ],
+        ReaderFontFamily.kai => const <String>[
+            'Kaiti SC',
+            'STKaiti',
+            'KaiTi',
+            'LXGW WenKai',
+            'Songti SC',
+            'serif',
+          ],
+      };
+}
+
+/// 书架子电子书阅读器版心页边距档位。
+enum ReaderMarginPreset {
+  narrow('紧凑', 700.0, 14.0),
+  medium('适中', 620.0, 20.0),
+  wide('宽裕', 560.0, 28.0);
+
+  const ReaderMarginPreset(this.label, this.desktopMaxWidth, this.mobileHorizontalPadding);
+
+  final String label;
+  final double desktopMaxWidth;
+  final double mobileHorizontalPadding;
+}
+
+/// 书架子电子书阅读器本地排版与纸色偏好（跨书自动持久化）。
+class ReaderPreferences {
+  const ReaderPreferences({
+    this.themePreset = ReaderThemePreset.followApp,
+    this.fontFamily = ReaderFontFamily.serif,
+    this.fontSize = 17.0,
+    this.lineHeight = 1.85,
+    this.letterSpacing = 0.4,
+    this.firstLineIndent = true,
+    this.justifyAlign = true,
+    this.accentPunctuation = true,
+    this.marginPreset = ReaderMarginPreset.medium,
+  });
+
+  final ReaderThemePreset themePreset;
+  final ReaderFontFamily fontFamily;
+  final double fontSize;
+  final double lineHeight;
+  final double letterSpacing;
+  final bool firstLineIndent;
+  final bool justifyAlign;
+  final bool accentPunctuation;
+  final ReaderMarginPreset marginPreset;
+
+  ReaderPreferences copyWith({
+    ReaderThemePreset? themePreset,
+    ReaderFontFamily? fontFamily,
+    double? fontSize,
+    double? lineHeight,
+    double? letterSpacing,
+    bool? firstLineIndent,
+    bool? justifyAlign,
+    bool? accentPunctuation,
+    ReaderMarginPreset? marginPreset,
+  }) {
+    return ReaderPreferences(
+      themePreset: themePreset ?? this.themePreset,
+      fontFamily: fontFamily ?? this.fontFamily,
+      fontSize: (fontSize ?? this.fontSize).clamp(14.0, 24.0).toDouble(),
+      lineHeight: (lineHeight ?? this.lineHeight).clamp(1.5, 2.2).toDouble(),
+      letterSpacing: (letterSpacing ?? this.letterSpacing).clamp(0.0, 1.4).toDouble(),
+      firstLineIndent: firstLineIndent ?? this.firstLineIndent,
+      justifyAlign: justifyAlign ?? this.justifyAlign,
+      accentPunctuation: accentPunctuation ?? this.accentPunctuation,
+      marginPreset: marginPreset ?? this.marginPreset,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'themePreset': themePreset.name,
+        'fontFamily': fontFamily.name,
+        'fontSize': fontSize,
+        'lineHeight': lineHeight,
+        'letterSpacing': letterSpacing,
+        'firstLineIndent': firstLineIndent,
+        'justifyAlign': justifyAlign,
+        'accentPunctuation': accentPunctuation,
+        'marginPreset': marginPreset.name,
+      };
+
+  static ReaderPreferences fromJson(Map<String, dynamic> json) {
+    final themeRaw = json['themePreset'] as String?;
+    final theme = ReaderThemePreset.values.firstWhere(
+      (e) => e.name == themeRaw,
+      orElse: () => ReaderThemePreset.followApp,
+    );
+    final fontRaw = json['fontFamily'] as String?;
+    final font = ReaderFontFamily.values.firstWhere(
+      (e) => e.name == fontRaw,
+      orElse: () => ReaderFontFamily.serif,
+    );
+    final marginRaw = json['marginPreset'] as String?;
+    final margin = ReaderMarginPreset.values.firstWhere(
+      (e) => e.name == marginRaw,
+      orElse: () => ReaderMarginPreset.medium,
+    );
+    final sizeRaw = (json['fontSize'] as num?)?.toDouble() ?? 17.0;
+    final lineRaw = (json['lineHeight'] as num?)?.toDouble() ?? 1.85;
+    final spacingRaw = (json['letterSpacing'] as num?)?.toDouble() ?? 0.4;
+    return ReaderPreferences(
+      themePreset: theme,
+      fontFamily: font,
+      fontSize: sizeRaw.clamp(14.0, 24.0).toDouble(),
+      lineHeight: lineRaw.clamp(1.5, 2.2).toDouble(),
+      letterSpacing: spacingRaw.clamp(0.0, 1.4).toDouble(),
+      firstLineIndent: json['firstLineIndent'] is bool ? json['firstLineIndent'] as bool : true,
+      justifyAlign: json['justifyAlign'] is bool ? json['justifyAlign'] as bool : true,
+      accentPunctuation:
+          json['accentPunctuation'] is bool ? json['accentPunctuation'] as bool : true,
+      marginPreset: margin,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is ReaderPreferences &&
+            other.themePreset == themePreset &&
+            other.fontFamily == fontFamily &&
+            other.fontSize == fontSize &&
+            other.lineHeight == lineHeight &&
+            other.letterSpacing == letterSpacing &&
+            other.firstLineIndent == firstLineIndent &&
+            other.justifyAlign == justifyAlign &&
+            other.accentPunctuation == accentPunctuation &&
+            other.marginPreset == marginPreset);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        themePreset,
+        fontFamily,
+        fontSize,
+        lineHeight,
+        letterSpacing,
+        firstLineIndent,
+        justifyAlign,
+        accentPunctuation,
+        marginPreset,
+      );
+}
+
 String _generateStableClientId() {
   final rng = Random.secure();
   final buf = StringBuffer('cid_');
@@ -76,6 +264,8 @@ abstract class SessionStorage {
   Future<void> saveDraft(String draft);
   Future<ThemePreferences> loadThemePreferences() async => const ThemePreferences();
   Future<void> saveThemePreferences(ThemePreferences prefs) async {}
+  Future<ReaderPreferences> loadReaderPreferences() async => const ReaderPreferences();
+  Future<void> saveReaderPreferences(ReaderPreferences prefs) async {}
   Future<String> loadVoiceLocale() async => 'zh-CN';
   Future<void> saveVoiceLocale(String locale) async {}
   /// 客户端本地隐私偏好：桌面采样上报时是否附带具体前台 App 名称（默认 false，仅发 7 粗分类）
@@ -89,6 +279,7 @@ class MemorySessionStorage implements SessionStorage {
   final String _clientId;
   String _draft = '';
   ThemePreferences _themePrefs = const ThemePreferences();
+  ReaderPreferences _readerPrefs = const ReaderPreferences();
   String _voiceLocale = 'zh-CN';
   bool _clientDeskSendAppName = false;
 
@@ -157,6 +348,14 @@ class MemorySessionStorage implements SessionStorage {
   @override
   Future<void> saveThemePreferences(ThemePreferences prefs) async {
     _themePrefs = prefs;
+  }
+
+  @override
+  Future<ReaderPreferences> loadReaderPreferences() async => _readerPrefs;
+
+  @override
+  Future<void> saveReaderPreferences(ReaderPreferences prefs) async {
+    _readerPrefs = prefs;
   }
 
   @override
@@ -234,6 +433,7 @@ class FileSessionStorage implements SessionStorage {
   File? _resolvedFile;
   String? _cachedClientId;
   Future<void> _themeSaveQueue = Future<void>.value();
+  Future<void> _readerPrefsSaveQueue = Future<void>.value();
   int _tmpSeq = 0;
 
   /// 严禁退化写入全局可访问的 Directory.systemTemp，防止长期 Bearer Token 泄露。
@@ -490,6 +690,47 @@ class FileSessionStorage implements SessionStorage {
       }
     } catch (_) {
       // 主题偏好写入失败静默忽略，不阻塞切换体验
+    }
+  }
+
+  File _readerPrefsFile(File sessionFile) =>
+      File('${sessionFile.parent.path}/client_reader_prefs.json');
+
+  @override
+  Future<ReaderPreferences> loadReaderPreferences() async {
+    try {
+      final f = _readerPrefsFile(await _getFile());
+      if (!await f.exists()) return const ReaderPreferences();
+      final decoded = jsonDecode(await f.readAsString());
+      if (decoded is! Map<String, dynamic>) return const ReaderPreferences();
+      return ReaderPreferences.fromJson(decoded);
+    } catch (_) {
+      return const ReaderPreferences();
+    }
+  }
+
+  @override
+  Future<void> saveReaderPreferences(ReaderPreferences prefs) {
+    _readerPrefsSaveQueue = _readerPrefsSaveQueue.then((_) => _writeReaderPreferences(prefs));
+    return _readerPrefsSaveQueue;
+  }
+
+  Future<void> _writeReaderPreferences(ReaderPreferences prefs) async {
+    try {
+      final f = _readerPrefsFile(await _getFile());
+      await f.parent.create(recursive: true);
+      _tmpSeq += 1;
+      final tmp = File('${f.path}.tmp.${DateTime.now().microsecondsSinceEpoch}.$_tmpSeq');
+      try {
+        await tmp.writeAsString(jsonEncode(prefs.toJson()), flush: true);
+        await tmp.rename(f.path);
+      } finally {
+        if (await tmp.exists()) {
+          await tmp.delete();
+        }
+      }
+    } catch (_) {
+      // 阅读排版偏好写入失败静默忽略，不阻塞阅读体验
     }
   }
 

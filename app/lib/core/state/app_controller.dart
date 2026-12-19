@@ -196,6 +196,10 @@ class AppController {
   final ValueNotifier<PsyberPalette?> paletteNotifier =
       ValueNotifier<PsyberPalette?>(null);
 
+  /// 书架子电子书阅读器纸色主题与中文排版偏好（跨书持久化）。
+  final ValueNotifier<ReaderPreferences> readerPreferencesNotifier =
+      ValueNotifier<ReaderPreferences>(const ReaderPreferences());
+
   /// Ring 1.5/2 同步高风险工具待审批状态（多端同步销除）。
   final ValueNotifier<PendingToolApproval?> pendingApprovalNotifier =
       ValueNotifier<PendingToolApproval?>(null);
@@ -284,6 +288,12 @@ class AppController {
     );
   }
 
+  void setReaderPreferences(ReaderPreferences prefs) {
+    if (readerPreferencesNotifier.value == prefs) return;
+    readerPreferencesNotifier.value = prefs;
+    unawaited(_storage.saveReaderPreferences(prefs));
+  }
+
   String? liveMotionForCommittedTurn(String? turnId) {
     if (turnId == null || turnId.isEmpty) return null;
     if (_consumedMotionTurnIds.contains(turnId)) return null;
@@ -333,9 +343,11 @@ class AppController {
       unawaited(LocalNotificationService.requestPermission());
     }
     final themePrefs = await _storage.loadThemePreferences();
+    final readerPrefs = await _storage.loadReaderPreferences();
     final savedVoiceLocale = await _storage.loadVoiceLocale();
     final savedSendAppName = await _storage.loadClientDeskSendAppName();
     if (_disposed) return;
+    readerPreferencesNotifier.value = readerPrefs;
     voiceLocaleNotifier.value = savedVoiceLocale;
     clientDeskSendAppNameNotifier.value = savedSendAppName;
     lightPaletteNotifier.value = themePrefs.lightPalette;
@@ -3387,6 +3399,7 @@ class AppController {
     lightPaletteNotifier.dispose();
     darkPaletteNotifier.dispose();
     paletteNotifier.dispose();
+    readerPreferencesNotifier.dispose();
     pendingApprovalNotifier.dispose();
     isAppForegroundNotifier.dispose();
     voiceLocaleNotifier.dispose();

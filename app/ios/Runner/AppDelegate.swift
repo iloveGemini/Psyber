@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import CoreLocation
+import CoreText
 import Flutter
 import MediaPlayer
 import Photos
@@ -23,6 +24,7 @@ import Translation
   private var musicController: PsyberMusicPlayerController?
   private var translationController: PsyberIosTranslationController?
   private var mediaController: PsyberIosMediaController?
+  private var fontController: PsyberIosFontController?
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -127,6 +129,16 @@ import Translation
       mediaCtrl?.handle(call, result: result)
     }
     self.mediaController = mediaCtrl
+
+    let fontChannel = FlutterMethodChannel(
+      name: "psyber/fonts",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    let fontCtrl = PsyberIosFontController()
+    fontChannel.setMethodCallHandler { [weak fontCtrl] call, result in
+      fontCtrl?.handle(call, result: result)
+    }
+    self.fontController = fontCtrl
   }
 
   private func presentQrScanner(result: @escaping FlutterResult) {
@@ -3244,5 +3256,104 @@ private final class PsyberIosMediaRedirectDelegate: NSObject, URLSessionTaskDele
     var sanitized = request
     sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
     completionHandler(sanitized)
+  }
+}
+
+private final class PsyberIosFontController {
+  private var pendingCallbacks: [String: [FlutterResult]] = [:]
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard call.method == "ensureSystemFont" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    guard
+      let args = call.arguments as? [String: Any],
+      let postScriptName = args["postScriptName"] as? String,
+      !postScriptName.isEmpty
+    else {
+      result(["ok": false, "error": "missing_postscript_name"])
+      return
+    }
+    ensureSystemFont(postScriptName: postScriptName, result: result)
+  }
+
+  private func ensureSystemFont(postScriptName: String, result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      if let existing = UIFont(name: postScriptName, size: 17) {
+        result([
+          "ok": true,
+          "family": existing.familyName,
+          "downloaded": false,
+        ])
+        return
+      }
+
+      if self.pendingCallbacks[postScriptName] != nil {
+        self.pendingCallbacks[postScriptName]?.append(result)
+        return
+      }
+      self.pendingCallbacks[postScriptName] = [result]
+
+      let finish: ([String: Any]) -> Void = { [weak self] payload in
+        DispatchQueue.main.async {
+          guard let self, let callbacks = self.pendingCallbacks.removeValue(forKey: postScriptName) else {
+            return
+          }
+          for cb in callbacks {
+            cb(payload)
+          }
+        }
+      }
+
+      DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+        finish(["ok": false, "error": "timeout"])
+      }
+
+      let descriptor = CTFontDescriptorCreateWithNameAndSize(postScriptName as CFString, 0.0)
+      var errorMessage: String?
+      CTFontDescriptorMatchFontDescriptorsWithProgressHandler(
+        [descriptor] as CFArray,
+        nil
+      ) { state, progressParameter in
+        switch state {
+        case .didFailWithError:
+          if let dict = progressParameter as? [CFString: Any],
+            let err = dict[kCTFontDescriptorMatchingError] as? NSError
+          {
+            errorMessage = err.localizedDescription
+          } else {
+            errorMessage = "download_failed"
+          }
+          finish(["ok": false, "error": errorMessage ?? "download_failed"])
+          return false
+        case .didMatch:
+          DispatchQueue.main.async {
+            if let matched = UIFont(name: postScriptName, size: 17) {
+              finish([
+                "ok": true,
+                "family": matched.familyName,
+                "downloaded": true,
+              ])
+            }
+          }
+        case .didFinish:
+          DispatchQueue.main.async {
+            if let matched = UIFont(name: postScriptName, size: 17) {
+              finish([
+                "ok": true,
+                "family": matched.familyName,
+                "downloaded": true,
+              ])
+            } else {
+              finish(["ok": false, "error": errorMessage ?? "font_not_matched"])
+            }
+          }
+        default:
+          break
+        }
+        return true
+      }
+    }
   }
 }

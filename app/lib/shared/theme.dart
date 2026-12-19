@@ -278,6 +278,8 @@ class PsyberTheme {
     return _buildTheme(PsyberColors.forPalette(palette));
   }
 
+  static ThemeData fromColors(PsyberColors colors) => _buildTheme(colors);
+
   static ThemeData light() => _buildTheme(PsyberColors.light);
 
   static ThemeData dark() => _buildTheme(PsyberColors.dark);
