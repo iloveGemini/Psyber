@@ -498,10 +498,17 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `hub.book.readingContextMaxChars` | 字符 | `1200` | 开启「一起读」时每轮在 Dynamic Tail 注入的当前可视原文窗口字符上限；调大伴读上下文更宽，调小更轻量 |
 | `hub.libraryDirs` | 路径数组 | `[]` | 额外允许导入电子书的本机只读目录白名单 |
 
-## 8. 已拍板事项（2026-12-07 / 2026-12-14 / 2026-12-16）
+### 7.4 Phase 2c 落地契约（2026-12-18 拍板 · 精简日常感知与拆阅回执）
+
+- **Dynamic Tail `<activity_hub>` 极薄线索**：每轮 `chat` / `wake` 按需注入 ≤ 3–4 行（≤ 280 字）纯客观状态（在读/在看的书/影双人进度与批注数 + 对方在 `hub_seen_at` 后新上架/推进进度/新批注）；严格复用 `isSpoilerLocked` 守卫，剧透折叠批注仅报条数绝不泄漏正文/摘录；非静默轮结束后推进 `task_cursors['hub_seen_at']`。
+- **拆阅回执事件 `hub.note.opened`**：用户首次显式拆阅 Psyber 的剧透折叠批注（`openNote(itemId, noteId, "user")` 且 `openedByOtherAt === null`）时写入 `events(kind='hub.note.opened')`，经 `<events_notice>` 与 `pulse` `pendingRelationSignals` 客观告知一次并由 `events_notice` 游标消费。
+- **Pulse 态势感知**：`buildPulseSnapshotInput` 同步纳入 `hub.note.opened` 与 `hub.getPulseSignals(hub_seen_at)`。
+- **刻意不做**：不引入 `hub.soloSlot` / `hub.soloDailyRunsBudget` / `hub.soloMaxChaptersPerRun` 冗余配置，独处翻书由既有 `pulse.solitude` 与 `core/open.md` 自然驱动。
+
+## 8. 已拍板事项（2026-12-07 / 2026-12-14 / 2026-12-16 / 2026-12-18）
 
 1. **命名与入口**：界面叫「**架子**」，入口放左侧边栏 / RoomShell 顶栏。
-2. **顺序**：Phase 1a（影视 + `cinema` 归档）→ Phase 1b（音乐 + 网易云全形态 + 自动听歌归档）→ Phase 2a + 2b（书房建档 + EPUB/TXT/MD 解析 + 全品类 `hub.upsert` + 上下滚动暖纸阅读器与实时伴读）→ 后续按需补 Phase 2c（日常线索 + 独处翻书脉冲）、本地影音 / 游戏。
+2. **顺序**：Phase 1a（影视 + `cinema` 归档）→ Phase 1b（音乐 + 网易云全形态 + 自动听歌归档）→ Phase 2a + 2b（书房建档 + EPUB/TXT/MD 解析 + 全品类 `hub.upsert` + 上下滚动暖纸阅读器与实时伴读）→ Phase 2c（`<activity_hub>` 极薄线索 + `hub.note.opened` 回执 + Pulse 感知，已完成）→ 后续按需补本地影音 / 游戏。
 3. **客观资料来源**：影视接 **TMDB**，音乐一期接现成**网易云音乐**，书房一期**不接外部在线书库**（EPUB 自带元数据 + 纸质书手动填/上传封面）；查不到时不让 LLM 凭印象编造。
 4. **分集剧情**：digest 只基于伴看实录合并；双方都能看，超过各自进度自动折叠。
 5. **阅读器形态与导入**：采用**按章上下滚动 + 精准段落锚点**（不做左右仿真翻页）；支持客户端上传托管至 `<dataDir>/library/books/` 与 `hub.libraryDirs` 只读本地目录导入。

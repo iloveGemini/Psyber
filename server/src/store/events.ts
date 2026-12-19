@@ -20,7 +20,8 @@ export type EventKind =
   | "avatar.updated"
   | "privacy.peeked"
   | "share.opened"
-  | "request.decided";
+  | "request.decided"
+  | "hub.note.opened";
 export type EventStatus = "active" | "candidate" | "discarded" | "deleted" | "retracted";
 
 export interface StoredEvent {
@@ -1761,13 +1762,13 @@ export class EventStore {
     return map;
   }
 
-  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided） */
+  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened） */
   listUnnoticedEvents(limit = 20): StoredEvent[] {
     const cursor = this.getCursor("events_notice") ?? "";
     const rows = this.db
       .query(
         `SELECT * FROM events
-         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided')
+         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened')
            AND status = 'active'
            AND id > ?
          ORDER BY seq ASC

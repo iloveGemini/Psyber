@@ -317,10 +317,12 @@ export class ReadingActivityPlugin implements ActiveActivityProvider {
       // 纸质书/无正文书籍也可保持轻量共读提示
       const item = this.deps.hub.getItemById(itemId);
       if (!item) return null;
+      const threadHint = this.deps.hub.formatMemoryThreadHint(item.memoryThreadPath);
       const lines = [
         `<active_activity type="reading">`,
         `书名：《${item.title}》${item.creator ? `（作者：${item.creator}）` : ""}`,
         `对方当前标记位置：第 ${chapterIndex} 章（本书暂无导入电子书正文）`,
+        ...(threadHint ? [`关联长线笔记：${threadHint}`] : []),
         `</active_activity>`,
       ];
       return {
@@ -346,6 +348,10 @@ export class ReadingActivityPlugin implements ActiveActivityProvider {
       `对方正在看：第 ${ctx.chapterIndex} 章《${ctx.chapterTitle}》第 ${ctx.paraIndex + 1}/${ctx.paraCount} 段附近（${active.metadata.progressLabel ?? ""}）`,
     );
     lines.push(`你的架子进度：${rDesc}`);
+    const threadHint = this.deps.hub.formatMemoryThreadHint(ctx.item.memoryThreadPath);
+    if (threadHint) {
+      lines.push(`关联长线笔记：${threadHint}`);
+    }
 
     if (ctx.excerptParagraphs.length > 0) {
       lines.push("对方此刻屏幕上的段落：");

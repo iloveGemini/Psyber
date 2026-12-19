@@ -144,6 +144,7 @@ export interface HubBookTocView {
   hasContent: boolean;
   chapterCount: number;
   totalChars: number;
+  memoryThreadPath: string | null;
   chapters: HubBookChapterSummary[];
   participants: {
     user: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;

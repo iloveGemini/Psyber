@@ -534,4 +534,12 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!hasTurnCreatedAt) {
     db.exec("ALTER TABLE recall_mistakes ADD COLUMN turn_created_at INTEGER;");
   }
+
+  const v16 = db.query("SELECT 1 FROM _migrations WHERE version = 16").get();
+  if (!v16) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_hub_items_memory_thread ON hub_items(memory_thread_path) WHERE memory_thread_path IS NOT NULL;",
+    );
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (16, ?)").run(nowMs);
+  }
 }

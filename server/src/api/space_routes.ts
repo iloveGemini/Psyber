@@ -149,6 +149,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         folder: typeof body.folder === "string" ? body.folder : undefined,
         author: "user",
       });
+      space.markDeskUserActivity(item.path, "created");
       sse?.emit("desk.updated", { action: "created", path: item.path });
       const responseItem = isCapsuleConcealed(item.capsuleState)
         ? { ...item, content: "", raw: "" }
@@ -189,6 +190,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
       space.markDeskUserSeen(item.path);
+      space.markDeskUserActivity(item.path, "updated");
       sse?.emit("desk.updated", { action: "updated", path: item.path });
       const responseItem = isCapsuleConcealed(item.capsuleState)
         ? { ...item, content: "", raw: "" }
@@ -216,6 +218,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
       space.markDeskUserSeen(relPath);
+      space.clearDeskUserActivity(relPath);
       sse?.emit("desk.updated", { action: "deleted", path: relPath });
       return c.json({ ok: true, path: relPath });
     } catch (err) {
@@ -238,11 +241,16 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       return c.json({ error: { code: "INVALID_PATH", message: "缺少 path" } }, 400);
     }
     try {
+      const before = await space.readDeskFile(relPath, { maskSealed: true });
+      const wasConcealed = Boolean(before && isCapsuleConcealed(before.capsuleState));
       const item = await space.unsealDeskNote(relPath);
       if (!item) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
       space.markDeskUserSeen(item.path);
+      if (wasConcealed) {
+        space.markDeskUserActivity(item.path, "unsealed");
+      }
       sse?.emit("desk.updated", { action: "unsealed", path: item.path });
       return c.json({ ok: true, item });
     } catch (err) {
@@ -270,6 +278,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
       space.markDeskUserSeen(relPath);
+      space.clearDeskUserActivity(relPath);
       sse?.emit("desk.updated", { action: "moved_out", path: relPath });
       sse?.emit("drawer.updated", { scope: "mine", id: note.id });
       const responseNote = isCapsuleConcealed(note.capsuleState)
@@ -468,6 +477,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!moved) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的抽屉笔记" } }, 404);
       }
+      space.markDeskUserActivity(moved.deskPath, "moved");
       for (const req of moved.resolvedRequests) {
         events.append({
           sessionId: deps.getActiveSessionId(),
@@ -735,6 +745,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
           ...(sent.deferredByDnd ? { deferredByDnd: true } : {}),
         };
       } else if (decision === "move_to_desk" && res.deskPath) {
+        space.markDeskUserActivity(res.deskPath, "moved");
         events.append({
           sessionId: deps.getActiveSessionId(),
           role: "system",
