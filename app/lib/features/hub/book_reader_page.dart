@@ -8,10 +8,12 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
+import '../../core/storage/session_storage.dart';
 import '../../shared/theme.dart';
 import '../music/music_drawer_sheet.dart';
 import '../music/music_mini_capsule.dart';
 import 'hub_models.dart';
+import 'reader_font_loader.dart';
 
 final RegExp _bookImageTokenRe = RegExp(
   r'^\[image:media:([a-fA-F0-9]{64})(?:\|([^\]]+))?\]$',
@@ -26,6 +28,9 @@ final RegExp _footnoteDefSplitRe = RegExp(
 );
 final RegExp _footnoteInlineRefRe = RegExp(
   r'\[(\d{1,3})\]|〔(\d{1,3})〕',
+);
+final RegExp _quoteParenAccentRe = RegExp(
+  r'“[^“”\n]+”|「[^「」\n]+」|『[^『』\n]+』|（[^（）\n]+）',
 );
 
 ({String hash, String? alt})? parseBookImageToken(String paragraph) {
@@ -104,10 +109,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
   bool _readingActionBusy = false;
   bool _sendingChat = false;
 
-  // 阅读排版设置（暖纸轻量偏好）
-  double _fontSize = 16.5;
-  double _lineHeight = 1.85;
-
   // 宽屏右侧伴读栏状态（0=本章批注, 1=边读边聊）
   bool _showSidePanel = true;
   int _sideTab = 0;
@@ -117,6 +118,22 @@ class _BookReaderPageState extends State<BookReaderPage> {
   int _lastSyncedChapter = -1;
   int _lastSyncedPara = -1;
   DateTime? _lastLocalSyncAt;
+
+  ReaderPreferences get _prefs => widget.controller.readerPreferencesNotifier.value;
+  double get _fontSize => _prefs.fontSize;
+  double get _lineHeight => _prefs.lineHeight;
+
+  void _updatePrefs(ReaderPreferences next) {
+    widget.controller.setReaderPreferences(next);
+  }
+
+  _ReaderPalette _paletteFor(BuildContext ctx) =>
+      _ReaderPalette.resolve(PsyberTheme.of(ctx), _prefs.themePreset);
+
+  double get _contentMaxWidth => _prefs.marginPreset.desktopMaxWidth;
+
+  double get _horizontalPadding =>
+      _isWideViewport ? 24.0 : _prefs.marginPreset.mobileHorizontalPadding;
 
   HubBookChapterDetail? get _activeChapter => _loadedChapters[_chapterIndex];
 
@@ -142,6 +159,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.addListener(_onActivityChanged);
     widget.controller.identityNotifier.addListener(_onActivityChanged);
+    widget.controller.readerPreferencesNotifier.addListener(_onActivityChanged);
+    ReaderFontManager.instance.revision.addListener(_onActivityChanged);
+    unawaited(_ensureReaderFontReady(_prefs.fontFamily));
     unawaited(
       widget.controller.perceptionReporter.setInAppActivity(
         'reading',
@@ -167,6 +187,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     widget.controller.hubRevisionNotifier.removeListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.removeListener(_onActivityChanged);
     widget.controller.identityNotifier.removeListener(_onActivityChanged);
+    widget.controller.readerPreferencesNotifier.removeListener(_onActivityChanged);
+    ReaderFontManager.instance.revision.removeListener(_onActivityChanged);
     super.dispose();
   }
 
@@ -191,6 +213,20 @@ class _BookReaderPageState extends State<BookReaderPage> {
   void _onActivityChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  Future<void> _ensureReaderFontReady(
+    ReaderFontFamily font, {
+    bool notifyFailure = false,
+  }) async {
+    final ok = await ReaderFontManager.instance.ensureFontReady(font);
+    if (!ok && notifyFailure && mounted && _prefs.fontFamily == font) {
+      _showToast(
+        font == ReaderFontFamily.serif
+            ? '宋体系统字体暂未下载成功，已暂用预装明朝体'
+            : '楷体系统字体暂未下载成功，请连网后重试',
+      );
+    }
   }
 
   Future<void> _loadInitial() async {
@@ -884,13 +920,17 @@ class _BookReaderPageState extends State<BookReaderPage> {
     String? quoteText,
     String noteType = 'note',
   }) async {
+    final colors = _paletteFor(context).colors;
     final result = await showDialog<({String body, String quote, String noteType, bool spoilerGuard})?>(
       context: context,
-      builder: (_) => _ReaderNoteDialog(
-        chapterIndex: chapterIndex,
-        paraIndex: paraIndex,
-        initialQuote: quoteText ?? '',
-        initialNoteType: noteType,
+      builder: (_) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: _ReaderNoteDialog(
+          chapterIndex: chapterIndex,
+          paraIndex: paraIndex,
+          initialQuote: quoteText ?? '',
+          initialNoteType: noteType,
+        ),
       ),
     );
     if (result == null || result.body.isEmpty || !mounted) return;
@@ -987,31 +1027,98 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   void _showImageLightbox(String url, Map<String, String> headers, String? caption) {
-    final colors = context.colors;
+    final colors = _paletteFor(context).colors;
     showDialog<void>(
       context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: colors.letterSurface,
-        insetPadding: const EdgeInsets.all(20),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 880, maxHeight: 720),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+      builder: (ctx) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: Dialog(
+          backgroundColor: colors.letterSurface,
+          insetPadding: const EdgeInsets.all(20),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 880, maxHeight: 720),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          caption ?? '正文插图',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkDeep,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        icon: const Icon(PhosphorIconsLight.x, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: colors.hairline),
+                Flexible(
+                  child: InteractiveViewer(
+                    minScale: 0.75,
+                    maxScale: 4.0,
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Image.network(
+                        url,
+                        headers: headers,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text('插图加载失败', style: TextStyle(color: colors.inkQuiet)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showTocSheet() {
+    final toc = _toc;
+    if (toc == null || toc.chapters.isEmpty) return;
+    final colors = _paletteFor(context).colors;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: colors.letterSurface,
+      builder: (ctx) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.65,
+          minChildSize: 0.4,
+          maxChildSize: 0.9,
+          builder: (ctx, sc) => Column(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
+                padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
                 child: Row(
                   children: [
                     Expanded(
                       child: Text(
-                        caption ?? '正文插图',
+                        '目录 · 共 ${toc.chapterCount} 章',
                         style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
                           color: colors.inkDeep,
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     IconButton(
@@ -1022,22 +1129,43 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 ),
               ),
               Divider(height: 1, color: colors.hairline),
-              Flexible(
-                child: InteractiveViewer(
-                  minScale: 0.75,
-                  maxScale: 4.0,
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Image.network(
-                      url,
-                      headers: headers,
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Text('插图加载失败', style: TextStyle(color: colors.inkQuiet)),
+              Expanded(
+                child: ListView.separated(
+                  controller: sc,
+                  itemCount: toc.chapters.length,
+                  separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
+                  itemBuilder: (ctx, idx) {
+                    final ch = toc.chapters[idx];
+                    final isCur = ch.chapterIndex == _chapterIndex;
+                    final isResident = toc.residentCoord?.chapterIndex == ch.chapterIndex;
+                    return ListTile(
+                      dense: true,
+                      selected: isCur,
+                      title: Text(
+                        ch.title,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
+                          color: isCur ? colors.accent : colors.inkDeep,
+                        ),
                       ),
-                    ),
-                  ),
+                      subtitle: Text(
+                        '${ch.charCount} 字${isResident ? ' · ${_residentName()} 读到这里' : ''}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: colors.inkQuiet,
+                          fontFeatures: PsyberTheme.tabularFigures,
+                        ),
+                      ),
+                      trailing: isCur
+                          ? Icon(PhosphorIconsLight.bookmarkSimple, size: 16, color: colors.accent)
+                          : null,
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_goToChapter(ch.chapterIndex));
+                      },
+                    );
+                  },
                 ),
               ),
             ],
@@ -1047,155 +1175,425 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  void _showTocSheet() {
-    final toc = _toc;
-    if (toc == null || toc.chapters.isEmpty) return;
-    final colors = context.colors;
+  void _showTypographyMenu() {
+    final appColors = PsyberTheme.of(context);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: colors.letterSurface,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.65,
-        minChildSize: 0.4,
-        maxChildSize: 0.9,
-        builder: (ctx, sc) => Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '目录 · 共 ${toc.chapterCount} 章',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: colors.inkDeep,
+      barrierColor: Colors.black.withValues(alpha: 0.16),
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (ctx) => ValueListenableBuilder<ReaderPreferences>(
+        valueListenable: widget.controller.readerPreferencesNotifier,
+        builder: (ctx, prefs, _) => ValueListenableBuilder<int>(
+          valueListenable: ReaderFontManager.instance.revision,
+          builder: (ctx, _, __) {
+            final palette = _ReaderPalette.resolve(appColors, prefs.themePreset);
+            final colors = palette.colors;
+            final isDefault = prefs == const ReaderPreferences();
+            return Theme(
+            data: PsyberTheme.fromColors(colors),
+            child: Container(
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+                border: Border(top: BorderSide(color: colors.hairline)),
+              ),
+              child: SafeArea(
+                top: false,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '阅读主题与排版',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                          const Spacer(),
+                          if (!isDefault)
+                            TextButton(
+                              key: const Key('reader_prefs_reset'),
+                              onPressed: () => _updatePrefs(const ReaderPreferences()),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                foregroundColor: colors.inkQuiet,
+                              ),
+                              child: const Text('恢复默认', style: TextStyle(fontSize: 12.5)),
+                            ),
+                        ],
                       ),
-                    ),
+                      const SizedBox(height: 12),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: ReaderThemePreset.values.map((preset) {
+                            final selected = prefs.themePreset == preset;
+                            final preview = _ReaderPalette.resolve(appColors, preset);
+                            return Padding(
+                              padding: const EdgeInsets.only(right: 10),
+                              child: InkWell(
+                                key: Key('reader_theme_${preset.name}'),
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () => _updatePrefs(prefs.copyWith(themePreset: preset)),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 140),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: selected
+                                        ? colors.accentSoft
+                                        : colors.mineralCanvas.withValues(alpha: 0.55),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: selected ? colors.accent : colors.hairline,
+                                      width: selected ? 1.4 : 1.0,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Container(
+                                        width: 28,
+                                        height: 28,
+                                        decoration: BoxDecoration(
+                                          color: preview.colors.mineralCanvas,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: preview.colors.hairline,
+                                            width: 1.2,
+                                          ),
+                                        ),
+                                        alignment: Alignment.center,
+                                        child: Text(
+                                          '文',
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: preview.colors.inkDeep,
+                                            fontFamily: ReaderFontManager.instance
+                                                .primaryFontFamily(prefs.fontFamily),
+                                            fontFamilyFallback: ReaderFontManager.instance
+                                                .fontFamilyFallback(prefs.fontFamily),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        preset.label,
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                          color: selected ? colors.inkDeep : colors.inkQuiet,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(growable: false),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('字体', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          Expanded(
+                            child: Row(
+                              children: ReaderFontFamily.values.map((font) {
+                                final selected = prefs.fontFamily == font;
+                                final loadingFont = ReaderFontManager.instance.isLoading(font);
+                                return Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: InkWell(
+                                      key: Key('reader_font_${font.name}'),
+                                      borderRadius: BorderRadius.circular(9),
+                                      onTap: () {
+                                        _updatePrefs(prefs.copyWith(fontFamily: font));
+                                        unawaited(
+                                          _ensureReaderFontReady(font, notifyFailure: true),
+                                        );
+                                      },
+                                      child: Container(
+                                        height: 34,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: selected ? colors.accentSoft : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(9),
+                                          border: Border.all(
+                                            color: selected ? colors.accent : colors.hairline,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (loadingFont) ...[
+                                              SizedBox(
+                                                width: 11,
+                                                height: 11,
+                                                child: CircularProgressIndicator(
+                                                  strokeWidth: 1.5,
+                                                  color: selected
+                                                      ? colors.accent
+                                                      : colors.inkQuiet,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 5),
+                                            ],
+                                            Text(
+                                              font.label,
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight:
+                                                    selected ? FontWeight.w600 : FontWeight.w400,
+                                                color: selected ? colors.inkDeep : colors.inkQuiet,
+                                                fontFamily: ReaderFontManager.instance
+                                                    .primaryFontFamily(font),
+                                                fontFamilyFallback: ReaderFontManager.instance
+                                                    .fontFamilyFallback(font),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(growable: false),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('字号', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          IconButton(
+                            tooltip: '减小字号',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: prefs.fontSize > 14.0
+                                ? () => _updatePrefs(prefs.copyWith(fontSize: prefs.fontSize - 0.5))
+                                : null,
+                            icon: Text('A-', style: TextStyle(fontSize: 12.5, color: colors.inkDeep)),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: prefs.fontSize,
+                              min: 14.0,
+                              max: 24.0,
+                              divisions: 20,
+                              label: prefs.fontSize.toStringAsFixed(1),
+                              onChanged: (v) => _updatePrefs(prefs.copyWith(fontSize: v)),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '增大字号',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: prefs.fontSize < 24.0
+                                ? () => _updatePrefs(prefs.copyWith(fontSize: prefs.fontSize + 0.5))
+                                : null,
+                            icon: Text('A+', style: TextStyle(fontSize: 13, color: colors.inkDeep)),
+                          ),
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              prefs.fontSize.toStringAsFixed(1),
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: colors.inkDeep,
+                                fontFeatures: PsyberTheme.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('行距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: prefs.lineHeight,
+                              min: 1.5,
+                              max: 2.2,
+                              divisions: 14,
+                              label: prefs.lineHeight.toStringAsFixed(2),
+                              onChanged: (v) => _updatePrefs(prefs.copyWith(lineHeight: v)),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              prefs.lineHeight.toStringAsFixed(2),
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: colors.inkDeep,
+                                fontFeatures: PsyberTheme.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('字距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: prefs.letterSpacing,
+                              min: 0.0,
+                              max: 1.4,
+                              divisions: 14,
+                              label: prefs.letterSpacing.toStringAsFixed(1),
+                              onChanged: (v) => _updatePrefs(prefs.copyWith(letterSpacing: v)),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 34,
+                            child: Text(
+                              prefs.letterSpacing.toStringAsFixed(1),
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: colors.inkDeep,
+                                fontFeatures: PsyberTheme.tabularFigures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('边距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          Expanded(
+                            child: Row(
+                              children: ReaderMarginPreset.values.map((m) {
+                                final selected = prefs.marginPreset == m;
+                                return Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: InkWell(
+                                      key: Key('reader_margin_${m.name}'),
+                                      borderRadius: BorderRadius.circular(9),
+                                      onTap: () => _updatePrefs(prefs.copyWith(marginPreset: m)),
+                                      child: Container(
+                                        height: 32,
+                                        alignment: Alignment.center,
+                                        decoration: BoxDecoration(
+                                          color: selected ? colors.accentSoft : Colors.transparent,
+                                          borderRadius: BorderRadius.circular(9),
+                                          border: Border.all(
+                                            color: selected ? colors.accent : colors.hairline,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          m.label,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                            color: selected ? colors.inkDeep : colors.inkQuiet,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(growable: false),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 42,
+                            child: Text('版式', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+                          ),
+                          Expanded(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                FilterChip(
+                                  key: const Key('reader_toggle_indent'),
+                                  label: const Text('首行缩进', style: TextStyle(fontSize: 12.5)),
+                                  selected: prefs.firstLineIndent,
+                                  onSelected: (v) => _updatePrefs(prefs.copyWith(firstLineIndent: v)),
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                FilterChip(
+                                  key: const Key('reader_toggle_justify'),
+                                  label: const Text('两端对齐', style: TextStyle(fontSize: 12.5)),
+                                  selected: prefs.justifyAlign,
+                                  onSelected: (v) => _updatePrefs(prefs.copyWith(justifyAlign: v)),
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                FilterChip(
+                                  key: const Key('reader_toggle_accent_punctuation'),
+                                  label: const Text('引号括号着墨', style: TextStyle(fontSize: 12.5)),
+                                  selected: prefs.accentPunctuation,
+                                  onSelected: (v) =>
+                                      _updatePrefs(prefs.copyWith(accentPunctuation: v)),
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                  IconButton(
-                    onPressed: () => Navigator.of(ctx).pop(),
-                    icon: const Icon(PhosphorIconsLight.x, size: 18),
-                  ),
-                ],
+                ),
               ),
             ),
-            Divider(height: 1, color: colors.hairline),
-            Expanded(
-              child: ListView.separated(
-                controller: sc,
-                itemCount: toc.chapters.length,
-                separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
-                itemBuilder: (ctx, idx) {
-                  final ch = toc.chapters[idx];
-                  final isCur = ch.chapterIndex == _chapterIndex;
-                  final isResident = toc.residentCoord?.chapterIndex == ch.chapterIndex;
-                  return ListTile(
-                    dense: true,
-                    selected: isCur,
-                    title: Text(
-                      ch.title,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
-                        color: isCur ? colors.accent : colors.inkDeep,
-                      ),
-                    ),
-                    subtitle: Text(
-                      '${ch.charCount} 字${isResident ? ' · ${_residentName()} 读到这里' : ''}',
-                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                    ),
-                    trailing: isCur
-                        ? Icon(PhosphorIconsLight.bookmarkSimple, size: 16, color: colors.accent)
-                        : null,
-                    onTap: () {
-                      Navigator.of(ctx).pop();
-                      unawaited(_goToChapter(ch.chapterIndex));
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showTypographyMenu() {
-    final colors = context.colors;
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: colors.letterSurface,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('暖纸排版', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: colors.inkDeep)),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Text('字号', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                  Expanded(
-                    child: Slider(
-                      value: _fontSize,
-                      min: 14.0,
-                      max: 22.0,
-                      divisions: 8,
-                      label: _fontSize.toStringAsFixed(1),
-                      onChanged: (v) {
-                        setLocal(() {});
-                        setState(() => _fontSize = v);
-                      },
-                    ),
-                  ),
-                  Text(_fontSize.toStringAsFixed(0), style: TextStyle(fontSize: 13, color: colors.inkDeep)),
-                ],
-              ),
-              Row(
-                children: [
-                  Text('行距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                  Expanded(
-                    child: Slider(
-                      value: _lineHeight,
-                      min: 1.5,
-                      max: 2.2,
-                      divisions: 7,
-                      label: _lineHeight.toStringAsFixed(2),
-                      onChanged: (v) {
-                        setLocal(() {});
-                        setState(() => _lineHeight = v);
-                      },
-                    ),
-                  ),
-                  Text(_lineHeight.toStringAsFixed(1), style: TextStyle(fontSize: 13, color: colors.inkDeep)),
-                ],
-              ),
-            ],
-          ),
+          );
+          },
         ),
       ),
     );
   }
 
   void _showMobileNotesSheet() {
-    final colors = context.colors;
+    final colors = _paletteFor(context).colors;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: colors.letterSurface,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.65,
-        minChildSize: 0.4,
-        maxChildSize: 0.9,
-        builder: (ctx, _) => _buildNotesPane(inBottomSheet: true),
+      builder: (ctx) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.65,
+          minChildSize: 0.4,
+          maxChildSize: 0.9,
+          builder: (ctx, _) => _buildNotesPane(colors, inBottomSheet: true),
+        ),
       ),
     );
   }
@@ -1305,7 +1703,11 @@ class _BookReaderPageState extends State<BookReaderPage> {
               Expanded(
                 child: Text(
                   '第 $_chapterIndex / $total 章 · $userPct%${activeTitle != null ? ' · $activeTitle' : ''}',
-                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: colors.inkQuiet,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                  ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1313,7 +1715,11 @@ class _BookReaderPageState extends State<BookReaderPage> {
               if (residentCh > 0)
                 Text(
                   '${_residentName()} 第 $residentCh 章',
-                  style: TextStyle(fontSize: 11, color: colors.statusSuccess),
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: colors.statusSuccess,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                  ),
                 ),
             ],
           ),
@@ -1382,75 +1788,83 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   void _showFootnoteSheet(String number, String content) {
-    final colors = context.colors;
+    final colors = _paletteFor(context).colors;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
       elevation: 0,
       shape: const RoundedRectangleBorder(),
       constraints: const BoxConstraints(maxWidth: 560),
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Container(
-          margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          padding: const EdgeInsets.fromLTRB(18, 14, 14, 18),
-          decoration: BoxDecoration(
-            color: colors.letterSurface,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: colors.hairline),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: Colors.black.withValues(alpha: 0.10),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: colors.accent.withValues(alpha: 0.12),
-                      borderRadius: BorderRadius.circular(5),
+      builder: (ctx) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: SafeArea(
+          top: false,
+          child: Container(
+            margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            padding: const EdgeInsets.fromLTRB(18, 14, 14, 18),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: colors.hairline),
+              boxShadow: <BoxShadow>[
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.10),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: colors.accent.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        '注释 [$number]',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: colors.accent,
+                        ),
+                      ),
                     ),
-                    child: Text(
-                      '注释 [$number]',
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: Icon(PhosphorIconsLight.x, size: 17, color: colors.inkQuiet),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 280),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      content,
                       style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: colors.accent,
+                        fontSize: 14.5,
+                        height: 1.7,
+                        letterSpacing: 0.2,
+                        color: colors.inkDeep,
+                        fontFamily: ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily),
+                        fontFamilyFallback:
+                            ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily),
+                        locale: const Locale('zh', 'CN'),
                       ),
                     ),
                   ),
-                  const Spacer(),
-                  IconButton(
-                    tooltip: '关闭',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => Navigator.of(ctx).pop(),
-                    icon: Icon(PhosphorIconsLight.x, size: 17, color: colors.inkQuiet),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 280),
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    content,
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      height: 1.7,
-                      color: colors.inkDeep,
-                    ),
-                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1544,25 +1958,47 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
+  bool _shouldIndentParagraph(String text, {required bool isFootnoteDef}) {
+    if (!_prefs.firstLineIndent || isFootnoteDef) return false;
+    final trimmed = text.trim();
+    if (trimmed.length <= 4) return false;
+    if (text.startsWith('\u3000') || text.startsWith('  ')) return false;
+    return true;
+  }
+
   Widget _buildParagraphText(
-    PsyberColors colors,
+    _ReaderPalette palette,
     String text,
     List<HubNoteView> highlightNotes, {
     Map<String, String> footnotes = const <String, String>{},
     bool isFootnoteDef = false,
     bool interactiveFootnotes = true,
   }) {
+    final colors = palette.colors;
+    final fontFamily = ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily);
+    final fontFallback = ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily);
     final baseStyle = isFootnoteDef
         ? TextStyle(
             fontSize: math.max(12.5, _fontSize - 2.5),
             height: 1.65,
+            letterSpacing: 0.1,
             color: colors.inkQuiet,
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFallback,
+            locale: const Locale('zh', 'CN'),
           )
         : TextStyle(
             fontSize: _fontSize,
             height: _lineHeight,
+            letterSpacing: _prefs.letterSpacing,
             color: colors.inkDeep,
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFallback,
+            locale: const Locale('zh', 'CN'),
           );
+    final textAlign =
+        (_prefs.justifyAlign && !isFootnoteDef) ? TextAlign.justify : TextAlign.start;
+    final shouldIndent = _shouldIndentParagraph(text, isFootnoteDef: isFootnoteDef);
     final activeFootnotes = isFootnoteDef ? const <String, String>{} : footnotes;
 
     final ranges = <({int start, int end, bool isResident})>[];
@@ -1608,8 +2044,15 @@ class _BookReaderPageState extends State<BookReaderPage> {
           return num != null && activeFootnotes.containsKey(num);
         });
 
-    if (ranges.isEmpty && !hasFootnoteMatch) {
-      return Text(text, style: baseStyle);
+    final accentRanges = (_prefs.accentPunctuation && !isFootnoteDef)
+        ? _quoteParenAccentRe
+            .allMatches(text)
+            .map((m) => (start: m.start, end: m.end))
+            .toList(growable: false)
+        : const <({int start, int end})>[];
+
+    if (ranges.isEmpty && accentRanges.isEmpty && !hasFootnoteMatch && !shouldIndent) {
+      return Text(text, style: baseStyle, textAlign: textAlign);
     }
 
     ranges.sort((a, b) => a.start != b.start ? a.start.compareTo(b.start) : b.end.compareTo(a.end));
@@ -1624,39 +2067,63 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
 
     final spans = <InlineSpan>[];
-    var cursor = 0;
+    if (shouldIndent) {
+      spans.add(
+        WidgetSpan(
+          child: SizedBox(width: _fontSize * 2),
+        ),
+      );
+    }
+
+    final boundaries = <int>{0, text.length};
     for (final r in merged) {
-      if (r.start > cursor) {
-        _appendTextWithFootnotes(
-          spans,
-          text.substring(cursor, r.start),
-          null,
-          activeFootnotes,
-          colors,
-          interactive: interactiveFootnotes,
+      boundaries.add(r.start);
+      boundaries.add(r.end);
+    }
+    for (final a in accentRanges) {
+      boundaries.add(a.start);
+      boundaries.add(a.end);
+    }
+    final sortedBounds = boundaries.toList()..sort();
+
+    for (var i = 0; i + 1 < sortedBounds.length; i++) {
+      final segStart = sortedBounds[i];
+      final segEnd = sortedBounds[i + 1];
+      if (segStart >= segEnd) continue;
+
+      ({int start, int end, bool isResident})? activeHighlight;
+      for (final r in merged) {
+        if (r.start <= segStart && r.end >= segEnd) {
+          activeHighlight = r;
+          break;
+        }
+      }
+      var isAccented = false;
+      for (final a in accentRanges) {
+        if (a.start <= segStart && a.end >= segEnd) {
+          isAccented = true;
+          break;
+        }
+      }
+
+      TextStyle? segStyle;
+      if (activeHighlight != null || isAccented) {
+        final hlColor = activeHighlight != null
+            ? (activeHighlight.isResident ? palette.residentHighlight : palette.userHighlight)
+            : null;
+        segStyle = TextStyle(
+          color: isAccented ? palette.punctuationAccent : null,
+          backgroundColor: hlColor?.withValues(alpha: palette.highlightBgAlpha),
+          decoration: hlColor != null ? TextDecoration.underline : null,
+          decorationColor: hlColor?.withValues(alpha: 0.78),
+          decorationThickness: hlColor != null ? 1.4 : null,
         );
       }
-      final hlColor = r.isResident ? colors.statusSuccess : colors.accent;
+
       _appendTextWithFootnotes(
         spans,
-        text.substring(r.start, r.end),
-        TextStyle(
-          backgroundColor: hlColor.withValues(alpha: 0.14),
-          decoration: TextDecoration.underline,
-          decorationColor: hlColor.withValues(alpha: 0.72),
-          decorationThickness: 1.4,
-        ),
-        activeFootnotes,
-        colors,
-        interactive: interactiveFootnotes,
-      );
-      cursor = r.end;
-    }
-    if (cursor < text.length) {
-      _appendTextWithFootnotes(
-        spans,
-        text.substring(cursor),
-        null,
+        text.substring(segStart, segEnd),
+        segStyle,
         activeFootnotes,
         colors,
         interactive: interactiveFootnotes,
@@ -1665,10 +2132,14 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
     return Text.rich(
       TextSpan(style: baseStyle, children: spans),
+      textAlign: textAlign,
     );
   }
 
-  List<Widget> _buildChapterItems(PsyberColors colors, HubBookChapterDetail detail) {
+  List<Widget> _buildChapterItems(_ReaderPalette palette, HubBookChapterDetail detail) {
+    final colors = palette.colors;
+    final hPad = _horizontalPadding;
+    final maxW = _contentMaxWidth;
     final ch = detail.chapterIndex;
     final notesByPara = _groupNotesByPara(ch, detail.notes);
     final chapterFootnotes = _getChapterFootnotes(detail);
@@ -1689,55 +2160,57 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final topSafe = MediaQuery.paddingOf(context).top;
     final items = <Widget>[];
 
-    // 章节标题头（禁止被划词选中；第 1 章与中心锚点章保持固定顶部留白，避免上滑预载上一章时中心锚点跳动）
+    // 章节标题头（居中书卷样式 + 细横线；禁止被划词选中；第 1 章与中心锚点章保持固定顶部留白，避免上滑预载上一章时中心锚点跳动）
     items.add(
       SelectionContainer.disabled(
         child: Padding(
           key: _headerKeyFor(ch),
           padding: EdgeInsets.fromLTRB(
-            22,
-            (ch == 1 || ch == _anchorChapter) ? topSafe + 112 : 12,
-            22,
+            hPad,
+            (ch == 1 || ch == _anchorChapter) ? topSafe + 112 : 20,
+            hPad,
             0,
           ),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 680),
+              constraints: BoxConstraints(maxWidth: maxW),
               child: Padding(
-                padding: const EdgeInsets.only(bottom: 24),
+                padding: const EdgeInsets.only(bottom: 22),
                 child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     Text(
                       '第 $ch 章',
+                      textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: 12.5,
-                        letterSpacing: 1.2,
-                        color: colors.accent,
+                        fontSize: 12,
+                        letterSpacing: 2.0,
+                        color: colors.inkQuiet,
                         fontWeight: FontWeight.w500,
                       ),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     Text(
                       detail.title,
-                      style: TextStyle(
+                      textAlign: TextAlign.center,
+                      style: PsyberTheme.editorialSerif.copyWith(
                         fontSize: _fontSize + 6,
-                        fontWeight: FontWeight.w700,
-                        height: 1.35,
+                        fontWeight: FontWeight.w600,
+                        height: 1.38,
+                        letterSpacing: 1.0,
                         color: colors.inkDeep,
+                        fontFamily: ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily),
+                        fontFamilyFallback:
+                            ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily),
+                        locale: const Locale('zh', 'CN'),
                       ),
                     ),
-                    if (ch == _anchorChapter) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        _isWideViewport
-                            ? '长按或拖选文字可划线摘录与批注'
-                            : '长按或拖选文字可划线摘录与批注 · 滑动隐藏顶栏，轻点正文唤出',
-                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                      ),
-                    ],
-                    const SizedBox(height: 12),
-                    Divider(color: colors.hairline),
+                    const SizedBox(height: 14),
+                    Divider(
+                      height: 1,
+                      thickness: 0.8,
+                      color: colors.inkDeep.withValues(alpha: 0.22),
+                    ),
                   ],
                 ),
               ),
@@ -1760,6 +2233,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final isMultiChecked = _multiSelectMode &&
           _selectedParas.contains((chapterIndex: ch, paraIndex: paraIdx));
       final imgToken = parseBookImageToken(text);
+      final isFootnoteDef = chapterFootnotes.defParaIndices.contains(paraIdx);
+      final paraBottomGap = isFootnoteDef
+          ? 8.0
+          : (_prefs.firstLineIndent ? 10.0 : 16.0);
 
       Widget paragraphWidget;
       if (_multiSelectMode) {
@@ -1816,11 +2293,11 @@ class _BookReaderPageState extends State<BookReaderPage> {
                             ),
                           )
                         : _buildParagraphText(
-                            colors,
+                            palette,
                             text,
                             highlightNotes,
                             footnotes: chapterFootnotes.notes,
-                            isFootnoteDef: chapterFootnotes.defParaIndices.contains(paraIdx),
+                            isFootnoteDef: isFootnoteDef,
                             interactiveFootnotes: false,
                           ),
                   ),
@@ -1842,13 +2319,13 @@ class _BookReaderPageState extends State<BookReaderPage> {
         );
       } else {
         paragraphWidget = Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
           child: _buildParagraphText(
-            colors,
+            palette,
             text,
             highlightNotes,
             footnotes: chapterFootnotes.notes,
-            isFootnoteDef: chapterFootnotes.defParaIndices.contains(paraIdx),
+            isFootnoteDef: isFootnoteDef,
           ),
         );
       }
@@ -1856,12 +2333,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
       items.add(
         Padding(
           key: _paraKeyFor(ch, paraIdx),
-          padding: const EdgeInsets.symmetric(horizontal: 22),
+          padding: EdgeInsets.symmetric(horizontal: hPad),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 680),
+              constraints: BoxConstraints(maxWidth: maxW),
               child: Padding(
-                padding: const EdgeInsets.only(bottom: 14),
+                padding: EdgeInsets.only(bottom: paraBottomGap),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -1869,7 +2346,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     if (imgToken != null && isImageSelected)
                       SelectionContainer.disabled(
                         child: Padding(
-                          padding: const EdgeInsets.only(top: 6, left: 10, right: 10),
+                          padding: const EdgeInsets.only(top: 6, left: 6, right: 6),
                           child: Wrap(
                             spacing: 8,
                             runSpacing: 6,
@@ -1901,7 +2378,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     if (paraNotes.isNotEmpty)
                       SelectionContainer.disabled(
                         child: Padding(
-                          padding: const EdgeInsets.only(top: 4, left: 10, right: 10),
+                          padding: const EdgeInsets.only(top: 4, left: 6, right: 6),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: paraNotes
@@ -1924,10 +2401,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
       items.add(
         SelectionContainer.disabled(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(22, 20, 22, 34),
+            padding: EdgeInsets.fromLTRB(hPad, 20, hPad, 34),
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680),
+                constraints: BoxConstraints(maxWidth: maxW),
                 child: Row(
                   children: [
                     Expanded(child: Divider(color: colors.hairline)),
@@ -1956,10 +2433,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
       items.add(
         SelectionContainer.disabled(
           child: Padding(
-            padding: EdgeInsets.fromLTRB(22, 24, 22, bottomInset),
+            padding: EdgeInsets.fromLTRB(hPad, 24, hPad, bottomInset),
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680),
+                constraints: BoxConstraints(maxWidth: maxW),
                 child: Column(
                   children: [
                     Divider(color: colors.hairline),
@@ -2136,7 +2613,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  Widget _buildReaderBody(PsyberColors colors) {
+  Widget _buildReaderBody(_ReaderPalette palette) {
+    final colors = palette.colors;
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -2207,7 +2685,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     for (int ch = _minLoadedChapter; ch <= _anchorChapter - 1; ch++) {
       final detail = _loadedChapters[ch];
       if (detail == null) continue;
-      final reversedItems = _buildChapterItems(colors, detail).reversed.toList(growable: false);
+      final reversedItems = _buildChapterItems(palette, detail).reversed.toList(growable: false);
       slivers.add(
         SliverList(
           delegate: SliverChildListDelegate(reversedItems),
@@ -2219,7 +2697,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     slivers.add(
       SliverList(
         key: _centerKey,
-        delegate: SliverChildListDelegate(_buildChapterItems(colors, anchorDetail)),
+        delegate: SliverChildListDelegate(_buildChapterItems(palette, anchorDetail)),
       ),
     );
 
@@ -2229,7 +2707,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (detail == null) continue;
       slivers.add(
         SliverList(
-          delegate: SliverChildListDelegate(_buildChapterItems(colors, detail)),
+          delegate: SliverChildListDelegate(_buildChapterItems(palette, detail)),
         ),
       );
     }
@@ -2381,8 +2859,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  Widget _buildNotesPane({bool inBottomSheet = false}) {
-    final colors = context.colors;
+  Widget _buildNotesPane(PsyberColors colors, {bool inBottomSheet = false}) {
     final notes = _activeChapter?.notes ?? const <HubNoteView>[];
     return Column(
       children: [
@@ -2520,8 +2997,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  Widget _buildSideChatPane() {
-    final colors = context.colors;
+  Widget _buildSideChatPane(PsyberColors colors) {
     return Column(
       children: [
         if (!_isCoReadingThisBook)
@@ -2721,7 +3197,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               icon: const Icon(PhosphorIconsLight.listBullets, size: 20),
                             ),
                             IconButton(
-                              tooltip: '字号与行距',
+                              key: const Key('reader_typography_button'),
+                              tooltip: '主题与排版',
                               onPressed: _showTypographyMenu,
                               icon: const Icon(PhosphorIconsLight.textAa, size: 20),
                             ),
@@ -2951,6 +3428,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: colors.inkQuiet.withValues(alpha: 0.78),
+                                  fontFeatures: PsyberTheme.tabularFigures,
                                 ),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -2984,6 +3462,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                 style: TextStyle(
                                   fontSize: 11,
                                   color: colors.statusSuccess.withValues(alpha: 0.85),
+                                  fontFeatures: PsyberTheme.tabularFigures,
                                 ),
                               ),
                           ],
@@ -3002,79 +3481,91 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.colors;
+    final palette = _paletteFor(context);
+    final colors = palette.colors;
     final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     final mediaPadding = MediaQuery.paddingOf(context);
     final topSafe = mediaPadding.top;
     final bottomSafe = mediaPadding.bottom;
     final chromeVisible = isWide || _showChrome || _multiSelectMode;
     final showMobileChromeOverlays = !isWide && !_loading && _error == null;
+    final overlayStyle = colors.isDark
+        ? SystemUiOverlayStyle.light
+        : SystemUiOverlayStyle.dark;
 
-    return Scaffold(
-      backgroundColor: colors.mineralCanvas,
-      body: LayoutBuilder(
-        builder: (context, constraints) => Stack(
-          children: [
-            Row(
+    return Theme(
+      data: PsyberTheme.fromColors(colors),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: overlayStyle,
+        child: Scaffold(
+          backgroundColor: colors.mineralCanvas,
+          body: LayoutBuilder(
+            builder: (context, constraints) => Stack(
               children: [
-                Expanded(child: _buildReaderBody(colors)),
-                if (isWide && _showSidePanel) ...[
-                  VerticalDivider(width: 1, color: colors.hairline),
-                  SizedBox(
-                    width: 340,
-                    child: Container(
-                      color: colors.letterSurface,
-                      child: AnimatedPadding(
-                        duration: const Duration(milliseconds: 220),
-                        curve: Curves.easeOutCubic,
-                        padding: EdgeInsets.only(
-                          top: chromeVisible ? topSafe + 98 : topSafe,
-                        ),
-                        child: Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.all(10),
-                              child: SegmentedButton<int>(
-                                segments: const <ButtonSegment<int>>[
-                                  ButtonSegment<int>(value: 0, label: Text('本章批注')),
-                                  ButtonSegment<int>(value: 1, label: Text('边读边聊')),
-                                ],
-                                selected: <int>{_sideTab},
-                                onSelectionChanged: (s) => setState(() => _sideTab = s.first),
-                              ),
+                Row(
+                  children: [
+                    Expanded(child: _buildReaderBody(palette)),
+                    if (isWide && _showSidePanel) ...[
+                      VerticalDivider(width: 1, color: colors.hairline),
+                      SizedBox(
+                        width: 340,
+                        child: Container(
+                          color: colors.letterSurface,
+                          child: AnimatedPadding(
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            padding: EdgeInsets.only(
+                              top: chromeVisible ? topSafe + 98 : topSafe,
                             ),
-                            Divider(height: 1, color: colors.hairline),
-                            Expanded(
-                              child: _sideTab == 0 ? _buildNotesPane() : _buildSideChatPane(),
+                            child: Column(
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: SegmentedButton<int>(
+                                    segments: const <ButtonSegment<int>>[
+                                      ButtonSegment<int>(value: 0, label: Text('本章批注')),
+                                      ButtonSegment<int>(value: 1, label: Text('边读边聊')),
+                                    ],
+                                    selected: <int>{_sideTab},
+                                    onSelectionChanged: (s) => setState(() => _sideTab = s.first),
+                                  ),
+                                ),
+                                Divider(height: 1, color: colors.hairline),
+                                Expanded(
+                                  child: _sideTab == 0
+                                      ? _buildNotesPane(colors)
+                                      : _buildSideChatPane(colors),
+                                ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
                       ),
+                    ],
+                  ],
+                ),
+                if (showMobileChromeOverlays) _buildMobileSubtleHeader(colors),
+                if (showMobileChromeOverlays && !_multiSelectMode)
+                  _buildMobileSubtleFooter(colors),
+                _buildTopChrome(colors, isWide),
+                if (_multiSelectMode) _buildMultiSelectBar(colors),
+                MusicMiniCapsule(
+                  controller: widget.controller.musicController,
+                  viewportSize: constraints.biggest,
+                  preferBottom: true,
+                  bottomClearance: _multiSelectMode
+                      ? math.max(88.0, bottomSafe + 76.0)
+                      : (showMobileChromeOverlays ? bottomSafe + 46.0 : 20.0),
+                  onOpenDrawer: () => unawaited(
+                    showMusicDrawerSheet(
+                      context,
+                      controller: widget.controller,
                     ),
                   ),
-                ],
+                ),
               ],
             ),
-            if (showMobileChromeOverlays) _buildMobileSubtleHeader(colors),
-            if (showMobileChromeOverlays && !_multiSelectMode)
-              _buildMobileSubtleFooter(colors),
-            _buildTopChrome(colors, isWide),
-            if (_multiSelectMode) _buildMultiSelectBar(colors),
-            MusicMiniCapsule(
-              controller: widget.controller.musicController,
-              viewportSize: constraints.biggest,
-              preferBottom: true,
-              bottomClearance: _multiSelectMode
-                  ? math.max(88.0, bottomSafe + 76.0)
-                  : (showMobileChromeOverlays ? bottomSafe + 46.0 : 20.0),
-              onOpenDrawer: () => unawaited(
-                showMusicDrawerSheet(
-                  context,
-                  controller: widget.controller,
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -3193,5 +3684,143 @@ class _ReaderNoteDialogState extends State<_ReaderNoteDialog> {
         ),
       ],
     );
+  }
+}
+
+/// 阅读器局部纸张与高亮配色（独立于全局 App 主题，保持静室信笺克制质感）。
+class _ReaderPalette {
+  const _ReaderPalette({
+    required this.colors,
+    required this.userHighlight,
+    required this.residentHighlight,
+    required this.punctuationAccent,
+  });
+
+  final PsyberColors colors;
+  final Color userHighlight;
+  final Color residentHighlight;
+  final Color punctuationAccent;
+
+  double get highlightBgAlpha => colors.isDark ? 0.22 : 0.18;
+
+  static _ReaderPalette resolve(PsyberColors appColors, ReaderThemePreset preset) {
+    switch (preset) {
+      case ReaderThemePreset.followApp:
+        return _ReaderPalette(
+          colors: appColors,
+          userHighlight: appColors.isDark
+              ? const Color(0xFFC9A46C)
+              : const Color(0xFFB8864B),
+          residentHighlight: appColors.statusSuccess,
+          punctuationAccent: appColors.isDark
+              ? const Color(0xFFC98F73)
+              : const Color(0xFF9E5A42),
+        );
+      case ReaderThemePreset.warmPaper:
+        return _ReaderPalette(
+          colors: PsyberColors.light.copyWith(
+            mineralCanvas: const Color(0xFFF7F5F0),
+            letterSurface: const Color(0xFFFFFFFF),
+            celadonWash: const Color(0xFFEFECE5),
+            inkDeep: const Color(0xFF242320),
+            inkQuiet: const Color(0xFF6E6B64),
+            inkFaint: const Color(0xFF9B978E),
+            hairline: const Color(0xFFE6E2D8),
+            accent: const Color(0xFF3D3A34),
+            onAccent: const Color(0xFFFFFFFF),
+            accentSoft: const Color(0xFFECE8DF),
+            accentBorder: const Color(0xFFD4CEC2),
+            statusSuccess: const Color(0xFF55755D),
+            isDark: false,
+          ),
+          userHighlight: const Color(0xFFB8864B),
+          residentHighlight: const Color(0xFF55755D),
+          punctuationAccent: const Color(0xFF9E5A42),
+        );
+      case ReaderThemePreset.vintagePaper:
+        return _ReaderPalette(
+          colors: PsyberColors.light.copyWith(
+            mineralCanvas: const Color(0xFFEFE6D5),
+            letterSurface: const Color(0xFFF6EFE1),
+            celadonWash: const Color(0xFFE6DAC4),
+            inkDeep: const Color(0xFF352B21),
+            inkQuiet: const Color(0xFF7A6A58),
+            inkFaint: const Color(0xFFA2917D),
+            hairline: const Color(0xFFDFD3BE),
+            accent: const Color(0xFF5A4531),
+            onAccent: const Color(0xFFFAF5EC),
+            accentSoft: const Color(0xFFE5D7BF),
+            accentBorder: const Color(0xFFCCBA9E),
+            statusSuccess: const Color(0xFF4E7258),
+            isDark: false,
+          ),
+          userHighlight: const Color(0xFFA86B2D),
+          residentHighlight: const Color(0xFF4E7258),
+          punctuationAccent: const Color(0xFFA2644C),
+        );
+      case ReaderThemePreset.celadonPaper:
+        return _ReaderPalette(
+          colors: PsyberColors.light.copyWith(
+            mineralCanvas: const Color(0xFFE8EFE9),
+            letterSurface: const Color(0xFFF1F6F2),
+            celadonWash: const Color(0xFFDCE7DE),
+            inkDeep: const Color(0xFF243028),
+            inkQuiet: const Color(0xFF5F7065),
+            inkFaint: const Color(0xFF8A9A8F),
+            hairline: const Color(0xFFD2DFD4),
+            accent: const Color(0xFF364B3E),
+            onAccent: const Color(0xFFF4F9F5),
+            accentSoft: const Color(0xFFD7E5DA),
+            accentBorder: const Color(0xFFB8CDBE),
+            statusSuccess: const Color(0xFF3F6F52),
+            isDark: false,
+          ),
+          userHighlight: const Color(0xFF9C7A3C),
+          residentHighlight: const Color(0xFF3F6F52),
+          punctuationAccent: const Color(0xFF8C6444),
+        );
+      case ReaderThemePreset.obsidianNight:
+        return _ReaderPalette(
+          colors: PsyberColors.dark.copyWith(
+            mineralCanvas: const Color(0xFF1F1F1D),
+            letterSurface: const Color(0xFF292927),
+            celadonWash: const Color(0xFF343431),
+            inkDeep: const Color(0xFFD8D8D2),
+            inkQuiet: const Color(0xFF8E8E87),
+            inkFaint: const Color(0xFF676761),
+            hairline: const Color(0xFF3B3B37),
+            accent: const Color(0xFFD6D5CE),
+            onAccent: const Color(0xFF222220),
+            accentSoft: const Color(0xFF393935),
+            accentBorder: const Color(0xFF52524C),
+            statusSuccess: const Color(0xFF6E9C7B),
+            isDark: true,
+          ),
+          userHighlight: const Color(0xFFC9A46C),
+          residentHighlight: const Color(0xFF6E9C7B),
+          punctuationAccent: const Color(0xFFC98F73),
+        );
+      case ReaderThemePreset.deepInk:
+        return _ReaderPalette(
+          colors: PsyberColors.dark.copyWith(
+            mineralCanvas: const Color(0xFF141413),
+            letterSurface: const Color(0xFF1D1D1B),
+            celadonWash: const Color(0xFF262623),
+            inkDeep: const Color(0xFFAFAEA7),
+            inkQuiet: const Color(0xFF6E6D67),
+            inkFaint: const Color(0xFF51504B),
+            hairline: const Color(0xFF2C2C29),
+            accent: const Color(0xFFB8B7AF),
+            onAccent: const Color(0xFF181817),
+            accentSoft: const Color(0xFF2B2B28),
+            accentBorder: const Color(0xFF42423D),
+            statusSuccess: const Color(0xFF5B8467),
+            isDark: true,
+          ),
+          userHighlight: const Color(0xFFA6895B),
+          residentHighlight: const Color(0xFF5B8467),
+          punctuationAccent: const Color(0xFFB4826A),
+        );
+    }
   }
 }

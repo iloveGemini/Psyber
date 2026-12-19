@@ -1120,6 +1120,157 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(capsuleFinder).dy, closeTo(normalTop, 0.5));
   });
+
+  test('ReaderPreferences 序列化与越界钳制正确', () {
+    const custom = ReaderPreferences(
+      themePreset: ReaderThemePreset.vintagePaper,
+      fontFamily: ReaderFontFamily.kai,
+      fontSize: 20.5,
+      lineHeight: 2.0,
+      letterSpacing: 0.8,
+      marginPreset: ReaderMarginPreset.wide,
+      firstLineIndent: false,
+      justifyAlign: false,
+    );
+    final decoded = ReaderPreferences.fromJson(custom.toJson());
+    expect(decoded, custom);
+
+    final clamped = ReaderPreferences.fromJson(const <String, Object?>{
+      'themePreset': 'unknown',
+      'fontFamily': 'unknown',
+      'fontSize': 99.0,
+      'lineHeight': 0.5,
+      'letterSpacing': -3.0,
+      'marginPreset': 'unknown',
+    });
+    expect(clamped.themePreset, ReaderThemePreset.followApp);
+    expect(clamped.fontFamily, ReaderFontFamily.serif);
+    expect(clamped.fontSize, 24.0);
+    expect(clamped.lineHeight, 1.5);
+    expect(clamped.letterSpacing, 0.0);
+    expect(clamped.marginPreset, ReaderMarginPreset.medium);
+  });
+
+  testWidgets('BookReaderPage 中文阅读主题、字体与排版控制及持久化生效', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage();
+    await storage.save(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3847',
+        token: 'book-test-token',
+        deviceId: 'dev-book',
+        deviceName: 'BookTest',
+        instanceId: 'inst-book-test',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    await controller.initialize();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_zh_theme_prefs';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '中文纸张排版测试',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 400,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 静室读卷', charCount: 400, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章 静室读卷',
+        paragraphs: <String>[
+          '窗外松风拂过瓦檐，案上摊开一卷“旧书”（也是老友所赠），墨色温润而不刺眼。',
+          '短行',
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '中文纸张排版测试',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 默认启用首行缩进、两端对齐与引号括号着墨，章标题居中显示
+    final chapterTitle = tester.widget<Text>(find.text('第一章 静室读卷').last);
+    expect(chapterTitle.textAlign, TextAlign.center);
+    final initialPara = tester.widget<Text>(find.textContaining('窗外松风拂过瓦檐'));
+    expect(initialPara.textAlign, TextAlign.justify);
+    expect(initialPara.textSpan, isNotNull);
+    var foundQuoteAccent = false;
+    var foundParenAccent = false;
+    initialPara.textSpan!.visitChildren((span) {
+      if (span is TextSpan) {
+        if (span.text == '“旧书”' && span.style?.color == const Color(0xFF9E5A42)) {
+          foundQuoteAccent = true;
+        }
+        if (span.text == '（也是老友所赠）' && span.style?.color == const Color(0xFF9E5A42)) {
+          foundParenAccent = true;
+        }
+      }
+      return true;
+    });
+    expect(foundQuoteAccent, isTrue);
+    expect(foundParenAccent, isTrue);
+
+    // 2. 打开阅读主题与排版面板，切换到「古籍」纸张、「楷体」、关闭首行缩进、两端对齐与引号括号着墨
+    await tester.tap(find.byKey(const Key('reader_typography_button')));
+    await tester.pumpAndSettle();
+    expect(find.text('阅读主题与排版'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('reader_theme_vintagePaper')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_font_kai')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toggle_indent')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toggle_justify')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toggle_accent_punctuation')));
+    await tester.pumpAndSettle();
+
+    expect(controller.readerPreferencesNotifier.value.themePreset, ReaderThemePreset.vintagePaper);
+    expect(controller.readerPreferencesNotifier.value.fontFamily, ReaderFontFamily.kai);
+    expect(controller.readerPreferencesNotifier.value.firstLineIndent, isFalse);
+    expect(controller.readerPreferencesNotifier.value.justifyAlign, isFalse);
+    expect(controller.readerPreferencesNotifier.value.accentPunctuation, isFalse);
+
+    final persisted = await storage.loadReaderPreferences();
+    expect(persisted.themePreset, ReaderThemePreset.vintagePaper);
+    expect(persisted.fontFamily, ReaderFontFamily.kai);
+
+    // 校验阅读器 Scaffold 背景已切为「古籍」暖纸色 #EFE6D5
+    final readerScaffold = tester.widget<Scaffold>(
+      find.descendant(of: find.byType(BookReaderPage), matching: find.byType(Scaffold)),
+    );
+    expect(readerScaffold.backgroundColor, const Color(0xFFEFE6D5));
+
+    // 3. 点击「恢复默认」回到默认配置
+    await tester.tap(find.byKey(const Key('reader_prefs_reset')));
+    await tester.pumpAndSettle();
+    expect(controller.readerPreferencesNotifier.value, const ReaderPreferences());
+  });
 }
 
 class _FlakyBookImportApiClient extends FakePsyberApiClient {
