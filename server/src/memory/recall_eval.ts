@@ -938,16 +938,76 @@ export async function prepareMoments(opts: {
   timeZone: string;
   decisionClient: DecisionClient;
   concurrency?: number;
+  /** 可选起始逻辑日（YYYY-MM-DD，含当日），用于大库仅截取近期高质量区间 */
+  sinceDay?: string;
+  /** 可选分类前上限条数（优先保留有 recall_feedback / recall_mistakes 锚点的轮次，其余确定性均匀抽样） */
+  maxTurns?: number;
+  seed?: number;
   onProgress?: (done: number, total: number) => void;
 }): Promise<ClassifiedMoment[]> {
-  const allTurns = await extractReplayTurns(opts.dataDir, opts.timeZone);
+  let allTurns = await extractReplayTurns(opts.dataDir, opts.timeZone);
+  if (opts.sinceDay) {
+    allTurns = allTurns.filter((t) => t.day >= opts.sinceDay!);
+  }
   const pool = new SnapshotPool(opts.dataDir, opts.timeZone);
 
   try {
+    // 若指定 maxTurns，优先保留有真实人工反馈/错题记录的锚点轮次，并均衡纳入 recall_traces 活跃轮次与普通轮次
+    let preSelected = allTurns;
+    if (opts.maxTurns && opts.maxTurns > 0 && allTurns.length > opts.maxTurns) {
+      const anchorTurnIds = new Set<string>();
+      const tracedTurnIds = new Set<string>();
+      try {
+        const roDb = new Database(path.join(opts.dataDir, "psyber.sqlite"), { readonly: true });
+        try {
+          for (const tbl of ["recall_feedback", "recall_mistakes"]) {
+            const exists = roDb
+              .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
+              .get(tbl);
+            if (exists) {
+              const rows = roDb
+                .query(`SELECT DISTINCT turn_id FROM ${tbl} WHERE turn_id IS NOT NULL`)
+                .all() as Array<{ turn_id: string }>;
+              for (const r of rows) {
+                if (r.turn_id) anchorTurnIds.add(r.turn_id);
+              }
+            }
+          }
+          const hasTraces = roDb
+            .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recall_traces'")
+            .get();
+          if (hasTraces) {
+            const rows = roDb
+              .query("SELECT DISTINCT turn_id FROM recall_traces WHERE turn_id IS NOT NULL")
+              .all() as Array<{ turn_id: string }>;
+            for (const r of rows) {
+              if (r.turn_id && !anchorTurnIds.has(r.turn_id)) tracedTurnIds.add(r.turn_id);
+            }
+          }
+        } finally {
+          roDb.close();
+        }
+      } catch {
+        // 忽略锚点查询失败
+      }
+      const anchors = allTurns.filter((t) => anchorTurnIds.has(t.turnId));
+      const traced = allTurns.filter((t) => tracedTurnIds.has(t.turnId));
+      const rest = allTurns.filter(
+        (t) => !anchorTurnIds.has(t.turnId) && !tracedTurnIds.has(t.turnId),
+      );
+      const remainBudget = Math.max(0, opts.maxTurns - anchors.length);
+      const seed = opts.seed ?? 20261219;
+      const tracedQuota = Math.min(traced.length, Math.ceil(remainBudget * 0.55));
+      const pickedTraced = deterministicShuffle(traced, seed + 17).slice(0, tracedQuota);
+      const restQuota = Math.max(0, remainBudget - pickedTraced.length);
+      const pickedRest = deterministicShuffle(rest, seed).slice(0, restQuota);
+      preSelected = [...anchors, ...pickedTraced, ...pickedRest].sort((a, b) => a.seq - b.seq);
+    }
+
     // 过滤掉快照里尚无任何可召回卡片的轮次（如创世第一天）
     const eligible: ReplayTurn[] = [];
     const cardCountByCommit = new Map<string, number>();
-    for (const t of allTurns) {
+    for (const t of preSelected) {
       let count = cardCountByCommit.get(t.snapshotCommit);
       if (count === undefined) {
         const snap = await pool.getSnapshot(t.snapshotCommit, t.createdAt);

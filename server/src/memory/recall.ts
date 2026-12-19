@@ -924,6 +924,15 @@ export async function recallMemories(opts: {
     const candidates: CandidateEntry[] = [];
     const selectedPaths = new Set<string>();
 
+    // 有二阶段门控/精排时，将专名命中作为置顶候选送入精排评分，不再绕过门控强行注入
+    if (entityDirectCandidates.length > 0 && (gateEnabled || rerankerActive)) {
+      for (const ec of entityDirectCandidates) {
+        if (!allowedPaths.has(ec.row.path) || selectedPaths.has(ec.row.path)) continue;
+        candidates.push(ec);
+        selectedPaths.add(ec.row.path);
+      }
+    }
+
     if (matchedActivitySlug) {
       const spaceKey = `thread:${matchedActivitySlug}`;
       const activityCards = activePool
@@ -1070,21 +1079,27 @@ export async function recallMemories(opts: {
         }
 
         if (hybridFtsWithEmbedding) {
-          // 倒排秩融合（RRF）：复用纯函数 fuseRankListsRrf，生产与离线调参共用同一套逻辑
+          // 倒排秩融合（RRF）：偏语义权重 + FTS 最低分/相对分门槛，防止弱字面撞词挤出高相关语义卡
           const semTop = semScored.slice(0, globalLimit * 2);
-          const ftsTop = collectFtsHits()
+          const ftsWarm = collectFtsHits().filter(
+            (x) =>
+              !x.isCold &&
+              !(x.row.space === "sensitive" && allActive.length >= 10 && x.kwScore < sensitiveFtsMinScore),
+          );
+          const bestFtsKw = ftsWarm.reduce((m, x) => Math.max(m, x.kwScore), 0);
+          const ftsTop = ftsWarm
             .filter(
               (x) =>
-                !x.isCold &&
-                !(x.row.space === "sensitive" && allActive.length >= 10 && x.kwScore < sensitiveFtsMinScore),
+                allActive.length < 10 ||
+                (x.kwScore >= ftsMinScore && x.kwScore >= bestFtsKw * 0.6),
             )
-            .slice(0, globalLimit * 2);
+            .slice(0, globalLimit);
           const semByPath = new Map(semTop.map((x) => [x.row.path, x]));
           const ftsByPath = new Map(ftsTop.map((x) => [x.row.path, x]));
           const rankedFused = fuseRankListsRrf<CardIndexRow>(
             [
-              { items: semTop.map((x) => x.row), weight: 1.15 },
-              { items: ftsTop.map((x) => x.row), weight: 1.0 },
+              { items: semTop.map((x) => x.row), weight: 1.5 },
+              { items: ftsTop.map((x) => x.row), weight: 0.6 },
             ],
             (row) => row.path,
             { k: 60, limit: globalLimit },
@@ -1271,7 +1286,9 @@ export async function recallMemories(opts: {
       );
 
       for (const c of pool) {
-        if (c.track === "same_activity") {
+        if (c.track === "entity_direct") {
+          out.push(c);
+        } else if (c.track === "same_activity") {
           if (actCount < 3) {
             out.push(c);
             actCount++;
@@ -1331,7 +1348,9 @@ export async function recallMemories(opts: {
       const coldPinned = pool.filter((c) => c.track === "cold_direct" || c.isCold).slice(0, coldMaxCandidates);
       const warmPool = pool.filter((c) => !(c.track === "cold_direct" || c.isCold));
       if (warmPool.length <= limit) return [...warmPool, ...coldPinned];
-      const pinned = warmPool.filter((c) => c.track === "same_activity" || c.track === "daily_recent");
+      const pinned = warmPool.filter(
+        (c) => c.track === "entity_direct" || c.track === "same_activity" || c.track === "daily_recent",
+      );
       const rest = warmPool.filter((c) => c.track === "cross_vector");
       const warmSlice =
         pinned.length >= limit ? pinned.slice(0, limit) : [...pinned, ...rest.slice(0, limit - pinned.length)];
@@ -1627,9 +1646,17 @@ export async function recallMemories(opts: {
     // 纯 emoji 等空档句命中专名直通时，直接注入专名卡，免去无效的向量/门控模型开销
     selected = [...entityDirectCandidates];
   } else if (timeFilter) {
-    const scopedWarm = allActive.filter((r) => matchesTimeFilter(r, timeFilter, clock.timeZone));
-    const scopedCold = coldRows.filter((r) => matchesTimeFilter(r, timeFilter, clock.timeZone));
-    if (scopedWarm.length > 0 || scopedCold.length > 0) {
+    // 时间过滤只收窄时序 episodes/，常青记忆卡（lessons/threads/entities/favorite 等）始终保留在候选池中
+    const hasScopedEpisode =
+      allActive.some((r) => r.space === "episodes" && matchesTimeFilter(r, timeFilter, clock.timeZone)) ||
+      coldRows.some((r) => r.space === "episodes" && matchesTimeFilter(r, timeFilter, clock.timeZone));
+    const scopedWarm = allActive.filter(
+      (r) => r.space !== "episodes" || matchesTimeFilter(r, timeFilter, clock.timeZone),
+    );
+    const scopedCold = coldRows.filter(
+      (r) => r.space !== "episodes" || matchesTimeFilter(r, timeFilter, clock.timeZone),
+    );
+    if (hasScopedEpisode && (scopedWarm.length > 0 || scopedCold.length > 0)) {
       const skippedScoped = await runRetrievalPass(scopedWarm, scopedCold);
       if (skippedScoped) {
         skippedByGateRes = skippedScoped;
@@ -1668,25 +1695,22 @@ export async function recallMemories(opts: {
   }
 
   if (skippedByGateRes) {
-    if (entityDirectCandidates.length === 0) {
-      persistRecallLog({
-        outcome: "skipped_gate",
-        gateScore: skippedByGateRes.gateScore ?? gateScore,
-        usedDecisionGate: Boolean(skippedByGateRes.usedDecisionGate),
-        callbackBypassedGate: false,
-        timedOut: Boolean(skippedByGateRes.timedOut),
-        timeFilterApplied,
-        recalledCount: 0,
-      });
-      return {
-        ...skippedByGateRes,
-        ...(timeFilterApplied ? { timeFilterApplied } : {}),
-      };
-    }
-    // 专名直通绕过 needs_memory 门控拦截：主干记忆不浮出，仅浮出命中的专名卡片
-    selected = [...entityDirectCandidates];
-  } else if (!blankEntityOnly && entityDirectCandidates.length > 0) {
-    // 专名在前，记忆在后（按 path 去重，总上限保持 5 张）
+    // 尊重 needs_memory 门控拦截（仅纯 emoji 等 blankEntityOnly 走前置直通，普通闲聊不再绕过门控强塞专名卡）
+    persistRecallLog({
+      outcome: "skipped_gate",
+      gateScore: skippedByGateRes.gateScore ?? gateScore,
+      usedDecisionGate: Boolean(skippedByGateRes.usedDecisionGate),
+      callbackBypassedGate: false,
+      timedOut: Boolean(skippedByGateRes.timedOut),
+      timeFilterApplied,
+      recalledCount: 0,
+    });
+    return {
+      ...skippedByGateRes,
+      ...(timeFilterApplied ? { timeFilterApplied } : {}),
+    };
+  } else if (!blankEntityOnly && entityDirectCandidates.length > 0 && !usedDecisionGate && !rerankerActive) {
+    // 无门控/精排的纯规则模式：专名在前，记忆在后（按 path 去重，总上限保持 5 张）
     const entityPaths = new Set(entityDirectCandidates.map((c) => c.row.path));
     const rest = selected.filter((c) => !entityPaths.has(c.row.path));
     selected = [...entityDirectCandidates, ...rest].slice(0, 5);
@@ -1768,8 +1792,9 @@ export async function recallMemories(opts: {
     selected.length < 5 &&
     budget - hop0EstimatedChars >= 160
   ) {
+    const nonEntitySelected = selected.filter((s) => s.track !== "entity_direct");
     const anchorPaths =
-      selected.length > 0 ? selected.slice(0, 3).map((s) => s.row.path) : hop0PoolAnchors;
+      nonEntitySelected.length > 0 ? nonEntitySelected.slice(0, 3).map((s) => s.row.path) : hop0PoolAnchors;
     if (anchorPaths.length === 0) {
       hopStoppedReason = "no_anchors";
     } else {
