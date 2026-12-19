@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -88,7 +90,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   bool _autoScrollScheduled = false;
   bool _didInitialScrollToBottom = false;
   bool _initialScrollInProgress = false;
-  double _lastBottomInset = 0.0;
+  double? _lastTimelineViewportHeight;
+  double _mobileBottomControlsHeight = 0.0;
+  double _pendingScrollCompensation = 0.0;
+  bool _scrollCompensationScheduled = false;
+  bool? _lastIsWide;
   String _lastSavedDraft = '';
 
   @override
@@ -192,7 +198,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   /// 当用户停留在底部附近时，随流式生成或新消息到来自动轻滑贴底，避免正文长出视口外。
   void _onStreamOrTimelineUpdated() {
-    if (!mounted) return;
+    if (!mounted || _loadingOlder) return;
     if (!_didInitialScrollToBottom && widget.controller.timelineNotifier.value.isNotEmpty) {
       _scheduleInitialScrollToBottom();
       return;
@@ -212,24 +218,55 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     });
   }
 
-  @override
-  void didChangeMetrics() {
-    super.didChangeMetrics();
+  double _mobileBottomListPadFor(double controlsHeight) =>
+      widget.bottomNavClearance + math.max(66.0, controlsHeight + 12.0);
+
+  /// 视口因软键盘弹出或移动端输入台展开而变矮时，按缩减量同步上推聊天列表。
+  /// 不能依赖 MediaQuery.viewInsetsOf(context)：在 RoomShell 中外层 Scaffold 已消费底部 inset，
+  /// 直接跟踪列表可视高度与底部浮层高度才能保证消息始终浮在输入框上方。
+  void _scheduleScrollCompensation(double delta) {
+    if (delta <= 0.5) return;
+    _pendingScrollCompensation += delta;
+    if (_scrollCompensationScheduled) return;
+    _scrollCompensationScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
-      final delta = bottomInset - _lastBottomInset;
-      _lastBottomInset = bottomInset;
-      if (delta > 0 && _scrollController.hasClients) {
-        final maxExtent = _scrollController.position.maxScrollExtent;
-        final target = !_showScrollToBottom
-            ? maxExtent
-            : (_scrollController.offset + delta).clamp(0.0, maxExtent);
-        if ((target - _scrollController.offset).abs() > 0.5) {
-          _scrollController.jumpTo(target);
-        }
+      _scrollCompensationScheduled = false;
+      final pending = _pendingScrollCompensation;
+      _pendingScrollCompensation = 0.0;
+      if (!mounted || pending <= 0.5 || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      final maxExtent = pos.maxScrollExtent;
+      if (maxExtent <= 0) return;
+      final target = !_showScrollToBottom
+          ? maxExtent
+          : (pos.pixels + pending).clamp(0.0, maxExtent);
+      if ((target - pos.pixels).abs() > 0.5) {
+        _scrollController.jumpTo(target);
       }
     });
+  }
+
+  void _handleTimelineViewportHeight(double viewportHeight) {
+    final prev = _lastTimelineViewportHeight;
+    _lastTimelineViewportHeight = viewportHeight;
+    if (prev == null || _initialScrollInProgress) return;
+    final shrink = prev - viewportHeight;
+    if (shrink > 0.5) {
+      _scheduleScrollCompensation(shrink);
+    }
+  }
+
+  void _handleMobileBottomControlsHeight(double nextHeight) {
+    if (!mounted || (nextHeight - _mobileBottomControlsHeight).abs() < 0.5) {
+      return;
+    }
+    final oldPad = _mobileBottomListPadFor(_mobileBottomControlsHeight);
+    final newPad = _mobileBottomListPadFor(nextHeight);
+    final padDelta = newPad - oldPad;
+    setState(() => _mobileBottomControlsHeight = nextHeight);
+    if (padDelta > 0.5) {
+      _scheduleScrollCompensation(padDelta);
+    }
   }
 
   @override
@@ -700,12 +737,31 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> _loadOlder() async {
     if (_loadingOlder || !widget.controller.hasMoreHistory) return;
+    final beforeMaxExtent = _scrollController.hasClients
+        ? _scrollController.position.maxScrollExtent
+        : null;
+    final beforeCount = widget.controller.timelineNotifier.value.length;
     setState(() => _loadingOlder = true);
     try {
       await widget.controller.loadOlderHistory();
     } finally {
       if (mounted) setState(() => _loadingOlder = false);
     }
+    if (!mounted ||
+        beforeMaxExtent == null ||
+        widget.controller.timelineNotifier.value.length <= beforeCount) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      final delta = pos.maxScrollExtent - beforeMaxExtent;
+      if (delta <= 0) return;
+      final target = (pos.pixels + delta).clamp(0.0, pos.maxScrollExtent);
+      if ((target - pos.pixels).abs() > 0.5) {
+        _scrollController.jumpTo(target);
+      }
+    });
   }
 
   void _scrollToBottom() {
@@ -816,6 +872,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
+    if (_lastIsWide != null && _lastIsWide != isWide) {
+      _mobileBottomControlsHeight = 0.0;
+      _lastTimelineViewportHeight = null;
+      _pendingScrollCompensation = 0.0;
+    }
+    _lastIsWide = isWide;
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
     final chatBody = LayoutBuilder(
@@ -1277,154 +1339,116 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                         ValueListenableBuilder<ActiveTurnState?>(
                                       valueListenable: widget.controller.activeTurnNotifier,
                                       builder: (context, activeTurn, _) =>
-                                          ValueListenableBuilder<SettingsSnapshot?>(
-                                        valueListenable: widget.controller.settingsNotifier,
-                                        builder: (context, settingsSnap, _) =>
-                                            ValueListenableBuilder<IdentityInfo>(
-                                          valueListenable: widget.controller.identityNotifier,
-                                          builder: (context, identity, _) {
-                                            final slot = settingsSnap?.chatSlot;
-                                            final modelLabel =
-                                                (slot != null && slot.model.isNotEmpty)
-                                                    ? '${slot.provider} · ${slot.model}'
-                                                    : null;
-                                            final availableSlots =
-                                                settingsSnap?.chatCandidates ??
-                                                    const <ModelSlotView>[];
-                                            return ValueListenableBuilder<String>(
+                                          ValueListenableBuilder<IdentityInfo>(
+                                        valueListenable: widget.controller.identityNotifier,
+                                        builder: (context, identity, _) =>
+                                            ValueListenableBuilder<String>(
+                                          valueListenable:
+                                              widget.controller.voiceLocaleNotifier,
+                                          builder: (context, voiceLocale, _) =>
+                                              ValueListenableBuilder<ContextUsageInfo?>(
+                                            valueListenable:
+                                                widget.controller.contextUsageNotifier,
+                                            builder: (context, contextUsage, _) =>
+                                                ValueListenableBuilder<bool>(
                                               valueListenable:
-                                                  widget.controller.voiceLocaleNotifier,
-                                              builder: (context, voiceLocale, _) =>
-                                                  ValueListenableBuilder<ContextUsageInfo?>(
-                                                valueListenable:
-                                                    widget.controller.contextUsageNotifier,
-                                                builder: (context, contextUsage, _) =>
-                                                    ValueListenableBuilder<bool>(
-                                                  valueListenable:
-                                                      widget.controller.wrappingUpNotifier,
-                                                  builder: (context, wrappingUp, _) =>
-                                                      AdaptiveComposer(
-                                                    door: door,
-                                                    residentName: identity.residentName,
-                                                    controller: _inputController,
-                                                    pendingAttachments: _pendingAttachments,
-                                                    pendingVideoClip: _pendingVideoClip,
-                                                    pendingSystemAudioClip: _pendingSystemAudioClip,
-                                                    pendingSticker: _pendingSticker,
-                                                    profile:
-                                                        widget.controller.profileNotifier.value,
-                                                    uploadingImage: _uploadingImage,
-                                                    sending: _sending,
-                                                    isReplying: activeTurn != null,
-                                                    isDraggingFiles: _isDraggingFiles,
-                                                    thinkingLevel:
-                                                        settingsSnap?.thinkingLevel ?? 'medium',
-                                                    currentModelLabel: modelLabel,
-                                                    currentChatSlot: slot,
-                                                    availableModelSlots: availableSlots,
-                                                    contextUsage: contextUsage,
-                                                    wrappingUp: wrappingUp,
-                                                    onWrapUp: () async {
-                                                      final res = await widget.controller
-                                                          .wrapUpMemorySession();
-                                                      if (!context.mounted || res == null) return;
-                                                      final msg = res.wrapped
-                                                          ? '已收拢这段记忆，开启新一段'
-                                                          : (res.queued
-                                                              ? '已排入整理队列，稍后收拢这段记忆'
-                                                              : '当前没有需要整理的对话');
-                                                      ScaffoldMessenger.of(context)
-                                                        ..hideCurrentSnackBar()
-                                                        ..showSnackBar(
-                                                          SnackBar(
-                                                            content: Text(msg),
-                                                            duration: const Duration(seconds: 2),
-                                                          ),
-                                                        );
-                                                    },
-                                                    floatingOverlay: !isWide,
-                                                    hasBottomNav: widget.bottomNavClearance > 0,
-                                                    onSelectChatSlot: (nextSlot) => unawaited(
-                                                      widget.controller.patchSettings({
-                                                        'llm': {
-                                                          'slots': {'chat': nextSlot.toJson()},
-                                                        },
-                                                      }),
-                                                    ),
-                                                    onSelectThinkingLevel: (level) => unawaited(
-                                                      widget.controller.patchSettings({
-                                                        'llm': {
-                                                          'thinking': {
-                                                            'enabled': level != 'off',
-                                                            'level': level,
-                                                          },
-                                                        },
-                                                      }),
-                                                    ),
-                                                    onOpenModelSettings: () => _openSettings(
-                                                      initialSection: SettingsSection.modelUsage,
-                                                    ),
-                                                    onPickImage: _pickAndUploadImage,
-                                                    onOpenStickers: _openStickerSheet,
-                                                    onRemoveAttachment: (idx) {
-                                                      setState(
-                                                        () => _pendingAttachments.removeAt(idx),
-                                                      );
-                                                    },
-                                                    onRemoveVideoClip: () {
-                                                      setState(() => _pendingVideoClip = null);
-                                                    },
-                                                    onRemoveSystemAudioClip: () {
-                                                      widget.controller.clearPendingCinemaAudio();
-                                                      setState(() => _pendingSystemAudioClip = null);
-                                                    },
-                                                    systemAudioBridge:
-                                                        widget.systemAudioBridge ??
-                                                        widget.controller.systemAudioBridge,
-                                                    onCapturedSystemAudio: (clip) {
-                                                      widget.controller.clearPendingCinemaAudio();
-                                                      setState(() => _pendingSystemAudioClip = clip);
-                                                    },
-                                                    onClearSticker: () {
-                                                      setState(() => _pendingSticker = null);
-                                                    },
-                                                    onPasteClipboard:
-                                                        DesktopMediaBridge.isSupported
-                                                            ? _handleDesktopPaste
-                                                            : null,
-                                                    voiceBridge: widget.voiceBridge,
-                                                    voiceLocale: voiceLocale,
-                                                    onChangeVoiceLocale:
-                                                        widget.controller.setVoiceLocale,
-                                                    voiceToggleTrigger:
-                                                        widget.externalVoiceToggleTrigger ??
-                                                            _voiceToggleTrigger,
-                                                    onSendVoiceClip: (
-                                                      result, {
-                                                      required urgent,
-                                                      required doorNote,
-                                                    }) =>
-                                                        _sendVoiceClip(
-                                                      result,
-                                                      urgent: urgent,
-                                                      doorNote: doorNote,
-                                                    ),
-                                                    onAbort: () => unawaited(
-                                                      widget.controller.abortActiveTurn(),
-                                                    ),
-                                                    onSend: ({
-                                                      bool urgent = false,
-                                                      bool doorNote = false,
-                                                    }) =>
-                                                        _send(
-                                                      urgent: urgent,
-                                                      doorNote: doorNote,
-                                                    ),
-                                                  ),
+                                                  widget.controller.wrappingUpNotifier,
+                                              builder: (context, wrappingUp, _) =>
+                                                  AdaptiveComposer(
+                                                door: door,
+                                                residentName: identity.residentName,
+                                                controller: _inputController,
+                                                pendingAttachments: _pendingAttachments,
+                                                pendingVideoClip: _pendingVideoClip,
+                                                pendingSystemAudioClip: _pendingSystemAudioClip,
+                                                pendingSticker: _pendingSticker,
+                                                profile:
+                                                    widget.controller.profileNotifier.value,
+                                                uploadingImage: _uploadingImage,
+                                                sending: _sending,
+                                                isReplying: activeTurn != null,
+                                                isDraggingFiles: _isDraggingFiles,
+                                                contextUsage: contextUsage,
+                                                wrappingUp: wrappingUp,
+                                                onWrapUp: () async {
+                                                  final res = await widget.controller
+                                                      .wrapUpMemorySession();
+                                                  if (!context.mounted || res == null) return;
+                                                  final msg = res.wrapped
+                                                      ? '已收拢这段记忆，开启新一段'
+                                                      : (res.queued
+                                                          ? '已排入整理队列，稍后收拢这段记忆'
+                                                          : '当前没有需要整理的对话');
+                                                  ScaffoldMessenger.of(context)
+                                                    ..hideCurrentSnackBar()
+                                                    ..showSnackBar(
+                                                      SnackBar(
+                                                        content: Text(msg),
+                                                        duration: const Duration(seconds: 2),
+                                                      ),
+                                                    );
+                                                },
+                                                floatingOverlay: !isWide,
+                                                hasBottomNav: widget.bottomNavClearance > 0,
+                                                onPickImage: _pickAndUploadImage,
+                                                onOpenStickers: _openStickerSheet,
+                                                onRemoveAttachment: (idx) {
+                                                  setState(
+                                                    () => _pendingAttachments.removeAt(idx),
+                                                  );
+                                                },
+                                                onRemoveVideoClip: () {
+                                                  setState(() => _pendingVideoClip = null);
+                                                },
+                                                onRemoveSystemAudioClip: () {
+                                                  widget.controller.clearPendingCinemaAudio();
+                                                  setState(() => _pendingSystemAudioClip = null);
+                                                },
+                                                systemAudioBridge:
+                                                    widget.systemAudioBridge ??
+                                                    widget.controller.systemAudioBridge,
+                                                onCapturedSystemAudio: (clip) {
+                                                  widget.controller.clearPendingCinemaAudio();
+                                                  setState(() => _pendingSystemAudioClip = clip);
+                                                },
+                                                onClearSticker: () {
+                                                  setState(() => _pendingSticker = null);
+                                                },
+                                                onPasteClipboard:
+                                                    DesktopMediaBridge.isSupported
+                                                        ? _handleDesktopPaste
+                                                        : null,
+                                                voiceBridge: widget.voiceBridge,
+                                                voiceLocale: voiceLocale,
+                                                onChangeVoiceLocale:
+                                                    widget.controller.setVoiceLocale,
+                                                voiceToggleTrigger:
+                                                    widget.externalVoiceToggleTrigger ??
+                                                        _voiceToggleTrigger,
+                                                onSendVoiceClip: (
+                                                  result, {
+                                                  required urgent,
+                                                  required doorNote,
+                                                }) =>
+                                                    _sendVoiceClip(
+                                                  result,
+                                                  urgent: urgent,
+                                                  doorNote: doorNote,
+                                                ),
+                                                onAbort: () => unawaited(
+                                                  widget.controller.abortActiveTurn(),
+                                                ),
+                                                onSend: ({
+                                                  bool urgent = false,
+                                                  bool doorNote = false,
+                                                }) =>
+                                                    _send(
+                                                  urgent: urgent,
+                                                  doorNote: doorNote,
                                                 ),
                                               ),
-                                            );
-                                          },
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -1432,8 +1456,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                 ],
                               );
 
-                              final timelineStack = Stack(
-                                children: [
+                              final timelineStack = LayoutBuilder(
+                                builder: (context, timelineConstraints) {
+                                  _handleTimelineViewportHeight(
+                                    timelineConstraints.maxHeight,
+                                  );
+                                  return Stack(
+                                    children: [
                                   ValueListenableBuilder<List<TimelineItem>>(
                                     valueListenable: widget.controller.timelineNotifier,
                                     builder: (context, items, _) {
@@ -1481,7 +1510,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                                         : 68.0)));
                                                     final bottomListPad = isWide
                                                         ? 28.0
-                                                        : (widget.bottomNavClearance + 66.0);
+                                                        : _mobileBottomListPadFor(
+                                                            _mobileBottomControlsHeight,
+                                                          );
                                                     return NotificationListener<
                                                         UserScrollNotification>(
                                                       onNotification: (_) {
@@ -1897,7 +1928,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                     bottom: 0,
                                     height: isWide
                                         ? 22.0
-                                        : widget.bottomNavClearance + 78.0,
+                                        : widget.bottomNavClearance +
+                                            math.max(78.0, _mobileBottomControlsHeight + 16.0),
                                     child: IgnorePointer(
                                       child: DecoratedBox(
                                         decoration: BoxDecoration(
@@ -2009,11 +2041,19 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                 ),
                                               ),
                                             ),
-                                          bottomControls,
+                                          _MeasureSize(
+                                            onChange: (size) =>
+                                                _handleMobileBottomControlsHeight(
+                                              size.height,
+                                            ),
+                                            child: bottomControls,
+                                          ),
                                         ],
                                       ),
                                     ),
                                 ],
+                                  );
+                                },
                               );
 
                               if (!isWide) {
@@ -2202,6 +2242,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               : LeftArchiveDrawer(
                   controller: widget.controller,
                   onOpenSettings: _toggleSettings,
+                  onOpenModelSettings: () => _openSettings(
+                    initialSection: SettingsSection.modelUsage,
+                  ),
                   imagePicker: widget.imagePicker,
                 ),
           endDrawer: isWide
@@ -2215,6 +2258,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 LeftArchiveSidebar(
                   controller: widget.controller,
                   onOpenSettings: _toggleSettings,
+                  onOpenModelSettings: () => _openSettings(
+                    initialSection: SettingsSection.modelUsage,
+                  ),
                   onCollapse: () => setState(() => _showDesktopSidebar = false),
                   imagePicker: widget.imagePicker,
                 ),
@@ -2265,5 +2311,40 @@ class _EmptyRoomState extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// 轻量布局尺寸监听，用于同步移动端悬浮输入台的实际高度到列表底部留白。
+class _MeasureSize extends SingleChildRenderObjectWidget {
+  const _MeasureSize({required this.onChange, required super.child});
+
+  final ValueChanged<Size> onChange;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderMeasureSize(onChange);
+
+  @override
+  void updateRenderObject(
+      BuildContext context, _RenderMeasureSize renderObject) {
+    renderObject.onChange = onChange;
+  }
+}
+
+class _RenderMeasureSize extends RenderProxyBox {
+  _RenderMeasureSize(this.onChange);
+
+  ValueChanged<Size> onChange;
+  Size? _lastSize;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final nextSize = child?.size;
+    if (nextSize == null || nextSize == _lastSize) return;
+    _lastSize = nextSize;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (attached) onChange(nextSize);
+    });
   }
 }

@@ -32,6 +32,7 @@ class LeftArchivePanelContent extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onOpenSettings,
+    this.onOpenModelSettings,
     this.isSidebar = false,
     this.onCollapse,
     this.imagePicker,
@@ -41,6 +42,7 @@ class LeftArchivePanelContent extends StatefulWidget {
 
   final AppController controller;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenModelSettings;
   final bool isSidebar;
   final VoidCallback? onCollapse;
   final ImageFilePicker? imagePicker;
@@ -158,7 +160,18 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
             ],
           ),
         ),
-        DualStatusCard(controller: controller, imagePicker: imagePicker),
+        DualStatusCard(
+          controller: controller,
+          imagePicker: imagePicker,
+          onOpenModelSettings: widget.onOpenModelSettings == null
+              ? null
+              : () {
+                  if (!isSidebar) {
+                    Navigator.of(context).pop();
+                  }
+                  widget.onOpenModelSettings!();
+                },
+        ),
         Divider(height: 1, color: colors.hairline.withValues(alpha: 0.7)),
         Expanded(
           child: ListView(
@@ -458,6 +471,7 @@ class LeftArchiveDrawer extends StatelessWidget {
     super.key,
     required this.controller,
     required this.onOpenSettings,
+    this.onOpenModelSettings,
     this.imagePicker,
     this.activeDestination,
     this.onSelectDestination,
@@ -465,6 +479,7 @@ class LeftArchiveDrawer extends StatelessWidget {
 
   final AppController controller;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenModelSettings;
   final ImageFilePicker? imagePicker;
   final RoomNavDestination? activeDestination;
   final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
@@ -490,6 +505,7 @@ class LeftArchiveDrawer extends StatelessWidget {
           child: LeftArchivePanelContent(
             controller: controller,
             onOpenSettings: onOpenSettings,
+            onOpenModelSettings: onOpenModelSettings,
             imagePicker: imagePicker,
             activeDestination: activeDestination,
             onSelectDestination: onSelectDestination,
@@ -506,6 +522,7 @@ class LeftArchiveSidebar extends StatelessWidget {
     super.key,
     required this.controller,
     required this.onOpenSettings,
+    this.onOpenModelSettings,
     required this.onCollapse,
     this.imagePicker,
     this.activeDestination,
@@ -514,6 +531,7 @@ class LeftArchiveSidebar extends StatelessWidget {
 
   final AppController controller;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenModelSettings;
   final VoidCallback onCollapse;
   final ImageFilePicker? imagePicker;
   final RoomNavDestination? activeDestination;
@@ -535,6 +553,7 @@ class LeftArchiveSidebar extends StatelessWidget {
           child: LeftArchivePanelContent(
             controller: controller,
             onOpenSettings: onOpenSettings,
+            onOpenModelSettings: onOpenModelSettings,
             isSidebar: true,
             onCollapse: onCollapse,
             imagePicker: imagePicker,

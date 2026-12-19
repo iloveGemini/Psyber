@@ -242,6 +242,9 @@ class _RoomShellState extends State<RoomShell> {
                   : LeftArchiveDrawer(
                       controller: widget.controller,
                       onOpenSettings: _openSettings,
+                      onOpenModelSettings: () => _openSettings(
+                        initialSection: SettingsSection.modelUsage,
+                      ),
                       imagePicker: widget.imagePicker,
                       activeDestination: activeDestination,
                       onSelectDestination: _selectDestination,
@@ -255,6 +258,9 @@ class _RoomShellState extends State<RoomShell> {
                     LeftArchiveSidebar(
                       controller: widget.controller,
                       onOpenSettings: _openSettings,
+                      onOpenModelSettings: () => _openSettings(
+                        initialSection: SettingsSection.modelUsage,
+                      ),
                       onCollapse: () => setState(() => _showDesktopSidebar = false),
                       imagePicker: widget.imagePicker,
                       activeDestination: activeDestination,

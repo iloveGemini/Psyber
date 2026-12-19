@@ -4218,10 +4218,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. 验证主界面高频快捷层：输入台思考深度浮层 + 侧边栏快捷外观浮层
-      await tester.tap(find.byKey(const Key('composer_thinking_button')));
+      // 1. 验证主界面高频快捷层：头像浮窗（模型与思考深度）+ 侧边栏快捷外观浮层
+      expect(find.byKey(const Key('composer_thinking_button')), findsNothing);
+      await tester.tap(find.byKey(const Key('quick_resident_avatar')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('composer_thinking_popover')), findsOneWidget);
+      expect(find.byKey(const Key('avatar_view_button_resident')), findsOneWidget);
+      expect(find.byKey(const Key('avatar_change_button_resident')), findsOneWidget);
       await tester.tap(find.byKey(const Key('quick_thinking_low')));
       await tester.pumpAndSettle();
       expect(api.settingsPatches.isNotEmpty, isTrue);
@@ -4307,6 +4310,77 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.paletteNotifier.value, PsyberPalette.warmPaper);
       expect(find.byKey(const Key('paper_grain_overlay')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    '左侧栏双人头像浮窗支持居民与用户更换头像及查看原图预览',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(
+        PsyberApp(
+          controller: controller,
+          imagePicker: () async => const PickedImage(
+            bytes: [137, 80, 78, 71],
+            filename: 'avatar.png',
+            mimeType: 'image/png',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. 居民头像浮窗：更换头像 -> 上传 resident -> 再次打开点击查看原图弹出预览框
+      await tester.tap(find.byKey(const Key('quick_resident_avatar')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('composer_thinking_popover')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('avatar_change_button_resident')));
+      await tester.pumpAndSettle();
+      expect(api.uploadedAvatars, contains('resident'));
+
+      await tester.tap(find.byKey(const Key('quick_resident_avatar')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('avatar_view_button_resident')));
+      await tester.pumpAndSettle();
+      expect(find.text('Psyber头像'), findsOneWidget);
+      Navigator.of(tester.element(find.text('Psyber头像'))).pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Psyber头像'), findsNothing);
+
+      // 2. 用户头像浮窗：不含模型思考区块，支持更换头像与查看原图预览
+      await tester.tap(find.byKey(const Key('quick_user_avatar')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('user_avatar_popover')), findsOneWidget);
+      expect(find.byKey(const Key('quick_thinking_low')), findsNothing);
+      await tester.tap(find.byKey(const Key('avatar_change_button_user')));
+      await tester.pumpAndSettle();
+      expect(api.uploadedAvatars, containsAll(<String>['resident', 'user']));
+
+      await tester.tap(find.byKey(const Key('quick_user_avatar')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('avatar_view_button_user')));
+      await tester.pumpAndSettle();
+      expect(find.text('我头像'), findsOneWidget);
     },
   );
 
@@ -5649,6 +5723,7 @@ void main() {
       durationSec: 2.0,
       transcript: '顺便买杯热拿铁',
     );
+    expect(find.text('转文字'), findsOneWidget);
     await tester.tap(find.byKey(const Key('voice_to_text_button')));
     await tester.pumpAndSettle();
 
@@ -10050,19 +10125,22 @@ void main() {
       expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
       expect(find.byKey(const Key('slash_command_menu')), findsNothing);
 
-      // 普通开门非勿扰态下，点工具栏 / 快捷按钮不应展示 /urgent
-      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      // 工具栏不再展示独立 / 按钮，改为直接键入 / 触发
+      expect(find.byKey(const Key('slash_command_trigger_button')), findsNothing);
+
+      // 普通开门非勿扰态下，输入 / 不应展示 /urgent
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/');
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
       expect(find.byKey(const Key('slash_cmd_urgent')), findsNothing);
-      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '');
       await tester.pumpAndSettle();
 
-      // 对方处于自设勿扰态时，点工具栏 / 快捷按钮应展示 /urgent，且与 /note 互斥替换
+      // 对方处于自设勿扰态时，输入 / 应展示 /urgent，且与 /note 互斥替换
       controller.doorNotifier.value =
           controller.doorNotifier.value.copyWith(residentDndActive: true);
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/');
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
       await tester.tap(find.byKey(const Key('slash_cmd_urgent')));
