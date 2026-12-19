@@ -136,6 +136,7 @@ export type CollectionKind =
   | "image"
   | "hub_note"
   | "voice"
+  | "video"
   | "artwork";
 
 export const VALID_COLLECTION_KINDS = new Set<CollectionKind>([
@@ -144,6 +145,7 @@ export const VALID_COLLECTION_KINDS = new Set<CollectionKind>([
   "image",
   "hub_note",
   "voice",
+  "video",
   "artwork",
 ]);
 

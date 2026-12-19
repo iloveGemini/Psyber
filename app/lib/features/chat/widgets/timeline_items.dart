@@ -9,6 +9,7 @@ import '../../../core/models/models.dart';
 import '../../../core/network/api_client.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../expression/expression_renderer.dart';
+import '../../../shared/media_actions.dart';
 import '../../../shared/paper_grain.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
@@ -215,108 +216,99 @@ class RetractedMessageRow extends StatelessWidget {
   }
 }
 
-void _openImageLightbox(BuildContext context, ConnectionProfile profile, String url) {
-  unawaited(
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: const Color(0xE61E201E),
-        insetPadding: const EdgeInsets.all(20),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: InteractiveViewer(
-                minScale: 0.6,
-                maxScale: 4.0,
-                child: Center(
-                  child: Image.network(
-                    profile.resolveMediaUrl(url),
-                    headers: {'Authorization': 'Bearer ${profile.token}'},
-                    fit: BoxFit.contain,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              top: 12,
-              right: 12,
-              child: IconButton(
-                style: IconButton.styleFrom(backgroundColor: Colors.black54),
-                icon: const Icon(PhosphorIconsLight.x, color: Colors.white),
-                onPressed: () => Navigator.of(ctx).pop(),
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 class _InlineImageBlock extends StatelessWidget {
   const _InlineImageBlock({
     required this.image,
     required this.profile,
     required this.colors,
     this.bottomGap = 0,
+    this.controller,
+    this.mediaTarget,
+    this.onMoreMessageActions,
   });
 
   final InlineImageView image;
   final ConnectionProfile? profile;
   final PsyberColors colors;
   final double bottomGap;
+  final AppController? controller;
+  final MediaActionTarget? mediaTarget;
+  final VoidCallback? onMoreMessageActions;
 
   @override
   Widget build(BuildContext context) {
     final activeProfile = profile;
+    if (activeProfile == null || image.url.isEmpty) {
+      return Padding(
+        padding: EdgeInsets.only(bottom: bottomGap),
+        child: Text(
+          '[图片]',
+          style: TextStyle(
+            fontSize: 13,
+            color: colors.inkQuiet,
+          ),
+        ),
+      );
+    }
+    final resolvedTarget = mediaTarget ??
+        MediaActionTarget(
+          kind: MediaActionKind.image,
+          mediaUrl: activeProfile.resolveMediaUrl(image.url),
+          mediaHash: image.hash.isNotEmpty
+              ? image.hash
+              : extractMediaHashFromRef(image.url),
+        );
     return Padding(
       padding: EdgeInsets.only(bottom: bottomGap),
-      child: activeProfile != null && image.url.isNotEmpty
-          ? GestureDetector(
-              onTap: () => _openImageLightbox(context, activeProfile, image.url),
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                child: ClipRRect(
+      child: MediaHoverOverlay(
+        profile: activeProfile,
+        target: resolvedTarget,
+        controller: controller,
+        onMoreMessageActions: onMoreMessageActions,
+        child: GestureDetector(
+          onTap: () => openPsyberImageLightbox(
+            context,
+            profile: activeProfile,
+            target: resolvedTarget,
+            controller: controller,
+          ),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                constraints: const BoxConstraints(
+                  maxWidth: 280,
+                  maxHeight: 340,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  border: Border.all(
+                    color: colors.hairline,
+                    width: 0.75,
+                  ),
                   borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    constraints: const BoxConstraints(
-                      maxWidth: 280,
-                      maxHeight: 340,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.mineralCanvas,
-                      border: Border.all(
-                        color: colors.hairline,
-                        width: 0.75,
-                      ),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Image.network(
-                      activeProfile.resolveMediaUrl(image.url),
-                      headers: {'Authorization': 'Bearer ${activeProfile.token}'},
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Text(
-                          '[图片加载失败]',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: colors.inkQuiet,
-                          ),
-                        ),
+                ),
+                child: Image.network(
+                  activeProfile.resolveMediaUrl(image.url),
+                  headers: {'Authorization': 'Bearer ${activeProfile.token}'},
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      '[图片加载失败]',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: colors.inkQuiet,
                       ),
                     ),
                   ),
                 ),
               ),
-            )
-          : Text(
-              '[图片]',
-              style: TextStyle(
-                fontSize: 13,
-                color: colors.inkQuiet,
-              ),
             ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -449,8 +441,14 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
     final item = widget.item;
     final hasText = item.content.trim().isNotEmpty;
     final hasShare = item.shares.isNotEmpty;
-    final hasImage = item.attachments.isNotEmpty;
-    if (!hasText && !hasShare && !hasImage) return;
+    final firstInlineImage = item.blocks
+        .where((b) => b.isImage && b.image != null && b.image!.hash.isNotEmpty)
+        .map((b) => b.image!)
+        .firstOrNull;
+    final hasVoice = item.voiceClip != null && item.voiceClip!.mediaHash.isNotEmpty;
+    final hasVideo = item.videoClip != null && item.videoClip!.hasRawVideo;
+    final hasImage = item.attachments.isNotEmpty || firstInlineImage != null;
+    if (!hasText && !hasShare && !hasImage && !hasVoice && !hasVideo) return;
 
     final noteCtrl = TextEditingController();
     final saved = await showDialog<bool>(
@@ -464,7 +462,11 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
             Text(
               hasText
                   ? item.content.trim()
-                  : (hasShare ? '分享卡：《${item.shares.first.title}》' : '图片收藏'),
+                  : (hasShare
+                      ? '分享卡：《${item.shares.first.title}》'
+                      : (hasVideo
+                          ? '视频收藏'
+                          : (hasVoice ? '语音收藏' : '图片收藏'))),
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 13),
@@ -487,12 +489,27 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
       ),
     );
     if (saved == true && mounted) {
-      final kind = hasShare ? 'share' : (hasText ? 'quote' : 'image');
+      final kind = hasShare
+          ? 'share'
+          : (hasText
+              ? 'quote'
+              : (hasVideo ? 'video' : (hasVoice ? 'voice' : 'image')));
       final title = hasShare ? item.shares.first.title : null;
       final excerpt = hasShare
           ? item.shares.first.content
           : item.content.trim();
-      final mediaHash = hasImage ? item.attachments.first : null;
+      // 私藏匣详情页按 kind 分流渲染，quote 若携带音/视频哈希会被误当成图片渲染且破坏去重键
+      final mediaHash = switch (kind) {
+        'video' => item.videoClip!.mediaHash,
+        'voice' => item.voiceClip!.mediaHash,
+        'image' => item.attachments.isNotEmpty
+            ? item.attachments.first
+            : firstInlineImage?.hash,
+        'quote' => item.attachments.isNotEmpty
+            ? item.attachments.first
+            : firstInlineImage?.hash,
+        _ => null,
+      };
       try {
         await widget.controller.createMyCollection(
           kind: kind,
@@ -561,7 +578,10 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                 ),
               if (item.content.trim().isNotEmpty ||
                   item.shares.isNotEmpty ||
-                  item.attachments.isNotEmpty)
+                  item.attachments.isNotEmpty ||
+                  (item.voiceClip != null && item.voiceClip!.mediaHash.isNotEmpty) ||
+                  (item.videoClip != null && item.videoClip!.hasRawVideo) ||
+                  item.blocks.any((b) => b.isImage))
                 ListTile(
                   key: Key('collect_msg_${item.id}'),
                   leading: Icon(PhosphorIconsLight.bookmarkSimple, size: 19, color: colors.accent),
@@ -889,12 +909,45 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
       );
     }
 
+    final MediaActionTarget? voiceMediaTarget =
+        (hasVoice && profile != null && item.voiceClip!.mediaHash.isNotEmpty)
+            ? MediaActionTarget(
+                kind: MediaActionKind.voice,
+                mediaUrl: profile.resolveMediaUrl('/api/v1/media/${item.voiceClip!.mediaHash}'),
+                mediaHash: item.voiceClip!.mediaHash,
+                excerpt: item.content.trim(),
+                sourceEventId: item.id,
+                sourceSessionId: item.sessionId,
+                sourceAuthor: item.isUser ? 'user' : 'resident',
+                sourceCreatedAt: item.createdAt,
+              )
+            : null;
+
     Widget buildAttachmentsWidget({required double bottomGap}) {
       if (item.videoClip != null && profile != null) {
+        final videoClip = item.videoClip!;
+        final videoTarget = videoClip.hasRawVideo
+            ? MediaActionTarget(
+                kind: MediaActionKind.video,
+                mediaUrl: profile.resolveMediaUrl('/api/v1/media/${videoClip.mediaHash}'),
+                mediaHash: videoClip.mediaHash,
+                excerpt: item.content.trim(),
+                sourceEventId: item.id,
+                sourceSessionId: item.sessionId,
+                sourceAuthor: item.isUser ? 'user' : 'resident',
+                sourceCreatedAt: item.createdAt,
+              )
+            : null;
         return Padding(
           padding: EdgeInsets.only(bottom: bottomGap),
           child: wrapWithDigestIndicator(
-            VideoTile(videoClip: item.videoClip!, profile: profile),
+            VideoTile(
+              videoClip: videoClip,
+              profile: profile,
+              controller: widget.controller,
+              mediaTarget: videoTarget,
+              onMoreMessageActions: _openContextActions,
+            ),
           ),
         );
       }
@@ -908,42 +961,63 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
               alignment: isUser ? WrapAlignment.end : WrapAlignment.start,
               children: [
                 for (final hash in item.attachments)
-                  GestureDetector(
-                    onTap: () => _openImageLightbox(
-                      context,
-                      profile,
-                      '/api/v1/media/$hash',
-                    ),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: colors.hairline,
-                          width: 0.5,
-                        ),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: Image.network(
-                        profile.resolveMediaUrl('/api/v1/media/$hash'),
-                        headers: {'Authorization': 'Bearer ${profile.token}'},
-                        width: 164,
-                        height: 164,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Container(
-                          width: 110,
-                          height: 64,
-                          color: colors.mineralCanvas,
-                          alignment: Alignment.center,
-                          child: Text(
-                            '图片已过期',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: colors.inkQuiet,
+                  Builder(
+                    builder: (context) {
+                      final target = MediaActionTarget(
+                        kind: MediaActionKind.image,
+                        mediaUrl: profile.resolveMediaUrl('/api/v1/media/$hash'),
+                        mediaHash: hash,
+                        excerpt: item.content.trim(),
+                        sourceEventId: item.id,
+                        sourceSessionId: item.sessionId,
+                        sourceAuthor: item.isUser ? 'user' : 'resident',
+                        sourceCreatedAt: item.createdAt,
+                      );
+                      return MediaHoverOverlay(
+                        profile: profile,
+                        target: target,
+                        controller: widget.controller,
+                        onMoreMessageActions: _openContextActions,
+                        child: GestureDetector(
+                          onTap: () => openPsyberImageLightbox(
+                            context,
+                            profile: profile,
+                            target: target,
+                            controller: widget.controller,
+                          ),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: colors.hairline,
+                                width: 0.5,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Image.network(
+                              profile.resolveMediaUrl('/api/v1/media/$hash'),
+                              headers: {'Authorization': 'Bearer ${profile.token}'},
+                              width: 164,
+                              height: 164,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(
+                                width: 110,
+                                height: 64,
+                                color: colors.mineralCanvas,
+                                alignment: Alignment.center,
+                                child: Text(
+                                  '图片已过期',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: colors.inkQuiet,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
               ],
             ),
@@ -1000,6 +1074,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                       foregroundColor:
                           isUrgentCard ? urgentCardInk : colors.userText,
                       bridge: widget.voiceBridge,
+                      controller: widget.controller,
+                      mediaTarget: voiceMediaTarget,
+                      onMoreMessageActions: _openContextActions,
                     ),
                     if (hasText) ...[
                       const SizedBox(height: 7),
@@ -1240,6 +1317,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                                     ? urgentCardInk
                                     : colors.inkDeep,
                             bridge: widget.voiceBridge,
+                            controller: widget.controller,
+                            mediaTarget: voiceMediaTarget,
+                            onMoreMessageActions: _openContextActions,
                           ),
                         )
                       : VoiceTile(
@@ -1251,6 +1331,9 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                                   ? urgentCardInk
                                   : colors.inkDeep,
                           bridge: widget.voiceBridge,
+                          controller: widget.controller,
+                          mediaTarget: voiceMediaTarget,
+                          onMoreMessageActions: _openContextActions,
                         ),
                   if (item.blocks.isNotEmpty || item.content.isNotEmpty || item.sticker != null)
                     const SizedBox(height: 6),
@@ -1268,6 +1351,22 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                         profile: profile,
                         colors: colors,
                         bottomGap: i < item.blocks.length - 1 ? 8 : 0,
+                        controller: widget.controller,
+                        mediaTarget: profile != null && item.blocks[i].image!.url.isNotEmpty
+                            ? MediaActionTarget(
+                                kind: MediaActionKind.image,
+                                mediaUrl: profile.resolveMediaUrl(item.blocks[i].image!.url),
+                                mediaHash: item.blocks[i].image!.hash.isNotEmpty
+                                    ? item.blocks[i].image!.hash
+                                    : extractMediaHashFromRef(item.blocks[i].image!.url),
+                                excerpt: item.content.trim(),
+                                sourceEventId: item.id,
+                                sourceSessionId: item.sessionId,
+                                sourceAuthor: item.isUser ? 'user' : 'resident',
+                                sourceCreatedAt: item.createdAt,
+                              )
+                            : null,
+                        onMoreMessageActions: _openContextActions,
                       )
                     else if (item.blocks[i].text.isNotEmpty)
                       Padding(
@@ -1657,7 +1756,12 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                   color: _copied ? colors.statusSuccess : iconColor,
                   onPressed: _handleCopy,
                 ),
-              if (hasText || item.shares.isNotEmpty || item.attachments.isNotEmpty)
+              if (hasText ||
+                  item.shares.isNotEmpty ||
+                  item.attachments.isNotEmpty ||
+                  (item.voiceClip != null && item.voiceClip!.mediaHash.isNotEmpty) ||
+                  (item.videoClip != null && item.videoClip!.hasRawVideo) ||
+                  item.blocks.any((b) => b.isImage))
                 buildActionIcon(
                   key: Key('hover_collect_${item.id}'),
                   icon: PhosphorIconsLight.bookmarkSimple,

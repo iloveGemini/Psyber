@@ -84,14 +84,31 @@ String? extractSlashCommandQuery(String text) {
   return text.substring(1).toLowerCase();
 }
 
+/// 判定 `/urgent` 在当前门态与对方勿扰状态下是否应当显示并可用：
+/// 仅在门关着（closed）或对方自设勿扰生效（非冷静期/告别态）时可用。
+bool isUrgentSlashAvailable({
+  required DoorState doorState,
+  required bool residentDndActive,
+}) {
+  if (doorState == DoorState.coolingOff || doorState == DoorState.departed) {
+    return false;
+  }
+  return doorState == DoorState.closed || residentDndActive;
+}
+
 /// 判定某条斜杠指令在当前门态与回复状态是否可用。
 bool isSlashCommandEnabled(
   SlashCommandSpec spec, {
   required DoorState doorState,
+  bool residentDndActive = false,
   required bool wrappingUp,
   required bool replying,
 }) {
-  if (spec.id == SlashCommandId.urgent && doorState == DoorState.coolingOff) {
+  if (spec.id == SlashCommandId.urgent &&
+      !isUrgentSlashAvailable(
+        doorState: doorState,
+        residentDndActive: residentDndActive,
+      )) {
     return false;
   }
   if (spec.id == SlashCommandId.wrap && (wrappingUp || replying)) {
@@ -100,9 +117,81 @@ bool isSlashCommandEnabled(
   return true;
 }
 
-/// 按输入词过滤候选指令。
-List<SlashCommandSpec> filterSlashCommands(String query) {
-  return kSlashCommandSpecs.where((spec) => spec.matches(query)).toList(growable: false);
+/// 返回当前状态下应当展示在 `/` 菜单中的指令列表。
+List<SlashCommandSpec> visibleSlashCommands({
+  required DoorState doorState,
+  required bool residentDndActive,
+}) {
+  final showUrgent = isUrgentSlashAvailable(
+    doorState: doorState,
+    residentDndActive: residentDndActive,
+  );
+  return kSlashCommandSpecs
+      .where((spec) => spec.id != SlashCommandId.urgent || showUrgent)
+      .toList(growable: false);
+}
+
+/// 按输入词过滤候选指令（传入 `doorState` 时会自动按当前门态/勿扰隐藏不可用的 `/urgent`）。
+List<SlashCommandSpec> filterSlashCommands(
+  String query, {
+  DoorState? doorState,
+  bool residentDndActive = false,
+}) {
+  final base = doorState == null
+      ? kSlashCommandSpecs
+      : visibleSlashCommands(
+          doorState: doorState,
+          residentDndActive: residentDndActive,
+        );
+  return base.where((spec) => spec.matches(query)).toList(growable: false);
+}
+
+/// 行内修饰斜杠指令解析结果（如 `/note 晚点聊` 或 `/urgent 急事`）。
+@immutable
+class InlineModifierCommandMatch {
+  const InlineModifierCommandMatch({
+    required this.modifier,
+    required this.remainingText,
+  });
+
+  final ComposerMessageModifier modifier;
+  final String remainingText;
+}
+
+const Set<String> _kNoteInlineTokens = <String>{'note', '纸条', '留纸条'};
+const Set<String> _kUrgentInlineTokens = <String>{'urgent', '紧急', '有急事'};
+
+/// 解析行内斜杠修饰前缀（例如 `/note 晚点聊`、`／纸条 晚点聊`、`/urgent 急事`）。
+/// 需在指令词后出现空白字符才触发，避免打断菜单过滤；`/urgent` 仅在可用状态下匹配。
+InlineModifierCommandMatch? parseInlineModifierCommand(
+  String text, {
+  required DoorState doorState,
+  required bool residentDndActive,
+}) {
+  if (text.isEmpty) return null;
+  final first = text[0];
+  if (first != '/' && first != '／') return null;
+  final match = RegExp(r'^[/／](\S+)[\s\u3000]+([\s\S]*)$').firstMatch(text);
+  if (match == null) return null;
+  final token = match.group(1)!.toLowerCase();
+  final rest = match.group(2) ?? '';
+  if (_kNoteInlineTokens.contains(token)) {
+    return InlineModifierCommandMatch(
+      modifier: ComposerMessageModifier.note,
+      remainingText: rest,
+    );
+  }
+  if (_kUrgentInlineTokens.contains(token) &&
+      isUrgentSlashAvailable(
+        doorState: doorState,
+        residentDndActive: residentDndActive,
+      )) {
+    return InlineModifierCommandMatch(
+      modifier: ComposerMessageModifier.urgent,
+      remainingText: rest,
+    );
+  }
+  return null;
 }
 
 /// 浮动在输入台上方的 `/` 快捷指令玻璃浮层（Spec 10 §4）。
@@ -112,6 +201,7 @@ class SlashCommandMenu extends StatelessWidget {
     required this.commands,
     required this.selectedIndex,
     required this.doorState,
+    this.residentDndActive = false,
     this.activeModifier,
     this.contextUsage,
     this.wrappingUp = false,
@@ -122,6 +212,7 @@ class SlashCommandMenu extends StatelessWidget {
   final List<SlashCommandSpec> commands;
   final int selectedIndex;
   final DoorState doorState;
+  final bool residentDndActive;
   final ComposerMessageModifier? activeModifier;
   final ContextUsageInfo? contextUsage;
   final bool wrappingUp;
@@ -131,6 +222,7 @@ class SlashCommandMenu extends StatelessWidget {
   bool _isCommandEnabled(SlashCommandSpec spec) => isSlashCommandEnabled(
         spec,
         doorState: doorState,
+        residentDndActive: residentDndActive,
         wrappingUp: wrappingUp,
         replying: replying,
       );

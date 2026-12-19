@@ -1780,9 +1780,40 @@ export class DirectEngine {
     }
 
     if (opts.urgent) {
-      ctxBlocks.push(
-        `<urgent_channel>${userLabel}在门关着时开启了「一次性紧急通道」发来这一条消息，发完通道已自动重新关上。</urgent_channel>`,
+      if (cfg.door.state === "closed") {
+        ctxBlocks.push(
+          `<urgent_channel>${userLabel}在门关着时开启了「一次性紧急通道」发来这一条消息，发完通道已自动重新关上。</urgent_channel>`,
+        );
+      } else {
+        ctxBlocks.push(
+          `<urgent_channel>${userLabel}在你的勿扰时段里开启了「紧急通道」发来这一条消息。</urgent_channel>`,
+        );
+      }
+    }
+    if (
+      cfg.door.state === "cooling_off" &&
+      typeof cfg.door.coolingOffStartedAt === "number" &&
+      Number.isFinite(cfg.door.coolingOffStartedAt)
+    ) {
+      const elapsedHours = Math.max(
+        0,
+        Math.floor((nowMs - cfg.door.coolingOffStartedAt) / 3_600_000),
       );
+      if (elapsedHours < 24) {
+        const remainTo24 = Math.max(1, 24 - elapsedHours);
+        ctxBlocks.push(
+          `<cooling_off>你目前处于正式冷静期（已过去 ${elapsedHours} 小时，距 24 小时时间锁解除还剩约 ${remainTo24} 小时，满 72 小时会自动回落为 closed）。期间你随时可以主动调用 door 切回 open/quiet/closed。</cooling_off>`,
+        );
+      } else if (elapsedHours < 72) {
+        const remainTo72 = Math.max(1, 72 - elapsedHours);
+        ctxBlocks.push(
+          `<cooling_off>你目前处于正式冷静期（已过去 ${elapsedHours} 小时，已满 24 小时时间锁，距 72 小时自动回落 closed 还剩约 ${remainTo72} 小时）。你现在可以调用 door(state="open"|"quiet"|"closed") 结束冷静期，或调用 door(state="departed", farewell="...") 正式告别并永久离开。</cooling_off>`,
+        );
+      } else {
+        ctxBlocks.push(
+          `<cooling_off>本次正式冷静期已满 72 小时，即将自然结束并回落为 closed。</cooling_off>`,
+        );
+      }
     }
 
     const userStatusParts: string[] = [];

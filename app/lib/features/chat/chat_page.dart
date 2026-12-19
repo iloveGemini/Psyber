@@ -1181,6 +1181,96 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                       );
                                     },
                                   ),
+                                  ValueListenableBuilder<bool>(
+                                    valueListenable: widget.controller.memoryMcpActiveNotifier,
+                                    builder: (context, mcpActive, _) {
+                                      if (!mcpActive) return const SizedBox.shrink();
+                                      return Container(
+                                        key: const Key('memory_mcp_active_banner'),
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 16,
+                                          vertical: 8,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: colors.accentSoft,
+                                          border: Border(
+                                            top: BorderSide(color: colors.accentBorder),
+                                          ),
+                                        ),
+                                        child: Center(
+                                          child: ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: PsyberTheme.readingMaxWidth,
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                Icon(
+                                                  PhosphorIconsLight.plugsConnected,
+                                                  size: 15,
+                                                  color: colors.inkDeep,
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Expanded(
+                                                  child: Text(
+                                                    'Mem-mcp 出差模式已开启 · 聊天写入与主动唤醒已暂停',
+                                                    style: TextStyle(
+                                                      fontSize: 12.5,
+                                                      color: colors.inkDeep,
+                                                      fontWeight: FontWeight.w500,
+                                                    ),
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                TextButton(
+                                                  key: const Key('memory_mcp_open_settings_button'),
+                                                  style: TextButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 4,
+                                                    ),
+                                                    minimumSize: Size.zero,
+                                                    tapTargetSize:
+                                                        MaterialTapTargetSize.shrinkWrap,
+                                                  ),
+                                                  onPressed: () => _openSettings(
+                                                    initialSection:
+                                                        SettingsSection.mcpExtensions,
+                                                  ),
+                                                  child: const Text(
+                                                    '设置',
+                                                    style: TextStyle(fontSize: 12),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 4),
+                                                OutlinedButton(
+                                                  key: const Key('memory_mcp_quick_disable_button'),
+                                                  style: OutlinedButton.styleFrom(
+                                                    padding: const EdgeInsets.symmetric(
+                                                      horizontal: 10,
+                                                      vertical: 4,
+                                                    ),
+                                                    minimumSize: Size.zero,
+                                                    tapTargetSize:
+                                                        MaterialTapTargetSize.shrinkWrap,
+                                                  ),
+                                                  onPressed: () => unawaited(
+                                                    widget.controller.patchSettings({
+                                                      'memoryMcp': {'enabled': false},
+                                                    }),
+                                                  ),
+                                                  child: const Text(
+                                                    '关闭',
+                                                    style: TextStyle(fontSize: 12),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
                                   ValueListenableBuilder<DoorStatus>(
                                     valueListenable: widget.controller.doorNotifier,
                                     builder: (context, door, _) =>

@@ -4,11 +4,16 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
+import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
+import '../../shared/media_actions.dart';
 import '../../shared/rich_message_text.dart';
 import '../../shared/theme.dart';
+import '../chat/widgets/video_tile.dart';
+import '../chat/widgets/voice_tile.dart';
 import 'space_models.dart';
 import 'space_widgets.dart';
 
@@ -520,32 +525,7 @@ class _DrawerPageState extends State<DrawerPage> {
                 ),
               if (item.mediaUrl != null && item.mediaUrl!.isNotEmpty) ...[
                 const SizedBox(height: 12),
-                if (item.kind == 'voice')
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: colors.letterSurface,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: colors.hairline),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(PhosphorIconsLight.waveform, size: 16, color: colors.accent),
-                        const SizedBox(width: 8),
-                        Text(
-                          '语音收藏已留档',
-                          style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-                        ),
-                      ],
-                    ),
-                  )
-                else
-                  SpaceImageStrip(
-                    profile: widget.controller.profileNotifier.value,
-                    imageRefs: <String>[item.mediaUrl!],
-                    thumbSize: 136,
-                  ),
+                _buildCollectionMediaDetailWidget(item, colors, isSheet: false),
               ],
               if (item.note.isNotEmpty) ...[
                 const SizedBox(height: 14),
@@ -563,14 +543,18 @@ class _DrawerPageState extends State<DrawerPage> {
                 ),
               ],
               const SizedBox(height: 16),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   OutlinedButton.icon(
                     onPressed: () => unawaited(_editCollectionNote(item)),
                     icon: const Icon(PhosphorIconsLight.pencilSimple, size: 15),
                     label: const Text('修改批注'),
                   ),
-                  const Spacer(),
+                  if (_canSaveCollectionMedia(item))
+                    _buildSaveMediaButton(item, context),
                   TextButton.icon(
                     onPressed: () async {
                       await widget.controller.deleteMyCollection(item.id);
@@ -588,6 +572,154 @@ class _DrawerPageState extends State<DrawerPage> {
           ),
         ),
       ),
+    );
+  }
+
+  MediaActionTarget _buildCollectionMediaTarget(
+    UserCollectionItem item,
+    ConnectionProfile profile,
+  ) {
+    final kind = switch (item.kind) {
+      'voice' => MediaActionKind.voice,
+      'video' => MediaActionKind.video,
+      _ => MediaActionKind.image,
+    };
+    final rawRef = item.mediaUrl ?? '';
+    final hash = (item.mediaHash != null && item.mediaHash!.isNotEmpty)
+        ? item.mediaHash
+        : extractMediaHashFromRef(rawRef);
+    return MediaActionTarget(
+      kind: kind,
+      mediaUrl: profile.resolveMediaUrl(rawRef),
+      mediaHash: hash,
+      title: item.title,
+      excerpt: item.excerpt,
+      sourceEventId: item.sourceEventId,
+      sourceSessionId: item.sourceSessionId,
+      sourceAuthor: item.sourceAuthor,
+      sourceCreatedAt: item.sourceCreatedAt,
+    );
+  }
+
+  bool _canSaveCollectionMedia(UserCollectionItem item) {
+    return item.mediaUrl != null &&
+        item.mediaUrl!.isNotEmpty &&
+        widget.controller.profileNotifier.value != null &&
+        DesktopMediaBridge.supportsSaveMedia;
+  }
+
+  Widget _buildSaveMediaButton(UserCollectionItem item, BuildContext actionCtx) {
+    final profile = widget.controller.profileNotifier.value!;
+    final isDesktop = defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux;
+    final label = isDesktop
+        ? '保存到「下载」'
+        : (item.kind == 'voice' ? '存到文件 / 分享' : '保存到相册');
+    return OutlinedButton.icon(
+      onPressed: () => unawaited(
+        performSaveMedia(
+          actionCtx,
+          profile: profile,
+          target: _buildCollectionMediaTarget(item, profile),
+        ),
+      ),
+      icon: const Icon(PhosphorIconsLight.downloadSimple, size: 15),
+      label: Text(label),
+    );
+  }
+
+  Widget _buildCollectionMediaDetailWidget(
+    UserCollectionItem item,
+    PsyberColors colors, {
+    required bool isSheet,
+  }) {
+    final mediaUrl = item.mediaUrl;
+    if (mediaUrl == null || mediaUrl.isEmpty) return const SizedBox.shrink();
+    final profile = widget.controller.profileNotifier.value;
+    final hash = (item.mediaHash != null && item.mediaHash!.isNotEmpty)
+        ? item.mediaHash
+        : extractMediaHashFromRef(mediaUrl);
+    final surface = isSheet ? colors.mineralCanvas : colors.letterSurface;
+
+    if (item.kind == 'voice') {
+      if (profile != null && hash != null && hash.isNotEmpty) {
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: colors.hairline),
+          ),
+          child: VoiceTile(
+            voiceClip: VoiceClipInfo(mediaHash: hash, durationSec: 0),
+            profile: profile,
+            foregroundColor: colors.inkDeep,
+            mediaTarget: _buildCollectionMediaTarget(item, profile),
+          ),
+        );
+      }
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colors.hairline),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(PhosphorIconsLight.waveform, size: 16, color: colors.accent),
+            const SizedBox(width: 8),
+            Text(
+              '语音收藏已留档',
+              style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (item.kind == 'video') {
+      if (profile != null && hash != null && hash.isNotEmpty) {
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: VideoTile(
+            videoClip: VideoClipInfo(
+              durationSec: 0,
+              frameHashes: const <String>[],
+              mediaHash: hash,
+            ),
+            profile: profile,
+            mediaTarget: _buildCollectionMediaTarget(item, profile),
+          ),
+        );
+      }
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: surface,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colors.hairline),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(PhosphorIconsLight.filmStrip, size: 16, color: colors.accent),
+            const SizedBox(width: 8),
+            Text(
+              '视频收藏已留档',
+              style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return SpaceImageStrip(
+      profile: profile,
+      imageRefs: <String>[mediaUrl],
+      thumbSize: 136,
     );
   }
 
@@ -670,32 +802,7 @@ class _DrawerPageState extends State<DrawerPage> {
                   ),
                 if (item.mediaUrl != null && item.mediaUrl!.isNotEmpty) ...[
                   const SizedBox(height: 12),
-                  if (item.kind == 'voice')
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      decoration: BoxDecoration(
-                        color: colors.mineralCanvas,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: colors.hairline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(PhosphorIconsLight.waveform, size: 16, color: colors.accent),
-                          const SizedBox(width: 8),
-                          Text(
-                            '语音收藏已留档',
-                            style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    SpaceImageStrip(
-                      profile: widget.controller.profileNotifier.value,
-                      imageRefs: <String>[item.mediaUrl!],
-                      thumbSize: 136,
-                    ),
+                  _buildCollectionMediaDetailWidget(item, colors, isSheet: true),
                 ],
                 if (item.note.isNotEmpty) ...[
                   const SizedBox(height: 12),
@@ -721,7 +828,10 @@ class _DrawerPageState extends State<DrawerPage> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     OutlinedButton.icon(
                       onPressed: () {
@@ -731,7 +841,8 @@ class _DrawerPageState extends State<DrawerPage> {
                       icon: const Icon(PhosphorIconsLight.pencilSimple, size: 15),
                       label: const Text('修改批注'),
                     ),
-                    const Spacer(),
+                    if (_canSaveCollectionMedia(item))
+                      _buildSaveMediaButton(item, context),
                     TextButton.icon(
                       onPressed: () async {
                         Navigator.of(sheetCtx).pop();
@@ -1478,6 +1589,8 @@ class _DrawerPageState extends State<DrawerPage> {
                   ('quote', '原话'),
                   ('share', '分享卡'),
                   ('image', '图片'),
+                  ('voice', '语音'),
+                  ('video', '视频'),
                   ('hub_note', '架子批注'),
                 ])
                   FilterChip(
@@ -1626,6 +1739,26 @@ class _DrawerPageState extends State<DrawerPage> {
                                 const SizedBox(width: 6),
                                 Text(
                                   '语音收藏已留档',
+                                  style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                                ),
+                              ],
+                            ),
+                          )
+                        else if (item.kind == 'video')
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                            decoration: BoxDecoration(
+                              color: colors.mineralCanvas,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: colors.hairline),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(PhosphorIconsLight.filmStrip, size: 15, color: colors.accent),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '视频收藏已留档',
                                   style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                                 ),
                               ],

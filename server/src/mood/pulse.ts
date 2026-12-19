@@ -79,6 +79,7 @@ export interface PulseSnapshotInput extends PulseHardGateInput {
 export interface PulseSolitudeHardGateInput {
   nowMs: number;
   inSleepWindow: boolean;
+  doorState?: DoorState;
   inResidentDnd: boolean;
   cinemaActive: boolean;
   proactiveEnabled: boolean;
@@ -216,6 +217,9 @@ export function evaluateSolitudeHardGate(
   const cfg = mergePulseConfig(cfgInput);
   if (cfg.mode === "off") {
     return { allowed: false, blockReason: "pulse_off" };
+  }
+  if (input.doorState === "departed") {
+    return { allowed: false, blockReason: "door_departed" };
   }
   const sol = cfg.solitude;
   if (!sol?.enabled) {
@@ -653,6 +657,7 @@ export async function evaluateSolitudeWakeGate(
     {
       nowMs: input.nowMs,
       inSleepWindow: input.inSleepWindow,
+      doorState: input.doorState,
       inResidentDnd: input.inResidentDnd,
       cinemaActive: input.cinemaActive,
       proactiveEnabled: input.proactiveEnabled,

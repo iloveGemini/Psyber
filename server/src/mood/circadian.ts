@@ -277,6 +277,7 @@ export function renderCircadianState(
  * 4) 清醒期满足总开关、额度余量 > 0、冷却、未回上限 < 2，且满足未读纸条 ≥ 30m 或开门闲置 ≥ proactiveMinGapMin -> proactive。
  */
 export function evaluateHeartbeat(snap: HeartbeatSnapshot): HeartbeatDecision {
+  if (snap.doorState === "departed") return { action: "idle" };
   const cfg = snap.circadian ?? DEFAULT_CIRCADIAN_CONFIG;
   const idleMin = Math.max(
     0,

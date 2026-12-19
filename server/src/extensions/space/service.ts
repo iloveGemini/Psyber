@@ -1692,13 +1692,22 @@ export class SpaceService {
     if (!VALID_COLLECTION_KINDS.has(input.kind)) {
       throw new Error(`不支持的收藏类型：${input.kind}`);
     }
-    // 同消息同类型软去重：若已收藏直接更新批注/返回原条目
+    const normalizedMediaHash = input.mediaHash?.trim() || null;
+    // 同消息同类型（及同媒体哈希）软去重：若已收藏直接更新批注/返回原条目，支持单条多图消息分别收藏不同媒体
     if (input.sourceEventId) {
-      const existing = this.deps.db
-        .query(
-          `SELECT * FROM user_collections WHERE source_event_id = ? AND kind = ? LIMIT 1`,
-        )
-        .get(input.sourceEventId, input.kind) as CollectionRow | null;
+      const existing = (
+        normalizedMediaHash
+          ? this.deps.db
+              .query(
+                `SELECT * FROM user_collections WHERE source_event_id = ? AND kind = ? AND media_hash = ? LIMIT 1`,
+              )
+              .get(input.sourceEventId, input.kind, normalizedMediaHash)
+          : this.deps.db
+              .query(
+                `SELECT * FROM user_collections WHERE source_event_id = ? AND kind = ? AND media_hash IS NULL LIMIT 1`,
+              )
+              .get(input.sourceEventId, input.kind)
+      ) as CollectionRow | null;
       if (existing) {
         if (input.note?.trim() && input.note.trim() !== existing.note) {
           const updated = this.updateCollection(existing.id, { note: input.note.trim() });
@@ -1726,7 +1735,7 @@ export class SpaceService {
         input.title?.trim() ? input.title.trim().slice(0, 120) : null,
         (input.excerpt ?? "").trim().slice(0, 8000),
         (input.note ?? "").trim().slice(0, 2000),
-        input.mediaHash?.trim() || null,
+        normalizedMediaHash,
         input.sourceEventId?.trim() || null,
         input.sourceSessionId?.trim() || null,
         input.sourceHubItemId?.trim() || null,

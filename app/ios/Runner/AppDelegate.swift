@@ -3,6 +3,7 @@ import AVKit
 import CoreLocation
 import Flutter
 import MediaPlayer
+import Photos
 import PhotosUI
 import Security
 import Speech
@@ -2596,6 +2597,27 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
       let token = (args["token"] as? String) ?? ""
       let mimeType = (args["mimeType"] as? String) ?? "video/mp4"
       playVideo(urlString: urlStr, token: token, mediaHash: mediaHash, mimeType: mimeType, result: result)
+    case "saveMedia":
+      guard let args = call.arguments as? [String: Any],
+            let urlStr = args["url"] as? String,
+            !urlStr.isEmpty else {
+        result(["ok": false, "error": "缺少媒体地址"])
+        return
+      }
+      let token = (args["token"] as? String) ?? ""
+      let kind = (args["kind"] as? String) ?? "image"
+      let filename = args["filename"] as? String
+      let mimeType = args["mimeType"] as? String
+      let mode = (args["mode"] as? String) ?? "auto"
+      saveMedia(
+        urlString: urlStr,
+        token: token,
+        kind: kind,
+        suggestedFilename: filename,
+        mimeType: mimeType,
+        mode: mode,
+        result: result
+      )
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -2950,5 +2972,277 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
         DispatchQueue.main.async { result(false) }
       }
     }.resume()
+  }
+
+  private static let maxDownloadBytes: Int64 = 500 * 1024 * 1024
+  private static let mediaSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 30
+    cfg.timeoutIntervalForResource = 180
+    return URLSession(configuration: cfg, delegate: PsyberIosMediaRedirectDelegate(), delegateQueue: nil)
+  }()
+
+  private func saveMedia(
+    urlString: String,
+    token: String,
+    kind: String,
+    suggestedFilename: String?,
+    mimeType: String?,
+    mode: String,
+    result: @escaping FlutterResult
+  ) {
+    guard let remoteUrl = URL(string: urlString) else {
+      result(["ok": false, "error": "媒体地址无效"])
+      return
+    }
+    var req = URLRequest(url: remoteUrl)
+    req.timeoutInterval = 30
+    if !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    Self.mediaSession.downloadTask(with: req) { [weak self] downloadedUrl, response, error in
+      guard let self else {
+        DispatchQueue.main.async { result(["ok": false, "error": "控制器已释放"]) }
+        return
+      }
+      if let error {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "下载失败：\(error.localizedDescription)"])
+        }
+        return
+      }
+      let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+      if !(200..<300).contains(statusCode) {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "服务端返回状态码 \(statusCode)"])
+        }
+        return
+      }
+      if let http = response as? HTTPURLResponse, http.expectedContentLength > Self.maxDownloadBytes {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "媒体文件过大，超出保存上限"])
+        }
+        return
+      }
+      guard let downloadedUrl else {
+        DispatchQueue.main.async { result(["ok": false, "error": "媒体内容为空"]) }
+        return
+      }
+
+      let fm = FileManager.default
+      let fileSize = ((try? fm.attributesOfItem(atPath: downloadedUrl.path))?[.size] as? NSNumber)?.int64Value ?? 0
+      guard fileSize > 0 else {
+        DispatchQueue.main.async { result(["ok": false, "error": "媒体内容为空"]) }
+        return
+      }
+      guard fileSize <= Self.maxDownloadBytes else {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "媒体文件过大，超出保存上限"])
+        }
+        return
+      }
+
+      let header = Self.readFileHeader(url: downloadedUrl, maxBytes: 12)
+      let resolvedMime = (response as? HTTPURLResponse)?.mimeType ?? mimeType
+      let ext = Self.inferMediaExtension(header: header, mimeType: resolvedMime, kind: kind)
+      let baseName = Self.sanitizeMediaBaseName(suggestedFilename, kind: kind, ext: ext)
+      let tempDir = fm.temporaryDirectory.appendingPathComponent(
+        "psyber_export_\(UUID().uuidString)",
+        isDirectory: true
+      )
+      let tempFile = tempDir.appendingPathComponent("\(baseName).\(ext)")
+      do {
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try fm.moveItem(at: downloadedUrl, to: tempFile)
+      } catch {
+        try? fm.removeItem(at: tempDir)
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "准备本地文件失败：\(error.localizedDescription)"])
+        }
+        return
+      }
+
+      let useShareSheet = (mode == "share") || (kind == "voice")
+      if useShareSheet {
+        DispatchQueue.main.async {
+          guard let rootVc = self.topViewControllerProvider() else {
+            try? fm.removeItem(at: tempDir)
+            result(["ok": false, "error": "无法弹出系统分享面板"])
+            return
+          }
+          let activityVc = UIActivityViewController(activityItems: [tempFile], applicationActivities: nil)
+          if let popover = activityVc.popoverPresentationController {
+            popover.sourceView = rootVc.view
+            popover.sourceRect = CGRect(
+              x: rootVc.view.bounds.midX,
+              y: rootVc.view.bounds.midY,
+              width: 1,
+              height: 1
+            )
+            popover.permittedArrowDirections = []
+          }
+          activityVc.completionWithItemsHandler = { _, _, _, _ in
+            try? fm.removeItem(at: tempDir)
+          }
+          rootVc.present(activityVc, animated: true)
+          result([
+            "ok": true,
+            "destination": "share",
+            "filename": tempFile.lastPathComponent,
+          ])
+        }
+        return
+      }
+
+      PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+        guard status == .authorized || status == .limited else {
+          try? fm.removeItem(at: tempDir)
+          DispatchQueue.main.async {
+            result([
+              "ok": false,
+              "denied": true,
+              "error": "未获得相册写入权限，请在 iPhone「设置 → 隐私与安全性 → 照片 → Psyber」中允许“仅添加照片”",
+            ])
+          }
+          return
+        }
+        PHPhotoLibrary.shared().performChanges({
+          if kind == "video" {
+            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempFile)
+          } else {
+            let req = PHAssetCreationRequest.forAsset()
+            req.addResource(with: .photo, fileURL: tempFile, options: nil)
+          }
+        }) { success, saveError in
+          try? fm.removeItem(at: tempDir)
+          DispatchQueue.main.async {
+            if success {
+              result([
+                "ok": true,
+                "destination": "photos",
+                "filename": tempFile.lastPathComponent,
+              ])
+            } else {
+              result([
+                "ok": false,
+                "error": "写入相册失败：\(saveError?.localizedDescription ?? "未知错误")",
+              ])
+            }
+          }
+        }
+      }
+    }.resume()
+  }
+
+  private static func readFileHeader(url: URL, maxBytes: Int) -> [UInt8] {
+    guard let fh = try? FileHandle(forReadingFrom: url) else { return [] }
+    defer { try? fh.close() }
+    guard let chunk = try? fh.read(upToCount: maxBytes) else { return [] }
+    return [UInt8](chunk)
+  }
+
+  private static func inferMediaExtension(header bytes: [UInt8], mimeType: String?, kind: String) -> String {
+    let lower = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.contains("png") { return "png" }
+    if lower.contains("jpeg") || lower.contains("jpg") { return "jpg" }
+    if lower.contains("webp") { return "webp" }
+    if lower.contains("gif") { return "gif" }
+    if lower.contains("quicktime") || lower.contains("mov") { return "mov" }
+    if lower.contains("video/webm") { return "webm" }
+    if lower.contains("video/mp4") { return "mp4" }
+    if lower.contains("audio/mpeg") || lower.contains("mp3") { return "mp3" }
+    if lower.contains("audio/wav") || lower.contains("wave") { return "wav" }
+    if lower.contains("audio/ogg") { return "ogg" }
+    if lower.contains("audio/mp4") || lower.contains("m4a") || lower.contains("aac") { return "m4a" }
+
+    if bytes.count >= 4, bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
+      return "png"
+    }
+    if bytes.count >= 3, bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+      return "jpg"
+    }
+    if bytes.count >= 4, bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38 {
+      return "gif"
+    }
+    if bytes.count >= 12,
+       bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+       bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+      return "webp"
+    }
+    switch kind {
+    case "voice": return "m4a"
+    case "video": return "mp4"
+    default: return "png"
+    }
+  }
+
+  private static func sanitizeMediaBaseName(_ raw: String?, kind: String, ext: String) -> String {
+    let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let withoutExt: String
+    if !trimmed.isEmpty {
+      let lower = trimmed.lowercased()
+      if lower.hasSuffix(".\(ext)") {
+        withoutExt = String(trimmed.dropLast(ext.count + 1))
+      } else if let dot = trimmed.lastIndex(of: "."),
+                trimmed.distance(from: dot, to: trimmed.endIndex) <= 6 {
+        withoutExt = String(trimmed[..<dot])
+      } else {
+        withoutExt = trimmed
+      }
+    } else {
+      withoutExt = ""
+    }
+    let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+    let cleaned = withoutExt
+      .components(separatedBy: invalid)
+      .joined(separator: "_")
+      .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    if !cleaned.isEmpty {
+      return String(cleaned.prefix(64))
+    }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyyMMdd-HHmmss"
+    let ts = formatter.string(from: Date())
+    switch kind {
+    case "voice": return "psyber-voice-\(ts)"
+    case "video": return "psyber-video-\(ts)"
+    default: return "psyber-image-\(ts)"
+    }
+  }
+}
+
+/// 防止媒体下载在发生跨源 HTTP 重定向时把 Bearer Token 透传给第三方域。
+private final class PsyberIosMediaRedirectDelegate: NSObject, URLSessionTaskDelegate {
+  private static func normalizedPort(for url: URL) -> Int? {
+    if let p = url.port { return p }
+    switch url.scheme?.lowercased() {
+    case "http": return 80
+    case "https": return 443
+    default: return nil
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    guard let origUrl = task.originalRequest?.url, let nextUrl = request.url else {
+      completionHandler(request)
+      return
+    }
+    let sameOrigin =
+      origUrl.scheme?.lowercased() == nextUrl.scheme?.lowercased() &&
+      origUrl.host?.lowercased() == nextUrl.host?.lowercased() &&
+      Self.normalizedPort(for: origUrl) == Self.normalizedPort(for: nextUrl)
+    if sameOrigin {
+      completionHandler(request)
+      return
+    }
+    var sanitized = request
+    sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+    completionHandler(sanitized)
   }
 }

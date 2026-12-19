@@ -358,6 +358,75 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       expect(colDup.status).toBe(200);
       expect(((await colDup.json()) as { duplicate: boolean }).duplicate).toBe(true);
 
+      // 5b. 同消息多图按 mediaHash 独立收藏 + 独立语音/视频私藏与筛选
+      const img1 = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "image",
+          mediaHash: "img-hash-a",
+          sourceEventId: "ev-multi-img-1",
+          sourceAuthor: "user",
+        }),
+      });
+      expect(img1.status).toBe(201);
+      const img2 = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "image",
+          mediaHash: "img-hash-b",
+          sourceEventId: "ev-multi-img-1",
+          sourceAuthor: "user",
+        }),
+      });
+      expect(img2.status).toBe(201);
+      const img1Dup = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "image",
+          mediaHash: "img-hash-a",
+          sourceEventId: "ev-multi-img-1",
+        }),
+      });
+      expect(img1Dup.status).toBe(200);
+      expect(((await img1Dup.json()) as { duplicate: boolean }).duplicate).toBe(true);
+
+      const vidCol = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "video",
+          mediaHash: "vid-hash-1",
+          sourceEventId: "ev-vid-1",
+          sourceAuthor: "user",
+        }),
+      });
+      expect(vidCol.status).toBe(201);
+      const vidListRes = await rt.app.request("/api/v1/drawer/mine/collections?kind=video", {
+        headers: auth,
+      });
+      expect(vidListRes.status).toBe(200);
+      const vidListBody = (await vidListRes.json()) as {
+        items: Array<{ kind: string; mediaHash: string | null }>;
+      };
+      expect(vidListBody.items.length).toBe(1);
+      expect(vidListBody.items[0]?.kind).toBe("video");
+      expect(vidListBody.items[0]?.mediaHash).toBe("vid-hash-1");
+
+      const voiceCol = await rt.app.request("/api/v1/drawer/mine/collections", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          kind: "voice",
+          mediaHash: "voice-hash-1",
+          sourceEventId: "ev-voice-1",
+          sourceAuthor: "resident",
+        }),
+      });
+      expect(voiceCol.status).toBe(201);
+
       // 6. 一次性分享（share-once）：正文进入本轮对话，原件留抽屉不进 desk/
       const shareOnceRes = await rt.app.request(
         `/api/v1/drawer/mine/notes/${visibleNote.id}/share-once`,

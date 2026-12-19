@@ -668,6 +668,29 @@ class FakePsyberApiClient implements PsyberApiClient {
         mcpServers: settings.mcpServers,
       );
     }
+    final rawMemoryMcp = patch['memoryMcp'];
+    if (rawMemoryMcp is Map<String, dynamic>) {
+      final cur = settings.memoryMcp;
+      final rawDisabled = rawMemoryMcp['disabledTools'];
+      final nextMemoryMcp = MemoryMcpSettings(
+        enabled: rawMemoryMcp['enabled'] as bool? ?? cur.enabled,
+        accessMode: rawMemoryMcp['accessMode'] as String? ?? cur.accessMode,
+        allowRemote: rawMemoryMcp['allowRemote'] as bool? ?? cur.allowRemote,
+        protectCoreFiles:
+            rawMemoryMcp['protectCoreFiles'] as bool? ?? cur.protectCoreFiles,
+        maxOutputChars:
+            (rawMemoryMcp['maxOutputChars'] as num?)?.toInt() ??
+                cur.maxOutputChars,
+        disabledTools: rawDisabled is List<dynamic>
+            ? rawDisabled.whereType<String>().toList(growable: false)
+            : cur.disabledTools,
+        replayToolsEnabled:
+            rawMemoryMcp['replayToolsEnabled'] as bool? ??
+                cur.replayToolsEnabled,
+        tokens: cur.tokens,
+      );
+      settings = settings.copyWith(memoryMcp: nextMemoryMcp);
+    }
     return settings;
   }
 
@@ -6281,6 +6304,124 @@ void main() {
     expect(controller.memoryMcpActiveNotifier.value, isFalse);
   });
 
+  testWidgets(
+    'Mem-mcp 设置开关与权限配置、聊天页出差互斥横幅及一键关闭',
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final parsed = SettingsSnapshot.fromJson(const <String, dynamic>{
+        'memoryMcp': <String, dynamic>{
+          'enabled': true,
+          'accessMode': 'read_write',
+          'allowRemote': true,
+          'protectCoreFiles': false,
+          'maxOutputChars': 12000,
+          'disabledTools': <String>['memory_delete'],
+          'replayToolsEnabled': true,
+          'tokens': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'id': 'tok-1',
+              'name': 'Claude Desktop',
+              'accessMode': 'read_only',
+              'createdAt': 1795046400000,
+            },
+          ],
+        },
+      });
+      expect(parsed.memoryMcp.enabled, isTrue);
+      expect(parsed.memoryMcp.isReadWrite, isTrue);
+      expect(parsed.memoryMcp.allowRemote, isTrue);
+      expect(parsed.memoryMcp.protectCoreFiles, isFalse);
+      expect(parsed.memoryMcp.replayToolsEnabled, isTrue);
+      expect(parsed.memoryMcp.tokens.length, 1);
+      expect(parsed.memoryMcp.tokens.first.name, 'Claude Desktop');
+
+      final api = FakePsyberApiClient();
+      final storage = MemorySessionStorage(
+        const ConnectionProfile(
+          baseUrl: 'http://localhost:3721',
+          token: 'demo-session-value',
+          deviceId: 'dev-1',
+          instanceId: 'inst-test-001',
+          deviceName: 'Mac',
+        ),
+      );
+      final controller = AppController(api: api, storage: storage);
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+
+      await controller.initialize();
+      await tester.pumpWidget(PsyberApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('memory_mcp_active_banner')), findsNothing);
+
+      // 1. 打开设置 -> MCP 扩展，开启 Mem-mcp 开关并切换读写权限与高级选项
+      await tester.tap(find.byKey(const Key('settings_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_nav_mcpExtensions')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('memory_mcp_settings_card')), findsOneWidget);
+      expect(find.byKey(const Key('memory_mcp_enabled_switch')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('memory_mcp_enabled_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        <String, dynamic>{
+          'memoryMcp': <String, dynamic>{'enabled': true},
+        },
+      );
+      expect(controller.memoryMcpActiveNotifier.value, isTrue);
+
+      await tester.tap(find.byKey(const Key('memory_mcp_mode_read_write')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        <String, dynamic>{
+          'memoryMcp': <String, dynamic>{'accessMode': 'read_write'},
+        },
+      );
+      expect(controller.settingsNotifier.value?.memoryMcp.isReadWrite, isTrue);
+
+      await tester.tap(find.byKey(const Key('memory_mcp_advanced_toggle')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('memory_mcp_allow_remote_switch')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('memory_mcp_allow_remote_switch')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        <String, dynamic>{
+          'memoryMcp': <String, dynamic>{'allowRemote': true},
+        },
+      );
+
+      // 2. 关闭设置弹窗后，聊天页顶部控制区展示 Mem-mcp 出差互斥横幅，点「关闭」立即退出
+      await tester.tap(find.byKey(const Key('close_settings_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('memory_mcp_active_banner')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('memory_mcp_quick_disable_button')));
+      await tester.pumpAndSettle();
+      expect(
+        api.settingsPatches.last,
+        <String, dynamic>{
+          'memoryMcp': <String, dynamic>{'enabled': false},
+        },
+      );
+      expect(controller.memoryMcpActiveNotifier.value, isFalse);
+      expect(find.byKey(const Key('memory_mcp_active_banner')), findsNothing);
+    },
+  );
+
   testWidgets('贴纸面板「常用」栏按用户频次排序且隔离 Psyber 计数，原分类保持固定顺序', (tester) async {
     final api = FakePsyberApiClient()
       ..stickers = const [
@@ -9909,7 +10050,18 @@ void main() {
       expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
       expect(find.byKey(const Key('slash_command_menu')), findsNothing);
 
-      // 点工具栏 / 快捷按钮切换为 /urgent，应与 /note 互斥替换
+      // 普通开门非勿扰态下，点工具栏 / 快捷按钮不应展示 /urgent
+      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
+      expect(find.byKey(const Key('slash_cmd_urgent')), findsNothing);
+      await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
+      await tester.pumpAndSettle();
+
+      // 对方处于自设勿扰态时，点工具栏 / 快捷按钮应展示 /urgent，且与 /note 互斥替换
+      controller.doorNotifier.value =
+          controller.doorNotifier.value.copyWith(residentDndActive: true);
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('slash_command_trigger_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('slash_command_menu')), findsOneWidget);
@@ -9918,18 +10070,18 @@ void main() {
       expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsOneWidget);
       expect(find.byKey(const Key('composer_modifier_chip_note')), findsNothing);
 
-      // 点芯片上的 × 可取消修饰
+      // 点芯片上的 × 可取消修饰，切回非勿扰态
       await tester.tap(find.byKey(const Key('clear_composer_modifier_chip')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('composer_modifier_chip_urgent')), findsNothing);
+      controller.doorNotifier.value =
+          controller.doorNotifier.value.copyWith(residentDndActive: false);
+      await tester.pumpAndSettle();
 
-      // 再次通过 /note 发送，开门态也能以 doorNote: true 投递为门缝纸条，发完自动复位
-      await tester.enterText(find.byKey(const Key('chat_input_field')), '/note');
+      // 开门态直接输入行内 `/note 出门记得带伞`，应自动剥离前缀挂上 [纸条] 并以 doorNote: true 投递，发完自动复位
+      await tester.enterText(find.byKey(const Key('chat_input_field')), '/note 出门记得带伞');
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('slash_cmd_note')));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byKey(const Key('chat_input_field')), '出门记得带伞');
-      await tester.pump();
+      expect(find.byKey(const Key('composer_modifier_chip_note')), findsOneWidget);
       await tester.tap(find.byKey(const Key('chat_send_button')));
       await tester.pumpAndSettle();
 
