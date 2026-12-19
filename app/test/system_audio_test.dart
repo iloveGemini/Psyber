@@ -214,9 +214,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    expect(find.byKey(const Key('capture_system_audio_button')), findsNothing);
+    await tester.tap(find.byKey(const Key('pick_image_button')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('capture_system_audio_button')), findsOneWidget);
     await tester.tap(find.byKey(const Key('capture_system_audio_button')));
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(sysBridge.startCount, 1);
     expect(find.byKey(const Key('system_audio_recording_card')), findsOneWidget);
@@ -243,8 +246,10 @@ void main() {
       hasAudio: false,
       framesCaptured: 48000,
     );
+    await tester.tap(find.byKey(const Key('pick_image_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('capture_system_audio_button')));
-    await tester.pump();
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('system_audio_done_button')));
     await tester.pumpAndSettle();
 
@@ -255,8 +260,10 @@ void main() {
     final gate = Completer<void>();
     sysBridge.startGate = gate;
     final prevCancel = sysBridge.cancelCount;
+    await tester.tap(find.byKey(const Key('pick_image_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('capture_system_audio_button')));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('system_audio_recording_card')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('system_audio_cancel_button')));
@@ -459,8 +466,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const Key('pick_image_button')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('capture_system_audio_button')));
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(recordingStates, <bool>[true]);
 
     // 直接销毁 composer（模拟切页）-> 必须同步回调 false 并取消原生录音

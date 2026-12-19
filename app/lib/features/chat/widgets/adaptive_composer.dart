@@ -68,9 +68,8 @@ class PendingSystemAudioClip {
 }
 
 /// 门态自适应输入台（Claude 双端交互架构）：
-/// - 桌面端：双层圆角卡片（上层多行纯输入区 + 下层左侧 `+`/贴纸、右侧模型与思考深度胶囊/发送键）；
-/// - 移动端：未聚焦空态收拢为极简单行胶囊（`+` + 输入提示 + 语音），聚焦或有草稿时平滑展开为双层卡片，
-///   点击模型与思考胶囊拉起圆角 BottomSheet；
+/// - 桌面端：双层圆角卡片（上层多行纯输入区 + 下层左侧 `+`/贴纸、右侧语音/发送键）；
+/// - 移动端：未聚焦空态收拢为极简单行胶囊（`+` + 输入提示 + 语音），聚焦或有草稿时平滑展开为双层卡片（模型与思考深度已迁入左侧栏头像浮窗）；
 /// - closed / cooling_off：切换为折痕纸感「门缝纸条」，不展示对方正在输入；
 /// - departed：转为纪念只读底栏并允许查阅告别信。
 class AdaptiveComposer extends StatefulWidget {
@@ -105,13 +104,6 @@ class AdaptiveComposer extends StatefulWidget {
     this.onSendVoiceClip,
     this.voiceToggleTrigger,
     this.onAbort,
-    this.thinkingLevel = 'medium',
-    this.currentModelLabel,
-    this.currentChatSlot,
-    this.availableModelSlots = const <ModelSlotView>[],
-    this.onSelectChatSlot,
-    this.onSelectThinkingLevel,
-    this.onOpenModelSettings,
     this.contextUsage,
     this.wrappingUp = false,
     this.onWrapUp,
@@ -153,13 +145,6 @@ class AdaptiveComposer extends StatefulWidget {
   })? onSendVoiceClip;
   final ValueListenable<int>? voiceToggleTrigger;
   final VoidCallback? onAbort;
-  final String thinkingLevel;
-  final String? currentModelLabel;
-  final ModelSlotView? currentChatSlot;
-  final List<ModelSlotView> availableModelSlots;
-  final ValueChanged<ModelSlotView>? onSelectChatSlot;
-  final ValueChanged<String>? onSelectThinkingLevel;
-  final VoidCallback? onOpenModelSettings;
   final ContextUsageInfo? contextUsage;
   final bool wrappingUp;
   final Future<void> Function()? onWrapUp;
@@ -178,11 +163,9 @@ enum _SystemAudioCaptureMode { idle, capturing, finishing }
 class _AdaptiveComposerState extends State<AdaptiveComposer> {
   late final FocusNode _inputFocusNode;
   late final FocusNode _voiceFocusNode;
-  final GlobalKey _thinkingAnchorKey = GlobalKey();
   final GlobalKey _inputFieldSubtreeKey = GlobalKey();
   final GlobalKey _composerCardKey = GlobalKey();
   ComposerMessageModifier? _activeModifier;
-  bool _manualSlashMenuOpen = false;
   int _slashSelectedIndex = 0;
   String? _dismissedSlashText;
   String _lastSlashQueryKey = '';
@@ -215,14 +198,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   final List<double> _sysAudioLevels = List<double>.filled(14, 0.12, growable: true);
   static const double _maxSystemAudioSec = 15.0;
   bool get _isSystemAudioActive => _systemAudioMode != _SystemAudioCaptureMode.idle;
-
-  static const _thinkingOptions = <(String, String)>[
-    ('off', '关闭'),
-    ('low', '轻度'),
-    ('medium', '标准'),
-    ('high', '深度'),
-    ('xhigh', '极深'),
-  ];
 
   bool get _isDesktopOrWeb {
     if (kIsWeb) return true;
@@ -273,12 +248,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         residentDndActive: widget.door.residentDndActive,
       );
     }
-    if (_manualSlashMenuOpen) {
-      return visibleSlashCommands(
-        doorState: widget.door.state,
-        residentDndActive: widget.door.residentDndActive,
-      );
-    }
     return const <SlashCommandSpec>[];
   }
 
@@ -300,7 +269,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       );
       setState(() {
         _activeModifier = inlineMatch.modifier;
-        _manualSlashMenuOpen = false;
         _dismissedSlashText = null;
         _lastSlashQueryKey = '';
         _slashSelectedIndex = 0;
@@ -313,11 +281,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       needsSetState = true;
     }
     final query = extractSlashCommandQuery(text);
-    if (_manualSlashMenuOpen && text.isNotEmpty && query == null) {
-      _manualSlashMenuOpen = false;
-      needsSetState = true;
-    }
-    final nextQueryKey = query ?? (_manualSlashMenuOpen ? '__manual__' : '');
+    final nextQueryKey = query ?? '';
     if (nextQueryKey != _lastSlashQueryKey) {
       _lastSlashQueryKey = nextQueryKey;
       if (_slashSelectedIndex != 0) {
@@ -327,25 +291,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     }
     if (needsSetState) {
       setState(() {});
-    }
-  }
-
-  void _toggleManualSlashMenu() {
-    if (widget.sending || _isVoiceActive) return;
-    final text = widget.controller.text;
-    final currentlyOpen = _activeSlashCommands(text).isNotEmpty;
-    setState(() {
-      if (currentlyOpen) {
-        _manualSlashMenuOpen = false;
-        _dismissedSlashText = extractSlashCommandQuery(text) != null ? text : null;
-      } else {
-        _dismissedSlashText = null;
-        _manualSlashMenuOpen = true;
-        _slashSelectedIndex = 0;
-      }
-    });
-    if (!currentlyOpen) {
-      _inputFocusNode.requestFocus();
     }
   }
 
@@ -391,7 +336,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     }
 
     setState(() {
-      _manualSlashMenuOpen = false;
       _dismissedSlashText = null;
       _slashSelectedIndex = 0;
     });
@@ -466,7 +410,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
           }
           if (event.logicalKey == LogicalKeyboardKey.escape) {
             setState(() {
-              _manualSlashMenuOpen = false;
               _dismissedSlashText = widget.controller.text;
             });
             return KeyEventResult.handled;
@@ -994,514 +937,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     }
   }
 
-  String _thinkingLabel(String level) => switch (level) {
-        'off' => '关闭',
-        'low' => '轻度',
-        'high' => '深度',
-        'xhigh' => '极深',
-        _ => '标准',
-      };
-
-  String _shortModelName(String? rawModel) {
-    if (rawModel == null || rawModel.trim().isEmpty) return '';
-    final trimmed = rawModel.trim();
-    final afterSlash = trimmed.contains('/') ? trimmed.split('/').last : trimmed;
-    final afterDot = afterSlash.contains('·') ? afterSlash.split('·').last.trim() : afterSlash;
-    return afterDot;
-  }
-
-  String _displayModelCapsuleTitle() {
-    final fromSlot = _shortModelName(widget.currentChatSlot?.model);
-    if (fromSlot.isNotEmpty) return fromSlot;
-    final fromLabel = _shortModelName(widget.currentModelLabel);
-    if (fromLabel.isNotEmpty) return fromLabel;
-    return '模型';
-  }
-
-  List<ModelSlotView> _resolvedModelOptions() {
-    final seen = <String>{};
-    final out = <ModelSlotView>[];
-    void addSlot(ModelSlotView? slot) {
-      if (slot == null || slot.model.trim().isEmpty) return;
-      final key = '${slot.provider}::${slot.model.trim()}';
-      if (seen.add(key)) out.add(slot);
-    }
-
-    addSlot(widget.currentChatSlot);
-    for (final s in widget.availableModelSlots) {
-      addSlot(s);
-    }
-    return out;
-  }
-
-  bool _isSameSlot(ModelSlotView a, ModelSlotView? b) {
-    if (b == null) return false;
-    return a.provider == b.provider && a.model == b.model;
-  }
-
-  Future<void> _openModelAndThinkingSelector({required bool isDesktop}) async {
-    if (widget.onSelectThinkingLevel == null && widget.onSelectChatSlot == null) {
-      return;
-    }
-    if (isDesktop) {
-      await _openDesktopModelThinkingPopover();
-    } else {
-      await _openMobileModelThinkingSheet();
-    }
-  }
-
-  Future<void> _openDesktopModelThinkingPopover() async {
-    double bottom = 78;
-    double left = 24;
-    const popoverWidth = 316.0;
-    final anchorCtx = _thinkingAnchorKey.currentContext;
-    if (anchorCtx != null) {
-      final box = anchorCtx.findRenderObject() as RenderBox?;
-      final overlay = Overlay.maybeOf(context)?.context.findRenderObject() as RenderBox?;
-      if (box != null && box.hasSize && overlay != null && overlay.hasSize) {
-        final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
-        bottom = (overlay.size.height - topLeft.dy + 8).clamp(16.0, overlay.size.height - 200.0);
-        // 尽量右对齐胶囊右边缘
-        final preferredLeft = topLeft.dx + box.size.width - popoverWidth;
-        left = preferredLeft.clamp(12.0, math.max(12.0, overlay.size.width - popoverWidth - 12.0));
-      }
-    }
-
-    final modelOptions = _resolvedModelOptions();
-
-    await showGeneralDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: '关闭模型与思考菜单',
-      barrierColor: Colors.transparent,
-      transitionDuration: const Duration(milliseconds: 130),
-      pageBuilder: (dialogCtx, _, __) {
-        final colors = dialogCtx.colors;
-        return Stack(
-          children: [
-            Positioned(
-              left: left,
-              bottom: bottom,
-              width: popoverWidth,
-              child: Material(
-                key: const Key('composer_thinking_popover'),
-                color: colors.letterSurface,
-                elevation: 10,
-                shadowColor: Colors.black.withValues(alpha: 0.14),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(color: colors.hairline),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            '模型与思考',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: colors.inkDeep,
-                            ),
-                          ),
-                          const Spacer(),
-                          if (widget.onOpenModelSettings != null)
-                            InkWell(
-                              key: const Key('quick_open_model_settings'),
-                              borderRadius: BorderRadius.circular(6),
-                              onTap: () {
-                                Navigator.of(dialogCtx).pop();
-                                widget.onOpenModelSettings!();
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                child: Text(
-                                  '配置模型',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: colors.inkQuiet,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      if (modelOptions.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxHeight: 200),
-                          child: SingleChildScrollView(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                for (final slot in modelOptions)
-                                  _buildModelOptionTile(
-                                    dialogCtx,
-                                    slot: slot,
-                                    selected: _isSameSlot(slot, widget.currentChatSlot),
-                                    compact: true,
-                                    onTap: widget.onSelectChatSlot == null
-                                        ? null
-                                        : () {
-                                            Navigator.of(dialogCtx).pop();
-                                            widget.onSelectChatSlot!(slot);
-                                          },
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ] else if (widget.currentModelLabel != null &&
-                          widget.currentModelLabel!.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          widget.currentModelLabel!,
-                          style: PsyberTheme.monoStyle.copyWith(
-                            fontSize: 11.5,
-                            color: colors.inkQuiet,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                      if (widget.onSelectThinkingLevel != null) ...[
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          child: Divider(height: 1, color: colors.hairline),
-                        ),
-                        Text(
-                          '思考深度',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w500,
-                            color: colors.inkQuiet,
-                          ),
-                        ),
-                        const SizedBox(height: 7),
-                        _buildThinkingSegmentedRow(dialogCtx),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
-      transitionBuilder: (ctx, anim, _, child) => FadeTransition(
-        opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
-        child: child,
-      ),
-    );
-  }
-
-  Future<void> _openMobileModelThinkingSheet() async {
-    final modelOptions = _resolvedModelOptions();
-    final colors = context.colors;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: colors.mineralCanvas,
-      clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        side: BorderSide(color: colors.hairline),
-      ),
-      builder: (sheetCtx) {
-        final colors = sheetCtx.colors;
-        return SafeArea(
-          key: const Key('composer_thinking_popover'),
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: colors.hairline,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Material(
-                        color: colors.letterSurface,
-                        shape: CircleBorder(
-                          side: BorderSide(color: colors.hairline),
-                        ),
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: () => Navigator.of(sheetCtx).pop(),
-                          child: SizedBox(
-                            width: 34,
-                            height: 34,
-                            child: Icon(
-                              PhosphorIconsLight.x,
-                              size: 16,
-                              color: colors.inkDeep,
-                            ),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: Text(
-                          '选择模型',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: colors.inkDeep,
-                          ),
-                        ),
-                      ),
-                      if (widget.onOpenModelSettings != null)
-                        TextButton(
-                          key: const Key('quick_open_model_settings'),
-                          style: TextButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          onPressed: () {
-                            Navigator.of(sheetCtx).pop();
-                            widget.onOpenModelSettings!();
-                          },
-                          child: Text(
-                            '管理',
-                            style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-                          ),
-                        )
-                      else
-                        const SizedBox(width: 34),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: colors.letterSurface,
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: colors.hairline),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: modelOptions.isNotEmpty
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(maxHeight: 280),
-                            child: SingleChildScrollView(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  for (var i = 0; i < modelOptions.length; i++) ...[
-                                    if (i > 0)
-                                      Divider(
-                                        height: 1,
-                                        indent: 16,
-                                        endIndent: 16,
-                                        color: colors.hairline.withValues(alpha: 0.7),
-                                      ),
-                                    _buildModelOptionTile(
-                                      sheetCtx,
-                                      slot: modelOptions[i],
-                                      selected: _isSameSlot(
-                                        modelOptions[i],
-                                        widget.currentChatSlot,
-                                      ),
-                                      compact: false,
-                                      onTap: widget.onSelectChatSlot == null
-                                          ? null
-                                          : () {
-                                              Navigator.of(sheetCtx).pop();
-                                              widget.onSelectChatSlot!(modelOptions[i]);
-                                            },
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          )
-                        : Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 14,
-                            ),
-                            child: Text(
-                              widget.currentModelLabel ?? '尚未配置聊天模型',
-                              style: TextStyle(fontSize: 14, color: colors.inkQuiet),
-                            ),
-                          ),
-                  ),
-                  if (widget.onSelectThinkingLevel != null) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                      decoration: BoxDecoration(
-                        color: colors.letterSurface,
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(color: colors.hairline),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            children: [
-                              Text(
-                                '思考强度',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
-                                  color: colors.inkDeep,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                _thinkingLabel(widget.thinkingLevel),
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: colors.inkQuiet,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          _buildThinkingSegmentedRow(sheetCtx),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          );
-      },
-    );
-  }
-
-  Widget _buildModelOptionTile(
-    BuildContext ctx, {
-    required ModelSlotView slot,
-    required bool selected,
-    required bool compact,
-    VoidCallback? onTap,
-  }) {
-    final colors = ctx.colors;
-    return InkWell(
-      borderRadius: compact ? BorderRadius.circular(10) : BorderRadius.zero,
-      onTap: onTap,
-      child: Container(
-        padding: compact
-            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
-            : const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
-        decoration: compact && selected
-            ? BoxDecoration(
-                color: colors.accentSoft,
-                borderRadius: BorderRadius.circular(10),
-              )
-            : null,
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    _shortModelName(slot.model),
-                    style: TextStyle(
-                      fontSize: compact ? 13 : 15,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      color: colors.inkDeep,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  if (slot.provider.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      slot.provider,
-                      style: TextStyle(
-                        fontSize: compact ? 11 : 12,
-                        color: colors.inkQuiet,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (selected) ...[
-              const SizedBox(width: 8),
-              Icon(
-                PhosphorIconsLight.check,
-                size: compact ? 15 : 18,
-                color: colors.accent,
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildThinkingSegmentedRow(BuildContext ctx) {
-    final colors = ctx.colors;
-    return Row(
-      children: [
-        for (final entry in _thinkingOptions)
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2),
-              child: InkWell(
-                key: Key('quick_thinking_${entry.$1}'),
-                borderRadius: BorderRadius.circular(8),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  widget.onSelectThinkingLevel!(entry.$1);
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 7),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: widget.thinkingLevel == entry.$1
-                        ? colors.accentSoft
-                        : colors.mineralCanvas,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: widget.thinkingLevel == entry.$1
-                          ? colors.accentBorder
-                          : colors.hairline,
-                    ),
-                  ),
-                  child: Text(
-                    entry.$2,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: widget.thinkingLevel == entry.$1
-                          ? FontWeight.w600
-                          : FontWeight.w400,
-                      color: colors.inkDeep,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerTextChanged);
@@ -1577,30 +1012,101 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
 
   Widget _buildAddMediaButton(PsyberColors colors, {required bool pillFill}) {
     final size = pillFill ? 34.0 : 32.0;
-    return IconButton(
+    final canRecordSystemAudio =
+        _systemAudioSupported && widget.onCapturedSystemAudio != null;
+    final disabled = widget.sending || widget.uploadingImage || _isVoiceActive || _isSystemAudioActive;
+    final iconWidget = widget.uploadingImage
+        ? const SizedBox(
+            width: 15,
+            height: 15,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : Icon(
+            PhosphorIconsLight.plus,
+            size: 18,
+            color: disabled ? colors.inkFaint : colors.inkDeep,
+          );
+
+    if (!canRecordSystemAudio) {
+      return IconButton(
+        key: const Key('pick_image_button'),
+        tooltip: '添加图片或视频',
+        padding: EdgeInsets.zero,
+        constraints: BoxConstraints.tightFor(width: size, height: size),
+        style: IconButton.styleFrom(
+          minimumSize: Size(size, size),
+          fixedSize: Size(size, size),
+          backgroundColor: pillFill ? colors.celadonWash : Colors.transparent,
+          shape: const CircleBorder(),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        onPressed: (widget.sending || widget.uploadingImage) ? null : widget.onPickImage,
+        icon: iconWidget,
+      );
+    }
+
+    return PopupMenuButton<String>(
       key: const Key('pick_image_button'),
-      tooltip: '添加图片或视频',
-      padding: EdgeInsets.zero,
-      constraints: BoxConstraints.tightFor(width: size, height: size),
-      style: IconButton.styleFrom(
-        minimumSize: Size(size, size),
-        fixedSize: Size(size, size),
-        backgroundColor: pillFill ? colors.celadonWash : Colors.transparent,
-        shape: const CircleBorder(),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      enabled: !disabled,
+      splashRadius: size / 2,
+      tooltip: '添加附件或录声音',
+      position: PopupMenuPosition.over,
+      offset: const Offset(0, -104),
+      color: colors.letterSurface,
+      elevation: 6,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: colors.hairline),
       ),
-      onPressed: (widget.sending || widget.uploadingImage) ? null : widget.onPickImage,
-      icon: widget.uploadingImage
-          ? const SizedBox(
-              width: 15,
-              height: 15,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : Icon(
-              PhosphorIconsLight.plus,
-              size: 18,
-              color: colors.inkDeep,
-            ),
+      onSelected: (value) {
+        if (value == 'media') {
+          widget.onPickImage();
+        } else if (value == 'system_audio') {
+          unawaited(_startSystemAudioCapture());
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem<String>(
+          key: const Key('pick_image_menu_item'),
+          value: 'media',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(PhosphorIconsLight.image, size: 16, color: colors.inkDeep),
+              const SizedBox(width: 9),
+              Text(
+                '添加图片或视频',
+                style: TextStyle(fontSize: 13, color: colors.inkDeep),
+              ),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          key: const Key('capture_system_audio_button'),
+          value: 'system_audio',
+          height: 40,
+          child: Row(
+            children: [
+              Icon(PhosphorIconsLight.musicNotesSimple, size: 16, color: colors.inkDeep),
+              const SizedBox(width: 9),
+              Text(
+                '录制电脑声音',
+                style: TextStyle(fontSize: 13, color: colors.inkDeep),
+              ),
+            ],
+          ),
+        ),
+      ],
+      child: Material(
+        color: pillFill ? colors.celadonWash : Colors.transparent,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: Ink(
+          width: size,
+          height: size,
+          child: Center(child: iconWidget),
+        ),
+      ),
     );
   }
 
@@ -1623,122 +1129,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         PhosphorIconsLight.smiley,
         size: 18,
         color: colors.inkQuiet,
-      ),
-    );
-  }
-
-  Widget _buildSlashTriggerButton(PsyberColors colors, {required bool pillFill}) {
-    final size = pillFill ? 34.0 : 32.0;
-    return IconButton(
-      key: const Key('slash_command_trigger_button'),
-      tooltip: '快捷指令 (/)',
-      padding: EdgeInsets.zero,
-      constraints: BoxConstraints.tightFor(width: size, height: size),
-      style: IconButton.styleFrom(
-        minimumSize: Size(size, size),
-        fixedSize: Size(size, size),
-        backgroundColor: _manualSlashMenuOpen
-            ? colors.accentSoft
-            : (pillFill ? colors.celadonWash : Colors.transparent),
-        shape: const CircleBorder(),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      onPressed: widget.sending ? null : _toggleManualSlashMenu,
-      icon: Text(
-        '/',
-        style: PsyberTheme.monoStyle.copyWith(
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
-          color: _manualSlashMenuOpen ? colors.accent : colors.inkQuiet,
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSystemAudioButton(PsyberColors colors, {required bool pillFill}) {
-    final size = pillFill ? 34.0 : 32.0;
-    return IconButton(
-      key: const Key('capture_system_audio_button'),
-      tooltip: '录一段电脑正在播放的声音（最多 15 秒）',
-      padding: EdgeInsets.zero,
-      constraints: BoxConstraints.tightFor(width: size, height: size),
-      style: IconButton.styleFrom(
-        minimumSize: Size(size, size),
-        fixedSize: Size(size, size),
-        backgroundColor: pillFill ? colors.celadonWash : Colors.transparent,
-        shape: const CircleBorder(),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      onPressed: (widget.sending || _isVoiceActive || _isSystemAudioActive)
-          ? null
-          : () => unawaited(_startSystemAudioCapture()),
-      icon: Icon(
-        PhosphorIconsLight.musicNotesSimple,
-        size: 17,
-        color: colors.inkQuiet,
-      ),
-    );
-  }
-
-  Widget _buildModelThinkingCapsule(
-    PsyberColors colors, {
-    required bool isDesktop,
-    required bool filledPill,
-  }) {
-    final modelTitle = _displayModelCapsuleTitle();
-    final thinkingText = _thinkingLabel(widget.thinkingLevel);
-    return KeyedSubtree(
-      key: _thinkingAnchorKey,
-      child: InkWell(
-        key: const Key('composer_thinking_button'),
-        borderRadius: BorderRadius.circular(18),
-        onTap: widget.sending
-            ? null
-            : () => unawaited(_openModelAndThinkingSelector(isDesktop: isDesktop)),
-        child: Container(
-          height: filledPill ? 32 : 30,
-          padding: EdgeInsets.symmetric(horizontal: filledPill ? 11 : 9),
-          decoration: BoxDecoration(
-            color: filledPill ? colors.celadonWash : Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: isDesktop ? 156 : 112),
-                child: Text(
-                  modelTitle,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                    color: colors.inkDeep,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                thinkingText,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: widget.thinkingLevel == 'off'
-                      ? colors.inkFaint
-                      : colors.inkQuiet,
-                ),
-              ),
-              if (isDesktop) ...[
-                const SizedBox(width: 3),
-                Icon(
-                  PhosphorIconsLight.caretDown,
-                  size: 12,
-                  color: colors.inkQuiet,
-                ),
-              ],
-            ],
-          ),
-        ),
       ),
     );
   }
@@ -1893,7 +1283,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         ? '松开手指以取消发送'
         : (_speechPermissionMissing
             ? '正在录制原声语音条…'
-            : '正在听你说话…');
+            : '正在录制语音，松开或点发送直接发语音');
 
     // 与默认双层输入台保持同高：按切换前实测卡片高度对齐上层最小高度，避免跳动
     final double toolbarHeight = btnSize + 11.0;
@@ -2028,27 +1418,41 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                   const Spacer(),
                   if (isLocked || isFinishing) ...[
                     Tooltip(
-                      message: '停止录音并转入输入框编辑',
-                      child: IconButton(
+                      message: '停止录音并转成文字填入输入框',
+                      child: InkWell(
                         key: const Key('voice_to_text_button'),
-                        padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(
-                          width: btnSize,
-                          height: btnSize,
-                        ),
-                        style: IconButton.styleFrom(
-                          minimumSize: Size(btnSize, btnSize),
-                          fixedSize: Size(btnSize, btnSize),
-                          backgroundColor: colors.mineralCanvas,
-                          foregroundColor: colors.inkDeep,
-                          side: BorderSide(color: colors.hairline),
-                          shape: const CircleBorder(),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        onPressed: isFinishing
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: isFinishing
                             ? null
                             : () => unawaited(_finishVoiceCaptureToText()),
-                        icon: const Icon(PhosphorIconsFill.stop, size: 11.5),
+                        child: Container(
+                          height: btnSize,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            color: colors.mineralCanvas,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: colors.hairline),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                PhosphorIconsLight.textAa,
+                                size: 13.5,
+                                color: isFinishing ? colors.inkFaint : colors.inkDeep,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '转文字',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w500,
+                                  color: isFinishing ? colors.inkFaint : colors.inkDeep,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -2334,9 +1738,6 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
         (door.state.isDoorNoteMode || _activeModifier == ComposerMessageModifier.note) &&
             !isUrgentActive;
     final isQuiet = door.state == DoorState.quiet;
-    final showModelCapsule =
-        widget.onSelectThinkingLevel != null || widget.onSelectChatSlot != null;
-
     final bottomSafe = MediaQuery.paddingOf(context).bottom;
     final isFloatingMobile = widget.floatingOverlay && !isDesktopLayout;
     final bottomPad = isDesktopLayout
@@ -2547,36 +1948,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                           colors,
                                           pillFill: !isDesktopLayout,
                                         ),
-                                        const SizedBox(width: 4),
-                                        _buildSlashTriggerButton(
-                                          colors,
-                                          pillFill: !isDesktopLayout,
-                                        ),
-                                        if (_systemAudioSupported &&
-                                            widget.onCapturedSystemAudio != null) ...[
-                                          const SizedBox(width: 4),
-                                          _buildSystemAudioButton(
-                                            colors,
-                                            pillFill: !isDesktopLayout,
-                                          ),
-                                        ],
-                                        if (!isDesktopLayout && showModelCapsule) ...[
-                                          const SizedBox(width: 6),
-                                          _buildModelThinkingCapsule(
-                                            colors,
-                                            isDesktop: false,
-                                            filledPill: true,
-                                          ),
-                                        ],
                                         const Spacer(),
-                                        if (isDesktopLayout && showModelCapsule) ...[
-                                          _buildModelThinkingCapsule(
-                                            colors,
-                                            isDesktop: true,
-                                            filledPill: false,
-                                          ),
-                                          const SizedBox(width: 6),
-                                        ],
                                         _buildPrimaryActionButton(
                                           colors,
                                           hasDraft: hasDraft,
