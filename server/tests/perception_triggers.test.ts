@@ -21,6 +21,7 @@ import { areTimeZonesEquivalent } from "../src/perception/ambient.ts";
 import {
   classifyDeskApp,
   isPsyberSelfApp,
+  isSystemIgnoredDeskApp,
   parseMacFrontAppName,
   parseMacIdleSeconds,
   parseMacScreenLocked,
@@ -2704,5 +2705,53 @@ describe("伴生余光感知与 Psyber 自主条件触发器（schedule.triggers
       await runtime.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  test("审查回归：desk.idle 与 desk.locked 60 分钟共享离桌冷却，及中文内置应用与活动监视器过滤", () => {
+    const nowMs = Date.UTC(2026, 11, 19, 9, 35, 0); // 17:35 CST
+    const record = {
+      schedule: {
+        daily: [],
+        alarms: [],
+        dnd: [],
+        triggers: [
+          { id: "idle_rule", on: "desk.idle" as const, cooldownMin: 240, note: "空闲独处" },
+          { id: "lock_rule", on: "desk.locked" as const, cooldownMin: 240, note: "锁屏独处" },
+        ],
+      },
+      why: "test",
+      updatedAt: nowMs - 3600_000,
+    };
+
+    // 1) desk.idle 4 分钟前刚触发过，desk.locked 应命中共享冷却而跳过
+    const dec1 = evaluateMatchingTriggers({
+      record,
+      firedKeys: { "trigger:idle_rule": nowMs - 4 * 60_000 },
+      signal: { eventType: "desk.locked", summary: "电脑刚锁屏", at: nowMs },
+      nowMs,
+      timeZone: "Asia/Shanghai",
+    });
+    expect(dec1).toHaveLength(1);
+    expect(dec1[0]?.matched).toBe(false);
+    expect(dec1[0]?.skipReason).toBe("desk_away_shared_cooldown");
+
+    // 2) 超过 60 分钟共享窗口后恢复匹配
+    const dec2 = evaluateMatchingTriggers({
+      record,
+      firedKeys: { "trigger:idle_rule": nowMs - 61 * 60_000 },
+      signal: { eventType: "desk.locked", summary: "电脑刚锁屏", at: nowMs },
+      nowMs,
+      timeZone: "Asia/Shanghai",
+    });
+    expect(dec2).toHaveLength(1);
+    expect(dec2[0]?.matched).toBe(true);
+
+    // 3) 内置中文应用分类与系统工具忽略表
+    expect(classifyDeskApp("终端")).toBe("coding");
+    expect(classifyDeskApp("哔哩哔哩")).toBe("media");
+    expect(classifyDeskApp("腾讯视频")).toBe("media");
+    expect(classifyDeskApp("爱奇艺")).toBe("media");
+    expect(isSystemIgnoredDeskApp("活动监视器")).toBe(true);
+    expect(isSystemIgnoredDeskApp("Activity Monitor")).toBe(true);
   });
 });

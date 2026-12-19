@@ -321,7 +321,7 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   (
     'coding',
     RegExp(
-      r'\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|gemini|chatgpt|cc\s*switch|cherry\s*studio|ollama|lm\s*studio|opencode|cline|aider|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b',
+      r'\b(?:visual studio code|code|cursor|xcode|xcodes|terminal|iterm2?|warp|ghostty|zed|intellij|webstorm|pycharm|goland|clion|rider|phpstorm|rubymine|fleet|android studio|antigravity|windsurf|trae|kiro|claude|codex|gemini|chatgpt|cc\s*switch|cherry\s*studio|ollama|lm\s*studio|opencode|cline|aider|alacritty|kitty|wezterm|sublime|neovide|neovim|vim|tmux|datagrip|tableplus|dbeaver|sequel ace|mongodb compass|redis insight|postman|insomnia|proxyman|charles|wireshark|docker|orbstack|colima|fork|sourcetree|tower|github desktop|gitkraken|simulator|unity|unreal|godot|blender|dash|devtoys)\b|终端',
       caseSensitive: false,
     ),
   ),
@@ -349,7 +349,7 @@ final List<(String, RegExp)> _kDesktopCategoryPatterns = <(String, RegExp)>[
   (
     'media',
     RegExp(
-      r'\b(?:music|spotify|netease|qqmusic|iina|vlc|mpv|quicktime|potplayer|infuse|plex|jellyfin|elmedia|movist|tv|podcasts|bilibili|youtube|photos|preview|audacity|garageband|logic pro|ableton|final cut|davinci resolve|premiere|after effects|capcut|steam|epic games|minecraft|twitch|douyin|tiktok)\b|音乐|网易云|qq音乐|汽水音乐|酷狗|酷我|播客|小宇宙|喜马拉雅|照片|预览|剪映|抖音|原神',
+      r'\b(?:music|spotify|netease|qqmusic|iina|vlc|mpv|quicktime|potplayer|infuse|plex|jellyfin|elmedia|movist|tv|podcasts|bilibili|youtube|photos|preview|audacity|garageband|logic pro|ableton|final cut|davinci resolve|premiere|after effects|capcut|steam|epic games|minecraft|twitch|douyin|tiktok)\b|音乐|网易云|qq音乐|汽水音乐|酷狗|酷我|播客|小宇宙|喜马拉雅|照片|预览|剪映|抖音|原神|哔哩哔哩|腾讯视频|爱奇艺|优酷|芒果tv',
       caseSensitive: false,
     ),
   ),
@@ -391,6 +391,8 @@ const Set<String> _kSystemIgnoredDesktopApps = <String>{
   '系统设置',
   'system preferences',
   '系统偏好设置',
+  'activity monitor',
+  '活动监视器',
   'osascript',
   'explorer',
   'searchhost',

@@ -16,6 +16,10 @@ import { readPrompt } from "../core/prompts.ts";
 import { redactSecrets } from "../core/redact.ts";
 
 const PULSE_ACTIVE_CHAT_WINDOW_MS = 30 * 60_000;
+/** 任意非独处唤醒结束后，独处轨至少避让 60 分钟，避免主轨/触发器与独处轨短时间二连醒 */
+const PULSE_SOLITUDE_CROSS_TRACK_COOLDOWN_MS = 60 * 60_000;
+/** 零点至清晨 07:00（本地时刻）不主动消耗当天独处预算，避免 00:04 就提前烧光白天额度 */
+const PULSE_SOLITUDE_LATE_NIGHT_END_HOUR = 7;
 const PULSE_LOG_MAX_BYTES = 2 * 1024 * 1024;
 const PULSE_LOG_REL = path.join("logs", "pulse.jsonl");
 
@@ -87,6 +91,10 @@ export interface PulseSolitudeHardGateInput {
   lastUserMessageMs: number | null;
   lastSolitudeMs: number | null;
   lastSolitudeEvalMs: number | null;
+  /** 可选：最近一次主轨/触发器唤醒时间，用于跨轨短冷却防二连醒 */
+  lastWakeMs?: number | null;
+  /** 可选：本地时区，用于拦截 00:00–06:59 深夜提前消耗当天独处预算 */
+  timeZone?: string;
 }
 
 export interface PulseLogEntry {
@@ -138,7 +146,7 @@ const DEFAULT_WAKE_GATE_SPEC: WakeGateQuestionSpec = {
   trueDescription:
     "存在清晰、自然且今日尚未重复处理过的时机或缘由（如记挂事项刚过关键时间点、对方刚从忙碌歇下来或到家、今明有重要日子、有未读门缝纸条或关系事件、或平时此时段常聊但已久未互动且当下空闲）。",
   falseDescription:
-    "对方正处于深度专注/开会/驾驶/睡眠/显疲惫勿扰，或今日已为同一件事唤醒过（含已选择沉默），或刚聊完不久，或属于无事找事式的机械打卡寒暄。",
+    "对方正处于深度专注/开会/驾驶/睡眠/显疲惫勿扰，或处于深夜/刚出免打扰且桌面锁屏尚未起床，或今日已为同一件事唤醒过（含已选择沉默），或刚聊完不久，或属于无事找事式的机械打卡寒暄。",
 };
 
 const DEFAULT_SOLO_GATE_SPEC: WakeGateQuestionSpec = {
@@ -231,6 +239,12 @@ export function evaluateSolitudeHardGate(
   if (input.inResidentDnd) {
     return { allowed: false, blockReason: "in_resident_dnd" };
   }
+  if (input.timeZone) {
+    const localHour = Number(localDateTime(input.nowMs, input.timeZone).slice(11, 13));
+    if (Number.isFinite(localHour) && localHour >= 0 && localHour < PULSE_SOLITUDE_LATE_NIGHT_END_HOUR) {
+      return { allowed: false, blockReason: "late_night_quiet" };
+    }
+  }
   if (input.cinemaActive) {
     return { allowed: false, blockReason: "cinema_active" };
   }
@@ -245,6 +259,13 @@ export function evaluateSolitudeHardGate(
     input.nowMs - input.lastUserMessageMs < PULSE_ACTIVE_CHAT_WINDOW_MS
   ) {
     return { allowed: false, blockReason: "user_in_active_chat" };
+  }
+  if (
+    input.lastWakeMs !== undefined &&
+    input.lastWakeMs !== null &&
+    input.nowMs - input.lastWakeMs < PULSE_SOLITUDE_CROSS_TRACK_COOLDOWN_MS
+  ) {
+    return { allowed: false, blockReason: "recent_wake_cooldown" };
   }
   if (
     input.lastSolitudeMs !== null &&
@@ -665,6 +686,8 @@ export async function evaluateSolitudeWakeGate(
       lastUserMessageMs: input.lastUserMessageMs,
       lastSolitudeMs: input.lastSolitudeMs,
       lastSolitudeEvalMs: input.lastSolitudeEvalMs,
+      lastWakeMs: input.lastWakeMs,
+      timeZone: input.timeZone,
     },
     cfg,
   );
