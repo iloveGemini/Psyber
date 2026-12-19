@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
@@ -7,8 +8,8 @@ import '../../core/music/music_controller.dart';
 import '../../shared/theme.dart';
 import 'music_cover_art.dart';
 
-/// 悬浮在对话画布上的可拖拽迷你唱片胶囊：
-/// - 默认置顶右上角安全区，支持任意拖拽并在屏幕边界内自动钳制；
+/// 悬浮在画布上的可拖拽迷你唱片胶囊：
+/// - 默认置顶右上角安全区（或通过 [preferBottom] 默认贴底避让阅读顶栏），支持任意拖拽并在屏幕边界内自动钳制；
 /// - 展示旋转专辑封面/白噪音图标、当前曲目与实时 LRC 歌词，提供播放/暂停、切歌与红心快捷控制；
 /// - 仅在有真实播放内容或用户主动开启声景时显示，日常完全静默无占屏。
 class MusicMiniCapsule extends StatefulWidget {
@@ -17,11 +18,15 @@ class MusicMiniCapsule extends StatefulWidget {
     required this.controller,
     required this.onOpenDrawer,
     this.viewportSize,
+    this.preferBottom = false,
+    this.bottomClearance = 96.0,
   });
 
   final MusicController controller;
   final VoidCallback onOpenDrawer;
   final Size? viewportSize;
+  final bool preferBottom;
+  final double bottomClearance;
 
   @override
   State<MusicMiniCapsule> createState() => _MusicMiniCapsuleState();
@@ -122,7 +127,8 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
 
     final colors = context.colors;
     final screen = widget.viewportSize ?? MediaQuery.sizeOf(context);
-    final topSafe = MediaQuery.paddingOf(context).top + 8.0;
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final topSafe = mediaPadding.top + 8.0;
     // 兼顾带灵动岛的 iPhone（顶部安全区 ~59pt）与桌面端顶栏按钮避让
     final minTop = topSafe > 52.0 ? topSafe : 52.0;
     final defaultTopBase = topSafe > 56.0 ? topSafe : 56.0;
@@ -131,12 +137,23 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
     const capsuleHeight = 52.0;
     const margin = 12.0;
 
-    final maxX = (screen.width - capsuleWidth - margin).clamp(margin, 2000.0);
-    final maxY = (screen.height - capsuleHeight - 96.0).clamp(minTop, 2000.0);
-    final defaultOffset = Offset(
-      (screen.width - capsuleWidth - 58.0).clamp(margin, maxX),
-      defaultTopBase.clamp(minTop, maxY),
-    );
+    final effectiveBottomClearance = widget.preferBottom
+        ? math.max(mediaPadding.bottom + 16.0, widget.bottomClearance)
+        : widget.bottomClearance;
+    final maxX = math.max(margin, screen.width - capsuleWidth - margin);
+    final maxY = math.max(minTop, screen.height - capsuleHeight - effectiveBottomClearance);
+    final defaultOffset = widget.preferBottom
+        ? Offset(
+            (screen.width >= PsyberTheme.desktopBreakpoint
+                    ? 16.0
+                    : (screen.width - capsuleWidth) / 2)
+                .clamp(margin, maxX),
+            maxY,
+          )
+        : Offset(
+            (screen.width - capsuleWidth - 58.0).clamp(margin, maxX),
+            defaultTopBase.clamp(minTop, maxY),
+          );
     final activeOffset = _offset ?? defaultOffset;
     final clampedOffset = Offset(
       activeOffset.dx.clamp(margin, maxX),
@@ -172,7 +189,7 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
       child: GestureDetector(
         onPanUpdate: (details) {
           setState(() {
-            final base = _offset ?? defaultOffset;
+            final base = clampedOffset;
             _offset = Offset(
               (base.dx + details.delta.dx).clamp(margin, maxX),
               (base.dy + details.delta.dy).clamp(minTop, maxY),

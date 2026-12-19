@@ -713,24 +713,28 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 1. 初始顶栏可见，已保存的摘录在正文中以 Text.rich 划线高亮
+    // 1. 初始顶栏与移动端轻量页眉/页脚均可见，已保存的摘录在正文中以 Text.rich 划线高亮
     AnimatedSlide topChrome() => tester.widget<AnimatedSlide>(find.byKey(const Key('reader_top_chrome')));
     expect(topChrome().offset, Offset.zero);
+    expect(find.byKey(const Key('reader_mobile_header')), findsOneWidget);
+    expect(find.byKey(const Key('reader_mobile_footer')), findsOneWidget);
     expect(find.byType(SelectionArea), findsOneWidget);
     final highlightedText = tester.widget<Text>(find.textContaining('太阳的图案就在那里'));
     expect(highlightedText.textSpan, isNotNull);
 
-    // 2. 向下滑动阅读后，顶栏自动隐藏
+    // 2. 向下滑动阅读后，顶栏自动隐藏，但移动端轻量页眉/页脚常驻保留
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -180));
     await tester.pumpAndSettle();
     expect(topChrome().offset, const Offset(0, -1));
+    expect(find.byKey(const Key('reader_mobile_header')), findsOneWidget);
+    expect(find.byKey(const Key('reader_mobile_footer')), findsOneWidget);
 
     // 3. 单击正文区域，顶栏重新唤出
     await tester.tap(find.byKey(const Key('reader_body_tap_area')));
     await tester.pumpAndSettle();
     expect(topChrome().offset, Offset.zero);
 
-    // 4. 滑回顶部后进入多选段落模式，连选两段验证「已选 2 段」与「带这 2 段去聊」
+    // 4. 滑回顶部后进入多选段落模式（多选时隐藏轻量页脚），连选两段验证「已选 2 段」与「带这 2 段去聊」
     await tester.drag(find.byType(CustomScrollView), const Offset(0, 220));
     await tester.pumpAndSettle();
     if (topChrome().offset != Offset.zero) {
@@ -739,19 +743,21 @@ void main() {
     }
     await tester.tap(find.byKey(const Key('reader_multiselect_toggle')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_footer')), findsNothing);
     await tester.tap(find.textContaining('太阳的图案就在那里'));
     await tester.tap(find.textContaining('第二段用于测试多段复选'));
     await tester.pumpAndSettle();
     expect(find.text('已选 2 段'), findsOneWidget);
     expect(find.text('带这 2 段去聊'), findsOneWidget);
 
-    // 5. 清空并退出多选模式
+    // 5. 清空并退出多选模式，轻量页脚恢复显示
     await tester.tap(find.byKey(const Key('reader_multiselect_clear')));
     await tester.pumpAndSettle();
     expect(find.text('已选 0 段'), findsOneWidget);
     await tester.tap(find.byKey(const Key('reader_multiselect_done')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('reader_multiselect_bar')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_footer')), findsOneWidget);
   });
 
   testWidgets('BookReaderPage 已取名时显示居民名，未取名时回退显示 Psyber', (tester) async {
@@ -935,6 +941,184 @@ void main() {
       find.text('迪埃戈·罗德里盖斯·德·西尔瓦·委拉斯凯兹（1599—1660），参见注释[2]的背景。'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('BookReaderPage 宽屏顶栏滚动与点击均不隐藏，且播放中可见音乐胶囊', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      localTrackCount: 1,
+      neteaseAuth: NeteaseAuthStatusView(enabled: false, isLoggedIn: false),
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: false,
+        currentTrack: MusicTrackView(
+          id: 'local:rain.mp3',
+          source: 'local',
+          externalId: 'rain.mp3',
+          title: '夜雨伴读',
+          artist: '本地曲库',
+          streamUrl: '/api/v1/music/local/local%3Arain.mp3/stream',
+          durationSec: 180,
+        ),
+      ),
+    );
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_wide_chrome_and_music';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '宽屏常驻顶栏测试',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 2000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 书桌前', charCount: 2000, paraCount: 6),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章 书桌前',
+        paragraphs: <String>[
+          '第一段长文用于撑开滚动高度，确认宽屏向下滚动时顶栏不会收起。' * 4,
+          '第二段长文用于撑开滚动高度，确认宽屏点击正文也不会隐藏顶栏。' * 4,
+          '第三段长文用于撑开滚动高度。' * 4,
+          '第四段长文用于撑开滚动高度。' * 4,
+          '第五段长文用于撑开滚动高度。' * 4,
+          '第六段长文用于撑开滚动高度。' * 4,
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '宽屏常驻顶栏测试',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    AnimatedSlide topChrome() =>
+        tester.widget<AnimatedSlide>(find.byKey(const Key('reader_top_chrome')));
+
+    // 1. 音乐胶囊在阅读器中可见且展示当前曲目，且宽屏不挂载移动端轻量页眉/页脚
+    expect(find.byKey(const Key('music_mini_capsule')), findsOneWidget);
+    expect(find.text('夜雨伴读'), findsOneWidget);
+    expect(find.byKey(const Key('reader_mobile_header')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_footer')), findsNothing);
+
+    // 2. 宽屏下滚动与轻点正文均不隐藏顶栏
+    expect(topChrome().offset, Offset.zero);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -240));
+    await tester.pumpAndSettle();
+    expect(topChrome().offset, Offset.zero);
+
+    await tester.tap(find.byKey(const Key('reader_body_tap_area')));
+    await tester.pumpAndSettle();
+    expect(topChrome().offset, Offset.zero);
+  });
+
+  testWidgets('BookReaderPage 移动端多选模式自动顶起音乐胶囊且退出后回落', (tester) async {
+    tester.view.physicalSize = const Size(430, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      localTrackCount: 1,
+      neteaseAuth: NeteaseAuthStatusView(enabled: false, isLoggedIn: false),
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: false,
+        currentTrack: MusicTrackView(
+          id: 'local:rain.mp3',
+          source: 'local',
+          externalId: 'rain.mp3',
+          title: '夜雨伴读',
+          artist: '本地曲库',
+          streamUrl: '/api/v1/music/local/local%3Arain.mp3/stream',
+          durationSec: 180,
+        ),
+      ),
+    );
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_mobile_music_clearance';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '移动端胶囊避让测试',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 600,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 细雨', charCount: 600, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章 细雨',
+        paragraphs: <String>[
+          '第一段正文用于验证移动端音乐胶囊与多选条的避让关系。',
+          '第二段正文。',
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '移动端胶囊避让测试',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final capsuleFinder = find.byKey(const Key('music_mini_capsule'));
+    expect(capsuleFinder, findsOneWidget);
+    final normalTop = tester.getTopLeft(capsuleFinder).dy;
+
+    // 进入多选模式后，胶囊应自动上移避让底部多选条
+    await tester.tap(find.byKey(const Key('reader_multiselect_toggle')));
+    await tester.pumpAndSettle();
+    final multiSelectTop = tester.getTopLeft(capsuleFinder).dy;
+    expect(multiSelectTop, lessThan(normalTop));
+
+    // 退出多选模式后，胶囊回落到常态位置
+    await tester.tap(find.byKey(const Key('reader_multiselect_done')));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(capsuleFinder).dy, closeTo(normalTop, 0.5));
   });
 }
 
