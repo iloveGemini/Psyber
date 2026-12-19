@@ -25,6 +25,7 @@ import 'package:psyber_app/features/space/drawer_page.dart';
 import 'package:psyber_app/features/space/space_models.dart';
 import 'package:psyber_app/features/space/space_widgets.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
+import 'package:psyber_app/features/chat/widgets/door_threshold_bar.dart';
 import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/settings/settings_panel.dart';
 import 'package:psyber_app/main.dart';
@@ -3051,13 +3052,14 @@ void main() {
     });
     await tester.pump();
 
-    expect(find.text('门关着'), findsOneWidget);
+    expect(find.byKey(const Key('door_threshold_toggle')), findsNothing);
+    expect(find.byKey(const Key('door_status_dot')), findsOneWidget);
     expect(find.byKey(const Key('chat_voice_button')), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('door_threshold_toggle')));
+    await tester.tap(find.byKey(const Key('left_drawer_button')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('门牌便签：先歇会儿'), findsOneWidget);
-    await tester.tapAt(const Offset(10, 10));
+    expect(find.text('先歇会儿'), findsOneWidget);
+    Navigator.of(tester.element(find.text('先歇会儿'))).pop();
     await tester.pumpAndSettle();
 
     await tester.enterText(find.byKey(const Key('chat_input_field')), '晚点再聊，放门口啦');
@@ -3678,10 +3680,12 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('door_threshold_toggle')), findsOneWidget);
-      // 移动端中心胶囊只保留头像 + 状态色点 + 状态提示，不再显示冗余 Psyber 标题
+      // 移动端顶栏已移除中央胶囊，仅保留左右悬浮按钮（有未读纸条时左按钮显示状态色点）
+      expect(find.byKey(const Key('door_threshold_toggle')), findsNothing);
+      expect(find.byKey(const Key('left_drawer_button')), findsOneWidget);
+      expect(find.byKey(const Key('right_drawer_button')), findsOneWidget);
+      expect(find.byKey(const Key('door_status_dot')), findsOneWidget);
       expect(find.text('Psyber'), findsNothing);
-      expect(find.text('门开着'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -5221,7 +5225,8 @@ void main() {
     await tester.pumpWidget(PsyberApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // 1. 宽屏桌面端彻底移除顶栏（无 door_threshold_toggle）
+    // 1. 宽屏桌面端不渲染移动端顶栏（无 MobileFloatingHeader 与中央胶囊）
+    expect(find.byType(MobileFloatingHeader), findsNothing);
     expect(find.byKey(const Key('door_threshold_toggle')), findsNothing);
     expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
 

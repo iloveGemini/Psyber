@@ -266,9 +266,10 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final doorRect = tester.getRect(find.byKey(const Key('door_threshold_toggle')));
+    expect(find.byKey(const Key('door_threshold_toggle')), findsNothing);
+    final headerBtnRect = tester.getRect(find.byKey(const Key('left_drawer_button')));
     final bannerRect = tester.getRect(find.byKey(const Key('activity_banner_slot')));
-    expect(bannerRect.top, greaterThanOrEqualTo(doorRect.bottom));
+    expect(bannerRect.top, greaterThanOrEqualTo(headerBtnRect.bottom));
 
     final overlayBtn = find.byKey(const Key('cinema_banner_overlay_button'));
     expect(overlayBtn, findsOneWidget);
