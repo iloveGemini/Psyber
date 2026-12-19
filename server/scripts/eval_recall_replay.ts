@@ -39,6 +39,8 @@ function parseArgs(argv: string[]) {
   let sampleSize = 180;
   let reviewCount = 50;
   let concurrency = 6;
+  let sinceDay = "";
+  let maxTurns = 0;
   let decisionProvider = "";
   let embeddingProvider = "";
   let embeddingModel = "";
@@ -52,6 +54,8 @@ function parseArgs(argv: string[]) {
     else if (a === "--sample") sampleSize = Number(argv[++i] ?? 180);
     else if (a === "--review") reviewCount = Number(argv[++i] ?? 50);
     else if (a === "--concurrency") concurrency = Number(argv[++i] ?? 6);
+    else if (a === "--since") sinceDay = argv[++i] ?? "";
+    else if (a === "--max-turns") maxTurns = Number(argv[++i] ?? 0);
     else if (a === "--decision-provider") decisionProvider = argv[++i] ?? "";
     else if (a === "--embedding-provider") embeddingProvider = argv[++i] ?? "";
     else if (a === "--embedding-model") embeddingModel = argv[++i] ?? "";
@@ -63,7 +67,7 @@ function parseArgs(argv: string[]) {
 
   if (!dataDir || !command) {
     console.error(
-      "Usage: bun run eval:recall-replay --data-dir <dir> <prepare|grade|apply-review|run> [--sample 180] [--review 50] [--variant baseline] [--decision-provider <name>] [--embedding-provider <name> --embedding-model <id>] [--reranker-provider <name> --reranker-model <id>]",
+      "Usage: bun run eval:recall-replay --data-dir <dir> <prepare|grade|apply-review|run> [--since YYYY-MM-DD] [--max-turns N] [--sample 180] [--review 50] [--variant baseline] [--decision-provider <name>] [--embedding-provider <name> --embedding-model <id>] [--reranker-provider <name> --reranker-model <id>]",
     );
     process.exit(1);
   }
@@ -73,6 +77,8 @@ function parseArgs(argv: string[]) {
     sampleSize,
     reviewCount,
     concurrency,
+    sinceDay,
+    maxTurns,
     decisionProvider,
     embeddingProvider,
     embeddingModel,
@@ -131,12 +137,16 @@ async function main() {
     : undefined;
 
   if (args.command === "prepare") {
-    console.log(`[eval] 正在对 ${args.dataDir} 提取并分类聊天时刻...`);
+    console.log(
+      `[eval] 正在对 ${args.dataDir} 提取并分类聊天时刻...${args.sinceDay ? ` (since=${args.sinceDay})` : ""}${args.maxTurns > 0 ? ` (maxTurns=${args.maxTurns})` : ""}`,
+    );
     const moments = await prepareMoments({
       dataDir: args.dataDir,
       timeZone: cfg.timezone,
       decisionClient,
       concurrency: args.concurrency,
+      ...(args.sinceDay ? { sinceDay: args.sinceDay } : {}),
+      ...(args.maxTurns > 0 ? { maxTurns: args.maxTurns } : {}),
       onProgress: (done, total) => {
         if (done % 50 === 0 || done === total) {
           console.log(`  classified ${done}/${total} (cache hits=${decisionClient.hits}, misses=${decisionClient.misses})`);

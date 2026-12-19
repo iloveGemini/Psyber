@@ -93,7 +93,7 @@ export interface RecallConfig {
   ftsMinScore?: number;
   /** 向量粗筛最低余弦相似度门槛（0..1，未配置时开启精排默认 0.25、单阶段默认 0.35；调高减少弱相关向量入池，调低扩大候选覆盖面） */
   embedMinScore?: number;
-  /** 向量可用时是否使用 RRF 将 FTS5 字面命中与向量语义命中混合融合（默认 false，实测纯向量粗筛显著优于混合 RRF；FTS5 仍作为向量异常时的降级兜底） */
+  /** 向量可用时是否使用 RRF 将 FTS5 字面命中与向量语义命中混合融合（默认 false，纯向量 + 0.35/0.30 + multiHop 误召更低；若开启混合检索，建议同步收紧门控至 gate=0.45 / rerank=0.40 以压低噪声；FTS5 仍作为向量异常时的降级兜底） */
   hybridFtsWithEmbedding?: boolean;
   /** 二阶段独立精排模型（reranker）单次超时阈值（单位：毫秒，默认 3000；调大容忍慢网络但增加延迟，调小更快超时回退） */
   rerankTimeoutMs?: number;

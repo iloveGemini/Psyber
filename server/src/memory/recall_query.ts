@@ -472,9 +472,21 @@ function resolveEntityCardRow(
   return null;
 }
 
+const ENTITY_URL_RE = /\b(?:https?:\/\/|www\.)\S+/gi;
+const ENTITY_PRODUCT_PHRASE_RE =
+  /\bclaude\s+(?:chat|code|ai|api|sonnet|opus|haiku|pro|max|desktop|app|console)\b/gi;
+
+function sanitizeQueryForEntityMatch(query: string): string {
+  return query
+    .normalize("NFKC")
+    .replace(ENTITY_URL_RE, " ")
+    .replace(ENTITY_PRODUCT_PHRASE_RE, " ")
+    .toLowerCase();
+}
+
 /**
  * 专名直通匹配：扫描 `entities/REGISTRY.yaml` 中的本名（`name`）与别名（`aliases`），
- * 单字不算、emoji 算；命中后直接定位对应的 `entities/` 卡片，用于绕过泛门控误杀并优先置前注入。
+ * 单字不算、emoji 算；匹配前剥离 URL 与常见产品名短语，避免链接或外部产品名误击中本地实体。
  */
 export async function loadEntityDirectMatches(
   memoryDir: string,
@@ -482,7 +494,7 @@ export async function loadEntityDirectMatches(
   allValidNonCore: readonly CardIndexRow[],
   opts: { maxMatches?: number } = {},
 ): Promise<EntityDirectMatch[]> {
-  const normalizedQuery = query.normalize("NFKC").toLowerCase();
+  const normalizedQuery = sanitizeQueryForEntityMatch(query);
   if (!normalizedQuery.trim()) return [];
 
   let rawYaml: string;

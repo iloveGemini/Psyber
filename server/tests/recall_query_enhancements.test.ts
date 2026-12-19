@@ -790,4 +790,86 @@ describe("召回查询增强：时间结构化过滤、三层停用词与回指�
     // 返回顺序仍与输入 mistakes 一致
     expect(mixedOrderReport.items.map((x) => x.mistakeId)).toEqual([101, 102]);
   });
+
+  test("门控克制与常青保底回归：专名过滤 URL/产品名且尊重门控拦截，时间过滤不误杀 lessons/ 常青卡", async () => {
+    ctx = await createTestContext();
+    ctx.clock.setTime(Date.parse("2026-11-19T18:00:00+08:00"));
+
+    await ctx.tools.write(
+      "entities/REGISTRY.yaml",
+      [
+        "entities:",
+        "  claude:",
+        "    name: Claude",
+        "    category: agents",
+        "    relation: 同事",
+        '    aliases: ["大哥Claude"]',
+      ].join("\n") + "\n",
+    );
+    await ctx.tools.write(
+      "entities/agents/claude.md",
+      "---\ntitle: Claude\nkind: entity\n---\n一起看电影的朋友。\n",
+    );
+    await ctx.tools.write(
+      "lessons/talking-about-style.md",
+      "---\ntitle: 不重复声明原则\nkind: lesson\ncreated: 2026-10-01\nupdated: 2026-10-01\n---\n聊敏感话题时不要反复声明立场，直接给客观拆解。\n",
+    );
+    await ctx.tools.write(
+      "episodes/2026/11/18/ep-yesterday-chat.md",
+      "---\ntitle: 昨天的复盘\nkind: episode\ncreated: 2026-11-18\n---\n昨天聊了立场与客观拆解的问题。\n",
+    );
+
+    const { loadEntityDirectMatches } = await import("../src/memory/recall_query.ts");
+    const allRows = ctx.index.listAllRows();
+    // 1) URL 与常见产品名短语不误触发本地实体
+    const urlHits = await loadEntityDirectMatches(
+      path.join(ctx.dataDir, "memory"),
+      "你看下 https://platform.claude.com/docs 和 Claude chat 的说明",
+      allRows,
+    );
+    expect(urlHits).toEqual([]);
+
+    // 2) 非空档闲聊即便字面提到实体名，门控判低分时也应拦截（不再强塞专名卡）
+    const rejectGate = {
+      async decide(req: { questions: Record<string, DecisionQuestion> }) {
+        const answers: Record<string, { noul: number }> = {};
+        for (const k of Object.keys(req.questions)) answers[k] = { noul: 0.05 };
+        return { answers, backend: "mock-reject" };
+      },
+    };
+    const casualMention = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-guard",
+      turnId: "t-guard-ent",
+      query: "随便聊聊 Claude 今天好像挺忙的",
+      decisionClient: rejectGate,
+      promptsDir: PROMPTS_DIR,
+    });
+    expect(casualMention.skipped).toBe(true);
+    expect(casualMention.items).toEqual([]);
+
+    // 3) 问“昨天”时，时间窗收窄 episodes/ 但保留老日期的 lessons/ 常青卡共同参与召回
+    const yesterdayRes = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-guard",
+      turnId: "t-guard-time",
+      query: "昨天谁说不重复声明原则的",
+      recallConfig: {
+        gate: { enabled: false, threshold: 0.5 },
+        catalogScanMaxCards: 0,
+      },
+    });
+    expect(yesterdayRes.timeFilterApplied).toEqual({
+      startDay: "2026-11-18",
+      endDay: "2026-11-18",
+      fallbackToFull: false,
+    });
+    expect(yesterdayRes.items.map((i) => i.path)).toContain("lessons/talking-about-style.md");
+  });
 });
