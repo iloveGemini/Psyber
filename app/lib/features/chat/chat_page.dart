@@ -33,7 +33,7 @@ import 'widgets/sticker_picker_sheet.dart';
 import 'widgets/timeline_items.dart';
 
 /// 主聊天室页面：
-/// - 门楣顶栏（实时门态、门牌便签展开、活动胶囊）
+/// - 移动端浮动顶栏（左右悬浮抽屉按钮与门态/未读纸条色点；桌面端无顶栏）
 /// - Ring 1.5 活动伴看浮栏槽（日常零占位）
 /// - 居中窄阅读列（680px）+ 悬停/长按消息菜单 + 局部流式轮次槽 + 回到底部胶囊
 /// - 宽屏（>= 920px）居中双栏设置弹层，窄屏推入全屏两级设置页
@@ -2084,40 +2084,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           builder: (context, door, _) => ValueListenableBuilder<bool>(
                             valueListenable: widget.controller.showReconnectingHintNotifier,
                             builder: (context, showHint, _) =>
-                                ValueListenableBuilder<SettingsSnapshot?>(
-                              valueListenable: widget.controller.settingsNotifier,
-                              builder: (context, settings, _) =>
-                                  ValueListenableBuilder<ActivitySessionView?>(
-                                valueListenable: widget.controller.activeActivityNotifier,
-                                builder: (context, activity, _) =>
-                                    ValueListenableBuilder<IdentityInfo>(
-                                  valueListenable: widget.controller.identityNotifier,
-                                  builder: (context, identity, _) =>
-                                      ValueListenableBuilder<ResidentStatus>(
-                                    valueListenable:
-                                        widget.controller.residentStatusNotifier,
-                                    builder: (context, residentStatus, _) =>
-                                        MobileFloatingHeader(
-                                      door: door,
-                                      residentStatus: residentStatus,
-                                      showReconnectingHint: showHint,
-                                      settings: settings,
-                                      identity: identity,
-                                      profile: widget.controller.profileNotifier.value,
-                                      activeActivity: activity,
-                                      rightButtonKey: _rightActivityAnchorKey,
-                                      suppressTopSafeClearance:
-                                          widget.hasTopActivityBanner,
-                                      onOpenLeftDrawer: widget.onOpenMobileStatus ??
-                                          () => _scaffoldKey.currentState?.openDrawer(),
-                                      onOpenRightDrawer: widget.onOpenRightActivity ??
-                                          () => _scaffoldKey.currentState?.openEndDrawer(),
-                                      onOpenRhythmSettings: () => _openSettings(
-                                        initialSection: SettingsSection.rhythmNotify,
-                                      ),
-                                    ),
-                                  ),
-                                ),
+                                ValueListenableBuilder<ActivitySessionView?>(
+                              valueListenable: widget.controller.activeActivityNotifier,
+                              builder: (context, activity, _) => MobileFloatingHeader(
+                                door: door,
+                                showReconnectingHint: showHint,
+                                activeActivity: activity,
+                                rightButtonKey: _rightActivityAnchorKey,
+                                suppressTopSafeClearance: widget.hasTopActivityBanner,
+                                onOpenLeftDrawer: widget.onOpenMobileStatus ??
+                                    () => _scaffoldKey.currentState?.openDrawer(),
+                                onOpenRightDrawer: widget.onOpenRightActivity ??
+                                    () => _scaffoldKey.currentState?.openEndDrawer(),
                               ),
                             ),
                           ),

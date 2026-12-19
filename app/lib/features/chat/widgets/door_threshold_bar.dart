@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
@@ -8,196 +6,62 @@ import '../../../core/models/models.dart';
 import '../../../shared/glass_surface.dart';
 import '../../../shared/theme.dart';
 
-/// 移动端浮动顶栏（复刻 Roxy CompanionHeader）：
+/// 移动端浮动顶栏：
 /// - 仅在窄屏显示，桌面端完全隐藏顶栏（状态统一收敛至左侧边栏双人状态卡）；
-/// - 顶部采用垂直透明渐隐遮罩（bg -> 80% -> transparent），消息列表从下方自然滑过；
-/// - 左侧抽屉按钮 + 中央紧凑状态胶囊（仅留头像 + 状态色点 + 状态提示）+ 右侧活动抽屉按钮。
+/// - 顶部采用垂直透明渐隐遮罩（bg -> 78% -> transparent），消息列表从下方自然滑过；
+/// - 仅保留左侧抽屉按钮（聚合门态/未读纸条色点）与右侧活动抽屉按钮，中间留空以保持与桌面端一致的沉浸式阅读体验。
 class MobileFloatingHeader extends StatelessWidget {
   const MobileFloatingHeader({
     super.key,
     required this.door,
-    this.residentStatus,
     required this.showReconnectingHint,
-    required this.settings,
-    required this.identity,
-    required this.profile,
     required this.onOpenLeftDrawer,
     required this.onOpenRightDrawer,
-    this.onOpenRhythmSettings,
     this.activeActivity,
     this.rightButtonKey,
     this.suppressTopSafeClearance = false,
   });
 
   final DoorStatus door;
-  final ResidentStatus? residentStatus;
   final bool showReconnectingHint;
-  final SettingsSnapshot? settings;
-  final IdentityInfo identity;
-  final ConnectionProfile? profile;
   final VoidCallback onOpenLeftDrawer;
   final VoidCallback onOpenRightDrawer;
-  final VoidCallback? onOpenRhythmSettings;
   final ActivitySessionView? activeActivity;
   final GlobalKey? rightButtonKey;
   final bool suppressTopSafeClearance;
 
-  ({String label, Color dotColor, Color textColor}) _statusMeta(PsyberColors colors) {
+  /// 非开门态或有未读门缝纸条时，在左侧抽屉按钮右上角展示对应色点提示；
+  /// 正常开门且无未读纸条时不显示，保持顶栏安静。
+  Color? _doorDotColor(PsyberColors colors) {
+    if (door.unreadDoorNotes > 0) return colors.thresholdAmber;
     return switch (door.state) {
-      DoorState.open => (
-          label: '门开着',
-          dotColor: colors.statusSuccess,
-          textColor: colors.inkDeep,
-        ),
-      DoorState.quiet => (
-          label: '想静一静',
-          dotColor: colors.inkQuiet,
-          textColor: colors.inkDeep,
-        ),
-      DoorState.closed => (
-          label: '门关着',
-          dotColor: colors.thresholdAmber,
-          textColor: colors.thresholdAmber,
-        ),
-      DoorState.coolingOff => (
-          label: '冷静中',
-          dotColor: colors.thresholdAmber,
-          textColor: colors.thresholdAmber,
-        ),
-      DoorState.departed => (
-          label: '已告别',
-          dotColor: colors.inkFaint,
-          textColor: colors.inkQuiet,
-        ),
+      DoorState.open => null,
+      DoorState.quiet => colors.inkQuiet,
+      DoorState.closed || DoorState.coolingOff => colors.thresholdAmber,
+      DoorState.departed => colors.inkFaint,
     };
   }
 
-  void _showDoorDetailDialog(BuildContext context) {
-    final colors = context.colors;
-    final effectiveNote = (residentStatus != null && residentStatus!.updatedAt > 0)
-        ? residentStatus!.moodText?.trim()
-        : (residentStatus?.moodText?.trim() ?? door.note?.trim());
-    final hasNote = effectiveNote != null && effectiveNote.isNotEmpty;
-    final circadian = settings?.circadian;
-    final subject = identity.residentSubject;
-
-    unawaited(
-      showDialog<void>(
-        context: context,
-        builder: (ctx) => Dialog(
-          backgroundColor: door.state.isDoorNoteMode ? colors.slipPaper : colors.letterSurface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: BorderSide(
-              color: door.state.isDoorNoteMode ? colors.hairlineWarm : colors.hairline,
-            ),
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 360),
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      _HeaderResidentAvatar(
-                        avatarUrl: settings?.residentAvatarUrl,
-                        profile: profile,
-                        initial: identity.avatarInitial,
-                        size: 32,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          identity.displayResidentName,
-                          style: PsyberTheme.editorialSerif.copyWith(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: colors.inkDeep,
-                          ),
-                        ),
-                      ),
-                      IconButton(
-                        icon: Icon(PhosphorIconsLight.x, size: 17, color: colors.inkQuiet),
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                        onPressed: () => Navigator.of(ctx).pop(),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  if (hasNote) ...[
-                    Text(
-                      '门牌便签：$effectiveNote',
-                      style: PsyberTheme.editorialSerif.copyWith(
-                        fontSize: 13.5,
-                        color: colors.inkDeep,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  Text(
-                    switch (door.state) {
-                      DoorState.open => '门开着（在线）：推门即聊，消息立即回复。',
-                      DoorState.quiet => '虚掩中（忙碌）：$subject正在忙自己的事，留言会先安静放着，轻声沟通。',
-                      DoorState.closed => '门关着（勿扰）：只收门缝纸条，不打扰$subject独处或休息。',
-                      DoorState.coolingOff => '冷静期中：当前仅保留门缝纸条通道。',
-                      DoorState.departed => '这段陪伴已结束并停留在纪念只读状态。',
-                    },
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: colors.inkQuiet,
-                      height: 1.55,
-                    ),
-                  ),
-                  if (circadian != null) ...[
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Text(
-                          '夜间静默窗：${circadian.sleepStart} – ${circadian.sleepEnd}',
-                          style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
-                        ),
-                        if (onOpenRhythmSettings != null) ...[
-                          const SizedBox(width: 8),
-                          InkWell(
-                            key: const Key('door_bar_adjust_rhythm_button'),
-                            borderRadius: BorderRadius.circular(4),
-                            onTap: () {
-                              Navigator.of(ctx).pop();
-                              onOpenRhythmSettings!();
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                              child: Text(
-                                '调整',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  color: colors.accent,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+  String _leftDrawerTooltip() {
+    final hints = <String>[
+      if (door.state != DoorState.open)
+        switch (door.state) {
+          DoorState.open => '',
+          DoorState.quiet => '想静一静',
+          DoorState.closed => '门关着',
+          DoorState.coolingOff => '冷静中',
+          DoorState.departed => '已告别',
+        },
+      if (door.unreadDoorNotes > 0) '${door.unreadDoorNotes} 条未读纸条',
+    ];
+    if (hints.isEmpty) return '打开侧边栏';
+    return '打开侧边栏（${hints.join(' · ')}）';
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    final meta = _statusMeta(colors);
+    final doorDotColor = _doorDotColor(colors);
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
     return Container(
@@ -230,21 +94,22 @@ class MobileFloatingHeader extends StatelessWidget {
                 children: [
                   _FloatingIconButton(
                     key: const Key('left_drawer_button'),
-                    tooltip: '打开侧边栏',
+                    tooltip: _leftDrawerTooltip(),
                     onPressed: onOpenLeftDrawer,
                     child: Stack(
                       clipBehavior: Clip.none,
                       children: [
                         Icon(PhosphorIconsLight.sidebarSimple, size: 20, color: colors.inkDeep),
-                        if (door.unreadDoorNotes > 0)
+                        if (doorDotColor != null)
                           Positioned(
                             right: -2,
                             top: -2,
                             child: Container(
+                              key: const Key('door_status_dot'),
                               width: 7,
                               height: 7,
                               decoration: BoxDecoration(
-                                color: colors.thresholdAmber,
+                                color: doorDotColor,
                                 shape: BoxShape.circle,
                               ),
                             ),
@@ -252,81 +117,7 @@ class MobileFloatingHeader extends StatelessWidget {
                       ],
                     ),
                   ),
-                  Expanded(
-                    child: Center(
-                      child: PsyberGlassSurface(
-                        borderRadius: BorderRadius.circular(999),
-                        borderColor: door.state.isDoorNoteMode
-                            ? colors.hairlineWarm
-                            : null,
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            key: const Key('door_threshold_toggle'),
-                            borderRadius: BorderRadius.circular(999),
-                            onTap: () => _showDoorDetailDialog(context),
-                            child: SizedBox(
-                              height: 42,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 12),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _HeaderResidentAvatar(
-                                      avatarUrl: settings?.residentAvatarUrl,
-                                      profile: profile,
-                                      initial: identity.avatarInitial,
-                                      size: 26,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Container(
-                                      width: 7,
-                                      height: 7,
-                                      decoration: BoxDecoration(
-                                        color: meta.dotColor,
-                                        shape: BoxShape.circle,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      meta.label,
-                                      key: const Key('door_state_badge'),
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w500,
-                                        color: meta.textColor,
-                                      ),
-                                    ),
-                                    if (door.unreadDoorNotes > 0) ...[
-                                      const SizedBox(width: 6),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 5,
-                                          vertical: 1,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: colors.thresholdAmberSoft,
-                                          borderRadius: BorderRadius.circular(6),
-                                        ),
-                                        child: Text(
-                                          '${door.unreadDoorNotes}',
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            color: colors.thresholdAmber,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                  const Spacer(),
                   KeyedSubtree(
                     key: rightButtonKey,
                     child: _FloatingIconButton(
@@ -415,68 +206,6 @@ class _FloatingIconButton extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _HeaderResidentAvatar extends StatelessWidget {
-  const _HeaderResidentAvatar({
-    required this.avatarUrl,
-    required this.profile,
-    required this.initial,
-    this.size = 26,
-  });
-
-  final String? avatarUrl;
-  final ConnectionProfile? profile;
-  final String initial;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final hasImage = avatarUrl != null && avatarUrl!.isNotEmpty && profile != null;
-    final resolvedUrl = hasImage ? profile!.resolveMediaUrl(avatarUrl!) : null;
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: colors.celadonWash,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: colors.hairline,
-          width: 0.8,
-        ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: resolvedUrl != null
-          ? Image.network(
-              resolvedUrl,
-              key: ValueKey<String>(resolvedUrl),
-              headers: {'Authorization': 'Bearer ${profile!.token}'},
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => Center(
-                child: Text(
-                  initial,
-                  style: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: size * 0.5,
-                    fontWeight: FontWeight.w600,
-                    color: colors.inkDeep,
-                  ),
-                ),
-              ),
-            )
-          : Center(
-              child: Text(
-                initial,
-                style: PsyberTheme.editorialSerif.copyWith(
-                  fontSize: size * 0.5,
-                  fontWeight: FontWeight.w600,
-                  color: colors.inkDeep,
-                ),
-              ),
-            ),
     );
   }
 }

@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-19（左栏头像浮窗与输入台精简、手机端软键盘与加载更早消息滚动修复；`door` 冷静期/告别五态闭环、原生媒体保存/复制/私藏、Mem-mcp 设置卡与审查加固）。
+> 最后更新：2026-12-19（移动端顶栏移除中央悬浮头像胶囊、左栏头像浮窗与输入台精简、手机端软键盘与加载更早消息滚动修复；`door` 冷静期/告别五态闭环、原生媒体保存/复制/私藏、Mem-mcp 设置卡与审查加固）。
 
 ## 1. 当前阶段：关系边界五态闭环、媒体保存收藏与 Mem-mcp 客户端全栈落地
 
 ### 已完成
+- **移动端浮动顶栏精简（`app/`，2026-12-19）**：`MobileFloatingHeader` 移除中央悬浮头像与门态胶囊（及相关详情弹窗），仅保留左右悬浮玻璃按钮以对齐桌面端沉浸式阅读布局；非开门态或存在未读门缝纸条时，状态色点统一收敛至左侧抽屉按钮右上角（`Key('door_status_dot')`），并同步清理 `ChatPage` 中 3 层多余 `ValueListenableBuilder` 监听与更新 `cinema_overlay_test.dart`/`psyber_app_test.dart` 回归用例。
 - **左栏头像浮窗（模型/思考深度/原图预览与换头像）与输入台精简（`app/`，2026-12-19）**：将模型与思考深度切换迁入左侧栏 `DualStatusCard` 居民头像浮窗（补齐切槽/切档失败 `SnackBar` 兜底、桌面端矮窗口 `maxHeight` 滚动保护，以及移动端点击「配置模型」前先关闭抽屉），并支持双人头像「查看原图」与「更换头像」；输入台移除 `/` 命令按钮、将系统音频收进 `+` 菜单（补禁用态置灰与圆形水波纹反馈）、语音「转文字」改为胶囊按钮并清理 `AdaptiveComposer`/`ChatPage` 已废弃的 7 个模型/思考参数及冗余监听；同步加固 `ChatPage._loadOlder()` 飞行中滚动补偿、宽窄屏切换高度状态重置与 `_RenderMeasureSize` `attached` 防护，并补齐 `app/test/psyber_app_test.dart` 头像浮窗与预览/换头像回归用例。
 - **点击「加载更早消息」保持阅读位置连续（`app/`，2026-12-19）**：`ChatPage._loadOlder()` 在调用 `loadOlderHistory()` 前记录 `maxScrollExtent`，加载完成并重建后于首帧回调按当前 `pixels + delta` 补偿滚动偏移（同时在 `_onStreamOrTimelineUpdated()` 中跳过 `_loadingOlder` 期间的自动贴底，避免短列表误跳到底部），并在 `app/test/mobile_keyboard_scroll_test.dart` 补齐回归用例（需本机运行 `flutter test`）。
 - **手机端激活输入法时聊天记录随键盘上浮（`app/`，2026-12-19）**：修复 `ChatPage` 嵌入 `RoomShell` 后因外层 `Scaffold` 消费 `MediaQuery.viewInsets.bottom` 导致 `didChangeMetrics()` 恒为 0、以及移动端聚焦后悬浮输入台从单行胶囊展开为双层卡片遮挡最新消息的问题；改为通过 `LayoutBuilder` 追踪列表视口收缩量与 `_MeasureSize` 动态同步移动端底部悬浮输入台高度到 `ListView` 底部留白并补偿滚动偏移，新增 `app/test/mobile_keyboard_scroll_test.dart` 回归用例（沙盒无 Homebrew Flutter 缓存写权限，需本机跑 `flutter test`）。
