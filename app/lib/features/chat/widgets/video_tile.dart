@@ -5,6 +5,8 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/media/desktop_media.dart';
 import '../../../core/models/models.dart';
+import '../../../core/state/app_controller.dart';
+import '../../../shared/media_actions.dart';
 import '../../../shared/theme.dart';
 
 /// 随手短视频渲染卡：
@@ -15,10 +17,18 @@ class VideoTile extends StatefulWidget {
     super.key,
     required this.videoClip,
     required this.profile,
+    this.controller,
+    this.mediaTarget,
+    this.onMoreMessageActions,
+    this.showHoverActions = true,
   });
 
   final VideoClipInfo videoClip;
   final ConnectionProfile profile;
+  final AppController? controller;
+  final MediaActionTarget? mediaTarget;
+  final VoidCallback? onMoreMessageActions;
+  final bool showHoverActions;
 
   @override
   State<VideoTile> createState() => _VideoTileState();
@@ -34,6 +44,21 @@ class _VideoTileState extends State<VideoTile> {
   void dispose() {
     _timer?.cancel();
     super.dispose();
+  }
+
+  MediaActionTarget? get _effectiveTarget {
+    if (widget.mediaTarget != null) return widget.mediaTarget;
+    final rawHash = widget.videoClip.mediaHash?.trim();
+    if (rawHash == null || rawHash.isEmpty) return null;
+    return MediaActionTarget(
+      kind: MediaActionKind.video,
+      mediaUrl: widget.profile.resolveMediaUrl('/api/v1/media/$rawHash'),
+      mediaHash: rawHash,
+      mimeType: widget.videoClip.mimeType ?? 'video/mp4',
+      title: widget.videoClip.durationSec > 0
+          ? '短视频 ${_formatDuration(widget.videoClip.durationSec)}'
+          : '收藏视频',
+    );
   }
 
   Future<void> _handleTap() async {
@@ -110,8 +135,9 @@ class _VideoTileState extends State<VideoTile> {
         ? hashes[_frameIndex.clamp(0, hashes.length - 1)]
         : null;
     final colors = context.colors;
+    final target = _effectiveTarget;
 
-    return GestureDetector(
+    Widget card = GestureDetector(
       key: const Key('video_tile_card'),
       onTap: () => unawaited(_handleTap()),
       child: Container(
@@ -188,24 +214,43 @@ class _VideoTileState extends State<VideoTile> {
                 ),
               ),
             ),
-            Positioned(
-              right: 8,
-              bottom: 8,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  _formatDuration(widget.videoClip.durationSec),
-                  style: const TextStyle(fontSize: 11, color: Colors.white),
+            if (widget.videoClip.durationSec > 0)
+              Positioned(
+                right: 8,
+                bottom: 8,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    _formatDuration(widget.videoClip.durationSec),
+                    style: const TextStyle(fontSize: 11, color: Colors.white),
+                  ),
                 ),
               ),
-            ),
           ],
         ),
       ),
     );
+
+    if (target != null) {
+      card = SizedBox(
+        width: 240,
+        height: 160,
+        child: MediaHoverOverlay(
+          profile: widget.profile,
+          target: target,
+          controller: widget.controller,
+          onMoreMessageActions: widget.onMoreMessageActions,
+          showHoverControls: widget.showHoverActions,
+          child: card,
+        ),
+      );
+    }
+
+    return card;
   }
 }

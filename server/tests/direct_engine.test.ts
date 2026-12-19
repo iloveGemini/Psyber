@@ -128,16 +128,17 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(userMsg2.role === "user" && userMsg2.content).not.toContain("<genesis_mode>");
   });
 
-  test("door 工具 Ring 1 guard 暂拒 cooling_off/departed，放行 closed 并记录事件", async () => {
+  test("door 工具支持 cooling_off 与 24-72h 时间锁 departed 流程，并在冷静期注入 <cooling_off> 上下文", async () => {
     ctx = await createTestContext();
     const mockChat = new MockChatModel();
     const { engine } = buildEngine(ctx, mockChat);
 
+    // 1) 未进入冷静期直接 departed 应被 guard 拦截；进入 cooling_off 应放行并记录起始时间戳
     mockChat.queueStream(() => [
-      { type: "tool_call", id: "tc-d1", name: "door", args: { state: "cooling_off" } },
-      { type: "tool_call", id: "tc-d2", name: "door", args: { state: "closed", note: "先休息一会儿" } },
+      { type: "tool_call", id: "tc-d1", name: "door", args: { state: "departed", farewell: "再见" } },
+      { type: "tool_call", id: "tc-d2", name: "door", args: { state: "cooling_off" } },
     ]);
-    mockChat.queueStream(() => [{ type: "text_delta", delta: "我先关门歇会儿。" }]);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "我需要一点时间冷静。" }]);
 
     const doorStates: string[] = [];
     await engine.runTurn({
@@ -149,10 +150,30 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const req2 = mockChat.requests[1];
     const results = req2.messages.filter((m) => m.role === "toolResult");
     expect(results[0].role === "toolResult" && results[0].isError).toBe(true);
-    expect(results[0].role === "toolResult" && results[0].content).toContain("当前版本尚未开启冷静期");
+    expect(results[0].role === "toolResult" && results[0].content).toContain("必须先进入冷静期");
     expect(results[1].role === "toolResult" && results[1].isError).toBe(false);
+    expect(ctx.config.door.state).toBe("cooling_off");
+    expect(typeof ctx.config.door.coolingOffStartedAt).toBe("number");
+    expect(doorStates).toEqual(["cooling_off"]);
+
+    // 2) 冷静期期间唤醒应注入 <cooling_off> 状态提示，且切回 closed 后清空 coolingOffStartedAt
+    mockChat.queueStream(() => [
+      { type: "tool_call", id: "tc-d3", name: "door", args: { state: "closed" } },
+    ]);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "先关门歇会儿。" }]);
+
+    await engine.runTurn({
+      mode: "wake",
+      wakeReason: "冷静期复盘",
+      callbacks: { onDoorUpdated: (st) => doorStates.push(st) },
+    });
+
+    const wakeReq = mockChat.requests[2];
+    const wakeUser = wakeReq.messages[wakeReq.messages.length - 1];
+    expect(wakeUser.role === "user" && wakeUser.content).toContain("<cooling_off>");
     expect(ctx.config.door.state).toBe("closed");
-    expect(doorStates).toEqual(["closed"]);
+    expect(ctx.config.door.coolingOffStartedAt).toBeNull();
+    expect(doorStates).toEqual(["cooling_off", "closed"]);
   });
 
   test("wake 模式 [SILENT] 静默抑制前台流式回调但完整落库唤醒触发与沉默痕，且推进 door_notes_read 游标", async () => {

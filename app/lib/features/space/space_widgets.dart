@@ -8,6 +8,7 @@ import '../../core/media/image_picker.dart';
 import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
+import '../../shared/media_actions.dart';
 import '../../shared/theme.dart';
 
 final RegExp _sha256HexRe = RegExp(r'^[a-fA-F0-9]{64}$');
@@ -543,54 +544,38 @@ class SpaceImageStrip extends StatelessWidget {
     required this.imageRefs,
     this.thumbSize = 84,
     this.onRemoveAt,
+    this.controller,
   });
 
   final ConnectionProfile? profile;
   final List<String> imageRefs;
   final double thumbSize;
   final ValueChanged<int>? onRemoveAt;
+  final AppController? controller;
 
-  void _openLightbox(BuildContext context, String url, Map<String, String>? headers) {
+  void _openLightbox(BuildContext context, MediaActionTarget target) {
+    final p = profile;
+    if (p == null) return;
     unawaited(
-      showDialog<void>(
-        context: context,
-        barrierColor: Colors.black.withValues(alpha: 0.86),
-        builder: (ctx) => Stack(
-          children: [
-            Center(
-              child: InteractiveViewer(
-                minScale: 0.7,
-                maxScale: 4.0,
-                child: Image.network(url, headers: headers, fit: BoxFit.contain),
-              ),
-            ),
-            Positioned(
-              top: 24,
-              right: 20,
-              child: IconButton(
-                style: IconButton.styleFrom(
-                  backgroundColor: Colors.black54,
-                  foregroundColor: Colors.white,
-                ),
-                onPressed: () => Navigator.of(ctx).pop(),
-                icon: const Icon(PhosphorIconsLight.x, size: 20),
-              ),
-            ),
-          ],
-        ),
+      openPsyberImageLightbox(
+        context,
+        profile: p,
+        target: target,
+        controller: controller,
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final resolved = <({int index, String url})>[];
+    final resolved = <({int index, String ref, String url})>[];
     for (var i = 0; i < imageRefs.length; i++) {
       final url = resolveSpaceMediaUrl(profile, imageRefs[i]);
-      if (url != null) resolved.add((index: i, url: url));
+      if (url != null) resolved.add((index: i, ref: imageRefs[i], url: url));
     }
     if (resolved.isEmpty) return const SizedBox.shrink();
     final colors = context.colors;
+    final p = profile;
 
     return SizedBox(
       height: thumbSize,
@@ -601,35 +586,49 @@ class SpaceImageStrip extends StatelessWidget {
         itemBuilder: (context, idx) {
           final item = resolved[idx];
           final headers = _spaceMediaAuthHeaders(profile, item.url);
-          return Stack(
-            clipBehavior: Clip.none,
-            children: [
-              InkWell(
-                onTap: () => _openLightbox(context, item.url, headers),
+          final target = MediaActionTarget(
+            kind: MediaActionKind.image,
+            mediaUrl: item.url,
+            mediaHash: extractMediaHashFromRef(item.ref),
+          );
+          Widget thumb = InkWell(
+            onTap: () => _openLightbox(context, target),
+            borderRadius: BorderRadius.circular(10),
+            child: Container(
+              width: thumbSize,
+              height: thumbSize,
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
                 borderRadius: BorderRadius.circular(10),
-                child: Container(
-                  width: thumbSize,
-                  height: thumbSize,
-                  decoration: BoxDecoration(
-                    color: colors.letterSurface,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: colors.hairlineWarm),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: Image.network(
-                    item.url,
-                    headers: headers,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Center(
-                      child: Icon(
-                        PhosphorIconsLight.imageBroken,
-                        size: 20,
-                        color: colors.inkFaint,
-                      ),
-                    ),
+                border: Border.all(color: colors.hairlineWarm),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Image.network(
+                item.url,
+                headers: headers,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => Center(
+                  child: Icon(
+                    PhosphorIconsLight.imageBroken,
+                    size: 20,
+                    color: colors.inkFaint,
                   ),
                 ),
               ),
+            ),
+          );
+          if (onRemoveAt == null && p != null) {
+            thumb = MediaHoverOverlay(
+              profile: p,
+              target: target,
+              controller: controller,
+              child: thumb,
+            );
+          }
+          return Stack(
+            clipBehavior: Clip.none,
+            children: [
+              thumb,
               if (onRemoveAt != null)
                 Positioned(
                   top: 4,

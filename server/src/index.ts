@@ -375,6 +375,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   await space.migrateLegacySealedDrawer();
 
   const memoryTools = new MemoryTools(dataDir, memoryIndex, clock);
+  let onDepartedHook: (() => void) | null = null;
+  const isDeparted = (): boolean => config.door.state === "departed";
   const registry = new ToolRegistry();
   registerCoreTier1Tools(registry, {
     memoryTools,
@@ -382,6 +384,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     clock,
     getConfig: () => config,
     saveConfig: (cfg) => saveConfig(dataDir, cfg),
+    dataDir,
+    onDeparted: () => onDepartedHook?.(),
     readPrivateFile: (relPath) => space.readResidentPrivateFile(relPath),
   });
   registerCustomizeTool(registry, {
@@ -1158,7 +1162,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     nightDate?: string,
     maxSeq?: number | null,
   ): Promise<TidyTaskOutcome | null> => {
-    if (stopped || isMemoryMcpActive()) return Promise.resolve(null);
+    if (stopped || isMemoryMcpActive() || isDeparted()) return Promise.resolve(null);
     if (taskType === "daily_wrapup") {
       if (dailyWrapupQueued) return Promise.resolve(null);
       dailyWrapupQueued = true;
@@ -1611,7 +1615,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onSystemNoticePersisted: (ev) => sse.emit("message.created", { message: toTimelineItem(ev, events) }),
         onIdentityUpdated: (identity) => sse.emit("identity.updated", { ...identity }),
         onDoorUpdated: (state, note) => {
-          sse.emit("door.updated", { state, note, updatedAt: clock.now() });
+          const dnd = evaluateDnd(scheduleStore.readRecord()?.schedule, clock.now(), config.timezone);
+          sse.emit("door.updated", {
+            state,
+            note,
+            updatedAt: config.door.updatedAt || clock.now(),
+            coolingOffStartedAt: config.door.coolingOffStartedAt ?? null,
+            departedAt: config.door.departedAt ?? null,
+            farewell: config.door.farewell ?? null,
+            residentDndActive: dnd.blocked,
+          });
           void notifications.notify({
             kind: "door_updated",
             title: "门状态更新",
@@ -1973,7 +1986,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const lastEphemeralTriggerBlockLogMs = new Map<string, number>();
 
   onPerceptionSignalsHook = async (signals: PerceptionSignalEvent[]): Promise<void> => {
-    if (stopped || isMemoryMcpActive() || signals.length === 0) return;
+    if (stopped || isMemoryMcpActive() || isDeparted() || signals.length === 0) return;
     const nowMs = clock.now();
     for (const sig of signals) {
       if (!sig.ephemeral) {
@@ -2355,6 +2368,71 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     };
   };
 
+  let lastObservedResidentDndActive: boolean | null = null;
+  let coolingOffRefreshInFlight: Promise<boolean> | null = null;
+
+  const emitResidentDndIfChanged = (nowMs = clock.now()): boolean => {
+    const currentDndActive = evaluateDnd(
+      scheduleStore.readRecord()?.schedule,
+      nowMs,
+      config.timezone,
+    ).blocked;
+    if (lastObservedResidentDndActive !== null && lastObservedResidentDndActive !== currentDndActive) {
+      sse.emit("door.updated", {
+        state: config.door.state,
+        note: config.door.note,
+        updatedAt: config.door.updatedAt || nowMs,
+        coolingOffStartedAt: config.door.coolingOffStartedAt ?? null,
+        departedAt: config.door.departedAt ?? null,
+        farewell: config.door.farewell ?? null,
+        residentDndActive: currentDndActive,
+      });
+    }
+    lastObservedResidentDndActive = currentDndActive;
+    return currentDndActive;
+  };
+
+  const ensureCoolingOffFresh = (nowMs = clock.now()): Promise<boolean> => {
+    if (coolingOffRefreshInFlight) return coolingOffRefreshInFlight;
+    if (
+      config.door.state !== "cooling_off" ||
+      typeof config.door.coolingOffStartedAt !== "number" ||
+      nowMs - config.door.coolingOffStartedAt < 72 * 3_600_000
+    ) {
+      return Promise.resolve(false);
+    }
+    const job = (async () => {
+      config.door.state = "closed";
+      config.door.coolingOffStartedAt = null;
+      config.door.updatedAt = nowMs;
+      await saveConfig(dataDir, config);
+      events.append({
+        sessionId: engine.getActiveSessionId(),
+        turnId: null,
+        role: "system",
+        kind: "door.updated",
+        content: "冷静期满 72 小时自然结束，门状态回落为关门",
+        metadata: { from: "cooling_off", to: "closed", reason: "cooling_off_expired" },
+      });
+      const dnd = evaluateDnd(scheduleStore.readRecord()?.schedule, nowMs, config.timezone);
+      lastObservedResidentDndActive = dnd.blocked;
+      sse.emit("door.updated", {
+        state: "closed",
+        note: config.door.note,
+        updatedAt: nowMs,
+        coolingOffStartedAt: null,
+        departedAt: null,
+        farewell: null,
+        residentDndActive: dnd.blocked,
+      });
+      return true;
+    })();
+    coolingOffRefreshInFlight = job.finally(() => {
+      coolingOffRefreshInFlight = null;
+    });
+    return coolingOffRefreshInFlight;
+  };
+
   const tickHeartbeat = async (): Promise<
     | HeartbeatDecision
     | { action: "alarm"; by: "alarm" | "daily"; key: string; reason: string; budgeted: boolean }
@@ -2367,19 +2445,21 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         mergedTriggerIds?: string[];
       }
   > => {
-    if (stopped || heartbeatInFlight || perceptionWakeInFlight || isMemoryMcpActive()) {
+    if (stopped || heartbeatInFlight || perceptionWakeInFlight || isMemoryMcpActive() || isDeparted()) {
       return { action: "idle" };
     }
     heartbeatInFlight = true;
     alarmBackoffMinMs = 0;
     try {
       const nowMs = clock.now();
+      await ensureCoolingOffFresh(nowMs);
       const today = localDay(nowMs, config.timezone);
       const circadianCfg = mergeCircadianConfig(config.circadian);
       const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, circadianCfg);
       await cinema.checkIdleStatus(sleepStatus.inSleepWindow).catch(() => {});
 
       const scheduleRecord = scheduleStore.readRecord();
+      emitResidentDndIfChanged(nowMs);
       const firedKeys = scheduleStore.readFiredKeys(nowMs);
       const dndPending = scheduleStore.readDndPending();
       const cinemaActive = Boolean(cinema.getActiveSession());
@@ -2803,6 +2883,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             nowMs,
             inSleepWindow: sleepStatus.inSleepWindow,
             inResidentDnd: dndEval.inDnd,
+            doorState: config.door.state,
             cinemaActive,
             proactiveEnabled: circadianCfg.proactiveEnabled,
             solitudeBudgetRemaining,
@@ -3175,7 +3256,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         });
     }, waitMs);
   };
-  onScheduleUpdatedHook = rescheduleAlarmTimer;
+  onScheduleUpdatedHook = () => {
+    emitResidentDndIfChanged();
+    rescheduleAlarmTimer();
+  };
   sse.setOnForegroundSubscribed(() => {
     if (scheduleStore.readPendingNotifications(clock.now()).length > 0) {
       scheduleStore.clearPendingNotifications();
@@ -3193,6 +3277,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+    }
+    if (isDeparted()) {
+      if (alarmTimer !== null) {
+        clearTimeout(alarmTimer);
+        alarmTimer = null;
+      }
+      if (cinemaRelayTimer !== null) {
+        clearInterval(cinemaRelayTimer);
+        cinemaRelayTimer = null;
+      }
+      perception.reconfigureTimers({ enableTimers: false });
+      return;
     }
     rescheduleAlarmTimer();
     rescheduleCinemaRelayTimer();
@@ -3212,10 +3308,22 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       });
     }, intervalMs);
   };
+  onDepartedHook = () => {
+    scheduleStore.clearPendingNotifications();
+    scheduleStore.prunePendingTriggers(clock.now(), () => false);
+    if (reading.getActiveSession()) {
+      reading.end();
+    }
+    if (cinema.getActiveSession()) {
+      void cinema.stopManagedBridge({ shutdown: true }).catch(() => {});
+    }
+    rescheduleHeartbeatTimer();
+  };
+  await ensureCoolingOffFresh();
   rescheduleHeartbeatTimer();
 
-  // 启动时若库里仍有未结束的活跃伴看会话，异步自动拉起/重连本地采集服务（不阻塞 HTTP 启动，出差模式跳过）
-  if (!isMemoryMcpActive() && cinema.getActiveSession()) {
+  // 启动时若库里仍有未结束的活跃伴看会话，异步自动拉起/重连本地采集服务（不阻塞 HTTP 启动，出差模式与告别态跳过）
+  if (!isMemoryMcpActive() && !isDeparted() && cinema.getActiveSession()) {
     void trackBackground(
       cinema.recoverOnBoot(shutdownAc.signal).catch((err) => {
         console.error("[psyber] Cinema boot recovery failed:", err);
@@ -3223,8 +3331,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     );
   }
 
-  // 若此前因关机错过了睡眠窗 bedtime，白天开机时按真实未结算日期异步补跑（不阻塞前台第一轮对话，也不对空日子误跑；出差模式暂停）
-  if (opts.catchUpMissedBedtime !== false && !isMemoryMcpActive()) {
+  // 若此前因关机错过了睡眠窗 bedtime，白天开机时按真实未结算日期异步补跑（不阻塞前台第一轮对话，也不对空日子误跑；出差模式与告别态暂停）
+  if (opts.catchUpMissedBedtime !== false && !isMemoryMcpActive() && !isDeparted()) {
     const sleepStatus = getSleepWindowStatus(clock.now(), config.timezone, config.circadian);
     if (!sleepStatus.inSleepWindow) {
       const logicalToday = sleepStatus.nightDate;
@@ -3355,6 +3463,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     checkResidentDnd: (o) =>
       evaluateDnd(scheduleStore.readRecord()?.schedule, clock.now(), config.timezone, o),
+    ensureCoolingOffFresh: () => ensureCoolingOffFresh(),
     onDndMessageDeferred: (eventId) => {
       scheduleStore.recordDndDeferredMessage(eventId, clock.now());
       rescheduleAlarmTimer();

@@ -527,11 +527,16 @@ class _SettingsPageState extends State<SettingsPage> {
             ? '$searchTag$builtinToolCount 个内置工具 · $devCount 台设备'
             : '$searchTag$devCount 台已配对设备';
       case SettingsSection.mcpExtensions:
+        final memEnabled = snap?.memoryMcp.enabled == true;
         final servers = snap?.mcpServers ?? const <McpServerView>[];
-        if (servers.isEmpty) return '尚未挂载外部 MCP 服务';
+        final memTag = memEnabled ? 'Mem-mcp 已开启' : '';
+        if (servers.isEmpty) {
+          return memEnabled ? 'Mem-mcp 已开启 · 尚未挂载外部 MCP 服务' : '尚未挂载外部 MCP 服务';
+        }
         final enabledCount = servers.where((s) => s.enabled).length;
         final toolCount = servers.fold<int>(0, (sum, s) => sum + s.toolCount);
-        return '已开启 $enabledCount / ${servers.length} 个服务 · $toolCount 个工具';
+        final extTag = '已开启 $enabledCount / ${servers.length} 个服务 · $toolCount 个工具';
+        return memTag.isNotEmpty ? '$memTag · $extTag' : extTag;
       case SettingsSection.about:
         final ver = snap?.systemInfo?.version ?? '0.1.0';
         return '版本 $ver · 配置文件与记忆目录';
@@ -2074,6 +2079,9 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
       key: const Key('settings_mcp_extensions_list'),
       padding: const EdgeInsets.all(20),
       children: [
+        const _SectionLabel('记忆导出服务（Mem-mcp）'),
+        _MemoryMcpCard(controller: widget.controller, snap: snap),
+        const SizedBox(height: 18),
         const _SectionLabel('外部工具扩展（MCP）'),
         Padding(
           padding: const EdgeInsets.only(left: 4, bottom: 10),
@@ -10320,6 +10328,284 @@ class _CapabilityDetailPill extends StatelessWidget {
           '$short · $statusText',
           style: TextStyle(fontSize: 11, color: fg, fontWeight: FontWeight.w500),
         ),
+      ),
+    );
+  }
+}
+
+/// Mem-mcp（对外记忆 MCP 服务 / 出差互斥模式）开关与基础配置卡片。
+class _MemoryMcpCard extends StatefulWidget {
+  const _MemoryMcpCard({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_MemoryMcpCard> createState() => _MemoryMcpCardState();
+}
+
+class _MemoryMcpCardState extends State<_MemoryMcpCard> {
+  bool _busy = false;
+  bool _advancedExpanded = false;
+  String? _error;
+  String? _feedback;
+
+  Future<void> _patchMemoryMcp(Map<String, dynamic> patch) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _feedback = null;
+    });
+    try {
+      await widget.controller.patchSettings({'memoryMcp': patch});
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = '更新 Mem-mcp 设置失败，请检查网络连接');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _copyEndpoint(String endpoint) async {
+    await Clipboard.setData(ClipboardData(text: endpoint));
+    if (!mounted) return;
+    setState(() {
+      _error = null;
+      _feedback = '已复制 MCP 端点地址';
+    });
+  }
+
+  Widget _buildModeChip({
+    required Key key,
+    required String label,
+    required bool selected,
+    required VoidCallback? onTap,
+  }) {
+    final colors = context.colors;
+    return Expanded(
+      child: InkWell(
+        key: key,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(8),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? colors.accentSoft : colors.mineralCanvas,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: selected ? colors.accentBorder : colors.hairline,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? colors.inkDeep : colors.inkQuiet,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final cfg = widget.snap?.memoryMcp ?? const MemoryMcpSettings();
+    final rawBase = widget.controller.profileNotifier.value?.baseUrl.trim() ?? '';
+    final cleanBase = rawBase.endsWith('/')
+        ? rawBase.substring(0, rawBase.length - 1)
+        : rawBase;
+    final endpoint = cleanBase.isNotEmpty ? '$cleanBase/mcp' : '/mcp';
+
+    return _SurfaceBox(
+      child: Column(
+        key: const Key('memory_mcp_settings_card'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _QuietSwitchTile(
+            key: const Key('memory_mcp_enabled_switch'),
+            title: '开启 Mem-mcp（出差互斥模式）',
+            subtitle: '向外部 MCP 客户端开放记忆接口（/mcp）；开启期间暂停本机主动唤醒与聊天写入，关闭后自动重建索引恢复对话',
+            value: cfg.enabled,
+            onChanged: (v) {
+              if (_busy) return;
+              unawaited(_patchMemoryMcp({'enabled': v}));
+            },
+          ),
+          Divider(height: 1, color: colors.hairline),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '访问权限',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: colors.inkDeep,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      cfg.enabled ? '服务运行中' : '未启用',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: cfg.enabled ? colors.statusSuccess : colors.inkQuiet,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _buildModeChip(
+                      key: const Key('memory_mcp_mode_read_only'),
+                      label: '只读（推荐）',
+                      selected: !cfg.isReadWrite,
+                      onTap: _busy || !cfg.isReadWrite
+                          ? null
+                          : () => unawaited(_patchMemoryMcp({'accessMode': 'read_only'})),
+                    ),
+                    const SizedBox(width: 8),
+                    _buildModeChip(
+                      key: const Key('memory_mcp_mode_read_write'),
+                      label: '读写',
+                      selected: cfg.isReadWrite,
+                      onTap: _busy || cfg.isReadWrite
+                          ? null
+                          : () => unawaited(_patchMemoryMcp({'accessMode': 'read_write'})),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: colors.mineralCanvas,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: colors.hairline),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(PhosphorIconsLight.link, size: 14, color: colors.inkQuiet),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          endpoint,
+                          key: const Key('memory_mcp_endpoint_text'),
+                          style: PsyberTheme.monoStyle.copyWith(
+                            fontSize: 11.5,
+                            color: colors.inkDeep,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (cfg.tokens.isNotEmpty) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          '${cfg.tokens.length} 个令牌',
+                          style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                        ),
+                      ],
+                      const SizedBox(width: 4),
+                      IconButton(
+                        key: const Key('memory_mcp_copy_endpoint_button'),
+                        icon: Icon(PhosphorIconsLight.copy, size: 14, color: colors.inkQuiet),
+                        tooltip: '复制端点地址',
+                        constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                        padding: EdgeInsets.zero,
+                        onPressed: () => unawaited(_copyEndpoint(endpoint)),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _error!,
+                    key: const Key('memory_mcp_error_text'),
+                    style: TextStyle(fontSize: 12, color: colors.dangerInk),
+                  ),
+                ],
+                if (_feedback != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _feedback!,
+                    style: TextStyle(fontSize: 12, color: colors.statusSuccess),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          Divider(height: 1, color: colors.hairline),
+          InkWell(
+            key: const Key('memory_mcp_advanced_toggle'),
+            onTap: () => setState(() => _advancedExpanded = !_advancedExpanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '安全与高级选项',
+                      style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                    ),
+                  ),
+                  Icon(
+                    _advancedExpanded ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                    color: colors.inkQuiet,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_advancedExpanded) ...[
+            Divider(height: 1, color: colors.hairline),
+            _QuietSwitchTile(
+              key: const Key('memory_mcp_allow_remote_switch'),
+              title: '允许局域网 / 远程接入',
+              subtitle: '关闭时仅允许本机回环地址（127.0.0.1）访问 /mcp',
+              value: cfg.allowRemote,
+              onChanged: (v) {
+                if (_busy) return;
+                unawaited(_patchMemoryMcp({'allowRemote': v}));
+              },
+            ),
+            Divider(height: 1, color: colors.hairline),
+            _QuietSwitchTile(
+              key: const Key('memory_mcp_protect_core_switch'),
+              title: '保护 core/ 核心文件',
+              subtitle: '读写模式下仍禁止外部客户端直接修改核心人格与锚点文件',
+              value: cfg.protectCoreFiles,
+              onChanged: (v) {
+                if (_busy) return;
+                unawaited(_patchMemoryMcp({'protectCoreFiles': v}));
+              },
+            ),
+            Divider(height: 1, color: colors.hairline),
+            _QuietSwitchTile(
+              key: const Key('memory_mcp_replay_tools_switch'),
+              title: '启用历史记忆搬家工具',
+              subtitle: '向外部客户端暴露历史迁移专用工具（日常使用建议关闭）',
+              value: cfg.replayToolsEnabled,
+              onChanged: (v) {
+                if (_busy) return;
+                unawaited(_patchMemoryMcp({'replayToolsEnabled': v}));
+              },
+            ),
+          ],
+        ],
       ),
     );
   }

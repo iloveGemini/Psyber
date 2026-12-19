@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-export type DoorState = "open" | "quiet" | "closed";
+export type DoorState = "open" | "quiet" | "closed" | "cooling_off" | "departed";
 
 export interface PairedDevice {
   /** 设备唯一 ID */
@@ -1890,14 +1890,20 @@ export interface PsyberConfig {
   instanceId: string;
   /** IANA 时区标识，默认 "Asia/Shanghai"；影响本地日切分、作息静默窗、TTL 到期日与热备命名 */
   timezone: string;
-  /** 一扇门状态机（Ring 1 仅开放 open/quiet/closed） */
+  /** 一扇门状态机（open / quiet / closed / cooling_off / departed） */
   door: {
-    /** 当前门状态，默认 "open"；设为 "closed" 时发消息落盘为 door_note 且不唤醒 AI */
+    /** 当前门状态，默认 "open"；设为 "closed" / "cooling_off" 时发消息落盘为 door_note 且不唤醒 AI；"departed" 永久只读 */
     state: DoorState;
     /** 历史兼容字段（新个签统一存 residentStatus.moodText） */
     note: string | null;
     /** 最近一次门状态变更时间戳（Unix 毫秒） */
     updatedAt: number;
+    /** 进入正式冷静期（cooling_off）的起始时间戳（Unix 毫秒）；离开冷静期时清零 */
+    coolingOffStartedAt?: number | null;
+    /** 正式告别并进入 departed 的时间戳（Unix 毫秒） */
+    departedAt?: number | null;
+    /** 正式告别信全文（与 DEPARTED.md 同步保存，供只读态前端展示） */
+    farewell?: string | null;
   };
   /** 用户侧双人状态签（心绪短句与勿扰开关） */
   userStatus?: UserStatusConfig;

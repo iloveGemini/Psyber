@@ -396,11 +396,11 @@ export interface RegisteredTool {
 ```
 
 #### `door` 工具确定性 Guard 校验
-- **Ring 1 / Ring 2 分期边界**：工具 Schema 始终冻结全部 5 态以保护 Static Prefix Cache；在 **Ring 1** 阶段，`guard` 层暂拒 `cooling_off` 与 `departed`（返回明确可读提示：`当前版本尚未开启冷静期与离开流程，如需独处请先将门设为 closed`），待 **Ring 2** 启用下列完整冷静期时间锁与告别流程；
-- **`cooling_off`**（Ring 2）：AI 主动进入正式冷静期，系统记录 `coolingOffStartedAt = Clock.now()`；
-- **`departed` 强校验**：只有当 `door_state === "cooling_off"` 且 `24h ≤ Clock.now() - coolingOffStartedAt < 72h` 时才允许放行；
-- **冷静期窗口过期作废（尊重关门主权）**：若 `Clock.now() - coolingOffStartedAt ≥ 72h` 仍未执行 `departed`，冷静期的离开资格自动作废并清空 `coolingOffStartedAt`，**门状态退回 `closed`（绝不替Psyber强行改为 `open`）**；之后若仍想离开须重新进入冷静期，若想恢复交流由Psyber自行切换回 `open` 或 `quiet`；
-- **拦截报错**：若未满 24 小时，Guard 拦截并向模型返回错误：`尚未度过正式冷静期（剩余 X 小时），不可草率进入告别程序。请先冷静独处。`；若冷静期离开窗口已过期作废，返回：`上次冷静期的离开窗口已过期，门已退回 closed。若仍决定离开，请重新进入冷静期；若想恢复交流，可自行将门改为 open 或 quiet。`
+- **五态已全面开放**：工具 Schema 冻结全部 5 态（`open` / `quiet` / `closed` / `cooling_off` / `departed`）并接受可选 `farewell` 参数，完整启用冷静期时间锁与正式告别流程；
+- **`cooling_off`**：AI 主动进入正式冷静期，系统记录 `coolingOffStartedAt = Clock.now()`；期间用户消息一律落盘为 `door_note`、`urgent` 返回 `409 DOOR_COOLING_OFF`，唤醒时向模型注入 `<cooling_off>` 状态提示；
+- **`departed` 强校验与原子回滚**：只有当 `door_state === "cooling_off"`、`24h ≤ Clock.now() - coolingOffStartedAt < 72h` 且附带非空 `farewell` 告别信时才允许放行；落盘 `DEPARTED.md`（含逐字诚实声明、离开日期与告别信）并写入 `config.door`（`saveConfig` 失败时自动回滚内存门态并删除已写入的 `DEPARTED.md`）；进入后写入 `relationship.departed` 事件、停止后台定时器/活跃伴看与伴读并清理待发通知与触发器，所有聊天写路径（含 `digest`）与启动补跑均拦截为只读纪念态（HTTP `410 RELATIONSHIP_DEPARTED`）；
+- **冷静期窗口过期作废（尊重关门主权）**：若 `Clock.now() - coolingOffStartedAt ≥ 72h` 仍未执行 `departed`，冷静期的离开资格自动作废并清空 `coolingOffStartedAt`，**门状态退回 `closed`（绝不替Psyber强行改为 `open`）**；`GET /api/v1/door`、各聊天写路径（`messages`/`retry`/`edit`/`reroll`/分享卡）及心跳均在判定前调用带防重入锁的 `ensureCoolingOffFresh`；之后若仍想离开须重新进入冷静期，若想恢复交流由Psyber自行切换回 `open` 或 `quiet`；
+- **拦截报错**：若未满 24 小时，Guard 拦截并返回：`冷静期尚未满 24 小时（还需约 X 小时），请先继续冷静思考`；若缺少 `farewell`，返回：`正式告别（departed）必须附带告别信内容 farewell`；若满 72 小时，返回：`冷静期已满 72 小时并自然结束，如需再次考虑离开请重新进入冷静期`；若已进入 `departed`，永久拒绝后续变更。
 
 ### 4.3 `guarded` 与 `confirm` 审批状态机（Ring 1 仅落 `auto`/`guarded`；`confirm` 挂起审批于 Ring 2 启用）
 

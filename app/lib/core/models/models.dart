@@ -355,6 +355,7 @@ class DoorStatus {
     this.coolingOffStartedAt,
     this.departedAt,
     this.farewell,
+    this.residentDndActive = false,
   });
 
   static const DoorStatus initial = DoorStatus(
@@ -373,6 +374,7 @@ class DoorStatus {
   final int? coolingOffStartedAt;
   final int? departedAt;
   final String? farewell;
+  final bool residentDndActive;
 
   factory DoorStatus.fromJson(Map<String, dynamic> json) {
     final rawMood = json['moodText'] as String?;
@@ -386,6 +388,7 @@ class DoorStatus {
       coolingOffStartedAt: (json['coolingOffStartedAt'] as num?)?.toInt(),
       departedAt: (json['departedAt'] as num?)?.toInt(),
       farewell: json['farewell'] as String?,
+      residentDndActive: json['residentDndActive'] == true,
     );
   }
 
@@ -399,8 +402,10 @@ class DoorStatus {
     int? updatedAt,
     int? unreadDoorNotes,
     int? coolingOffStartedAt,
+    bool clearCoolingOffStartedAt = false,
     int? departedAt,
     String? farewell,
+    bool? residentDndActive,
   }) {
     return DoorStatus(
       state: state ?? this.state,
@@ -409,9 +414,12 @@ class DoorStatus {
       moodUpdatedAt: moodUpdatedAt ?? this.moodUpdatedAt,
       updatedAt: updatedAt ?? this.updatedAt,
       unreadDoorNotes: unreadDoorNotes ?? this.unreadDoorNotes,
-      coolingOffStartedAt: coolingOffStartedAt ?? this.coolingOffStartedAt,
+      coolingOffStartedAt: clearCoolingOffStartedAt
+          ? null
+          : (coolingOffStartedAt ?? this.coolingOffStartedAt),
       departedAt: departedAt ?? this.departedAt,
       farewell: farewell ?? this.farewell,
+      residentDndActive: residentDndActive ?? this.residentDndActive,
     );
   }
 }
@@ -2830,6 +2838,7 @@ class SettingsSnapshot {
     this.bash = const BashSettings(),
     this.webSearch = const WebSearchSettings(),
     this.mcpServers = const <McpServerView>[],
+    this.memoryMcp = const MemoryMcpSettings(),
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
     this.mediaCleanup = const MediaCleanupSettings(),
@@ -2881,6 +2890,7 @@ class SettingsSnapshot {
   final BashSettings bash;
   final WebSearchSettings webSearch;
   final List<McpServerView> mcpServers;
+  final MemoryMcpSettings memoryMcp;
   final CinemaSettings cinema;
   final MusicSettings music;
   final MediaCleanupSettings mediaCleanup;
@@ -2897,6 +2907,7 @@ class SettingsSnapshot {
   SettingsSnapshot copyWith({
     String? userAvatarUrl,
     String? residentAvatarUrl,
+    MemoryMcpSettings? memoryMcp,
   }) {
     return SettingsSnapshot(
       timezone: timezone,
@@ -2936,6 +2947,7 @@ class SettingsSnapshot {
       bash: bash,
       webSearch: webSearch,
       mcpServers: mcpServers,
+      memoryMcp: memoryMcp ?? this.memoryMcp,
       cinema: cinema,
       music: music,
       mediaCleanup: mediaCleanup,
@@ -3106,6 +3118,9 @@ class SettingsSnapshot {
               .map(McpServerView.fromJson)
               .toList(growable: false)
           : const <McpServerView>[],
+      memoryMcp: json['memoryMcp'] is Map<String, dynamic>
+          ? MemoryMcpSettings.fromJson(json['memoryMcp'] as Map<String, dynamic>)
+          : const MemoryMcpSettings(),
       cinema: json['cinema'] is Map<String, dynamic>
           ? CinemaSettings.fromJson(json['cinema'] as Map<String, dynamic>)
           : const CinemaSettings(),
@@ -3203,6 +3218,85 @@ class WebSearchSettings {
       defaultMaxResults: (json['defaultMaxResults'] as num?)?.toInt() ?? 5,
       timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 15000,
       tavilyKeyConfigured: json['tavilyKeyConfigured'] == true,
+    );
+  }
+}
+
+@immutable
+class MemoryMcpTokenView {
+  const MemoryMcpTokenView({
+    required this.id,
+    required this.name,
+    this.accessMode,
+    this.createdAt = 0,
+    this.lastUsedAt,
+  });
+
+  final String id;
+  final String name;
+  final String? accessMode;
+  final int createdAt;
+  final int? lastUsedAt;
+
+  factory MemoryMcpTokenView.fromJson(Map<String, dynamic> json) {
+    final rawMode = (json['accessMode'] as String?)?.trim();
+    return MemoryMcpTokenView(
+      id: json['id'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+      accessMode: (rawMode == 'read_only' || rawMode == 'read_write')
+          ? rawMode
+          : null,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      lastUsedAt: (json['lastUsedAt'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
+class MemoryMcpSettings {
+  const MemoryMcpSettings({
+    this.enabled = false,
+    this.accessMode = 'read_only',
+    this.allowRemote = false,
+    this.protectCoreFiles = true,
+    this.maxOutputChars = 12000,
+    this.disabledTools = const <String>[],
+    this.replayToolsEnabled = false,
+    this.tokens = const <MemoryMcpTokenView>[],
+  });
+
+  final bool enabled;
+  final String accessMode;
+  final bool allowRemote;
+  final bool protectCoreFiles;
+  final int maxOutputChars;
+  final List<String> disabledTools;
+  final bool replayToolsEnabled;
+  final List<MemoryMcpTokenView> tokens;
+
+  bool get isReadWrite => accessMode == 'read_write';
+
+  factory MemoryMcpSettings.fromJson(Map<String, dynamic> json) {
+    final rawMode = (json['accessMode'] as String?)?.trim();
+    final rawDisabled = json['disabledTools'];
+    final rawTokens = json['tokens'];
+    return MemoryMcpSettings(
+      enabled: json['enabled'] == true,
+      accessMode: rawMode == 'read_write' ? 'read_write' : 'read_only',
+      allowRemote: json['allowRemote'] == true,
+      protectCoreFiles: json['protectCoreFiles'] != false,
+      maxOutputChars: (json['maxOutputChars'] as num?)?.toInt() ?? 12000,
+      disabledTools: rawDisabled is List<dynamic>
+          ? rawDisabled.whereType<String>().toList(growable: false)
+          : const <String>[],
+      replayToolsEnabled: json['replayToolsEnabled'] == true,
+      tokens: rawTokens is List<dynamic>
+          ? rawTokens
+              .whereType<Map<String, dynamic>>()
+              .map(MemoryMcpTokenView.fromJson)
+              .where((t) => t.id.isNotEmpty)
+              .toList(growable: false)
+          : const <MemoryMcpTokenView>[],
     );
   }
 }

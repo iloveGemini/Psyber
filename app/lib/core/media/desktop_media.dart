@@ -272,4 +272,103 @@ class DesktopMediaBridge {
       return false;
     }
   }
+
+  static bool get supportsSaveMedia => supportsVideoFrameExtraction;
+
+  static bool get supportsRevealInFinder => isSupported;
+
+  static bool get supportsCopyImage => isSupported;
+
+  /// 保存远程媒体到本地：
+  /// - macOS：一键直存 ~/Downloads（自动重名去重）；
+  /// - iOS：图片/视频默认写入系统相册（mode='share' 或音频条拉起系统分享/存储到“文件”）。
+  static Future<SaveMediaResult> saveMedia({
+    required String url,
+    required String token,
+    required String kind,
+    String? filename,
+    String? mimeType,
+    String mode = 'auto',
+  }) async {
+    if (!supportsSaveMedia) {
+      return const SaveMediaResult(ok: false, error: '当前平台暂不支持本地保存');
+    }
+    final ch = defaultTargetPlatform == TargetPlatform.iOS
+        ? _iosMediaChannel
+        : _channel;
+    try {
+      final res = await ch.invokeMethod<dynamic>('saveMedia', {
+        'url': url,
+        'token': token,
+        'kind': kind,
+        if (filename != null && filename.trim().isNotEmpty)
+          'filename': filename.trim(),
+        if (mimeType != null && mimeType.trim().isNotEmpty)
+          'mimeType': mimeType.trim(),
+        'mode': mode,
+      });
+      if (res is Map<dynamic, dynamic>) {
+        return SaveMediaResult(
+          ok: res['ok'] == true,
+          destination: res['destination'] as String?,
+          savedPath: res['savedPath'] as String?,
+          filename: res['filename'] as String?,
+          error: res['error'] as String?,
+          denied: res['denied'] == true,
+        );
+      }
+      return const SaveMediaResult(ok: false, error: '保存未返回结果');
+    } on MissingPluginException {
+      return const SaveMediaResult(ok: false, error: '原生保存通道未就绪');
+    } catch (e) {
+      return SaveMediaResult(ok: false, error: '$e');
+    }
+  }
+
+  static Future<bool> revealInFinder(String path) async {
+    if (!supportsRevealInFinder || path.trim().isEmpty) return false;
+    try {
+      final ok = await _channel.invokeMethod<dynamic>('revealInFinder', {
+        'path': path,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> copyImage({
+    required String url,
+    required String token,
+  }) async {
+    if (!supportsCopyImage) return false;
+    try {
+      final ok = await _channel.invokeMethod<dynamic>('copyImage', {
+        'url': url,
+        'token': token,
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+@immutable
+class SaveMediaResult {
+  const SaveMediaResult({
+    required this.ok,
+    this.destination,
+    this.savedPath,
+    this.filename,
+    this.error,
+    this.denied = false,
+  });
+
+  final bool ok;
+  final String? destination;
+  final String? savedPath;
+  final String? filename;
+  final String? error;
+  final bool denied;
 }

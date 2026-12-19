@@ -525,6 +525,8 @@ class UserCollectionItem {
         return '架子批注';
       case 'voice':
         return '语音';
+      case 'video':
+        return '视频';
       case 'artwork':
         return '作品';
       default:

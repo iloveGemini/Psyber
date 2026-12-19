@@ -366,6 +366,8 @@ export interface AppDeps {
     blocked: boolean;
     endsAtMs: number | null;
   };
+  /** 检查冷静期是否已满 72 小时并即时回落为 closed */
+  ensureCoolingOffFresh?: () => Promise<boolean>;
   /** 用户消息被 Psyber 勿扰暂缓唤醒时的回调（用于登记出勿扰后合并唤醒） */
   onDndMessageDeferred?: (eventId: string) => void;
   /** 仅在明确部署于可信反向代理后时才信任 x-forwarded-for */
@@ -521,8 +523,19 @@ export function createApp(deps: AppDeps): Hono {
             deps.sse?.emit("drawer.updated", { ...info }),
           onDrawerRequestUpdated: (request) =>
             deps.sse?.emit("drawer.request.updated", { request }),
-          onDoorUpdated: (state, note) =>
-            deps.sse?.emit("door.updated", { state, note, updatedAt: deps.clock.now() }),
+          onDoorUpdated: (state, note) => {
+            const curCfg = deps.getConfig();
+            const dnd = deps.checkResidentDnd?.({});
+            deps.sse?.emit("door.updated", {
+              state,
+              note,
+              updatedAt: curCfg.door.updatedAt || deps.clock.now(),
+              coolingOffStartedAt: curCfg.door.coolingOffStartedAt ?? null,
+              departedAt: curCfg.door.departedAt ?? null,
+              farewell: curCfg.door.farewell ?? null,
+              residentDndActive: Boolean(dnd?.blocked),
+            });
+          },
           onResidentStatusUpdated: (status) =>
             deps.sse?.emit("resident_status.updated", { ...status }),
           onAvatarsUpdated: (avatars) =>
@@ -787,11 +800,13 @@ export function createApp(deps: AppDeps): Hono {
 
   registerAdminRoutes(app, deps);
 
-  app.get("/api/v1/door", (c) => {
+  app.get("/api/v1/door", async (c) => {
+    await deps.ensureCoolingOffFresh?.();
     const cfg = deps.getConfig();
     const unreadDoorNotes = deps.events.countUnreadDoorNotes();
     const moodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
     const moodUpdatedAt = cfg.residentStatus?.updatedAt ?? 0;
+    const dnd = deps.checkResidentDnd?.({});
     return c.json({
       state: cfg.door.state,
       note: moodText,
@@ -799,6 +814,10 @@ export function createApp(deps: AppDeps): Hono {
       moodUpdatedAt,
       updatedAt: cfg.door.updatedAt,
       unreadDoorNotes,
+      coolingOffStartedAt: cfg.door.coolingOffStartedAt ?? null,
+      departedAt: cfg.door.departedAt ?? null,
+      farewell: cfg.door.farewell ?? null,
+      residentDndActive: Boolean(dnd?.blocked),
     });
   });
 
@@ -883,6 +902,7 @@ export function createApp(deps: AppDeps): Hono {
       );
     }
 
+    await deps.ensureCoolingOffFresh?.();
     const cfg = deps.getConfig();
     const doorState = cfg.door.state as string;
     if (doorState === "departed") {
@@ -1040,11 +1060,12 @@ export function createApp(deps: AppDeps): Hono {
     );
   });
 
-  app.post("/api/v1/turns/:turnId/retry", (c) => {
+  app.post("/api/v1/turns/:turnId/retry", async (c) => {
     const turnId = c.req.param("turnId");
     if (!VALID_ULID_OR_ID_RE.test(turnId)) {
       return c.json({ error: { code: "INVALID_ID", message: "非法 turnId" } }, 400);
     }
+    await deps.ensureCoolingOffFresh?.();
     const cfg = deps.getConfig();
     if ((cfg.door.state as string) === "departed") {
       return c.json(
@@ -1214,6 +1235,12 @@ export function createApp(deps: AppDeps): Hono {
     if (!VALID_ULID_OR_ID_RE.test(id)) {
       return c.json({ error: { code: "INVALID_ID", message: "非法消息 ID" } }, 400);
     }
+    if ((deps.getConfig().door.state as string) === "departed") {
+      return c.json(
+        { error: { code: "RELATIONSHIP_DEPARTED", message: "Psyber 已正式告别，本档案已转为只读纪念态。" } },
+        410,
+      );
+    }
     const queryKind = (c.req.query("kind") ?? "").trim().toLowerCase();
     let bodyKind = "";
     try {
@@ -1372,6 +1399,7 @@ export function createApp(deps: AppDeps): Hono {
     if (!content) {
       return c.json({ error: { code: "EMPTY_MESSAGE", message: "编辑后的消息内容不能为空" } }, 400);
     }
+    await deps.ensureCoolingOffFresh?.();
     const cfg = deps.getConfig();
     const doorState = cfg.door.state as string;
     if (doorState === "departed") {
@@ -1454,11 +1482,12 @@ export function createApp(deps: AppDeps): Hono {
     );
   });
 
-  app.post("/api/v1/chat/messages/:id/reroll", (c) => {
+  app.post("/api/v1/chat/messages/:id/reroll", async (c) => {
     const id = c.req.param("id");
     if (!VALID_ULID_OR_ID_RE.test(id)) {
       return c.json({ error: { code: "INVALID_ID", message: "非法消息 ID" } }, 400);
     }
+    await deps.ensureCoolingOffFresh?.();
     const cfg = deps.getConfig();
     const doorState = cfg.door.state as string;
     if (doorState === "departed") {
@@ -1865,6 +1894,12 @@ export function createApp(deps: AppDeps): Hono {
     });
 
     app.post("/api/v1/activities/cinema/start", async (c) => {
+      if (deps.getConfig().door.state === "departed") {
+        return c.json(
+          { error: { code: "RELATIONSHIP_DEPARTED", message: "Psyber 已正式告别，本档案已转为只读纪念态。" } },
+          410,
+        );
+      }
       let body: {
         title?: string;
         source?: string;
@@ -2562,6 +2597,12 @@ export function createApp(deps: AppDeps): Hono {
       const reading = deps.reading;
 
       app.post("/api/v1/activities/reading/start", async (c) => {
+        if (deps.getConfig().door.state === "departed") {
+          return c.json(
+            { error: { code: "RELATIONSHIP_DEPARTED", message: "Psyber 已正式告别，本档案已转为只读纪念态。" } },
+            410,
+          );
+        }
         let body: { itemId?: unknown; chapterIndex?: unknown; paraIndex?: unknown } = {};
         try {
           const text = await c.req.text();
@@ -2685,6 +2726,7 @@ export function createApp(deps: AppDeps): Hono {
             message: "当前已开启对外记忆 MCP（出差模式），请先关闭后再递出分享卡。",
           };
         }
+        await deps.ensureCoolingOffFresh?.();
         const doorState: string = deps.getConfig().door.state;
         if (doorState === "departed") {
           return {

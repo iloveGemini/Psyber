@@ -145,6 +145,7 @@ class AppController {
   final ValueNotifier<bool> wrappingUpNotifier = ValueNotifier<bool>(false);
   bool _manualWrapUpInFlight = false;
   final ValueNotifier<bool> memoryMcpActiveNotifier = ValueNotifier<bool>(false);
+  int _memoryMcpRev = 0;
   final ValueNotifier<String?> pendingModelSwitchNotifier =
       ValueNotifier<String?>(null);
   final ValueNotifier<SettingsSnapshot?> settingsNotifier =
@@ -529,14 +530,19 @@ class AppController {
     unawaited(loadSettings());
   }
 
-  Future<SettingsSnapshot?> loadSettings() async {
+  Future<SettingsSnapshot?> loadSettings({bool syncMemoryMcp = true}) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
+    final startRev = _memoryMcpRev;
     try {
       final snap = await _api.getSettings(profile);
       if (!_disposed) {
         final wasEnabled = settingsNotifier.value?.perception.enabled ?? false;
         settingsNotifier.value = snap;
+        // 避免在途旧快照覆盖刚收到的 memory_mcp.updated SSE 实时状态
+        if (syncMemoryMcp && startRev == _memoryMcpRev) {
+          memoryMcpActiveNotifier.value = snap.memoryMcp.enabled;
+        }
         perceptionReporter.syncConfiguration(
           triggerImmediate: snap.perception.enabled && !wasEnabled,
         );
@@ -562,6 +568,8 @@ class AppController {
     final snap = await _api.updateSettings(profile, patch);
     if (_disposed) return snap;
     settingsNotifier.value = snap;
+    _memoryMcpRev += 1;
+    memoryMcpActiveNotifier.value = snap.memoryMcp.enabled;
     perceptionReporter.syncConfiguration(
       triggerImmediate: patch.containsKey('perception') && snap.perception.enabled,
     );
@@ -644,6 +652,7 @@ class AppController {
     activeSessionIdNotifier.value = null;
     contextUsageNotifier.value = null;
     pendingModelSwitchNotifier.value = null;
+    memoryMcpActiveNotifier.value = false;
     settingsNotifier.value = null;
     activeActivityNotifier.value = null;
     cinemaBridgeNotifier.value = null;
@@ -2756,8 +2765,12 @@ class AppController {
           unreadDoorNotes: nextUnread,
           coolingOffStartedAt:
               (frame.data['coolingOffStartedAt'] as num?)?.toInt(),
+          clearCoolingOffStartedAt: nextState != DoorState.coolingOff,
           departedAt: (frame.data['departedAt'] as num?)?.toInt(),
           farewell: frame.data['farewell'] as String?,
+          residentDndActive: frame.data['residentDndActive'] is bool
+              ? frame.data['residentDndActive'] as bool
+              : null,
         );
         return;
       case 'identity.updated':
@@ -2780,7 +2793,11 @@ class AppController {
         return;
       case 'memory_mcp.updated':
         final mcpEnabled = frame.data['enabled'] == true;
+        _memoryMcpRev += 1;
         memoryMcpActiveNotifier.value = mcpEnabled;
+        if (settingsNotifier.value != null) {
+          unawaited(loadSettings(syncMemoryMcp: false));
+        }
         if (!mcpEnabled) {
           unawaited(refreshSnapshot());
         }

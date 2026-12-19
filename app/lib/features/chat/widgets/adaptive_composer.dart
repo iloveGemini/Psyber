@@ -267,17 +267,46 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
     }
     final query = extractSlashCommandQuery(text);
     if (query != null && _dismissedSlashText != text) {
-      return filterSlashCommands(query);
+      return filterSlashCommands(
+        query,
+        doorState: widget.door.state,
+        residentDndActive: widget.door.residentDndActive,
+      );
     }
     if (_manualSlashMenuOpen) {
-      return kSlashCommandSpecs;
+      return visibleSlashCommands(
+        doorState: widget.door.state,
+        residentDndActive: widget.door.residentDndActive,
+      );
     }
     return const <SlashCommandSpec>[];
   }
 
   void _onControllerTextChanged() {
     if (!mounted) return;
-    final text = widget.controller.text;
+    final value = widget.controller.value;
+    if (value.composing.isValid && !value.composing.isCollapsed) return;
+    final text = value.text;
+    final inlineMatch = parseInlineModifierCommand(
+      text,
+      doorState: widget.door.state,
+      residentDndActive: widget.door.residentDndActive,
+    );
+    if (inlineMatch != null) {
+      final rest = inlineMatch.remainingText;
+      widget.controller.value = TextEditingValue(
+        text: rest,
+        selection: TextSelection.collapsed(offset: rest.length),
+      );
+      setState(() {
+        _activeModifier = inlineMatch.modifier;
+        _manualSlashMenuOpen = false;
+        _dismissedSlashText = null;
+        _lastSlashQueryKey = '';
+        _slashSelectedIndex = 0;
+      });
+      return;
+    }
     var needsSetState = false;
     if (_dismissedSlashText != null && text != _dismissedSlashText) {
       _dismissedSlashText = null;
@@ -323,6 +352,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
   bool _isSlashSpecEnabled(SlashCommandSpec spec) => isSlashCommandEnabled(
         spec,
         doorState: widget.door.state,
+        residentDndActive: widget.door.residentDndActive,
         wrappingUp: widget.wrappingUp,
         replying: widget.isReplying,
       );
@@ -516,8 +546,11 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       oldWidget.voiceToggleTrigger?.removeListener(_onExternalVoiceToggle);
       widget.voiceToggleTrigger?.addListener(_onExternalVoiceToggle);
     }
-    if (widget.door.state == DoorState.coolingOff &&
-        _activeModifier == ComposerMessageModifier.urgent) {
+    if (_activeModifier == ComposerMessageModifier.urgent &&
+        !isUrgentSlashAvailable(
+          doorState: widget.door.state,
+          residentDndActive: widget.door.residentDndActive,
+        )) {
       _activeModifier = null;
     }
   }
@@ -896,9 +929,25 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
       _executeSlashCommand(slashCommands[idx]);
       return;
     }
-    final sentModifier = _activeModifier;
+    var sentModifier = _activeModifier;
+    final inlineMatch = parseInlineModifierCommand(
+      widget.controller.text,
+      doorState: widget.door.state,
+      residentDndActive: widget.door.residentDndActive,
+    );
+    if (inlineMatch != null) {
+      final rest = inlineMatch.remainingText;
+      widget.controller.value = TextEditingValue(
+        text: rest,
+        selection: TextSelection.collapsed(offset: rest.length),
+      );
+      sentModifier = inlineMatch.modifier;
+    }
     final useUrgent = sentModifier == ComposerMessageModifier.urgent &&
-        widget.door.state != DoorState.coolingOff;
+        isUrgentSlashAvailable(
+          doorState: widget.door.state,
+          residentDndActive: widget.door.residentDndActive,
+        );
     final useDoorNote = sentModifier == ComposerMessageModifier.note;
     final sent = await widget.onSend(urgent: useUrgent, doorNote: useDoorNote);
     if (sent && mounted) {
@@ -2606,6 +2655,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                         commands: slashCommands,
                         selectedIndex: _effectiveSlashIndex(slashCommands),
                         doorState: door.state,
+                        residentDndActive: door.residentDndActive,
                         activeModifier: _activeModifier,
                         contextUsage: widget.contextUsage,
                         wrappingUp: widget.wrappingUp,

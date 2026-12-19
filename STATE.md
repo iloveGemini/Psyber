@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-18（书房阅读器宽屏顶栏常驻与音乐胶囊接入 + Spec 07 Phase 2c 感知闭环）。
+> 最后更新：2026-12-19（`door` 冷静期/告别五态闭环、原生媒体保存/复制/私藏、Mem-mcp 设置卡与审查加固）。
 
-## 1. 当前阶段：「架子」Phase 2c 与书桌/抽屉感知闭环全栈落地
+## 1. 当前阶段：关系边界五态闭环、媒体保存收藏与 Mem-mcp 客户端全栈落地
 
 ### 已完成
+- **`door` 正式冷静期/告别态、`/urgent` 勿扰通道、原生媒体保存收藏、Mem-mcp 设置卡与审查加固（`server/` + `app/` + `prompts/` + `docs/`，2026-12-19）**：
+  - **三段式关系边界与 `/urgent` 通道**：`core_tools.ts`/`direct.ts`/`circadian.ts`/`pulse.ts`/`api/app.ts`/`index.ts` 开放 `cooling_off` 与 24–72h 时间锁 `departed`（写 `DEPARTED.md` 诚实声明、`saveConfig` 失败自动回滚并清文件、满 72h 防重入回落 `closed`、`departed` 停定时/伴看/伴读/触发器并挡全写路径含 `digest` 返 `410`）；`GET /api/v1/door` 与 `door.updated` SSE 透出 `coolingOffStartedAt`/`departedAt`/`farewell`/`residentDndActive` 并在作息变更时即时广播；前端 `slash_command_menu.dart`/`adaptive_composer.dart` 支持行内 `/note`/`/urgent`（跳过 IME composing 态）、仅在 `closed` 或对方勿扰时展示 `/urgent`；同步 `prompts/main.md`（v29）、`prompts/README.md` 与 Spec 01。
+  - **全端媒体保存/复制/分享与视频语音私藏**：新增 `app/lib/shared/media_actions.dart` 统一灯箱/右键菜单/长按菜单与根 Overlay Toast（补 `entry.mounted` 防护）；macOS/iOS 原生（`MainFlutterWindow.swift`/`AppDelegate.swift`）接入 `saveMedia`/`revealInFinder`/`copyImage`，补 macOS `com.apple.security.files.downloads.read-write` 沙盒权限，改为 `ephemeral` `URLSession` + `downloadTask` 流式落盘（30s/180s 超时、500 MiB/30 MiB 上限、仅读前 12 字节识别魔数、跨源重定向剥离 `Authorization`）；后端 `space/types.ts` & `service.ts` 新增 `video` 收藏类型并按 `(source_event_id, kind, media_hash)` 去重；`drawer_page.dart`/`space_widgets.dart`/`video_tile.dart`/`voice_tile.dart`/`timeline_items.dart` 接入收藏/保存/播放（修复混发 `quote` 误挂音视频 `mediaHash` 破图、`VoiceTile` 悬停按钮改 `AnimatedSize` 收起不占位、统一 `filmStrip` 图标）。
+  - **Mem-mcp 设置卡片与横幅**：`models.dart`/`app_controller.dart`/`settings_panel.dart`/`chat_page.dart` 新增 `MemoryMcpSettings` 配置卡、聊天页出差互斥横幅及一键关闭；新增 `server/tests/door_lifecycle.test.ts` 与相关回归测试。
 - **书房阅读器宽屏顶栏常驻、音乐胶囊接入与移动端沉浸式结构（`app/`，2026-12-18）**：`BookReaderPage` 改为仅移动端（`< 920px`）滑动隐藏/轻点唤出顶栏，宽屏（`>= 920px`）顶栏全程常驻且不响应轻点隐藏；移动端新增常驻顶部安全区遮罩+低对比章名页眉（含 10px 渐隐）与底部极细进度条+章/百分比/伴读状态页脚（多选时自动隐藏）；在阅读器 `Stack` 中挂载 `MusicMiniCapsule`（新增 `preferBottom`/`bottomClearance` 参数，动态避让顶栏、移动端页脚与多选条）；同步修复并补齐 `app/test/hub_book_reader_test.dart` 回归用例（沙盒无 Homebrew Flutter 缓存写权限，需本机跑 `flutter test`）。
 - **Spec 07 Phase 2c（精简版）+ Spec 09 书桌/抽屉感知补齐（`server/` + `docs/`，2026-12-18）**：
   - **活动中心动态线索与拆阅回执**：`HubService` 新增 `buildRuntimeContext(seenAtMs)`（≤ 280 字极薄 `<activity_hub>` 注入：在读/在看双人进度与批注数 + `hub_seen_at` 后用户新上架/进度/批注，严守 `isSpoilerLocked` 绝不漏剧透正文）与 `getPulseSignals(seenAtMs)`；用户首次显式拆阅 Psyber 剧透折叠批注时触发 `onNoteOpenedByUser` 落盘 `events(kind='hub.note.opened')`，经 `<events_notice>` 与 Pulse 客观告知一次并由 `events_notice` 游标消费；刻意不引入冗余独处翻书配置（由 `pulse.solitude` + `core/open.md` 自然驱动）。

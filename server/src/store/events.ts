@@ -21,7 +21,8 @@ export type EventKind =
   | "privacy.peeked"
   | "share.opened"
   | "request.decided"
-  | "hub.note.opened";
+  | "hub.note.opened"
+  | "relationship.departed";
 export type EventStatus = "active" | "candidate" | "discarded" | "deleted" | "retracted";
 
 export interface StoredEvent {
