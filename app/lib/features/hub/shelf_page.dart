@@ -10,14 +10,21 @@ import '../../core/state/app_controller.dart';
 import '../../core/models/models.dart';
 import '../../shared/theme.dart';
 import 'book_file_picker.dart';
+import 'book_reader_page.dart';
 import 'hub_models.dart';
 import 'shelf_detail_page.dart';
 
-/// 「架子」首页（Spec 07 §7.1–7.3：影视 + 音乐 + 书房三品类）。
+/// 作品列表与直达消费基座（Spec 07 / Spec 12）：
+/// - 传入 [fixedKind]（`'book'` / `'music'` / `'screen'`）时作为独立生活空间页（书架 / 唱片机 / 影院）；
+/// - [fixedKind] 为空时保留旧版三品类切换壳以兼容独立调用与历史测试。
 class ShelfPage extends StatefulWidget {
   const ShelfPage({
     super.key,
     required this.controller,
+    this.fixedKind,
+    this.spaceTitle,
+    this.headerBanner,
+    this.scrollableHeader = false,
     this.embedded = false,
     this.isWide = false,
     this.desktopSidebarCollapsed = false,
@@ -32,6 +39,10 @@ class ShelfPage extends StatefulWidget {
   });
 
   final AppController controller;
+  final String? fixedKind;
+  final String? spaceTitle;
+  final Widget? headerBanner;
+  final bool scrollableHeader;
   final bool embedded;
   final bool isWide;
   final bool desktopSidebarCollapsed;
@@ -49,7 +60,7 @@ class ShelfPage extends StatefulWidget {
 }
 
 class _ShelfPageState extends State<ShelfPage> {
-  String _selectedKind = 'screen';
+  late String _selectedKind;
   bool _loading = true;
   String? _error;
   bool _tmdbConfigured = false;
@@ -58,13 +69,27 @@ class _ShelfPageState extends State<ShelfPage> {
   List<HubItemSummary> _items = const <HubItemSummary>[];
   ({String id, String title})? _activeDetail;
   String? _playingItemId;
+  String? _advancingEpisodeItemId;
   int _loadSeq = 0;
 
   @override
   void initState() {
     super.initState();
+    _selectedKind = widget.fixedKind ?? 'screen';
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
     unawaited(_loadAll());
+  }
+
+  @override
+  void didUpdateWidget(covariant ShelfPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.fixedKind != null && widget.fixedKind != _selectedKind) {
+      _selectedKind = widget.fixedKind!;
+      _statusFilter = null;
+      _activeDetail = null;
+      _items = const <HubItemSummary>[];
+      unawaited(_loadAll());
+    }
   }
 
   @override
@@ -82,7 +107,7 @@ class _ShelfPageState extends State<ShelfPage> {
   Future<void> _loadAll() async {
     await Future.wait([
       _loadItems(),
-      _loadTmdbStatus(),
+      if (widget.fixedKind == null || widget.fixedKind == 'screen') _loadTmdbStatus(),
     ]);
   }
 
@@ -111,8 +136,9 @@ class _ShelfPageState extends State<ShelfPage> {
         query: _searchCtrl.text.trim().isEmpty ? null : _searchCtrl.text.trim(),
       );
       if (!mounted || seq != _loadSeq) return;
+      final ordered = _sortItemsForDisplay(kind, list);
       setState(() {
-        _items = list;
+        _items = ordered;
         _loading = false;
         _error = null;
       });
@@ -912,6 +938,138 @@ class _ShelfPageState extends State<ShelfPage> {
     });
   }
 
+  /// Spec 12 §3.1：书架默认将「在读」且最近阅读的书置顶。
+  List<HubItemSummary> _sortItemsForDisplay(String kind, List<HubItemSummary> raw) {
+    if (kind != 'book' || raw.length <= 1) return raw;
+    final indexed = raw.asMap().entries.toList(growable: false);
+    indexed.sort((a, b) {
+      final aDoing = a.value.userParticipant?.status == 'doing' ? 0 : 1;
+      final bDoing = b.value.userParticipant?.status == 'doing' ? 0 : 1;
+      if (aDoing != bDoing) return aDoing.compareTo(bDoing);
+      if (aDoing == 0) {
+        final aTs = a.value.userParticipant?.updatedAt ?? a.value.item.updatedAt;
+        final bTs = b.value.userParticipant?.updatedAt ?? b.value.item.updatedAt;
+        if (aTs != bTs) return bTs.compareTo(aTs);
+      }
+      return a.key.compareTo(b.key);
+    });
+    return indexed.map((e) => e.value).toList(growable: false);
+  }
+
+  Future<void> _openBookReader(HubItemSummary summary) async {
+    final decoded = decodeBookProgress(summary.userParticipant?.progressValue ?? 0);
+    final initialChapter = decoded.chapterIndex > 0 ? decoded.chapterIndex : 1;
+    final initialPara = decoded.chapterIndex > 0 ? decoded.paraIndex : 0;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => BookReaderPage(
+          controller: widget.controller,
+          itemId: summary.item.id,
+          bookTitle: summary.item.title,
+          initialChapter: initialChapter,
+          initialPara: initialPara,
+          onDiscussInChat: widget.onDiscussInChat,
+        ),
+      ),
+    );
+    if (mounted) {
+      unawaited(_loadItems(silent: true));
+    }
+  }
+
+  Future<void> _advanceScreenEpisode(HubItemSummary summary) async {
+    if (_advancingEpisodeItemId != null) return;
+    final item = summary.item;
+    final user = summary.userParticipant;
+    final decoded = decodeScreenProgress(user?.progressValue ?? 0);
+    var season = decoded.season;
+    var currentEp = decoded.episode;
+    if (currentEp == 0 && (user?.progressLabel?.isNotEmpty ?? false)) {
+      final label = user!.progressLabel!;
+      final se = RegExp(r'S(\d{1,2})\s*E(\d{1,4})', caseSensitive: false).firstMatch(label);
+      if (se != null) {
+        season = int.tryParse(se.group(1) ?? '') ?? season;
+        currentEp = int.tryParse(se.group(2) ?? '') ?? currentEp;
+      } else {
+        final cn = RegExp(r'第\s*(\d{1,4})\s*[集话期]').firstMatch(label);
+        if (cn != null) {
+          currentEp = int.tryParse(cn.group(1) ?? '') ?? currentEp;
+        }
+      }
+    }
+    final nextEp = currentEp + 1;
+    final maxEp = item.episodes;
+    if (maxEp != null && maxEp > 0 && currentEp >= maxEp) {
+      _toast('已经是第 $maxEp 集了');
+      return;
+    }
+    setState(() => _advancingEpisodeItemId = item.id);
+    try {
+      await widget.controller.updateHubUserParticipant(item.id, <String, Object?>{
+        'status': user?.status ?? 'doing',
+        if (season > 0) 'season': season,
+        'episode': nextEp,
+      });
+      if (mounted) {
+        final epLabel = season > 0
+            ? 'S${season}E${nextEp.toString().padLeft(2, '0')}'
+            : '第 $nextEp 集';
+        _toast('《${item.title}》已记到 $epLabel');
+        unawaited(_loadItems(silent: true));
+      }
+    } on ApiException catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (_) {
+      if (mounted) _toast('更新集数失败，请稍后重试');
+    } finally {
+      if (mounted) setState(() => _advancingEpisodeItemId = null);
+    }
+  }
+
+  Future<void> _showBookContextMenu(
+    BuildContext cardContext,
+    Offset globalPosition,
+    HubItemSummary summary,
+  ) async {
+    final overlay = Overlay.maybeOf(cardContext)?.context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final selected = await showMenu<String>(
+      context: cardContext,
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: const <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'read',
+          child: Row(
+            children: [
+              Icon(PhosphorIconsLight.bookOpenText, size: 15),
+              SizedBox(width: 8),
+              Text('继续阅读', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'detail',
+          child: Row(
+            children: [
+              Icon(PhosphorIconsLight.notebook, size: 15),
+              SizedBox(width: 8),
+              Text('书籍手账与批注', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (!mounted || selected == null) return;
+    if (selected == 'read') {
+      unawaited(_openBookReader(summary));
+    } else if (selected == 'detail') {
+      unawaited(_openDetail(summary));
+    }
+  }
+
   Future<void> _openDetail(HubItemSummary summary) async {
     if (widget.embedded && widget.isWide) {
       setState(() {
@@ -963,12 +1121,19 @@ class _ShelfPageState extends State<ShelfPage> {
 
     final isMusic = _selectedKind == 'music';
     final isBook = _selectedKind == 'book';
+    final effectiveSpaceTitle = widget.spaceTitle ??
+        switch (widget.fixedKind) {
+          'book' => '书架',
+          'music' => '唱片机',
+          'screen' => '影院',
+          _ => '架子',
+        };
     final titleRow = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Flexible(
           child: Text(
-            '架子',
+            effectiveSpaceTitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: PsyberTheme.editorialSerif.copyWith(
@@ -978,8 +1143,10 @@ class _ShelfPageState extends State<ShelfPage> {
             ),
           ),
         ),
-        const SizedBox(width: 10),
-        _buildKindSwitcher(colors),
+        if (widget.fixedKind == null) ...[
+          const SizedBox(width: 10),
+          _buildKindSwitcher(colors),
+        ],
       ],
     );
     final tmdbBtn = IconButton(
@@ -1016,99 +1183,155 @@ class _ShelfPageState extends State<ShelfPage> {
       icon: Icon(PhosphorIconsLight.plus, size: 20, color: colors.accent),
     );
 
+    final searchAndFilters = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _searchCtrl,
+            builder: (context, searchVal, _) => TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                hintText: isMusic
+                    ? '搜歌名、歌手、专辑或歌单…'
+                    : isBook
+                        ? '搜书名、作者或标签…'
+                        : '搜片名、导演或类型…',
+                prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
+                suffixIcon: searchVal.text.isNotEmpty
+                    ? IconButton(
+                        icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          unawaited(_loadItems());
+                        },
+                      )
+                    : null,
+                isDense: true,
+                filled: true,
+                fillColor: colors.letterSurface,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: colors.hairline),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: BorderSide(color: colors.hairline),
+                ),
+              ),
+              onSubmitted: (_) => unawaited(_loadItems()),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _filterChip('全部', null),
+                const SizedBox(width: 6),
+                for (final s in (isMusic
+                    ? const ['doing', 'done', 'want', 'paused', 'dropped']
+                    : hubParticipantStatuses)) ...[
+                  _filterChip(hubStatusLabel(s, kind: _selectedKind), s),
+                  const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    final errorRetryView = Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(_error ?? '', style: TextStyle(color: colors.inkQuiet)),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => unawaited(_loadItems()),
+            child: const Text('重试'),
+          ),
+        ],
+      ),
+    );
+
     final body = Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 820),
         child: Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: _searchCtrl,
-                    builder: (context, searchVal, _) => TextField(
-                      controller: _searchCtrl,
-                      decoration: InputDecoration(
-                        hintText: isMusic
-                            ? '搜歌名、歌手、专辑或歌单…'
-                            : isBook
-                                ? '搜书名、作者或标签…'
-                                : '搜片名、导演或类型…',
-                        prefixIcon: Icon(PhosphorIconsLight.magnifyingGlass, size: 17, color: colors.inkQuiet),
-                        suffixIcon: searchVal.text.isNotEmpty
-                            ? IconButton(
-                                icon: Icon(PhosphorIconsLight.x, size: 15, color: colors.inkQuiet),
-                                onPressed: () {
-                                  _searchCtrl.clear();
-                                  unawaited(_loadItems());
-                                },
-                              )
-                            : null,
-                        isDense: true,
-                        filled: true,
-                        fillColor: colors.letterSurface,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.hairline),
+            if (widget.scrollableHeader)
+              Expanded(
+                child: RefreshIndicator(
+                  onRefresh: () => _loadItems(silent: true),
+                  child: CustomScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: [
+                      if (widget.headerBanner != null)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                            child: widget.headerBanner!,
+                          ),
                         ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.hairline),
-                        ),
-                      ),
-                      onSubmitted: (_) => unawaited(_loadItems()),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        _filterChip('全部', null),
-                        const SizedBox(width: 6),
-                        for (final s in (isMusic
-                            ? const ['doing', 'done', 'want', 'paused', 'dropped']
-                            : hubParticipantStatuses)) ...[
-                          _filterChip(hubStatusLabel(s, kind: _selectedKind), s),
-                          const SizedBox(width: 6),
-                        ],
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                  : _error != null
-                      ? Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(_error!, style: TextStyle(color: colors.inkQuiet)),
-                              const SizedBox(height: 8),
-                              TextButton(
-                                onPressed: () => unawaited(_loadItems()),
-                                child: const Text('重试'),
-                              ),
-                            ],
+                      SliverToBoxAdapter(child: searchAndFilters),
+                      if (_loading)
+                        const SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                        )
+                      else if (_error != null)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: errorRetryView,
+                        )
+                      else if (_items.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Padding(
+                            padding: EdgeInsets.only(bottom: widget.bottomClearance),
+                            child: _buildEmptyState(),
                           ),
                         )
-                      : _items.isEmpty
-                          ? _buildEmptyState()
-                          : RefreshIndicator(
-                              onRefresh: () => _loadItems(silent: true),
-                              child: ListView.separated(
-                                padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
-                                itemCount: _items.length,
-                                separatorBuilder: (_, __) => const SizedBox(height: 10),
-                                itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                      else
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+                          sliver: SliverList.separated(
+                            itemCount: _items.length,
+                            separatorBuilder: (_, __) => const SizedBox(height: 10),
+                            itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              )
+            else ...[
+              if (widget.headerBanner != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: widget.headerBanner!,
+                ),
+              searchAndFilters,
+              Expanded(
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                    : _error != null
+                        ? errorRetryView
+                        : _items.isEmpty
+                            ? _buildEmptyState()
+                            : RefreshIndicator(
+                                onRefresh: () => _loadItems(silent: true),
+                                child: ListView.separated(
+                                  padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+                                  itemCount: _items.length,
+                                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                                  itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                                ),
                               ),
-                            ),
-            ),
+              ),
+            ],
           ],
         ),
       ),
@@ -1160,7 +1383,7 @@ class _ShelfPageState extends State<ShelfPage> {
                     if (showMobileActions && widget.onOpenRightActivity != null)
                       IconButton(
                         key: const Key('shelf_mobile_activity_button'),
-                        tooltip: '常用活动',
+                        tooltip: '最近活动',
                         onPressed: widget.onOpenRightActivity,
                         icon: Icon(
                           PhosphorIconsLight.squaresFour,
@@ -1267,19 +1490,19 @@ class _ShelfPageState extends State<ShelfPage> {
             const SizedBox(height: 10),
             Text(
               isMusic
-                  ? '音乐架子上还是空的'
+                  ? '唱片机里还没有收歌'
                   : isBook
                       ? '书架上还是空的'
-                      : '架子上还是空的',
+                      : '影院片单还是空的',
               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: colors.inkDeep),
             ),
             const SizedBox(height: 6),
             Text(
               isMusic
-                  ? '在迷你唱片胶囊里听网易云歌曲会自动收进「听过」，反复听的会自动升为「常听」；也可以点右上角「+」搜歌、导入歌单或建一张双人主题歌单。'
+                  ? '听网易云歌曲会自动收进「听过」，反复听的会自动升为「常听」；也可以点右上角「+」搜歌、导入歌单或建一张双人主题歌单。'
                   : isBook
-                      ? '点右上角「+」可导入 EPUB / TXT / MD 电子书在暖纸阅读器里一起读，也可以手动给纸质书建档记进度与防剧透批注。'
-                      : '用观影伴看一起追剧时会自动归档到这里，也可以点右上角「+」手动放一部上来。',
+                      ? '点右上角「+」可导入 EPUB / TXT / MD 电子书在暖纸阅读器里直读，也可以手动给纸质书建档记进度与防剧透批注。'
+                      : '用观影伴看追剧时会自动归档到这里，也可以点右上角「+」手动加入片单。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
             ),
@@ -1289,10 +1512,10 @@ class _ShelfPageState extends State<ShelfPage> {
               icon: const Icon(PhosphorIconsLight.plus, size: 16),
               label: Text(
                 isMusic
-                    ? '往架子上加音乐'
+                    ? '添加音乐或主题歌单'
                     : isBook
-                        ? '放一本书上架子'
-                        : '放一部影视上架子',
+                        ? '放一本书上书架'
+                        : '加入一部影视',
               ),
             ),
           ],
@@ -1309,17 +1532,87 @@ class _ShelfPageState extends State<ShelfPage> {
     final residentName = _residentName();
     final isMusic = item.isMusic;
     final isBook = item.isBook;
+    final isScreen = item.isScreen;
+    final isMusicTrack = isMusic && (item.musicType == null || item.musicType == 'track');
     final isPlayingBusy = _playingItemId == item.id;
     final canQuickPlay = isMusic &&
-        (item.musicType == 'track' || item.tracks.isNotEmpty);
+        (isMusicTrack || item.tracks.isNotEmpty);
+    final isDirectReadBook = isBook && item.bookHasContent;
+    final bookProgressFrac = estimateBookProgressFraction(summary);
+    final canQuickAdvanceEp = isScreen &&
+        summary.userParticipant?.status == 'doing' &&
+        item.mediaType != 'movie';
+    final isAdvancingEp = _advancingEpisodeItemId == item.id;
 
-    return Material(
+    void handlePrimaryTap() {
+      if (isDirectReadBook) {
+        unawaited(_openBookReader(summary));
+      } else if (isMusicTrack) {
+        unawaited(_playMusicItem(item));
+      } else {
+        unawaited(_openDetail(summary));
+      }
+    }
+
+    final coverBox = Container(
+      width: isMusic ? 66 : 58,
+      height: isMusic ? 66 : 84,
+      decoration: BoxDecoration(
+        color: colors.celadonWash,
+        borderRadius: BorderRadius.circular(isMusic ? 10 : 8),
+        border: Border.all(color: colors.hairline),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: coverUrl != null && token != null
+          ? Image.network(
+              coverUrl,
+              headers: {'Authorization': 'Bearer $token'},
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Icon(
+                isMusic
+                    ? PhosphorIconsLight.vinylRecord
+                    : isBook
+                        ? PhosphorIconsLight.bookOpenText
+                        : PhosphorIconsLight.filmSlate,
+                size: 22,
+                color: colors.inkFaint,
+              ),
+            )
+          : isBook
+              ? Stack(
+                  children: [
+                    Positioned(
+                      left: 7,
+                      top: 0,
+                      bottom: 0,
+                      child: Container(width: 1, color: colors.hairlineWarm),
+                    ),
+                    Center(
+                      child: Icon(
+                        PhosphorIconsLight.bookOpenText,
+                        size: 22,
+                        color: colors.inkFaint,
+                      ),
+                    ),
+                  ],
+                )
+              : Icon(
+                  isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
+                  size: 22,
+                  color: colors.inkFaint,
+                ),
+    );
+
+    final cardBody = Material(
       color: colors.letterSurface,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         key: Key('hub_item_card_${item.id}'),
         borderRadius: BorderRadius.circular(14),
-        onTap: () => unawaited(_openDetail(summary)),
+        onTap: handlePrimaryTap,
+        onLongPress: (isDirectReadBook || isMusicTrack)
+            ? () => unawaited(_openDetail(summary))
+            : null,
         child: Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
@@ -1329,54 +1622,31 @@ class _ShelfPageState extends State<ShelfPage> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: isMusic ? 66 : 58,
-                height: isMusic ? 66 : 84,
-                decoration: BoxDecoration(
-                  color: colors.celadonWash,
-                  borderRadius: BorderRadius.circular(isMusic ? 10 : 8),
-                  border: Border.all(color: colors.hairline),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: coverUrl != null && token != null
-                    ? Image.network(
-                        coverUrl,
-                        headers: {'Authorization': 'Bearer $token'},
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, __, ___) => Icon(
-                          isMusic
-                              ? PhosphorIconsLight.vinylRecord
-                              : isBook
-                                  ? PhosphorIconsLight.bookOpenText
-                                  : PhosphorIconsLight.filmSlate,
-                          size: 22,
-                          color: colors.inkFaint,
+              if (isMusic && !isMusicTrack && canQuickPlay)
+                GestureDetector(
+                  onTap: isPlayingBusy ? null : () => unawaited(_playMusicItem(item)),
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      coverBox,
+                      Container(
+                        width: 26,
+                        height: 26,
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.42),
+                          shape: BoxShape.circle,
                         ),
-                      )
-                    : isBook
-                        ? Stack(
-                            children: [
-                              Positioned(
-                                left: 7,
-                                top: 0,
-                                bottom: 0,
-                                child: Container(width: 1, color: colors.hairlineWarm),
-                              ),
-                              Center(
-                                child: Icon(
-                                  PhosphorIconsLight.bookOpenText,
-                                  size: 22,
-                                  color: colors.inkFaint,
-                                ),
-                              ),
-                            ],
-                          )
-                        : Icon(
-                            isMusic ? PhosphorIconsLight.vinylRecord : PhosphorIconsLight.filmSlate,
-                            size: 22,
-                            color: colors.inkFaint,
-                          ),
-              ),
+                        child: const Icon(
+                          PhosphorIconsFill.play,
+                          size: 13,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                coverBox,
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -1517,14 +1787,69 @@ class _ShelfPageState extends State<ShelfPage> {
                           _metaPill(isMusic ? '乐评 ${summary.noteCount}' : '批注 ${summary.noteCount}'),
                       ],
                     ),
+                    if (isDirectReadBook && bookProgressFrac != null) ...[
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(2),
+                        child: LinearProgressIndicator(
+                          key: Key('hub_book_progress_${item.id}'),
+                          value: bookProgressFrac,
+                          minHeight: 3,
+                          backgroundColor: colors.hairline.withValues(alpha: 0.7),
+                          valueColor: AlwaysStoppedAnimation<Color>(colors.accent),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
-              if (canQuickPlay) ...[
+              if (isDirectReadBook) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  key: Key('hub_book_detail_${item.id}'),
+                  tooltip: '书籍手账与批注',
+                  onPressed: () => unawaited(_openDetail(summary)),
+                  icon: Icon(
+                    PhosphorIconsLight.notebook,
+                    size: 19,
+                    color: colors.inkQuiet,
+                  ),
+                  constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                  padding: EdgeInsets.zero,
+                ),
+              ] else if (isMusicTrack) ...[
+                const SizedBox(width: 4),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isPlayingBusy)
+                      const Padding(
+                        padding: EdgeInsets.all(8),
+                        child: SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 1.8),
+                        ),
+                      ),
+                    IconButton(
+                      key: Key('hub_music_detail_${item.id}'),
+                      tooltip: '乐评与详情',
+                      onPressed: () => unawaited(_openDetail(summary)),
+                      icon: Icon(
+                        PhosphorIconsLight.notebook,
+                        size: 18,
+                        color: colors.inkQuiet,
+                      ),
+                      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                      padding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ] else if (canQuickPlay) ...[
                 const SizedBox(width: 6),
                 IconButton(
                   key: Key('hub_music_play_${item.id}'),
-                  tooltip: '在唱片角播放',
+                  tooltip: '整张送去播放',
                   onPressed: isPlayingBusy ? null : () => unawaited(_playMusicItem(item)),
                   icon: isPlayingBusy
                       ? const SizedBox(
@@ -1534,11 +1859,36 @@ class _ShelfPageState extends State<ShelfPage> {
                         )
                       : Icon(PhosphorIconsLight.playCircle, size: 24, color: colors.accent),
                 ),
+              ] else if (canQuickAdvanceEp) ...[
+                const SizedBox(width: 6),
+                OutlinedButton(
+                  key: Key('hub_screen_next_ep_${item.id}'),
+                  onPressed: isAdvancingEp ? null : () => unawaited(_advanceScreenEpisode(summary)),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    side: BorderSide(color: colors.hairline),
+                  ),
+                  child: Text(
+                    isAdvancingEp ? '…' : '+1 集',
+                    style: TextStyle(fontSize: 11.5, color: colors.inkDeep),
+                  ),
+                ),
               ],
             ],
           ),
         ),
       ),
+    );
+
+    if (!isDirectReadBook) return cardBody;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onSecondaryTapDown: (details) => unawaited(
+        _showBookContextMenu(context, details.globalPosition, summary),
+      ),
+      child: cardBody,
     );
   }
 

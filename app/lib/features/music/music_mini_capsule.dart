@@ -17,16 +17,20 @@ class MusicMiniCapsule extends StatefulWidget {
     super.key,
     required this.controller,
     required this.onOpenDrawer,
+    this.navigatorKey,
     this.viewportSize,
     this.preferBottom = false,
     this.bottomClearance = 96.0,
+    this.hidden = false,
   });
 
   final MusicController controller;
   final VoidCallback onOpenDrawer;
+  final GlobalKey<NavigatorState>? navigatorKey;
   final Size? viewportSize;
   final bool preferBottom;
   final double bottomClearance;
+  final bool hidden;
 
   @override
   State<MusicMiniCapsule> createState() => _MusicMiniCapsuleState();
@@ -90,14 +94,15 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
   }
 
   Future<void> _showCapsuleMenu(BuildContext context, Offset globalPosition) async {
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    final menuContext = widget.navigatorKey?.currentContext ?? context;
+    final overlay = Overlay.maybeOf(menuContext)?.context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
     final position = RelativeRect.fromRect(
       Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
       Offset.zero & overlay.size,
     );
     final action = await showMenu<String>(
-      context: context,
+      context: menuContext,
       position: position,
       items: const [
         PopupMenuItem<String>(
@@ -121,7 +126,7 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
-    if (!ctrl.enabled || !ctrl.hasCapsuleContent) {
+    if (widget.hidden || !ctrl.enabled || !ctrl.hasCapsuleContent) {
       return const SizedBox.shrink();
     }
 

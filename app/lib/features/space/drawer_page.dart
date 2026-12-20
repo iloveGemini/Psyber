@@ -17,6 +17,16 @@ import '../chat/widgets/voice_tile.dart';
 import 'space_models.dart';
 import 'space_widgets.dart';
 
+/// 抽屉展示范围：
+/// - `all`：完整 4 格（随手记 / 私藏匣 / 门缝纸条 / TA 的抽屉），用于独立打开；
+/// - `myOnly`：嵌在「书桌 → 我的抽屉」时仅展示自己的 3 个私密格子；
+/// - `residentOnly`：嵌在「书桌 → TA 的抽屉」时直接展示露标题清单与双向查阅请求。
+enum DrawerDisplayScope {
+  all,
+  myOnly,
+  residentOnly,
+}
+
 /// Spec 09 · 「抽屉」双向对称私密空间（我的抽屉：随手记/私藏匣 · TA 的抽屉：露标题与查阅请求）。
 class DrawerPage extends StatefulWidget {
   const DrawerPage({
@@ -25,6 +35,7 @@ class DrawerPage extends StatefulWidget {
     this.initialTab = 0,
     this.imagePicker,
     this.embedded = false,
+    this.scope = DrawerDisplayScope.all,
     this.isWide = false,
     this.desktopSidebarCollapsed = false,
     this.bottomClearance = 0,
@@ -37,6 +48,7 @@ class DrawerPage extends StatefulWidget {
   final int initialTab;
   final ImageFilePicker? imagePicker;
   final bool embedded;
+  final DrawerDisplayScope scope;
   final bool isWide;
   final bool desktopSidebarCollapsed;
   final double bottomClearance;
@@ -85,20 +97,37 @@ class _DrawerPageState extends State<DrawerPage> {
     });
   }
 
-  int _normalizeInitialTab(int raw) => raw == 1 ? 3 : raw.clamp(0, 3);
+  int _normalizeInitialTab(int raw) {
+    if (widget.scope == DrawerDisplayScope.residentOnly) return 3;
+    if (widget.scope == DrawerDisplayScope.myOnly) {
+      return raw.clamp(0, 2);
+    }
+    return raw == 1 ? 3 : raw.clamp(0, 3);
+  }
 
   @override
   void initState() {
     super.initState();
     _activeTab = _normalizeInitialTab(widget.initialTab);
     widget.controller.drawerRevisionNotifier.addListener(_onDrawerUpdated);
-    widget.controller.doorNotifier.addListener(_onDrawerUpdated);
+    if (widget.scope != DrawerDisplayScope.residentOnly) {
+      widget.controller.doorNotifier.addListener(_onDrawerUpdated);
+    }
     unawaited(_loadAll());
   }
 
   @override
   void didUpdateWidget(covariant DrawerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.scope != widget.scope) {
+      if (oldWidget.scope != DrawerDisplayScope.residentOnly) {
+        widget.controller.doorNotifier.removeListener(_onDrawerUpdated);
+      }
+      if (widget.scope != DrawerDisplayScope.residentOnly) {
+        widget.controller.doorNotifier.addListener(_onDrawerUpdated);
+      }
+      unawaited(_loadAll(silent: true));
+    }
     if (widget.requestedTab != null &&
         widget.requestedTabSeq != oldWidget.requestedTabSeq) {
       final target = _normalizeInitialTab(widget.requestedTab!);
@@ -111,7 +140,9 @@ class _DrawerPageState extends State<DrawerPage> {
   @override
   void dispose() {
     widget.controller.drawerRevisionNotifier.removeListener(_onDrawerUpdated);
-    widget.controller.doorNotifier.removeListener(_onDrawerUpdated);
+    if (widget.scope != DrawerDisplayScope.residentOnly) {
+      widget.controller.doorNotifier.removeListener(_onDrawerUpdated);
+    }
     super.dispose();
   }
 
@@ -128,14 +159,33 @@ class _DrawerPageState extends State<DrawerPage> {
       });
     }
     try {
+      final needMyData = widget.scope != DrawerDisplayScope.residentOnly;
+      final needResidentData = widget.scope != DrawerDisplayScope.myOnly;
       final results = await Future.wait<dynamic>([
-        widget.controller.listMyDrawerNotes(),
-        widget.controller.listMyCollections(kind: _collectionKindFilter),
-        widget.controller.listResidentDrawer(),
-        widget.controller.listDrawerRequests(),
-        widget.controller
-            .loadDeskOverview()
-            .catchError((_) => const DeskOverview()),
+        if (needMyData)
+          widget.controller.listMyDrawerNotes()
+        else
+          Future<List<UserDrawerNoteSummary>>.value(const <UserDrawerNoteSummary>[]),
+        if (needMyData)
+          widget.controller.listMyCollections(kind: _collectionKindFilter)
+        else
+          Future<List<UserCollectionItem>>.value(const <UserCollectionItem>[]),
+        if (needResidentData)
+          widget.controller.listResidentDrawer()
+        else
+          Future<List<ResidentDrawerEntrySummary>>.value(
+            const <ResidentDrawerEntrySummary>[],
+          ),
+        if (needResidentData)
+          widget.controller.listDrawerRequests()
+        else
+          Future<DrawerRequestsBundle>.value(const DrawerRequestsBundle()),
+        if (needMyData)
+          widget.controller
+              .loadDeskOverview()
+              .catchError((_) => const DeskOverview())
+        else
+          Future<DeskOverview>.value(const DeskOverview()),
       ]);
       if (!mounted) return;
       final nextNotes = results[0] as List<UserDrawerNoteSummary>;
@@ -1116,13 +1166,18 @@ class _DrawerPageState extends State<DrawerPage> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-    final leftHeaderPad = (widget.isWide && widget.desktopSidebarCollapsed)
-        ? (isMacOs ? 120.0 : 56.0)
-        : 16.0;
-    final rightHeaderPad = widget.isWide ? 56.0 : 12.0;
+    final isScoped = widget.scope != DrawerDisplayScope.all;
+    final leftHeaderPad =
+        (!isScoped && widget.isWide && widget.desktopSidebarCollapsed)
+            ? (isMacOs ? 120.0 : 56.0)
+            : 16.0;
+    final rightHeaderPad = (!isScoped && widget.isWide) ? 56.0 : 16.0;
     final residentName = widget.controller.identityNotifier.value.residentSubject;
     final pendingIncoming = _requests.incoming.where((r) => r.isPending).toList(growable: false);
-    final newNoteBtn = _activeTab == 0
+    final effectiveTab = widget.scope == DrawerDisplayScope.residentOnly
+        ? 3
+        : (widget.scope == DrawerDisplayScope.myOnly ? _activeTab.clamp(0, 2) : _activeTab);
+    final newNoteBtn = effectiveTab == 0
         ? Material(
             color: colors.celadonWash,
             borderRadius: BorderRadius.circular(18),
@@ -1165,7 +1220,7 @@ class _DrawerPageState extends State<DrawerPage> {
           label: isSplit ? '随手记 (${_myNotes.length})' : '随手记',
           icon: PhosphorIconsLight.notebook,
           showIcon: isSplit,
-          selected: _activeTab == 0,
+          selected: effectiveTab == 0,
           compact: isSplit,
           onTap: () => setState(() => _activeTab = 0),
         );
@@ -1174,7 +1229,7 @@ class _DrawerPageState extends State<DrawerPage> {
           label: isSplit ? '私藏匣 (${_collections.length})' : '私藏匣',
           icon: PhosphorIconsLight.bookmarkSimple,
           showIcon: isSplit,
-          selected: _activeTab == 1,
+          selected: effectiveTab == 1,
           compact: isSplit,
           onTap: () => setState(() => _activeTab = 1),
         );
@@ -1183,7 +1238,7 @@ class _DrawerPageState extends State<DrawerPage> {
           label: isSplit ? '门缝纸条 (${_doorNotes.length})' : '纸条',
           icon: PhosphorIconsLight.envelopeSimple,
           showIcon: isSplit,
-          selected: _activeTab == 2,
+          selected: effectiveTab == 2,
           compact: isSplit,
           badgeCount: unreadIncomingDoorNotes,
           dotOnly: !isSplit,
@@ -1194,12 +1249,17 @@ class _DrawerPageState extends State<DrawerPage> {
           label: isSplit ? '$residentName的抽屉' : mobileResidentLabel,
           icon: PhosphorIconsLight.seal,
           showIcon: isSplit,
-          selected: _activeTab == 3,
+          selected: effectiveTab == 3,
           compact: isSplit,
           badgeCount: pendingIncoming.length,
           dotOnly: !isSplit,
           onTap: () => setState(() => _activeTab = 3),
         );
+        final scopeSubtitle = switch (widget.scope) {
+          DrawerDisplayScope.myOnly => '仅自己可见的私密格子',
+          DrawerDisplayScope.residentOnly => '露标题清单与双向查阅请求',
+          DrawerDisplayScope.all => '各自收着的私密格子',
+        };
         final headerBar = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1207,16 +1267,16 @@ class _DrawerPageState extends State<DrawerPage> {
               Padding(
                 padding: EdgeInsets.fromLTRB(
                   leftHeaderPad,
-                  isSplit ? 16 : 4,
+                  (isSplit && !isScoped) ? 16 : 8,
                   rightHeaderPad,
-                  isSplit ? 8 : 6,
+                  (isSplit && !isScoped) ? 8 : 6,
                 ),
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 32),
+                  constraints: const BoxConstraints(minHeight: 30),
                   child: Row(
                     children: [
                       Expanded(
-                        child: isSplit
+                        child: (isSplit && !isScoped)
                             ? Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
@@ -1230,7 +1290,7 @@ class _DrawerPageState extends State<DrawerPage> {
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    '各自收着的私密格子',
+                                    scopeSubtitle,
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       color: colors.inkQuiet,
@@ -1239,7 +1299,7 @@ class _DrawerPageState extends State<DrawerPage> {
                                 ],
                               )
                             : Text(
-                                '各自收着的私密格子',
+                                scopeSubtitle,
                                 style: TextStyle(
                                   fontSize: 12,
                                   color: colors.inkQuiet,
@@ -1251,45 +1311,50 @@ class _DrawerPageState extends State<DrawerPage> {
                   ),
                 ),
               ),
-            Padding(
-              padding: EdgeInsets.fromLTRB(
-                isSplit ? leftHeaderPad : 16,
-                2,
-                16,
-                10,
-              ),
-              child: Container(
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(
-                  color: colors.celadonWash,
-                  borderRadius: BorderRadius.circular(11),
+            if (widget.scope != DrawerDisplayScope.residentOnly)
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  isSplit ? leftHeaderPad : 16,
+                  2,
+                  16,
+                  10,
                 ),
-                child: isSplit
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          segmentNotes,
-                          const SizedBox(width: 2),
-                          segmentCollections,
-                          const SizedBox(width: 2),
-                          segmentDoorNotes,
-                          const SizedBox(width: 2),
-                          segmentResident,
-                        ],
-                      )
-                    : Row(
-                        children: [
-                          Expanded(child: segmentNotes),
-                          const SizedBox(width: 2),
-                          Expanded(child: segmentCollections),
-                          const SizedBox(width: 2),
-                          Expanded(child: segmentDoorNotes),
-                          const SizedBox(width: 2),
-                          Expanded(child: segmentResident),
-                        ],
-                      ),
+                child: Container(
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    color: colors.celadonWash,
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: isSplit
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            segmentNotes,
+                            const SizedBox(width: 2),
+                            segmentCollections,
+                            const SizedBox(width: 2),
+                            segmentDoorNotes,
+                            if (widget.scope == DrawerDisplayScope.all) ...[
+                              const SizedBox(width: 2),
+                              segmentResident,
+                            ],
+                          ],
+                        )
+                      : Row(
+                          children: [
+                            Expanded(child: segmentNotes),
+                            const SizedBox(width: 2),
+                            Expanded(child: segmentCollections),
+                            const SizedBox(width: 2),
+                            Expanded(child: segmentDoorNotes),
+                            if (widget.scope == DrawerDisplayScope.all) ...[
+                              const SizedBox(width: 2),
+                              Expanded(child: segmentResident),
+                            ],
+                          ],
+                        ),
+                ),
               ),
-            ),
           ],
         );
 
@@ -1307,7 +1372,7 @@ class _DrawerPageState extends State<DrawerPage> {
               ],
             ),
           );
-        } else if (_activeTab == 3) {
+        } else if (effectiveTab == 3) {
           mainBody = Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 820),
@@ -1320,7 +1385,7 @@ class _DrawerPageState extends State<DrawerPage> {
             children: [
               SizedBox(
                 width: leftWidth,
-                child: _activeTab == 2
+                child: effectiveTab == 2
                     ? _buildDoorNotesView(context, residentName, isSplit: true)
                     : _buildMyDrawer(context, isSplit: true),
               ),
@@ -1328,16 +1393,16 @@ class _DrawerPageState extends State<DrawerPage> {
               Expanded(
                 child: KeyedSubtree(
                   key: const Key('drawer_master_detail_pane'),
-                  child: _activeTab == 0
+                  child: effectiveTab == 0
                       ? _buildNotesDetailPane(context)
-                      : _activeTab == 1
+                      : effectiveTab == 1
                           ? _buildCollectionDetailPane(context)
                           : _buildDoorNoteDetailPane(context, residentName),
                 ),
               ),
             ],
           );
-        } else if (_activeTab == 2) {
+        } else if (effectiveTab == 2) {
           mainBody = Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 820),

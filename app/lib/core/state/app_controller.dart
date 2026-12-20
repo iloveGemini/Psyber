@@ -21,6 +21,35 @@ import '../storage/session_storage.dart';
 
 export '../models/models.dart' show ActiveTurnState;
 
+@immutable
+class ReaderOverlayState {
+  const ReaderOverlayState({
+    this.active = false,
+    this.wideSidePanelOpen = false,
+    this.multiSelectMode = false,
+    this.hasMobileFooter = false,
+  });
+
+  final bool active;
+  final bool wideSidePanelOpen;
+  final bool multiSelectMode;
+  final bool hasMobileFooter;
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is ReaderOverlayState &&
+            other.active == active &&
+            other.wideSidePanelOpen == wideSidePanelOpen &&
+            other.multiSelectMode == multiSelectMode &&
+            other.hasMobileFooter == hasMobileFooter);
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(active, wideSidePanelOpen, multiSelectMode, hasMobileFooter);
+}
+
 enum ConnectionPhase {
   unpaired,
   connecting,
@@ -159,9 +188,12 @@ class AppController {
   final ValueNotifier<List<CinemaCharacterProposal>> cinemaProposalsNotifier =
       ValueNotifier<List<CinemaCharacterProposal>>(const <CinemaCharacterProposal>[]);
 
-  /// 架子（Activity Hub）实时变更版本号（收到 hub.updated SSE 时自增，触发已打开的架子页自动刷新）。
+  /// 生活空间（书架 / 唱片机 / 影院）实时变更版本号与分品类未看角标。
   final ValueNotifier<int> hubRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> hubUnseenCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> bookUnseenCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> musicUnseenCountNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<int> screenUnseenCountNotifier = ValueNotifier<int>(0);
   /// 从阅读器「带这段去聊」带回的待填引用草稿（对话页消费后自动清零）。
   final ValueNotifier<String?> pendingComposerQuoteNotifier = ValueNotifier<String?>(null);
 
@@ -211,6 +243,66 @@ class AppController {
 
   /// 客户端本地隐私偏好：桌面采样上报时是否附带具体前台 App 名称（默认 false，仅发 7 粗分类）。
   final ValueNotifier<bool> clientDeskSendAppNameNotifier = ValueNotifier<bool>(false);
+
+  /// 当前所处生活空间（与 RoomNavDestination.name 对齐：chat/desk/bookshelf/turntable/cinema）。
+  final ValueNotifier<String> activeRoomSpaceNotifier = ValueNotifier<String>('chat');
+
+  /// 全局跨路由切回指定生活空间的请求信号（由全局浮层/唱片机抽屉触发，RoomShell 监听消费）。
+  final ValueNotifier<({String space, int seq})?> navigateToSpaceRequestNotifier =
+      ValueNotifier<({String space, int seq})?>(null);
+
+  /// 阅读器叠层协同状态（用于全局悬浮气泡避让宽屏右侧栏、多选栏与移动端底栏）。
+  final ValueNotifier<ReaderOverlayState> readerOverlayNotifier =
+      ValueNotifier<ReaderOverlayState>(const ReaderOverlayState());
+
+  /// 主对话与全局悬浮气泡共享的实时草稿状态。
+  final ValueNotifier<String> chatDraftNotifier = ValueNotifier<String>('');
+
+  /// 全局悬浮对话气泡当前是否展开（桌面浮窗或移动端半屏抽屉）。
+  final ValueNotifier<bool> floatChatExpandedNotifier = ValueNotifier<bool>(false);
+
+  /// 离开主对话页且悬浮窗未展开期间新到达的助手消息数。
+  final ValueNotifier<int> floatChatUnreadCountNotifier = ValueNotifier<int>(0);
+
+  int _navigateToSpaceSeq = 0;
+
+  void setActiveRoomSpace(String space) {
+    if (_disposed) return;
+    if (activeRoomSpaceNotifier.value != space) {
+      activeRoomSpaceNotifier.value = space;
+    }
+    if (space == 'chat') {
+      if (floatChatUnreadCountNotifier.value != 0) {
+        floatChatUnreadCountNotifier.value = 0;
+      }
+      if (floatChatExpandedNotifier.value) {
+        floatChatExpandedNotifier.value = false;
+      }
+    }
+  }
+
+  void requestNavigateToSpace(String space) {
+    if (_disposed) return;
+    _navigateToSpaceSeq += 1;
+    navigateToSpaceRequestNotifier.value = (space: space, seq: _navigateToSpaceSeq);
+  }
+
+  void setFloatChatExpanded(bool expanded) {
+    if (_disposed) return;
+    if (floatChatExpandedNotifier.value != expanded) {
+      floatChatExpandedNotifier.value = expanded;
+    }
+    if (expanded && floatChatUnreadCountNotifier.value != 0) {
+      floatChatUnreadCountNotifier.value = 0;
+    }
+  }
+
+  void updateReaderOverlayState(ReaderOverlayState next) {
+    if (_disposed) return;
+    if (readerOverlayNotifier.value != next) {
+      readerOverlayNotifier.value = next;
+    }
+  }
 
   final Map<String, String> _liveTurnMotions = <String, String>{};
   final Map<String, DateTime> _liveMotionStartedAt = <String, DateTime>{};
@@ -334,9 +426,20 @@ class AppController {
 
   bool get hasMoreHistory => _hasMoreHistory;
 
-  Future<String> loadDraft() => _storage.loadDraft();
+  Future<String> loadDraft() async {
+    final draft = await _storage.loadDraft();
+    if (!_disposed && chatDraftNotifier.value != draft) {
+      chatDraftNotifier.value = draft;
+    }
+    return draft;
+  }
 
-  Future<void> saveDraft(String draft) => _storage.saveDraft(draft);
+  Future<void> saveDraft(String draft) {
+    if (!_disposed && chatDraftNotifier.value != draft) {
+      chatDraftNotifier.value = draft;
+    }
+    return _storage.saveDraft(draft);
+  }
 
   Future<void> initialize() async {
     if (LocalNotificationService.isSupported && _localNotifier == null) {
@@ -673,7 +776,15 @@ class AppController {
     pendingApprovalNotifier.value = null;
     deskUnseenCountNotifier.value = 0;
     hubUnseenCountNotifier.value = 0;
+    bookUnseenCountNotifier.value = 0;
+    musicUnseenCountNotifier.value = 0;
+    screenUnseenCountNotifier.value = 0;
     pendingIncomingDrawerRequestCountNotifier.value = 0;
+    activeRoomSpaceNotifier.value = 'chat';
+    floatChatExpandedNotifier.value = false;
+    floatChatUnreadCountNotifier.value = 0;
+    readerOverlayNotifier.value = const ReaderOverlayState();
+    chatDraftNotifier.value = '';
     _hasLoadedOlder = false;
     _hasMoreHistory = false;
     _nextBeforeId = null;
@@ -1943,7 +2054,9 @@ class AppController {
   Future<HubBookTocView?> getHubBookToc(String itemId) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    return _api.getHubBookToc(profile, itemId);
+    final toc = await _api.getHubBookToc(profile, itemId);
+    unawaited(refreshSpaceUnseen());
+    return toc;
   }
 
   Future<HubBookChapterDetail?> getHubBookChapter(
@@ -2318,6 +2431,9 @@ class AppController {
       if (!_disposed) {
         deskUnseenCountNotifier.value = summary.deskCount;
         hubUnseenCountNotifier.value = summary.hubCount;
+        bookUnseenCountNotifier.value = summary.bookUnseen;
+        musicUnseenCountNotifier.value = summary.musicUnseen;
+        screenUnseenCountNotifier.value = summary.screenUnseen;
       }
     } catch (_) {
       // 忽略旧版服务端不支持或静默探测异常
@@ -2735,6 +2851,20 @@ class AppController {
               item.turnId != null &&
               activeTurnNotifier.value?.turnId == item.turnId) {
             activeTurnNotifier.value = null;
+          }
+          final readerOverlay = readerOverlayNotifier.value;
+          final awayFromChat = activeRoomSpaceNotifier.value != 'chat' ||
+              (readerOverlay.active && !readerOverlay.wideSidePanelOpen);
+          if (item.isAssistant &&
+              !item.isSilence &&
+              !item.isMemoryTask &&
+              !item.isShareOpened &&
+              !item.isHubNoteOpened &&
+              !item.isCinemaRelay &&
+              !item.retracted &&
+              awayFromChat &&
+              !floatChatExpandedNotifier.value) {
+            floatChatUnreadCountNotifier.value += 1;
           }
           _maybeNotifyMessageInBackground(item);
         }
@@ -3390,6 +3520,9 @@ class AppController {
     cinemaProposalsNotifier.dispose();
     hubRevisionNotifier.dispose();
     hubUnseenCountNotifier.dispose();
+    bookUnseenCountNotifier.dispose();
+    musicUnseenCountNotifier.dispose();
+    screenUnseenCountNotifier.dispose();
     deskRevisionNotifier.dispose();
     deskUnseenCountNotifier.dispose();
     drawerRevisionNotifier.dispose();
@@ -3404,6 +3537,13 @@ class AppController {
     isAppForegroundNotifier.dispose();
     voiceLocaleNotifier.dispose();
     clientDeskSendAppNameNotifier.dispose();
+    pendingComposerQuoteNotifier.dispose();
+    activeRoomSpaceNotifier.dispose();
+    navigateToSpaceRequestNotifier.dispose();
+    readerOverlayNotifier.dispose();
+    chatDraftNotifier.dispose();
+    floatChatExpandedNotifier.dispose();
+    floatChatUnreadCountNotifier.dispose();
     perceptionReporter.dispose();
   }
 }

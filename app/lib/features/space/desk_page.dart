@@ -20,6 +20,7 @@ class DeskPage extends StatefulWidget {
     this.initialFilePath,
     this.imagePicker,
     this.embedded = false,
+    this.compactEmbeddedHeader = false,
     this.isWide = false,
     this.desktopSidebarCollapsed = false,
     this.bottomClearance = 0,
@@ -29,6 +30,7 @@ class DeskPage extends StatefulWidget {
   final String? initialFilePath;
   final ImageFilePicker? imagePicker;
   final bool embedded;
+  final bool compactEmbeddedHeader;
   final bool isWide;
   final bool desktopSidebarCollapsed;
   final double bottomClearance;
@@ -834,9 +836,10 @@ class _DeskPageState extends State<DeskPage> {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final isMacOs = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
-    final leftHeaderPad = (widget.isWide && widget.desktopSidebarCollapsed)
-        ? (isMacOs ? 120.0 : 56.0)
-        : 16.0;
+    final leftHeaderPad =
+        (!widget.compactEmbeddedHeader && widget.isWide && widget.desktopSidebarCollapsed)
+            ? (isMacOs ? 120.0 : 56.0)
+            : 16.0;
     final residentName = widget.controller.identityNotifier.value.residentSubject;
     final pinned = _overview.items.where((i) => i.pinned).toList(growable: false);
     final regular = _overview.items.where((i) => !i.pinned).toList(growable: false);
@@ -882,31 +885,44 @@ class _DeskPageState extends State<DeskPage> {
                   children: [
                     if (widget.embedded)
                       Padding(
-                        padding: EdgeInsets.fromLTRB(leftHeaderPad, 16, 14, 10),
+                        padding: EdgeInsets.fromLTRB(
+                          leftHeaderPad,
+                          widget.compactEmbeddedHeader ? 10 : 16,
+                          14,
+                          8,
+                        ),
                         child: Row(
                           children: [
                             Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '书桌',
-                                    style: PsyberTheme.editorialSerif.copyWith(
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w600,
-                                      color: colors.inkDeep,
+                              child: widget.compactEmbeddedHeader
+                                  ? Text(
+                                      '你与$residentName共用的桌面',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: colors.inkQuiet,
+                                      ),
+                                    )
+                                  : Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '书桌',
+                                          style: PsyberTheme.editorialSerif.copyWith(
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.w600,
+                                            color: colors.inkDeep,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '你与$residentName共用的桌面',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: colors.inkQuiet,
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    '你与$residentName共用的桌面',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: colors.inkQuiet,
-                                    ),
-                                  ),
-                                ],
-                              ),
                             ),
                             newNoteButton,
                           ],

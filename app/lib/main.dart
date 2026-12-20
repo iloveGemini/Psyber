@@ -9,6 +9,7 @@ import 'core/storage/session_storage.dart';
 import 'features/genesis/genesis_page.dart';
 import 'features/pairing/pairing_page.dart';
 import 'features/shell/room_shell.dart';
+import 'features/shell/root_overlay_host.dart';
 import 'shared/theme.dart';
 
 void main() async {
@@ -25,7 +26,7 @@ void main() async {
   runApp(PsyberApp(controller: controller));
 }
 
-class PsyberApp extends StatelessWidget {
+class PsyberApp extends StatefulWidget {
   const PsyberApp({
     super.key,
     required this.controller,
@@ -38,7 +39,23 @@ class PsyberApp extends StatelessWidget {
   final VoiceBridge? voiceBridge;
 
   @override
+  State<PsyberApp> createState() => _PsyberAppState();
+}
+
+class _PsyberAppState extends State<PsyberApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  final PsyberRootNavigatorObserver _navigatorObserver =
+      PsyberRootNavigatorObserver();
+
+  @override
+  void dispose() {
+    _navigatorObserver.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: controller.themeModeNotifier,
       builder: (context, themeMode, _) {
@@ -49,11 +66,23 @@ class PsyberApp extends StatelessWidget {
               valueListenable: controller.darkPaletteNotifier,
               builder: (context, darkPalette, _) {
                 return MaterialApp(
+                  navigatorKey: _navigatorKey,
+                  navigatorObservers: <NavigatorObserver>[_navigatorObserver],
                   title: 'Psyber',
                   debugShowCheckedModeBanner: false,
                   theme: PsyberTheme.fromPalette(lightPalette),
                   darkTheme: PsyberTheme.fromPalette(darkPalette),
                   themeMode: themeMode,
+                  builder: (context, child) {
+                    if (child == null) return const SizedBox.shrink();
+                    return PsyberRootOverlayHost(
+                      controller: controller,
+                      navigatorKey: _navigatorKey,
+                      modalOverlayCountListenable:
+                          _navigatorObserver.modalRouteCountNotifier,
+                      child: child,
+                    );
+                  },
                   home: ValueListenableBuilder<ConnectionProfile?>(
                     valueListenable: controller.profileNotifier,
                     builder: (context, profile, _) {
@@ -68,8 +97,8 @@ class PsyberApp extends StatelessWidget {
                           }
                           return RoomShell(
                             controller: controller,
-                            imagePicker: imagePicker,
-                            voiceBridge: voiceBridge,
+                            imagePicker: widget.imagePicker,
+                            voiceBridge: widget.voiceBridge,
                           );
                         },
                       );

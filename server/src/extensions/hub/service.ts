@@ -546,18 +546,35 @@ export class HubService {
     return true;
   }
 
-  /** 返回当前仍存在于 hub_items 且用户尚未点开的未看作品 ID 列表（自动清理已删除残留） */
-  getUnseenItemIds(): string[] {
-    if (!this.isEnabled()) return [];
+  /** 返回当前仍存在于 hub_items 且用户尚未点开的未看作品 ID 列表及按品类拆分的计数（自动清理已删除残留） */
+  getUnseenSummary(): {
+    itemIds: string[];
+    bookUnseen: number;
+    musicUnseen: number;
+    screenUnseen: number;
+  } {
+    if (!this.isEnabled()) {
+      return { itemIds: [], bookUnseen: 0, musicUnseen: 0, screenUnseen: 0 };
+    }
     const map = this.readUnseenMap();
     const keys = Object.keys(map);
-    if (keys.length === 0) return [];
+    if (keys.length === 0) {
+      return { itemIds: [], bookUnseen: 0, musicUnseen: 0, screenUnseen: 0 };
+    }
     const alive: string[] = [];
+    let bookUnseen = 0;
+    let musicUnseen = 0;
+    let screenUnseen = 0;
     let pruned = false;
     for (const id of keys) {
-      const exists = this.deps.db.query("SELECT 1 FROM hub_items WHERE id = ?").get(id);
-      if (exists) {
+      const row = this.deps.db.query("SELECT kind FROM hub_items WHERE id = ?").get(id) as {
+        kind?: string;
+      } | null;
+      if (row) {
         alive.push(id);
+        if (row.kind === "book") bookUnseen += 1;
+        else if (row.kind === "music") musicUnseen += 1;
+        else if (row.kind === "screen") screenUnseen += 1;
       } else {
         delete map[id];
         pruned = true;
@@ -565,7 +582,12 @@ export class HubService {
     }
     if (pruned) this.writeUnseenMap(map);
     alive.sort((a, b) => (map[b]?.updatedAt ?? 0) - (map[a]?.updatedAt ?? 0));
-    return alive;
+    return { itemIds: alive, bookUnseen, musicUnseen, screenUnseen };
+  }
+
+  /** 返回当前仍存在于 hub_items 且用户尚未点开的未看作品 ID 列表（自动清理已删除残留） */
+  getUnseenItemIds(): string[] {
+    return this.getUnseenSummary().itemIds;
   }
 
   // ── 作品总档 CRUD ────────────────────────────────────────────────────────

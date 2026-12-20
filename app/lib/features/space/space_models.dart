@@ -335,17 +335,23 @@ class DeskOverview {
   }
 }
 
-/// 书桌与架子的轻量未看更新角标汇总（对应 GET /api/v1/space/unseen）。
+/// 书桌与各生活空间的轻量未看更新角标汇总（对应 GET /api/v1/space/unseen）。
 class SpaceUnseenSummary {
   const SpaceUnseenSummary({
     this.deskCount = 0,
     this.hubCount = 0,
+    this.bookUnseen = 0,
+    this.musicUnseen = 0,
+    this.screenUnseen = 0,
     this.deskPaths = const <String>[],
     this.hubItemIds = const <String>[],
   });
 
   final int deskCount;
   final int hubCount;
+  final int bookUnseen;
+  final int musicUnseen;
+  final int screenUnseen;
   final List<String> deskPaths;
   final List<String> hubItemIds;
 
@@ -361,6 +367,9 @@ class SpaceUnseenSummary {
     return SpaceUnseenSummary(
       deskCount: (json['deskCount'] as num?)?.toInt() ?? deskPaths.length,
       hubCount: (json['hubCount'] as num?)?.toInt() ?? hubItemIds.length,
+      bookUnseen: (json['bookUnseen'] as num?)?.toInt() ?? 0,
+      musicUnseen: (json['musicUnseen'] as num?)?.toInt() ?? 0,
+      screenUnseen: (json['screenUnseen'] as num?)?.toInt() ?? 0,
       deskPaths: deskPaths,
       hubItemIds: hubItemIds,
     );

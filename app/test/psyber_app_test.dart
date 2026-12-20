@@ -22,6 +22,7 @@ import 'package:psyber_app/features/hub/shelf_detail_page.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
 import 'package:psyber_app/features/space/desk_page.dart';
 import 'package:psyber_app/features/space/drawer_page.dart';
+import 'package:psyber_app/features/space/space_hub_page.dart';
 import 'package:psyber_app/features/space/space_models.dart';
 import 'package:psyber_app/features/space/space_widgets.dart';
 import 'package:psyber_app/features/chat/widgets/cinema_snapshot_card.dart';
@@ -3433,7 +3434,10 @@ void main() {
     // 宽屏默认展开无遮罩左侧边栏，且支持收起/再展开
     expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
     expect(find.byKey(const Key('settings_button')), findsOneWidget);
-    expect(find.byKey(const Key('open_drawer_entry')), findsOneWidget);
+    expect(find.byKey(const Key('open_desk_entry')), findsOneWidget);
+    expect(find.byKey(const Key('open_bookshelf_entry')), findsOneWidget);
+    expect(find.byKey(const Key('open_turntable_entry')), findsOneWidget);
+    expect(find.byKey(const Key('open_cinema_entry')), findsOneWidget);
     await tester.tap(find.byKey(const Key('left_drawer_button')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('desktop_left_sidebar')), findsNothing);
@@ -3471,14 +3475,14 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(SettingsPanelContent),
-        matching: find.byKey(const Key('open_drawer_entry')),
+        matching: find.byKey(const Key('open_desk_entry')),
       ),
       findsNothing,
     );
     expect(
       find.descendant(
         of: find.byKey(const Key('desktop_left_sidebar')),
-        matching: find.byKey(const Key('open_drawer_entry')),
+        matching: find.byKey(const Key('open_desk_entry')),
       ),
       findsOneWidget,
     );
@@ -3495,10 +3499,10 @@ void main() {
     expect(api.sentPayloads.length, 1);
     expect(api.sentPayloads.first['content'], '桌面回车直发');
 
-    // Spec 09：从左侧边栏打开「抽屉」，切到 TA 的抽屉仅展示露标题并可发起查阅请求（无强拆按钮）
-    await tester.tap(find.byKey(const Key('open_drawer_entry')));
+    // Spec 09 + Spec 12：从左侧边栏打开「书桌」→「TA 的抽屉」，仅展示露标题并可发起查阅请求（无强拆按钮）
+    await tester.tap(find.byKey(const Key('open_desk_entry')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('drawer_tab_resident')));
+    await tester.tap(find.byKey(const Key('desk_section_resident_drawer')));
     await tester.pumpAndSettle();
     expect(find.text('半夜记下的心情'), findsOneWidget);
     expect(find.text('确认拆封'), findsNothing);
@@ -4302,9 +4306,11 @@ void main() {
       await tester.tap(find.byKey(const Key('close_settings_button')));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
       await tester.pumpAndSettle();
-      expect(find.byType(DrawerPage), findsOneWidget);
+      await tester.tap(find.byKey(const Key('desk_section_my_drawer')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DrawerPage), findsWidgets);
       await tester.tap(find.byKey(const Key('nav_chat_entry')));
       await tester.pumpAndSettle();
 
@@ -9976,28 +9982,35 @@ void main() {
       expect(find.byKey(const Key('door_notes_archive_entry')), findsNothing);
       expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
 
-      // 1. 书桌
+      // 1. 书桌（合并桌面 / 我的抽屉 / TA 的抽屉 / 星图）
       await tester.tap(find.byKey(const Key('open_desk_entry')));
       await tester.pumpAndSettle();
       expect(find.byType(DeskPage), findsOneWidget);
 
-      // 2. 抽屉（扁平 3 项：随手记 / 私藏匣 / TA 的抽屉）
-      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      // 2. 书桌内切到我的抽屉（随手记 / 私藏匣 / 门缝纸条）
+      await tester.tap(find.byKey(const Key('desk_section_my_drawer')));
       await tester.pumpAndSettle();
-      expect(find.byType(DrawerPage), findsOneWidget);
       expect(find.byKey(const Key('drawer_subtab_notes')), findsOneWidget);
       expect(find.byKey(const Key('drawer_subtab_collections')), findsOneWidget);
-      expect(find.byKey(const Key('drawer_tab_resident')), findsOneWidget);
+      expect(find.byKey(const Key('drawer_subtab_door_notes')), findsOneWidget);
 
-      // 3. 星图占位页
-      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      // 3. 书桌内切到星图占位页
+      await tester.tap(find.byKey(const Key('desk_section_starmap')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
 
-      // 4. 架子
-      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      // 4. 书架 / 唱片机 / 影院三个生活空间
+      await tester.tap(find.byKey(const Key('open_bookshelf_entry')));
       await tester.pumpAndSettle();
-      expect(find.byType(ShelfPage), findsOneWidget);
+      expect(find.byKey(const Key('bookshelf_space_page')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('open_turntable_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('turntable_space_page')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('open_cinema_entry')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cinema_space_page')), findsOneWidget);
 
       // 5. 切回对话
       await tester.tap(find.byKey(const Key('nav_chat_entry')));
@@ -10045,7 +10058,7 @@ void main() {
       expect(find.byKey(const Key('settings_button')), findsOneWidget);
       expect(find.byKey(const Key('quick_appearance_button')), findsOneWidget);
 
-      // 从左抽屉直达「书桌」：独处态底部悬浮胶囊出现，支持在书桌 / 抽屉 / 星图 / 架子间单手切换
+      // 从左抽屉直达「书桌」：独处态底部悬浮 4 格胶囊出现（书桌 / 书架 / 唱片机 / 影院）
       await tester.tap(find.byKey(const Key('open_desk_entry')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
@@ -10054,33 +10067,44 @@ void main() {
         greaterThan(600),
       );
       expect(find.byKey(const Key('space_subtab_desk')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_shelf')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_bookshelf')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_turntable')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_cinema')), findsOneWidget);
       expect(find.byType(DeskPage), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('space_subtab_drawer')));
+      // 书桌内顶部柔和分段胶囊切「我的抽屉」→「纸条」→「星图」
+      await tester.tap(find.byKey(const Key('desk_section_my_drawer')));
       await tester.pumpAndSettle();
-      expect(find.byType(DrawerPage), findsOneWidget);
       expect(find.byKey(const Key('drawer_subtab_notes')), findsOneWidget);
       expect(find.byKey(const Key('drawer_subtab_collections')), findsOneWidget);
       expect(find.byKey(const Key('drawer_subtab_door_notes')), findsOneWidget);
-      expect(find.byKey(const Key('drawer_tab_resident')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('drawer_subtab_door_notes')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('drawer_door_notes_list')), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('space_subtab_starmap')));
+      await tester.tap(find.byKey(const Key('desk_section_starmap')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
 
-      // 底部独处胶囊可直接切换到「架子」，且在架子页继续保留底部胶囊
-      await tester.tap(find.byKey(const Key('space_subtab_shelf')));
+      // 底部独处胶囊可直接切换到「书架 / 唱片机 / 影院」，并继续保留底部胶囊
+      await tester.tap(find.byKey(const Key('space_subtab_bookshelf')));
       await tester.pumpAndSettle();
-      expect(find.byType(ShelfPage), findsOneWidget);
+      expect(find.byKey(const Key('bookshelf_space_page')), findsOneWidget);
       expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
 
-      // 在架子页点左上角呼出抽屉并切回「对话」，底部独处胶囊随之隐藏
-      await tester.tap(find.byKey(const Key('shelf_mobile_status_button')));
+      await tester.tap(find.byKey(const Key('space_subtab_cinema')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('cinema_space_page')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+
+      // 在影院页点左上角呼出抽屉并切回「对话」，底部独处胶囊随之隐藏
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('cinema_space_page')),
+          matching: find.byKey(const Key('shelf_mobile_status_button')),
+        ),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('nav_chat_entry')));
       await tester.pumpAndSettle();
@@ -10312,7 +10336,9 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('desk_section_my_drawer')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('drawer_master_detail_pane')), findsOneWidget);
@@ -10377,8 +10403,10 @@ void main() {
 
       expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
 
-      // 进入星图 fullBleed 模式：展示星图插槽与一键沉浸开关
-      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      // 进入书桌 → 星图 fullBleed 模式：展示星图插槽与一键沉浸开关
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('desk_section_starmap')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
       expect(find.byKey(const Key('starmap_immersive_toggle')), findsOneWidget);
@@ -10424,7 +10452,9 @@ void main() {
 
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('open_starmap_entry')));
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('desk_section_starmap')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('space_fullbleed_stack')), findsOneWidget);
@@ -10461,10 +10491,10 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1. 通过左抽屉切到架子，再把 hubEnabled 关掉：RoomShell 应同步回退到对话而非留在架子页
+      // 1. 通过左抽屉切到影院，再把 hubEnabled 关掉：RoomShell 应同步回退到对话而非留在影院页
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.tap(find.byKey(const Key('open_cinema_entry')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('chat_input_field')), findsNothing);
 
@@ -10473,10 +10503,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
 
-      // 2. 打开左抽屉：架子入口已隐藏，底部内联外观三态可直接原地切换
+      // 2. 打开左抽屉：书架 / 唱片机 / 影院入口均已隐藏，底部内联外观三态可直接原地切换
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('open_shelf_entry')), findsNothing);
+      expect(find.byKey(const Key('open_bookshelf_entry')), findsNothing);
+      expect(find.byKey(const Key('open_turntable_entry')), findsNothing);
+      expect(find.byKey(const Key('open_cinema_entry')), findsNothing);
       await tester.tap(find.byKey(const Key('theme_mode_dark')));
       await tester.pumpAndSettle();
       expect(controller.themeModeNotifier.value, ThemeMode.dark);
@@ -10616,8 +10648,10 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1. 抽屉页右上角「记一笔」不被 RoomShell right_drawer_button 遮挡且可真实点击
-      await tester.tap(find.byKey(const Key('open_drawer_entry')));
+      // 1. 书桌 → 我的抽屉页右上角「记一笔」不被 RoomShell right_drawer_button 遮挡且可真实点击
+      await tester.tap(find.byKey(const Key('open_desk_entry')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('desk_section_my_drawer')));
       await tester.pumpAndSettle();
       final rightActRect =
           tester.getRect(find.byKey(const Key('right_drawer_button')));
@@ -10629,22 +10663,26 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('写进我的抽屉'), findsOneWidget);
 
-      // 2. 架子页不出现移动端头像/重复活动按钮，右上角「+」不撞全局浮标
-      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      // 2. 影院页不出现移动端头像/重复活动按钮，右上角「+」不撞全局浮标
+      await tester.tap(find.byKey(const Key('open_cinema_entry')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('shelf_mobile_status_button')), findsNothing);
       expect(find.byKey(const Key('shelf_mobile_activity_button')), findsNothing);
-      final addHubRect =
-          tester.getRect(find.byKey(const Key('add_hub_item_button')));
+      final addHubRect = tester.getRect(
+        find.descendant(
+          of: find.byKey(const Key('cinema_space_page')),
+          matching: find.byKey(const Key('add_hub_item_button')),
+        ),
+      );
       expect(rightActRect.overlaps(addHubRect), isFalse);
 
-      // 3. 桌面端点击架子条目在右侧原地展开详情，左侧空间栏保持可见，可点返回退回列表
+      // 3. 桌面端点击影院条目在右侧原地展开详情，左侧空间栏保持可见，可点返回退回列表
       await tester.tap(find.byKey(const Key('hub_item_card_item_1')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('desktop_left_sidebar')), findsOneWidget);
       expect(find.byKey(const Key('shelf_detail_back_button')), findsOneWidget);
 
-      // 4. 收起左侧栏后，展开浮标与书桌/抽屉/架子标题及返回按钮均不重叠
+      // 4. 收起左侧栏后，展开浮标与影院/书桌标题及返回按钮均不重叠
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('desktop_left_sidebar')), findsNothing);
@@ -10657,13 +10695,13 @@ void main() {
       await tester.tap(find.byKey(const Key('shelf_detail_back_button')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('hub_item_card_item_1')), findsOneWidget);
-      final shelfTitleRect = tester.getRect(
+      final cinemaTitleRect = tester.getRect(
         find.descendant(
-          of: find.byType(ShelfPage),
-          matching: find.text('架子'),
+          of: find.byKey(const Key('cinema_space_page')),
+          matching: find.text('影院'),
         ),
       );
-      expect(expandBtnRect.overlaps(shelfTitleRect), isFalse);
+      expect(expandBtnRect.overlaps(cinemaTitleRect), isFalse);
 
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
@@ -10673,25 +10711,11 @@ void main() {
       await tester.pumpAndSettle();
       final deskTitleRect = tester.getRect(
         find.descendant(
-          of: find.byType(DeskPage),
+          of: find.byType(SpaceHubPage),
           matching: find.text('书桌'),
         ),
       );
       expect(expandBtnRect.overlaps(deskTitleRect), isFalse);
-
-      await tester.tap(find.byKey(const Key('left_drawer_button')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('open_drawer_entry')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('left_drawer_button')));
-      await tester.pumpAndSettle();
-      final drawerTitleRect = tester.getRect(
-        find.descendant(
-          of: find.byType(DrawerPage),
-          matching: find.text('抽屉'),
-        ),
-      );
-      expect(expandBtnRect.overlaps(drawerTitleRect), isFalse);
     },
   );
 
@@ -10725,11 +10749,23 @@ void main() {
 
       await tester.tap(find.byKey(const Key('left_drawer_button')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('open_shelf_entry')));
+      await tester.tap(find.byKey(const Key('open_cinema_entry')));
       await tester.pumpAndSettle();
-      expect(find.byType(ShelfPage), findsOneWidget);
-      expect(find.byKey(const Key('shelf_mobile_status_button')), findsOneWidget);
-      expect(find.byKey(const Key('shelf_mobile_activity_button')), findsOneWidget);
+      expect(find.byKey(const Key('cinema_space_page')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('cinema_space_page')),
+          matching: find.byKey(const Key('shelf_mobile_status_button')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('cinema_space_page')),
+          matching: find.byKey(const Key('shelf_mobile_activity_button')),
+        ),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
     },
   );
@@ -10866,15 +10902,15 @@ void main() {
       expect(find.text('深夜开车一起听'), findsOneWidget);
       expect(find.textContaining('我：常听 · 听过 5 次'), findsOneWidget);
 
-      // 2. 点击卡片快捷播放，直达原生播放器出声
-      await tester.tap(find.byKey(const Key('hub_music_play_music_song_1')));
+      // 2. Spec 12 §3.2：单曲点击卡片主体直接播放，直达原生播放器出声
+      await tester.tap(find.byKey(const Key('hub_item_card_music_song_1')));
       await tester.pumpAndSettle();
       expect(api.hubPlayMusicCalls, 1);
       expect(api.lastPlayedHubItemId, 'music_song_1');
       expect(musicBridge.playCalls.length, 1);
 
-      // 3. 进入单曲详情，展开歌词可见歌词行
-      await tester.tap(find.byKey(const Key('hub_item_card_music_song_1')));
+      // 3. 点击右侧详情小图标进入单曲详情，展开歌词可见歌词行
+      await tester.tap(find.byKey(const Key('hub_music_detail_music_song_1')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('hub_music_lyrics_section')), findsOneWidget);
       await tester.tap(find.byKey(const Key('hub_toggle_lyrics_button')));
@@ -11021,8 +11057,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // 5. 进详情页打开编辑资料弹窗校验音乐文案
-      await tester.tap(find.byKey(const Key('hub_item_card_music_b')));
+      // 5. 点右侧详情小图标进详情页打开编辑资料弹窗校验音乐文案
+      await tester.tap(find.byKey(const Key('hub_music_detail_music_b')));
       await tester.pumpAndSettle();
       await tester.tap(find.byType(PopupMenuButton<String>));
       await tester.pumpAndSettle();

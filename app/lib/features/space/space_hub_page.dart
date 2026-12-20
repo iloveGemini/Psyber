@@ -10,15 +10,16 @@ import 'desk_page.dart';
 import 'drawer_page.dart';
 import 'starmap_slot.dart';
 
-/// 「空间」一级入口下的二级子空间（Spec 10 §1.1：书桌 / 抽屉 / 星图）。
+/// Spec 12 §2.3 · 「书桌」一级空间内的 4 个分段（桌面 / 我的抽屉 / TA 的抽屉 / 星图）。
 enum SpaceSubTab {
   desk,
-  drawer,
+  myDrawer,
+  residentDrawer,
   starmap,
 }
 
-/// Spec 10 · 「空间」容器页：
-/// 合并书桌、抽屉与未来记忆星图；桌面端可由左侧栏一步直达，移动端通过顶部分段胶囊切换。
+/// Spec 12 · 「书桌」一级空间宿主页：
+/// 合并共享桌面、我的抽屉、TA 的抽屉与全屏沉浸记忆星图（底层磁盘隔离与权限守卫 100% 不变）。
 class SpaceHubPage extends StatelessWidget {
   const SpaceHubPage({
     super.key,
@@ -57,6 +58,141 @@ class SpaceHubPage extends StatelessWidget {
 
   bool get isFullBleed => activeSubTab == SpaceSubTab.starmap;
 
+  Widget _buildSectionSwitcher(
+    BuildContext context, {
+    required bool darkOverlay,
+    required bool compact,
+  }) {
+    final colors = context.colors;
+    return ListenableBuilder(
+      listenable: Listenable.merge(<Listenable>[
+        controller.identityNotifier,
+        controller.deskUnseenCountNotifier,
+        controller.pendingIncomingDrawerRequestCountNotifier,
+      ]),
+      builder: (context, _) {
+        final residentName = controller.identityNotifier.value.residentSubject;
+        final deskUnseen = controller.deskUnseenCountNotifier.value;
+        final pendingReq = controller.pendingIncomingDrawerRequestCountNotifier.value;
+        final residentLabel = compact
+            ? (residentName.runes.length <= 3 ? '$residentName的抽屉' : 'TA的抽屉')
+            : '$residentName的抽屉';
+
+        Widget pill({
+          required Key key,
+          required String label,
+          required SpaceSubTab tab,
+          int badgeCount = 0,
+        }) {
+          final selected = activeSubTab == tab;
+          final selectedBg = darkOverlay
+              ? const Color(0xFFE8E2D6).withValues(alpha: 0.18)
+              : colors.letterSurface;
+          final selectedFg = darkOverlay ? const Color(0xFFF3EFE6) : colors.inkDeep;
+          final idleFg = darkOverlay
+              ? const Color(0xFFC3BEB4).withValues(alpha: 0.84)
+              : colors.inkQuiet;
+          return Material(
+            color: selected ? selectedBg : Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            child: InkWell(
+              key: key,
+              borderRadius: BorderRadius.circular(14),
+              onTap: () => onSelectSubTab(tab),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 10 : 12,
+                  vertical: compact ? 5.5 : 6,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: compact ? 12.5 : 13,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                        color: selected ? selectedFg : idleFg,
+                      ),
+                    ),
+                    if (badgeCount > 0) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: colors.thresholdAmber,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        final row = SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              pill(
+                key: const Key('desk_section_desk'),
+                label: '桌面',
+                tab: SpaceSubTab.desk,
+                badgeCount: deskUnseen,
+              ),
+              const SizedBox(width: 2),
+              pill(
+                key: const Key('desk_section_my_drawer'),
+                label: '我的抽屉',
+                tab: SpaceSubTab.myDrawer,
+              ),
+              const SizedBox(width: 2),
+              pill(
+                key: const Key('desk_section_resident_drawer'),
+                label: residentLabel,
+                tab: SpaceSubTab.residentDrawer,
+                badgeCount: pendingReq,
+              ),
+              const SizedBox(width: 2),
+              pill(
+                key: const Key('desk_section_starmap'),
+                label: '星图',
+                tab: SpaceSubTab.starmap,
+              ),
+            ],
+          ),
+        );
+
+        if (darkOverlay) {
+          return PsyberGlassSurface(
+            key: const Key('desk_section_switcher'),
+            borderRadius: BorderRadius.circular(18),
+            tintColor: const Color(0xFF1D2633).withValues(alpha: 0.66),
+            borderColor: const Color(0xFFE8E2D6).withValues(alpha: 0.16),
+            padding: const EdgeInsets.all(3),
+            showShadow: true,
+            child: row,
+          );
+        }
+
+        return Container(
+          key: const Key('desk_section_switcher'),
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: colors.celadonWash,
+            borderRadius: BorderRadius.circular(17),
+            border: Border.all(color: colors.hairline.withValues(alpha: 0.7)),
+          ),
+          child: row,
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -68,6 +204,7 @@ class SpaceHubPage extends StatelessWidget {
           controller: controller,
           imagePicker: imagePicker,
           embedded: true,
+          compactEmbeddedHeader: true,
           isWide: isWide,
           desktopSidebarCollapsed: desktopSidebarCollapsed,
           bottomClearance: bottomInsetClearance,
@@ -76,11 +213,21 @@ class SpaceHubPage extends StatelessWidget {
           controller: controller,
           imagePicker: imagePicker,
           embedded: true,
+          scope: DrawerDisplayScope.myOnly,
           isWide: isWide,
           desktopSidebarCollapsed: desktopSidebarCollapsed,
           bottomClearance: bottomInsetClearance,
           requestedTab: requestedDrawerTab,
           requestedTabSeq: drawerTabRequestSeq,
+        ),
+        DrawerPage(
+          controller: controller,
+          imagePicker: imagePicker,
+          embedded: true,
+          scope: DrawerDisplayScope.residentOnly,
+          isWide: isWide,
+          desktopSidebarCollapsed: desktopSidebarCollapsed,
+          bottomClearance: bottomInsetClearance,
         ),
         StarMapCanvasSlot(
           controller: controller,
@@ -92,6 +239,64 @@ class SpaceHubPage extends StatelessWidget {
         ),
       ],
     );
+
+    if (isWide) {
+      final leftPad = desktopSidebarCollapsed ? (isMacOs ? 120.0 : 56.0) : 16.0;
+      if (isFullBleed) {
+        return Stack(
+          key: const Key('space_fullbleed_stack'),
+          children: [
+            Positioned.fill(child: content),
+            Positioned(
+              top: 10,
+              left: leftPad,
+              right: 168,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _buildSectionSwitcher(
+                  context,
+                  darkOverlay: true,
+                  compact: false,
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+
+      return ColoredBox(
+        color: colors.mineralCanvas,
+        child: Column(
+          children: [
+            Padding(
+              padding: EdgeInsets.fromLTRB(leftPad, 12, 56, 10),
+              child: Row(
+                children: [
+                  Text(
+                    '书桌',
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                      color: colors.inkDeep,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Flexible(
+                    child: _buildSectionSwitcher(
+                      context,
+                      darkOverlay: false,
+                      compact: false,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Divider(height: 1, thickness: 1, color: colors.hairline),
+            Expanded(child: content),
+          ],
+        ),
+      );
+    }
 
     if (!showTopSwitcher) {
       return content;
@@ -129,13 +334,6 @@ class SpaceHubPage extends StatelessWidget {
       );
     }
 
-    final pageTitle = switch (activeSubTab) {
-      SpaceSubTab.desk => '书桌',
-      SpaceSubTab.drawer => '抽屉',
-      SpaceSubTab.starmap => null,
-    };
-
-    // 移动端（或无侧栏窄屏）保持清爽顶栏（左抽屉 + 页名 + 右活动），子空间切换由底部独处浮胶囊承接
     final topBar = SafeArea(
       bottom: false,
       child: Padding(
@@ -143,43 +341,56 @@ class SpaceHubPage extends StatelessWidget {
           12,
           (isMacOs && !hasTopActivityBanner) ? 28 : 8,
           12,
-          8,
+          6,
         ),
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            if (onOpenMobileStatus != null)
-              wrapActionButton(
-                tooltip: '打开侧边栏',
-                icon: PhosphorIconsLight.sidebarSimple,
-                size: 20,
-                onPressed: onOpenMobileStatus!,
-              )
-            else
-              const SizedBox(width: 38),
-            Expanded(
-              child: pageTitle == null
-                  ? const SizedBox.shrink()
-                  : Center(
-                      child: Text(
-                        pageTitle,
-                        key: const Key('space_mobile_page_title'),
-                        style: PsyberTheme.editorialSerif.copyWith(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w600,
-                          color: colors.inkDeep,
+            Row(
+              children: [
+                if (onOpenMobileStatus != null)
+                  wrapActionButton(
+                    tooltip: '打开侧边栏',
+                    icon: PhosphorIconsLight.sidebarSimple,
+                    size: 20,
+                    onPressed: onOpenMobileStatus!,
+                  )
+                else
+                  const SizedBox(width: 38),
+                Expanded(
+                  child: darkOverlay
+                      ? const SizedBox.shrink()
+                      : Center(
+                          child: Text(
+                            '书桌',
+                            key: const Key('space_mobile_page_title'),
+                            style: PsyberTheme.editorialSerif.copyWith(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
+                ),
+                if (onOpenRightActivity != null)
+                  wrapActionButton(
+                    tooltip: '最近活动',
+                    icon: PhosphorIconsLight.squaresFour,
+                    size: 20,
+                    onPressed: onOpenRightActivity!,
+                  )
+                else
+                  const SizedBox(width: 38),
+              ],
             ),
-            if (onOpenRightActivity != null)
-              wrapActionButton(
-                tooltip: '常用活动',
-                icon: PhosphorIconsLight.squaresFour,
-                size: 20,
-                onPressed: onOpenRightActivity!,
-              )
-            else
-              const SizedBox(width: 38),
+            const SizedBox(height: 6),
+            Center(
+              child: _buildSectionSwitcher(
+                context,
+                darkOverlay: darkOverlay,
+                compact: true,
+              ),
+            ),
           ],
         ),
       ),
@@ -195,11 +406,14 @@ class SpaceHubPage extends StatelessWidget {
       );
     }
 
-    return Column(
-      children: [
-        topBar,
-        Expanded(child: content),
-      ],
+    return ColoredBox(
+      color: colors.mineralCanvas,
+      child: Column(
+        children: [
+          topBar,
+          Expanded(child: content),
+        ],
+      ),
     );
   }
 }
