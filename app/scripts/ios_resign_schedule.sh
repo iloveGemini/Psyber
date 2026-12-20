@@ -5,7 +5,8 @@ set -euo pipefail
 # 用法：
 #   ./app/scripts/ios_resign_schedule.sh install     # 安装并启用后台定时任务
 #   ./app/scripts/ios_resign_schedule.sh status      # 查看定时任务与最近续签状态
-#   ./app/scripts/ios_resign_schedule.sh run-now     # 立即触发一次强制续签
+#   ./app/scripts/ios_resign_schedule.sh run-now           # 立即编译安装（仅临期时才强制拉新描述文件）
+#   ./app/scripts/ios_resign_schedule.sh run-now --renew   # 强制备份移走旧缓存并向 Apple 拉取新描述文件
 #   ./app/scripts/ios_resign_schedule.sh logs        # 查看最近续签日志
 #   ./app/scripts/ios_resign_schedule.sh uninstall   # 停用并删除定时任务
 
@@ -33,7 +34,7 @@ usage() {
   install     生成 ~/Library/LaunchAgents/com.psyber.ios-resign.plist 并启用定时任务
   uninstall   停用并删除该定时任务
   status      查看 launchd 注册状态与最近续签记录
-  run-now     立即强制执行一次续签与无线安装（等价于 ios_resign.sh --force）
+  run-now [--renew] [--dry-run]   立即编译并无线安装；仅临期时才刷新描述文件（加 --renew 可强行拉新）
   logs        打印最近 60 行续签日志
 EOF
 }
@@ -122,7 +123,8 @@ case "${CMD}" in
     "${RESIGN_SCRIPT}" --status
     ;;
   run-now)
-    exec "${RESIGN_SCRIPT}" --force
+    shift
+    exec "${RESIGN_SCRIPT}" --force "$@"
     ;;
   logs)
     LOG_FILE="${IOS_RESIGN_STATE_DIR}/resign.log"

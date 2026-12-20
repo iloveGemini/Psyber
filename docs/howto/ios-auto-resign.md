@@ -6,9 +6,9 @@
 
 ## 工作原理（为什么不会丢数据）
 
-1. **周期检查**：macOS 后台定时任务（`launchd`）每 **4 小时** 检查一次本地状态文件（`~/.psyber/ios-resign/state.json`）；距离上次成功未满 **5 天** 时直接秒跳过，几乎不占用 CPU。
-2. **先探测再编译**：满 5 天后，先用 Xcode 自带的 `xcrun devicectl` 探测你的 iPhone 是否在同局域网在线（或插着 USB）。如果人刚好在外面没连家里 Wi-Fi，脚本**不会空耗编译**，也不推进计时，等下次回家连上 Wi-Fi 后的下一次巡检自动补签。
-3. **续签并无线覆盖安装**：设备在线时，调用 `xcodebuild -allowProvisioningUpdates` 向 Apple 拉取新的 7 天描述文件并编译 `Release` 包（可脱离电脑随时在手机独立启动），再用 `devicectl` 无线覆盖安装到 iPhone。
+1. **按真实到期日巡检**：macOS 后台定时任务（`launchd`）每 **4 小时** 检查一次本地状态文件（`~/.psyber/ios-resign/state.json`）里**手机实际已装描述文件的真实到期时间**；剩余时间大于阈值（默认 **2 天**，由 `7 - IOS_RESIGN_INTERVAL_DAYS` 推导）时直接秒跳过。平时用 `run-now` 推新包或用 Xcode 调试都不会把续签倒计时装乱。
+2. **先探测再编译**：进入临期窗口后，先用 Xcode 自带的 `xcrun devicectl` 探测你的 iPhone 是否在同局域网在线（或插着 USB）。如果人刚好在外面没连家里 Wi-Fi，脚本**不会空耗编译**，也不推进到期记录，等下次回家连上 Wi-Fi 后的下一次巡检自动补签。
+3. **安全刷新描述文件并无线覆盖安装**：设备在线且本地缓存描述文件已临期（或显式加 `--renew`）时，先临时备份移走匹配当前 Bundle ID 的旧 `.mobileprovision` 缓存，再调用 `xcodebuild -allowProvisioningUpdates` 向 Apple 拉取新的 7 天描述文件并编译 `Release` 包（若编译或登录失败会自动还原旧缓存），最后校验到期时间后用 `devicectl` 无线覆盖安装到 iPhone。若未临期且未加 `--renew`，日常推包直接沿用本地有效缓存，更快且不打扰续签记录。
 4. **数据零丢失**：只要 Bundle ID 与签名团队不变，覆盖安装会完整保留 Keychain 配对令牌、服务端地址和本地地理围栏配置。
 
 ---
@@ -57,8 +57,11 @@
 # 查看最近 60 行运行日志
 ./app/scripts/ios_resign_schedule.sh logs
 
-# 随时手动立即重签并推一版最新代码到手机
+# 随时手动推一版最新代码到手机（仅在描述文件临期时才强制拉新，不打乱续签日期）
 ./app/scripts/ios_resign_schedule.sh run-now
+
+# 强制先备份移走旧缓存并向 Apple 申请一张新的 7 天描述文件
+./app/scripts/ios_resign_schedule.sh run-now --renew
 
 # 停用并彻底移除后台定时任务
 ./app/scripts/ios_resign_schedule.sh uninstall
@@ -73,8 +76,9 @@
 | `IOS_DEVICE_ID` | 字符串 | 空（自动选唯一设备） | 填写 `identifier` / `UDID` / 设备名，多台设备时避免选错手机 |
 | `IOS_DEVELOPMENT_TEAM` | 字符串 | 空（沿用 Xcode 工程） | 无需改工程文件即可临时指定个人 Team ID |
 | `IOS_BUILD_MODE` | 枚举 | `release` | 必须用 `release` 或 `profile` 才能脱离电脑直接点击图标启动；`debug` 无法离线打开 |
-| `IOS_RESIGN_INTERVAL_DAYS` | 天 | `5` | 调小（如 `4`）更稳妥但更频繁触发安装；调大（如 `6`）留给手机离家时的缓冲更短 |
-| `IOS_WARN_AFTER_DAYS` | 天 | `6` | 超过几天一直未连上手机时开始发桌面提醒，建议比 `7` 天少至少 1 天 |
+| `IOS_RESIGN_INTERVAL_DAYS` | 天 | `5` | 推导自动续签触发窗口（`7 - 本值`，默认剩余 ≤ `2` 天触发）；调小更早续签，调大（如 `6`）缓冲更短 |
+| `IOS_RENEW_BEFORE_DAYS` | 天 | 空（按 `7 - IOS_RESIGN_INTERVAL_DAYS` 推导） | 直接指定剩余多少天内触发刷新；调大更早换新，调小（如 `1`）仅最后 24 小时才重签 |
+| `IOS_WARN_AFTER_DAYS` | 天 | `6` | 推导临期提醒窗口（剩余 ≤ `7 - 本值` 天，默认 `1` 天）且仍未连上手机时发桌面提醒 |
 | `IOS_CHECK_INTERVAL_SEC` | 秒 | `14400`（4 小时） | 调小可在回家连上 Wi-Fi 后更快补签；未到期时跳过几乎零开销 |
 | `IOS_NOTIFY_ON_SUCCESS` | 布尔 | `true` | 成功无线重装后是否弹出 macOS 系统通知 |
 | `IOS_NOTIFY_ON_FAILURE` | 布尔 | `true` | 编译签名报错或超期未连上手机时是否弹出 macOS 系统通知 |
