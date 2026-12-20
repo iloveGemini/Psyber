@@ -1257,6 +1257,7 @@ class TimelineItem {
   bool get isMemoryTask => kind == 'memory_task';
   bool get isSilence => kind == 'silence' || isSilentWake;
   bool get isShareOpened => kind == 'share.opened';
+  bool get isHubNoteOpened => kind == 'hub.note.opened';
   bool get isSystemNotice =>
       role == 'system' ||
       kind == 'door.updated' ||

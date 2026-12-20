@@ -265,7 +265,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -276,7 +276,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened')
                ORDER BY seq DESC
                LIMIT ?`,
             )

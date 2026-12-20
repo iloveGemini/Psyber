@@ -122,7 +122,7 @@ class MobileFloatingHeader extends StatelessWidget {
                     key: rightButtonKey,
                     child: _FloatingIconButton(
                       key: const Key('right_drawer_button'),
-                      tooltip: '常用活动',
+                      tooltip: '最近活动',
                       onPressed: onOpenRightDrawer,
                       child: Stack(
                         clipBehavior: Clip.none,

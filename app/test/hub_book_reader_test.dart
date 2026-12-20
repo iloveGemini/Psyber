@@ -7,10 +7,12 @@ import 'package:psyber_app/core/network/api_client.dart' show ApiException;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/activities/activity_banner_slot.dart';
+import 'package:psyber_app/features/chat/chat_page.dart';
 import 'package:psyber_app/features/hub/book_file_picker.dart';
 import 'package:psyber_app/features/hub/book_reader_page.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
+import 'package:psyber_app/features/shell/root_overlay_host.dart';
 import 'package:psyber_app/shared/theme.dart';
 
 import 'psyber_app_test.dart' show FakePsyberApiClient;
@@ -79,15 +81,13 @@ void main() {
     expect(find.text('EPUB'), findsOneWidget);
     expect(find.text('2 章'), findsOneWidget);
 
-    // 4. 点进详情页并点击「开始阅读」进入暖纸阅读器
+    // 4. Spec 12 Phase 1：有正文电子书点击卡片主体直接进入暖纸阅读器，跳过详情页
     await tester.tap(find.text('星海漫游'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('hub_book_open_reader_button')), findsOneWidget);
-    await tester.tap(find.byKey(const Key('hub_book_open_reader_button')));
     await tester.pumpAndSettle();
 
     // 5. 阅读器展示第 1 章正文（带自由划词 SelectionArea），进入多选段落可复选并展示摘录/批注/带这段去聊
     expect(find.byType(BookReaderPage), findsOneWidget);
+    expect(find.byKey(const Key('reader_book_detail_button')), findsOneWidget);
     expect(find.byType(SelectionArea), findsOneWidget);
     expect(find.text('第一章 启程'), findsWidgets);
     expect(find.textContaining('窗外的雨敲在老旧舷窗上'), findsOneWidget);
@@ -1004,9 +1004,16 @@ void main() {
       ),
     };
 
+    final navKey = GlobalKey<NavigatorState>();
     await tester.pumpWidget(
       MaterialApp(
+        navigatorKey: navKey,
         theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          child: child ?? const SizedBox.shrink(),
+        ),
         home: BookReaderPage(
           controller: controller,
           itemId: bookId,
@@ -1093,9 +1100,16 @@ void main() {
       ),
     };
 
+    final navKey = GlobalKey<NavigatorState>();
     await tester.pumpWidget(
       MaterialApp(
+        navigatorKey: navKey,
         theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          child: child ?? const SizedBox.shrink(),
+        ),
         home: BookReaderPage(
           controller: controller,
           itemId: bookId,
@@ -1270,6 +1284,63 @@ void main() {
     await tester.tap(find.byKey(const Key('reader_prefs_reset')));
     await tester.pumpAndSettle();
     expect(controller.readerPreferencesNotifier.value, const ReaderPreferences());
+  });
+
+  testWidgets('hub.note.opened 内部回执不渲染在聊天时间线', (tester) async {
+    final api = FakePsyberApiClient()
+      ..history = <TimelineItem>[
+        TimelineItem.fromJson(const <String, dynamic>{
+          'id': 'ev_chat_1',
+          'seq': 1,
+          'sessionId': 'sess_1',
+          'turnId': 'turn_1',
+          'role': 'assistant',
+          'kind': 'chat',
+          'content': '最近在看这本书',
+          'createdAt': 1795046400000,
+        }),
+        TimelineItem.fromJson(const <String, dynamic>{
+          'id': 'ev_hub_note_open_1',
+          'seq': 2,
+          'sessionId': 'system',
+          'turnId': 'sys_1',
+          'role': 'system',
+          'kind': 'hub.note.opened',
+          'content': '对方拆阅了你在《测试书籍》（第 3 章）的剧透折叠批注',
+          'createdAt': 1795046405000,
+        }),
+      ];
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    await controller.initialize();
+
+    expect(api.history[1].isHubNoteOpened, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: ChatPage(controller: controller),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(controller.timelineNotifier.value.length, 2);
+    expect(find.text('最近在看这本书', findRichText: true), findsOneWidget);
+    expect(find.textContaining('拆阅了你在', findRichText: true), findsNothing);
   });
 }
 

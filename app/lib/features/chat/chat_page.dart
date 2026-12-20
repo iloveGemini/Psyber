@@ -21,8 +21,7 @@ import '../../../shared/link_opener.dart';
 import '../../../shared/theme.dart';
 import '../activities/activity_banner_slot.dart' show ActivityBannerSlot;
 import '../activities/cinema_character_proposals.dart' show showCinemaProposalsDialog;
-import '../music/music_drawer_sheet.dart';
-import '../music/music_mini_capsule.dart';
+
 import '../settings/settings_panel.dart';
 import 'widgets/adaptive_composer.dart';
 import 'widgets/app_drawers.dart';
@@ -113,6 +112,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (widget.controller.timelineNotifier.value.isNotEmpty) {
       _scheduleInitialScrollToBottom();
     }
+    widget.controller.chatDraftNotifier.addListener(_onExternalDraftChanged);
     unawaited(_restoreDraft());
     DesktopMediaBridge.listenDropEvents(
       onDragStateChanged: (active) {
@@ -134,6 +134,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     _inputController.value = TextEditingValue(
       text: draft,
       selection: TextSelection.collapsed(offset: draft.length),
+    );
+  }
+
+  void _onExternalDraftChanged() {
+    if (!mounted) return;
+    final external = widget.controller.chatDraftNotifier.value;
+    if (_inputController.text == external) return;
+    _lastSavedDraft = external;
+    _inputController.value = TextEditingValue(
+      text: external,
+      selection: TextSelection.collapsed(offset: external.length),
     );
   }
 
@@ -289,6 +300,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.timelineNotifier.removeListener(_onStreamOrTimelineUpdated);
     widget.controller.pendingCinemaAudioNotifier.removeListener(_onPendingCinemaAudioChanged);
     widget.controller.pendingComposerQuoteNotifier.removeListener(_onPendingComposerQuoteChanged);
+    widget.controller.chatDraftNotifier.removeListener(_onExternalDraftChanged);
     _scrollController.removeListener(_onScroll);
     _inputController.removeListener(_onDraftChanged);
     DesktopMediaBridge.clearDropEvents();
@@ -861,7 +873,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           !item.isSilence &&
           !item.isMemoryTask &&
           !item.isSystemNotice &&
-          !item.isShareOpened) {
+          !item.isShareOpened &&
+          !item.isHubNoteOpened) {
         return item.id;
       }
     }
@@ -1751,6 +1764,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
                                                           Widget entry;
                                                           if (item.isShareOpened ||
+                                                              item.isHubNoteOpened ||
                                                               item.isCinemaRelay) {
                                                             entry = const SizedBox.shrink();
                                                           } else if (item.isWakeTrigger) {
@@ -1834,7 +1848,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                                               next.seq >
                                                                                   item.seq &&
                                                                               !next
-                                                                                  .isShareOpened,
+                                                                                  .isShareOpened &&
+                                                                              !next
+                                                                                  .isHubNoteOpened,
                                                                         );
                                                             final prevVisibleItem =
                                                                 msgIndex > 0
@@ -2126,7 +2142,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                             valueListenable: widget.controller.activeActivityNotifier,
                             builder: (context, activity, _) => IconButton(
                               key: const Key('right_drawer_button'),
-                              tooltip: '常用活动',
+                              tooltip: '最近活动',
                               icon: Stack(
                                 clipBehavior: Clip.none,
                                 children: [
@@ -2160,17 +2176,6 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      ),
-                    if (!widget.embedded)
-                      MusicMiniCapsule(
-                        controller: widget.controller.musicController,
-                        viewportSize: constraints.biggest,
-                        onOpenDrawer: () => unawaited(
-                          showMusicDrawerSheet(
-                            context,
-                            controller: widget.controller,
                           ),
                         ),
                       ),

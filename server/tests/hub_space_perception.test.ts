@@ -154,6 +154,9 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
       const unnoticed = rt.events.listUnnoticedEvents(20);
       const openedEvents = unnoticed.filter((e) => e.kind === "hub.note.opened");
       expect(openedEvents.length).toBe(1);
+      // 仅作为 <events_notice> 与 Pulse 的内部回执，绝不混入前台对话时间线
+      const historyItems = rt.events.listHistory({ limit: 50 }).items;
+      expect(historyItems.some((e) => e.kind === "hub.note.opened")).toBe(false);
 
       // 4. 第二轮对话：<events_notice> 应包含拆阅回执，且 <activity_hub> 不再重复“对方近期架上动向”
       const prompt2 = await sendChatAndWait(rt, token, "刚刚看了你的批注", seenPrompts);

@@ -311,9 +311,15 @@ describe("感知唤醒细化、工具语义兜底、共享空间未看提醒与�
 
       const unseen3 = (await (await rt.app.request("/api/v1/space/unseen", { headers })).json()) as {
         hubCount: number;
+        bookUnseen: number;
+        musicUnseen: number;
+        screenUnseen: number;
         hubItemIds: string[];
       };
       expect(unseen3.hubCount).toBe(1);
+      expect(unseen3.musicUnseen).toBe(1);
+      expect(unseen3.bookUnseen).toBe(0);
+      expect(unseen3.screenUnseen).toBe(0);
       expect(unseen3.hubItemIds).toEqual([playlistId]);
 
       const hubList = (await (
@@ -331,8 +337,62 @@ describe("感知唤醒细化、工具语义兜底、共享空间未看提醒与�
       expect(detailRes.status).toBe(200);
       const unseen4 = (await (await rt.app.request("/api/v1/space/unseen", { headers })).json()) as {
         hubCount: number;
+        musicUnseen: number;
       };
       expect(unseen4.hubCount).toBe(0);
+      expect(unseen4.musicUnseen).toBe(0);
+
+      // Spec 12 Phase 1：按品类拆分未看计数（book / screen），且直进阅读器读取目录自动消红点
+      const bookItem = rt.hub.createItem({
+        kind: "book",
+        title: "百年孤独",
+        createdBy: "resident",
+        status: "doing",
+      });
+      const screenItem = rt.hub.createItem({
+        kind: "screen",
+        title: "漫长的季节",
+        createdBy: "resident",
+        status: "doing",
+      });
+      rt.hub.markResidentUpdate(bookItem.item.id, "note");
+      rt.hub.markResidentUpdate(screenItem.item.id, "item");
+
+      const unseenByKind = (await (
+        await rt.app.request("/api/v1/space/unseen", { headers })
+      ).json()) as {
+        hubCount: number;
+        bookUnseen: number;
+        musicUnseen: number;
+        screenUnseen: number;
+      };
+      expect(unseenByKind.hubCount).toBe(2);
+      expect(unseenByKind.bookUnseen).toBe(1);
+      expect(unseenByKind.musicUnseen).toBe(0);
+      expect(unseenByKind.screenUnseen).toBe(1);
+
+      // 直进阅读器调用 book/toc（非 peek）自动消掉 book 未看，不影响 screen
+      const tocPeekRes = await rt.app.request(
+        `/api/v1/hub/items/${bookItem.item.id}/book/toc?peek=1`,
+        { headers },
+      );
+      expect(tocPeekRes.status).toBe(200);
+      const unseenAfterTocPeek = (await (
+        await rt.app.request("/api/v1/space/unseen", { headers })
+      ).json()) as { bookUnseen: number };
+      expect(unseenAfterTocPeek.bookUnseen).toBe(1);
+
+      const tocRes = await rt.app.request(
+        `/api/v1/hub/items/${bookItem.item.id}/book/toc`,
+        { headers },
+      );
+      expect(tocRes.status).toBe(200);
+      const unseenAfterToc = (await (
+        await rt.app.request("/api/v1/space/unseen", { headers })
+      ).json()) as { hubCount: number; bookUnseen: number; screenUnseen: number };
+      expect(unseenAfterToc.hubCount).toBe(1);
+      expect(unseenAfterToc.bookUnseen).toBe(0);
+      expect(unseenAfterToc.screenUnseen).toBe(1);
     } finally {
       await rt.stop();
       await fs.rm(tmpDir, { recursive: true, force: true });

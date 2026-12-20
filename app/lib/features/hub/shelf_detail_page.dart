@@ -27,6 +27,7 @@ class ShelfDetailPage extends StatefulWidget {
     this.imagePicker,
     this.bookFilePicker,
     this.onDiscussInChat,
+    this.onOpenBookReader,
   });
 
   final AppController controller;
@@ -40,6 +41,7 @@ class ShelfDetailPage extends StatefulWidget {
   final ImageFilePicker? imagePicker;
   final BookFilePicker? bookFilePicker;
   final VoidCallback? onDiscussInChat;
+  final void Function(int? chapter, int? para)? onOpenBookReader;
 
   @override
   State<ShelfDetailPage> createState() => _ShelfDetailPageState();
@@ -2057,6 +2059,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   }
 
   Future<void> _openBookReader({int? chapter, int? para}) async {
+    if (widget.onOpenBookReader != null) {
+      widget.onOpenBookReader!(chapter, para);
+      return;
+    }
     final detail = _detail;
     if (detail == null) return;
     final userPart = detail.userParticipant;

@@ -9,11 +9,11 @@ import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../core/storage/session_storage.dart';
+import '../../shared/media_actions.dart';
 import '../../shared/theme.dart';
-import '../music/music_drawer_sheet.dart';
-import '../music/music_mini_capsule.dart';
 import 'hub_models.dart';
 import 'reader_font_loader.dart';
+import 'shelf_detail_page.dart';
 
 final RegExp _bookImageTokenRe = RegExp(
   r'^\[image:media:([a-fA-F0-9]{64})(?:\|([^\]]+))?\]$',
@@ -111,6 +111,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   // 宽屏右侧伴读栏状态（0=本章批注, 1=边读边聊）
   bool _showSidePanel = true;
+  bool _detailPageOpen = false;
+  ReaderOverlayState? _lastReportedOverlayState;
   int _sideTab = 0;
 
   Timer? _syncDebounce;
@@ -173,6 +175,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   @override
   void dispose() {
+    final controller = widget.controller;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      controller.updateReaderOverlayState(const ReaderOverlayState());
+    });
     unawaited(widget.controller.perceptionReporter.clearInAppActivity('reading'));
     _syncDebounce?.cancel();
     if (_loadedChapters.isNotEmpty &&
@@ -1028,7 +1034,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
 
   void _showImageLightbox(String url, Map<String, String> headers, String? caption) {
     final colors = _paletteFor(context).colors;
-    showDialog<void>(
+    unawaited(
+      runWithPsyberLightboxOverlay(
+        () => showDialog<void>(
       context: context,
       builder: (ctx) => Theme(
         data: PsyberTheme.fromColors(colors),
@@ -1086,6 +1094,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
             ),
           ),
         ),
+      ),
+    ),
       ),
     );
   }
@@ -1577,6 +1587,43 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ),
       ),
     );
+  }
+
+  Future<void> _openBookDetailPage() async {
+    setState(() => _detailPageOpen = true);
+    ({int? chapter, int? para})? jumpTarget;
+    bool? deleted;
+    try {
+      deleted = await Navigator.of(context).push<bool>(
+        MaterialPageRoute<bool>(
+          builder: (detailCtx) => ShelfDetailPage(
+            controller: widget.controller,
+            itemId: widget.itemId,
+            initialTitle: widget.bookTitle,
+            onDiscussInChat: widget.onDiscussInChat,
+            onOpenBookReader: (chapter, para) {
+              jumpTarget = (chapter: chapter, para: para);
+              Navigator.of(detailCtx).pop(false);
+            },
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _detailPageOpen = false);
+      }
+    }
+    if (!mounted) return;
+    if (deleted == true) {
+      unawaited(Navigator.of(context).maybePop());
+      return;
+    }
+    final target = jumpTarget;
+    if (target != null && target.chapter != null) {
+      unawaited(_goToChapter(target.chapter!, targetPara: target.para ?? 0));
+    } else {
+      unawaited(_refreshActiveChapterSilent());
+    }
   }
 
   void _showMobileNotesSheet() {
@@ -3202,6 +3249,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               onPressed: _showTypographyMenu,
                               icon: const Icon(PhosphorIconsLight.textAa, size: 20),
                             ),
+                            IconButton(
+                              key: const Key('reader_book_detail_button'),
+                              tooltip: '书籍手账与批注',
+                              onPressed: () => unawaited(_openBookDetailPage()),
+                              icon: const Icon(PhosphorIconsLight.notebook, size: 20),
+                            ),
                             if (isWide)
                               IconButton(
                                 tooltip: _showSidePanel ? '收起伴读栏' : '展开伴读栏',
@@ -3486,9 +3539,23 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     final mediaPadding = MediaQuery.paddingOf(context);
     final topSafe = mediaPadding.top;
-    final bottomSafe = mediaPadding.bottom;
     final chromeVisible = isWide || _showChrome || _multiSelectMode;
     final showMobileChromeOverlays = !isWide && !_loading && _error == null;
+    final nextOverlayState = _detailPageOpen
+        ? const ReaderOverlayState()
+        : ReaderOverlayState(
+            active: true,
+            wideSidePanelOpen: isWide && _showSidePanel,
+            multiSelectMode: _multiSelectMode,
+            hasMobileFooter: showMobileChromeOverlays && !_multiSelectMode,
+          );
+    if (_lastReportedOverlayState != nextOverlayState) {
+      _lastReportedOverlayState = nextOverlayState;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.controller.updateReaderOverlayState(nextOverlayState);
+      });
+    }
     final overlayStyle = colors.isDark
         ? SystemUiOverlayStyle.light
         : SystemUiOverlayStyle.dark;
@@ -3549,20 +3616,6 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   _buildMobileSubtleFooter(colors),
                 _buildTopChrome(colors, isWide),
                 if (_multiSelectMode) _buildMultiSelectBar(colors),
-                MusicMiniCapsule(
-                  controller: widget.controller.musicController,
-                  viewportSize: constraints.biggest,
-                  preferBottom: true,
-                  bottomClearance: _multiSelectMode
-                      ? math.max(88.0, bottomSafe + 76.0)
-                      : (showMobileChromeOverlays ? bottomSafe + 46.0 : 20.0),
-                  onOpenDrawer: () => unawaited(
-                    showMusicDrawerSheet(
-                      context,
-                      controller: widget.controller,
-                    ),
-                  ),
-                ),
               ],
             ),
           ),

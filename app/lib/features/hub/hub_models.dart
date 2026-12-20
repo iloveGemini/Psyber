@@ -23,6 +23,37 @@ int encodeBookProgress(int chapterIndex, [int paraIndex = 0]) {
   );
 }
 
+({int season, int episode, int sec}) decodeScreenProgress(int progressValue) {
+  if (progressValue <= 0) {
+    return (season: 0, episode: 0, sec: 0);
+  }
+  final season = progressValue ~/ 1000000;
+  final rem = progressValue % 1000000;
+  final episode = rem ~/ 10000;
+  final sec = rem % 10000;
+  return (season: season, episode: episode, sec: sec);
+}
+
+/// 书架卡片 / 「最近在读」展示用的轻量阅读进度比例（0.0..1.0）；无法估算时返回 null。
+double? estimateBookProgressFraction(HubItemSummary summary) {
+  final item = summary.item;
+  if (!item.isBook || !item.bookHasContent) return null;
+  final user = summary.userParticipant;
+  if (user == null) return null;
+  if (user.status == 'done') return 1.0;
+  final pctMatch = RegExp(r'(\d{1,3})\s*%').firstMatch(user.progressLabel ?? '');
+  if (pctMatch != null) {
+    final pct = int.tryParse(pctMatch.group(1) ?? '');
+    if (pct != null) return (pct / 100.0).clamp(0.0, 1.0);
+  }
+  final totalCh = item.chapterCount ?? 0;
+  final decoded = decodeBookProgress(user.progressValue);
+  if (decoded.chapterIndex > 0 && totalCh > 0) {
+    return ((decoded.chapterIndex - 1) / totalCh).clamp(0.02, 0.99);
+  }
+  return null;
+}
+
 const List<String> hubParticipantStatuses = <String>[
   'want',
   'doing',

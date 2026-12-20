@@ -2689,12 +2689,18 @@ export function createApp(deps: AppDeps): Hono {
   }
   app.get("/api/v1/space/unseen", async (c) => {
     const deskPaths = deps.space ? await deps.space.getDeskUnseenPaths() : [];
-    const hubItemIds = deps.hub && deps.hub.isEnabled() ? deps.hub.getUnseenItemIds() : [];
+    const hubUnseen =
+      deps.hub && deps.hub.isEnabled()
+        ? deps.hub.getUnseenSummary()
+        : { itemIds: [], bookUnseen: 0, musicUnseen: 0, screenUnseen: 0 };
     return c.json({
       deskCount: deskPaths.length,
-      hubCount: hubItemIds.length,
+      hubCount: hubUnseen.itemIds.length,
+      bookUnseen: hubUnseen.bookUnseen,
+      musicUnseen: hubUnseen.musicUnseen,
+      screenUnseen: hubUnseen.screenUnseen,
       deskPaths,
-      hubItemIds,
+      hubItemIds: hubUnseen.itemIds,
     });
   });
 

@@ -10,20 +10,21 @@ import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
 import '../../../shared/theme.dart';
 import '../../activities/cinema_character_proposals.dart';
-import '../../hub/shelf_page.dart';
+import '../../hub/book_reader_page.dart';
+import '../../hub/hub_models.dart';
+import '../../hub/living_space_pages.dart';
 import '../../music/music_drawer_sheet.dart';
 import '../../settings/settings_panel.dart';
 import '../../space/desk_page.dart';
-import '../../space/drawer_page.dart';
 import 'dual_status_card.dart';
 
-/// 桌面侧边栏与空间壳共用的导航目标（Spec 10 §1.1）。
+/// 五生活空间一级导航目标（Spec 12 §2.1：对话 / 书桌 / 书架 / 唱片机 / 影院）。
 enum RoomNavDestination {
   chat,
   desk,
-  drawer,
-  starmap,
-  shelf,
+  bookshelf,
+  turntable,
+  cinema,
 }
 
 /// 左区面板正文：复用于窄屏遮罩抽屉与宽屏可折叠侧边栏。
@@ -47,7 +48,7 @@ class LeftArchivePanelContent extends StatefulWidget {
   final VoidCallback? onCollapse;
   final ImageFilePicker? imagePicker;
   final RoomNavDestination? activeDestination;
-  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
+  final ValueChanged<RoomNavDestination>? onSelectDestination;
 
   @override
   State<LeftArchivePanelContent> createState() => _LeftArchivePanelContentState();
@@ -56,16 +57,12 @@ class LeftArchivePanelContent extends StatefulWidget {
 class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
   final GlobalKey _appearanceAnchorKey = GlobalKey();
 
-  void _navigateTo(
-    BuildContext context,
-    RoomNavDestination dest, {
-    int drawerInitialTab = 0,
-  }) {
+  void _navigateTo(BuildContext context, RoomNavDestination dest) {
     if (widget.onSelectDestination != null) {
       if (!widget.isSidebar) {
         Navigator.of(context).pop();
       }
-      widget.onSelectDestination!(dest, drawerInitialTab: drawerInitialTab);
+      widget.onSelectDestination!(dest);
       return;
     }
     final navigator = Navigator.of(context);
@@ -74,7 +71,6 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
     }
     switch (dest) {
       case RoomNavDestination.chat:
-      case RoomNavDestination.starmap:
         return;
       case RoomNavDestination.desk:
         unawaited(
@@ -84,22 +80,27 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
             ),
           ),
         );
-      case RoomNavDestination.drawer:
+      case RoomNavDestination.bookshelf:
         unawaited(
           navigator.push<void>(
             MaterialPageRoute<void>(
-              builder: (_) => DrawerPage(
-                controller: widget.controller,
-                initialTab: drawerInitialTab,
-              ),
+              builder: (_) => BookshelfPage(controller: widget.controller),
             ),
           ),
         );
-      case RoomNavDestination.shelf:
+      case RoomNavDestination.turntable:
         unawaited(
           navigator.push<void>(
             MaterialPageRoute<void>(
-              builder: (_) => ShelfPage(controller: widget.controller),
+              builder: (_) => TurntablePage(controller: widget.controller),
+            ),
+          ),
+        );
+      case RoomNavDestination.cinema:
+        unawaited(
+          navigator.push<void>(
+            MaterialPageRoute<void>(
+              builder: (_) => CinemaPage(controller: widget.controller),
             ),
           ),
         );
@@ -193,69 +194,75 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                   ),
                 ),
               ],
-              ValueListenableBuilder<int>(
-                valueListenable: controller.deskUnseenCountNotifier,
-                builder: (context, deskUnseen, _) => _SidebarNavTile(
-                  key: const Key('open_desk_entry'),
-                  icon: PhosphorIconsLight.desk,
-                  iconColor: colors.accent,
-                  label: '书桌',
-                  subtitle: isRoomShellMode ? null : '双方共享的便签、随笔、清单与门缝纸条',
-                  badgeCount: deskUnseen,
-                  selected: activeDestination == RoomNavDestination.desk,
-                  onTap: () => _navigateTo(context, RoomNavDestination.desk),
-                ),
+              ListenableBuilder(
+                listenable: Listenable.merge(<Listenable>[
+                  controller.deskUnseenCountNotifier,
+                  controller.pendingIncomingDrawerRequestCountNotifier,
+                ]),
+                builder: (context, _) {
+                  final deskBadge = controller.deskUnseenCountNotifier.value +
+                      controller.pendingIncomingDrawerRequestCountNotifier.value;
+                  return _SidebarNavTile(
+                    key: const Key('open_desk_entry'),
+                    icon: PhosphorIconsLight.desk,
+                    iconColor: colors.accent,
+                    label: '书桌',
+                    subtitle: isRoomShellMode ? null : '共享桌面、私密抽屉与记忆星图',
+                    badgeCount: deskBadge,
+                    selected: activeDestination == RoomNavDestination.desk,
+                    onTap: () => _navigateTo(context, RoomNavDestination.desk),
+                  );
+                },
               ),
-              ValueListenableBuilder<int>(
-                valueListenable: controller.pendingIncomingDrawerRequestCountNotifier,
-                builder: (context, pendingCount, _) => ValueListenableBuilder<IdentityInfo>(
-                  valueListenable: controller.identityNotifier,
-                  builder: (context, identity, _) => _SidebarNavTile(
-                    key: const Key('open_drawer_entry'),
-                    icon: PhosphorIconsLight.lock,
-                    iconColor: colors.thresholdAmber,
-                    label: '抽屉',
-                    subtitle: isRoomShellMode
-                        ? null
-                        : (pendingCount > 0
-                            ? '${identity.residentSubject}发来 $pendingCount 条查阅请求'
-                            : '我的随手记/私藏匣 · ${identity.residentSubject}的抽屉'),
-                    badgeCount: pendingCount,
-                    selected: activeDestination == RoomNavDestination.drawer,
-                    onTap: () => _navigateTo(
-                      context,
-                      RoomNavDestination.drawer,
-                      drawerInitialTab: pendingCount > 0 ? 1 : 0,
-                    ),
-                  ),
-                ),
-              ),
-              if (isRoomShellMode)
-                _SidebarNavTile(
-                  key: const Key('open_starmap_entry'),
-                  icon: PhosphorIconsLight.sparkle,
-                  label: '星图',
-                  selected: activeDestination == RoomNavDestination.starmap,
-                  onTap: () => _navigateTo(context, RoomNavDestination.starmap),
-                ),
               ValueListenableBuilder<SettingsSnapshot?>(
                 valueListenable: controller.settingsNotifier,
                 builder: (context, settings, _) {
                   if (settings != null && !settings.hubEnabled) {
                     return const SizedBox.shrink();
                   }
-                  return ValueListenableBuilder<int>(
-                    valueListenable: controller.hubUnseenCountNotifier,
-                    builder: (context, hubUnseen, _) => _SidebarNavTile(
-                      key: const Key('open_shelf_entry'),
-                      icon: PhosphorIconsLight.filmSlate,
-                      iconColor: colors.accent,
-                      label: '架子',
-                      subtitle: isRoomShellMode ? null : '影视档案、双人进度与防剧透批注',
-                      badgeCount: hubUnseen,
-                      selected: activeDestination == RoomNavDestination.shelf,
-                      onTap: () => _navigateTo(context, RoomNavDestination.shelf),
-                    ),
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ValueListenableBuilder<int>(
+                        valueListenable: controller.bookUnseenCountNotifier,
+                        builder: (context, bookUnseen, _) => _SidebarNavTile(
+                          key: const Key('open_bookshelf_entry'),
+                          icon: PhosphorIconsLight.bookOpenText,
+                          iconColor: colors.accent,
+                          label: '书架',
+                          subtitle: isRoomShellMode ? null : '暖纸阅读器、双人进度与防剧透批注',
+                          badgeCount: bookUnseen,
+                          selected: activeDestination == RoomNavDestination.bookshelf,
+                          onTap: () => _navigateTo(context, RoomNavDestination.bookshelf),
+                        ),
+                      ),
+                      ValueListenableBuilder<int>(
+                        valueListenable: controller.musicUnseenCountNotifier,
+                        builder: (context, musicUnseen, _) => _SidebarNavTile(
+                          key: const Key('open_turntable_entry'),
+                          icon: PhosphorIconsLight.vinylRecord,
+                          iconColor: colors.accent,
+                          label: '唱片机',
+                          subtitle: isRoomShellMode ? null : '常听曲库、主题歌单与伴生声景',
+                          badgeCount: musicUnseen,
+                          selected: activeDestination == RoomNavDestination.turntable,
+                          onTap: () => _navigateTo(context, RoomNavDestination.turntable),
+                        ),
+                      ),
+                      ValueListenableBuilder<int>(
+                        valueListenable: controller.screenUnseenCountNotifier,
+                        builder: (context, screenUnseen, _) => _SidebarNavTile(
+                          key: const Key('open_cinema_entry'),
+                          icon: PhosphorIconsLight.filmSlate,
+                          iconColor: colors.accent,
+                          label: '影院',
+                          subtitle: isRoomShellMode ? null : '片单档案、分集剧情与放映伴看',
+                          badgeCount: screenUnseen,
+                          selected: activeDestination == RoomNavDestination.cinema,
+                          onTap: () => _navigateTo(context, RoomNavDestination.cinema),
+                        ),
+                      ),
+                    ],
                   );
                 },
               ),
@@ -323,7 +330,15 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                     if (!isSidebar) {
                       Navigator.of(context).pop();
                     }
-                    unawaited(showMusicDrawerSheet(context, controller: controller));
+                    unawaited(
+                      showMusicDrawerSheet(
+                        context,
+                        controller: controller,
+                        showOpenTurntable:
+                            controller.activeRoomSpaceNotifier.value !=
+                            'turntable',
+                      ),
+                    );
                   },
                 ),
                 const Spacer(),
@@ -482,7 +497,7 @@ class LeftArchiveDrawer extends StatelessWidget {
   final VoidCallback? onOpenModelSettings;
   final ImageFilePicker? imagePicker;
   final RoomNavDestination? activeDestination;
-  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
+  final ValueChanged<RoomNavDestination>? onSelectDestination;
 
   @override
   Widget build(BuildContext context) {
@@ -535,7 +550,7 @@ class LeftArchiveSidebar extends StatelessWidget {
   final VoidCallback onCollapse;
   final ImageFilePicker? imagePicker;
   final RoomNavDestination? activeDestination;
-  final void Function(RoomNavDestination dest, {int? drawerInitialTab})? onSelectDestination;
+  final ValueChanged<RoomNavDestination>? onSelectDestination;
 
   @override
   Widget build(BuildContext context) {
@@ -1500,11 +1515,13 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
   }
 }
 
-/// 桌面端右上角就近弹出的常用活动轻量 Popover（无黑幕遮罩，高度自适应）。
+/// 桌面端右上角就近弹出的「最近活动」轻量 Popover（无黑幕遮罩，高度自适应）。
 Future<void> showActivityPopover(
   BuildContext context, {
   required GlobalKey anchorKey,
   required AppController controller,
+  VoidCallback? onOpenBookshelf,
+  VoidCallback? onDiscussInChat,
 }) {
   double top = 56;
   double right = 16;
@@ -1518,7 +1535,7 @@ Future<void> showActivityPopover(
         ancestor: overlay,
       );
       top = bottomRight.dy + 8;
-      final maxRight = math.max(12.0, overlay.size.width - 312.0);
+      final maxRight = math.max(12.0, overlay.size.width - 328.0);
       right = (overlay.size.width - bottomRight.dx).clamp(12.0, maxRight);
     }
   }
@@ -1526,19 +1543,25 @@ Future<void> showActivityPopover(
   return showGeneralDialog<void>(
     context: context,
     barrierDismissible: true,
-    barrierLabel: '关闭常用活动',
+    barrierLabel: '关闭最近活动',
     barrierColor: Colors.transparent,
     transitionDuration: const Duration(milliseconds: 140),
     pageBuilder: (dialogCtx, _, __) {
+      final maxHeight = math.max(260.0, MediaQuery.sizeOf(dialogCtx).height - top - 20);
       return Stack(
         children: [
           Positioned(
             top: top,
             right: right,
-            width: 296,
-            child: ActivityPopoverCard(
-              controller: controller,
-              onClose: () => Navigator.of(dialogCtx).pop(),
+            width: 312,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxHeight),
+              child: ActivityPopoverCard(
+                controller: controller,
+                onClose: () => Navigator.of(dialogCtx).pop(),
+                onOpenBookshelf: onOpenBookshelf,
+                onDiscussInChat: onDiscussInChat,
+              ),
             ),
           ),
         ],
@@ -1558,10 +1581,14 @@ class ActivityPopoverCard extends StatelessWidget {
     super.key,
     required this.controller,
     required this.onClose,
+    this.onOpenBookshelf,
+    this.onDiscussInChat,
   });
 
   final AppController controller;
   final VoidCallback onClose;
+  final VoidCallback? onOpenBookshelf;
+  final VoidCallback? onDiscussInChat;
 
   @override
   Widget build(BuildContext context) {
@@ -1587,7 +1614,7 @@ class ActivityPopoverCard extends StatelessWidget {
                 Icon(PhosphorIconsLight.squaresFour, size: 17, color: colors.inkDeep),
                 const SizedBox(width: 7),
                 Text(
-                  '常用活动',
+                  '最近活动',
                   style: PsyberTheme.editorialSerif.copyWith(
                     fontSize: 15.5,
                     fontWeight: FontWeight.w500,
@@ -1605,14 +1632,31 @@ class ActivityPopoverCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            ActivityCardBody(
-              controller: controller,
-              onAfterEnd: onClose,
-            ),
-            const SizedBox(height: 10),
-            _MusicQuickEntryCard(
-              controller: controller,
-              onBeforeOpen: onClose,
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _RecentReadingCard(
+                      controller: controller,
+                      onBeforeOpen: onClose,
+                      onOpenBookshelf: onOpenBookshelf,
+                      onDiscussInChat: onDiscussInChat,
+                    ),
+                    const SizedBox(height: 10),
+                    _MusicQuickEntryCard(
+                      controller: controller,
+                      onBeforeOpen: onClose,
+                    ),
+                    const SizedBox(height: 10),
+                    ActivityCardBody(
+                      controller: controller,
+                      onAfterEnd: onClose,
+                    ),
+                  ],
+                ),
+              ),
             ),
           ],
         ),
@@ -1621,14 +1665,18 @@ class ActivityPopoverCard extends StatelessWidget {
   }
 }
 
-/// 窄屏右抽屉（常用活动）：放映伴看实时卡片与快捷操作。
+/// 窄屏右抽屉（最近活动）：1 步续接最近在读、最近在听与放映伴看。
 class RightActivityDrawer extends StatelessWidget {
   const RightActivityDrawer({
     super.key,
     required this.controller,
+    this.onOpenBookshelf,
+    this.onDiscussInChat,
   });
 
   final AppController controller;
+  final VoidCallback? onOpenBookshelf;
+  final VoidCallback? onDiscussInChat;
 
   @override
   Widget build(BuildContext context) {
@@ -1653,7 +1701,7 @@ class RightActivityDrawer extends StatelessWidget {
                   Icon(PhosphorIconsLight.squaresFour, size: 20, color: colors.inkDeep),
                   const SizedBox(width: 8),
                   Text(
-                    '常用活动',
+                    '最近活动',
                     style: PsyberTheme.editorialSerif.copyWith(
                       fontSize: 18,
                       fontWeight: FontWeight.w500,
@@ -1672,7 +1720,7 @@ class RightActivityDrawer extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20),
               child: Text(
-                '一起看片，或开启新的共处时光。',
+                '顺手续接正在进行的读、听、看。',
                 style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.4),
               ),
             ),
@@ -1682,14 +1730,21 @@ class RightActivityDrawer extends StatelessWidget {
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
-                  ActivityCardBody(
+                  _RecentReadingCard(
                     controller: controller,
-                    onAfterEnd: () => Navigator.of(context).pop(),
+                    onBeforeOpen: () => Navigator.of(context).pop(),
+                    onOpenBookshelf: onOpenBookshelf,
+                    onDiscussInChat: onDiscussInChat,
                   ),
                   const SizedBox(height: 12),
                   _MusicQuickEntryCard(
                     controller: controller,
                     onBeforeOpen: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(height: 12),
+                  ActivityCardBody(
+                    controller: controller,
+                    onAfterEnd: () => Navigator.of(context).pop(),
                   ),
                 ],
               ),
@@ -1697,6 +1752,294 @@ class RightActivityDrawer extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Spec 12 §5.2 · 「最近活动」中的「最近在读」卡片：
+/// 展示最近活跃的 1–2 本有正文在读书，点一下直接打开 BookReaderPage 续读。
+class _RecentReadingCard extends StatefulWidget {
+  const _RecentReadingCard({
+    required this.controller,
+    required this.onBeforeOpen,
+    this.onOpenBookshelf,
+    this.onDiscussInChat,
+  });
+
+  final AppController controller;
+  final VoidCallback onBeforeOpen;
+  final VoidCallback? onOpenBookshelf;
+  final VoidCallback? onDiscussInChat;
+
+  @override
+  State<_RecentReadingCard> createState() => _RecentReadingCardState();
+}
+
+class _RecentReadingCardState extends State<_RecentReadingCard> {
+  List<HubItemSummary> _books = const <HubItemSummary>[];
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadRecentBooks());
+  }
+
+  Future<void> _loadRecentBooks() async {
+    final settings = widget.controller.settingsNotifier.value;
+    if (settings != null && !settings.hubEnabled) {
+      if (mounted) setState(() => _loaded = true);
+      return;
+    }
+    try {
+      final list = await widget.controller.listHubItems(kind: 'book', status: 'doing');
+      if (!mounted) return;
+      final readable = list
+          .where(
+            (s) => s.item.bookHasContent && s.userParticipant?.status == 'doing',
+          )
+          .toList(growable: false);
+      final active = widget.controller.activeActivityNotifier.value;
+      final activeReadingId =
+          active != null && active.slug == 'reading'
+              ? (active.metadata['itemId'] as String?)?.trim()
+              : null;
+      final sorted = List<HubItemSummary>.from(readable)
+        ..sort((a, b) {
+          final aActive = a.item.id == activeReadingId ? 0 : 1;
+          final bActive = b.item.id == activeReadingId ? 0 : 1;
+          if (aActive != bActive) return aActive.compareTo(bActive);
+          final aTs = a.userParticipant?.updatedAt ?? a.item.updatedAt;
+          final bTs = b.userParticipant?.updatedAt ?? b.item.updatedAt;
+          return bTs.compareTo(aTs);
+        });
+      setState(() {
+        _books = sorted.take(2).toList(growable: false);
+        _loaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loaded = true);
+    }
+  }
+
+  void _openBook(BuildContext context, HubItemSummary summary) {
+    final navigator = Navigator.of(context);
+    final decoded = decodeBookProgress(summary.userParticipant?.progressValue ?? 0);
+    final initialChapter = decoded.chapterIndex > 0 ? decoded.chapterIndex : 1;
+    final initialPara = decoded.chapterIndex > 0 ? decoded.paraIndex : 0;
+    widget.onBeforeOpen();
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => BookReaderPage(
+            controller: widget.controller,
+            itemId: summary.item.id,
+            bookTitle: summary.item.title,
+            initialChapter: initialChapter,
+            initialPara: initialPara,
+            onDiscussInChat: widget.onDiscussInChat,
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _progressSubtitle(HubItemSummary summary) {
+    final label = summary.userParticipant?.progressLabel?.trim();
+    if (label != null && label.isNotEmpty) return label;
+    final decoded = decodeBookProgress(summary.userParticipant?.progressValue ?? 0);
+    final total = summary.item.chapterCount ?? 0;
+    if (decoded.chapterIndex > 0) {
+      if (total > 0) {
+        final pct = (((decoded.chapterIndex - 1) / total).clamp(0.0, 1.0) * 100).round();
+        return '第 ${decoded.chapterIndex} / $total 章 · $pct%';
+      }
+      return '第 ${decoded.chapterIndex} 章';
+    }
+    return total > 0 ? '共 $total 章 · 开始阅读' : '点此打开阅读器';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return ValueListenableBuilder<SettingsSnapshot?>(
+      valueListenable: widget.controller.settingsNotifier,
+      builder: (context, settings, _) {
+        if (settings != null && !settings.hubEnabled) {
+          return const SizedBox.shrink();
+        }
+        return ValueListenableBuilder<ActivitySessionView?>(
+          valueListenable: widget.controller.activeActivityNotifier,
+          builder: (context, activity, _) {
+            final activeReadingId = activity != null && activity.slug == 'reading'
+                ? (activity.metadata['itemId'] as String?)?.trim()
+                : null;
+            if (_books.isEmpty) {
+              if (!_loaded || widget.onOpenBookshelf == null) {
+                return const SizedBox.shrink();
+              }
+              return InkWell(
+                key: const Key('recent_reading_empty_entry'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: () {
+                  widget.onBeforeOpen();
+                  widget.onOpenBookshelf!();
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: colors.mineralCanvas,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: colors.hairline),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(PhosphorIconsLight.bookOpenText, size: 19, color: colors.inkDeep),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '最近在读',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: colors.inkDeep,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '去书架挑一本电子书开始读',
+                              style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(PhosphorIconsLight.caretRight, size: 15, color: colors.inkFaint),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            return Container(
+              key: const Key('recent_reading_section'),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: colors.mineralCanvas,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Icon(PhosphorIconsLight.bookOpenText, size: 16, color: colors.inkDeep),
+                      const SizedBox(width: 6),
+                      Text(
+                        '最近在读',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  for (int i = 0; i < _books.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 6),
+                    InkWell(
+                      key: Key('recent_reading_book_${_books[i].item.id}'),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => _openBook(context, _books[i]),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: colors.letterSurface,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: _books[i].item.id == activeReadingId
+                                ? colors.accentBorder
+                                : colors.hairline,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          _books[i].item.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                            color: colors.inkDeep,
+                                          ),
+                                        ),
+                                      ),
+                                      if (_books[i].item.id == activeReadingId)
+                                        Container(
+                                          margin: const EdgeInsets.only(left: 6),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 5,
+                                            vertical: 1,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: colors.statusSuccessSoft,
+                                            borderRadius: BorderRadius.circular(5),
+                                          ),
+                                          child: Text(
+                                            '一起读中',
+                                            style: TextStyle(
+                                              fontSize: 10,
+                                              color: colors.statusSuccess,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    _progressSubtitle(_books[i]),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: colors.inkQuiet,
+                                      fontFeatures: PsyberTheme.tabularFigures,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Icon(
+                              PhosphorIconsLight.caretRight,
+                              size: 14,
+                              color: colors.inkFaint,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 }
@@ -1731,7 +2074,14 @@ class _MusicQuickEntryCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(14),
           onTap: () {
             onBeforeOpen();
-            unawaited(showMusicDrawerSheet(context, controller: controller));
+            unawaited(
+              showMusicDrawerSheet(
+                context,
+                controller: controller,
+                showOpenTurntable:
+                    controller.activeRoomSpaceNotifier.value != 'turntable',
+              ),
+            );
           },
           child: Container(
             padding: const EdgeInsets.all(14),
@@ -1753,7 +2103,7 @@ class _MusicQuickEntryCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '一起听 · 唱片与声景',
+                        '最近在听 · 唱片与声景',
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w600,

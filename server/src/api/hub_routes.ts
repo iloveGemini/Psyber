@@ -268,7 +268,12 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
   // ── 书房：目录、章节正文与重建章节索引 ──
   app.get("/api/v1/hub/items/:id/book/toc", (c) => {
     try {
-      const toc = hub.getBookToc(c.req.param("id"));
+      const itemId = c.req.param("id");
+      const toc = hub.getBookToc(itemId);
+      // 用户从书架直进阅读器（跳过详情页）时同样消除该书的未看红点；后台预窥传 ?peek=1 跳过
+      if (c.req.query("peek") !== "1") {
+        hub.markUserSeen(itemId);
+      }
       return c.json(toc);
     } catch (err) {
       const e = hubErrorResponse(err);

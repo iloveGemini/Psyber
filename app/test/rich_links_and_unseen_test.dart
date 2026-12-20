@@ -135,6 +135,7 @@ void main() {
     api.spaceUnseen = const SpaceUnseenSummary(
       deskCount: 2,
       hubCount: 1,
+      screenUnseen: 1,
       deskPaths: <String>['todo.md', 'note.md'],
       hubItemIds: <String>['hub_1'],
     );
@@ -212,7 +213,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 左侧栏「书桌」「架子」显示未看数字角标
+    // 左侧栏「书桌」「影院」显示按品类拆分的未看数字角标
     expect(
       find.descendant(
         of: find.byKey(const Key('open_desk_entry')),
@@ -222,7 +223,7 @@ void main() {
     );
     expect(
       find.descendant(
-        of: find.byKey(const Key('open_shelf_entry')),
+        of: find.byKey(const Key('open_cinema_entry')),
         matching: find.text('1'),
       ),
       findsOneWidget,
@@ -233,8 +234,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('desk_unread_todo.md')), findsOneWidget);
 
-    // 切到架子看到「新批注」红点标
-    await tester.tap(find.byKey(const Key('open_shelf_entry')));
+    // 切到影院看到「新批注」红点标
+    await tester.tap(find.byKey(const Key('open_cinema_entry')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('hub_unread_hub_1')), findsOneWidget);
     expect(find.text('新批注'), findsOneWidget);

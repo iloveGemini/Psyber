@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/models/models.dart';
+import '../../../shared/media_actions.dart';
 import '../../../shared/theme.dart';
 import 'voice_tile.dart';
 
@@ -1001,7 +1002,8 @@ void _openCinemaMediaLightbox(
 }) {
   final cleanTitle = title?.trim() ?? '';
   unawaited(
-    showDialog<void>(
+    runWithPsyberLightboxOverlay(
+      () => showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
         backgroundColor: const Color(0xE61E201E),
@@ -1060,6 +1062,7 @@ void _openCinemaMediaLightbox(
           ],
         ),
       ),
+    ),
     ),
   );
 }

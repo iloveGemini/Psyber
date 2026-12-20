@@ -827,6 +827,23 @@ class _OverlayPillIconButton extends StatelessWidget {
   }
 }
 
+/// 当前处于打开状态的全屏图片灯箱计数（>0 时全局悬浮对话气泡与迷你胶囊自动让位隐藏）。
+final ValueNotifier<int> psyberFullscreenLightboxCountNotifier =
+    ValueNotifier<int>(0);
+
+/// 包裹任意全屏图片灯箱弹窗，自动维护 [psyberFullscreenLightboxCountNotifier]。
+Future<T> runWithPsyberLightboxOverlay<T>(
+  Future<T> Function() action,
+) async {
+  psyberFullscreenLightboxCountNotifier.value += 1;
+  try {
+    return await action();
+  } finally {
+    final next = psyberFullscreenLightboxCountNotifier.value - 1;
+    psyberFullscreenLightboxCountNotifier.value = next < 0 ? 0 : next;
+  }
+}
+
 /// 统一全屏图片灯箱（聊天附件、AI 配图、书桌/抽屉/私藏匣图片共用）：
 /// - macOS：右上角半透明操作栏（收藏 / 保存到「下载」/ 复制图片 / 关闭）+ 右键菜单；
 /// - iOS：底部半透明操作栏（收藏 / 存相册 / 分享）+ 长按菜单。
@@ -842,7 +859,8 @@ Future<void> openPsyberImageLightbox(
   final canSave = DesktopMediaBridge.supportsSaveMedia;
   final canCopy = DesktopMediaBridge.supportsCopyImage;
 
-  await showDialog<void>(
+  await runWithPsyberLightboxOverlay(
+    () => showDialog<void>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.88),
     builder: (ctx) => Stack(
@@ -1015,6 +1033,7 @@ Future<void> openPsyberImageLightbox(
           ),
       ],
     ),
+  ),
   );
 }
 

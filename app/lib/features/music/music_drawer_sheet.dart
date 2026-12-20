@@ -14,7 +14,18 @@ import 'music_cover_art.dart';
 Future<void> showMusicDrawerSheet(
   BuildContext context, {
   required AppController controller,
+  VoidCallback? onOpenTurntable,
+  bool showOpenTurntable = true,
 }) {
+  void handleOpenTurntable(BuildContext sheetCtx) {
+    Navigator.of(sheetCtx).pop();
+    if (onOpenTurntable != null) {
+      onOpenTurntable();
+    } else {
+      controller.requestNavigateToSpace('turntable');
+    }
+  }
+
   final isWide = MediaQuery.sizeOf(context).width >= 760;
   if (isWide) {
     return showDialog<void>(
@@ -34,6 +45,8 @@ Future<void> showMusicDrawerSheet(
               appController: controller,
               isWide: true,
               onClose: () => Navigator.of(ctx).pop(),
+              onOpenTurntable:
+                  showOpenTurntable ? () => handleOpenTurntable(ctx) : null,
             ),
           ),
         );
@@ -56,6 +69,8 @@ Future<void> showMusicDrawerSheet(
             appController: controller,
             isWide: false,
             onClose: () => Navigator.of(ctx).pop(),
+            onOpenTurntable:
+                showOpenTurntable ? () => handleOpenTurntable(ctx) : null,
           ),
         ),
       );
@@ -75,11 +90,13 @@ class _MusicDrawerContent extends StatefulWidget {
     required this.appController,
     required this.isWide,
     required this.onClose,
+    this.onOpenTurntable,
   });
 
   final AppController appController;
   final bool isWide;
   final VoidCallback onClose;
+  final VoidCallback? onOpenTurntable;
 
   @override
   State<_MusicDrawerContent> createState() => _MusicDrawerContentState();
@@ -439,38 +456,45 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                       ),
                     ),
                     if (_music.isRoaming) ...[
-                      const SizedBox(width: 8),
-                      Container(
-                        key: const Key('music_roaming_badge'),
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: colors.accent.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: colors.accent.withValues(alpha: 0.25)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(PhosphorIconsLight.compass, size: 12, color: colors.accent),
-                            const SizedBox(width: 4),
-                            Text(
-                              _music.isFmMode ? '私人漫游中' : '心动模式中',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: colors.accent,
+                      const SizedBox(width: 6),
+                      Flexible(
+                        flex: 1,
+                        child: Container(
+                          key: const Key('music_roaming_badge'),
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: colors.accent.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: colors.accent.withValues(alpha: 0.25)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(PhosphorIconsLight.compass, size: 12, color: colors.accent),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  _music.isFmMode ? '私人漫游中' : '心动模式中',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w500,
+                                    color: colors.accent,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ],
                     if (auth.isLoggedIn) ...[
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 6),
                       Flexible(
                         flex: 1,
                         child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                           decoration: BoxDecoration(
                             color: colors.inkDeep.withValues(alpha: 0.06),
                             borderRadius: BorderRadius.circular(10),
@@ -490,10 +514,42 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
+              if (widget.onOpenTurntable != null)
+                ValueListenableBuilder<SettingsSnapshot?>(
+                  valueListenable: widget.appController.settingsNotifier,
+                  builder: (context, settings, _) {
+                    if (settings != null && !settings.hubEnabled) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: TextButton.icon(
+                        key: const Key('music_drawer_open_turntable_btn'),
+                        onPressed: widget.onOpenTurntable,
+                        style: TextButton.styleFrom(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: widget.isWide ? 10 : 7,
+                            vertical: 5,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: colors.inkQuiet,
+                        ),
+                        icon: const Icon(PhosphorIconsLight.vinylRecord, size: 15),
+                        label: Text(
+                          widget.isWide ? '打开唱片机' : '唱片机',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              const SizedBox(width: 2),
               IconButton(
                 icon: const Icon(PhosphorIconsLight.x, size: 18),
                 tooltip: '关闭',
+                constraints: const BoxConstraints.tightFor(width: 36, height: 36),
+                padding: EdgeInsets.zero,
                 onPressed: widget.onClose,
               ),
             ],
