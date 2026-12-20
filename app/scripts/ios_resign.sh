@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Psyber iOS 免费个人签名自动续签与无线安装脚本
-# 原理：检查是否达到续签周期 -> 探测已配对 iOS 设备是否在线 ->
-#       使用 xcodebuild -allowProvisioningUpdates 续签并编译 ->
-#       通过 xcrun devicectl 无线覆盖安装到手机（保留 Keychain 与本地数据）。
+# 原理：按描述文件真实到期时间判断是否临期 -> 探测已配对 iOS 设备是否在线 ->
+#       临期（或 --renew）时先备份移走本地旧缓存 ->
+#       使用 xcodebuild -allowProvisioningUpdates 拉取新描述文件并编译（失败自动还原旧缓存） ->
+#       校验到期时间后通过 xcrun devicectl 无线覆盖安装到手机（保留 Keychain 与本地数据）。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -23,7 +24,10 @@ IOS_DEVICE_ID="${IOS_DEVICE_ID:-}"
 IOS_DEVELOPMENT_TEAM="${IOS_DEVELOPMENT_TEAM:-}"
 IOS_BUILD_MODE="${IOS_BUILD_MODE:-release}"
 IOS_RESIGN_INTERVAL_DAYS="${IOS_RESIGN_INTERVAL_DAYS:-5}"
+IOS_RENEW_BEFORE_DAYS="${IOS_RENEW_BEFORE_DAYS:-}"
 IOS_WARN_AFTER_DAYS="${IOS_WARN_AFTER_DAYS:-6}"
+IOS_BUNDLE_ID="${IOS_BUNDLE_ID:-}"
+IOS_PROVISIONING_PROFILES_DIR="${IOS_PROVISIONING_PROFILES_DIR:-}"
 IOS_RESIGN_STATE_DIR="${IOS_RESIGN_STATE_DIR:-${HOME}/.psyber/ios-resign}"
 IOS_DERIVED_DATA_DIR="${IOS_DERIVED_DATA_DIR:-${APP_DIR}/build/ios_resign_derived}"
 IOS_NOTIFY_ON_SUCCESS="${IOS_NOTIFY_ON_SUCCESS:-true}"
@@ -32,6 +36,7 @@ FLUTTER_BIN="${FLUTTER_BIN:-}"
 
 ACTION="run"
 FORCE="false"
+RENEW="false"
 DRY_RUN="false"
 SKIP_PROBE="false"
 
@@ -40,14 +45,15 @@ usage() {
 用法：ios_resign.sh [选项]
 
 选项：
-  --force            忽略距上次成功的间隔天数，立即执行续签与安装
-  --status           查看本地续签状态、上次成功时间与设备列表
+  --force            忽略距到期时间的跳过阈值，立即编译安装（仅在临期时才强制刷新描述文件）
+  --renew            先备份移走本地旧描述文件缓存，强制向 Apple 拉取新的 7 天描述文件（隐含 --force）
+  --status           查看本地续签状态、已装/缓存描述文件真实到期时间与设备列表
   --list-devices     仅列出当前 Mac 已配对的 iOS 设备
   --device <id>      指定目标设备（identifier / UDID / 设备名）
   --team <team_id>   临时覆盖 Xcode 签名团队 ID
   --mode <mode>      编译模式：release（默认）/ profile / debug
   --skip-probe       跳过设备在线探测，直接编译并尝试安装
-  --dry-run          仅检查条件并打印将执行的命令，不实际编译或安装
+  --dry-run          仅检查条件并打印将执行的命令，不实际移动缓存、编译或安装
   -h, --help         显示本帮助信息
 EOF
 }
@@ -56,6 +62,11 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --force)
       FORCE="true"
+      shift
+      ;;
+    --renew)
+      FORCE="true"
+      RENEW="true"
       shift
       ;;
     --status|--check)
@@ -110,6 +121,35 @@ case "${IOS_BUILD_MODE}" in
     exit 2
     ;;
 esac
+
+if [[ -n "${IOS_RENEW_BEFORE_DAYS}" ]]; then
+  RENEW_BEFORE_DAYS="${IOS_RENEW_BEFORE_DAYS}"
+else
+  RENEW_BEFORE_DAYS=$(( 7 - IOS_RESIGN_INTERVAL_DAYS ))
+  if [[ "${RENEW_BEFORE_DAYS}" -lt 1 ]]; then
+    RENEW_BEFORE_DAYS=1
+  fi
+fi
+if [[ ! "${RENEW_BEFORE_DAYS}" =~ ^[0-9]+$ ]]; then
+  echo "错误：IOS_RENEW_BEFORE_DAYS 必须是非负整数，当前为：${RENEW_BEFORE_DAYS}" >&2
+  exit 2
+fi
+RENEW_BEFORE_SEC=$(( RENEW_BEFORE_DAYS * 86400 ))
+
+WARN_BEFORE_DAYS=$(( 7 - IOS_WARN_AFTER_DAYS ))
+if [[ "${WARN_BEFORE_DAYS}" -lt 0 ]]; then
+  WARN_BEFORE_DAYS=0
+fi
+WARN_BEFORE_SEC=$(( WARN_BEFORE_DAYS * 86400 ))
+
+if [[ -n "${IOS_PROVISIONING_PROFILES_DIR}" ]]; then
+  PROFILE_DIRS=( "${IOS_PROVISIONING_PROFILES_DIR}" )
+else
+  PROFILE_DIRS=(
+    "${HOME}/Library/Developer/Xcode/UserData/Provisioning Profiles"
+    "${HOME}/Library/MobileDevice/Provisioning Profiles"
+  )
+fi
 
 STATE_DIR="${IOS_RESIGN_STATE_DIR}"
 STATE_FILE="${STATE_DIR}/state.json"
@@ -226,6 +266,211 @@ os.replace(tmp, path)
 PY
 }
 
+parse_local_time_epoch() {
+  local ts="$1"
+  if [[ -z "${ts}" || "${ts}" == "未知" ]]; then
+    echo "0"
+    return 0
+  fi
+  python3 - "${ts}" <<'PY'
+import sys
+from datetime import datetime
+raw = sys.argv[1].strip()
+for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+    try:
+        dt = datetime.strptime(raw, fmt)
+        print(int(dt.astimezone().timestamp()))
+        sys.exit(0)
+    except ValueError:
+        pass
+print(0)
+PY
+}
+
+read_installed_expiry_epoch() {
+  local exp_epoch
+  exp_epoch="$(read_state_field "profile_expires_epoch" "0")"
+  if [[ "${exp_epoch}" =~ ^[0-9]+$ && "${exp_epoch}" -gt 0 ]]; then
+    echo "${exp_epoch}"
+    return 0
+  fi
+  local exp_str
+  exp_str="$(read_state_field "profile_expires_at" "")"
+  parse_local_time_epoch "${exp_str}"
+}
+
+format_remaining() {
+  local target_epoch="$1"
+  local now_epoch="$2"
+  python3 - "${target_epoch}" "${now_epoch}" <<'PY'
+import sys
+target, now = int(sys.argv[1]), int(sys.argv[2])
+diff = target - now
+if diff <= 0:
+    print(f"已过期 {abs(diff) / 3600:.1f} 小时")
+elif diff < 86400 * 2:
+    print(f"剩 {diff / 3600:.1f} 小时")
+else:
+    print(f"剩 {diff / 86400:.1f} 天")
+PY
+}
+
+read_runner_project_settings() {
+  local pbxproj="${APP_DIR}/ios/Runner.xcodeproj/project.pbxproj"
+  local config_name="${1:-Release}"
+  if [[ ! -f "${pbxproj}" ]]; then
+    printf '\t\n'
+    return 0
+  fi
+  python3 - "${pbxproj}" "${config_name}" <<'PY'
+import pathlib, re, sys
+pbxproj, config_name = sys.argv[1], sys.argv[2]
+text = pathlib.Path(pbxproj).read_text(encoding="utf-8", errors="ignore")
+
+nt_sec = re.search(r"/\*\s*Begin PBXNativeTarget section\s*\*/(.*?)/\*\s*End PBXNativeTarget section\s*\*/", text, re.S)
+cl_sec = re.search(r"/\*\s*Begin XCConfigurationList section\s*\*/(.*?)/\*\s*End XCConfigurationList section\s*\*/", text, re.S)
+bc_sec = re.search(r"/\*\s*Begin XCBuildConfiguration section\s*\*/(.*?)/\*\s*End XCBuildConfiguration section\s*\*/", text, re.S)
+if not (nt_sec and cl_sec and bc_sec):
+    print("\t")
+    sys.exit(0)
+
+cl_id = None
+for block_m in re.finditer(r"([A-F0-9]{24})\s*(?:/\*.*?\*/)?\s*=\s*\{(.*?)\n\t\t\};", nt_sec.group(1), re.S):
+    body = block_m.group(2)
+    name_m = re.search(r'\bname = ("?[^;"]+"?);', body)
+    if name_m and name_m.group(1).strip('"') == "Runner":
+        cl_m = re.search(r"\bbuildConfigurationList = ([A-F0-9]{24})", body)
+        if cl_m:
+            cl_id = cl_m.group(1)
+        break
+
+if not cl_id:
+    print("\t")
+    sys.exit(0)
+
+cl_m = re.search(rf"{cl_id}\s*(?:/\*.*?\*/)?\s*=\s*\{{(.*?)\n\t\t\}};", cl_sec.group(1), re.S)
+if not cl_m:
+    print("\t")
+    sys.exit(0)
+
+configs = re.findall(r"([A-F0-9]{24})\s*/\*\s*([^*]+?)\s*\*/", cl_m.group(1))
+chosen = None
+for cid, cname in configs:
+    if cname.strip().lower() == config_name.lower():
+        chosen = cid
+        break
+if not chosen and configs:
+    chosen = configs[0][0]
+
+bundle_id = ""
+team_id = ""
+if chosen:
+    cfg_m = re.search(rf"{chosen}\s*(?:/\*.*?\*/)?\s*=\s*\{{(.*?)\n\t\t\}};", bc_sec.group(1), re.S)
+    if cfg_m:
+        body = cfg_m.group(1)
+        bid_m = re.search(r'\bPRODUCT_BUNDLE_IDENTIFIER = "?([^;"]+)"?;', body)
+        tid_m = re.search(r'\bDEVELOPMENT_TEAM = "?([^;"]+)"?;', body)
+        if bid_m:
+            bundle_id = bid_m.group(1).strip()
+        if tid_m:
+            team_id = tid_m.group(1).strip()
+
+print(f"{bundle_id}\t{team_id}")
+PY
+}
+
+read_mobileprovision_info() {
+  local mp_path="$1"
+  if [[ ! -f "${mp_path}" ]]; then
+    printf '0\t未知\t\n'
+    return 0
+  fi
+  python3 - "${mp_path}" <<'PY'
+import plistlib, subprocess, sys
+from datetime import timezone
+path = sys.argv[1]
+p = subprocess.run(["security", "cms", "-D", "-i", path], capture_output=True)
+if p.returncode != 0:
+    print("0\t未知\t")
+    sys.exit(0)
+try:
+    pl = plistlib.loads(p.stdout)
+except Exception:
+    print("0\t未知\t")
+    sys.exit(0)
+exp = pl.get("ExpirationDate")
+uuid = pl.get("UUID", "")
+if exp is None:
+    print(f"0\t未知\t{uuid}")
+    sys.exit(0)
+if exp.tzinfo is None:
+    exp = exp.replace(tzinfo=timezone.utc)
+print(f"{int(exp.timestamp())}\t{exp.astimezone().strftime('%Y-%m-%d %H:%M')}\t{uuid}")
+PY
+}
+
+# 扫描本地匹配的 Xcode 自动管理描述文件，每行输出：epoch\texp_iso\tuuid\tpath
+list_matching_managed_profiles() {
+  local bundle_id="$1"
+  local team_id="$2"
+  local target_udid="${3:-}"
+  if [[ -z "${bundle_id}" ]]; then
+    return 0
+  fi
+  python3 - "${bundle_id}" "${team_id}" "${target_udid}" "${PROFILE_DIRS[@]}" <<'PY'
+import os, plistlib, subprocess, sys
+from datetime import timezone
+
+bundle_id, team_id, target_udid = sys.argv[1], sys.argv[2], sys.argv[3]
+dirs = sys.argv[4:]
+rows = []
+for d in dirs:
+    if not os.path.isdir(d):
+        continue
+    for entry in os.listdir(d):
+        if not entry.endswith(".mobileprovision"):
+            continue
+        full = os.path.join(d, entry)
+        if not os.path.isfile(full):
+            continue
+        p = subprocess.run(["security", "cms", "-D", "-i", full], capture_output=True)
+        if p.returncode != 0:
+            continue
+        try:
+            pl = plistlib.loads(p.stdout)
+        except Exception:
+            continue
+        if pl.get("IsXcodeManaged") is not True:
+            continue
+        ent = pl.get("Entitlements") or {}
+        app_id = ent.get("application-identifier", "")
+        if team_id:
+            if app_id != f"{team_id}.{bundle_id}":
+                continue
+        else:
+            parts = app_id.split(".", 1)
+            if len(parts) != 2 or parts[1] != bundle_id:
+                continue
+        if target_udid and not pl.get("ProvisionsAllDevices"):
+            devs = pl.get("ProvisionedDevices") or []
+            if target_udid not in devs:
+                continue
+        exp = pl.get("ExpirationDate")
+        if exp is None:
+            continue
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        epoch = int(exp.timestamp())
+        exp_str = exp.astimezone().strftime("%Y-%m-%d %H:%M")
+        uuid = pl.get("UUID", "")
+        rows.append((epoch, exp_str, uuid, full))
+
+rows.sort(key=lambda x: x[0], reverse=True)
+for epoch, exp_str, uuid, full in rows:
+    print(f"{epoch}\t{exp_str}\t{uuid}\t{full}")
+PY
+}
+
 list_paired_ios_devices() {
   local json_out="$1"
   xcrun devicectl list devices --timeout 10 --json-output "${json_out}" >/dev/null 2>&1
@@ -269,7 +514,7 @@ for dev in data.get("result", {}).get("devices", []):
         continue
     candidates = {dev.get("identifier", ""), hp.get("udid", ""), dp.get("name", "")}
     if target in candidates:
-        print(f"{dev.get('identifier','')}\t{dp.get('name','iOS Device')}\t{cp.get('transportType','?')}")
+        print(f"{dev.get('identifier','')}\t{dp.get('name','iOS Device')}\t{cp.get('transportType','?')}\t{hp.get('udid','')}")
         sys.exit(0)
 sys.exit(1)
 PY
@@ -281,12 +526,12 @@ PY
   if [[ "${count}" -eq 0 ]]; then
     return 2
   elif [[ "${count}" -eq 1 ]]; then
-    printf '%s\n' "${rows}" | awk -F'\t' 'NR==1 {print $1 "\t" $2 "\t" $4}'
+    printf '%s\n' "${rows}" | awk -F'\t' 'NR==1 {print $1 "\t" $2 "\t" $4 "\t" $6}'
     return 0
   else
     # 多台已配对设备时优先挑唯一处于 connected 隧道的设备；否则提示显式配置 IOS_DEVICE_ID
     local connected
-    connected="$(printf '%s\n' "${rows}" | awk -F'\t' '$5=="connected" {print $1 "\t" $2 "\t" $4}')"
+    connected="$(printf '%s\n' "${rows}" | awk -F'\t' '$5=="connected" {print $1 "\t" $2 "\t" $4 "\t" $6}')"
     local conn_count
     conn_count="$(printf '%s\n' "${connected}" | sed '/^$/d' | wc -l | tr -d ' ')"
     if [[ "${conn_count}" -eq 1 ]]; then
@@ -299,12 +544,13 @@ PY
 
 maybe_send_overdue_warning() {
   local reason="$1"
-  local last_success="$2"
+  local installed_exp="$2"
   local now="$3"
-  local warn_sec=$(( IOS_WARN_AFTER_DAYS * 86400 ))
-  local elapsed=$(( now - last_success ))
-  if [[ "${last_success}" -gt 0 && "${elapsed}" -lt "${warn_sec}" ]]; then
-    return 0
+  if [[ "${installed_exp}" -gt 0 ]]; then
+    local remain=$(( installed_exp - now ))
+    if [[ "${remain}" -gt "${WARN_BEFORE_SEC}" ]]; then
+      return 0
+    fi
   fi
   local last_warn
   last_warn="$(read_state_field "last_warn_at" "0")"
@@ -318,14 +564,42 @@ maybe_send_overdue_warning() {
 }
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/psyber-ios-resign.XXXXXX")"
+BACKUP_DIR="${TMP_DIR}/profile_backup"
+BACKUP_MANIFEST="${BACKUP_DIR}/manifest.tsv"
+BACKUP_PENDING="false"
 LOCK_HELD="false"
+
+restore_backed_up_profiles() {
+  if [[ "${BACKUP_PENDING}" != "true" || ! -f "${BACKUP_MANIFEST}" ]]; then
+    return 0
+  fi
+  local restored=0
+  while IFS=$'\t' read -r orig_path backup_path; do
+    if [[ -n "${orig_path}" && -n "${backup_path}" && -f "${backup_path}" && ! -e "${orig_path}" ]]; then
+      mkdir -p "$(dirname "${orig_path}")"
+      mv -f "${backup_path}" "${orig_path}"
+      restored=$(( restored + 1 ))
+    fi
+  done < "${BACKUP_MANIFEST}"
+  BACKUP_PENDING="false"
+  if [[ "${restored}" -gt 0 ]]; then
+    log_msg "INFO" "已自动还原 ${restored} 个旧描述文件缓存。"
+  fi
+}
+
 cleanup() {
+  restore_backed_up_profiles || true
   rm -rf "${TMP_DIR}"
   if [[ "${LOCK_HELD}" == "true" ]]; then
     rm -rf "${LOCK_DIR}"
   fi
 }
 trap cleanup EXIT
+
+PROJECT_SETTINGS="$(read_runner_project_settings "${XCODE_CONFIG}")"
+BUNDLE_ID="${IOS_BUNDLE_ID:-$(printf '%s' "${PROJECT_SETTINGS}" | awk -F'\t' '{print $1}')}"
+DETECTED_TEAM="$(printf '%s' "${PROJECT_SETTINGS}" | awk -F'\t' '{print $2}')"
+EFFECTIVE_TEAM="${IOS_DEVELOPMENT_TEAM:-${DETECTED_TEAM}}"
 
 if [[ "${ACTION}" == "list" ]]; then
   DEV_JSON="${TMP_DIR}/devices.json"
@@ -340,19 +614,32 @@ if [[ "${ACTION}" == "list" ]]; then
 fi
 
 if [[ "${ACTION}" == "status" ]]; then
-  LAST_ISO="$(read_state_field "last_success_iso" "从未成功记录")"
-  LAST_EPOCH="$(read_state_field "last_success_at" "0")"
+  LAST_RENEW_ISO="$(read_state_field "last_success_iso" "从未记录")"
+  LAST_INSTALL_ISO="$(read_state_field "last_install_iso" "${LAST_RENEW_ISO}")"
   PROFILE_EXP="$(read_state_field "profile_expires_at" "未知")"
+  INSTALLED_EXP_EPOCH="$(read_installed_expiry_epoch)"
   LAST_MODE="$(read_state_field "build_mode" "${IOS_BUILD_MODE}")"
   NOW_EPOCH="$(date +%s)"
   echo "状态文件：${STATE_FILE}"
   echo "日志文件：${LOG_FILE}"
-  echo "上次续签成功：${LAST_ISO}（模式：${LAST_MODE}）"
-  echo "上次证书到期：${PROFILE_EXP}"
-  if [[ "${LAST_EPOCH}" -gt 0 ]]; then
-    DAYS_AGO="$(python3 -c "print(f'{(${NOW_EPOCH} - ${LAST_EPOCH}) / 86400:.1f}')")"
-    echo "距今已过：${DAYS_AGO} 天（配置周期：${IOS_RESIGN_INTERVAL_DAYS} 天）"
+  echo "Bundle ID：${BUNDLE_ID:-未知}（Team：${EFFECTIVE_TEAM:-未指定}）"
+  echo "上次安装成功：${LAST_INSTALL_ISO}（模式：${LAST_MODE}）"
+  echo "上次真续签成功：${LAST_RENEW_ISO}"
+  if [[ "${INSTALLED_EXP_EPOCH}" -gt 0 ]]; then
+    echo "手机已装到期：${PROFILE_EXP}（$(format_remaining "${INSTALLED_EXP_EPOCH}" "${NOW_EPOCH}")）"
+  else
+    echo "手机已装到期：${PROFILE_EXP}"
   fi
+  CACHE_TOP="$(list_matching_managed_profiles "${BUNDLE_ID}" "${EFFECTIVE_TEAM}" | head -n 1 || true)"
+  if [[ -n "${CACHE_TOP}" ]]; then
+    CACHE_EXP_EPOCH="$(printf '%s' "${CACHE_TOP}" | awk -F'\t' '{print $1}')"
+    CACHE_EXP_STR="$(printf '%s' "${CACHE_TOP}" | awk -F'\t' '{print $2}')"
+    CACHE_UUID="$(printf '%s' "${CACHE_TOP}" | awk -F'\t' '{print $3}')"
+    echo "本地缓存到期：${CACHE_EXP_STR}（$(format_remaining "${CACHE_EXP_EPOCH}" "${NOW_EPOCH}")，UUID：${CACHE_UUID}）"
+  else
+    echo "本地缓存到期：未发现匹配的 Xcode 自动管理描述文件"
+  fi
+  echo "续签触发阈值：剩余 ≤ ${RENEW_BEFORE_DAYS} 天（自动续签）；临期提醒阈值：剩余 ≤ ${WARN_BEFORE_DAYS} 天"
   echo ""
   echo "当前已配对 iOS 设备："
   DEV_JSON="${TMP_DIR}/devices.json"
@@ -381,14 +668,15 @@ if [[ "${DRY_RUN}" == "false" ]]; then
 fi
 
 NOW_EPOCH="$(date +%s)"
-LAST_SUCCESS_AT="$(read_state_field "last_success_at" "0")"
-INTERVAL_SEC=$(( IOS_RESIGN_INTERVAL_DAYS * 86400 ))
+INSTALLED_EXP_EPOCH="$(read_installed_expiry_epoch)"
+INSTALLED_EXP_STR="$(read_state_field "profile_expires_at" "未知")"
 
-if [[ "${FORCE}" != "true" && "${LAST_SUCCESS_AT}" -gt 0 ]]; then
-  ELAPSED_SEC=$(( NOW_EPOCH - LAST_SUCCESS_AT ))
-  if [[ "${ELAPSED_SEC}" -lt "${INTERVAL_SEC}" ]]; then
-    REMAIN_H=$(( (INTERVAL_SEC - ELAPSED_SEC) / 3600 ))
-    log_msg "INFO" "距离上次续签未满 ${IOS_RESIGN_INTERVAL_DAYS} 天（约 ${REMAIN_H} 小时后到期检查），跳过。"
+# 定时巡检只看“手机上实际已装描述文件”的真实剩余时间；推包/Debug 不会误重置倒计时
+if [[ "${FORCE}" != "true" && "${INSTALLED_EXP_EPOCH}" -gt 0 ]]; then
+  REMAIN_SEC=$(( INSTALLED_EXP_EPOCH - NOW_EPOCH ))
+  if [[ "${REMAIN_SEC}" -gt "${RENEW_BEFORE_SEC}" ]]; then
+    REMAIN_DESC="$(format_remaining "${INSTALLED_EXP_EPOCH}" "${NOW_EPOCH}")"
+    log_msg "INFO" "已装描述文件有效期至 ${INSTALLED_EXP_STR}（${REMAIN_DESC}，超过 ${RENEW_BEFORE_DAYS} 天阈值），跳过。"
     exit 0
   fi
 fi
@@ -412,13 +700,14 @@ if [[ "${PICK_RC}" -ne 0 ]]; then
     *) MSG="查询 iOS 设备列表失败。" ;;
   esac
   log_msg "WARN" "${MSG}"
-  maybe_send_overdue_warning "${MSG}" "${LAST_SUCCESS_AT}" "${NOW_EPOCH}"
+  maybe_send_overdue_warning "${MSG}" "${INSTALLED_EXP_EPOCH}" "${NOW_EPOCH}"
   exit 0
 fi
 
 TARGET_ID="$(printf '%s' "${DEVICE_LINE}" | awk -F'\t' '{print $1}')"
 TARGET_NAME="$(printf '%s' "${DEVICE_LINE}" | awk -F'\t' '{print $2}')"
 TARGET_TRANSPORT="$(printf '%s' "${DEVICE_LINE}" | awk -F'\t' '{print $3}')"
+TARGET_UDID="$(printf '%s' "${DEVICE_LINE}" | awk -F'\t' '{print $4}')"
 
 log_msg "INFO" "选定设备：${TARGET_NAME}（传输：${TARGET_TRANSPORT}，id：${TARGET_ID}）"
 
@@ -427,9 +716,39 @@ if [[ "${SKIP_PROBE}" != "true" && "${DRY_RUN}" != "true" ]]; then
   if ! xcrun devicectl device info lockState --device "${TARGET_ID}" --timeout 15 --json-output "${PROBE_JSON}" >/dev/null 2>&1; then
     MSG="设备 ${TARGET_NAME} 当前不在线或不在同一 Wi-Fi，将在下次巡检自动重试。"
     log_msg "WARN" "${MSG}"
-    maybe_send_overdue_warning "Psyber 即将到期，但 ${TARGET_NAME} 暂未连上同一 Wi-Fi" "${LAST_SUCCESS_AT}" "${NOW_EPOCH}"
+    maybe_send_overdue_warning "Psyber 将于 ${INSTALLED_EXP_STR} 到期，但 ${TARGET_NAME} 暂未连上同一 Wi-Fi" "${INSTALLED_EXP_EPOCH}" "${NOW_EPOCH}"
     exit 0
   fi
+fi
+
+# 检查本地 Xcode 缓存的描述文件是否临期（或包含目标设备）；临期或 --renew 才挪走旧缓存强制拉新
+MATCHING_FOR_DEVICE="$(list_matching_managed_profiles "${BUNDLE_ID}" "${EFFECTIVE_TEAM}" "${TARGET_UDID}" || true)"
+LOCAL_EXP_EPOCH="0"
+LOCAL_EXP_STR="未知"
+LOCAL_UUID=""
+if [[ -n "${MATCHING_FOR_DEVICE}" ]]; then
+  LOCAL_TOP="$(printf '%s\n' "${MATCHING_FOR_DEVICE}" | head -n 1)"
+  LOCAL_EXP_EPOCH="$(printf '%s' "${LOCAL_TOP}" | awk -F'\t' '{print $1}')"
+  LOCAL_EXP_STR="$(printf '%s' "${LOCAL_TOP}" | awk -F'\t' '{print $2}')"
+  LOCAL_UUID="$(printf '%s' "${LOCAL_TOP}" | awk -F'\t' '{print $3}')"
+fi
+
+NEED_RENEW="false"
+RENEW_REASON=""
+if [[ "${RENEW}" == "true" ]]; then
+  NEED_RENEW="true"
+  RENEW_REASON="指定了 --renew"
+elif [[ "${LOCAL_EXP_EPOCH}" -gt 0 ]]; then
+  LOCAL_REMAIN_SEC=$(( LOCAL_EXP_EPOCH - NOW_EPOCH ))
+  if [[ "${LOCAL_REMAIN_SEC}" -le "${RENEW_BEFORE_SEC}" ]]; then
+    NEED_RENEW="true"
+    RENEW_REASON="本地缓存描述文件 ${LOCAL_EXP_STR}（$(format_remaining "${LOCAL_EXP_EPOCH}" "${NOW_EPOCH}")）已进入续签窗口"
+  fi
+fi
+
+MATCHING_ALL_TEAM_BUNDLE=""
+if [[ "${NEED_RENEW}" == "true" ]]; then
+  MATCHING_ALL_TEAM_BUNDLE="$(list_matching_managed_profiles "${BUNDLE_ID}" "${EFFECTIVE_TEAM}" "" || true)"
 fi
 
 XCODE_ARGS=(
@@ -448,6 +767,14 @@ XCODE_ARGS+=( build )
 APP_PATH="${IOS_DERIVED_DATA_DIR}/Build/Products/${XCODE_CONFIG}-iphoneos/Runner.app"
 
 if [[ "${DRY_RUN}" == "true" ]]; then
+  echo "[dry-run] Bundle ID=${BUNDLE_ID:-未知} Team=${EFFECTIVE_TEAM:-未指定}"
+  echo "[dry-run] 已装到期=${INSTALLED_EXP_STR}（epoch=${INSTALLED_EXP_EPOCH}），本地缓存到期=${LOCAL_EXP_STR}（epoch=${LOCAL_EXP_EPOCH}，阈值=${RENEW_BEFORE_DAYS} 天）"
+  echo "[dry-run] NEED_RENEW=${NEED_RENEW}${RENEW_REASON:+（${RENEW_REASON}）}"
+  if [[ "${NEED_RENEW}" == "true" && -n "${MATCHING_ALL_TEAM_BUNDLE}" ]]; then
+    printf '%s\n' "${MATCHING_ALL_TEAM_BUNDLE}" | while IFS=$'\t' read -r _p_epoch _p_exp _p_uuid p_path; do
+      echo "[dry-run] 将临时备份并移走旧缓存：${p_path}（到期 ${_p_exp}）"
+    done
+  fi
   echo "[dry-run] (cd \"${APP_DIR}\" && \"${FLUTTER_EXEC}\" build ios --config-only \"--${IOS_BUILD_MODE}\")"
   echo "[dry-run] (cd \"${APP_DIR}/ios\" && xcodebuild ${XCODE_ARGS[*]})"
   echo "[dry-run] xcrun devicectl device install app --device \"${TARGET_ID}\" \"${APP_PATH}\" --timeout 180"
@@ -461,60 +788,119 @@ if ! (cd "${APP_DIR}" && "${FLUTTER_EXEC}" build ios --config-only "--${IOS_BUIL
   exit 1
 fi
 
-log_msg "INFO" "开始执行 xcodebuild 续签与编译（-allowProvisioningUpdates）..."
+if [[ "${NEED_RENEW}" == "true" && -n "${MATCHING_ALL_TEAM_BUNDLE}" ]]; then
+  log_msg "INFO" "触发描述文件刷新（${RENEW_REASON}），临时备份并移走旧缓存..."
+  mkdir -p "${BACKUP_DIR}"
+  : > "${BACKUP_MANIFEST}"
+  BACKUP_IDX=0
+  while IFS=$'\t' read -r _p_epoch _p_exp _p_uuid p_path; do
+    if [[ -n "${p_path}" && -f "${p_path}" ]]; then
+      BACKUP_IDX=$(( BACKUP_IDX + 1 ))
+      BACKUP_TARGET="${BACKUP_DIR}/${BACKUP_IDX}_$(basename "${p_path}")"
+      printf '%s\t%s\n' "${p_path}" "${BACKUP_TARGET}" >> "${BACKUP_MANIFEST}"
+      mv -f "${p_path}" "${BACKUP_TARGET}"
+      BACKUP_PENDING="true"
+    fi
+  done <<< "${MATCHING_ALL_TEAM_BUNDLE}"
+fi
+
+log_msg "INFO" "开始执行 xcodebuild 编译与签名（-allowProvisioningUpdates，强制刷新缓存=${NEED_RENEW}）..."
 if ! (cd "${APP_DIR}/ios" && xcodebuild "${XCODE_ARGS[@]}") >>"${LOG_FILE}" 2>&1; then
+  restore_backed_up_profiles
   log_msg "ERROR" "xcodebuild 编译或签名失败（常见原因：Xcode Apple ID 登录过期，需打开 Xcode 重新登录），请查看 ${LOG_FILE}"
   [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]] && notify_macos "Psyber iOS 续签失败" "签名或编译报错，请打开 Xcode 检查 Apple ID 登录态或查看日志"
   exit 1
 fi
 
 if [[ ! -d "${APP_PATH}" ]]; then
+  restore_backed_up_profiles
   log_msg "ERROR" "未找到构建产物：${APP_PATH}"
   [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]] && notify_macos "Psyber iOS 续签失败" "未找到 Runner.app 构建产物"
   exit 1
 fi
 
-PROFILE_EXPIRES_AT="未知"
-MOBILEPROVISION="${APP_PATH}/embedded.mobileprovision"
-if [[ -f "${MOBILEPROVISION}" ]]; then
-  PROFILE_PLIST="${TMP_DIR}/provision.plist"
-  if security cms -D -i "${MOBILEPROVISION}" > "${PROFILE_PLIST}" 2>/dev/null; then
-    PROFILE_EXPIRES_AT="$(python3 - "${PROFILE_PLIST}" <<'PY'
-import plistlib, sys
-from datetime import timezone
-with open(sys.argv[1], "rb") as f:
-    pl = plistlib.load(f)
-exp = pl.get("ExpirationDate")
-if exp is not None:
-    if exp.tzinfo is None:
-        exp = exp.replace(tzinfo=timezone.utc)
-    print(exp.astimezone().strftime("%Y-%m-%d %H:%M"))
-else:
-    print("未知")
-PY
-)"
+PROFILE_INFO="$(read_mobileprovision_info "${APP_PATH}/embedded.mobileprovision")"
+NEW_EXP_EPOCH="$(printf '%s' "${PROFILE_INFO}" | awk -F'\t' '{print $1}')"
+PROFILE_EXPIRES_AT="$(printf '%s' "${PROFILE_INFO}" | awk -F'\t' '{print $2}')"
+NEW_PROFILE_UUID="$(printf '%s' "${PROFILE_INFO}" | awk -F'\t' '{print $3}')"
+
+if [[ "${NEW_EXP_EPOCH}" -le 0 ]]; then
+  restore_backed_up_profiles
+  log_msg "ERROR" "无法读取构建产物中的 embedded.mobileprovision 到期时间，已中止。"
+  [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]] && notify_macos "Psyber iOS 续签失败" "无法读取新描述文件有效期"
+  exit 1
+fi
+
+# 确认新描述文件有效且没有丢失本地缓存后再释放备份
+CACHE_AFTER_TOP="$(list_matching_managed_profiles "${BUNDLE_ID}" "${EFFECTIVE_TEAM}" "${TARGET_UDID}" | head -n 1 || true)"
+if [[ -n "${CACHE_AFTER_TOP}" ]]; then
+  BACKUP_PENDING="false"
+else
+  restore_backed_up_profiles
+fi
+
+CACHE_RENEWED="true"
+if [[ "${NEED_RENEW}" == "true" && "${LOCAL_EXP_EPOCH}" -gt 0 && "${NEW_EXP_EPOCH}" -le $(( LOCAL_EXP_EPOCH + 60 )) ]]; then
+  CACHE_RENEWED="false"
+  log_msg "WARN" "xcodebuild 已完成，但描述文件到期时间未往后延长（仍为 ${PROFILE_EXPIRES_AT}，旧缓存为 ${LOCAL_EXP_STR}）。"
+  if [[ "${FORCE}" != "true" ]]; then
+    maybe_send_overdue_warning "Psyber 描述文件未能续签（仍将于 ${PROFILE_EXPIRES_AT} 到期），请检查 Xcode Apple ID 登录态" "${NEW_EXP_EPOCH}" "${NOW_EPOCH}"
+    exit 1
   fi
 fi
 
-log_msg "INFO" "签名完成（描述文件有效期至 ${PROFILE_EXPIRES_AT}），正在无线安装到 ${TARGET_NAME}..."
+DID_RENEW="false"
+if [[ "${NEW_EXP_EPOCH}" -gt $(( INSTALLED_EXP_EPOCH + 60 )) ]]; then
+  DID_RENEW="true"
+elif [[ "${NEED_RENEW}" == "true" && "${CACHE_RENEWED}" == "true" ]]; then
+  DID_RENEW="true"
+fi
+
+log_msg "INFO" "签名完成（描述文件有效期至 ${PROFILE_EXPIRES_AT}，UUID：${NEW_PROFILE_UUID:-未知}），正在无线安装到 ${TARGET_NAME}..."
 INSTALL_JSON="${TMP_DIR}/install.json"
 if ! xcrun devicectl device install app --device "${TARGET_ID}" "${APP_PATH}" --timeout 180 --json-output "${INSTALL_JSON}" >>"${LOG_FILE}" 2>&1; then
-  log_msg "WARN" "无线安装失败（可能是设备断开或处于锁屏未就绪状态），本次不推进续签时间，下次巡检自动重试。详见 ${LOG_FILE}"
-  maybe_send_overdue_warning "Psyber 无线安装失败，请解锁手机并保持同 Wi-Fi 后重试" "${LAST_SUCCESS_AT}" "${NOW_EPOCH}"
+  log_msg "WARN" "无线安装失败（可能是设备断开或处于锁屏未就绪状态），本次不推进手机已装到期时间，下次巡检自动重试。详见 ${LOG_FILE}"
+  maybe_send_overdue_warning "Psyber 无线安装失败，请解锁手机并保持同 Wi-Fi 后重试" "${INSTALLED_EXP_EPOCH}" "${NOW_EPOCH}"
   exit 1
 fi
 
 DONE_EPOCH="$(date +%s)"
 DONE_ISO="$(date '+%Y-%m-%d %H:%M:%S')"
-write_state_json \
-  "last_success_at=${DONE_EPOCH}" \
-  "last_success_iso=${DONE_ISO}" \
-  "profile_expires_at=${PROFILE_EXPIRES_AT}" \
-  "build_mode=${IOS_BUILD_MODE}" \
-  "device_id=${TARGET_ID}" \
-  "last_warn_at=0"
+STATE_UPDATES=(
+  "last_install_at=${DONE_EPOCH}"
+  "last_install_iso=${DONE_ISO}"
+  "profile_expires_at=${PROFILE_EXPIRES_AT}"
+  "profile_expires_epoch=${NEW_EXP_EPOCH}"
+  "profile_uuid=${NEW_PROFILE_UUID}"
+  "build_mode=${IOS_BUILD_MODE}"
+  "device_id=${TARGET_ID}"
+)
+if [[ "${DID_RENEW}" == "true" ]]; then
+  STATE_UPDATES+=(
+    "last_success_at=${DONE_EPOCH}"
+    "last_success_iso=${DONE_ISO}"
+    "last_warn_at=0"
+  )
+fi
+write_state_json "${STATE_UPDATES[@]}"
 
-log_msg "INFO" "Psyber iOS 自动续签与无线安装成功！新证书有效期至：${PROFILE_EXPIRES_AT}"
-if [[ "${IOS_NOTIFY_ON_SUCCESS}" == "true" ]]; then
-  notify_macos "Psyber iOS 续签成功" "已无线安装到 ${TARGET_NAME}，有效期至 ${PROFILE_EXPIRES_AT}"
+if [[ "${DID_RENEW}" == "true" ]]; then
+  log_msg "INFO" "Psyber iOS 自动续签与无线安装成功！新描述文件有效期至：${PROFILE_EXPIRES_AT}"
+  if [[ "${IOS_NOTIFY_ON_SUCCESS}" == "true" ]]; then
+    notify_macos "Psyber iOS 续签成功" "已无线安装到 ${TARGET_NAME}，有效期至 ${PROFILE_EXPIRES_AT}"
+  fi
+elif [[ "${CACHE_RENEWED}" == "false" ]]; then
+  log_msg "WARN" "Psyber 已无线安装到 ${TARGET_NAME}，但描述文件未能延长（仍将于 ${PROFILE_EXPIRES_AT} 到期），未重置续签记录。"
+  if [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]]; then
+    notify_macos "Psyber 描述文件未延长" "代码已安装，但签名仍将于 ${PROFILE_EXPIRES_AT} 到期，请检查 Xcode 账号状态"
+  fi
+  if [[ "${RENEW}" == "true" ]]; then
+    exit 1
+  fi
+else
+  REMAIN_DESC="$(format_remaining "${NEW_EXP_EPOCH}" "${DONE_EPOCH}")"
+  log_msg "INFO" "Psyber 已无线安装到 ${TARGET_NAME}（沿用现有描述文件，有效期至：${PROFILE_EXPIRES_AT}，${REMAIN_DESC}）。"
+  if [[ "${IOS_NOTIFY_ON_SUCCESS}" == "true" ]]; then
+    notify_macos "Psyber 已无线安装" "已安装到 ${TARGET_NAME}（沿用描述文件，有效期至 ${PROFILE_EXPIRES_AT}）"
+  fi
 fi
