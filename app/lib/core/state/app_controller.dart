@@ -28,12 +28,18 @@ class ReaderOverlayState {
     this.wideSidePanelOpen = false,
     this.multiSelectMode = false,
     this.hasMobileFooter = false,
+    this.bottomBarVisible = false,
+    this.bottomPanelOpen = false,
+    this.returnOriginVisible = false,
   });
 
   final bool active;
   final bool wideSidePanelOpen;
   final bool multiSelectMode;
   final bool hasMobileFooter;
+  final bool bottomBarVisible;
+  final bool bottomPanelOpen;
+  final bool returnOriginVisible;
 
   @override
   bool operator ==(Object other) {
@@ -42,12 +48,22 @@ class ReaderOverlayState {
             other.active == active &&
             other.wideSidePanelOpen == wideSidePanelOpen &&
             other.multiSelectMode == multiSelectMode &&
-            other.hasMobileFooter == hasMobileFooter);
+            other.hasMobileFooter == hasMobileFooter &&
+            other.bottomBarVisible == bottomBarVisible &&
+            other.bottomPanelOpen == bottomPanelOpen &&
+            other.returnOriginVisible == returnOriginVisible);
   }
 
   @override
-  int get hashCode =>
-      Object.hash(active, wideSidePanelOpen, multiSelectMode, hasMobileFooter);
+  int get hashCode => Object.hash(
+        active,
+        wideSidePanelOpen,
+        multiSelectMode,
+        hasMobileFooter,
+        bottomBarVisible,
+        bottomPanelOpen,
+        returnOriginVisible,
+      );
 }
 
 enum ConnectionPhase {
@@ -2066,6 +2082,20 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return null;
     return _api.getHubBookChapter(profile, itemId, chapterIndex);
+  }
+
+  Future<HubBookSearchResult?> searchHubBook(
+    String itemId,
+    String query, {
+    int limit = 50,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      return HubBookSearchResult(itemId: itemId, query: '');
+    }
+    return _api.searchHubBook(profile, itemId, trimmed, limit: limit);
   }
 
   Future<HubBookTocView?> reindexHubBook(String itemId) async {

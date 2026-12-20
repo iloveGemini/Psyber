@@ -207,16 +207,26 @@ class _FloatingOverlaysLayer extends StatelessWidget {
             final hideForWideReaderSidePanel = readerOverlay.active &&
                 isWide &&
                 readerOverlay.wideSidePanelOpen;
+            final hideForReaderBottomPanel = readerOverlay.active &&
+                !isWide &&
+                readerOverlay.bottomPanelOpen;
             final showChatBubble = !temporarilyHidden &&
                 !hideForMainChat &&
-                !hideForWideReaderSidePanel;
+                !hideForWideReaderSidePanel &&
+                !hideForReaderBottomPanel;
 
             final double bubbleBottom;
             if (readerOverlay.active) {
               if (readerOverlay.multiSelectMode) {
                 bubbleBottom = math.max(88.0, bottomSafe + 76.0);
+              } else if (readerOverlay.bottomBarVisible) {
+                bubbleBottom = readerOverlay.returnOriginVisible
+                    ? bottomSafe + 114.0
+                    : bottomSafe + 68.0;
               } else if (readerOverlay.hasMobileFooter) {
-                bubbleBottom = bottomSafe + 54.0;
+                bubbleBottom = readerOverlay.returnOriginVisible
+                    ? bottomSafe + 98.0
+                    : bottomSafe + 54.0;
               } else {
                 bubbleBottom = bottomSafe + 20.0;
               }
@@ -230,9 +240,15 @@ class _FloatingOverlaysLayer extends StatelessWidget {
             if (readerOverlay.active) {
               final baseClearance = readerOverlay.multiSelectMode
                   ? math.max(88.0, bottomSafe + 76.0)
-                  : (readerOverlay.hasMobileFooter
-                      ? bottomSafe + 46.0
-                      : 20.0);
+                  : (readerOverlay.bottomBarVisible
+                      ? (readerOverlay.returnOriginVisible
+                          ? bottomSafe + 112.0
+                          : bottomSafe + 64.0)
+                      : (readerOverlay.hasMobileFooter
+                          ? (readerOverlay.returnOriginVisible
+                              ? bottomSafe + 96.0
+                              : bottomSafe + 46.0)
+                          : 20.0));
               musicBottomClearance = showChatBubble
                   ? math.max(baseClearance, bubbleBottom + 60.0)
                   : baseClearance;
@@ -249,7 +265,7 @@ class _FloatingOverlaysLayer extends StatelessWidget {
                   viewportSize: viewportSize,
                   preferBottom: readerOverlay.active,
                   bottomClearance: musicBottomClearance,
-                  hidden: temporarilyHidden,
+                  hidden: temporarilyHidden || hideForReaderBottomPanel,
                   onOpenDrawer: onOpenMusicDrawer,
                 ),
                 if (showChatBubble)

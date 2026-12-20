@@ -679,6 +679,14 @@ abstract class PsyberApiClient {
     int chapterIndex,
   );
 
+  /// 架子·书房：按关键词搜索本书各章段落。
+  Future<HubBookSearchResult> searchHubBook(
+    ConnectionProfile profile,
+    String itemId,
+    String query, {
+    int limit = 50,
+  });
+
   /// 架子·书房：从磁盘原文件重新解析章节索引。
   Future<HubBookTocView> reindexHubBook(ConnectionProfile profile, String itemId);
 
@@ -3157,6 +3165,26 @@ class HttpPsyberApiClient implements PsyberApiClient {
     );
     final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
     return HubBookChapterDetail.fromJson(json);
+  }
+
+  @override
+  Future<HubBookSearchResult> searchHubBook(
+    ConnectionProfile profile,
+    String itemId,
+    String query, {
+    int limit = 50,
+  }) async {
+    final base = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/book/search',
+    );
+    final uri = base.replace(
+      queryParameters: <String, String>{
+        'q': query.trim(),
+        'limit': '$limit',
+      },
+    );
+    final json = await _requestJson(method: 'GET', uri: uri, bearerToken: profile.token);
+    return HubBookSearchResult.fromJson(json);
   }
 
   @override

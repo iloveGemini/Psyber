@@ -13,6 +13,8 @@ import '../../shared/media_actions.dart';
 import '../../shared/theme.dart';
 import 'hub_models.dart';
 import 'reader_font_loader.dart';
+import 'reader_palette.dart';
+import 'reader_panels.dart';
 import 'shelf_detail_page.dart';
 
 final RegExp _bookImageTokenRe = RegExp(
@@ -41,6 +43,8 @@ final RegExp _quoteParenAccentRe = RegExp(
   return (hash: hash, alt: (rawAlt != null && rawAlt.isNotEmpty) ? rawAlt : null);
 }
 
+enum _ReaderBottomTab { toc, notes, progress, theme, typography }
+
 /// 暖纸无感连续上下滚动电子书阅读器 + 正文插图 + 选段摘录/双向防剧透批注 + 「一起读」实时伴读（Spec 07 §7.3）。
 class BookReaderPage extends StatefulWidget {
   const BookReaderPage({
@@ -68,7 +72,24 @@ class _BookReaderPageState extends State<BookReaderPage> {
   final ScrollController _scrollController = ScrollController();
   final TextEditingController _chatInputCtrl = TextEditingController();
   final ScrollController _chatScrollCtrl = ScrollController();
+  final ScrollController _tocScrollCtrl = ScrollController();
   final GlobalKey _viewportKey = GlobalKey();
+
+  // 移动端底部 5-Tab 统一面板与「返回原进度」状态
+  _ReaderBottomTab? _activeBottomTab;
+  ({int chapterIndex, int paraIndex})? _returnOrigin;
+  double? _progressDragFraction;
+  bool _tocAtBottom = false;
+  final Set<String> _collapsedTocKeys = <String>{};
+
+  // 书内关键词检索（「搜本书」）状态
+  bool _tocSearchMode = false;
+  final TextEditingController _bookSearchCtrl = TextEditingController();
+  Timer? _bookSearchDebounce;
+  bool _bookSearchLoading = false;
+  String? _bookSearchError;
+  HubBookSearchResult? _bookSearchResult;
+  int _bookSearchSeq = 0;
 
   HubBookTocView? _toc;
   final Map<int, HubBookChapterDetail> _loadedChapters = <int, HubBookChapterDetail>{};
@@ -129,8 +150,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
     widget.controller.setReaderPreferences(next);
   }
 
-  _ReaderPalette _paletteFor(BuildContext ctx) =>
-      _ReaderPalette.resolve(PsyberTheme.of(ctx), _prefs.themePreset);
+  void _mutatePrefs(ReaderPreferences Function(ReaderPreferences current) update) {
+    _updatePrefs(update(_prefs));
+  }
+
+  ReaderPalette _paletteFor(BuildContext ctx) =>
+      ReaderPalette.resolve(PsyberTheme.of(ctx), _prefs.themePreset);
 
   double get _contentMaxWidth => _prefs.marginPreset.desktopMaxWidth;
 
@@ -158,6 +183,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     _chapterIndex = widget.initialChapter < 1 ? 1 : widget.initialChapter;
     _currentParaIndex = widget.initialPara < 0 ? 0 : widget.initialPara;
     _scrollController.addListener(_onScrollChanged);
+    _tocScrollCtrl.addListener(_onTocScrollChanged);
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
     widget.controller.activeActivityNotifier.addListener(_onActivityChanged);
     widget.controller.identityNotifier.addListener(_onActivityChanged);
@@ -181,12 +207,16 @@ class _BookReaderPageState extends State<BookReaderPage> {
     });
     unawaited(widget.controller.perceptionReporter.clearInAppActivity('reading'));
     _syncDebounce?.cancel();
+    _bookSearchDebounce?.cancel();
     if (_loadedChapters.isNotEmpty &&
         (_chapterIndex != _lastSyncedChapter || _currentParaIndex != _lastSyncedPara)) {
       unawaited(_flushProgressSync(allowAfterDispose: true));
     }
     _scrollController.removeListener(_onScrollChanged);
     _scrollController.dispose();
+    _tocScrollCtrl.removeListener(_onTocScrollChanged);
+    _tocScrollCtrl.dispose();
+    _bookSearchCtrl.dispose();
     _chatInputCtrl.dispose();
     _chatScrollCtrl.dispose();
     _hasSelectionNotifier.dispose();
@@ -334,7 +364,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  Future<void> _goToChapter(int nextChapter, {int targetPara = 0}) async {
+  Future<bool> _goToChapter(int nextChapter, {int targetPara = 0}) async {
     final total = _totalChapters;
     final clamped = nextChapter.clamp(1, total);
     final seq = ++_loadSeq;
@@ -355,13 +385,13 @@ class _BookReaderPageState extends State<BookReaderPage> {
     });
     try {
       final detail = await widget.controller.getHubBookChapter(widget.itemId, clamped);
-      if (!mounted || seq != _loadSeq) return;
+      if (!mounted || seq != _loadSeq) return false;
       if (detail == null) {
         setState(() {
           _loading = false;
           _error = '切换章节失败';
         });
-        return;
+        return false;
       }
       final clampedPara =
           targetPara.clamp(0, math.max(0, detail.paragraphs.length - 1)).toInt();
@@ -385,18 +415,88 @@ class _BookReaderPageState extends State<BookReaderPage> {
       if (clamped < total) {
         unawaited(_loadNextChapter(expectedSeq: seq, autoFillBudget: 3));
       }
+      return true;
     } on ApiException catch (e) {
-      if (!mounted || seq != _loadSeq) return;
+      if (!mounted || seq != _loadSeq) return false;
       setState(() {
         _loading = false;
         _error = e.message;
       });
+      return false;
     } catch (_) {
-      if (!mounted || seq != _loadSeq) return;
+      if (!mounted || seq != _loadSeq) return false;
       setState(() {
         _loading = false;
         _error = '切换章节失败';
       });
+      return false;
+    }
+  }
+
+  void _onTocScrollChanged() {
+    if (!_tocScrollCtrl.hasClients) return;
+    final pos = _tocScrollCtrl.position;
+    final atBottom = pos.maxScrollExtent > 40 && pos.pixels >= pos.maxScrollExtent - 60;
+    if (atBottom != _tocAtBottom && mounted) {
+      setState(() => _tocAtBottom = atBottom);
+    }
+  }
+
+  Future<void> _jumpToChapterWithOrigin(
+    int nextChapter, {
+    int targetPara = 0,
+    bool recordSameChapterOrigin = false,
+  }) async {
+    final clamped = nextChapter.clamp(1, _totalChapters);
+    final originBefore = (chapterIndex: _chapterIndex, paraIndex: _currentParaIndex);
+    final loadedSameChapter =
+        clamped == _chapterIndex ? _loadedChapters[clamped] : null;
+    final canScrollInPlace = loadedSameChapter != null && targetPara > 0;
+
+    bool ok;
+    if (canScrollInPlace) {
+      final clampedPara = targetPara
+          .clamp(0, math.max(0, loadedSameChapter.paragraphs.length - 1))
+          .toInt();
+      if (clampedPara != _currentParaIndex) {
+        setState(() {
+          _currentParaIndex = clampedPara;
+          _chromeScrollAnchor =
+              _scrollController.hasClients ? _scrollController.position.pixels : 0.0;
+        });
+        _scheduleScrollToParagraph(clamped, clampedPara, loadedSameChapter.paragraphs.length);
+        _scheduleProgressSync(immediate: true);
+      }
+      ok = true;
+    } else {
+      ok = await _goToChapter(clamped, targetPara: targetPara);
+    }
+    if (!ok || !mounted) return;
+
+    final currentOrigin = _returnOrigin;
+    final movedChapter = clamped != originBefore.chapterIndex;
+    final movedParaSameChapter = recordSameChapterOrigin &&
+        clamped == originBefore.chapterIndex &&
+        _currentParaIndex != originBefore.paraIndex;
+    if (currentOrigin != null &&
+        clamped == currentOrigin.chapterIndex &&
+        (clamped != originBefore.chapterIndex ||
+            (_currentParaIndex - currentOrigin.paraIndex).abs() <= 1)) {
+      setState(() => _returnOrigin = null);
+    } else if (currentOrigin == null && (movedChapter || movedParaSameChapter)) {
+      setState(() => _returnOrigin = originBefore);
+    }
+  }
+
+  Future<void> _returnToOrigin() async {
+    final origin = _returnOrigin;
+    if (origin == null) return;
+    setState(() {
+      _progressDragFraction = null;
+    });
+    final ok = await _goToChapter(origin.chapterIndex, targetPara: origin.paraIndex);
+    if (ok && mounted) {
+      setState(() => _returnOrigin = null);
     }
   }
 
@@ -532,9 +632,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
     if (!_scrollController.hasClients || _loadedChapters.isEmpty) return;
     final pos = _scrollController.position;
 
-    // 0. 移动端开始滑动阅读后自动收起顶部信息栏（宽屏常驻不隐藏；多选、划词或初始定位跳转中保持常驻）
+    // 0. 移动端开始滑动阅读后自动收起顶部/底部栏（宽屏常驻不隐藏；底部面板展开、多选、划词或初始定位跳转中保持常驻）
     if (!_isWideViewport &&
         _showChrome &&
+        _activeBottomTab == null &&
         !_multiSelectMode &&
         _selectedText.isEmpty &&
         !_programmaticScrolling) {
@@ -575,8 +676,19 @@ class _BookReaderPageState extends State<BookReaderPage> {
         DateTime.now().difference(_selectionClearedAt!) < const Duration(milliseconds: 220)) {
       return;
     }
+    if (_activeBottomTab != null) {
+      setState(() {
+        _activeBottomTab = null;
+        _progressDragFraction = null;
+      });
+      return;
+    }
     setState(() {
       _showChrome = !_showChrome;
+      if (!_showChrome) {
+        _activeBottomTab = null;
+        _progressDragFraction = null;
+      }
       _chromeScrollAnchor = _showChrome && _scrollController.hasClients
           ? _scrollController.position.pixels
           : null;
@@ -587,6 +699,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     setState(() {
       _multiSelectMode = true;
       _showChrome = true;
+      _activeBottomTab = null;
+      _progressDragFraction = null;
       _chromeScrollAnchor = _scrollController.hasClients
           ? _scrollController.position.pixels
           : null;
@@ -931,7 +1045,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       context: context,
       builder: (_) => Theme(
         data: PsyberTheme.fromColors(colors),
-        child: _ReaderNoteDialog(
+        child: ReaderNoteDialog(
           chapterIndex: chapterIndex,
           paraIndex: paraIndex,
           initialQuote: quoteText ?? '',
@@ -1100,10 +1214,778 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
+  Future<void> _runBookSearch(String rawQuery, {VoidCallback? onUpdated}) async {
+    final trimmed = rawQuery.trim();
+    final seq = ++_bookSearchSeq;
+    if (trimmed.isEmpty) {
+      if (!mounted) return;
+      setState(() {
+        _bookSearchLoading = false;
+        _bookSearchError = null;
+        _bookSearchResult = null;
+      });
+      onUpdated?.call();
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _bookSearchLoading = true;
+        _bookSearchError = null;
+      });
+      onUpdated?.call();
+    }
+    try {
+      final res = await widget.controller.searchHubBook(widget.itemId, trimmed, limit: 60);
+      if (!mounted || seq != _bookSearchSeq) return;
+      setState(() {
+        _bookSearchLoading = false;
+        _bookSearchResult = res;
+      });
+      onUpdated?.call();
+    } on ApiException catch (e) {
+      if (!mounted || seq != _bookSearchSeq) return;
+      setState(() {
+        _bookSearchLoading = false;
+        _bookSearchError = e.message;
+      });
+      onUpdated?.call();
+    } catch (_) {
+      if (!mounted || seq != _bookSearchSeq) return;
+      setState(() {
+        _bookSearchLoading = false;
+        _bookSearchError = '搜索全书失败，请稍后再试';
+      });
+      onUpdated?.call();
+    }
+  }
+
+  void _onBookSearchChanged(String value, {VoidCallback? onUpdated}) {
+    _bookSearchDebounce?.cancel();
+    if (value.trim().isEmpty) {
+      unawaited(_runBookSearch('', onUpdated: onUpdated));
+      return;
+    }
+    _bookSearchDebounce = Timer(const Duration(milliseconds: 260), () {
+      unawaited(_runBookSearch(value, onUpdated: onUpdated));
+    });
+  }
+
+  Widget _buildTocModeSwitcher(
+    PsyberColors colors, {
+    required bool isSearch,
+    required ValueChanged<bool> onSelect,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: colors.mineralCanvas,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              key: const Key('reader_toc_mode_search'),
+              borderRadius: BorderRadius.circular(999),
+              onTap: () => onSelect(true),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                decoration: BoxDecoration(
+                  color: isSearch ? colors.letterSurface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(999),
+                  boxShadow: isSearch
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.06),
+                            blurRadius: 6,
+                            offset: const Offset(0, 1),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      PhosphorIconsLight.magnifyingGlass,
+                      size: 14,
+                      color: isSearch ? colors.inkDeep : colors.inkQuiet,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      '搜本书',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: isSearch ? FontWeight.w600 : FontWeight.w400,
+                        color: isSearch ? colors.inkDeep : colors.inkQuiet,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: InkWell(
+              key: const Key('reader_toc_mode_toc'),
+              borderRadius: BorderRadius.circular(999),
+              onTap: () => onSelect(false),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                decoration: BoxDecoration(
+                  color: !isSearch ? colors.letterSurface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(999),
+                  boxShadow: !isSearch
+                      ? [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.06),
+                            blurRadius: 6,
+                            offset: const Offset(0, 1),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: Center(
+                  child: Text(
+                    '目录',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: !isSearch ? FontWeight.w600 : FontWeight.w400,
+                      color: !isSearch ? colors.inkDeep : colors.inkQuiet,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBookSearchBody(
+    PsyberColors colors, {
+    required void Function(HubBookSearchHit hit) onTapHit,
+    VoidCallback? onUpdated,
+  }) {
+    final res = _bookSearchResult;
+    final hasQuery = _bookSearchCtrl.text.trim().isNotEmpty;
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          child: TextField(
+            key: const Key('reader_book_search_input'),
+            controller: _bookSearchCtrl,
+            textInputAction: TextInputAction.search,
+            inputFormatters: <TextInputFormatter>[LengthLimitingTextInputFormatter(200)],
+            style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
+            decoration: InputDecoration(
+              hintText: '搜索本书正文关键词…',
+              hintStyle: TextStyle(fontSize: 13, color: colors.inkQuiet),
+              prefixIcon: Icon(
+                PhosphorIconsLight.magnifyingGlass,
+                size: 16,
+                color: colors.inkQuiet,
+              ),
+              suffixIcon: hasQuery
+                  ? IconButton(
+                      icon: Icon(PhosphorIconsLight.xCircle, size: 16, color: colors.inkQuiet),
+                      onPressed: () {
+                        _bookSearchCtrl.clear();
+                        _onBookSearchChanged('', onUpdated: onUpdated);
+                      },
+                    )
+                  : null,
+              filled: true,
+              fillColor: colors.mineralCanvas,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: colors.hairline),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: colors.hairline),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: colors.accent),
+              ),
+            ),
+            onChanged: (v) => _onBookSearchChanged(v, onUpdated: onUpdated),
+            onSubmitted: (v) {
+              _bookSearchDebounce?.cancel();
+              unawaited(_runBookSearch(v, onUpdated: onUpdated));
+            },
+          ),
+        ),
+        Divider(height: 1, color: colors.hairline),
+        Expanded(
+          child: _bookSearchLoading
+              ? Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: colors.accent,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '正在检索全书…',
+                        style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                      ),
+                    ],
+                  ),
+                )
+              : _bookSearchError != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Text(
+                          _bookSearchError!,
+                          style: TextStyle(fontSize: 12.5, color: colors.accent),
+                        ),
+                      ),
+                    )
+                  : res == null || !hasQuery
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              '输入关键词，检索本书全部章节段落',
+                              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+                            ),
+                          ),
+                        )
+                      : res.hits.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(24),
+                                child: Text(
+                                  '未在全书中找到「${res.query}」',
+                                  style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                                ),
+                              ),
+                            )
+                          : Column(
+                              children: [
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.fromLTRB(18, 8, 18, 6),
+                                  child: Text(
+                                    '共找到 ${res.totalMatches} 处${res.truncated ? '（仅展示前 ${res.hits.length} 条）' : ''}',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: colors.inkQuiet,
+                                      fontFeatures: PsyberTheme.tabularFigures,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: ListView.separated(
+                                    padding: const EdgeInsets.only(bottom: 16),
+                                    itemCount: res.hits.length,
+                                    separatorBuilder: (_, __) =>
+                                        Divider(height: 1, color: colors.hairline),
+                                    itemBuilder: (ctx, idx) {
+                                      final hit = res.hits[idx];
+                                      final safeStart =
+                                          hit.matchStart.clamp(0, hit.snippet.length);
+                                      final safeEnd = (safeStart + hit.matchLength)
+                                          .clamp(safeStart, hit.snippet.length);
+                                      return InkWell(
+                                        key: Key('reader_book_search_hit_$idx'),
+                                        onTap: () => onTapHit(hit),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 18,
+                                            vertical: 11,
+                                          ),
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      hit.chapterTitle,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: colors.inkDeep,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    '第 ${hit.chapterIndex} 章 · 第 ${hit.paraIndex + 1} 段',
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color: colors.inkQuiet,
+                                                      fontFeatures: PsyberTheme.tabularFigures,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 5),
+                                              Text.rich(
+                                                TextSpan(
+                                                  style: TextStyle(
+                                                    fontSize: 13,
+                                                    height: 1.55,
+                                                    color: colors.inkQuiet,
+                                                  ),
+                                                  children: [
+                                                    if (safeStart > 0)
+                                                      TextSpan(
+                                                        text: hit.snippet.substring(0, safeStart),
+                                                      ),
+                                                    if (safeEnd > safeStart)
+                                                      TextSpan(
+                                                        text: hit.snippet
+                                                            .substring(safeStart, safeEnd),
+                                                        style: TextStyle(
+                                                          color: colors.accent,
+                                                          backgroundColor: colors.accentSoft,
+                                                          fontWeight: FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    if (safeEnd < hit.snippet.length)
+                                                      TextSpan(
+                                                        text: hit.snippet.substring(safeEnd),
+                                                      ),
+                                                  ],
+                                                ),
+                                                maxLines: 3,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showHighlightCardStack({
+    required int chapterIndex,
+    required int paraIndex,
+    required String quoteText,
+    required List<HubNoteView> initialNotes,
+  }) async {
+    final palette = _paletteFor(context);
+    final colors = palette.colors;
+    final cleanQuote = quoteText.trim();
+    if (cleanQuote.isEmpty) return;
+    final initialNoteIds = initialNotes.map((n) => n.id).toSet();
+    final unlockedInSessionIds = <String>{};
+
+    await showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭划线批注卡片',
+      barrierColor: Colors.black.withValues(alpha: 0.52),
+      transitionDuration: const Duration(milliseconds: 180),
+      pageBuilder: (dialogCtx, _, __) {
+        return Theme(
+          data: PsyberTheme.fromColors(colors),
+          child: StatefulBuilder(
+            builder: (ctx, setDialogState) {
+              // 每次重建取最新章节批注，拆阅防剧透批注后可原地刷新；
+              // 已解锁批注仅按 initialNoteIds 或引用重叠归入，避免串入同段其他划线或跨段短词批注
+              final latestChapterNotes =
+                  _loadedChapters[chapterIndex]?.notes ?? const <HubNoteView>[];
+              final paraNotes = latestChapterNotes.where((n) {
+                if (initialNoteIds.contains(n.id) || unlockedInSessionIds.contains(n.id)) {
+                  return true;
+                }
+                final decoded = decodeBookProgress(n.anchorOrder);
+                final nPara = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
+                if (nPara != paraIndex) return false;
+                if (n.locked) return true;
+                final q = n.quoteText?.trim() ?? '';
+                if (q.isEmpty) return false;
+                return q == cleanQuote || q.contains(cleanQuote) || cleanQuote.contains(q);
+              }).toList(growable: false);
+              final stackNotes = paraNotes.isNotEmpty ? paraNotes : initialNotes;
+              final fontFamily = ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily);
+              final fontFallback =
+                  ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily);
+
+              Widget buildActionBtn({
+                required Key key,
+                required IconData icon,
+                required String label,
+                required VoidCallback onTap,
+                Color? tint,
+              }) {
+                final fg = tint ?? colors.inkDeep;
+                return Expanded(
+                  child: InkWell(
+                    key: key,
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: onTap,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(icon, size: 19, color: fg),
+                          const SizedBox(height: 4),
+                          Text(
+                            label,
+                            style: TextStyle(fontSize: 11.5, color: fg),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              return SafeArea(
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 20),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: 460,
+                          maxHeight: MediaQuery.sizeOf(ctx).height * 0.84,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: SingleChildScrollView(
+                                child: Column(
+                                  key: const Key('reader_highlight_stack_dialog'),
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    // 顶卡：原文划线引用 + 4 动作栏
+                                    Container(
+                                      key: const Key('reader_highlight_quote_card'),
+                                      padding: const EdgeInsets.fromLTRB(18, 16, 18, 10),
+                                      decoration: BoxDecoration(
+                                        color: colors.letterSurface,
+                                        borderRadius: BorderRadius.circular(16),
+                                        border: Border.all(color: colors.hairline),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withValues(alpha: 0.16),
+                                            blurRadius: 20,
+                                            offset: const Offset(0, 8),
+                                          ),
+                                        ],
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            '“',
+                                            style: TextStyle(
+                                              fontSize: 34,
+                                              height: 0.85,
+                                              fontWeight: FontWeight.w700,
+                                              color: colors.inkQuiet.withValues(alpha: 0.5),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          Text(
+                                            cleanQuote,
+                                            style: TextStyle(
+                                              fontSize: 16,
+                                              height: 1.65,
+                                              color: colors.inkDeep,
+                                              fontFamily: fontFamily,
+                                              fontFamilyFallback: fontFallback,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 10),
+                                          Text(
+                                            '第 $chapterIndex 章 · 第 ${paraIndex + 1} 段 · 共 ${stackNotes.length} 条批注',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              color: colors.inkQuiet,
+                                              fontFeatures: PsyberTheme.tabularFigures,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          Divider(height: 1, color: colors.hairline),
+                                          const SizedBox(height: 4),
+                                          Row(
+                                            children: [
+                                              buildActionBtn(
+                                                key: const Key('reader_highlight_action_copy'),
+                                                icon: PhosphorIconsLight.copy,
+                                                label: '复制',
+                                                onTap: () {
+                                                  Clipboard.setData(
+                                                    ClipboardData(text: cleanQuote),
+                                                  );
+                                                  Navigator.of(dialogCtx).pop();
+                                                  _showToast('已复制划线内容');
+                                                },
+                                              ),
+                                              buildActionBtn(
+                                                key: const Key('reader_highlight_action_note'),
+                                                icon: PhosphorIconsLight.notePencil,
+                                                label: '写批注',
+                                                onTap: () {
+                                                  Navigator.of(dialogCtx).pop();
+                                                  unawaited(
+                                                    _openNoteComposer(
+                                                      chapterIndex: chapterIndex,
+                                                      paraIndex: paraIndex,
+                                                      quoteText: cleanQuote,
+                                                      noteType: 'note',
+                                                    ),
+                                                  );
+                                                },
+                                              ),
+                                              buildActionBtn(
+                                                key: const Key('reader_highlight_action_excerpt'),
+                                                icon: PhosphorIconsLight.bookmarkSimple,
+                                                label: '摘录',
+                                                onTap: () {
+                                                  Navigator.of(dialogCtx).pop();
+                                                  unawaited(
+                                                    _openNoteComposer(
+                                                      chapterIndex: chapterIndex,
+                                                      paraIndex: paraIndex,
+                                                      quoteText: cleanQuote,
+                                                      noteType: 'excerpt',
+                                                    ),
+                                                  );
+                                                },
+                                              ),
+                                              buildActionBtn(
+                                                key: const Key('reader_highlight_action_chat'),
+                                                icon: PhosphorIconsLight.chatCircleText,
+                                                label: '带这段去聊',
+                                                tint: colors.accent,
+                                                onTap: () {
+                                                  Navigator.of(dialogCtx).pop();
+                                                  _discussParagraph(
+                                                    chapterIndex,
+                                                    paraIndex,
+                                                    cleanQuote,
+                                                  );
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    // 下方逐张批注卡（双方批注，支持防剧透原地拆阅）
+                                    for (final note in stackNotes) ...[
+                                      const SizedBox(height: 12),
+                                      _buildHighlightStackNoteCard(
+                                        colors,
+                                        note,
+                                        topQuote: cleanQuote,
+                                        onUnlock: () async {
+                                          unlockedInSessionIds.add(note.id);
+                                          await _openLockedNote(
+                                            note,
+                                            chapterIndex: chapterIndex,
+                                          );
+                                          if (ctx.mounted) {
+                                            setDialogState(() {});
+                                          }
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            // 底部圆形 × 关闭按钮
+                            Material(
+                              key: const Key('reader_highlight_stack_close'),
+                              color: colors.inkDeep.withValues(alpha: 0.86),
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                customBorder: const CircleBorder(),
+                                onTap: () => Navigator.of(dialogCtx).pop(),
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: Icon(
+                                    PhosphorIconsLight.x,
+                                    size: 20,
+                                    color: colors.letterSurface,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildHighlightStackNoteCard(
+    PsyberColors colors,
+    HubNoteView note, {
+    required String topQuote,
+    required Future<void> Function() onUnlock,
+  }) {
+    final isResident = note.actor == 'resident';
+    final who = isResident ? _residentName() : '我';
+    final accent = isResident ? colors.statusSuccess : colors.accent;
+    final badge = note.noteType == 'excerpt' ? '摘录' : '批注';
+    final initial = who.isNotEmpty ? who.characters.first : (isResident ? 'T' : '我');
+    final noteQuote = note.quoteText?.trim() ?? '';
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: colors.hairline),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.12),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  color: isResident ? colors.celadonWash : colors.accentSoft,
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  initial,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: accent,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  who,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: isResident ? colors.celadonWash : colors.accentSoft,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  badge,
+                  style: TextStyle(fontSize: 11, color: accent),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (note.locked)
+            InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => unawaited(onUnlock()),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: colors.celadonWash,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: colors.hairline),
+                ),
+                child: Row(
+                  children: [
+                    Icon(PhosphorIconsLight.lockSimple, size: 15, color: colors.statusSuccess),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '$who 在这里留了一条防剧透批注 · 点此拆阅',
+                        style: TextStyle(fontSize: 12.5, color: colors.statusSuccess),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else ...[
+            if (noteQuote.isNotEmpty && noteQuote != topQuote)
+              Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.fromLTRB(10, 5, 10, 5),
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border(left: BorderSide(color: accent, width: 2.5)),
+                ),
+                child: Text(
+                  noteQuote,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, height: 1.5, color: colors.inkQuiet),
+                ),
+              ),
+            Text(
+              (note.body ?? '').trim().isNotEmpty ? note.body!.trim() : '（仅划线摘录）',
+              style: TextStyle(fontSize: 14, height: 1.65, color: colors.inkDeep),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   void _showTocSheet() {
     final toc = _toc;
     if (toc == null || toc.chapters.isEmpty) return;
     final colors = _paletteFor(context).colors;
+    var searchMode = _tocSearchMode;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -1112,76 +1994,293 @@ class _BookReaderPageState extends State<BookReaderPage> {
         data: PsyberTheme.fromColors(colors),
         child: DraggableScrollableSheet(
           expand: false,
-          initialChildSize: 0.65,
+          initialChildSize: 0.68,
           minChildSize: 0.4,
           maxChildSize: 0.9,
-          builder: (ctx, sc) => Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '目录 · 共 ${toc.chapterCount} 章',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: colors.inkDeep,
+          builder: (ctx, sc) => StatefulBuilder(
+            builder: (sheetCtx, setSheetState) => Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 10, 10),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _buildTocModeSwitcher(
+                          colors,
+                          isSearch: searchMode,
+                          onSelect: (next) {
+                            searchMode = next;
+                            if (mounted) setState(() => _tocSearchMode = next);
+                            setSheetState(() {});
+                          },
                         ),
                       ),
-                    ),
-                    IconButton(
-                      onPressed: () => Navigator.of(ctx).pop(),
-                      icon: const Icon(PhosphorIconsLight.x, size: 18),
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      IconButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        icon: const Icon(PhosphorIconsLight.x, size: 18),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Divider(height: 1, color: colors.hairline),
-              Expanded(
-                child: ListView.separated(
-                  controller: sc,
-                  itemCount: toc.chapters.length,
-                  separatorBuilder: (_, __) => Divider(height: 1, color: colors.hairline),
-                  itemBuilder: (ctx, idx) {
-                    final ch = toc.chapters[idx];
-                    final isCur = ch.chapterIndex == _chapterIndex;
-                    final isResident = toc.residentCoord?.chapterIndex == ch.chapterIndex;
-                    return ListTile(
-                      dense: true,
-                      selected: isCur,
-                      title: Text(
-                        ch.title,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: isCur ? FontWeight.w600 : FontWeight.w400,
-                          color: isCur ? colors.accent : colors.inkDeep,
-                        ),
-                      ),
-                      subtitle: Text(
-                        '${ch.charCount} 字${isResident ? ' · ${_residentName()} 读到这里' : ''}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: colors.inkQuiet,
-                          fontFeatures: PsyberTheme.tabularFigures,
-                        ),
-                      ),
-                      trailing: isCur
-                          ? Icon(PhosphorIconsLight.bookmarkSimple, size: 16, color: colors.accent)
-                          : null,
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        unawaited(_goToChapter(ch.chapterIndex));
+                if (searchMode)
+                  Expanded(
+                    child: _buildBookSearchBody(
+                      colors,
+                      onUpdated: () {
+                        if (sheetCtx.mounted) setSheetState(() {});
                       },
-                    );
-                  },
-                ),
-              ),
-            ],
+                      onTapHit: (hit) {
+                        _bookSearchDebounce?.cancel();
+                        Navigator.of(ctx).pop();
+                        unawaited(
+                          _jumpToChapterWithOrigin(
+                            hit.chapterIndex,
+                            targetPara: hit.paraIndex,
+                            recordSameChapterOrigin: true,
+                          ),
+                        );
+                      },
+                    ),
+                  )
+                else ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            widget.bookTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w600,
+                              color: colors.inkDeep,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '共 ${toc.chapterCount} 章',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: colors.inkQuiet,
+                            fontFeatures: PsyberTheme.tabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1, color: colors.hairline),
+                  Expanded(
+                    child: _buildTocChapterList(
+                      colors,
+                      toc: toc,
+                      controller: sc,
+                      onToggleCollapse: (tocKey) {
+                        if (!_collapsedTocKeys.remove(tocKey)) {
+                          _collapsedTocKeys.add(tocKey);
+                        }
+                        if (mounted) setState(() {});
+                        setSheetState(() {});
+                      },
+                      onSelectEntry: (entry) {
+                        Navigator.of(ctx).pop();
+                        unawaited(_jumpToChapterWithOrigin(
+                          entry.chapterIndex,
+                          targetPara: entry.paraIndex,
+                        ));
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
           ),
         ),
       ),
+    ).whenComplete(() {
+      _bookSearchDebounce?.cancel();
+    });
+  }
+
+  Widget _buildTocChapterList(
+    PsyberColors colors, {
+    required HubBookTocView toc,
+    required ScrollController controller,
+    required ValueChanged<String> onToggleCollapse,
+    required ValueChanged<HubBookTocEntry> onSelectEntry,
+    EdgeInsetsGeometry padding = EdgeInsets.zero,
+  }) {
+    final chapterByIndex = <int, HubBookChapterSummary>{
+      for (final c in toc.chapters) c.chapterIndex: c,
+    };
+    final all = toc.tocEntries.isNotEmpty
+        ? toc.tocEntries
+        : toc.chapters
+            .map((c) => HubBookTocEntry(
+                  title: c.title,
+                  chapterIndex: c.chapterIndex,
+                  paraIndex: 0,
+                  depth: c.depth,
+                ))
+            .toList(growable: false);
+    final hasHierarchy = all.any((c) => c.depth > 0);
+
+    // 确定当前活跃的目录条目（同章有 #fragment 子条目时，按当前段落落点选中最精确的一项）
+    int activeTocIndex = -1;
+    for (var i = 0; i < all.length; i++) {
+      final e = all[i];
+      if (e.chapterIndex != _chapterIndex) continue;
+      if (activeTocIndex == -1 || e.paraIndex <= _currentParaIndex) {
+        activeTocIndex = i;
+      }
+    }
+
+    final seenChapters = <int>{};
+    final visible = <({
+      HubBookTocEntry entry,
+      int tocIndex,
+      String tocKey,
+      bool isPrimary,
+      bool hasChildren,
+      bool isCollapsed,
+    })>[];
+    int? hiddenAboveDepth;
+    for (var i = 0; i < all.length; i++) {
+      final e = all[i];
+      final isPrimary = seenChapters.add(e.chapterIndex);
+      final d = e.depth.clamp(0, 3);
+      if (hiddenAboveDepth != null) {
+        if (d > hiddenAboveDepth) continue;
+        hiddenAboveDepth = null;
+      }
+      final tocKey = '${e.chapterIndex}:${e.paraIndex}:$i';
+      final hasChildren = i + 1 < all.length && all[i + 1].depth.clamp(0, 3) > d;
+      final isCollapsed = hasChildren && _collapsedTocKeys.contains(tocKey);
+      if (isCollapsed) {
+        hiddenAboveDepth = d;
+      }
+      visible.add((
+        entry: e,
+        tocIndex: i,
+        tocKey: tocKey,
+        isPrimary: isPrimary,
+        hasChildren: hasChildren,
+        isCollapsed: isCollapsed,
+      ));
+    }
+
+    return ListView.separated(
+      controller: controller,
+      padding: padding,
+      itemCount: visible.length,
+      separatorBuilder: (_, idx) {
+        final nextDepth = idx + 1 < visible.length
+            ? visible[idx + 1].entry.depth.clamp(0, 3)
+            : 0;
+        final indent = hasHierarchy ? 18.0 + nextDepth * 18.0 : 18.0;
+        return Divider(height: 1, indent: indent, endIndent: 18, color: colors.hairline);
+      },
+      itemBuilder: (ctx, idx) {
+        final item = visible[idx];
+        final e = item.entry;
+        final ch = chapterByIndex[e.chapterIndex];
+        final depth = hasHierarchy ? e.depth.clamp(0, 3) : 0;
+        final isCur = item.tocIndex == activeTocIndex;
+        final isResident =
+            item.isPrimary && toc.residentCoord?.chapterIndex == e.chapterIndex;
+        final leftPad = 18.0 + depth * 18.0;
+        final titleSize = hasHierarchy
+            ? (depth == 0 ? 14.5 : (depth == 1 ? 14.0 : 13.5))
+            : 14.0;
+        final titleWeight = isCur
+            ? FontWeight.w600
+            : (hasHierarchy && depth == 0
+                ? FontWeight.w600
+                : (hasHierarchy && depth == 1 ? FontWeight.w500 : FontWeight.w400));
+        final itemKey = item.isPrimary
+            ? Key('reader_toc_item_${e.chapterIndex}')
+            : Key('reader_toc_item_${e.chapterIndex}_p${e.paraIndex}');
+        final toggleKey = item.isPrimary
+            ? Key('reader_toc_toggle_${e.chapterIndex}')
+            : Key('reader_toc_toggle_${e.chapterIndex}_p${e.paraIndex}');
+
+        return InkWell(
+          key: itemKey,
+          onTap: () => onSelectEntry(e),
+          child: Container(
+            color: isCur ? colors.accentSoft.withValues(alpha: 0.45) : Colors.transparent,
+            padding: EdgeInsets.fromLTRB(
+              item.hasChildren ? math.max(8.0, leftPad - 22.0) : leftPad,
+              10,
+              18,
+              10,
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (item.hasChildren)
+                  GestureDetector(
+                    key: toggleKey,
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => onToggleCollapse(item.tocKey),
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 4, top: 2, bottom: 2),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: Icon(
+                          item.isCollapsed
+                              ? PhosphorIconsLight.caretRight
+                              : PhosphorIconsLight.caretDown,
+                          size: 13,
+                          color: colors.inkQuiet,
+                        ),
+                      ),
+                    ),
+                  ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        e.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: titleSize,
+                          fontWeight: titleWeight,
+                          color: isCur ? colors.accent : colors.inkDeep,
+                        ),
+                      ),
+                      if (item.isPrimary && ch != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '${ch.charCount} 字${isResident ? ' · ${_residentName()} 读到这里' : ''}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: colors.inkQuiet,
+                            fontFeatures: PsyberTheme.tabularFigures,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (isCur) ...[
+                  const SizedBox(width: 8),
+                  Icon(
+                    PhosphorIconsLight.bookmarkSimple,
+                    size: 16,
+                    color: colors.accent,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -1198,392 +2297,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
         valueListenable: widget.controller.readerPreferencesNotifier,
         builder: (ctx, prefs, _) => ValueListenableBuilder<int>(
           valueListenable: ReaderFontManager.instance.revision,
-          builder: (ctx, _, __) {
-            final palette = _ReaderPalette.resolve(appColors, prefs.themePreset);
-            final colors = palette.colors;
-            final isDefault = prefs == const ReaderPreferences();
-            return Theme(
-            data: PsyberTheme.fromColors(colors),
-            child: Container(
-              decoration: BoxDecoration(
-                color: colors.letterSurface,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-                border: Border(top: BorderSide(color: colors.hairline)),
-              ),
-              child: SafeArea(
-                top: false,
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            '阅读主题与排版',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: colors.inkDeep,
-                            ),
-                          ),
-                          const Spacer(),
-                          if (!isDefault)
-                            TextButton(
-                              key: const Key('reader_prefs_reset'),
-                              onPressed: () => _updatePrefs(const ReaderPreferences()),
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                foregroundColor: colors.inkQuiet,
-                              ),
-                              child: const Text('恢复默认', style: TextStyle(fontSize: 12.5)),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: ReaderThemePreset.values.map((preset) {
-                            final selected = prefs.themePreset == preset;
-                            final preview = _ReaderPalette.resolve(appColors, preset);
-                            return Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: InkWell(
-                                key: Key('reader_theme_${preset.name}'),
-                                borderRadius: BorderRadius.circular(12),
-                                onTap: () => _updatePrefs(prefs.copyWith(themePreset: preset)),
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 140),
-                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                  decoration: BoxDecoration(
-                                    color: selected
-                                        ? colors.accentSoft
-                                        : colors.mineralCanvas.withValues(alpha: 0.55),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: selected ? colors.accent : colors.hairline,
-                                      width: selected ? 1.4 : 1.0,
-                                    ),
-                                  ),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        width: 28,
-                                        height: 28,
-                                        decoration: BoxDecoration(
-                                          color: preview.colors.mineralCanvas,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: preview.colors.hairline,
-                                            width: 1.2,
-                                          ),
-                                        ),
-                                        alignment: Alignment.center,
-                                        child: Text(
-                                          '文',
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w500,
-                                            color: preview.colors.inkDeep,
-                                            fontFamily: ReaderFontManager.instance
-                                                .primaryFontFamily(prefs.fontFamily),
-                                            fontFamilyFallback: ReaderFontManager.instance
-                                                .fontFamilyFallback(prefs.fontFamily),
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(height: 5),
-                                      Text(
-                                        preset.label,
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                                          color: selected ? colors.inkDeep : colors.inkQuiet,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            );
-                          }).toList(growable: false),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('字体', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          Expanded(
-                            child: Row(
-                              children: ReaderFontFamily.values.map((font) {
-                                final selected = prefs.fontFamily == font;
-                                final loadingFont = ReaderFontManager.instance.isLoading(font);
-                                return Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(right: 8),
-                                    child: InkWell(
-                                      key: Key('reader_font_${font.name}'),
-                                      borderRadius: BorderRadius.circular(9),
-                                      onTap: () {
-                                        _updatePrefs(prefs.copyWith(fontFamily: font));
-                                        unawaited(
-                                          _ensureReaderFontReady(font, notifyFailure: true),
-                                        );
-                                      },
-                                      child: Container(
-                                        height: 34,
-                                        alignment: Alignment.center,
-                                        decoration: BoxDecoration(
-                                          color: selected ? colors.accentSoft : Colors.transparent,
-                                          borderRadius: BorderRadius.circular(9),
-                                          border: Border.all(
-                                            color: selected ? colors.accent : colors.hairline,
-                                          ),
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            if (loadingFont) ...[
-                                              SizedBox(
-                                                width: 11,
-                                                height: 11,
-                                                child: CircularProgressIndicator(
-                                                  strokeWidth: 1.5,
-                                                  color: selected
-                                                      ? colors.accent
-                                                      : colors.inkQuiet,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 5),
-                                            ],
-                                            Text(
-                                              font.label,
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight:
-                                                    selected ? FontWeight.w600 : FontWeight.w400,
-                                                color: selected ? colors.inkDeep : colors.inkQuiet,
-                                                fontFamily: ReaderFontManager.instance
-                                                    .primaryFontFamily(font),
-                                                fontFamilyFallback: ReaderFontManager.instance
-                                                    .fontFamilyFallback(font),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }).toList(growable: false),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('字号', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          IconButton(
-                            tooltip: '减小字号',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: prefs.fontSize > 14.0
-                                ? () => _updatePrefs(prefs.copyWith(fontSize: prefs.fontSize - 0.5))
-                                : null,
-                            icon: Text('A-', style: TextStyle(fontSize: 12.5, color: colors.inkDeep)),
-                          ),
-                          Expanded(
-                            child: Slider(
-                              value: prefs.fontSize,
-                              min: 14.0,
-                              max: 24.0,
-                              divisions: 20,
-                              label: prefs.fontSize.toStringAsFixed(1),
-                              onChanged: (v) => _updatePrefs(prefs.copyWith(fontSize: v)),
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: '增大字号',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: prefs.fontSize < 24.0
-                                ? () => _updatePrefs(prefs.copyWith(fontSize: prefs.fontSize + 0.5))
-                                : null,
-                            icon: Text('A+', style: TextStyle(fontSize: 13, color: colors.inkDeep)),
-                          ),
-                          SizedBox(
-                            width: 34,
-                            child: Text(
-                              prefs.fontSize.toStringAsFixed(1),
-                              textAlign: TextAlign.right,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: colors.inkDeep,
-                                fontFeatures: PsyberTheme.tabularFigures,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('行距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          Expanded(
-                            child: Slider(
-                              value: prefs.lineHeight,
-                              min: 1.5,
-                              max: 2.2,
-                              divisions: 14,
-                              label: prefs.lineHeight.toStringAsFixed(2),
-                              onChanged: (v) => _updatePrefs(prefs.copyWith(lineHeight: v)),
-                            ),
-                          ),
-                          SizedBox(
-                            width: 34,
-                            child: Text(
-                              prefs.lineHeight.toStringAsFixed(2),
-                              textAlign: TextAlign.right,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: colors.inkDeep,
-                                fontFeatures: PsyberTheme.tabularFigures,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('字距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          Expanded(
-                            child: Slider(
-                              value: prefs.letterSpacing,
-                              min: 0.0,
-                              max: 1.4,
-                              divisions: 14,
-                              label: prefs.letterSpacing.toStringAsFixed(1),
-                              onChanged: (v) => _updatePrefs(prefs.copyWith(letterSpacing: v)),
-                            ),
-                          ),
-                          SizedBox(
-                            width: 34,
-                            child: Text(
-                              prefs.letterSpacing.toStringAsFixed(1),
-                              textAlign: TextAlign.right,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: colors.inkDeep,
-                                fontFeatures: PsyberTheme.tabularFigures,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('边距', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          Expanded(
-                            child: Row(
-                              children: ReaderMarginPreset.values.map((m) {
-                                final selected = prefs.marginPreset == m;
-                                return Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(right: 8),
-                                    child: InkWell(
-                                      key: Key('reader_margin_${m.name}'),
-                                      borderRadius: BorderRadius.circular(9),
-                                      onTap: () => _updatePrefs(prefs.copyWith(marginPreset: m)),
-                                      child: Container(
-                                        height: 32,
-                                        alignment: Alignment.center,
-                                        decoration: BoxDecoration(
-                                          color: selected ? colors.accentSoft : Colors.transparent,
-                                          borderRadius: BorderRadius.circular(9),
-                                          border: Border.all(
-                                            color: selected ? colors.accent : colors.hairline,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          m.label,
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                                            color: selected ? colors.inkDeep : colors.inkQuiet,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }).toList(growable: false),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          SizedBox(
-                            width: 42,
-                            child: Text('版式', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
-                          ),
-                          Expanded(
-                            child: Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: [
-                                FilterChip(
-                                  key: const Key('reader_toggle_indent'),
-                                  label: const Text('首行缩进', style: TextStyle(fontSize: 12.5)),
-                                  selected: prefs.firstLineIndent,
-                                  onSelected: (v) => _updatePrefs(prefs.copyWith(firstLineIndent: v)),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                FilterChip(
-                                  key: const Key('reader_toggle_justify'),
-                                  label: const Text('两端对齐', style: TextStyle(fontSize: 12.5)),
-                                  selected: prefs.justifyAlign,
-                                  onSelected: (v) => _updatePrefs(prefs.copyWith(justifyAlign: v)),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                FilterChip(
-                                  key: const Key('reader_toggle_accent_punctuation'),
-                                  label: const Text('引号括号着墨', style: TextStyle(fontSize: 12.5)),
-                                  selected: prefs.accentPunctuation,
-                                  onSelected: (v) =>
-                                      _updatePrefs(prefs.copyWith(accentPunctuation: v)),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-          },
+          builder: (ctx, _, __) => ReaderTypographySheet(
+            appColors: appColors,
+            prefs: prefs,
+            onMutatePrefs: _mutatePrefs,
+            onEnsureFontReady: _ensureReaderFontReady,
+          ),
         ),
       ),
     );
@@ -1626,30 +2345,32 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
   }
 
-  void _showMobileNotesSheet() {
-    final colors = _paletteFor(context).colors;
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: colors.letterSurface,
-      builder: (ctx) => Theme(
-        data: PsyberTheme.fromColors(colors),
-        child: DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.65,
-          minChildSize: 0.4,
-          maxChildSize: 0.9,
-          builder: (ctx, _) => _buildNotesPane(colors, inBottomSheet: true),
-        ),
-      ),
-    );
-  }
-
-  Map<int, List<HubNoteView>> _groupNotesByPara(int chapterIndex, List<HubNoteView> notes) {
+  Map<int, List<HubNoteView>> _groupNotesByPara(
+    int chapterIndex,
+    List<HubNoteView> notes, {
+    List<String> paragraphs = const <String>[],
+  }) {
     final map = <int, List<HubNoteView>>{};
     for (final n in notes) {
       final decoded = decodeBookProgress(n.anchorOrder);
-      final pIdx = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
+      var pIdx = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
+      if (paragraphs.isNotEmpty) {
+        pIdx = pIdx.clamp(0, paragraphs.length - 1);
+        // 若旧批注 anchorOrder 偏了一段但 quoteText 在本章某段内，自动吸附到原文所在段以恢复下划线
+        final rawQuote = n.quoteText?.trim() ?? '';
+        if (!n.locked && rawQuote.length >= 4) {
+          final firstLine = rawQuote.split('\n').first.trim();
+          final probe = firstLine.length >= 4 ? firstLine : rawQuote;
+          if (!paragraphs[pIdx].contains(probe)) {
+            for (var i = 0; i < paragraphs.length; i++) {
+              if (paragraphs[i].contains(probe)) {
+                pIdx = i;
+                break;
+              }
+            }
+          }
+        }
+      }
       map.putIfAbsent(pIdx, () => <HubNoteView>[]).add(n);
     }
     return map;
@@ -1676,6 +2397,57 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final total = _totalChapters;
     if (total <= 0) return 0.0;
     return ((chapterIndex - 1) / total).clamp(0.0, 1.0);
+  }
+
+  HubBookChapterSummary? _chapterForProgressFraction(double frac) {
+    final toc = _toc;
+    if (toc == null || toc.chapters.isEmpty) return null;
+    final clamped = frac.clamp(0.0, 1.0);
+    if (toc.totalChars > 0) {
+      final targetChar = (toc.totalChars * clamped).round();
+      var acc = 0;
+      for (final ch in toc.chapters) {
+        acc += ch.charCount;
+        if (targetChar <= acc) return ch;
+      }
+      return toc.chapters.last;
+    }
+    final idx = (clamped * (toc.chapters.length - 1)).round().clamp(0, toc.chapters.length - 1);
+    return toc.chapters[idx];
+  }
+
+  int _paraIndexForChapterFraction(HubBookChapterSummary chapter, double frac) {
+    final paraCount = chapter.paraCount;
+    if (paraCount <= 1) return 0;
+    final clamped = frac.clamp(0.0, 1.0);
+    final toc = _toc;
+    if (toc != null && toc.totalChars > 0 && chapter.charCount > 0) {
+      var charsBefore = 0;
+      for (final ch in toc.chapters) {
+        if (ch.chapterIndex < chapter.chapterIndex) {
+          charsBefore += ch.charCount;
+        }
+      }
+      final localFrac =
+          ((clamped * toc.totalChars - charsBefore) / chapter.charCount).clamp(0.0, 1.0);
+      return (localFrac * (paraCount - 1)).round().clamp(0, paraCount - 1);
+    }
+    return (clamped * (paraCount - 1)).round().clamp(0, paraCount - 1);
+  }
+
+  String _formatRemainingReadingTime(double frac) {
+    final toc = _toc;
+    if (toc == null || toc.totalChars <= 0) {
+      return '共 $_totalChapters 章';
+    }
+    final remainingChars = ((1.0 - frac.clamp(0.0, 1.0)) * toc.totalChars).round();
+    if (remainingChars <= 0) return '即将读完';
+    final minutes = math.max(1, (remainingChars / 400).ceil());
+    if (minutes < 60) return '约 $minutes 分钟读完';
+    final hours = minutes ~/ 60;
+    final remMin = minutes % 60;
+    if (remMin == 0) return '约 $hours 小时读完';
+    return '约 $hours 小时 $remMin 分';
   }
 
   Widget _buildProgressStrip(PsyberColors colors) {
@@ -1965,17 +2737,18 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  void _appendTextWithFootnotes(
-    List<InlineSpan> spans,
+  void _appendSegmentsWithFootnotes(
+    List<ReaderParagraphSpanSegment> segments,
     String segment,
     TextStyle? segmentStyle,
     Map<String, String> footnotes,
     PsyberColors colors, {
     required bool interactive,
+    VoidCallback? onTap,
   }) {
     if (segment.isEmpty) return;
     if (footnotes.isEmpty) {
-      spans.add(TextSpan(text: segment, style: segmentStyle));
+      segments.add(ReaderParagraphSpanSegment.text(segment, style: segmentStyle, onTap: onTap));
       return;
     }
     var cursor = 0;
@@ -1984,24 +2757,38 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final noteContent = num != null ? footnotes[num] : null;
       if (num == null || noteContent == null) continue;
       if (m.start > cursor) {
-        spans.add(TextSpan(text: segment.substring(cursor, m.start), style: segmentStyle));
+        segments.add(
+          ReaderParagraphSpanSegment.text(
+            segment.substring(cursor, m.start),
+            style: segmentStyle,
+            onTap: onTap,
+          ),
+        );
       }
-      spans.add(
-        WidgetSpan(
-          alignment: PlaceholderAlignment.aboveBaseline,
-          baseline: TextBaseline.alphabetic,
-          child: _buildFootnoteChip(
-            colors,
-            num,
-            noteContent,
-            interactive: interactive,
+      segments.add(
+        ReaderParagraphSpanSegment.widget(
+          WidgetSpan(
+            alignment: PlaceholderAlignment.aboveBaseline,
+            baseline: TextBaseline.alphabetic,
+            child: _buildFootnoteChip(
+              colors,
+              num,
+              noteContent,
+              interactive: interactive,
+            ),
           ),
         ),
       );
       cursor = m.end;
     }
     if (cursor < segment.length) {
-      spans.add(TextSpan(text: segment.substring(cursor), style: segmentStyle));
+      segments.add(
+        ReaderParagraphSpanSegment.text(
+          segment.substring(cursor),
+          style: segmentStyle,
+          onTap: onTap,
+        ),
+      );
     }
   }
 
@@ -2014,12 +2801,15 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 
   Widget _buildParagraphText(
-    _ReaderPalette palette,
+    ReaderPalette palette,
     String text,
     List<HubNoteView> highlightNotes, {
+    required int chapterIndex,
+    required int paraIndex,
     Map<String, String> footnotes = const <String, String>{},
     bool isFootnoteDef = false,
     bool interactiveFootnotes = true,
+    bool interactiveHighlights = true,
   }) {
     final colors = palette.colors;
     final fontFamily = ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily);
@@ -2048,7 +2838,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final shouldIndent = _shouldIndentParagraph(text, isFootnoteDef: isFootnoteDef);
     final activeFootnotes = isFootnoteDef ? const <String, String>{} : footnotes;
 
-    final ranges = <({int start, int end, bool isResident})>[];
+    final ranges = <({int start, int end, bool isResident, List<HubNoteView> notes})>[];
     for (final note in highlightNotes) {
       if (note.locked) continue;
       final q = note.quoteText?.trim();
@@ -2056,12 +2846,22 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final isResident = note.actor == 'resident';
       final directIdx = text.indexOf(q);
       if (directIdx >= 0) {
-        ranges.add((start: directIdx, end: directIdx + q.length, isResident: isResident));
+        ranges.add((
+          start: directIdx,
+          end: directIdx + q.length,
+          isResident: isResident,
+          notes: <HubNoteView>[note],
+        ));
         continue;
       }
       final fallbackRange = _findQuoteRangeIgnoringFootnotes(text, q, activeFootnotes);
       if (fallbackRange != null) {
-        ranges.add((start: fallbackRange.start, end: fallbackRange.end, isResident: isResident));
+        ranges.add((
+          start: fallbackRange.start,
+          end: fallbackRange.end,
+          isResident: isResident,
+          notes: <HubNoteView>[note],
+        ));
         continue;
       }
       if (q.contains('\n')) {
@@ -2070,7 +2870,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
           if (trimmed.length < 2) continue;
           final idx = text.indexOf(trimmed);
           if (idx >= 0) {
-            ranges.add((start: idx, end: idx + trimmed.length, isResident: isResident));
+            ranges.add((
+              start: idx,
+              end: idx + trimmed.length,
+              isResident: isResident,
+              notes: <HubNoteView>[note],
+            ));
             continue;
           }
           final lineFallback = _findQuoteRangeIgnoringFootnotes(text, trimmed, activeFootnotes);
@@ -2079,6 +2884,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               start: lineFallback.start,
               end: lineFallback.end,
               isResident: isResident,
+              notes: <HubNoteView>[note],
             ));
           }
         }
@@ -2103,21 +2909,32 @@ class _BookReaderPageState extends State<BookReaderPage> {
     }
 
     ranges.sort((a, b) => a.start != b.start ? a.start.compareTo(b.start) : b.end.compareTo(a.end));
-    final merged = <({int start, int end, bool isResident})>[];
+    final merged = <({int start, int end, bool isResident, List<HubNoteView> notes})>[];
     for (final r in ranges) {
       if (merged.isEmpty || r.start >= merged.last.end) {
         merged.add(r);
-      } else if (r.end > merged.last.end) {
+      } else {
         final prev = merged.removeLast();
-        merged.add((start: prev.start, end: r.end, isResident: prev.isResident && r.isResident));
+        final combined = <HubNoteView>[...prev.notes];
+        for (final n in r.notes) {
+          if (!combined.any((e) => e.id == n.id)) combined.add(n);
+        }
+        merged.add((
+          start: prev.start,
+          end: math.max(prev.end, r.end),
+          isResident: prev.isResident && r.isResident,
+          notes: combined,
+        ));
       }
     }
 
-    final spans = <InlineSpan>[];
+    final segments = <ReaderParagraphSpanSegment>[];
     if (shouldIndent) {
-      spans.add(
-        WidgetSpan(
-          child: SizedBox(width: _fontSize * 2),
+      segments.add(
+        ReaderParagraphSpanSegment.widget(
+          WidgetSpan(
+            child: SizedBox(width: _fontSize * 2),
+          ),
         ),
       );
     }
@@ -2138,7 +2955,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
       final segEnd = sortedBounds[i + 1];
       if (segStart >= segEnd) continue;
 
-      ({int start, int end, bool isResident})? activeHighlight;
+      ({int start, int end, bool isResident, List<HubNoteView> notes})? activeHighlight;
       for (final r in merged) {
         if (r.start <= segStart && r.end >= segEnd) {
           activeHighlight = r;
@@ -2167,28 +2984,58 @@ class _BookReaderPageState extends State<BookReaderPage> {
         );
       }
 
-      _appendTextWithFootnotes(
-        spans,
+      VoidCallback? onTapHighlight;
+      if (activeHighlight != null && interactiveHighlights) {
+        final tappedHighlight = activeHighlight;
+        final tappedQuote = text.substring(tappedHighlight.start, tappedHighlight.end).trim();
+        onTapHighlight = () {
+          if (_selectedText.isNotEmpty) return;
+          if (_selectionClearedAt != null &&
+              DateTime.now().difference(_selectionClearedAt!) <
+                  const Duration(milliseconds: 220)) {
+            return;
+          }
+          unawaited(
+            _showHighlightCardStack(
+              chapterIndex: chapterIndex,
+              paraIndex: paraIndex,
+              quoteText: tappedQuote.isNotEmpty
+                  ? tappedQuote
+                  : (tappedHighlight.notes.first.quoteText ?? text),
+              initialNotes: tappedHighlight.notes,
+            ),
+          );
+        };
+      }
+
+      _appendSegmentsWithFootnotes(
+        segments,
         text.substring(segStart, segEnd),
         segStyle,
         activeFootnotes,
         colors,
         interactive: interactiveFootnotes,
+        onTap: onTapHighlight,
       );
     }
 
-    return Text.rich(
-      TextSpan(style: baseStyle, children: spans),
+    return InteractiveParagraphText(
+      baseStyle: baseStyle,
       textAlign: textAlign,
+      segments: segments,
     );
   }
 
-  List<Widget> _buildChapterItems(_ReaderPalette palette, HubBookChapterDetail detail) {
+  List<Widget> _buildChapterItems(ReaderPalette palette, HubBookChapterDetail detail) {
     final colors = palette.colors;
     final hPad = _horizontalPadding;
     final maxW = _contentMaxWidth;
     final ch = detail.chapterIndex;
-    final notesByPara = _groupNotesByPara(ch, detail.notes);
+    final notesByPara = _groupNotesByPara(
+      ch,
+      detail.notes,
+      paragraphs: detail.paragraphs,
+    );
     final chapterFootnotes = _getChapterFootnotes(detail);
     final multiLineHighlightsByPara = <int, List<HubNoteView>>{};
     for (final n in detail.notes) {
@@ -2226,17 +3073,19 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Text(
-                      '第 $ch 章',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 12,
-                        letterSpacing: 2.0,
-                        color: colors.inkQuiet,
-                        fontWeight: FontWeight.w500,
+                    if (detail.title.replaceAll(RegExp(r'\s+'), '') != '第${ch}章') ...[
+                      Text(
+                        '第 $ch 章',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          letterSpacing: 2.0,
+                          color: colors.inkQuiet,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 8),
+                      const SizedBox(height: 8),
+                    ],
                     Text(
                       detail.title,
                       textAlign: TextAlign.center,
@@ -2268,9 +3117,17 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
 
     // 段落与插图
+    final normChapterTitle = detail.title.replaceAll(RegExp(r'[\s\u3000]+'), '').trim();
     for (int paraIdx = 0; paraIdx < detail.paragraphs.length; paraIdx++) {
       final text = detail.paragraphs[paraIdx];
       final paraNotes = notesByPara[paraIdx] ?? const <HubNoteView>[];
+      // 章首已经展示了章节标题，正文首段若与章节标题完全相同且无批注则隐藏，不改变后续 paraIdx 坐标
+      if (paraIdx == 0 &&
+          paraNotes.isEmpty &&
+          normChapterTitle.isNotEmpty &&
+          text.replaceAll(RegExp(r'[\s\u3000]+'), '').trim() == normChapterTitle) {
+        continue;
+      }
       final extraMultiNotes = multiLineHighlightsByPara[paraIdx];
       final highlightNotes = (extraMultiNotes == null || extraMultiNotes.isEmpty)
           ? paraNotes
@@ -2343,9 +3200,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
                             palette,
                             text,
                             highlightNotes,
+                            chapterIndex: ch,
+                            paraIndex: paraIdx,
                             footnotes: chapterFootnotes.notes,
                             isFootnoteDef: isFootnoteDef,
                             interactiveFootnotes: false,
+                            interactiveHighlights: false,
                           ),
                   ),
                 ],
@@ -2371,6 +3231,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
             palette,
             text,
             highlightNotes,
+            chapterIndex: ch,
+            paraIndex: paraIdx,
             footnotes: chapterFootnotes.notes,
             isFootnoteDef: isFootnoteDef,
           ),
@@ -2423,16 +3285,49 @@ class _BookReaderPageState extends State<BookReaderPage> {
                         ),
                       ),
                     if (paraNotes.isNotEmpty)
-                      SelectionContainer.disabled(
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 4, left: 6, right: 6),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: paraNotes
-                                .map((n) => _buildInlineParaNote(colors, n, chapterIndex: ch))
-                                .toList(growable: false),
-                          ),
-                        ),
+                      Builder(
+                        builder: (_) {
+                          final activeFootnotes = isFootnoteDef
+                              ? const <String, String>{}
+                              : chapterFootnotes.notes;
+                          // 已有正文可点下划线的批注直接点击划线弹卡，不再在段下堆放胶囊；
+                          // 仅对防剧透未拆阅批注、插图批注或无原文匹配的段落批注保留轻入口。
+                          final visibleInlineNotes = paraNotes
+                              .where(
+                                (n) =>
+                                    n.locked ||
+                                    imgToken != null ||
+                                    !_noteHasInlineHighlightInParagraph(
+                                      n,
+                                      text,
+                                      activeFootnotes,
+                                    ),
+                              )
+                              .toList(growable: false);
+                          if (visibleInlineNotes.isEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          return SelectionContainer.disabled(
+                            child: Padding(
+                              padding: const EdgeInsets.only(top: 4, left: 6, right: 6),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: visibleInlineNotes
+                                    .map(
+                                      (n) => _buildInlineParaNote(
+                                        colors,
+                                        n,
+                                        chapterIndex: ch,
+                                        paraIndex: paraIdx,
+                                        paraText: text,
+                                        paraNotes: paraNotes,
+                                      ),
+                                    )
+                                    .toList(growable: false),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                   ],
                 ),
@@ -2660,7 +3555,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
-  Widget _buildReaderBody(_ReaderPalette palette) {
+  Widget _buildReaderBody(ReaderPalette palette) {
     final colors = palette.colors;
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
@@ -2834,10 +3729,36 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
+  bool _noteHasInlineHighlightInParagraph(
+    HubNoteView note,
+    String text,
+    Map<String, String> activeFootnotes,
+  ) {
+    if (note.locked) return false;
+    final q = note.quoteText?.trim();
+    if (q == null || q.isEmpty) return false;
+    if (text.contains(q)) return true;
+    if (_findQuoteRangeIgnoringFootnotes(text, q, activeFootnotes) != null) return true;
+    if (q.contains('\n')) {
+      for (final line in q.split('\n')) {
+        final trimmed = line.trim();
+        if (trimmed.length < 2) continue;
+        if (text.contains(trimmed)) return true;
+        if (_findQuoteRangeIgnoringFootnotes(text, trimmed, activeFootnotes) != null) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   Widget _buildInlineParaNote(
     PsyberColors colors,
     HubNoteView note, {
     required int chapterIndex,
+    required int paraIndex,
+    required String paraText,
+    required List<HubNoteView> paraNotes,
   }) {
     final who = note.actor == 'resident' ? _residentName() : '我';
     if (note.locked) {
@@ -2870,37 +3791,76 @@ class _BookReaderPageState extends State<BookReaderPage> {
       );
     }
 
+    final imgFallback = parseBookImageToken(paraText);
+    final rawQuote = (note.quoteText ?? '').trim();
+    final quoteForStack = rawQuote.isNotEmpty
+        ? rawQuote
+        : (imgFallback != null
+            ? (imgFallback.alt != null ? '[插图：${imgFallback.alt}]' : '[插图]')
+            : paraText.trim());
+    final isResident = note.actor == 'resident';
+    final tint = isResident ? colors.statusSuccess : colors.accent;
+    final bodyPreview = (note.body ?? '').replaceAll(RegExp(r'\s*\n+\s*'), ' ').trim();
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        decoration: BoxDecoration(
-          color: colors.letterSurface,
-          borderRadius: BorderRadius.circular(8),
-          border: Border(
-            left: BorderSide(
-              color: note.actor == 'resident' ? colors.statusSuccess : colors.accent,
-              width: 3,
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: () => unawaited(
+            _showHighlightCardStack(
+              chapterIndex: chapterIndex,
+              paraIndex: paraIndex,
+              quoteText: quoteForStack,
+              initialNotes: <HubNoteView>[note],
             ),
           ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '$who · ${note.noteType == 'excerpt' ? '摘录' : '批注'}',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: note.actor == 'resident' ? colors.statusSuccess : colors.accent,
-              ),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: isResident
+                  ? colors.celadonWash.withValues(alpha: 0.65)
+                  : colors.letterSurface.withValues(alpha: 0.72),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: colors.hairline),
             ),
-            const SizedBox(height: 3),
-            Text(
-              note.body ?? '',
-              style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkDeep),
+            child: Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(color: tint, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 7),
+                Text(
+                  '$who · ${note.noteType == 'excerpt' ? '摘录' : '批注'}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: tint,
+                  ),
+                ),
+                if (bodyPreview.isNotEmpty) ...[
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      bodyPreview,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                    ),
+                  ),
+                ] else
+                  const Spacer(),
+                const SizedBox(width: 4),
+                Icon(
+                  PhosphorIconsLight.caretRight,
+                  size: 12,
+                  color: colors.inkFaint,
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -2940,105 +3900,12 @@ class _BookReaderPageState extends State<BookReaderPage> {
         ),
         Divider(height: 1, color: colors.hairline),
         Expanded(
-          child: notes.isEmpty
-              ? Center(
-                  child: Text(
-                    '这一章还没有批注\n长按划词或多选段落即可摘录与批注',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 12.5, height: 1.6, color: colors.inkQuiet),
-                  ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.all(14),
-                  itemCount: notes.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
-                  itemBuilder: (ctx, idx) {
-                    final n = notes[idx];
-                    final who = n.actor == 'resident' ? _residentName() : '我';
-                    if (n.locked) {
-                      return InkWell(
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => unawaited(_openLockedNote(n)),
-                        child: Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: colors.celadonWash,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: colors.hairline),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(PhosphorIconsLight.lockSimple, size: 16, color: colors.statusSuccess),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  '$who 在 ${n.anchorLabel ?? '后面'} 留了防剧透批注 · 点此提前拆阅',
-                                  style: TextStyle(fontSize: 12.5, color: colors.statusSuccess),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }
-                    return Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: colors.mineralCanvas,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: colors.hairline),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(
-                                who,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: n.actor == 'resident' ? colors.statusSuccess : colors.accent,
-                                ),
-                              ),
-                              if (n.anchorLabel != null) ...[
-                                const SizedBox(width: 6),
-                                Text(
-                                  n.anchorLabel!,
-                                  style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                                ),
-                              ],
-                            ],
-                          ),
-                          if (n.quoteText != null && n.quoteText!.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            Container(
-                              padding: const EdgeInsets.only(left: 8),
-                              decoration: BoxDecoration(
-                                border: Border(left: BorderSide(color: colors.hairline, width: 2)),
-                              ),
-                              child: Text(
-                                n.quoteText!,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontStyle: FontStyle.italic,
-                                  color: colors.inkQuiet,
-                                ),
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                          const SizedBox(height: 6),
-                          Text(
-                            n.body ?? '',
-                            style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkDeep),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
+          child: ReaderNotesListView(
+            colors: colors,
+            notes: notes,
+            residentName: _residentName(),
+            onOpenLockedNote: (n) => unawaited(_openLockedNote(n)),
+          ),
         ),
       ],
     );
@@ -3238,24 +4105,24 @@ class _BookReaderPageState extends State<BookReaderPage> {
                               onPressed: () => _enterMultiSelectMode(),
                               icon: const Icon(PhosphorIconsLight.checkSquareOffset, size: 20),
                             ),
-                            IconButton(
-                              tooltip: '目录',
-                              onPressed: _showTocSheet,
-                              icon: const Icon(PhosphorIconsLight.listBullets, size: 20),
-                            ),
-                            IconButton(
-                              key: const Key('reader_typography_button'),
-                              tooltip: '主题与排版',
-                              onPressed: _showTypographyMenu,
-                              icon: const Icon(PhosphorIconsLight.textAa, size: 20),
-                            ),
-                            IconButton(
-                              key: const Key('reader_book_detail_button'),
-                              tooltip: '书籍手账与批注',
-                              onPressed: () => unawaited(_openBookDetailPage()),
-                              icon: const Icon(PhosphorIconsLight.notebook, size: 20),
-                            ),
-                            if (isWide)
+                            if (isWide) ...[
+                              IconButton(
+                                tooltip: '目录',
+                                onPressed: _showTocSheet,
+                                icon: const Icon(PhosphorIconsLight.listBullets, size: 20),
+                              ),
+                              IconButton(
+                                key: const Key('reader_typography_button'),
+                                tooltip: '主题与排版',
+                                onPressed: _showTypographyMenu,
+                                icon: const Icon(PhosphorIconsLight.textAa, size: 20),
+                              ),
+                              IconButton(
+                                key: const Key('reader_book_detail_button'),
+                                tooltip: '书籍手账与批注',
+                                onPressed: () => unawaited(_openBookDetailPage()),
+                                icon: const Icon(PhosphorIconsLight.notebook, size: 20),
+                              ),
                               IconButton(
                                 tooltip: _showSidePanel ? '收起伴读栏' : '展开伴读栏',
                                 onPressed: () => setState(() => _showSidePanel = !_showSidePanel),
@@ -3265,19 +4132,17 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                       : PhosphorIconsLight.chatCircleDots,
                                   size: 20,
                                 ),
-                              )
-                            else
-                              IconButton(
-                                tooltip: '本章批注',
-                                onPressed: _showMobileNotesSheet,
-                                icon: const Icon(PhosphorIconsLight.notePencil, size: 20),
                               ),
+                            ],
                           ],
                           const SizedBox(width: 6),
                         ],
                       ),
                     ),
-                    _buildProgressStrip(colors),
+                    if (isWide)
+                      _buildProgressStrip(colors)
+                    else
+                      Divider(height: 1, color: colors.hairline),
                   ],
                 ),
               ),
@@ -3532,6 +4397,761 @@ class _BookReaderPageState extends State<BookReaderPage> {
     );
   }
 
+  Widget _buildReturnOriginChip(PsyberColors colors) {
+    final origin = _returnOrigin;
+    if (origin == null) return const SizedBox.shrink();
+    return Material(
+      key: const Key('reader_return_origin_pill'),
+      color: colors.inkDeep,
+      elevation: 4,
+      shadowColor: Colors.black.withValues(alpha: 0.18),
+      borderRadius: BorderRadius.circular(999),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            borderRadius: const BorderRadius.horizontal(left: Radius.circular(999)),
+            onTap: () => unawaited(_returnToOrigin()),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    PhosphorIconsLight.arrowUUpLeft,
+                    size: 14,
+                    color: colors.letterSurface,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '返回原进度 · 第 ${origin.chapterIndex} 章',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      color: colors.letterSurface,
+                      fontFeatures: PsyberTheme.tabularFigures,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Container(
+            width: 1,
+            height: 14,
+            color: colors.letterSurface.withValues(alpha: 0.22),
+          ),
+          InkWell(
+            key: const Key('reader_return_origin_dismiss'),
+            borderRadius: const BorderRadius.horizontal(right: Radius.circular(999)),
+            onTap: () => setState(() => _returnOrigin = null),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(8, 8, 10, 8),
+              child: Icon(
+                PhosphorIconsLight.x,
+                size: 13,
+                color: colors.letterSurface.withValues(alpha: 0.8),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStandaloneReturnOriginPill(PsyberColors colors, bool isWide) {
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: isWide ? bottomSafe + 24 : bottomSafe + 48,
+      child: Center(child: _buildReturnOriginChip(colors)),
+    );
+  }
+
+  Widget _buildMobileDockPanel(PsyberColors colors, double viewportHeight) {
+    final tab = _activeBottomTab;
+    if (tab == null) return const SizedBox.shrink();
+
+    final bottomSafe = MediaQuery.paddingOf(context).bottom;
+    final returnPillInset = _returnOrigin != null ? 120.0 : 74.0;
+    final maxPanelHeight = math.max(120.0, viewportHeight - bottomSafe - returnPillInset);
+    final listPanelMaxHeight = math.min(viewportHeight * 0.62, maxPanelHeight);
+
+    final Widget content;
+    final bool needsScrollWrapper;
+    switch (tab) {
+      case _ReaderBottomTab.toc:
+        content = _buildMobileTocPanel(colors, listPanelMaxHeight);
+        needsScrollWrapper = false;
+      case _ReaderBottomTab.notes:
+        content = _buildMobileNotesPanel(colors, listPanelMaxHeight);
+        needsScrollWrapper = false;
+      case _ReaderBottomTab.progress:
+        content = _buildMobileProgressPanel(colors);
+        needsScrollWrapper = true;
+      case _ReaderBottomTab.theme:
+        content = _buildMobileThemePanel(colors);
+        needsScrollWrapper = true;
+      case _ReaderBottomTab.typography:
+        content = _buildMobileTypographyPanel(colors);
+        needsScrollWrapper = true;
+    }
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxPanelHeight),
+      child: Container(
+        key: Key('reader_mobile_panel_${tab.name}'),
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: colors.letterSurface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+          border: Border(top: BorderSide(color: colors.hairline)),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: Colors.black.withValues(alpha: colors.isDark ? 0.28 : 0.08),
+              blurRadius: 16,
+              offset: const Offset(0, -4),
+            ),
+          ],
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 8, bottom: 4),
+                child: Container(
+                  width: 32,
+                  height: 3.5,
+                  decoration: BoxDecoration(
+                    color: colors.hairline,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              if (needsScrollWrapper)
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: content,
+                  ),
+                )
+              else
+                Flexible(child: content),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMobileTocPanel(PsyberColors colors, double maxHeight) {
+    final toc = _toc;
+    if (toc == null || toc.chapters.isEmpty) {
+      return SizedBox(
+        height: 160,
+        child: Center(
+          child: Text('暂无目录信息', style: TextStyle(fontSize: 13, color: colors.inkQuiet)),
+        ),
+      );
+    }
+    return SizedBox(
+      height: math.min(maxHeight, 480.0),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+            child: _buildTocModeSwitcher(
+              colors,
+              isSearch: _tocSearchMode,
+              onSelect: (next) => setState(() => _tocSearchMode = next),
+            ),
+          ),
+          if (_tocSearchMode)
+            Expanded(
+              child: _buildBookSearchBody(
+                colors,
+                onTapHit: (hit) {
+                  _bookSearchDebounce?.cancel();
+                  setState(() => _activeBottomTab = null);
+                  unawaited(
+                    _jumpToChapterWithOrigin(
+                      hit.chapterIndex,
+                      targetPara: hit.paraIndex,
+                      recordSameChapterOrigin: true,
+                    ),
+                  );
+                },
+              ),
+            )
+          else ...[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 2, 18, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    widget.bookTitle,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: colors.inkDeep,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '共 ${toc.chapterCount} 章',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.inkQuiet,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: colors.hairline),
+          Expanded(
+            child: Stack(
+              children: [
+                _buildTocChapterList(
+                  colors,
+                  toc: toc,
+                  controller: _tocScrollCtrl,
+                  padding: const EdgeInsets.only(bottom: 52),
+                  onToggleCollapse: (tocKey) {
+                    setState(() {
+                      if (!_collapsedTocKeys.remove(tocKey)) {
+                        _collapsedTocKeys.add(tocKey);
+                      }
+                    });
+                  },
+                  onSelectEntry: (entry) {
+                    setState(() => _activeBottomTab = null);
+                    unawaited(_jumpToChapterWithOrigin(
+                      entry.chapterIndex,
+                      targetPara: entry.paraIndex,
+                    ));
+                  },
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 10,
+                  child: Center(
+                    child: Material(
+                      key: const Key('reader_toc_jump_pill'),
+                      color: colors.mineralCanvas,
+                      elevation: 2,
+                      shadowColor: Colors.black.withValues(alpha: 0.12),
+                      shape: StadiumBorder(side: BorderSide(color: colors.hairline)),
+                      child: InkWell(
+                        customBorder: const StadiumBorder(),
+                        onTap: () {
+                          if (!_tocScrollCtrl.hasClients) return;
+                          final pos = _tocScrollCtrl.position;
+                          final target = _tocAtBottom
+                              ? ((_chapterIndex - 1) / math.max(1, toc.chapters.length) *
+                                      pos.maxScrollExtent)
+                                  .clamp(0.0, pos.maxScrollExtent)
+                              : pos.maxScrollExtent;
+                          unawaited(
+                            _tocScrollCtrl.animateTo(
+                              target,
+                              duration: const Duration(milliseconds: 260),
+                              curve: Curves.easeOutCubic,
+                            ),
+                          );
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _tocAtBottom
+                                    ? PhosphorIconsLight.arrowUp
+                                    : PhosphorIconsLight.arrowDown,
+                                size: 13,
+                                color: colors.inkDeep,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _tocAtBottom ? '回当前章' : '去底部',
+                                style: TextStyle(fontSize: 12, color: colors.inkDeep),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMobileNotesPanel(PsyberColors colors, double maxHeight) {
+    final notes = _activeChapter?.notes ?? const <HubNoteView>[];
+    final userFrac = _computeBookProgressFraction(_chapterIndex, _currentParaIndex);
+    final userPct = (userFrac * 100).round();
+    final residentCh = _toc?.residentCoord?.chapterIndex ?? 0;
+
+    return SizedBox(
+      height: math.min(maxHeight, 480.0),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+            child: Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: colors.mineralCanvas,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.bookTitle,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: colors.inkDeep,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '第 $_chapterIndex / $_totalChapters 章 · $userPct%${residentCh > 0 ? ' · ${_residentName()} 第 $residentCh 章' : ''}',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: colors.inkQuiet,
+                      fontFeatures: PsyberTheme.tabularFigures,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => unawaited(
+                            _openNoteComposer(
+                              chapterIndex: _chapterIndex,
+                              paraIndex: _currentParaIndex,
+                            ),
+                          ),
+                          icon: const Icon(PhosphorIconsLight.plus, size: 15),
+                          label: const Text('记一笔', style: TextStyle(fontSize: 12.5)),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          key: const Key('reader_book_detail_button'),
+                          onPressed: () {
+                            setState(() => _activeBottomTab = null);
+                            unawaited(_openBookDetailPage());
+                          },
+                          icon: const Icon(PhosphorIconsLight.notebook, size: 15),
+                          label: const Text('书籍手账', style: TextStyle(fontSize: 12.5)),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
+            child: Row(
+              children: [
+                Text(
+                  '第 $_chapterIndex 章批注（${notes.length}）',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkQuiet,
+                    fontFeatures: PsyberTheme.tabularFigures,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ReaderNotesListView(
+              colors: colors,
+              notes: notes,
+              residentName: _residentName(),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              onOpenLockedNote: (n) => unawaited(_openLockedNote(n)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMobileProgressPanel(PsyberColors colors) {
+    final total = _totalChapters;
+    final actualFrac = _computeBookProgressFraction(_chapterIndex, _currentParaIndex);
+    final displayFrac = (_progressDragFraction ?? actualFrac).clamp(0.0, 1.0);
+    final displayPct = (displayFrac * 100).round();
+    final previewChapter = _progressDragFraction != null
+        ? _chapterForProgressFraction(displayFrac)
+        : null;
+    final previewChIdx = previewChapter?.chapterIndex ?? _chapterIndex;
+    final previewTitle = previewChapter?.title ?? _activeChapter?.title ?? '第 $previewChIdx 章';
+    final residentCoord = _toc?.residentCoord;
+    final residentCh = residentCoord?.chapterIndex ?? 0;
+    final residentFrac = residentCoord != null && residentCh > 0
+        ? _computeBookProgressFraction(residentCh, residentCoord.paraIndex)
+        : null;
+    final notesCount = _activeChapter?.notes.length ?? 0;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 14),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  children: [
+                    Text(
+                      '$displayPct%',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkDeep,
+                        fontFeatures: PsyberTheme.tabularFigures,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _formatRemainingReadingTime(displayFrac),
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: colors.inkQuiet,
+                        fontFeatures: PsyberTheme.tabularFigures,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              Container(width: 1, height: 28, color: colors.hairline),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Column(
+                    children: [
+                      Text(
+                        '第 $previewChIdx / $total 章',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                          fontFeatures: PsyberTheme.tabularFigures,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        previewTitle,
+                        style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Container(width: 1, height: 28, color: colors.hairline),
+              Expanded(
+                child: Column(
+                  children: [
+                    Text(
+                      residentCh > 0 ? '第 $residentCh 章' : '$notesCount 条',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: residentCh > 0 ? colors.statusSuccess : colors.inkDeep,
+                        fontFeatures: PsyberTheme.tabularFigures,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      residentCh > 0 ? '${_residentName()} 进度' : '本章批注',
+                      style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          LayoutBuilder(
+            builder: (ctx, constraints) {
+              final w = constraints.maxWidth;
+              return Container(
+                height: 36,
+                decoration: BoxDecoration(
+                  color: colors.mineralCanvas,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: colors.hairline),
+                ),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    if (residentFrac != null)
+                      Positioned(
+                        left: (16 + (w - 32) * residentFrac - 4).clamp(12.0, math.max(12.0, w - 20)),
+                        child: IgnorePointer(
+                          child: Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: colors.statusSuccess,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: colors.letterSurface, width: 1.5),
+                            ),
+                          ),
+                        ),
+                      ),
+                    SliderTheme(
+                      data: SliderTheme.of(ctx).copyWith(
+                        trackHeight: 4,
+                        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 11),
+                        overlayShape: const RoundSliderOverlayShape(overlayRadius: 18),
+                        activeTrackColor: colors.accent,
+                        inactiveTrackColor: colors.hairline,
+                        thumbColor: colors.letterSurface,
+                      ),
+                      child: Slider(
+                        key: const Key('reader_progress_slider'),
+                        value: displayFrac,
+                        min: 0.0,
+                        max: 1.0,
+                        onChanged: (v) => setState(() => _progressDragFraction = v),
+                        onChangeEnd: (v) {
+                          final target = _chapterForProgressFraction(v);
+                          setState(() => _progressDragFraction = null);
+                          if (target == null) return;
+                          final targetPara = _paraIndexForChapterFraction(target, v);
+                          unawaited(
+                            _jumpToChapterWithOrigin(
+                              target.chapterIndex,
+                              targetPara: targetPara,
+                              recordSameChapterOrigin:
+                                  (targetPara - _currentParaIndex).abs() >= 3,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const Key('reader_prev_chapter_button'),
+                  onPressed: _chapterIndex > 1
+                      ? () => unawaited(_jumpToChapterWithOrigin(_chapterIndex - 1))
+                      : null,
+                  icon: const Icon(PhosphorIconsLight.caretLeft, size: 15),
+                  label: const Text('上一章', style: TextStyle(fontSize: 13)),
+                  style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: OutlinedButton.icon(
+                  key: const Key('reader_next_chapter_button'),
+                  onPressed: _chapterIndex < total
+                      ? () => unawaited(_jumpToChapterWithOrigin(_chapterIndex + 1))
+                      : null,
+                  icon: const Icon(PhosphorIconsLight.caretRight, size: 15),
+                  label: const Text('下一章', style: TextStyle(fontSize: 13)),
+                  style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(vertical: 9),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMobileThemePanel(PsyberColors colors) {
+    return ReaderMobileThemePanel(
+      appColors: PsyberTheme.of(context),
+      colors: colors,
+      prefs: _prefs,
+      onMutatePrefs: _mutatePrefs,
+    );
+  }
+
+  Widget _buildMobileTypographyPanel(PsyberColors colors) {
+    return ReaderMobileTypographyPanel(
+      colors: colors,
+      prefs: _prefs,
+      onMutatePrefs: _mutatePrefs,
+      onEnsureFontReady: _ensureReaderFontReady,
+    );
+  }
+
+  Widget _buildMobileBottomDock(PsyberColors colors, double viewportHeight) {
+    final visible = _showChrome;
+    const tabs = <({_ReaderBottomTab tab, Key key, IconData icon, String label})>[
+      (
+        tab: _ReaderBottomTab.toc,
+        key: Key('reader_tab_toc'),
+        icon: PhosphorIconsLight.listBullets,
+        label: '目录',
+      ),
+      (
+        tab: _ReaderBottomTab.notes,
+        key: Key('reader_tab_notes'),
+        icon: PhosphorIconsLight.notePencil,
+        label: '批注',
+      ),
+      (
+        tab: _ReaderBottomTab.progress,
+        key: Key('reader_tab_progress'),
+        icon: PhosphorIconsLight.slidersHorizontal,
+        label: '进度',
+      ),
+      (
+        tab: _ReaderBottomTab.theme,
+        key: Key('reader_tab_theme'),
+        icon: PhosphorIconsLight.sun,
+        label: '主题',
+      ),
+      (
+        tab: _ReaderBottomTab.typography,
+        key: Key('reader_tab_typography'),
+        icon: PhosphorIconsLight.textAa,
+        label: '排版',
+      ),
+    ];
+
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: AnimatedSlide(
+        key: const Key('reader_mobile_bottom_dock'),
+        offset: visible ? Offset.zero : const Offset(0, 1),
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        child: AnimatedOpacity(
+          opacity: visible ? 1.0 : 0.0,
+          duration: const Duration(milliseconds: 180),
+          child: IgnorePointer(
+            ignoring: !visible,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (visible && _returnOrigin != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: _buildReturnOriginChip(colors),
+                  ),
+                if (visible && _activeBottomTab != null)
+                  _buildMobileDockPanel(colors, viewportHeight),
+                Material(
+                  color: colors.letterSurface,
+                  elevation: 0,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: colors.hairline)),
+                    ),
+                    child: SafeArea(
+                      top: false,
+                      child: SizedBox(
+                        height: 54,
+                        child: Row(
+                          children: tabs.map((item) {
+                            final active = _activeBottomTab == item.tab;
+                            return Expanded(
+                              child: InkWell(
+                                key: item.key,
+                                onTap: () {
+                                  setState(() {
+                                    _progressDragFraction = null;
+                                    _activeBottomTab = active ? null : item.tab;
+                                  });
+                                },
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      item.icon,
+                                      size: 20,
+                                      color: active ? colors.accent : colors.inkQuiet,
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      item.label,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                                        color: active ? colors.accent : colors.inkQuiet,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }).toList(growable: false),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = _paletteFor(context);
@@ -3541,6 +5161,8 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final topSafe = mediaPadding.top;
     final chromeVisible = isWide || _showChrome || _multiSelectMode;
     final showMobileChromeOverlays = !isWide && !_loading && _error == null;
+    final mobileDockVisible = showMobileChromeOverlays && _showChrome && !_multiSelectMode;
+    final mobilePanelOpen = mobileDockVisible && _activeBottomTab != null;
     final nextOverlayState = _detailPageOpen
         ? const ReaderOverlayState()
         : ReaderOverlayState(
@@ -3548,6 +5170,9 @@ class _BookReaderPageState extends State<BookReaderPage> {
             wideSidePanelOpen: isWide && _showSidePanel,
             multiSelectMode: _multiSelectMode,
             hasMobileFooter: showMobileChromeOverlays && !_multiSelectMode,
+            bottomBarVisible: mobileDockVisible,
+            bottomPanelOpen: mobilePanelOpen,
+            returnOriginVisible: _returnOrigin != null && !_multiSelectMode,
           );
     if (_lastReportedOverlayState != nextOverlayState) {
       _lastReportedOverlayState = nextOverlayState;
@@ -3614,7 +5239,25 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 if (showMobileChromeOverlays) _buildMobileSubtleHeader(colors),
                 if (showMobileChromeOverlays && !_multiSelectMode)
                   _buildMobileSubtleFooter(colors),
+                if (mobilePanelOpen)
+                  Positioned.fill(
+                    child: GestureDetector(
+                      key: const Key('reader_mobile_panel_scrim'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => setState(() {
+                        _activeBottomTab = null;
+                        _progressDragFraction = null;
+                      }),
+                      child: ColoredBox(
+                        color: Colors.black.withValues(alpha: colors.isDark ? 0.28 : 0.14),
+                      ),
+                    ),
+                  ),
                 _buildTopChrome(colors, isWide),
+                if (_returnOrigin != null && !_multiSelectMode && !mobileDockVisible)
+                  _buildStandaloneReturnOriginPill(colors, isWide),
+                if (showMobileChromeOverlays && !_multiSelectMode)
+                  _buildMobileBottomDock(colors, constraints.maxHeight),
                 if (_multiSelectMode) _buildMultiSelectBar(colors),
               ],
             ),
@@ -3625,255 +5268,3 @@ class _BookReaderPageState extends State<BookReaderPage> {
   }
 }
 
-class _ReaderNoteDialog extends StatefulWidget {
-  const _ReaderNoteDialog({
-    required this.chapterIndex,
-    required this.paraIndex,
-    required this.initialQuote,
-    required this.initialNoteType,
-  });
-
-  final int chapterIndex;
-  final int paraIndex;
-  final String initialQuote;
-  final String initialNoteType;
-
-  @override
-  State<_ReaderNoteDialog> createState() => _ReaderNoteDialogState();
-}
-
-class _ReaderNoteDialogState extends State<_ReaderNoteDialog> {
-  late final TextEditingController _bodyCtrl;
-  late final TextEditingController _quoteCtrl;
-  late String _selectedType;
-  bool _spoilerGuard = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _bodyCtrl = TextEditingController();
-    _quoteCtrl = TextEditingController(text: widget.initialQuote);
-    _selectedType = widget.initialNoteType;
-  }
-
-  @override
-  void dispose() {
-    _bodyCtrl.dispose();
-    _quoteCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text(_selectedType == 'excerpt' ? '摘录这一段' : '写一条批注'),
-      content: SizedBox(
-        width: 440,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '锚点：第 ${widget.chapterIndex} 章 · 第 ${widget.paraIndex + 1} 段',
-                style: TextStyle(fontSize: 12, color: context.colors.inkQuiet),
-              ),
-              const SizedBox(height: 10),
-              SegmentedButton<String>(
-                segments: const <ButtonSegment<String>>[
-                  ButtonSegment<String>(value: 'note', label: Text('批注心得')),
-                  ButtonSegment<String>(value: 'excerpt', label: Text('原文摘录')),
-                ],
-                selected: <String>{_selectedType},
-                onSelectionChanged: (s) => setState(() => _selectedType = s.first),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _quoteCtrl,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: '引用原文（可选）',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _bodyCtrl,
-                maxLines: 4,
-                autofocus: true,
-                decoration: InputDecoration(
-                  labelText: _selectedType == 'excerpt' ? '摘录随感（必填）' : '批注内容（必填）',
-                  hintText: '写下此刻的感受或吐槽…',
-                  border: const OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              CheckboxListTile(
-                value: _spoilerGuard,
-                onChanged: (v) => setState(() => _spoilerGuard = v ?? true),
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: const Text('按进度防剧透折叠', style: TextStyle(fontSize: 13)),
-                subtitle: const Text('对方读到这一段之前会自动折叠隐藏', style: TextStyle(fontSize: 11.5)),
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.of(context).pop(null), child: const Text('取消')),
-        FilledButton(
-          onPressed: () {
-            final b = _bodyCtrl.text.trim();
-            if (b.isEmpty) return;
-            Navigator.of(context).pop((
-              body: b,
-              quote: _quoteCtrl.text.trim(),
-              noteType: _selectedType,
-              spoilerGuard: _spoilerGuard,
-            ));
-          },
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
-}
-
-/// 阅读器局部纸张与高亮配色（独立于全局 App 主题，保持静室信笺克制质感）。
-class _ReaderPalette {
-  const _ReaderPalette({
-    required this.colors,
-    required this.userHighlight,
-    required this.residentHighlight,
-    required this.punctuationAccent,
-  });
-
-  final PsyberColors colors;
-  final Color userHighlight;
-  final Color residentHighlight;
-  final Color punctuationAccent;
-
-  double get highlightBgAlpha => colors.isDark ? 0.22 : 0.18;
-
-  static _ReaderPalette resolve(PsyberColors appColors, ReaderThemePreset preset) {
-    switch (preset) {
-      case ReaderThemePreset.followApp:
-        return _ReaderPalette(
-          colors: appColors,
-          userHighlight: appColors.isDark
-              ? const Color(0xFFC9A46C)
-              : const Color(0xFFB8864B),
-          residentHighlight: appColors.statusSuccess,
-          punctuationAccent: appColors.isDark
-              ? const Color(0xFFC98F73)
-              : const Color(0xFF9E5A42),
-        );
-      case ReaderThemePreset.warmPaper:
-        return _ReaderPalette(
-          colors: PsyberColors.light.copyWith(
-            mineralCanvas: const Color(0xFFF7F5F0),
-            letterSurface: const Color(0xFFFFFFFF),
-            celadonWash: const Color(0xFFEFECE5),
-            inkDeep: const Color(0xFF242320),
-            inkQuiet: const Color(0xFF6E6B64),
-            inkFaint: const Color(0xFF9B978E),
-            hairline: const Color(0xFFE6E2D8),
-            accent: const Color(0xFF3D3A34),
-            onAccent: const Color(0xFFFFFFFF),
-            accentSoft: const Color(0xFFECE8DF),
-            accentBorder: const Color(0xFFD4CEC2),
-            statusSuccess: const Color(0xFF55755D),
-            isDark: false,
-          ),
-          userHighlight: const Color(0xFFB8864B),
-          residentHighlight: const Color(0xFF55755D),
-          punctuationAccent: const Color(0xFF9E5A42),
-        );
-      case ReaderThemePreset.vintagePaper:
-        return _ReaderPalette(
-          colors: PsyberColors.light.copyWith(
-            mineralCanvas: const Color(0xFFEFE6D5),
-            letterSurface: const Color(0xFFF6EFE1),
-            celadonWash: const Color(0xFFE6DAC4),
-            inkDeep: const Color(0xFF352B21),
-            inkQuiet: const Color(0xFF7A6A58),
-            inkFaint: const Color(0xFFA2917D),
-            hairline: const Color(0xFFDFD3BE),
-            accent: const Color(0xFF5A4531),
-            onAccent: const Color(0xFFFAF5EC),
-            accentSoft: const Color(0xFFE5D7BF),
-            accentBorder: const Color(0xFFCCBA9E),
-            statusSuccess: const Color(0xFF4E7258),
-            isDark: false,
-          ),
-          userHighlight: const Color(0xFFA86B2D),
-          residentHighlight: const Color(0xFF4E7258),
-          punctuationAccent: const Color(0xFFA2644C),
-        );
-      case ReaderThemePreset.celadonPaper:
-        return _ReaderPalette(
-          colors: PsyberColors.light.copyWith(
-            mineralCanvas: const Color(0xFFE8EFE9),
-            letterSurface: const Color(0xFFF1F6F2),
-            celadonWash: const Color(0xFFDCE7DE),
-            inkDeep: const Color(0xFF243028),
-            inkQuiet: const Color(0xFF5F7065),
-            inkFaint: const Color(0xFF8A9A8F),
-            hairline: const Color(0xFFD2DFD4),
-            accent: const Color(0xFF364B3E),
-            onAccent: const Color(0xFFF4F9F5),
-            accentSoft: const Color(0xFFD7E5DA),
-            accentBorder: const Color(0xFFB8CDBE),
-            statusSuccess: const Color(0xFF3F6F52),
-            isDark: false,
-          ),
-          userHighlight: const Color(0xFF9C7A3C),
-          residentHighlight: const Color(0xFF3F6F52),
-          punctuationAccent: const Color(0xFF8C6444),
-        );
-      case ReaderThemePreset.obsidianNight:
-        return _ReaderPalette(
-          colors: PsyberColors.dark.copyWith(
-            mineralCanvas: const Color(0xFF1F1F1D),
-            letterSurface: const Color(0xFF292927),
-            celadonWash: const Color(0xFF343431),
-            inkDeep: const Color(0xFFD8D8D2),
-            inkQuiet: const Color(0xFF8E8E87),
-            inkFaint: const Color(0xFF676761),
-            hairline: const Color(0xFF3B3B37),
-            accent: const Color(0xFFD6D5CE),
-            onAccent: const Color(0xFF222220),
-            accentSoft: const Color(0xFF393935),
-            accentBorder: const Color(0xFF52524C),
-            statusSuccess: const Color(0xFF6E9C7B),
-            isDark: true,
-          ),
-          userHighlight: const Color(0xFFC9A46C),
-          residentHighlight: const Color(0xFF6E9C7B),
-          punctuationAccent: const Color(0xFFC98F73),
-        );
-      case ReaderThemePreset.deepInk:
-        return _ReaderPalette(
-          colors: PsyberColors.dark.copyWith(
-            mineralCanvas: const Color(0xFF141413),
-            letterSurface: const Color(0xFF1D1D1B),
-            celadonWash: const Color(0xFF262623),
-            inkDeep: const Color(0xFFAFAEA7),
-            inkQuiet: const Color(0xFF6E6D67),
-            inkFaint: const Color(0xFF51504B),
-            hairline: const Color(0xFF2C2C29),
-            accent: const Color(0xFFB8B7AF),
-            onAccent: const Color(0xFF181817),
-            accentSoft: const Color(0xFF2B2B28),
-            accentBorder: const Color(0xFF42423D),
-            statusSuccess: const Color(0xFF5B8467),
-            isDark: true,
-          ),
-          userHighlight: const Color(0xFFA6895B),
-          residentHighlight: const Color(0xFF5B8467),
-          punctuationAccent: const Color(0xFFB4826A),
-        );
-    }
-  }
-}

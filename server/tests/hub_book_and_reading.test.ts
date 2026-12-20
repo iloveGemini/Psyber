@@ -1107,8 +1107,10 @@ ${longBodyParas}
 
     const parsed = parseBookBytes(epubBytes, "nested-ncx.epub");
     expect(parsed.chapters[0]!.title).toBe("卷一");
-    // 嵌套 navPoint 不应吞掉 "第一部" 而误取 "二"
+    expect(parsed.chapters[0]!.depth).toBe(0);
+    // 嵌套 navPoint 不应吞掉 "第一部" 而误取 "二"，且正确保留层级 depth = 1
     expect(parsed.chapters[1]!.title).toBe("第一部");
+    expect(parsed.chapters[1]!.depth).toBe(1);
     expect(parsed.chapters[1]!.paragraphs.some((p) => p === "每月所得可以[字]口。")).toBe(true);
     expect(parsed.images.length).toBe(0);
   });
@@ -1379,6 +1381,317 @@ ${longBodyParas}
       const paperCtx = await rt.reading.getActiveTurnContext({ mode: "chat", consume: false });
       expect(paperCtx).not.toBeNull();
       expect(paperCtx!.promptBlock).toContain("关联长线笔记：threads/paper-notes.md（文件当前不存在，可能已移动或归档）");
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("书房书内关键词搜索：跨章命中、跳过插图标记、截断上限与空查询", async () => {
+    const { dir, rt, authHeaders } = await setupRuntime();
+    try {
+      const imported = await rt.hub.importBookFile({
+        bytes: buildSyntheticEpub(),
+        filename: "search-demo.epub",
+      });
+      const bookId = imported.item.id;
+
+      // 1. 跨章关键词命中（第一章含「星港」，第二章含「星区」）
+      const res = await rt.app.request(
+        `/api/v1/hub/items/${bookId}/book/search?q=${encodeURIComponent("星")}`,
+        { headers: authHeaders },
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        itemId: string;
+        query: string;
+        totalMatches: number;
+        truncated: boolean;
+        hits: Array<{
+          chapterIndex: number;
+          chapterTitle: string;
+          paraIndex: number;
+          snippet: string;
+          matchStart: number;
+          matchLength: number;
+        }>;
+      };
+      expect(data.itemId).toBe(bookId);
+      expect(data.query).toBe("星");
+      expect(data.totalMatches).toBe(2);
+      expect(data.truncated).toBe(false);
+      expect(data.hits.length).toBe(2);
+      expect(data.hits[0]!.chapterIndex).toBe(1);
+      expect(data.hits[0]!.chapterTitle).toBe("第一章 启程的雨夜");
+      expect(data.hits[0]!.snippet.slice(data.hits[0]!.matchStart, data.hits[0]!.matchStart + data.hits[0]!.matchLength)).toBe("星");
+      expect(data.hits[1]!.chapterIndex).toBe(2);
+      expect(data.hits[1]!.chapterTitle).toBe("第二章 轨道灯塔");
+
+      // 2. limit 截断
+      const limitedRes = await rt.app.request(
+        `/api/v1/hub/items/${bookId}/book/search?q=${encodeURIComponent("星")}&limit=1`,
+        { headers: authHeaders },
+      );
+      expect(limitedRes.status).toBe(200);
+      const limitedData = (await limitedRes.json()) as { totalMatches: number; truncated: boolean; hits: unknown[] };
+      expect(limitedData.totalMatches).toBe(2);
+      expect(limitedData.truncated).toBe(true);
+      expect(limitedData.hits.length).toBe(1);
+
+      // 3. 空查询返回空结果
+      const emptyRes = await rt.app.request(`/api/v1/hub/items/${bookId}/book/search?q=   `, {
+        headers: authHeaders,
+      });
+      expect(emptyRes.status).toBe(200);
+      const emptyData = (await emptyRes.json()) as { totalMatches: number; hits: unknown[] };
+      expect(emptyData.totalMatches).toBe(0);
+      expect(emptyData.hits.length).toBe(0);
+
+      // 4. 跳过 [image:media:...] 插图占位段
+      const enc = (s: string) => new TextEncoder().encode(s);
+      const imgEpub = buildSyntheticZip([
+        { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+        {
+          name: "META-INF/container.xml",
+          data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`),
+        },
+        {
+          name: "OEBPS/content.opf",
+          data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>带图搜索测试</dc:title></metadata>
+  <manifest>
+    <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="fig1" href="images/fig1.png" media-type="image/png"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`),
+        },
+        { name: "OEBPS/images/fig1.png", data: TINY_PNG },
+        {
+          name: "OEBPS/text/ch1.xhtml",
+          data: enc(`<html><body><h1>第一章</h1><figure><img src="../images/fig1.png" alt="插图说明"/></figure><p>纯正文不包含 media 关键字。</p></body></html>`),
+        },
+      ]);
+      const imgBook = await rt.hub.importBookFile({ bytes: imgEpub, filename: "img-search.epub" });
+      const skipRes = await rt.app.request(
+        `/api/v1/hub/items/${imgBook.item.id}/book/search?q=image:media`,
+        { headers: authHeaders },
+      );
+      expect(skipRes.status).toBe(200);
+      const skipData = (await skipRes.json()) as { totalMatches: number; hits: unknown[] };
+      expect(skipData.totalMatches).toBe(0);
+      expect(skipData.hits.length).toBe(0);
+
+      // 5. 同段多次命中、Unicode 大小写、emoji 代理对边界安全与超长关键词 400 校验
+      const edgeEpub = buildSyntheticZip([
+        { name: "mimetype", data: enc("application/epub+zip"), compress: false },
+        {
+          name: "META-INF/container.xml",
+          data: enc(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`),
+        },
+        {
+          name: "OEBPS/content.opf",
+          data: enc(`<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>边界搜索测试</dc:title></metadata>
+  <manifest><item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>`),
+        },
+        {
+          name: "OEBPS/text/ch1.xhtml",
+          data: enc(
+            `<html><body><h1>第一章</h1><p>灯塔守望者看着远方灯塔，在暴风雨里点亮第三座灯塔。</p><p>前缀填充一二三四五六七八九十一二三四五六七八九十🚀目标词在这里继续填充。</p><p>文本里包含 İ 与 I 字母，测试 Unicode 匹配。</p><p>[image:media:not-a-hash] 普通正文仍可搜索。</p></body></html>`,
+          ),
+        },
+      ]);
+      const edgeBook = await rt.hub.importBookFile({ bytes: edgeEpub, filename: "edge-search.epub" });
+
+      const multiRes = await rt.app.request(
+        `/api/v1/hub/items/${edgeBook.item.id}/book/search?q=${encodeURIComponent("灯塔")}`,
+        { headers: authHeaders },
+      );
+      expect(multiRes.status).toBe(200);
+      const multiData = (await multiRes.json()) as {
+        totalMatches: number;
+        hits: Array<{ snippet: string; matchStart: number; matchLength: number }>;
+      };
+      expect(multiData.totalMatches).toBe(3);
+      expect(multiData.hits.length).toBe(3);
+      for (const h of multiData.hits) {
+        expect(h.snippet.slice(h.matchStart, h.matchStart + h.matchLength)).toBe("灯塔");
+      }
+
+      const emojiRes = await rt.app.request(
+        `/api/v1/hub/items/${edgeBook.item.id}/book/search?q=${encodeURIComponent("目标词")}`,
+        { headers: authHeaders },
+      );
+      expect(emojiRes.status).toBe(200);
+      const emojiData = (await emojiRes.json()) as {
+        hits: Array<{ snippet: string; matchStart: number; matchLength: number }>;
+      };
+      expect(emojiData.hits.length).toBe(1);
+      const emojiHit = emojiData.hits[0]!;
+      expect(emojiHit.snippet.slice(emojiHit.matchStart, emojiHit.matchStart + emojiHit.matchLength)).toBe("目标词");
+      // 不能存在未配对的 UTF-16 孤立代理码元
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiHit.snippet)).toBe(false);
+
+      const unicodeRes = await rt.app.request(
+        `/api/v1/hub/items/${edgeBook.item.id}/book/search?q=${encodeURIComponent("İ")}`,
+        { headers: authHeaders },
+      );
+      expect(unicodeRes.status).toBe(200);
+      const unicodeData = (await unicodeRes.json()) as {
+        totalMatches: number;
+        hits: Array<{ snippet: string; matchStart: number; matchLength: number }>;
+      };
+      expect(unicodeData.totalMatches).toBeGreaterThanOrEqual(1);
+      expect(
+        unicodeData.hits[0]!.snippet.slice(
+          unicodeData.hits[0]!.matchStart,
+          unicodeData.hits[0]!.matchStart + unicodeData.hits[0]!.matchLength,
+        ),
+      ).toBe("İ");
+
+      const literalRes = await rt.app.request(
+        `/api/v1/hub/items/${edgeBook.item.id}/book/search?q=${encodeURIComponent("not-a-hash")}`,
+        { headers: authHeaders },
+      );
+      expect(literalRes.status).toBe(200);
+      const literalData = (await literalRes.json()) as { totalMatches: number };
+      expect(literalData.totalMatches).toBe(1);
+
+      const tooLongRes = await rt.app.request(
+        `/api/v1/hub/items/${edgeBook.item.id}/book/search?q=${encodeURIComponent("长".repeat(201))}`,
+        { headers: authHeaders },
+      );
+      expect(tooLongRes.status).toBe(400);
+    } finally {
+      await rt.stop();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("EPUB 同文件 #fragment 目录保留、短插页自动合并与重索引批注按引文无损重锚", async () => {
+    const { dir, rt } = await setupRuntime();
+    try {
+      const enc = (s: string) => new TextEncoder().encode(s);
+      const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`;
+      const opfXml = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>合集测试书</dc:title>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="c1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c2" href="dedication.xhtml" media-type="application/xhtml+xml"/>
+    <item id="c3" href="part2.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="c1"/>
+    <itemref idref="c2"/>
+    <itemref idref="c3"/>
+  </spine>
+</package>`;
+      const ncxXml = `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <navMap>
+    <navPoint id="np1" playOrder="1">
+      <navLabel><text>第一部</text></navLabel>
+      <content src="part1.xhtml#P1"/>
+      <navPoint id="np1_1" playOrder="2">
+        <navLabel><text>一</text></navLabel>
+        <content src="part1.xhtml#S1"/>
+      </navPoint>
+    </navPoint>
+    <navPoint id="np2" playOrder="3">
+      <navLabel><text>第二部</text></navLabel>
+      <content src="part2.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>`;
+      const part1Html = `<html><body>
+        <h2 id="P1">第一部</h2>
+        <p id="S1">一</p>
+        <p>今天天气很好，海风吹过窗台。</p>
+        <p>另一段用来测试批注自动吸附到正确段落的原句。</p>
+      </body></html>`;
+      const dedicationHtml = `<html><body>
+        <p>献给远方的老朋友。</p>
+      </body></html>`;
+      const part2Html = `<html><body>
+        <h2>第二部</h2>
+        <p>荒诞世界里的清醒与反抗从这里开始。</p>
+      </body></html>`;
+
+      const epubBytes = buildSyntheticZip([
+        { name: "META-INF/container.xml", data: enc(containerXml) },
+        { name: "OEBPS/content.opf", data: enc(opfXml) },
+        { name: "OEBPS/toc.ncx", data: enc(ncxXml) },
+        { name: "OEBPS/part1.xhtml", data: enc(part1Html) },
+        { name: "OEBPS/dedication.xhtml", data: enc(dedicationHtml) },
+        { name: "OEBPS/part2.xhtml", data: enc(part2Html) },
+      ]);
+
+      const imported = await rt.hub.importBookFile({
+        bytes: epubBytes,
+        filename: "collection.epub",
+      });
+
+      const toc = rt.hub.getBookToc(imported.item.id);
+      // dedication.xhtml 应被并入第 1 章，全书仅 2 章而非 3 章
+      expect(toc.chapterCount).toBe(2);
+      expect(toc.chapters.map((c) => c.title)).toEqual(["第一部", "第二部"]);
+      const ch1 = rt.hub.getBookChapter(imported.item.id, 1, "user");
+      expect(ch1.paragraphs.some((p) => p.includes("献给远方的老朋友"))).toBe(true);
+
+      // tocEntries 保留同文件 #fragment 子条目「一」，且精准定位到 paraIndex = 1
+      expect(toc.tocEntries).toEqual([
+        { title: "第一部", chapterIndex: 1, paraIndex: 0, depth: 0 },
+        { title: "一", chapterIndex: 1, paraIndex: 1, depth: 1 },
+        { title: "第二部", chapterIndex: 2, paraIndex: 0, depth: 0 },
+      ]);
+
+      // 1. 写入批注时故意传偏 1 段的 para，应按 quoteText 自动吸附到真正包含该句的段落（第 1 章第 3 段 -> paraIndex 3）
+      const snappedNote = rt.hub.addNote(imported.item.id, "user", {
+        body: "测试写入自动吸附",
+        quoteText: "测试批注自动吸附到正确段落的原句",
+        chapter: 1,
+        para: 2,
+      });
+      expect(snappedNote.anchorOrder).toBe(100_003);
+      expect(snappedNote.anchorLabel).toBe("第 1 章 · 第 4 段");
+
+      // 2. 模拟旧数据坐标漂移（把原本在 ch2 para1 的批注人为改成错位的 ch3 para9），重索引后应按 quote_text 无损重锚回 ch2 para1
+      const driftingNote = rt.hub.addNote(imported.item.id, "resident", {
+        body: "这段写得极好",
+        quoteText: "荒诞世界里的清醒与反抗从这里开始",
+        chapter: 2,
+        para: 1,
+      });
+      rt.db
+        .query("UPDATE hub_notes SET anchor_order = ?, anchor_label = ? WHERE id = ?")
+        .run(300_009, "第 3 章 · 第 10 段", driftingNote.id);
+
+      await rt.hub.reindexBook(imported.item.id);
+      const afterReindex = rt.hub.getBookChapter(imported.item.id, 2, "resident");
+      const reanchored = afterReindex.notes.find((n) => n.id === driftingNote.id);
+      expect(reanchored).toBeDefined();
+      expect(reanchored?.anchorOrder).toBe(200_001);
+      expect(reanchored?.anchorLabel).toBe("第 2 章 · 第 2 段");
     } finally {
       await rt.stop();
       await fs.rm(dir, { recursive: true, force: true });

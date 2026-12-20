@@ -17,6 +17,7 @@ import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/core/translation/translation_bridge.dart';
 import 'package:psyber_app/expression/expression_renderer.dart';
 import 'package:psyber_app/features/activities/activity_banner_slot.dart';
+import 'package:psyber_app/features/hub/book_reader_page.dart';
 import 'package:psyber_app/features/hub/hub_models.dart';
 import 'package:psyber_app/features/hub/shelf_detail_page.dart';
 import 'package:psyber_app/features/hub/shelf_page.dart';
@@ -2099,6 +2100,36 @@ class FakePsyberApiClient implements PsyberApiClient {
   @override
   Future<HubNoteView> openHubNote(ConnectionProfile profile, String itemId, String noteId) async {
     hubOpenNoteCalls += 1;
+    final chapters = hubBookChapters[itemId];
+    if (chapters != null) {
+      chapters.updateAll((_, ch) {
+        final nextNotes = ch.notes.map((n) {
+          if (n.id != noteId) return n;
+          return HubNoteView(
+            id: n.id,
+            itemId: n.itemId,
+            actor: n.actor,
+            noteType: n.noteType,
+            anchorOrder: n.anchorOrder,
+            anchorLabel: n.anchorLabel,
+            spoilerGuard: n.spoilerGuard,
+            locked: false,
+            quoteText: n.quoteText,
+            body: '拆阅后的剧透批注正文',
+            openedByOtherAt: 1796000000000,
+          );
+        }).toList(growable: false);
+        return HubBookChapterDetail(
+          itemId: ch.itemId,
+          chapterIndex: ch.chapterIndex,
+          totalChapters: ch.totalChapters,
+          title: ch.title,
+          paragraphs: ch.paragraphs,
+          notes: nextNotes,
+          footnotes: ch.footnotes,
+        );
+      });
+    }
     final detail = hubDetails[itemId];
     if (detail != null) {
       final updatedNotes = detail.notes.map((n) {
@@ -2340,6 +2371,77 @@ class FakePsyberApiClient implements PsyberApiClient {
       title: '第 $chapterIndex 章',
       totalChapters: 1,
       paragraphs: const <String>['测试段落内容。'],
+    );
+  }
+
+  @override
+  Future<HubBookSearchResult> searchHubBook(
+    ConnectionProfile profile,
+    String itemId,
+    String query, {
+    int limit = 50,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      return HubBookSearchResult(itemId: itemId, query: '');
+    }
+    if (trimmed.length > 200) {
+      throw const ApiException(
+        statusCode: 400,
+        code: 'INVALID_QUERY',
+        message: '搜索关键词最多 200 个字符',
+      );
+    }
+    final matchRe = RegExp(RegExp.escape(trimmed), caseSensitive: false, unicode: true);
+    bool isLowSurrogate(int code) => code >= 0xdc00 && code <= 0xdfff;
+    final chaptersMap = hubBookChapters[itemId] ?? const <int, HubBookChapterDetail>{};
+    final sortedKeys = chaptersMap.keys.toList()..sort();
+    final hits = <HubBookSearchHit>[];
+    var totalMatches = 0;
+    for (final chIdx in sortedKeys) {
+      final ch = chaptersMap[chIdx]!;
+      for (var p = 0; p < ch.paragraphs.length; p++) {
+        final raw = ch.paragraphs[p];
+        if (parseBookImageToken(raw) != null) continue;
+        final normalized = raw.replaceAll(RegExp(r'\s*[\r\n]+\s*'), ' ').trim();
+        for (final match in matchRe.allMatches(normalized)) {
+          final matchText = match.group(0) ?? '';
+          if (matchText.isEmpty) continue;
+          totalMatches += 1;
+          if (hits.length < limit) {
+            final idx = match.start;
+            var start = (idx - 24).clamp(0, normalized.length);
+            var end = (idx + matchText.length + 48).clamp(0, normalized.length);
+            if (start > 0 && isLowSurrogate(normalized.codeUnitAt(start))) {
+              start -= 1;
+            }
+            if (end < normalized.length && isLowSurrogate(normalized.codeUnitAt(end))) {
+              end += 1;
+            }
+            final prefix = start > 0 ? '…' : '';
+            final suffix = end < normalized.length ? '…' : '';
+            final snippet = '$prefix${normalized.substring(start, end)}$suffix';
+            final matchStart = (idx - start) + prefix.length;
+            hits.add(
+              HubBookSearchHit(
+                chapterIndex: ch.chapterIndex,
+                chapterTitle: ch.title,
+                paraIndex: p,
+                snippet: snippet,
+                matchStart: matchStart,
+                matchLength: matchText.length,
+              ),
+            );
+          }
+        }
+      }
+    }
+    return HubBookSearchResult(
+      itemId: itemId,
+      query: trimmed,
+      totalMatches: totalMatches,
+      truncated: totalMatches > hits.length,
+      hits: hits,
     );
   }
 

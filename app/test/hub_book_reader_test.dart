@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/network/api_client.dart' show ApiException;
@@ -832,7 +833,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Psyber 第 7 章'), findsOneWidget);
-    expect(find.text('Psyber · 摘录'), findsOneWidget);
     expect(find.text('Psyber'), findsOneWidget);
 
     // 2. 取名后实时切换为居民名（Nova），不再出现 Psyber
@@ -843,10 +843,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Nova 第 7 章'), findsOneWidget);
-    expect(find.text('Nova · 摘录'), findsOneWidget);
     expect(find.text('Nova'), findsOneWidget);
     expect(find.text('Psyber 第 7 章'), findsNothing);
-    expect(find.text('Psyber · 摘录'), findsNothing);
     expect(find.text('Psyber'), findsNothing);
   });
 
@@ -1342,6 +1340,979 @@ void main() {
     expect(find.text('最近在看这本书', findRichText: true), findsOneWidget);
     expect(find.textContaining('拆阅了你在', findRichText: true), findsNothing);
   });
+
+  testWidgets('BookReaderPage 移动端 5-Tab 底部统一面板、主题/排版拆分与返回原进度胶囊', (tester) async {
+    tester.view.physicalSize = const Size(430, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      localTrackCount: 1,
+      neteaseAuth: NeteaseAuthStatusView(enabled: false, isLoggedIn: false),
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: false,
+        currentTrack: MusicTrackView(
+          id: 'local:rain.mp3',
+          source: 'local',
+          externalId: 'rain.mp3',
+          title: '夜雨伴读',
+          artist: '本地曲库',
+          streamUrl: '/api/v1/music/local/local%3Arain.mp3/stream',
+          durationSec: 180,
+        ),
+      ),
+    );
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_mobile_dock_step1';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 3,
+      totalChars: 3000,
+      residentCoord: HubBookParticipantCoord(
+        status: 'doing',
+        chapterIndex: 2,
+        paraIndex: 0,
+      ),
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 养老院', charCount: 1000, paraCount: 3),
+        HubBookChapterSummary(chapterIndex: 2, title: '第二章 海滩', charCount: 1000, paraCount: 3),
+        HubBookChapterSummary(chapterIndex: 3, title: '第三章 审判', charCount: 1000, paraCount: 3),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 3,
+        title: '第一章 养老院',
+        paragraphs: <String>[
+          '第一章第一段正文内容，用于验证移动端上轻下重五栏底座。',
+          '第一章第二段正文内容。',
+          '第一章第三段正文内容。',
+        ],
+      ),
+      2: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 2,
+        totalChapters: 3,
+        title: '第二章 海滩',
+        paragraphs: <String>[
+          '第二章第一段正文内容，阳光与海面一片刺眼。',
+          '第二章第二段正文内容。',
+          '第二章第三段正文内容。',
+        ],
+      ),
+      3: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 3,
+        totalChapters: 3,
+        title: '第三章 审判',
+        paragraphs: <String>[
+          '第三章第一段正文内容，庭审即将开始。',
+          '第三章第二段正文内容。',
+          '第三章第三段正文内容。',
+        ],
+      ),
+    };
+
+    final navKey = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '局外人',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 移动端顶栏精简：不放桌面排版按钮与手账按钮，底部 5-Tab 统一底座可见
+    expect(find.byKey(const Key('reader_typography_button')), findsNothing);
+    expect(find.byKey(const Key('reader_book_detail_button')), findsNothing);
+    expect(find.byKey(const Key('reader_mobile_bottom_dock')), findsOneWidget);
+    expect(find.byKey(const Key('reader_tab_toc')), findsOneWidget);
+    expect(find.byKey(const Key('reader_tab_notes')), findsOneWidget);
+    expect(find.byKey(const Key('reader_tab_progress')), findsOneWidget);
+    expect(find.byKey(const Key('reader_tab_theme')), findsOneWidget);
+    expect(find.byKey(const Key('reader_tab_typography')), findsOneWidget);
+    expect(controller.readerOverlayNotifier.value.bottomBarVisible, isTrue);
+    expect(controller.readerOverlayNotifier.value.bottomPanelOpen, isFalse);
+
+    // 2. 切到「主题」低矮面板：切换「古籍」暖纸并确认全局浮层上报 bottomPanelOpen = true
+    await tester.tap(find.byKey(const Key('reader_tab_theme')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_theme')), findsOneWidget);
+    expect(controller.readerOverlayNotifier.value.bottomPanelOpen, isTrue);
+
+    await tester.tap(find.byKey(const Key('reader_theme_vintagePaper')));
+    await tester.pumpAndSettle();
+    expect(controller.readerPreferencesNotifier.value.themePreset, ReaderThemePreset.vintagePaper);
+    expect(find.byKey(const Key('reader_prefs_reset')), findsOneWidget);
+
+    // 3. 切到「排版」低矮面板：调整边距、字体与首行缩进后恢复默认
+    await tester.tap(find.byKey(const Key('reader_tab_typography')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_typography')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_margin_wide')));
+    await tester.tap(find.byKey(const Key('reader_font_kai')));
+    await tester.tap(find.byKey(const Key('reader_toggle_indent')));
+    await tester.pumpAndSettle();
+    expect(controller.readerPreferencesNotifier.value.marginPreset, ReaderMarginPreset.wide);
+    expect(controller.readerPreferencesNotifier.value.fontFamily, ReaderFontFamily.kai);
+    expect(controller.readerPreferencesNotifier.value.firstLineIndent, isFalse);
+    await tester.tap(find.byKey(const Key('reader_prefs_reset')));
+    await tester.pumpAndSettle();
+    expect(controller.readerPreferencesNotifier.value, const ReaderPreferences());
+
+    // 4. 切到「进度」面板：点击下一章跳到第 2 章，弹出「返回原进度 · 第 1 章」胶囊，点按回跳第 1 章
+    await tester.tap(find.byKey(const Key('reader_tab_progress')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_progress')), findsOneWidget);
+    expect(find.byKey(const Key('reader_progress_slider')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('reader_next_chapter_button')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第二章第一段正文内容'), findsOneWidget);
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsOneWidget);
+    expect(find.text('返回原进度 · 第 1 章'), findsOneWidget);
+
+    await tester.tap(find.text('返回原进度 · 第 1 章'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第一章第一段正文内容'), findsOneWidget);
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsNothing);
+
+    // 5. 切到「目录」面板：含「去底部」悬浮胶囊，跳到第 3 章后出现「返回原进度」并可手动关闭
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_toc')), findsOneWidget);
+    expect(find.byKey(const Key('reader_toc_jump_pill')), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('reader_mobile_panel_toc')),
+        matching: find.text('第三章 审判'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第三章第一段正文内容'), findsOneWidget);
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_return_origin_dismiss')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsNothing);
+
+    // 6. 切到「批注」面板：顶部书籍概览卡内包含「书籍手账」入口，点击遮罩关闭面板
+    await tester.tap(find.byKey(const Key('reader_tab_notes')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_notes')), findsOneWidget);
+    expect(find.byKey(const Key('reader_book_detail_button')), findsOneWidget);
+
+    await tester.tapAt(const Offset(215, 140));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_mobile_panel_notes')), findsNothing);
+    expect(controller.readerOverlayNotifier.value.bottomPanelOpen, isFalse);
+  });
+
+  testWidgets('BookReaderPage: 点击划线批注弹出浮层叠卡（含原文引用、4 动作栏、双方批注与底部关闭钮）', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_highlight_stack_step2';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 2,
+      totalChars: 2000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 海滩', charCount: 1000, paraCount: 2),
+        HubBookChapterSummary(chapterIndex: 2, title: '第二章 审判', charCount: 1000, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 2,
+        title: '第一章 海滩',
+        paragraphs: const <String>[
+          '这时候，周围只有阳光、寂静、泉水轻微的流动声和那三个音了。',
+          '海面在烈日下泛起刺眼的银光。',
+        ],
+        notes: <HubNoteView>[
+          HubNoteView(
+            id: 'note_user_1',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'note',
+            quoteText: '阳光、寂静、泉水',
+            body: '这一句非常有画面感',
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+          HubNoteView(
+            id: 'note_res_locked_1',
+            itemId: bookId,
+            actor: 'resident',
+            noteType: 'note',
+            quoteText: null,
+            body: null,
+            locked: true,
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+          HubNoteView(
+            id: 'note_user_other_sentence',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'note',
+            quoteText: '流动声和那三个音',
+            body: '同段另一句的独立批注',
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+          HubNoteView(
+            id: 'note_user_other_para_short',
+            itemId: bookId,
+            actor: 'user',
+            noteType: 'note',
+            quoteText: '光',
+            body: '跨段短词批注不应串入',
+            anchorOrder: encodeBookProgress(1, 1),
+          ),
+        ],
+      ),
+      2: const HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 2,
+        totalChapters: 2,
+        title: '第二章 审判',
+        paragraphs: <String>['第二章正文内容。', '第二章第二段。'],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '局外人',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 已有正文下划线的已解锁批注不在段下堆放胶囊，保持正文纯净
+    expect(find.text('这一句非常有画面感'), findsNothing);
+
+    // 直接点击正文中的带批注下划线文字（「阳光、寂静、泉水」），弹出浮层叠卡
+    final richTextFinder = find.byWidgetPredicate(
+      (w) => w is RichText && w.text.toPlainText().contains('阳光、寂静、泉水'),
+    );
+    expect(richTextFinder, findsOneWidget);
+    final richText = tester.widget<RichText>(richTextFinder);
+    final plain = richText.text.toPlainText();
+    final targetOffset = plain.indexOf('阳光、寂静、泉水') + 2;
+    final renderParagraph = tester.renderObject(richTextFinder) as RenderParagraph;
+    final charRect = renderParagraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: targetOffset, extentOffset: targetOffset + 1),
+        )
+        .first;
+    final tapGlobal = renderParagraph.localToGlobal(
+      Offset(charRect.left + 2, (charRect.top + charRect.bottom) / 2),
+    );
+    await tester.tapAt(tapGlobal);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('reader_highlight_quote_card')), findsOneWidget);
+    final stackDialog = find.byKey(const Key('reader_highlight_stack_dialog'));
+    expect(find.text('阳光、寂静、泉水'), findsOneWidget);
+    expect(find.text('这一句非常有画面感'), findsOneWidget);
+    expect(find.byKey(const Key('reader_highlight_action_copy')), findsOneWidget);
+    expect(find.byKey(const Key('reader_highlight_action_note')), findsOneWidget);
+    expect(find.byKey(const Key('reader_highlight_action_excerpt')), findsOneWidget);
+    expect(find.byKey(const Key('reader_highlight_action_chat')), findsOneWidget);
+    expect(find.textContaining('共 2 条批注'), findsOneWidget);
+    expect(
+      find.descendant(of: stackDialog, matching: find.text('同段另一句的独立批注')),
+      findsNothing,
+    );
+    expect(
+      find.descendant(of: stackDialog, matching: find.text('跨段短词批注不应串入')),
+      findsNothing,
+    );
+    expect(find.byKey(const Key('reader_highlight_stack_close')), findsOneWidget);
+
+    // 在叠卡内原地拆阅防剧透批注，正文应在卡片内直接解锁呈现
+    await tester.tap(find.descendant(of: stackDialog, matching: find.textContaining('点此拆阅')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: stackDialog, matching: find.text('拆阅后的剧透批注正文')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('共 2 条批注'), findsOneWidget);
+
+    // 点击底部圆形 × 关闭叠卡
+    await tester.tap(find.byKey(const Key('reader_highlight_stack_close')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_highlight_quote_card')), findsNothing);
+  });
+
+  testWidgets('BookReaderPage: 目录面板「搜本书」全文检索命中并跳转后展示返回原进度', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_search_step2';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 3,
+      totalChars: 3000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 起点', charCount: 1000, paraCount: 2),
+        HubBookChapterSummary(chapterIndex: 2, title: '第二章 港口', charCount: 1000, paraCount: 2),
+        HubBookChapterSummary(chapterIndex: 3, title: '第三章 尾声', charCount: 1000, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 3,
+        title: '第一章 起点',
+        paragraphs: <String>['第一章第一段普通内容。', '第一章第二段普通内容。'],
+      ),
+      2: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 2,
+        totalChapters: 3,
+        title: '第二章 港口',
+        paragraphs: <String>[
+          '傍晚的雾气渐渐散开。',
+          '海风拂过港口的灯塔，远处的汽笛低沉地响了一声。',
+        ],
+      ),
+      3: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 3,
+        totalChapters: 3,
+        title: '第三章 尾声',
+        paragraphs: <String>['第三章第一段内容。', '第三章第二段内容。'],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '局外人',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 打开底部「目录」面板，切换到「搜本书」
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_toc_mode_search')), findsOneWidget);
+    expect(find.byKey(const Key('reader_toc_mode_toc')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('reader_toc_mode_search')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_book_search_input')), findsOneWidget);
+
+    // 2. 输入关键词并提交检索，验证命中计数与第二章条目
+    await tester.enterText(find.byKey(const Key('reader_book_search_input')), '灯塔');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+
+    expect(find.text('共找到 1 处'), findsOneWidget);
+    expect(find.byKey(const Key('reader_book_search_hit_0')), findsOneWidget);
+    expect(find.text('第 2 章 · 第 2 段'), findsOneWidget);
+
+    // 3. 点击命中项，跳到第二章并弹出「返回原进度」胶囊
+    await tester.tap(find.byKey(const Key('reader_book_search_hit_0')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('海风拂过港口的灯塔'), findsOneWidget);
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsOneWidget);
+
+    // 4. 通过目录回到原进度所在章（第 1 章），胶囊应自动消失
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toc_mode_toc')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('reader_mobile_panel_toc')),
+        matching: find.text('第一章 起点'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第一章第一段普通内容'), findsOneWidget);
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsNothing);
+  });
+
+  testWidgets('BookReaderPage: 窄屏大字号与短屏横屏下底部面板无溢出', (tester) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_narrow_overflow_guard';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 1,
+      totalChars: 800,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章', charCount: 800, paraCount: 2),
+      ],
+    );
+    api.hubBookChapters[bookId] = const <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 1,
+        title: '第一章',
+        paragraphs: <String>['窄屏与大字号排版测试段落。', '第二段内容。'],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(320, 640),
+          textScaler: TextScaler.linear(1.35),
+        ),
+        child: MaterialApp(
+          theme: PsyberTheme.light(),
+          home: BookReaderPage(
+            controller: controller,
+            itemId: bookId,
+            bookTitle: '局外人',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('reader_tab_typography')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byKey(const Key('reader_tab_theme')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 切换短屏横屏尺寸验证进度与排版面板仍可滚动且无纵向溢出
+    tester.view.physicalSize = const Size(640, 360);
+    await tester.tap(find.byKey(const Key('reader_tab_typography')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byKey(const Key('reader_tab_progress')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('BookReaderPage: 同章搜书跳段、单章进度拖拽与失败切章不误弹返回胶囊', (tester) async {
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = _FlakyChapterApiClient(failChapter: 2);
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_origin_edge_cases';
+    final paras = List<String>.generate(
+      12,
+      (i) => i == 9 ? '第九段里藏着独一无二的钟楼回声。' : '第 ${i + 1} 段正文内容。',
+    );
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '钟楼',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 2,
+      totalChars: 2400,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一章 钟楼', charCount: 1200, paraCount: 12),
+        HubBookChapterSummary(chapterIndex: 2, title: '第二章 失败章', charCount: 1200, paraCount: 6),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 2,
+        title: '第一章 钟楼',
+        paragraphs: paras,
+      ),
+      2: const HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 2,
+        totalChapters: 2,
+        title: '第二章 失败章',
+        paragraphs: <String>['第二章第一段。'],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '钟楼',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 切到加载失败的第 2 章时，不应误弹「返回原进度」胶囊
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('reader_mobile_panel_toc')),
+        matching: find.text('第二章 失败章'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsNothing);
+    expect(controller.readerOverlayNotifier.value.returnOriginVisible, isFalse);
+
+    // 恢复第 1 章
+    api.failChapter = null;
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+
+    // 2. 同章「搜本书」长距离跳段应记录原进度并上报 returnOriginVisible = true
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toc_mode_search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('reader_book_search_input')), '钟楼回声');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_book_search_hit_0')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsOneWidget);
+    expect(controller.readerOverlayNotifier.value.returnOriginVisible, isTrue);
+
+    // 3. 点击返回原进度回到章首并清除胶囊
+    await tester.tap(find.byKey(const Key('reader_return_origin_pill')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsNothing);
+    expect(controller.readerOverlayNotifier.value.returnOriginVisible, isFalse);
+
+    // 4. 章内拖动进度条松手后应跳到对应段落并出现返回胶囊
+    await tester.tap(find.byKey(const Key('reader_tab_progress')));
+    await tester.pumpAndSettle();
+    final slider = find.byKey(const Key('reader_progress_slider'));
+    await tester.drag(slider, const Offset(-40, 0));
+    await tester.pumpAndSettle();
+    final sliderWidget = tester.widget<Slider>(slider);
+    sliderWidget.onChangeEnd?.call(0.42);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_return_origin_pill')), findsOneWidget);
+  });
+
+  testWidgets('PsyberRootOverlayHost: bottomPanelOpen 隐藏双浮层且 returnOriginVisible 抬高气泡避让', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      localTrackCount: 1,
+      neteaseAuth: NeteaseAuthStatusView(enabled: false, isLoggedIn: false),
+      state: MusicPlaybackStateView(
+        soundTrackMode: 'music',
+        isPlaying: false,
+        currentTrack: MusicTrackView(
+          id: 'local:calm.mp3',
+          source: 'local',
+          externalId: 'calm.mp3',
+          title: '静夜伴读',
+          artist: '本地曲库',
+          streamUrl: '/api/v1/music/local/local%3Acalm.mp3/stream',
+          durationSec: 120,
+        ),
+      ),
+    );
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    final navKey = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: const Scaffold(body: SizedBox.expand()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    controller.updateReaderOverlayState(
+      const ReaderOverlayState(
+        active: true,
+        bottomBarVisible: true,
+        returnOriginVisible: false,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final baseBubbleTop =
+        tester.getTopLeft(find.byKey(const Key('chat_float_bubble_button'))).dy;
+
+    // 出现返回原进度胶囊时，气泡应明显上移避让
+    controller.updateReaderOverlayState(
+      const ReaderOverlayState(
+        active: true,
+        bottomBarVisible: true,
+        returnOriginVisible: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final liftedBubbleTop =
+        tester.getTopLeft(find.byKey(const Key('chat_float_bubble_button'))).dy;
+    expect(liftedBubbleTop, lessThan(baseBubbleTop - 30));
+
+    // 展开移动端底部面板时，气泡与迷你唱片胶囊均自动隐藏
+    controller.updateReaderOverlayState(
+      const ReaderOverlayState(
+        active: true,
+        bottomBarVisible: true,
+        bottomPanelOpen: true,
+        returnOriginVisible: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_bubble_button')), findsNothing);
+    expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
+  });
+
+  testWidgets('BookReaderPage: 目录多级缩进折叠与旧批注跨段引用自动吸附下划线', (tester) async {
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_toc_depth_and_quote_match';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      hasContent: true,
+      format: 'epub',
+      chapterCount: 4,
+      totalChars: 2000,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '局外人', charCount: 20, paraCount: 1, depth: 0),
+        HubBookChapterSummary(chapterIndex: 2, title: '第一部', charCount: 800, paraCount: 2, depth: 1),
+        HubBookChapterSummary(chapterIndex: 3, title: '二', charCount: 600, paraCount: 2, depth: 2),
+        HubBookChapterSummary(chapterIndex: 4, title: '西绪福斯神话', charCount: 580, paraCount: 2, depth: 0),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        totalChapters: 4,
+        title: '局外人',
+        paragraphs: const <String>[
+          '第一段讲述睡眠与时间。',
+          '无论如何，我觉得那个旅客有点自作自受，永远也不应该演戏。',
+        ],
+        notes: <HubNoteView>[
+          HubNoteView(
+            id: 'note_off_by_one',
+            itemId: bookId,
+            actor: 'resident',
+            noteType: 'note',
+            quoteText: '永远也不应该演戏',
+            body: '这一章最锋利的针眼藏在这张发黄的旧报纸里。',
+            // 故意落在第 0 段，验证自动吸附到第 1 段原文
+            anchorOrder: encodeBookProgress(1, 0),
+          ),
+        ],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '局外人',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 旧批注自动吸附到第 2 段下划线且不留段下胶囊；直接点下划线弹出浮层叠卡
+    expect(find.textContaining('这一章最锋利的针眼'), findsNothing);
+    final quoteRichFinder = find.byWidgetPredicate(
+      (w) => w is RichText && w.text.toPlainText().contains('永远也不应该演戏'),
+    );
+    expect(quoteRichFinder, findsOneWidget);
+    final quoteRich = tester.widget<RichText>(quoteRichFinder);
+    final quoteOffset = quoteRich.text.toPlainText().indexOf('永远也不应该演戏') + 2;
+    final quoteRender = tester.renderObject(quoteRichFinder) as RenderParagraph;
+    final quoteBox = quoteRender
+        .getBoxesForSelection(
+          TextSelection(baseOffset: quoteOffset, extentOffset: quoteOffset + 1),
+        )
+        .first;
+    await tester.tapAt(
+      quoteRender.localToGlobal(
+        Offset(quoteBox.left + 2, (quoteBox.top + quoteBox.bottom) / 2),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_highlight_quote_card')), findsOneWidget);
+    expect(find.textContaining('这一章最锋利的针眼'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reader_highlight_stack_close')));
+    await tester.pumpAndSettle();
+
+    // 2. 打开目录面板：子级相对父级明显缩进，且点击折叠箭头可收起/展开子项
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+    final topX = tester.getTopLeft(
+      find.descendant(
+        of: find.byKey(const Key('reader_toc_item_1')),
+        matching: find.text('局外人'),
+      ),
+    ).dx;
+    final childX = tester.getTopLeft(
+      find.descendant(
+        of: find.byKey(const Key('reader_toc_item_2')),
+        matching: find.text('第一部'),
+      ),
+    ).dx;
+    final grandChildX = tester.getTopLeft(
+      find.descendant(
+        of: find.byKey(const Key('reader_toc_item_3')),
+        matching: find.text('二'),
+      ),
+    ).dx;
+    expect(childX, greaterThan(topX));
+    expect(grandChildX, greaterThan(childX));
+
+    // 点击「局外人」左侧折叠箭头，收起「第一部」「二」，保留同级「西绪福斯神话」
+    await tester.tap(find.byKey(const Key('reader_toc_toggle_1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_toc_item_2')), findsNothing);
+    expect(find.byKey(const Key('reader_toc_item_3')), findsNothing);
+    expect(find.byKey(const Key('reader_toc_item_4')), findsOneWidget);
+  });
+
+  testWidgets('TOC renders same-chapter fragment sub-entries and jumps to targetPara',
+      (tester) async {
+    tester.view.physicalSize = const Size(430, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient();
+    final controller = await _bootTestController(api);
+    await controller.musicController.loadInitialState();
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    const bookId = 'book_toc_frag';
+    api.hubBookTocs[bookId] = const HubBookTocView(
+      itemId: bookId,
+      title: '局外人',
+      format: 'epub',
+      hasContent: true,
+      chapterCount: 2,
+      totalChars: 600,
+      chapters: <HubBookChapterSummary>[
+        HubBookChapterSummary(chapterIndex: 1, title: '第一部', charCount: 400, paraCount: 3, depth: 0),
+        HubBookChapterSummary(chapterIndex: 2, title: '二', charCount: 200, paraCount: 2, depth: 1),
+      ],
+      tocEntries: <HubBookTocEntry>[
+        HubBookTocEntry(title: '第一部', chapterIndex: 1, paraIndex: 0, depth: 0),
+        HubBookTocEntry(title: '一', chapterIndex: 1, paraIndex: 1, depth: 1),
+        HubBookTocEntry(title: '二', chapterIndex: 2, paraIndex: 0, depth: 1),
+      ],
+    );
+    api.hubBookChapters[bookId] = <int, HubBookChapterDetail>{
+      1: const HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 1,
+        title: '第一部',
+        charCount: 400,
+        paraCount: 3,
+        totalChapters: 2,
+        paragraphs: <String>['第一部', '一', '今天，妈妈死了。也许是在昨天，我搞不清。'],
+        notes: <HubNoteView>[],
+      ),
+      2: const HubBookChapterDetail(
+        itemId: bookId,
+        chapterIndex: 2,
+        title: '二',
+        charCount: 200,
+        paraCount: 2,
+        totalChapters: 2,
+        paragraphs: <String>['二', '醒来后我才明白为什么老板不高兴。'],
+        notes: <HubNoteView>[],
+      ),
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: BookReaderPage(
+          controller: controller,
+          itemId: bookId,
+          bookTitle: '局外人',
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 打开移动端子目录面板
+    await tester.tap(find.byKey(const Key('reader_tab_toc')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('reader_toc_item_1')), findsOneWidget);
+    expect(find.byKey(const Key('reader_toc_item_1_p1')), findsOneWidget);
+    expect(find.byKey(const Key('reader_toc_item_2')), findsOneWidget);
+
+    // 折叠「第一部」同时隐藏同章子条目「一」和下章「二」
+    await tester.tap(find.byKey(const Key('reader_toc_toggle_1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_toc_item_1_p1')), findsNothing);
+    expect(find.byKey(const Key('reader_toc_item_2')), findsNothing);
+
+    // 展开后点击「一」应顺利收起目录并停留在第 1 章
+    await tester.tap(find.byKey(const Key('reader_toc_toggle_1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('reader_toc_item_1_p1')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('reader_toc_item_1_p1')), findsNothing);
+  });
+}
+
+class _FlakyChapterApiClient extends FakePsyberApiClient {
+  _FlakyChapterApiClient({this.failChapter});
+
+  int? failChapter;
+
+  @override
+  Future<HubBookChapterDetail> getHubBookChapter(
+    ConnectionProfile profile,
+    String itemId,
+    int chapterIndex,
+  ) async {
+    if (failChapter == chapterIndex) {
+      throw const ApiException(
+        statusCode: 500,
+        code: 'CHAPTER_FAIL',
+        message: '章节加载失败',
+      );
+    }
+    return super.getHubBookChapter(profile, itemId, chapterIndex);
+  }
 }
 
 class _FlakyBookImportApiClient extends FakePsyberApiClient {

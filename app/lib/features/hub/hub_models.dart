@@ -685,12 +685,14 @@ class HubBookChapterSummary {
     required this.title,
     this.charCount = 0,
     this.paraCount = 0,
+    this.depth = 0,
   });
 
   final int chapterIndex;
   final String title;
   final int charCount;
   final int paraCount;
+  final int depth;
 
   factory HubBookChapterSummary.fromJson(Map<String, dynamic> json) {
     return HubBookChapterSummary(
@@ -698,6 +700,7 @@ class HubBookChapterSummary {
       title: (json['title'] ?? '').toString(),
       charCount: _optInt(json['charCount']) ?? 0,
       paraCount: _optInt(json['paraCount']) ?? 0,
+      depth: _optInt(json['depth']) ?? 0,
     );
   }
 }
@@ -722,6 +725,29 @@ class HubBookParticipantCoord {
   }
 }
 
+class HubBookTocEntry {
+  const HubBookTocEntry({
+    required this.title,
+    required this.chapterIndex,
+    this.paraIndex = 0,
+    this.depth = 0,
+  });
+
+  final String title;
+  final int chapterIndex;
+  final int paraIndex;
+  final int depth;
+
+  factory HubBookTocEntry.fromJson(Map<String, dynamic> json) {
+    return HubBookTocEntry(
+      title: (json['title'] ?? '').toString(),
+      chapterIndex: _optInt(json['chapterIndex']) ?? 1,
+      paraIndex: _optInt(json['paraIndex']) ?? 0,
+      depth: _optInt(json['depth']) ?? 0,
+    );
+  }
+}
+
 class HubBookTocView {
   const HubBookTocView({
     required this.itemId,
@@ -731,6 +757,7 @@ class HubBookTocView {
     this.chapterCount = 0,
     this.totalChars = 0,
     this.chapters = const <HubBookChapterSummary>[],
+    this.tocEntries = const <HubBookTocEntry>[],
     this.userCoord,
     this.residentCoord,
   });
@@ -742,12 +769,16 @@ class HubBookTocView {
   final int chapterCount;
   final int totalChars;
   final List<HubBookChapterSummary> chapters;
+  final List<HubBookTocEntry> tocEntries;
   final HubBookParticipantCoord? userCoord;
   final HubBookParticipantCoord? residentCoord;
 
   factory HubBookTocView.fromJson(Map<String, dynamic> json) {
     final rawChapters = json['chapters'] is List<dynamic>
         ? json['chapters'] as List<dynamic>
+        : const <dynamic>[];
+    final rawTocEntries = json['tocEntries'] is List<dynamic>
+        ? json['tocEntries'] as List<dynamic>
         : const <dynamic>[];
     final parts = json['participants'] is Map<String, dynamic>
         ? json['participants'] as Map<String, dynamic>
@@ -764,6 +795,10 @@ class HubBookTocView {
       chapters: rawChapters
           .whereType<Map<String, dynamic>>()
           .map(HubBookChapterSummary.fromJson)
+          .toList(growable: false),
+      tocEntries: rawTocEntries
+          .whereType<Map<String, dynamic>>()
+          .map(HubBookTocEntry.fromJson)
           .toList(growable: false),
       userCoord: rawUser is Map<String, dynamic>
           ? HubBookParticipantCoord.fromJson(rawUser)
@@ -829,6 +864,69 @@ class HubBookChapterDetail {
           .map(HubNoteView.fromJson)
           .toList(growable: false),
       footnotes: footnotes,
+    );
+  }
+}
+
+/// 书内全文检索的单条命中。
+class HubBookSearchHit {
+  const HubBookSearchHit({
+    required this.chapterIndex,
+    required this.chapterTitle,
+    required this.paraIndex,
+    required this.snippet,
+    required this.matchStart,
+    required this.matchLength,
+  });
+
+  final int chapterIndex;
+  final String chapterTitle;
+  final int paraIndex;
+  final String snippet;
+  final int matchStart;
+  final int matchLength;
+
+  factory HubBookSearchHit.fromJson(Map<String, dynamic> json) {
+    return HubBookSearchHit(
+      chapterIndex: _optInt(json['chapterIndex']) ?? 1,
+      chapterTitle: (json['chapterTitle'] ?? '').toString(),
+      paraIndex: _optInt(json['paraIndex']) ?? 0,
+      snippet: (json['snippet'] ?? '').toString(),
+      matchStart: _optInt(json['matchStart']) ?? 0,
+      matchLength: _optInt(json['matchLength']) ?? 0,
+    );
+  }
+}
+
+/// 书内全文检索结果。
+class HubBookSearchResult {
+  const HubBookSearchResult({
+    required this.itemId,
+    required this.query,
+    this.totalMatches = 0,
+    this.truncated = false,
+    this.hits = const <HubBookSearchHit>[],
+  });
+
+  final String itemId;
+  final String query;
+  final int totalMatches;
+  final bool truncated;
+  final List<HubBookSearchHit> hits;
+
+  factory HubBookSearchResult.fromJson(Map<String, dynamic> json) {
+    final rawHits = json['hits'] is List<dynamic>
+        ? json['hits'] as List<dynamic>
+        : const <dynamic>[];
+    return HubBookSearchResult(
+      itemId: (json['itemId'] ?? '').toString(),
+      query: (json['query'] ?? '').toString(),
+      totalMatches: _optInt(json['totalMatches']) ?? 0,
+      truncated: json['truncated'] == true,
+      hits: rawHits
+          .whereType<Map<String, dynamic>>()
+          .map(HubBookSearchHit.fromJson)
+          .toList(growable: false),
     );
   }
 }
