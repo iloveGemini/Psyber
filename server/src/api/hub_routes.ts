@@ -295,6 +295,19 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
     }
   });
 
+  app.get("/api/v1/hub/items/:id/book/search", (c) => {
+    try {
+      const q = (c.req.query("q") ?? "").trim();
+      const rawLimit = Number(c.req.query("limit") ?? 50);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
+      const result = hub.searchBook(c.req.param("id"), q, { limit });
+      return c.json(result);
+    } catch (err) {
+      const e = hubErrorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
   app.post("/api/v1/hub/items/:id/book/reindex", async (c) => {
     try {
       const toc = await hub.reindexBook(c.req.param("id"));

@@ -14,7 +14,10 @@ import {
   formatBookParagraphForLlm,
   inferBookFormatFromFilename,
   parseBookBytes,
+  parseBookImageToken,
+  extractEpubTocEntries,
   type BookFormat,
+  type ParsedBookChapter,
   type ParsedBookImage,
   type ParsedBookResult,
 } from "./book_parser.ts";
@@ -102,6 +105,9 @@ import {
   type HubBookChapterDetail,
   type HubBookChapterSummary,
   type HubBookMeta,
+  type HubBookSearchHit,
+  type HubBookSearchResult,
+  type HubBookTocEntry,
   type HubBookTocView,
   type HubEnrichStatus,
   type HubItemDetail,
@@ -383,6 +389,7 @@ export class HubService {
   private readonly enrichControllers = new Map<string, AbortController>();
   private readonly enrichSeq = new Map<string, number>();
   private readonly resynthControllers = new Map<string, AbortController>();
+  private readonly tocDepthBackfilled = new Set<string>();
   private activeMusicTracker: ActiveMusicPlaybackTracker | null = null;
   private stopped = false;
 
@@ -1756,6 +1763,15 @@ export class HubService {
         anchorLabel = formatBookNoteAnchorLabel(decoded.chapterIndex, decoded.paraIndex);
       } else {
         anchorLabel = actorPart.progressLabel;
+      }
+    }
+
+    // 书房批注以原文摘录为第一锚点：若带 quoteText 且指向具体章节，写入时自动吸附到真正包含该引文的段落
+    if (item.kind === "book" && quoteText && anchorOrder >= BOOK_CHAPTER_STRIDE) {
+      const snapped = this.snapBookNoteAnchorInChapter(itemId, anchorOrder, quoteText);
+      if (snapped) {
+        anchorOrder = snapped.anchorOrder;
+        anchorLabel = snapped.anchorLabel;
       }
     }
 
@@ -3437,8 +3453,8 @@ export class HubService {
       this.deps.db.query("DELETE FROM hub_book_chapters WHERE item_id = ?").run(itemId);
       const stmt = this.deps.db.query(
         `INSERT INTO hub_book_chapters
-         (item_id, chapter_index, title, char_count, para_count, content_json, source_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         (item_id, chapter_index, title, char_count, para_count, content_json, source_hash, depth)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const ch of parsed.chapters) {
         stmt.run(
@@ -3449,10 +3465,12 @@ export class HubService {
           ch.paraCount,
           JSON.stringify(ch.paragraphs),
           parsed.sourceHash,
+          ch.depth ?? 0,
         );
       }
     });
     tx();
+    this.tocDepthBackfilled.add(itemId);
   }
 
   private async persistParsedBookImages(images: ParsedBookImage[], nowMs: number): Promise<void> {
@@ -3622,6 +3640,11 @@ export class HubService {
       ...(parsed.isbn && !item.meta.isbn ? { isbn: parsed.isbn } : {}),
       ...(parsed.publisher && !item.meta.publisher ? { publisher: parsed.publisher } : {}),
     };
+    if (parsed.tocEntries && parsed.tocEntries.length > 0) {
+      nextMeta.tocEntries = parsed.tocEntries;
+    } else {
+      delete nextMeta.tocEntries;
+    }
 
     this.deps.db
       .query(
@@ -3687,6 +3710,7 @@ export class HubService {
     const formatHint = item.meta.format as BookFormat | undefined;
     const parsed = parseBookBytes(bytes, item.meta.fileName ?? path.basename(absPath), formatHint);
     this.persistParsedBookChapters(itemId, parsed);
+    this.reanchorBookNotes(itemId, parsed.chapters);
 
     const nowMs = this.deps.clock.now();
     if (parsed.images.length > 0) {
@@ -3700,6 +3724,11 @@ export class HubService {
       totalChars: parsed.totalChars,
       sourceHash: parsed.sourceHash,
     };
+    if (parsed.tocEntries && parsed.tocEntries.length > 0) {
+      nextMeta.tocEntries = parsed.tocEntries;
+    } else {
+      delete nextMeta.tocEntries;
+    }
     this.deps.db
       .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify(nextMeta), nowMs, itemId);
@@ -3709,6 +3738,230 @@ export class HubService {
 
     this.deps.onUpdated?.(itemId);
     return this.getBookToc(itemId);
+  }
+
+  private static normalizeQuoteForMatch(text: string): string {
+    return text.replace(/\s+/g, "").trim();
+  }
+
+  /** 写入书房批注时，若目标段不包含 quoteText，则在同章内自动吸附到最接近的匹配段。 */
+  private snapBookNoteAnchorInChapter(
+    itemId: string,
+    anchorOrder: number,
+    quoteText: string,
+  ): { anchorOrder: number; anchorLabel: string | null } | null {
+    const { chapterIndex, paraIndex } = decodeBookProgress(anchorOrder);
+    if (chapterIndex < 1) return null;
+    const row = this.deps.db
+      .query("SELECT content_json FROM hub_book_chapters WHERE item_id = ? AND chapter_index = ?")
+      .get(itemId, chapterIndex) as { content_json: string } | null;
+    if (!row) return null;
+    let paragraphs: string[] = [];
+    try {
+      const parsed = JSON.parse(row.content_json);
+      if (Array.isArray(parsed)) {
+        paragraphs = parsed.filter((x): x is string => typeof x === "string");
+      }
+    } catch {
+      return null;
+    }
+    if (paragraphs.length === 0) return null;
+
+    const imgToken = parseBookImageToken(quoteText);
+    const normQuote = HubService.normalizeQuoteForMatch(quoteText);
+    const matchesPara = (p: string): boolean => {
+      if (imgToken) {
+        return parseBookImageToken(p)?.hash === imgToken.hash;
+      }
+      if (p.includes(quoteText)) return true;
+      if (normQuote.length >= 4 && HubService.normalizeQuoteForMatch(p).includes(normQuote)) {
+        return true;
+      }
+      return false;
+    };
+
+    if (paraIndex >= 0 && paraIndex < paragraphs.length && matchesPara(paragraphs[paraIndex]!)) {
+      return null;
+    }
+
+    let bestPara = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < paragraphs.length; i++) {
+      if (!matchesPara(paragraphs[i]!)) continue;
+      const dist = Math.abs(i - paraIndex);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPara = i;
+      }
+    }
+    if (bestPara < 0) return null;
+    return {
+      anchorOrder: encodeBookProgress(chapterIndex, bestPara),
+      anchorLabel: formatBookNoteAnchorLabel(chapterIndex, bestPara),
+    };
+  }
+
+  /**
+   * 书房重索引后的批注无损重锚：
+   * 以 quote_text（或插图 hash）为第一锚点，在重新解析的章节段落中找回真正位置，
+   * 多处命中时取离旧坐标最近的候选，并事务更新 anchor_order / anchor_label。
+   */
+  private reanchorBookNotes(itemId: string, chapters: ParsedBookChapter[]): number {
+    if (chapters.length === 0) return 0;
+    const noteRows = this.deps.db
+      .query("SELECT id, anchor_order, anchor_label, quote_text FROM hub_notes WHERE item_id = ?")
+      .all(itemId) as Array<{
+      id: string;
+      anchor_order: number;
+      anchor_label: string | null;
+      quote_text: string | null;
+    }>;
+    if (noteRows.length === 0) return 0;
+
+    const normalizedChapters = chapters.map((ch) => ({
+      chapterIndex: ch.chapterIndex,
+      paragraphs: ch.paragraphs,
+      normParagraphs: ch.paragraphs.map((p) => HubService.normalizeQuoteForMatch(p)),
+      imageHashes: ch.paragraphs.map((p) => parseBookImageToken(p)?.hash ?? null),
+    }));
+
+    const updates: Array<{ id: string; anchorOrder: number; anchorLabel: string | null }> = [];
+    for (const note of noteRows) {
+      const rawQuote = (note.quote_text ?? "").trim();
+      if (!rawQuote) continue;
+      const oldCoord = decodeBookProgress(note.anchor_order);
+      const imgToken = parseBookImageToken(rawQuote);
+      const normQuote = HubService.normalizeQuoteForMatch(rawQuote);
+
+      const candidates: Array<{ chapterIndex: number; paraIndex: number }> = [];
+      if (imgToken) {
+        for (const ch of normalizedChapters) {
+          for (let i = 0; i < ch.imageHashes.length; i++) {
+            if (ch.imageHashes[i] === imgToken.hash) {
+              candidates.push({ chapterIndex: ch.chapterIndex, paraIndex: i });
+            }
+          }
+        }
+      } else {
+        for (const ch of normalizedChapters) {
+          for (let i = 0; i < ch.paragraphs.length; i++) {
+            if (ch.paragraphs[i]!.includes(rawQuote)) {
+              candidates.push({ chapterIndex: ch.chapterIndex, paraIndex: i });
+            }
+          }
+        }
+        if (candidates.length === 0 && normQuote.length >= 4) {
+          for (const ch of normalizedChapters) {
+            for (let i = 0; i < ch.normParagraphs.length; i++) {
+              if (ch.normParagraphs[i]!.includes(normQuote)) {
+                candidates.push({ chapterIndex: ch.chapterIndex, paraIndex: i });
+              }
+            }
+          }
+        }
+      }
+
+      if (candidates.length === 0) continue;
+      let best = candidates[0]!;
+      let bestScore =
+        Math.abs(best.chapterIndex - oldCoord.chapterIndex) * 1000 +
+        Math.abs(best.paraIndex - oldCoord.paraIndex);
+      for (let k = 1; k < candidates.length; k++) {
+        const c = candidates[k]!;
+        const score =
+          Math.abs(c.chapterIndex - oldCoord.chapterIndex) * 1000 +
+          Math.abs(c.paraIndex - oldCoord.paraIndex);
+        if (score < bestScore) {
+          bestScore = score;
+          best = c;
+        }
+      }
+
+      const nextAnchorOrder = encodeBookProgress(best.chapterIndex, best.paraIndex);
+      const nextAnchorLabel = formatBookNoteAnchorLabel(best.chapterIndex, best.paraIndex);
+      if (nextAnchorOrder !== note.anchor_order || nextAnchorLabel !== note.anchor_label) {
+        updates.push({
+          id: note.id,
+          anchorOrder: nextAnchorOrder,
+          anchorLabel: nextAnchorLabel,
+        });
+      }
+    }
+
+    if (updates.length > 0) {
+      const tx = this.deps.db.transaction(() => {
+        const stmt = this.deps.db.query(
+          "UPDATE hub_notes SET anchor_order = ?, anchor_label = ? WHERE id = ?",
+        );
+        for (const u of updates) {
+          stmt.run(u.anchorOrder, u.anchorLabel, u.id);
+        }
+      });
+      tx();
+    }
+    return updates.length;
+  }
+
+  /** 旧库已入库的 EPUB 无损按需回填目录缩进层级（不改 chapter_index 与正文）。 */
+  private maybeBackfillTocDepths(
+    item: HubItemRecord,
+    rows: Array<{ chapter_index: number; title: string; depth: number }>,
+  ): void {
+    if (this.tocDepthBackfilled.has(item.id)) return;
+    this.tocDepthBackfilled.add(item.id);
+    if (rows.length === 0 || rows.some((r) => (r.depth ?? 0) > 0)) return;
+    if ((item.meta.format as BookFormat | undefined) !== "epub" || !item.localPath) return;
+
+    try {
+      let absPath: string | null = null;
+      if (path.isAbsolute(item.localPath)) {
+        absPath = this.resolveAllowedLibraryFile(item.localPath);
+      } else {
+        const candidate = path.resolve(this.deps.dataDir, item.localPath);
+        const managedRoot = path.resolve(this.deps.dataDir, "library", "books");
+        if (candidate.startsWith(`${managedRoot}${path.sep}`) && existsSync(candidate)) {
+          absPath = candidate;
+        }
+      }
+      if (!absPath) return;
+      const entries = extractEpubTocEntries(new Uint8Array(readFileSync(absPath)));
+      if (entries.length === 0 || !entries.some((e) => e.depth > 0)) return;
+
+      // 顺序贪心按标题匹配，只更新 depth，绝不改 chapter_index 或标题
+      let cursor = 0;
+      const updates: Array<{ chapterIndex: number; depth: number }> = [];
+      for (const row of rows) {
+        const rowTitle = row.title.trim();
+        let matchedIdx = -1;
+        for (let j = cursor; j < entries.length; j++) {
+          if (entries[j]!.title.trim() === rowTitle) {
+            matchedIdx = j;
+            break;
+          }
+        }
+        if (matchedIdx >= 0) {
+          const d = entries[matchedIdx]!.depth;
+          if (d > 0) {
+            row.depth = d;
+            updates.push({ chapterIndex: row.chapter_index, depth: d });
+          }
+          cursor = matchedIdx + 1;
+        }
+      }
+      if (updates.length > 0) {
+        const tx = this.deps.db.transaction(() => {
+          const stmt = this.deps.db.query(
+            "UPDATE hub_book_chapters SET depth = ? WHERE item_id = ? AND chapter_index = ?",
+          );
+          for (const u of updates) {
+            stmt.run(u.depth, item.id, u.chapterIndex);
+          }
+        });
+        tx();
+      }
+    } catch {
+      // 静默跳过，保持 depth = 0
+    }
   }
 
   getBookToc(itemId: string): HubBookTocView {
@@ -3721,20 +3974,24 @@ export class HubService {
     }
     const rows = this.deps.db
       .query(
-        "SELECT chapter_index, title, char_count, para_count FROM hub_book_chapters WHERE item_id = ? ORDER BY chapter_index ASC",
+        "SELECT chapter_index, title, char_count, para_count, depth FROM hub_book_chapters WHERE item_id = ? ORDER BY chapter_index ASC",
       )
       .all(itemId) as Array<{
       chapter_index: number;
       title: string;
       char_count: number;
       para_count: number;
+      depth: number;
     }>;
+
+    this.maybeBackfillTocDepths(summary.item, rows);
 
     const chapters: HubBookChapterSummary[] = rows.map((r) => ({
       chapterIndex: r.chapter_index,
       title: r.title,
       charCount: r.char_count,
       paraCount: r.para_count,
+      depth: r.depth ?? 0,
     }));
     const totalChars = chapters.reduce((sum, c) => sum + c.charCount, 0);
 
@@ -3748,6 +4005,31 @@ export class HubService {
       };
     };
 
+    const rawTocEntries = Array.isArray(summary.item.meta.tocEntries)
+      ? summary.item.meta.tocEntries
+      : [];
+    const validTocEntries: HubBookTocEntry[] = [];
+    for (const raw of rawTocEntries) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as unknown as Record<string, unknown>;
+      const title = typeof rec.title === "string" ? rec.title.trim() : "";
+      const chIdx = typeof rec.chapterIndex === "number" ? Math.floor(rec.chapterIndex) : 0;
+      const pIdx = typeof rec.paraIndex === "number" && rec.paraIndex >= 0 ? Math.floor(rec.paraIndex) : 0;
+      const depth = typeof rec.depth === "number" && rec.depth >= 0 ? Math.min(3, Math.floor(rec.depth)) : 0;
+      if (title && chIdx >= 1 && chIdx <= chapters.length) {
+        validTocEntries.push({ title, chapterIndex: chIdx, paraIndex: pIdx, depth });
+      }
+    }
+    const tocEntries: HubBookTocEntry[] =
+      validTocEntries.length > 0
+        ? validTocEntries
+        : chapters.map((c) => ({
+            title: c.title,
+            chapterIndex: c.chapterIndex,
+            paraIndex: 0,
+            depth: c.depth ?? 0,
+          }));
+
     return {
       itemId,
       title: summary.item.title,
@@ -3757,6 +4039,7 @@ export class HubService {
       totalChars,
       memoryThreadPath: summary.item.memoryThreadPath,
       chapters,
+      tocEntries,
       participants: {
         user: mapPartCoord(summary.participants.user),
         resident: mapPartCoord(summary.participants.resident),
@@ -3850,6 +4133,111 @@ export class HubService {
       paragraphs,
       notes,
       ...(Object.keys(footnotes).length > 0 ? { footnotes } : {}),
+    };
+  }
+
+  /** 全书关键词搜索：流式遍历章节正文段落（跳过纯插图标记），按不重叠出现次数返回带 UTF-16 安全高亮切片的命中列表 */
+  searchBook(
+    itemId: string,
+    rawQuery: string,
+    opts?: { limit?: number },
+  ): HubBookSearchResult {
+    const item = this.getItemById(itemId);
+    if (!item) {
+      throw new HubError("ITEM_NOT_FOUND", "架子上找不到这本书", 404);
+    }
+    if (item.kind !== "book") {
+      throw new HubError("INVALID_KIND", "该作品不是书房（book）品类", 400);
+    }
+    const query = (rawQuery ?? "").trim();
+    if (!query) {
+      return { itemId, query: "", totalMatches: 0, truncated: false, hits: [] };
+    }
+    if (query.length > 200) {
+      throw new HubError("INVALID_QUERY", "搜索关键词最多 200 个字符", 400);
+    }
+    const limit =
+      typeof opts?.limit === "number" && Number.isFinite(opts.limit)
+        ? Math.max(1, Math.min(100, Math.floor(opts.limit)))
+        : 50;
+
+    // 刻意简化：当前按单书流式 iterate() 逐章解析 content_json，避免一次性驻留全书 JSON；
+    // 若未来普遍接入千万字级合集且高频检索导致事件循环卡顿，可升级为可重建的 SQLite FTS5 派生表。
+    const stmt = this.deps.db.query(
+      "SELECT chapter_index, title, content_json FROM hub_book_chapters WHERE item_id = ? ORDER BY chapter_index ASC",
+    );
+    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // 用 Unicode 大小写不敏感正则直接匹配原串，避免 toLowerCase() 长度变化（如 İ -> i\u0307）导致下标漂移
+    const matchRe = new RegExp(escaped, "giu");
+    const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+    const hits: HubBookSearchHit[] = [];
+    let totalMatches = 0;
+
+    for (const row of stmt.iterate(itemId) as Iterable<{
+      chapter_index: number;
+      title: string;
+      content_json: string;
+    }>) {
+      let paragraphs: string[] = [];
+      try {
+        const parsed = JSON.parse(row.content_json);
+        if (Array.isArray(parsed)) {
+          paragraphs = parsed.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        continue;
+      }
+      for (let paraIndex = 0; paraIndex < paragraphs.length; paraIndex++) {
+        const rawPara = paragraphs[paraIndex]!;
+        const trimmed = rawPara.trim();
+        if (!trimmed || parseBookImageToken(trimmed) !== null) continue;
+        const normalized = rawPara.replace(/\s*[\r\n]+\s*/g, " ").trim();
+        matchRe.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = matchRe.exec(normalized)) !== null) {
+          const matchText = match[0];
+          if (!matchText.length) {
+            matchRe.lastIndex++;
+            continue;
+          }
+          totalMatches++;
+          if (hits.length < limit) {
+            const idx = match.index;
+            const contextBefore = 24;
+            const contextAfter = 48;
+            let start = Math.max(0, idx - contextBefore);
+            let end = Math.min(normalized.length, idx + matchText.length + contextAfter);
+            // 防止在 emoji 等 UTF-16 代理对中间切断导致乱码占位符
+            if (start > 0 && isLowSurrogate(normalized.charCodeAt(start))) {
+              start -= 1;
+            }
+            if (end < normalized.length && isLowSurrogate(normalized.charCodeAt(end))) {
+              end += 1;
+            }
+            const prefix = start > 0 ? "…" : "";
+            const suffix = end < normalized.length ? "…" : "";
+            const snippet = `${prefix}${normalized.slice(start, end)}${suffix}`;
+            const matchStart = prefix.length + (idx - start);
+            hits.push({
+              chapterIndex: row.chapter_index,
+              chapterTitle: row.title,
+              paraIndex,
+              snippet,
+              matchStart,
+              matchLength: matchText.length,
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      itemId,
+      query,
+      totalMatches,
+      truncated: totalMatches > hits.length,
+      hits,
     };
   }
 

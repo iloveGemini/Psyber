@@ -117,6 +117,13 @@ export interface HubMusicMeta {
   [key: string]: unknown;
 }
 
+export interface HubBookTocEntry {
+  title: string;
+  chapterIndex: number;
+  paraIndex: number;
+  depth: number;
+}
+
 /** 书房电子书元数据结构（Spec 07 §7.3） */
 export interface HubBookMeta {
   format?: "epub" | "txt" | "md";
@@ -127,6 +134,8 @@ export interface HubBookMeta {
   fileName?: string;
   isbn?: string;
   publisher?: string;
+  /** 与正文 spine 解耦的完整目录树（支持同文件 #fragment 子条目定位到具体段落） */
+  tocEntries?: HubBookTocEntry[];
   [key: string]: unknown;
 }
 
@@ -135,6 +144,8 @@ export interface HubBookChapterSummary {
   title: string;
   charCount: number;
   paraCount: number;
+  /** 目录层级深度（0=顶级/卷/篇，1=部/章，2+=节，缺省为 0） */
+  depth?: number;
 }
 
 export interface HubBookTocView {
@@ -146,6 +157,8 @@ export interface HubBookTocView {
   totalChars: number;
   memoryThreadPath: string | null;
   chapters: HubBookChapterSummary[];
+  /** 完整层级目录树（含同文件 #fragment 锚点条目；若未单独存储则由 chapters 映射生成） */
+  tocEntries?: HubBookTocEntry[];
   participants: {
     user: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
     resident: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
@@ -162,6 +175,23 @@ export interface HubBookChapterDetail {
   paragraphs: string[];
   notes: HubNoteView[];
   footnotes?: Record<string, string>;
+}
+
+export interface HubBookSearchHit {
+  chapterIndex: number;
+  chapterTitle: string;
+  paraIndex: number;
+  snippet: string;
+  matchStart: number;
+  matchLength: number;
+}
+
+export interface HubBookSearchResult {
+  itemId: string;
+  query: string;
+  totalMatches: number;
+  truncated: boolean;
+  hits: HubBookSearchHit[];
 }
 
 export type HubItemMeta = HubScreenMeta & HubMusicMeta & HubBookMeta;

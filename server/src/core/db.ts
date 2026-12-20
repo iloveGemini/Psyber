@@ -335,6 +335,7 @@ CREATE TABLE IF NOT EXISTS hub_book_chapters (
   para_count    INTEGER NOT NULL,
   content_json  TEXT NOT NULL,
   source_hash   TEXT NOT NULL,
+  depth         INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (item_id, chapter_index),
   FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
 );
@@ -541,5 +542,12 @@ export function runMigrations(db: Database, nowMs: number): void {
       "CREATE INDEX IF NOT EXISTS idx_hub_items_memory_thread ON hub_items(memory_thread_path) WHERE memory_thread_path IS NOT NULL;",
     );
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (16, ?)").run(nowMs);
+  }
+
+  const hasBookChapterDepth = db
+    .query("SELECT 1 FROM pragma_table_info('hub_book_chapters') WHERE name = 'depth'")
+    .get();
+  if (!hasBookChapterDepth) {
+    db.exec("ALTER TABLE hub_book_chapters ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;");
   }
 }
