@@ -7,6 +7,8 @@ import { DirectEngine } from "../src/engine/direct.ts";
 import { SseHub, type SseFrame } from "../src/engine/sse.ts";
 import { extractMarkdownLinks } from "../src/memory/index.ts";
 import {
+  DECISION_TIMEOUT_RECALL_NOTICE,
+  getTurnRecallLog,
   parseRecallGatePrompt,
   recallMemories,
   type EmbeddingClient,
@@ -401,7 +403,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(recallFts.items.some((i) => i.path === "reflections/days/2026-11-20-jealousy-and-anchor.md")).toBe(false);
   });
 
-  test("Decision 门控与精排：拦截闲聊噪声、精准过滤候选卡、写入 rerank_score、超时平滑降级与开关回退", async () => {
+  test("Decision 门控与精排：拦截闲聊噪声、精准过滤候选卡、写入 rerank_score、超时轻提醒与开关回退", async () => {
     ctx = await createTestContext();
     await ctx.tools.write(
       "threads/myth/king.md",
@@ -474,7 +476,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       .get("t-gate-pass") as { rerank_score: number | null };
     expect(traceRow.rerank_score).toBeCloseTo(0.93, 2);
 
-    // 3) 超时平滑降级：不抛错，标记 timedOut=true，退回规则召回
+    // 3) 超时不回退 FTS5/规则胡塞：标记 timedOut=true、返回空卡片并注入轻提醒，由主模型按需自决
     fakeDecision.mode = "timeout";
     const fallback = await recallMemories({
       db: ctx.db,
@@ -488,7 +490,10 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
       promptsDir: PROMPTS_DIR,
     });
     expect(fallback.timedOut).toBe(true);
-    expect(fallback.items.some((i) => i.path === "threads/myth/king.md")).toBe(true);
+    expect(fallback.usedDecisionGate).toBe(false);
+    expect(fallback.items).toEqual([]);
+    expect(fallback.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-gate-timeout")?.outcome).toBe("decision_timeout");
 
     // 4) gate.enabled = false 一键回退，零调用 decisionClient
     const callsBeforeOff = fakeDecision.calls;
@@ -1068,7 +1073,7 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     });
     expect(sawRecentDailyInGate).toBe(true);
 
-    // 7) reranker 门控失败绝不绕过 needs_memory 放行，且降级过滤 0.28 弱向量；reranker 失败则回退到 decisionClient 评分与 1 跳
+    // 7) reranker 门控失败绝不绕过 needs_memory 放行、也不回落规则胡塞（留空卡片+轻提醒）；reranker 失败则回退到 decisionClient 评分与 1 跳
     const gateRejectFallback = await recallMemories({
       db: ctx.db,
       dataDir: ctx.dataDir,
@@ -1094,9 +1099,188 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     });
     expect(gateRejectFallback.timedOut).toBe(true);
     expect(gateRejectFallback.usedDecisionGate).toBe(false);
-    expect(gateRejectFallback.items.some((i) => i.path === "episodes/2026/11/01/ep-weak-vec.md")).toBe(
-      false,
+    expect(gateRejectFallback.items).toEqual([]);
+    expect(gateRejectFallback.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-gate-fail")?.outcome).toBe("decision_timeout");
+
+    // 7b) 有 embedding 粗筛但无独立 reranker 时，候选池 decision 精排超时同样不回退规则塞卡，改为轻提醒
+    const poolDecisionTimeout = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-pool-dec-timeout",
+      turnId: "t-pool-dec-timeout",
+      query: "旧日记录",
+      embedding: unitEmbed,
+      decisionClient: {
+        async decide() {
+          throw new Error("decision pool scoring timed out");
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: { catalogScanMaxCards: 0, candidatePool: 30 },
+    });
+    expect(poolDecisionTimeout.timedOut).toBe(true);
+    expect(poolDecisionTimeout.usedDecisionGate).toBe(false);
+    expect(poolDecisionTimeout.items).toEqual([]);
+    expect(poolDecisionTimeout.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-pool-dec-timeout")?.outcome).toBe("decision_timeout");
+
+    // 7c) embedding 失败 -> 回落 catalogScan -> decision 超时：不得再退回 FTS5 或近 72h daily_recent
+    let embFailCatDecCalls = 0;
+    const embFailThenDecTimeout = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-emb-cat-dec-timeout",
+      turnId: "t-emb-cat-dec-timeout",
+      query: "今日刚发生的新鲜日常",
+      embedding: timeoutEmbed,
+      decisionClient: {
+        async decide() {
+          embFailCatDecCalls++;
+          throw new Error("catalog fallback decision timed out");
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: { catalogScanMaxCards: 250, recentDailyWindowHours: 72 },
+    });
+    expect(embFailCatDecCalls).toBe(1);
+    expect(embFailThenDecTimeout.timedOut).toBe(true);
+    expect(embFailThenDecTimeout.usedDecisionGate).toBe(false);
+    expect(embFailThenDecTimeout.items).toEqual([]);
+    expect(embFailThenDecTimeout.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-emb-cat-dec-timeout")?.outcome).toBe("decision_timeout");
+
+    // 7d) reranker 失败后二次 decision 兜底也失败：同样返回空卡片与轻提醒，且 usedDecisionGate=false
+    const rerankAndDecBothFail = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-rr-dec-both-fail",
+      turnId: "t-rr-dec-both-fail",
+      query: "旧日记录",
+      embedding: unitEmbed,
+      reranker: {
+        modelKey: "mock:rr-down-2",
+        async rerank() {
+          throw new Error("reranker down");
+        },
+      },
+      decisionClient: {
+        async decide(req) {
+          if (Object.keys(req.questions).some((k) => k.startsWith("c"))) {
+            throw new Error("decision fallback scoring timed out");
+          }
+          return { answers: { needs_memory: { noul: 0.9 } }, backend: "mock" };
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: {
+        candidatePool: 30,
+        multiHop: { enabled: false, maxNeighbors: 6, sufficientThreshold: 0.75 },
+      },
+    });
+    expect(rerankAndDecBothFail.timedOut).toBe(true);
+    expect(rerankAndDecBothFail.usedDecisionGate).toBe(false);
+    expect(rerankAndDecBothFail.items).toEqual([]);
+    expect(rerankAndDecBothFail.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-rr-dec-both-fail")?.outcome).toBe("decision_timeout");
+
+    // 7e) 时间过滤 scoped pass 命中 decision 超时：不得二次请求全量池，fallbackToFull=false
+    let scopedDecTimeoutCalls = 0;
+    const scopedTimeoutRes = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-scoped-dec-timeout",
+      turnId: "t-scoped-dec-timeout",
+      query: "昨天聊过的旧日记录",
+      embedding: unitEmbed,
+      decisionClient: {
+        async decide() {
+          scopedDecTimeoutCalls++;
+          throw new Error("scoped decision timed out");
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: { catalogScanMaxCards: 0, candidatePool: 30 },
+    });
+    expect(scopedDecTimeoutCalls).toBe(1);
+    expect(scopedTimeoutRes.timedOut).toBe(true);
+    expect(scopedTimeoutRes.usedDecisionGate).toBe(false);
+    expect(scopedTimeoutRes.items).toEqual([]);
+    expect(scopedTimeoutRes.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(scopedTimeoutRes.timeFilterApplied?.fallbackToFull).toBe(false);
+    expect(getTurnRecallLog(ctx.db, "t-scoped-dec-timeout")?.outcome).toBe("decision_timeout");
+
+    // 7f) 非纯表情的专名直通遇到 decision 超时：不绕过轻提醒强塞专名卡；返回缺少 answers 时 usedDecisionGate 仍重置为 false
+    await ctx.tools.write(
+      "entities/REGISTRY.yaml",
+      "entities:\n  - name: 小橘猫\n    aliases: [橘团子]\n    card: entities/orange-cat.md\n",
     );
+    await ctx.tools.write(
+      "entities/orange-cat.md",
+      "---\ntitle: 小橘猫\nkind: entity\n---\n楼下那只爱蹭裤脚的橘猫。\n",
+    );
+    const entityDecTimeout = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-entity-dec-timeout",
+      turnId: "t-entity-dec-timeout",
+      query: "小橘猫今天怎么样",
+      embedding: unitEmbed,
+      decisionClient: {
+        async decide() {
+          return {} as { answers: Record<string, { noul: number }>; backend: string };
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: { catalogScanMaxCards: 0, candidatePool: 30 },
+    });
+    expect(entityDecTimeout.timedOut).toBe(true);
+    expect(entityDecTimeout.usedDecisionGate).toBe(false);
+    expect(entityDecTimeout.items).toEqual([]);
+    expect(entityDecTimeout.renderedBlock).toBe(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-entity-dec-timeout")?.outcome).toBe("decision_timeout");
+
+    // 7g) 显式 activityHint 场景不受决策模型抖动影响：保留同活动卡片，同时附带轻提醒提示常规联想未就绪
+    await ctx.tools.write(
+      "threads/stories/rain-train.md",
+      "---\ntitle: 雨夜列车\nkind: serial\n---\n停在第 2 章：检票员递来一张没有日期的票。\n",
+    );
+    const activityHintTimeout = await recallMemories({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      index: ctx.index,
+      clock: ctx.clock,
+      sessionId: "sess-act-dec-timeout",
+      turnId: "t-act-dec-timeout",
+      query: "继续今晚的章",
+      activityHint: "stories",
+      decisionClient: {
+        async decide() {
+          throw new Error("catalog scan timed out with activityHint");
+        },
+      },
+      promptsDir: PROMPTS_DIR,
+      recallConfig: { catalogScanMaxCards: 250 },
+    });
+    expect(activityHintTimeout.timedOut).toBe(true);
+    expect(activityHintTimeout.usedDecisionGate).toBe(false);
+    expect(activityHintTimeout.items.map((i) => i.path)).toEqual(["threads/stories/rain-train.md"]);
+    expect(activityHintTimeout.items[0]?.track).toBe("same_activity");
+    expect(activityHintTimeout.renderedBlock).toContain("<recalled_memories");
+    expect(activityHintTimeout.renderedBlock).toContain("threads/stories/rain-train.md");
+    expect(activityHintTimeout.renderedBlock).toContain(DECISION_TIMEOUT_RECALL_NOTICE);
+    expect(getTurnRecallLog(ctx.db, "t-act-dec-timeout")?.outcome).toBe("recalled");
+    expect(getTurnRecallLog(ctx.db, "t-act-dec-timeout")?.timedOut).toBe(true);
 
     let decFallbackSawCardRelevance = false;
     const rerankFailUsesDecision = await recallMemories({
