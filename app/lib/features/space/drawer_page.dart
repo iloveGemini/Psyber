@@ -1043,123 +1043,170 @@ class _DrawerPageState extends State<DrawerPage> {
     );
   }
 
+  Future<int?> _markResidentDoorNoteOpenedIfNeeded(DeskDoorNoteItem note) async {
+    if (note.role != 'assistant') return note.openedAt;
+    if (note.openedAt != null) return note.openedAt;
+    final openedAt = await widget.controller.openDoorNote(note.id);
+    if (openedAt == null) return null;
+    if (!mounted) return openedAt;
+    final updated = DeskDoorNoteItem(
+      id: note.id,
+      role: note.role,
+      content: note.content,
+      createdAt: note.createdAt,
+      openedAt: openedAt,
+      readByResident: note.readByResident,
+    );
+    setState(() {
+      _doorNotes = _doorNotes
+          .map((item) => item.id == note.id ? updated : item)
+          .toList(growable: false);
+      if (_selectedDoorNote?.id == note.id) {
+        _selectedDoorNote = updated;
+      }
+    });
+    return openedAt;
+  }
+
   Future<void> _openDoorNoteDetailSheet(
     DeskDoorNoteItem note,
     String residentName,
   ) async {
     final colors = context.colors;
     final isFromUser = note.role == 'user';
-    final isPending = isFromUser
-        ? note.readByResident != true
-        : note.openedAt == null;
-    final statusLabel = isFromUser
-        ? (note.readByResident == true ? '对方已读' : '留在门缝下')
-        : (note.openedAt != null ? '已拆阅' : '未拆阅');
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      shape: const RoundedRectangleBorder(),
-      builder: (sheetCtx) => Container(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.82,
-        ),
-        decoration: BoxDecoration(
-          color: colors.letterSurface,
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-          border: Border.all(color: colors.hairline),
-        ),
-        child: SafeArea(
-          top: false,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      PhosphorIconsLight.envelopeSimple,
-                      size: 16,
-                      color: isPending ? colors.thresholdAmber : colors.inkQuiet,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        isFromUser ? '你塞进门缝的纸条' : '$residentName留给你的纸条',
-                        style: PsyberTheme.editorialSerif.copyWith(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: colors.inkDeep,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: isPending
-                            ? colors.thresholdAmberSoft
-                            : colors.hairline.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        statusLabel,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: isPending ? colors.thresholdAmber : colors.inkQuiet,
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '关闭',
-                      onPressed: () => Navigator.of(sheetCtx).pop(),
-                      icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: colors.slipPaper,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isPending
-                          ? colors.thresholdAmber.withValues(alpha: 0.45)
-                          : colors.hairlineWarm,
-                    ),
-                  ),
-                  child: SelectableText(
-                    note.content,
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 14.5,
-                      height: 1.78,
-                      color: colors.inkDeep,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    _formatShortTime(note.createdAt),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontFeatures: PsyberTheme.tabularFigures,
-                      color: colors.inkFaint,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+    int? currentOpenedAt = note.openedAt;
+    var sheetAlive = true;
+    StateSetter? setSheetState;
+    unawaited(
+      _markResidentDoorNoteOpenedIfNeeded(note).then((openedAt) {
+        if (openedAt == null) return;
+        currentOpenedAt = openedAt;
+        if (sheetAlive && setSheetState != null) {
+          setSheetState!(() {});
+        }
+      }),
     );
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        shape: const RoundedRectangleBorder(),
+        builder: (sheetCtx) => StatefulBuilder(
+          builder: (sheetCtx, setModalState) {
+            setSheetState = setModalState;
+            final isPending = isFromUser
+                ? note.readByResident != true
+                : currentOpenedAt == null;
+            final statusLabel = isFromUser
+                ? (note.readByResident == true ? '对方已读' : '留在门缝下')
+                : (currentOpenedAt != null ? '已拆阅' : '未拆阅');
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.82,
+              ),
+              decoration: BoxDecoration(
+                color: colors.letterSurface,
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+                border: Border.all(color: colors.hairline),
+              ),
+              child: SafeArea(
+                top: false,
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            PhosphorIconsLight.envelopeSimple,
+                            size: 16,
+                            color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              isFromUser ? '你塞进门缝的纸条' : '$residentName留给你的纸条',
+                              style: PsyberTheme.editorialSerif.copyWith(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: colors.inkDeep,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: isPending
+                                  ? colors.thresholdAmberSoft
+                                  : colors.hairline.withValues(alpha: 0.45),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              statusLabel,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: isPending ? colors.thresholdAmber : colors.inkQuiet,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '关闭',
+                            onPressed: () => Navigator.of(sheetCtx).pop(),
+                            icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: colors.slipPaper,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: isPending
+                                ? colors.thresholdAmber.withValues(alpha: 0.45)
+                                : colors.hairlineWarm,
+                          ),
+                        ),
+                        child: SelectableText(
+                          note.content,
+                          style: PsyberTheme.editorialSerif.copyWith(
+                            fontSize: 14.5,
+                            height: 1.78,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          _formatShortTime(note.createdAt),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontFeatures: PsyberTheme.tabularFigures,
+                            color: colors.inkFaint,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    } finally {
+      sheetAlive = false;
+      setSheetState = null;
+    }
   }
 
   @override
@@ -1982,7 +2029,10 @@ class _DrawerPageState extends State<DrawerPage> {
                     child: InkWell(
                       borderRadius: BorderRadius.circular(12),
                       onTap: isSplit
-                          ? () => setState(() => _selectedDoorNote = note)
+                          ? () {
+                              setState(() => _selectedDoorNote = note);
+                              unawaited(_markResidentDoorNoteOpenedIfNeeded(note));
+                            }
                           : () => unawaited(_openDoorNoteDetailSheet(note, residentName)),
                       child: Padding(
                         padding: const EdgeInsets.all(14),
@@ -2666,6 +2716,9 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
                 images: _images,
                 imagePicker: widget.imagePicker,
                 onChanged: (next) => setState(() => _images = next),
+                onInsertRef: (ref) => insertInlineMediaRef(_contentCtrl, ref),
+                onRemovedRef: (ref) =>
+                    hintIfInlineMediaRetained(context, _contentCtrl.text, ref),
               ),
               const SizedBox(height: 12),
               Row(
@@ -2736,6 +2789,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
                             ),
                             child: RichMessageText(
                               text: d.content,
+                              mediaProfile: widget.controller.profileNotifier.value,
                               baseStyle: PsyberTheme.editorialSerif.copyWith(
                                 fontSize: 15,
                                 height: 1.7,
@@ -2744,11 +2798,25 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
                             ),
                           ),
                           if (d.images.isNotEmpty) ...[
-                            const SizedBox(height: 12),
-                            SpaceImageStrip(
-                              profile: widget.controller.profileNotifier.value,
-                              imageRefs: d.images,
-                              thumbSize: 96,
+                            Builder(
+                              builder: (_) {
+                                final inlineHashes = extractInlineMediaHashes(d.content);
+                                final extraImages = d.images.where((ref) {
+                                  final h = ref.startsWith('media:')
+                                      ? ref.substring(6).toLowerCase()
+                                      : '';
+                                  return h.isEmpty || !inlineHashes.contains(h);
+                                }).toList(growable: false);
+                                if (extraImages.isEmpty) return const SizedBox.shrink();
+                                return Padding(
+                                  padding: const EdgeInsets.only(top: 12),
+                                  child: SpaceImageStrip(
+                                    profile: widget.controller.profileNotifier.value,
+                                    imageRefs: extraImages,
+                                    thumbSize: 96,
+                                  ),
+                                );
+                              },
                             ),
                           ],
                           const SizedBox(height: 14),

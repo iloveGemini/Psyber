@@ -131,7 +131,7 @@ updated: 2026-12-09T21:35:00+08:00
 | :--- | :--- | :--- | :--- |
 | **`fs_list`** *(新增)* | `auto` | `space?: "desk" \| "private"`（默认 `"desk"`）, `path?: string` | 列出 `desk/` 或 `private/` 下的目录树与文件摘要（相对路径、类型、`title`、大小、`updatedAt`，上限 200 条）；不支持列出 `host` 全盘（本机其他目录仍走 `bash` 审批）与 `user_drawer`。 |
 | **`fs_read`** *(升级)* | `guarded` | `path: string`, `space?: "desk" \| "private" \| "host"`（默认 `"desk"`）, `offset?`, `limit?` | `space="desk"` 解析到 `<dataDir>/desk/`（免审）；`space="private"` 解析到 `<dataDir>/private/`（免审）；绝对路径或 `~/` 或 `space="host"` 按既有 `allowedDirs`/审批守卫处理。**严禁读取 `user_drawer/`、`memory/` 与敏感路径**。 |
-| **`fs_write`** *(升级)* | `guarded` | `path: string`, `content: string`, `space?: "desk" \| "private" \| "host"`（默认 `"desk"`） | 同上空间路由。`desk/` 与 `private/` 内免审；**强制前置 `detectSecrets` 明文凭证拦截**；返回值首行**显式回显落盘空间**（如 `已写入【共享书桌 desk/】...（对方可直接看到）` 或 `已写入【私密抽屉 private/】...（仅你可见）`），防模型写错空间不自知。 |
+| **`fs_write`** *(升级)* | `guarded` | `path: string`, `content: string`, `space?: "desk" \| "private" \| "host"`（默认 `"desk"`）, `pinned?: boolean`, `kind?: "note" \| "checklist"` | 同上空间路由。`desk/` 与 `private/` 内免审；**强制前置 `detectSecrets` 明文凭证拦截**；在 `space="desk"` 下传 `pinned: true`（或 `kind`）时服务端自动补全/合并极薄 YAML Frontmatter 粘成书桌置顶便利贴；返回值首行**显式回显落盘空间**（如 `已粘到【共享书桌置顶便利贴 desk/】...`、`已写入【共享书桌 desk/】...` 或 `已写入【私密抽屉 private/】...`），防模型写错空间不自知。 |
 | **`fs_edit`** *(升级)* | `guarded` | `path: string`, `old_string: string`, `new_string: string`, `space?: "desk" \| "private" \| "host"`（默认 `"desk"`） | 同上空间路由与回显；Psyber 在 `private/` 中首次获得局部精确编辑能力。 |
 | **`fs_move`** *(新增)* | `guarded` | `from_space: "desk" \| "private"`, `from_path: string`, `to_space: "desk" \| "private"`, `to_path: string`, `overwrite?: boolean`（默认 `false`） | 在共享书桌与 Psyber 抽屉间移动或重命名文件（如将私密草稿搬上书桌永久共享，或把桌上**自己单独所有**的笔记收回抽屉）；**`desk → private` 强制校验归属，若目标属于用户或属于双方共创则硬拦截拒绝**；禁止触碰 `host` / `user_drawer` / `memory`；目标已存在且 `overwrite=false` 时拒写防覆盖。 |
 
@@ -207,7 +207,7 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 1. **`<desk>`（书桌余光与新变动）**：
    - 追踪用户对 `desk/` 的最近写入/编辑/拆封/搬入时间戳（`task_cursors['desk:user_touched']`，覆盖用户共写 resident 条目与非 `.md` 桌角文件，并向下兼容 `author === "user"` 的 `updatedAt`）与服务端游标 `task_cursors['desk_seen_at']`；
-   - 仅当存在**用户新放上/修改的书桌条目**（最多 5 条 `.md` + 最多 3 条非 `.md` 文件）或**置顶便利贴**（`pinned: true`，最多 3 条，总预算 ≤ 600 字）时注入；
+   - 仅当存在**用户新放上/修改的书桌条目**（最多 5 条 `.md` + 最多 3 条非 `.md` 文件）或**置顶便利贴**（`pinned: true`，最多 5 条，标注粘贴作者，总预算 ≤ 700 字）时注入；
    - 正常非静默轮结束后推进 `desk_seen_at` 至本轮展示的最高时间戳，避免重复刷屏；未读用户变动亦同步喂入 Pulse `pendingRelationSignals`；
    - 末尾客观提示：`书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或便利贴用 fs_write/fs_edit(space="desk", ...)。`
 2. **`<events_notice>` 扩展客观通知**：
@@ -331,7 +331,7 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 ### Phase 3 · 时间胶囊火漆仪式、笔记插图与私藏匣媒体渲染
 - **时间胶囊（`unlock_at` + `unsealed_at`）**：书桌与我的抽屉均支持设定未来拆封日期；未到期呈火漆信封封存态（列表/详情/`<desk>`/`DeskCard` 全链路防剧透），到期亮起暖金「可拆封」火漆，点开触发火漆印章拆封动效并落盘 `unsealed_at`（未到期亦提供二次确认「提前拆封」避免锁死）；
-- **笔记插图与私藏匣媒体**：复用 `POST /api/v1/media` 与 `images: ["media:<sha256>"]`，在书桌/抽屉编辑器支持挑图上传与移除、详情页与 `UserShareCard` 展示缩略图画廊与点击查看大图；私藏匣卡片支持渲染 `image` / `artwork` 缩略图并无缝预留 `voice` 音频条展示。
+- **笔记插图、正文图文混排与私藏匣媒体**：复用 `POST /api/v1/media` 与 `media:<sha256>`，既支持 Frontmatter `images: ["media:<sha256>"]` 画廊附件，也支持在书桌/抽屉 `.md` 正文中直接内联 `![说明](media:<sha256>)` 或 `[image:media:<sha256>(|说明)?]` 渲染为图文混排暖纸插画（支持点击全屏灯箱与保存/私藏，底部画廊自动去重正文已嵌图，列表摘要自动清洗为 `[插画]`/`[图：说明]`，且受 `media_cleanup` GC Roots 持久保护）；私藏匣卡片支持渲染 `image` / `artwork` 缩略图并无缝预留 `voice` 音频条展示。
 
 ### 离线验收门槛
 - [ ] **物理隔离单测**：`fs_*` 与 `bash` 任何相对路径、符号链接、绝对路径触碰 `user_drawer/`、`memory/`、`credentials.json` 100% 硬拦截；`space="desk"` 写 `private/...` 路径被防呆拒写；

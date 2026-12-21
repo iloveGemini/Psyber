@@ -5,11 +5,37 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../core/models/models.dart';
 import 'link_opener.dart';
+import 'media_actions.dart';
 import 'theme.dart';
 
+final RegExp _inlineMediaTokenPattern = RegExp(
+  r'!\[([^\]\n]*)\]\((?:media:|/api/v1/media/)([a-fA-F0-9]{64})\)|\[image:media:([a-fA-F0-9]{64})(?:\|([^\]\n]+))?\]',
+);
+
+/// 提取正文中内联嵌入的 `media:<sha256>`（含 Markdown 图片与 `[image:media:<hash>]`）哈希集合，
+/// 自动跳过围栏代码块，供书桌/抽屉底部画廊条去重，避免同一张图在正文和底部附件条重复显示。
+Set<String> extractInlineMediaHashes(String text) {
+  final out = <String>{};
+  var inFence = false;
+  for (final line in text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
+    if (line.trimLeft().startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    for (final m in _inlineMediaTokenPattern.allMatches(line)) {
+      final hash = (m.group(2) ?? m.group(3) ?? '').toLowerCase();
+      if (hash.length == 64) out.add(hash);
+    }
+  }
+  return out;
+}
+
 /// 零第三方依赖的轻量正文渲染器：
-/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、加粗、斜体、行内代码，
+/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、加粗、斜体、行内代码、
+/// 内联本地媒体插画（`![说明](media:<hash>)` / `[image:media:<hash>]`，需传 `mediaProfile`），
 /// 以及可点富文本链接（`[标题](https://...)`、裸网址、`psyber://desk/<path>`、`psyber://hub/<id>`），保持文字可选中复制。
 class RichMessageText extends StatelessWidget {
   const RichMessageText({
@@ -18,12 +44,14 @@ class RichMessageText extends StatelessWidget {
     this.baseStyle,
     this.selectable = true,
     this.onLinkTap,
+    this.mediaProfile,
   });
 
   final String text;
   final TextStyle? baseStyle;
   final bool selectable;
   final ValueChanged<String>? onLinkTap;
+  final ConnectionProfile? mediaProfile;
 
   Widget _buildRichText(
     String rawText,
@@ -93,6 +121,7 @@ class RichMessageText extends StatelessWidget {
     if (prev is _DividerBlock || curr is _DividerBlock) return 14;
     if (prev is _CodeBlock || curr is _CodeBlock) return 14;
     if (prev is _QuoteBlock || curr is _QuoteBlock) return 14;
+    if (prev is _ImageBlock || curr is _ImageBlock) return 12;
     return 14;
   }
 
@@ -166,6 +195,12 @@ class RichMessageText extends StatelessWidget {
             effectiveOnLinkTap,
             strutStyle: strutStyle,
           ),
+        );
+      case _ImageBlock(:final hash, :final caption):
+        return _InlineMediaImageCard(
+          profile: mediaProfile,
+          hash: hash,
+          caption: caption,
         );
       case _ParagraphBlock(:final text):
         return _buildRichText(
@@ -368,6 +403,137 @@ class _CodeBlock extends _ContentBlock {
   final String code;
 }
 
+class _ImageBlock extends _ContentBlock {
+  const _ImageBlock({required this.hash, this.caption});
+  final String hash;
+  final String? caption;
+}
+
+class _InlineMediaImageCard extends StatelessWidget {
+  const _InlineMediaImageCard({
+    required this.profile,
+    required this.hash,
+    this.caption,
+  });
+
+  final ConnectionProfile? profile;
+  final String hash;
+  final String? caption;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final p = profile;
+    final cleanCaption = caption?.trim() ?? '';
+    if (p == null) {
+      return Container(
+        key: Key('rich_media_placeholder_$hash'),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: colors.mineralCanvas,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: colors.hairlineWarm),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(PhosphorIconsLight.image, size: 15, color: colors.inkQuiet),
+            const SizedBox(width: 6),
+            Text(
+              cleanCaption.isNotEmpty ? cleanCaption : '本地插画',
+              style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final url = p.resolveMediaUrl('/api/v1/media/${hash.toLowerCase()}');
+    final token = p.token.trim();
+    final headers = token.isNotEmpty
+        ? <String, String>{'Authorization': 'Bearer $token'}
+        : null;
+    final target = MediaActionTarget(
+      kind: MediaActionKind.image,
+      mediaUrl: url,
+      mediaHash: hash.toLowerCase(),
+    );
+
+    return Column(
+      key: Key('rich_media_image_$hash'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => unawaited(
+            openPsyberImageLightbox(
+              context,
+              profile: p,
+              target: target,
+            ),
+          ),
+          child: Container(
+            constraints: const BoxConstraints(maxHeight: 360),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairlineWarm),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Image.network(
+              url,
+              headers: headers,
+              fit: BoxFit.contain,
+              loadingBuilder: (ctx, child, progress) {
+                if (progress == null) return child;
+                return SizedBox(
+                  height: 140,
+                  width: 220,
+                  child: Center(
+                    child: SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: colors.accent,
+                      ),
+                    ),
+                  ),
+                );
+              },
+              errorBuilder: (_, __, ___) => Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(PhosphorIconsLight.imageBroken, size: 18, color: colors.inkFaint),
+                    const SizedBox(width: 8),
+                    Text(
+                      cleanCaption.isNotEmpty ? '插画暂不可用：$cleanCaption' : '插画暂不可用',
+                      style: TextStyle(fontSize: 12.5, color: colors.inkFaint),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (cleanCaption.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Text(
+            cleanCaption,
+            style: PsyberTheme.editorialSerif.copyWith(
+              fontSize: 12,
+              height: 1.45,
+              color: colors.inkQuiet,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
 final RegExp _dividerPattern = RegExp(r'^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$');
 final RegExp _headingPattern = RegExp(r'^(#{1,4})\s+(.+)$');
 
@@ -447,6 +613,29 @@ List<_ContentBlock> _parseBlocks(String input) {
 
     if (quoteBuffer.isNotEmpty) {
       flushQuote();
+    }
+    final mediaMatches = _inlineMediaTokenPattern.allMatches(line).toList(growable: false);
+    if (mediaMatches.isNotEmpty) {
+      var cursor = 0;
+      for (final m in mediaMatches) {
+        final before = line.substring(cursor, m.start).trim();
+        if (before.isNotEmpty) {
+          paraBuffer.add(before);
+        }
+        flushParagraph();
+        final hash = (m.group(2) ?? m.group(3) ?? '').toLowerCase();
+        final rawCaption = (m.group(1) ?? m.group(4) ?? '').trim();
+        if (hash.length == 64) {
+          blocks.add(_ImageBlock(hash: hash, caption: rawCaption.isEmpty ? null : rawCaption));
+        }
+        cursor = m.end;
+      }
+      final after = line.substring(cursor).trim();
+      if (after.isNotEmpty) {
+        paraBuffer.add(after);
+      }
+      i += 1;
+      continue;
     }
     paraBuffer.add(line);
     i += 1;

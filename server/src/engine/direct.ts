@@ -683,6 +683,10 @@ export interface DirectEngineDeps {
   perceptionProvider?: {
     getContextLine: (opts: { activeChatRecent: boolean }) => string | null;
   };
+  /** 可选「同屋在场感」提供者（独立纯可选开关，仅限 Psyber 屋内书架/唱片机/书桌近况） */
+  housePresenceProvider?: {
+    getContextBlock: (timeZone: string) => string | null;
+  };
   /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
   musicProvider?: {
     getContextLine: () => string | null;
@@ -1864,6 +1868,11 @@ export class DirectEngine {
       if (perceptionLine) ctxBlocks.push(perceptionLine);
     }
 
+    if (this.deps.housePresenceProvider) {
+      const houseBlock = this.deps.housePresenceProvider.getContextBlock(tz);
+      if (houseBlock) ctxBlocks.push(houseBlock);
+    }
+
     if (this.deps.musicProvider) {
       const musicLine = this.deps.musicProvider.getContextLine();
       if (musicLine) ctxBlocks.push(musicLine);
@@ -1941,6 +1950,12 @@ export class DirectEngine {
               ? `（${meta.anchorLabel.trim()}）`
               : "";
           noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你在${itemTitle}${anchor}的剧透折叠批注`);
+        } else if (ev.kind === "door_note.opened") {
+          const excerpt =
+            typeof meta.excerpt === "string" && meta.excerpt.trim()
+              ? `（「${meta.excerpt.trim()}」）`
+              : "";
+          noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你留在门缝下的纸条${excerpt}`);
         } else {
           noticeLines.push(`- 系统事实（${when}）：${ev.content}`);
         }

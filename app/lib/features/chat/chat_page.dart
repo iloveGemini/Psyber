@@ -874,7 +874,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           !item.isMemoryTask &&
           !item.isSystemNotice &&
           !item.isShareOpened &&
-          !item.isHubNoteOpened) {
+          !item.isHubNoteOpened &&
+          !item.isDoorNoteOpened) {
         return item.id;
       }
     }
@@ -1765,6 +1766,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                           Widget entry;
                                                           if (item.isShareOpened ||
                                                               item.isHubNoteOpened ||
+                                                              item.isDoorNoteOpened ||
                                                               item.isCinemaRelay) {
                                                             entry = const SizedBox.shrink();
                                                           } else if (item.isWakeTrigger) {
@@ -1850,7 +1852,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                                               !next
                                                                                   .isShareOpened &&
                                                                               !next
-                                                                                  .isHubNoteOpened,
+                                                                                  .isHubNoteOpened &&
+                                                                              !next
+                                                                                  .isDoorNoteOpened,
                                                                         );
                                                             final prevVisibleItem =
                                                                 msgIndex > 0

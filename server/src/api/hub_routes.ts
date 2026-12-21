@@ -598,6 +598,9 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         ...(typeof body.chapter === "number" ? { chapter: body.chapter } : {}),
         ...(typeof body.para === "number" ? { para: body.para } : {}),
         ...(typeof body.spoilerGuard === "boolean" ? { spoilerGuard: body.spoilerGuard } : {}),
+        ...(typeof body.replyToNoteId === "string" && body.replyToNoteId.trim()
+          ? { replyToNoteId: body.replyToNoteId.trim() }
+          : {}),
       });
       return c.json({ note }, 201);
     } catch (err) {

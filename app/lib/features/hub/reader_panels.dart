@@ -951,6 +951,7 @@ class ReaderNotesListView extends StatelessWidget {
     required this.notes,
     required this.residentName,
     required this.onOpenLockedNote,
+    this.onReplyNote,
     this.padding = const EdgeInsets.all(14),
   });
 
@@ -958,6 +959,7 @@ class ReaderNotesListView extends StatelessWidget {
   final List<HubNoteView> notes;
   final String residentName;
   final ValueChanged<HubNoteView> onOpenLockedNote;
+  final ValueChanged<HubNoteView>? onReplyNote;
   final EdgeInsetsGeometry padding;
 
   @override
@@ -972,12 +974,15 @@ class ReaderNotesListView extends StatelessWidget {
       );
     }
 
+    final threads = groupHubNotesTwoLevel(notes);
     return ListView.separated(
       padding: padding,
-      itemCount: notes.length,
+      itemCount: threads.length,
       separatorBuilder: (_, __) => const SizedBox(height: 10),
       itemBuilder: (ctx, idx) {
-        final n = notes[idx];
+        final thread = threads[idx];
+        final n = thread.root;
+        final replies = thread.replies;
         final who = n.actor == 'resident' ? residentName : '我';
         if (n.locked) {
           return InkWell(
@@ -1032,6 +1037,31 @@ class ReaderNotesListView extends StatelessWidget {
                       style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
                     ),
                   ],
+                  const Spacer(),
+                  if (onReplyNote != null)
+                    InkWell(
+                      key: Key('reader_panel_reply_note_${n.id}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => onReplyNote!(n),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              PhosphorIconsLight.arrowBendDownRight,
+                              size: 12,
+                              color: colors.inkQuiet,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              '接茬',
+                              style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                 ],
               ),
               if (n.quoteText != null && n.quoteText!.isNotEmpty) ...[
@@ -1058,6 +1088,66 @@ class ReaderNotesListView extends StatelessWidget {
                 n.body ?? '',
                 style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkDeep),
               ),
+              if (replies.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  margin: const EdgeInsets.only(left: 6),
+                  padding: const EdgeInsets.only(left: 8),
+                  decoration: BoxDecoration(
+                    border: Border(left: BorderSide(color: colors.hairlineWarm, width: 2)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (var i = 0; i < replies.length; i++) ...[
+                        if (i > 0) const SizedBox(height: 6),
+                        Builder(
+                          builder: (ctx) {
+                            final r = replies[i];
+                            final rWho = r.actor == 'resident' ? residentName : '我';
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  rWho,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: r.actor == 'resident'
+                                        ? colors.statusSuccess
+                                        : colors.accent,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                if (r.locked)
+                                  InkWell(
+                                    onTap: () => onOpenLockedNote(r),
+                                    child: Text(
+                                      '留了一条防剧透接茬 · 点此拆阅',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: colors.statusSuccess,
+                                      ),
+                                    ),
+                                  )
+                                else
+                                  Text(
+                                    r.body ?? '',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      height: 1.5,
+                                      color: colors.inkDeep,
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         );

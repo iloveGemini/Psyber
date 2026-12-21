@@ -233,6 +233,8 @@ export interface SpaceServiceDeps {
   events: EventStore;
   clock: Clock;
   getInstanceId: () => string;
+  /** 当用户在共享书桌新建/粘便利贴/编辑文件时触发（供可选「同屋在场感」记录极轻屋内动态） */
+  onUserDeskActivity?: (info: { pinned?: boolean; title?: string }) => void;
 }
 
 /**
@@ -889,6 +891,9 @@ export class SpaceService {
     await this.atomicWriteFile(absTarget, raw);
     const detail = await this.readDeskFile(relPath);
     if (!detail) throw new Error("创建书桌笔记后回读失败");
+    if (creator === "user") {
+      this.deps.onUserDeskActivity?.({ pinned: detail.pinned, title: detail.title });
+    }
     return detail;
   }
 
@@ -971,7 +976,11 @@ export class SpaceService {
     };
     const raw = serializeSpaceMarkdown(nextFm, nextContent);
     await this.atomicWriteFile(absPath, raw);
-    return this.readDeskFile(relPath);
+    const detail = await this.readDeskFile(relPath);
+    if (detail && (editedContent || input.pinned !== undefined)) {
+      this.deps.onUserDeskActivity?.({ pinned: detail.pinned, title: detail.title });
+    }
+    return detail;
   }
 
   /**
@@ -1091,6 +1100,7 @@ export class SpaceService {
         action,
         ...(concealed ? {} : { excerpt: buildExcerpt(body, 120) }),
         kind,
+        ...(frontmatter.pinned === true ? { pinned: true } : {}),
         isMarkdown: true,
         ...(frontmatter.unlock_at ? { unlockAt: frontmatter.unlock_at } : {}),
         ...(capsuleState !== "none" ? { capsuleState } : {}),
@@ -1107,7 +1117,7 @@ export class SpaceService {
    */
   async buildDeskRuntimeContext(seenAtMs: number): Promise<DeskRuntimeSnippet> {
     const overview = await this.listDesk({ doorLimit: 1 });
-    const pinnedItems = overview.items.filter((i) => i.pinned).slice(0, 3);
+    const pinnedItems = overview.items.filter((i) => i.pinned).slice(0, 5);
     const touched = this.readDeskUserTouchedMap();
     const residentTouched = this.readDeskResidentTouchedMap();
     const existingPaths = new Set<string>([
@@ -1197,8 +1207,13 @@ export class SpaceService {
                 : "已全部勾选"
               : item.excerpt;
         }
-        const row = `- [${item.path}] 《${item.title}》：${snippet.slice(0, 160)}`;
-        if (pinnedChars + row.length > 600 && pinnedChars > 0) break;
+        const whoTag = item.coauthored
+          ? "共创"
+          : item.author === "user"
+            ? "对方粘的"
+            : "我粘的";
+        const row = `- [${item.path} · ${whoTag}] 《${item.title}》：${snippet.slice(0, 160)}`;
+        if (pinnedChars + row.length > 700 && pinnedChars > 0) break;
         lines.push(row);
         pinnedChars += row.length;
       }
@@ -1222,7 +1237,9 @@ export class SpaceService {
       }
     }
 
-    lines.push('书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或便利贴用 fs_write/fs_edit(space="desk", ...)。');
+    lines.push(
+      '书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或粘置顶便利贴用 fs_write/fs_edit(space="desk", pinned=true, ...)。',
+    );
     return {
       block: lines.join("\n"),
       maxUserUpdatedAt,

@@ -117,6 +117,7 @@ class _ShareCardState extends State<ShareCard> {
                 children: [
                   RichMessageText(
                     text: share.content,
+                    mediaProfile: widget.profile,
                     baseStyle: PsyberTheme.editorialSerif.copyWith(
                       fontSize: 14.5,
                       height: 1.68,
@@ -124,11 +125,23 @@ class _ShareCardState extends State<ShareCard> {
                     ),
                   ),
                   if (share.images.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    SpaceImageStrip(
-                      profile: widget.profile,
-                      imageRefs: share.images,
-                      thumbSize: 80,
+                    Builder(
+                      builder: (_) {
+                        final inlineHashes = extractInlineMediaHashes(share.content);
+                        final extraImages = share.images.where((ref) {
+                          final h = ref.startsWith('media:') ? ref.substring(6).toLowerCase() : '';
+                          return h.isEmpty || !inlineHashes.contains(h);
+                        }).toList(growable: false);
+                        if (extraImages.isEmpty) return const SizedBox.shrink();
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: SpaceImageStrip(
+                            profile: widget.profile,
+                            imageRefs: extraImages,
+                            thumbSize: 80,
+                          ),
+                        );
+                      },
                     ),
                   ],
                   const SizedBox(height: 10),

@@ -1536,6 +1536,8 @@ export interface PerceptionConfig {
   routine: PerceptionRoutineConfig;
   ambient: PerceptionAmbientConfig;
   presence: PerceptionPresenceConfig;
+  /** 纯可选的「同屋在场感」（独立于桌面监控总开关，仅限 Psyber 屋子内部：书架翻章/唱片机听歌/书桌动笔） */
+  housePresence: PerceptionPresenceConfig;
   calendarBusy: PerceptionCalendarBusyConfig;
   /** 是否向 <dataDir>/logs/perception.jsonl 追加结构化调试日志（默认 true，超 2MB 自动轮转） */
   logEnabled: boolean;
@@ -1574,6 +1576,9 @@ export const DEFAULT_PERCEPTION_CONFIG: PerceptionConfig = {
     autoSyncTimezone: false,
   },
   presence: {
+    enabled: false,
+  },
+  housePresence: {
     enabled: false,
   },
   calendarBusy: {
@@ -1619,6 +1624,12 @@ export function mergePerceptionConfig(
     : undefined;
   const pPresence = isPlainRecord(p?.presence)
     ? (p!.presence as Partial<PerceptionPresenceConfig>)
+    : undefined;
+  const bHousePresence = isPlainRecord(b?.housePresence)
+    ? (b!.housePresence as Partial<PerceptionPresenceConfig>)
+    : undefined;
+  const pHousePresence = isPlainRecord(p?.housePresence)
+    ? (p!.housePresence as Partial<PerceptionPresenceConfig>)
     : undefined;
   const bCalendarBusy = isPlainRecord(b?.calendarBusy)
     ? (b!.calendarBusy as Partial<PerceptionCalendarBusyConfig>)
@@ -1782,6 +1793,13 @@ export function mergePerceptionConfig(
         bPresence?.enabled,
         pPresence?.enabled,
         DEFAULT_PERCEPTION_CONFIG.presence.enabled,
+      ),
+    },
+    housePresence: {
+      enabled: pickBool(
+        bHousePresence?.enabled,
+        pHousePresence?.enabled,
+        DEFAULT_PERCEPTION_CONFIG.housePresence.enabled,
       ),
     },
     calendarBusy: {

@@ -468,6 +468,21 @@ function validatePerceptionPatch(patch: Partial<PerceptionConfig>): string | nul
       return "perception.presence.enabled 须为布尔值";
     }
   }
+  if (patch.housePresence !== undefined) {
+    if (
+      !patch.housePresence ||
+      typeof patch.housePresence !== "object" ||
+      Array.isArray(patch.housePresence)
+    ) {
+      return "perception.housePresence 必须为对象";
+    }
+    if (
+      patch.housePresence.enabled !== undefined &&
+      typeof patch.housePresence.enabled !== "boolean"
+    ) {
+      return "perception.housePresence.enabled 须为布尔值";
+    }
+  }
   if (patch.calendarBusy !== undefined) {
     if (
       !patch.calendarBusy ||

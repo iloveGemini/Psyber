@@ -471,6 +471,41 @@ class HubParticipantRecord {
   }
 }
 
+class HubRecentNoteHint {
+  const HubRecentNoteHint({
+    required this.noteId,
+    required this.anchorOrder,
+    this.anchorLabel,
+    this.chapterIndex,
+    this.paraIndex,
+    this.isReplyToUser = false,
+    this.inReadRange = false,
+    this.updatedAt = 0,
+  });
+
+  final String noteId;
+  final int anchorOrder;
+  final String? anchorLabel;
+  final int? chapterIndex;
+  final int? paraIndex;
+  final bool isReplyToUser;
+  final bool inReadRange;
+  final int updatedAt;
+
+  factory HubRecentNoteHint.fromJson(Map<String, dynamic> json) {
+    return HubRecentNoteHint(
+      noteId: (json['noteId'] ?? '').toString(),
+      anchorOrder: _optInt(json['anchorOrder']) ?? 0,
+      anchorLabel: _optStr(json['anchorLabel']),
+      chapterIndex: _optInt(json['chapterIndex']),
+      paraIndex: _optInt(json['paraIndex']),
+      isReplyToUser: json['isReplyToUser'] == true,
+      inReadRange: json['inReadRange'] == true,
+      updatedAt: _optInt(json['updatedAt']) ?? 0,
+    );
+  }
+}
+
 class HubNoteView {
   const HubNoteView({
     required this.id,
@@ -484,6 +519,7 @@ class HubNoteView {
     this.quoteText,
     this.body,
     this.openedByOtherAt,
+    this.replyToNoteId,
     this.createdAt = 0,
     this.updatedAt = 0,
   });
@@ -499,6 +535,7 @@ class HubNoteView {
   final String? quoteText;
   final String? body;
   final int? openedByOtherAt;
+  final String? replyToNoteId;
   final int createdAt;
   final int updatedAt;
 
@@ -515,10 +552,37 @@ class HubNoteView {
       quoteText: _optStr(json['quoteText']),
       body: _optStr(json['body']),
       openedByOtherAt: _optInt(json['openedByOtherAt']),
+      replyToNoteId: _optStr(json['replyToNoteId']),
       createdAt: _optInt(json['createdAt']) ?? 0,
       updatedAt: _optInt(json['updatedAt']) ?? 0,
     );
   }
+}
+
+/// 将批注列表规整为「主纸条 + 按时间顺序排开的接茬小纸条」两层扁平结构。
+/// 找不到根纸条的孤立回复自动提升为独立主纸条，避免丢失内容。
+List<({HubNoteView root, List<HubNoteView> replies})> groupHubNotesTwoLevel(
+  List<HubNoteView> notes,
+) {
+  final byId = <String, HubNoteView>{for (final n in notes) n.id: n};
+  final repliesByRoot = <String, List<HubNoteView>>{};
+  final roots = <HubNoteView>[];
+  for (final n in notes) {
+    final parentId = n.replyToNoteId;
+    if (parentId != null && parentId.isNotEmpty && byId.containsKey(parentId)) {
+      repliesByRoot.putIfAbsent(parentId, () => <HubNoteView>[]).add(n);
+    } else {
+      roots.add(n);
+    }
+  }
+  return <({HubNoteView root, List<HubNoteView> replies})>[
+    for (final root in roots)
+      (
+        root: root,
+        replies: (repliesByRoot[root.id] ?? <HubNoteView>[])
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt)),
+      ),
+  ];
 }
 
 class HubPlotEntryView {
@@ -568,6 +632,7 @@ class HubItemSummary {
     this.plotCount = 0,
     this.hasUnreadUpdate = false,
     this.unreadReason,
+    this.recentNoteHint,
   });
 
   final HubItemRecord item;
@@ -577,11 +642,13 @@ class HubItemSummary {
   final int plotCount;
   final bool hasUnreadUpdate;
   final String? unreadReason;
+  final HubRecentNoteHint? recentNoteHint;
 
   factory HubItemSummary.fromJson(Map<String, dynamic> json) {
     final parts = json['participants'] is Map<String, dynamic>
         ? json['participants'] as Map<String, dynamic>
         : const <String, dynamic>{};
+    final rawHint = json['recentNoteHint'];
     return HubItemSummary(
       item: HubItemRecord.fromJson(
         json['item'] is Map<String, dynamic>
@@ -598,6 +665,9 @@ class HubItemSummary {
       plotCount: _optInt(json['plotCount']) ?? 0,
       hasUnreadUpdate: json['hasUnreadUpdate'] == true,
       unreadReason: _optStr(json['unreadReason']),
+      recentNoteHint: rawHint is Map<String, dynamic>
+          ? HubRecentNoteHint.fromJson(rawHint)
+          : null,
     );
   }
 }
@@ -760,6 +830,7 @@ class HubBookTocView {
     this.tocEntries = const <HubBookTocEntry>[],
     this.userCoord,
     this.residentCoord,
+    this.recentNoteHint,
   });
 
   final String itemId;
@@ -772,6 +843,7 @@ class HubBookTocView {
   final List<HubBookTocEntry> tocEntries;
   final HubBookParticipantCoord? userCoord;
   final HubBookParticipantCoord? residentCoord;
+  final HubRecentNoteHint? recentNoteHint;
 
   factory HubBookTocView.fromJson(Map<String, dynamic> json) {
     final rawChapters = json['chapters'] is List<dynamic>
@@ -785,6 +857,7 @@ class HubBookTocView {
         : const <String, dynamic>{};
     final rawUser = parts['user'];
     final rawResident = parts['resident'];
+    final rawHint = json['recentNoteHint'];
     return HubBookTocView(
       itemId: (json['itemId'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
@@ -805,6 +878,9 @@ class HubBookTocView {
           : null,
       residentCoord: rawResident is Map<String, dynamic>
           ? HubBookParticipantCoord.fromJson(rawResident)
+          : null,
+      recentNoteHint: rawHint is Map<String, dynamic>
+          ? HubRecentNoteHint.fromJson(rawHint)
           : null,
     );
   }

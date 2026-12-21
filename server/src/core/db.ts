@@ -550,4 +550,16 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!hasBookChapterDepth) {
     db.exec("ALTER TABLE hub_book_chapters ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;");
   }
+
+  const v17 = db.query("SELECT 1 FROM _migrations WHERE version = 17").get();
+  if (!v17) {
+    const hasReplyToNoteId = db
+      .query("SELECT 1 FROM pragma_table_info('hub_notes') WHERE name = 'reply_to_note_id'")
+      .get();
+    if (!hasReplyToNoteId) {
+      db.exec("ALTER TABLE hub_notes ADD COLUMN reply_to_note_id TEXT;");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_hub_notes_reply_to ON hub_notes(reply_to_note_id);");
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (17, ?)").run(nowMs);
+  }
 }

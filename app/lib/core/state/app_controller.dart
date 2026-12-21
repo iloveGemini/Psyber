@@ -1539,17 +1539,33 @@ class AppController {
     }
   }
 
-  Future<void> openDoorNote(String messageId) async {
+  Future<int?> openDoorNote(String messageId) async {
     final profile = profileNotifier.value;
-    if (profile == null || messageId.isEmpty) return;
+    if (profile == null || messageId.isEmpty) return null;
+    int? previousOpenedAt;
+    for (final item in timelineNotifier.value) {
+      if (item.id == messageId) {
+        previousOpenedAt = item.openedAt;
+        break;
+      }
+    }
     final localNow = DateTime.now().millisecondsSinceEpoch;
     _markDoorNoteOpenedLocal(messageId, localNow);
     try {
       final openedAt = await _api.openDoorNote(profile, messageId);
-      if (_disposed || openedAt == null) return;
-      _markDoorNoteOpenedLocal(messageId, openedAt);
+      if (_disposed) return openedAt;
+      if (openedAt != null) {
+        _markDoorNoteOpenedLocal(messageId, openedAt);
+        return openedAt;
+      }
+      _restoreDoorNoteOpenedLocal(messageId, previousOpenedAt);
+      return null;
     } catch (_) {
-      // 拆封回执网络失败静默降级，本地已展开不打断阅读
+      // 网络失败时回滚本地乐观标记，便于下次点开重试补发回执
+      if (!_disposed) {
+        _restoreDoorNoteOpenedLocal(messageId, previousOpenedAt);
+      }
+      return null;
     }
   }
 
@@ -1965,6 +1981,7 @@ class AppController {
     int? para,
     String? anchorLabel,
     bool? spoilerGuard,
+    String? replyToNoteId,
   }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
@@ -1980,6 +1997,7 @@ class AppController {
       para: para,
       anchorLabel: anchorLabel,
       spoilerGuard: spoilerGuard,
+      replyToNoteId: replyToNoteId,
     );
   }
 
@@ -2890,6 +2908,7 @@ class AppController {
               !item.isMemoryTask &&
               !item.isShareOpened &&
               !item.isHubNoteOpened &&
+              !item.isDoorNoteOpened &&
               !item.isCinemaRelay &&
               !item.retracted &&
               awayFromChat &&
@@ -3385,6 +3404,20 @@ class AppController {
       if (item.id != messageId || item.openedAt == openedAt) return item;
       changed = true;
       return item.copyWith(openedAt: openedAt);
+    }).toList(growable: false);
+    if (changed) {
+      timelineNotifier.value = List<TimelineItem>.unmodifiable(next);
+    }
+  }
+
+  void _restoreDoorNoteOpenedLocal(String messageId, int? previousOpenedAt) {
+    var changed = false;
+    final next = timelineNotifier.value.map((item) {
+      if (item.id != messageId || item.openedAt == previousOpenedAt) return item;
+      changed = true;
+      return previousOpenedAt == null
+          ? item.copyWith(clearOpenedAt: true)
+          : item.copyWith(openedAt: previousOpenedAt);
     }).toList(growable: false);
     if (changed) {
       timelineNotifier.value = List<TimelineItem>.unmodifiable(next);

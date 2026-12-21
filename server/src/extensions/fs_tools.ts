@@ -23,6 +23,7 @@ import {
   inferAuthor,
   inferContributors,
   parseSpaceMarkdown,
+  prepareResidentDeskMarkdownWrite,
   preserveDeskCoauthorshipForResidentWrite,
   serializeSpaceMarkdown,
 } from "./space/frontmatter.ts";
@@ -574,14 +575,23 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
     tier: 1,
     security: "guarded",
     description:
-      '新建或覆写文本文件：space="desk"（默认共享书桌，直出书桌卡）、"private"（自己私密抽屉，手账脱敏）、"host"（需审批）。严禁写 memory/、user_drawer/ 与敏感目录。',
-    tags: ["system", "fs", "file", "write", "desk", "drawer", "private", "本机", "文件", "写入", "书桌", "抽屉"],
+      '新建或覆写文本文件：space="desk"（默认共享书桌，直出书桌卡；传 pinned=true 可直接粘成书桌顶部置顶便利贴，不弹窗打扰对方）、"private"（自己私密抽屉，手账脱敏）、"host"（需审批）。书桌与抽屉 .md 正文可直接写 ![说明](media:<hash>) 或 [image:media:<hash>] 图文混排。严禁写 memory/、user_drawer/ 与敏感目录。',
+    tags: ["system", "fs", "file", "write", "desk", "drawer", "private", "sticky", "pinned", "本机", "文件", "写入", "书桌", "抽屉", "便利贴"],
     parameters: {
       type: "object",
       properties: {
         path: { type: "string" },
         content: { type: "string" },
         space: { type: "string", enum: ["desk", "private", "host"] },
+        pinned: {
+          type: "boolean",
+          description: '仅 space="desk" 的 .md 文件生效：设为 true 时粘到书桌顶部「置顶便利贴」区，对方路过即可瞥见',
+        },
+        kind: {
+          type: "string",
+          enum: ["note", "checklist"],
+          description: '仅 space="desk" 的 .md 文件生效：note（默认随手记/便利贴）或 checklist（可勾选清单）',
+        },
       },
       required: ["path", "content"],
     },
@@ -654,11 +664,20 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         }
       }
 
-      const contentToWrite =
+      const requestedPinned = typeof args.pinned === "boolean" ? args.pinned : undefined;
+      const requestedKind =
+        args.kind === "note" || args.kind === "checklist" ? args.kind : undefined;
+      const isDeskMd =
         resolved.effectiveSpace === "desk" &&
-        path.extname(resolved.realPath).toLowerCase() === ".md"
-          ? preserveDeskCoauthorshipForResidentWrite(previousRaw, content)
-          : content;
+        path.extname(resolved.realPath).toLowerCase() === ".md";
+      const prepared = isDeskMd
+        ? prepareResidentDeskMarkdownWrite(previousRaw, content, {
+            pinned: requestedPinned,
+            kind: requestedKind,
+            nowIso: new Date().toISOString(),
+          })
+        : { content, pinned: false };
+      const contentToWrite = prepared.content;
 
       try {
         await atomicWriteLocalFile(resolved.realPath, contentToWrite);
@@ -670,6 +689,12 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
             existed ? "updated" : "created",
             spaceService,
           );
+          if (prepared.pinned) {
+            return {
+              ok: true,
+              output: `已粘到【共享书桌置顶便利贴 desk/】${resolved.relPath}（${content.length} 字符；对方路过书桌顶部就能直接瞥见并回粘，不弹窗打扰）。`,
+            };
+          }
           return {
             ok: true,
             output: `已写入【共享书桌 desk/】${resolved.relPath}（${content.length} 字符；对方可直接看到，并在聊天流生成书桌卡）。`,

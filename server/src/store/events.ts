@@ -22,6 +22,7 @@ export type EventKind =
   | "share.opened"
   | "request.decided"
   | "hub.note.opened"
+  | "door_note.opened"
   | "relationship.departed";
 export type EventStatus = "active" | "candidate" | "discarded" | "deleted" | "retracted";
 
@@ -265,7 +266,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'door_note.opened')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -276,7 +277,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'door_note.opened')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -1089,11 +1090,13 @@ export class EventStore {
   }
 
   /**
-   * 标记 Psyber 留下的门缝纸条首次被用户点开拆封（幂等保留首次 openedAt）。
+   * 标记 Psyber 留下的门缝纸条首次被用户点开拆封（幂等保留首次 openedAt，并写入 door_note.opened 系统事实回执）。
    */
   openDoorNote(
     id: string,
-  ): { ok: true; id: string; openedAt: number; firstOpen: boolean } | { ok: false; error: string } {
+  ):
+    | { ok: true; id: string; excerpt: string; openedAt: number; firstOpen: boolean }
+    | { ok: false; error: string } {
     const tx = this.db.transaction(() => {
       const row = this.db
         .query(
@@ -1105,6 +1108,9 @@ export class EventStore {
       if (!row) {
         return { ok: false as const, error: "找不到对应的门缝纸条" };
       }
+      const collapsed = (row.content ?? "").replace(/\s+/g, " ").trim();
+      const chars = Array.from(collapsed);
+      const excerpt = chars.length > 40 ? `${chars.slice(0, 40).join("")}…` : collapsed;
       let meta: Record<string, unknown> = {};
       if (row.metadata) {
         try {
@@ -1114,14 +1120,26 @@ export class EventStore {
         }
       }
       if (typeof meta.openedAt === "number") {
-        return { ok: true as const, id, openedAt: meta.openedAt, firstOpen: false };
+        return { ok: true as const, id, excerpt, openedAt: meta.openedAt, firstOpen: false };
       }
       const nowMs = this.clock.now();
       meta.openedAt = nowMs;
       this.db
         .query("UPDATE events SET metadata = ? WHERE id = ?")
         .run(JSON.stringify(meta), row.id);
-      return { ok: true as const, id, openedAt: nowMs, firstOpen: true };
+      const excerptPart = excerpt ? `（「${excerpt}」）` : "";
+      this.append({
+        sessionId: "system",
+        role: "system",
+        kind: "door_note.opened",
+        content: `拆阅了你留在门缝下的纸条${excerptPart}`,
+        metadata: {
+          doorNoteId: id,
+          excerpt,
+          openedAt: nowMs,
+        },
+      });
+      return { ok: true as const, id, excerpt, openedAt: nowMs, firstOpen: true };
     });
     return tx();
   }
@@ -1763,13 +1781,13 @@ export class EventStore {
     return map;
   }
 
-  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened） */
+  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened / door_note.opened） */
   listUnnoticedEvents(limit = 20): StoredEvent[] {
     const cursor = this.getCursor("events_notice") ?? "";
     const rows = this.db
       .query(
         `SELECT * FROM events
-         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened')
+         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened', 'door_note.opened')
            AND status = 'active'
            AND id > ?
          ORDER BY seq ASC

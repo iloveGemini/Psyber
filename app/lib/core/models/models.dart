@@ -1258,6 +1258,7 @@ class TimelineItem {
   bool get isSilence => kind == 'silence' || isSilentWake;
   bool get isShareOpened => kind == 'share.opened';
   bool get isHubNoteOpened => kind == 'hub.note.opened';
+  bool get isDoorNoteOpened => kind == 'door_note.opened';
   bool get isSystemNotice =>
       role == 'system' ||
       kind == 'door.updated' ||
@@ -1463,6 +1464,7 @@ class TimelineItem {
 
   TimelineItem copyWith({
     int? openedAt,
+    bool clearOpenedAt = false,
     bool? readByResident,
     List<ShareCardItem>? shares,
     String? attachmentDigest,
@@ -1508,7 +1510,7 @@ class TimelineItem {
       retracted: retracted,
       retractedBy: retractedBy,
       urgent: urgent,
-      openedAt: openedAt ?? this.openedAt,
+      openedAt: clearOpenedAt ? null : (openedAt ?? this.openedAt),
       readByResident: readByResident ?? this.readByResident,
       wakePhrase: wakePhrase,
       silent: silent,
@@ -2501,6 +2503,7 @@ class PerceptionSettings {
     this.ambientRegion = 'CN',
     this.ambientAutoSyncTimezone = false,
     this.presenceEnabled = false,
+    this.housePresenceEnabled = false,
     this.calendarBusyEnabled = false,
     this.logEnabled = true,
   });
@@ -2527,6 +2530,7 @@ class PerceptionSettings {
   final String ambientRegion;
   final bool ambientAutoSyncTimezone;
   final bool presenceEnabled;
+  final bool housePresenceEnabled;
   final bool calendarBusyEnabled;
   final bool logEnabled;
 
@@ -2570,6 +2574,9 @@ class PerceptionSettings {
     final presence = json['presence'] is Map
         ? Map<String, dynamic>.from(json['presence'] as Map)
         : const <String, dynamic>{};
+    final housePresence = json['housePresence'] is Map
+        ? Map<String, dynamic>.from(json['housePresence'] as Map)
+        : const <String, dynamic>{};
     final calendarBusy = json['calendarBusy'] is Map
         ? Map<String, dynamic>.from(json['calendarBusy'] as Map)
         : const <String, dynamic>{};
@@ -2608,6 +2615,7 @@ class PerceptionSettings {
       ambientRegion: rawRegion == 'NONE' ? 'NONE' : 'CN',
       ambientAutoSyncTimezone: ambient['autoSyncTimezone'] == true,
       presenceEnabled: presence['enabled'] == true,
+      housePresenceEnabled: housePresence['enabled'] == true,
       calendarBusyEnabled: calendarBusy['enabled'] == true,
       logEnabled: json['logEnabled'] != false,
     );

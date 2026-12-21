@@ -9,6 +9,7 @@ import '../../core/models/models.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/media_actions.dart';
+import '../../shared/rich_message_text.dart';
 import '../../shared/theme.dart';
 
 final RegExp _sha256HexRe = RegExp(r'^[a-fA-F0-9]{64}$');
@@ -544,6 +545,7 @@ class SpaceImageStrip extends StatelessWidget {
     required this.imageRefs,
     this.thumbSize = 84,
     this.onRemoveAt,
+    this.onInsertRef,
     this.controller,
   });
 
@@ -551,6 +553,7 @@ class SpaceImageStrip extends StatelessWidget {
   final List<String> imageRefs;
   final double thumbSize;
   final ValueChanged<int>? onRemoveAt;
+  final ValueChanged<String>? onInsertRef;
   final AppController? controller;
 
   void _openLightbox(BuildContext context, MediaActionTarget target) {
@@ -651,6 +654,29 @@ class SpaceImageStrip extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (onInsertRef != null)
+                Positioned(
+                  bottom: 4,
+                  right: 4,
+                  child: Tooltip(
+                    message: '插入正文图文混排',
+                    child: GestureDetector(
+                      key: Key('space_insert_image_${item.index}'),
+                      onTap: () => onInsertRef!(item.ref),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.68),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          '插图',
+                          style: TextStyle(fontSize: 9.5, color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           );
         },
@@ -666,6 +692,8 @@ class SpaceImagePickerBar extends StatefulWidget {
     required this.controller,
     required this.images,
     required this.onChanged,
+    this.onInsertRef,
+    this.onRemovedRef,
     this.imagePicker,
     this.maxImages = 6,
   });
@@ -673,6 +701,8 @@ class SpaceImagePickerBar extends StatefulWidget {
   final AppController controller;
   final List<String> images;
   final ValueChanged<List<String>> onChanged;
+  final ValueChanged<String>? onInsertRef;
+  final ValueChanged<String>? onRemovedRef;
   final ImageFilePicker? imagePicker;
   final int maxImages;
 
@@ -728,9 +758,12 @@ class _SpaceImagePickerBarState extends State<SpaceImagePickerBar> {
             imageRefs: widget.images,
             thumbSize: 72,
             onRemoveAt: (idx) {
+              final removedRef = widget.images[idx];
               final next = List<String>.of(widget.images)..removeAt(idx);
               widget.onChanged(next);
+              widget.onRemovedRef?.call(removedRef);
             },
+            onInsertRef: widget.onInsertRef,
           ),
           const SizedBox(height: 8),
         ],
@@ -764,4 +797,49 @@ class _SpaceImagePickerBarState extends State<SpaceImagePickerBar> {
       ],
     );
   }
+}
+
+/// 在光标处（或文末）插入内联媒体插画标记 `![插画](media:<hash>)`，避免产生多余空行。
+void insertInlineMediaRef(TextEditingController ctrl, String ref) {
+  final token = '![插画]($ref)';
+  final cur = ctrl.text;
+  final sel = ctrl.selection;
+  final insertAt = sel.isValid && sel.baseOffset >= 0
+      ? sel.baseOffset.clamp(0, cur.length)
+      : cur.length;
+  final prefix =
+      insertAt > 0 && !cur.substring(0, insertAt).endsWith('\n') ? '\n' : '';
+  final suffix =
+      insertAt < cur.length && !cur.substring(insertAt).startsWith('\n')
+          ? '\n'
+          : '';
+  final nextText =
+      '${cur.substring(0, insertAt)}$prefix$token$suffix${cur.substring(insertAt)}';
+  ctrl.value = TextEditingValue(
+    text: nextText,
+    selection: TextSelection.collapsed(
+      offset: insertAt + prefix.length + token.length + suffix.length,
+    ),
+  );
+}
+
+/// 当从底部附件条移除一张仍被正文引用的插画时，轻声提醒正文标记仍保留。
+void hintIfInlineMediaRetained(
+  BuildContext context,
+  String bodyText,
+  String removedRef,
+) {
+  final hash = removedRef.startsWith('media:')
+      ? removedRef.substring(6).toLowerCase()
+      : '';
+  if (hash.length != 64) return;
+  if (!extractInlineMediaHashes(bodyText).contains(hash)) return;
+  ScaffoldMessenger.maybeOf(context)
+    ?..hideCurrentSnackBar()
+    ..showSnackBar(
+      const SnackBar(
+        content: Text('已从附件条移除；正文里的插画标记仍保留，如需彻底删除请一并删掉对应行'),
+        duration: Duration(seconds: 3),
+      ),
+    );
 }

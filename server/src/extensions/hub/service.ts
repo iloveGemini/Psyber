@@ -128,6 +128,7 @@ import {
   type HubParticipantStatus,
   type HubPlotEntryRecord,
   type HubPlotEntryView,
+  type HubRecentNoteHint,
   type HubScreenMeta,
   type HubStance,
   type HubUnreadReason,
@@ -186,6 +187,7 @@ interface HubNoteRow {
   body: string;
   spoiler_guard: number;
   opened_by_other_at: number | null;
+  reply_to_note_id?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -327,6 +329,7 @@ function mapNoteRow(row: HubNoteRow): HubNoteRecord {
     body: row.body,
     spoilerGuard: row.spoiler_guard !== 0,
     openedByOtherAt: row.opened_by_other_at,
+    replyToNoteId: row.reply_to_note_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -364,6 +367,13 @@ export interface HubServiceDeps {
     itemTitle: string;
     noteId: string;
     anchorLabel: string | null;
+  }) => void;
+  /** 当用户在书架推进电子书/纸书阅读进度时触发（供可选「同屋在场感」记录极轻屋内动态） */
+  onUserBookProgress?: (info: {
+    itemId: string;
+    title: string;
+    status: HubParticipantStatus;
+    progressLabel: string | null;
   }) => void;
 }
 
@@ -485,7 +495,10 @@ export class HubService {
 
   private static readonly HUB_UNSEEN_CURSOR = "hub:user_unseen";
 
-  private readUnseenMap(): Record<string, { updatedAt: number; reason: HubUnreadReason }> {
+  private readUnseenMap(): Record<
+    string,
+    { updatedAt: number; reason: HubUnreadReason; noteUpdatedAt?: number }
+  > {
     const row = this.deps.db
       .query("SELECT last_event_id FROM task_cursors WHERE task_key = ?")
       .get(HubService.HUB_UNSEEN_CURSOR) as { last_event_id: string } | null;
@@ -493,7 +506,10 @@ export class HubService {
     try {
       const parsed = JSON.parse(row.last_event_id) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const out: Record<string, { updatedAt: number; reason: HubUnreadReason }> = {};
+      const out: Record<
+        string,
+        { updatedAt: number; reason: HubUnreadReason; noteUpdatedAt?: number }
+      > = {};
       for (const [id, v] of Object.entries(parsed as Record<string, unknown>)) {
         if (!id.trim() || !v || typeof v !== "object" || Array.isArray(v)) continue;
         const rec = v as Record<string, unknown>;
@@ -503,7 +519,15 @@ export class HubService {
           rawReason === "note" || rawReason === "progress" || rawReason === "item" || rawReason === "track"
             ? rawReason
             : "note";
-        out[id] = { updatedAt, reason };
+        const noteUpdatedAt =
+          typeof rec.noteUpdatedAt === "number" && Number.isFinite(rec.noteUpdatedAt)
+            ? rec.noteUpdatedAt
+            : undefined;
+        out[id] = {
+          updatedAt,
+          reason,
+          ...(noteUpdatedAt !== undefined ? { noteUpdatedAt } : {}),
+        };
       }
       return out;
     } catch {
@@ -511,7 +535,9 @@ export class HubService {
     }
   }
 
-  private writeUnseenMap(map: Record<string, { updatedAt: number; reason: HubUnreadReason }>): void {
+  private writeUnseenMap(
+    map: Record<string, { updatedAt: number; reason: HubUnreadReason; noteUpdatedAt?: number }>,
+  ): void {
     const entries = Object.entries(map)
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
       .slice(0, 200);
@@ -534,7 +560,13 @@ export class HubService {
     const cleanId = itemId.trim();
     if (!cleanId) return;
     const map = this.readUnseenMap();
-    map[cleanId] = { updatedAt: this.deps.clock.now(), reason };
+    const nowMs = this.deps.clock.now();
+    const noteUpdatedAt = reason === "note" ? nowMs : map[cleanId]?.noteUpdatedAt;
+    map[cleanId] = {
+      updatedAt: nowMs,
+      reason,
+      ...(noteUpdatedAt !== undefined ? { noteUpdatedAt } : {}),
+    };
     this.writeUnseenMap(map);
     if (opts.emit !== false) {
       this.deps.onUpdated?.(cleanId);
@@ -682,6 +714,11 @@ export class HubService {
         .get(item.id) as { cnt: number } | null;
 
       const unreadEntry = unseenMap[item.id];
+      const hasUnreadNote =
+        unreadEntry?.reason === "note" || typeof unreadEntry?.noteUpdatedAt === "number";
+      const recentNoteHint = hasUnreadNote
+        ? this.computeRecentNoteHintForUser(item, userPart)
+        : null;
       out.push({
         item,
         participants: { user: userPart, resident: residentPart },
@@ -690,6 +727,7 @@ export class HubService {
         ...(unreadEntry
           ? { hasUnreadUpdate: true, unreadReason: unreadEntry.reason }
           : {}),
+        ...(recentNoteHint ? { recentNoteHint } : {}),
       });
     }
     return out;
@@ -1043,6 +1081,7 @@ export class HubService {
         quoteText: locked ? null : rec.quoteText,
         body: locked ? null : rec.body,
         openedByOtherAt: rec.openedByOtherAt,
+        replyToNoteId: rec.replyToNoteId,
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
       };
@@ -1649,10 +1688,104 @@ export class HubService {
 
     this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
     this.deps.onUpdated?.(itemId);
-    return this.getParticipant(itemId, actor)!;
+    const saved = this.getParticipant(itemId, actor)!;
+    if (actor === "user" && item.kind === "book") {
+      const progressChanged =
+        !existing ||
+        existing.progressValue !== saved.progressValue ||
+        existing.status !== saved.status;
+      if (progressChanged && (saved.status === "doing" || saved.status === "done")) {
+        this.deps.onUserBookProgress?.({
+          itemId: item.id,
+          title: item.title,
+          status: saved.status,
+          progressLabel: saved.progressLabel,
+        });
+      }
+    }
+    return saved;
   }
 
   // ── 批注 / 摘录 与 双向防剧透拆阅 ────────────────────────────────────────
+
+  /**
+   * 检查 TA 是否在用户已读/已看过的进度范围内新贴了纸条，或回复了用户的纸条（供书架/影院卡片与阅读器轻提醒）。
+   * 绝不泄漏剧透锁定批注的正文或未读章节细节。
+   */
+  private loadNoteParentsByIds(
+    ids: Iterable<string>,
+  ): Map<string, { itemId: string; actor: string }> {
+    const unique = Array.from(new Set(ids)).filter(Boolean);
+    const out = new Map<string, { itemId: string; actor: string }>();
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.deps.db
+      .query(`SELECT id, item_id, actor FROM hub_notes WHERE id IN (${placeholders})`)
+      .all(...unique) as Array<{ id: string; item_id: string; actor: string }>;
+    for (const r of rows) {
+      out.set(r.id, { itemId: r.item_id, actor: r.actor });
+    }
+    return out;
+  }
+
+  private computeRecentNoteHintForUser(
+    item: HubItemRecord,
+    userPart: HubParticipantRecord | null,
+  ): HubRecentNoteHint | null {
+    const rows = this.deps.db
+      .query(
+        `SELECT * FROM hub_notes
+         WHERE item_id = ? AND actor = 'resident'
+         ORDER BY created_at DESC
+         LIMIT 10`,
+      )
+      .all(item.id) as HubNoteRow[];
+    if (rows.length === 0) return null;
+    const recs = rows.map(mapNoteRow);
+    const parentMap = this.loadNoteParentsByIds(
+      recs.map((r) => r.replyToNoteId ?? "").filter(Boolean),
+    );
+
+    for (const rec of recs) {
+      const locked =
+        rec.openedByOtherAt !== null
+          ? false
+          : isSpoilerLocked({
+              viewer: userPart,
+              anchorOrder: rec.anchorOrder,
+              spoilerGuard: rec.spoilerGuard,
+              isOwn: false,
+            });
+      if (locked) continue;
+
+      const parent = rec.replyToNoteId ? parentMap.get(rec.replyToNoteId) : undefined;
+      const isReplyToUser = parent?.itemId === item.id && parent.actor === "user";
+
+      const inReadRange =
+        Boolean(userPart) &&
+        (userPart!.status === "done" ||
+          (rec.anchorOrder > 0 && userPart!.progressValue >= rec.anchorOrder));
+
+      if (!isReplyToUser && !inReadRange) continue;
+
+      const bookCoords =
+        item.kind === "book" && rec.anchorOrder >= BOOK_CHAPTER_STRIDE
+          ? decodeBookProgress(rec.anchorOrder)
+          : null;
+      return {
+        noteId: rec.id,
+        anchorOrder: rec.anchorOrder,
+        anchorLabel: rec.anchorLabel,
+        ...(bookCoords
+          ? { chapterIndex: bookCoords.chapterIndex, paraIndex: bookCoords.paraIndex }
+          : {}),
+        isReplyToUser,
+        inReadRange,
+        updatedAt: rec.updatedAt,
+      };
+    }
+    return null;
+  }
 
   addNote(
     itemId: string,
@@ -1669,6 +1802,7 @@ export class HubService {
       chapter?: number;
       para?: number;
       spoilerGuard?: boolean;
+      replyToNoteId?: string | null;
     },
   ): HubNoteRecord {
     const item = this.getItemById(itemId);
@@ -1689,10 +1823,57 @@ export class HubService {
         : null;
 
     const actorPart = this.getParticipant(itemId, actor);
+
+    // 两层扁平纸条接茬：校验被回复纸条存在、同属本题、未被剧透锁定，并将回复子纸条自动拍平到顶层根纸条
+    let resolvedReplyToNoteId: string | null = null;
+    let parentNote: HubNoteRecord | null = null;
+    const rawReplyId = typeof input.replyToNoteId === "string" ? input.replyToNoteId.trim() : "";
+    if (rawReplyId) {
+      const targetRow = this.deps.db
+        .query("SELECT * FROM hub_notes WHERE id = ? AND item_id = ?")
+        .get(rawReplyId, itemId) as HubNoteRow | null;
+      if (!targetRow) {
+        throw new HubError("NOTE_NOT_FOUND", "找不到要回复的目标批注", 404);
+      }
+      const targetRec = mapNoteRow(targetRow);
+      if (targetRec.actor !== actor && targetRec.openedByOtherAt === null) {
+        const targetLocked = isSpoilerLocked({
+          viewer: actorPart,
+          anchorOrder: targetRec.anchorOrder,
+          spoilerGuard: targetRec.spoilerGuard,
+          isOwn: false,
+        });
+        if (targetLocked) {
+          throw new HubError("NOTE_SPOILER_LOCKED", "对方这条批注处于防剧透折叠状态，需先拆阅后再回复", 403);
+        }
+      }
+      if (targetRec.replyToNoteId) {
+        const rootRow = this.deps.db
+          .query("SELECT * FROM hub_notes WHERE id = ? AND item_id = ?")
+          .get(targetRec.replyToNoteId, itemId) as HubNoteRow | null;
+        parentNote = rootRow ? mapNoteRow(rootRow) : targetRec;
+      } else {
+        parentNote = targetRec;
+      }
+      resolvedReplyToNoteId = parentNote.id;
+    }
+
+    const hasExplicitAnchor =
+      input.chapter !== undefined ||
+      input.para !== undefined ||
+      input.season !== undefined ||
+      input.episode !== undefined ||
+      input.positionSec !== undefined ||
+      (typeof input.anchorOrder === "number" && Number.isFinite(input.anchorOrder) && input.anchorOrder >= 0) ||
+      Boolean(input.anchorLabel && input.anchorLabel.trim());
+
     let anchorOrder = 0;
     let anchorLabel: string | null = null;
 
-    if (item.kind === "music") {
+    if (parentNote && !hasExplicitAnchor) {
+      anchorOrder = parentNote.anchorOrder;
+      anchorLabel = parentNote.anchorLabel;
+    } else if (item.kind === "music") {
       // 音乐批注/歌词摘录不套用影视剧集坐标，默认也不防剧透折叠
       if (typeof input.anchorOrder === "number" && Number.isFinite(input.anchorOrder) && input.anchorOrder >= 0) {
         anchorOrder = Math.floor(input.anchorOrder);
@@ -1767,7 +1948,7 @@ export class HubService {
     }
 
     // 书房批注以原文摘录为第一锚点：若带 quoteText 且指向具体章节，写入时自动吸附到真正包含该引文的段落
-    if (item.kind === "book" && quoteText && anchorOrder >= BOOK_CHAPTER_STRIDE) {
+    if (item.kind === "book" && quoteText && anchorOrder >= BOOK_CHAPTER_STRIDE && !parentNote) {
       const snapped = this.snapBookNoteAnchorInChapter(itemId, anchorOrder, quoteText);
       if (snapped) {
         anchorOrder = snapped.anchorOrder;
@@ -1778,17 +1959,19 @@ export class HubService {
     const spoilerGuard =
       typeof input.spoilerGuard === "boolean"
         ? input.spoilerGuard
-        : item.kind === "music"
-          ? false
-          : anchorOrder > 0;
+        : parentNote
+          ? parentNote.spoilerGuard
+          : item.kind === "music"
+            ? false
+            : anchorOrder > 0;
 
     const nowMs = this.deps.clock.now();
     const id = ulid(nowMs);
     this.deps.db
       .query(
         `INSERT INTO hub_notes
-         (id, item_id, actor, note_type, anchor_order, anchor_label, quote_text, body, spoiler_guard, opened_by_other_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+         (id, item_id, actor, note_type, anchor_order, anchor_label, quote_text, body, spoiler_guard, opened_by_other_at, reply_to_note_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1800,6 +1983,7 @@ export class HubService {
         quoteText,
         body.slice(0, 4000),
         spoilerGuard ? 1 : 0,
+        resolvedReplyToNoteId,
         nowMs,
         nowMs,
       );
@@ -1909,6 +2093,8 @@ export class HubService {
     if (row.actor !== actor) {
       throw new HubError("FORBIDDEN", "只能删除自己写的批注", 403);
     }
+    // 删掉主纸条时把挂在其下的接茬纸条提升为独立纸条，绝不丢失对方回复
+    this.deps.db.query("UPDATE hub_notes SET reply_to_note_id = NULL WHERE reply_to_note_id = ?").run(noteId);
     this.deps.db.query("DELETE FROM hub_notes WHERE id = ?").run(noteId);
     this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(this.deps.clock.now(), itemId);
     this.deps.onUpdated?.(itemId);
@@ -1955,6 +2141,7 @@ export class HubService {
       quoteText: rec.quoteText,
       body: rec.body,
       openedByOtherAt: rec.openedByOtherAt,
+      replyToNoteId: rec.replyToNoteId,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
     };
@@ -4044,6 +4231,7 @@ export class HubService {
         user: mapPartCoord(summary.participants.user),
         resident: mapPartCoord(summary.participants.resident),
       },
+      ...(recentNoteHint ? { recentNoteHint } : {}),
     };
   }
 
@@ -4116,12 +4304,21 @@ export class HubService {
         quoteText: locked ? null : rec.quoteText,
         body: locked ? null : rec.body,
         openedByOtherAt: rec.openedByOtherAt,
+        replyToNoteId: rec.replyToNoteId,
         createdAt: rec.createdAt,
         updatedAt: rec.updatedAt,
       };
     });
 
     const footnotes = this.resolveBookChapterFootnotes(itemId, chapterIndex, paragraphs);
+
+    const unseenMap = this.readUnseenMap();
+    const unseenEntry = unseenMap[itemId];
+    const hasUnreadNote =
+      unseenEntry?.reason === "note" || typeof unseenEntry?.noteUpdatedAt === "number";
+    const recentNoteHint = hasUnreadNote
+      ? this.computeRecentNoteHintForUser(summary.item, summary.participants.user)
+      : null;
 
     return {
       itemId,
@@ -4545,11 +4742,24 @@ export class HubService {
          LIMIT 10`,
       )
       .all(seenAtMs) as HubNoteRow[];
-    const notesByItem = new Map<string, { unlocked: number; locked: number; latestTs: number }>();
-    for (const row of freshUserNoteRows) {
-      const it = itemMap.get(row.item_id);
+    const freshUserNoteRecs = freshUserNoteRows.map(mapNoteRow);
+    const freshUserParentMap = this.loadNoteParentsByIds(
+      freshUserNoteRecs.map((r) => r.replyToNoteId ?? "").filter(Boolean),
+    );
+    const notesByItem = new Map<
+      string,
+      {
+        unlocked: number;
+        locked: number;
+        replyToResident: number;
+        inReadRangeAnchor: string | null;
+        replyAnchor: string | null;
+        latestTs: number;
+      }
+    >();
+    for (const rec of freshUserNoteRecs) {
+      const it = itemMap.get(rec.itemId);
       if (!it) continue;
-      const rec = mapNoteRow(row);
       bumpMax(rec.updatedAt);
       const locked =
         rec.openedByOtherAt !== null
@@ -4560,9 +4770,34 @@ export class HubService {
               spoilerGuard: rec.spoilerGuard,
               isOwn: false,
             });
-      const stat = notesByItem.get(it.item.id) ?? { unlocked: 0, locked: 0, latestTs: 0 };
-      if (locked) stat.locked += 1;
-      else stat.unlocked += 1;
+      const stat = notesByItem.get(it.item.id) ?? {
+        unlocked: 0,
+        locked: 0,
+        replyToResident: 0,
+        inReadRangeAnchor: null,
+        replyAnchor: null,
+        latestTs: 0,
+      };
+      if (locked) {
+        stat.locked += 1;
+      } else {
+        stat.unlocked += 1;
+        if (rec.replyToNoteId) {
+          const parent = freshUserParentMap.get(rec.replyToNoteId);
+          if (parent?.itemId === it.item.id && parent.actor === "resident") {
+            stat.replyToResident += 1;
+            if (!stat.replyAnchor && rec.anchorLabel) stat.replyAnchor = rec.anchorLabel;
+          }
+        }
+        const resPart = it.participants.resident;
+        const inRead =
+          Boolean(resPart) &&
+          (resPart!.status === "done" ||
+            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+        if (inRead && !stat.inReadRangeAnchor && rec.anchorLabel) {
+          stat.inReadRangeAnchor = rec.anchorLabel;
+        }
+      }
       if (rec.updatedAt > stat.latestTs) stat.latestTs = rec.updatedAt;
       notesByItem.set(it.item.id, stat);
     }
@@ -4573,7 +4808,19 @@ export class HubService {
       freshItemSet.add(itemId);
       const total = stat.unlocked + stat.locked;
       const lockHint = stat.locked > 0 ? `（含${stat.locked}条剧透折叠）` : "";
-      freshLines.push(`《${clipTitle(it.item.title)}》新留${total}条批注${lockHint}`);
+      if (stat.replyToResident > 0) {
+        const at = stat.replyAnchor ? `${stat.replyAnchor}` : "";
+        freshLines.push(
+          `《${clipTitle(it.item.title)}》${at ? `在${at}` : ""}接了你的纸条${total > stat.replyToResident ? `（共${total}条新批注）` : ""}${lockHint}`,
+        );
+      } else if (stat.inReadRangeAnchor) {
+        const verb = it.item.kind === "screen" ? "看过" : "读过";
+        freshLines.push(
+          `《${clipTitle(it.item.title)}》在你${verb}的${stat.inReadRangeAnchor}新贴了${total}条纸条${lockHint}`,
+        );
+      } else {
+        freshLines.push(`《${clipTitle(it.item.title)}》新留${total}条批注${lockHint}`);
+      }
       if (freshLines.length >= 2) break;
     }
 
@@ -4640,20 +4887,71 @@ export class HubService {
     const signals: string[] = [];
     const seenItemIds = new Set<string>();
 
-    const freshNotes = this.deps.db
+    const freshNoteRows = this.deps.db
       .query(
-        `SELECT item_id, COUNT(*) AS cnt FROM hub_notes
+        `SELECT * FROM hub_notes
          WHERE actor = 'user' AND updated_at > ?
-         GROUP BY item_id
-         ORDER BY MAX(updated_at) DESC
-         LIMIT 2`,
+         ORDER BY updated_at DESC
+         LIMIT 10`,
       )
-      .all(seenAtMs) as Array<{ item_id: string; cnt: number }>;
-    for (const r of freshNotes) {
-      const it = itemMap.get(r.item_id);
+      .all(seenAtMs) as HubNoteRow[];
+    const pulseNoteRecs = freshNoteRows.map(mapNoteRow);
+    const pulseParentMap = this.loadNoteParentsByIds(
+      pulseNoteRecs.map((r) => r.replyToNoteId ?? "").filter(Boolean),
+    );
+    const pulseByItem = new Map<
+      string,
+      { cnt: number; replyToResident: boolean; inReadAnchor: string | null }
+    >();
+    for (const rec of pulseNoteRecs) {
+      const it = itemMap.get(rec.itemId);
+      if (!it) continue;
+      const locked =
+        rec.openedByOtherAt !== null
+          ? false
+          : isSpoilerLocked({
+              viewer: it.participants.resident,
+              anchorOrder: rec.anchorOrder,
+              spoilerGuard: rec.spoilerGuard,
+              isOwn: false,
+            });
+      const entry = pulseByItem.get(it.item.id) ?? {
+        cnt: 0,
+        replyToResident: false,
+        inReadAnchor: null,
+      };
+      entry.cnt += 1;
+      if (!locked) {
+        if (rec.replyToNoteId) {
+          const parent = pulseParentMap.get(rec.replyToNoteId);
+          if (parent?.itemId === it.item.id && parent.actor === "resident") {
+            entry.replyToResident = true;
+          }
+        }
+        const resPart = it.participants.resident;
+        const inRead =
+          Boolean(resPart) &&
+          (resPart!.status === "done" ||
+            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+        if (inRead && !entry.inReadAnchor && rec.anchorLabel) {
+          entry.inReadAnchor = rec.anchorLabel;
+        }
+      }
+      pulseByItem.set(it.item.id, entry);
+    }
+    for (const [itemId, st] of pulseByItem.entries()) {
+      if (signals.length >= 2) break;
+      const it = itemMap.get(itemId);
       if (!it) continue;
       seenItemIds.add(it.item.id);
-      signals.push(`对方在《${it.item.title}》留下了 ${r.cnt} 条新批注`);
+      if (st.replyToResident) {
+        signals.push(`对方在《${it.item.title}》接了你的批注纸条`);
+      } else if (st.inReadAnchor) {
+        const verb = it.item.kind === "screen" ? "看过" : "读过";
+        signals.push(`对方在《${it.item.title}》你${verb}的 ${st.inReadAnchor} 新贴了 ${st.cnt} 条纸条`);
+      } else {
+        signals.push(`对方在《${it.item.title}》留下了 ${st.cnt} 条新批注`);
+      }
     }
 
     for (const it of items) {

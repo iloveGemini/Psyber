@@ -47,6 +47,7 @@ export interface DeskCardRecord {
   action: "created" | "updated" | "moved";
   excerpt?: string;
   kind?: "note" | "checklist";
+  pinned?: boolean;
   isMarkdown: boolean;
   unlockAt?: string;
   capsuleState?: "none" | "sealed" | "ready" | "unsealed";
