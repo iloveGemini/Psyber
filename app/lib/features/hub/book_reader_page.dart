@@ -92,6 +92,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
   int _bookSearchSeq = 0;
 
   HubBookTocView? _toc;
+  HubRecentNoteHint? _recentNoteHint;
   final Map<int, HubBookChapterDetail> _loadedChapters = <int, HubBookChapterDetail>{};
   final Map<int, ({Map<String, String> notes, Set<int> defParaIndices})> _chapterFootnotesCache =
       <int, ({Map<String, String> notes, Set<int> defParaIndices})>{};
@@ -302,6 +303,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
           .toInt();
       setState(() {
         _toc = toc;
+        _recentNoteHint = toc.recentNoteHint;
         _loadedChapters
           ..clear()
           ..[targetCh] = detail;
@@ -1034,6 +1036,40 @@ class _BookReaderPageState extends State<BookReaderPage> {
       ..showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 2)));
   }
 
+  Future<void> _openReplyNoteComposer(
+    HubNoteView rootNote, {
+    int? chapterIndex,
+  }) async {
+    final colors = _paletteFor(context).colors;
+    final parentWho = rootNote.actor == 'resident' ? _residentName() : '我';
+    final preview = (rootNote.body ?? '').trim();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (_) => Theme(
+        data: PsyberTheme.fromColors(colors),
+        child: _ReaderNoteReplyDialog(
+          title: '贴在$parentWho的纸条下面接茬',
+          parentPreview: preview,
+        ),
+      ),
+    );
+    if (text != null && text.trim().isNotEmpty && mounted) {
+      try {
+        await widget.controller.addHubNote(
+          widget.itemId,
+          body: text.trim(),
+          replyToNoteId: rootNote.id,
+        );
+        _showToast('已贴上接茬纸条');
+        await _refreshActiveChapterSilent(chapterIndex: chapterIndex ?? _chapterIndex);
+      } on ApiException catch (e) {
+        _showToast(e.message);
+      } catch (_) {
+        _showToast('贴回复纸条失败');
+      }
+    }
+  }
+
   Future<void> _openNoteComposer({
     required int chapterIndex,
     required int paraIndex,
@@ -1613,18 +1649,42 @@ class _BookReaderPageState extends State<BookReaderPage> {
               // 已解锁批注仅按 initialNoteIds 或引用重叠归入，避免串入同段其他划线或跨段短词批注
               final latestChapterNotes =
                   _loadedChapters[chapterIndex]?.notes ?? const <HubNoteView>[];
-              final paraNotes = latestChapterNotes.where((n) {
-                if (initialNoteIds.contains(n.id) || unlockedInSessionIds.contains(n.id)) {
-                  return true;
+              final matchedIds = <String>{};
+              final paraNotes = <HubNoteView>[];
+              for (final n in latestChapterNotes) {
+                var matched =
+                    initialNoteIds.contains(n.id) || unlockedInSessionIds.contains(n.id);
+                if (!matched) {
+                  final decoded = decodeBookProgress(n.anchorOrder);
+                  final nPara = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
+                  if (nPara == paraIndex) {
+                    if (n.locked) {
+                      matched = true;
+                    } else {
+                      final q = n.quoteText?.trim() ?? '';
+                      if (q.isNotEmpty &&
+                          (q == cleanQuote ||
+                              q.contains(cleanQuote) ||
+                              cleanQuote.contains(q))) {
+                        matched = true;
+                      }
+                    }
+                  }
                 }
-                final decoded = decodeBookProgress(n.anchorOrder);
-                final nPara = decoded.chapterIndex == chapterIndex ? decoded.paraIndex : 0;
-                if (nPara != paraIndex) return false;
-                if (n.locked) return true;
-                final q = n.quoteText?.trim() ?? '';
-                if (q.isEmpty) return false;
-                return q == cleanQuote || q.contains(cleanQuote) || cleanQuote.contains(q);
-              }).toList(growable: false);
+                if (matched) {
+                  matchedIds.add(n.id);
+                  paraNotes.add(n);
+                }
+              }
+              // 把挂载在当前划线主纸条下的接茬子纸条一并收入叠卡（子纸条本身不重复携带 quoteText）
+              for (final n in latestChapterNotes) {
+                if (!matchedIds.contains(n.id) &&
+                    n.replyToNoteId != null &&
+                    matchedIds.contains(n.replyToNoteId)) {
+                  matchedIds.add(n.id);
+                  paraNotes.add(n);
+                }
+              }
               final stackNotes = paraNotes.isNotEmpty ? paraNotes : initialNotes;
               final fontFamily = ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily);
               final fontFallback =
@@ -1798,17 +1858,27 @@ class _BookReaderPageState extends State<BookReaderPage> {
                                         ],
                                       ),
                                     ),
-                                    // 下方逐张批注卡（双方批注，支持防剧透原地拆阅）
-                                    for (final note in stackNotes) ...[
+                                    // 下方逐张批注卡（两层接茬结构，支持防剧透原地拆阅与贴在下面接茬）
+                                    for (final thread in groupHubNotesTwoLevel(stackNotes)) ...[
                                       const SizedBox(height: 12),
                                       _buildHighlightStackNoteCard(
                                         colors,
-                                        note,
+                                        thread.root,
+                                        replies: thread.replies,
                                         topQuote: cleanQuote,
-                                        onUnlock: () async {
-                                          unlockedInSessionIds.add(note.id);
+                                        onUnlock: (target) async {
+                                          unlockedInSessionIds.add(target.id);
                                           await _openLockedNote(
-                                            note,
+                                            target,
+                                            chapterIndex: chapterIndex,
+                                          );
+                                          if (ctx.mounted) {
+                                            setDialogState(() {});
+                                          }
+                                        },
+                                        onReply: (rootNote) async {
+                                          await _openReplyNoteComposer(
+                                            rootNote,
                                             chapterIndex: chapterIndex,
                                           );
                                           if (ctx.mounted) {
@@ -1858,8 +1928,10 @@ class _BookReaderPageState extends State<BookReaderPage> {
   Widget _buildHighlightStackNoteCard(
     PsyberColors colors,
     HubNoteView note, {
+    List<HubNoteView> replies = const <HubNoteView>[],
     required String topQuote,
-    required Future<void> Function() onUnlock,
+    required Future<void> Function(HubNoteView target) onUnlock,
+    required Future<void> Function(HubNoteView rootNote) onReply,
   }) {
     final isResident = note.actor == 'resident';
     final who = isResident ? _residentName() : '我';
@@ -1915,6 +1987,31 @@ class _BookReaderPageState extends State<BookReaderPage> {
                   ),
                 ),
               ),
+              if (!note.locked)
+                InkWell(
+                  key: Key('reader_stack_reply_note_${note.id}'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => unawaited(onReply(note)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          PhosphorIconsLight.arrowBendDownRight,
+                          size: 12.5,
+                          color: colors.inkQuiet,
+                        ),
+                        const SizedBox(width: 3),
+                        Text(
+                          '接茬',
+                          style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              const SizedBox(width: 4),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
@@ -1932,7 +2029,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
           if (note.locked)
             InkWell(
               borderRadius: BorderRadius.circular(10),
-              onTap: () => unawaited(onUnlock()),
+              onTap: () => unawaited(onUnlock(note)),
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 decoration: BoxDecoration(
@@ -1974,6 +2071,62 @@ class _BookReaderPageState extends State<BookReaderPage> {
             Text(
               (note.body ?? '').trim().isNotEmpty ? note.body!.trim() : '（仅划线摘录）',
               style: TextStyle(fontSize: 14, height: 1.65, color: colors.inkDeep),
+            ),
+          ],
+          if (replies.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              margin: const EdgeInsets.only(left: 6),
+              padding: const EdgeInsets.only(left: 10),
+              decoration: BoxDecoration(
+                border: Border(left: BorderSide(color: colors.hairlineWarm, width: 2)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < replies.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 8),
+                    Builder(
+                      builder: (ctx) {
+                        final r = replies[i];
+                        final rRes = r.actor == 'resident';
+                        final rWho = rRes ? _residentName() : '我';
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              rWho,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: rRes ? colors.statusSuccess : colors.accent,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            if (r.locked)
+                              InkWell(
+                                onTap: () => unawaited(onUnlock(r)),
+                                child: Text(
+                                  '$rWho 留了一条防剧透接茬 · 点此拆阅',
+                                  style: TextStyle(fontSize: 12, color: colors.statusSuccess),
+                                ),
+                              )
+                            else
+                              Text(
+                                r.body ?? '',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  height: 1.55,
+                                  color: colors.inkDeep,
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ),
             ),
           ],
         ],
@@ -3905,6 +4058,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
             notes: notes,
             residentName: _residentName(),
             onOpenLockedNote: (n) => unawaited(_openLockedNote(n)),
+            onReplyNote: (n) => unawaited(_openReplyNoteComposer(n)),
           ),
         ),
       ],
@@ -4805,6 +4959,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               residentName: _residentName(),
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               onOpenLockedNote: (n) => unawaited(_openLockedNote(n)),
+              onReplyNote: (n) => unawaited(_openReplyNoteComposer(n)),
             ),
           ),
         ],
@@ -5254,6 +5409,81 @@ class _BookReaderPageState extends State<BookReaderPage> {
                     ),
                   ),
                 _buildTopChrome(colors, isWide),
+                if (_recentNoteHint != null && !_multiSelectMode)
+                  Positioned(
+                    top: topSafe + (isWide ? 106 : (chromeVisible ? 64 : 40)),
+                    left: 16,
+                    right: 16,
+                    child: Center(
+                      child: Material(
+                        key: const Key('reader_recent_note_hint_pill'),
+                        color: colors.slipPaper.withValues(alpha: 0.96),
+                        elevation: 2,
+                        borderRadius: BorderRadius.circular(999),
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: colors.thresholdAmber.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                PhosphorIconsLight.notePencil,
+                                size: 14,
+                                color: colors.thresholdAmber,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _recentNoteHint!.isReplyToUser
+                                      ? '${_residentName()}在${_recentNoteHint!.anchorLabel ?? '你读过的章节'}接了你的纸条'
+                                      : '${_residentName()}在你读过的${_recentNoteHint!.anchorLabel ?? '章节'}新贴了纸条',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12, color: colors.inkDeep),
+                                ),
+                              ),
+                              if (_recentNoteHint!.chapterIndex != null &&
+                                  _recentNoteHint!.chapterIndex! >= 1) ...[
+                                const SizedBox(width: 8),
+                                TextButton(
+                                  key: const Key('reader_recent_note_hint_jump'),
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    minimumSize: const Size(0, 26),
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () {
+                                    final hint = _recentNoteHint!;
+                                    setState(() => _recentNoteHint = null);
+                                    unawaited(
+                                      _jumpToChapterWithOrigin(
+                                        hint.chapterIndex!,
+                                        targetPara: hint.paraIndex ?? 0,
+                                        recordSameChapterOrigin: true,
+                                      ),
+                                    );
+                                  },
+                                  child: const Text('去看看', style: TextStyle(fontSize: 12)),
+                                ),
+                              ],
+                              IconButton(
+                                key: const Key('reader_recent_note_hint_dismiss'),
+                                tooltip: '收起',
+                                constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+                                padding: EdgeInsets.zero,
+                                icon: Icon(PhosphorIconsLight.x, size: 13, color: colors.inkQuiet),
+                                onPressed: () => setState(() => _recentNoteHint = null),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 if (_returnOrigin != null && !_multiSelectMode && !mobileDockVisible)
                   _buildStandaloneReturnOriginPill(colors, isWide),
                 if (showMobileChromeOverlays && !_multiSelectMode)
@@ -5264,6 +5494,92 @@ class _BookReaderPageState extends State<BookReaderPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ReaderNoteReplyDialog extends StatefulWidget {
+  const _ReaderNoteReplyDialog({
+    required this.title,
+    required this.parentPreview,
+  });
+
+  final String title;
+  final String parentPreview;
+
+  @override
+  State<_ReaderNoteReplyDialog> createState() => _ReaderNoteReplyDialogState();
+}
+
+class _ReaderNoteReplyDialogState extends State<_ReaderNoteReplyDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        widget.title,
+        style: TextStyle(fontSize: 15.5, color: colors.inkDeep),
+      ),
+      content: SizedBox(
+        width: 380,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (widget.parentPreview.isNotEmpty) ...[
+                Container(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                  decoration: BoxDecoration(
+                    color: colors.celadonWash.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border(left: BorderSide(color: colors.accent, width: 2.5)),
+                  ),
+                  child: Text(
+                    widget.parentPreview,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, height: 1.45, color: colors.inkQuiet),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              TextField(
+                key: const Key('reader_note_reply_field'),
+                controller: _ctrl,
+                minLines: 2,
+                maxLines: 5,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '接一句纸条',
+                  hintText: '顺着这条批注接着聊…',
+                  isDense: true,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('reader_note_reply_submit'),
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          child: const Text('贴上去'),
+        ),
+      ],
     );
   }
 }

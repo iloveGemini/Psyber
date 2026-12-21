@@ -148,6 +148,17 @@ export interface HubBookChapterSummary {
   depth?: number;
 }
 
+export interface HubRecentNoteHint {
+  noteId: string;
+  anchorOrder: number;
+  anchorLabel: string | null;
+  chapterIndex?: number;
+  paraIndex?: number;
+  isReplyToUser: boolean;
+  inReadRange: boolean;
+  updatedAt: number;
+}
+
 export interface HubBookTocView {
   itemId: string;
   title: string;
@@ -163,6 +174,8 @@ export interface HubBookTocView {
     user: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
     resident: { chapterIndex: number; paraIndex: number; status: HubParticipantStatus } | null;
   };
+  /** 若 TA 在用户已读章节新贴了纸条或接了用户的纸条，透出轻量跳转提醒 */
+  recentNoteHint?: HubRecentNoteHint | null;
 }
 
 export interface HubBookChapterDetail {
@@ -270,6 +283,7 @@ export interface HubNoteRecord {
   body: string;
   spoilerGuard: boolean;
   openedByOtherAt: number | null;
+  replyToNoteId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -287,6 +301,7 @@ export interface HubNoteView {
   quoteText: string | null;
   body: string | null;
   openedByOtherAt: number | null;
+  replyToNoteId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -327,6 +342,7 @@ export interface HubItemSummary {
   plotCount: number;
   hasUnreadUpdate?: boolean;
   unreadReason?: HubUnreadReason;
+  recentNoteHint?: HubRecentNoteHint | null;
 }
 
 export interface HubItemDetail {

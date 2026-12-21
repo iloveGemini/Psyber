@@ -249,16 +249,32 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
         if (notes.length > 0) {
           lines.push("");
           lines.push(item.kind === "music" ? "双方乐评与歌词摘录：" : "双方批注与摘录：");
+          const byId = new Map(notes.map((n) => [n.id, n]));
+          const repliesByRoot = new Map<string, typeof notes>();
+          const roots: typeof notes = [];
           for (const n of notes) {
-            const who = n.actor === "resident" ? "自己" : "对方";
-            const loc = n.anchorLabel ? ` @${n.anchorLabel}` : "";
-            if (n.locked) {
-              lines.push(
-                `- [${n.id}] ${who}${loc} 留了一条批注（超出你当前进度，防剧透折叠中；如确定想提前看可调 hub.open_note(item_id="${item.id}", note_id="${n.id}")）`,
-              );
+            if (n.replyToNoteId && byId.has(n.replyToNoteId)) {
+              const list = repliesByRoot.get(n.replyToNoteId) ?? [];
+              list.push(n);
+              repliesByRoot.set(n.replyToNoteId, list);
             } else {
-              const quote = n.quoteText ? `「${n.quoteText}」— ` : "";
-              lines.push(`- [${n.id}] ${who}${loc}：${quote}${n.body}`);
+              roots.push(n);
+            }
+          }
+          const formatNoteLine = (n: (typeof notes)[number], indent = ""): string => {
+            const who = n.actor === "resident" ? "自己" : "对方";
+            const loc = !indent && n.anchorLabel ? ` @${n.anchorLabel}` : "";
+            if (n.locked) {
+              return `${indent}${indent ? "↳" : "-"} [${n.id}] ${who}${loc} 留了一条批注（超出你当前进度，防剧透折叠中；如确定想提前看可调 hub.open_note(item_id="${item.id}", note_id="${n.id}")）`;
+            }
+            const quote = n.quoteText ? `「${n.quoteText}」— ` : "";
+            return `${indent}${indent ? "↳" : "-"} [${n.id}] ${who}${loc}：${quote}${n.body}`;
+          };
+          for (const root of roots) {
+            lines.push(formatNoteLine(root));
+            const children = repliesByRoot.get(root.id) ?? [];
+            for (const child of children) {
+              lines.push(formatNoteLine(child, "  "));
             }
           }
         }
@@ -622,6 +638,11 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             "锚点标签（可选；书籍传入 chapter/para 时会自动生成统一的「第 X 章 · 第 Y 段」标签，无需填写自定义标题；影视/音乐或无章号纸质书可填，如 第 3 集 / 副歌 / 序言）",
         },
         spoiler_guard: { type: "boolean", description: "是否对进度落后的对方折叠防剧透（影视/书籍有锚点默认 true；音乐默认 false）" },
+        reply_to_note_id: {
+          type: "string",
+          description:
+            "可选：回复某条已有批注的 note_id（来自 hub.get），把新纸条贴在该条批注下面两层接茬；未显式传章节/集数时自动继承原批注的位置与防剧透状态",
+        },
       },
       required: ["item_id", "body"],
     },
@@ -640,11 +661,14 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
           ...(typeof args.para === "number" ? { para: args.para } : {}),
           ...(typeof args.anchor_label === "string" ? { anchorLabel: args.anchor_label } : {}),
           ...(typeof args.spoiler_guard === "boolean" ? { spoilerGuard: args.spoiler_guard } : {}),
+          ...(typeof args.reply_to_note_id === "string" && args.reply_to_note_id.trim()
+            ? { replyToNoteId: args.reply_to_note_id.trim() }
+            : {}),
         });
         hub.markResidentUpdate(itemId, "note", { emit: false });
         return {
           ok: true,
-          output: `已记录批注 [${note.id}]${note.anchorLabel ? `（位置：${note.anchorLabel}）` : ""}${note.spoilerGuard ? "，已开启防剧透折叠" : ""}。`,
+          output: `${note.replyToNoteId ? `已贴在批注 [${note.replyToNoteId}] 下接茬` : "已记录批注"} [${note.id}]${note.anchorLabel ? `（位置：${note.anchorLabel}）` : ""}${note.spoilerGuard ? "，已开启防剧透折叠" : ""}。`,
         };
       } catch (err) {
         return { ok: false, output: err instanceof Error ? err.message : "添加批注失败" };

@@ -578,6 +578,7 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
                             !m.isMemoryTask &&
                             !m.isShareOpened &&
                             !m.isHubNoteOpened &&
+                            !m.isDoorNoteOpened &&
                             !m.isCinemaRelay &&
                             !m.isSystemNotice &&
                             !m.isWakeTrigger &&

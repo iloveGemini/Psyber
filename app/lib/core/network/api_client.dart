@@ -603,6 +603,7 @@ abstract class PsyberApiClient {
     int? para,
     String? anchorLabel,
     bool? spoilerGuard,
+    String? replyToNoteId,
   });
 
   /// 架子：User 修改自己的批注。
@@ -2872,6 +2873,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
     int? para,
     String? anchorLabel,
     bool? spoilerGuard,
+    String? replyToNoteId,
   }) async {
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/hub/items/${Uri.encodeComponent(itemId)}/notes',
@@ -2890,6 +2892,8 @@ class HttpPsyberApiClient implements PsyberApiClient {
         if (para != null) 'para': para,
         if (anchorLabel != null && anchorLabel.trim().isNotEmpty) 'anchorLabel': anchorLabel.trim(),
         if (spoilerGuard != null) 'spoilerGuard': spoilerGuard,
+        if (replyToNoteId != null && replyToNoteId.trim().isNotEmpty)
+          'replyToNoteId': replyToNoteId.trim(),
       },
     );
     final raw = json['note'];

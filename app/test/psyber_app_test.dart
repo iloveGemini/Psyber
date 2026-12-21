@@ -2050,6 +2050,7 @@ class FakePsyberApiClient implements PsyberApiClient {
     int? para,
     String? anchorLabel,
     bool? spoilerGuard,
+    String? replyToNoteId,
   }) async {
     final note = HubNoteView(
       id: 'note_${DateTime.now().microsecondsSinceEpoch}',
@@ -2064,6 +2065,7 @@ class FakePsyberApiClient implements PsyberApiClient {
               ? (para != null ? '第 $chapter 章 · 第 ${para + 1} 段' : '第 $chapter 章')
               : null),
       spoilerGuard: spoilerGuard ?? true,
+      replyToNoteId: replyToNoteId,
     );
     final detail = hubDetails[itemId];
     if (detail != null) {

@@ -28,6 +28,7 @@ export interface DeskCardRecord {
   action: "created" | "updated" | "moved";
   excerpt?: string;
   kind?: SpaceNoteKind;
+  pinned?: boolean;
   isMarkdown: boolean;
   unlockAt?: string;
   capsuleState?: CapsuleState;

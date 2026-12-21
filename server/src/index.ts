@@ -21,6 +21,7 @@ import {
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeMemoryMcpConfig,
+  mergePerceptionConfig,
   mergePulseConfig,
   saveConfig,
   type PsyberConfig,
@@ -148,6 +149,7 @@ import {
   NotificationHub,
   type NotificationPayload,
 } from "./notifications/hub.ts";
+import { HousePresenceTracker } from "./perception/house_presence.ts";
 import { PerceptionHub } from "./perception/hub.ts";
 import type {
   DeskSample,
@@ -364,12 +366,19 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       await writePrivateJson(activeLocalPairPath, payload).catch(() => {});
     }
   }
+  const housePresence = new HousePresenceTracker({
+    clock,
+    cursors: events,
+    getConfig: () => config,
+  });
+
   const space = new SpaceService({
     dataDir,
     db,
     events,
     clock,
     getInstanceId: () => config.instanceId,
+    onUserDeskActivity: (info) => housePresence.recordDeskActivity(info),
   });
   await space.ensureDirs();
   await space.migrateLegacySealedDrawer();
@@ -603,6 +612,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         },
       });
     },
+    onUserBookProgress: (info) => {
+      housePresence.recordBookProgress(info);
+    },
   });
   const reading = new ReadingActivityPlugin({
     db,
@@ -627,6 +639,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   };
   onMusicPlaybackHubSyncHook = (state, prev) => {
     hub.syncMusicPlayback(state, prev);
+    housePresence.recordMusicPlayback(state, prev);
   };
 
   registry.setDisabledTools(config.disabledTools ?? []);
@@ -1408,6 +1421,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     activityProvider: new CompositeActivityProvider([cinema, reading]),
     perceptionProvider: {
       getContextLine: (o) => perception.renderContextLine(o),
+    },
+    housePresenceProvider: {
+      getContextBlock: (tz) => housePresence.renderContextBlock(tz),
     },
     musicProvider: {
       getContextLine: () => music.getContextLine(),
@@ -2324,6 +2340,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           typeof meta.anchorLabel === "string" && meta.anchorLabel.trim() ? `（${meta.anchorLabel.trim()}）` : "";
         return `对方拆阅了你在${itemTitle}${anchor}的剧透折叠批注`;
       }
+      if (ev.kind === "door_note.opened") {
+        const excerpt =
+          typeof meta.excerpt === "string" && meta.excerpt.trim()
+            ? `（「${meta.excerpt.trim()}」）`
+            : "";
+        return `对方拆阅了你留在门缝下的纸条${excerpt}`;
+      }
       return ev.content.trim() || "存在未处理的系统关系事件";
     });
     for (const req of space.listPendingRequestsForResident(3)) {
@@ -2356,7 +2379,12 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       lastInteractionMs: events.getLastInteractionMs(),
       lastWakeMs,
       lastPulseEvalMs,
-      perceptionLine: perception.renderContextLine({ activeChatRecent: false }),
+      perceptionLine: (() => {
+        const base = perception.renderContextLine({ activeChatRecent: false });
+        const house = housePresence.renderPulseLine(config.timezone, params.nowMs);
+        if (base && house) return `${base} | ${house}`;
+        return base ?? house;
+      })(),
       recent7dActiveDaysInSlot: computeRecent7dActiveDaysInSlot(params.nowMs, config.timezone),
       lastProactiveUnanswered: stillUnanswered,
       todayWakes: getTodayWakes(params.today),
@@ -3436,6 +3464,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       rescheduleAlarmTimer();
     },
     onSettingsUpdated: () => {
+      if (!mergePerceptionConfig(config.perception).housePresence.enabled) {
+        housePresence.clear();
+      }
       rescheduleHeartbeatTimer();
       if (cinema.getActiveSession()) {
         void cinema.syncBridgeAudioRewind(config.cinema?.audioRewindEnabled).catch(() => {});

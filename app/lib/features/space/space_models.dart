@@ -7,6 +7,7 @@ class DeskCardItem {
     required this.action,
     this.excerpt,
     this.kind,
+    this.pinned = false,
     this.isMarkdown = true,
     this.unlockAt,
     this.capsuleState = 'none',
@@ -17,6 +18,7 @@ class DeskCardItem {
   final String action; // created | updated | moved
   final String? excerpt;
   final String? kind; // note | checklist
+  final bool pinned;
   final bool isMarkdown;
   final String? unlockAt;
   final String capsuleState; // none | sealed | ready | unsealed
@@ -24,6 +26,9 @@ class DeskCardItem {
   bool get isCapsuleConcealed => capsuleState == 'sealed' || capsuleState == 'ready';
 
   String get actionLabel {
+    if (pinned) {
+      return action == 'updated' ? '更新了便利贴' : '粘了张便利贴';
+    }
     switch (action) {
       case 'moved':
         return '搬上了书桌';
@@ -41,6 +46,7 @@ class DeskCardItem {
       action: json['action'] as String? ?? 'created',
       excerpt: json['excerpt'] as String?,
       kind: json['kind'] as String?,
+      pinned: json['pinned'] == true,
       isMarkdown: json['isMarkdown'] != false,
       unlockAt: json['unlockAt'] as String?,
       capsuleState: json['capsuleState'] as String? ?? 'none',

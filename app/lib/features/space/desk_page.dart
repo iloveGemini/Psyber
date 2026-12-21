@@ -52,6 +52,9 @@ class _DeskPageState extends State<DeskPage> {
   DeskNoteDetail? _selectedNote;
   bool _creatingNewNote = false;
   String? _creatingFolder;
+  bool _creatingPinned = false;
+  String? _creatingTitle;
+  String? _creatingContent;
   ({String relPath, bool isRasterImage, String? textPreview})? _selectedRawFile;
   bool _loadingDetail = false;
   int _detailSessionId = 0;
@@ -70,6 +73,9 @@ class _DeskPageState extends State<DeskPage> {
       _selectedNote = null;
       _creatingNewNote = false;
       _creatingFolder = null;
+      _creatingPinned = false;
+      _creatingTitle = null;
+      _creatingContent = null;
       _selectedRawFile = null;
       _loadingDetail = false;
     });
@@ -198,13 +204,22 @@ class _DeskPageState extends State<DeskPage> {
     }
   }
 
-  Future<void> _openNoteEditor({String? path, String? folder}) async {
+  Future<void> _openNoteEditor({
+    String? path,
+    String? folder,
+    bool initialPinned = false,
+    String? initialTitle,
+    String? initialContent,
+  }) async {
     final useSplit = _isSplitViewport(context);
     final reqSeq = ++_detailLoadSeq;
     if (useSplit && path == null) {
       setState(() {
         _creatingNewNote = true;
         _creatingFolder = folder;
+        _creatingPinned = initialPinned;
+        _creatingTitle = initialTitle;
+        _creatingContent = initialContent;
         _selectedNote = null;
         _selectedRawFile = null;
         _loadingDetail = false;
@@ -218,6 +233,9 @@ class _DeskPageState extends State<DeskPage> {
         _loadingDetail = true;
         _creatingNewNote = false;
         _creatingFolder = null;
+        _creatingPinned = false;
+        _creatingTitle = null;
+        _creatingContent = null;
         _selectedRawFile = null;
       });
     }
@@ -266,6 +284,9 @@ class _DeskPageState extends State<DeskPage> {
         controller: widget.controller,
         initialDetail: detail,
         initialFolder: folder,
+        initialPinned: initialPinned,
+        initialTitle: initialTitle,
+        initialContent: initialContent,
         existingFolders: existingFolders,
         imagePicker: widget.imagePicker,
         onChanged: () => unawaited(_load(silent: true)),
@@ -638,13 +659,41 @@ class _DeskPageState extends State<DeskPage> {
           36 + widget.bottomClearance,
         ),
         children: [
-          if (pinned.isNotEmpty) ...[
-            _SectionHeader(
-              icon: PhosphorIconsLight.pushPin,
-              title: '桌边置顶便利贴',
-              trailing: '${pinned.length} 张',
-            ),
-            const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _SectionHeader(
+                  icon: PhosphorIconsLight.pushPin,
+                  title: '桌边置顶便利贴',
+                  trailing: pinned.isEmpty ? null : '${pinned.length} 张',
+                ),
+              ),
+              TextButton.icon(
+                key: const Key('desk_pin_new_sticky_btn'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  minimumSize: const Size(0, 26),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => unawaited(_openNoteEditor(initialPinned: true)),
+                icon: Icon(PhosphorIconsLight.plus, size: 13.5, color: colors.thresholdAmber),
+                label: Text(
+                  '粘一张',
+                  style: TextStyle(fontSize: 12, color: colors.thresholdAmber),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (pinned.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Text(
+                '还没有置顶便利贴，随时往桌顶啪叽粘一张提醒或吐槽…',
+                style: TextStyle(fontSize: 12, color: colors.inkFaint),
+              ),
+            )
+          else ...[
             for (final item in pinned)
               _DeskPinnedCard(
                 controller: widget.controller,
@@ -654,6 +703,12 @@ class _DeskPageState extends State<DeskPage> {
                     !_creatingNewNote &&
                     _selectedNote?.path == item.path,
                 onTap: () => unawaited(_openNoteEditor(path: item.path)),
+                onReplySticky: () => unawaited(
+                  _openNoteEditor(
+                    initialPinned: true,
+                    initialTitle: '回：${item.title}',
+                  ),
+                ),
                 onToggleCheck: (idx) =>
                     unawaited(_toggleChecklistItemOnCard(item, idx)),
               ),
@@ -758,6 +813,9 @@ class _DeskPageState extends State<DeskPage> {
         controller: widget.controller,
         initialDetail: null,
         initialFolder: _creatingFolder,
+        initialPinned: _creatingPinned,
+        initialTitle: _creatingTitle,
+        initialContent: _creatingContent,
         existingFolders: _collectExistingFolders(),
         imagePicker: widget.imagePicker,
         inline: true,
@@ -766,6 +824,9 @@ class _DeskPageState extends State<DeskPage> {
           setState(() {
             _creatingNewNote = false;
             _creatingFolder = null;
+            _creatingPinned = false;
+            _creatingTitle = null;
+            _creatingContent = null;
             _selectedNote = saved;
             _detailSessionId += 1;
           });
@@ -1042,6 +1103,7 @@ class _DeskPinnedCard extends StatefulWidget {
     required this.residentName,
     this.selected = false,
     required this.onTap,
+    required this.onReplySticky,
     required this.onToggleCheck,
   });
 
@@ -1050,6 +1112,7 @@ class _DeskPinnedCard extends StatefulWidget {
   final String residentName;
   final bool selected;
   final VoidCallback onTap;
+  final VoidCallback onReplySticky;
   final ValueChanged<int> onToggleCheck;
 
   @override
@@ -1208,6 +1271,62 @@ class _DeskPinnedCardState extends State<_DeskPinnedCard> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 13, height: 1.55, color: colors.inkQuiet),
                 ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: widget.item.coauthored
+                          ? colors.statusSuccessSoft
+                          : (widget.item.isByUser
+                              ? colors.accentSoft
+                              : colors.thresholdAmberSoft),
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                    child: Text(
+                      widget.item.coauthored
+                          ? '一起写的'
+                          : (widget.item.isByUser
+                              ? '我粘的'
+                              : '${widget.residentName}粘的'),
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        color: widget.item.coauthored
+                            ? colors.statusSuccess
+                            : (widget.item.isByUser
+                                ? colors.accent
+                                : colors.thresholdAmber),
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  if (!widget.item.isCapsuleConcealed)
+                    InkWell(
+                      key: Key('desk_pinned_reply_${widget.item.path}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: widget.onReplySticky,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              PhosphorIconsLight.pushPinSimple,
+                              size: 12,
+                              color: colors.inkQuiet,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              '回粘一张',
+                              style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ],
           ),
         ),
@@ -1453,6 +1572,9 @@ class _DeskNoteSheet extends StatefulWidget {
     required this.controller,
     required this.initialDetail,
     this.initialFolder,
+    this.initialPinned = false,
+    this.initialTitle,
+    this.initialContent,
     this.existingFolders = const <String>[],
     this.imagePicker,
     required this.onChanged,
@@ -1464,6 +1586,9 @@ class _DeskNoteSheet extends StatefulWidget {
   final AppController controller;
   final DeskNoteDetail? initialDetail;
   final String? initialFolder;
+  final bool initialPinned;
+  final String? initialTitle;
+  final String? initialContent;
   final List<String> existingFolders;
   final ImageFilePicker? imagePicker;
   final VoidCallback onChanged;
@@ -1493,10 +1618,10 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     _detail = widget.initialDetail;
     final d = _detail;
     _folderCtrl = TextEditingController(text: widget.initialFolder ?? '');
-    _titleCtrl = TextEditingController(text: d?.title ?? '');
-    _contentCtrl = TextEditingController(text: d?.content ?? '');
+    _titleCtrl = TextEditingController(text: d?.title ?? widget.initialTitle ?? '');
+    _contentCtrl = TextEditingController(text: d?.content ?? widget.initialContent ?? '');
     _kind = d?.kind ?? 'note';
-    _pinned = d?.pinned ?? false;
+    _pinned = d?.pinned ?? widget.initialPinned;
     _images = List<String>.of(d?.images ?? const <String>[]);
     _unlockAt = d?.unlockAt;
     _editing = d == null;
@@ -1870,6 +1995,9 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                 images: _images,
                 imagePicker: widget.imagePicker,
                 onChanged: (next) => setState(() => _images = next),
+                onInsertRef: (ref) => insertInlineMediaRef(_contentCtrl, ref),
+                onRemovedRef: (ref) =>
+                    hintIfInlineMediaRetained(context, _contentCtrl.text, ref),
               ),
               const SizedBox(height: 12),
               Row(
@@ -1942,6 +2070,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                             ),
                             child: RichMessageText(
                               text: d.content,
+                              mediaProfile: widget.controller.profileNotifier.value,
                               baseStyle: PsyberTheme.editorialSerif.copyWith(
                                 fontSize: 15,
                                 height: 1.7,
@@ -1950,11 +2079,25 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                             ),
                           ),
                           if (d.images.isNotEmpty) ...[
-                            const SizedBox(height: 12),
-                            SpaceImageStrip(
-                              profile: widget.controller.profileNotifier.value,
-                              imageRefs: d.images,
-                              thumbSize: 96,
+                            Builder(
+                              builder: (_) {
+                                final inlineHashes = extractInlineMediaHashes(d.content);
+                                final extraImages = d.images.where((ref) {
+                                  final h = ref.startsWith('media:')
+                                      ? ref.substring(6).toLowerCase()
+                                      : '';
+                                  return h.isEmpty || !inlineHashes.contains(h);
+                                }).toList(growable: false);
+                                if (extraImages.isEmpty) return const SizedBox.shrink();
+                                return Padding(
+                                  padding: const EdgeInsets.only(top: 12),
+                                  child: SpaceImageStrip(
+                                    profile: widget.controller.profileNotifier.value,
+                                    imageRefs: extraImages,
+                                    thumbSize: 96,
+                                  ),
+                                );
+                              },
                             ),
                           ],
                           const SizedBox(height: 12),

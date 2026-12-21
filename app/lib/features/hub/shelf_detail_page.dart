@@ -794,6 +794,34 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     impressionCtrl.dispose();
   }
 
+  Future<void> _openReplyNoteDialog(HubNoteView rootNote) async {
+    final parentWho = rootNote.actor == 'user' ? '我' : _residentName();
+    final parentPreview = (rootNote.body ?? '').trim();
+    final replyText = await showDialog<String>(
+      context: context,
+      builder: (_) => _HubNoteReplyDialog(
+        title: '贴在$parentWho的纸条下面接茬',
+        parentPreview: parentPreview,
+        fieldKey: const Key('hub_note_reply_field'),
+        submitKey: const Key('hub_note_reply_submit'),
+      ),
+    );
+    if (replyText != null && replyText.trim().isNotEmpty && mounted) {
+      try {
+        await widget.controller.addHubNote(
+          widget.itemId,
+          body: replyText.trim(),
+          replyToNoteId: rootNote.id,
+        );
+        await _load(silent: true);
+      } on ApiException catch (e) {
+        if (mounted) _toast(e.message);
+      } catch (_) {
+        if (mounted) _toast('贴回复纸条失败');
+      }
+    }
+  }
+
   Future<void> _openAddOrEditNoteDialog({
     HubNoteView? existing,
     String? prefillQuote,
@@ -1921,12 +1949,14 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             ),
           )
         else
-          ...detail.notes.map((note) {
+          ...groupHubNotesTwoLevel(detail.notes).map((thread) {
+            final note = thread.root;
+            final replies = thread.replies;
             final isMine = note.actor == 'user';
             final authorLabel = isMine ? '我' : _residentName();
             return Container(
               key: Key('hub_note_${note.id}'),
-              margin: const EdgeInsets.only(bottom: 8),
+              margin: const EdgeInsets.only(bottom: 10),
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: note.locked ? colors.slipPaper : colors.letterSurface,
@@ -1960,6 +1990,25 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                         ),
                       ],
                       const Spacer(),
+                      if (!note.locked)
+                        TextButton.icon(
+                          key: Key('reply_note_${note.id}'),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                            minimumSize: const Size(0, 26),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: () => unawaited(_openReplyNoteDialog(note)),
+                          icon: Icon(
+                            PhosphorIconsLight.arrowBendDownRight,
+                            size: 13,
+                            color: colors.inkQuiet,
+                          ),
+                          label: Text(
+                            '接茬',
+                            style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                          ),
+                        ),
                       if (isMine) ...[
                         IconButton(
                           tooltip: '编辑',
@@ -2032,6 +2081,114 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                     Text(
                       note.body ?? '',
                       style: TextStyle(fontSize: 13.5, height: 1.5, color: colors.inkDeep),
+                    ),
+                  ],
+                  if (replies.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      margin: const EdgeInsets.only(left: 10),
+                      padding: const EdgeInsets.only(left: 10),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(color: colors.hairlineWarm, width: 2),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (var i = 0; i < replies.length; i++) ...[
+                            if (i > 0) const SizedBox(height: 8),
+                            Builder(
+                              builder: (ctx) {
+                                final r = replies[i];
+                                final rMine = r.actor == 'user';
+                                final rAuthor = rMine ? '我' : _residentName();
+                                return Container(
+                                  key: Key('hub_note_${r.id}'),
+                                  padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                                  decoration: BoxDecoration(
+                                    color: colors.slipPaper.withValues(alpha: 0.72),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: colors.hairline.withValues(alpha: 0.7),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Text(
+                                            rAuthor,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: rMine ? colors.accent : colors.statusSuccess,
+                                            ),
+                                          ),
+                                          const Spacer(),
+                                          if (rMine)
+                                            IconButton(
+                                              tooltip: '删除回复',
+                                              constraints: const BoxConstraints.tightFor(
+                                                width: 24,
+                                                height: 24,
+                                              ),
+                                              padding: EdgeInsets.zero,
+                                              icon: Icon(
+                                                PhosphorIconsLight.trash,
+                                                size: 13.5,
+                                                color: colors.inkFaint,
+                                              ),
+                                              onPressed: () async {
+                                                try {
+                                                  await widget.controller
+                                                      .deleteHubNote(widget.itemId, r.id);
+                                                  await _load(silent: true);
+                                                } on ApiException catch (e) {
+                                                  if (mounted) _toast(e.message);
+                                                }
+                                              },
+                                            ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 3),
+                                      if (r.locked)
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                '$rAuthor留了一条防剧透接茬纸条',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  color: colors.inkQuiet,
+                                                ),
+                                              ),
+                                            ),
+                                            TextButton(
+                                              key: Key('open_note_${r.id}'),
+                                              onPressed: () => unawaited(_openSpoilerNote(r)),
+                                              child: const Text('拆开看'),
+                                            ),
+                                          ],
+                                        )
+                                      else
+                                        Text(
+                                          r.body ?? '',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            height: 1.5,
+                                            color: colors.inkDeep,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   ],
                 ],
@@ -2312,6 +2469,96 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         overflow: TextOverflow.ellipsis,
         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: fg),
       ),
+    );
+  }
+}
+
+class _HubNoteReplyDialog extends StatefulWidget {
+  const _HubNoteReplyDialog({
+    required this.title,
+    required this.parentPreview,
+    required this.fieldKey,
+    required this.submitKey,
+  });
+
+  final String title;
+  final String parentPreview;
+  final Key fieldKey;
+  final Key submitKey;
+
+  @override
+  State<_HubNoteReplyDialog> createState() => _HubNoteReplyDialogState();
+}
+
+class _HubNoteReplyDialogState extends State<_HubNoteReplyDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        widget.title,
+        style: TextStyle(fontSize: 15.5, color: colors.inkDeep),
+      ),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (widget.parentPreview.isNotEmpty) ...[
+                Container(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                  decoration: BoxDecoration(
+                    color: colors.celadonWash.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border(left: BorderSide(color: colors.accent, width: 2.5)),
+                  ),
+                  child: Text(
+                    widget.parentPreview,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, height: 1.45, color: colors.inkQuiet),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              TextField(
+                key: widget.fieldKey,
+                controller: _ctrl,
+                minLines: 2,
+                maxLines: 6,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '接一句纸条',
+                  hintText: '顺着这条吐槽聊下去…',
+                  isDense: true,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: widget.submitKey,
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          child: const Text('贴上去'),
+        ),
+      ],
     );
   }
 }

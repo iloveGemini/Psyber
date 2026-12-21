@@ -289,37 +289,97 @@ export function canActorMoveToDrawer(
 }
 
 /**
- * 当 Psyber 通过 fs_write / fs_edit 改动桌面上已存在的用户/共创 Markdown 文件时，
- * 保留原始 author 并将 resident 合并入 contributors，防止覆盖写意外抹除共创归属。
+ * 当 Psyber 通过 fs_write / fs_edit 改动共享书桌 Markdown 文件时：
+ * - 保留已有用户/共创文件的 author 与 contributors 归属；
+ * - 若调用方显式传入 pinned / kind（如粘一张书桌置顶便利贴），自动补全或合并极薄 YAML Frontmatter。
+ */
+export function prepareResidentDeskMarkdownWrite(
+  previousRaw: string | null,
+  nextRaw: string,
+  opts?: {
+    pinned?: boolean;
+    kind?: SpaceNoteKind;
+    nowIso?: string;
+  },
+): { content: string; pinned: boolean } {
+  const { frontmatter: nextFm, body: nextBody } = parseSpaceMarkdown(nextRaw);
+  const hasExplicitOverrides = opts?.pinned !== undefined || opts?.kind !== undefined;
+
+  if (!previousRaw && !hasExplicitOverrides) {
+    return { content: nextRaw, pinned: nextFm.pinned === true };
+  }
+
+  let prevFm: SpaceFrontmatter | null = null;
+  let touchesUserOwnership = false;
+  let prevAuthor: SpaceActor = "resident";
+  let prevContributors: SpaceActor[] = ["resident"];
+  if (previousRaw) {
+    prevFm = parseSpaceMarkdown(previousRaw).frontmatter;
+    prevAuthor = inferAuthor(prevFm, "resident");
+    prevContributors = inferContributors(prevFm, prevAuthor);
+    touchesUserOwnership = prevAuthor === "user" || prevContributors.includes("user");
+  }
+
+  if (!touchesUserOwnership && !hasExplicitOverrides) {
+    return { content: nextRaw, pinned: nextFm.pinned === true };
+  }
+
+  const mergedContributors = touchesUserOwnership
+    ? mergeContributor(
+        mergeContributor(prevContributors, nextFm.author ?? prevAuthor),
+        "resident",
+      )
+    : inferContributors(nextFm, "resident");
+  const effectivePinned =
+    opts?.pinned !== undefined
+      ? opts.pinned
+      : nextFm.pinned !== undefined
+        ? nextFm.pinned
+        : prevFm?.pinned;
+  const effectiveKind =
+    opts?.kind !== undefined
+      ? opts.kind
+      : nextFm.kind ?? prevFm?.kind;
+
+  const mergedFm: SpaceFrontmatter = {
+    ...(prevFm ?? {}),
+    ...nextFm,
+    author: touchesUserOwnership ? prevAuthor : (nextFm.author ?? "resident"),
+    contributors: mergedContributors,
+    ...(effectiveKind ? { kind: effectiveKind } : {}),
+    ...(effectivePinned !== undefined ? { pinned: effectivePinned } : {}),
+    ...(opts?.nowIso && !prevFm?.created && !nextFm.created ? { created: opts.nowIso } : {}),
+    ...(opts?.nowIso ? { updated: opts.nowIso } : {}),
+  };
+  return {
+    content: serializeSpaceMarkdown(mergedFm, nextBody),
+    pinned: mergedFm.pinned === true,
+  };
+}
+
+/**
+ * 保留向后兼容导出：仅保留既有用户/共创归属。
  */
 export function preserveDeskCoauthorshipForResidentWrite(
   previousRaw: string | null,
   nextRaw: string,
 ): string {
-  if (!previousRaw) return nextRaw;
-  const { frontmatter: prevFm } = parseSpaceMarkdown(previousRaw);
-  const prevAuthor = inferAuthor(prevFm, "resident");
-  const prevContributors = inferContributors(prevFm, prevAuthor);
-  const touchesUserOwnership =
-    prevAuthor === "user" || prevContributors.includes("user");
-  if (!touchesUserOwnership) return nextRaw;
-
-  const { frontmatter: nextFm, body: nextBody } = parseSpaceMarkdown(nextRaw);
-  const mergedContributors = mergeContributor(
-    mergeContributor(prevContributors, nextFm.author ?? prevAuthor),
-    "resident",
-  );
-  const mergedFm: SpaceFrontmatter = {
-    ...prevFm,
-    ...nextFm,
-    author: prevAuthor,
-    contributors: mergedContributors,
-  };
-  return serializeSpaceMarkdown(mergedFm, nextBody);
+  return prepareResidentDeskMarkdownWrite(previousRaw, nextRaw).content;
 }
+
+const INLINE_MD_MEDIA_RE = /!\[([^\]]*)\]\((?:media:|\/api\/v1\/media\/)[a-f0-9]{64}\)/gi;
+const INLINE_TAG_MEDIA_RE = /\[image:media:[a-f0-9]{64}(?:\|([^\]]+))?\]/gi;
 
 export function buildExcerpt(body: string, maxChars = 140): string {
   const cleaned = body
+    .replace(INLINE_MD_MEDIA_RE, (_m, alt?: string) => {
+      const label = (alt ?? "").trim();
+      return label ? `[图：${label}]` : "[插画]";
+    })
+    .replace(INLINE_TAG_MEDIA_RE, (_m, alt?: string) => {
+      const label = (alt ?? "").trim();
+      return label ? `[图：${label}]` : "[插画]";
+    })
     .replace(/^#+\s+/gm, "")
     .replace(/\r?\n+/g, " ")
     .replace(/\s+/g, " ")

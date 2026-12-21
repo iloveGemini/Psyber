@@ -496,18 +496,20 @@ class _SettingsPageState extends State<SettingsPage> {
         return '作息、主动招呼与离线推送';
       case SettingsSection.perception:
         final p = snap?.perception;
-        if (p == null || !p.enabled) return '默认关闭（零静默采集）';
+        if (p == null) return '默认关闭（零静默采集）';
         final activeNames = <String>[
-          if (p.deskEnabled) '桌面',
-          if (p.placeEnabled) '地点',
-          if (p.phoneEnabled) '专注态',
-          if (p.weatherEnabled) '天气',
-          if (p.musicEnabled) '音乐',
-          if (p.routineEnabled) '节律',
-          if (p.ambientEnabled) '环境',
-          if (p.presenceEnabled) '在场感',
-          if (p.calendarBusyEnabled) '忙闲',
+          if (p.housePresenceEnabled) '同屋在场感',
+          if (p.enabled && p.deskEnabled) '桌面',
+          if (p.enabled && p.placeEnabled) '地点',
+          if (p.enabled && p.phoneEnabled) '专注态',
+          if (p.enabled && p.weatherEnabled) '天气',
+          if (p.enabled && p.musicEnabled) '音乐',
+          if (p.enabled && p.routineEnabled) '节律',
+          if (p.enabled && p.ambientEnabled) '环境',
+          if (p.enabled && p.presenceEnabled) '在场感',
+          if (p.enabled && p.calendarBusyEnabled) '忙闲',
         ];
+        if (!p.enabled && !p.housePresenceEnabled) return '默认关闭（零静默采集）';
         if (activeNames.isEmpty) return '已启用 · 尚未开启具体感知源';
         return '已开启 ${activeNames.length} 路 · ${activeNames.join(' / ')}';
       case SettingsSection.appearance:
@@ -8142,6 +8144,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
   String _ambientRegion = 'CN';
   bool _ambientAutoSyncTimezone = false;
   bool _presenceEnabled = false;
+  bool _housePresenceEnabled = false;
   bool _calendarBusyEnabled = false;
   bool _logEnabled = true;
   Map<String, String> _deskAppCategories = <String, String>{};
@@ -8307,6 +8310,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
     _ambientRegion = p.ambientRegion;
     _ambientAutoSyncTimezone = p.ambientAutoSyncTimezone;
     _presenceEnabled = p.presenceEnabled;
+    _housePresenceEnabled = p.housePresenceEnabled;
     _calendarBusyEnabled = p.calendarBusyEnabled;
     _logEnabled = p.logEnabled;
   }
@@ -8353,6 +8357,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
             'autoSyncTimezone': _ambientAutoSyncTimezone,
           },
           'presence': {'enabled': _presenceEnabled},
+          'housePresence': {'enabled': _housePresenceEnabled},
           'calendarBusy': {'enabled': _calendarBusyEnabled},
           'logEnabled': _logEnabled,
         },
@@ -8703,6 +8708,25 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
       key: const Key('perception_settings_section'),
       padding: const EdgeInsets.all(20),
       children: [
+        const _SectionLabel('同屋在场感（仅限 Psyber 屋内 · 独立可选）'),
+        _SurfaceBox(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: _QuietSwitchTile(
+              key: const Key('perception_house_presence_switch'),
+              contentPadding: const EdgeInsets.symmetric(vertical: 4),
+              title: '开启同屋可见（书架 / 唱片机 / 书桌）',
+              subtitle:
+                  '纯可选，不监控电脑其他应用。开启后，你在书架翻完哪一章、在唱片机听歌或单曲循环哪首歌、在书桌粘便利贴，$residentLabel 醒来时会轻轻知道；不想被看见随时一键关闭，关掉即刻清空痕迹。',
+              value: _housePresenceEnabled,
+              onChanged: (v) {
+                setState(() => _housePresenceEnabled = v);
+                unawaited(_savePerception());
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
         const _SectionLabel('感知采集上限（默认全部关闭）'),
         _SurfaceBox(
           child: Padding(

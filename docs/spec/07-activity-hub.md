@@ -211,11 +211,13 @@ CREATE TABLE IF NOT EXISTS hub_notes (
   body               TEXT NOT NULL,             -- 批注/短评正文
   spoiler_guard      INTEGER NOT NULL DEFAULT 1,-- 1=低于此进度自动折叠
   opened_by_other_at INTEGER,                   -- 另一方首次拆阅时间（防剧透回执）
+  reply_to_note_id   TEXT,                      -- 可选：回复的根纸条 ID（两层扁平接茬，回复子纸条自动拍平到顶层根纸条）
   created_at         INTEGER NOT NULL,
   updated_at         INTEGER NOT NULL,
   FOREIGN KEY (item_id) REFERENCES hub_items(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_hub_notes_item_anchor ON hub_notes(item_id, anchor_order, created_at);
+CREATE INDEX IF NOT EXISTS idx_hub_notes_reply_to ON hub_notes(reply_to_note_id);
 
 -- 4. 电子书章节派生索引（可随时从源文件重建）
 CREATE TABLE IF NOT EXISTS hub_book_chapters (
@@ -455,7 +457,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 **书房坐标与双向防剧透**：
 - `progress_unit = 'chapter'`（无章节的纸质手账也可手工填章号或百分比）；阅读进度文案按全书字符权重百分比计算（`formatBookProgressLabel`）；
 - 统一可比较锚点：`progress_value = chapterIndex * 100000 + clamp(paraIndex, 0, 99999)`（`chapterIndex` 1-based，`paraIndex` 0-based；未开始读为 `0`）；批注位置标签统一格式化为 `第 X 章 · 第 Y 段`；
-- `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`（`hub.add_note` 缺省 `note_type` 为 `"note"`），与影视共享同一套双向防剧透过滤与 `opened_by_other_at` 拆阅回执逻辑。
+- `kind === 'book'` 新增带位置锚点的批注默认 `spoilerGuard = true`（`hub.add_note` 缺省 `note_type` 为 `"note"`），与影视共享同一套双向防剧透过滤、`opened_by_other_at` 拆阅回执逻辑，以及 `reply_to_note_id` **两层扁平接茬回复**（回复子纸条自动拍平至根纸条；未显式传坐标时自动继承根纸条章节/集数位置与防剧透状态；被回复对方纸条仍处于防剧透锁定时拒绝回复；删除根纸条时将子回复提升为独立纸条防丢内容）；`<activity_hub>`、Pulse 信号与阅读器/详情页同步提供「对方在你读过/看过的章节新贴了纸条 / 接了你的纸条」的轻提醒。
 
 **暖纸阅读器交互补充（`app/lib/features/hub/book_reader_page.dart`）**：
 - **无感连续切章**：阅读器采用双向无限滚动视口（以当前锚点章为中心向上/向下按需加载相邻章节，并预取下一章），滚到章末无需点击「下一章」按钮即可无缝滑入下一章，向上回滚亦保持视口零跳动；顶栏进度、伴读视口与边栏「本章批注」随当前可视章节与段落实时同步；

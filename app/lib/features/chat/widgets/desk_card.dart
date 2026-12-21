@@ -58,11 +58,15 @@ class DeskCard extends StatelessWidget {
                   Icon(
                     card.isCapsuleConcealed
                         ? PhosphorIconsLight.seal
-                        : card.kind == 'checklist'
-                            ? PhosphorIconsLight.checkSquareOffset
-                            : PhosphorIconsLight.desk,
+                        : card.pinned
+                            ? PhosphorIconsLight.pushPin
+                            : card.kind == 'checklist'
+                                ? PhosphorIconsLight.checkSquareOffset
+                                : PhosphorIconsLight.desk,
                     size: 16,
-                    color: card.capsuleState == 'ready' ? colors.thresholdAmber : colors.accent,
+                    color: (card.capsuleState == 'ready' || card.pinned)
+                        ? colors.thresholdAmber
+                        : colors.accent,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -267,6 +271,7 @@ class _UserShareCardState extends State<UserShareCard> {
                 children: [
                   RichMessageText(
                     text: widget.share.content,
+                    mediaProfile: widget.profile,
                     baseStyle: PsyberTheme.editorialSerif.copyWith(
                       fontSize: 14,
                       height: 1.65,
@@ -274,11 +279,23 @@ class _UserShareCardState extends State<UserShareCard> {
                     ),
                   ),
                   if (widget.share.images.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    SpaceImageStrip(
-                      profile: widget.profile,
-                      imageRefs: widget.share.images,
-                      thumbSize: 80,
+                    Builder(
+                      builder: (_) {
+                        final inlineHashes = extractInlineMediaHashes(widget.share.content);
+                        final extraImages = widget.share.images.where((ref) {
+                          final h = ref.startsWith('media:') ? ref.substring(6).toLowerCase() : '';
+                          return h.isEmpty || !inlineHashes.contains(h);
+                        }).toList(growable: false);
+                        if (extraImages.isEmpty) return const SizedBox.shrink();
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: SpaceImageStrip(
+                            profile: widget.profile,
+                            imageRefs: extraImages,
+                            thumbSize: 80,
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ],
