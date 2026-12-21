@@ -1,6 +1,6 @@
 # Spec 10 · 「静室」空间壳（RoomShell）、材质分层与 `/ command` 交互规范
 
-> **状态**：Phase 1–3 已全量落地（v0.4，2026-12-16 · 含宽屏 `DeskPage`/`DrawerPage` Master-Detail 分栏与星图插槽，对齐 `DESIGN.md` 移动端抽屉与独处悬浮胶囊设计）
+> **状态**：Phase 1–3 已全量落地（v0.5，2026-12-21 · 含宽屏 `DeskPage`/`DrawerPage` Master-Detail 分栏与星图插槽；移动端已移除底部切换胶囊，统一通过左抽屉切换空间）
 > **目标**：将 Flutter 客户端从「以聊天为唯一根页、其他功能藏在侧栏二级跳转」演进为「**对话 / 空间 / 架子**」三足鼎立的静室空间壳，确立「纸做内容底、玻璃做浮层器皿」的材质分层，并将低频对话动作统一收拢进 `/ command`，同时为后续「记忆星图」预留沉浸画布插槽。
 
 ---
@@ -50,9 +50,9 @@
   - 左侧：**门态/头像入口**（点击呼出 `LeftArchiveDrawer`）。
   - 中央：当前空间标题（对话页保留紧凑玻璃门态胶囊；空间页承载 `书桌 · 抽屉 · 星图` 二级分段胶囊；架子页显示标题与搜索/添加动作）。
   - 右侧：**常用活动入口**（伴看 / 一起听，带活跃绿点）。
-- **分场景底部导航**：
+- **底部空间留白**：
   - **对话页**不放底栏，把完整底部留给 `AdaptiveComposer` 与长阅读空间；
-  - **独处页**（`空间` / `架子`）居中悬浮 3 格轻玻璃切换胶囊（`_SolitudeBottomSwitcher`，软键盘弹出时自动隐身）。
+  - **独处页**（`书桌` / `书架` / `唱片机` / `影院`）不再挂载底部悬浮切换胶囊，统一经由左上角按钮或左边缘右滑打开 `LeftArchiveDrawer` 切换空间（为阅读、浏览与星图保留完整底部空间）。
 
 ### 2.3 未来「记忆星图」沉浸插槽
 
@@ -98,7 +98,7 @@
 ## 5. 涉及文件与组件拆分清单
 
 ### 新增文件（Flutter `app/lib/`）
-- `features/shell/room_shell.dart`：顶层空间壳（桌面左栏 + 移动左抽屉 `LeftArchiveDrawer` + 独处悬浮切换胶囊 `_SolitudeBottomSwitcher` + `IndexedStack` + 全局快捷键 + `ActivityBannerSlot` + `MusicMiniCapsule`）
+- `features/shell/room_shell.dart`：顶层空间壳（桌面左栏 + 移动左抽屉 `LeftArchiveDrawer` + `IndexedStack` + 全局快捷键 + `ActivityBannerSlot`；移动端已移除 `_SolitudeBottomSwitcher`）
 - `features/space/space_hub_page.dart`：「空间」容器页（承接 `书桌 / 抽屉 / 星图占位` 二级切换与沉浸模式标记）
 - `features/space/starmap_slot.dart`：未来记忆星图沉浸画布占位插槽（`StarMapCanvasSlot`）
 - `features/chat/widgets/slash_command_menu.dart`：`/` 命令浮层与输入框胶囊态组件（`/wrap`、`/note`、`/urgent`）
@@ -117,7 +117,7 @@
 ## 6. 分期落地计划
 
 - **Phase 1 · 空间壳与信息架构落地（已落地）**
-  - 新建 `RoomShell`、`SpaceHubPage`、`StarMapCanvasSlot`、`PsyberGlassSurface`（移动端采用左抽屉 `LeftArchiveDrawer` + 非对话页 `_SolitudeBottomSwitcher`）；
+  - 新建 `RoomShell`、`SpaceHubPage`、`StarMapCanvasSlot`、`PsyberGlassSurface`（移动端后续已收敛为统一左抽屉 `LeftArchiveDrawer` 切换，移除底部胶囊）；
   - `ChatPage` / `DeskPage` / `DrawerPage` / `ShelfPage` 接入 `IndexedStack` 嵌入模式；
   - `DrawerPage` 内部拍平为单行 3 项；清理侧栏冗余「门缝纸条归档」。
 - **Phase 2 · `/ command` 落地与对话页减负**

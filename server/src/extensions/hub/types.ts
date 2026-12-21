@@ -124,6 +124,34 @@ export interface HubBookTocEntry {
   depth: number;
 }
 
+/** 书脊装帧版式（导入封面时按最左装订边色带识别并持久化） */
+export type HubBookSpinePattern =
+  | "split_h"
+  | "obi"
+  | "gradient"
+  | "tri_band"
+  | "framed"
+  | "linen";
+
+export const BOOK_SPINE_STYLE_VERSION = 4;
+
+export interface HubBookSpineStyle {
+  /** 算法版本号，升级后旧书自动懒重算 */
+  version: number;
+  /** 书脊装帧工艺：上下拼色 / 腰封 / 柔美纵向渐变 / 三段 / 精装双框 / 素雅棉麻 */
+  pattern: HubBookSpinePattern;
+  /** 主色调（或渐变顶部色，#RRGGBB） */
+  primaryColor: string;
+  /** 次色调（split_h/obi 的另一色段，或 gradient 的中段色） */
+  secondaryColor?: string;
+  /** 第三色调（gradient 的底部色） */
+  tertiaryColor?: string;
+  /** 上下分界比例（已避开主书名正中：偏顶 ~0.24 或偏底 ~0.72） */
+  splitRatio?: number;
+  /** 来源：封面采样或无封面确定性派生 */
+  source: "cover_sampled" | "seeded";
+}
+
 /** 书房电子书元数据结构（Spec 07 §7.3） */
 export interface HubBookMeta {
   format?: "epub" | "txt" | "md";
@@ -136,6 +164,8 @@ export interface HubBookMeta {
   publisher?: string;
   /** 与正文 spine 解耦的完整目录树（支持同文件 #fragment 子条目定位到具体段落） */
   tocEntries?: HubBookTocEntry[];
+  /** 导入或换封面时识别并持久化的书脊配色与装帧配方 */
+  spineStyle?: HubBookSpineStyle;
   [key: string]: unknown;
 }
 

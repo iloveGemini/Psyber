@@ -7,11 +7,14 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
+import '../../core/storage/session_storage.dart';
 import '../../core/models/models.dart';
 import '../../shared/theme.dart';
 import 'book_file_picker.dart';
 import 'book_reader_page.dart';
+import 'book_shelf_views.dart';
 import 'hub_models.dart';
+import 'reader_font_loader.dart';
 import 'shelf_detail_page.dart';
 
 /// 作品列表与直达消费基座（Spec 07 / Spec 12）：
@@ -70,6 +73,12 @@ class _ShelfPageState extends State<ShelfPage> {
   ({String id, String title})? _activeDetail;
   String? _playingItemId;
   String? _advancingEpisodeItemId;
+  BookShelfViewMode _bookViewMode = BookShelfViewMode.shelf;
+  String? _selectedHeroBookId;
+  String? _mobileSpinePreviewBookId;
+  Map<String, int> _bookStatusCounts = const <String, int>{};
+  int? _bookTotalCount;
+  final ScrollController _bookScrollCtrl = ScrollController();
   int _loadSeq = 0;
 
   @override
@@ -77,6 +86,8 @@ class _ShelfPageState extends State<ShelfPage> {
     super.initState();
     _selectedKind = widget.fixedKind ?? 'screen';
     widget.controller.hubRevisionNotifier.addListener(_onHubUpdated);
+    ReaderFontManager.instance.revision.addListener(_onReaderFontUpdated);
+    unawaited(ReaderFontManager.instance.ensureFontReady(ReaderFontFamily.serif));
     unawaited(_loadAll());
   }
 
@@ -87,6 +98,7 @@ class _ShelfPageState extends State<ShelfPage> {
       _selectedKind = widget.fixedKind!;
       _statusFilter = null;
       _activeDetail = null;
+      _mobileSpinePreviewBookId = null;
       _items = const <HubItemSummary>[];
       unawaited(_loadAll());
     }
@@ -95,8 +107,14 @@ class _ShelfPageState extends State<ShelfPage> {
   @override
   void dispose() {
     widget.controller.hubRevisionNotifier.removeListener(_onHubUpdated);
+    ReaderFontManager.instance.revision.removeListener(_onReaderFontUpdated);
+    _bookScrollCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onReaderFontUpdated() {
+    if (mounted) setState(() {});
   }
 
   void _onHubUpdated() {
@@ -137,11 +155,18 @@ class _ShelfPageState extends State<ShelfPage> {
       );
       if (!mounted || seq != _loadSeq) return;
       final ordered = _sortItemsForDisplay(kind, list);
+      final isUnfilteredBook = kind == 'book' && _statusFilter == null && _searchCtrl.text.trim().isEmpty;
       setState(() {
         _items = ordered;
+        if (isUnfilteredBook) {
+          _applyBookCounts(ordered);
+        }
         _loading = false;
         _error = null;
       });
+      if (kind == 'book' && !isUnfilteredBook) {
+        unawaited(_refreshBookCounts(seq));
+      }
     } on ApiException catch (e) {
       if (!mounted || seq != _loadSeq) return;
       setState(() {
@@ -157,12 +182,35 @@ class _ShelfPageState extends State<ShelfPage> {
     }
   }
 
+  void _applyBookCounts(List<HubItemSummary> allBooks) {
+    final counts = <String, int>{};
+    for (final s in allBooks) {
+      final st = s.userParticipant?.status;
+      if (st != null && st.isNotEmpty) {
+        counts[st] = (counts[st] ?? 0) + 1;
+      }
+    }
+    _bookStatusCounts = counts;
+    _bookTotalCount = allBooks.length;
+  }
+
+  Future<void> _refreshBookCounts(int seq) async {
+    try {
+      final allBooks = await widget.controller.listHubItems(kind: 'book');
+      if (!mounted || seq != _loadSeq || _selectedKind != 'book') return;
+      setState(() => _applyBookCounts(allBooks));
+    } catch (_) {
+      // 忽略筛选态下统计刷新失败
+    }
+  }
+
   void _switchKind(String nextKind) {
     if (_selectedKind == nextKind) return;
     setState(() {
       _selectedKind = nextKind;
       _statusFilter = null;
       _activeDetail = null;
+      _mobileSpinePreviewBookId = null;
       _items = const <HubItemSummary>[];
     });
     unawaited(_loadItems());
@@ -1136,7 +1184,7 @@ class _ShelfPageState extends State<ShelfPage> {
             effectiveSpaceTitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: PsyberTheme.editorialSerif.copyWith(
+            style: bookShelfSerifStyle(
               fontSize: 18,
               fontWeight: FontWeight.w600,
               color: colors.inkDeep,
@@ -1258,82 +1306,84 @@ class _ShelfPageState extends State<ShelfPage> {
 
     final body = Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
-        child: Column(
-          children: [
-            if (widget.scrollableHeader)
-              Expanded(
-                child: RefreshIndicator(
-                  onRefresh: () => _loadItems(silent: true),
-                  child: CustomScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    slivers: [
-                      if (widget.headerBanner != null)
-                        SliverToBoxAdapter(
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                            child: widget.headerBanner!,
-                          ),
-                        ),
-                      SliverToBoxAdapter(child: searchAndFilters),
-                      if (_loading)
-                        const SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-                        )
-                      else if (_error != null)
-                        SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: errorRetryView,
-                        )
-                      else if (_items.isEmpty)
-                        SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: Padding(
-                            padding: EdgeInsets.only(bottom: widget.bottomClearance),
-                            child: _buildEmptyState(),
-                          ),
-                        )
-                      else
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
-                          sliver: SliverList.separated(
-                            itemCount: _items.length,
-                            separatorBuilder: (_, __) => const SizedBox(height: 10),
-                            itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              )
-            else ...[
-              if (widget.headerBanner != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: widget.headerBanner!,
-                ),
-              searchAndFilters,
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                    : _error != null
-                        ? errorRetryView
-                        : _items.isEmpty
-                            ? _buildEmptyState()
-                            : RefreshIndicator(
-                                onRefresh: () => _loadItems(silent: true),
-                                child: ListView.separated(
-                                  padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+        constraints: BoxConstraints(maxWidth: isBook ? 960 : 820),
+        child: isBook
+            ? _buildBookShelfBody(errorRetryView)
+            : Column(
+                children: [
+                  if (widget.scrollableHeader)
+                    Expanded(
+                      child: RefreshIndicator(
+                        onRefresh: () => _loadItems(silent: true),
+                        child: CustomScrollView(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          slivers: [
+                            if (widget.headerBanner != null)
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                                  child: widget.headerBanner!,
+                                ),
+                              ),
+                            SliverToBoxAdapter(child: searchAndFilters),
+                            if (_loading)
+                              const SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                              )
+                            else if (_error != null)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: errorRetryView,
+                              )
+                            else if (_items.isEmpty)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Padding(
+                                  padding: EdgeInsets.only(bottom: widget.bottomClearance),
+                                  child: _buildEmptyState(),
+                                ),
+                              )
+                            else
+                              SliverPadding(
+                                padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+                                sliver: SliverList.separated(
                                   itemCount: _items.length,
                                   separatorBuilder: (_, __) => const SizedBox(height: 10),
                                   itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
                                 ),
                               ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else ...[
+                    if (widget.headerBanner != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                        child: widget.headerBanner!,
+                      ),
+                    searchAndFilters,
+                    Expanded(
+                      child: _loading
+                          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                          : _error != null
+                              ? errorRetryView
+                              : _items.isEmpty
+                                  ? _buildEmptyState()
+                                  : RefreshIndicator(
+                                      onRefresh: () => _loadItems(silent: true),
+                                      child: ListView.separated(
+                                        padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
+                                        itemCount: _items.length,
+                                        separatorBuilder: (_, __) => const SizedBox(height: 10),
+                                        itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                                      ),
+                                    ),
+                    ),
+                  ],
+                ],
               ),
-            ],
-          ],
-        ),
       ),
     );
 
@@ -1465,6 +1515,225 @@ class _ShelfPageState extends State<ShelfPage> {
         setState(() => _statusFilter = statusValue);
         unawaited(_loadItems());
       },
+    );
+  }
+
+  Widget _buildBookShelfBody(Widget errorRetryView) {
+    final token = widget.controller.profileNotifier.value?.token;
+    final residentName = _residentName();
+    final readingBooks = _items
+        .where((s) => s.userParticipant?.status == 'doing')
+        .toList(growable: false);
+    final showHero = !_loading &&
+        _error == null &&
+        readingBooks.isNotEmpty &&
+        _searchCtrl.text.trim().isEmpty &&
+        (_statusFilter == null || _statusFilter == 'doing');
+    final activeHero = showHero
+        ? readingBooks.firstWhere(
+            (s) => s.item.id == _selectedHeroBookId,
+            orElse: () => readingBooks.first,
+          )
+        : null;
+    final isMobileSpine = !widget.isWide && _bookViewMode == BookShelfViewMode.spine;
+    HubItemSummary? mobileSpinePreview;
+    if (isMobileSpine && _mobileSpinePreviewBookId != null) {
+      for (final s in _items) {
+        if (s.item.id == _mobileSpinePreviewBookId) {
+          mobileSpinePreview = s;
+          break;
+        }
+      }
+    }
+    final displayHero = (isMobileSpine && activeHero != null)
+        ? (mobileSpinePreview ?? activeHero)
+        : activeHero;
+    final isSpinePreviewOverride = isMobileSpine &&
+        activeHero != null &&
+        mobileSpinePreview != null &&
+        mobileSpinePreview.item.id != activeHero.item.id;
+    // 手机端书脊模式：所有书保留在整面木书墙里，点击书脊直接替换顶上展台卡（无顶卡时弹轻抽览窗）
+    final shelfItems = (activeHero == null || isMobileSpine)
+        ? _items
+        : _items.where((s) => s.item.id != activeHero.item.id).toList(growable: false);
+
+    void handleBookPrimaryTap(HubItemSummary summary) {
+      if (summary.item.bookHasContent) {
+        unawaited(_openBookReader(summary));
+      } else {
+        unawaited(_openDetail(summary));
+      }
+    }
+
+    return RefreshIndicator(
+      onRefresh: () => _loadItems(silent: true),
+      child: CustomScrollView(
+        controller: _bookScrollCtrl,
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          if (widget.headerBanner != null)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                child: widget.headerBanner!,
+              ),
+            ),
+          if (displayHero != null)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+                child: BookDeskHeroSection(
+                  readingBooks: readingBooks,
+                  activeBook: displayHero,
+                  residentName: residentName,
+                  coverUrl: _resolveCoverUrl(displayHero.item),
+                  authToken: token,
+                  headerLabel: isSpinePreviewOverride ? '书脊抽览' : '案头在读',
+                  isPreviewOverride: isSpinePreviewOverride,
+                  onResetPreview: isSpinePreviewOverride
+                      ? () => setState(() => _mobileSpinePreviewBookId = null)
+                      : null,
+                  onSelectHero: (id) => setState(() {
+                    _selectedHeroBookId = id;
+                    _mobileSpinePreviewBookId = null;
+                  }),
+                  onPrimaryTap: handleBookPrimaryTap,
+                  onOpenDetail: (s) => unawaited(_openDetail(s)),
+                ),
+              ),
+            ),
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+              child: BookShelfToolbar(
+                searchController: _searchCtrl,
+                statusFilter: _statusFilter,
+                viewMode: _bookViewMode,
+                statusCounts: _bookStatusCounts,
+                totalCount: _bookTotalCount ?? _items.length,
+                onStatusSelected: (status) {
+                  setState(() {
+                    _statusFilter = status;
+                    _mobileSpinePreviewBookId = null;
+                  });
+                  unawaited(_loadItems());
+                },
+                onSearchSubmitted: () {
+                  setState(() => _mobileSpinePreviewBookId = null);
+                  unawaited(_loadItems());
+                },
+                onSearchCleared: () {
+                  _searchCtrl.clear();
+                  setState(() => _mobileSpinePreviewBookId = null);
+                  unawaited(_loadItems());
+                },
+                onViewModeChanged: (mode) => setState(() {
+                  _bookViewMode = mode;
+                  if (mode != BookShelfViewMode.spine) {
+                    _mobileSpinePreviewBookId = null;
+                  }
+                }),
+              ),
+            ),
+          ),
+          if (_loading)
+            const SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else if (_error != null)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: errorRetryView,
+            )
+          else if (_items.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Padding(
+                padding: EdgeInsets.only(bottom: widget.bottomClearance),
+                child: _buildEmptyState(),
+              ),
+            )
+          else if (shelfItems.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16, 2, 16, 28 + widget.bottomClearance),
+                child: switch (_bookViewMode) {
+                  BookShelfViewMode.shelf => BookCoverShelfGrid(
+                      items: shelfItems,
+                      residentName: residentName,
+                      resolveCoverUrl: _resolveCoverUrl,
+                      authToken: token,
+                      onPrimaryTap: handleBookPrimaryTap,
+                      onOpenDetail: (s) => unawaited(_openDetail(s)),
+                      onContextMenu: (ctx, pos, s) =>
+                          unawaited(_showBookContextMenu(ctx, pos, s)),
+                    ),
+                  BookShelfViewMode.spine => BookSpineShelfView(
+                      items: shelfItems,
+                      residentName: residentName,
+                      resolveCoverUrl: _resolveCoverUrl,
+                      authToken: token,
+                      inlinePreview: !isMobileSpine,
+                      selectedBookId: isMobileSpine
+                          ? (displayHero?.item.id ?? _mobileSpinePreviewBookId)
+                          : null,
+                      onSelectBook: isMobileSpine
+                          ? (summary) {
+                              final heroVisible = activeHero != null &&
+                                  (!_bookScrollCtrl.hasClients ||
+                                      _bookScrollCtrl.offset < 130);
+                              if (heroVisible) {
+                                if (summary.item.id == displayHero?.item.id) {
+                                  handleBookPrimaryTap(summary);
+                                } else {
+                                  setState(
+                                    () => _mobileSpinePreviewBookId = summary.item.id,
+                                  );
+                                }
+                                return;
+                              }
+                              setState(() => _mobileSpinePreviewBookId = summary.item.id);
+                              unawaited(
+                                showBookSpinePreviewSheet(
+                                  context: context,
+                                  summary: summary,
+                                  residentName: residentName,
+                                  coverUrl: _resolveCoverUrl(summary.item),
+                                  authToken: token,
+                                  onPrimaryTap: () => handleBookPrimaryTap(summary),
+                                  onOpenDetail: () => unawaited(_openDetail(summary)),
+                                ).whenComplete(() {
+                                  if (mounted &&
+                                      _mobileSpinePreviewBookId == summary.item.id) {
+                                    setState(() => _mobileSpinePreviewBookId = null);
+                                  }
+                                }),
+                              );
+                            }
+                          : null,
+                      onPrimaryTap: handleBookPrimaryTap,
+                      onOpenDetail: (s) => unawaited(_openDetail(s)),
+                    ),
+                  BookShelfViewMode.list => BookRefinedListView(
+                      items: shelfItems,
+                      residentName: residentName,
+                      resolveCoverUrl: _resolveCoverUrl,
+                      authToken: token,
+                      onPrimaryTap: handleBookPrimaryTap,
+                      onOpenDetail: (s) => unawaited(_openDetail(s)),
+                      onContextMenu: (ctx, pos, s) =>
+                          unawaited(_showBookContextMenu(ctx, pos, s)),
+                    ),
+                },
+              ),
+            )
+          else
+            SliverToBoxAdapter(
+              child: SizedBox(height: 28 + widget.bottomClearance),
+            ),
+        ],
+      ),
     );
   }
 

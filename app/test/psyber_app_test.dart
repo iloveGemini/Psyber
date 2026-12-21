@@ -10152,7 +10152,7 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 初始为对话页，不显示底部独处胶囊，点击左上角呼出左侧滑出抽屉
+      // 初始为对话页，不显示底部胶囊，点击左上角呼出左侧滑出抽屉
       expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
       expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
       await tester.tap(find.byKey(const Key('left_drawer_button')));
@@ -10162,18 +10162,10 @@ void main() {
       expect(find.byKey(const Key('settings_button')), findsOneWidget);
       expect(find.byKey(const Key('quick_appearance_button')), findsOneWidget);
 
-      // 从左抽屉直达「书桌」：独处态底部悬浮 4 格胶囊出现（书桌 / 书架 / 唱片机 / 影院）
+      // 从左抽屉直达「书桌」：移动端不再显示底部悬浮切换胶囊
       await tester.tap(find.byKey(const Key('open_desk_entry')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
-      expect(
-        tester.getCenter(find.byKey(const Key('space_subtab_glass_capsule'))).dy,
-        greaterThan(600),
-      );
-      expect(find.byKey(const Key('space_subtab_desk')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_bookshelf')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_turntable')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_cinema')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
       expect(find.byType(DeskPage), findsOneWidget);
 
       // 书桌内顶部柔和分段胶囊切「我的抽屉」→「纸条」→「星图」
@@ -10191,18 +10183,27 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
 
-      // 底部独处胶囊可直接切换到「书架 / 唱片机 / 影院」，并继续保留底部胶囊
-      await tester.tap(find.byKey(const Key('space_subtab_bookshelf')));
+      // 通过左滑抽屉切换到「书架」与「影院」，全程不展示底部胶囊
+      await tester.tap(find.byKey(const Key('space_mobile_status_button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_bookshelf_entry')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('bookshelf_space_page')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
 
-      await tester.tap(find.byKey(const Key('space_subtab_cinema')));
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('bookshelf_space_page')),
+          matching: find.byKey(const Key('shelf_mobile_status_button')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_cinema_entry')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cinema_space_page')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
 
-      // 在影院页点左上角呼出抽屉并切回「对话」，底部独处胶囊随之隐藏
+      // 在影院页点左上角呼出抽屉并切回「对话」
       await tester.tap(
         find.descendant(
           of: find.byKey(const Key('cinema_space_page')),
@@ -10562,7 +10563,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('space_fullbleed_stack')), findsOneWidget);
-      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsOneWidget);
+      expect(find.byKey(const Key('space_subtab_glass_capsule')), findsNothing);
       expect(find.byKey(const Key('starmap_placeholder_view')), findsOneWidget);
     },
   );

@@ -286,6 +286,46 @@ class HubMusicLyricsView {
   }
 }
 
+/// 书籍导入或换封面时服务端持久化下来的书脊装帧配方。
+class HubBookSpineStyle {
+  const HubBookSpineStyle({
+    this.version = 4,
+    required this.pattern,
+    required this.primaryColor,
+    this.secondaryColor,
+    this.tertiaryColor,
+    this.splitRatio,
+    this.source = 'cover_sampled',
+  });
+
+  final int version;
+  /// 'split_h' | 'obi' | 'tri_band' | 'gradient' | 'framed' | 'linen'
+  final String pattern;
+  final String primaryColor;
+  final String? secondaryColor;
+  final String? tertiaryColor;
+  final double? splitRatio;
+  final String source;
+
+  factory HubBookSpineStyle.fromJson(Map<String, dynamic> json) {
+    final rawRatio = json['splitRatio'];
+    final parsedRatio = rawRatio is num
+        ? rawRatio.toDouble()
+        : (rawRatio is String ? double.tryParse(rawRatio) : null);
+    final splitRatio =
+        (parsedRatio != null && parsedRatio.isFinite) ? parsedRatio : null;
+    return HubBookSpineStyle(
+      version: _optInt(json['version']) ?? 1,
+      pattern: _optStr(json['pattern']) ?? 'linen',
+      primaryColor: _optStr(json['primaryColor']) ?? '#435C6B',
+      secondaryColor: _optStr(json['secondaryColor']),
+      tertiaryColor: _optStr(json['tertiaryColor']),
+      splitRatio: splitRatio,
+      source: _optStr(json['source']) ?? 'cover_sampled',
+    );
+  }
+}
+
 class HubItemRecord {
   const HubItemRecord({
     required this.id,
@@ -321,6 +361,7 @@ class HubItemRecord {
     this.bookFileName,
     this.bookIsbn,
     this.bookPublisher,
+    this.bookSpineStyle,
     this.lockedFields = const <String>[],
     this.enrichStatus = 'none',
     this.createdBy = 'user',
@@ -364,6 +405,7 @@ class HubItemRecord {
   final String? bookFileName;
   final String? bookIsbn;
   final String? bookPublisher;
+  final HubBookSpineStyle? bookSpineStyle;
   final List<String> lockedFields;
   final String enrichStatus;
   final String createdBy;
@@ -418,6 +460,9 @@ class HubItemRecord {
       bookFileName: _optStr(meta['fileName']),
       bookIsbn: _optStr(meta['isbn']),
       bookPublisher: _optStr(meta['publisher']),
+      bookSpineStyle: meta['spineStyle'] is Map<String, dynamic>
+          ? HubBookSpineStyle.fromJson(meta['spineStyle'] as Map<String, dynamic>)
+          : null,
       lockedFields: _strList(json['lockedFields']),
       enrichStatus: (json['enrichStatus'] ?? 'none').toString(),
       createdBy: (json['createdBy'] ?? 'user').toString(),
