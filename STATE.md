@@ -1,11 +1,19 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-20（书房阅读器 EPUB 目录树解耦与同文件 `#fragment` 跳转、短插页自动合并、批注按原文引用无损重锚落地；后端 383/383、客户端 159/159 全绿）。
+> 最后更新：2026-12-21（Psyber 四项生活愿望 + 门缝纸条拆阅回执 + 书架三视图/书脊墙与移除移动底胶囊全量落地并完成全部审查项修复与 Spec 10/12 同步；后端 398/398、客户端 168/168 全绿）。
 
-## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 已验收，书房阅读器一、二步优化完成）
+## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **同屋互动 5 项增强与门缝纸条拆阅回执（`docs/` + `prompts/` + `server/` + `app/`，2026-12-21）**：
+  - **门缝纸条拆阅回执**：`EventStore.openDoorNote` 首次拆阅写入 `door_note.opened` 系统事实进 `<events_notice>` 与 Pulse 态势板（`listHistory` 与客户端时间线/气泡全链路过滤绝不误入聊天框）；修复抽屉「门缝纸条」页点开未拆阅纸条未调用 `openDoorNote` 的缺口。
+  - **书架/影院两层批注接茬 + 读过章节轻提醒**：SQLite v17 为 `hub_notes` 新增 `reply_to_note_id`（回复子纸条自动拍平至顶层根纸条严格两层不盖楼、防剧透未拆阅拒绝回复、删根纸条时子回复自动升为独立纸条防丢失）；`hub.add_note`/`hub.get`/`POST /hub/items/:id/notes` 全链路透传；`HubService` 双向生成 `recentNoteHint` 与 `<activity_hub>`/Pulse 细化提示（批注提示按 `book`/`screen` 区分「读过/看过」，`unseenMap` 保留 `noteUpdatedAt` 防进度覆盖），客户端 `ShelfDetailPage`/`ReaderNotesListView`/`BookReaderPage` 划线叠卡支持两层接茬，`BookReaderPage` 顶部渲染「TA 在你读过的章节新贴了纸条 · 去看看」轻提醒胶囊（已避让 `topSafe`）。
+  - **书桌置顶便利贴双向粘/回粘**：`fs_write`（`space="desk"`）新增可选 `pinned` / `kind` 参数自动合并极薄 Frontmatter 并返回置顶回执与 `DeskCard(pinned)` 图钉徽章；`<desk>` 置顶区扩至 5 张并标注「我粘的 / 对方粘的 / 共创」；客户端 `DeskPage` 置顶便利贴墙新增「+ 粘一张」与单卡「回粘一张」快捷交互。
+  - **书桌/抽屉/分享卡正文 `media:<hash>` 图文混排**：`RichMessageText` 支持 `mediaProfile` 内联渲染 `![说明](media:<hash>)` 与 `[image:media:<hash>(|说明)?]`（圆角暖纸插画卡 + 点击全屏灯箱 + 底部画廊按 `extractInlineMediaHashes` 自动去重），编辑器 `SpaceImagePickerBar` 支持一键「插图」到正文；后端 `buildExcerpt` 清洗媒体标记为 `[图：说明]`/`[插画]` 且受 `media_cleanup` GC 持久保护。
+  - **独立可选「同屋在场感」**：新增 `perception.housePresence.enabled`（默认 `false`，独立于桌面监控总开关 `perception.enabled`）与轻量 `HousePresenceTracker`（零新表、6h 余温 TTL，仅记书架翻章、唱片机听歌/单曲循环累次、书桌动笔，自动忽略 `emitter='agent'`）；开启后向对话/独处唤醒注入 `<house_presence>`，设置页「余光感知」顶部一键开关且关闭即刻清空痕迹；同步更新 `prompts/main.md`（v30）与 Spec 07/09/`API.md`。
+  - **书架三视图/书脊墙改版与移动端底胶囊收敛（`server/` + `app/` + `docs/`，2026-12-21）**：新增 `book_spine.ts`（封面折痕色带提取 + 旧书有界并发懒回填 + `pixelOffset` 边界校验）与 `book_shelf_views.dart`（封面书架 / 竖排书脊墙 / 精简列表 + 案头在读；桌面端书脊改为点击选中再点打开消除悬停跳动，修正 `leanLeft` 命名与倾靠间距）；`room_shell.dart` 移除移动端 `_SolitudeBottomSwitcher` 统一走左抽屉切空间，并同步 Spec 10/12。
+  - **审查加固与测试覆盖**：修复白噪音 `breeze`/`coffee` 映射、门缝纸条回执同事务/失败回滚/弹窗即时刷新与 emoji 码点截断、书桌编辑触发同屋在场感、正文插图 `insertInlineMediaRef` 去重与删附件提醒、`extractInlineMediaHashes` 跳过代码块、批注父节点批量查询；新增 `server/tests/book_spine.test.ts`、`server/tests/psyber_wishes.test.ts`（5/5）、`app/test/psyber_wishes_test.dart`（5/5）、`app/test/book_shelf_views_test.dart`（4/4）；后端全量 **398/398 pass**、客户端全量 **168/168 pass**。
 - **修复 iOS 自动续签复用旧描述文件（`app/scripts/` + `docs/howto/ios-auto-resign.md`，2026-12-20）**：`ios_resign.sh` 改为按描述文件真实到期日判定续签与提醒（默认剩余 ≤ 2 天续签、≤ 1 天提醒，支持 `IOS_RENEW_BEFORE_DAYS` 与 `--renew`），临期或 `--renew` 时先备份移走匹配 `Runner` 的旧 Xcode 自动管理 `.mobileprovision` 再调 `xcodebuild -allowProvisioningUpdates`（失败自动还原），校验到期时间往后顺延后才推进 `last_success_at`（日常 `run-now` 仅推包不打乱续签记录）；`ios_resign_schedule.sh run-now` 透传 `--renew`/`--dry-run`。9 个模拟场景全过，实机已真续签至 `2026-12-27 16:34`。
 - **书房阅读器交互优化 · 第一、二步（`server/` + `app/`，2026-12-20）**：
   - **第一步（移动端「上轻下重」5-Tab 底座）**：精简移动端顶栏，底部新增 `目录 / 批注 / 进度 / 主题 / 排版` 5-Tab 统一面板（含 3×2 纸张主题色卡、低矮排版面板、可拖进度条与同轨 TA 进度点、跨章「返回原进度」胶囊、目录「去底部/回当前章」、批注概览卡及全局浮层避让）。
@@ -37,7 +45,7 @@
 - **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-20）**：`bun run typecheck` 零错误；全量 `bun test` **383/383 pass**（64 个文件，6148 断言）。
-- **`app/`（2026-12-20）**：`dart analyze` 零问题；全量 `flutter test --no-pub` **159/159 pass**。
+- **`server/`（2026-12-21）**：`bun run typecheck` 零错误；全量 `bun test` **398/398 pass**（66 个文件，6307 断言）。
+- **`app/`（2026-12-21）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **168/168 pass**。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

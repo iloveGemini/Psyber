@@ -312,12 +312,14 @@ class SpaceHubPage extends StatelessWidget {
     final iconColor = darkOverlay ? const Color(0xFFE8E2D6) : colors.inkDeep;
 
     Widget wrapActionButton({
+      Key? buttonKey,
       required String tooltip,
       required IconData icon,
       required double size,
       required VoidCallback onPressed,
     }) {
       final btn = IconButton(
+        key: buttonKey,
         tooltip: tooltip,
         onPressed: onPressed,
         icon: Icon(icon, size: size, color: iconColor),
@@ -350,6 +352,7 @@ class SpaceHubPage extends StatelessWidget {
               children: [
                 if (onOpenMobileStatus != null)
                   wrapActionButton(
+                    buttonKey: const Key('space_mobile_status_button'),
                     tooltip: '打开侧边栏',
                     icon: PhosphorIconsLight.sidebarSimple,
                     size: 20,

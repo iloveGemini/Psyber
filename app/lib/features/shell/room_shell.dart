@@ -25,7 +25,7 @@ import '../space/space_hub_page.dart';
 /// 空间优先主壳（RoomShell · Spec 12）：
 /// - 承接 5 个平行一级生活空间：对话 / 书桌（含抽屉与星图）/ 书架 / 唱片机 / 影院；
 /// - 桌面端（>= 920px）左侧固定静室侧边栏原地切换，`IndexedStack` 保活各空间状态；
-/// - 移动端（< 920px）同构左滑抽屉 + 独处空间底部居中 4 格轻玻璃切换胶囊；
+/// - 移动端（< 920px）同构左滑抽屉切换各空间；
 /// - 跨空间常驻：放映伴看/伴读浮条（ActivityBannerSlot）、迷你唱片胶囊（MusicMiniCapsule）、全局快捷键（⌘, / ⌘\ / ⇧⌘M）。
 class RoomShell extends StatefulWidget {
   const RoomShell({
@@ -218,12 +218,7 @@ class _RoomShellState extends State<RoomShell> {
         child: ValueListenableBuilder<SettingsSnapshot?>(
           valueListenable: widget.controller.settingsNotifier,
           builder: (context, settings, _) {
-            final showHubSpaces = settings == null || settings.hubEnabled;
             final activeDestination = _effectiveDestination(settings);
-            final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-            final showSolitudeBottomSwitcher =
-                !isWide && activeDestination != RoomNavDestination.chat && !keyboardOpen;
-            final mobileSolitudeBottomClearance = !isWide ? 76.0 : 0.0;
             return PsyberLinkScope(
               onOpenLink: (url) => unawaited(
                 openPsyberLink(context, widget.controller, url),
@@ -300,8 +295,7 @@ class _RoomShellState extends State<RoomShell> {
                                       imagePicker: widget.imagePicker,
                                       showTopSwitcher: !isWide,
                                       hasTopActivityBanner: hasTopActivityBanner,
-                                      bottomInsetClearance:
-                                          mobileSolitudeBottomClearance,
+                                      bottomInsetClearance: 0.0,
                                       onOpenMobileStatus: _openMobileLeftDrawer,
                                       onOpenRightActivity: _openRightActivity,
                                       isWide: isWide,
@@ -316,8 +310,7 @@ class _RoomShellState extends State<RoomShell> {
                                       isWide: isWide,
                                       desktopSidebarCollapsed: !_showDesktopSidebar,
                                       hasTopActivityBanner: hasTopActivityBanner,
-                                      bottomClearance:
-                                          mobileSolitudeBottomClearance,
+                                      bottomClearance: 0.0,
                                       imagePicker: widget.imagePicker,
                                       onDiscussInChat: () => _selectDestination(
                                         RoomNavDestination.chat,
@@ -333,8 +326,7 @@ class _RoomShellState extends State<RoomShell> {
                                       isWide: isWide,
                                       desktopSidebarCollapsed: !_showDesktopSidebar,
                                       hasTopActivityBanner: hasTopActivityBanner,
-                                      bottomClearance:
-                                          mobileSolitudeBottomClearance,
+                                      bottomClearance: 0.0,
                                       imagePicker: widget.imagePicker,
                                       onDiscussInChat: () => _selectDestination(
                                         RoomNavDestination.chat,
@@ -350,8 +342,7 @@ class _RoomShellState extends State<RoomShell> {
                                       isWide: isWide,
                                       desktopSidebarCollapsed: !_showDesktopSidebar,
                                       hasTopActivityBanner: hasTopActivityBanner,
-                                      bottomClearance:
-                                          mobileSolitudeBottomClearance,
+                                      bottomClearance: 0.0,
                                       imagePicker: widget.imagePicker,
                                       onDiscussInChat: () => _selectDestination(
                                         RoomNavDestination.chat,
@@ -585,48 +576,6 @@ class _RoomShellState extends State<RoomShell> {
                                   ),
                                 ),
                               ),
-                            if (showSolitudeBottomSwitcher)
-                              Positioned(
-                                left: 16,
-                                right: 16,
-                                bottom: 0,
-                                child: SafeArea(
-                                  top: false,
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(bottom: 12),
-                                    child: Center(
-                                      child: ListenableBuilder(
-                                        listenable: Listenable.merge(<Listenable>[
-                                          widget.controller.deskUnseenCountNotifier,
-                                          widget.controller
-                                              .pendingIncomingDrawerRequestCountNotifier,
-                                          widget.controller.bookUnseenCountNotifier,
-                                          widget.controller.musicUnseenCountNotifier,
-                                          widget.controller.screenUnseenCountNotifier,
-                                        ]),
-                                        builder: (context, _) =>
-                                            _SolitudeBottomSwitcher(
-                                          activeDestination: activeDestination,
-                                          showHubSpaces: showHubSpaces,
-                                          deskBadgeCount: widget
-                                                  .controller.deskUnseenCountNotifier.value +
-                                              widget.controller
-                                                  .pendingIncomingDrawerRequestCountNotifier
-                                                  .value,
-                                          bookUnseenCount: widget
-                                              .controller.bookUnseenCountNotifier.value,
-                                          musicUnseenCount: widget
-                                              .controller.musicUnseenCountNotifier.value,
-                                          screenUnseenCount: widget
-                                              .controller.screenUnseenCountNotifier.value,
-                                          darkOverlay: _isFullBleed,
-                                          onSelect: _selectDestination,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
                           ],
                         ),
                       ),
@@ -636,150 +585,6 @@ class _RoomShellState extends State<RoomShell> {
               ),
             );
           },
-        ),
-      ),
-    );
-  }
-}
-
-/// 移动端「独处」态底部悬浮切换胶囊（书桌 / 书架 / 唱片机 / 影院），仅在非对话页且软键盘收起时显示。
-class _SolitudeBottomSwitcher extends StatelessWidget {
-  const _SolitudeBottomSwitcher({
-    required this.activeDestination,
-    required this.showHubSpaces,
-    required this.deskBadgeCount,
-    required this.bookUnseenCount,
-    required this.musicUnseenCount,
-    required this.screenUnseenCount,
-    required this.darkOverlay,
-    required this.onSelect,
-  });
-
-  final RoomNavDestination activeDestination;
-  final bool showHubSpaces;
-  final int deskBadgeCount;
-  final int bookUnseenCount;
-  final int musicUnseenCount;
-  final int screenUnseenCount;
-  final bool darkOverlay;
-  final ValueChanged<RoomNavDestination> onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    final glassTint = darkOverlay
-        ? const Color(0xFF1D2633).withValues(alpha: 0.72)
-        : null;
-    final glassBorder = darkOverlay
-        ? const Color(0xFFE8E2D6).withValues(alpha: 0.16)
-        : null;
-    return PsyberGlassSurface(
-      key: const Key('space_subtab_glass_capsule'),
-      borderRadius: BorderRadius.circular(24),
-      tintColor: glassTint,
-      borderColor: glassBorder,
-      padding: const EdgeInsets.all(4),
-      showShadow: true,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _SolitudeNavPill(
-            key: const Key('space_subtab_desk'),
-            label: '书桌',
-            badgeCount: deskBadgeCount,
-            selected: activeDestination == RoomNavDestination.desk,
-            darkOverlay: darkOverlay,
-            onTap: () => onSelect(RoomNavDestination.desk),
-          ),
-          if (showHubSpaces) ...[
-            _SolitudeNavPill(
-              key: const Key('space_subtab_bookshelf'),
-              label: '书架',
-              badgeCount: bookUnseenCount,
-              selected: activeDestination == RoomNavDestination.bookshelf,
-              darkOverlay: darkOverlay,
-              onTap: () => onSelect(RoomNavDestination.bookshelf),
-            ),
-            _SolitudeNavPill(
-              key: const Key('space_subtab_turntable'),
-              label: '唱片机',
-              badgeCount: musicUnseenCount,
-              selected: activeDestination == RoomNavDestination.turntable,
-              darkOverlay: darkOverlay,
-              onTap: () => onSelect(RoomNavDestination.turntable),
-            ),
-            _SolitudeNavPill(
-              key: const Key('space_subtab_cinema'),
-              label: '影院',
-              badgeCount: screenUnseenCount,
-              selected: activeDestination == RoomNavDestination.cinema,
-              darkOverlay: darkOverlay,
-              onTap: () => onSelect(RoomNavDestination.cinema),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _SolitudeNavPill extends StatelessWidget {
-  const _SolitudeNavPill({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-    this.badgeCount = 0,
-    this.darkOverlay = false,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-  final int badgeCount;
-  final bool darkOverlay;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final selectedBg = darkOverlay
-        ? const Color(0xFFE8E2D6).withValues(alpha: 0.18)
-        : colors.accentSoft;
-    final selectedFg = darkOverlay ? const Color(0xFFF3EFE6) : colors.inkDeep;
-    final idleFg = darkOverlay
-        ? const Color(0xFFC3BEB4).withValues(alpha: 0.82)
-        : colors.inkQuiet;
-    return Material(
-      color: selected ? selectedBg : Colors.transparent,
-      borderRadius: BorderRadius.circular(20),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  color: selected ? selectedFg : idleFg,
-                ),
-              ),
-              if (badgeCount > 0) ...[
-                const SizedBox(width: 4),
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    color: colors.thresholdAmber,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
-          ),
         ),
       ),
     );

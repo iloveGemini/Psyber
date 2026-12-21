@@ -21,6 +21,7 @@ import {
   type ParsedBookImage,
   type ParsedBookResult,
 } from "./book_parser.ts";
+import { extractBookSpineStyle } from "./book_spine.ts";
 import {
   buildNeteaseExternalRef,
   downloadMusicCover,
@@ -86,6 +87,7 @@ import {
 } from "./tmdb.ts";
 import {
   BOOK_CHAPTER_STRIDE,
+  BOOK_SPINE_STYLE_VERSION,
   decodeBookProgress,
   encodeBookProgress,
   formatBookNoteAnchorLabel,
@@ -400,6 +402,12 @@ export class HubService {
   private readonly enrichSeq = new Map<string, number>();
   private readonly resynthControllers = new Map<string, AbortController>();
   private readonly tocDepthBackfilled = new Set<string>();
+  private readonly inFlightSpineBackfill = new Map<string, Promise<void>>();
+  private readonly spineBackfillQueue: Array<{ itemId: string; coverMediaHash: string }> = [];
+  private readonly spineBackfillQueuedIds = new Set<string>();
+  private readonly spineBackfillAttempted = new Set<string>();
+  private spineBackfillUpdatedSinceNotify = 0;
+  private spineBackfillLastUpdatedId: string | null = null;
   private activeMusicTracker: ActiveMusicPlaybackTracker | null = null;
   private stopped = false;
 
@@ -428,6 +436,8 @@ export class HubService {
       ac.abort(new Error("HUB_STOPPED"));
     }
     this.resynthControllers.clear();
+    this.spineBackfillQueue.length = 0;
+    this.spineBackfillQueuedIds.clear();
   }
 
   /** 等待所有已调度的分集剧情归档与 TMDB 补全任务落地（测试与优雅收尾用） */
@@ -442,6 +452,12 @@ export class HubService {
       ...Array.from(this.inFlightPlots.values()),
       ...Array.from(this.inFlightEnrich.values()),
     ]);
+    while (this.inFlightSpineBackfill.size > 0 || this.spineBackfillQueue.length > 0) {
+      if (this.stopped) break;
+      this.pumpBookSpineBackfill();
+      if (this.inFlightSpineBackfill.size === 0) break;
+      await Promise.allSettled(Array.from(this.inFlightSpineBackfill.values()));
+    }
   }
 
   // ── TMDB 凭证（强制 0600 存 credentials.json） ────────────────────────────
@@ -678,6 +694,13 @@ export class HubService {
 
     for (const row of rows) {
       const item = mapItemRow(row);
+      if (
+        item.kind === "book" &&
+        item.coverMediaHash &&
+        item.meta.spineStyle?.version !== BOOK_SPINE_STYLE_VERSION
+      ) {
+        this.scheduleBookSpineBackfill(item.id, item.coverMediaHash);
+      }
       if (qLower) {
         const albumHint = typeof item.meta.albumName === "string" ? item.meta.albumName : "";
         const haystack =
@@ -3581,11 +3604,25 @@ export class HubService {
     });
     const locked = new Set(existing.lockedFields);
     locked.add("cover_media_hash");
-    this.deps.db
-      .query(
-        "UPDATE hub_items SET cover_media_hash = ?, locked_fields_json = ?, updated_at = ? WHERE id = ?",
-      )
-      .run(asset.hash, JSON.stringify(Array.from(locked)), nowMs, itemId);
+    if (existing.kind === "book") {
+      this.spineBackfillAttempted.delete(itemId);
+      const spineStyle = await extractBookSpineStyle(bytes, normalizedMime, itemId);
+      const nextMeta: HubBookMeta = {
+        ...(existing.meta as HubBookMeta),
+        spineStyle,
+      };
+      this.deps.db
+        .query(
+          "UPDATE hub_items SET cover_media_hash = ?, meta_json = ?, locked_fields_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(asset.hash, JSON.stringify(nextMeta), JSON.stringify(Array.from(locked)), nowMs, itemId);
+    } else {
+      this.deps.db
+        .query(
+          "UPDATE hub_items SET cover_media_hash = ?, locked_fields_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(asset.hash, JSON.stringify(Array.from(locked)), nowMs, itemId);
+    }
     this.deps.onUpdated?.(itemId);
     return this.getItemById(itemId)!;
   }
@@ -3789,9 +3826,10 @@ export class HubService {
       await this.persistParsedBookImages(parsed.images, nowMs);
     }
 
-    // 封面提取（未锁定封面或新书时写入 media/）
+    // 封面提取（未锁定封面或新书时写入 media/）并同步识别双色/色带书脊配方
     const locked = new Set(item.lockedFields);
     let coverMediaHash = item.coverMediaHash;
+    let extractedSpineStyle = (item.meta as HubBookMeta).spineStyle;
     if (parsed.cover && (!coverMediaHash || !locked.has("cover_media_hash"))) {
       try {
         const asset = await this.deps.media.save({
@@ -3802,6 +3840,12 @@ export class HubService {
           nowMs,
         });
         coverMediaHash = asset.hash;
+        this.spineBackfillAttempted.delete(item.id);
+        extractedSpineStyle = await extractBookSpineStyle(
+          parsed.cover.bytes,
+          parsed.cover.mimeType,
+          item.id,
+        );
       } catch {
         // 封面入库失败不阻断正文导入
       }
@@ -3826,6 +3870,7 @@ export class HubService {
       fileName: path.basename(filename),
       ...(parsed.isbn && !item.meta.isbn ? { isbn: parsed.isbn } : {}),
       ...(parsed.publisher && !item.meta.publisher ? { publisher: parsed.publisher } : {}),
+      ...(extractedSpineStyle ? { spineStyle: extractedSpineStyle } : {}),
     };
     if (parsed.tocEntries && parsed.tocEntries.length > 0) {
       nextMeta.tocEntries = parsed.tocEntries;
@@ -4089,6 +4134,87 @@ export class HubService {
     return updates.length;
   }
 
+  /** 已入库旧书懒回填书脊配色配方（有界并发队列，仅更新 meta_json，批量合并通知，避免冷启动并发风暴）。 */
+  private scheduleBookSpineBackfill(itemId: string, coverMediaHash: string): void {
+    if (this.stopped) return;
+    if (
+      this.spineBackfillAttempted.has(itemId) ||
+      this.inFlightSpineBackfill.has(itemId) ||
+      this.spineBackfillQueuedIds.has(itemId)
+    ) {
+      return;
+    }
+    this.spineBackfillQueuedIds.add(itemId);
+    this.spineBackfillQueue.push({ itemId, coverMediaHash });
+    this.pumpBookSpineBackfill();
+  }
+
+  private pumpBookSpineBackfill(): void {
+    const MAX_CONCURRENCY = 2;
+    while (
+      !this.stopped &&
+      this.inFlightSpineBackfill.size < MAX_CONCURRENCY &&
+      this.spineBackfillQueue.length > 0
+    ) {
+      const task = this.spineBackfillQueue.shift()!;
+      this.spineBackfillQueuedIds.delete(task.itemId);
+      if (this.spineBackfillAttempted.has(task.itemId) || this.inFlightSpineBackfill.has(task.itemId)) {
+        continue;
+      }
+
+      const job = (async () => {
+        const media = await this.deps.media.read(task.coverMediaHash);
+        if (this.stopped) return;
+        if (!media || media.expired || media.bytes.byteLength === 0) {
+          this.spineBackfillAttempted.add(task.itemId);
+          return;
+        }
+        const spineStyle = await extractBookSpineStyle(media.bytes, media.mimeType, task.itemId);
+        if (this.stopped) return;
+        const latest = this.getItemById(task.itemId);
+        if (!latest || latest.kind !== "book" || latest.coverMediaHash !== task.coverMediaHash) {
+          return;
+        }
+        if (latest.meta.spineStyle?.version === BOOK_SPINE_STYLE_VERSION) {
+          this.spineBackfillAttempted.add(task.itemId);
+          return;
+        }
+        const nextMeta: HubBookMeta = {
+          ...(latest.meta as HubBookMeta),
+          spineStyle,
+        };
+        this.deps.db
+          .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+          .run(JSON.stringify(nextMeta), task.itemId);
+        this.spineBackfillAttempted.add(task.itemId);
+        this.spineBackfillUpdatedSinceNotify += 1;
+        this.spineBackfillLastUpdatedId = task.itemId;
+      })()
+        .catch(() => {
+          // 临时异常不写入 spineBackfillAttempted，允许后续列表访问重试
+        })
+        .finally(() => {
+          this.inFlightSpineBackfill.delete(task.itemId);
+          if (!this.stopped) {
+            this.pumpBookSpineBackfill();
+            const drained =
+              this.inFlightSpineBackfill.size === 0 && this.spineBackfillQueue.length === 0;
+            if (
+              this.spineBackfillLastUpdatedId &&
+              (drained || this.spineBackfillUpdatedSinceNotify >= 6)
+            ) {
+              const notifyId = this.spineBackfillLastUpdatedId;
+              this.spineBackfillUpdatedSinceNotify = 0;
+              this.spineBackfillLastUpdatedId = null;
+              this.deps.onUpdated?.(notifyId);
+            }
+          }
+        });
+
+      this.inFlightSpineBackfill.set(task.itemId, job);
+    }
+  }
+
   /** 旧库已入库的 EPUB 无损按需回填目录缩进层级（不改 chapter_index 与正文）。 */
   private maybeBackfillTocDepths(
     item: HubItemRecord,
@@ -4217,6 +4343,14 @@ export class HubService {
             depth: c.depth ?? 0,
           }));
 
+    const unseenMap = this.readUnseenMap();
+    const unseenEntry = unseenMap[itemId];
+    const hasUnreadNote =
+      unseenEntry?.reason === "note" || typeof unseenEntry?.noteUpdatedAt === "number";
+    const recentNoteHint = hasUnreadNote
+      ? this.computeRecentNoteHintForUser(summary.item, summary.participants.user)
+      : null;
+
     return {
       itemId,
       title: summary.item.title,
@@ -4311,14 +4445,6 @@ export class HubService {
     });
 
     const footnotes = this.resolveBookChapterFootnotes(itemId, chapterIndex, paragraphs);
-
-    const unseenMap = this.readUnseenMap();
-    const unseenEntry = unseenMap[itemId];
-    const hasUnreadNote =
-      unseenEntry?.reason === "note" || typeof unseenEntry?.noteUpdatedAt === "number";
-    const recentNoteHint = hasUnreadNote
-      ? this.computeRecentNoteHintForUser(summary.item, summary.participants.user)
-      : null;
 
     return {
       itemId,

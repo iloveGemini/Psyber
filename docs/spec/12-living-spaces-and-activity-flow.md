@@ -44,7 +44,7 @@
 - **移动端（`< 920px`）**：
   - **左滑抽屉（`LeftArchiveDrawer`）**：与桌面左侧栏同构，承接双人状态、5 个一级空间直达与设置/外观。
   - **对话页**：无底栏，完整底部留给 `AdaptiveComposer`。
-  - **独处空间（`书桌 / 书架 / 唱片机 / 影院`）**：底部居中悬浮 4 格轻玻璃切换胶囊（`_SolitudeBottomSwitcher`），刚好 4 格不拥挤，软键盘弹出自动隐藏；切入 `书桌 → 星图` 时自动进入 `fullBleed` 暗色玻璃态。
+  - **对话页与独处空间（`书桌 / 书架 / 唱片机 / 影院`）**：均不挂底栏切换胶囊，统一由 `LeftArchiveDrawer` 切换各空间（2026-12-21 已移除原 `_SolitudeBottomSwitcher`，腾出完整底部视口）；切入 `书桌 → 星图` 时自动进入 `fullBleed` 暗色玻璃态。
 
 ### 2.3 「书桌」合并后内部分区守卫
 
@@ -192,7 +192,7 @@
 - **根级双浮层与壳层**：
   - `main.dart`（`MaterialApp.builder`）：挂载统一根级浮层宿主（托管 `MusicMiniCapsule` 与 `ChatFloatBubble`），由集中显隐控制器感知当前空间、路由及宽屏阅读器侧栏展开态；
   - `features/hub/book_reader_page.dart`：移除局部重复挂载的 `MusicMiniCapsule`，顶栏/菜单增加直达 `ShelfDetailPage`（书籍手账与批注）的入口，并向外同步右侧分栏展开态供气泡互斥隐藏；
-  - `features/shell/room_shell.dart`：`IndexedStack` 挂载 5 个一级空间（`对话 / 书桌 / 书架 / 唱片机 / 影院`）；`_SolitudeBottomSwitcher` 更新为 `书桌 / 书架 / 唱片机 / 影院` 4 格；
+  - `features/shell/room_shell.dart`：`IndexedStack` 挂载 5 个一级空间（`对话 / 书桌 / 书架 / 唱片机 / 影院`）；移动端移除底部悬浮胶囊 `_SolitudeBottomSwitcher`，统一走 `LeftArchiveDrawer` 切换；
   - `features/chat/widgets/app_drawers.dart`：`RoomNavDestination` 更新为 5 项；`RightActivityDrawer` & `ActivityPopoverCard` 升级为「最近活动」（新增「最近在读」卡片与「独看记录」入口）；
   - 新增 `features/chat/widgets/chat_float_bubble.dart`：根级悬浮对话气泡与轻玻璃迷你对话窗（直连主 `AppController` 对话流，不修改用户消息内容）。
 - **空间与页面改造**：
