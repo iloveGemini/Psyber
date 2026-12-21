@@ -83,7 +83,7 @@ export interface RecallResult {
   renderedBlock: string | null;
   /** 决策门控输出的 needs_memory 概率（未使用门控时为 null） */
   gateScore?: number | null;
-  /** 是否因决策模型超时/异常而降级到规则召回 */
+  /** 是否因决策/精排模型超时或异常触发降级（decision 超时不退回 FTS5/规则塞卡，改为轻提醒） */
   timedOut?: boolean;
   /** 本轮是否实际执行了决策门控与精排 */
   usedDecisionGate?: boolean;
@@ -122,6 +122,10 @@ const FILLER_EXACT = new Set([
   "okay",
   "k",
 ]);
+
+/** 决策门控超时/异常时注入主模型的轻提醒（不回退 FTS5/规则硬塞卡片，由主模型按需自行翻查记忆） */
+export const DECISION_TIMEOUT_RECALL_NOTICE =
+  "<recall_notice>本轮自动记忆联想暂未就绪；仅当话题明确涉及过往约定、原话或旧事细节时，按需用 grep/read 翻看，日常闲聊直接自然接话即可。</recall_notice>";
 
 export interface RecallGateQuestionSpec {
   instructions: string;
@@ -363,11 +367,11 @@ interface CandidateEntry {
 }
 
 /**
- * 召回管线（查询窗口 + 宽召回候选池 + 可选单次 Decision 门控精排 + 规则降级）：
+ * 召回管线（查询窗口 + 宽召回候选池 + 可选单次 Decision 门控精排）：
  * 1) 空档短路检测（纯语气词/空白直接跳过）；
  * 2) 拼装查询窗口（当前一句 + 最近 N 条上下文），宽召回线索触发词 + Embedding/FTS5 + 近 72h episodes 候选池；
  * 3) 若开启 recall.gate.enabled 且配置了 decisionClient，以单次并行决策判定整轮 needs_memory 与各候选卡相关性；
- *    未开启、未配置或超时报错时平滑降级为现行规则 + FTS 分数门槛；
+ *    未开启/未配置时走现行规则 + FTS 分数门槛；已启用门控但决策超时/报错时不回退 FTS5 胡塞（显式 activityHint 活动卡除外），改注入一句轻提醒交由主模型自决；
  * 4) 按字符预算截断并写入 recall_traces（含 rerank_score）。
  */
 export async function recallMemories(opts: {
@@ -624,6 +628,7 @@ export async function recallMemories(opts: {
   let selected: CandidateEntry[] = [];
   let gateScore: number | null = null;
   let timedOut = false;
+  let decisionTimedOut = false;
   let usedDecisionGate = false;
   let callbackBypassedGate = false;
   let hopCount = 0;
@@ -693,6 +698,7 @@ export async function recallMemories(opts: {
     selected = [];
     gateScore = null;
     timedOut = false;
+    decisionTimedOut = false;
     usedDecisionGate = false;
     callbackBypassedGate = false;
     lastTopCandidates = [];
@@ -706,6 +712,24 @@ export async function recallMemories(opts: {
 
     const eligibleForCatalog = activePool.filter((r) => !recentPaths.has(r.path));
     const eligibleColdRows = coldPool.filter((r) => !recentPaths.has(r.path));
+
+    /** 显式 activityHint 场景不受决策模型抖动影响：仅保留该活动下未在近期去重窗内的最多 3 张卡片 */
+    const selectExplicitActivityFallback = (): CandidateEntry[] => {
+      const explicitHint = opts.activityHint?.trim();
+      if (!explicitHint) return [];
+      const spaceKey = `thread:${explicitHint}`;
+      return activePool
+        .filter((r) => r.space === spaceKey && !recentPaths.has(r.path))
+        .slice(0, 3)
+        .map((row) => ({
+          row,
+          track: "same_activity" as const,
+          semScore: 0,
+          kwScore: 1,
+          rerankScore: null,
+          finalScore: 1.0,
+        }));
+    };
 
   /**
    * 收集目录直扫 / 非向量模式下的冷记忆点名候选：
@@ -896,10 +920,13 @@ export async function recallMemories(opts: {
       return null;
     } catch (err) {
       timedOut = true;
+      decisionTimedOut = true;
+      usedDecisionGate = false;
       console.warn(
-        `[psyber] recall catalog scan failed/timed out, falling back to rules:`,
+        `[psyber] recall catalog scan failed/timed out, skipping fallback injection:`,
         (err as Error).message,
       );
+      selected = selectExplicitActivityFallback();
       return null;
     }
   };
@@ -920,7 +947,7 @@ export async function recallMemories(opts: {
     if (skippedRes) return skippedRes;
   }
 
-  if (!usedDecisionGate) {
+  if (!usedDecisionGate && !decisionTimedOut) {
     const candidates: CandidateEntry[] = [];
     const selectedPaths = new Set<string>();
 
@@ -1178,7 +1205,7 @@ export async function recallMemories(opts: {
       if (skippedRes) return skippedRes;
     }
 
-    if (!usedDecisionGate && !usedEmbedding) {
+    if (!usedDecisionGate && !usedEmbedding && !decisionTimedOut) {
       const ftsAll = collectFtsHits();
       const warmFts = ftsAll.filter((x) => !x.isCold);
       for (const item of warmFts.slice(0, globalLimit)) {
@@ -1248,7 +1275,7 @@ export async function recallMemories(opts: {
     }
 
     // 非特定线索闲聊时，补近 72h 活跃 episodes/ 最多 2 条
-    if (!usedDecisionGate && !matchedActivitySlug) {
+    if (!usedDecisionGate && !decisionTimedOut && !matchedActivitySlug) {
       const recentDaily = activePool
         .filter(
           (r) =>
@@ -1546,15 +1573,16 @@ export async function recallMemories(opts: {
           }
         }
       } else if (gateOutcome.status === "rejected") {
-        // 门控超时/异常时绝不绕过门控直接放行精排卡，回落规则阈值
+        // 门控超时/异常时不绕过门控、也不回落规则/FTS5 胡塞，留空卡片（显式 activityHint 除外）并由轻提醒交主模型自决
         gateFailed = true;
         timedOut = true;
+        decisionTimedOut = true;
         usedDecisionGate = false;
         console.warn(
-          `[psyber] recall needs_memory gate failed/timed out, falling back to rules:`,
+          `[psyber] recall needs_memory gate failed/timed out, skipping fallback injection:`,
           (gateOutcome.reason as Error)?.message ?? String(gateOutcome.reason),
         );
-        selected = applyRuleFallback(candidates);
+        selected = selectExplicitActivityFallback();
       }
 
       if (!gateFailed) {
@@ -1605,12 +1633,13 @@ export async function recallMemories(opts: {
               await runDecisionPoolScoring(poolSlice, false);
             } catch (decErr) {
               timedOut = true;
+              decisionTimedOut = true;
               usedDecisionGate = false;
               console.warn(
-                `[psyber] recall decision fallback after reranker failure also failed:`,
+                `[psyber] recall decision fallback after reranker failure also failed, skipping fallback injection:`,
                 (decErr as Error).message,
               );
-              selected = applyRuleFallback(candidates);
+              selected = selectExplicitActivityFallback();
             }
           } else {
             timedOut = true;
@@ -1625,13 +1654,15 @@ export async function recallMemories(opts: {
         if (skippedRes) return skippedRes;
       } catch (err) {
         timedOut = true;
+        decisionTimedOut = true;
+        usedDecisionGate = false;
         console.warn(
-          `[psyber] recall decision gate failed/timed out, falling back to rules:`,
+          `[psyber] recall decision gate failed/timed out, skipping fallback injection:`,
           (err as Error).message,
         );
-        selected = applyRuleFallback(candidates);
+        selected = selectExplicitActivityFallback();
       }
-    } else if (!usedDecisionGate) {
+    } else if (!usedDecisionGate && !decisionTimedOut) {
       selected = applyRuleFallback(candidates);
     }
   }
@@ -1665,7 +1696,7 @@ export async function recallMemories(opts: {
           endDay: timeFilter.endDay,
           fallbackToFull: false,
         };
-      } else if (selected.length > 0) {
+      } else if (selected.length > 0 || decisionTimedOut) {
         timeFilterApplied = {
           startDay: timeFilter.startDay,
           endDay: timeFilter.endDay,
@@ -1709,7 +1740,13 @@ export async function recallMemories(opts: {
       ...skippedByGateRes,
       ...(timeFilterApplied ? { timeFilterApplied } : {}),
     };
-  } else if (!blankEntityOnly && entityDirectCandidates.length > 0 && !usedDecisionGate && !rerankerActive) {
+  } else if (
+    !blankEntityOnly &&
+    entityDirectCandidates.length > 0 &&
+    !usedDecisionGate &&
+    !rerankerActive &&
+    !decisionTimedOut
+  ) {
     // 无门控/精排的纯规则模式：专名在前，记忆在后（按 path 去重，总上限保持 5 张）
     const entityPaths = new Set(entityDirectCandidates.map((c) => c.row.path));
     const rest = selected.filter((c) => !entityPaths.has(c.row.path));
@@ -2032,15 +2069,21 @@ export async function recallMemories(opts: {
 
   const renderedBlock =
     lines.length > 0
-      ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
-      : null;
+      ? decisionTimedOut
+        ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>\n${DECISION_TIMEOUT_RECALL_NOTICE}`
+        : `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
+      : decisionTimedOut
+        ? DECISION_TIMEOUT_RECALL_NOTICE
+        : null;
 
   const outcome: RecallOutcome =
     recalled.length > 0
       ? "recalled"
-      : allValidNonCore.length === 0 || lastTopCandidates.length === 0
-        ? "empty_pool"
-        : "filtered_out";
+      : decisionTimedOut
+        ? "decision_timeout"
+        : allValidNonCore.length === 0 || lastTopCandidates.length === 0
+          ? "empty_pool"
+          : "filtered_out";
   persistRecallLog({
     outcome,
     gateScore,
@@ -2173,6 +2216,7 @@ export type RecallOutcome =
   | "recalled"
   | "skipped_blank"
   | "skipped_gate"
+  | "decision_timeout"
   | "empty_pool"
   | "filtered_out";
 
