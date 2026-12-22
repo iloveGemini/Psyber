@@ -5,6 +5,7 @@ import 'package:psyber_app/core/network/api_client.dart' show ApiException;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/hub/living_space_pages.dart';
+import 'package:psyber_app/features/shell/root_overlay_host.dart';
 import 'package:psyber_app/main.dart';
 import 'package:psyber_app/shared/media_actions.dart';
 import 'package:psyber_app/shared/theme.dart';
@@ -426,5 +427,222 @@ void main() {
     );
     expect(() => controller.setActiveRoomSpace('chat'), returnsNormally);
     expect(() => controller.setFloatChatExpanded(false), returnsNormally);
+  });
+
+  testWidgets('悬浮气泡打开默认停留在最新消息、openFloatChatWithDraft 自动填入并展开、且过滤 hub.note.added',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..history = [
+        for (int i = 0; i < 24; i++)
+          TimelineItem(
+            id: 'msg_$i',
+            seq: i + 1,
+            sessionId: 'sess_1',
+            role: i.isEven ? 'user' : 'assistant',
+            kind: 'chat',
+            content: '历史消息编号_$i',
+            createdAt: 1795046400000 + i * 1000,
+          ),
+        const TimelineItem(
+          id: 'msg_note_added',
+          seq: 25,
+          sessionId: 'sess_1',
+          role: 'system',
+          kind: 'hub.note.added',
+          content: '对方在《测试书》留了一条新批注',
+          createdAt: 1795046499000,
+        ),
+      ];
+    final notified = <({String? id, String title, String body})>[];
+    final storage = MemorySessionStorage();
+    await storage.save(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3847',
+        token: 'phase2-token',
+        deviceId: 'dev-phase2',
+        deviceName: 'Phase 2 Test Device',
+        instanceId: 'inst-test-001',
+      ),
+    );
+    final controller = AppController(
+      api: api,
+      storage: storage,
+      localNotifier: ({
+        String? id,
+        required String title,
+        required String body,
+      }) async {
+        notified.add((id: id, title: title, body: body));
+      },
+    );
+    await controller.initialize();
+    controller.setActiveRoomSpace('hub');
+    final navKey = GlobalKey<NavigatorState>();
+    final observer = PsyberRootNavigatorObserver();
+    addTearDown(() async {
+      await api.closeStream();
+      observer.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        navigatorObservers: [observer],
+        theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          modalOverlayCountListenable: observer.modalRouteCountNotifier,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: const Scaffold(body: Center(child: Text('书房页面'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 收到 hub.updated 携带 noteEvent 时正常刷新 revision；后台通知按品类兜底标题且按码点安全截断 emoji
+    controller.isAppForegroundNotifier.value = false;
+    final revBefore = controller.hubRevisionNotifier.value;
+    final emojiExcerpt = List.filled(75, '😀').join();
+    api.emitSse(
+      'hub.updated',
+      <String, dynamic>{
+        'itemId': 'screen_1',
+        'noteEvent': <String, dynamic>{
+          'noteId': 'note_1',
+          'itemId': 'screen_1',
+          'itemTitle': '',
+          'itemKind': 'screen',
+          'anchorLabel': 'S1E01',
+          'isReplyToUser': true,
+          'lockedForUser': false,
+          'bodyExcerpt': emojiExcerpt,
+        },
+      },
+      id: '20',
+    );
+    await tester.pumpAndSettle();
+    expect(controller.hubRevisionNotifier.value, revBefore + 1);
+    expect(notified, hasLength(1));
+    expect(notified.single.title, contains('影院批注'));
+    expect(notified.single.body, endsWith('…'));
+    // 验证不含孤立 UTF-16 代理码元
+    expect(
+      notified.single.body.codeUnits.any((u) => u >= 0xD800 && u <= 0xDBFF),
+      isTrue,
+    );
+    expect(notified.single.body.runes.where((r) => r == 0x1F600), hasLength(72));
+
+    // 2. 通过 openFloatChatWithDraft 唤起悬浮气泡：自动展开、填入草稿、直接停留在最新消息
+    controller.isAppForegroundNotifier.value = true;
+    const draftQuote = '读到《测试书》第 1 章：\n「测试引用段落」\n';
+    controller.openFloatChatWithDraft(draftQuote);
+    await tester.pumpAndSettle();
+
+    final panelFinder = find.byKey(const Key('chat_float_desktop_panel'));
+    expect(panelFinder, findsOneWidget);
+    expect(controller.chatDraftNotifier.value, draftQuote);
+    // 最新消息（历史消息编号_23）直接在视口内可见，且内部事件 hub.note.added 被过滤
+    expect(
+      find.descendant(of: panelFinder, matching: find.text('历史消息编号_23')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: panelFinder, matching: find.text('对方在《测试书》留了一条新批注')),
+      findsNothing,
+    );
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('移动端程序唤起悬浮抽屉关闭后不重开，且整行标题栏可拖拽收起', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..history = [
+        for (int i = 0; i < 18; i++)
+          TimelineItem(
+            id: 'm_$i',
+            seq: i + 1,
+            sessionId: 'sess_1',
+            role: i.isEven ? 'user' : 'assistant',
+            kind: 'chat',
+            content: '移动消息_$i',
+            createdAt: 1795046400000 + i * 1000,
+          ),
+      ];
+    final controller = await _bootPhase2Controller(api);
+    controller.setActiveRoomSpace('hub');
+    final navKey = GlobalKey<NavigatorState>();
+    final observer = PsyberRootNavigatorObserver();
+    addTearDown(() async {
+      await api.closeStream();
+      observer.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        navigatorObservers: [observer],
+        theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          modalOverlayCountListenable: observer.modalRouteCountNotifier,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: const Scaffold(body: Center(child: Text('阅读器'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. 程序唤起移动端抽屉，点关闭按钮后不再自动重开
+    controller.openFloatChatWithDraft('读到某段：\n「你好」\n');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsOneWidget);
+    expect(find.byKey(const Key('chat_float_mobile_drag_header')), findsOneWidget);
+    expect(find.text('移动消息_17'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('chat_float_close_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsNothing);
+    expect(controller.floatChatExpandedNotifier.value, isFalse);
+    expect(find.byKey(const Key('chat_float_bubble_button')), findsOneWidget);
+
+    // 2. 再次唤起后点遮罩关闭，同样不触发重开死循环
+    controller.openFloatChatWithDraft('第二段引用');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsOneWidget);
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsNothing);
+    expect(controller.floatChatExpandedNotifier.value, isFalse);
+    expect(find.byKey(const Key('chat_float_bubble_button')), findsOneWidget);
+
+    // 3. 再次唤起后拖拽标题栏下滑，可直接拖拽收起
+    controller.openFloatChatWithDraft('第三段引用');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsOneWidget);
+    await tester.drag(
+      find.byKey(const Key('chat_float_mobile_drag_header')),
+      const Offset(0, 500),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('chat_float_mobile_sheet')), findsNothing);
+    expect(controller.floatChatExpandedNotifier.value, isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
   });
 }

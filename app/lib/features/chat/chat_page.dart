@@ -875,6 +875,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           !item.isSystemNotice &&
           !item.isShareOpened &&
           !item.isHubNoteOpened &&
+          !item.isHubNoteAdded &&
           !item.isDoorNoteOpened) {
         return item.id;
       }
@@ -1766,6 +1767,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                           Widget entry;
                                                           if (item.isShareOpened ||
                                                               item.isHubNoteOpened ||
+                                                              item.isHubNoteAdded ||
                                                               item.isDoorNoteOpened ||
                                                               item.isCinemaRelay) {
                                                             entry = const SizedBox.shrink();
@@ -1853,6 +1855,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                                                                   .isShareOpened &&
                                                                               !next
                                                                                   .isHubNoteOpened &&
+                                                                              !next
+                                                                                  .isHubNoteAdded &&
                                                                               !next
                                                                                   .isDoorNoteOpened,
                                                                         );

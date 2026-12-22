@@ -22,6 +22,7 @@ export type EventKind =
   | "share.opened"
   | "request.decided"
   | "hub.note.opened"
+  | "hub.note.added"
   | "door_note.opened"
   | "relationship.departed";
 export type EventStatus = "active" | "candidate" | "discarded" | "deleted" | "retracted";
@@ -266,7 +267,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'door_note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -277,7 +278,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'door_note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -781,6 +782,36 @@ export class EventStore {
     return this.setAttachmentDigestState(eventId, { status: "done", digest: cleaned }) !== null;
   }
 
+  /** 将当轮固化的长间隔时间提示回填至事件的 metadata.timeHint（只写一次，保护后续 Segment 2 Prompt Cache 稳定） */
+  setTimeHint(eventId: string, timeHint: string): StoredEvent | null {
+    const cleaned = timeHint.trim();
+    if (!cleaned) return null;
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT * FROM events WHERE id = ? AND status != 'deleted'")
+        .get(eventId) as EventRow | null;
+      if (!row) return null;
+      let meta: Record<string, unknown> = {};
+      if (row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed as Record<string, unknown>;
+          }
+        } catch {
+          meta = {};
+        }
+      }
+      meta.timeHint = cleaned;
+      this.db
+        .query("UPDATE events SET metadata = ? WHERE id = ?")
+        .run(JSON.stringify(meta), eventId);
+      const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow;
+      return mapRow(updated);
+    });
+    return tx();
+  }
+
   /** 将伴看当轮实际送给模型的观影快照回填至用户事件的 metadata.cinemaSnapshot（仅供前端展示，绝不回灌历史上下文） */
   setCinemaSnapshot(eventId: string, snapshot: object): StoredEvent | null {
     const tx = this.db.transaction(() => {
@@ -1053,6 +1084,47 @@ export class EventStore {
       )
       .get() as { ts: number | null } | null;
     return typeof row?.ts === "number" ? row.ts : null;
+  }
+
+  /** 返回同会话内上一条有效互动时间戳（chat / door_note / 非静默 wake，用于判断是否固化长间隔时间提示） */
+  getPreviousSessionInteractionMs(
+    sessionId: string,
+    opts: { excludeEventId?: string; excludeEventIds?: ReadonlySet<string>; beforeSeq?: number } = {},
+  ): number | null {
+    const rows = (
+      opts.beforeSeq !== undefined
+        ? this.db
+            .query(
+              `SELECT id, created_at FROM events
+               WHERE session_id = ?
+                 AND status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant')
+                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1
+                 AND seq < ?
+               ORDER BY seq DESC
+               LIMIT 20`,
+            )
+            .all(sessionId, opts.beforeSeq)
+        : this.db
+            .query(
+              `SELECT id, created_at FROM events
+               WHERE session_id = ?
+                 AND status IN ('active', 'retracted')
+                 AND role IN ('user', 'assistant')
+                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1
+               ORDER BY seq DESC
+               LIMIT 20`,
+            )
+            .all(sessionId)
+    ) as Array<{ id: string; created_at: number }>;
+    for (const row of rows) {
+      if (opts.excludeEventId && row.id === opts.excludeEventId) continue;
+      if (opts.excludeEventIds?.has(row.id)) continue;
+      return row.created_at;
+    }
+    return null;
   }
 
   /** 返回最近一条活跃用户消息时间戳（用于判断闹钟到点时是否处于真实对话窗口，防止自约 wake 绕过每日额度） */
@@ -1781,13 +1853,13 @@ export class EventStore {
     return map;
   }
 
-  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened / door_note.opened） */
+  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened / hub.note.added / door_note.opened） */
   listUnnoticedEvents(limit = 20): StoredEvent[] {
     const cursor = this.getCursor("events_notice") ?? "";
     const rows = this.db
       .query(
         `SELECT * FROM events
-         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened', 'door_note.opened')
+         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
            AND status = 'active'
            AND id > ?
          ORDER BY seq ASC

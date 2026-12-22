@@ -92,7 +92,12 @@ ParsedPsyberLink parsePsyberLink(String rawUrl) {
         .first;
     String decoded;
     try {
-      decoded = Uri.decodeFull(rawPath);
+      // Dart 的 Uri.decodeFull/decodeComponent 遇到未编码的非 ASCII 字符（如中文文件名）会抛异常；
+      // 仅对连续的 %XX 字节序列按 UTF-8 解码，既兼容原生中文路径，也保留对 %2e%2e 等编码穿越的拦截。
+      decoded = rawPath.replaceAllMapped(
+        RegExp(r'(?:%[0-9A-Fa-f]{2})+'),
+        (m) => Uri.decodeComponent(m.group(0)!),
+      );
     } catch (_) {
       return const ParsedPsyberLink.invalid();
     }

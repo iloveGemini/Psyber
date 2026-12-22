@@ -30,6 +30,21 @@ void main() {
     expect(desk.kind, PsyberLinkKind.deskFile);
     expect(desk.deskPath, 'notes/周末.md');
 
+    final deskRawUnicode = parsePsyberLink(
+      'psyber://desk/bedtime-stories/2026-12-22-刮薄的旧木牌、红铅笔与十五分钟的双拼玉米.md',
+    );
+    expect(deskRawUnicode.kind, PsyberLinkKind.deskFile);
+    expect(
+      deskRawUnicode.deskPath,
+      'bedtime-stories/2026-12-22-刮薄的旧木牌、红铅笔与十五分钟的双拼玉米.md',
+    );
+
+    final deskMixedEncoded = parsePsyberLink(
+      'psyber://desk/notes/周末%20清单.md',
+    );
+    expect(deskMixedEncoded.kind, PsyberLinkKind.deskFile);
+    expect(deskMixedEncoded.deskPath, 'notes/周末 清单.md');
+
     final deskWithQuery = parsePsyberLink('psyber://desk/notes/todo.md?v=1#top');
     expect(deskWithQuery.kind, PsyberLinkKind.deskFile);
     expect(deskWithQuery.deskPath, 'notes/todo.md');
@@ -42,6 +57,8 @@ void main() {
     expect(parsePsyberLink('javascript:alert(1)').kind, PsyberLinkKind.invalid);
     expect(parsePsyberLink('psyber://private/secret.md').kind, PsyberLinkKind.invalid);
     expect(parsePsyberLink('psyber://desk/../credentials.json').kind, PsyberLinkKind.invalid);
+    expect(parsePsyberLink('psyber://desk/%2e%2e/credentials.json').kind, PsyberLinkKind.invalid);
+    expect(parsePsyberLink('psyber://desk/中文/%2e%2e/secret.md').kind, PsyberLinkKind.invalid);
     expect(parsePsyberLink('psyber://desk/.hidden').kind, PsyberLinkKind.invalid);
     expect(parsePsyberLink('psyber://hub/../bad').kind, PsyberLinkKind.invalid);
     expect(parsePsyberLink('https://example.com/a\nb').kind, PsyberLinkKind.invalid);
@@ -57,7 +74,7 @@ void main() {
             onOpenLink: tapped.add,
             child: const RichMessageText(
               text:
-                  '去看看 [周末清单](psyber://desk/todo.md)、**[粗体条目](psyber://hub/hub_1)** 和 [百科](https://en.wikipedia.org/wiki/Foo_(bar))，参考(https://example.com/news) 或 https://en.wikipedia.org/wiki/Baz_(qux)。行内代码 `[忽略](https://ignored.test)` 不变链接。',
+                  '去看看 [周末清单](psyber://desk/todo.md)、[刮薄的旧木牌、红铅笔与十五分钟的双拼玉米](psyber://desk/bedtime-stories/2026-12-22-刮薄的旧木牌、红铅笔与十五分钟的双拼玉米.md)、**[粗体条目](psyber://hub/hub_1)** 和 [百科](https://en.wikipedia.org/wiki/Foo_(bar))，参考(https://example.com/news) 或 https://en.wikipedia.org/wiki/Baz_(qux)。行内代码 `[忽略](https://ignored.test)` 不变链接。',
             ),
           ),
         ),
@@ -77,6 +94,7 @@ void main() {
 
     expect(links.map((e) => e.$1).toList(), <String>[
       '周末清单',
+      '刮薄的旧木牌、红铅笔与十五分钟的双拼玉米',
       '粗体条目',
       '百科',
       'https://example.com/news',
@@ -87,6 +105,7 @@ void main() {
     }
     expect(tapped, <String>[
       'psyber://desk/todo.md',
+      'psyber://desk/bedtime-stories/2026-12-22-刮薄的旧木牌、红铅笔与十五分钟的双拼玉米.md',
       'psyber://hub/hub_1',
       'https://en.wikipedia.org/wiki/Foo_(bar)',
       'https://example.com/news',

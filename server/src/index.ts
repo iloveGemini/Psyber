@@ -576,6 +576,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   });
   registerMusicTools(registry, music);
 
+  const isInSleepWindow = () =>
+    getSleepWindowStatus(clock.now(), config.timezone, config.circadian).inSleepWindow;
+
   let hubPlotSynthesizerHook: HubPlotSynthesizerFn | undefined;
   let hubDigestConfiguredHook: (() => boolean) | undefined;
   let onHubItemDeletedHook: ((itemId: string) => void) | undefined;
@@ -610,6 +613,94 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           anchorLabel: info.anchorLabel,
           openedAt: clock.now(),
         },
+      });
+    },
+    onNoteAddedByUser: (info) => {
+      const anchor = info.anchorLabel?.trim() ? `（${info.anchorLabel.trim()}）` : "";
+      const repliedToResident = info.repliedToActor === "resident";
+      const excerpt =
+        !info.lockedForResident && info.bodyExcerpt?.trim()
+          ? `：「${info.bodyExcerpt.trim()}」`
+          : "";
+      const content = info.lockedForResident
+        ? repliedToResident
+          ? `对方回复了你在《${info.itemTitle}》${anchor}的批注（超出你当前进度，防剧透已折叠）`
+          : `对方在《${info.itemTitle}》${anchor}留了一条新批注（超出你当前进度，防剧透已折叠）`
+        : repliedToResident
+          ? `对方回复了你在《${info.itemTitle}》${anchor}的批注${excerpt}`
+          : `对方在《${info.itemTitle}》${anchor}留了一条新批注${excerpt}`;
+      events.append({
+        sessionId: "system",
+        role: "system",
+        kind: "hub.note.added",
+        content,
+        metadata: {
+          itemId: info.itemId,
+          itemTitle: info.itemTitle,
+          itemKind: info.itemKind,
+          noteId: info.noteId,
+          noteType: info.noteType,
+          anchorLabel: info.anchorLabel,
+          replyToNoteId: info.replyToNoteId,
+          repliedToActor: info.repliedToActor,
+          lockedForResident: info.lockedForResident,
+          ...(info.lockedForResident ? {} : { bodyExcerpt: info.bodyExcerpt }),
+          addedAt: clock.now(),
+        },
+      });
+    },
+    onNoteAddedByResident: (info) => {
+      const anchor = info.anchorLabel?.trim() || "";
+      const kindLabel =
+        info.itemKind === "book"
+          ? "书房批注"
+          : info.itemKind === "screen"
+            ? "影院批注"
+            : info.itemKind === "music"
+              ? "唱片批注"
+              : "架上批注";
+      const title = info.itemTitle ? `${kindLabel} · 《${info.itemTitle}》` : kindLabel;
+      let body: string;
+      if (info.lockedForUser) {
+        const loc = anchor || "后面进度";
+        body = info.isReplyToUser
+          ? `回复了你在${loc}的批注（防剧透已折叠）`
+          : `在${loc}留了一条防剧透批注`;
+      } else {
+        const prefix = info.isReplyToUser
+          ? anchor
+            ? `回复了你在${anchor}的批注：`
+            : "回复了你的批注："
+          : anchor
+            ? `在${anchor}留了批注：`
+            : "留了一条新批注：";
+        const excerpt = info.bodyExcerpt?.trim() || "（点击查看）";
+        body = `${prefix}${excerpt}`;
+      }
+      // 睡眠窗或勿扰期间仍发 hub.updated 刷新未看角标，但不附带 noteEvent 避免客户端后台误弹通知
+      const suppressNoteEvent = Boolean(config.userStatus?.undisturbed) || isInSleepWindow();
+      sse.emit("hub.updated", {
+        itemId: info.itemId,
+        ...(suppressNoteEvent
+          ? {}
+          : {
+              noteEvent: {
+                noteId: info.noteId,
+                itemId: info.itemId,
+                itemTitle: info.itemTitle,
+                itemKind: info.itemKind,
+                noteType: info.noteType,
+                anchorLabel: info.anchorLabel,
+                isReplyToUser: info.isReplyToUser,
+                lockedForUser: info.lockedForUser,
+                ...(info.lockedForUser ? {} : { bodyExcerpt: info.bodyExcerpt }),
+              },
+            }),
+      });
+      void notifications.notify({
+        kind: "hub_note",
+        title,
+        body,
       });
     },
     onUserBookProgress: (info) => {
@@ -691,8 +782,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     getConfig: () => config,
     // 对齐 Spec 03 §3.1：仅计 foreground !== false 的活跃前台连接
     hasActiveForegroundClient: () => sse.foregroundSubscriberCount > 0,
-    isInSleepWindow: () =>
-      getSleepWindowStatus(clock.now(), config.timezone, config.circadian).inSleepWindow,
+    isInSleepWindow,
     getCredential: async (key) => {
       const creds = await loadCredentials(dataDir);
       return creds.channelTokens[key] ?? null;
@@ -2339,6 +2429,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         const anchor =
           typeof meta.anchorLabel === "string" && meta.anchorLabel.trim() ? `（${meta.anchorLabel.trim()}）` : "";
         return `对方拆阅了你在${itemTitle}${anchor}的剧透折叠批注`;
+      }
+      if (ev.kind === "hub.note.added") {
+        const itemTitle =
+          typeof meta.itemTitle === "string" && meta.itemTitle.trim() ? `《${meta.itemTitle.trim()}》` : "架上作品";
+        const anchor =
+          typeof meta.anchorLabel === "string" && meta.anchorLabel.trim() ? `（${meta.anchorLabel.trim()}）` : "";
+        const repliedToResident = meta.repliedToActor === "resident";
+        const locked = meta.lockedForResident === true;
+        if (locked) {
+          return repliedToResident
+            ? `对方回复了你在${itemTitle}${anchor}的批注（防剧透已折叠）`
+            : `对方在${itemTitle}${anchor}留了一条防剧透批注`;
+        }
+        const excerpt =
+          typeof meta.bodyExcerpt === "string" && meta.bodyExcerpt.trim()
+            ? `：「${meta.bodyExcerpt.trim()}」`
+            : "";
+        return repliedToResident
+          ? `对方回复了你在${itemTitle}${anchor}的批注${excerpt}`
+          : `对方在${itemTitle}${anchor}留了一条新批注${excerpt}`;
       }
       if (ev.kind === "door_note.opened") {
         const excerpt =

@@ -2075,4 +2075,152 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       await cleanup();
     }
   });
+
+  test("批注评论双向通知闭环：user 评论进 hub.note.added 且不污染历史；resident 评论先落未看标记再发含 noteEvent 的 hub.updated（双向严守防剧透）", async () => {
+    const { rt, clock, cleanup } = await setupRuntime();
+    try {
+      const created = rt.hub.createItem({
+        kind: "book",
+        title: "测试双人共读书",
+        createdBy: "user",
+        status: "doing",
+        autoEnrich: false,
+      });
+      const itemId = created.item.id;
+      // 双方进度均在第 1 章第 5 段
+      rt.hub.upsertParticipant(itemId, "user", { status: "doing", chapter: 1, para: 5 });
+      rt.hub.upsertParticipant(itemId, "resident", { status: "doing", chapter: 1, para: 5 });
+
+      // 捕获 SSE 帧并验证收到 hub.updated 时未看标记已落盘（无竞态）
+      const hubFrames: Array<{ payload: Record<string, unknown>; unseenAtEmit: number }> = [];
+      const origEmit = rt.sse.emit.bind(rt.sse);
+      rt.sse.emit = ((event: string, data: Record<string, unknown>) => {
+        if (event === "hub.updated") {
+          hubFrames.push({
+            payload: data,
+            unseenAtEmit: rt.hub.getUnseenSummary().bookUnseen,
+          });
+        }
+        return origEmit(event as never, data as never);
+      }) as typeof rt.sse.emit;
+
+      // 1. resident 留一条第 1 章批注（对用户可见）
+      const toolCtx = {
+        sessionId: "sess-hub-note",
+        turnId: "turn-hub-note",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+      };
+      const r1 = await rt.registry.invoke(
+        "hub.add_note",
+        {
+          item_id: itemId,
+          chapter: 1,
+          para: 2,
+          body: "这一段的伏笔埋得很深",
+        },
+        toolCtx,
+      );
+      expect(r1.ok).toBe(true);
+      expect(hubFrames.length).toBe(1);
+      expect(hubFrames[0]!.unseenAtEmit).toBeGreaterThanOrEqual(1);
+      const ne1 = hubFrames[0]!.payload.noteEvent as Record<string, unknown>;
+      expect(ne1).toBeTruthy();
+      expect(ne1.itemTitle).toBe("测试双人共读书");
+      expect(ne1.lockedForUser).toBe(false);
+      expect(ne1.bodyExcerpt).toContain("伏笔埋得很深");
+
+      const detail = rt.hub.getItemDetail(itemId, "user");
+      expect(detail?.notes.length).toBe(1);
+      const residentNoteId = detail!.notes[0]!.id;
+
+      // 2. user 回复 resident 的批注 → 写入 hub.note.added 系统事实，绝不泄漏到 listHistory
+      rt.hub.addNote(itemId, "user", {
+        body: "我也注意到了这一句",
+        replyToNoteId: residentNoteId,
+      });
+      const unnoticed1 = rt.events.listUnnoticedEvents(20);
+      const addedEv1 = unnoticed1.find((e) => e.kind === "hub.note.added");
+      expect(addedEv1).toBeTruthy();
+      expect(addedEv1!.metadata?.repliedToActor).toBe("resident");
+      expect(addedEv1!.metadata?.lockedForResident).toBe(false);
+      expect(String(addedEv1!.metadata?.bodyExcerpt ?? "")).toContain("我也注意到了这一句");
+      const historyKinds = rt.events.listHistory({ limit: 50 }).items.map((e) => e.kind);
+      expect(historyKinds).not.toContain("hub.note.added");
+
+      // 3. user 在第 5 章（领先 resident 第 1 章）留防剧透批注 → 不得泄露正文
+      rt.hub.upsertParticipant(itemId, "user", { status: "doing", chapter: 5, para: 0 });
+      rt.hub.addNote(itemId, "user", {
+        chapter: 5,
+        para: 1,
+        body: "第五章剧透密文XYZ",
+        spoilerGuard: true,
+      });
+      const unnoticed2 = rt.events.listUnnoticedEvents(20).filter((e) => e.kind === "hub.note.added");
+      const spoilerEv = unnoticed2[unnoticed2.length - 1]!;
+      expect(spoilerEv.metadata?.lockedForResident).toBe(true);
+      expect(spoilerEv.metadata?.bodyExcerpt).toBeUndefined();
+      expect(spoilerEv.content).not.toContain("第五章剧透密文XYZ");
+
+      // 4. resident 在第 8 章（领先 user 第 5 章）留防剧透批注 → noteEvent 折叠且不泄露正文
+      rt.hub.upsertParticipant(itemId, "resident", { status: "doing", chapter: 8, para: 0 });
+      const r2 = await rt.registry.invoke(
+        "hub.add_note",
+        {
+          item_id: itemId,
+          chapter: 8,
+          para: 0,
+          body: "第八章大结局剧透ABC",
+          spoiler_guard: true,
+        },
+        toolCtx,
+      );
+      expect(r2.ok).toBe(true);
+      const ne2 = hubFrames[hubFrames.length - 1]!.payload.noteEvent as Record<string, unknown>;
+      expect(ne2.lockedForUser).toBe(true);
+      expect(ne2.bodyExcerpt).toBeUndefined();
+
+      // 5. 超长 emoji 正文按 Unicode 码点安全截断，不产生孤立 UTF-16 代理码元
+      const longEmojiBody = "😀".repeat(85);
+      rt.hub.addNote(itemId, "resident", {
+        chapter: 1,
+        para: 3,
+        body: longEmojiBody,
+        spoilerGuard: false,
+      });
+      const neEmoji = hubFrames[hubFrames.length - 1]!.payload.noteEvent as Record<string, unknown>;
+      const emojiExcerpt = String(neEmoji.bodyExcerpt ?? "");
+      expect(emojiExcerpt.endsWith("…")).toBe(true);
+      expect(Array.from(emojiExcerpt)).toHaveLength(81);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(emojiExcerpt)).toBe(false);
+
+      // 6. 睡眠窗与勿扰期间仍广播 hub.updated 刷新未看角标，但不附带 noteEvent 避免后台误弹本地通知
+      clock.jumpToWallClock(2026, 12, 8, 1, 0, 0);
+      rt.hub.addNote(itemId, "resident", {
+        chapter: 1,
+        para: 4,
+        body: "凌晨睡眠窗内悄悄写的批注",
+        spoilerGuard: false,
+      });
+      expect(hubFrames[hubFrames.length - 1]!.payload.noteEvent).toBeUndefined();
+
+      clock.jumpToWallClock(2026, 12, 8, 14, 0, 0);
+      rt.config.userStatus = {
+        moodText: rt.config.userStatus?.moodText ?? null,
+        undisturbed: true,
+        updatedAt: clock.now(),
+      };
+      rt.hub.addNote(itemId, "resident", {
+        chapter: 1,
+        para: 5,
+        body: "勿扰模式下写的批注",
+        spoilerGuard: false,
+      });
+      expect(hubFrames[hubFrames.length - 1]!.payload.noteEvent).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
 });

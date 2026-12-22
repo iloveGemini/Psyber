@@ -5,7 +5,7 @@ import {
 } from "../core/config.ts";
 
 export interface NotificationPayload {
-  kind: "wake" | "door_updated" | "approval_required" | "test";
+  kind: "wake" | "door_updated" | "approval_required" | "hub_note" | "test";
   title: string;
   body: string;
   turnId?: string;
@@ -91,11 +91,15 @@ export class NotificationHub {
         return { suppressedReason: "foreground_active", sentChannels: [], failedChannels: [] };
       }
 
-      if (payload.kind === "wake" && cfg.userStatus?.undisturbed) {
+      if ((payload.kind === "wake" || payload.kind === "hub_note") && cfg.userStatus?.undisturbed) {
         return { suppressedReason: "user_undisturbed", sentChannels: [], failedChannels: [] };
       }
 
-      if (payload.kind === "wake" && !opts?.bypassSleepWindow && this.deps.isInSleepWindow?.()) {
+      if (
+        (payload.kind === "wake" || payload.kind === "hub_note") &&
+        !opts?.bypassSleepWindow &&
+        this.deps.isInSleepWindow?.()
+      ) {
         return { suppressedReason: "sleep_window", sentChannels: [], failedChannels: [] };
       }
     }

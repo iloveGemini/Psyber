@@ -1150,4 +1150,113 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     expect(u3Text).toContain("### core/state.md");
     expect(u3Text).toContain("当前已无进行中的长线");
   });
+
+  test("同会话互动间隔 > 30 分钟固化 metadata.timeHint，静默 wake 不算互动，非静默 wake 计入且新会话首轮/旧消息 reroll 不误触发", async () => {
+    ctx = await createTestContext();
+    ctx.clock.jumpToWallClock(2026, 11, 20, 14, 0, 0);
+    const mockChat = new MockChatModel();
+    const { engine } = buildEngine(ctx, mockChat);
+
+    const sendUserChat = async (userText: string) => {
+      const { event: userEv } = ctx!.events.append({
+        sessionId: engine.getActiveSessionId(),
+        role: "user",
+        kind: "chat",
+        content: userText,
+      });
+      await engine.runTurn({ mode: "chat", userText, userEventId: userEv.id });
+      return ctx!.events.getById(userEv.id)!;
+    };
+
+    // 1. 会话首轮：无上轮互动，不触发 timeHint
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "嗨，我在。" }]);
+    const chat1Event = await sendUserChat("在吗");
+    const req1User = mockChat.requests[0].messages[mockChat.requests[0].messages.length - 1];
+    expect(typeof req1User.content === "string" ? req1User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
+    expect(chat1Event.metadata?.timeHint).toBeUndefined();
+
+    // 2. 间隔 25 分钟（<= 30m）：不触发 timeHint
+    ctx.clock.advance(25 * 60_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "刚泡好茶。" }]);
+    const chat2Event = await sendUserChat("忙啥呢");
+    const req2User = mockChat.requests[1].messages[mockChat.requests[1].messages.length - 1];
+    expect(typeof req2User.content === "string" ? req2User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
+    expect(chat2Event.metadata?.timeHint).toBeUndefined();
+
+    // 3. 20 分钟后触发一次 [SILENT] 静默唤醒（独处不算互动），再过 20 分钟（距上轮互动共 40 分钟 > 30m）用户发消息 -> 应固化 timeHint
+    ctx.clock.advance(20 * 60_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+    await engine.runTurn({ mode: "wake", wakeReason: "定时心跳" });
+
+    ctx.clock.advance(20 * 60_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "刚回来呀。" }]);
+    const chat3Event = await sendUserChat("我回来了");
+
+    const expectedChatHint = "[2026-11-20 15:05 · 过了半个多小时]";
+    const req4User = mockChat.requests[3].messages[mockChat.requests[3].messages.length - 1];
+    const req4Text = typeof req4User.content === "string" ? req4User.content : "";
+    expect(req4Text.startsWith(`${expectedChatHint}\n我回来了`)).toBe(true);
+
+    // 确认落库 metadata.timeHint 且原话 ev.content 保持干净
+    expect(chat3Event.content).toBe("我回来了");
+    expect(chat3Event.metadata?.timeHint).toBe(expectedChatHint);
+
+    // 4. 隔 2 小时后非静默 wake：应注入并固化 timeHint 到 wake_trigger，且 Segment 2 正确回放上一轮 chat 的 timeHint
+    ctx.clock.advance(2 * 3600_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "天快黑啦，记得吃晚饭。" }]);
+    await engine.runTurn({ mode: "wake", wakeReason: "傍晚惦记" });
+
+    const expectedWakeHint = "[2026-11-20 17:05 · 隔了约 2 小时]";
+    const req5 = mockChat.requests[4];
+    expect(req5.messages.some((m) => m.role === "user" && m.content === `${expectedChatHint}\n我回来了`)).toBe(true);
+    const req5User = req5.messages[req5.messages.length - 1];
+    expect(typeof req5User.content === "string" ? req5User.content : "").toStartWith(expectedWakeHint);
+
+    const wakeTriggerEv = ctx.events
+      .listSessionMessages(engine.getActiveSessionId())
+      .filter((e) => e.role === "user" && e.kind === "wake_trigger")
+      .pop();
+    expect(wakeTriggerEv?.metadata?.timeHint).toBe(expectedWakeHint);
+
+    // 5. 非静默 wake 后仅过 10 分钟用户回复：因非静默 wake 计入互动，不触发新 timeHint；Segment 2 回放 wake_trigger 带原 timeHint
+    ctx.clock.advance(10 * 60_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "好嘞，慢慢吃。" }]);
+    await sendUserChat("正在点外卖");
+
+    const req6 = mockChat.requests[5];
+    expect(
+      req6.messages.some(
+        (m) => m.role === "user" && m.content === `${expectedWakeHint}\n[系统唤醒] 傍晚惦记`,
+      ),
+    ).toBe(true);
+    const req6User = req6.messages[req6.messages.length - 1];
+    expect(typeof req6User.content === "string" ? req6User.content : "").not.toMatch(/\[2026-11-20 17:15 · /);
+
+    // 6. 对原本无 timeHint 的旧消息执行 reroll（带 historyBeforeSeq）：不应追补 timeHint
+    ctx.clock.advance(3 * 3600_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "重说一遍，刚泡好茶。" }]);
+    await engine.runTurn({
+      mode: "chat",
+      userText: chat2Event.content,
+      userEventId: chat2Event.id,
+      historyBeforeSeq: chat2Event.seq,
+    });
+    const req7User = mockChat.requests[6].messages[mockChat.requests[6].messages.length - 1];
+    expect(typeof req7User.content === "string" ? req7User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
+    expect(ctx.events.getById(chat2Event.id)?.metadata?.timeHint).toBeUndefined();
+
+    // 7. 切新会话后即使间隔超过 30 分钟，新会话首轮也不触发 timeHint
+    await engine.manualRollover();
+    ctx.clock.advance(2 * 3600_000);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "新会话你好！" }]);
+    const reqIdxBeforeNewSession = mockChat.requests.length;
+    await sendUserChat("新的一天");
+    const reqNewSessionUser =
+      mockChat.requests[reqIdxBeforeNewSession].messages[
+        mockChat.requests[reqIdxBeforeNewSession].messages.length - 1
+      ];
+    expect(typeof reqNewSessionUser.content === "string" ? reqNewSessionUser.content : "").not.toMatch(
+      /\[2026-11-20 \d{2}:\d{2} · /,
+    );
+  });
 });
