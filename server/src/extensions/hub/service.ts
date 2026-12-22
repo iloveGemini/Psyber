@@ -370,6 +370,32 @@ export interface HubServiceDeps {
     noteId: string;
     anchorLabel: string | null;
   }) => void;
+  /** 当用户在架上留下新批注或回复批注时触发（用于写入 hub.note.added 系统事实，防剧透折叠时不透传正文） */
+  onNoteAddedByUser?: (info: {
+    itemId: string;
+    itemTitle: string;
+    itemKind: HubItemKind;
+    noteId: string;
+    noteType: HubNoteType;
+    anchorLabel: string | null;
+    replyToNoteId: string | null;
+    repliedToActor: HubActor | null;
+    lockedForResident: boolean;
+    bodyExcerpt: string | null;
+  }) => void;
+  /** 当 Psyber 在架上留下新批注或回复批注时触发（用于推送通知与携带 noteEvent 的 SSE，防剧透折叠时不透传正文） */
+  onNoteAddedByResident?: (info: {
+    itemId: string;
+    itemTitle: string;
+    itemKind: HubItemKind;
+    noteId: string;
+    noteType: HubNoteType;
+    anchorLabel: string | null;
+    replyToNoteId: string | null;
+    isReplyToUser: boolean;
+    lockedForUser: boolean;
+    bodyExcerpt: string | null;
+  }) => void;
   /** 当用户在书架推进电子书/纸书阅读进度时触发（供可选「同屋在场感」记录极轻屋内动态） */
   onUserBookProgress?: (info: {
     itemId: string;
@@ -1850,6 +1876,7 @@ export class HubService {
     // 两层扁平纸条接茬：校验被回复纸条存在、同属本题、未被剧透锁定，并将回复子纸条自动拍平到顶层根纸条
     let resolvedReplyToNoteId: string | null = null;
     let parentNote: HubNoteRecord | null = null;
+    let repliedToActor: HubActor | null = null;
     const rawReplyId = typeof input.replyToNoteId === "string" ? input.replyToNoteId.trim() : "";
     if (rawReplyId) {
       const targetRow = this.deps.db
@@ -1859,6 +1886,7 @@ export class HubService {
         throw new HubError("NOTE_NOT_FOUND", "找不到要回复的目标批注", 404);
       }
       const targetRec = mapNoteRow(targetRow);
+      repliedToActor = targetRec.actor;
       if (targetRec.actor !== actor && targetRec.openedByOtherAt === null) {
         const targetLocked = isSpoilerLocked({
           viewer: actorPart,
@@ -2012,9 +2040,64 @@ export class HubService {
       );
 
     this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
-    this.deps.onUpdated?.(itemId);
     const row = this.deps.db.query("SELECT * FROM hub_notes WHERE id = ?").get(id) as HubNoteRow;
-    return mapNoteRow(row);
+    const record = mapNoteRow(row);
+    const collapsedBody = body.replace(/\s+/g, " ").trim();
+    const bodyChars = Array.from(collapsedBody);
+    const cleanExcerpt =
+      bodyChars.length > 80
+        ? `${bodyChars.slice(0, 80).join("")}…`
+        : collapsedBody || null;
+    if (actor === "resident") {
+      // 先持久化未看标记再发射 SSE，避免前端收到 hub.updated 立即拉取 unseen 时扑空
+      this.markResidentUpdate(itemId, "note", { emit: false });
+      const userPart = this.getParticipant(itemId, "user");
+      const lockedForUser = isSpoilerLocked({
+        viewer: userPart,
+        anchorOrder,
+        spoilerGuard,
+        isOwn: false,
+      });
+      const isReplyToUser = repliedToActor === "user" || parentNote?.actor === "user";
+      if (this.deps.onNoteAddedByResident) {
+        this.deps.onNoteAddedByResident({
+          itemId,
+          itemTitle: item.title,
+          itemKind: item.kind,
+          noteId: record.id,
+          noteType,
+          anchorLabel,
+          replyToNoteId: resolvedReplyToNoteId,
+          isReplyToUser,
+          lockedForUser,
+          bodyExcerpt: lockedForUser ? null : cleanExcerpt,
+        });
+      } else {
+        this.deps.onUpdated?.(itemId);
+      }
+    } else {
+      this.deps.onUpdated?.(itemId);
+      const residentPart = this.getParticipant(itemId, "resident");
+      const lockedForResident = isSpoilerLocked({
+        viewer: residentPart,
+        anchorOrder,
+        spoilerGuard,
+        isOwn: false,
+      });
+      this.deps.onNoteAddedByUser?.({
+        itemId,
+        itemTitle: item.title,
+        itemKind: item.kind,
+        noteId: record.id,
+        noteType,
+        anchorLabel,
+        replyToNoteId: resolvedReplyToNoteId,
+        repliedToActor: repliedToActor ?? parentNote?.actor ?? null,
+        lockedForResident,
+        bodyExcerpt: lockedForResident ? null : cleanExcerpt,
+      });
+    }
+    return record;
   }
 
   updateNote(

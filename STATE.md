@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-21（Psyber 四项生活愿望 + 门缝纸条拆阅回执 + 书架三视图/书脊墙与移除移动底胶囊全量落地并完成全部审查项修复与 Spec 10/12 同步；后端 398/398、客户端 168/168 全绿）。
+> 最后更新：2026-12-22（书架交互与双向批注通知 + Review P0–P3 全量修复、长间隔 `timeHint`、`prompts/main.md` v31 与中文书桌路径解码已验证并提交）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **书架交互、双向批注通知、长间隔 `timeHint` 与 Review P0–P3 加固（`server/` + `app/` + `prompts/` + `docs/`，2026-12-22）**：
+  - **「带这段去聊」与悬浮气泡修复**：`AppController` 新增 `openFloatChatWithDraft` 与一次性 `floatChatOpenRequestNotifier`（解决移动端抽屉关闭后因 `PsyberRootOverlayHost` 重挂且持续态仍为 `true` 导致的重开死循环，关闭/切完整对话页立即复位）；`_FloatChatPanelBody` 改为独立 `_listScrollController` + `ListView.separated(reverse: true)` 首帧停留在最新消息，并将移动端抓手条与整行标题栏并入 `DraggableScrollableSheet` 拖拽区；`BookReaderPage._discussParagraph` 移动端及宽屏未开右侧栏时直接展开悬浮气泡。
+  - **批注评论双向进通知（防剧透 + 睡眠窗一致）**：用户→Psyber 写入内部系统事实 `hub.note.added`（进 `listUnnoticedEvents`、`<events_notice>` 与 Pulse，全链路排除出 `listHistory`/主对话/气泡，超进度折叠不泄正文）；Psyber→用户 在 `HubService.addNote` 内先落盘 `markResidentUpdate(..., { emit: false })` 消竞态，再按作品品类（`书房/影院/唱片/架上批注`）推 `NotificationHub`（`kind: "hub_note"`）及 `hub.updated`（睡眠窗/勿扰期间仍广播刷新角标但不附带 `noteEvent`）；前后端摘要统一按 Unicode 码点安全截断防切碎 emoji。
+  - **长间隔 `timeHint` 与链接/提示词同步**：`clock.ts`/`events.ts`/`direct.ts` 在同会话距上轮有效互动 > 30 分钟时一次性固化 `metadata.timeHint`（保护 Segment 2 `Prompt Cache`，静默 `wake` 不计入、新会话首轮与 reroll 不误触）；`link_opener.dart` 仅解码连续 `%XX` 字节序列以兼容原生中文书桌路径并保留编码穿越拦截；`prompts/main.md` 精简日常说话约束并升至 `v31`，同步 `prompts/README.md` 与 Spec 01/07/`docs/API.md`；修复 `living_spaces_phase2_test.dart` 编译错误并补齐移动端关闭不重开、标题栏拖拽、emoji 截断及睡眠窗/勿扰抑制回归。
 - **同屋互动 5 项增强与门缝纸条拆阅回执（`docs/` + `prompts/` + `server/` + `app/`，2026-12-21）**：
   - **门缝纸条拆阅回执**：`EventStore.openDoorNote` 首次拆阅写入 `door_note.opened` 系统事实进 `<events_notice>` 与 Pulse 态势板（`listHistory` 与客户端时间线/气泡全链路过滤绝不误入聊天框）；修复抽屉「门缝纸条」页点开未拆阅纸条未调用 `openDoorNote` 的缺口。
   - **书架/影院两层批注接茬 + 读过章节轻提醒**：SQLite v17 为 `hub_notes` 新增 `reply_to_note_id`（回复子纸条自动拍平至顶层根纸条严格两层不盖楼、防剧透未拆阅拒绝回复、删根纸条时子回复自动升为独立纸条防丢失）；`hub.add_note`/`hub.get`/`POST /hub/items/:id/notes` 全链路透传；`HubService` 双向生成 `recentNoteHint` 与 `<activity_hub>`/Pulse 细化提示（批注提示按 `book`/`screen` 区分「读过/看过」，`unseenMap` 保留 `noteUpdatedAt` 防进度覆盖），客户端 `ShelfDetailPage`/`ReaderNotesListView`/`BookReaderPage` 划线叠卡支持两层接茬，`BookReaderPage` 顶部渲染「TA 在你读过的章节新贴了纸条 · 去看看」轻提醒胶囊（已避让 `topSafe`）。
@@ -45,7 +49,7 @@
 - **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-21）**：`bun run typecheck` 零错误；全量 `bun test` **398/398 pass**（66 个文件，6307 断言）。
-- **`app/`（2026-12-21）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **168/168 pass**。
+- **`server/`（2026-12-22）**：`bun run typecheck` 零错误；全量 `bun test` **400/400 pass**（66 个文件，6346 断言）。
+- **`app/`（2026-12-22）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **170/170 pass**。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

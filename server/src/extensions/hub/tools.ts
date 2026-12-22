@@ -665,7 +665,6 @@ export function registerHubTools(registry: ToolRegistry, hub: HubService): void 
             ? { replyToNoteId: args.reply_to_note_id.trim() }
             : {}),
         });
-        hub.markResidentUpdate(itemId, "note", { emit: false });
         return {
           ok: true,
           output: `${note.replyToNoteId ? `已贴在批注 [${note.replyToNoteId}] 下接茬` : "已记录批注"} [${note.id}]${note.anchorLabel ? `（位置：${note.anchorLabel}）` : ""}${note.spoilerGuard ? "，已开启防剧透折叠" : ""}。`,

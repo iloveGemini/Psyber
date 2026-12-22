@@ -2,7 +2,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Clock } from "../core/clock.ts";
-import { localDateTime, localDay, localWeekday, vagueMomentWhen, vagueWhen } from "../core/clock.ts";
+import {
+  formatTurnTimeHint,
+  localDateTime,
+  localDay,
+  localWeekday,
+  vagueMomentWhen,
+  vagueWhen,
+} from "../core/clock.ts";
 import { detectServiceDevice, type DoorState, type PsyberConfig } from "../core/config.ts";
 import { commitMemoryPaths } from "../core/git.ts";
 import type { MediaStore } from "../core/media.ts";
@@ -582,6 +589,7 @@ export interface TurnCheckpoint {
   completedToolSteps: number;
   rolledOver: boolean;
   wakeCinemaSnapshot?: Record<string, unknown>;
+  wakeTimeHint?: string | null;
 }
 
 export interface RunTurnResult {
@@ -1594,9 +1602,11 @@ export class DirectEngine {
     for (const ev of sessionEvents) {
       if (ev.role === "user" && ev.kind === "wake_trigger") {
         pendingToolCallIds.clear();
+        const timeHint =
+          typeof ev.metadata?.timeHint === "string" ? ev.metadata.timeHint.trim() : "";
         history.push({
           role: "user",
-          content: `[系统唤醒] ${ev.content}`,
+          content: timeHint ? `${timeHint}\n[系统唤醒] ${ev.content}` : `[系统唤醒] ${ev.content}`,
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && ev.kind === "cinema_relay") {
@@ -1614,17 +1624,25 @@ export class DirectEngine {
         });
       } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
         pendingToolCallIds.clear();
+        const timeHint =
+          typeof ev.metadata?.timeHint === "string" ? ev.metadata.timeHint.trim() : "";
         // 双向社交撤回不对称性：用户撤回后，Psyber上下文只见占位看不到原文
         let content: string;
         if (ev.status === "retracted") {
-          content = `（${userLabel}撤回了一条消息）`;
+          const retractedBase = `（${userLabel}撤回了一条消息）`;
+          content = timeHint ? `${timeHint}\n${retractedBase}` : retractedBase;
         } else {
           const cacheKey = `${ev.id}:${ev.status}`;
           const cached = this.historyUserContentCache.get(cacheKey);
           if (cached !== undefined) {
             content = cached;
           } else {
-            content = this.formatHistoryUserContent(ev);
+            const formatted = this.formatHistoryUserContent(ev);
+            content = timeHint
+              ? formatted.trim()
+                ? `${timeHint}\n${formatted}`
+                : timeHint
+              : formatted;
             this.historyUserContentCache.set(cacheKey, content);
           }
         }
@@ -1722,6 +1740,7 @@ export class DirectEngine {
     userEventId?: string;
     userText: string;
     userLabel: string;
+    timeHint?: string | null;
     recentTurns?: Array<{ role: "user" | "assistant"; content: string }>;
     stickerId?: string;
     attachments?: string[];
@@ -1950,6 +1969,34 @@ export class DirectEngine {
               ? `（${meta.anchorLabel.trim()}）`
               : "";
           noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你在${itemTitle}${anchor}的剧透折叠批注`);
+        } else if (ev.kind === "hub.note.added") {
+          const itemTitle =
+            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
+              ? `《${meta.itemTitle.trim()}》`
+              : "架上作品";
+          const anchor =
+            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
+              ? `（${meta.anchorLabel.trim()}）`
+              : "";
+          const repliedToResident = meta.repliedToActor === "resident";
+          const locked = meta.lockedForResident === true;
+          const excerpt =
+            !locked && typeof meta.bodyExcerpt === "string" && meta.bodyExcerpt.trim()
+              ? `：「${meta.bodyExcerpt.trim()}」`
+              : "";
+          if (locked) {
+            noticeLines.push(
+              repliedToResident
+                ? `- 系统事实：${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注（超出你当前进度，防剧透已折叠）`
+                : `- 系统事实：${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注（超出你当前进度，防剧透已折叠）`,
+            );
+          } else {
+            noticeLines.push(
+              repliedToResident
+                ? `- 系统事实：${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注${excerpt}`
+                : `- 系统事实：${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注${excerpt}`,
+            );
+          }
         } else if (ev.kind === "door_note.opened") {
           const excerpt =
             typeof meta.excerpt === "string" && meta.excerpt.trim()
@@ -2479,6 +2526,7 @@ export class DirectEngine {
       ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}${userShareImageNote}`
       : "";
     const topText = [
+      opts.timeHint?.trim() ?? "",
       displayUserText,
       userShareBlock,
       videoNote,
@@ -3093,6 +3141,7 @@ export class DirectEngine {
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
+    let wakeTimeHint: string | null = cp?.wakeTimeHint ?? null;
 
     const identity = await readIdentityProfile(
       this.deps.dataDir,
@@ -3173,12 +3222,53 @@ export class DirectEngine {
                 : {}),
             }
           : undefined;
+      const rawExistingTimeHint = storedUserForActivity?.metadata?.timeHint;
+      const existingTimeHint =
+        typeof rawExistingTimeHint === "string" && rawExistingTimeHint.trim().length > 0
+          ? rawExistingTimeHint.trim()
+          : null;
+      let turnTimeHint: string | null = existingTimeHint;
+      if (opts.mode === "chat") {
+        if (!turnTimeHint && !isReroll) {
+          const prevInteractionMs = this.deps.events.getPreviousSessionInteractionMs(
+            this.activeState.sessionId,
+            {
+              excludeEventId: opts.userEventId,
+              excludeEventIds: this.queuedUserEventIds,
+              beforeSeq: storedUserForActivity?.seq ?? opts.historyBeforeSeq,
+            },
+          );
+          turnTimeHint = formatTurnTimeHint(
+            prevInteractionMs,
+            storedUserForActivity?.createdAt ?? this.deps.clock.now(),
+            this.deps.clock.timeZone,
+          );
+          if (turnTimeHint && opts.userEventId) {
+            this.deps.events.setTimeHint(opts.userEventId, turnTimeHint);
+          }
+        }
+      } else if (opts.mode === "wake") {
+        const prevInteractionMs = this.deps.events.getPreviousSessionInteractionMs(
+          this.activeState.sessionId,
+          {
+            excludeEventIds: this.queuedUserEventIds,
+            beforeSeq: opts.historyBeforeSeq,
+          },
+        );
+        turnTimeHint = formatTurnTimeHint(
+          prevInteractionMs,
+          this.deps.clock.now(),
+          this.deps.clock.timeZone,
+        );
+        wakeTimeHint = turnTimeHint;
+      }
       const dynamic = await this.buildDynamicUserMessage({
         mode: opts.mode,
         turnId,
         userEventId: opts.userEventId,
         userText: opts.userText ?? "",
         userLabel,
+        ...(turnTimeHint ? { timeHint: turnTimeHint } : {}),
         recentTurns,
         stickerId: opts.stickerId,
         attachments: opts.attachments,
@@ -3665,6 +3755,7 @@ export class DirectEngine {
         completedToolSteps,
         rolledOver: thresholdReached,
         ...(wakeCinemaSnapshot ? { wakeCinemaSnapshot } : {}),
+        ...(wakeTimeHint ? { wakeTimeHint } : {}),
       };
     };
 
@@ -4257,6 +4348,9 @@ export class DirectEngine {
           };
           if (wakeCinemaSnapshot) {
             wakeMeta.cinemaSnapshot = wakeCinemaSnapshot;
+          }
+          if (wakeTimeHint) {
+            wakeMeta.timeHint = wakeTimeHint;
           }
           const { event: wakeTriggerEv } = this.deps.events.append({
             sessionId: turnSessionId,

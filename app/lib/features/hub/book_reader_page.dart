@@ -1133,31 +1133,36 @@ class _BookReaderPageState extends State<BookReaderPage> {
     final prompt = '读到《${widget.bookTitle}》第 $chapterIndex 章：\n「$displayText」\n';
     final isWide = MediaQuery.sizeOf(context).width >= PsyberTheme.desktopBreakpoint;
     if (isWide) {
-      setState(() {
-        _showSidePanel = true;
-        _sideTab = 1;
-        _selectedPara = null;
-        _multiSelectMode = false;
-        _selectedParas.clear();
-        _chatInputCtrl.text = prompt;
-        _chatInputCtrl.selection = TextSelection.collapsed(offset: prompt.length);
-      });
+      if (_showSidePanel) {
+        setState(() {
+          _sideTab = 1;
+          _selectedPara = null;
+          _multiSelectMode = false;
+          _selectedParas.clear();
+          _chatInputCtrl.text = prompt;
+          _chatInputCtrl.selection = TextSelection.collapsed(offset: prompt.length);
+        });
+      } else {
+        setState(() {
+          _selectedPara = null;
+          _multiSelectMode = false;
+          _selectedParas.clear();
+        });
+        widget.controller.openFloatChatWithDraft(prompt);
+      }
       return;
     }
-    if (_multiSelectMode) {
-      setState(() {
-        _multiSelectMode = false;
-        _selectedParas.clear();
-      });
-    }
-    widget.controller.stageComposerQuote(prompt);
-    if (widget.onDiscussInChat != null) {
-      Navigator.of(context).pop();
-      widget.onDiscussInChat!.call();
-    } else {
-      Navigator.of(context).pop();
-      _showToast('已带入对话输入框');
-    }
+    setState(() {
+      _selectedPara = null;
+      _multiSelectMode = false;
+      _selectedParas.clear();
+      _activeBottomTab = null;
+      _progressDragFraction = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.controller.openFloatChatWithDraft(prompt);
+    });
   }
 
   Future<void> _sendSideChat() async {

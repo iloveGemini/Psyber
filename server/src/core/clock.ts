@@ -250,6 +250,28 @@ export function gapHint(deltaMs: number): string | null {
   return `（隔了约 ${Math.max(1, Math.round(deltaMs / (24 * 60 * MIN)))} 天）`;
 }
 
+export const TURN_TIME_HINT_THRESHOLD_MS = 30 * 60_000;
+
+/**
+ * 与同会话上轮有效互动间隔超过阈值（默认 30 分钟）时，生成固化进历史的时间提示：
+ * - 如 `[2026-12-22 14:30 · 过了半个多小时]`、`[2026-12-22 16:40 · 隔了约 2 小时]`、`[2026-12-23 09:10 · 隔了约 1 天]`
+ * - 不足或等于阈值返回 null。
+ */
+export function formatTurnTimeHint(
+  prevInteractionMs: number | null | undefined,
+  nowMs: number,
+  timeZone: string,
+  thresholdMs = TURN_TIME_HINT_THRESHOLD_MS,
+): string | null {
+  if (typeof prevInteractionMs !== "number" || !Number.isFinite(prevInteractionMs)) return null;
+  const deltaMs = nowMs - prevInteractionMs;
+  if (!Number.isFinite(deltaMs) || deltaMs <= thresholdMs) return null;
+  const rawGap = gapHint(deltaMs);
+  if (!rawGap) return null;
+  const gapLabel = rawGap.replace(/^（/, "").replace(/）$/, "");
+  return `[${localDateTime(nowMs, timeZone)} · ${gapLabel}]`;
+}
+
 /** 按实例时区返回中文星期短语（供 <runtime weekday="..." /> 注入） */
 export function localWeekday(epochMs: number, timeZone: string): string {
   const short = new Intl.DateTimeFormat("en-US", {

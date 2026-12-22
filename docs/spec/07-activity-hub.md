@@ -88,6 +88,9 @@
 - 每条笔记绑定 `anchor_order`（与 `progress_value` 同坐标系）与 `spoiler_guard`（默认 `true`）；
 - **对 User 防剧透**：若 Psyber 写的批注 `anchor_order > user.progress_value`（且 User 状态非 `done`），客户端默认渲染为**暖色折叠防剧透卡**（显示「Psyber 在第 7 章留了一条批注 · 读到这里自动展开，或点此提前看」）；User 主动点开或追到同进度时记录 `opened_by_other_at`，并走类似 `ShareCard` 的轻量拆阅回执通知 Psyber；
 - **对 Psyber 同样防剧透**：当 User 领先并在第 10 章写了批注，而 Psyber 才读到第 4 章时，服务端在给 Psyber 注入上下文或返回 `hub.get` 结果时，**自动隐藏 `anchor_order > resident.progress_value` 的批注正文**，只提示「对方在后面章节留了 N 条批注，等你读到那里再解锁」——让 Psyber 也能真实享受不被剧透的乐趣！
+- **双向批注通知（严格守防剧透与静默策略）**：
+  - **User → Psyber**：用户留批注或回复批注时写入内部系统事实 `hub.note.added`（进入 `listUnnoticedEvents`、`<events_notice>` 与 Pulse 态势板，全链路排除出聊天历史与气泡；超进度防剧透折叠时不透传 `bodyExcerpt`）；
+  - **Psyber → User**：`HubService.addNote` 先落盘 `markResidentUpdate(..., { emit: false })` 消除角标竞态，再按作品品类（`书房/影院/唱片/架上批注`）经 `NotificationHub`（`kind: "hub_note"`，尊前台、勿扰与睡眠窗抑制）推送，并广播 `hub.updated`（仅在未处于勿扰/睡眠窗时附带 `noteEvent` 供客户端后台弹本地通知；防剧透折叠时不透传 `bodyExcerpt`；摘要统一按 Unicode 码点安全截断）。
 
 ---
 

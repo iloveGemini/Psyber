@@ -277,6 +277,18 @@ class AppController {
   /// 全局悬浮对话气泡当前是否展开（桌面浮窗或移动端半屏抽屉）。
   final ValueNotifier<bool> floatChatExpandedNotifier = ValueNotifier<bool>(false);
 
+  /// 一次性程序唤起悬浮对话气泡的请求序号（避免移动端 Modal 关闭时因持续态 true 重复弹出）。
+  final ValueNotifier<int> floatChatOpenRequestNotifier = ValueNotifier<int>(0);
+  bool _pendingFloatChatOpen = false;
+
+  bool get hasPendingFloatChatOpen => _pendingFloatChatOpen;
+
+  bool consumeFloatChatOpenRequest() {
+    if (!_pendingFloatChatOpen) return false;
+    _pendingFloatChatOpen = false;
+    return true;
+  }
+
   /// 离开主对话页且悬浮窗未展开期间新到达的助手消息数。
   final ValueNotifier<int> floatChatUnreadCountNotifier = ValueNotifier<int>(0);
 
@@ -294,6 +306,7 @@ class AppController {
       if (floatChatExpandedNotifier.value) {
         floatChatExpandedNotifier.value = false;
       }
+      _pendingFloatChatOpen = false;
     }
   }
 
@@ -305,12 +318,23 @@ class AppController {
 
   void setFloatChatExpanded(bool expanded) {
     if (_disposed) return;
+    if (!expanded) {
+      _pendingFloatChatOpen = false;
+    }
     if (floatChatExpandedNotifier.value != expanded) {
       floatChatExpandedNotifier.value = expanded;
     }
     if (expanded && floatChatUnreadCountNotifier.value != 0) {
       floatChatUnreadCountNotifier.value = 0;
     }
+  }
+
+  void openFloatChatWithDraft(String text) {
+    if (_disposed) return;
+    unawaited(saveDraft(text));
+    _pendingFloatChatOpen = true;
+    setFloatChatExpanded(true);
+    floatChatOpenRequestNotifier.value = floatChatOpenRequestNotifier.value + 1;
   }
 
   void updateReaderOverlayState(ReaderOverlayState next) {
@@ -797,6 +821,7 @@ class AppController {
     screenUnseenCountNotifier.value = 0;
     pendingIncomingDrawerRequestCountNotifier.value = 0;
     activeRoomSpaceNotifier.value = 'chat';
+    _pendingFloatChatOpen = false;
     floatChatExpandedNotifier.value = false;
     floatChatUnreadCountNotifier.value = 0;
     readerOverlayNotifier.value = const ReaderOverlayState();
@@ -2908,6 +2933,7 @@ class AppController {
               !item.isMemoryTask &&
               !item.isShareOpened &&
               !item.isHubNoteOpened &&
+              !item.isHubNoteAdded &&
               !item.isDoorNoteOpened &&
               !item.isCinemaRelay &&
               !item.retracted &&
@@ -3308,6 +3334,10 @@ class AppController {
       case 'hub.updated':
         hubRevisionNotifier.value = hubRevisionNotifier.value + 1;
         unawaited(refreshSpaceUnseen());
+        final rawNoteEvent = frame.data['noteEvent'];
+        if (rawNoteEvent is Map<String, dynamic>) {
+          _maybeNotifyHubNoteInBackground(rawNoteEvent);
+        }
         return;
       case 'desk.updated':
       case 'turn.desk_card':
@@ -3456,12 +3486,61 @@ class AppController {
     });
   }
 
+  void _maybeNotifyHubNoteInBackground(Map<String, dynamic> data) {
+    if (userStatusNotifier.value.undisturbed) return;
+    final noteId = (data['noteId'] as String? ?? '').trim();
+    if (noteId.isEmpty) return;
+    final itemTitle = (data['itemTitle'] as String? ?? '').trim();
+    final itemKind = (data['itemKind'] as String? ?? '').trim();
+    final kindLabel = switch (itemKind) {
+      'book' => '书房批注',
+      'screen' => '影院批注',
+      'music' => '唱片批注',
+      _ => '架上批注',
+    };
+    final anchorLabel = (data['anchorLabel'] as String? ?? '').trim();
+    final isReplyToUser = data['isReplyToUser'] == true;
+    final lockedForUser = data['lockedForUser'] == true;
+    final rawExcerpt = (data['bodyExcerpt'] as String? ?? '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final residentName = identityNotifier.value.displayResidentName;
+    final title = itemTitle.isNotEmpty
+        ? '$residentName · 《$itemTitle》'
+        : '$residentName · $kindLabel';
+    final String body;
+    if (lockedForUser) {
+      final loc = anchorLabel.isNotEmpty ? anchorLabel : '后面进度';
+      body = isReplyToUser
+          ? '回复了你在$loc的批注（防剧透已折叠）'
+          : '在$loc留了一条防剧透批注';
+    } else {
+      final prefix = isReplyToUser
+          ? (anchorLabel.isNotEmpty ? '回复了你在$anchorLabel的批注：' : '回复了你的批注：')
+          : (anchorLabel.isNotEmpty ? '在$anchorLabel留了批注：' : '留了一条新批注：');
+      final excerptRunes = rawExcerpt.runes;
+      final excerpt = rawExcerpt.isNotEmpty
+          ? (excerptRunes.length > 72
+              ? '${String.fromCharCodes(excerptRunes.take(72))}…'
+              : rawExcerpt)
+          : '（点击查看）';
+      body = '$prefix$excerpt';
+    }
+    _dispatchBackgroundLocalNotification(
+      id: 'hub_note_$noteId',
+      title: title,
+      body: body,
+    );
+  }
+
   void _maybeNotifyMessageInBackground(TimelineItem item) {
     if (!item.isAssistant ||
         item.isDoorNote ||
         item.isSilence ||
         item.isMemoryTask ||
         item.isShareOpened ||
+        item.isHubNoteOpened ||
+        item.isHubNoteAdded ||
         item.retracted) {
       return;
     }
@@ -3606,6 +3685,7 @@ class AppController {
     readerOverlayNotifier.dispose();
     chatDraftNotifier.dispose();
     floatChatExpandedNotifier.dispose();
+    floatChatOpenRequestNotifier.dispose();
     floatChatUnreadCountNotifier.dispose();
     perceptionReporter.dispose();
   }

@@ -49,7 +49,10 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
       duration: const Duration(milliseconds: 1400),
     );
     widget.controller.activeTurnNotifier.addListener(_syncPulse);
+    widget.controller.floatChatOpenRequestNotifier
+        .addListener(_syncPendingOpenRequest);
     _syncPulse();
+    _syncPendingOpenRequest();
   }
 
   @override
@@ -57,8 +60,13 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.activeTurnNotifier.removeListener(_syncPulse);
+      oldWidget.controller.floatChatOpenRequestNotifier
+          .removeListener(_syncPendingOpenRequest);
       widget.controller.activeTurnNotifier.addListener(_syncPulse);
+      widget.controller.floatChatOpenRequestNotifier
+          .addListener(_syncPendingOpenRequest);
       _syncPulse();
+      _syncPendingOpenRequest();
     }
     final wasWide = oldWidget.viewportSize.width >= PsyberTheme.desktopBreakpoint;
     if (wasWide &&
@@ -74,8 +82,25 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
   @override
   void dispose() {
     widget.controller.activeTurnNotifier.removeListener(_syncPulse);
+    widget.controller.floatChatOpenRequestNotifier
+        .removeListener(_syncPendingOpenRequest);
     _pulseController.dispose();
     super.dispose();
+  }
+
+  void _syncPendingOpenRequest() {
+    if (!mounted || _mobileSheetOpen) return;
+    if (!widget.controller.hasPendingFloatChatOpen) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_isWide) {
+        widget.controller.consumeFloatChatOpenRequest();
+        return;
+      }
+      if (_mobileSheetOpen) return;
+      if (!widget.controller.consumeFloatChatOpenRequest()) return;
+      _openMobileSheet();
+    });
   }
 
   void _syncPulse() {
@@ -101,6 +126,10 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
       );
       return;
     }
+    _openMobileSheet();
+  }
+
+  void _openMobileSheet() {
     if (_mobileSheetOpen) return;
     final navContext = widget.navigatorKey.currentContext;
     if (navContext == null) return;
@@ -133,31 +162,18 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
                     type: MaterialType.transparency,
                     child: SafeArea(
                       top: false,
-                      child: Column(
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 10, bottom: 4),
-                            child: Container(
-                              width: 36,
-                              height: 4,
-                              decoration: BoxDecoration(
-                                color: ctx.colors.hairline,
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                          ),
-                          Expanded(
-                            child: _FloatChatPanelBody(
-                              controller: widget.controller,
-                              scrollController: scrollController,
-                              onClose: () => Navigator.of(sheetCtx).maybePop(),
-                              onOpenFullChat: () {
-                                Navigator.of(sheetCtx).pop();
-                                widget.onOpenFullChat();
-                              },
-                            ),
-                          ),
-                        ],
+                      child: _FloatChatPanelBody(
+                        controller: widget.controller,
+                        headerDragController: scrollController,
+                        onClose: () {
+                          widget.controller.setFloatChatExpanded(false);
+                          Navigator.of(sheetCtx).maybePop();
+                        },
+                        onOpenFullChat: () {
+                          widget.controller.setFloatChatExpanded(false);
+                          Navigator.of(sheetCtx).pop();
+                          widget.onOpenFullChat();
+                        },
                       ),
                     ),
                   ),
@@ -333,13 +349,13 @@ class _FloatChatPanelBody extends StatefulWidget {
     required this.controller,
     required this.onClose,
     required this.onOpenFullChat,
-    this.scrollController,
+    this.headerDragController,
   });
 
   final AppController controller;
   final VoidCallback onClose;
   final VoidCallback onOpenFullChat;
-  final ScrollController? scrollController;
+  final ScrollController? headerDragController;
 
   @override
   State<_FloatChatPanelBody> createState() => _FloatChatPanelBodyState();
@@ -348,13 +364,9 @@ class _FloatChatPanelBody extends StatefulWidget {
 class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
   late final TextEditingController _inputController;
   late final FocusNode _inputFocusNode;
-  ScrollController? _internalScrollController;
+  final ScrollController _listScrollController = ScrollController();
   bool _sending = false;
   String? _sendError;
-
-  ScrollController get _scrollController =>
-      widget.scrollController ??
-      (_internalScrollController ??= ScrollController());
 
   @override
   void initState() {
@@ -399,7 +411,7 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
         .removeListener(_scheduleScrollIfNearBottom);
     _inputController.dispose();
     _inputFocusNode.dispose();
-    _internalScrollController?.dispose();
+    _listScrollController.dispose();
     super.dispose();
   }
 
@@ -419,13 +431,12 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
 
   void _scrollToBottom({required bool force}) {
     if (!mounted) return;
-    final sc = _scrollController;
+    final sc = _listScrollController;
     if (!sc.hasClients) return;
-    final maxExtent = sc.position.maxScrollExtent;
-    if (!force && (maxExtent - sc.offset) > 96.0) {
+    if (!force && sc.offset > 96.0) {
       return;
     }
-    sc.jumpTo(maxExtent);
+    sc.jumpTo(0.0);
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -489,8 +500,23 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    return Column(
+    final headerContent = Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
+        if (widget.headerDragController != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 10, bottom: 2),
+            child: Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: colors.hairline,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 8, 8),
           child: Row(
@@ -564,6 +590,21 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
           thickness: 0.5,
           color: colors.hairline.withValues(alpha: 0.7),
         ),
+      ],
+    );
+
+    return Column(
+      children: [
+        if (widget.headerDragController != null)
+          // 将抓手条与整行标题栏并入 DraggableScrollableSheet 的滚动控制器，增大移动端拖拽热区
+          SingleChildScrollView(
+            key: const Key('chat_float_mobile_drag_header'),
+            controller: widget.headerDragController,
+            physics: const AlwaysScrollableScrollPhysics(),
+            child: headerContent,
+          )
+        else
+          headerContent,
         Expanded(
           child: ValueListenableBuilder<List<TimelineItem>>(
             valueListenable: widget.controller.timelineNotifier,
@@ -578,6 +619,7 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
                             !m.isMemoryTask &&
                             !m.isShareOpened &&
                             !m.isHubNoteOpened &&
+                            !m.isHubNoteAdded &&
                             !m.isDoorNoteOpened &&
                             !m.isCinemaRelay &&
                             !m.isSystemNotice &&
@@ -610,19 +652,27 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
 
                   final totalCount = recent.length + (hasStreaming ? 1 : 0);
                   return ListView.separated(
-                    controller: _scrollController,
+                    reverse: true,
+                    controller: _listScrollController,
                     padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
                     itemCount: totalCount,
                     separatorBuilder: (_, __) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
-                      if (index == recent.length && hasStreaming) {
+                      if (hasStreaming) {
+                        if (index == 0) {
+                          return _FloatMessageBubble(
+                            text: activeTurn.text,
+                            isUser: false,
+                            isStreaming: true,
+                          );
+                        }
+                        final msg = recent[recent.length - index];
                         return _FloatMessageBubble(
-                          text: activeTurn.text,
-                          isUser: false,
-                          isStreaming: true,
+                          text: msg.content,
+                          isUser: msg.isUser,
                         );
                       }
-                      final msg = recent[index];
+                      final msg = recent[recent.length - 1 - index];
                       return _FloatMessageBubble(
                         text: msg.content,
                         isUser: msg.isUser,
