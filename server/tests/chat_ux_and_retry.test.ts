@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import path from "node:path";
 import { createApp } from "../src/api/app.ts";
 import { saveConfig } from "../src/core/config.ts";
-import { DirectEngine } from "../src/engine/direct.ts";
+import { DirectEngine, MAX_TOOL_STEPS } from "../src/engine/direct.ts";
 import { SseHub, type SseFrame } from "../src/engine/sse.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import { ToolRegistry, registerCoreTier1Tools } from "../src/tools/registry.ts";
@@ -293,14 +293,14 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
       engine,
     });
 
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < MAX_TOOL_STEPS; i++) {
       mockChat.queueStream(() => [
         { type: "thinking_delta", delta: `第${i + 1}步思考` },
         { type: "tool_call", id: `tc-cap-${i}`, name: "glob", args: { pattern: "*.md" } },
       ]);
     }
-    // 第 13 次调用应不传 tools 并收口出最终正文
-    mockChat.queueStream(() => [{ type: "text_delta", delta: "十二步工具后终于整理完了。" }]);
+    // 达 MAX_TOOL_STEPS 后下一次调用应不传 tools 并收口出最终正文
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "多步工具后终于整理完了。" }]);
 
     const postRes = await app.request("/api/v1/chat/messages", {
       method: "POST",
@@ -319,8 +319,8 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
       ),
     );
 
-    expect(mockChat.requests).toHaveLength(13);
-    expect(mockChat.requests[12].tools).toEqual([]);
+    expect(mockChat.requests).toHaveLength(MAX_TOOL_STEPS + 1);
+    expect(mockChat.requests[MAX_TOOL_STEPS].tools).toEqual([]);
     const createdAssistantFrames = liveFrames.filter(
       (f) =>
         f.event === "message.created" &&
@@ -328,7 +328,7 @@ describe("Ring 1.5 聊天流升级：原地重试、手动存记忆换段、工�
     );
     expect(createdAssistantFrames).toHaveLength(1);
     expect((createdAssistantFrames[0].data.message as { content: string }).content).toBe(
-      "十二步工具后终于整理完了。",
+      "多步工具后终于整理完了。",
     );
 
     // 3. 若流式模型意外抛错，必须触发 turn.error 而非静默卡死

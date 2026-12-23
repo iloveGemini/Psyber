@@ -562,7 +562,7 @@ export function registerCoreTier1Tools(
       ok: true,
       output: registry.searchExtendedTools(
         String(args.query ?? ""),
-        typeof args.limit === "number" ? args.limit : 5,
+        typeof args.limit === "number" ? args.limit : 8,
       ),
     }),
   });

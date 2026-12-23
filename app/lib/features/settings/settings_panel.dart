@@ -2908,6 +2908,12 @@ class _McpEditorDialogState extends State<_McpEditorDialog> {
           if (headers.isNotEmpty) 'headers': headers,
           if (preset != null && preset.autoAllowTools.isNotEmpty)
             'autoAllowTools': preset.autoAllowTools,
+          if (preset != null && preset.includeTools.isNotEmpty)
+            'includeTools': preset.includeTools,
+          if (preset != null && preset.excludeTools.isNotEmpty)
+            'excludeTools': preset.excludeTools,
+          if (preset != null && preset.companionChrome != null)
+            'companionChrome': preset.companionChrome,
           'trustLevel': _trustLevel,
         },
       ];

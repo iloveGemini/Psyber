@@ -145,7 +145,7 @@ Psyber/
 ├── stickers/             # 内置静态表情贴纸包（32 张 PNG + manifest.json）
 ├── memory_template/      # 新实例记忆模板（core/self.md、core/user.md）
 ├── docs/                 # 系统架构、能力总纲、记忆模型与执行契约
-│   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知、iOS 自动续签）
+│   ├── howto/            # 用户使用与接入指南（历史搬家、快捷指令感知、iOS 自动续签、Chrome 逛网页 MCP）
 │   └── spec/             # 详细工程执行规程（Spec 01–11）
 └── STATE.md              # 进展追踪与开发交接
 ```
@@ -179,4 +179,5 @@ flutter test
 4. [`docs/ROADMAP.md`](docs/ROADMAP.md) — 当前规划阶段（P0 → P1 执行规程）与后续 Ring 0/1/2 分期路线
 5. [`docs/howto/memory-migration.md`](docs/howto/memory-migration.md) — 面向用户的历史记忆搬家指南（`replay` 脚本与对外 MCP `memory_replay` 双方案）
 6. [`docs/howto/ios-auto-resign.md`](docs/howto/ios-auto-resign.md) — iOS 免费个人签名 7 天无线自动续签与 `launchd` 定时配置指南
-7. [`STATE.md`](STATE.md) — 当前进度与交接备忘
+7. [`docs/howto/chrome-browsing-mcp.md`](docs/howto/chrome-browsing-mcp.md) — Chrome 逛网页 MCP（`huashu-chrome`）Profile 隔离、只读边界与开启指南
+8. [`STATE.md`](STATE.md) — 当前进度与交接备忘

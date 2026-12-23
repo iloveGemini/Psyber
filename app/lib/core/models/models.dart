@@ -3398,7 +3398,10 @@ class McpPresetView {
     this.headers = const <String, String>{},
     this.trustLevel = 'confirm',
     this.autoAllowTools = const <String>[],
+    this.includeTools = const <String>[],
+    this.excludeTools = const <String>[],
     this.secretKeys = const <String>[],
+    this.companionChrome,
   });
 
   final String id;
@@ -3412,7 +3415,10 @@ class McpPresetView {
   final Map<String, String> headers;
   final String trustLevel;
   final List<String> autoAllowTools;
+  final List<String> includeTools;
+  final List<String> excludeTools;
   final List<String> secretKeys;
+  final Map<String, dynamic>? companionChrome;
 
   factory McpPresetView.fromJson(Map<String, dynamic> json) {
     Map<String, String> parseMap(Object? raw) {
@@ -3425,7 +3431,10 @@ class McpPresetView {
 
     final rawArgs = json['args'];
     final rawAutoAllow = json['autoAllowTools'];
+    final rawInclude = json['includeTools'];
+    final rawExclude = json['excludeTools'];
     final rawSecrets = json['secretKeys'];
+    final rawCompanion = json['companionChrome'];
     return McpPresetView(
       id: json['id'] as String? ?? '',
       label: json['label'] as String? ?? '',
@@ -3442,9 +3451,18 @@ class McpPresetView {
       autoAllowTools: rawAutoAllow is List<dynamic>
           ? rawAutoAllow.whereType<String>().toList(growable: false)
           : const <String>[],
+      includeTools: rawInclude is List<dynamic>
+          ? rawInclude.whereType<String>().toList(growable: false)
+          : const <String>[],
+      excludeTools: rawExclude is List<dynamic>
+          ? rawExclude.whereType<String>().toList(growable: false)
+          : const <String>[],
       secretKeys: rawSecrets is List<dynamic>
           ? rawSecrets.whereType<String>().toList(growable: false)
           : const <String>[],
+      companionChrome: rawCompanion is Map<String, dynamic>
+          ? Map<String, dynamic>.unmodifiable(rawCompanion)
+          : null,
     );
   }
 }

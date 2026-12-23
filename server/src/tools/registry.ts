@@ -98,6 +98,8 @@ export interface RegisteredTool {
   description: string;
   tags: string[];
   parameters: Record<string, unknown>;
+  /** 可选：tool_search 同分且同安全级时的排序权重（越大越靠前，由具体扩展自行声明） */
+  searchPriority?: number;
   guard?: (
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
@@ -249,8 +251,8 @@ export class ToolRegistry {
       }));
   }
 
-  /** 按意图关键词检索 Tier 2/3 工具并返回精简规范（≤ 1200 字符） */
-  searchExtendedTools(query: string, limit = 5): string {
+  /** 按意图关键词检索 Tier 2/3 工具并返回精简规范（≤ 4000 字符） */
+  searchExtendedTools(query: string, limit = 8): string {
     const q = query.trim().toLowerCase();
     const candidates = Array.from(this.tools.values()).filter(
       (t) => t.tier !== 1 && !this.disabledTools.has(t.name),
@@ -258,6 +260,9 @@ export class ToolRegistry {
     if (candidates.length === 0) {
       return "当前没有已注册的扩展工具。";
     }
+
+    const securityRank = (sec: ToolSecurityLevel): number =>
+      sec === "auto" ? 2 : sec === "guarded" ? 1 : 0;
 
     const scored = candidates
       .map((t) => {
@@ -270,19 +275,83 @@ export class ToolRegistry {
         return { tool: t, score };
       })
       .filter((x) => !q || x.score > 0)
-      .sort((a, b) => b.score - a.score || a.tool.name.localeCompare(b.tool.name))
-      .slice(0, Math.max(1, Math.min(10, limit)));
+      .sort(
+        (a, b) =>
+          b.score - a.score ||
+          securityRank(b.tool.security) - securityRank(a.tool.security) ||
+          (b.tool.searchPriority ?? 0) - (a.tool.searchPriority ?? 0) ||
+          a.tool.name.localeCompare(b.tool.name),
+      )
+      .slice(0, Math.max(1, Math.min(15, limit)));
 
     if (scored.length === 0) {
       return `未找到匹配 "${query}" 的扩展工具。`;
     }
 
+    const compactSchemaNode = (rawNode: unknown, depth = 0): unknown => {
+      if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
+        return rawNode;
+      }
+      const p = rawNode as Record<string, unknown>;
+      if (depth > 4) {
+        return p.type !== undefined ? { type: p.type } : {};
+      }
+      const entry: Record<string, unknown> = {};
+      if (p.type !== undefined) entry.type = p.type;
+      if (p.enum !== undefined) entry.enum = p.enum;
+      if (typeof p.description === "string" && p.description.trim()) {
+        const d = p.description.trim().replace(/\s+/g, " ");
+        entry.desc = d.length > 60 ? `${d.slice(0, 59)}…` : d;
+      }
+      if (Array.isArray(p.required)) {
+        const req = p.required.filter((r): r is string => typeof r === "string");
+        if (req.length > 0) entry.required = req;
+      }
+      if (p.properties && typeof p.properties === "object" && !Array.isArray(p.properties)) {
+        const compactProps: Record<string, unknown> = {};
+        for (const [key, rawVal] of Object.entries(p.properties as Record<string, unknown>)) {
+          compactProps[key] = compactSchemaNode(rawVal, depth + 1);
+        }
+        entry.properties = compactProps;
+      }
+      if (p.items && typeof p.items === "object" && !Array.isArray(p.items)) {
+        entry.items = compactSchemaNode(p.items, depth + 1);
+      }
+      return entry;
+    };
+
+    const compactParams = (params: Record<string, unknown>): string => {
+      const props = params.properties;
+      if (!props || typeof props !== "object" || Array.isArray(props)) {
+        return JSON.stringify(params);
+      }
+      const required = Array.isArray(params.required)
+        ? params.required.filter((r): r is string => typeof r === "string")
+        : [];
+      const compactProps: Record<string, unknown> = {};
+      for (const [key, rawVal] of Object.entries(props as Record<string, unknown>)) {
+        compactProps[key] = compactSchemaNode(rawVal, 1);
+      }
+      return JSON.stringify({
+        ...(required.length > 0 ? { required } : {}),
+        properties: compactProps,
+      });
+    };
+
+    const compactDesc = (raw: string): string => {
+      const clean = raw.trim().replace(/\s+/g, " ");
+      return clean.length > 160 ? `${clean.slice(0, 159)}…` : clean;
+    };
+
     const blocks = scored.map(
       ({ tool }) =>
-        `- ${tool.name} (${tool.security}): ${tool.description}\n  parameters: ${JSON.stringify(tool.parameters)}`,
+        `- ${tool.name} (${tool.security}): ${compactDesc(tool.description)}\n  params: ${compactParams(tool.parameters)}`,
     );
     const joined = blocks.join("\n");
-    return joined.length > 1200 ? joined.slice(0, 1190) + "\n…（已截断）" : joined;
+    const MAX_SEARCH_OUTPUT_CHARS = 4000;
+    return joined.length > MAX_SEARCH_OUTPUT_CHARS
+      ? joined.slice(0, MAX_SEARCH_OUTPUT_CHARS - 10) + "\n…（已截断）"
+      : joined;
   }
 
   async invoke(
