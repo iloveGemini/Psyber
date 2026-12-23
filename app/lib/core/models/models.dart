@@ -2857,6 +2857,7 @@ class SettingsSnapshot {
     this.disabledTools = const <String>[],
     this.systemInfo,
     this.recallEvalNoticeResident = false,
+    this.dynamicStyleAnchor = false,
     this.serviceDevice = '',
     this.userPrompt = '',
     this.userPromptUpdatedAt,
@@ -2909,6 +2910,7 @@ class SettingsSnapshot {
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
   final bool recallEvalNoticeResident;
+  final bool dynamicStyleAnchor;
   final String serviceDevice;
   final String userPrompt;
   final int? userPromptUpdatedAt;
@@ -2966,6 +2968,7 @@ class SettingsSnapshot {
       disabledTools: disabledTools,
       systemInfo: systemInfo,
       recallEvalNoticeResident: recallEvalNoticeResident,
+      dynamicStyleAnchor: dynamicStyleAnchor,
       serviceDevice: serviceDevice,
       userPrompt: userPrompt,
       userPromptUpdatedAt: userPromptUpdatedAt,
@@ -3156,6 +3159,7 @@ class SettingsSnapshot {
           ? SystemInfoView.fromJson(rawSystem)
           : null,
       recallEvalNoticeResident: json['recallEvalNoticeResident'] == true,
+      dynamicStyleAnchor: json['dynamicStyleAnchor'] == true,
       serviceDevice: json['serviceDevice'] as String? ?? '',
       userPrompt: json['userPrompt'] as String? ?? '',
       userPromptUpdatedAt: (json['userPromptUpdatedAt'] as num?)?.toInt(),

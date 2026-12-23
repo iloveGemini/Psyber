@@ -637,6 +637,10 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     // <self> 与 <user> 块只嵌入一次，不重复拼接
     expect(sys.split("<self>\n").length - 1).toBe(1);
     expect(sys.split("<user>\n").length - 1).toBe(1);
+    // 两段式结构顺序：静态底线与工具说明在第一部分，动态认知与 <self>/<user>/<core> 沉在第二部分保缓存
+    expect(sys.indexOf("# 不可逾越的底线")).toBeLessThan(sys.indexOf("## 常用工具与扩展能力"));
+    expect(sys.indexOf("## 常用工具与扩展能力")).toBeLessThan(sys.indexOf("# 我持续积累的认知与档案"));
+    expect(sys.indexOf("# 我持续积累的认知与档案")).toBeLessThan(sys.indexOf("<self>\n"));
 
     // 模板自身的占位符不再残留，且用户内容中的字面量 {{user_name}} / {{> ...}} 未被二次展开
     expect(sys).not.toContain("{{self_profile}}");

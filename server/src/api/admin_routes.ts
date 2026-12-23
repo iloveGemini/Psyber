@@ -198,6 +198,7 @@ function sanitizeSettings(
       updatedAt: cfg.residentStatus?.updatedAt ?? 0,
     },
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
+    dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
     serviceDevice: cfg.serviceDevice ?? "",
     userPrompt: cfg.userPrompt ?? "",
     userPromptUpdatedAt: cfg.userPromptUpdatedAt ?? null,
@@ -1248,6 +1249,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       disabledTools?: string[];
       revokeDeviceIds?: string[];
       recallEvalNoticeResident?: boolean;
+      dynamicStyleAnchor?: boolean;
       serviceDevice?: string | null;
       userPrompt?: string | null;
     };
@@ -1654,6 +1656,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (typeof body.recallEvalNoticeResident === "boolean") {
       cfg.recallEvalNoticeResident = body.recallEvalNoticeResident;
+    }
+    if (typeof body.dynamicStyleAnchor === "boolean") {
+      cfg.dynamicStyleAnchor = body.dynamicStyleAnchor;
     }
     let staticPrefixDirty = false;
     if (body.serviceDevice !== undefined) {
