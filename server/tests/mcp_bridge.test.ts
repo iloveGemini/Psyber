@@ -10,8 +10,16 @@ import {
   MAX_MCP_IMAGE_BYTES,
   MAX_MCP_IMAGES,
   MAX_MCP_OUTPUT_CHARS,
+  McpManager,
+  validateMcpServers,
 } from "../src/extensions/mcp.ts";
+import {
+  IsolatedChromeCompanion,
+  looksLikeChromeExtensionNotReady,
+  type CompanionChromeProcessHandle,
+} from "../src/extensions/mcp_companion_chrome.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -22,8 +30,8 @@ function makeAuthHeader(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
-describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm 审批、8000 字截断与热重载）", () => {
-  test("streamable_http MCP 挂载为 Tier 3、${cred:...} 凭证隔离、8000 字截断与预设接口", async () => {
+describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm 审批、16000 字截断与热重载）", () => {
+  test("streamable_http MCP 挂载为 Tier 3、${cred:...} 凭证隔离、16000 字截断与预设接口", async () => {
     const dataDir = await makeTempDir("psyber-mcp-http-");
     const clock = new VirtualClock(Date.parse("2026-11-21T12:00:00Z"), "Asia/Shanghai");
     const observedAuthHeaders: string[] = [];
@@ -671,5 +679,642 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  test("默认配置预置关闭态 huashu-chrome（零启动），开启开关时保留 excludeTools/autoAllowTools 并过滤高危工具", async () => {
+    const dataDir = await makeTempDir("psyber-mcp-default-chrome-");
+    const clock = new VirtualClock(Date.parse("2026-12-22T22:30:00Z"), "Asia/Shanghai");
+    let spawnCalls = 0;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      mcpClientFactory: () => {
+        spawnCalls += 1;
+        return {
+          async initialize() {},
+          async listTools() {
+            return [
+              { name: "read_text", description: "读取网页正文" },
+              { name: "click", description: "点击元素" },
+              { name: "eval", description: "执行脚本" },
+              { name: "fetch", description: "发起抓取请求" },
+            ];
+          },
+          async callTool() {
+            return { content: [{ type: "text", text: "ok" }] };
+          },
+          async close() {},
+        };
+      },
+    });
+
+    try {
+      const token = "psb_mcp_default_chrome_1";
+      rt.config.auth.devices.push({
+        deviceId: "dev-1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, rt.config);
+
+      // 1. 首次启动默认已包含 huashu-chrome，但默认关闭且绝不拉起子进程
+      await rt.mcp.waitForReady();
+      expect(spawnCalls).toBe(0);
+      const initial = rt.mcp.getStatusList().find((s) => s.id === "huashu-chrome");
+      expect(initial?.enabled).toBe(false);
+      expect(initial?.status).toBe("disabled");
+      expect(initial?.command).toBe("huashu-chrome");
+      expect(initial?.args).toEqual(["mcp"]);
+
+      // 2. 预设接口同步返回 huashu-chrome，含 excludeTools 与 autoAllowTools
+      const presetRes = await rt.app.request("/api/v1/mcp/presets", {
+        headers: makeAuthHeader(token),
+      });
+      expect(presetRes.status).toBe(200);
+      const presetJson = (await presetRes.json()) as {
+        presets: Array<{ id: string; autoAllowTools?: string[]; excludeTools?: string[] }>;
+      };
+      const chromePreset = presetJson.presets.find((p) => p.id === "huashu-chrome");
+      expect(chromePreset?.autoAllowTools).toContain("read_text");
+      expect(chromePreset?.excludeTools).toContain("eval");
+      expect(chromePreset?.excludeTools).toContain("fetch");
+
+      // 3. 模拟 Flutter 设置页拨动总开关（仅回传 toConfigJson，不含 autoAllowTools / excludeTools）
+      const toggleRes = await rt.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({
+          mcpServers: [
+            {
+              id: "huashu-chrome",
+              enabled: true,
+              transport: "stdio",
+              command: "huashu-chrome",
+              args: ["mcp"],
+              trustLevel: "confirm",
+              timeoutMs: 30000,
+            },
+          ],
+        }),
+      });
+      expect(toggleRes.status).toBe(200);
+      expect(spawnCalls).toBe(1);
+
+      const active = rt.mcp.getStatusList().find((s) => s.id === "huashu-chrome");
+      expect(active?.status).toBe("connected");
+      expect(active?.tools).toEqual([
+        "mcp.huashu-chrome.read_text",
+        "mcp.huashu-chrome.click",
+      ]);
+      expect(rt.registry.get("mcp.huashu-chrome.read_text")?.security).toBe("auto");
+      expect(rt.registry.get("mcp.huashu-chrome.click")?.security).toBe("confirm");
+      expect(rt.registry.get("mcp.huashu-chrome.eval")).toBeUndefined();
+      expect(rt.registry.get("mcp.huashu-chrome.fetch")).toBeUndefined();
+      // 确认 companionChrome 配置在开关拨动时同样被保留
+      const savedChrome = rt.config.mcpServers?.find((s) => s.id === "huashu-chrome");
+      expect(savedChrome?.companionChrome?.enabled).toBe(true);
+      expect(savedChrome?.companionChrome?.idleCloseMs).toBe(180_000);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("IsolatedChromeCompanion 按需拉起独立 userDataDir、复用已有托管进程、空闲自动关闭且绝不误杀外部手动窗口", async () => {
+    const dataDir = await makeTempDir("psyber-companion-chrome-");
+    try {
+      // 场景 1：按需拉起 -> 复用 -> 空闲自动 SIGTERM 关闭
+      const spawned: Array<{ exe: string; args: string[]; kills: Array<NodeJS.Signals | number | undefined> }> = [];
+      const companion = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+        {
+          dataDir,
+          idleCloseMsOverride: 40,
+          killGraceMs: 100,
+          hasExternalRunningInstance: async () => false,
+          resolveExecutable: async () => "/mock/Google Chrome",
+          sleep: async () => {},
+          spawnProcess: (exe, args): CompanionChromeProcessHandle => {
+            const kills: Array<NodeJS.Signals | number | undefined> = [];
+            let resolveExit!: (code: number | null) => void;
+            const exited = new Promise<number | null>((resolve) => {
+              resolveExit = resolve;
+            });
+            spawned.push({ exe, args, kills });
+            return {
+              pid: 42424,
+              exited,
+              kill: (sig) => {
+                kills.push(sig);
+                resolveExit(0);
+              },
+            };
+          },
+        },
+      );
+
+      expect(companion.isManagedRunning()).toBe(false);
+      const first = await companion.beginUse();
+      expect(first).toEqual({ coldStarted: true, managed: true });
+      expect(companion.isManagedRunning()).toBe(true);
+      expect(spawned.length).toBe(1);
+      expect(spawned[0]?.exe).toBe("/mock/Google Chrome");
+      expect(spawned[0]?.args).toContain(`--user-data-dir=${path.join(dataDir, "chrome-profile")}`);
+
+      // 并发/二次调用复用同一托管进程，不重复拉起
+      const second = await companion.beginUse();
+      expect(second).toEqual({ coldStarted: false, managed: true });
+      expect(spawned.length).toBe(1);
+
+      // 仅归还一次时仍有活跃调用，不应触发空闲关闭
+      companion.endUse();
+      await new Promise((r) => setTimeout(r, 70));
+      expect(companion.isManagedRunning()).toBe(true);
+      expect(spawned[0]?.kills).toEqual([]);
+
+      // 全部归还后，超过 idleCloseMs 自动 SIGTERM 关闭
+      companion.endUse();
+      await new Promise((r) => setTimeout(r, 90));
+      expect(companion.isManagedRunning()).toBe(false);
+      expect(spawned[0]?.kills).toEqual(["SIGTERM"]);
+
+      // 场景 2：检测到用户已手动打开隔离窗口时，不拉起也不关闭
+      let externalSpawnCalls = 0;
+      const externalCompanion = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+        {
+          dataDir,
+          idleCloseMsOverride: 20,
+          hasExternalRunningInstance: async () => true,
+          resolveExecutable: async () => "/mock/Google Chrome",
+          spawnProcess: () => {
+            externalSpawnCalls += 1;
+            throw new Error("should not spawn");
+          },
+        },
+      );
+      const extRes = await externalCompanion.beginUse();
+      expect(extRes).toEqual({ coldStarted: false, managed: false });
+      expect(externalSpawnCalls).toBe(0);
+      externalCompanion.endUse();
+      await externalCompanion.close();
+      expect(externalCompanion.isManagedRunning()).toBe(false);
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("McpManager 伴生 Chrome 集成：连接时不拉起、工具调用时按需拉起、冷启动扩展未就绪自动重试一次、停用时关闭", async () => {
+    const registry = new ToolRegistry();
+    let beginCount = 0;
+    let endCount = 0;
+    let closeCount = 0;
+    let callAttempts = 0;
+
+    const manager = new McpManager({
+      registry,
+      loadCredentials: async () => ({ apiKeys: {}, channelTokens: {} }),
+      companionRetryDelayMs: 10,
+      clientFactory: () => ({
+        async initialize() {},
+        async listTools() {
+          return [{ name: "read_text", description: "读取正文" }];
+        },
+        async callTool() {
+          callAttempts += 1;
+          if (callAttempts === 1) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "Chrome extension not connected yet" }],
+            };
+          }
+          return {
+            content: [{ type: "text", text: "文章正文内容" }],
+          };
+        },
+        async close() {},
+      }),
+      companionChromeFactory: () => ({
+        async beginUse() {
+          beginCount += 1;
+          return { coldStarted: beginCount === 1, managed: true };
+        },
+        endUse() {
+          endCount += 1;
+        },
+        async close() {
+          closeCount += 1;
+        },
+        isManagedRunning() {
+          return beginCount > 0 && closeCount === 0;
+        },
+      }),
+    });
+
+    await manager.reload([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        args: ["mcp"],
+        trustLevel: "auto",
+        companionChrome: { enabled: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+      },
+    ]);
+    await manager.waitForReady();
+
+    // 仅建立 MCP 连接时不拉起浏览器
+    expect(beginCount).toBe(0);
+    expect(endCount).toBe(0);
+
+    // 真正执行工具时触发按需拉起，并在冷启动遇到扩展未就绪错误时自动重试一次成功
+    const tool = registry.get("mcp.huashu-chrome.read_text");
+    expect(tool).toBeDefined();
+    const res = await tool!.execute({}, { turnId: "t1" } as never);
+    expect(beginCount).toBe(1);
+    expect(endCount).toBe(1);
+    expect(callAttempts).toBe(2);
+    expect(res.ok).toBe(true);
+    expect(res.output).toContain("文章正文内容");
+
+    // 停用 / 关闭时立即关闭伴生 Chrome
+    await manager.stop();
+    expect(closeCount).toBe(1);
+  });
+
+  test("tool_search 经 McpManager 注入 searchPriority 排序，并递归保留数组 items 与嵌套对象 schema", async () => {
+    const registry = new ToolRegistry();
+    const longDesc = "Very detailed English tool description explaining usage, refs, iframes, background tabs, and edge cases. ".repeat(3);
+    const sampleTools = [
+      { name: "ask" },
+      { name: "click" },
+      { name: "key" },
+      { name: "navigate" },
+      { name: "query" },
+      { name: "read_text" },
+      { name: "scroll" },
+      { name: "snapshot" },
+      { name: "tabs" },
+      { name: "type" },
+    ];
+
+    const manager = new McpManager({
+      registry,
+      loadCredentials: async () => ({ apiKeys: {}, channelTokens: {} }),
+      clientFactory: () => ({
+        async initialize() {},
+        async listTools() {
+          return sampleTools.map((t) => ({
+            name: t.name,
+            description: longDesc,
+            inputSchema:
+              t.name === "query"
+                ? {
+                    type: "object",
+                    required: ["tabId"],
+                    properties: {
+                      tabId: { type: "number", description: "Target tab id. Omit to use the active controlled tab." },
+                      selectors: {
+                        type: "array",
+                        description: "List of CSS selectors to inspect in order.",
+                        items: { type: "string" },
+                      },
+                      options: {
+                        type: "object",
+                        required: ["depth"],
+                        properties: {
+                          depth: { type: "number", description: "Maximum traversal depth for nested DOM inspection." },
+                        },
+                      },
+                    },
+                  }
+                : {
+                    type: "object",
+                    properties: {
+                      tabId: { type: "number", description: "Target tab id. Omit to use the active controlled tab." },
+                      ref: { type: "string", description: "Element ref from snapshot output." },
+                    },
+                  },
+          }));
+        },
+        async callTool() {
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+        async close() {},
+      }),
+    });
+
+    await manager.reload([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        args: ["mcp"],
+        trustLevel: "confirm",
+        autoAllowTools: ["read_text", "tabs", "navigate", "snapshot", "scroll", "query"],
+      },
+    ]);
+    await manager.waitForReady();
+    try {
+      const out = registry.searchExtendedTools("huashu-chrome", 12);
+      expect(out).toContain("mcp.huashu-chrome.read_text");
+      expect(out).toContain("mcp.huashu-chrome.tabs");
+      expect(out).toContain("mcp.huashu-chrome.navigate");
+      expect(out).toContain("mcp.huashu-chrome.snapshot");
+      expect(out).toContain("mcp.huashu-chrome.scroll");
+      expect(out).toContain("mcp.huashu-chrome.query");
+      expect(out.indexOf("mcp.huashu-chrome.read_text")).toBeLessThan(
+        out.indexOf("mcp.huashu-chrome.snapshot"),
+      );
+      expect(out.indexOf("mcp.huashu-chrome.tabs")).toBeLessThan(
+        out.indexOf("mcp.huashu-chrome.click"),
+      );
+      // 确认递归 compactParams 保留了 array.items 与嵌套 object.properties/required
+      expect(out).toContain('"items":{"type":"string"}');
+      expect(out).toContain('"required":["depth"]');
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test("IsolatedChromeCompanion 并发竞态：启动中途 close 不遗留孤儿进程，close 未完成前 beginUse 需等待", async () => {
+    const dataDir = await makeTempDir("psyber-companion-race-");
+    try {
+      // 1. resolveExecutable 尚未返回时调用 close()：绝不应继续 spawn
+      let releaseResolve!: (val: string | null) => void;
+      const resolveGate = new Promise<string | null>((resolve) => {
+        releaseResolve = resolve;
+      });
+      let spawnCalls1 = 0;
+      const c1 = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+        {
+          dataDir,
+          hasExternalRunningInstance: async () => false,
+          resolveExecutable: () => resolveGate,
+          spawnProcess: () => {
+            spawnCalls1 += 1;
+            throw new Error("should not spawn after close");
+          },
+        },
+      );
+      const beginP = c1.beginUse();
+      const closeP = c1.close();
+      releaseResolve("/mock/Chrome");
+      const [beginRes] = await Promise.all([beginP, closeP]);
+      expect(spawnCalls1).toBe(0);
+      expect(beginRes).toEqual({ coldStarted: false, managed: false });
+      expect(c1.isManagedRunning()).toBe(false);
+
+      // 2. startupWaitMs 期间调用 close()：立即中断等待并终止已拉起的进程
+      const kills2: Array<NodeJS.Signals | number | undefined> = [];
+      let waitAborted = false;
+      const c2 = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, idleCloseMs: 180_000, startupWaitMs: 5_000 },
+        {
+          dataDir,
+          killGraceMs: 100,
+          hasExternalRunningInstance: async () => false,
+          resolveExecutable: async () => "/mock/Chrome",
+          sleep: (_ms, sig) =>
+            new Promise<void>((resolve) => {
+              if (sig?.aborted) {
+                waitAborted = true;
+                resolve();
+                return;
+              }
+              sig?.addEventListener(
+                "abort",
+                () => {
+                  waitAborted = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            }),
+          spawnProcess: (): CompanionChromeProcessHandle => {
+            let resolveExit!: (code: number | null) => void;
+            const exited = new Promise<number | null>((resolve) => {
+              resolveExit = resolve;
+            });
+            return {
+              pid: 51515,
+              exited,
+              kill: (sig) => {
+                kills2.push(sig);
+                resolveExit(0);
+              },
+            };
+          },
+        },
+      );
+      const begin2 = c2.beginUse();
+      // 等待进入 sleep
+      await new Promise((r) => setTimeout(r, 15));
+      await c2.close();
+      const res2 = await begin2;
+      expect(waitAborted).toBe(true);
+      expect(kills2).toEqual(["SIGTERM"]);
+      expect(res2).toEqual({ coldStarted: false, managed: false });
+      expect(c2.isManagedRunning()).toBe(false);
+
+      // 3. close() 正在等待旧进程退出时，新 beginUse() 必须等 close() 完成后再拉起新实例
+      let spawnSeq = 0;
+      let releaseOldExit!: (code: number | null) => void;
+      const c3 = new IsolatedChromeCompanion(
+        "huashu-chrome",
+        { enabled: true, idleCloseMs: 180_000, startupWaitMs: 0 },
+        {
+          dataDir,
+          killGraceMs: 500,
+          hasExternalRunningInstance: async () => false,
+          resolveExecutable: async () => "/mock/Chrome",
+          sleep: async () => {},
+          spawnProcess: (): CompanionChromeProcessHandle => {
+            spawnSeq += 1;
+            const mySeq = spawnSeq;
+            let resolveExit!: (code: number | null) => void;
+            const exited = new Promise<number | null>((resolve) => {
+              resolveExit = resolve;
+            });
+            if (mySeq === 1) {
+              releaseOldExit = resolveExit;
+            }
+            return {
+              pid: 60000 + mySeq,
+              exited,
+              kill: () => {
+                if (mySeq > 1) resolveExit(0);
+              },
+            };
+          },
+        },
+      );
+      await c3.beginUse();
+      c3.endUse();
+      const closing3 = c3.close();
+      let secondStarted = false;
+      const begin3 = c3.beginUse().then((r) => {
+        secondStarted = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(secondStarted).toBe(false);
+      expect(spawnSeq).toBe(1);
+      releaseOldExit(0);
+      await closing3;
+      const res3 = await begin3;
+      expect(secondStarted).toBe(true);
+      expect(spawnSeq).toBe(2);
+      expect(res3).toEqual({ coldStarted: true, managed: true });
+      c3.endUse();
+      await c3.close();
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("looksLikeChromeExtensionNotReady 仅匹配明确断连短语，不误判普通扩展权限/业务错误", () => {
+    expect(looksLikeChromeExtensionNotReady("Chrome extension not connected yet")).toBe(true);
+    expect(looksLikeChromeExtensionNotReady("Error: no browser connected")).toBe(true);
+    expect(looksLikeChromeExtensionNotReady("扩展未连接，请检查插件")).toBe(true);
+    expect(looksLikeChromeExtensionNotReady("Chrome extension blocked access to chrome://settings")).toBe(false);
+    expect(looksLikeChromeExtensionNotReady("WebSocket to target API is not connected")).toBe(false);
+  });
+
+  test("validateMcpServers 拒绝含换行符或空字节的 companionChrome 路径参数", () => {
+    const badDir = validateMcpServers([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        companionChrome: { enabled: true, userDataDir: "/tmp/profile\n--evil" },
+      },
+    ]);
+    expect(badDir.ok).toBe(false);
+    if (!badDir.ok) expect(badDir.error).toContain("userDataDir");
+
+    const badExe = validateMcpServers([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        companionChrome: { enabled: true, executablePath: "/usr/bin/chrome\0bad" },
+      },
+    ]);
+    expect(badExe.ok).toBe(false);
+    if (!badExe.ok) expect(badExe.error).toContain("executablePath");
+  });
+
+  test("McpManager 在 companion.beginUse 抛错时安全返回失败且不调用 endUse，重试等待响应 AbortSignal", async () => {
+    // 1. beginUse 抛错时返回 { ok: false } 且不调用 endUse
+    const registry1 = new ToolRegistry();
+    let endCalls1 = 0;
+    const m1 = new McpManager({
+      registry: registry1,
+      loadCredentials: async () => ({ apiKeys: {}, channelTokens: {} }),
+      clientFactory: () => ({
+        async initialize() {},
+        async listTools() {
+          return [{ name: "read_text", description: "读取正文" }];
+        },
+        async callTool() {
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+        async close() {},
+      }),
+      companionChromeFactory: () => ({
+        async beginUse() {
+          throw new Error("companion launch boom");
+        },
+        endUse() {
+          endCalls1 += 1;
+        },
+        async close() {},
+        isManagedRunning: () => false,
+      }),
+    });
+    await m1.reload([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        trustLevel: "auto",
+        companionChrome: { enabled: true },
+      },
+    ]);
+    await m1.waitForReady();
+    const res1 = await registry1.get("mcp.huashu-chrome.read_text")!.execute({}, { turnId: "t1" } as never);
+    expect(res1.ok).toBe(false);
+    expect(res1.output).toContain("companion launch boom");
+    expect(endCalls1).toBe(0);
+    await m1.stop();
+
+    // 2. 重试等待期间 AbortSignal 中止时立即退出，不白等 retryDelayMs
+    const registry2 = new ToolRegistry();
+    const ac = new AbortController();
+    let callCount2 = 0;
+    const m2 = new McpManager({
+      registry: registry2,
+      loadCredentials: async () => ({ apiKeys: {}, channelTokens: {} }),
+      companionRetryDelayMs: 5_000,
+      clientFactory: () => ({
+        async initialize() {},
+        async listTools() {
+          return [{ name: "read_text", description: "读取正文" }];
+        },
+        async callTool() {
+          callCount2 += 1;
+          setTimeout(() => ac.abort(), 20);
+          return {
+            isError: true,
+            content: [{ type: "text", text: "Chrome extension not connected yet" }],
+          };
+        },
+        async close() {},
+      }),
+      companionChromeFactory: () => ({
+        async beginUse() {
+          return { coldStarted: true, managed: true };
+        },
+        endUse() {},
+        async close() {},
+        isManagedRunning: () => true,
+      }),
+    });
+    await m2.reload([
+      {
+        id: "huashu-chrome",
+        enabled: true,
+        transport: "stdio",
+        command: "huashu-chrome",
+        trustLevel: "auto",
+        companionChrome: { enabled: true },
+      },
+    ]);
+    await m2.waitForReady();
+    const t0 = Date.now();
+    const res2 = await registry2
+      .get("mcp.huashu-chrome.read_text")!
+      .execute({}, { turnId: "t2", signal: ac.signal } as never);
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(1_000);
+    expect(callCount2).toBe(1);
+    expect(res2.ok).toBe(false);
+    await m2.stop();
   });
 });

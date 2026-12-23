@@ -804,6 +804,23 @@ export type McpTransport = "stdio" | "streamable_http";
 export type McpTrustLevel = "confirm" | "auto";
 
 /**
+ * 外部 MCP 可选伴生隔离 Chrome 配置（面向 huashu-chrome 等依赖真实浏览器扩展的 MCP）。
+ * 开启后：仅在调用该 MCP 工具时按需拉起独立 `--user-data-dir` 的 Chrome，空闲后自动优雅关闭，绝不触碰主力浏览器。
+ */
+export interface McpCompanionChromeConfig {
+  /** 是否启用按需自动拉起与空闲自动关闭隔离 Chrome */
+  enabled: boolean;
+  /** 独立用户数据目录（支持 ~/...，留空默认 <dataDir>/chrome-profile） */
+  userDataDir?: string;
+  /** Chrome 可执行文件路径（留空按当前平台自动探测） */
+  executablePath?: string;
+  /** 无工具调用后自动关闭托管 Chrome 的空闲时长（毫秒，默认 180000 即 3 分钟；设为 0 不自动关闭） */
+  idleCloseMs?: number;
+  /** 首次冷拉起 Chrome 后等待扩展连上桥接的启动缓冲（毫秒，默认 2500） */
+  startupWaitMs?: number;
+}
+
+/**
  * 外部 MCP 服务器配置（落盘于 <dataDir>/config.json 的 mcpServers 节点）。
  * 敏感令牌绝不明文写入，统一通过 "${cred:<key>}" 引用 credentials.json。
  */
@@ -823,6 +840,44 @@ export interface McpServerConfig {
   includeTools?: string[];
   excludeTools?: string[];
   timeoutMs?: number;
+  companionChrome?: McpCompanionChromeConfig;
+}
+
+/**
+ * 默认预置的外部 MCP：Chrome 逛网页（huashu-chrome），默认关闭（零进程开销）。
+ * 仅放行只读浏览工具，排除脚本执行/抓取/文件传输/表单提交类工具，贴合日常逛网页边界；
+ * 并默认启用按需拉起隔离 Chrome + 空闲 3 分钟自动关闭，平时无需留浏览器窗口常驻。
+ */
+export const DEFAULT_HUASHU_CHROME_MCP_SERVER: McpServerConfig = {
+  id: "huashu-chrome",
+  enabled: false,
+  transport: "stdio",
+  description: "Chrome 逛网页（只读，按需自动拉起隔离窗口并在空闲后自动关闭；配置见 docs/howto/chrome-browsing-mcp.md）",
+  command: "huashu-chrome",
+  args: ["mcp"],
+  trustLevel: "confirm",
+  autoAllowTools: ["tabs", "navigate", "snapshot", "read_text", "query", "scroll", "wait", "learnings"],
+  excludeTools: ["eval", "fetch", "download", "upload", "fill", "act", "network"],
+  timeoutMs: 30_000,
+  companionChrome: {
+    enabled: true,
+    idleCloseMs: 180_000,
+    startupWaitMs: 2_500,
+  },
+};
+
+export function createDefaultMcpServers(): McpServerConfig[] {
+  return [
+    {
+      ...DEFAULT_HUASHU_CHROME_MCP_SERVER,
+      args: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.args ?? [])],
+      autoAllowTools: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.autoAllowTools ?? [])],
+      excludeTools: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.excludeTools ?? [])],
+      ...(DEFAULT_HUASHU_CHROME_MCP_SERVER.companionChrome
+        ? { companionChrome: { ...DEFAULT_HUASHU_CHROME_MCP_SERVER.companionChrome } }
+        : {}),
+    },
+  ];
 }
 
 /** 内置 bash 工具安全边界配置（落盘于 <dataDir>/config.json 的 bash 节点） */
@@ -2091,6 +2146,7 @@ export async function loadOrCreateConfig(
       circadian: mergeCircadianConfig(),
       pulse: mergePulseConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
+      mcpServers: createDefaultMcpServers(),
       memoryMcp: mergeMemoryMcpConfig(),
       cinema: mergeCinemaConfig(),
       perception: mergePerceptionConfig(),
@@ -2173,7 +2229,7 @@ export async function loadOrCreateConfig(
         }
       : undefined,
     llm: cfg.llm,
-    mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [],
+    mcpServers: Array.isArray(cfg.mcpServers) ? cfg.mcpServers : createDefaultMcpServers(),
     memoryMcp: mergeMemoryMcpConfig(cfg.memoryMcp),
     cinema: mergeCinemaConfig(cfg.cinema),
     perception: mergePerceptionConfig(cfg.perception),

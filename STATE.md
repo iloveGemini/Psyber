@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-22（新增可选尾部自然感锚点 `dynamicStyleAnchor` / `prompts/style-anchor.md` 与 Cinema 伴看双分支提示词同步加固）。
+> 最后更新：2026-12-22（新增 `huashu-chrome` 默认预置与隔离伴生 Chrome 按需托管、`tool_search` 递归 schema 压缩与优先排序、`MAX_TOOL_STEPS=24` 及审查加固）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **`huashu-chrome` 隔离浏览器 MCP 与伴生 Chrome 按需托管（`server/` + `app/` + `docs/` + `README.md`，2026-12-22）**：
+  - 新增 `IsolatedChromeCompanion`（`server/src/extensions/mcp_companion_chrome.ts`）：按需拉起独立 `--user-data-dir` 隔离 Chrome、检测外部手动窗口不误杀、空闲自动优雅关闭（含 `epoch`/`launchAbort`/`closeInFlight` 并发竞态防护与 `sleepWithSignal` 中止响应）；`McpManager` 默认预置关闭态 `huashu-chrome`（`excludeTools` 过滤高危工具、`autoAllowTools` 自动放行只读浏览、`PATCH /settings` 保留 `companionChrome` 等高级字段、收窄扩展断连判定后冷启动短重试一次、输出上限提至 `16000` 字并校验 `companionChrome` 路径合法性）；
+  - `ToolRegistry` 新增通用 `searchPriority` 排序（由 MCP 层注入只读优先权重）与递归 `compactSchemaNode` 参数压缩（保留数组 `items` 与嵌套 `properties`/`required`）；`direct.ts` 导出 `MAX_TOOL_STEPS = 24`；Flutter 设置页同步适配预设展示，新增 [docs/howto/chrome-browsing-mcp.md](docs/howto/chrome-browsing-mcp.md) 与 `README.md` 索引，补齐 `mcp_bridge.test.ts` 与 `chat_ux_and_retry.test.ts` 回归。
 - **对话尾部自然感锚点、Cinema 伴看与提示词去定调瘦身（`prompts/` + `server/` + `app/` + `docs/`，2026-12-22）**：
   - 新增 `dynamicStyleAnchor` 配置开关（默认 `false`，`GET/PATCH /api/v1/settings`、`SettingsSnapshot` 与设置页「居所与外观」开关全链路打通），文案收敛至 `prompts/style-anchor.md` 读时现读，仅在 `chat` 模式 Dynamic Tail `</runtime_context>` 后注入 `<style_anchor>`，不进 Static Prefix、零破坏 Prompt Cache；
   - `cinema.ts` 抽出 `buildCinemaBaseConstraintLines`，收敛实时/重放双分支为客观「伴看处境」（同屏/当前进度/`hub` 前情/全屏悬浮形态事实 + OCR 防注入安全底线）；同步瘦身 `prompts/main.md`（v32，删文风与字数/颜文字约束、补自我生长主线与平等授权）、`prompts/reflect.md`（v11，提升自我三观与偏好演化权重）与 `prompts/wake.md`（v6，去独处定调），更新 `prompts/README.md`、`docs/API.md`、`docs/spec/04-api-and-flutter.md` 并补齐服务端与前端单测。
@@ -52,7 +55,7 @@
 - **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-22）**：`bun run typecheck` 零错误；全量 `bun test` **400/400 pass**（66 个文件，6346 断言）。
+- **`server/`（2026-12-22）**：`bun run typecheck` 零错误；本轮定向回归 `tests/mcp_bridge.test.ts` + `tests/chat_ux_and_retry.test.ts` **18/18 pass**（189 断言）。
 - **`app/`（2026-12-22）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **170/170 pass**。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

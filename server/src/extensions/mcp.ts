@@ -1,10 +1,33 @@
-import type { McpServerConfig, McpTransport, McpTrustLevel } from "../core/config.ts";
+import {
+  DEFAULT_HUASHU_CHROME_MCP_SERVER,
+  type McpCompanionChromeConfig,
+  type McpServerConfig,
+  type McpTransport,
+  type McpTrustLevel,
+} from "../core/config.ts";
 import type { StoredCredentials } from "../core/credentials.ts";
 import { DEFAULT_LLM_IMAGE_HARD_BYTES } from "../core/image_compress.ts";
 import type { ToolRegistry, ToolResult, ToolResultImage } from "../tools/registry.ts";
+import {
+  IsolatedChromeCompanion,
+  clampCompanionIdleCloseMs,
+  clampCompanionStartupWaitMs,
+  looksLikeChromeExtensionNotReady,
+  sleepWithSignal,
+  type CompanionChromeController,
+} from "./mcp_companion_chrome.ts";
+
+const MCP_READ_FIRST_PRIORITY: ReadonlyMap<string, number> = new Map([
+  ["read_text", 6],
+  ["tabs", 5],
+  ["navigate", 4],
+  ["snapshot", 3],
+  ["scroll", 2],
+  ["query", 1],
+]);
 
 export const MCP_SERVER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export const MAX_MCP_OUTPUT_CHARS = 8000;
+export const MAX_MCP_OUTPUT_CHARS = 16000;
 export const MAX_MCP_IMAGES = 4;
 export const MAX_MCP_IMAGE_BYTES = DEFAULT_LLM_IMAGE_HARD_BYTES;
 export const DEFAULT_MCP_TIMEOUT_MS = 30_000;
@@ -64,11 +87,28 @@ export interface McpPreset {
   headers?: Record<string, string>;
   trustLevel: McpTrustLevel;
   autoAllowTools?: string[];
+  includeTools?: string[];
+  excludeTools?: string[];
+  companionChrome?: McpCompanionChromeConfig;
   secretKeys?: string[];
 }
 
 /** 内置常用开源 MCP 生态预设模板（一键填入配置框架与 ${cred:...} 占位符） */
 export const MCP_PRESETS: McpPreset[] = [
+  {
+    id: DEFAULT_HUASHU_CHROME_MCP_SERVER.id,
+    label: "Chrome 逛网页 (huashu-chrome)",
+    description: DEFAULT_HUASHU_CHROME_MCP_SERVER.description!,
+    transport: DEFAULT_HUASHU_CHROME_MCP_SERVER.transport,
+    command: DEFAULT_HUASHU_CHROME_MCP_SERVER.command,
+    args: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.args ?? [])],
+    trustLevel: DEFAULT_HUASHU_CHROME_MCP_SERVER.trustLevel ?? "confirm",
+    autoAllowTools: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.autoAllowTools ?? [])],
+    excludeTools: [...(DEFAULT_HUASHU_CHROME_MCP_SERVER.excludeTools ?? [])],
+    ...(DEFAULT_HUASHU_CHROME_MCP_SERVER.companionChrome
+      ? { companionChrome: { ...DEFAULT_HUASHU_CHROME_MCP_SERVER.companionChrome } }
+      : {}),
+  },
   {
     id: "fetch",
     label: "网页抓取 (Fetch)",
@@ -219,6 +259,41 @@ export function validateMcpServers(
       return list.length > 0 ? list : undefined;
     };
 
+    let companionChrome: McpCompanionChromeConfig | undefined;
+    if (obj.companionChrome !== undefined) {
+      if (!obj.companionChrome || typeof obj.companionChrome !== "object" || Array.isArray(obj.companionChrome)) {
+        return { ok: false, error: `MCP "${id}" 的 companionChrome 须为对象` };
+      }
+      const cc = obj.companionChrome as Record<string, unknown>;
+      let userDataDir: string | undefined;
+      if (cc.userDataDir !== undefined) {
+        if (typeof cc.userDataDir !== "string" || /[\0\r\n]/.test(cc.userDataDir)) {
+          return { ok: false, error: `MCP "${id}" 的 companionChrome.userDataDir 须为合法单行路径字符串` };
+        }
+        const trimmed = cc.userDataDir.trim();
+        if (trimmed) userDataDir = trimmed;
+      }
+      let executablePath: string | undefined;
+      if (cc.executablePath !== undefined) {
+        if (typeof cc.executablePath !== "string" || /[\0\r\n]/.test(cc.executablePath)) {
+          return { ok: false, error: `MCP "${id}" 的 companionChrome.executablePath 须为合法单行路径字符串` };
+        }
+        const trimmed = cc.executablePath.trim();
+        if (trimmed) executablePath = trimmed;
+      }
+      companionChrome = {
+        enabled: cc.enabled === true,
+        ...(userDataDir ? { userDataDir } : {}),
+        ...(executablePath ? { executablePath } : {}),
+        ...(typeof cc.idleCloseMs === "number"
+          ? { idleCloseMs: clampCompanionIdleCloseMs(cc.idleCloseMs) }
+          : {}),
+        ...(typeof cc.startupWaitMs === "number"
+          ? { startupWaitMs: clampCompanionStartupWaitMs(cc.startupWaitMs) }
+          : {}),
+      };
+    }
+
     servers.push({
       id,
       enabled,
@@ -243,6 +318,7 @@ export function validateMcpServers(
         ? { excludeTools: cleanStringArray(obj.excludeTools) }
         : {}),
       timeoutMs: clampMcpTimeoutMs(typeof obj.timeoutMs === "number" ? obj.timeoutMs : undefined),
+      ...(companionChrome ? { companionChrome } : {}),
     });
   }
   return { ok: true, servers };
@@ -648,6 +724,7 @@ interface ManagedServerEntry {
   config: McpServerConfig;
   fingerprint: string;
   client: McpTransportClient | null;
+  companionChrome: CompanionChromeController | null;
   status: McpServerStatus;
   tools: string[];
   lastError?: string;
@@ -657,17 +734,25 @@ interface ManagedServerEntry {
 
 export interface McpManagerDeps {
   registry: ToolRegistry;
+  dataDir?: string;
   loadCredentials: () => Promise<StoredCredentials>;
   fetchImpl?: typeof fetch;
   handshakeTimeoutMs?: number;
   reconnectDelaysMs?: number[];
   killGraceMs?: number;
+  /** 冷拉起隔离 Chrome 后若首次调用返回扩展未就绪，短退避重试一次的等待毫秒（默认 1500） */
+  companionRetryDelayMs?: number;
   /** 可注入自定义客户端工厂，供离线单测模拟各类传输与故障 */
   clientFactory?: (
     cfg: McpServerConfig,
     resolved: { env: Record<string, string>; headers: Record<string, string> },
     onUnexpectedExit: (code: number | null) => void,
   ) => McpTransportClient;
+  /** 可注入自定义伴生隔离 Chrome 控制器工厂，供离线单测验证按需启动与空闲关闭 */
+  companionChromeFactory?: (
+    serverId: string,
+    cfg: McpCompanionChromeConfig,
+  ) => CompanionChromeController;
 }
 
 function normalizeMcpImageMime(raw?: string): string {
@@ -815,7 +900,7 @@ export function formatMcpCallResult(res: McpToolCallResult): ToolResult {
  * 外部 MCP 桥接管理器（对齐 Spec 03 §5）：
  * - 所有外部工具强制注册为 Tier 3 `mcp.<serverId>.<toolName>`，绝不污染 Tier 1 Static Prefix Cache；
  * - 异步非阻塞启动、单服 10s 握手超时、故障隔离降级 `degraded`、stdio 指数退避重连（2s→10s→30s 最多 3 次）；
- * - 支持热重载优雅停进程（SIGTERM → 3s SIGKILL）与 8000 字输出截断。
+ * - 支持热重载优雅停进程（SIGTERM → 3s SIGKILL）与 16000 字输出截断。
  */
 export class McpManager {
   private readonly entries = new Map<string, ManagedServerEntry>();
@@ -903,6 +988,7 @@ export class McpManager {
       config: cfg,
       fingerprint: JSON.stringify(cfg),
       client: null,
+      companionChrome: null,
       status: cfg.enabled ? "degraded" : "disabled",
       tools: [],
       reconnectAttempts: 0,
@@ -910,6 +996,20 @@ export class McpManager {
     };
     this.entries.set(cfg.id, entry);
     return entry;
+  }
+
+  private getOrCreateCompanionChrome(entry: ManagedServerEntry): CompanionChromeController | null {
+    const cc = entry.config.companionChrome;
+    if (!cc?.enabled) return null;
+    if (!entry.companionChrome) {
+      entry.companionChrome = this.deps.companionChromeFactory
+        ? this.deps.companionChromeFactory(entry.config.id, cc)
+        : new IsolatedChromeCompanion(entry.config.id, cc, {
+            dataDir: this.deps.dataDir,
+            killGraceMs: this.deps.killGraceMs,
+          });
+    }
+    return entry.companionChrome;
   }
 
   private launchConnect(serverId: string): void {
@@ -931,9 +1031,12 @@ export class McpManager {
     entry.tools = [];
     const client = entry.client;
     entry.client = null;
-    if (client) {
-      await client.close().catch(() => {});
-    }
+    const companion = entry.companionChrome;
+    entry.companionChrome = null;
+    await Promise.allSettled([
+      client ? client.close() : Promise.resolve(),
+      companion ? companion.close() : Promise.resolve(),
+    ]);
     if (removeFromMap) {
       this.entries.delete(serverId);
     } else if (!entry.config.enabled) {
@@ -1034,14 +1137,17 @@ export class McpManager {
 
       const fullName = `${prefix}${spec.name}`;
       const isAuto = cfg.trustLevel === "auto" || autoAllowSet.has(spec.name);
-      const descPrefix = cfg.description ? `[${cfg.description}] ` : "";
+      const tags = ["mcp", cfg.id, spec.name];
+      if (cfg.description) tags.push(cfg.description);
+      const searchPriority = MCP_READ_FIRST_PRIORITY.get(spec.name);
       this.deps.registry.register({
         name: fullName,
         tier: 3,
         security: isAuto ? "auto" : "confirm",
-        description: `${descPrefix}${spec.description || `外部 MCP 工具 ${spec.name}`}`,
-        tags: ["mcp", cfg.id, spec.name],
+        description: spec.description || `外部 MCP 工具 ${spec.name}`,
+        tags,
         parameters: spec.inputSchema ?? { type: "object", properties: {} },
+        ...(searchPriority !== undefined ? { searchPriority } : {}),
         execute: async (args, ctx) => {
           const current = this.entries.get(cfg.id);
           if (!current || !current.client || current.status !== "connected") {
@@ -1050,12 +1156,46 @@ export class McpManager {
               output: `外部 MCP 服务 "${cfg.id}" 当前不可用（状态：${current?.status ?? "disconnected"}）`,
             };
           }
+          const companion = this.getOrCreateCompanionChrome(current);
+          let coldStarted = false;
+          let companionAcquired = false;
           try {
-            const callRes = await current.client.callTool(spec.name, args, timeoutMs, ctx.signal);
-            return formatMcpCallResult(callRes);
+            if (companion) {
+              const started = await companion.beginUse(ctx.signal);
+              companionAcquired = true;
+              coldStarted = started.coldStarted;
+            }
+            if (!current.client || current.status !== "connected") {
+              return {
+                ok: false,
+                output: `外部 MCP 服务 "${cfg.id}" 当前不可用（状态：${current.status}）`,
+              };
+            }
+            let callRes = await current.client.callTool(spec.name, args, timeoutMs, ctx.signal);
+            let formatted = formatMcpCallResult(callRes);
+            if (
+              coldStarted &&
+              !formatted.ok &&
+              !ctx.signal?.aborted &&
+              looksLikeChromeExtensionNotReady(formatted.output)
+            ) {
+              const retryDelayMs = this.deps.companionRetryDelayMs ?? 1_500;
+              if (retryDelayMs > 0) {
+                await sleepWithSignal(retryDelayMs, ctx.signal);
+              }
+              if (!ctx.signal?.aborted && current.client && current.status === "connected") {
+                callRes = await current.client.callTool(spec.name, args, timeoutMs, ctx.signal);
+                formatted = formatMcpCallResult(callRes);
+              }
+            }
+            return formatted;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             return { ok: false, output: `外部 MCP 工具 "${fullName}" 调用失败：${msg}` };
+          } finally {
+            if (companionAcquired) {
+              companion?.endUse();
+            }
           }
         },
       });

@@ -104,7 +104,7 @@ const STATIC_PREFIX_PATHS = new Set([
   "core/glossary.md",
 ]);
 
-const MAX_TOOL_STEPS = 12;
+export const MAX_TOOL_STEPS = 24;
 const WAKE_SILENT_PREFIX_BUFFER_LEN = 16;
 const ROLLOVER_RATIO = 0.75;
 const DEFAULT_RETRY_DELAYS_MS = [1000, 3000];

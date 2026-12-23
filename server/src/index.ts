@@ -481,6 +481,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   // Stage 7b: 异步非阻塞挂载外部 MCP 桥接（强制 Tier 3，单服宕机绝不阻塞启动；出差模式开启时不连外部 MCP）
   const mcp = new McpManager({
     registry,
+    dataDir,
     loadCredentials: () => loadCredentials(dataDir),
     fetchImpl: opts.fetchImpl,
     handshakeTimeoutMs: opts.mcpHandshakeTimeoutMs,

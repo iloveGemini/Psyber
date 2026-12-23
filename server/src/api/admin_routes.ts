@@ -1864,6 +1864,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         if (raw.excludeTools === undefined && prev.excludeTools) {
           merged.excludeTools = prev.excludeTools;
         }
+        if (raw.companionChrome === undefined && prev.companionChrome) {
+          merged.companionChrome = prev.companionChrome;
+        }
         return merged;
       });
       cfg.mcpServers = validatedMcpServers;
