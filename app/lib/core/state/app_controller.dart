@@ -740,6 +740,69 @@ class AppController {
     return snap;
   }
 
+  Future<CloudBackupStatusView?> loadBackupStatus() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getBackupStatus(profile);
+  }
+
+  Future<CloudBackupRunResult?> runCloudBackup({
+    String? passphrase,
+    bool dryRun = false,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.runCloudBackup(
+      profile,
+      passphrase: passphrase,
+      dryRun: dryRun,
+    );
+  }
+
+  Future<BackupExportResult?> exportBackup({String? passphrase}) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.exportBackup(profile, passphrase: passphrase);
+  }
+
+  Future<BackupImportResult?> importBackupBytes({
+    required List<int> bytes,
+    required String filename,
+    String? passphrase,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.importBackupBytes(
+      profile,
+      bytes: bytes,
+      filename: filename,
+      passphrase: passphrase,
+    );
+    if (!_disposed && res.ok) {
+      unawaited(loadSettings());
+    }
+    return res;
+  }
+
+  Future<BackupImportResult?> importBackupPath({
+    required String snapshotPath,
+    String? passphrase,
+    bool restoreAssets = true,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.importBackupPath(
+      profile,
+      snapshotPath: snapshotPath,
+      passphrase: passphrase,
+      restoreAssets: restoreAssets,
+    );
+    if (!_disposed && res.ok) {
+      unawaited(loadSettings());
+    }
+    return res;
+  }
+
   Future<void> updateLlmSettings({
     required String providerKind,
     required String modelName,

@@ -3108,6 +3108,87 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
   }
 
+  CloudBackupStatusView nextBackupStatus = const CloudBackupStatusView();
+  CloudBackupRunResult nextCloudBackupRunResult = const CloudBackupRunResult(
+    ok: true,
+    dryRun: false,
+    targetRootDir: '/tmp/psyber-backup/default',
+    snapshotFilename: 'psyber-core-20260417.tar.gz.enc',
+    snapshotPath: '/tmp/psyber-backup/default/snapshots/psyber-core-20260417.tar.gz.enc',
+    snapshotBytes: 4096,
+    localDay: '2026-04-17',
+    createdAt: 1776400000000,
+  );
+  BackupExportResult nextBackupExportResult = const BackupExportResult(
+    filename: 'psyber-core-20260417.tar.gz.enc',
+    bytes: <int>[80, 83, 89, 66, 69, 78, 67, 49],
+  );
+  BackupImportResult nextBackupImportResult = const BackupImportResult(
+    ok: true,
+    restoredDay: '2026-04-17',
+    instanceId: 'default',
+    restoredItems: <String>['psyber.sqlite', 'memory'],
+    restoredAssetFiles: 2,
+    restartRecommended: true,
+  );
+  int backupStatusFetchCount = 0;
+  int backupRunCount = 0;
+  int backupExportCount = 0;
+  int backupImportBytesCount = 0;
+  int backupImportPathCount = 0;
+  String? lastImportedSnapshotPath;
+  String? lastImportPassphrase;
+
+  @override
+  Future<CloudBackupStatusView> getBackupStatus(ConnectionProfile profile) async {
+    backupStatusFetchCount += 1;
+    return nextBackupStatus;
+  }
+
+  @override
+  Future<CloudBackupRunResult> runCloudBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+    bool dryRun = false,
+  }) async {
+    backupRunCount += 1;
+    return nextCloudBackupRunResult;
+  }
+
+  @override
+  Future<BackupExportResult> exportBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+  }) async {
+    backupExportCount += 1;
+    return nextBackupExportResult;
+  }
+
+  @override
+  Future<BackupImportResult> importBackupBytes(
+    ConnectionProfile profile, {
+    required List<int> bytes,
+    required String filename,
+    String? passphrase,
+  }) async {
+    backupImportBytesCount += 1;
+    lastImportPassphrase = passphrase;
+    return nextBackupImportResult;
+  }
+
+  @override
+  Future<BackupImportResult> importBackupPath(
+    ConnectionProfile profile, {
+    required String snapshotPath,
+    String? passphrase,
+    bool restoreAssets = true,
+  }) async {
+    backupImportPathCount += 1;
+    lastImportedSnapshotPath = snapshotPath;
+    lastImportPassphrase = passphrase;
+    return nextBackupImportResult;
+  }
+
   @override
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {

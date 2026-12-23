@@ -297,6 +297,18 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
     psyber start
     ```
 
+### 4.4 云端加密备份、轮转与重启暂存恢复（`server/src/core/backup.ts` + `scripts/backup.ts`）
+
+- **加密核心快照（`PSYBENC1`）**：`PSYBENC1`（8B）+ `salt`（32B）+ `iv`（12B）+ `authTag`（16B）+ `AES-256-GCM` 密文（`scrypt` 异步派生，`N=16384, r=8, p=1`）。新加密/保存口令最小长度 `8` 位（解密兼容任意非空口令）；口令仅存 `0600 credentials.json`（`backupPassphrase`），绝不进 `config.json`、日志或快照包。
+- **快照内容与脱敏边界**：包含 `VACUUM INTO` 一致性 `psyber.sqlite`、`memory/`（含 `.git`）、`desk/`、`private/`、`user_drawer/`、`DEPARTED.md`（若有）、`manifest.json`（含必填 `sqliteSha256`）与脱敏 `config.json`（**剥离 `auth.devices` 与 `memoryMcp.tokens` 哈希**，保留 `instanceId`）；排除 `credentials.json`、`logs/`、`backups/`、`.tmp/`、`.pending_restore/`、`local_pair.json`。备份与解包全程拒绝符号链接、硬链接、`..`/绝对路径逃逸及 `targetDir` 落入 `dataDir` 内部。
+- **轻轮转与增量媒体镜像**：
+  - `rotateCloudSnapshots(dir, keepDaily, keepWeekly)` 保留最新 `keepDaily` 份（1..90，默认 7），并在 `keepDaily` 之外**额外**保留最近 `keepWeekly` 个尚未被日快照覆盖的 ISO 周内各自最新的一份锚点（0..52，默认 4）；
+  - `media/`、`stickers/`、`library/` 默认以单份只增不删方式增量镜像至 `<targetRootDir>/assets/`（对非内容寻址目录按大小 + `mtimeMs` 判定变更，避免同长度改写漏同步）。
+- **单飞锁与安全恢复**：
+  - 本地 `VACUUM INTO` 热备、云端快照与一键导出共享按 `dataDir` 隔离的单飞锁，避免并发抢占与内存峰值；
+  - 离线 CLI（`bun run restore`）直接执行 `restoreFromEncryptedSnapshot`：先验清单/文件头/必填 `sqliteSha256` 与 tar 条目安全，再将旧库（含 `-wal`/`-shm`）及旧核心目录留存到 `backups/pre-restore-<ts>*` 后原子切换，失败自动回滚；
+  - 在线接口 `POST /api/v1/backup/import` 绝不在活跃 `bun:sqlite` 句柄下覆盖主库，而是调用 `stageEncryptedSnapshotRestore` 校验后落盘 `.pending_restore/`，于下次 `bootPsyberRuntime` 在打开 `config.json` / `psyber.sqlite` 之前由 `applyPendingRestore` 原子应用（并保留当前磁盘的 `auth.devices` 与 `memoryMcp.tokens`）。
+
 ---
 
 ## 5. 服务端启动编排、自愈与 CLI 运维命令集
@@ -306,7 +318,7 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
 服务单进程启动时严格按顺序执行下列阶段（自定义 `PSYBER_DATA_DIR` 时还会写入 `~/.psyber/active_local_pair.json` 供本机桌面客户端自动发现免码连入），任意强前置条件失败则打印结构化错误并安全退出：
 
 ```text
-[Stage 1: Config & Credential] ──► 加载 config.json（首次生成 instanceId），权限检查 credentials.json (0600)
+[Stage 1: Config & Credential] ──► 应用 .pending_restore/ 暂存恢复（若有）后加载 config.json（首次生成 instanceId），检查 credentials.json (0600)
        │
 [Stage 2: Storage Init] ─────────► 创建基础目录骨架 (media, stickers, backups, logs, memory/*, .tmp；private/ 首次写抽屉时懒创建)
        │
@@ -346,7 +358,7 @@ export async function performSqliteBackup(db: Database, dataDir: string, clock: 
 
 #### 开源一键启动与 `server/package.json` 脚本映射表
 
-当前仓库未注册全局 `bin.psyber` 或 `src/cli/`，所有运维与评测脚本均通过 `cd server && bun run <script>` 执行（以下为实际已落地的脚本清单；`stop`/`status`/`backup`/`restore`/`export`/`import`/`memory:reindex` 留待后续运维 CLI 补充）：
+当前仓库未注册全局 `bin.psyber` 或 `src/cli/`，所有运维与评测脚本均通过 `cd server && bun run <script>` 执行（以下为实际已落地的脚本清单；`stop`/`status`/`memory:reindex` 留待后续运维 CLI 补充）：
 
 ```bash
 # 开源本地一键启动（克隆仓库后两行命令即可跑起后端并扫码配对）
@@ -365,7 +377,9 @@ bun run start    # 首次无已配对设备时自动打印 8 位一次性配对�
 | `bun run radar:dryrun` | `scripts/dryrun_radar.ts` | 只读记忆体检雷达离线试跑 |
 | `bun run pulse:dryrun` | `scripts/dryrun_pulse.ts` | 周期脉冲唤醒门控离线试跑 |
 | `bun run audit:secrets` | `scripts/audit_secrets.ts` | 只读审计 `memory/` 与 `events` 中的疑似明文凭证 |
-| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件（60 文件 / 339 项）与 TS 静态类型检查 |
+| `bun run backup` | `scripts/backup.ts backup`（支持 `--dry-run`/`--data-dir`/`--target`/`--passphrase`） | 手动执行云端加密快照与媒体增量镜像（缺目录直接报错，绝不误建空库） |
+| `bun run restore` | `scripts/backup.ts restore`（`--input`/`--assets`/`--to`/`--passphrase`） | 离线解密校验并安全冷恢复加密快照（含 `pre-restore` 留存与 `-wal`/`-shm` 清理） |
+| `bun test` / `bun run typecheck` | `bun test` / `tsc --noEmit` | 离线测试套件与 TS 静态类型检查 |
 
 ---
 

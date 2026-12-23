@@ -2863,6 +2863,7 @@ class SettingsSnapshot {
     this.cinema = const CinemaSettings(),
     this.music = const MusicSettings(),
     this.mediaCleanup = const MediaCleanupSettings(),
+    this.backup = const BackupSettings(),
     this.hubEnabled = true,
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
@@ -2916,6 +2917,7 @@ class SettingsSnapshot {
   final CinemaSettings cinema;
   final MusicSettings music;
   final MediaCleanupSettings mediaCleanup;
+  final BackupSettings backup;
   final bool hubEnabled;
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
@@ -2974,6 +2976,7 @@ class SettingsSnapshot {
       cinema: cinema,
       music: music,
       mediaCleanup: mediaCleanup,
+      backup: backup,
       hubEnabled: hubEnabled,
       tools: tools,
       disabledTools: disabledTools,
@@ -3154,6 +3157,9 @@ class SettingsSnapshot {
       mediaCleanup: json['mediaCleanup'] is Map<String, dynamic>
           ? MediaCleanupSettings.fromJson(json['mediaCleanup'] as Map<String, dynamic>)
           : const MediaCleanupSettings(),
+      backup: json['backup'] is Map<String, dynamic>
+          ? BackupSettings.fromJson(json['backup'] as Map<String, dynamic>)
+          : const BackupSettings(),
       hubEnabled: json['hub'] is Map<String, dynamic>
           ? (json['hub'] as Map<String, dynamic>)['enabled'] != false
           : true,
@@ -4591,6 +4597,353 @@ class MediaCleanupSettings {
       chatMediaTtlDays: (rawChatDays != null && rawChatDays >= 0 && rawChatDays <= 3650)
           ? rawChatDays
           : 30,
+    );
+  }
+}
+
+@immutable
+class CloudBackupSettings {
+  const CloudBackupSettings({
+    this.enabled = false,
+    this.targetDir = '',
+    this.keepDaily = 7,
+    this.keepWeekly = 4,
+    this.syncMedia = true,
+    this.syncStickers = true,
+    this.syncLibrary = false,
+  });
+
+  final bool enabled;
+  final String targetDir;
+  final int keepDaily;
+  final int keepWeekly;
+  final bool syncMedia;
+  final bool syncStickers;
+  final bool syncLibrary;
+
+  factory CloudBackupSettings.fromJson(Map<String, dynamic> json) {
+    final rawKeepDaily = (json['keepDaily'] as num?)?.toInt();
+    final rawKeepWeekly = (json['keepWeekly'] as num?)?.toInt();
+    return CloudBackupSettings(
+      enabled: json['enabled'] == true,
+      targetDir: (json['targetDir'] as String? ?? '').trim(),
+      keepDaily: (rawKeepDaily != null && rawKeepDaily >= 1 && rawKeepDaily <= 90)
+          ? rawKeepDaily
+          : 7,
+      keepWeekly: (rawKeepWeekly != null && rawKeepWeekly >= 0 && rawKeepWeekly <= 52)
+          ? rawKeepWeekly
+          : 4,
+      syncMedia: json['syncMedia'] != false,
+      syncStickers: json['syncStickers'] != false,
+      syncLibrary: json['syncLibrary'] == true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'enabled': enabled,
+        'targetDir': targetDir,
+        'keepDaily': keepDaily,
+        'keepWeekly': keepWeekly,
+        'syncMedia': syncMedia,
+        'syncStickers': syncStickers,
+        'syncLibrary': syncLibrary,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      other is CloudBackupSettings &&
+      other.enabled == enabled &&
+      other.targetDir == targetDir &&
+      other.keepDaily == keepDaily &&
+      other.keepWeekly == keepWeekly &&
+      other.syncMedia == syncMedia &&
+      other.syncStickers == syncStickers &&
+      other.syncLibrary == syncLibrary;
+
+  @override
+  int get hashCode => Object.hash(
+        enabled,
+        targetDir,
+        keepDaily,
+        keepWeekly,
+        syncMedia,
+        syncStickers,
+        syncLibrary,
+      );
+}
+
+@immutable
+class BackupSettings {
+  const BackupSettings({
+    this.cloud = const CloudBackupSettings(),
+    this.passphraseConfigured = false,
+    this.defaultIcloudDir = '',
+  });
+
+  final CloudBackupSettings cloud;
+  final bool passphraseConfigured;
+  final String defaultIcloudDir;
+
+  factory BackupSettings.fromJson(Map<String, dynamic> json) {
+    return BackupSettings(
+      cloud: json['cloud'] is Map<String, dynamic>
+          ? CloudBackupSettings.fromJson(json['cloud'] as Map<String, dynamic>)
+          : const CloudBackupSettings(),
+      passphraseConfigured: json['passphraseConfigured'] == true,
+      defaultIcloudDir: (json['defaultIcloudDir'] as String? ?? '').trim(),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BackupSettings &&
+      other.cloud == cloud &&
+      other.passphraseConfigured == passphraseConfigured &&
+      other.defaultIcloudDir == defaultIcloudDir;
+
+  @override
+  int get hashCode => Object.hash(cloud, passphraseConfigured, defaultIcloudDir);
+}
+
+@immutable
+class CloudBackupSnapshotItem {
+  const CloudBackupSnapshotItem({
+    required this.filename,
+    required this.localDay,
+    required this.sizeBytes,
+    required this.mtimeMs,
+    required this.fullPath,
+  });
+
+  final String filename;
+  final String localDay;
+  final int sizeBytes;
+  final int mtimeMs;
+  final String fullPath;
+
+  factory CloudBackupSnapshotItem.fromJson(Map<String, dynamic> json) {
+    return CloudBackupSnapshotItem(
+      filename: json['filename'] as String? ?? '',
+      localDay: json['localDay'] as String? ?? '',
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      mtimeMs: (json['mtimeMs'] as num?)?.toInt() ?? 0,
+      fullPath: json['fullPath'] as String? ?? '',
+    );
+  }
+}
+
+@immutable
+class CloudBackupLastRun {
+  const CloudBackupLastRun({
+    required this.ok,
+    required this.at,
+    this.snapshotFilename,
+    this.snapshotBytes,
+    this.copiedAssets,
+    this.error,
+  });
+
+  final bool ok;
+  final int at;
+  final String? snapshotFilename;
+  final int? snapshotBytes;
+  final int? copiedAssets;
+  final String? error;
+
+  factory CloudBackupLastRun.fromJson(Map<String, dynamic> json) {
+    return CloudBackupLastRun(
+      ok: json['ok'] == true,
+      at: (json['at'] as num?)?.toInt() ?? 0,
+      snapshotFilename: json['snapshotFilename'] as String?,
+      snapshotBytes: (json['snapshotBytes'] as num?)?.toInt(),
+      copiedAssets: (json['copiedAssets'] as num?)?.toInt(),
+      error: json['error'] as String?,
+    );
+  }
+}
+
+@immutable
+class PendingRestoreSummary {
+  const PendingRestoreSummary({
+    required this.stagedAt,
+    required this.restoredDay,
+    required this.instanceId,
+    this.restoredItems = const <String>[],
+    this.hasAssetsDir = false,
+  });
+
+  final int stagedAt;
+  final String restoredDay;
+  final String instanceId;
+  final List<String> restoredItems;
+  final bool hasAssetsDir;
+
+  factory PendingRestoreSummary.fromJson(Map<String, dynamic> json) {
+    final items = json['restoredItems'];
+    return PendingRestoreSummary(
+      stagedAt: (json['stagedAt'] as num?)?.toInt() ?? 0,
+      restoredDay: json['restoredDay'] as String? ?? '',
+      instanceId: json['instanceId'] as String? ?? '',
+      restoredItems: items is List<dynamic>
+          ? items.whereType<String>().toList(growable: false)
+          : const <String>[],
+      hasAssetsDir: json['hasAssetsDir'] == true,
+    );
+  }
+}
+
+@immutable
+class CloudBackupStatusView {
+  const CloudBackupStatusView({
+    this.enabled = false,
+    this.passphraseConfigured = false,
+    this.configuredTargetDir = '',
+    this.defaultIcloudDir = '',
+    this.resolvedRootDir = '',
+    this.targetDirExists = false,
+    this.targetDirWritable = false,
+    this.localSqliteBackupCount = 0,
+    this.snapshots = const <CloudBackupSnapshotItem>[],
+    this.pendingRestore,
+    this.lastRun,
+  });
+
+  final bool enabled;
+  final bool passphraseConfigured;
+  final String configuredTargetDir;
+  final String defaultIcloudDir;
+  final String resolvedRootDir;
+  final bool targetDirExists;
+  final bool targetDirWritable;
+  final int localSqliteBackupCount;
+  final List<CloudBackupSnapshotItem> snapshots;
+  final PendingRestoreSummary? pendingRestore;
+  final CloudBackupLastRun? lastRun;
+
+  factory CloudBackupStatusView.fromJson(Map<String, dynamic> json) {
+    final rawSnapshots = json['snapshots'];
+    return CloudBackupStatusView(
+      enabled: json['enabled'] == true,
+      passphraseConfigured: json['passphraseConfigured'] == true,
+      configuredTargetDir: json['configuredTargetDir'] as String? ?? '',
+      defaultIcloudDir: json['defaultIcloudDir'] as String? ?? '',
+      resolvedRootDir: json['resolvedRootDir'] as String? ?? '',
+      targetDirExists: json['targetDirExists'] == true,
+      targetDirWritable: json['targetDirWritable'] == true,
+      localSqliteBackupCount: (json['localSqliteBackupCount'] as num?)?.toInt() ?? 0,
+      snapshots: rawSnapshots is List<dynamic>
+          ? rawSnapshots
+              .whereType<Map<String, dynamic>>()
+              .map(CloudBackupSnapshotItem.fromJson)
+              .toList(growable: false)
+          : const <CloudBackupSnapshotItem>[],
+      pendingRestore: json['pendingRestore'] is Map<String, dynamic>
+          ? PendingRestoreSummary.fromJson(json['pendingRestore'] as Map<String, dynamic>)
+          : null,
+      lastRun: json['lastRun'] is Map<String, dynamic>
+          ? CloudBackupLastRun.fromJson(json['lastRun'] as Map<String, dynamic>)
+          : null,
+    );
+  }
+}
+
+@immutable
+class CloudBackupRunResult {
+  const CloudBackupRunResult({
+    required this.ok,
+    required this.dryRun,
+    required this.targetRootDir,
+    required this.snapshotFilename,
+    required this.snapshotPath,
+    required this.snapshotBytes,
+    required this.localDay,
+    required this.createdAt,
+    this.removedSnapshots = const <String>[],
+    this.copiedFiles = 0,
+    this.skippedFiles = 0,
+    this.copiedBytes = 0,
+  });
+
+  final bool ok;
+  final bool dryRun;
+  final String targetRootDir;
+  final String snapshotFilename;
+  final String snapshotPath;
+  final int snapshotBytes;
+  final String localDay;
+  final int createdAt;
+  final List<String> removedSnapshots;
+  final int copiedFiles;
+  final int skippedFiles;
+  final int copiedBytes;
+
+  factory CloudBackupRunResult.fromJson(Map<String, dynamic> json) {
+    final assets = json['assets'] is Map<String, dynamic>
+        ? json['assets'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    final removed = json['removedSnapshots'];
+    return CloudBackupRunResult(
+      ok: json['ok'] == true,
+      dryRun: json['dryRun'] == true,
+      targetRootDir: json['targetRootDir'] as String? ?? '',
+      snapshotFilename: json['snapshotFilename'] as String? ?? '',
+      snapshotPath: json['snapshotPath'] as String? ?? '',
+      snapshotBytes: (json['snapshotBytes'] as num?)?.toInt() ?? 0,
+      localDay: json['localDay'] as String? ?? '',
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      removedSnapshots: removed is List<dynamic>
+          ? removed.whereType<String>().toList(growable: false)
+          : const <String>[],
+      copiedFiles: (assets['copiedFiles'] as num?)?.toInt() ?? 0,
+      skippedFiles: (assets['skippedFiles'] as num?)?.toInt() ?? 0,
+      copiedBytes: (assets['copiedBytes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class BackupExportResult {
+  const BackupExportResult({required this.filename, required this.bytes});
+
+  final String filename;
+  final List<int> bytes;
+}
+
+@immutable
+class BackupImportResult {
+  const BackupImportResult({
+    required this.ok,
+    required this.restoredDay,
+    required this.instanceId,
+    required this.restoredItems,
+    required this.restoredAssetFiles,
+    required this.restartRecommended,
+    this.staged = false,
+    this.restartRequired = false,
+  });
+
+  final bool ok;
+  final String restoredDay;
+  final String instanceId;
+  final List<String> restoredItems;
+  final int restoredAssetFiles;
+  final bool restartRecommended;
+  final bool staged;
+  final bool restartRequired;
+
+  factory BackupImportResult.fromJson(Map<String, dynamic> json) {
+    final items = json['restoredItems'];
+    return BackupImportResult(
+      ok: json['ok'] == true,
+      restoredDay: json['restoredDay'] as String? ?? '',
+      instanceId: json['instanceId'] as String? ?? '',
+      restoredItems: items is List<dynamic>
+          ? items.whereType<String>().toList(growable: false)
+          : const <String>[],
+      restoredAssetFiles: (json['restoredAssetFiles'] as num?)?.toInt() ?? 0,
+      restartRecommended: json['restartRecommended'] != false,
+      staged: json['staged'] == true,
+      restartRequired: json['restartRequired'] == true,
     );
   }
 }

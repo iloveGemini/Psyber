@@ -13,6 +13,8 @@
     "radar:dryrun": "bun run scripts/dryrun_radar.ts",
     "pulse:dryrun": "bun run scripts/dryrun_pulse.ts",
     "audit:secrets": "bun run scripts/audit_secrets.ts",
+    "backup": "bun run scripts/backup.ts backup",
+    "restore": "bun run scripts/backup.ts restore",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

@@ -518,6 +518,80 @@ export function mergeMediaCleanupConfig(
   };
 }
 
+/**
+ * 自动云端备份（如 iCloud Drive）配置（集中维护于 <dataDir>/config.json 的 backup.cloud 节点）。
+ * 加密口令属于敏感密钥，仅存 0600 credentials.json（backupPassphrase），绝不进 config.json。
+ */
+export interface CloudBackupConfig {
+  /** 是否在每日 bedtime 睡后自动执行加密云端备份（默认 false，零硬编码私人路径） */
+  enabled: boolean;
+  /** 云端同步目录根路径（支持 ~/...；留空时 macOS 自动回落至 iCloud Drive/PsyberBackups；实际写入 <targetDir>/<instanceId>/） */
+  targetDir: string;
+  /** 核心加密快照保留最近几份每日备份（默认 7，范围 1..90） */
+  keepDaily: number;
+  /** 核心加密快照在 keepDaily 之外额外保留最近几周每周锚点（默认 4，范围 0..52；0 表示仅按日轮转） */
+  keepWeekly: number;
+  /** 是否同步 media/ 为单份增量镜像（默认 true；只增不删，避免本地媒体清理误抹云端存档） */
+  syncMedia: boolean;
+  /** 是否同步 stickers/ 为单份增量镜像（默认 true） */
+  syncStickers: boolean;
+  /** 是否同步 library/ 电子书/本地曲库（默认 false，体积较大按需开启） */
+  syncLibrary: boolean;
+}
+
+export interface BackupConfig {
+  cloud: CloudBackupConfig;
+}
+
+export const DEFAULT_CLOUD_BACKUP_CONFIG: CloudBackupConfig = {
+  enabled: false,
+  targetDir: "",
+  keepDaily: 7,
+  keepWeekly: 4,
+  syncMedia: true,
+  syncStickers: true,
+  syncLibrary: false,
+};
+
+export const DEFAULT_BACKUP_CONFIG: BackupConfig = {
+  cloud: { ...DEFAULT_CLOUD_BACKUP_CONFIG },
+};
+
+export function mergeBackupConfig(
+  base?: Partial<BackupConfig>,
+  patch?: Partial<BackupConfig>,
+): BackupConfig {
+  const b = isPlainRecord(base) ? (base as Partial<BackupConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<BackupConfig>) : undefined;
+  const bc = isPlainRecord(b?.cloud) ? (b!.cloud as Partial<CloudBackupConfig>) : undefined;
+  const pc = isPlainRecord(p?.cloud) ? (p!.cloud as Partial<CloudBackupConfig>) : undefined;
+  const targetDir =
+    typeof pc?.targetDir === "string"
+      ? pc.targetDir.trim().slice(0, 512)
+      : typeof bc?.targetDir === "string"
+        ? bc.targetDir.trim().slice(0, 512)
+        : DEFAULT_CLOUD_BACKUP_CONFIG.targetDir;
+  const keepDaily = Math.max(
+    1,
+    Math.min(90, Math.floor(pickFinite(bc?.keepDaily, pc?.keepDaily, DEFAULT_CLOUD_BACKUP_CONFIG.keepDaily))),
+  );
+  const keepWeekly = Math.max(
+    0,
+    Math.min(52, Math.floor(pickFinite(bc?.keepWeekly, pc?.keepWeekly, DEFAULT_CLOUD_BACKUP_CONFIG.keepWeekly))),
+  );
+  return {
+    cloud: {
+      enabled: pickBool(bc?.enabled, pc?.enabled, DEFAULT_CLOUD_BACKUP_CONFIG.enabled),
+      targetDir,
+      keepDaily,
+      keepWeekly,
+      syncMedia: pickBool(bc?.syncMedia, pc?.syncMedia, DEFAULT_CLOUD_BACKUP_CONFIG.syncMedia),
+      syncStickers: pickBool(bc?.syncStickers, pc?.syncStickers, DEFAULT_CLOUD_BACKUP_CONFIG.syncStickers),
+      syncLibrary: pickBool(bc?.syncLibrary, pc?.syncLibrary, DEFAULT_CLOUD_BACKUP_CONFIG.syncLibrary),
+    },
+  };
+}
+
 /** 作息免打扰与主动唤醒护栏可调参数（用户侧护栏，集中维护于 config.json 的 circadian 节点；Psyber 自主作息独立存库） */
 export interface CircadianConfig {
   /** 用户夜间免打扰开始时刻（HH:mm，实例本地时区，默认 "23:30"；抑制夜间离线推送与闲置招呼，并作为日结参考边界） */
@@ -1998,6 +2072,8 @@ export interface PsyberConfig {
   review?: ReviewConfig;
   /** 引用感知媒体仓分级清理配置（缺失字段自动回落 DEFAULT_MEDIA_CLEANUP_CONFIG） */
   mediaCleanup?: MediaCleanupConfig;
+  /** 自动云端备份与轮转配置（默认关闭，加密口令仅存 credentials.json） */
+  backup?: BackupConfig;
   /** 作息静默窗与心跳参数 */
   circadian?: CircadianConfig;
   /** 周期脉冲主动唤醒门控参数（Spec 06） */
@@ -2143,6 +2219,7 @@ export async function loadOrCreateConfig(
       radar: mergeRadarConfig(),
       review: mergeReviewConfig(),
       mediaCleanup: mergeMediaCleanupConfig(),
+      backup: mergeBackupConfig(),
       circadian: mergeCircadianConfig(),
       pulse: mergePulseConfig(),
       notifications: { ...DEFAULT_NOTIFICATIONS_CONFIG },
@@ -2183,6 +2260,7 @@ export async function loadOrCreateConfig(
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
     mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
+    backup: mergeBackupConfig(cfg.backup),
     circadian: mergeCircadianConfig(cfg.circadian),
     pulse: mergePulseConfig(cfg.pulse),
     notifications: {

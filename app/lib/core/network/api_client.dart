@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import '../../features/hub/hub_models.dart';
 import '../../features/space/space_models.dart';
@@ -864,6 +866,38 @@ abstract class PsyberApiClient {
     ConnectionProfile profile, {
     int durationSec = 15,
     double secondsAgo = 0,
+  });
+
+  /// 读取云端加密备份状态、目录健康与已有快照列表。
+  Future<CloudBackupStatusView> getBackupStatus(ConnectionProfile profile);
+
+  /// 立即执行一次云端加密备份（可选覆盖口令或 dryRun 预览）。
+  Future<CloudBackupRunResult> runCloudBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+    bool dryRun = false,
+  });
+
+  /// 导出当前数据的单个加密快照包（返回原始加密字节流及建议文件名）。
+  Future<BackupExportResult> exportBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+  });
+
+  /// 上传加密快照包并恢复（multipart/form-data）。
+  Future<BackupImportResult> importBackupBytes(
+    ConnectionProfile profile, {
+    required List<int> bytes,
+    required String filename,
+    String? passphrase,
+  });
+
+  /// 从本机/云盘中已有的加密快照路径直接恢复。
+  Future<BackupImportResult> importBackupPath(
+    ConnectionProfile profile, {
+    required String snapshotPath,
+    String? passphrase,
+    bool restoreAssets = true,
   });
 
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
@@ -3824,6 +3858,160 @@ class HttpPsyberApiClient implements PsyberApiClient {
       source: src.isNotEmpty ? src : 'system_audio',
       label: '伴看剧声',
     );
+  }
+
+  @override
+  Future<CloudBackupStatusView> getBackupStatus(ConnectionProfile profile) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/backup/status');
+    final map = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return CloudBackupStatusView.fromJson(map);
+  }
+
+  @override
+  Future<CloudBackupRunResult> runCloudBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+    bool dryRun = false,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/backup/run');
+    final body = <String, dynamic>{'dryRun': dryRun};
+    if (passphrase != null && passphrase.isNotEmpty) {
+      body['passphrase'] = passphrase;
+    }
+    final map = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: body,
+      timeout: const Duration(seconds: 90),
+    );
+    return CloudBackupRunResult.fromJson(map);
+  }
+
+  @override
+  Future<BackupExportResult> exportBackup(
+    ConnectionProfile profile, {
+    String? passphrase,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/backup/export');
+    const timeout = Duration(seconds: 60);
+    final client = _clientFactory();
+    client.connectionTimeout = timeout;
+    try {
+      final req = await client.postUrl(uri).timeout(timeout);
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
+      req.headers.contentType = ContentType.json;
+      final payload = <String, dynamic>{};
+      if (passphrase != null && passphrase.isNotEmpty) {
+        payload['passphrase'] = passphrase;
+      }
+      req.add(utf8.encode(jsonEncode(payload)));
+      final res = await req.close().timeout(timeout);
+      final builder = BytesBuilder(copy: false);
+      await for (final chunk in res.timeout(timeout)) {
+        builder.add(chunk);
+      }
+      final bytes = builder.takeBytes();
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        final map = _safeDecodeMap(utf8.decode(bytes, allowMalformed: true));
+        final err = map['error'];
+        final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        throw ApiException(
+          statusCode: res.statusCode,
+          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+          message: errMap['message'] as String? ?? '导出失败（HTTP ${res.statusCode}）',
+        );
+      }
+      final headerName = (res.headers.value('x-psyber-backup-filename') ?? '').trim();
+      final filename = headerName.isNotEmpty ? headerName : 'psyber-core-export.tar.gz.enc';
+      return BackupExportResult(filename: filename, bytes: bytes);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  @override
+  Future<BackupImportResult> importBackupBytes(
+    ConnectionProfile profile, {
+    required List<int> bytes,
+    required String filename,
+    String? passphrase,
+  }) async {
+    final rand = Random.secure();
+    final nonce = List<int>.generate(12, (_) => rand.nextInt(256))
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final boundary = '----psyberBackup$nonce';
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/backup/import');
+    const timeout = Duration(seconds: 90);
+    final client = _clientFactory();
+    client.connectionTimeout = timeout;
+    try {
+      final req = await client.postUrl(uri).timeout(timeout);
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
+      req.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'multipart/form-data; boundary=$boundary',
+      );
+      final safeName = filename.replaceAll(RegExp(r'[\r\n"\\]'), '_');
+      final sb = StringBuffer();
+      if (passphrase != null && passphrase.isNotEmpty) {
+        sb.write('--$boundary\r\n');
+        sb.write('Content-Disposition: form-data; name="passphrase"\r\n\r\n');
+        sb.write(passphrase);
+        sb.write('\r\n');
+      }
+      sb.write('--$boundary\r\n');
+      sb.write('Content-Disposition: form-data; name="file"; filename="$safeName"\r\n');
+      sb.write('Content-Type: application/octet-stream\r\n\r\n');
+      req.add(utf8.encode(sb.toString()));
+      req.add(bytes);
+      req.add(utf8.encode('\r\n--$boundary--\r\n'));
+      final res = await req.close().timeout(timeout);
+      final rawText = await utf8.decodeStream(res).timeout(timeout);
+      final map = _safeDecodeMap(rawText);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        final err = map['error'];
+        final errMap = err is Map<String, dynamic> ? err : const <String, dynamic>{};
+        throw ApiException(
+          statusCode: res.statusCode,
+          code: errMap['code'] as String? ?? 'HTTP_${res.statusCode}',
+          message: errMap['message'] as String? ?? '导入恢复失败（HTTP ${res.statusCode}）',
+        );
+      }
+      return BackupImportResult.fromJson(map);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  @override
+  Future<BackupImportResult> importBackupPath(
+    ConnectionProfile profile, {
+    required String snapshotPath,
+    String? passphrase,
+    bool restoreAssets = true,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/backup/import');
+    final body = <String, dynamic>{
+      'snapshotPath': snapshotPath,
+      'restoreAssets': restoreAssets,
+    };
+    if (passphrase != null && passphrase.isNotEmpty) {
+      body['passphrase'] = passphrase;
+    }
+    final map = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: body,
+      timeout: const Duration(seconds: 90),
+    );
+    return BackupImportResult.fromJson(map);
   }
 
   @override

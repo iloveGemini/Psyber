@@ -1,12 +1,27 @@
+import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Hono } from "hono";
+import {
+  BackupError,
+  createEncryptedCoreSnapshotBytes,
+  getCloudBackupStatus,
+  getDefaultIcloudBackupDir,
+  isPathInsideDir,
+  isTargetInsideDataDir,
+  MAX_BACKUP_UPLOAD_BYTES,
+  MIN_BACKUP_PASSPHRASE_LENGTH,
+  performCloudBackup,
+  resolveCloudBackupRootDir,
+  stageEncryptedSnapshotRestore,
+} from "../core/backup.ts";
 import {
   DEFAULT_CIRCADIAN_CONFIG,
   DEFAULT_NOTIFICATIONS_CONFIG,
   DEFAULT_RECALL_CONFIG,
   isNeteaseAudioQuality,
   NETEASE_AUDIO_QUALITIES,
+  mergeBackupConfig,
   mergeCinemaConfig,
   mergeCircadianConfig,
   mergeHubConfig,
@@ -20,6 +35,7 @@ import {
   mergeReviewConfig,
   mergeWebSearchConfig,
   saveConfig,
+  type BackupConfig,
   type BashToolConfig,
   type CinemaConfig,
   type CircadianConfig,
@@ -220,6 +236,11 @@ function sanitizeSettings(
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
     mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
+    backup: {
+      ...mergeBackupConfig(cfg.backup),
+      passphraseConfigured: Boolean(creds.backupPassphrase?.trim()),
+      defaultIcloudDir: getDefaultIcloudBackupDir(),
+    },
     bash: {
       allowedDirs: cfg.bash?.allowedDirs ?? [],
       timeoutMs: cfg.bash?.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS,
@@ -774,6 +795,57 @@ function validateMediaCleanupPatch(patch: Partial<MediaCleanupConfig>): string |
   return null;
 }
 
+async function validateBackupPatch(
+  patch: Partial<BackupConfig>,
+  dataDir?: string,
+): Promise<string | null> {
+  if (patch.cloud !== undefined) {
+    if (!patch.cloud || typeof patch.cloud !== "object" || Array.isArray(patch.cloud)) {
+      return "backup.cloud 必须为对象";
+    }
+    const c = patch.cloud;
+    if (c.enabled !== undefined && typeof c.enabled !== "boolean") {
+      return "backup.cloud.enabled 须为布尔值";
+    }
+    if (c.targetDir !== undefined) {
+      if (typeof c.targetDir !== "string" || /[\0\r\n]/.test(c.targetDir)) {
+        return "backup.cloud.targetDir 须为合法单行路径字符串";
+      }
+      const trimmed = c.targetDir.trim();
+      if (trimmed.length > 512) {
+        return "backup.cloud.targetDir 长度不能超过 512 个字符";
+      }
+      if (trimmed) {
+        const expanded = expandHomePath(trimmed);
+        if (!path.isAbsolute(expanded)) {
+          return "backup.cloud.targetDir 须为绝对路径或 ~/ 开头（留空则使用默认 iCloud 路径）";
+        }
+        if (dataDir && (await isTargetInsideDataDir(expanded, dataDir))) {
+          return "backup.cloud.targetDir 不能位于当前数据目录内部";
+        }
+      }
+    }
+    if (
+      c.keepDaily !== undefined &&
+      (!isNumInRange(c.keepDaily, 1, 90) || !Number.isInteger(c.keepDaily))
+    ) {
+      return "backup.cloud.keepDaily 须为 1..90 之间的整数";
+    }
+    if (
+      c.keepWeekly !== undefined &&
+      (!isNumInRange(c.keepWeekly, 0, 52) || !Number.isInteger(c.keepWeekly))
+    ) {
+      return "backup.cloud.keepWeekly 须为 0..52 之间的整数";
+    }
+    for (const f of ["syncMedia", "syncStickers", "syncLibrary"] as const) {
+      if (c[f] !== undefined && typeof c[f] !== "boolean") {
+        return `backup.cloud.${f} 须为布尔值`;
+      }
+    }
+  }
+  return null;
+}
+
 function validateNotificationsPatch(patch: Partial<NotificationsConfig>): string | null {
   if (patch.webhook?.url !== undefined && patch.webhook.url !== "" && !isValidHttpUrl(patch.webhook.url)) {
     return "notifications.webhook.url 必须为合法的 http:// 或 https:// 地址";
@@ -1231,6 +1303,8 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       radar?: Partial<RadarConfig>;
       review?: Partial<ReviewConfig>;
       mediaCleanup?: Partial<MediaCleanupConfig>;
+      backup?: Partial<BackupConfig>;
+      backupSecrets?: { passphrase?: string | null };
       llm?: Partial<LlmConfig> & {
         deleteProviderIds?: string[];
         apiKeys?: Record<string, string>;
@@ -1300,6 +1374,44 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       }
       const err = validateMediaCleanupPatch(body.mediaCleanup);
       if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.backup !== undefined) {
+      if (!body.backup || typeof body.backup !== "object" || Array.isArray(body.backup)) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "backup 配置必须为对象" } }, 400);
+      }
+      const err = await validateBackupPatch(body.backup, deps.dataDir);
+      if (err) return c.json({ error: { code: "INVALID_SETTINGS", message: err } }, 400);
+    }
+    if (body.backupSecrets !== undefined) {
+      if (
+        !body.backupSecrets ||
+        typeof body.backupSecrets !== "object" ||
+        Array.isArray(body.backupSecrets)
+      ) {
+        return c.json({ error: { code: "INVALID_SETTINGS", message: "backupSecrets 必须为对象" } }, 400);
+      }
+      const rawPass = (body.backupSecrets as Record<string, unknown>).passphrase;
+      if (rawPass !== undefined && rawPass !== null && typeof rawPass !== "string") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "backupSecrets.passphrase 须为字符串或 null" } },
+          400,
+        );
+      }
+      if (
+        typeof rawPass === "string" &&
+        rawPass.trim().length > 0 &&
+        rawPass.length < MIN_BACKUP_PASSPHRASE_LENGTH
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_SETTINGS",
+              message: `备份加密口令至少需要 ${MIN_BACKUP_PASSPHRASE_LENGTH} 个字符（且不能全为空格）`,
+            },
+          },
+          400,
+        );
+      }
     }
     if (body.notifications !== undefined) {
       if (!body.notifications || typeof body.notifications !== "object" || Array.isArray(body.notifications)) {
@@ -1756,6 +1868,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (body.mediaCleanup && typeof body.mediaCleanup === "object" && !Array.isArray(body.mediaCleanup)) {
       cfg.mediaCleanup = mergeMediaCleanupConfig(cfg.mediaCleanup, body.mediaCleanup);
     }
+    if (body.backup && typeof body.backup === "object" && !Array.isArray(body.backup)) {
+      cfg.backup = mergeBackupConfig(cfg.backup, body.backup);
+    }
     if (validatedBash !== null) {
       cfg.bash = {
         ...(cfg.bash ?? {}),
@@ -1972,6 +2087,18 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           }
         } else if (typeof rawKey === "string" && rawKey.trim()) {
           creds.tavilyApiKey = rawKey.trim();
+          credsChanged = true;
+        }
+      }
+      if (body.backupSecrets && typeof body.backupSecrets === "object") {
+        const rawPass = body.backupSecrets.passphrase;
+        if (rawPass === null || (typeof rawPass === "string" && rawPass.trim().length === 0)) {
+          if (creds.backupPassphrase !== undefined) {
+            delete creds.backupPassphrase;
+            credsChanged = true;
+          }
+        } else if (typeof rawPass === "string" && rawPass.trim().length > 0) {
+          creds.backupPassphrase = rawPass;
           credsChanged = true;
         }
       }
@@ -2553,5 +2680,293 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       });
     }
     return c.json(await readPulseDebugView(deps.dataDir, cfg.pulse, limit));
+  });
+
+  // 自动云端备份状态、手动触发与一键加密导入导出
+  app.get("/api/v1/backup/status", async (c) => {
+    if (!deps.dataDir) {
+      return c.json({ error: { code: "BACKUP_UNAVAILABLE", message: "当前实例未配置数据目录" } }, 503);
+    }
+    const cfg = deps.getConfig();
+    const creds = await loadCredentials(deps.dataDir);
+    const status = await getCloudBackupStatus({
+      dataDir: deps.dataDir,
+      config: cfg,
+      passphraseConfigured: Boolean(creds.backupPassphrase?.trim()),
+      lastRun: deps.getLastCloudBackupRun?.(),
+    });
+    return c.json(status);
+  });
+
+  app.post("/api/v1/backup/run", async (c) => {
+    if (!deps.dataDir || !deps.db) {
+      return c.json({ error: { code: "BACKUP_UNAVAILABLE", message: "数据库或数据目录未就绪" } }, 503);
+    }
+    let body: { passphrase?: unknown; dryRun?: unknown } = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) body = JSON.parse(text) as typeof body;
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const cfg = deps.getConfig();
+    const creds = await loadCredentials(deps.dataDir);
+    const passphrase =
+      typeof body.passphrase === "string" && body.passphrase.trim().length > 0
+        ? body.passphrase
+        : (creds.backupPassphrase ?? "");
+    const dryRun = body.dryRun === true;
+    if (!dryRun && (passphrase.trim().length === 0 || passphrase.length < MIN_BACKUP_PASSPHRASE_LENGTH)) {
+      return c.json(
+        {
+          error: {
+            code: "PASSPHRASE_REQUIRED",
+            message: `请先设置至少 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位的备份加密口令`,
+          },
+        },
+        400,
+      );
+    }
+    try {
+      const result = await performCloudBackup({
+        db: deps.db,
+        dataDir: deps.dataDir,
+        clock: deps.clock,
+        config: cfg,
+        passphrase: passphrase || "dry-run-placeholder",
+        dryRun,
+      });
+      if (!result) {
+        return c.json(
+          { error: { code: "BACKUP_IN_FLIGHT", message: "当前已有云端备份任务正在进行中，请稍候" } },
+          409,
+        );
+      }
+      if (!dryRun) {
+        deps.setLastCloudBackupRun?.({
+          ok: result.ok,
+          at: result.createdAt,
+          snapshotFilename: result.snapshotFilename,
+          snapshotBytes: result.snapshotBytes,
+          copiedAssets: result.assets.copiedFiles,
+        });
+      }
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof BackupError) {
+        if (!dryRun && err.status >= 500) {
+          deps.setLastCloudBackupRun?.({ ok: false, at: deps.clock.now(), error: err.message });
+        }
+        return c.json(
+          { error: { code: err.code, message: err.message } },
+          err.status as 400 | 403 | 404 | 409 | 413 | 500,
+        );
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (!dryRun) {
+        deps.setLastCloudBackupRun?.({ ok: false, at: deps.clock.now(), error: message });
+      }
+      return c.json({ error: { code: "BACKUP_FAILED", message } }, 500);
+    }
+  });
+
+  app.post("/api/v1/backup/export", async (c) => {
+    if (!deps.dataDir || !deps.db) {
+      return c.json({ error: { code: "BACKUP_UNAVAILABLE", message: "数据库或数据目录未就绪" } }, 503);
+    }
+    let body: { passphrase?: unknown } = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) body = JSON.parse(text) as typeof body;
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const cfg = deps.getConfig();
+    const creds = await loadCredentials(deps.dataDir);
+    const passphrase =
+      typeof body.passphrase === "string" && body.passphrase.trim().length > 0
+        ? body.passphrase
+        : (creds.backupPassphrase ?? "");
+    if (passphrase.trim().length === 0 || passphrase.length < MIN_BACKUP_PASSPHRASE_LENGTH) {
+      return c.json(
+        {
+          error: {
+            code: "PASSPHRASE_REQUIRED",
+            message: `请先设置至少 ${MIN_BACKUP_PASSPHRASE_LENGTH} 位的加密口令，或在导出时临时输入口令`,
+          },
+        },
+        400,
+      );
+    }
+    try {
+      const { bytes, filename } = await createEncryptedCoreSnapshotBytes({
+        db: deps.db,
+        dataDir: deps.dataDir,
+        clock: deps.clock,
+        config: cfg,
+        passphrase,
+      });
+      return new Response(new Uint8Array(bytes), {
+        status: 200,
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-disposition": `attachment; filename="${filename}"`,
+          "x-psyber-backup-filename": filename,
+          "cache-control": "no-store",
+        },
+      });
+    } catch (err) {
+      if (err instanceof BackupError) {
+        return c.json(
+          { error: { code: err.code, message: err.message } },
+          err.status as 400 | 403 | 404 | 409 | 413 | 500,
+        );
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: { code: "EXPORT_FAILED", message } }, 500);
+    }
+  });
+
+  app.post("/api/v1/backup/import", async (c) => {
+    if (!deps.dataDir) {
+      return c.json({ error: { code: "BACKUP_UNAVAILABLE", message: "当前实例未配置数据目录" } }, 503);
+    }
+    const contentType = (c.req.header("content-type") ?? "").toLowerCase();
+    const creds = await loadCredentials(deps.dataDir);
+    let encryptedBytes: Uint8Array | null = null;
+    let passphrase = "";
+    let assetsDir: string | undefined;
+
+    if (contentType.includes("multipart/form-data")) {
+      const rawContentLength = Number(c.req.header("content-length") ?? "");
+      if (
+        Number.isFinite(rawContentLength) &&
+        rawContentLength > MAX_BACKUP_UPLOAD_BYTES + 1024 * 1024
+      ) {
+        return c.json({ error: { code: "PAYLOAD_TOO_LARGE", message: "备份包体积超过 512 MB 上限" } }, 413);
+      }
+      const formData = await c.req.formData().catch(() => null);
+      const file = formData?.get("file");
+      if (!(file instanceof File)) {
+        return c.json({ error: { code: "MISSING_FILE", message: "缺少备份快照文件（file 字段）" } }, 400);
+      }
+      if (file.size > MAX_BACKUP_UPLOAD_BYTES) {
+        return c.json({ error: { code: "PAYLOAD_TOO_LARGE", message: "备份包体积超过 512 MB 上限" } }, 413);
+      }
+      encryptedBytes = new Uint8Array(await file.arrayBuffer());
+      const rawPass = formData?.get("passphrase");
+      passphrase =
+        typeof rawPass === "string" && rawPass.trim().length > 0
+          ? rawPass
+          : (creds.backupPassphrase ?? "");
+    } else {
+      let body: { snapshotPath?: unknown; passphrase?: unknown; restoreAssets?: unknown };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      const rawPath = typeof body.snapshotPath === "string" ? body.snapshotPath.trim() : "";
+      if (!rawPath) {
+        return c.json({ error: { code: "MISSING_SNAPSHOT", message: "缺少 snapshotPath 或上传文件" } }, 400);
+      }
+      if (/[\0\r\n]/.test(rawPath)) {
+        return c.json({ error: { code: "INVALID_SNAPSHOT_PATH", message: "快照路径包含非法字符" } }, 400);
+      }
+
+      // 严控 snapshotPath 白名单：仅允许真实路径位于当前实例云端备份 snapshots/ 目录内的普通文件
+      const cfg = deps.getConfig();
+      const resolvedRootDir = resolveCloudBackupRootDir(
+        mergeBackupConfig(cfg.backup).cloud.targetDir,
+        cfg.instanceId,
+      );
+      const allowedSnapshotsDir = path.join(resolvedRootDir, "snapshots");
+      const realSnapshotsDir = await fs.realpath(allowedSnapshotsDir).catch(() => null);
+      if (!realSnapshotsDir) {
+        return c.json(
+          { error: { code: "NOT_FOUND", message: "云端备份快照目录不存在，请先执行备份或直接上传文件" } },
+          404,
+        );
+      }
+
+      const resolvedCandidate = path.resolve(expandHomePath(rawPath));
+      const lstat = await fs.lstat(resolvedCandidate).catch(() => null);
+      if (!lstat) {
+        return c.json({ error: { code: "NOT_FOUND", message: "找不到指定的云端快照文件" } }, 404);
+      }
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return c.json(
+          { error: { code: "INVALID_SNAPSHOT_PATH", message: "仅允许从云端快照目录内的普通文件恢复" } },
+          403,
+        );
+      }
+      const realCandidate = await fs.realpath(resolvedCandidate).catch(() => null);
+      if (
+        !realCandidate ||
+        !isPathInsideDir(realSnapshotsDir, realCandidate) ||
+        path.dirname(realCandidate) !== realSnapshotsDir
+      ) {
+        return c.json(
+          {
+            error: {
+              code: "FORBIDDEN_SNAPSHOT_PATH",
+              message: "仅允许恢复当前实例云端快照目录（snapshots/）内的文件，其他本机文件请使用上传或 CLI",
+            },
+          },
+          403,
+        );
+      }
+      if (lstat.size > MAX_BACKUP_UPLOAD_BYTES) {
+        return c.json({ error: { code: "PAYLOAD_TOO_LARGE", message: "备份包体积超过 512 MB 上限" } }, 413);
+      }
+      try {
+        encryptedBytes = await fs.readFile(realCandidate);
+      } catch {
+        return c.json({ error: { code: "NOT_FOUND", message: "读取云端快照文件失败" } }, 404);
+      }
+      passphrase =
+        typeof body.passphrase === "string" && body.passphrase.trim().length > 0
+          ? body.passphrase
+          : (creds.backupPassphrase ?? "");
+      if (body.restoreAssets !== false) {
+        assetsDir = path.join(path.dirname(realSnapshotsDir), "assets");
+      }
+    }
+
+    if (passphrase.trim().length === 0) {
+      return c.json(
+        { error: { code: "PASSPHRASE_REQUIRED", message: "请输入解密口令，或先在设置中保存备份口令" } },
+        400,
+      );
+    }
+
+    try {
+      const res = await stageEncryptedSnapshotRestore({
+        encryptedBytes,
+        targetDataDir: deps.dataDir,
+        passphrase,
+        assetsDir,
+        nowMs: deps.clock.now(),
+      });
+      return c.json({
+        ok: true,
+        staged: true,
+        restartRequired: true,
+        restartRecommended: true,
+        restoredDay: res.manifest.localDay,
+        instanceId: res.manifest.instanceId,
+        restoredItems: res.restoredItems,
+        restoredAssetFiles: 0,
+      });
+    } catch (err) {
+      if (err instanceof BackupError) {
+        return c.json(
+          { error: { code: err.code, message: err.message } },
+          err.status as 400 | 403 | 404 | 409 | 413 | 500,
+        );
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: { code: "RESTORE_FAILED", message } }, 500);
+    }
   });
 }

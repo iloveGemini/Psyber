@@ -388,6 +388,9 @@ export interface AppDeps {
   oauthManager?: OAuthSessionManager;
   /** 可注入 OAuth 协议实现（供离线自动化测试使用） */
   oauthResolver?: OAuthAuthResolver;
+  /** 最近一次云端备份执行记录（供 /api/v1/backup/status 展示） */
+  getLastCloudBackupRun?: () => import("../core/backup.ts").CloudBackupStatus["lastRun"];
+  setLastCloudBackupRun?: (run: import("../core/backup.ts").CloudBackupStatus["lastRun"]) => void;
   /** 停机信号：触发时立即中止所有在途对话轮，避免与 db.close() 竞态 */
   shutdownSignal?: AbortSignal;
 }

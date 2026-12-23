@@ -15,6 +15,7 @@ import '../../core/perception/perception_reporter.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/qr_code_view.dart';
 import '../../shared/theme.dart';
+import 'cloud_backup_card.dart';
 import 'oauth_login_dialog.dart';
 
 /// 设置分组：服务商池与模型槽位拆分，辅以用量、作息、余光感知、外观、工具/设备、独立 MCP 扩展与关于数据。
@@ -7761,6 +7762,9 @@ class _AboutDataSectionState extends State<_AboutDataSection> {
         const SizedBox(height: 20),
         const _SectionLabel('媒体缓存与自动清理'),
         _MediaCleanupCard(controller: widget.controller, snap: widget.snap),
+        const SizedBox(height: 20),
+        const _SectionLabel('云端加密备份与导入导出'),
+        CloudBackupCard(controller: widget.controller, snap: widget.snap),
       ],
     );
   }
