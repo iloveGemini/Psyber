@@ -1317,7 +1317,7 @@ export class DirectEngine {
 
     const sections: string[] = [];
     if (selfMd && !hasSelfSlot) sections.push(`<self>\n${selfMd}\n</self>`);
-    sections.push(renderedMain);
+    sections.push(renderedMain.trimEnd());
     if (userMd && !hasUserSlot) sections.push(`<user>\n${userMd}\n</user>`);
     if (coreParts.length > 0) {
       sections.push(`<core>\n${coreParts.join("\n\n")}\n</core>`);
@@ -2539,7 +2539,17 @@ export class DirectEngine {
       .join("\n");
 
     const runtimeBlock = `<runtime_context>\n${ctxBlocks.join("\n")}\n</runtime_context>`;
-    const fullText = topText ? `${topText}\n\n${runtimeBlock}` : runtimeBlock;
+    let styleAnchorBlock = "";
+    if (opts.mode === "chat" && cfg.dynamicStyleAnchor) {
+      const styleAnchor = await readPrompt(this.deps.promptsDir, "style-anchor.md");
+      const body = styleAnchor.body.trim();
+      if (body) {
+        styleAnchorBlock = `\n\n<style_anchor>\n${body}\n</style_anchor>`;
+      }
+    }
+    const fullText = topText
+      ? `${topText}\n\n${runtimeBlock}${styleAnchorBlock}`
+      : `${runtimeBlock}${styleAnchorBlock}`;
     const mediaBlocks: Array<ChatImageContent | ChatAudioContent | ChatVideoContent> = [
       ...imageBlocks,
       ...audioBlocks,

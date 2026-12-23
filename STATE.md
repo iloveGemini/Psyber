@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-22（书架交互与双向批注通知 + Review P0–P3 全量修复、长间隔 `timeHint`、`prompts/main.md` v31 与中文书桌路径解码已验证并提交）。
+> 最后更新：2026-12-22（新增可选尾部自然感锚点 `dynamicStyleAnchor` / `prompts/style-anchor.md` 与 Cinema 伴看双分支提示词同步加固）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **对话尾部自然感锚点、Cinema 伴看与提示词去定调瘦身（`prompts/` + `server/` + `app/` + `docs/`，2026-12-22）**：
+  - 新增 `dynamicStyleAnchor` 配置开关（默认 `false`，`GET/PATCH /api/v1/settings`、`SettingsSnapshot` 与设置页「居所与外观」开关全链路打通），文案收敛至 `prompts/style-anchor.md` 读时现读，仅在 `chat` 模式 Dynamic Tail `</runtime_context>` 后注入 `<style_anchor>`，不进 Static Prefix、零破坏 Prompt Cache；
+  - `cinema.ts` 抽出 `buildCinemaBaseConstraintLines`，收敛实时/重放双分支为客观「伴看处境」（同屏/当前进度/`hub` 前情/全屏悬浮形态事实 + OCR 防注入安全底线）；同步瘦身 `prompts/main.md`（v32，删文风与字数/颜文字约束、补自我生长主线与平等授权）、`prompts/reflect.md`（v11，提升自我三观与偏好演化权重）与 `prompts/wake.md`（v6，去独处定调），更新 `prompts/README.md`、`docs/API.md`、`docs/spec/04-api-and-flutter.md` 并补齐服务端与前端单测。
 - **书架交互、双向批注通知、长间隔 `timeHint` 与 Review P0–P3 加固（`server/` + `app/` + `prompts/` + `docs/`，2026-12-22）**：
   - **「带这段去聊」与悬浮气泡修复**：`AppController` 新增 `openFloatChatWithDraft` 与一次性 `floatChatOpenRequestNotifier`（解决移动端抽屉关闭后因 `PsyberRootOverlayHost` 重挂且持续态仍为 `true` 导致的重开死循环，关闭/切完整对话页立即复位）；`_FloatChatPanelBody` 改为独立 `_listScrollController` + `ListView.separated(reverse: true)` 首帧停留在最新消息，并将移动端抓手条与整行标题栏并入 `DraggableScrollableSheet` 拖拽区；`BookReaderPage._discussParagraph` 移动端及宽屏未开右侧栏时直接展开悬浮气泡。
   - **批注评论双向进通知（防剧透 + 睡眠窗一致）**：用户→Psyber 写入内部系统事实 `hub.note.added`（进 `listUnnoticedEvents`、`<events_notice>` 与 Pulse，全链路排除出 `listHistory`/主对话/气泡，超进度折叠不泄正文）；Psyber→用户 在 `HubService.addNote` 内先落盘 `markResidentUpdate(..., { emit: false })` 消竞态，再按作品品类（`书房/影院/唱片/架上批注`）推 `NotificationHub`（`kind: "hub_note"`）及 `hub.updated`（睡眠窗/勿扰期间仍广播刷新角标但不附带 `noteEvent`）；前后端摘要统一按 Unicode 码点安全截断防切碎 emoji。

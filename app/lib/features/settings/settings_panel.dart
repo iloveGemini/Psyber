@@ -1890,6 +1890,21 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
         const SizedBox(height: 18),
         const _SectionLabel('自定义提示词（个人偏好）'),
         _UserPromptCard(controller: widget.controller, snap: snap),
+        const SizedBox(height: 18),
+        const _SectionLabel('对话自然感锚点'),
+        _SurfaceBox(
+          child: _QuietSwitchTile(
+            key: const Key('dynamic_style_anchor_switch'),
+            title: '开启尾部自然感锚点',
+            subtitle: '每轮对话末尾附加极短微信感与第一人称思考锚点，减少客服腔与长回复；不影响 Prompt Cache',
+            value: snap?.dynamicStyleAnchor ?? false,
+            onChanged: (v) => unawaited(
+              widget.controller.patchSettings({
+                'dynamicStyleAnchor': v,
+              }),
+            ),
+          ),
+        ),
       ],
     );
   }

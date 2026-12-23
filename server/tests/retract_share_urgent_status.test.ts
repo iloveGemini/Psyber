@@ -380,5 +380,41 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     expect(text).toContain("开着勿扰");
     expect(text).toContain("有点累，刚下班");
     expect(text).toContain("<eval_notice>");
+    // dynamicStyleAnchor 默认关闭，不应出现在尾部
+    expect(text).not.toContain("<style_anchor>");
+
+    // 5. 开启 dynamicStyleAnchor：仅在 chat 模式尾部 </runtime_context> 之后注入，wake 模式不注入
+    const anchorPatchRes = await app.request("/api/v1/settings", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({ dynamicStyleAnchor: true }),
+    });
+    expect(anchorPatchRes.status).toBe(200);
+    const settingsGetRes = await app.request("/api/v1/settings", {
+      method: "GET",
+      headers: authHeaders,
+    });
+    expect(settingsGetRes.status).toBe(200);
+    const settingsJson = (await settingsGetRes.json()) as { dynamicStyleAnchor?: boolean };
+    expect(settingsJson.dynamicStyleAnchor).toBe(true);
+
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "歇着吧。" }]);
+    await engine.runTurn({ mode: "chat", userText: "躺下了" });
+    const reqWithAnchor = mockChat.requests[mockChat.requests.length - 1];
+    const chatTailText =
+      typeof reqWithAnchor.messages[reqWithAnchor.messages.length - 1]?.content === "string"
+        ? (reqWithAnchor.messages[reqWithAnchor.messages.length - 1]!.content as string)
+        : "";
+    expect(chatTailText).toContain("</runtime_context>\n\n<style_anchor>");
+    expect(reqWithAnchor.systemPrompt).not.toContain("<style_anchor>");
+
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+    await engine.runTurn({ mode: "wake", userText: "", wakeReason: "定时心跳" });
+    const reqWake = mockChat.requests[mockChat.requests.length - 1];
+    const wakeTailText =
+      typeof reqWake.messages[reqWake.messages.length - 1]?.content === "string"
+        ? (reqWake.messages[reqWake.messages.length - 1]!.content as string)
+        : "";
+    expect(wakeTailText).not.toContain("<style_anchor>");
   });
 });

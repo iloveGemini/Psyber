@@ -12,7 +12,7 @@
 - **读时现读，不缓存**：由后端（`server/src/core/prompts.ts`）`readPrompt()` 实时读取并剥离 YAML frontmatter。修改 `.md` 文件在下一次对话/整理轮直接生效。
 - **YAML Frontmatter 元数据**：每个 `.md` 头部维护 `version: N`、`name`、`slot` 与 `description`。解析时通过 `readPrompt()` 自动剥离 frontmatter，仅将纯净正文送入模型。
 - **剥离 Frontmatter 即纯净送模正文**：所有 `.md` 正文必须是直接送给模型的纯净文本，禁止包含外部开发元说明、嵌套列表代码块等污染内容。
-- **`<self>` 置顶与三层优先级结构**：`prompts/main.md` 绝不硬编码「我是谁」。Psyber 的自我定位、性格、称呼、审美与偏好全部收敛于磁盘 [`memory/core/self.md`](../docs/MEMORY.md)。`main.md` 采用三层结构：**① 身份与共同约定（`# 我是谁` + `# {{user_name}}是谁`，嵌入 `<self>` / `<user>` / `<user_prompt>`）→ ② 最高优先级 `# 不可逾越的底线`（不可覆盖）→ ③ `# 关于 Psyber 与默认指南`（不触碰底线时以两人磨合约定优先）**。
+- **两段式缓存友好结构**：`prompts/main.md` 绝不硬编码「我是谁」。Psyber 的自我定位、性格、称呼、审美与偏好全部收敛于磁盘 [`memory/core/self.md`](../docs/MEMORY.md)。`main.md` 采用两段式结构：**① 第一部分为系统静态确定区（`# 我是谁` + `# {{user_name}}是谁` 基础事实 → 最高优先级 `# 不可逾越的底线` → `# 关于 Psyber 与默认指南` 含主线授权、记忆机制与工具说明）→ ② 第二部分为持续积累的可变认知与档案区（`# 我持续积累的认知与档案`，依次注入 `<self>`、`<user>`、`<user_prompt>` 与 `<core>`，并明确其为可随当下真实判断修正的认知而非机械指令）**，既最大化 Static Prefix KV Cache 命中率，又让个人档案紧贴对话历史。
 - **运行时微模板注入**：正文中统一使用**双花括号**占位符。`main.md` 通过 `renderPromptVariables()` 单遍安全代入（绝不对用户内容二次展开或触发 `{{> include}}`），且在创世未定名时自动回落至安全兜底值：
   - `main.md`：`{{self_profile}}`（`<self>`）、`{{user_profile}}`（`<user>`）、`{{user_name}}`（回落 `pronoun` → `TA`）、`{{user_pronoun}}`（回落 `TA`）、`{{service_device}}`（`config.serviceDevice` 或自动检测平台）、`{{user_prompt}}`（`config.userPrompt`，非空时包裹 `<user_prompt>`）
   - Dynamic Tail 与静默任务轮：`{{wakeReason}}`、`{{STAGE_RULES_BLOCK}}`、`{{TASK_SPECIFIC_BLOCK}}`、`{{SHARED_SCHEMA_BLOCK}}`、`{{REFLECT_SCOPE_BLOCK}}`、`{{card_id}}`、`{{item_id}}`、`{{FILTERED_ISSUES_JSON}}`
@@ -23,15 +23,16 @@
 
 | 提示词文件 | 逻辑槽位 / 轮次 | 载入位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v31）：三层优先级结构（身份与约定 → 最高优先级不可逾越底线 → Psyber 默认指南（精简日常说话与篇幅约束）、记忆机制与全量 Tier 1/2/3 工具说明，对齐书桌置顶便利贴 `pinned`、书桌/抽屉正文 `media:<hash>` 图文混排、架上批注两层接茬 `reply_to_note_id`、可选屋内近况 `<house_presence>` 与门缝纸条拆阅回执等） |
-| [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v20，系统第二人称派发、第一人称落笔）：以四个核心整理问题引导自主整理，区分 `warmth: cold`（降温）与 `status: obsolete`（废止） |
-| [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v4，系统第二人称派发、第一人称落笔）：仅携带 `<self>` + `gist.md`，完成日/周/月/年四层自然段压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
-| [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆机制与最小 Schema 底座（v7）：透明说明端到端长卡分块适用边界与单卡粒度代价（防多事件横向拼盘）、`core/open.md`（`## 想做的事` + `## 未完挂念`）两段格式、冷热 `warmth` 与有效性 `status` 解耦、目录决定类型（不再要求必填 `kind`）与 `threads/` 自由组织、1 跳双链与安全红线 |
+| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v35）：两段式缓存友好结构（第一部分为系统确定底线、正面主线授权、记忆边界与精简工具入口，具体参数交由 schema；第二部分集中注入 `<self>`、`<user>`、`<user_prompt>` 与 `<core>`，明确为持续积累且可修正的认知而非机械指令） |
+| [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v21，系统第二人称派发、第一人称落笔）：与 `_memory-schema.md` 联动去重，聚焦视角底线、四个决策问题与 `<memory_radar>` 只读线索核实 |
+| [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v5，系统第二人称派发、第一人称落笔）：仅携带 `<self>` + `gist.md`，以纯文本自然段完成日/周/月/年四层压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
+| [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆机制与最小 Schema 底座（v8）：合并去重后的紧凑结构，统一说明长卡分块边界与单卡粒度、冷热 `warmth` 与有效性 `status` 解耦、目录与路径速查、极薄 Frontmatter（无需必填 `kind`）、`threads/` 自由组织与安全红线 |
 | [`review.md`](review.md) | `memory_task` | 写后独立复核轮（阶段 B） | C2.7 写后独立复核 Prompt（v4，已接入）：全新无历史只读上下文，只对照原文段与写后卡片核对归属、不串味与漏记，输出严格 JSON issues |
 | [`revision.md`](revision.md) | `memory_task` | Psyber 复核修订轮（阶段 C） | C2.7 Psyber 复核修订 Prompt（v4，已接入）：系统第二人称派发，原写作 Psyber 根据复核 issues 自主决定修改或驳回，并输出 `{fixed, rejected, summary}` 用于 Git Commit 留痕 |
 | [`genesis.md`](genesis.md) | `dynamic_tail` | Dynamic Tail（`self.md` `name` 为空时） | 创世中性开局（v8，系统第二人称触发）：第一次正式相遇，不带刻板标签，中性打招呼并在互动中慢慢认识；定名后由 Psyber `edit` 填上 `name`（自定代词可写 `pronoun`）退出 |
-| [`wake.md`](wake.md) | `dynamic_tail` | Dynamic Tail（`wake` 模式） | 主动唤醒（v5，系统第二人称触发）：由定时心跳/自约触发器/周期脉冲双轨门控驱动唤醒，承接自留提示与独处对照 `core/open.md`（`想做的事`/`未完挂念`）指引但不替 AI 定调；选择保持安静时仅输出 `[SILENT]` |
-| [`reflect.md`](reflect.md) | `memory_task` | 每日睡前合流反思与周日独立反思 | 记忆深度反思 Prompt（v10，系统第二人称派发）：指导 Psyber 结合 `<memory_radar>` 只读线索清单与 `lessons/REGISTRY.yaml` 写 `reflections/{days,weeks}/` 反思卡片，维护 `core/open.md`（`## 想做的事` + `## 未完挂念`），并按需区分降温（`warmth: cold`）与废止（`status: obsolete`） |
+| [`wake.md`](wake.md) | `dynamic_tail` | Dynamic Tail（`wake` 模式） | 主动唤醒（v7，系统第二人称触发）：由定时心跳/自约触发器/周期脉冲双轨门控驱动唤醒，承接自留提示与开放式独处空档授权（去独处定调与活动菜单罗列，是否分享或 `[SILENT]` 全由主体决定） |
+| [`style-anchor.md`](style-anchor.md) | `dynamic_tail` | Dynamic Tail（`chat` 模式且开启 `dynamicStyleAnchor`） | 可选对话尾部自然感锚点（v2，默认关闭）：开启后仅在每轮 `chat` 尾部 `</runtime_context>` 之后注入，不进 Static Prefix、零破坏 Prompt Cache，以正向表达标准与自问句收敛冗余回复 |
+| [`reflect.md`](reflect.md) | `memory_task` | 每日睡前合流反思与周日独立反思 | 记忆深度反思 Prompt（v13，系统第二人称派发）：拆分为「深度自省」与「成果分流与档案维护」两阶段，以形成持续自我为核心目标；落笔前先预测对未来自己的影响，并用具体判断替代空泛标签、正面陈述优于负面禁令、写入前检查内部冲突，结合 `<memory_radar>` 只读线索清单与 `lessons/REGISTRY.yaml` 写 `reflections/{days,weeks}/` 反思卡片 |
 | [`recall-gate.md`](recall-gate.md) | `decision` | 召回管线门控、精排与 1 跳早停 | 系统分类器指令（v4 含 `## true` / `## false` 双边判据与 `[冷记忆]` 点名直击约束）：首跳并行判定 `needs_memory` 与候选卡相关性；存在双链邻卡时按 `evidence_sufficient` 早停并筛查 `hop_neighbor_relevance`，不进入 Psyber 对话上下文 |
 | [`memory-radar.md`](memory-radar.md) | `decision` | 睡前整理与周反思前置只读体检雷达 | 系统只读分类器指令（v3 含 `noul` 双边判据与 `choice` 选项说明）：对比新卡与相似旧卡并行判定 `redundant`/`contradiction`/`obsolete`/`link`/`promote`/`representation`，并巡检 `core/state.md` 与 `core/open.md` 过时/冲突条目（保护 `core/open.md` 跨周持续中的个人计划免被误判过时）；绝不代写，仅输出 `<memory_radar>` 只读线索清单 |
 | [`wake-gate.md`](wake-gate.md) | `decision` | 周期脉冲双轨唤醒门控（Spec 06） | 系统只读分类器指令（v2 含 `worth_reaching_out` 与 `worth_solo_action` 双边判据，明确新处境变化/未读纸条优先于旧对话常规收尾，并支持对方忙碌/勿扰时的静默独处评估）：结合 `<pulse_snapshot>` 客观处境清单判定此刻是否值得唤醒主模型，不进入 Psyber 对话上下文 |

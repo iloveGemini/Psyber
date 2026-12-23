@@ -1929,6 +1929,8 @@ export interface PsyberConfig {
   residentStatus?: ResidentStatusConfig;
   /** 开启召回评测检视时是否坦诚告知Psyber（可选透明化开关，默认 false） */
   recallEvalNoticeResident?: boolean;
+  /** 在每轮 chat 尾部追加轻量自然感锚点（<style_anchor>，零破坏 Prompt Cache，默认 false） */
+  dynamicStyleAnchor?: boolean;
   /** 已配对客户端设备列表（仅存 token 哈希） */
   auth: {
     devices: PairedDevice[];
@@ -2159,6 +2161,7 @@ export async function loadOrCreateConfig(
           }
         : undefined,
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
+    dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
     avatars: cfg.avatars
       ? {
           ...(typeof cfg.avatars.userHash === "string" && cfg.avatars.userHash.trim()
