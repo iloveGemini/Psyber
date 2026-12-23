@@ -27,6 +27,8 @@ export interface StoredCredentials {
   tmdbApiKey?: string;
   /** 可选 Tavily API Key（内置原生 web_search 联网搜索用；仅存 0600 credentials.json，绝不进 config.json 或日志） */
   tavilyApiKey?: string;
+  /** 可选自动云端备份与导入导出加密口令（仅存 0600 credentials.json，绝不进 config.json、日志或快照包） */
+  backupPassphrase?: string;
 }
 
 const EMPTY_CREDENTIALS: StoredCredentials = {
@@ -80,10 +82,15 @@ export async function loadCredentials(dataDir: string): Promise<StoredCredential
       typeof parsed.tavilyApiKey === "string" && parsed.tavilyApiKey.trim()
         ? parsed.tavilyApiKey.trim()
         : undefined;
+    const backupPassphrase =
+      typeof parsed.backupPassphrase === "string" && parsed.backupPassphrase.trim().length > 0
+        ? parsed.backupPassphrase
+        : undefined;
     return {
       apiKeys: parsed.apiKeys && typeof parsed.apiKeys === "object" ? { ...parsed.apiKeys } : {},
       ...(tmdbApiKey ? { tmdbApiKey } : {}),
       ...(tavilyApiKey ? { tavilyApiKey } : {}),
+      ...(backupPassphrase ? { backupPassphrase } : {}),
       oauth: sanitizeOAuthMap(parsed.oauth),
       ...(oauthDeviceId ? { oauthDeviceId } : {}),
       ...(neteaseCookie ? { neteaseCookie } : {}),
@@ -132,6 +139,9 @@ export async function saveCredentials(dataDir: string, creds: StoredCredentials)
   }
   if (typeof creds.tavilyApiKey === "string" && creds.tavilyApiKey.trim()) {
     payload.tavilyApiKey = creds.tavilyApiKey.trim();
+  }
+  if (typeof creds.backupPassphrase === "string" && creds.backupPassphrase.trim().length > 0) {
+    payload.backupPassphrase = creds.backupPassphrase;
   }
   const content = JSON.stringify(payload, null, 2) + "\n";
 

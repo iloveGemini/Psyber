@@ -12,7 +12,12 @@ import {
 } from "./api/discovery.ts";
 import { PairingManager, buildPairQrPayload, isLoopbackIp } from "./api/pairing.ts";
 import { renderTerminalQr } from "./api/qr.ts";
-import { performSqliteBackup } from "./core/backup.ts";
+import {
+  applyPendingRestore,
+  performCloudBackup,
+  performSqliteBackup,
+  type CloudBackupStatus,
+} from "./core/backup.ts";
 import { SystemClock, localDateStartMs, localDateTime, localDay, type Clock } from "./core/clock.ts";
 import {
   DEFAULT_CIRCADIAN_CONFIG,
@@ -311,13 +316,19 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   const builtinStickersDir = opts.builtinStickersDir ?? path.resolve(import.meta.dir, "../../stickers");
   const version = opts.version ?? "0.1.0";
 
-  // Stage 1–5: 目录骨架、崩溃清理、Git 沙箱自愈、配置与 SQLite 迁移
+  // Stage 1–5: 目录骨架、崩溃清理、待生效恢复应用、Git 沙箱自愈、配置与 SQLite 迁移
   await initDataDir(dataDir);
   await cleanupTransientLocks(dataDir);
+  const bootClock = opts.clock ?? new SystemClock();
+  const appliedRestore = await applyPendingRestore(dataDir, bootClock.now());
+  if (appliedRestore) {
+    console.log(
+      `[psyber] Applied pending backup restore (${appliedRestore.manifest.localDay}): ${appliedRestore.restoredItems.join(", ")}`,
+    );
+  }
   await initMemoryGitRepo(dataDir);
   await recoverUncommittedTrackedCards(dataDir, isAllowedWritePath);
 
-  const bootClock = opts.clock ?? new SystemClock();
   const config = await loadOrCreateConfig(dataDir, bootClock.now());
   if (opts.mcpOnly) {
     config.memoryMcp = mergeMemoryMcpConfig(config.memoryMcp, { enabled: true });
@@ -1126,14 +1137,52 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     return p;
   };
 
+  let lastCloudBackupRun: CloudBackupStatus["lastRun"];
+
   const triggerBackup = async (): Promise<string | null> => {
     if (stopped) return null;
+    let localPath: string | null = null;
     try {
-      return await performSqliteBackup(db, dataDir, clock);
+      localPath = await performSqliteBackup(db, dataDir, clock);
     } catch (err) {
       console.error("[psyber] SQLite VACUUM INTO backup failed:", err);
-      return null;
     }
+    if (!stopped && config.backup?.cloud?.enabled) {
+      try {
+        const creds = await loadCredentials(dataDir);
+        const passphrase = creds.backupPassphrase ?? "";
+        if (passphrase.trim().length === 0) {
+          lastCloudBackupRun = {
+            ok: false,
+            at: clock.now(),
+            error: "未配置备份加密口令，已跳过自动云端备份",
+          };
+          console.warn("[psyber] Cloud backup skipped: backupPassphrase not configured");
+        } else {
+          const cloudRes = await performCloudBackup({
+            db,
+            dataDir,
+            clock,
+            config,
+            passphrase,
+          });
+          if (cloudRes) {
+            lastCloudBackupRun = {
+              ok: cloudRes.ok,
+              at: cloudRes.createdAt,
+              snapshotFilename: cloudRes.snapshotFilename,
+              snapshotBytes: cloudRes.snapshotBytes,
+              copiedAssets: cloudRes.assets.copiedFiles,
+            };
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastCloudBackupRun = { ok: false, at: clock.now(), error: msg };
+        console.warn("[psyber] Cloud backup failed (local backup unaffected):", msg);
+      }
+    }
+    return localPath;
   };
 
   const triggerMediaCleanup = async (): Promise<MediaCleanupResult | null> => {
@@ -3634,6 +3683,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     allowedOrigins: opts.allowedOrigins,
     fetchImpl: opts.fetchImpl,
     llmTestClientFactory: opts.llmTestClientFactory,
+    getLastCloudBackupRun: () => lastCloudBackupRun,
+    setLastCloudBackupRun: (run) => {
+      lastCloudBackupRun = run;
+    },
   });
 
   const waitForIdle = async (timeoutMs?: number): Promise<boolean> => {
