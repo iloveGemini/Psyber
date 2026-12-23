@@ -252,6 +252,10 @@ class AppController {
   final ValueNotifier<PendingToolApproval?> pendingApprovalNotifier =
       ValueNotifier<PendingToolApproval?>(null);
 
+  /// 原生 ask_user 交互卡待回复状态（含安全盲填直通浏览器，多端同步销除）。
+  final ValueNotifier<PendingAskUser?> pendingAskUserNotifier =
+      ValueNotifier<PendingAskUser?>(null);
+
   final ValueNotifier<bool> isAppForegroundNotifier = ValueNotifier<bool>(true);
 
   /// 语音条实时转写语言偏好（默认简体中文，可一键切换英文并持久化）。
@@ -452,6 +456,7 @@ class AppController {
   StreamSubscription<SseEventFrame>? _sseSub;
   int _connectionEpoch = 0;
   int _sseGeneration = 0;
+  int _askUserEpoch = 0;
   Timer? _reconnectTimer;
   Timer? _offlineHintTimer;
   int _reconnectAttempt = 0;
@@ -814,6 +819,8 @@ class AppController {
     cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
     cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
     pendingApprovalNotifier.value = null;
+    _askUserEpoch += 1;
+    pendingAskUserNotifier.value = null;
     deskUnseenCountNotifier.value = 0;
     hubUnseenCountNotifier.value = 0;
     bookUnseenCountNotifier.value = 0;
@@ -973,6 +980,8 @@ class AppController {
       _lastStreamSeq = null;
       timelineNotifier.value = const <TimelineItem>[];
       activeTurnNotifier.value = null;
+      _askUserEpoch += 1;
+      pendingAskUserNotifier.value = null;
       instanceMismatchNotifier.value = false;
       turnErrorNotifier.value = null;
     }
@@ -1131,6 +1140,7 @@ class AppController {
   Future<void> refreshSnapshot() async {
     final profile = profileNotifier.value;
     if (profile == null) return;
+    final askUserEpoch = _askUserEpoch;
     final results = await Future.wait<Object>([
       _api.getDoor(profile),
       _api.getHistory(profile, limit: 50),
@@ -1261,6 +1271,14 @@ class AppController {
           );
       if (serverActiveTurn != null) {
         advanceLastStreamSeq(page.latestStreamSeq);
+      }
+    }
+    if (_askUserEpoch == askUserEpoch) {
+      if (page.pendingAskUser != null) {
+        pendingAskUserNotifier.value = page.pendingAskUser;
+      } else if (page.latestStreamSeq != null &&
+          pendingAskUserNotifier.value != null) {
+        pendingAskUserNotifier.value = null;
       }
     }
     unawaited(refreshDrawerRequestCount());
@@ -2766,6 +2784,56 @@ class AppController {
     }
   }
 
+  Future<bool> respondToAskUser({
+    required String action,
+    String? askId,
+    String? turnId,
+    List<String>? selectedOptions,
+    String? text,
+    String? reason,
+  }) async {
+    final profile = profileNotifier.value;
+    final pending = pendingAskUserNotifier.value;
+    if (profile == null || pending == null) return false;
+    if ((askId != null && pending.askId != askId) ||
+        (turnId != null && pending.turnId != turnId)) {
+      return false;
+    }
+    try {
+      await _api.resolveAskUser(
+        profile,
+        turnId: pending.turnId,
+        askId: pending.askId,
+        action: action,
+        selectedOptions: selectedOptions,
+        text: text,
+        reason: reason,
+      );
+      if (!_disposed && pendingAskUserNotifier.value?.askId == pending.askId) {
+        _askUserEpoch += 1;
+        pendingAskUserNotifier.value = null;
+      }
+      return true;
+    } on ApiException catch (e) {
+      if (e.code == 'ASK_USER_ALREADY_RESOLVED') {
+        if (!_disposed && pendingAskUserNotifier.value?.askId == pending.askId) {
+          _askUserEpoch += 1;
+          pendingAskUserNotifier.value = null;
+        }
+        return true;
+      }
+      if (!_disposed) {
+        turnErrorNotifier.value = e.message;
+      }
+      return false;
+    } catch (_) {
+      if (!_disposed) {
+        turnErrorNotifier.value = '回复提交失败，请检查网络连接';
+      }
+      return false;
+    }
+  }
+
   Future<void> abortActiveTurn() async {
     final profile = profileNotifier.value;
     final active = activeTurnNotifier.value;
@@ -3207,6 +3275,8 @@ class AppController {
         } else {
           turnErrorNotifier.value = errMsg;
         }
+        _askUserEpoch += 1;
+        pendingAskUserNotifier.value = null;
         activeTurnNotifier.value = null;
         return;
       case 'turn.silence':
@@ -3238,6 +3308,19 @@ class AppController {
         final resolvedId = frame.data['approvalId'] as String?;
         if (pendingApprovalNotifier.value?.approvalId == resolvedId) {
           pendingApprovalNotifier.value = null;
+        }
+        return;
+      case 'turn.ask_user_required':
+        final ask = PendingAskUser.fromJson(frame.data);
+        _askUserEpoch += 1;
+        pendingAskUserNotifier.value = ask;
+        _maybeNotifyAskUserInBackground(ask);
+        return;
+      case 'turn.ask_user_resolved':
+        final resolvedAskId = frame.data['askId'] as String?;
+        if (pendingAskUserNotifier.value?.askId == resolvedAskId) {
+          _askUserEpoch += 1;
+          pendingAskUserNotifier.value = null;
         }
         return;
       case 'turn.tidy':
@@ -3288,6 +3371,8 @@ class AppController {
         turnFailureNotifier.value = null;
         pendingModelSwitchNotifier.value = null;
         pendingApprovalNotifier.value = null;
+        _askUserEpoch += 1;
+        pendingAskUserNotifier.value = null;
         activeTurnNotifier.value = null;
         // 补齐最新落盘的助手消息与门状态（确保 recallCount 与持久化 ID 精确一致）
         unawaited(refreshSnapshot());
@@ -3592,6 +3677,19 @@ class AppController {
     );
   }
 
+  void _maybeNotifyAskUserInBackground(PendingAskUser ask) {
+    final fallbackBody = ask.description?.trim().isNotEmpty == true
+        ? ask.description!.trim()
+        : (ask.title.isNotEmpty ? ask.title : '正在等待你的确认或输入');
+    _dispatchBackgroundLocalNotification(
+      id: 'ask_${ask.askId}',
+      title: ask.isSensitive
+          ? '需要安全盲填'
+          : (ask.title.isNotEmpty ? ask.title : '需要你的回复'),
+      body: fallbackBody,
+    );
+  }
+
   void _dispatchBackgroundLocalNotification({
     required String id,
     required String title,
@@ -3676,6 +3774,7 @@ class AppController {
     paletteNotifier.dispose();
     readerPreferencesNotifier.dispose();
     pendingApprovalNotifier.dispose();
+    pendingAskUserNotifier.dispose();
     isAppForegroundNotifier.dispose();
     voiceLocaleNotifier.dispose();
     clientDeskSendAppNameNotifier.dispose();

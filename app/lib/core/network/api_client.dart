@@ -401,6 +401,17 @@ abstract class PsyberApiClient {
     String scope = 'once',
   });
 
+  /// 原生 ask_user 交互卡（含安全盲填直通浏览器）响应接口。
+  Future<void> resolveAskUser(
+    ConnectionProfile profile, {
+    required String turnId,
+    required String askId,
+    required String action,
+    List<String>? selectedOptions,
+    String? text,
+    String? reason,
+  });
+
   /// Slice 5：读取内置唱片与音源总览状态（GET /api/v1/music/state）。
   Future<MusicOverviewView> getMusicState(ConnectionProfile profile);
 
@@ -2260,6 +2271,33 @@ class HttpPsyberApiClient implements PsyberApiClient {
         'approvalId': approvalId,
         'decision': decision,
         'scope': scope,
+      },
+    );
+  }
+
+  @override
+  Future<void> resolveAskUser(
+    ConnectionProfile profile, {
+    required String turnId,
+    required String askId,
+    required String action,
+    List<String>? selectedOptions,
+    String? text,
+    String? reason,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/turns/$turnId/ask-user',
+    );
+    await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'askId': askId,
+        'action': action,
+        if (selectedOptions != null) 'selectedOptions': selectedOptions,
+        if (text != null) 'text': text,
+        if (reason != null) 'reason': reason,
       },
     );
   }

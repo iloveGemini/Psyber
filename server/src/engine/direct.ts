@@ -65,6 +65,8 @@ import type {
   PendingDoorUpdate,
   PendingSystemNotice,
   ShareCardRecord,
+  AskUserRequest,
+  AskUserResult,
   ToolApprovalRequest,
   ToolApprovalResult,
   ToolExecutionContext,
@@ -189,6 +191,7 @@ export interface TurnStreamCallbacks {
   onIdentityUpdated?: (identity: IdentityProfile) => void;
   onModelSwitched?: (info: { turnId: string; model: string; reason?: string }) => void;
   onRequestApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalResult>;
+  onRequestUserInput?: (req: AskUserRequest) => Promise<AskUserResult>;
   onTurnSilence?: (info: { turnId: string; ownTime: boolean }) => void;
   onTurnDone?: (info: {
     turnId: string;
@@ -216,6 +219,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   tool_call: "取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
   retract_message: "撤回了一条消息",
+  ask_user: "向你发起了确认/输入",
   share: "递出了一张分享卡",
   leave_door_note: "在门缝下留了一张纸条",
   drawer_read: "翻看了自己的抽屉",
@@ -274,6 +278,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   tool_call: "趁你不在，取用了扩展工具",
   look_at_screen: "看了一眼你的屏幕",
   retract_message: "撤回了一条消息",
+  ask_user: "趁你不在，尝试发起确认/输入（未弹出）",
   share: "留了一张分享卡",
   leave_door_note: "趁你不在，在门缝下留了一张纸条",
   drawer_read: "趁你不在，翻看了自己的抽屉",
@@ -3367,6 +3372,7 @@ export class DirectEngine {
       onDoorNotePersisted: (ev) => opts.callbacks?.onDoorNotePersisted?.(ev),
       onMessageRetracted: (ev) => opts.callbacks?.onMessageRetracted?.(ev),
       requestApproval: opts.callbacks?.onRequestApproval,
+      requestUserInput: opts.callbacks?.onRequestUserInput,
     };
 
     // 流式正文 `[sticker:id]` / `[image:media:<hash>]` 轻标签解析状态（支持跨 chunk 缓冲、跳过代码块、有序混排落盘）

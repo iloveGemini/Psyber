@@ -60,6 +60,6 @@
 - **⏳ 待装入 / 暂缓**：
   - [ ] `docs/spec/07-activity-hub.md` 后续分期（书房 Phase 2c 日常线索与独处翻书脉冲、本地放映厅、异步轻游戏桌）；
   - [ ] `docs/spec/08-client-perception-and-music.md` Slice 4（暂缓：`EventKit` 客户端本地脱敏日程忙闲）；
-  - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、`ask_user`（异步健康/目录申请卡 `/api/v1/requests*`）；
+  - [ ] `browser`（自逛网页）、`look_at_screen`（显式看屏 + `ScreenCard`）、异步健康/目录权限申请卡（`/api/v1/requests*`，与已落地的回合内同步互动卡 `ask_user` 区分）；
   - [ ] 轻量生视频执行器、语音回复朗读 TTS / 云端 STT、桌面置顶浮窗 `Float`、APNs/FCM 原生推送；
   - [ ] 三段式关系离开（`door` 开放 `cooling_off` 24–72h 时间锁 → `departed` + `DEPARTED.md`）、`rp` 同窗舞台、Flutter 记忆星图视图。

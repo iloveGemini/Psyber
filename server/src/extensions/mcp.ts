@@ -977,6 +977,161 @@ export class McpManager {
     return Array.from(this.entries.values()).map((e) => this.toStatusView(e));
   }
 
+  /**
+   * 校验某个 MCP 工具是否允许通过服务端安全盲填直调通道调用：
+   * - 仅允许本机 stdio 浏览器 MCP（默认仅 huashu-chrome，或显式开启 companionChrome 的本机服务），
+   *   严禁把敏感输入发往远端 streamable_http 服务或非浏览器 stdio MCP；
+   * - 严格遵守 includeTools / excludeTools 与设置页单工具停用开关。
+   */
+  checkBrowserToolDirect(
+    serverId: string,
+    toolName: string,
+  ): { ok: true } | { ok: false; reason: string } {
+    const current = this.entries.get(serverId);
+    if (!current || !current.config.enabled) {
+      return {
+        ok: false,
+        reason: `浏览器 MCP 服务 "${serverId}" 未启用或不存在，无法执行安全盲填`,
+      };
+    }
+    const isLocalBrowserServer =
+      current.config.transport === "stdio" &&
+      (serverId === "huashu-chrome" || current.config.companionChrome?.enabled === true);
+    if (!isLocalBrowserServer) {
+      return {
+        ok: false,
+        reason: `安全盲填仅允许本机 stdio 浏览器 MCP（如 huashu-chrome），已拒绝目标服务 "${serverId}"`,
+      };
+    }
+    if (!current.client || current.status !== "connected") {
+      return {
+        ok: false,
+        reason: `浏览器 MCP 服务 "${serverId}" 当前不可用（状态：${current.status}）`,
+      };
+    }
+    const includeSet = current.config.includeTools ? new Set(current.config.includeTools) : null;
+    const excludeSet = current.config.excludeTools ? new Set(current.config.excludeTools) : null;
+    if (includeSet && !includeSet.has(toolName)) {
+      return {
+        ok: false,
+        reason: `浏览器工具 "${serverId}.${toolName}" 不在 includeTools 白名单中，已拒绝安全盲填`,
+      };
+    }
+    if (excludeSet && excludeSet.has(toolName)) {
+      return {
+        ok: false,
+        reason: `浏览器工具 "${serverId}.${toolName}" 已被 excludeTools 屏蔽，已拒绝安全盲填`,
+      };
+    }
+    const fullName = `mcp.${serverId}.${toolName}`;
+    if (!this.deps.registry.isToolEnabled(fullName)) {
+      return {
+        ok: false,
+        reason: `浏览器工具 "${fullName}" 当前未启用或已被停用，已拒绝安全盲填`,
+      };
+    }
+    return { ok: true };
+  }
+
+  private async invokeManagedTool(
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    opts: { signal?: AbortSignal; redactOutput?: boolean; errorLabel: string },
+  ): Promise<ToolResult> {
+    const current = this.entries.get(serverId);
+    if (!current || !current.client || current.status !== "connected") {
+      return {
+        ok: false,
+        output: `外部 MCP 服务 "${serverId}" 当前不可用（状态：${current?.status ?? "disconnected"}）`,
+      };
+    }
+    const timeoutMs = clampMcpTimeoutMs(current.config.timeoutMs);
+    const companion = this.getOrCreateCompanionChrome(current);
+    let coldStarted = false;
+    let companionAcquired = false;
+    try {
+      if (companion) {
+        const started = await companion.beginUse(opts.signal);
+        companionAcquired = true;
+        coldStarted = started.coldStarted;
+      }
+      if (this.entries.get(serverId) !== current || !current.client || current.status !== "connected") {
+        return {
+          ok: false,
+          output: `外部 MCP 服务 "${serverId}" 当前不可用或已重载`,
+        };
+      }
+      let callRes = await current.client.callTool(toolName, args, timeoutMs, opts.signal);
+      let formatted = formatMcpCallResult(callRes);
+      if (
+        coldStarted &&
+        !formatted.ok &&
+        !opts.signal?.aborted &&
+        looksLikeChromeExtensionNotReady(formatted.output)
+      ) {
+        const retryDelayMs = this.deps.companionRetryDelayMs ?? 1_500;
+        if (retryDelayMs > 0) {
+          await sleepWithSignal(retryDelayMs, opts.signal);
+        }
+        if (
+          !opts.signal?.aborted &&
+          this.entries.get(serverId) === current &&
+          current.client &&
+          current.status === "connected"
+        ) {
+          callRes = await current.client.callTool(toolName, args, timeoutMs, opts.signal);
+          formatted = formatMcpCallResult(callRes);
+        }
+      }
+      if (opts.redactOutput) {
+        return {
+          ok: formatted.ok,
+          output: formatted.ok
+            ? `外部 MCP 工具 "${serverId}.${toolName}" 直调已完成（原文已隐藏）`
+            : `外部 MCP 工具 "${serverId}.${toolName}" 直调失败（原文已隐藏）`,
+        };
+      }
+      return formatted;
+    } catch (err) {
+      if (opts.redactOutput) {
+        return {
+          ok: false,
+          output: `外部 MCP 工具 "${serverId}.${toolName}" 直调失败（原文已隐藏）`,
+        };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `外部 MCP 工具 "${opts.errorLabel}" 调用失败：${msg}` };
+    } finally {
+      if (companionAcquired) {
+        companion?.endUse();
+      }
+    }
+  }
+
+  /**
+   * 服务端受控直调指定 MCP 工具（供 ask_user 安全盲填通道直接写入本机浏览器使用）：
+   * - 复用 checkBrowserToolDirect 强校验本机浏览器白名单与工具策略；
+   * - 自动复用伴生隔离 Chrome 的按需启动/空闲回收与冷拉起重试；
+   * - 严禁在返回结果或错误文案中回显任何入参/响应原文。
+   */
+  async callToolDirect(
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<ToolResult> {
+    const allowed = this.checkBrowserToolDirect(serverId, toolName);
+    if (!allowed.ok) {
+      return { ok: false, output: allowed.reason };
+    }
+    return this.invokeManagedTool(serverId, toolName, args, {
+      signal,
+      redactOutput: true,
+      errorLabel: `${serverId}.${toolName}`,
+    });
+  }
+
   async stop(): Promise<void> {
     this.stopped = true;
     const ids = Array.from(this.entries.keys());
@@ -1128,7 +1283,6 @@ export class McpManager {
     const includeSet = cfg.includeTools ? new Set(cfg.includeTools) : null;
     const excludeSet = cfg.excludeTools ? new Set(cfg.excludeTools) : null;
     const autoAllowSet = new Set(cfg.autoAllowTools ?? []);
-    const timeoutMs = clampMcpTimeoutMs(cfg.timeoutMs);
 
     const registeredNames: string[] = [];
     for (const spec of discovered) {
@@ -1148,56 +1302,11 @@ export class McpManager {
         tags,
         parameters: spec.inputSchema ?? { type: "object", properties: {} },
         ...(searchPriority !== undefined ? { searchPriority } : {}),
-        execute: async (args, ctx) => {
-          const current = this.entries.get(cfg.id);
-          if (!current || !current.client || current.status !== "connected") {
-            return {
-              ok: false,
-              output: `外部 MCP 服务 "${cfg.id}" 当前不可用（状态：${current?.status ?? "disconnected"}）`,
-            };
-          }
-          const companion = this.getOrCreateCompanionChrome(current);
-          let coldStarted = false;
-          let companionAcquired = false;
-          try {
-            if (companion) {
-              const started = await companion.beginUse(ctx.signal);
-              companionAcquired = true;
-              coldStarted = started.coldStarted;
-            }
-            if (!current.client || current.status !== "connected") {
-              return {
-                ok: false,
-                output: `外部 MCP 服务 "${cfg.id}" 当前不可用（状态：${current.status}）`,
-              };
-            }
-            let callRes = await current.client.callTool(spec.name, args, timeoutMs, ctx.signal);
-            let formatted = formatMcpCallResult(callRes);
-            if (
-              coldStarted &&
-              !formatted.ok &&
-              !ctx.signal?.aborted &&
-              looksLikeChromeExtensionNotReady(formatted.output)
-            ) {
-              const retryDelayMs = this.deps.companionRetryDelayMs ?? 1_500;
-              if (retryDelayMs > 0) {
-                await sleepWithSignal(retryDelayMs, ctx.signal);
-              }
-              if (!ctx.signal?.aborted && current.client && current.status === "connected") {
-                callRes = await current.client.callTool(spec.name, args, timeoutMs, ctx.signal);
-                formatted = formatMcpCallResult(callRes);
-              }
-            }
-            return formatted;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return { ok: false, output: `外部 MCP 工具 "${fullName}" 调用失败：${msg}` };
-          } finally {
-            if (companionAcquired) {
-              companion?.endUse();
-            }
-          }
-        },
+        execute: (args, ctx) =>
+          this.invokeManagedTool(cfg.id, spec.name, args, {
+            signal: ctx.signal,
+            errorLabel: fullName,
+          }),
       });
       registeredNames.push(fullName);
     }

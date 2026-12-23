@@ -9,7 +9,14 @@ import {
 } from "../expression/express.ts";
 import type { MemoryTools } from "../memory/tools.ts";
 import type { EventStore } from "../store/events.ts";
-import type { ToolDefinition, ToolRegistry } from "./registry.ts";
+import type {
+  AskUserBrowserFillTarget,
+  AskUserKind,
+  AskUserOption,
+  ToolDefinition,
+  ToolRegistry,
+  ToolResult,
+} from "./registry.ts";
 
 /** 原生 5 记忆工具定义（供 Tier 1 注册与静默整理轮 tidy.ts 共享，避免重复声明） */
 export const MEMORY_5_TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -148,9 +155,32 @@ export function registerCoreTier1Tools(
     readPrivateFile?: (
       relPath: string,
     ) => Promise<{ path: string; title: string; content: string; images?: string[] } | null>;
+    /** 供 ask_user 安全盲填直调本机浏览器 MCP 工具（不经大模型、不落盘） */
+    callBrowserToolDirect?: (
+      serverId: string,
+      toolName: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => Promise<ToolResult>;
+    /** 供 ask_user 在弹卡前校验浏览器直填目标与工具策略 */
+    checkBrowserToolDirect?: (
+      serverId: string,
+      toolName: string,
+    ) => { ok: true } | { ok: false; reason: string };
   },
 ): void {
-  const { memoryTools, events, clock, getConfig, saveConfig, dataDir, onDeparted, readPrivateFile } = deps;
+  const {
+    memoryTools,
+    events,
+    clock,
+    getConfig,
+    saveConfig,
+    dataDir,
+    onDeparted,
+    readPrivateFile,
+    callBrowserToolDirect,
+    checkBrowserToolDirect,
+  } = deps;
 
   registry.register({
     name: "tool_call",
@@ -733,6 +763,342 @@ export function registerCoreTier1Tools(
       return {
         ok: true,
         output: "已把纸条轻轻塞到门缝下（不打扰对方，下次打开 App 时会看到）。",
+      };
+    },
+  });
+
+  const truncateCodePoints = (text: string, maxChars: number): string => {
+    const chars = Array.from(text);
+    return chars.length <= maxChars ? text : chars.slice(0, maxChars).join("");
+  };
+
+  const parseAskUserOptions = (raw: unknown): AskUserOption[] => {
+    if (!Array.isArray(raw)) return [];
+    const out: AskUserOption[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < raw.length && out.length < 12; i++) {
+      const item = raw[i];
+      if (typeof item === "string") {
+        const label = truncateCodePoints(item.trim(), 80);
+        if (!label) continue;
+        const id = `opt_${i + 1}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({ id, label });
+      } else if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const label = typeof rec.label === "string" ? truncateCodePoints(rec.label.trim(), 80) : "";
+        if (!label) continue;
+        const rawId = typeof rec.id === "string" ? truncateCodePoints(rec.id.trim(), 40) : `opt_${i + 1}`;
+        const id = rawId || `opt_${i + 1}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const description =
+          typeof rec.description === "string" && rec.description.trim()
+            ? truncateCodePoints(rec.description.trim(), 120)
+            : undefined;
+        out.push({ id, label, ...(description ? { description } : {}) });
+      }
+    }
+    return out;
+  };
+
+  const parseBrowserFill = (raw: unknown): AskUserBrowserFillTarget | undefined => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    const ref = typeof rec.ref === "string" ? rec.ref.trim() : "";
+    if (!ref || ref.length > 64 || /[\0\r\n]/.test(ref)) return undefined;
+    const rawServerId = typeof rec.serverId === "string" ? rec.serverId.trim() : "";
+    const serverId = rawServerId ? rawServerId.slice(0, 32) : "huashu-chrome";
+    if (/[\0\r\n]/.test(serverId)) return undefined;
+    const tabId =
+      typeof rec.tabId === "number" && Number.isFinite(rec.tabId) && rec.tabId >= 0
+        ? Math.floor(rec.tabId)
+        : undefined;
+    const pressEnter = rec.pressEnter === true;
+    const rawFieldLabel =
+      typeof rec.fieldLabel === "string" ? rec.fieldLabel.replace(/[\0\r\n]+/g, " ").trim() : "";
+    const fieldLabel = rawFieldLabel ? truncateCodePoints(rawFieldLabel, 60) : undefined;
+    return {
+      serverId,
+      ref,
+      ...(tabId !== undefined ? { tabId } : {}),
+      ...(pressEnter ? { pressEnter: true } : {}),
+      ...(fieldLabel ? { fieldLabel } : {}),
+    };
+  };
+
+  const resolveAskUserKind = (
+    rawKind: unknown,
+    isSensitive: boolean,
+    options: AskUserOption[],
+  ): AskUserKind => {
+    if (isSensitive) return "sensitive_fill";
+    if (
+      rawKind === "single_choice" ||
+      rawKind === "multi_choice" ||
+      rawKind === "text" ||
+      rawKind === "confirm" ||
+      rawKind === "sensitive_fill"
+    ) {
+      return rawKind;
+    }
+    return options.length > 0 ? "single_choice" : "text";
+  };
+
+  registry.register({
+    name: "ask_user",
+    tier: 3,
+    security: "auto",
+    searchPriority: 5,
+    description:
+      "在客户端（手机或桌面）弹出互动卡片向用户收集选择、文本、手动完成确认（如扫码/滑块），或在浏览器遇到密码/短信验证码时启用安全盲填（sensitive=true + browserFill.ref）：用户输入的敏感内容仅直达本机浏览器，不经大模型、不落盘。",
+    tags: [
+      "ask",
+      "user",
+      "input",
+      "choice",
+      "password",
+      "captcha",
+      "login",
+      "huashu-chrome",
+      "chrome",
+      "询问",
+      "选择",
+      "验证码",
+      "密码",
+      "盲填",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["single_choice", "multi_choice", "text", "confirm", "sensitive_fill"],
+          description: "卡片交互类型（可省略，会自动根据 sensitive 与 options 推断）",
+        },
+        title: {
+          type: "string",
+          description: "可选：卡片顶部简短标题（≤ 40 字）",
+        },
+        question: {
+          type: "string",
+          description: "必填：向用户展示的具体问题或操作说明",
+        },
+        options: {
+          type: "array",
+          description: "可选：单选/多选选项列表",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              label: { type: "string" },
+              description: { type: "string" },
+            },
+            required: ["label"],
+          },
+        },
+        allowCustomText: {
+          type: "boolean",
+          description: "可选：单选/多选卡片是否同时展示补充文本输入框",
+        },
+        placeholder: {
+          type: "string",
+          description: "可选：输入框占位提示",
+        },
+        confirmLabel: {
+          type: "string",
+          description: "可选：确认按钮文案（如“我已手动完成”或“安全填入”）",
+        },
+        sensitive: {
+          type: "boolean",
+          description: "是否启用安全盲填（密码/验证码/敏感凭据必填 true，且必须同时提供 browserFill.ref）",
+        },
+        browserFill: {
+          type: "object",
+          description: "安全盲填目标浏览器输入框（来自页面 snapshot 的 ref）",
+          properties: {
+            serverId: { type: "string", description: "可选，默认 huashu-chrome" },
+            ref: { type: "string", description: "必填：目标输入框元素 ref，如 e12" },
+            tabId: { type: "integer", description: "可选：目标标签页 tabId" },
+            pressEnter: { type: "boolean", description: "可选：填入后是否自动按回车" },
+            fieldLabel: { type: "string", description: "可选：向用户展示的目标输入框说明（如“豆瓣登录密码框”）" },
+          },
+          required: ["ref"],
+        },
+      },
+      required: ["question"],
+    },
+    guard: async (args) => {
+      const question = typeof args.question === "string" ? args.question.trim() : "";
+      if (!question) {
+        return { ok: false, reason: "ask_user 缺少必填参数 question" };
+      }
+      const isSensitive = args.sensitive === true || args.kind === "sensitive_fill";
+      const options = parseAskUserOptions(args.options);
+      const kind = resolveAskUserKind(args.kind, isSensitive, options);
+      if (isSensitive) {
+        const browserFill = parseBrowserFill(args.browserFill);
+        if (!browserFill) {
+          return {
+            ok: false,
+            reason:
+              "安全盲填模式（sensitive=true / sensitive_fill）必须提供合法的 browserFill.ref，确保敏感输入仅直达本机浏览器、绝不回传给模型。如需让用户在浏览器亲自操作（如扫码或滑块），请改用 kind='confirm'。",
+          };
+        }
+        if (!callBrowserToolDirect) {
+          return {
+            ok: false,
+            reason: "当前环境未挂载浏览器直填通道，无法执行安全盲填。",
+          };
+        }
+        if (checkBrowserToolDirect) {
+          const check = checkBrowserToolDirect(browserFill.serverId || "huashu-chrome", "type");
+          if (!check.ok) {
+            return { ok: false, reason: check.reason };
+          }
+        }
+      }
+      if ((kind === "single_choice" || kind === "multi_choice") && options.length === 0) {
+        return {
+          ok: false,
+          reason: `ask_user 的 ${kind} 模式必须至少提供 1 个有效选项 options。`,
+        };
+      }
+      return { ok: true };
+    },
+    execute: async (args, ctx) => {
+      if (!ctx.requestUserInput) {
+        return {
+          ok: false,
+          output: "当前为非交互轮次，无法向用户弹出互动卡片。",
+        };
+      }
+      const question = truncateCodePoints(String(args.question ?? "").trim(), 500);
+      const title =
+        typeof args.title === "string" && args.title.trim()
+          ? truncateCodePoints(args.title.trim(), 40)
+          : undefined;
+      const placeholder =
+        typeof args.placeholder === "string" && args.placeholder.trim()
+          ? truncateCodePoints(args.placeholder.trim(), 80)
+          : undefined;
+      const confirmLabel =
+        typeof args.confirmLabel === "string" && args.confirmLabel.trim()
+          ? truncateCodePoints(args.confirmLabel.trim(), 30)
+          : undefined;
+      const isSensitive = args.sensitive === true || args.kind === "sensitive_fill";
+      const options = isSensitive ? [] : parseAskUserOptions(args.options);
+      const kind = resolveAskUserKind(args.kind, isSensitive, options);
+      const allowCustomText =
+        !isSensitive && (kind === "single_choice" || kind === "multi_choice") && args.allowCustomText === true;
+      const browserFill = isSensitive ? parseBrowserFill(args.browserFill) : undefined;
+
+      const res = await ctx.requestUserInput({
+        turnId: ctx.turnId,
+        kind,
+        ...(title ? { title } : {}),
+        question,
+        ...(options.length > 0 ? { options } : {}),
+        ...(allowCustomText ? { allowCustomText: true } : {}),
+        ...(placeholder ? { placeholder } : {}),
+        ...(confirmLabel ? { confirmLabel } : {}),
+        ...(isSensitive ? { sensitive: true } : {}),
+        ...(browserFill ? { browserFill } : {}),
+      });
+
+      if (res.action === "cancel") {
+        const detail = res.reason?.trim();
+        return {
+          ok: true,
+          output: detail
+            ? `用户取消了本次互动卡片：${detail}`
+            : "用户取消了本次互动卡片，请先停下来或询问后续安排。",
+        };
+      }
+      if (res.action === "timeout") {
+        return {
+          ok: false,
+          output: res.reason?.trim() || "等待用户响应超时，已自动取消本次互动卡片。",
+        };
+      }
+
+      if (isSensitive && browserFill && callBrowserToolDirect) {
+        const secret = typeof res.text === "string" ? res.text : "";
+        if (secret.length === 0) {
+          return {
+            ok: false,
+            output: "用户提交了空内容，未向浏览器写入任何内容。",
+          };
+        }
+        const serverId = browserFill.serverId || "huashu-chrome";
+        const typeArgs: Record<string, unknown> = {
+          ref: browserFill.ref,
+          text: secret,
+          ...(browserFill.tabId !== undefined ? { tabId: browserFill.tabId } : {}),
+        };
+        const typeRes = await callBrowserToolDirect(serverId, "type", typeArgs, ctx.signal);
+        if (!typeRes.ok) {
+          const reason = typeRes.output.trim();
+          return {
+            ok: false,
+            output: reason
+              ? `安全盲填写入浏览器输入框（ref=${browserFill.ref}）失败（原文已隐藏）：${reason}`
+              : `安全盲填写入浏览器输入框（ref=${browserFill.ref}）失败（原文已隐藏），请检查元素 ref 是否已失效或刷新页面快照后重试。`,
+          };
+        }
+        if (browserFill.pressEnter) {
+          const keyArgs: Record<string, unknown> = {
+            key: "Enter",
+            ...(browserFill.tabId !== undefined ? { tabId: browserFill.tabId } : {}),
+          };
+          const keyRes = await callBrowserToolDirect(serverId, "key", keyArgs, ctx.signal);
+          if (!keyRes.ok) {
+            return {
+              ok: true,
+              output: `用户已通过安全盲填卡向浏览器输入框（ref=${browserFill.ref}）完成填写（原文已隐藏），但自动回车未能触发，请检查页面并点击提交按钮。`,
+            };
+          }
+          return {
+            ok: true,
+            output: `用户已通过安全盲填卡向浏览器输入框（ref=${browserFill.ref}）完成填写并按下回车，原文已隐藏，请继续下一步（可先拍快照确认页面变化）。`,
+          };
+        }
+        return {
+          ok: true,
+          output: `用户已通过安全盲填卡向浏览器输入框（ref=${browserFill.ref}）完成填写，原文已隐藏，请继续下一步。`,
+        };
+      }
+
+      if (kind === "confirm") {
+        const note = typeof res.text === "string" ? res.text.trim() : "";
+        return {
+          ok: true,
+          output: note
+            ? `用户已点击确认完成（附言：${note}）。`
+            : "用户已点击确认完成，请继续下一步。",
+        };
+      }
+
+      const rawSelectedIds = Array.isArray(res.selectedOptions)
+        ? res.selectedOptions.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+        : [];
+      const selectedIds = kind === "single_choice" ? rawSelectedIds.slice(0, 1) : rawSelectedIds;
+      const selectedLabels = selectedIds.map((id) => {
+        const found = options.find((o) => o.id === id || o.label === id);
+        return found ? found.label : id;
+      });
+      const text = typeof res.text === "string" ? res.text.trim() : "";
+      const parts: string[] = [];
+      if (selectedLabels.length > 0) {
+        parts.push(`用户选择了：${selectedLabels.join("、")}`);
+      }
+      if (text) {
+        parts.push(`用户补充输入：${text}`);
+      }
+      return {
+        ok: true,
+        output: parts.length > 0 ? parts.join("；") : "用户已提交确认（未填写附加内容）。",
       };
     },
   });

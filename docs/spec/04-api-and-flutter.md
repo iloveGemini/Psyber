@@ -255,7 +255,9 @@ export interface SanitizedSettings {
 | `drawer.request.updated` | `{ "request": DrawerAccessRequestRecord }` | 双向抽屉查阅请求创建、审批或撤回时多端同步（Spec 09） |
 | `turn.approval_required` | `{ "approvalId": string, "turnId": string, "toolName": string, "summary": string, "arguments": object, "expiresAt": number }` | 同步高风险工具挂起审批卡（Ring 2） |
 | `turn.approval_resolved` | `{ "approvalId": string, "turnId": string, "decision": "allow"\|"deny", "scope"?: "once"\|"session", "reason"?: string, "resolvedByDevice"?: string }` | 多端同步自动销除待审批弹窗（Ring 2） |
-| `request.created` / `request.decided` | `{ "request": AsyncRequestView }` | 异步健康/目录申请卡创建与用户响应同步（Ring 2） |
+| `turn.ask_user_required` | `{ "askId": string, "turnId": string, "kind": "single_choice"\|"multi_choice"\|"text"\|"confirm"\|"sensitive_fill", "title"?: string, "question": string, "options"?: AskUserOption[], "allowCustomText"?: boolean, "placeholder"?: string, "confirmLabel"?: string, "sensitive": boolean, "browserFill"?: { "serverId"?: string, "ref": string, "tabId"?: number, "pressEnter"?: boolean, "fieldLabel"?: string }, "expiresAt": number }` | 回合内同步互动卡挂起（含安全盲填直通本机浏览器；冷启动/`sync.reset` 由 `GET /api/v1/chat/history` 的 `pendingAskUser` 恢复） |
+| `turn.ask_user_resolved` | `{ "askId": string, "turnId": string, "action": "submit"\|"cancel"\|"timeout" }` | 多端同步销除互动卡（提交、取消、超时或轮次中止均广播；**严禁回显 `text` 或 `selectedOptions`**） |
+| `request.created` / `request.decided` | `{ "request": AsyncRequestView }` | 异步健康/目录申请卡创建与用户响应同步（Ring 2，待后续） |
 | `turn.text` | `{ "turnId": string, "delta": string }` | 流式回复增量 |
 | `turn.error` | `{ "turnId": string \| null, "code": "AUTH_EXPIRED"\|"RATE_LIMITED"\|"PROVIDER_ERROR"\|"CONTEXT_OVERFLOW", "message": string, "retryable": boolean }` | 结构化错误提示 |
 | `turn.done` | `{ "turnId": string, "mode": string, "messageId"?: string, "recallCount"?: number, "aborted"?: boolean, "silent"?: boolean, "rolledOver"?: boolean, "contextUsage"?: ContextUsageSnapshot }` | 本轮结束 |

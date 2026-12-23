@@ -427,6 +427,7 @@ export interface RegisteredTool {
 
 - **多端实时同步闭环**：当任一在线终端（如手机端）批准或拒绝后，服务端立即广播 `turn.approval_resolved`，局域网内其他终端（如桌面端）同步自动销除待审批弹窗，杜绝多端界面卡死。
 - **白名单边界**：`scope: "session"` 仅对**当前 `session_id` 内的同一工具名（及同类安全范围）**有效，换段或重启后自动失效，绝不永久静默放行高风险操作。
+- **回合内同步互动卡（`ask_user`）**：与上文审批挂起同构，默认超时 `300_000ms`（可配 `askUserTimeoutMs`），广播 `turn.ask_user_required` / `turn.ask_user_resolved` 并通过 `POST /api/v1/turns/:turnId/ask-user` 回填（校验 `text ≤ 4000`、`selectedOptions ≤ 12×80`、`reason ≤ 200`，`cancel` 时忽略正文与选项，`single_choice` 最多取首项）。支持 `single_choice` / `multi_choice`（可选 `allowCustomText`）/ `text` / `confirm` / `sensitive_fill`；其中 `sensitive_fill` 在 `guard` 阶段前置校验目标仅限本机 `stdio` 浏览器 MCP（`huashu-chrome` 或显式开启 `companionChrome`）且遵守 `includeTools`/`excludeTools`/`disabledTools`，用户输入原文仅直调浏览器 `type`/`key`，绝不经大模型、不落盘 SQLite、不进 SSE（`turn.ask_user_resolved` 永不回显 `text`/`selectedOptions`，报错亦脱敏）。挂起状态随 `GET /api/v1/chat/history` 的 `pendingAskUser` 暴露供冷启动与 `sync.reset` 恢复。
 
 ---
 

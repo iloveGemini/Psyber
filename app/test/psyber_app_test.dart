@@ -146,6 +146,7 @@ class FakePsyberApiClient implements PsyberApiClient {
   bool failNextSend = false;
   final List<String> reconnectedMcpIds = <String>[];
   final List<Map<String, Object?>> resolvedApprovals = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> resolvedAskUsers = <Map<String, Object?>>[];
   PerceptionLedgerView perceptionLedger = const PerceptionLedgerView();
   final List<String> clearedPerceptionScopes = <String>[];
   final List<Map<String, dynamic>> reportedPerceptions = <Map<String, dynamic>>[];
@@ -1494,6 +1495,26 @@ class FakePsyberApiClient implements PsyberApiClient {
       'approvalId': approvalId,
       'decision': decision,
       'scope': scope,
+    });
+  }
+
+  @override
+  Future<void> resolveAskUser(
+    ConnectionProfile profile, {
+    required String turnId,
+    required String askId,
+    required String action,
+    List<String>? selectedOptions,
+    String? text,
+    String? reason,
+  }) async {
+    resolvedAskUsers.add({
+      'turnId': turnId,
+      'askId': askId,
+      'action': action,
+      if (selectedOptions != null) 'selectedOptions': selectedOptions,
+      if (text != null) 'text': text,
+      if (reason != null) 'reason': reason,
     });
   }
 

@@ -31,6 +31,8 @@ export type Ring1SseEventName =
   | "turn.model_switched"
   | "turn.approval_required"
   | "turn.approval_resolved"
+  | "turn.ask_user_required"
+  | "turn.ask_user_resolved"
   | "sync.reset"
   | "ping";
 

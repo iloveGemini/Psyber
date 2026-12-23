@@ -1658,6 +1658,7 @@ class HistoryPage {
     this.activeSessionId,
     this.activeTurnId,
     this.activeTurn,
+    this.pendingAskUser,
     this.latestStreamSeq,
     this.rolloverInProgress = false,
     this.identity,
@@ -1671,6 +1672,7 @@ class HistoryPage {
   final String? activeSessionId;
   final String? activeTurnId;
   final ActiveTurnState? activeTurn;
+  final PendingAskUser? pendingAskUser;
   final int? latestStreamSeq;
   final bool rolloverInProgress;
   final IdentityInfo? identity;
@@ -1696,6 +1698,14 @@ class HistoryPage {
         parsedActiveTurn != null && parsedActiveTurn.turnId.isNotEmpty
             ? parsedActiveTurn
             : null;
+    final rawPendingAsk = json['pendingAskUser'];
+    final parsedPendingAsk = rawPendingAsk is Map<dynamic, dynamic>
+        ? PendingAskUser.fromJson(Map<String, dynamic>.from(rawPendingAsk))
+        : null;
+    final validPendingAsk =
+        parsedPendingAsk != null && parsedPendingAsk.askId.isNotEmpty
+            ? parsedPendingAsk
+            : null;
     return HistoryPage(
       items: items,
       hasMore: json['hasMore'] == true,
@@ -1704,6 +1714,7 @@ class HistoryPage {
       activeSessionId: json['activeSessionId'] as String?,
       activeTurnId: json['activeTurnId'] as String? ?? validActiveTurn?.turnId,
       activeTurn: validActiveTurn,
+      pendingAskUser: validPendingAsk,
       latestStreamSeq: (json['latestStreamSeq'] as num?)?.toInt(),
       rolloverInProgress: json['rolloverInProgress'] == true,
       identity: rawIdentity is Map<String, dynamic>
@@ -3493,6 +3504,114 @@ class PendingToolApproval {
       toolName: json['toolName'] as String? ?? '',
       summary: json['summary'] as String? ?? '',
       arguments: rawArgs is Map<String, dynamic> ? rawArgs : const <String, dynamic>{},
+      expiresAt: (json['expiresAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class AskUserOptionView {
+  const AskUserOptionView({
+    required this.id,
+    required this.label,
+    this.description,
+  });
+
+  final String id;
+  final String label;
+  final String? description;
+
+  factory AskUserOptionView.fromJson(Map<String, dynamic> json) {
+    return AskUserOptionView(
+      id: json['id'] as String? ?? '',
+      label: json['label'] as String? ?? '',
+      description: json['description'] as String?,
+    );
+  }
+}
+
+@immutable
+class AskUserBrowserFillView {
+  const AskUserBrowserFillView({
+    this.serverId,
+    required this.ref,
+    this.tabId,
+    this.pressEnter = false,
+    this.fieldLabel,
+  });
+
+  final String? serverId;
+  final String ref;
+  final int? tabId;
+  final bool pressEnter;
+  final String? fieldLabel;
+
+  factory AskUserBrowserFillView.fromJson(Map<String, dynamic> json) {
+    return AskUserBrowserFillView(
+      serverId: json['serverId'] as String?,
+      ref: json['ref'] as String? ?? '',
+      tabId: (json['tabId'] as num?)?.toInt(),
+      pressEnter: json['pressEnter'] == true,
+      fieldLabel: json['fieldLabel'] as String?,
+    );
+  }
+}
+
+@immutable
+class PendingAskUser {
+  const PendingAskUser({
+    required this.askId,
+    required this.turnId,
+    required this.kind,
+    required this.title,
+    this.description,
+    this.options = const <AskUserOptionView>[],
+    this.allowCustomText = false,
+    this.placeholder,
+    this.confirmLabel,
+    this.sensitive = false,
+    this.browserFill,
+    this.expiresAt = 0,
+  });
+
+  final String askId;
+  final String turnId;
+  final String kind;
+  final String title;
+  final String? description;
+  final List<AskUserOptionView> options;
+  final bool allowCustomText;
+  final String? placeholder;
+  final String? confirmLabel;
+  final bool sensitive;
+  final AskUserBrowserFillView? browserFill;
+  final int expiresAt;
+
+  bool get isSensitive => sensitive || kind == 'sensitive_fill';
+
+  factory PendingAskUser.fromJson(Map<String, dynamic> json) {
+    final rawOptions = json['options'];
+    final options = rawOptions is List
+        ? rawOptions
+            .whereType<Map<dynamic, dynamic>>()
+            .map((e) => AskUserOptionView.fromJson(Map<String, dynamic>.from(e)))
+            .toList()
+        : const <AskUserOptionView>[];
+    final rawFill = json['browserFill'];
+    return PendingAskUser(
+      askId: json['askId'] as String? ?? '',
+      turnId: json['turnId'] as String? ?? '',
+      kind: json['kind'] as String? ?? 'text',
+      title: json['title'] as String? ?? '',
+      description: (json['question'] as String?) ?? (json['description'] as String?),
+      options: options,
+      allowCustomText: json['allowCustomText'] == true,
+      placeholder: json['placeholder'] as String?,
+      confirmLabel: json['confirmLabel'] as String?,
+      sensitive: json['sensitive'] == true,
+      browserFill: rawFill is Map<dynamic, dynamic>
+          ? AskUserBrowserFillView.fromJson(Map<String, dynamic>.from(rawFill))
+          : null,
       expiresAt: (json['expiresAt'] as num?)?.toInt() ?? 0,
     );
   }

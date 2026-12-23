@@ -119,14 +119,14 @@ api ──► engine ──► tools ──► memory ──► store ──► 
 | :--- | :--- | :--- | :--- |
 | **Tier 1 · 常驻核心层** | 固定在 Static Prefix `tools[]`（常规 12 个；启用内置联网搜索 `web_search` 时 13 个） | 原生 5 记忆文件工具（`glob`/`grep`/`read`/`write`/`edit`，仅操作 `memory/`）+ `express` + `share` + 书桌/抽屉/本机文件读写（`fs_read`/`fs_write`/`fs_edit`）+ 可选内置联网搜索（`web_search`）+ `tool_search` + `tool_call` | **零变动，100% 稳态缓存** |
 | **Tier 2 · 场景激活层** | 进入活动（如观影）时在 Dynamic Tail 注入简短说明，经 `tool_call` 执行 | 当前活跃活动附带的专属工具（如 `cinema.status`、`cinema.save_character`、`cinema.rename_character`、`cinema.get_frame_at`、`cinema.switch_window`、`cinema.set_mode`） | 不改顶层 `tools[]`，**零破坏** |
-| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`set_mood`（左上角个签/心情）、`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`retract_message`、`leave_door_note`、`schedule`、`bash`、`fs_list`/`fs_move`（与 Tier 1 `fs_read`/`fs_write`/`fs_edit` 协同，支持 `space: "desk" \| "private" \| "host"`，已取代旧 `drawer_read`/`drawer_write`）、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`、`web_fetch`、`view_media`、`generate_image`（Google 原生生图 + 流式 `[image:media:<hash>]`）、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（架子读写与书房章节工具，详见 Spec 07）、`music_*`（5 个听歌与聆听工具）、外部 `mcp.*`；Ring 2 预留：`browser`、`look_at_screen`、`ask_user`、生视频、RP | 不改顶层 `tools[]`，**零破坏** |
+| **Tier 3 · 按需搜索工具池** | 注册在 `ToolRegistry`，经 `tool_search` + `tool_call` 调用 | 已落地：`set_mood`（左上角个签/心情）、`door`（Ring 1 仅开放 `open`/`quiet`/`closed`，Ring 2 扩展后两态）、`customize`（头像等低频个人定制）、`retract_message`、`leave_door_note`、`ask_user`（回合内同步互动卡，含仅直通本机 `stdio` 浏览器 MCP 的 `sensitive_fill` 安全盲填）、`schedule`、`bash`、`fs_list`/`fs_move`（与 Tier 1 `fs_read`/`fs_write`/`fs_edit` 协同，支持 `space: "desk" \| "private" \| "host"`，已取代旧 `drawer_read`/`drawer_write`）、`drawer_list_user`/`drawer_request_access`/`drawer_respond_request`、`web_fetch`、`view_media`、`generate_image`（Google 原生生图 + 流式 `[image:media:<hash>]`）、`chat_history`、`memory_history`、`memory_schema`、`user_prompt_history`、`hub.*`（架子读写与书房章节工具，详见 Spec 07）、`music_*`（5 个听歌与聆听工具）、外部 `mcp.*`；Ring 2 预留：异步健康/目录权限申请卡（`/api/v1/requests*`，与回合内 `ask_user` 区分）、`browser`、生视频、RP | 不改顶层 `tools[]`，**零破坏** |
 
 ### 4.2 统一权限分级、废纸篓可逆守卫与审批状态机（Ring 1 落 `auto`/`guarded`，Ring 2 启用 `confirm` / 异步申请）
 
 每个注册工具必须声明安全级别：
 - **`auto`**（Ring 1）：只读或温和表达工具（`glob`/`grep`/`read`、`express`、`share`、`tool_search`，以及 Tier 3 `set_mood`、`leave_door_note` 等），直接执行。
 - **`guarded`**（Ring 1）：经由服务端确定性守卫校验后放行（`write`/`edit` 路径沙箱与 `REGISTRY.yaml` 校验、`door` 状态守卫、`customize` 来源与内网/沙箱守卫、`retract_message` 原文精确引用守卫；Ring 2 `bash` 遵循**「拦 `rm` 不拦删除」**——日常文件删除重定向至系统废纸篓 100% 可逆免频繁弹窗，且守卫严禁通过命令行绕路调用 `screencapture` 偷截屏或读取 RP 幕后区）。
-- **`confirm` 与异步申请卡**（Ring 2）：同步高风险命令挂起工具循环并推送 120s 实时审批卡；高敏健康数据（详细睡眠分期/心率）或未授权目录访问采用**不阻塞主线的异步申请卡（`ask_user`）**，支持用户选「同意 / 今天都允许 / 不了」。
+- **`confirm` 与互动/申请卡**（Ring 2）：同步高风险命令挂起工具循环并推送 120s 实时审批卡；**回合内同步互动卡（`ask_user`）**挂起当前工具循环并推送 300s 选择/文本/确认/安全盲填卡（`sensitive_fill` 原文仅直达本机 `stdio` 浏览器 MCP，绝不经大模型、不落盘、不进 SSE）；高敏健康数据（详细睡眠分期/心率）或未授权目录访问采用**不阻塞主线的异步权限申请卡**（`/api/v1/requests*`，待后续）。
 
 ---
 
@@ -187,7 +187,7 @@ export interface ExpressionPayload {
 - **永久共享 → 书桌（`desk/`）**：放上书桌的内容双方天然共享，Psyber 写入书桌在聊天流直出可点开 `DeskCard`，用户改动自然汇入 Psyber 动态上下文 `<desk>`；
 - **一次性会话级分享 → 折叠分享卡（`ShareCard`）**：双方从各自抽屉拿出某篇内容仅给对方看这一次（原件保留在抽屉、不入书桌）；Psyber 递出的 `ShareCard` 默认折叠至标题，首次点开上报 `POST /api/v1/shares/:id/open` 写入 `share.opened` 回执；
 - **用户侧双人状态签（Ring 1.5）**：用户可在客户端手动设置当前心绪短句与「勿扰」开关（注入 `<runtime_context>` 并于勿扰态抑制非紧急主动 `wake`）。
-- **关于用户的感知 → 完全透明、分项可擦除（Ring 2）**：采用「余光被动感知 / `look_at_screen` 显式看屏（原图即删、独立卡片留账）/ `ask_user` 异步健康与目录申请卡」三层轻重模型；设置页提供「透明感知账本」，只许 Psyber 写入留账、擦除权永久归用户。
+- **关于用户的感知 → 完全透明、分项可擦除（Ring 2）**：采用「余光被动感知 / `look_at_screen` 显式看屏（原图即删、独立卡片留账）/ 异步健康与目录权限申请卡（`/api/v1/requests*`，待后续，与回合内 `ask_user` 互动卡区分）」三层轻重模型；设置页提供「透明感知账本」，只许 Psyber 写入留账、擦除权永久归用户。
 
 ---
 

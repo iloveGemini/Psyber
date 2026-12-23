@@ -25,6 +25,7 @@ import '../activities/cinema_character_proposals.dart' show showCinemaProposalsD
 import '../settings/settings_panel.dart';
 import 'widgets/adaptive_composer.dart';
 import 'widgets/app_drawers.dart';
+import 'widgets/ask_user_card.dart';
 import 'widgets/door_threshold_bar.dart';
 import 'widgets/failure_line.dart';
 import 'widgets/silence_line.dart';
@@ -1205,6 +1206,30 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                               ],
                                             ),
                                           ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  ValueListenableBuilder<PendingAskUser?>(
+                                    valueListenable: widget.controller.pendingAskUserNotifier,
+                                    builder: (context, pending, _) {
+                                      if (pending == null) return const SizedBox.shrink();
+                                      return AskUserCard(
+                                        key: ValueKey('ask_user_card_${pending.askId}'),
+                                        ask: pending,
+                                        onSubmit: ({selectedOptions, text}) =>
+                                            widget.controller.respondToAskUser(
+                                          action: 'submit',
+                                          askId: pending.askId,
+                                          turnId: pending.turnId,
+                                          selectedOptions: selectedOptions,
+                                          text: text,
+                                        ),
+                                        onCancel: () =>
+                                            widget.controller.respondToAskUser(
+                                          action: 'cancel',
+                                          askId: pending.askId,
+                                          turnId: pending.turnId,
                                         ),
                                       );
                                     },

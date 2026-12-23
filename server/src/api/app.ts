@@ -53,7 +53,7 @@ import type { ResidentScheduleView } from "../mood/schedule.ts";
 import type { NotificationHub } from "../notifications/hub.ts";
 import type { PerceptionHub } from "../perception/hub.ts";
 import type { EventStore, StoredEvent } from "../store/events.ts";
-import type { ToolRegistry } from "../tools/registry.ts";
+import type { AskUserResult, ToolRegistry } from "../tools/registry.ts";
 import { registerAdminRoutes } from "./admin_routes.ts";
 import { registerHubRoutes } from "./hub_routes.ts";
 import { registerMemoryMcpRoutes } from "./memory_mcp.ts";
@@ -350,6 +350,8 @@ export interface AppDeps {
   onMemoryMcpTransition?: (prevEnabled: boolean, nextEnabled: boolean) => Promise<void> | void;
   /** 同步高风险工具审批超时（毫秒，默认 120_000） */
   approvalTimeoutMs?: number;
+  /** ask_user 互动卡片等待超时（毫秒，默认 300_000） */
+  askUserTimeoutMs?: number;
   /** 用户新消息（chat / door_note）落盘时回调，用于立即重置 consecutiveUnansweredWakes = 0 */
   onUserMessagePersisted?: () => void;
   /** 设置变更（PATCH /api/v1/settings）后回调，用于热更新作息心跳定时器 */
@@ -443,6 +445,20 @@ export function createApp(deps: AppDeps): Hono {
       turnId: string;
       toolName: string;
       resolve: (res: { decision: "allow" | "deny"; scope?: "once" | "session"; reason?: string }) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const MAX_ASK_USER_TEXT_CHARS = 4_000;
+  const MAX_ASK_USER_OPTIONS = 12;
+  const MAX_ASK_USER_OPTION_ID_CHARS = 80;
+  const MAX_ASK_USER_REASON_CHARS = 200;
+  const pendingAskUsers = new Map<
+    string,
+    {
+      turnId: string;
+      sensitive: boolean;
+      payload: Record<string, unknown>;
+      resolve: (res: AskUserResult) => void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -655,6 +671,102 @@ export function createApp(deps: AppDeps): Hono {
               }
             });
           },
+          onRequestUserInput: (req) => {
+            if (ac.signal.aborted) {
+              return Promise.resolve({ action: "cancel", reason: "当前轮次已中止" });
+            }
+            const askId = ulid(deps.clock.now());
+            const timeoutMs = deps.askUserTimeoutMs ?? 300_000;
+            const expiresAt = deps.clock.now() + timeoutMs;
+            const sensitive = Boolean(req.sensitive);
+            const publicPayload: Record<string, unknown> = {
+              askId,
+              turnId: req.turnId,
+              kind: req.kind,
+              ...(req.title ? { title: req.title } : {}),
+              question: req.question,
+              ...(req.options && req.options.length > 0 ? { options: req.options } : {}),
+              ...(!sensitive && req.allowCustomText ? { allowCustomText: true } : {}),
+              ...(req.placeholder ? { placeholder: req.placeholder } : {}),
+              ...(req.confirmLabel ? { confirmLabel: req.confirmLabel } : {}),
+              sensitive,
+              ...(req.browserFill ? { browserFill: req.browserFill } : {}),
+              expiresAt,
+            };
+            return new Promise<AskUserResult>((resolve) => {
+              let notifyTimer: ReturnType<typeof setTimeout> | undefined;
+              const onAbort = () => {
+                if (pendingAskUsers.has(askId) && !deps.shutdownSignal?.aborted) {
+                  deps.sse?.emit("turn.ask_user_resolved", {
+                    askId,
+                    turnId: req.turnId,
+                    action: "cancel",
+                  });
+                }
+                finish({ action: "cancel", reason: "当前轮次已中止" });
+              };
+              const finish = (res: AskUserResult) => {
+                const entry = pendingAskUsers.get(askId);
+                if (!entry) return;
+                ac.signal.removeEventListener("abort", onAbort);
+                if (notifyTimer !== undefined) clearTimeout(notifyTimer);
+                clearTimeout(entry.timer);
+                pendingAskUsers.delete(askId);
+                resolve(res);
+              };
+              const timer = setTimeout(() => {
+                deps.sse?.emit("turn.ask_user_resolved", {
+                  askId,
+                  turnId: req.turnId,
+                  action: "timeout",
+                });
+                finish({
+                  action: "timeout",
+                  reason: `等待用户响应超时（${Math.round(timeoutMs / 1000)}s），已自动取消`,
+                });
+              }, timeoutMs);
+              pendingAskUsers.set(askId, {
+                turnId: req.turnId,
+                sensitive,
+                payload: publicPayload,
+                resolve: finish,
+                timer,
+              });
+              ac.signal.addEventListener("abort", onAbort, { once: true });
+              deps.sse?.emit("turn.ask_user_required", publicPayload);
+              if (deps.notifications) {
+                const notifTitle = sensitive ? "需要安全填写" : req.title || "需要你的回复";
+                const questionChars = Array.from(req.question);
+                const notifBody =
+                  questionChars.length > 140
+                    ? questionChars.slice(0, 140).join("")
+                    : req.question;
+                const hasFg = (deps.sse?.foregroundSubscriberCount ?? 0) > 0;
+                if (!hasFg) {
+                  void deps.notifications.notify({
+                    kind: "ask_user_required",
+                    title: notifTitle,
+                    body: notifBody,
+                    turnId: req.turnId,
+                  });
+                } else {
+                  notifyTimer = setTimeout(() => {
+                    if (pendingAskUsers.has(askId)) {
+                      void deps.notifications?.notify(
+                        {
+                          kind: "ask_user_required",
+                          title: notifTitle,
+                          body: notifBody,
+                          turnId: req.turnId,
+                        },
+                        { bypassSuppression: true },
+                      );
+                    }
+                  }, 15_000);
+                }
+              }
+            });
+          },
           onTurnSilence: (info) => deps.sse?.emit("turn.silence", info),
           onTurnDone: (info) => {
             retryOrigins.delete(activeTurnId);
@@ -838,6 +950,14 @@ export function createApp(deps: AppDeps): Hono {
       deps.engine?.getActiveTurn()?.turnId ??
       activeAborts.keys().next().value ??
       null;
+    let pendingAskUser: Record<string, unknown> | null = null;
+    for (const entry of pendingAskUsers.values()) {
+      if (activeTurnId && entry.turnId === activeTurnId) {
+        pendingAskUser = entry.payload;
+        break;
+      }
+      pendingAskUser = entry.payload;
+    }
     const rolloverInProgress = deps.engine?.isRolloverInProgress() ?? false;
     const identity = deps.dataDir
       ? await readIdentityProfile(deps.dataDir, deps.clock.now(), deps.getConfig().timezone)
@@ -848,6 +968,7 @@ export function createApp(deps: AppDeps): Hono {
       activeSessionId: deps.getActiveSessionId(),
       activeTurnId,
       ...(activeTurn ? { activeTurn } : {}),
+      ...(pendingAskUser ? { pendingAskUser } : {}),
       ...(latestStreamSeq !== undefined ? { latestStreamSeq } : {}),
       rolloverInProgress,
       ...(identity ? { identity } : {}),
@@ -1708,6 +1829,126 @@ export function createApp(deps: AppDeps): Hono {
     });
     entry.resolve({ decision, scope });
     return c.json({ ok: true, approvalId, decision });
+  });
+
+  app.post("/api/v1/turns/:turnId/ask-user", async (c) => {
+    const turnId = c.req.param("turnId");
+    if (!VALID_ULID_OR_ID_RE.test(turnId)) {
+      return c.json({ error: { code: "INVALID_ID", message: "非法 turnId" } }, 400);
+    }
+    let body: {
+      askId?: unknown;
+      action?: unknown;
+      selectedOptions?: unknown;
+      text?: unknown;
+      reason?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    const askId = typeof body.askId === "string" ? body.askId.trim() : "";
+    const action = body.action === "submit" || body.action === "cancel" ? body.action : null;
+    if (!askId || !action) {
+      return c.json(
+        { error: { code: "INVALID_ASK_USER", message: "缺少合法 askId 或 action(submit/cancel)" } },
+        400,
+      );
+    }
+    const entry = pendingAskUsers.get(askId);
+    if (!entry || entry.turnId !== turnId) {
+      return c.json(
+        { error: { code: "ASK_USER_ALREADY_RESOLVED", message: "该互动请求已处理或已超时" } },
+        409,
+      );
+    }
+    let selectedOptions: string[] | undefined;
+    if (body.selectedOptions !== undefined && body.selectedOptions !== null) {
+      if (!Array.isArray(body.selectedOptions) || body.selectedOptions.length > MAX_ASK_USER_OPTIONS) {
+        return c.json(
+          { error: { code: "INVALID_ASK_USER", message: `selectedOptions 须为数组且最多 ${MAX_ASK_USER_OPTIONS} 项` } },
+          400,
+        );
+      }
+      const cleaned: string[] = [];
+      for (const item of body.selectedOptions) {
+        if (typeof item !== "string") {
+          return c.json(
+            { error: { code: "INVALID_ASK_USER", message: "selectedOptions 元素须为字符串" } },
+            400,
+          );
+        }
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        if (trimmed.length > MAX_ASK_USER_OPTION_ID_CHARS) {
+          return c.json(
+            { error: { code: "INVALID_ASK_USER", message: `selectedOptions 单项长度不可超过 ${MAX_ASK_USER_OPTION_ID_CHARS} 字符` } },
+            400,
+          );
+        }
+        cleaned.push(trimmed);
+      }
+      if (cleaned.length > 0 && action === "submit" && !entry.sensitive) {
+        selectedOptions = cleaned;
+      }
+    }
+    let text: string | undefined;
+    if (body.text !== undefined && body.text !== null) {
+      if (typeof body.text !== "string") {
+        return c.json(
+          { error: { code: "INVALID_ASK_USER", message: "text 须为字符串" } },
+          400,
+        );
+      }
+      if (body.text.length > MAX_ASK_USER_TEXT_CHARS) {
+        return c.json(
+          { error: { code: "INVALID_ASK_USER", message: `text 长度不可超过 ${MAX_ASK_USER_TEXT_CHARS} 字符` } },
+          400,
+        );
+      }
+      if (action === "submit") {
+        text = body.text;
+      }
+    }
+    if (action === "submit" && entry.sensitive && (typeof text !== "string" || text.length === 0)) {
+      return c.json(
+        { error: { code: "INVALID_ASK_USER", message: "安全盲填提交内容不能为空" } },
+        400,
+      );
+    }
+    let reason: string | undefined;
+    if (body.reason !== undefined && body.reason !== null) {
+      if (typeof body.reason !== "string") {
+        return c.json(
+          { error: { code: "INVALID_ASK_USER", message: "reason 须为字符串" } },
+          400,
+        );
+      }
+      const trimmedReason = body.reason.trim();
+      if (trimmedReason.length > MAX_ASK_USER_REASON_CHARS) {
+        return c.json(
+          { error: { code: "INVALID_ASK_USER", message: `reason 长度不可超过 ${MAX_ASK_USER_REASON_CHARS} 字符` } },
+          400,
+        );
+      }
+      if (trimmedReason) {
+        reason = trimmedReason;
+      }
+    }
+    // 严禁在 SSE 事件中回显 text 或 selectedOptions，确保安全盲填内容绝不进入 SSE 广播与回放缓冲
+    deps.sse?.emit("turn.ask_user_resolved", {
+      askId,
+      turnId,
+      action,
+    });
+    entry.resolve({
+      action,
+      ...(selectedOptions && selectedOptions.length > 0 ? { selectedOptions } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(reason ? { reason } : {}),
+    });
+    return c.json({ ok: true, askId, action });
   });
 
   app.post("/api/v1/turns/:turnId/abort", (c) => {

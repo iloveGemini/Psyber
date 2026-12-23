@@ -36,7 +36,7 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`、`activeTurnId`、可选在途实时快照 `activeTurn` 与 `latestStreamSeq`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连或中途打开客户端可直接无损衔接） |
+| `GET /api/v1/chat/history?before=<id>&limit=50` | **Ring 1** | 分页拉取时间线（含对话、门缝留言、粗粒度唤醒触发 `wake_trigger` 与独处沉默/活动痕 `wake`、具身表达元数据、可折叠 `✦ 整理记忆` 静默任务卡，并附带当前 `activeSessionId`、`activeTurnId`、可选在途实时快照 `activeTurn`、可选待回复互动卡 `pendingAskUser` 与 `latestStreamSeq`；中间 `tool_step`/`tool_result` 不透出前端，媒体仅返回 URL，**严禁内联 base64**；断线重连或中途打开客户端可直接无损衔接） |
 | `POST /api/v1/chat/messages` | **Ring 1** | 发送用户消息（携带 `clientMessageId` 幂等键防重发，可附 `attachments`、`stickerId`、`videoClip`、`voiceClip: { mediaHash, durationSec, mimeType?, source?: "mic" \| "system_audio" }`、Ring 1.5 可选 `urgent: true` 仅于 `closed` 态一次性紧急直达或穿透 Psyber 勿扰 `except: { urgent: true }`，以及可选 `doorNote: true` 允许在 `open`/`quiet` 态也主动以「门缝纸条」投递且不触发回复）；门为 `closed` 且非紧急时自动作为「门缝纸条」落盘不唤醒回复；命中 Psyber 自主勿扰（`schedule.dnd`）且未放行时仍按普通 `chat` 消息落盘并返回 `deferredByDnd: true`、`turnId: null`，待出勿扰时段后自动唤醒合并回复（不扣唤醒额度）；上下文达阈值时先同步整理旧会话再切新会话 |
 | `DELETE /api/v1/chat/messages/:id` | **Ring 1** | 静默软删当前活跃会话内的消息并**级联软删同会话后续消息与关联工具行**（返回 `deletedIds`；已换段的旧会话返回 `409 SESSION_LOCKED`；绝不告知Psyber，不污染后续记忆整理） |
 | `POST /api/v1/turns/:turnId/abort` | **Ring 1** | 主动中止正在生成的对话轮或工具循环（保留已落盘的部分内容） |
@@ -50,8 +50,9 @@
 | `POST /api/v1/door-notes/:id/open` | **Ring 1** | 标记对方或Psyber门缝纸条已拆阅，写入 `openedAt` 并广播 `door_note.opened` |
 | `POST /api/v1/shares/:id/open` | Ring 1.5 | 用户首次点开Psyber递出的折叠分享卡（`ShareCard`）时上报拆阅回执，写入 `share.opened` 并告知Psyber |
 | `POST /api/v1/turns/:turnId/approval` | Ring 2 | 响应同步高风险工具审批（`bash` / `browser` / 外部 MCP 120s 实时确认卡） |
-| `GET /api/v1/requests` | Ring 2 | 获取待处理与近期的异步申请卡列表（高敏健康数据、未授权本机目录访问等） |
-| `POST /api/v1/requests/:id/decide` | Ring 2 | 响应异步申请卡（`approve` 仅本次 / `allow_today` 今天都允许 / `decline` 不了） |
+| `POST /api/v1/turns/:turnId/ask-user` | Ring 2 | 响应**回合内同步互动卡** `ask_user`（`single_choice` / `multi_choice` / `text` / `confirm` / `sensitive_fill`，300s 超时；`sensitive_fill` 仅直通本机 `stdio` 浏览器 MCP 如 `huashu-chrome` 且遵守 `includeTools`/`excludeTools`/`disabledTools`，敏感原文绝不进 LLM、SQLite 或 SSE；与异步权限申请卡 `/api/v1/requests*` 区分） |
+| `GET /api/v1/requests` | Ring 2 | 获取待处理与近期的**异步**申请卡列表（高敏健康数据、未授权本机目录访问等，待后续） |
+| `POST /api/v1/requests/:id/decide` | Ring 2 | 响应**异步**申请卡（`approve` 仅本次 / `allow_today` 今天都允许 / `decline` 不了，待后续） |
 
 ### 2.3 实时事件流（SSE）
 
@@ -66,7 +67,7 @@
   - `turn.done` — 本轮结束（含 `turnId`、`mode`、`messageId`、`recallCount`、`aborted`、`silent`、`rolledOver`、`contextUsage`）
   - `turn.error` — 结构化异常（`AUTH_EXPIRED` / `RATE_LIMITED` / `PROVIDER_ERROR` / `CONTEXT_OVERFLOW`）
   - `ping` — 每 25 秒保活心跳
-- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执；用户首次拆阅 Psyber 留下的门缝纸条同时写入 `door_note.opened` 系统事实供 `<events_notice>` 与 Pulse 告知 Psyber，绝不误入聊天历史流）、`turn.tool`（同轮手账聚合工具进度，其中 `kind: "audio"` 支持 `previewAudioUrl`/`previewDurationSec` 独立渲染听觉卡片）、`turn.desk_card`（Psyber 写入/搬上书桌直出可点开书桌卡，Spec 09）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`share.opened`、`desk.updated` / `drawer.updated` / `drawer.request.updated`（共享书桌与双向抽屉实时同步，Spec 09）、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`music.updated`（唱片角播放状态与队列变更）、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId, noteEvent? }`；Psyber 新留或回复批注且未处于勿扰/睡眠窗时附带 `noteEvent` 供客户端后台弹本地通知，防剧透折叠时不透传 `bodyExcerpt`；用户侧新留或回复批注仅写入内部系统事实 `hub.note.added` 进 `<events_notice>` 与 Pulse，绝不进入聊天历史流）、`sync.reset`。
+- **Ring 1.5 / Ring 2 扩展事件**：`message.updated`（版本切换/编辑/软删/社交撤回/`digest`/`cinema_snapshot`/`cinema_digest`/`reorder`）、`identity.updated`（定名/代词/称呼变更）、`avatars.updated`（双人头像更新）、`resident_status.updated`（Psyber 左上角个签/心绪变更）、`door_notes.read` / `door_note.opened`（门缝纸条已读推进与拆封回执；用户首次拆阅 Psyber 留下的门缝纸条同时写入 `door_note.opened` 系统事实供 `<events_notice>` 与 Pulse 告知 Psyber，绝不误入聊天历史流）、`turn.tool`（同轮手账聚合工具进度，其中 `kind: "audio"` 支持 `previewAudioUrl`/`previewDurationSec` 独立渲染听觉卡片）、`turn.desk_card`（Psyber 写入/搬上书桌直出可点开书桌卡，Spec 09）、`turn.tidy`（静默整理轮 `started`/`done`/`deferred`/`error` 进度）、`turn.rollover`（同步换段收尾中/完成/失败状态提示）、`turn.silence`（独处/唤醒主动沉默极轻痕迹）、`turn.model_switched`（主备模型切换点提示）、`turn.approval_required` / `turn.approval_resolved`、`turn.ask_user_required` / `turn.ask_user_resolved`（回合内同步互动卡与安全盲填多端销除，载荷绝不回显用户 `text` 或 `selectedOptions`）、`share.opened`、`desk.updated` / `drawer.updated` / `drawer.request.updated`（共享书桌与双向抽屉实时同步，Spec 09）、`user_status.updated`、`memory_mcp.updated`（出差互斥模式开关或读写模式变更）、`request.created` / `request.decided`（Ring 2 规划预留）、`activity.updated`、`cinema.proposals.updated`、`music.updated`（唱片角播放状态与队列变更）、`hub.updated`（架子作品/进度/批注/剧情变更，载荷 `{ itemId, noteEvent? }`；Psyber 新留或回复批注且未处于勿扰/睡眠窗时附带 `noteEvent` 供客户端后台弹本地通知，防剧透折叠时不透传 `bodyExcerpt`；用户侧新留或回复批注仅写入内部系统事实 `hub.note.added` 进 `<events_notice>` 与 Pulse，绝不进入聊天历史流）、`sync.reset`。
 
 ### 2.4 召回评测与反馈（评测模式专用）
 

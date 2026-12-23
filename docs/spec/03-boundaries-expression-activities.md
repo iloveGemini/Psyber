@@ -120,8 +120,8 @@
 | `ntfy` | 跨端开源自建/托管推送 | `serverUrl`, `topic`, `credentialKey?`（可选鉴权 Token 引用） |
 
 #### 四条反骚扰与门禁规则（落实 C4.2 绝不情感催收）
-1. **前台活跃抑制**：服务端维护当前活跃 SSE 连接的 `foreground` 状态（由客户端连接参数或心跳声明）。只要至少存在 1 个活跃前台客户端，`wake` 与 `door_updated` **不发离线推送**；`approval_required` 若无活跃前台端则立即推送，若有前台端但在 **15 秒**内未被处理则补发一次离线推送提醒；
-2. **深夜静默窗与用户勿扰尊重**：处于 `circadian` 睡眠静默窗内或用户状态签 `userStatus.undisturbed === true` 时，禁止发送非紧急 `wake` 推送（`approval_required` 与 `door_updated` 豁免）；
+1. **前台活跃抑制**：服务端维护当前活跃 SSE 连接的 `foreground` 状态（由客户端连接参数或心跳声明）。只要至少存在 1 个活跃前台客户端，`wake` 与 `door_updated` **不发离线推送**；`approval_required` 与 `ask_user_required` 若无活跃前台端则立即推送，若有前台端但在 **15 秒**内未被处理则补发一次离线推送提醒；
+2. **深夜静默窗与用户勿扰尊重**：处于 `circadian` 睡眠静默窗内或用户状态签 `userStatus.undisturbed === true` 时，禁止发送非紧急 `wake` 与 `hub_note` 推送（`approval_required`、`ask_user_required` 与 `door_updated` 豁免）；
 3. **连续未回退避封顶**：记录 `consecutiveUnansweredWakes`（每次真正开口且非 `[SILENT]` 的 `wake` 后 `+1`；**一旦服务端收到任意新 `user` 消息或 `door_note`，立即重置为 0**）。当 `consecutiveUnansweredWakes >= 2` 时，停止继续触发主动 `wake` 与离线推送，安静等待用户重逢；
 4. **`[SILENT]` 零打扰**：`wake` 轮若最终产出 `[SILENT]`，绝不调用 `NotificationProvider`（与 `Spec 01` §5.1 一致）；
 5. **暂缓补发与通道失败重试**：若已成句的 `wake` 离线推送因 `user_undisturbed` / `sleep_window` 被暂缓，或因外部推送通道（`webhook` / `bark` / `ntfy`）返回错误/超时导致 `failedChannels` 非空，自动入队并在解除抑制或 5 分钟退避后补发（仅重投失败通道，最多 3 次、有效期 2 小时；若期间前端回到前台或用户已回复则立即取消）。
@@ -297,7 +297,7 @@ export interface McpServerConfig {
      - `weather`：Open-Meteo 免 Key 定时拉取（按配置城市或粗略经纬度），仅在显著天气剧变（转雨/雪、雷暴、24h 温差超阈值、大风/极端温度）时发出边沿事件；
      - Dynamic Tail 在开启感知且存在新鲜数据时注入极简防抖一行 `<perception>...</perception>`；全部采样边沿与触发器判定写入 `<dataDir>/logs/perception.jsonl` 便于离线调试，不污染主陪伴 UI（NG-4）。
    - **凑过来看一眼（`look_at_screen` 显式工具 · 待后续）**：默认关闭；开启后截屏原图仅进当轮多模态上下文并**即用即删不落盘进记忆**，同时写入 `events (kind='perception.screen')` 与感知账本，聊天流独立渲染带理由与缩略图的 `ScreenCard`（永不折叠进工具聚合卡）；
-   - **开口问（`ask_user` 异步申请卡 · 待后续）**：详细睡眠分期/心率或未授权本机目录，绝不后台静默读取；Psyber发起带理由的异步申请，用户通过 `POST /api/v1/requests/:id/decide` 选择 `approve`（仅本次）/ `allow_today`（今天都允许）/ `decline`（不了），结果写入 `request.decided` 并作为新消息触达Psyber。
+   - **开口问（异步权限申请卡 · 待后续）**：详细睡眠分期/心率或未授权本机目录，绝不后台静默读取；Psyber发起带理由的异步申请，用户通过 `POST /api/v1/requests/:id/decide` 选择 `approve`（仅本次）/ `allow_today`（今天都允许）/ `decline`（不了），结果写入 `request.decided` 并作为新消息触达Psyber（与已落地的回合内同步互动卡 `ask_user` / `POST /api/v1/turns/:turnId/ask-user` 区分）。
 3. **透明感知账本（`GET /api/v1/perception/ledger` · `DELETE /api/v1/perception/ledger/:scope`）**：独立存储于 SQLite `perception_events` 表（不混入 `events` 或 `memory/`），集中展示当前余光快照、近期状态变化与开关状态，支持按域（`desk` / `place` / `phone` / `weather` / `music` / `routine` / `ambient` / `presence` / `calendar_busy` / `mobile` / `all`）一键彻底擦除（擦除权永久归用户）。
    > 远程部署下的客户端采样下沉、同机防重仲裁、iOS 内置地理围栏与原生 `AppIntent`、新增低隐私感知域（`music`/`routine`/`ambient`/`presence`/`calendar_busy`）以及双轨听歌规程，详见 [`08-client-perception-and-music.md`](08-client-perception-and-music.md)。
 
