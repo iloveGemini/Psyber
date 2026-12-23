@@ -22,6 +22,53 @@ export interface ToolApprovalResult {
   reason?: string;
 }
 
+export type AskUserKind =
+  | "single_choice"
+  | "multi_choice"
+  | "text"
+  | "confirm"
+  | "sensitive_fill";
+
+export interface AskUserOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface AskUserBrowserFillTarget {
+  /** 外部 MCP 浏览器服务 ID（默认 huashu-chrome） */
+  serverId?: string;
+  /** 页面快照中的元素 ref（如 "e12"） */
+  ref: string;
+  /** 可选标签页 ID */
+  tabId?: number;
+  /** 填完后是否自动按回车提交 */
+  pressEnter?: boolean;
+  /** 可选：向用户展示的目标输入框语义标签（如“豆瓣登录密码框”） */
+  fieldLabel?: string;
+}
+
+export interface AskUserRequest {
+  turnId: string;
+  kind: AskUserKind;
+  title?: string;
+  question: string;
+  options?: AskUserOption[];
+  allowCustomText?: boolean;
+  placeholder?: string;
+  confirmLabel?: string;
+  /** 安全盲填模式：用户输入原文仅直达本机浏览器，绝不经大模型、不落盘、不进 SSE */
+  sensitive?: boolean;
+  browserFill?: AskUserBrowserFillTarget;
+}
+
+export interface AskUserResult {
+  action: "submit" | "cancel" | "timeout";
+  selectedOptions?: string[];
+  text?: string;
+  reason?: string;
+}
+
 /** 通用工具定义（由 tools/ 导出供 llm/ 消费，保持单向依赖不反向导入 llm/） */
 export interface ToolDefinition {
   name: string;
@@ -89,6 +136,7 @@ export interface ToolExecutionContext {
   onDoorNotePersisted?: (event: StoredEvent) => void;
   onMessageRetracted?: (event: StoredEvent) => void;
   requestApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalResult>;
+  requestUserInput?: (req: AskUserRequest) => Promise<AskUserResult>;
 }
 
 export interface RegisteredTool {
@@ -121,6 +169,7 @@ export interface ToolCatalogItem {
 
 function resolveToolCategory(tool: RegisteredTool): string {
   if (tool.name.startsWith("mcp.")) return "外部 MCP";
+  if (tool.name === "ask_user") return "互动与协作";
   if (tool.name === "look_at_screen") return "伴生感知";
   if (tool.name.startsWith("cinema.")) return "观影伴看";
   if (tool.name.startsWith("hub.")) return "架子";

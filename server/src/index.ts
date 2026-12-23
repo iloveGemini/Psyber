@@ -215,6 +215,8 @@ export interface BootOptions {
   mcpReconnectDelaysMs?: number[];
   /** 同步工具审批超时（毫秒，默认 120_000） */
   approvalTimeoutMs?: number;
+  /** ask_user 互动卡片等待超时（毫秒，默认 300_000） */
+  askUserTimeoutMs?: number;
   /** 可注入 bash 内置 trash 废纸篓目录，供离线测试隔离避免触碰真实废纸篓 */ 
   bashTrashDir?: string;
   /** 是否启动后台定时心跳（生产默认 true，单测可传 false 后手动调用 tickHeartbeat） */
@@ -387,6 +389,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let onDepartedHook: (() => void) | null = null;
   const isDeparted = (): boolean => config.door.state === "departed";
   const registry = new ToolRegistry();
+  let mcpRef: McpManager | null = null;
   registerCoreTier1Tools(registry, {
     memoryTools,
     events,
@@ -396,6 +399,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     dataDir,
     onDeparted: () => onDepartedHook?.(),
     readPrivateFile: (relPath) => space.readResidentPrivateFile(relPath),
+    callBrowserToolDirect: (serverId, toolName, args, signal) =>
+      mcpRef
+        ? mcpRef.callToolDirect(serverId, toolName, args, signal)
+        : Promise.resolve({ ok: false, output: "外部 MCP 管理器尚未就绪" }),
+    checkBrowserToolDirect: (serverId, toolName) =>
+      mcpRef
+        ? mcpRef.checkBrowserToolDirect(serverId, toolName)
+        : { ok: false, reason: "外部 MCP 管理器尚未就绪" },
   });
   registerCustomizeTool(registry, {
     dataDir,
@@ -488,6 +499,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     reconnectDelaysMs: opts.mcpReconnectDelaysMs,
     clientFactory: opts.mcpClientFactory,
   });
+  mcpRef = mcp;
   if (!isMemoryMcpActive()) {
     mcp.connectAllAsync(config.mcpServers ?? []);
   }
@@ -3565,6 +3577,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     probeCache,
     notifications,
     approvalTimeoutMs: opts.approvalTimeoutMs,
+    askUserTimeoutMs: opts.askUserTimeoutMs,
     onUserMessagePersisted: () => {
       consecutiveUnansweredWakes = 0;
       consecutiveUnansweredCinemaWakes = 0;

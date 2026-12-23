@@ -10,6 +10,7 @@ import '../../../core/network/api_client.dart' show ApiException;
 import '../../../core/state/app_controller.dart';
 import '../../../shared/glass_surface.dart';
 import '../../../shared/theme.dart';
+import 'ask_user_card.dart';
 
 /// 全局悬浮对话气泡（Spec 12 Phase 2）：
 /// - 收起态：右下角克制的浅玻璃圆形气泡，离开主对话页期间有新回复或流式生成时轻度提示；
@@ -241,98 +242,138 @@ class _ChatFloatBubbleState extends State<ChatFloatBubble>
           child: ValueListenableBuilder<int>(
             valueListenable: widget.controller.floatChatUnreadCountNotifier,
             builder: (context, unreadCount, _) {
-              return ValueListenableBuilder<ActiveTurnState?>(
-                valueListenable: widget.controller.activeTurnNotifier,
-                builder: (context, activeTurn, _) {
-                  final isStreaming = activeTurn != null;
-                  return Material(
-                    type: MaterialType.transparency,
-                    child: Tooltip(
-                      message: '随时聊聊',
-                      child: InkWell(
-                        key: const Key('chat_float_bubble_button'),
-                        onTap: _handleBubbleTap,
-                        borderRadius: BorderRadius.circular(999),
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            PsyberGlassSurface(
-                              borderRadius: BorderRadius.circular(999),
-                              blurSigma: 18,
-                              tintOpacity: colors.isDark ? 0.78 : 0.86,
-                              padding: const EdgeInsets.all(13),
-                              child: Icon(
-                                PhosphorIconsLight.chatCircleText,
-                                size: 22,
-                                color: isStreaming
-                                    ? colors.accent
-                                    : colors.inkDeep,
-                              ),
-                            ),
-                            if (unreadCount > 0)
-                              Positioned(
-                                right: -2,
-                                top: -2,
-                                child: Container(
-                                  key: const Key('chat_float_unread_badge'),
-                                  constraints: const BoxConstraints(
-                                    minWidth: 18,
-                                    minHeight: 18,
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 5,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: colors.accent,
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: colors.letterSurface,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    unreadCount > 99 ? '99+' : '$unreadCount',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w600,
-                                      height: 1.1,
-                                    ),
+              return ValueListenableBuilder<PendingAskUser?>(
+                valueListenable: widget.controller.pendingAskUserNotifier,
+                builder: (context, pendingAsk, _) {
+                  return ValueListenableBuilder<ActiveTurnState?>(
+                    valueListenable: widget.controller.activeTurnNotifier,
+                    builder: (context, activeTurn, _) {
+                      final isStreaming = activeTurn != null;
+                      final hasPendingAsk = pendingAsk != null;
+                      return Material(
+                        type: MaterialType.transparency,
+                        child: Tooltip(
+                          message: hasPendingAsk ? '需要你的回复' : '随时聊聊',
+                          child: InkWell(
+                            key: const Key('chat_float_bubble_button'),
+                            onTap: _handleBubbleTap,
+                            borderRadius: BorderRadius.circular(999),
+                            child: Stack(
+                              clipBehavior: Clip.none,
+                              children: [
+                                PsyberGlassSurface(
+                                  borderRadius: BorderRadius.circular(999),
+                                  blurSigma: 18,
+                                  tintOpacity: colors.isDark ? 0.78 : 0.86,
+                                  padding: const EdgeInsets.all(13),
+                                  child: Icon(
+                                    PhosphorIconsLight.chatCircleText,
+                                    size: 22,
+                                    color: (isStreaming || hasPendingAsk)
+                                        ? colors.accent
+                                        : colors.inkDeep,
                                   ),
                                 ),
-                              )
-                            else if (isStreaming)
-                              Positioned(
-                                right: 2,
-                                top: 2,
-                                child: AnimatedBuilder(
-                                  animation: _pulseController,
-                                  builder: (context, _) {
-                                    final alpha =
-                                        0.45 + 0.55 * _pulseController.value;
-                                    return Container(
-                                      key: const Key('chat_float_streaming_dot'),
-                                      width: 10,
-                                      height: 10,
+                                if (hasPendingAsk)
+                                  Positioned(
+                                    right: -2,
+                                    top: -2,
+                                    child: Container(
+                                      key: const Key('chat_float_ask_user_badge'),
+                                      constraints: const BoxConstraints(
+                                        minWidth: 18,
+                                        minHeight: 18,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
                                       decoration: BoxDecoration(
-                                        color: colors.accent
-                                            .withValues(alpha: alpha),
-                                        shape: BoxShape.circle,
+                                        color: colors.accent,
+                                        borderRadius: BorderRadius.circular(999),
                                         border: Border.all(
                                           color: colors.letterSurface,
                                           width: 1.5,
                                         ),
                                       ),
-                                    );
-                                  },
-                                ),
-                              ),
-                          ],
+                                      alignment: Alignment.center,
+                                      child: const Text(
+                                        '!',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                          height: 1.1,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                else if (unreadCount > 0)
+                                  Positioned(
+                                    right: -2,
+                                    top: -2,
+                                    child: Container(
+                                      key: const Key('chat_float_unread_badge'),
+                                      constraints: const BoxConstraints(
+                                        minWidth: 18,
+                                        minHeight: 18,
+                                      ),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colors.accent,
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: colors.letterSurface,
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        unreadCount > 99 ? '99+' : '$unreadCount',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                          height: 1.1,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                else if (isStreaming)
+                                  Positioned(
+                                    right: 2,
+                                    top: 2,
+                                    child: AnimatedBuilder(
+                                      animation: _pulseController,
+                                      builder: (context, _) {
+                                        final alpha =
+                                            0.45 + 0.55 * _pulseController.value;
+                                        return Container(
+                                          key: const Key('chat_float_streaming_dot'),
+                                          width: 10,
+                                          height: 10,
+                                          decoration: BoxDecoration(
+                                            color: colors.accent
+                                                .withValues(alpha: alpha),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: colors.letterSurface,
+                                              width: 1.5,
+                                            ),
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   );
                 },
               );
@@ -688,6 +729,35 @@ class _FloatChatPanelBodyState extends State<_FloatChatPanelBody> {
           height: 1,
           thickness: 0.5,
           color: colors.hairline.withValues(alpha: 0.7),
+        ),
+        ValueListenableBuilder<PendingAskUser?>(
+          valueListenable: widget.controller.pendingAskUserNotifier,
+          builder: (context, pendingAsk, _) {
+            if (pendingAsk == null) return const SizedBox.shrink();
+            return ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
+              child: SingleChildScrollView(
+                child: AskUserCard(
+                  key: ValueKey('float_ask_user_card_${pendingAsk.askId}'),
+                  ask: pendingAsk,
+                  compact: true,
+                  onSubmit: ({selectedOptions, text}) =>
+                      widget.controller.respondToAskUser(
+                    action: 'submit',
+                    askId: pendingAsk.askId,
+                    turnId: pendingAsk.turnId,
+                    selectedOptions: selectedOptions,
+                    text: text,
+                  ),
+                  onCancel: () => widget.controller.respondToAskUser(
+                    action: 'cancel',
+                    askId: pendingAsk.askId,
+                    turnId: pendingAsk.turnId,
+                  ),
+                ),
+              ),
+            );
+          },
         ),
         if (_sendError != null)
           Container(

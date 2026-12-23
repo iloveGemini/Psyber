@@ -5,7 +5,7 @@ import {
 } from "../core/config.ts";
 
 export interface NotificationPayload {
-  kind: "wake" | "door_updated" | "approval_required" | "hub_note" | "test";
+  kind: "wake" | "door_updated" | "approval_required" | "ask_user_required" | "hub_note" | "test";
   title: string;
   body: string;
   turnId?: string;
