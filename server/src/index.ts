@@ -1604,19 +1604,21 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       getContextLine: (o) => perception.renderContextLine(o),
     },
     housePresenceProvider: {
-      getContextBlock: (tz) => housePresence.renderContextBlock(tz),
+      renderDeltaLines: (seenAtMs, tz) => housePresence.renderDeltaLines(seenAtMs, tz),
     },
     musicProvider: {
       getContextLine: () => music.getContextLine(),
     },
     spaceProvider: {
-      buildDeskRuntimeContext: (seenAtMs) => space.buildDeskRuntimeContext(seenAtMs),
+      buildDeskBaseline: () => space.buildDeskBaseline(),
+      buildDeskDelta: (seenAtMs) => space.buildDeskDelta(seenAtMs),
       listPendingRequestsForResident: (limit) => space.listPendingRequestsForResident(limit),
       buildVisibleUserDrawerTitlesContext: (seenAtMs) =>
         space.buildVisibleUserDrawerTitlesContext(seenAtMs),
     },
     hubProvider: {
-      buildRuntimeContext: (seenAtMs) => hub.buildRuntimeContext(seenAtMs),
+      buildBaseline: () => hub.buildBaseline(),
+      buildDelta: (seenAtMs, deltaOpts) => hub.buildDelta(seenAtMs, deltaOpts),
       buildRecallLinksContext: (recalledPaths) => hub.buildRecallLinksContext(recalledPaths),
     },
     scheduleProvider: {

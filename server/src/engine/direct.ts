@@ -1,9 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Database } from "bun:sqlite";
-import type { Clock } from "../core/clock.ts";
+import type { Clock, TurnEnvelope } from "../core/clock.ts";
 import {
-  formatTurnTimeHint,
+  buildTurnEnvelope,
   localDateTime,
   localDay,
   localWeekday,
@@ -14,7 +14,7 @@ import { detectServiceDevice, type DoorState, type PsyberConfig } from "../core/
 import { commitMemoryPaths } from "../core/git.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
-import { readPrompt, renderPromptVariables } from "../core/prompts.ts";
+import { readPrompt, renderPromptVariables, stripFrontmatter } from "../core/prompts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
 import type { AudioDigestClient } from "../llm/audio_digest.ts";
@@ -95,6 +95,7 @@ import {
   type VoiceClipDigestInput,
 } from "./digest.ts";
 import type { HotTidySessionContext } from "./tidy.ts";
+import { STYLE_ANCHOR_MAX_CHARS } from "../memory/tools.ts";
 
 const STATIC_PREFIX_PATHS = new Set([
   "core/self.md",
@@ -559,6 +560,46 @@ export interface PendingToolStepRecord {
   }>;
 }
 
+interface SessionBaselineSnapshot {
+  localDay: string;
+  shortTermState: string;
+  upcomingDates: string;
+  userStatusKey: string;
+  residentStatusKey: string;
+}
+
+/** 计算 Static Prefix 盘中变更的增量摘要（按行提取新增/修改/移除内容，避免整文件头部截断吞掉真实改动） */
+function formatPrefixDeltaSummary(
+  prevBody: string | undefined,
+  nextBody: string,
+  maxChars = 600,
+): string {
+  const normalizeLines = (raw: string): string[] =>
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !/^<\/?stickers>$/i.test(l));
+  const prevLines = prevBody ? normalizeLines(prevBody) : [];
+  const nextLines = normalizeLines(nextBody);
+  if (prevLines.length > 0) {
+    const prevSet = new Set(prevLines);
+    const nextSet = new Set(nextLines);
+    const addedOrChanged = nextLines.filter((l) => !prevSet.has(l));
+    const removed = prevLines.filter((l) => !nextSet.has(l));
+    if (addedOrChanged.length > 0 || removed.length > 0) {
+      const parts: string[] = [];
+      if (addedOrChanged.length > 0) {
+        parts.push(`新增/修改：${addedOrChanged.join("；")}`);
+      }
+      if (removed.length > 0) {
+        parts.push(`移除：${removed.join("；")}`);
+      }
+      return clipCodePoints(parts.join(" | "), maxChars);
+    }
+  }
+  return clipCodePoints(nextBody.replace(/\s+/g, " ").trim(), maxChars);
+}
+
 export interface TurnCheckpoint {
   turnId: string;
   sessionId: string;
@@ -592,11 +633,18 @@ export interface TurnCheckpoint {
   injectedDeskMaxUpdatedAt?: number | null;
   injectedHubMaxUpdatedAt?: number | null;
   injectedDrawerTitlesMaxUpdatedAt?: number | null;
+  injectedHousePresenceMaxUpdatedAt?: number | null;
+  pendingBaselineSnapshot?: SessionBaselineSnapshot | null;
+  consumedPrefixDeltaEntries?: Array<[string, string]>;
+  pendingAnnouncedStateLongTerm?: { set: true; value: string | null } | null;
+  pendingTurnEnvelope?: TurnEnvelope | null;
   recallCount: number;
   completedToolSteps: number;
   rolledOver: boolean;
   wakeCinemaSnapshot?: Record<string, unknown>;
   wakeTimeHint?: string | null;
+  wakeTurnEnvelope?: TurnEnvelope | null;
+  wakeSilentEnvelope?: TurnEnvelope | null;
 }
 
 export interface RunTurnResult {
@@ -700,17 +748,21 @@ export interface DirectEngineDeps {
   };
   /** 可选「同屋在场感」提供者（独立纯可选开关，仅限 Psyber 屋内书架/唱片机/书桌近况） */
   housePresenceProvider?: {
-    getContextBlock: (timeZone: string) => string | null;
+    renderDeltaLines: (
+      seenAtMs: number,
+      timeZone: string,
+    ) => { lines: string[]; maxUpdatedAt: number | null };
   };
   /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
   musicProvider?: {
     getContextLine: () => string | null;
   };
-  /** 可选 Spec 09 共享书桌与双向对称抽屉提供者（Dynamic Tail 注入 <desk> 与待处理抽屉查阅请求） */
+  /** 可选 Spec 09 共享书桌与双向对称抽屉提供者（Layer 1 置顶基线 + Layer 2 变动增量 + Layer 3 待批查阅请求） */
   spaceProvider?: {
-    buildDeskRuntimeContext: (
+    buildDeskBaseline: () => Promise<string>;
+    buildDeskDelta: (
       seenAtMs: number,
-    ) => Promise<{ block: string; maxUserUpdatedAt: number | null }>;
+    ) => Promise<{ lines: string[]; maxUserUpdatedAt: number | null }>;
     listPendingRequestsForResident: (
       limit?: number,
     ) => Array<{ id: string; targetTitle: string; reason: string; createdAt: number }>;
@@ -718,11 +770,13 @@ export interface DirectEngineDeps {
       seenAtMs: number,
     ) => Promise<{ block: string; maxUpdatedAt: number | null }>;
   };
-  /** 可选 Spec 07 活动中心（书房/影单）轻量线索提供者（Dynamic Tail 注入 <activity_hub> 与召回反查 <hub_links>） */
+  /** 可选 Spec 07 活动中心（书房/影单）轻量线索提供者（Layer 1 在读在看基线 + Layer 2 变动增量 + 召回反查 <hub_links>） */
   hubProvider?: {
-    buildRuntimeContext: (
+    buildBaseline: () => string;
+    buildDelta: (
       seenAtMs: number,
-    ) => { block: string; maxUserUpdatedAt: number | null };
+      opts?: { excludeNoteIds?: ReadonlySet<string> },
+    ) => { lines: string[]; maxUserUpdatedAt: number | null };
     buildRecallLinksContext?: (recalledPaths: string[]) => string | null;
   };
   /** 单次附件摘要超时（毫秒，默认 15000） */
@@ -795,7 +849,10 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export class DirectEngine {
   private activeState: ActiveSessionRecord;
   private staticPrefixSnapshot: string | null = null;
-  private initialStateLongTerm: string | null = null;
+  private sessionBaselineSnapshot: SessionBaselineSnapshot | null = null;
+  private lastAnnouncedStateLongTerm: string | null = null;
+  private prefixDeltaStateLongTerm: string | null = null;
+  private readonly lastAnnouncedPrefixBodies = new Map<string, string>();
   private injectedStickerIds = new Set<string>();
   private readonly prefixDelta = new Map<string, string>();
   /** 当前会话已渲染过的历史用户消息前缀锁（防异步 digest 晚到中途改写历史击穿 Prompt Cache） */
@@ -1193,7 +1250,10 @@ export class DirectEngine {
 
   private resetStaticPrefixCache(): void {
     this.staticPrefixSnapshot = null;
-    this.initialStateLongTerm = null;
+    this.sessionBaselineSnapshot = null;
+    this.lastAnnouncedStateLongTerm = null;
+    this.prefixDeltaStateLongTerm = null;
+    this.lastAnnouncedPrefixBodies.clear();
     this.injectedStickerIds.clear();
   }
 
@@ -1302,7 +1362,12 @@ export class DirectEngine {
     });
 
     const coreParts: string[] = [];
-    this.initialStateLongTerm = null;
+    this.lastAnnouncedStateLongTerm = null;
+    this.prefixDeltaStateLongTerm = null;
+    this.lastAnnouncedPrefixBodies.clear();
+    if (selfMd) this.lastAnnouncedPrefixBodies.set("core/self.md", selfMd);
+    if (userMd) this.lastAnnouncedPrefixBodies.set("core/user.md", userMd);
+    let rawCoreState: string | null = null;
     for (const f of [
       "core/boundaries.md",
       "core/mirror.md",
@@ -1313,12 +1378,18 @@ export class DirectEngine {
       const raw = await readOptionalMemoryFile(this.deps.dataDir, f);
       if (!raw) continue;
       if (f === "core/state.md") {
-        // state.md 拆层：仅稳定长期主线进顶部 Static Prefix，易变短期状态每轮进尾部 <runtime_context> 保缓存
+        rawCoreState = raw;
+        // state.md 拆层：长期主线进 <core>，短期状态进下方 <session_baseline>（同会话冻结，盘中变化走 Layer 2）
         const longTerm = splitStateMarkdown(raw, today).longTerm;
-        this.initialStateLongTerm = longTerm;
-        if (longTerm) coreParts.push(`### ${f}\n${longTerm}`);
+        this.lastAnnouncedStateLongTerm = longTerm;
+        this.prefixDeltaStateLongTerm = longTerm;
+        if (longTerm) {
+          this.lastAnnouncedPrefixBodies.set(f, longTerm);
+          coreParts.push(`### ${f}\n${longTerm}`);
+        }
         continue;
       }
+      this.lastAnnouncedPrefixBodies.set(f, raw);
       coreParts.push(`### ${f}\n${raw}`);
     }
 
@@ -1332,11 +1403,78 @@ export class DirectEngine {
     const stickersSnap = this.computeStickersSnapshot();
     this.injectedStickerIds = stickersSnap.ids;
     if (stickersSnap.block) {
+      this.lastAnnouncedPrefixBodies.set("stickers", stickersSnap.block);
       sections.push(stickersSnap.block);
     }
     if (this.activeState.continuity) {
       sections.push(this.activeState.continuity);
     }
+
+    // Layer 1（<session_baseline>）：低频稳态底账，随 Static Prefix 整个会话冻结一次、吃满 KV Cache
+    const baselineParts: string[] = [];
+    const shortTerm = rawCoreState ? splitStateMarkdown(rawCoreState, today).shortTerm : null;
+    if (shortTerm) {
+      baselineParts.push(`<short_term_state>\n${shortTerm}\n</short_term_state>`);
+    }
+    const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
+    const upcomingDatesBlock = rawCoreDates ? renderUpcomingDatesBlock(rawCoreDates, today, 7) : null;
+    const upcomingDatesPlain = upcomingDatesBlock
+      ? upcomingDatesBlock.replace(/<\/?upcoming_dates>/g, "").trim()
+      : "";
+    if (upcomingDatesBlock) {
+      baselineParts.push(upcomingDatesBlock);
+    }
+    const userStatusParts: string[] = [];
+    if (cfg.userStatus?.undisturbed) userStatusParts.push("开着勿扰");
+    if (cfg.userStatus?.moodText) {
+      const userWhen =
+        cfg.userStatus.updatedAt > 0
+          ? `（${vagueMomentWhen(cfg.userStatus.updatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
+          : "";
+      userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
+    }
+    if (userStatusParts.length > 0) {
+      baselineParts.push(
+        `<user_status>${userName}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
+      );
+    }
+    const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+    const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
+    if (residentMoodText) {
+      const resWhen =
+        resUpdatedAt > 0
+          ? `（${vagueMomentWhen(resUpdatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
+          : "";
+      baselineParts.push(
+        `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
+      );
+    }
+    if (this.deps.spaceProvider) {
+      const deskBaseline = await this.deps.spaceProvider.buildDeskBaseline().catch(() => "");
+      if (deskBaseline.trim()) {
+        baselineParts.push(`<desk>\n${deskBaseline}\n</desk>`);
+      }
+    }
+    if (this.deps.hubProvider) {
+      try {
+        const hubBaseline = this.deps.hubProvider.buildBaseline();
+        if (hubBaseline.trim()) {
+          baselineParts.push(`<activity_hub>\n${hubBaseline}\n</activity_hub>`);
+        }
+      } catch {
+        // 活动中心读取失败不阻断会话
+      }
+    }
+    if (baselineParts.length > 0) {
+      sections.push(`<session_baseline>\n${baselineParts.join("\n")}\n</session_baseline>`);
+    }
+    this.sessionBaselineSnapshot = {
+      localDay: today,
+      shortTermState: shortTerm ?? "",
+      upcomingDates: upcomingDatesPlain,
+      userStatusKey: `${cfg.userStatus?.undisturbed ? "1" : "0"}|${cfg.userStatus?.moodText ?? ""}`,
+      residentStatusKey: `${residentMoodText ?? ""}`,
+    };
 
     this.staticPrefixSnapshot = sections.join("\n\n");
     return this.staticPrefixSnapshot;
@@ -1593,6 +1731,25 @@ export class DirectEngine {
     };
   }
 
+  /** 读取历史事件上固化的系统信封：优先新版 metadata.turnEnvelope.rendered，向下兼容旧版 metadata.timeHint */
+  private getEventEnvelopePrefix(ev: StoredEvent): string {
+    const rawEnv = ev.metadata?.turnEnvelope;
+    if (
+      rawEnv &&
+      typeof rawEnv === "object" &&
+      !Array.isArray(rawEnv) &&
+      typeof (rawEnv as { rendered?: unknown }).rendered === "string"
+    ) {
+      const rendered = (rawEnv as { rendered: string }).rendered.trim();
+      if (rendered) return rendered;
+    }
+    if (typeof ev.metadata?.timeHint === "string") {
+      const legacy = ev.metadata.timeHint.trim();
+      if (legacy) return legacy;
+    }
+    return "";
+  }
+
   /** 构造 Segment 2：完整回放当前 sessionId 内的历史轮次（含唤醒触发、工具调用与工具结果、沉默痕，保 Prompt Cache 且不断链；剥除历史 thinking） */
   private buildHistoryMessages(
     userLabel: string,
@@ -1609,11 +1766,10 @@ export class DirectEngine {
     for (const ev of sessionEvents) {
       if (ev.role === "user" && ev.kind === "wake_trigger") {
         pendingToolCallIds.clear();
-        const timeHint =
-          typeof ev.metadata?.timeHint === "string" ? ev.metadata.timeHint.trim() : "";
+        const envPrefix = this.getEventEnvelopePrefix(ev);
         history.push({
           role: "user",
-          content: timeHint ? `${timeHint}\n[系统唤醒] ${ev.content}` : `[系统唤醒] ${ev.content}`,
+          content: envPrefix ? `${envPrefix}\n[系统唤醒] ${ev.content}` : `[系统唤醒] ${ev.content}`,
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && ev.kind === "cinema_relay") {
@@ -1631,13 +1787,12 @@ export class DirectEngine {
         });
       } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
         pendingToolCallIds.clear();
-        const timeHint =
-          typeof ev.metadata?.timeHint === "string" ? ev.metadata.timeHint.trim() : "";
+        const envPrefix = this.getEventEnvelopePrefix(ev);
         // 双向社交撤回不对称性：用户撤回后，Psyber上下文只见占位看不到原文
         let content: string;
         if (ev.status === "retracted") {
           const retractedBase = `（${userLabel}撤回了一条消息）`;
-          content = timeHint ? `${timeHint}\n${retractedBase}` : retractedBase;
+          content = envPrefix ? `${envPrefix}\n${retractedBase}` : retractedBase;
         } else {
           const cacheKey = `${ev.id}:${ev.status}`;
           const cached = this.historyUserContentCache.get(cacheKey);
@@ -1645,10 +1800,10 @@ export class DirectEngine {
             content = cached;
           } else {
             const formatted = this.formatHistoryUserContent(ev);
-            content = timeHint
+            content = envPrefix
               ? formatted.trim()
-                ? `${timeHint}\n${formatted}`
-                : timeHint
+                ? `${envPrefix}\n${formatted}`
+                : envPrefix
               : formatted;
             this.historyUserContentCache.set(cacheKey, content);
           }
@@ -1748,6 +1903,7 @@ export class DirectEngine {
     userText: string;
     userLabel: string;
     timeHint?: string | null;
+    turnEnvelope?: string | null;
     recentTurns?: Array<{ role: "user" | "assistant"; content: string }>;
     stickerId?: string;
     attachments?: string[];
@@ -1763,10 +1919,6 @@ export class DirectEngine {
   }): Promise<{
     content: ChatUserContent;
     injectedDoorNoteMaxId: string | null;
-    injectedNoticeMaxId: string | null;
-    injectedDeskMaxUpdatedAt: number | null;
-    injectedHubMaxUpdatedAt: number | null;
-    injectedDrawerTitlesMaxUpdatedAt: number | null;
     deliveredDueKeys: string[];
     recallCount: number;
     activitySnapshot?: object;
@@ -1778,36 +1930,18 @@ export class DirectEngine {
     const circadianLabel = renderCircadianState(nowMs, tz, cfg.circadian);
     const userLabel = opts.userLabel;
 
+    // Layer 3（极简实时脉搏）：notes 为 0 时省略属性
     const runtimeAttrs = [
       `time="${localDateTime(nowMs, tz)}"`,
       `weekday="${localWeekday(nowMs, tz)}"`,
       `circadian="${circadianLabel}"`,
       `door="${cfg.door.state}"`,
-      `notes="${unreadNotesCount}"`,
+      ...(unreadNotesCount > 0 ? [`notes="${unreadNotesCount}"`] : []),
       ...(opts.urgent ? [`urgent="true"`] : []),
       ...(cfg.userStatus?.undisturbed ? [`user_dnd="true"`] : []),
       ...(cfg.recallEvalNoticeResident ? [`eval_mode="true"`] : []),
     ].join(" ");
-    const today = localDay(nowMs, tz);
     const ctxBlocks: string[] = [`<runtime ${runtimeAttrs} />`];
-
-    // 动态注入 core/state.md 中的「短期状态与待办」（按今日过滤过期项；不进 Static Prefix 避免频繁改写破坏缓存）
-    const rawCoreState = await readOptionalMemoryFile(this.deps.dataDir, "core/state.md");
-    if (rawCoreState) {
-      const shortTerm = splitStateMarkdown(rawCoreState, today).shortTerm;
-      if (shortTerm) {
-        ctxBlocks.push(`<short_term_state>\n${shortTerm}\n</short_term_state>`);
-      }
-    }
-
-    // 每日动态注入 core/dates.md 中「今天 + 未来 7 天」命中的纪念日/生日/忌日/里程碑（不全文常驻浪费 Token）
-    const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
-    if (rawCoreDates) {
-      const upcomingDatesBlock = renderUpcomingDatesBlock(rawCoreDates, today, 7);
-      if (upcomingDatesBlock) {
-        ctxBlocks.push(upcomingDatesBlock);
-      }
-    }
 
     if (opts.urgent) {
       if (cfg.door.state === "closed") {
@@ -1846,33 +1980,6 @@ export class DirectEngine {
       }
     }
 
-    const userStatusParts: string[] = [];
-    if (cfg.userStatus?.undisturbed) userStatusParts.push("开着勿扰");
-    if (cfg.userStatus?.moodText) {
-      const userWhen =
-        cfg.userStatus.updatedAt > 0
-          ? `（${vagueMomentWhen(cfg.userStatus.updatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
-          : "";
-      userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
-    }
-    if (userStatusParts.length > 0) {
-      ctxBlocks.push(
-        `<user_status>${userLabel}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
-      );
-    }
-
-    const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
-    if (residentMoodText) {
-      const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
-      const resWhen =
-        resUpdatedAt > 0
-          ? `（${vagueMomentWhen(resUpdatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
-          : "";
-      ctxBlocks.push(
-        `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
-      );
-    }
-
     let deliveredDueKeys: string[] = [];
     if (this.deps.scheduleProvider) {
       if (opts.mode === "chat") {
@@ -1894,11 +2001,6 @@ export class DirectEngine {
       if (perceptionLine) ctxBlocks.push(perceptionLine);
     }
 
-    if (this.deps.housePresenceProvider) {
-      const houseBlock = this.deps.housePresenceProvider.getContextBlock(tz);
-      if (houseBlock) ctxBlocks.push(houseBlock);
-    }
-
     if (this.deps.musicProvider) {
       const musicLine = this.deps.musicProvider.getContextLine();
       if (musicLine) ctxBlocks.push(musicLine);
@@ -1910,135 +2012,18 @@ export class DirectEngine {
       );
     }
 
-    const recentShares = this.deps.events.listRecentShares(nowMs - 7 * 24 * 3600_000, 5);
-    if (recentShares.length > 0) {
-      const shareParts = recentShares.map((s) => {
-        const readStatus = s.openedAt
-          ? `已点开看（${vagueMomentWhen(s.openedAt, nowMs, tz, { recentAsJustNow: true })}）`
-          : "还没打开";
-        return `《${s.title}》（${vagueMomentWhen(s.createdAt, nowMs, tz, { recentAsJustNow: true })}分享；${readStatus}）`;
-      });
-      ctxBlocks.push(`<shared_items>我最近分享给${userLabel}的：${shareParts.join("；")}</shared_items>`);
-    }
-
-    // Spec 09：共享书桌近期用户变动与置顶便利贴（客观事实，非静默轮后推进 desk_seen_at）
-    let injectedDeskMaxUpdatedAt: number | null = null;
-    if (this.deps.spaceProvider) {
-      const seenCursorRaw = this.deps.events.getCursor("desk_seen_at");
-      const seenAtMs = seenCursorRaw ? Number(seenCursorRaw) || 0 : 0;
-      const deskCtx = await this.deps.spaceProvider
-        .buildDeskRuntimeContext(seenAtMs)
-        .catch(() => ({ block: "", maxUserUpdatedAt: null }));
-      if (deskCtx.block.trim()) {
-        ctxBlocks.push(`<desk>\n${deskCtx.block}\n</desk>`);
-      }
-      injectedDeskMaxUpdatedAt = deskCtx.maxUserUpdatedAt;
-    }
-
-    // Spec 07 Phase 2c：活动中心（书房/影单）极薄客观线索（非静默轮后推进 hub_seen_at）
-    let injectedHubMaxUpdatedAt: number | null = null;
-    if (this.deps.hubProvider) {
-      const hubSeenRaw = this.deps.events.getCursor("hub_seen_at");
-      const hubSeenAtMs = hubSeenRaw ? Number(hubSeenRaw) || 0 : 0;
-      try {
-        const hubCtx = this.deps.hubProvider.buildRuntimeContext(hubSeenAtMs);
-        if (hubCtx.block.trim()) {
-          ctxBlocks.push(`<activity_hub>\n${hubCtx.block}\n</activity_hub>`);
-        }
-        injectedHubMaxUpdatedAt = hubCtx.maxUserUpdatedAt;
-      } catch {
-        // 活动中心读取失败不阻断对话
-      }
-    }
-
-    // Spec 02 §2.2 & Spec 09 §4.3 & Spec 07 Phase 2c：按 events_notice 游标注入未消费系统事实 + 待处理抽屉查阅请求 + 对方抽屉新露出标题
-    let injectedNoticeMaxId: string | null = null;
-    let injectedDrawerTitlesMaxUpdatedAt: number | null = null;
-    const noticeLines: string[] = [];
-    const unnoticedEvents = this.deps.events.listUnnoticedEvents(20);
-    if (unnoticedEvents.length > 0) {
-      injectedNoticeMaxId = unnoticedEvents[unnoticedEvents.length - 1]!.id;
-      for (const ev of unnoticedEvents) {
-        const when = vagueMomentWhen(ev.createdAt, nowMs, tz, { recentAsJustNow: true });
-        const meta = ev.metadata ?? {};
-        const title = typeof meta.title === "string" ? meta.title : "";
-        if (ev.kind === "privacy.peeked") {
-          noticeLines.push(`- 系统事实：${userLabel}在${when}拆封查看了上锁抽屉中的「${title || ev.content}」`);
-        } else if (ev.kind === "share.opened") {
-          noticeLines.push(`- 系统事实：${userLabel}在${when}打开阅读了你分享的「${title || ev.content}」`);
-        } else if (ev.kind === "hub.note.opened") {
-          const itemTitle =
-            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
-              ? `《${meta.itemTitle.trim()}》`
-              : "架上作品";
-          const anchor =
-            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
-              ? `（${meta.anchorLabel.trim()}）`
-              : "";
-          noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你在${itemTitle}${anchor}的剧透折叠批注`);
-        } else if (ev.kind === "hub.note.added") {
-          const itemTitle =
-            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
-              ? `《${meta.itemTitle.trim()}》`
-              : "架上作品";
-          const anchor =
-            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
-              ? `（${meta.anchorLabel.trim()}）`
-              : "";
-          const repliedToResident = meta.repliedToActor === "resident";
-          const locked = meta.lockedForResident === true;
-          const excerpt =
-            !locked && typeof meta.bodyExcerpt === "string" && meta.bodyExcerpt.trim()
-              ? `：「${meta.bodyExcerpt.trim()}」`
-              : "";
-          if (locked) {
-            noticeLines.push(
-              repliedToResident
-                ? `- 系统事实：${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注（超出你当前进度，防剧透已折叠）`
-                : `- 系统事实：${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注（超出你当前进度，防剧透已折叠）`,
-            );
-          } else {
-            noticeLines.push(
-              repliedToResident
-                ? `- 系统事实：${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注${excerpt}`
-                : `- 系统事实：${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注${excerpt}`,
-            );
-          }
-        } else if (ev.kind === "door_note.opened") {
-          const excerpt =
-            typeof meta.excerpt === "string" && meta.excerpt.trim()
-              ? `（「${meta.excerpt.trim()}」）`
-              : "";
-          noticeLines.push(`- 系统事实：${userLabel}在${when}拆阅了你留在门缝下的纸条${excerpt}`);
-        } else {
-          noticeLines.push(`- 系统事实（${when}）：${ev.content}`);
-        }
-      }
-    }
+    // Layer 3 未清零待办：待审批的抽屉查阅请求（批完自动消失）
     const pendingDrawerReqs = this.deps.spaceProvider?.listPendingRequestsForResident(5) ?? [];
-    for (const req of pendingDrawerReqs) {
-      const when = vagueMomentWhen(req.createdAt, nowMs, tz, { recentAsJustNow: true });
-      const reasonPart = req.reason ? `，附言：「${req.reason}」` : "";
-      noticeLines.push(
-        `- 系统事实：${userLabel}在${when}请求查看你抽屉里的「${req.targetTitle}」（request_id=${req.id}${reasonPart}），你可用 drawer_respond_request 决定给看这一次（approve_once）、搬上书桌（move_to_desk）或婉拒（decline）。`,
-      );
-    }
-    if (this.deps.spaceProvider?.buildVisibleUserDrawerTitlesContext) {
-      const drawerTitlesSeenRaw = this.deps.events.getCursor("user_drawer_titles_seen_at");
-      const drawerTitlesSeenAtMs = drawerTitlesSeenRaw ? Number(drawerTitlesSeenRaw) || 0 : 0;
-      const drawerTitleCtx = await this.deps.spaceProvider
-        .buildVisibleUserDrawerTitlesContext(drawerTitlesSeenAtMs)
-        .catch(() => ({ block: "", maxUpdatedAt: null }));
-      if (drawerTitleCtx.block.trim()) {
-        noticeLines.push(`- 系统事实：${drawerTitleCtx.block}`);
-      }
-      injectedDrawerTitlesMaxUpdatedAt = drawerTitleCtx.maxUpdatedAt;
-    }
-    if (noticeLines.length > 0) {
-      ctxBlocks.push(`<events_notice>\n${noticeLines.join("\n")}\n</events_notice>`);
+    if (pendingDrawerReqs.length > 0) {
+      const reqLines = pendingDrawerReqs.map((req) => {
+        const when = vagueMomentWhen(req.createdAt, nowMs, tz, { recentAsJustNow: true });
+        const reasonPart = req.reason ? `，附言：「${req.reason}」` : "";
+        return `- 系统事实：${userLabel}在${when}请求查看你抽屉里的「${req.targetTitle}」（request_id=${req.id}${reasonPart}），你可用 drawer_respond_request 决定给看这一次（approve_once）、搬上书桌（move_to_desk）或婉拒（decline）。`;
+      });
+      ctxBlocks.push(`<events_notice>\n${reqLines.join("\n")}\n</events_notice>`);
     }
 
-    // 注入未读门缝纸条（按 seq ASC，单轮最多 10 条 / 2000 字符）
+    // Layer 3 未清零待办：未读门缝纸条（按 seq ASC，单轮最多 10 条 / 2000 字符）
     let injectedDoorNoteMaxId: string | null = null;
     if (unreadNotesCount > 0) {
       const { items: unread, remainingCount } = this.deps.events.listUnreadDoorNotes({
@@ -2055,14 +2040,6 @@ export class DirectEngine {
         }
         ctxBlocks.push(`<door_notes>\n${lines.join("\n")}\n</door_notes>`);
       }
-    }
-
-    // 盘中修改过 Static Prefix 文件的增量提示（持续有效至下次换段）
-    if (this.prefixDelta.size > 0) {
-      const deltas = Array.from(this.prefixDelta.entries()).map(
-        ([rel, body]) => `### ${rel}\n${body}`,
-      );
-      ctxBlocks.push(`<prefix_delta>\n${deltas.join("\n\n")}\n</prefix_delta>`);
     }
 
     // 若存在活跃活动（如观影伴看 cinema），在 Dynamic Tail 零延迟拉取最新画面与时间轴（跨轮不落盘 base64）
@@ -2533,7 +2510,7 @@ export class DirectEngine {
       ? `[${userLabel}从抽屉取出《${opts.userShare.title || "未命名便签"}》一次性递给你看这一次（原件仍留在对方抽屉）]\n${opts.userShare.content.trim()}${userShareImageNote}`
       : "";
     const topText = [
-      opts.timeHint?.trim() ?? "",
+      (opts.turnEnvelope ?? opts.timeHint)?.trim() ?? "",
       displayUserText,
       userShareBlock,
       videoNote,
@@ -2548,8 +2525,12 @@ export class DirectEngine {
     const runtimeBlock = `<runtime_context>\n${ctxBlocks.join("\n")}\n</runtime_context>`;
     let styleAnchorBlock = "";
     if (opts.mode === "chat" && cfg.dynamicStyleAnchor) {
-      const styleAnchor = await readPrompt(this.deps.promptsDir, "style-anchor.md");
-      const body = styleAnchor.body.trim();
+      const customAnchorRaw = await readOptionalMemoryFile(
+        this.deps.dataDir,
+        "core/style_anchor.md",
+      );
+      const rawBody = customAnchorRaw ? stripFrontmatter(customAnchorRaw).trim() : "";
+      const body = rawBody ? Array.from(rawBody).slice(0, STYLE_ANCHOR_MAX_CHARS).join("") : "";
       if (body) {
         styleAnchorBlock = `\n\n<style_anchor>\n${body}\n</style_anchor>`;
       }
@@ -2567,13 +2548,255 @@ export class DirectEngine {
     return {
       content,
       injectedDoorNoteMaxId,
+      deliveredDueKeys,
+      recallCount,
+      ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
+    };
+  }
+
+  /**
+   * Layer 2（一次性固化进 `<turn_event>`）：收集上一轮以来的所有一次性增量事件。
+   * 仅收集与格式化，不推进游标；游标与基线快照须在非静默轮次成功落盘后推进。
+   */
+  private async collectTurnDeltaItems(opts: {
+    nowMs: number;
+    tz: string;
+    userLabel: string;
+  }): Promise<{
+    items: string[];
+    injectedNoticeMaxId: string | null;
+    injectedDeskMaxUpdatedAt: number | null;
+    injectedHubMaxUpdatedAt: number | null;
+    injectedDrawerTitlesMaxUpdatedAt: number | null;
+    injectedHousePresenceMaxUpdatedAt: number | null;
+    pendingBaselineSnapshot: SessionBaselineSnapshot | null;
+    consumedPrefixDeltaEntries: Array<[string, string]>;
+    pendingAnnouncedStateLongTerm: { set: true; value: string | null } | null;
+  }> {
+    const { nowMs, tz, userLabel } = opts;
+    const cfg = this.deps.getConfig();
+    const items: string[] = [];
+
+    // 1. 同屋在场感（house_presence）增量
+    let injectedHousePresenceMaxUpdatedAt: number | null = null;
+    if (this.deps.housePresenceProvider?.renderDeltaLines) {
+      const hpSeenRaw = this.deps.events.getCursor("house_presence_seen_at");
+      const hpSeenAtMs = hpSeenRaw ? Number(hpSeenRaw) || 0 : 0;
+      try {
+        const hpDelta = this.deps.housePresenceProvider.renderDeltaLines(hpSeenAtMs, tz);
+        for (const ln of hpDelta.lines) items.push(ln);
+        injectedHousePresenceMaxUpdatedAt = hpDelta.maxUpdatedAt;
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2. 系统事实（events_notice：拆封、已读分享、书房批注、门缝纸条已读等）
+    let injectedNoticeMaxId: string | null = null;
+    const noticedHubNoteIds = new Set<string>();
+    const unnoticedEvents = this.deps.events.listUnnoticedEvents(20);
+    if (unnoticedEvents.length > 0) {
+      injectedNoticeMaxId = unnoticedEvents[unnoticedEvents.length - 1]!.id;
+      for (const ev of unnoticedEvents) {
+        const when = vagueMomentWhen(ev.createdAt, nowMs, tz, { recentAsJustNow: true });
+        const meta = ev.metadata ?? {};
+        const title = typeof meta.title === "string" ? meta.title : "";
+        if (ev.kind === "privacy.peeked") {
+          items.push(`${userLabel}在${when}拆封查看了上锁抽屉中的「${title || ev.content}」`);
+        } else if (ev.kind === "share.opened") {
+          items.push(`${userLabel}在${when}打开阅读了你分享的「${title || ev.content}」`);
+        } else if (ev.kind === "hub.note.opened") {
+          const itemTitle =
+            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
+              ? `《${meta.itemTitle.trim()}》`
+              : "架上作品";
+          const anchor =
+            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
+              ? `（${meta.anchorLabel.trim()}）`
+              : "";
+          items.push(`${userLabel}在${when}拆阅了你在${itemTitle}${anchor}的剧透折叠批注`);
+        } else if (ev.kind === "hub.note.added") {
+          if (typeof meta.noteId === "string" && meta.noteId.trim()) {
+            noticedHubNoteIds.add(meta.noteId.trim());
+          }
+          const itemTitle =
+            typeof meta.itemTitle === "string" && meta.itemTitle.trim()
+              ? `《${meta.itemTitle.trim()}》`
+              : "架上作品";
+          const anchor =
+            typeof meta.anchorLabel === "string" && meta.anchorLabel.trim()
+              ? `（${meta.anchorLabel.trim()}）`
+              : "";
+          const repliedToResident = meta.repliedToActor === "resident";
+          const locked = meta.lockedForResident === true;
+          const excerpt =
+            !locked && typeof meta.bodyExcerpt === "string" && meta.bodyExcerpt.trim()
+              ? `：「${meta.bodyExcerpt.trim()}」`
+              : "";
+          if (locked) {
+            items.push(
+              repliedToResident
+                ? `${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注（超出你当前进度，防剧透已折叠）`
+                : `${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注（超出你当前进度，防剧透已折叠）`,
+            );
+          } else {
+            items.push(
+              repliedToResident
+                ? `${userLabel}在${when}回复了你在${itemTitle}${anchor}的批注${excerpt}`
+                : `${userLabel}在${when}在${itemTitle}${anchor}留了一条新批注${excerpt}`,
+            );
+          }
+        } else if (ev.kind === "door_note.opened") {
+          const excerpt =
+            typeof meta.excerpt === "string" && meta.excerpt.trim()
+              ? `（「${meta.excerpt.trim()}」）`
+              : "";
+          items.push(`${userLabel}在${when}拆阅了你留在门缝下的纸条${excerpt}`);
+        } else {
+          items.push(`（${when}）${ev.content}`);
+        }
+      }
+    }
+
+    // 3. 共享书桌用户变动增量
+    let injectedDeskMaxUpdatedAt: number | null = null;
+    if (this.deps.spaceProvider) {
+      const seenCursorRaw = this.deps.events.getCursor("desk_seen_at");
+      const seenAtMs = seenCursorRaw ? Number(seenCursorRaw) || 0 : 0;
+      const deskDelta = await this.deps.spaceProvider
+        .buildDeskDelta(seenAtMs)
+        .catch(() => ({ lines: [], maxUserUpdatedAt: null }));
+      for (const ln of deskDelta.lines) items.push(ln);
+      injectedDeskMaxUpdatedAt = deskDelta.maxUserUpdatedAt;
+    }
+
+    // 4. 活动中心（书房/影单）用户变动增量（跳过已在 events_notice 播报过的同条批注）
+    let injectedHubMaxUpdatedAt: number | null = null;
+    if (this.deps.hubProvider) {
+      const hubSeenRaw = this.deps.events.getCursor("hub_seen_at");
+      const hubSeenAtMs = hubSeenRaw ? Number(hubSeenRaw) || 0 : 0;
+      try {
+        const hubDelta = this.deps.hubProvider.buildDelta(
+          hubSeenAtMs,
+          noticedHubNoteIds.size > 0 ? { excludeNoteIds: noticedHubNoteIds } : undefined,
+        );
+        for (const ln of hubDelta.lines) items.push(ln);
+        injectedHubMaxUpdatedAt = hubDelta.maxUserUpdatedAt;
+      } catch {
+        // ignore
+      }
+    }
+
+    // 5. 对方抽屉新露出或更新开放标题
+    let injectedDrawerTitlesMaxUpdatedAt: number | null = null;
+    if (this.deps.spaceProvider?.buildVisibleUserDrawerTitlesContext) {
+      const drawerTitlesSeenRaw = this.deps.events.getCursor("user_drawer_titles_seen_at");
+      const drawerTitlesSeenAtMs = drawerTitlesSeenRaw ? Number(drawerTitlesSeenRaw) || 0 : 0;
+      const drawerTitleCtx = await this.deps.spaceProvider
+        .buildVisibleUserDrawerTitlesContext(drawerTitlesSeenAtMs)
+        .catch(() => ({ block: "", maxUpdatedAt: null }));
+      if (drawerTitleCtx.block.trim()) {
+        items.push(drawerTitleCtx.block.trim());
+      }
+      injectedDrawerTitlesMaxUpdatedAt = drawerTitleCtx.maxUpdatedAt;
+    }
+
+    // 6. Layer 1 基线盘中漂移（跨午夜或外部修改 state / dates / status）
+    let pendingBaselineSnapshot: SessionBaselineSnapshot | null = null;
+    if (this.sessionBaselineSnapshot) {
+      const snap = this.sessionBaselineSnapshot;
+      const today = localDay(nowMs, tz);
+      const crossedMidnight = today !== snap.localDay;
+      const rawCoreState = await readOptionalMemoryFile(this.deps.dataDir, "core/state.md");
+      const curShortTerm = rawCoreState ? (splitStateMarkdown(rawCoreState, today).shortTerm ?? "") : "";
+      const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
+      const curUpcomingBlock = rawCoreDates ? renderUpcomingDatesBlock(rawCoreDates, today, 7) : null;
+      const curUpcomingDates = curUpcomingBlock
+        ? curUpcomingBlock.replace(/<\/?upcoming_dates>/g, "").trim()
+        : "";
+      const curUserStatusKey = `${cfg.userStatus?.undisturbed ? "1" : "0"}|${cfg.userStatus?.moodText ?? ""}`;
+      const curResidentMood = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+      const curResidentStatusKey = `${curResidentMood ?? ""}`;
+
+      let drifted = crossedMidnight;
+      if (curShortTerm !== snap.shortTermState) {
+        drifted = true;
+        items.push(
+          curShortTerm
+            ? `${crossedMidnight ? "跨日短期状态更新" : "短期状态已更新"}：${clipCodePoints(curShortTerm.replace(/\s+/g, " "), 240)}`
+            : crossedMidnight
+              ? "跨日短期状态已清空"
+              : "短期状态已清空",
+        );
+      }
+      if (curUpcomingDates !== snap.upcomingDates) {
+        drifted = true;
+        items.push(
+          curUpcomingDates
+            ? `${crossedMidnight ? "跨日近期纪念日更新" : "近期纪念日已更新"}：${clipCodePoints(curUpcomingDates.replace(/\s+/g, " "), 240)}`
+            : crossedMidnight
+              ? "跨日近期纪念日已清空"
+              : "近期纪念日已清空",
+        );
+      }
+      if (curUserStatusKey !== snap.userStatusKey) {
+        drifted = true;
+        const parts: string[] = [];
+        if (cfg.userStatus?.undisturbed) parts.push("开着勿扰");
+        if (cfg.userStatus?.moodText) parts.push(`心绪「${cfg.userStatus.moodText}」`);
+        items.push(
+          parts.length > 0
+            ? `${userLabel}更新了状态：${parts.join("；")}`
+            : `${userLabel}清空了状态`,
+        );
+      }
+      if (curResidentStatusKey !== snap.residentStatusKey) {
+        drifted = true;
+        items.push(
+          curResidentMood
+            ? `我当前的个签已更新为：「${curResidentMood}」`
+            : "我已清空左上角个签",
+        );
+      }
+      if (drifted) {
+        pendingBaselineSnapshot = {
+          localDay: today,
+          shortTermState: curShortTerm,
+          upcomingDates: curUpcomingDates,
+          userStatusKey: curUserStatusKey,
+          residentStatusKey: curResidentStatusKey,
+        };
+      }
+    }
+
+    // 7. 盘中 Static Prefix 变更（stickers / core 文件）按行 diff 一次性播报后消费
+    const consumedPrefixDeltaEntries: Array<[string, string]> = [];
+    let pendingAnnouncedStateLongTerm: { set: true; value: string | null } | null = null;
+    if (this.prefixDelta.size > 0) {
+      for (const [rel, body] of this.prefixDelta.entries()) {
+        consumedPrefixDeltaEntries.push([rel, body]);
+        if (rel === "core/state.md") {
+          pendingAnnouncedStateLongTerm = { set: true, value: this.prefixDeltaStateLongTerm };
+        }
+        const summary = formatPrefixDeltaSummary(this.lastAnnouncedPrefixBodies.get(rel), body, 600);
+        if (rel === "stickers") {
+          items.push(`贴纸库已更新：${summary}`);
+        } else {
+          items.push(`核心记忆 ${rel} 已更新：${summary}`);
+        }
+      }
+    }
+
+    return {
+      items,
       injectedNoticeMaxId,
       injectedDeskMaxUpdatedAt,
       injectedHubMaxUpdatedAt,
       injectedDrawerTitlesMaxUpdatedAt,
-      deliveredDueKeys,
-      recallCount,
-      ...(activeActivityCtx?.snapshot ? { activitySnapshot: activeActivityCtx.snapshot } : {}),
+      injectedHousePresenceMaxUpdatedAt,
+      pendingBaselineSnapshot,
+      consumedPrefixDeltaEntries,
+      pendingAnnouncedStateLongTerm,
     };
   }
 
@@ -3151,14 +3374,21 @@ export class DirectEngine {
     let dynamicUserContent: ChatUserContent | null = null;
     let initialHistoryCount = 0;
     let injectedDoorNoteMaxId: string | null;
-    let injectedNoticeMaxId: string | null;
+    let injectedNoticeMaxId: string | null = null;
     let injectedDeskMaxUpdatedAt: number | null = null;
     let injectedHubMaxUpdatedAt: number | null = null;
     let injectedDrawerTitlesMaxUpdatedAt: number | null = null;
+    let injectedHousePresenceMaxUpdatedAt: number | null = null;
+    let pendingBaselineSnapshot: SessionBaselineSnapshot | null = null;
+    let consumedPrefixDeltaEntries: Array<[string, string]> = [];
+    let pendingAnnouncedStateLongTerm: { set: true; value: string | null } | null = null;
+    let pendingTurnEnvelope: TurnEnvelope | null = null;
     let deliveredDueKeys: string[] = [];
     let recallCount: number;
     let wakeCinemaSnapshot: Record<string, unknown> | undefined = cp?.wakeCinemaSnapshot;
     let wakeTimeHint: string | null = cp?.wakeTimeHint ?? null;
+    let wakeTurnEnvelope: TurnEnvelope | null = cp?.wakeTurnEnvelope ?? null;
+    let wakeSilentEnvelope: TurnEnvelope | null = cp?.wakeSilentEnvelope ?? null;
 
     const identity = await readIdentityProfile(
       this.deps.dataDir,
@@ -3175,6 +3405,7 @@ export class DirectEngine {
       this.deps.events.recordSentUserPrompt(userPromptForTurn, this.deps.clock.now());
     };
 
+    const isReroll = Boolean(opts.groupId || opts.historyBeforeSeq !== undefined);
     if (cp) {
       systemPrompt = cp.systemPrompt;
       messages = [...cp.messages];
@@ -3184,6 +3415,11 @@ export class DirectEngine {
       injectedDeskMaxUpdatedAt = cp.injectedDeskMaxUpdatedAt ?? null;
       injectedHubMaxUpdatedAt = cp.injectedHubMaxUpdatedAt ?? null;
       injectedDrawerTitlesMaxUpdatedAt = cp.injectedDrawerTitlesMaxUpdatedAt ?? null;
+      injectedHousePresenceMaxUpdatedAt = cp.injectedHousePresenceMaxUpdatedAt ?? null;
+      pendingBaselineSnapshot = cp.pendingBaselineSnapshot ?? null;
+      consumedPrefixDeltaEntries = cp.consumedPrefixDeltaEntries ?? [];
+      pendingAnnouncedStateLongTerm = cp.pendingAnnouncedStateLongTerm ?? null;
+      pendingTurnEnvelope = cp.pendingTurnEnvelope ?? null;
       recallCount = cp.recallCount;
       if (cp.recallCount > 0 && this.deps.db && cp.turnId !== turnId) {
         cloneTurnRecallTraces(this.deps.db, cp.turnId, turnId, this.deps.clock.now());
@@ -3206,7 +3442,6 @@ export class DirectEngine {
         )
         .slice(-(this.deps.getConfig().recall?.queryWindowTurns ?? 4))
         .map((m) => ({ role: m.role, content: m.content }));
-      const isReroll = Boolean(opts.groupId || opts.historyBeforeSeq !== undefined);
       const storedUserForActivity =
         opts.mode === "chat" && opts.userEventId
           ? this.deps.events.getById(opts.userEventId)
@@ -3239,14 +3474,26 @@ export class DirectEngine {
                 : {}),
             }
           : undefined;
-      const rawExistingTimeHint = storedUserForActivity?.metadata?.timeHint;
-      const existingTimeHint =
-        typeof rawExistingTimeHint === "string" && rawExistingTimeHint.trim().length > 0
-          ? rawExistingTimeHint.trim()
-          : null;
-      let turnTimeHint: string | null = existingTimeHint;
+      const existingEnvelopePrefix = storedUserForActivity
+        ? this.getEventEnvelopePrefix(storedUserForActivity)
+        : "";
+      let turnEnvelopeText: string | null = existingEnvelopePrefix || null;
       if (opts.mode === "chat") {
-        if (!turnTimeHint && !isReroll) {
+        if (!turnEnvelopeText && !isReroll) {
+          const nowMsForTurn = storedUserForActivity?.createdAt ?? this.deps.clock.now();
+          const delta = await this.collectTurnDeltaItems({
+            nowMs: nowMsForTurn,
+            tz: this.deps.clock.timeZone,
+            userLabel,
+          });
+          injectedNoticeMaxId = delta.injectedNoticeMaxId;
+          injectedDeskMaxUpdatedAt = delta.injectedDeskMaxUpdatedAt;
+          injectedHubMaxUpdatedAt = delta.injectedHubMaxUpdatedAt;
+          injectedDrawerTitlesMaxUpdatedAt = delta.injectedDrawerTitlesMaxUpdatedAt;
+          injectedHousePresenceMaxUpdatedAt = delta.injectedHousePresenceMaxUpdatedAt;
+          pendingBaselineSnapshot = delta.pendingBaselineSnapshot;
+          consumedPrefixDeltaEntries = delta.consumedPrefixDeltaEntries;
+          pendingAnnouncedStateLongTerm = delta.pendingAnnouncedStateLongTerm;
           const prevInteractionMs = this.deps.events.getPreviousSessionInteractionMs(
             this.activeState.sessionId,
             {
@@ -3255,16 +3502,35 @@ export class DirectEngine {
               beforeSeq: storedUserForActivity?.seq ?? opts.historyBeforeSeq,
             },
           );
-          turnTimeHint = formatTurnTimeHint(
+          const envelope = buildTurnEnvelope({
             prevInteractionMs,
-            storedUserForActivity?.createdAt ?? this.deps.clock.now(),
-            this.deps.clock.timeZone,
-          );
-          if (turnTimeHint && opts.userEventId) {
-            this.deps.events.setTimeHint(opts.userEventId, turnTimeHint);
+            nowMs: nowMsForTurn,
+            timeZone: this.deps.clock.timeZone,
+            items: delta.items,
+          });
+          if (envelope) {
+            turnEnvelopeText = envelope.rendered;
+            // 推迟到非静默轮次成功落盘后再写回 metadata.turnEnvelope，避免失败重试跳过游标推进或重复固化
+            if (opts.userEventId) {
+              pendingTurnEnvelope = envelope;
+            }
           }
         }
       } else if (opts.mode === "wake") {
+        const nowMsForTurn = this.deps.clock.now();
+        const delta = await this.collectTurnDeltaItems({
+          nowMs: nowMsForTurn,
+          tz: this.deps.clock.timeZone,
+          userLabel,
+        });
+        injectedNoticeMaxId = delta.injectedNoticeMaxId;
+        injectedDeskMaxUpdatedAt = delta.injectedDeskMaxUpdatedAt;
+        injectedHubMaxUpdatedAt = delta.injectedHubMaxUpdatedAt;
+        injectedDrawerTitlesMaxUpdatedAt = delta.injectedDrawerTitlesMaxUpdatedAt;
+        injectedHousePresenceMaxUpdatedAt = delta.injectedHousePresenceMaxUpdatedAt;
+        pendingBaselineSnapshot = delta.pendingBaselineSnapshot;
+        consumedPrefixDeltaEntries = delta.consumedPrefixDeltaEntries;
+        pendingAnnouncedStateLongTerm = delta.pendingAnnouncedStateLongTerm;
         const prevInteractionMs = this.deps.events.getPreviousSessionInteractionMs(
           this.activeState.sessionId,
           {
@@ -3272,12 +3538,20 @@ export class DirectEngine {
             beforeSeq: opts.historyBeforeSeq,
           },
         );
-        turnTimeHint = formatTurnTimeHint(
+        const envelope = buildTurnEnvelope({
           prevInteractionMs,
-          this.deps.clock.now(),
-          this.deps.clock.timeZone,
-        );
-        wakeTimeHint = turnTimeHint;
+          nowMs: nowMsForTurn,
+          timeZone: this.deps.clock.timeZone,
+          items: delta.items,
+        });
+        wakeTurnEnvelope = envelope;
+        wakeSilentEnvelope = buildTurnEnvelope({
+          prevInteractionMs,
+          nowMs: nowMsForTurn,
+          timeZone: this.deps.clock.timeZone,
+          items: [],
+        });
+        turnEnvelopeText = envelope?.rendered ?? null;
       }
       const dynamic = await this.buildDynamicUserMessage({
         mode: opts.mode,
@@ -3285,7 +3559,7 @@ export class DirectEngine {
         userEventId: opts.userEventId,
         userText: opts.userText ?? "",
         userLabel,
-        ...(turnTimeHint ? { timeHint: turnTimeHint } : {}),
+        ...(turnEnvelopeText ? { turnEnvelope: turnEnvelopeText } : {}),
         recentTurns,
         stickerId: opts.stickerId,
         attachments: opts.attachments,
@@ -3333,10 +3607,6 @@ export class DirectEngine {
       }
       dynamicUserContent = dynamic.content;
       injectedDoorNoteMaxId = dynamic.injectedDoorNoteMaxId;
-      injectedNoticeMaxId = dynamic.injectedNoticeMaxId;
-      injectedDeskMaxUpdatedAt = dynamic.injectedDeskMaxUpdatedAt;
-      injectedHubMaxUpdatedAt = dynamic.injectedHubMaxUpdatedAt;
-      injectedDrawerTitlesMaxUpdatedAt = dynamic.injectedDrawerTitlesMaxUpdatedAt;
       deliveredDueKeys = dynamic.deliveredDueKeys;
       recallCount = dynamic.recallCount;
       messages = [
@@ -3769,11 +4039,18 @@ export class DirectEngine {
         injectedDeskMaxUpdatedAt,
         injectedHubMaxUpdatedAt,
         injectedDrawerTitlesMaxUpdatedAt,
+        injectedHousePresenceMaxUpdatedAt,
+        ...(pendingBaselineSnapshot ? { pendingBaselineSnapshot } : {}),
+        ...(consumedPrefixDeltaEntries.length > 0 ? { consumedPrefixDeltaEntries } : {}),
+        ...(pendingAnnouncedStateLongTerm ? { pendingAnnouncedStateLongTerm } : {}),
+        ...(pendingTurnEnvelope ? { pendingTurnEnvelope } : {}),
         recallCount,
         completedToolSteps,
         rolledOver: thresholdReached,
         ...(wakeCinemaSnapshot ? { wakeCinemaSnapshot } : {}),
         ...(wakeTimeHint ? { wakeTimeHint } : {}),
+        ...(wakeTurnEnvelope ? { wakeTurnEnvelope } : {}),
+        ...(wakeSilentEnvelope ? { wakeSilentEnvelope } : {}),
       };
     };
 
@@ -3960,8 +4237,135 @@ export class DirectEngine {
                 if (currentUserEv) {
                   this.deps.events.rebindEventSessionId(currentUserEv.id, turnSessionId);
                 }
+                // 清空换段前采集的旧段基线/增量待提交状态，避免覆盖新段基线或把旧段 gap/漂移固化进新段
+                injectedNoticeMaxId = null;
+                injectedDeskMaxUpdatedAt = null;
+                injectedHubMaxUpdatedAt = null;
+                injectedDrawerTitlesMaxUpdatedAt = null;
+                injectedHousePresenceMaxUpdatedAt = null;
+                pendingBaselineSnapshot = null;
+                consumedPrefixDeltaEntries = [];
+                pendingAnnouncedStateLongTerm = null;
+                pendingTurnEnvelope = null;
+                wakeTurnEnvelope = null;
+                wakeSilentEnvelope = null;
+
                 await this.ensureContinuityFrozen();
                 systemPrompt = await this.getOrBuildStaticPrefix();
+
+                const refreshedUserEv = opts.userEventId
+                  ? this.deps.events.getById(opts.userEventId)
+                  : null;
+                const nowMsForRetry = refreshedUserEv?.createdAt ?? this.deps.clock.now();
+                let freshTurnEnvelopeText: string | null = null;
+                if (opts.mode === "chat") {
+                  if (!isReroll) {
+                    const freshDelta = await this.collectTurnDeltaItems({
+                      nowMs: nowMsForRetry,
+                      tz: this.deps.clock.timeZone,
+                      userLabel,
+                    });
+                    injectedNoticeMaxId = freshDelta.injectedNoticeMaxId;
+                    injectedDeskMaxUpdatedAt = freshDelta.injectedDeskMaxUpdatedAt;
+                    injectedHubMaxUpdatedAt = freshDelta.injectedHubMaxUpdatedAt;
+                    injectedDrawerTitlesMaxUpdatedAt = freshDelta.injectedDrawerTitlesMaxUpdatedAt;
+                    injectedHousePresenceMaxUpdatedAt = freshDelta.injectedHousePresenceMaxUpdatedAt;
+                    pendingBaselineSnapshot = freshDelta.pendingBaselineSnapshot;
+                    consumedPrefixDeltaEntries = freshDelta.consumedPrefixDeltaEntries;
+                    pendingAnnouncedStateLongTerm = freshDelta.pendingAnnouncedStateLongTerm;
+                    const freshEnvelope = buildTurnEnvelope({
+                      prevInteractionMs: null,
+                      nowMs: nowMsForRetry,
+                      timeZone: this.deps.clock.timeZone,
+                      items: freshDelta.items,
+                    });
+                    if (freshEnvelope) {
+                      freshTurnEnvelopeText = freshEnvelope.rendered;
+                      if (opts.userEventId) {
+                        pendingTurnEnvelope = freshEnvelope;
+                      }
+                    }
+                  }
+                } else if (opts.mode === "wake") {
+                  const freshDelta = await this.collectTurnDeltaItems({
+                    nowMs: nowMsForRetry,
+                    tz: this.deps.clock.timeZone,
+                    userLabel,
+                  });
+                  injectedNoticeMaxId = freshDelta.injectedNoticeMaxId;
+                  injectedDeskMaxUpdatedAt = freshDelta.injectedDeskMaxUpdatedAt;
+                  injectedHubMaxUpdatedAt = freshDelta.injectedHubMaxUpdatedAt;
+                  injectedDrawerTitlesMaxUpdatedAt = freshDelta.injectedDrawerTitlesMaxUpdatedAt;
+                  injectedHousePresenceMaxUpdatedAt = freshDelta.injectedHousePresenceMaxUpdatedAt;
+                  pendingBaselineSnapshot = freshDelta.pendingBaselineSnapshot;
+                  consumedPrefixDeltaEntries = freshDelta.consumedPrefixDeltaEntries;
+                  pendingAnnouncedStateLongTerm = freshDelta.pendingAnnouncedStateLongTerm;
+                  wakeTurnEnvelope = buildTurnEnvelope({
+                    prevInteractionMs: null,
+                    nowMs: nowMsForRetry,
+                    timeZone: this.deps.clock.timeZone,
+                    items: freshDelta.items,
+                  });
+                  wakeSilentEnvelope = buildTurnEnvelope({
+                    prevInteractionMs: null,
+                    nowMs: nowMsForRetry,
+                    timeZone: this.deps.clock.timeZone,
+                    items: [],
+                  });
+                  freshTurnEnvelopeText = wakeTurnEnvelope?.rendered ?? null;
+                }
+                const rawRetrySnapshot = refreshedUserEv?.metadata?.cinemaSnapshot;
+                const retryCinemaSnapshot =
+                  (rawRetrySnapshot &&
+                  typeof rawRetrySnapshot === "object" &&
+                  !Array.isArray(rawRetrySnapshot)
+                    ? (rawRetrySnapshot as object)
+                    : undefined) ?? wakeCinemaSnapshot;
+                const rawRetryShare = refreshedUserEv?.metadata?.userShare;
+                const retryUserShare =
+                  rawRetryShare &&
+                  typeof rawRetryShare === "object" &&
+                  !Array.isArray(rawRetryShare) &&
+                  typeof (rawRetryShare as { content?: unknown }).content === "string"
+                    ? {
+                        title:
+                          typeof (rawRetryShare as { title?: unknown }).title === "string"
+                            ? (rawRetryShare as { title: string }).title
+                            : "未命名便签",
+                        content: (rawRetryShare as { content: string }).content,
+                        ...(Array.isArray((rawRetryShare as { images?: unknown }).images)
+                          ? {
+                              images: ((rawRetryShare as { images: unknown[] }).images).filter(
+                                (x): x is string => typeof x === "string" && x.trim().length > 0,
+                              ),
+                            }
+                          : {}),
+                      }
+                    : undefined;
+                const freshDynamic = await this.buildDynamicUserMessage({
+                  mode: opts.mode,
+                  turnId,
+                  userEventId: opts.userEventId,
+                  userText: opts.userText ?? "",
+                  userLabel,
+                  ...(freshTurnEnvelopeText ? { turnEnvelope: freshTurnEnvelopeText } : {}),
+                  recentTurns: [],
+                  stickerId: opts.stickerId,
+                  attachments: opts.attachments,
+                  videoClip: opts.videoClip,
+                  voiceClip: opts.voiceClip,
+                  ...(retryUserShare ? { userShare: retryUserShare } : {}),
+                  urgent: opts.urgent,
+                  wakeReason: opts.wakeReason,
+                  activityHint: opts.activityHint,
+                  ...(retryCinemaSnapshot ? { replayActivitySnapshot: retryCinemaSnapshot } : {}),
+                  ...(!retryCinemaSnapshot ? { skipLiveActivityFetch: true } : {}),
+                  signal: opts.signal,
+                });
+                dynamicUserContent = freshDynamic.content;
+                injectedDoorNoteMaxId = freshDynamic.injectedDoorNoteMaxId;
+                deliveredDueKeys = freshDynamic.deliveredDueKeys;
+                recallCount = freshDynamic.recallCount;
                 messages = [
                   { role: "user", content: dynamicUserContent, timestamp: this.deps.clock.now() },
                 ];
@@ -4298,27 +4702,35 @@ export class DirectEngine {
         }
       };
 
-      // 更新盘中 Static Prefix 文件的 <prefix_delta>（不回改本会话 Static Prefix 快照）
-      if (!lastError) {
+      // 仅在已知本轮是否消费了上一笔 prefixDelta 后同步 Static Prefix 文件变更，修复 A -> B -> A 回退漏通知
+      const syncStaticPrefixDelta = async () => {
+        if (lastError) return;
         const today = localDay(this.deps.clock.now(), this.deps.clock.timeZone);
         for (const rel of toolCtx.touchedMemoryPaths) {
           if (STATIC_PREFIX_PATHS.has(rel)) {
             const raw = await readOptionalMemoryFile(this.deps.dataDir, rel);
             if (rel === "core/state.md") {
-              // 短期状态每轮已在 <runtime_context> 实时读取，仅长期主线变化（含清空）时才进 <prefix_delta>
+              // 短期状态走 <session_baseline> 与漂移检测，仅长期主线相对最近已播报值变化（含清空/改回）才进增量
               const latestLongTerm = raw ? splitStateMarkdown(raw, today).longTerm : null;
-              if (latestLongTerm !== this.initialStateLongTerm) {
+              if (latestLongTerm !== this.lastAnnouncedStateLongTerm) {
                 this.prefixDelta.set(rel, latestLongTerm ?? "（当前已无进行中的长线）");
+                this.prefixDeltaStateLongTerm = latestLongTerm;
               } else {
                 this.prefixDelta.delete(rel);
+                this.prefixDeltaStateLongTerm = this.lastAnnouncedStateLongTerm;
               }
               continue;
             }
-            if (raw) this.prefixDelta.set(rel, raw);
-            else this.prefixDelta.delete(rel);
+            const prevBody = this.lastAnnouncedPrefixBodies.get(rel) ?? null;
+            if (raw !== prevBody) {
+              if (raw) this.prefixDelta.set(rel, raw);
+              else this.prefixDelta.delete(rel);
+            } else {
+              this.prefixDelta.delete(rel);
+            }
           }
         }
-      }
+      };
 
       // 仅当本轮未报错且实际写入 memory/ 时才精准 Git 提交（报错轮保留触碰记录待断点重试一并提交）
       const touched = Array.from(toolCtx.touchedMemoryPaths);
@@ -4355,7 +4767,7 @@ export class DirectEngine {
       }
 
       let auditEventsFlushed = false;
-      const flushTurnAuditEvents = () => {
+      const flushTurnAuditEvents = (silentWake = false) => {
         if (auditEventsFlushed) return;
         auditEventsFlushed = true;
         if (opts.mode === "wake") {
@@ -4367,7 +4779,11 @@ export class DirectEngine {
           if (wakeCinemaSnapshot) {
             wakeMeta.cinemaSnapshot = wakeCinemaSnapshot;
           }
-          if (wakeTimeHint) {
+          // 静默唤醒不推进游标，绝不能把未消费增量事件列表永久固化进 wake_trigger 历史
+          const envToPersist = silentWake ? wakeSilentEnvelope : wakeTurnEnvelope;
+          if (envToPersist) {
+            wakeMeta.turnEnvelope = envToPersist;
+          } else if (wakeTimeHint) {
             wakeMeta.timeHint = wakeTimeHint;
           }
           const { event: wakeTriggerEv } = this.deps.events.append({
@@ -4420,7 +4836,8 @@ export class DirectEngine {
       };
 
       if (isSilent) {
-        flushTurnAuditEvents();
+        await syncStaticPrefixDelta();
+        flushTurnAuditEvents(true);
         const nonEmptyJournalSteps = journalSteps.filter(
           (s) => (s.thinking && s.thinking.trim().length > 0) || s.tools.length > 0,
         );
@@ -4512,6 +4929,36 @@ export class DirectEngine {
           String(injectedDrawerTitlesMaxUpdatedAt),
         );
       }
+      if (producedNonSilentTurn && injectedHousePresenceMaxUpdatedAt !== null) {
+        this.deps.events.setCursor(
+          "house_presence_seen_at",
+          String(injectedHousePresenceMaxUpdatedAt),
+        );
+      }
+      if (producedNonSilentTurn && pendingBaselineSnapshot) {
+        this.sessionBaselineSnapshot = pendingBaselineSnapshot;
+      }
+      if (producedNonSilentTurn && consumedPrefixDeltaEntries.length > 0) {
+        for (const [k, v] of consumedPrefixDeltaEntries) {
+          this.lastAnnouncedPrefixBodies.set(k, v);
+          if (this.prefixDelta.get(k) === v) {
+            this.prefixDelta.delete(k);
+          }
+        }
+      }
+      if (producedNonSilentTurn && pendingAnnouncedStateLongTerm?.set) {
+        this.lastAnnouncedStateLongTerm = pendingAnnouncedStateLongTerm.value;
+      }
+      if (
+        producedNonSilentTurn &&
+        opts.mode === "chat" &&
+        !isReroll &&
+        opts.userEventId &&
+        pendingTurnEnvelope
+      ) {
+        this.deps.events.setTurnEnvelope(opts.userEventId, pendingTurnEnvelope);
+      }
+      await syncStaticPrefixDelta();
 
       let persisted: StoredEvent | null = null;
       if (

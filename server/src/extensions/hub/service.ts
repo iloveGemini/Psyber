@@ -5087,6 +5087,191 @@ export class HubService {
     return { block, maxUserUpdatedAt };
   }
 
+  /** Layer 1：会话开头 <session_baseline> 在读/在看底账（严守防剧透） */
+  buildBaseline(): string {
+    if (!this.isEnabled()) return "";
+    const items = this.listBookAndScreenItems(60);
+    if (items.length === 0) return "";
+    const clipTitle = (title: string, maxLen = 18): string => {
+      const chars = Array.from(title);
+      return chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("")}…` : title;
+    };
+    const doingItems = items
+      .filter(
+        (it) => it.participants.user?.status === "doing" || it.participants.resident?.status === "doing",
+      )
+      .slice(0, 2);
+    if (doingItems.length === 0) return "";
+    const doingParts: string[] = [];
+    for (const it of doingItems) {
+      const u = it.participants.user;
+      const r = it.participants.resident;
+      const uProg = u?.progressLabel?.trim() || (u ? getHubStatusLabel(it.item.kind, u.status) : "未开");
+      const rProg = r?.progressLabel?.trim() || (r ? getHubStatusLabel(it.item.kind, r.status) : "未开");
+      const noteTag = it.noteCount > 0 ? `，批注${it.noteCount}条` : "";
+      doingParts.push(`《${clipTitle(it.item.title)}》（对方${uProg} / 我${rProg}${noteTag}）`);
+    }
+    return `在读/在看：${doingParts.join("；")}\n详情与批注可用 hub.list / hub.get 查看。`;
+  }
+
+  /** Layer 2：固化进 <turn_event> 的书房/影单增量动向（仅 seenAtMs 之后对方新动向，严守防剧透） */
+  buildDelta(
+    seenAtMs: number,
+    opts?: { excludeNoteIds?: ReadonlySet<string> },
+  ): { lines: string[]; maxUserUpdatedAt: number | null } {
+    if (!this.isEnabled()) return { lines: [], maxUserUpdatedAt: null };
+    const items = this.listBookAndScreenItems(60);
+    if (items.length === 0) return { lines: [], maxUserUpdatedAt: null };
+
+    const clipTitle = (title: string, maxLen = 18): string => {
+      const chars = Array.from(title);
+      return chars.length > maxLen ? `${chars.slice(0, maxLen - 1).join("")}…` : title;
+    };
+    const itemMap = new Map(items.map((it) => [it.item.id, it]));
+    let maxUserUpdatedAt: number | null = null;
+    const bumpMax = (ts: number | null | undefined) => {
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > seenAtMs) {
+        if (maxUserUpdatedAt === null || ts > maxUserUpdatedAt) {
+          maxUserUpdatedAt = ts;
+        }
+      }
+    };
+
+    const lines: string[] = [];
+    const freshItemSet = new Set<string>();
+
+    const freshUserNoteRows = this.deps.db
+      .query(
+        `SELECT * FROM hub_notes
+         WHERE actor = 'user' AND updated_at > ?
+         ORDER BY updated_at DESC
+         LIMIT 50`,
+      )
+      .all(seenAtMs) as HubNoteRow[];
+    const freshUserNoteRecs = freshUserNoteRows.map(mapNoteRow);
+    const freshUserParentMap = this.loadNoteParentsByIds(
+      freshUserNoteRecs.map((r) => r.replyToNoteId ?? "").filter(Boolean),
+    );
+    const notesByItem = new Map<
+      string,
+      {
+        unlocked: number;
+        locked: number;
+        replyToResident: number;
+        inReadRangeAnchor: string | null;
+        replyAnchor: string | null;
+      }
+    >();
+
+    for (const rec of freshUserNoteRecs) {
+      const it = itemMap.get(rec.itemId);
+      if (!it) continue;
+      bumpMax(rec.updatedAt);
+      if (opts?.excludeNoteIds?.has(rec.id)) {
+        continue;
+      }
+      const locked =
+        rec.openedByOtherAt !== null
+          ? false
+          : isSpoilerLocked({
+              viewer: it.participants.resident,
+              anchorOrder: rec.anchorOrder,
+              spoilerGuard: rec.spoilerGuard,
+              isOwn: false,
+            });
+      const stat = notesByItem.get(it.item.id) ?? {
+        unlocked: 0,
+        locked: 0,
+        replyToResident: 0,
+        inReadRangeAnchor: null,
+        replyAnchor: null,
+      };
+      if (locked) {
+        stat.locked += 1;
+      } else {
+        stat.unlocked += 1;
+        if (rec.replyToNoteId) {
+          const parent = freshUserParentMap.get(rec.replyToNoteId);
+          if (parent?.itemId === it.item.id && parent.actor === "resident") {
+            stat.replyToResident += 1;
+            if (!stat.replyAnchor && rec.anchorLabel) stat.replyAnchor = rec.anchorLabel;
+          }
+        }
+        const resPart = it.participants.resident;
+        const inRead =
+          Boolean(resPart) &&
+          (resPart!.status === "done" ||
+            (rec.anchorOrder > 0 && resPart!.progressValue >= rec.anchorOrder));
+        if (inRead && !stat.inReadRangeAnchor && rec.anchorLabel) {
+          stat.inReadRangeAnchor = rec.anchorLabel;
+        }
+      }
+      notesByItem.set(it.item.id, stat);
+    }
+
+    let noteLinesShown = 0;
+    let extraNoteItems = 0;
+    for (const [itemId, stat] of notesByItem.entries()) {
+      const it = itemMap.get(itemId);
+      if (!it) continue;
+      freshItemSet.add(itemId);
+      if (noteLinesShown >= 2) {
+        extraNoteItems += 1;
+        continue;
+      }
+      const total = stat.unlocked + stat.locked;
+      const lockHint = stat.locked > 0 ? `（含${stat.locked}条剧透折叠）` : "";
+      if (stat.replyToResident > 0) {
+        const at = stat.replyAnchor ? `${stat.replyAnchor}` : "";
+        lines.push(
+          `架上动向：对方在《${clipTitle(it.item.title)}》${at ? `${at}` : ""}接了你的纸条${total > stat.replyToResident ? `（共${total}条新批注）` : ""}${lockHint}`,
+        );
+      } else if (stat.inReadRangeAnchor) {
+        const verb = it.item.kind === "screen" ? "看过" : "读过";
+        lines.push(
+          `架上动向：对方在《${clipTitle(it.item.title)}》你${verb}的${stat.inReadRangeAnchor}新贴了${total}条纸条${lockHint}`,
+        );
+      } else {
+        lines.push(`架上动向：对方在《${clipTitle(it.item.title)}》新留${total}条批注${lockHint}`);
+      }
+      noteLinesShown += 1;
+    }
+    if (extraNoteItems > 0) {
+      lines.push(`架上动向：另有 ${extraNoteItems} 部作品也有新批注，可用 hub.list / hub.get 查看`);
+    }
+
+    const extraItemLinesCap = 3;
+    let itemUpdatesShown = 0;
+    let extraUpdatedItems = 0;
+    for (const it of items) {
+      const u = it.participants.user;
+      const uCreated = it.item.createdBy === "user" && it.item.createdAt > seenAtMs ? it.item.createdAt : 0;
+      const uPartUpdated = u && u.updatedAt > seenAtMs ? u.updatedAt : 0;
+      const eff = Math.max(uCreated, uPartUpdated);
+      if (eff <= seenAtMs) continue;
+      bumpMax(eff);
+      if (freshItemSet.has(it.item.id)) continue;
+      freshItemSet.add(it.item.id);
+      if (itemUpdatesShown >= extraItemLinesCap) {
+        extraUpdatedItems += 1;
+        continue;
+      }
+      if (uCreated > seenAtMs && (!u?.progressLabel || u.status === "want")) {
+        lines.push(`架上动向：对方新上架《${clipTitle(it.item.title)}》`);
+      } else if (u?.progressLabel?.trim()) {
+        lines.push(`架上动向：对方把《${clipTitle(it.item.title)}》推到${u.progressLabel.trim()}`);
+      } else {
+        lines.push(`架上动向：对方更新了《${clipTitle(it.item.title)}》状态`);
+      }
+      itemUpdatesShown += 1;
+    }
+    if (extraUpdatedItems > 0) {
+      lines.push(`架上动向：另有 ${extraUpdatedItems} 部作品进度或状态有更新`);
+    }
+
+    return { lines, maxUserUpdatedAt };
+  }
+
   /** 供 Pulse 态势板读取的书房/影单未读用户动向信号（严守防剧透） */
   getPulseSignals(seenAtMs: number): string[] {
     if (!this.isEnabled()) return [];

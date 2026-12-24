@@ -97,38 +97,44 @@ export interface ModelRef {
 │     1. System Base Prompt（`prompts/main.md`，单遍代入 {{self_profile}}  │
 │        `<self>`、`{{user_profile}}` `<user>` 与可选 `<user_prompt>`）   │
 │     2. <core> `memory/core/{boundaries,mirror,open,glossary}.md` 与     │
-│        `core/state.md` 长期主线（短期状态拆至 Dynamic Tail 保缓存）      │
+│        `core/state.md` 长期主线                                         │
 │     3. <stickers> 可用贴纸稳定快照（id+语义与画面，≤32 条 / ≤1200 字） │
 │     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
+│     5. <session_baseline>（Layer 1 低频稳态底账，同会话冻结一次）：      │
+│        `<short_term_state>`、`<upcoming_dates>`、`<user_status>`、       │
+│        `<resident_status>`、置顶 `<desk>`、在读/在看 `<activity_hub>`   │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 2 · Append-Only History] —— 映射为 messages[]，严禁回改历史消息 │
 │   · 仅按当前 session_id 完整回放本段真实对话（正文 + express + 工具结果）│
+│   · Layer 2 `<turn_event time="..." gap="...">`：随轮一次性固化进用户   │
+│     消息或非静默 `wake_trigger` 的 `metadata.turnEnvelope`（兼容旧版     │
+│     `metadata.timeHint`），承载时间间隔、同屋近况、系统事实（含分享已读  │
+│     与批注/纸条拆阅回执）、书桌/架子增量、抽屉开放标题、Layer 1 盘中漂移 │
+│     （含跨日清空）与 Static Prefix 变更一次性补丁；仅非静默完成后落盘并  │
+│     推进游标；静默 `wake` 仅落纯时间/间隔自闭合标签，绝不固化未消费事件 │
 │   ★ CACHE BREAKPOINT #2（动态落在「倒数第 1 条已落盘 assistant 消息」末尾）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 3 · Dynamic Tail] —— 每轮注入当前最新 user 消息，严禁进 system   │
-│   · 用户原始输入正文（置顶！纯自然原话，不包任何人工 tag）               │
+│   · `<turn_event>`（当轮若触发则置顶；`<turn_event>` 内闭合标签自动转义）│
+│   · 用户原始输入正文（纯自然原话，不包任何人工 tag）                     │
 │   · 贴纸 / 图片 / 语音条多模态或语义标注块                               │
-│   · <runtime_context>（置底！单轮多步循环内仅首发携带，工具结果不重复塞）   │
-│       ├─ <runtime> 本地时间（YYYY-MM-DD HH:mm）、星期、作息、门态、纸条数 │
-│       │            及可选属性（urgent / user_dnd / eval_mode）           │
-│       ├─ <short_term_state> `core/state.md` 短期状态与待办（实时过滤过期）│
-│       ├─ <user_status> 用户手动心绪短句（含相对更新时间）与勿扰标记（若有）│
-│       ├─ <resident_status> Psyber 当前左上角个签（含相对更新时间，若有）  │
-│       ├─ <upcoming_dates> `core/dates.md` 未来 7 天命中周期日子（若有）  │
+│   · <runtime_context>（Layer 3 极简实时脉搏，单轮多步循环内仅首发携带）  │
+│       ├─ <runtime> 本地时间（YYYY-MM-DD HH:mm）、星期、作息、门态、     │
+│       │            未读纸条数（`notes=0` 省略）及可选属性                │
+│       │            （urgent / user_dnd / eval_mode）                     │
 │       ├─ <urgent_channel> 关门紧急通道一次性送达提示（若有）            │
 │       ├─ <schedule_due> / <schedule> 到点闹钟与 Psyber 自主作息表（若有）│
 │       ├─ <perception> 开启余光感知时的防抖单行近况快照（若有）          │
 │       ├─ <music> 内置播放器放歌/白噪音与 3 句实时歌词窗（若有）         │
-│       ├─ <desk> 共享书桌近期用户变动与置顶便利贴摘要（若有，Spec 09）   │
-│       ├─ <events_notice> 待告知系统事实（抽屉查阅请求/回应、分享已拆阅） │
 │       ├─ <eval_notice> 开启召回评测透明告知时的客观提示（若有）          │
-│       ├─ <shared_items> 本段已递出分享卡标题防重复列表（若有）          │
+│       ├─ <events_notice> 仅保留待审批抽屉查阅请求（批完即消）           │
 │       ├─ <door_notes> 未读门缝纸条正文（id > door_notes_read，带模糊时间）│
-│       ├─ <prefix_delta> 盘中 edit 修改 core/* 的增量（持续至换段）       │
 │       ├─ <recalled_memories> 双轨召回卡片块（含高敏标签与 disputed 提示）│
 │       ├─ <active_activity> 活跃活动状态（内嵌 <cowatch_relay>）+ Tier 2 │
 │       └─ 条件模式标签（`<genesis_mode>` 或 `<wake_mode>`，按需拼入）     │
+│   · 可选 `<style_anchor>`：仅 `chat` 模式且开启 `dynamicStyleAnchor` 时 │
+│     读取 `memory/core/style_anchor.md`（≤200 码点，留空即关闭，不回退）  │
 │   （本段完全不设 Cache 断点，每轮动态变化）                             │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -157,8 +163,9 @@ export interface ModelRef {
 4. **`<door_notes>` 注入载体与 `door_notes_read` 推进时机**：
    - 当存在 `events.kind = 'door_note' AND id > task_cursors['door_notes_read']` 的未读纸条时，在 `<runtime notes="N" />` 报数量的同时，于 `<door_notes>` 块中按时间顺序注入未读纸条正文与 `vagueWhen` 模糊时间（格式如 `- [昨天 · 门缝纸条] <正文>`）；
    - **`door_notes_read` 仅由具备对外表达与 `door` 权限的交互/唤醒轮（`chat` / `wake`）推进**：只要该轮正常完成（**包括 `wake` 亲眼看过纸条后自主决定不回并输出 `[SILENT]`**），即推进至已注入的最大纸条 `event.id`（仅模型报错/超时未完成时不推进，避免同一张已看过却不想回的纸条在下次唤醒反复弹出）；静默整理轮（`daily_wrapup` / `bedtime`）可照常读取 `door_note` 记记忆，但**不推进 `door_notes_read`**，确保Psyber下次醒来时仍能看到门口纸条并自主决定是否回应或开门。
-5. **`<prefix_delta>` 会话内持续有效**：
-   - 若盘中Psyber通过 `edit` 修改了 `core/{self,user,boundaries,mirror,open,state,glossary}.md`，Segment 1 快照保持冻结不改（保护 Breakpoint #1），同时将该文件最新增量记入当前会话状态，在**本会话剩余每一轮**的 `<prefix_delta>` 中持续注入，直至下次会话换段重新生成 Static Prefix 时清空，防止隔轮“忘掉刚改过的自述或规矩”。
+5. **Layer 2 `<turn_event>` 一次性消费与 Static Prefix 变更补丁**：
+   - 若盘中通过 `edit`/`write` 修改了 `core/{self,user,boundaries,mirror,open,state,glossary}.md` 或贴纸库，Segment 1 快照保持冻结不改（保护 Breakpoint #1），增量变更与 Layer 1 基线漂移（含跨日短期状态更新/清空、`userStatus` / `residentStatus` 实质变更）在下一轮以 Layer 2 `<turn_event>` 一次性播报；
+   - `metadata.turnEnvelope` 与全部游标（`events_notice`、`desk_seen_at`、`hub_seen_at`、`user_drawer_titles_seen_at`、`house_presence_seen_at`）、基线快照及 `prefixDelta` 消费**统一推迟到非静默轮次成功落盘（`producedNonSilentTurn`）后执行**；静默 `wake` 仅落纯时间/间隔自闭合标签，`core/state.md` 长期主线按 `lastAnnouncedStateLongTerm` 追踪，避免失败重试跳过游标或 `A -> B -> A` 改回漏通知。
 
 ### 2.3 Extended Thinking 思考流在单轮多步与跨轮沉淀的处理
 

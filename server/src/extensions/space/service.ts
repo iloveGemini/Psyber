@@ -1212,7 +1212,8 @@ export class SpaceService {
           : item.author === "user"
             ? "对方粘的"
             : "我粘的";
-        const row = `- [${item.path} · ${whoTag}] 《${item.title}》：${snippet.slice(0, 160)}`;
+        const clippedSnippet = Array.from(snippet).slice(0, 160).join("");
+        const row = `- [${item.path} · ${whoTag}] 《${item.title}》：${clippedSnippet}`;
         if (pinnedChars + row.length > 700 && pinnedChars > 0) break;
         lines.push(row);
         pinnedChars += row.length;
@@ -1244,6 +1245,144 @@ export class SpaceService {
       block: lines.join("\n"),
       maxUserUpdatedAt,
     };
+  }
+
+  /**
+   * Layer 1（会话开头 `<session_baseline>`）：仅输出桌边置顶便利贴基线，整个会话冻结一次。
+   */
+  async buildDeskBaseline(): Promise<string> {
+    const overview = await this.listDesk({ doorLimit: 1 });
+    const pinnedItems = overview.items.filter((i) => i.pinned).slice(0, 5);
+    if (pinnedItems.length === 0) return "";
+
+    const lines: string[] = ["桌边置顶便利贴："];
+    let pinnedChars = 0;
+    for (const item of pinnedItems) {
+      let snippet: string;
+      if (item.capsuleState === "sealed") {
+        snippet = `时间胶囊 · 封存至 ${item.unlockAt ?? "未来"}（到期前暂不展开正文）`;
+      } else if (item.capsuleState === "ready") {
+        snippet = `时间胶囊 · 已到 ${item.unlockAt ?? "拆封日"}，等待拆封火漆`;
+      } else {
+        const detail = await this.readDeskFile(item.path);
+        const unchecked: string[] = [];
+        if (detail && item.kind === "checklist") {
+          for (const ln of detail.content.split(/\r?\n/)) {
+            const m = /^\s*[-*]\s+\[\s\]\s+(.+)$/.exec(ln);
+            if (m && m[1]?.trim()) unchecked.push(m[1].trim());
+          }
+        }
+        snippet =
+          item.kind === "checklist"
+            ? unchecked.length > 0
+              ? `未勾 ${unchecked.length} 项：${unchecked.slice(0, 4).join(" / ")}`
+              : "已全部勾选"
+            : item.excerpt;
+      }
+      const whoTag = item.coauthored
+        ? "共创"
+        : item.author === "user"
+          ? "对方粘的"
+          : "我粘的";
+      const clippedSnippet = Array.from(snippet).slice(0, 160).join("");
+      const row = `- [${item.path} · ${whoTag}] 《${item.title}》：${clippedSnippet}`;
+      if (pinnedChars + row.length > 700 && pinnedChars > 0) break;
+      lines.push(row);
+      pinnedChars += row.length;
+    }
+    lines.push(
+      '书桌全文可用 fs_read(space="desk", path=...) 查看，写随笔或粘置顶便利贴用 fs_write/fs_edit(space="desk", pinned=true, ...)。',
+    );
+    return lines.join("\n");
+  }
+
+  /**
+   * Layer 2（一次性固化进 `<turn_event>`）：仅返回 `effectiveAt > seenAtMs` 的用户书桌变动单行摘要。
+   */
+  async buildDeskDelta(
+    seenAtMs: number,
+  ): Promise<{ lines: string[]; maxUserUpdatedAt: number | null }> {
+    const overview = await this.listDesk({ doorLimit: 1 });
+    const touched = this.readDeskUserTouchedMap();
+    const residentTouched = this.readDeskResidentTouchedMap();
+    const existingPaths = new Set<string>([
+      ...overview.items.map((i) => i.path),
+      ...overview.files.map((f) => f.path),
+    ]);
+    let pruned = false;
+    for (const k of Object.keys(touched)) {
+      if (!existingPaths.has(k)) {
+        delete touched[k];
+        pruned = true;
+      }
+    }
+    if (pruned) this.writeDeskUserTouchedMap(touched);
+    let resPruned = false;
+    for (const k of Object.keys(residentTouched)) {
+      if (!existingPaths.has(k)) {
+        delete residentTouched[k];
+        resPruned = true;
+      }
+    }
+    if (resPruned) this.writeDeskResidentTouchedMap(residentTouched);
+
+    const freshUserItems = overview.items
+      .map((item) => {
+        const hasTouched = item.path in touched;
+        const touchedAt = touched[item.path]?.updatedAt ?? 0;
+        const fallbackAt =
+          !hasTouched && !(item.path in residentTouched) && item.author === "user"
+            ? item.updatedAt
+            : 0;
+        const effectiveAt = Math.max(touchedAt, fallbackAt);
+        return { item, effectiveAt };
+      })
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
+      .slice(0, 5);
+
+    const freshUserFiles = overview.files
+      .map((file) => ({
+        file,
+        effectiveAt: touched[file.path]?.updatedAt ?? 0,
+      }))
+      .filter((entry) => entry.effectiveAt > seenAtMs)
+      .sort((a, b) => b.effectiveAt - a.effectiveAt)
+      .slice(0, 3);
+
+    if (freshUserItems.length === 0 && freshUserFiles.length === 0) {
+      return { lines: [], maxUserUpdatedAt: null };
+    }
+
+    let maxUserUpdatedAt: number | null = null;
+    for (const entry of freshUserItems) {
+      if (maxUserUpdatedAt === null || entry.effectiveAt > maxUserUpdatedAt) {
+        maxUserUpdatedAt = entry.effectiveAt;
+      }
+    }
+    for (const entry of freshUserFiles) {
+      if (maxUserUpdatedAt === null || entry.effectiveAt > maxUserUpdatedAt) {
+        maxUserUpdatedAt = entry.effectiveAt;
+      }
+    }
+
+    const lines: string[] = [];
+    for (const { item } of freshUserItems) {
+      const pinTag = item.pinned ? " · 置顶" : "";
+      const preview =
+        item.capsuleState === "sealed"
+          ? `（时间胶囊 · 封存至 ${item.unlockAt ?? "未来"}）`
+          : item.capsuleState === "ready"
+            ? `（时间胶囊 · 已到 ${item.unlockAt ?? "拆封日"}，待拆封）`
+            : item.excerpt
+              ? `：${Array.from(item.excerpt).slice(0, 100).join("")}`
+              : "";
+      lines.push(`书桌变动：[${item.path}${pinTag}] 《${item.title}》${preview}`);
+    }
+    for (const { file } of freshUserFiles) {
+      lines.push(`书桌新文件：[${file.path}] ${file.name}`);
+    }
+    return { lines, maxUserUpdatedAt };
   }
 
   /** 供 Pulse 态势板读取的书桌未读用户变动信号（纯客观单行） */
