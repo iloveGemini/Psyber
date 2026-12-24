@@ -1,12 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-23（完成云端加密备份与导入导出 review P0–P3 全量修复及契约同步，未提交）。
+> 最后更新：2026-12-24（完成 `world_webcam` 看风景工具与 review P1–P3 全量修复及契约/测试同步）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
-- **云端加密备份与导入导出及 Review P0–P3 收口（`server/` + `app/` + `docs/`，2026-12-23，未提交）**：
+- **内置看风景工具 `world_webcam` 及 Review P1–P3 收口（`server/` + `app/` + `docs/`，2026-12-24）**：
+  - 后端：`world_webcam`（Tier 3，`windyApiKey` 仅存 `0600 credentials.json`，热注册并重放 `disabledTools`）；收紧预览图光栅 MIME 白名单（拒 `image/svg+xml`）并在 `GET /api/v1/media/:hash` 补 `X-Content-Type-Options: nosniff`；修复多图 `count=2` 混排 `direct`/`sync_digest`/`text_fallback` 丢说明与错位；分离网络超时与视觉摘要超时，新增 `ImageDigestRequest.instruction` 避免误标「用户附言」；图片 `401/403` 清对应 API 缓存、早退统一 `cancel()` 响应体、`urls.detail` 限定 `http/https`、无筛选随机页无活跃预览图自动回退 `offset=0`、精简描述避免 `tool_search` 截断关键参数。
+  - 客户端与契约：`_WorldWebcamCard` 改 `Wrap` 兼容窄屏大字号、补保存/清除失败与未连接 `SnackBar` 错误提示；`_WindyKeyDialog` 包 `SingleChildScrollView` 防软键盘溢出并支持回车提交；同步 `docs/API.md`、`docs/spec/04-api-and-flutter.md`；补齐 `server/tests/world_webcam.test.ts` 与 `app/test/world_webcam_settings_test.dart`，修复 `psyber_app_test.dart` 中 `未配置密钥` 断言作用域。
+- **云端加密备份与导入导出及 Review P0–P3 收口（`server/` + `app/` + `docs/`，2026-12-23）**：
   - 安全与核心：升级 `PSYBENC1` 异步 `scrypt` + `AES-256-GCM`（新加密口令下限 `8` 位，解密兼容旧非空口令）；引入结构化 `BackupError` 与统一单飞锁 `snapshotInFlight`；快照脱敏剥离 `auth.devices` 与 `memoryMcp.tokens`（恢复保留目标端现值）；全程跳过符号链接、校验 tar 条目与解包体积上限（2 GB）、强制校验 `sqliteSha256`（流式哈希）；`rotateCloudSnapshots` 改为在 `keepDaily` 之外真正额外保留 `keepWeekly` 个更早 ISO 周锚点；非内容寻址资产目录按大小+`mtime` 增量镜像（恢复同大小改用 SHA-256 校验）；`getCloudBackupStatus` 逐级向上探测祖先目录可写性。
   - 在线暂存恢复与 CLI：`POST /api/v1/backup/import` 严控 `snapshotPath` 真实路径须位于 `<resolvedRootDir>/snapshots/` 内且 `<=512 MB`（`multipart` 前置检查 `content-length`）；在线导入仅校验并暂存至 `.pending_restore/`，`bootPsyberRuntime` 在开库前调用 `applyPendingRestore` 原子切换（`pre-restore` 连同 `-wal`/`-shm` 与旧目录一并备份并支持失败回滚）；`PATCH /settings` 禁止 `targetDir` 落入 `dataDir` 或超 `512` 字；CLI `server/scripts/backup.ts` 校验数据目录与 `psyber.sqlite` 存在后才开库（`--dry-run` 纯只读）、拒绝未知/缺值参数、检测 `local_pair.json` 活跃 PID 防在线误覆盖（支持 `--force`）、支持 `--flag=value` 及 `--` 开头口令。
   - 客户端与契约：口令全链路仅用 `.trim()` 判全空白并保留真实首尾空格；`_ImportConfirmDialog` 独立管理 `TextEditingController` 修复退场销毁崩溃并包 `SingleChildScrollView`；`CloudBackupCard` 补 8 位校验、未连接守卫、保护未保存目录草稿、未配口令开启自动备份提醒、360px 窄屏 `LayoutBuilder`/`Wrap` 自适应（修复徽标 72px 溢出）、互斥操作按钮、外部变更刷新、目录不可写警告、`pendingRestore` 横幅、移动端导出提示与桌面端防覆盖（`api_client.dart` 改 `BytesBuilder` 与头字符过滤）；同步 `docs/API.md`、`docs/spec/05-testing-and-ops.md` 并补齐前后端回归用例。
@@ -62,7 +65,8 @@
 - **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-23）**：`bun run typecheck` 零错误；`tests/cloud_backup.test.ts` + `tests/runtime_boot_and_backup.test.ts` **12/12 pass**（151 断言）。
-- **`app/`（2026-12-23）**：`flutter analyze --no-pub` 零问题；`test/cloud_backup_settings_test.dart` **3/3 pass**（`test/psyber_app_test.dart` 前序 **93/93 pass**）。
+- **`server/`（2026-12-24）**：`bun run typecheck` 零错误；`world_webcam` + `web_search` + `multimodal_capabilities_and_routing` + `attachment_digest` + `media_cleanup` **33/33 pass**（424 断言）。
+- **`app/`（2026-12-24）**：`flutter analyze --no-pub` 零问题；`test/world_webcam_settings_test.dart` **3/3 pass**；`test/psyber_app_test.dart --plain-name "内置 Tavily 联网搜索"` **1/1 pass**。
+- **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

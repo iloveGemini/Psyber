@@ -251,6 +251,9 @@ function sanitizeSettings(
       ...mergeWebSearchConfig(cfg.webSearch),
       tavilyKeyConfigured: Boolean(creds.tavilyApiKey?.trim()),
     },
+    worldWebcam: {
+      windyKeyConfigured: Boolean(creds.windyApiKey?.trim()),
+    },
     mcpServers,
     memoryMcp,
     cinema: mergeCinemaConfig(cfg.cinema),
@@ -1259,6 +1262,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       status: 200,
       headers: {
         "content-type": item.mimeType,
+        "x-content-type-options": "nosniff",
         etag,
         "cache-control": "public, max-age=31536000, immutable",
       },
@@ -1313,6 +1317,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       bash?: Partial<BashToolConfig>;
       webSearch?: Partial<WebSearchConfig>;
       webSearchSecrets?: { tavilyApiKey?: string | null };
+      worldWebcamSecrets?: { windyApiKey?: string | null };
       cinema?: Partial<CinemaConfig>;
       perception?: Partial<PerceptionConfig>;
       music?: Partial<MusicConfig>;
@@ -1666,6 +1671,25 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
         );
       }
     }
+    if (body.worldWebcamSecrets !== undefined) {
+      if (
+        !body.worldWebcamSecrets ||
+        typeof body.worldWebcamSecrets !== "object" ||
+        Array.isArray(body.worldWebcamSecrets)
+      ) {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "worldWebcamSecrets 必须为对象" } },
+          400,
+        );
+      }
+      const rawWindyKey = (body.worldWebcamSecrets as Record<string, unknown>).windyApiKey;
+      if (rawWindyKey !== undefined && rawWindyKey !== null && typeof rawWindyKey !== "string") {
+        return c.json(
+          { error: { code: "INVALID_SETTINGS", message: "worldWebcamSecrets.windyApiKey 须为字符串或 null" } },
+          400,
+        );
+      }
+    }
     if (body.memoryMcp !== undefined) {
       if (!body.memoryMcp || typeof body.memoryMcp !== "object" || Array.isArray(body.memoryMcp)) {
         return c.json({ error: { code: "INVALID_SETTINGS", message: "memoryMcp 配置必须为对象" } }, 400);
@@ -2010,6 +2034,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     if (body.webSearchSecrets !== undefined) {
       webSearchTouched = true;
     }
+    const worldWebcamTouched = body.worldWebcamSecrets !== undefined;
     if (Array.isArray(body.disabledTools)) {
       const sanitizedDisabled = body.disabledTools
         .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
@@ -2090,6 +2115,18 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
           credsChanged = true;
         }
       }
+      if (body.worldWebcamSecrets && typeof body.worldWebcamSecrets === "object") {
+        const rawKey = body.worldWebcamSecrets.windyApiKey;
+        if (rawKey === null || (typeof rawKey === "string" && !rawKey.trim())) {
+          if (creds.windyApiKey !== undefined) {
+            delete creds.windyApiKey;
+            credsChanged = true;
+          }
+        } else if (typeof rawKey === "string" && rawKey.trim()) {
+          creds.windyApiKey = rawKey.trim();
+          credsChanged = true;
+        }
+      }
       if (body.backupSecrets && typeof body.backupSecrets === "object") {
         const rawPass = body.backupSecrets.passphrase;
         if (rawPass === null || (typeof rawPass === "string" && rawPass.trim().length === 0)) {
@@ -2148,6 +2185,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       if (hadWebSearchTool !== hasWebSearchToolNow) {
         staticPrefixDirty = true;
       }
+    }
+    if (worldWebcamTouched) {
+      deps.onWorldWebcamUpdated?.(creds);
     }
 
     if (staticPrefixDirty) {

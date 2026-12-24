@@ -358,6 +358,8 @@ export interface AppDeps {
   onSettingsUpdated?: () => void;
   /** 内置联网搜索配置或密钥变更后回调，同步热更新 ToolRegistry 中的 web_search 注册状态 */
   onWebSearchUpdated?: (creds: StoredCredentials) => void;
+  /** 内置看风景（Windy Webcams）密钥变更后回调，同步热更新 ToolRegistry 中的 world_webcam 注册状态 */
+  onWorldWebcamUpdated?: (creds: StoredCredentials) => void;
   /** 用户双人状态签（勿扰开关）变更后回调，用于及时重排闹钟调度 */
   onUserStatusUpdated?: () => void;
   /** 读取 Psyber 自主作息只读视图（供 GET /api/v1/settings 展示） */
