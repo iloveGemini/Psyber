@@ -78,7 +78,7 @@ describe("Spec 06 · 周期脉冲唤醒门控与自主触发自留提示", () =>
 
     const mainPrompt = await readPrompt(PROMPTS_DIR, "main.md");
     expect(mainPrompt.body).toContain("triggers");
-    expect(mainPrompt.body).toContain("醒来看看再说");
+    expect(mainPrompt.body).toContain("原样递回");
   });
 
   test("第 1 层确定性硬门禁（0 Token）：全部拦阻条件与关门但有未读纸条白名单", () => {
@@ -786,7 +786,7 @@ describe("Spec 06 · 周期脉冲唤醒门控与自主触发自留提示", () =>
     expect(soloSpec.trueDescription).toContain("独处");
     expect(soloSpec.falseDescription).toContain("独处");
     const wakePrompt = await readPrompt(PROMPTS_DIR, "wake.md");
-    expect(wakePrompt.body).toContain("独处");
+    expect(wakePrompt.body).toContain("属于你自己的空档");
     expect(wakePrompt.body).toContain("addAlarm");
 
     // 2) evaluateSolitudeHardGate：默认关闭拦截；开启后仅拦睡眠窗/自设勿扰/观影/热聊/独立额度/独立冷却

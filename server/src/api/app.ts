@@ -33,6 +33,7 @@ import type { ReadingActivityPlugin } from "../extensions/hub/reading.ts";
 import { HubError, isPlaceholderCinemaTitle, normalizeMatchKey, type TmdbSearchCandidate } from "../extensions/hub/types.ts";
 import type { McpManager } from "../extensions/mcp.ts";
 import type { MusicService } from "../extensions/music/service.ts";
+import type { WorldWebcamService } from "../extensions/world_webcam.ts";
 import type { SpaceService } from "../extensions/space/service.ts";
 import type { UserSharePayload } from "../extensions/space/types.ts";
 import type { ModelProbeCacheStore } from "../llm/capabilities.ts";
@@ -341,6 +342,7 @@ export interface AppDeps {
   music?: MusicService;
   hub?: HubService;
   space?: SpaceService;
+  worldWebcam?: WorldWebcamService;
   perception?: PerceptionHub;
   toolRegistry?: ToolRegistry;
   modelCatalog?: ModelCatalogService;
@@ -895,6 +897,7 @@ export function createApp(deps: AppDeps): Hono {
       !token &&
       (c.req.path === "/api/v1/stream" ||
         c.req.path.startsWith("/api/v1/media/") ||
+        (c.req.path.startsWith("/api/v1/webcams/") && c.req.path.endsWith("/image")) ||
         c.req.path === "/api/v1/desk/raw" ||
         c.req.path.startsWith("/api/v1/music/local/"))
     ) {
@@ -3067,6 +3070,125 @@ export function createApp(deps: AppDeps): Hono {
           await saveConfig(deps.dataDir, deps.getConfig());
         }
       },
+    });
+  }
+
+  if (deps.worldWebcam) {
+    const webcams = deps.worldWebcam;
+
+    app.get("/api/v1/webcams/window", async (c) => {
+      const state = await webcams.getState();
+      return c.json(state);
+    });
+
+    app.post("/api/v1/webcams/window/open", async (c) => {
+      let body: {
+        webcamId?: unknown;
+        country?: unknown;
+        category?: unknown;
+        near?: unknown;
+      } = {};
+      try {
+        const raw = await c.req.text();
+        if (raw.trim()) {
+          const parsed: unknown = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return c.json({ error: { code: "INVALID_JSON", message: "请求体必须为 JSON 对象" } }, 400);
+          }
+          body = parsed as typeof body;
+        }
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+
+      const res = await webcams.openWindow({
+        webcamId: typeof body.webcamId === "string" ? body.webcamId : undefined,
+        country: typeof body.country === "string" ? body.country : undefined,
+        category: typeof body.category === "string" ? body.category : undefined,
+        near: body.near as { lat: number; lng: number; radiusKm?: number } | undefined,
+        openedBy: "user",
+        signal: c.req.raw.signal,
+      });
+      if (!res.ok) {
+        return c.json(
+          { error: { code: res.code, message: res.error } },
+          res.status as 400 | 401 | 404 | 409 | 429 | 502,
+        );
+      }
+      return c.json({ ok: true, window: res.window, favorites: res.favorites });
+    });
+
+    app.get("/api/v1/webcams/:id/image", async (c) => {
+      const id = c.req.param("id");
+      const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+      const res = await webcams.fetchWebcamImage(id, {
+        refresh,
+        signal: c.req.raw.signal,
+      });
+      if (!res.ok) {
+        return c.json(
+          { error: { code: res.code, message: res.error } },
+          res.status as 400 | 401 | 404 | 409 | 429 | 502,
+        );
+      }
+      return new Response(new Uint8Array(res.bytes), {
+        status: 200,
+        headers: {
+          "content-type": res.mimeType,
+          "x-content-type-options": "nosniff",
+          "cache-control": refresh ? "no-store" : "private, max-age=60",
+        },
+      });
+    });
+
+    app.post("/api/v1/webcams/:id/snapshot", async (c) => {
+      const id = c.req.param("id");
+      const res = await webcams.snapshotToMedia(id, { signal: c.req.raw.signal });
+      if (!res.ok) {
+        return c.json(
+          { error: { code: res.code, message: res.error } },
+          res.status as 400 | 401 | 404 | 409 | 429 | 502 | 503,
+        );
+      }
+      return c.json({
+        ok: true,
+        mediaHash: res.mediaHash,
+        mimeType: res.mimeType,
+        window: res.window,
+      });
+    });
+
+    app.post("/api/v1/webcams/favorites", async (c) => {
+      let body: { webcamId?: unknown; title?: unknown; location?: unknown; detailUrl?: unknown };
+      try {
+        const parsed: unknown = await c.req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return c.json({ error: { code: "INVALID_JSON", message: "请求体必须为 JSON 对象" } }, 400);
+        }
+        body = parsed as typeof body;
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      const webcamId = typeof body.webcamId === "string" ? body.webcamId.trim() : "";
+      if (!webcamId) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "请提供 webcamId" } }, 400);
+      }
+      const res = await webcams.addFavorite({
+        webcamId,
+        title: typeof body.title === "string" ? body.title : undefined,
+        location: typeof body.location === "string" ? body.location : undefined,
+        detailUrl: typeof body.detailUrl === "string" ? body.detailUrl : undefined,
+      });
+      if (!res.ok) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: res.error } }, 400);
+      }
+      return c.json({ ok: true, favorites: res.favorites });
+    });
+
+    app.delete("/api/v1/webcams/favorites/:id", async (c) => {
+      const id = c.req.param("id");
+      const favorites = await webcams.removeFavorite(id);
+      return c.json({ ok: true, favorites });
     });
   }
 

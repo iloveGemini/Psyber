@@ -973,6 +973,53 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                         sourceAuthor: item.isUser ? 'user' : 'resident',
                         sourceCreatedAt: item.createdAt,
                       );
+                      final isSingleAttachment = item.attachments.length == 1;
+                      final mediaUrl =
+                          profile.resolveMediaUrl('/api/v1/media/$hash');
+                      final authHeaders = <String, String>{
+                        'Authorization': 'Bearer ${profile.token}',
+                      };
+                      Widget buildExpiredPlaceholder(
+                        BuildContext _,
+                        Object __,
+                        StackTrace? ___,
+                      ) =>
+                          Container(
+                            width: 110,
+                            height: 64,
+                            color: colors.mineralCanvas,
+                            alignment: Alignment.center,
+                            child: Text(
+                              '图片已过期',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: colors.inkQuiet,
+                              ),
+                            ),
+                          );
+                      final imageWidget = isSingleAttachment
+                          ? ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                maxWidth: 280,
+                                maxHeight: 240,
+                                minWidth: 80,
+                                minHeight: 60,
+                              ),
+                              child: Image.network(
+                                mediaUrl,
+                                headers: authHeaders,
+                                fit: BoxFit.contain,
+                                errorBuilder: buildExpiredPlaceholder,
+                              ),
+                            )
+                          : Image.network(
+                              mediaUrl,
+                              headers: authHeaders,
+                              width: 164,
+                              height: 164,
+                              fit: BoxFit.cover,
+                              errorBuilder: buildExpiredPlaceholder,
+                            );
                       return MediaHoverOverlay(
                         profile: profile,
                         target: target,
@@ -994,26 +1041,7 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                               ),
                             ),
                             clipBehavior: Clip.antiAlias,
-                            child: Image.network(
-                              profile.resolveMediaUrl('/api/v1/media/$hash'),
-                              headers: {'Authorization': 'Bearer ${profile.token}'},
-                              width: 164,
-                              height: 164,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => Container(
-                                width: 110,
-                                height: 64,
-                                color: colors.mineralCanvas,
-                                alignment: Alignment.center,
-                                child: Text(
-                                  '图片已过期',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: colors.inkQuiet,
-                                  ),
-                                ),
-                              ),
-                            ),
+                            child: imageWidget,
                           ),
                         ),
                       );

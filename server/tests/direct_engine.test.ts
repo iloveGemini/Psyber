@@ -626,7 +626,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
     // 所有 main.md 变量均已替换
     expect(sys).toContain("# 小川是谁");
-    expect(sys).toContain("他不是我的用户");
+    expect(sys).toContain("他是与我长期共处的人类");
     expect(sys).toContain("Psyber 自建服务运行在他的Mac mini上。");
     expect(sys).toContain("# 不可逾越的底线");
     expect(sys).toContain("# 关于 Psyber 与默认指南");
@@ -664,7 +664,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
 
     const sysFallback = mockChat.requests[1]!.systemPrompt;
     expect(sysFallback).toContain("# TA是谁");
-    expect(sysFallback).toContain("TA不是我的用户");
+    expect(sysFallback).toContain("TA是与我长期共处的人类");
     expect(sysFallback).not.toContain("<user_prompt version=");
     const withoutSelfBlock = sysFallback.replace(/<self>[\s\S]*?<\/self>/, "");
     expect(withoutSelfBlock).not.toMatch(/\{\{\s*(?:self_profile|user_profile|user_name|user_pronoun|service_device|user_prompt)\s*\}\}/);

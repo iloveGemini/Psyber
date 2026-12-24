@@ -900,6 +900,41 @@ abstract class PsyberApiClient {
     bool restoreAssets = true,
   });
 
+  /// 读取当前共享「双人窗台」状态与收藏列表。
+  Future<WebcamWindowState> getWebcamWindow(ConnectionProfile profile);
+
+  /// 打开一扇新的世界窗（随机、按国家/分类/坐标，或重访指定 webcamId）。
+  Future<WebcamWindowState> openWebcamWindow(
+    ConnectionProfile profile, {
+    String? webcamId,
+    String? country,
+    String? category,
+    double? lat,
+    double? lng,
+    int? radiusKm,
+  });
+
+  /// 将指定窗台画面保存为聊天媒体附件（返回 mediaHash 供发送给居民一起看）。
+  Future<WebcamSnapshotResult> snapshotWebcamToMedia(
+    ConnectionProfile profile,
+    String webcamId,
+  );
+
+  /// 收藏当前或指定的世界窗。
+  Future<List<WebcamFavoriteItem>> addWebcamFavorite(
+    ConnectionProfile profile, {
+    required String webcamId,
+    String? title,
+    String? location,
+    String? detailUrl,
+  });
+
+  /// 取消收藏指定世界窗。
+  Future<List<WebcamFavoriteItem>> removeWebcamFavorite(
+    ConnectionProfile profile,
+    String webcamId,
+  );
+
   /// 打开 SSE 实时事件流；调用方取消订阅时自动断开底层连接。
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
@@ -4012,6 +4047,120 @@ class HttpPsyberApiClient implements PsyberApiClient {
       timeout: const Duration(seconds: 90),
     );
     return BackupImportResult.fromJson(map);
+  }
+
+  @override
+  Future<WebcamWindowState> getWebcamWindow(ConnectionProfile profile) async {
+    final base = normalizeBaseUrl(profile.baseUrl);
+    final map = await _requestJson(
+      method: 'GET',
+      uri: Uri.parse('$base/api/v1/webcams/window'),
+      bearerToken: profile.token,
+    );
+    return WebcamWindowState.fromJson(map);
+  }
+
+  @override
+  Future<WebcamWindowState> openWebcamWindow(
+    ConnectionProfile profile, {
+    String? webcamId,
+    String? country,
+    String? category,
+    double? lat,
+    double? lng,
+    int? radiusKm,
+  }) async {
+    final base = normalizeBaseUrl(profile.baseUrl);
+    final body = <String, dynamic>{
+      if (webcamId != null && webcamId.trim().isNotEmpty)
+        'webcamId': webcamId.trim(),
+      if (country != null && country.trim().isNotEmpty)
+        'country': country.trim(),
+      if (category != null && category.trim().isNotEmpty)
+        'category': category.trim(),
+      if (lat != null && lng != null)
+        'near': <String, dynamic>{
+          'lat': lat,
+          'lng': lng,
+          if (radiusKm != null) 'radiusKm': radiusKm,
+        },
+    };
+    final map = await _requestJson(
+      method: 'POST',
+      uri: Uri.parse('$base/api/v1/webcams/window/open'),
+      bearerToken: profile.token,
+      body: body,
+      timeout: const Duration(seconds: 30),
+    );
+    return WebcamWindowState.fromJson(map);
+  }
+
+  @override
+  Future<WebcamSnapshotResult> snapshotWebcamToMedia(
+    ConnectionProfile profile,
+    String webcamId,
+  ) async {
+    final base = normalizeBaseUrl(profile.baseUrl);
+    final encodedId = Uri.encodeComponent(webcamId.trim());
+    final map = await _requestJson(
+      method: 'POST',
+      uri: Uri.parse('$base/api/v1/webcams/$encodedId/snapshot'),
+      bearerToken: profile.token,
+      timeout: const Duration(seconds: 30),
+    );
+    return WebcamSnapshotResult.fromJson(map);
+  }
+
+  @override
+  Future<List<WebcamFavoriteItem>> addWebcamFavorite(
+    ConnectionProfile profile, {
+    required String webcamId,
+    String? title,
+    String? location,
+    String? detailUrl,
+  }) async {
+    final base = normalizeBaseUrl(profile.baseUrl);
+    final map = await _requestJson(
+      method: 'POST',
+      uri: Uri.parse('$base/api/v1/webcams/favorites'),
+      bearerToken: profile.token,
+      body: <String, dynamic>{
+        'webcamId': webcamId.trim(),
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        if (location != null && location.trim().isNotEmpty)
+          'location': location.trim(),
+        if (detailUrl != null && detailUrl.trim().isNotEmpty)
+          'detailUrl': detailUrl.trim(),
+      },
+    );
+    final raw = map['favorites'];
+    return raw is List
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(WebcamFavoriteItem.fromJson)
+            .toList()
+        : const <WebcamFavoriteItem>[];
+  }
+
+  @override
+  Future<List<WebcamFavoriteItem>> removeWebcamFavorite(
+    ConnectionProfile profile,
+    String webcamId,
+  ) async {
+    final base = normalizeBaseUrl(profile.baseUrl);
+    final encodedId = Uri.encodeComponent(webcamId.trim());
+    final map = await _requestJson(
+      method: 'DELETE',
+      uri: Uri.parse('$base/api/v1/webcams/favorites/$encodedId'),
+      bearerToken: profile.token,
+    );
+    final raw = map['favorites'];
+    return raw is List
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(WebcamFavoriteItem.fromJson)
+            .toList()
+        : const <WebcamFavoriteItem>[];
   }
 
   @override

@@ -1408,4 +1408,95 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     expect(hopCallsOnBudgetFull).toBe(0);
     expect(budgetFullRes.hopStoppedReason).toBe("budget_full");
   });
+
+  test("tool_search 留空或传 * 返回全量精简分类目录，0 命中返回工具名速览兜底", async () => {
+    ctx = await createTestContext();
+    const registry = new ToolRegistry();
+    registerCoreTier1Tools(registry, {
+      memoryTools: ctx.tools,
+      events: ctx.events,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      saveConfig: (cfg) => saveConfig(ctx!.dataDir, cfg),
+    });
+
+    // 注册 18 个 Tier 3 工具（超过旧 15 条上限），含外部 MCP 与已停用工具
+    for (let i = 1; i <= 16; i++) {
+      registry.register({
+        name: `demo.tool_${String(i).padStart(2, "0")}`,
+        tier: 3,
+        security: "auto",
+        description: `演示扩展工具 ${i}`,
+        tags: ["demo"],
+        parameters: { type: "object", properties: { arg: { type: "string" } }, required: ["arg"] },
+        execute: async () => ({ ok: true, output: "ok" }),
+      });
+    }
+    registry.register({
+      name: "mcp.weather.forecast",
+      tier: 3,
+      security: "auto",
+      description: "查询指定城市的未来天气预报",
+      tags: ["weather", "天气"],
+      parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+      execute: async () => ({ ok: true, output: "sunny" }),
+    });
+    registry.register({
+      name: "demo.disabled_tool",
+      tier: 3,
+      security: "auto",
+      description: "不应出现在目录中的已停用工具",
+      tags: ["demo"],
+      parameters: { type: "object", properties: {} },
+      execute: async () => ({ ok: true, output: "nope" }),
+    });
+    registry.setDisabledTools(["demo.disabled_tool"]);
+
+    const toolCtx: ToolExecutionContext = {
+      turnId: "turn-catalog",
+      sessionId: "sess-catalog",
+      mode: "chat",
+      touchedMemoryPaths: new Set(),
+      expressionCount: 0,
+      expressions: [],
+    };
+
+    // 1) Tier 1 schema 中 query 为非必填
+    const toolSearchDef = registry.getTier1Definitions().find((d) => d.name === "tool_search");
+    expect(toolSearchDef).toBeDefined();
+    expect((toolSearchDef?.parameters as { required?: string[] }).required).toBeUndefined();
+
+    // 2) 不传 query / 传 "" / 传 "*" 均返回全量分类精简目录（不含 params，不卡 15 条上限，排除停用与 Tier 1 工具）
+    for (const args of [{}, { query: "" }, { query: "*" }]) {
+      const res = await registry.invoke("tool_search", args, toolCtx);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain("当前可用扩展工具目录");
+      expect(res.output).toContain("[外部 MCP]");
+      expect(res.output).toContain("mcp.weather.forecast");
+      expect(res.output).toContain("demo.tool_01");
+      expect(res.output).toContain("demo.tool_16");
+      expect(res.output).not.toContain("params:");
+      expect(res.output).not.toContain("demo.disabled_tool");
+      expect(res.output).not.toContain("- read (");
+    }
+
+    // 3) 0 命中时保留原前缀并附带分类工具名速览兜底
+    const missRes = await registry.invoke("tool_search", { query: "完全不存在的关键词xyz" }, toolCtx);
+    expect(missRes.ok).toBe(true);
+    expect(missRes.output).toContain('未找到匹配 "完全不存在的关键词xyz" 的扩展工具。');
+    expect(missRes.output).toContain("可用扩展工具速览");
+    expect(missRes.output).toContain("mcp.weather.forecast");
+    expect(missRes.output).not.toContain("demo.disabled_tool");
+
+    // 4) 命中关键词时仍返回完整精简 params schema，且 limit=NaN 安全回退默认 8
+    const hitRes = await registry.invoke("tool_search", { query: "mcp.weather.forecast" }, toolCtx);
+    expect(hitRes.ok).toBe(true);
+    expect(hitRes.output).toContain("mcp.weather.forecast");
+    expect(hitRes.output).toContain("params:");
+    expect(hitRes.output).toContain('"city"');
+
+    const nanLimitOut = registry.searchExtendedTools("demo.tool", Number.NaN);
+    expect(nanLimitOut).toContain("demo.tool_01");
+    expect(nanLimitOut).toContain("demo.tool_08");
+  });
 });

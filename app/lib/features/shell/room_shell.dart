@@ -290,6 +290,8 @@ class _RoomShellState extends State<RoomShell> {
                                     SpaceHubPage(
                                       controller: widget.controller,
                                       activeSubTab: _activeSpaceSubTab,
+                                      isVisible: activeDestination ==
+                                          RoomNavDestination.desk,
                                       onSelectSubTab: (sub) =>
                                           setState(() => _activeSpaceSubTab = sub),
                                       imagePicker: widget.imagePicker,

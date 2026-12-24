@@ -37,7 +37,7 @@
    - 可通过 `PSYBER_TLS_CERT` 与 `PSYBER_TLS_KEY` 开启原生 HTTPS/TLS 加密传输，且服务端对跨站写请求执行 `Origin` 校验。
 4. **请求鉴权与设备吊销**：
    - 常规 REST：请求头 `Authorization: Bearer <token>`；
-   - SSE `/api/v1/stream` 与媒体 `/api/v1/media/:hash`（兼容 Web `EventSource` / `<img>` 无法带自定义 Header 的场景）：优先读 `Authorization` 头，其次允许 Query `?token=<token>`（服务端访问日志必须自动脱敏 `token=` 参数，绝不打印明文）；
+   - SSE `/api/v1/stream`、媒体 `/api/v1/media/:hash`、窗台实景图 `/api/v1/webcams/:id/image`、书桌原文件 `/api/v1/desk/raw` 与本地音频 `/api/v1/music/local/*`（兼容 Web `EventSource` / `<img>` / 音视频组件无法带自定义 Header 的场景）：优先读 `Authorization` 头，其次允许 Query `?token=<token>`（服务端访问日志必须自动脱敏 `token=` 参数，绝不打印明文）；
    - **设备吊销**：通过 `PATCH /api/v1/settings` 提交 `revokeDeviceIds: string[]`，服务端立即从 `auth.devices[]` 移除对应设备、删除 `credentials.json` 中的 `pushTokens[deviceId]`，并主动关闭该设备的全部活跃 SSE 连接。
 5. **错误码**：缺失、无效或已吊销令牌统一返回 `401 UNAUTHORIZED`。
 
@@ -208,6 +208,11 @@ export interface SanitizedSettings {
 | `POST /api/v1/perception/report` | `{ "sensor": "place" \| "phone" \| "desk", "value": string }` | `{ "ok": true, "recorded": boolean, "event"?: object }`（硬拦截原始 GPS 字段） |
 | `GET /api/v1/perception/ledger` | `?limit=50` 可选 | `{ "enabled": boolean, "sources": { "desk": boolean, "place": boolean, "phone": boolean, "weather": boolean }, "snapshot": { "desk"?: object, "place"?: object, "phone"?: object, "weather"?: object }, "counts": object, "recentEvents": Array<object>, "triggerCount": number }` |
 | `DELETE /api/v1/perception/ledger/:scope` | 无（`:scope` 为 `desk` \| `place` \| `phone` \| `weather` \| `mobile` \| `all`） | `{ "ok": true, "scope": string, "deletedCount": number }`（彻底擦除对应感知数据与账本，擦除权永久归用户） |
+| `GET /api/v1/webcams/window` | 无 | `{ "keyConfigured": boolean, "window": WebcamWindowSnapshot \| null, "favorites": WebcamFavoriteItem[] }` |
+| `POST /api/v1/webcams/window/open` | `{ "webcamId"?: string, "country"?: string, "category"?: string, "near"?: { "lat": number, "lng": number, "radiusKm"?: number } }`（可为空对象） | `{ "ok": true, "window": WebcamWindowSnapshot, "favorites": WebcamFavoriteItem[] }`（非对象 JSON 返 `400 INVALID_JSON`，未配 Key 返 `409 WINDY_KEY_NOT_CONFIGURED`，无活跃点位返 `404 NO_WEBCAM_FOUND`；变更广播 `webcam_window.updated`） |
+| `GET /api/v1/webcams/:id/image` | `?refresh=1` 可选 | 代理二进制光栅图片（`image/jpeg\|png\|webp\|gif`，`image/jpg` 归一化为 `image/jpeg`）+ `X-Content-Type-Options: nosniff` + `Cache-Control: no-store \| private, max-age=60`（先校 Windy Key 再读 90s 图片缓存；`401/403` 自动清对应元数据缓存） |
+| `POST /api/v1/webcams/:id/snapshot` | 无 | `{ "ok": true, "mediaHash": string, "mimeType": string, "window": WebcamWindowSnapshot }`（压缩落盘 `media/`，供发到对话） |
+| `POST /api/v1/webcams/favorites` / `DELETE /api/v1/webcams/favorites/:id` | `POST`: `{ "webcamId": string, "title"?: string, "location"?: string, "detailUrl"?: string }` | `{ "ok": true, "favorites": WebcamFavoriteItem[] }`（上限 30 条，`detailUrl` 强制清洗为无凭据 `http/https`） |
 
 ### 2.4 观影扩展子路由（对齐 `Spec 03` §4.3 与 `API.md` §3）
 
@@ -253,6 +258,7 @@ export interface SanitizedSettings {
 | `desk.updated` | `{ "action"?: string, "path"?: string }` | 共享书桌文件/便利贴/时间胶囊/已看状态变更时多端同步（Spec 09） |
 | `drawer.updated` | `{ "scope"?: "mine"\|"resident"\|"collections", "id"?: string }` | 我的抽屉随手记、私藏匣或 TA 的抽屉目录变更时多端同步（Spec 09） |
 | `drawer.request.updated` | `{ "request": DrawerAccessRequestRecord }` | 双向抽屉查阅请求创建、审批或撤回时多端同步（Spec 09） |
+| `webcam_window.updated` | `{ "window": WebcamWindowSnapshot }` | 共享「双人窗台」由用户或 Psyber（`world_webcam` `view`）换窗时实时同步 |
 | `turn.approval_required` | `{ "approvalId": string, "turnId": string, "toolName": string, "summary": string, "arguments": object, "expiresAt": number }` | 同步高风险工具挂起审批卡（Ring 2） |
 | `turn.approval_resolved` | `{ "approvalId": string, "turnId": string, "decision": "allow"\|"deny", "scope"?: "once"\|"session", "reason"?: string, "resolvedByDevice"?: string }` | 多端同步自动销除待审批弹窗（Ring 2） |
 | `turn.ask_user_required` | `{ "askId": string, "turnId": string, "kind": "single_choice"\|"multi_choice"\|"text"\|"confirm"\|"sensitive_fill", "title"?: string, "question": string, "options"?: AskUserOption[], "allowCustomText"?: boolean, "placeholder"?: string, "confirmLabel"?: string, "sensitive": boolean, "browserFill"?: { "serverId"?: string, "ref": string, "tabId"?: number, "pressEnter"?: boolean, "fieldLabel"?: string }, "expiresAt": number }` | 回合内同步互动卡挂起（含安全盲填直通本机浏览器；冷启动/`sync.reset` 由 `GET /api/v1/chat/history` 的 `pendingAskUser` 恢复） |

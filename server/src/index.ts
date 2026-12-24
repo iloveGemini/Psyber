@@ -88,9 +88,9 @@ import { registerGenerateImageTool } from "./extensions/generate_image.ts";
 import { registerUserPromptHistoryTool } from "./extensions/user_prompt_history.ts";
 import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerMusicListenTool } from "./extensions/music/listen.ts";
-import { registerWebFetchTool } from "./extensions/web_fetch.ts";
+import { registerWebFetchTool, type UrlGuardOptions } from "./extensions/web_fetch.ts";
 import { syncWebSearchToolRegistration } from "./extensions/web_search.ts";
-import { syncWorldWebcamToolRegistration, type WorldWebcamDeps } from "./extensions/world_webcam.ts";
+import { syncWorldWebcamToolRegistration, WorldWebcamService, type WorldWebcamDeps } from "./extensions/world_webcam.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
 import type { NcmApiClient } from "./extensions/music/netease_provider.ts";
 import { MusicService, registerMusicTools } from "./extensions/music/service.ts";
@@ -208,6 +208,8 @@ export interface BootOptions {
   ncmClient?: NcmApiClient;
   /** 可注入 fetch 实现，供离线测试阻断外网请求 */
   fetchImpl?: typeof fetch;
+  /** 可注入看风景 URL 守卫选项（仅离线测试跳过 DNS 解析） */
+  worldWebcamUrlGuard?: UrlGuardOptions;
   /** 观影伴看（cinema）子进程启动器与生命周期参数（默认禁用在 mock fetch 测试里误拉真实系统进程） */
   cinemaProcessSpawner?: CinemaProcessSpawner;
   cinemaAllowAutoSpawn?: boolean;
@@ -906,8 +908,20 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     fetchImpl: opts.fetchImpl,
   });
+  const worldWebcamService = new WorldWebcamService({
+    loadCredentials: () => loadCredentials(dataDir),
+    dataDir,
+    media,
+    clock,
+    fetchImpl: opts.fetchImpl,
+    urlGuard: opts.worldWebcamUrlGuard,
+    onWindowUpdated: (window) => {
+      sse.emit("webcam_window.updated", { window });
+    },
+  });
   const worldWebcamDeps: WorldWebcamDeps = {
     loadCredentials: () => loadCredentials(dataDir),
+    dataDir,
     media,
     clock,
     getChatCapabilities: resolveChatCapsForTools,
@@ -915,6 +929,8 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     mediaDigestClient,
     promptsDir,
     fetchImpl: opts.fetchImpl,
+    urlGuard: opts.worldWebcamUrlGuard,
+    service: worldWebcamService,
   };
   syncWorldWebcamToolRegistration(registry, initialCreds, worldWebcamDeps);
   // 新注册的 Tier 3 工具同步应用已保存的 disabledTools 列表
@@ -3669,7 +3685,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onWebSearchUpdated: (creds) => {
       syncWebSearchToolRegistration(registry, config, creds, webSearchDeps);
     },
+    worldWebcam: worldWebcamService,
     onWorldWebcamUpdated: (creds) => {
+      worldWebcamService.clearCache();
       syncWorldWebcamToolRegistration(registry, creds, worldWebcamDeps);
       registry.setDisabledTools(config.disabledTools ?? []);
     },
