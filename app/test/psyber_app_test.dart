@@ -6189,11 +6189,11 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1. 打开常用活动浮层：内置/自动模式默认不展示「自动拉起」徽章与旧提示
+      // 1. 打开常用活动浮层：内置/自动模式默认不展示「自动拉起」徽章与冗余副标题，直接呈现「开始一起看」入口
       await tester.tap(find.byKey(const Key('right_drawer_button')));
       await tester.pumpAndSettle();
       expect(find.text('自动拉起'), findsNothing);
-      expect(find.text('开启后，发消息时自动附带实时画面与字幕。'), findsOneWidget);
+      expect(find.byKey(const Key('start_activity_button')), findsOneWidget);
 
       // 点击「开始一起看」且自启失败：保留弹窗并展示服务端返回的精确 bridge.error，绝不被重新探测的 ECONNREFUSED 覆盖
       final probesBeforeStart = api.cinemaBridgeProbeCount;
@@ -10936,6 +10936,17 @@ void main() {
       final newDrawerNoteRect =
           tester.getRect(find.byKey(const Key('drawer_new_note_btn')));
       expect(rightActRect.overlaps(newDrawerNoteRect), isFalse);
+
+      // 切换子标签时分段栏垂直位置保持稳定，不上下跳动
+      final notesTabTopBefore =
+          tester.getRect(find.byKey(const Key('drawer_subtab_notes'))).top;
+      await tester.tap(find.byKey(const Key('drawer_subtab_collections')));
+      await tester.pumpAndSettle();
+      final notesTabTopAfter =
+          tester.getRect(find.byKey(const Key('drawer_subtab_notes'))).top;
+      expect(notesTabTopAfter, notesTabTopBefore);
+      await tester.tap(find.byKey(const Key('drawer_subtab_notes')));
+      await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('drawer_new_note_btn')));
       await tester.pumpAndSettle();

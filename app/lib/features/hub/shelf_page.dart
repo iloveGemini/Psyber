@@ -930,11 +930,6 @@ class _ShelfPageState extends State<ShelfPage> {
                           ),
                         ),
                     ] else ...[
-                      Text(
-                        '建一张属于你们两个人的主题歌单，建好后你和${_residentName()}都可以随时往里添歌、写乐评，点一下整张送去唱片角放。',
-                        style: TextStyle(fontSize: 12.5, height: 1.45, color: colors.inkQuiet),
-                      ),
-                      const SizedBox(height: 12),
                       TextField(
                         key: const Key('custom_playlist_name_input'),
                         controller: playlistNameCtrl,
@@ -1768,10 +1763,10 @@ class _ShelfPageState extends State<ShelfPage> {
             const SizedBox(height: 6),
             Text(
               isMusic
-                  ? '听网易云歌曲会自动收进「听过」，反复听的会自动升为「常听」；也可以点右上角「+」搜歌、导入歌单或建一张双人主题歌单。'
+                  ? '听过的歌会自动收录，也可手动添加。'
                   : isBook
-                      ? '点右上角「+」可导入 EPUB / TXT / MD 电子书在暖纸阅读器里直读，也可以手动给纸质书建档记进度与防剧透批注。'
-                      : '用观影伴看追剧时会自动归档到这里，也可以点右上角「+」手动加入片单。',
+                      ? '可导入电子书直读，或手动建档。'
+                      : '伴看追剧会自动归档，也可手动加入。',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
             ),
@@ -2482,7 +2477,7 @@ class _AddBookDialogState extends State<_AddBookDialog> {
                       child: Text(
                         _pickedFiles.isNotEmpty
                             ? '已选 ${_pickedFiles.length} 本（${_formatBytes(totalBytes)}）'
-                            : 'EPUB 会自动提取封面、作者与目录',
+                            : 'EPUB 自动提取封面与目录',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: colors.inkQuiet),
@@ -2566,7 +2561,7 @@ class _AddBookDialogState extends State<_AddBookDialog> {
                 if (isMulti) ...[
                   const SizedBox(height: 8),
                   Text(
-                    '批量导入时将自动读取每本书的书名、作者与封面，下方阅读状态会统一应用。',
+                    '批量导入将自动读取信息，并统一应用下方状态。',
                     style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                   ),
                 ] else ...[

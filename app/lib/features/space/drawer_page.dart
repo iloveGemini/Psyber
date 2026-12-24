@@ -464,15 +464,6 @@ class _DrawerPageState extends State<DrawerPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(PhosphorIconsLight.notebook, size: 32, color: colors.inkFaint),
-            const SizedBox(height: 12),
-            Text(
-              '从左侧打开一条随手记，或写一笔收进自己的抽屉',
-              textAlign: TextAlign.center,
-              style: PsyberTheme.editorialSerif.copyWith(
-                fontSize: 15,
-                color: colors.inkQuiet,
-              ),
-            ),
             const SizedBox(height: 14),
             OutlinedButton.icon(
               onPressed: () => unawaited(_openMyNoteSheet()),
@@ -496,13 +487,17 @@ class _DrawerPageState extends State<DrawerPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(PhosphorIconsLight.bookmarkSimple, size: 32, color: colors.inkFaint),
-              const SizedBox(height: 12),
+              Icon(
+                PhosphorIconsLight.bookmarkSimple,
+                size: 32,
+                color: colors.inkFaint,
+              ),
+              const SizedBox(height: 10),
               Text(
-                '从左侧点选一条私藏，展开阅读与批注',
+                '点选一条私藏',
                 textAlign: TextAlign.center,
                 style: PsyberTheme.editorialSerif.copyWith(
-                  fontSize: 15,
+                  fontSize: 14.5,
                   color: colors.inkQuiet,
                 ),
               ),
@@ -928,13 +923,17 @@ class _DrawerPageState extends State<DrawerPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(PhosphorIconsLight.envelopeSimple, size: 32, color: colors.inkFaint),
-              const SizedBox(height: 12),
+              Icon(
+                PhosphorIconsLight.envelopeSimple,
+                size: 32,
+                color: colors.inkFaint,
+              ),
+              const SizedBox(height: 10),
               Text(
-                '从左侧点选一张门缝纸条，展开细读',
+                '点选一张纸条',
                 textAlign: TextAlign.center,
                 style: PsyberTheme.editorialSerif.copyWith(
-                  fontSize: 15,
+                  fontSize: 14.5,
                   color: colors.inkQuiet,
                 ),
               ),
@@ -1302,108 +1301,118 @@ class _DrawerPageState extends State<DrawerPage> {
           dotOnly: !isSplit,
           onTap: () => setState(() => _activeTab = 3),
         );
-        final scopeSubtitle = switch (widget.scope) {
-          DrawerDisplayScope.myOnly => '仅自己可见的私密格子',
-          DrawerDisplayScope.residentOnly => '露标题清单与双向查阅请求',
-          DrawerDisplayScope.all => '各自收着的私密格子',
-        };
-        final headerBar = Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (widget.embedded)
-              Padding(
+        final segmentedBar = Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: colors.celadonWash,
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: isSplit
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    segmentNotes,
+                    const SizedBox(width: 2),
+                    segmentCollections,
+                    const SizedBox(width: 2),
+                    segmentDoorNotes,
+                    if (widget.scope == DrawerDisplayScope.all) ...[
+                      const SizedBox(width: 2),
+                      segmentResident,
+                    ],
+                  ],
+                )
+              : Row(
+                  children: [
+                    Expanded(child: segmentNotes),
+                    const SizedBox(width: 2),
+                    Expanded(child: segmentCollections),
+                    const SizedBox(width: 2),
+                    Expanded(child: segmentDoorNotes),
+                    if (widget.scope == DrawerDisplayScope.all) ...[
+                      const SizedBox(width: 2),
+                      Expanded(child: segmentResident),
+                    ],
+                  ],
+                ),
+        );
+        final isEmbeddedMyOnlySplit =
+            widget.embedded &&
+            isSplit &&
+            widget.scope == DrawerDisplayScope.myOnly;
+        final showEmbeddedHeaderRow =
+            widget.embedded &&
+            !isEmbeddedMyOnlySplit &&
+            widget.scope != DrawerDisplayScope.residentOnly;
+        final headerBar = isEmbeddedMyOnlySplit
+            ? Padding(
                 padding: EdgeInsets.fromLTRB(
                   leftHeaderPad,
-                  (isSplit && !isScoped) ? 16 : 8,
+                  10,
                   rightHeaderPad,
-                  (isSplit && !isScoped) ? 8 : 6,
+                  10,
                 ),
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 30),
+                  constraints: const BoxConstraints(minHeight: 34),
                   child: Row(
                     children: [
                       Expanded(
-                        child: (isSplit && !isScoped)
-                            ? Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    '抽屉',
-                                    style: PsyberTheme.editorialSerif.copyWith(
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w600,
-                                      color: colors.inkDeep,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    scopeSubtitle,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      color: colors.inkQuiet,
-                                    ),
-                                  ),
-                                ],
-                              )
-                            : Text(
-                                scopeSubtitle,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: colors.inkQuiet,
-                                ),
-                              ),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: segmentedBar,
+                        ),
                       ),
+                      const SizedBox(width: 12),
                       newNoteBtn,
                     ],
                   ),
                 ),
-              ),
-            if (widget.scope != DrawerDisplayScope.residentOnly)
-              Padding(
-                padding: EdgeInsets.fromLTRB(
-                  isSplit ? leftHeaderPad : 16,
-                  2,
-                  16,
-                  10,
-                ),
-                child: Container(
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: colors.celadonWash,
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: isSplit
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
+              )
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (showEmbeddedHeaderRow)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        leftHeaderPad,
+                        (isSplit && !isScoped) ? 16 : 8,
+                        rightHeaderPad,
+                        (isSplit && !isScoped) ? 8 : 6,
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 30),
+                        child: Row(
                           children: [
-                            segmentNotes,
-                            const SizedBox(width: 2),
-                            segmentCollections,
-                            const SizedBox(width: 2),
-                            segmentDoorNotes,
-                            if (widget.scope == DrawerDisplayScope.all) ...[
-                              const SizedBox(width: 2),
-                              segmentResident,
-                            ],
-                          ],
-                        )
-                      : Row(
-                          children: [
-                            Expanded(child: segmentNotes),
-                            const SizedBox(width: 2),
-                            Expanded(child: segmentCollections),
-                            const SizedBox(width: 2),
-                            Expanded(child: segmentDoorNotes),
-                            if (widget.scope == DrawerDisplayScope.all) ...[
-                              const SizedBox(width: 2),
-                              Expanded(child: segmentResident),
-                            ],
+                            if (isSplit && !isScoped)
+                              Expanded(
+                                child: Text(
+                                  '抽屉',
+                                  style: PsyberTheme.editorialSerif.copyWith(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.inkDeep,
+                                  ),
+                                ),
+                              )
+                            else
+                              const Spacer(),
+                            newNoteBtn,
                           ],
                         ),
-                ),
-              ),
-          ],
-        );
+                      ),
+                    ),
+                  if (widget.scope != DrawerDisplayScope.residentOnly)
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        isSplit ? leftHeaderPad : 16,
+                        showEmbeddedHeaderRow ? 2 : 10,
+                        16,
+                        10,
+                      ),
+                      child: segmentedBar,
+                    ),
+                ],
+              );
 
         Widget mainBody;
         if (_loading) {
@@ -1549,7 +1558,7 @@ class _DrawerPageState extends State<DrawerPage> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '默认连标题也完全隐身，对方绝看不到。写完可以随时「摆上书桌」永久共享，或「递给 TA 看一次」。',
+                      '默认完全私密，对方不可见。',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 12.5, height: 1.55, color: colors.inkQuiet),
                     ),
@@ -1740,7 +1749,7 @@ class _DrawerPageState extends State<DrawerPage> {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      '聊天里遇到戳中的一句话或图片，长按或悬停点「收进我的抽屉」，就会安安静静收在这里。',
+                      '聊天中收藏的话语或图片会留在这里。',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 12.5, height: 1.55, color: colors.inkQuiet),
                     ),
@@ -1989,7 +1998,7 @@ class _DrawerPageState extends State<DrawerPage> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '门关着时从门缝塞进来的纸条，和$residentName留给你的字句，都会安安静静收在这里。',
+                    '关门时的门缝纸条会收在这里。',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 12.5,
@@ -2207,7 +2216,7 @@ class _DrawerPageState extends State<DrawerPage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '这里只列出$residentName抽屉里露出标题的条目；双方都无法直接翻看彼此抽屉，想看可以礼貌发请求。',
+                    '仅展示$residentName露出的标题，需请求才能翻看。',
                     style: TextStyle(fontSize: 12, height: 1.45, color: colors.inkQuiet),
                   ),
                 ),
@@ -2706,7 +2715,7 @@ class _MyDrawerNoteSheetState extends State<_MyDrawerNoteSheet> {
                 minLines: 6,
                 maxLines: 14,
                 decoration: const InputDecoration(
-                  hintText: '安心写给自己看，默认完全私密…',
+                  hintText: '写给自己看…',
                   border: OutlineInputBorder(),
                 ),
               ),

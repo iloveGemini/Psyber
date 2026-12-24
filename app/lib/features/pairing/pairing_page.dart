@@ -258,11 +258,6 @@ class _PairingPageState extends State<PairingPage> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '连接到常驻在后台的 Psyber 空间，窗口只是推开那扇门的地方。',
-                    style: TextStyle(fontSize: 13.5, color: colors.inkQuiet, height: 1.5),
-                  ),
                   if (_localHint != null) ...[
                     const SizedBox(height: 16),
                     Container(
@@ -353,9 +348,7 @@ class _PairingPageState extends State<PairingPage> {
                         const SizedBox(height: 8),
                         if (_discovered.isEmpty)
                           Text(
-                            _scanningLan
-                                ? '正在局域网内寻找 Psyber 服务…'
-                                : '未发现局域网实例，可扫码配对或手动填写地址。',
+                            _scanningLan ? '正在局域网内寻找 Psyber 服务…' : '未发现局域网实例',
                             style: TextStyle(fontSize: 12, color: colors.inkQuiet),
                           )
                         else
@@ -617,7 +610,7 @@ class _PasteQrPayloadDialogState extends State<_PasteQrPayloadDialog> {
               ),
               const SizedBox(height: 6),
               Text(
-                '粘贴桌面端复制的二维码 JSON 内容，将自动解析地址与一次性配对码并连接。',
+                '粘贴配对二维码 JSON 内容即可自动连接。',
                 style: TextStyle(fontSize: 12, color: colors.inkQuiet),
               ),
               const SizedBox(height: 12),

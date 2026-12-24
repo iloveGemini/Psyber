@@ -689,7 +689,7 @@ class _DeskPageState extends State<DeskPage> {
             Padding(
               padding: const EdgeInsets.only(bottom: 16),
               child: Text(
-                '还没有置顶便利贴，随时往桌顶啪叽粘一张提醒或吐槽…',
+                '暂无置顶便利贴',
                 style: TextStyle(fontSize: 12, color: colors.inkFaint),
               ),
             )
@@ -775,7 +775,7 @@ class _DeskPageState extends State<DeskPage> {
             _EmptyHintCard(
               icon: PhosphorIconsLight.desk,
               title: '书桌现在干干净净',
-              subtitle: '可以随手写一张便签、贴一张今日清单，或从「抽屉」把想共享的笔记摆上桌。',
+              subtitle: '便签、清单或共享笔记会摆在这里。',
               actionLabel: '写第一张纸条',
               onAction: () => unawaited(_openNoteEditor()),
             )
@@ -872,15 +872,6 @@ class _DeskPageState extends State<DeskPage> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(PhosphorIconsLight.desk, size: 32, color: colors.inkFaint),
-            const SizedBox(height: 12),
-            Text(
-              '从左侧挑一张纸页展开，或顺手写一张摆上桌',
-              textAlign: TextAlign.center,
-              style: PsyberTheme.editorialSerif.copyWith(
-                fontSize: 15,
-                color: colors.inkQuiet,
-              ),
-            ),
             const SizedBox(height: 14),
             OutlinedButton.icon(
               onPressed: () => unawaited(_openNoteEditor()),
@@ -954,37 +945,19 @@ class _DeskPageState extends State<DeskPage> {
                         ),
                         child: Row(
                           children: [
-                            Expanded(
-                              child: widget.compactEmbeddedHeader
-                                  ? Text(
-                                      '你与$residentName共用的桌面',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: colors.inkQuiet,
-                                      ),
-                                    )
-                                  : Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          '书桌',
-                                          style: PsyberTheme.editorialSerif.copyWith(
-                                            fontSize: 20,
-                                            fontWeight: FontWeight.w600,
-                                            color: colors.inkDeep,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          '你与$residentName共用的桌面',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            color: colors.inkQuiet,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                            ),
+                            if (widget.compactEmbeddedHeader)
+                              const Spacer()
+                            else
+                              Expanded(
+                                child: Text(
+                                  '书桌',
+                                  style: PsyberTheme.editorialSerif.copyWith(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w600,
+                                    color: colors.inkDeep,
+                                  ),
+                                ),
+                              ),
                             newNoteButton,
                           ],
                         ),
@@ -1036,12 +1009,7 @@ class _DeskPageState extends State<DeskPage> {
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                   child: Row(
                     children: [
-                      Expanded(
-                        child: Text(
-                          '你与$residentName共用的桌面',
-                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                        ),
-                      ),
+                      const Spacer(),
                       newNoteButton,
                     ],
                   ),
@@ -1067,22 +1035,13 @@ class _DeskPageState extends State<DeskPage> {
         backgroundColor: colors.mineralCanvas,
         surfaceTintColor: Colors.transparent,
         elevation: 0,
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '书桌',
-              style: PsyberTheme.editorialSerif.copyWith(
-                fontSize: 18,
-                fontWeight: FontWeight.w600,
-                color: colors.inkDeep,
-              ),
-            ),
-            Text(
-              '你与$residentName共用的桌面 · 放上来即永久共享',
-              style: TextStyle(fontSize: 11, color: colors.inkQuiet),
-            ),
-          ],
+        title: Text(
+          '书桌',
+          style: PsyberTheme.editorialSerif.copyWith(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: colors.inkDeep,
+          ),
         ),
         actions: [
           Padding(
@@ -1960,7 +1919,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                   controller: _folderCtrl,
                   onChanged: (_) => setState(() {}),
                   decoration: const InputDecoration(
-                    hintText: '所属文件夹（留空放在根目录，如 trips/kyoto）',
+                    hintText: '文件夹（可选，如 trips/kyoto）',
                     isDense: true,
                     border: OutlineInputBorder(),
                   ),
@@ -1971,7 +1930,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                 key: const Key('desk_note_title_input'),
                 controller: _titleCtrl,
                 decoration: const InputDecoration(
-                  hintText: '标题（可留空自动生成）',
+                  hintText: '标题（可选）',
                   isDense: true,
                   border: OutlineInputBorder(),
                 ),
@@ -1985,7 +1944,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                 decoration: InputDecoration(
                   hintText: _kind == 'checklist'
                       ? '用 - [ ] 写清单项，每行一条'
-                      : '随手写点什么放到书桌上，对方下次聊天时会自然看到…',
+                      : '写点什么摆上书桌…',
                   border: const OutlineInputBorder(),
                 ),
               ),

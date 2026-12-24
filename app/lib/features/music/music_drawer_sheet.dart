@@ -782,7 +782,7 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
             const SizedBox(height: 12),
             Text(
               isNoise
-                  ? '环境白噪音 · ${_noiseName(state.activeNoiseTrack)}'
+                  ? '白噪音 · ${_noiseName(state.activeNoiseTrack)}'
                   : (track?.title ?? '尚未选曲'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -793,18 +793,16 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                 color: colors.inkDeep,
               ),
             ),
-            const SizedBox(height: 3),
-            Text(
-              isNoise
-                  ? (_music.isPlaying ? '原生声景持续合成中' : '点击播放开启环境白噪音')
-                  : (track != null
-                      ? '${track.artist}${track.album != null && track.album!.isNotEmpty ? ' · ${track.album}' : ''}'
-                      : '搜索歌曲、逛逛歌单，或开启无限漫游'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-            ),
+            if (!isNoise && track != null) ...[
+              const SizedBox(height: 3),
+              Text(
+                '${track.artist}${track.album != null && track.album!.isNotEmpty ? ' · ${track.album}' : ''}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+              ),
+            ],
             if (showQuality || showLike || _music.isFmMode) ...[
               const SizedBox(height: 8),
               Row(
@@ -867,7 +865,7 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                     children: [
                       Text(
                         isNoise
-                            ? '环境白噪音 · ${_noiseName(state.activeNoiseTrack)}'
+                            ? '白噪音 · ${_noiseName(state.activeNoiseTrack)}'
                             : (track?.title ?? '尚未选曲'),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -877,17 +875,15 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                           color: colors.inkDeep,
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        isNoise
-                            ? (_music.isPlaying ? '原生声景持续合成中' : '点击播放开启环境白噪音')
-                            : (track != null
-                                ? '${track.artist}${track.album != null && track.album!.isNotEmpty ? ' · ${track.album}' : ''}'
-                                : '搜索歌曲、逛逛歌单，或开启无限漫游'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                      ),
+                      if (!isNoise && track != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '${track.artist}${track.album != null && track.album!.isNotEmpty ? ' · ${track.album}' : ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1180,7 +1176,7 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                 controller: _searchController,
                 style: TextStyle(fontSize: 13, color: colors.inkDeep),
                 decoration: InputDecoration(
-                  hintText: '搜歌名或歌手（支持本地曲库 & 网易云）',
+                  hintText: '搜歌名或歌手',
                   hintStyle: TextStyle(fontSize: 12.5, color: colors.inkFaint),
                   isDense: true,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -1233,7 +1229,7 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 16),
             child: Text(
-              '输入关键词后搜索；本地曲库（当前 ${_music.overview.localTrackCount} 首）也支持留空直接列出。',
+              '留空搜索可列出本地曲库（${_music.overview.localTrackCount} 首）',
               style: TextStyle(fontSize: 12, color: colors.inkFaint),
             ),
           )
@@ -1597,25 +1593,23 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '私人漫游 · 无限电台',
+                          '私人漫游',
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w600,
                             color: colors.inkDeep,
                           ),
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          isFm
-                              ? (_music.isRefillingStream
-                                  ? '正在为你续载下一批漫游曲目…'
-                                  : '自动续播已就绪 · 听完不停歇')
-                              : '随心无限流，余量不足时自动拉取下一批曲目',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: isFm ? colors.accent : colors.inkQuiet,
+                        if (isFm) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            _music.isRefillingStream ? '续载中…' : '自动续播中',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.accent,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),
@@ -1895,7 +1889,7 @@ class _MusicDrawerContentState extends State<_MusicDrawerContent> {
           ),
           const SizedBox(height: 6),
           Text(
-            '默认极高（320k）；无损 / 高清臻音 / 超清母带需网易云 VIP，单曲不支持时会自动回落极高音质。',
+            '无损及以上需网易云 VIP，不支持时自动回落极高',
             style: TextStyle(fontSize: 11, color: colors.inkFaint, height: 1.4),
           ),
         ],

@@ -714,7 +714,7 @@ class _CinemaSnapshotDetailContentState
                         children: [
                           Expanded(
                             child: Text(
-                              '本轮剧情摘要（供回顾上下文）',
+                              '本轮剧情摘要',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
@@ -871,15 +871,10 @@ class _CinemaSnapshotDetailContentState
                     ),
                   ),
                 ),
-                const SizedBox(height: 5),
-                Text(
-                  '本轮随消息送给 AI 的 2×2 四宫格（#1左上 → #4右下；跨轮不留存进对话历史）',
-                  style: TextStyle(fontSize: 11, color: colors.inkFaint),
-                ),
               ],
               const SizedBox(height: 14),
               Text(
-                '本轮送出的台词与画面时间轴',
+                '台词与画面时间轴',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
