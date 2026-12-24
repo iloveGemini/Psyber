@@ -68,6 +68,8 @@ export const MAX_MEMORY_READ_CHARS = 8_000;
 
 export { sliceTextByLines };
 
+export const STYLE_ANCHOR_MAX_CHARS = 200;
+
 const FIXED_WRITABLE_FILES = new Set([
   "core/self.md",
   "core/user.md",
@@ -77,6 +79,7 @@ const FIXED_WRITABLE_FILES = new Set([
   "core/state.md",
   "core/glossary.md",
   "core/dates.md",
+  "core/style_anchor.md",
   "threads/REGISTRY.yaml",
   "entities/REGISTRY.yaml",
   "lessons/REGISTRY.yaml",
@@ -377,6 +380,18 @@ export class MemoryTools {
       };
     }
 
+    if (rel === "core/style_anchor.md") {
+      const body = parsed.body.trim();
+      const bodyLen = Array.from(body).length;
+      if (bodyLen > STYLE_ANCHOR_MAX_CHARS) {
+        return {
+          error: `style_anchor.md 正文最多 ${STYLE_ANCHOR_MAX_CHARS} 字，当前 ${bodyLen} 字，请精简后再写`,
+          note: "",
+        };
+      }
+      return { error: null, note: "" };
+    }
+
     // 时间梗概硬门禁（借鉴 Psyche writeGist：超字数、挂 [[短标题]] 或带排版噪音直接拒写退回重写）
     const gistSpan = gistSpanFromPath(rel);
     if (gistSpan) {
@@ -469,7 +484,7 @@ export class MemoryTools {
     if (!rel || !isAllowedWritePath(rel)) {
       return {
         ok: false,
-        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates}.md、{threads,entities,lessons}/REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md、threads/<space>/[<子目录>/]<topic>.md、entities/<category>/<slug>.md，或 favorite/lessons/sensitive 下平铺及最多 2 层子目录的 .md 文件）`,
+        output: `不允许${actionLabel}路径 "${rawPath}"（仅允许 core/{self,user,boundaries,mirror,open,state,glossary,dates,style_anchor}.md、{threads,entities,lessons}/REGISTRY.yaml、gists/{days,weeks,months,years}/*.md、reflections/{days,weeks,months,years}/*.md、episodes/YYYY/MM/DD/ep-*.md、threads/<space>/[<子目录>/]<topic>.md、entities/<category>/<slug>.md，或 favorite/lessons/sensitive 下平铺及最多 2 层子目录的 .md 文件）`,
       };
     }
     const abs = path.join(this.memoryDir, rel);

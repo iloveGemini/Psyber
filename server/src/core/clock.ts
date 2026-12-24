@@ -272,6 +272,69 @@ export function formatTurnTimeHint(
   return `[${localDateTime(nowMs, timeZone)} · ${gapLabel}]`;
 }
 
+export interface TurnEnvelope {
+  time: string;
+  gap?: string | null;
+  items: string[];
+  rendered: string;
+}
+
+/**
+ * 统一的系统时间与一次性变动信封（<turn_event>）：
+ * - 当距上轮有效互动超过 thresholdMs（默认 30 分钟），或存在至少一条一次性变动事件（items）时触发；
+ * - 只要触发，必带 `time="YYYY-MM-DD HH:mm"`；
+ * - 距上轮 > thresholdMs 必带 `gap="..."`；若仅有事件且间隔在 10~30 分钟内，也顺带标 `gap="过了一会儿"`；
+ * - 无 items 时输出自闭合 `<turn_event time="..." gap="..." />`，有 items 时每条一行 `- ...`。
+ */
+export function buildTurnEnvelope(opts: {
+  prevInteractionMs: number | null | undefined;
+  nowMs: number;
+  timeZone: string;
+  items?: string[];
+  thresholdMs?: number;
+}): TurnEnvelope | null {
+  const thresholdMs = opts.thresholdMs ?? TURN_TIME_HINT_THRESHOLD_MS;
+  const cleanItems = (opts.items ?? [])
+    .map((s) =>
+      s
+        .replace(/\r?\n+/g, " ")
+        // 避免书名/批注/书桌标题中含闭合标签时提前截断 <turn_event> 信封
+        .replace(/<(\/?turn_event)\b/gi, "&lt;$1")
+        .trim(),
+    )
+    .filter(Boolean);
+  const deltaMs =
+    typeof opts.prevInteractionMs === "number" && Number.isFinite(opts.prevInteractionMs)
+      ? opts.nowMs - opts.prevInteractionMs
+      : null;
+  const hasLongGap =
+    deltaMs !== null && Number.isFinite(deltaMs) && deltaMs > thresholdMs;
+
+  if (!hasLongGap && cleanItems.length === 0) return null;
+
+  let gapLabel: string | null = null;
+  if (deltaMs !== null && Number.isFinite(deltaMs)) {
+    const rawGap = gapHint(deltaMs);
+    if (rawGap) {
+      gapLabel = rawGap.replace(/^（/, "").replace(/）$/, "");
+    }
+  }
+
+  const time = localDateTime(opts.nowMs, opts.timeZone);
+  const gapAttr = gapLabel ? ` gap="${gapLabel}"` : "";
+  const rendered =
+    cleanItems.length === 0
+      ? `<turn_event time="${time}"${gapAttr} />`
+      : `<turn_event time="${time}"${gapAttr}>\n${cleanItems.map((it) => `- ${it}`).join("\n")}\n</turn_event>`;
+
+  return {
+    time,
+    ...(gapLabel ? { gap: gapLabel } : {}),
+    items: cleanItems,
+    rendered,
+  };
+}
+
 /** 按实例时区返回中文星期短语（供 <runtime weekday="..." /> 注入） */
 export function localWeekday(epochMs: number, timeZone: string): string {
   const short = new Intl.DateTimeFormat("en-US", {

@@ -68,12 +68,14 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
     const dataDir = await makeTempDir("psyber-hub-perception-");
     const clock = new VirtualClock(Date.UTC(2026, 11, 18, 12, 0, 0), "Asia/Shanghai");
     const seenPrompts: string[] = [];
+    const seenSystemPrompts: string[] = [];
 
     const chatModel: ChatModelClient = {
       contextWindow: 100_000,
       modelId: "mock-chat",
       async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
         seenPrompts.push(extractLastUserText(req));
+        seenSystemPrompts.push(req.systemPrompt);
         yield { type: "text_delta", delta: "收到啦" };
       },
     };
@@ -129,13 +131,17 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
         body: "这是 Roy 留在第 8 章的感想",
       });
 
-      // 2. 第一轮对话：应注入 <activity_hub>，包含双人进度与批注提示，但绝不泄漏剧透正文/摘录
+      // 2. 第一轮对话：Layer 1 <session_baseline><activity_hub> 包含双人进度，Layer 2 <turn_event> 包含批注提示，绝不泄漏剧透正文/摘录
       const prompt1 = await sendChatAndWait(rt, token, "在干嘛", seenPrompts);
-      expect(prompt1).toContain("<activity_hub>");
-      expect(prompt1).toContain("《三体》");
-      expect(prompt1).toContain("对方第 5 章");
-      expect(prompt1).toContain("我第 1 章");
-      expect(prompt1).toContain("含1条剧透折叠");
+      const sys1 = seenSystemPrompts[0] ?? "";
+      expect(sys1).toContain("<session_baseline>");
+      expect(sys1).toContain("<activity_hub>");
+      expect(sys1).toContain("《三体》");
+      expect(sys1).toContain("对方第 5 章");
+      expect(sys1).toContain("我第 1 章");
+      expect(prompt1).toContain("<turn_event ");
+      expect(prompt1).toContain("防剧透已折叠");
+      expect(prompt1).not.toContain("新留1条批注");
       expect(prompt1).not.toContain(secretBody);
       expect(prompt1).not.toContain("剧透绝密摘录片段");
 
@@ -154,15 +160,15 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
       const unnoticed = rt.events.listUnnoticedEvents(20);
       const openedEvents = unnoticed.filter((e) => e.kind === "hub.note.opened");
       expect(openedEvents.length).toBe(1);
-      // 仅作为 <events_notice> 与 Pulse 的内部回执，绝不混入前台对话时间线
+      // 仅作为 <turn_event> 与 Pulse 的内部回执，绝不混入前台对话时间线
       const historyItems = rt.events.listHistory({ limit: 50 }).items;
       expect(historyItems.some((e) => e.kind === "hub.note.opened")).toBe(false);
 
-      // 4. 第二轮对话：<events_notice> 应包含拆阅回执，且 <activity_hub> 不再重复“对方近期架上动向”
+      // 4. 第二轮对话：<turn_event> 应包含拆阅回执，且不再重复架上旧动向
       const prompt2 = await sendChatAndWait(rt, token, "刚刚看了你的批注", seenPrompts);
-      expect(prompt2).toContain("<events_notice>");
+      expect(prompt2).toContain("<turn_event ");
       expect(prompt2).toContain("拆阅了你在《三体》（第 8 章）的剧透折叠批注");
-      expect(prompt2).not.toContain("对方近期架上动向");
+      expect(prompt2).not.toContain("架上动向");
 
       // 5. 第三轮对话：events_notice 游标已消费，不再重复注入 hub.note.opened
       const prompt3 = await sendChatAndWait(rt, token, "继续聊", seenPrompts);
@@ -258,12 +264,11 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
       expect(drawerSignals.join("\n")).not.toContain(hiddenSecretTitle);
       expect(drawerSignals.join("\n")).not.toContain(visibleSecretBody);
 
-      // 4. 第一轮对话：应同时注入 <desk>（含共写清单 + 非 .md 文件）与 <events_notice>（仅含开放标题）
+      // 4. 第一轮对话：应通过 Layer 2 <turn_event> 一次性注入书桌变动（含共写清单 + 非 .md 文件）与抽屉新露出开放标题
       const prompt1 = await sendChatAndWait(rt, token, "我改了下桌上的清单", seenPrompts);
-      expect(prompt1).toContain("<desk>");
+      expect(prompt1).toContain("<turn_event ");
       expect(prompt1).toContain("《周末采购清单》");
-      expect(prompt1).toContain("旅行预算.csv（新文件）");
-      expect(prompt1).toContain("<events_notice>");
+      expect(prompt1).toContain("旅行预算.csv");
       expect(prompt1).toContain("对方抽屉新露出或更新了开放标题的笔记");
       expect(prompt1).toContain(`「${visibleTitle}」`);
       expect(prompt1).not.toContain(hiddenSecretTitle);
@@ -278,7 +283,7 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
 
       // 5. 第二轮对话：无新改动时，不再重复提示书桌变动和抽屉开放标题更新
       const prompt2 = await sendChatAndWait(rt, token, "嗯嗯", seenPrompts);
-      expect(prompt2).not.toContain("对方最近在书桌上放了或改动了以下内容");
+      expect(prompt2).not.toContain("书桌变动");
       expect(prompt2).not.toContain("对方抽屉新露出或更新了开放标题的笔记");
     } finally {
       await rt.stop();
@@ -358,6 +363,25 @@ describe("Spec 07 Phase 2c + Spec 09 书桌/抽屉感知闭环", () => {
       const pulseSignals = rt.hub.getPulseSignals(0);
       expect(pulseSignals.length).toBeGreaterThan(0);
       expect(pulseSignals.join("\n")).toContain("银河帝国");
+
+      // 2b. 验证 buildDelta 超 2 部作品有新批注与超 3 部作品有变动时输出汇总提示且 emoji 标题不截断代理对
+      const extraEmojiBooks = ["一二三四五六七八九十一二三四五六七🌟二", "甲乙丙丁戊己庚辛壬癸甲乙丙丁戊", "子丑寅卯辰巳午未申酉子丑寅卯辰"];
+      for (let i = 0; i < extraEmojiBooks.length; i++) {
+        clock.advance(100);
+        const bk = rt.hub.createItem({
+          kind: "book",
+          title: extraEmojiBooks[i]!,
+          createdBy: "user",
+          status: "want",
+          autoEnrich: false,
+        });
+        clock.advance(100);
+        rt.hub.addNote(bk.item.id, "user", { anchorOrder: 1, anchorLabel: "第 1 章", body: `批注 ${i}` });
+      }
+      const deltaRes = rt.hub.buildDelta(0);
+      expect(deltaRes.lines.some((l) => l.includes("另有 2 部作品也有新批注"))).toBe(true);
+      expect(deltaRes.lines.join("\n")).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+      expect(deltaRes.lines.join("\n")).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
 
       // 3. 关闭 hub.enabled 后，buildRuntimeContext 与 getPulseSignals 均应静默返回空
       rt.config.hub = { ...rt.config.hub!, enabled: false };

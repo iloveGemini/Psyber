@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-24（修复主动唤醒途中收到用户消息时的未回计数竞态，并为影院主动搭话拦截补齐去重日志）。
+> 最后更新：2026-12-24（三层 `<runtime_context>` 拆分、自定义 `core/style_anchor.md` 与 Review P1–P3 加固）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **三层 `<runtime_context>` 拆分、自定义 `core/style_anchor.md` 与 Review P1–P3 加固（`server/` + `prompts/` + `docs/`，2026-12-24）**：将上下文拆为 Layer 1 会话冻结基线 `<session_baseline>`（`short_term_state`/`upcoming_dates`/`user_status`/`resident_status`/置顶 `<desk>`/在读 `<activity_hub>`）、Layer 2 一次性变动信封 `<turn_event>`（`metadata.turnEnvelope`，向下兼容旧版 `metadata.timeHint`）与 Layer 3 极简 `<runtime_context>`（`notes=0` 省略属性、`<events_notice>` 仅保留待审批抽屉请求）；`<style_anchor>` 改为仅读 `memory/core/style_anchor.md`（写前校验与读时兜底均限 200 码点，留空即关闭不回退 `prompts/style-anchor.md`）。Review 加固：`metadata.turnEnvelope` 推迟至 `producedNonSilentTurn` 落盘（修复失败重试跳过游标推进与重复注入）、静默 `wake` 仅落纯时间/间隔自闭合标签（不固化未消费事件）、跨日清空短期状态补发通知、`core/state.md` 长期主线改按 `lastAnnouncedStateLongTerm` 追踪修复 `A->B->A` 漏报、`userStatus`/`residentStatus` 变更键去 `updatedAt` 防误报、`buildTurnEnvelope` 转义闭合标签、`hub.buildDelta` 放宽批注查询至 50 并追加超限汇总行、三处新增截断改用码点安全切分；同步 `prompts/main.md`（`v36`）、`prompts/README.md`、`prompts/style-anchor.md` 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)；修复 `server/tests/runtime_context_layers.test.ts` 5 处 TS 错误并补齐全部回归用例。
 - **主动唤醒未回计数与跨会话竞态修复、影院拦截去重日志（`server/`，2026-12-24）**：`index.ts` 新增单调递增 `userMessageSeq`（在 `onUserMessagePersisted` 递增），`executeWakeTurn` 与 `tickCinemaRelay` 仅在唤醒期间无新用户消息到达时才递增未回计数；`tickCinemaRelay` 在会话切换时跳过回写冷却、报错退避、已评水位、未回计数与 `acknowledgeRelayUpTo`，拦截分支补齐按 `sessionId:blockReason:watermark` 去重的精简日志 `[psyber] cinema proactive wake blocked: ...`，并补齐 `cinema_activity.test.ts` 与 `runtime_boot_and_backup.test.ts` 回归用例。
 - **「双人窗台」与 `tool_search` 分类目录及 Review P0–P3 收口（`server/` + `app/` + `docs/`，2026-12-24）**：
   - 后端：`WorldWebcamService` 统一复用缓存/SSRF/持久化（共享 `/api/v1/webcams/*` 路由、`webcam_window.updated` SSE）；补回 `x-content-type-options: nosniff`、`image/jpg -> image/jpeg` 归一化与 `sanitizeDetailUrl`（含 `parseSafeHttpUrl` 2048 字上限与 `addFavorite` 拒危险协议/凭据）；修复 `ensureStateLoaded` 并发覆盖与 `saveState` 临时文件竞态，新增 `cacheEpoch` 防清/换 Key 后在途请求回写缓存，限制 `webcamByIdCache`（256）与 `imageCache`（先清过期再 FIFO）上限；`readWindyErrorDetail` 防超时流 unhandled rejection / `releaseLock` 异常；先校 `windyApiKey` 再读图片缓存并在密钥变更时 `clearCache()`，过滤离线点位并 `cancel()` 错误响应体；`POST /window/open` 与 `/favorites` 拦截非对象 JSON（`400`）；对齐 Windy OpenAPI v3 官方 18 项 `categories` 枚举（`harbor` 自动归一为 `port`，拒 `sunset`/`snow` 并透传 Windy 400 `message`）。`tool_search` 支持留空/`"*"` 返回全量分类精简目录（≤8000 字）与 0 命中速览兜底，修复 `limit=NaN` 回退默认 `8` 与 Unicode 码点安全切分；同步 `direct_engine.test.ts` 对齐 `prompts/main.md` v35。
@@ -69,7 +70,7 @@
 - **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
 
 ## 2. 验证结果
-- **`server/`（2026-12-24）**：`bun run typecheck` 零错误；`cinema_activity.test.ts` + `runtime_boot_and_backup.test.ts` **25/25 pass**（603 断言；其余 67 文件全量前序全过）。
+- **`server/`（2026-12-24）**：`bun run typecheck` 零错误；前序全量 `bun test` **445/446 pass**（仅新测试 mock 队列 1 例失败），修复该 mock 并补 `hub.buildDelta` 汇总/emoji 回归后 `runtime_context_layers.test.ts` + `hub_space_perception.test.ts` **8/8 pass**（116 断言，合计 446/446）。
 - **`app/`（2026-12-24）**：`flutter analyze --no-pub` 零问题；全量 `flutter test` **188/188 pass**。
 - **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。

@@ -41,6 +41,7 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
     const dataDir = await makeTempDir("psyber-space-desk-");
     const clock = new VirtualClock(Date.UTC(2026, 11, 9, 10, 0, 0), "Asia/Shanghai");
     const seenPrompts: string[] = [];
+    const seenSystemPrompts: string[] = [];
     let streamCalls = 0;
 
     const chatModel: ChatModelClient = {
@@ -51,6 +52,7 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
         const last = req.messages[req.messages.length - 1];
         const text = typeof last?.content === "string" ? last.content : "";
         seenPrompts.push(text);
+        seenSystemPrompts.push(req.systemPrompt);
 
         if (streamCalls === 1) {
           // Psyber 直接调用 Tier 1 fs_write 往共享书桌写一份暖纸随笔
@@ -140,9 +142,12 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       await waitUntil(() => streamCalls === 2);
       unsub();
 
-      expect(seenPrompts[0]).toContain("<desk>");
-      expect(seenPrompts[0]).toContain("今日小清单");
-      expect(seenPrompts[0]).toContain("拿快递");
+      // Layer 1 置顶便利贴进 Static Prefix <session_baseline><desk>，Layer 2 用户变动进 <turn_event>
+      expect(seenSystemPrompts[0]).toContain("<session_baseline>");
+      expect(seenSystemPrompts[0]).toContain("<desk>");
+      expect(seenSystemPrompts[0]).toContain("今日小清单");
+      expect(seenSystemPrompts[0]).toContain("拿快递");
+      expect(seenPrompts[0]).toContain("<turn_event ");
       expect(seenPrompts[0]).toContain("晚霞真好看");
 
       expect(emittedDeskCards).toHaveLength(1);
@@ -173,7 +178,7 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
         body: JSON.stringify({ clientMessageId: "cm-desk-2", content: "在忙啥" }),
       });
       await waitUntil(() => streamCalls === 3);
-      expect(seenPrompts[2]).toContain("今日小清单");
+      expect(seenSystemPrompts[2]).toContain("今日小清单");
       expect(seenPrompts[2]).not.toContain("晚霞真好看");
 
       // 6. GET /api/v1/desk 全景与 /desk/raw 读取 + 可逆删除

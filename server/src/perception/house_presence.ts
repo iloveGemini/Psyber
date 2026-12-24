@@ -222,6 +222,27 @@ export class HousePresenceTracker {
     return this.entries.map((e) => ({ ...e }));
   }
 
+  /** 返回上次已读游标之后的新增屋内近况行（供 Layer 2 <turn_event> 一次性播报后退休） */
+  renderDeltaLines(
+    seenAtMs: number,
+    timeZone: string,
+    nowMs = this.deps.clock.now(),
+  ): { lines: string[]; maxUpdatedAt: number | null } {
+    const active = this.listActive(nowMs)
+      .filter((e) => e.updatedAt > seenAtMs)
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+    if (active.length === 0) {
+      return { lines: [], maxUpdatedAt: null };
+    }
+    let maxUpdatedAt = active[0]!.updatedAt;
+    const lines = active.map((e) => {
+      if (e.updatedAt > maxUpdatedAt) maxUpdatedAt = e.updatedAt;
+      const when = vagueMomentWhen(e.updatedAt, nowMs, timeZone, { recentAsJustNow: true });
+      return `屋内近况：${when}${e.summary}`;
+    });
+    return { lines, maxUpdatedAt };
+  }
+
   /** 渲染注入 Dynamic Tail 的极轻 <house_presence> 块（未开启或无近期动态时返回 null） */
   renderContextBlock(timeZone: string, nowMs = this.deps.clock.now()): string | null {
     const active = this.listActive(nowMs);

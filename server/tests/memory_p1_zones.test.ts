@@ -138,11 +138,11 @@ describe("P1 · core/dates.md 周期重要日子与忌日动态筛选", () => {
       await engine.runTurn({ mode: "chat", userText: "今天又去喂鳄鱼了" });
       expect(seenSystemPrompts.length).toBe(1);
       expect(seenSystemPrompts[0]).toContain("喂鳄鱼 = 开冗长的跨部门周会");
-      // core/dates.md 不全文常驻在 Static Prefix
+      // core/dates.md 不全文常驻，仅 7 天内命中的日期进入 Layer 1 <session_baseline><upcoming_dates>
+      expect(seenSystemPrompts[0]).toContain("<session_baseline>");
+      expect(seenSystemPrompts[0]).toContain("<upcoming_dates");
+      expect(seenSystemPrompts[0]).toContain("敏感忌日·轻声对待，勿自动欢庆");
       expect(seenSystemPrompts[0]).not.toContain("遥远的春季纪念日");
-      // 7 天内命中的日期在 Dynamic Tail <upcoming_dates> 动态注入
-      expect(seenUserMessages[0]).toContain("<upcoming_dates");
-      expect(seenUserMessages[0]).toContain("敏感忌日·轻声对待，勿自动欢庆");
       expect(seenUserMessages[0]).not.toContain("遥远的春季纪念日");
     } finally {
       await ctx.cleanup();

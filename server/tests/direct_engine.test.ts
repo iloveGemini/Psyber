@@ -114,7 +114,7 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const toolResMsg = req2.messages.find((m) => m.role === "toolResult");
     expect(toolResMsg && toolResMsg.role === "toolResult" && toolResMsg.content.includes("<runtime_context>")).toBe(false);
 
-    // Turn 2：验证 Static Prefix 快照保持冻结（仍为 name: ""），最新改动通过 <prefix_delta> 注入，且历史轮 thinking 被剥除
+    // Turn 2：验证 Static Prefix 快照保持冻结（仍为 name: ""），最新改动通过 Layer 2 <turn_event> 一次性播报，且历史轮 thinking 被剥除
     mockChat.queueStream(() => [{ type: "text_delta", delta: "嗯，听着呢。" }]);
     await engine.runTurn({ mode: "chat", userText: "阿白在吗？" });
 
@@ -123,7 +123,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const prevAssistant = req3.messages.find((m) => m.role === "assistant");
     expect(prevAssistant && prevAssistant.role === "assistant" && prevAssistant.thinking).toBeUndefined();
     const userMsg2 = req3.messages[req3.messages.length - 1];
-    expect(userMsg2.role === "user" && userMsg2.content).toContain("<prefix_delta>");
+    expect(userMsg2.role === "user" && userMsg2.content).toContain("<turn_event ");
+    expect(userMsg2.role === "user" && userMsg2.content).toContain("core/self.md 已更新");
     expect(userMsg2.role === "user" && userMsg2.content).toContain("name: 阿白");
     expect(userMsg2.role === "user" && userMsg2.content).not.toContain("<genesis_mode>");
   });
@@ -1108,14 +1109,16 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     await engine.runTurn({ mode: "chat", userText: "看展改到下周一了" });
 
     const req1 = mockChat.requests[0];
+    // Layer 1：长期主线进 <core>，短期状态进 <session_baseline><short_term_state>，同会话冻结吃满缓存
     expect(req1.systemPrompt).toContain("论文投稿");
-    expect(req1.systemPrompt).not.toContain("这周末约了看展");
+    expect(req1.systemPrompt).toContain("<session_baseline>");
+    expect(req1.systemPrompt).toContain("<short_term_state>");
+    expect(req1.systemPrompt).toContain("这周末约了看展");
     const u1Text = typeof req1.messages[0]?.content === "string" ? req1.messages[0].content : "";
-    expect(u1Text).toContain("<short_term_state>");
-    expect(u1Text).toContain("这周末约了看展");
+    expect(u1Text).not.toContain("<short_term_state>");
     expect(u1Text).toContain('time="2026-11-20 14:00"');
 
-    // 第 2 轮：短期变更实时反映在 <short_term_state> 且不触发 <prefix_delta>；同时清空长期主线
+    // 第 2 轮：短期变更通过 Layer 2 <turn_event> 一次性播报；同时清空长期主线
     mockChat.queueStream(() => [
       {
         type: "tool_call",
@@ -1137,10 +1140,11 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       typeof req2.messages[req2.messages.length - 1]?.content === "string"
         ? (req2.messages[req2.messages.length - 1]!.content as string)
         : "";
+    expect(u2Text).toContain("<turn_event ");
     expect(u2Text).toContain("看展改到下周一");
-    expect(u2Text).not.toContain("<prefix_delta>");
+    expect(u2Text).not.toContain("核心记忆 core/state.md 已更新");
 
-    // 第 3 轮：长期主线被清空后，<prefix_delta> 必须显式告知，不能让顶部旧长线静默残留
+    // 第 3 轮：长期主线被清空后，通过 Layer 2 <turn_event> 显式告知一次，不能让顶部旧长线静默残留
     mockChat.queueStream(() => [{ type: "text_delta", delta: "现在轻松多了。" }]);
     await engine.runTurn({ mode: "chat", userText: "终于可以歇两天" });
 
@@ -1150,8 +1154,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       typeof req3.messages[req3.messages.length - 1]?.content === "string"
         ? (req3.messages[req3.messages.length - 1]!.content as string)
         : "";
-    expect(u3Text).toContain("<prefix_delta>");
-    expect(u3Text).toContain("### core/state.md");
+    expect(u3Text).toContain("<turn_event ");
+    expect(u3Text).toContain("核心记忆 core/state.md 已更新");
     expect(u3Text).toContain("当前已无进行中的长线");
   });
 
@@ -1172,22 +1176,22 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       return ctx!.events.getById(userEv.id)!;
     };
 
-    // 1. 会话首轮：无上轮互动，不触发 timeHint
+    // 1. 会话首轮：无上轮互动且无 Layer 2 事件，不触发 <turn_event>
     mockChat.queueStream(() => [{ type: "text_delta", delta: "嗨，我在。" }]);
     const chat1Event = await sendUserChat("在吗");
     const req1User = mockChat.requests[0].messages[mockChat.requests[0].messages.length - 1];
-    expect(typeof req1User.content === "string" ? req1User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
-    expect(chat1Event.metadata?.timeHint).toBeUndefined();
+    expect(typeof req1User.content === "string" ? req1User.content : "").not.toContain("<turn_event");
+    expect(chat1Event.metadata?.turnEnvelope).toBeUndefined();
 
-    // 2. 间隔 25 分钟（<= 30m）：不触发 timeHint
+    // 2. 间隔 25 分钟（<= 30m）且无 Layer 2 事件：不触发 <turn_event>
     ctx.clock.advance(25 * 60_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "刚泡好茶。" }]);
     const chat2Event = await sendUserChat("忙啥呢");
     const req2User = mockChat.requests[1].messages[mockChat.requests[1].messages.length - 1];
-    expect(typeof req2User.content === "string" ? req2User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
-    expect(chat2Event.metadata?.timeHint).toBeUndefined();
+    expect(typeof req2User.content === "string" ? req2User.content : "").not.toContain("<turn_event");
+    expect(chat2Event.metadata?.turnEnvelope).toBeUndefined();
 
-    // 3. 20 分钟后触发一次 [SILENT] 静默唤醒（独处不算互动），再过 20 分钟（距上轮互动共 40 分钟 > 30m）用户发消息 -> 应固化 timeHint
+    // 3. 20 分钟后触发一次 [SILENT] 静默唤醒（独处不算互动），再过 20 分钟（距上轮互动共 40 分钟 > 30m）用户发消息 -> 应固化 turnEnvelope
     ctx.clock.advance(20 * 60_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
     await engine.runTurn({ mode: "wake", wakeReason: "定时心跳" });
@@ -1196,33 +1200,37 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     mockChat.queueStream(() => [{ type: "text_delta", delta: "刚回来呀。" }]);
     const chat3Event = await sendUserChat("我回来了");
 
-    const expectedChatHint = "[2026-11-20 15:05 · 过了半个多小时]";
+    const expectedChatEnvelope = '<turn_event time="2026-11-20 15:05" gap="过了半个多小时" />';
     const req4User = mockChat.requests[3].messages[mockChat.requests[3].messages.length - 1];
     const req4Text = typeof req4User.content === "string" ? req4User.content : "";
-    expect(req4Text.startsWith(`${expectedChatHint}\n我回来了`)).toBe(true);
+    expect(req4Text.startsWith(`${expectedChatEnvelope}\n我回来了`)).toBe(true);
 
-    // 确认落库 metadata.timeHint 且原话 ev.content 保持干净
+    // 确认落库 metadata.turnEnvelope 且原话 ev.content 保持干净
     expect(chat3Event.content).toBe("我回来了");
-    expect(chat3Event.metadata?.timeHint).toBe(expectedChatHint);
+    expect((chat3Event.metadata?.turnEnvelope as { rendered?: string } | undefined)?.rendered).toBe(
+      expectedChatEnvelope,
+    );
 
-    // 4. 隔 2 小时后非静默 wake：应注入并固化 timeHint 到 wake_trigger，且 Segment 2 正确回放上一轮 chat 的 timeHint
+    // 4. 隔 2 小时后非静默 wake：应注入并固化 turnEnvelope 到 wake_trigger，且 Segment 2 正确回放上一轮 chat 的 turnEnvelope
     ctx.clock.advance(2 * 3600_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "天快黑啦，记得吃晚饭。" }]);
     await engine.runTurn({ mode: "wake", wakeReason: "傍晚惦记" });
 
-    const expectedWakeHint = "[2026-11-20 17:05 · 隔了约 2 小时]";
+    const expectedWakeEnvelope = '<turn_event time="2026-11-20 17:05" gap="隔了约 2 小时" />';
     const req5 = mockChat.requests[4];
-    expect(req5.messages.some((m) => m.role === "user" && m.content === `${expectedChatHint}\n我回来了`)).toBe(true);
+    expect(req5.messages.some((m) => m.role === "user" && m.content === `${expectedChatEnvelope}\n我回来了`)).toBe(true);
     const req5User = req5.messages[req5.messages.length - 1];
-    expect(typeof req5User.content === "string" ? req5User.content : "").toStartWith(expectedWakeHint);
+    expect(typeof req5User.content === "string" ? req5User.content : "").toStartWith(expectedWakeEnvelope);
 
     const wakeTriggerEv = ctx.events
       .listSessionMessages(engine.getActiveSessionId())
       .filter((e) => e.role === "user" && e.kind === "wake_trigger")
       .pop();
-    expect(wakeTriggerEv?.metadata?.timeHint).toBe(expectedWakeHint);
+    expect((wakeTriggerEv?.metadata?.turnEnvelope as { rendered?: string } | undefined)?.rendered).toBe(
+      expectedWakeEnvelope,
+    );
 
-    // 5. 非静默 wake 后仅过 10 分钟用户回复：因非静默 wake 计入互动，不触发新 timeHint；Segment 2 回放 wake_trigger 带原 timeHint
+    // 5. 非静默 wake 后仅过 10 分钟用户回复：因非静默 wake 计入互动，不触发新 turnEnvelope；Segment 2 回放 wake_trigger 带原 turnEnvelope
     ctx.clock.advance(10 * 60_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "好嘞，慢慢吃。" }]);
     await sendUserChat("正在点外卖");
@@ -1230,13 +1238,13 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
     const req6 = mockChat.requests[5];
     expect(
       req6.messages.some(
-        (m) => m.role === "user" && m.content === `${expectedWakeHint}\n[系统唤醒] 傍晚惦记`,
+        (m) => m.role === "user" && m.content === `${expectedWakeEnvelope}\n[系统唤醒] 傍晚惦记`,
       ),
     ).toBe(true);
     const req6User = req6.messages[req6.messages.length - 1];
-    expect(typeof req6User.content === "string" ? req6User.content : "").not.toMatch(/\[2026-11-20 17:15 · /);
+    expect(typeof req6User.content === "string" ? req6User.content : "").not.toContain("<turn_event");
 
-    // 6. 对原本无 timeHint 的旧消息执行 reroll（带 historyBeforeSeq）：不应追补 timeHint
+    // 6. 对原本无 turnEnvelope 的旧消息执行 reroll（带 historyBeforeSeq）：不应追补 turnEnvelope
     ctx.clock.advance(3 * 3600_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "重说一遍，刚泡好茶。" }]);
     await engine.runTurn({
@@ -1246,10 +1254,10 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       historyBeforeSeq: chat2Event.seq,
     });
     const req7User = mockChat.requests[6].messages[mockChat.requests[6].messages.length - 1];
-    expect(typeof req7User.content === "string" ? req7User.content : "").not.toMatch(/\[2026-11-20 \d{2}:\d{2} · /);
-    expect(ctx.events.getById(chat2Event.id)?.metadata?.timeHint).toBeUndefined();
+    expect(typeof req7User.content === "string" ? req7User.content : "").not.toContain("<turn_event");
+    expect(ctx.events.getById(chat2Event.id)?.metadata?.turnEnvelope).toBeUndefined();
 
-    // 7. 切新会话后即使间隔超过 30 分钟，新会话首轮也不触发 timeHint
+    // 7. 切新会话后即使间隔超过 30 分钟，新会话首轮也不触发 turnEnvelope
     await engine.manualRollover();
     ctx.clock.advance(2 * 3600_000);
     mockChat.queueStream(() => [{ type: "text_delta", delta: "新会话你好！" }]);
@@ -1259,8 +1267,8 @@ describe("Direct Engine + Tier 1 工具循环 + 三明治缓存与 wake 沉默�
       mockChat.requests[reqIdxBeforeNewSession].messages[
         mockChat.requests[reqIdxBeforeNewSession].messages.length - 1
       ];
-    expect(typeof reqNewSessionUser.content === "string" ? reqNewSessionUser.content : "").not.toMatch(
-      /\[2026-11-20 \d{2}:\d{2} · /,
+    expect(typeof reqNewSessionUser.content === "string" ? reqNewSessionUser.content : "").not.toContain(
+      "<turn_event",
     );
   });
 });

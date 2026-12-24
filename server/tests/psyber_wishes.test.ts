@@ -107,7 +107,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
           rt.events.listUnnoticedEvents(20).filter((e) => e.kind === "door_note.opened").length === 0,
       );
       const lastPrompt = flattenRequestMessages(mock.requests[mock.requests.length - 1]!);
-      expect(lastPrompt).toContain("<events_notice>");
+      expect(lastPrompt).toContain("<turn_event ");
       expect(lastPrompt).toContain("拆阅了你留在门缝下的纸条");
       expect(lastPrompt).toContain("醒来记得喝温水");
 
@@ -416,7 +416,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
         { emitter: "agent" },
       );
 
-      // 发消息验证 Dynamic Tail 收到 <house_presence>
+      // 发消息验证 Layer 2 <turn_event> 一次性收到同屋在场感增量
       const chat1 = await rt.app.request("/api/v1/chat/messages", {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
@@ -429,12 +429,13 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
           rt.events.listHistory({ limit: 10 }).items.some((e) => e.role === "assistant"),
       );
       const p1 = flattenRequestMessages(mock.requests[0]!);
-      const hpMatch = /<house_presence>[\s\S]*?<\/house_presence>/.exec(p1);
-      expect(hpMatch).toBeTruthy();
-      const hpBlock = hpMatch![0];
-      expect(hpBlock).toContain("在书架翻到《局外人》第 12 章");
-      expect(hpBlock).toContain("在唱片机单曲循环《No Surprises》（已循环第 2 遍）");
-      expect(hpBlock).not.toContain("Agent Song");
+      const teMatch = /<turn_event [^>]*>[\s\S]*?<\/turn_event>/.exec(p1);
+      expect(teMatch).toBeTruthy();
+      const teBlock = teMatch![0];
+      expect(teBlock).toContain("在书架翻到《局外人》第 12 章");
+      expect(teBlock).toContain("在唱片机单曲循环《No Surprises》（已循环第 2 遍）");
+      expect(teBlock).not.toContain("Agent Song");
+      expect(p1).not.toContain("<house_presence>");
 
       // 4) 一键关闭 housePresence：立刻清空缓存，下轮零注入
       const patchOff = await rt.app.request("/api/v1/settings", {
@@ -457,7 +458,10 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
       expect(chat2.status).toBe(202);
       await waitUntil(() => mock.requests.length >= 2);
       const p2 = flattenRequestMessages(mock.requests[1]!);
-      expect(p2).not.toContain("<house_presence>");
+      const lastMsg2 = mock.requests[1]!.messages[mock.requests[1]!.messages.length - 1];
+      const lastText2 = typeof lastMsg2?.content === "string" ? lastMsg2.content : "";
+      expect(lastText2).not.toContain("<house_presence>");
+      expect(lastText2).not.toContain("在书架翻到《局外人》");
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

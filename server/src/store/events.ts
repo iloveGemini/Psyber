@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { localDay, type Clock } from "../core/clock.ts";
+import { localDay, type Clock, type TurnEnvelope } from "../core/clock.ts";
 import { buildSafeFtsQuery, tokenizeForFts } from "../core/fts.ts";
 import { redactSecrets, redactUnknownJson } from "../core/redact.ts";
 import { ulid } from "../core/ulid.ts";
@@ -803,6 +803,35 @@ export class EventStore {
         }
       }
       meta.timeHint = cleaned;
+      this.db
+        .query("UPDATE events SET metadata = ? WHERE id = ?")
+        .run(JSON.stringify(meta), eventId);
+      const updated = this.db.query("SELECT * FROM events WHERE id = ?").get(eventId) as EventRow;
+      return mapRow(updated);
+    });
+    return tx();
+  }
+
+  /** 将当轮固化的系统事件信封 <turn_event> 回填至事件的 metadata.turnEnvelope（只写一次，保护后续历史回放与重摇字节稳定） */
+  setTurnEnvelope(eventId: string, envelope: TurnEnvelope): StoredEvent | null {
+    if (!envelope || typeof envelope.rendered !== "string" || !envelope.rendered.trim()) return null;
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .query("SELECT * FROM events WHERE id = ? AND status != 'deleted'")
+        .get(eventId) as EventRow | null;
+      if (!row) return null;
+      let meta: Record<string, unknown> = {};
+      if (row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            meta = parsed as Record<string, unknown>;
+          }
+        } catch {
+          meta = {};
+        }
+      }
+      meta.turnEnvelope = redactUnknownJson(envelope).value;
       this.db
         .query("UPDATE events SET metadata = ? WHERE id = ?")
         .run(JSON.stringify(meta), eventId);

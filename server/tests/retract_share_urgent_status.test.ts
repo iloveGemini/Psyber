@@ -266,15 +266,16 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     expect(urgentJson.turnId).not.toBeNull();
     await new Promise((r) => setTimeout(r, 60));
 
-    // 门仍然保持关着（仅放行那一条），且Psyber同时看到 <urgent_channel> 与分享卡已读回执 <shared_items>
+    // 门仍然保持关着（仅放行那一条），且 Psyber 同时看到 <urgent_channel> 与 Layer 2 <turn_event> 中的一次性分享已读回执（<shared_items> 已退役）
     expect(ctx.config.door.state).toBe("closed");
     const lastReq = mockChat.requests[mockChat.requests.length - 1];
     const lastUserMsg = lastReq.messages[lastReq.messages.length - 1];
     const lastText = typeof lastUserMsg.content === "string" ? lastUserMsg.content : "";
     expect(lastText).toContain("<urgent_channel>");
-    expect(lastText).toContain("<shared_items>");
+    expect(lastText).not.toContain("<shared_items>");
+    expect(lastText).toContain("<turn_event ");
     expect(lastText).toContain("窗台薄荷观察");
-    expect(lastText).toContain("已点开看");
+    expect(lastText).toContain("打开阅读了你分享的");
 
     // cooling_off 态严禁紧急直达（返回 409）
     (ctx.config.door as { state: string }).state = "cooling_off";
@@ -370,20 +371,21 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     });
     expect(bedtime.action).toBe("sleep_tidy");
 
-    // 4. 对话上下文中注入 <user_status> 与 <eval_notice>
+    // 4. <user_status> 进 Layer 1 <session_baseline>，<eval_notice> 留 Layer 3 <runtime_context>
     mockChat.queueStream(() => [{ type: "text_delta", delta: "辛苦啦，先歇着吧。" }]);
     await engine.runTurn({ mode: "chat", userText: "到家了" });
     const req = mockChat.requests[0];
     const uMsg = req.messages[req.messages.length - 1];
     const text = typeof uMsg.content === "string" ? uMsg.content : "";
-    expect(text).toContain("<user_status>");
-    expect(text).toContain("开着勿扰");
-    expect(text).toContain("有点累，刚下班");
+    expect(req.systemPrompt).toContain("<session_baseline>");
+    expect(req.systemPrompt).toContain("<user_status>");
+    expect(req.systemPrompt).toContain("开着勿扰");
+    expect(req.systemPrompt).toContain("有点累，刚下班");
     expect(text).toContain("<eval_notice>");
     // dynamicStyleAnchor 默认关闭，不应出现在尾部
     expect(text).not.toContain("<style_anchor>");
 
-    // 5. 开启 dynamicStyleAnchor：仅在 chat 模式尾部 </runtime_context> 之后注入，wake 模式不注入
+    // 5. 开启 dynamicStyleAnchor：未写 core/style_anchor.md 时不回退注入；写入自定义文件后仅在 chat 尾部注入，wake 不注入
     const anchorPatchRes = await app.request("/api/v1/settings", {
       method: "PATCH",
       headers: authHeaders,
@@ -398,6 +400,21 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     const settingsJson = (await settingsGetRes.json()) as { dynamicStyleAnchor?: boolean };
     expect(settingsJson.dynamicStyleAnchor).toBe(true);
 
+    // 未创建 core/style_anchor.md 时应跳过注入
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "先躺会儿。" }]);
+    await engine.runTurn({ mode: "chat", userText: "准备躺下" });
+    const reqNoAnchorFile = mockChat.requests[mockChat.requests.length - 1];
+    const noAnchorTailText =
+      typeof reqNoAnchorFile.messages[reqNoAnchorFile.messages.length - 1]?.content === "string"
+        ? (reqNoAnchorFile.messages[reqNoAnchorFile.messages.length - 1]!.content as string)
+        : "";
+    expect(noAnchorTailText).not.toContain("<style_anchor>");
+
+    // 写入自定义 core/style_anchor.md 后仅在 chat 模式尾部注入
+    await Bun.write(
+      `${ctx.dataDir}/memory/core/style_anchor.md`,
+      "---\ntitle: 风格锚点\n---\n\n别端着，直接说人话。\n",
+    );
     mockChat.queueStream(() => [{ type: "text_delta", delta: "歇着吧。" }]);
     await engine.runTurn({ mode: "chat", userText: "躺下了" });
     const reqWithAnchor = mockChat.requests[mockChat.requests.length - 1];
@@ -405,7 +422,7 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
       typeof reqWithAnchor.messages[reqWithAnchor.messages.length - 1]?.content === "string"
         ? (reqWithAnchor.messages[reqWithAnchor.messages.length - 1]!.content as string)
         : "";
-    expect(chatTailText).toContain("</runtime_context>\n\n<style_anchor>");
+    expect(chatTailText).toContain("</runtime_context>\n\n<style_anchor>\n别端着，直接说人话。\n</style_anchor>");
     expect(reqWithAnchor.systemPrompt).not.toContain("<style_anchor>");
 
     mockChat.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);

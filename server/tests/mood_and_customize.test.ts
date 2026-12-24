@@ -154,10 +154,10 @@ describe("set_mood (Tier 3) + door (Tier 3) + customize (Tier 3)", () => {
     const promptText = lastUserMsg && lastUserMsg.role === "user" && typeof lastUserMsg.content === "string"
       ? lastUserMsg.content
       : "";
-    expect(promptText).toContain("<user_status>");
+    // 盘中更新的状态签通过 Layer 2 <turn_event> 一次性播报
+    expect(promptText).toContain("<turn_event ");
     expect(promptText).toContain("刚下班有点累");
     expect(promptText).toContain("更新");
-    expect(promptText).toContain("<resident_status>");
     expect(promptText).toContain("泡了杯热茶，慢慢看书");
 
     expect(ctx.config.residentStatus?.moodText).toBeNull();
