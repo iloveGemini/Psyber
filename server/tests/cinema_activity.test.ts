@@ -1706,6 +1706,343 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
     }
   });
 
+  test("审查回归：影院主动搭话生成途中收到用户消息不误置 unanswered_cap，且拦截日志精简去重", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-wake-race-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T06:00:00Z"), "Asia/Shanghai"); // 14:00
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 51, 52, 53, 54]);
+    let subtitlesBuffered = 80;
+    let pullIdx = 0;
+
+    let releaseFirstWake!: () => void;
+    const firstWakeRelease = new Promise<void>((resolve) => {
+      releaseFirstWake = resolve;
+    });
+    let markFirstWakeStarted!: () => void;
+    const firstWakeStarted = new Promise<void>((resolve) => {
+      markFirstWakeStarted = resolve;
+    });
+    let wakeCalls = 0;
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: "竞态测试剧",
+            episode_title: "竞态测试剧 第1集",
+            progress: `00:1${pullIdx}:00 / 45:00`,
+            content_mode: "drama",
+            is_paused: false,
+            subtitles_buffered: subtitlesBuffered,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullIdx += 1;
+        if (url.searchParams.get("clear") === "1") subtitlesBuffered = 0;
+        return new Response(
+          JSON.stringify({
+            drama_name: "竞态测试剧",
+            episode_title: "竞态测试剧 第1集",
+            content_mode: "drama",
+            latest_playback_progress: `00:1${pullIdx}:00 / 45:00`,
+            is_paused: false,
+            grid_image_path: "/tmp/grid_race.jpg",
+            weaved_timeline: [`[00:1${pullIdx}:00] 「剧情片段#${pullIdx}」`],
+            prompt_block: `<video_cowatch_context>\n剧情片段#${pullIdx}\n</video_cowatch_context>`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-chat-cinema-race",
+      contextWindow: 100_000,
+      async *stream(req: ChatStreamRequest): AsyncIterable<ChatStreamChunk> {
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+        const lastUserText = !lastUser
+          ? ""
+          : typeof lastUser.content === "string"
+            ? lastUser.content
+            : lastUser.content
+                .filter((p): p is { type: "text"; text: string } => p.type === "text")
+                .map((p) => p.text)
+                .join("\n");
+        const isWake = lastUserText.includes("刚收拢了一段新剧情");
+        if (isWake) {
+          wakeCalls += 1;
+          if (wakeCalls === 1) {
+            markFirstWakeStarted();
+            await firstWakeRelease;
+            yield { type: "text_delta", delta: "这段剪辑真有意思。" };
+            return;
+          }
+          yield { type: "text_delta", delta: "又到下一个转折了。" };
+          return;
+        }
+        yield { type: "text_delta", delta: "看到你消息啦。" };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    const origLog = console.log;
+    const logs: string[] = [];
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map((a) => String(a)).join(" "));
+    };
+
+    try {
+      const token = "cinema-race-token";
+      rt.config.auth.devices.push({
+        deviceId: "dev-race",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        relayEnabled: true,
+        relayThreshold: 60,
+        proactiveCommentEnabled: true,
+        proactiveCooldownMin: 5,
+      };
+      await saveConfig(dataDir, rt.config);
+      await rt.cinema.start();
+
+      // 1. 启动第 1 轮主动搭话，在其生成途中用户发送新消息（触发 onUserMessagePersisted 归零并递增 userMessageSeq）
+      const firstWakePromise = rt.tickCinemaRelay();
+      await firstWakeStarted;
+
+      const userSend = await rt.app.request("/api/v1/chat/messages", {
+        method: "POST",
+        headers: { ...makeAuthHeader(token), "content-type": "application/json" },
+        body: JSON.stringify({ content: "我也刚看到这里" }),
+      });
+      expect(userSend.status).toBe(202);
+
+      releaseFirstWake();
+      const firstTick = await firstWakePromise;
+      expect(firstTick.proactiveWake).toBe("replied");
+      await rt.engine.waitForTurnIdle();
+
+      // 2. 冷却期内先验证拦截日志输出，且同水印重复巡检不刷屏
+      clock.advance(60_000);
+      subtitlesBuffered = 80;
+      const blocked1 = await rt.tickCinemaRelay();
+      expect(blocked1.proactiveWake).toBe("blocked");
+      expect(blocked1.blockReason).toBe("recent_user_message");
+      subtitlesBuffered = 0;
+      const blocked2 = await rt.tickCinemaRelay();
+      expect(blocked2.proactiveWake).toBe("blocked");
+      expect(blocked2.blockReason).toBe("recent_user_message");
+      const blockLogs = logs.filter((l) => l.includes("cinema proactive wake blocked: recent_user_message"));
+      expect(blockLogs).toHaveLength(1);
+
+      // 3. 冷却期满后，必须能再次主动搭话，绝不误撞 unanswered_cap
+      clock.advance(6 * 60_000);
+      subtitlesBuffered = 80;
+      const secondTick = await rt.tickCinemaRelay();
+      expect(secondTick.proactiveWake).toBe("replied");
+      expect(wakeCalls).toBe(2);
+
+      // 4. 用户确实未回复第 2 轮主动搭话时，过冷却期仍应按 unanswered_cap 拦截并记录精简日志
+      clock.advance(6 * 60_000);
+      subtitlesBuffered = 80;
+      const capTick = await rt.tickCinemaRelay();
+      expect(capTick.proactiveWake).toBe("blocked");
+      expect(capTick.blockReason).toBe("unanswered_cap");
+      expect(logs.some((l) => l.includes("cinema proactive wake blocked: unanswered_cap"))).toBe(true);
+    } finally {
+      console.log = origLog;
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("审查回归：影院主动搭话生成途中结束并重开新会话，旧 wake 结束不污染新会话冷却与报错退避", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-session-switch-race-");
+    const clock = new VirtualClock(Date.parse("2026-11-29T06:00:00Z"), "Asia/Shanghai"); // 14:00
+    const gridBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 61, 62, 63, 64]);
+    let subtitlesBuffered = 80;
+    let currentDrama = "旧剧A";
+    let pullIdx = 0;
+
+    let pendingWakeGate: { started: () => void; release: Promise<void>; mode: "reply" | "error" } | null = null;
+    let wakeCalls = 0;
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/resume" || url.pathname === "/pause") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            active_drama: currentDrama,
+            episode_title: `${currentDrama} 第1集`,
+            progress: `00:1${pullIdx}:00 / 45:00`,
+            content_mode: "drama",
+            is_paused: false,
+            subtitles_buffered: subtitlesBuffered,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullIdx += 1;
+        if (url.searchParams.get("clear") === "1") subtitlesBuffered = 0;
+        return new Response(
+          JSON.stringify({
+            drama_name: currentDrama,
+            episode_title: `${currentDrama} 第1集`,
+            content_mode: "drama",
+            latest_playback_progress: `00:1${pullIdx}:00 / 45:00`,
+            is_paused: false,
+            grid_image_path: "/tmp/grid_switch_race.jpg",
+            weaved_timeline: [`[00:1${pullIdx}:00] 「${currentDrama}片段#${pullIdx}」`],
+            prompt_block: `<video_cowatch_context>\n${currentDrama}片段#${pullIdx}\n</video_cowatch_context>`,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname === "/api/grid.jpg") {
+        return new Response(gridBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const chatModel: ChatModelClient = {
+      modelId: "mock-chat-cinema-session-switch",
+      contextWindow: 100_000,
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        wakeCalls += 1;
+        const gate = pendingWakeGate;
+        if (gate) {
+          pendingWakeGate = null;
+          gate.started();
+          await gate.release;
+          if (gate.mode === "error") {
+            yield { type: "error", code: "AUTH_EXPIRED", message: "transient wake error", retryable: false };
+            return;
+          }
+          yield { type: "text_delta", delta: "旧会话的吐槽。" };
+          return;
+        }
+        yield { type: "text_delta", delta: `新会话 ${currentDrama} 马上就能搭话。` };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel,
+      fetchImpl: mockFetch,
+      startHeartbeatTimer: false,
+    });
+
+    try {
+      rt.config.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        relayEnabled: true,
+        relayThreshold: 60,
+        proactiveCommentEnabled: true,
+        proactiveCooldownMin: 5,
+      };
+      await saveConfig(dataDir, rt.config);
+
+      // 1. replied 竞态：旧会话 A 正在生成主动搭话时切到新会话 B，旧 wake 返回后绝不给新会话 B 挂上冷却或未回上限
+      await rt.cinema.start({ title: "旧剧A" });
+      let releaseA!: () => void;
+      const releaseAPromise = new Promise<void>((r) => {
+        releaseA = r;
+      });
+      let startedA!: () => void;
+      const startedAPromise = new Promise<void>((r) => {
+        startedA = r;
+      });
+      pendingWakeGate = { started: startedA, release: releaseAPromise, mode: "reply" };
+
+      const tickAPromise = rt.tickCinemaRelay();
+      await startedAPromise;
+
+      await rt.cinema.end();
+      currentDrama = "新剧B";
+      await rt.cinema.start({ title: "新剧B" });
+
+      releaseA();
+      const tickA = await tickAPromise;
+      expect(tickA.proactiveWake).toBe("replied");
+
+      // 不推进时钟（0ms），新会话 B 应立即可以主动搭话，不撞 cooldown / unanswered_cap
+      subtitlesBuffered = 80;
+      const tickB = await rt.tickCinemaRelay();
+      expect(tickB.proactiveWake).toBe("replied");
+
+      // 2. error 竞态：旧会话 C 正在生成主动搭话时切到新会话 D，旧 wake 报错返回后绝不给新会话 D 挂上 60s error_backoff
+      await rt.cinema.end();
+      currentDrama = "旧剧C";
+      await rt.cinema.start({ title: "旧剧C" });
+      let releaseC!: () => void;
+      const releaseCPromise = new Promise<void>((r) => {
+        releaseC = r;
+      });
+      let startedC!: () => void;
+      const startedCPromise = new Promise<void>((r) => {
+        startedC = r;
+      });
+      pendingWakeGate = { started: startedC, release: releaseCPromise, mode: "error" };
+
+      subtitlesBuffered = 80;
+      const tickCPromise = rt.tickCinemaRelay();
+      await startedCPromise;
+
+      await rt.cinema.end();
+      currentDrama = "新剧D";
+      await rt.cinema.start({ title: "新剧D" });
+
+      releaseC();
+      const tickC = await tickCPromise;
+      expect(tickC.proactiveWake).toBe("error");
+
+      // 不推进时钟（0ms），新会话 D 应立即可以主动搭话，不撞 error_backoff
+      subtitlesBuffered = 80;
+      const tickD = await rt.tickCinemaRelay();
+      expect(tickD.proactiveWake).toBe("replied");
+      expect(wakeCalls).toBe(4);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   test("审查回归：reroll/无断点重试不覆写历史观影卡、前情接力不误判 reusedGrid、远程禁用本地回退与魔数校验、积压补评及报错短退避", async () => {
     const dataDir = await makeTempDir("psyber-cinema-review-reg-");
     const clock = new VirtualClock(Date.parse("2026-11-29T07:00:00Z"), "Asia/Shanghai"); // 15:00

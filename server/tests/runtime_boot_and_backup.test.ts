@@ -523,4 +523,124 @@ describe("index.ts 运行时全链路串联（配对、75% 异步整理、作息
     expect(allPrompts).toContain("当前日期：2026-11-20");
     expect(allPrompts).not.toContain("当前日期：2026-11-24");
   });
+
+  test("主动唤醒生成途中收到用户消息时，跳过递增 consecutiveUnansweredWakes 与 lastProactiveUnanswered", async () => {
+    const dataDir = await makeTempDir();
+    const clock = new VirtualClock(0, "Asia/Shanghai");
+    clock.jumpToWallClock(2026, 11, 26, 9, 0, 0);
+
+    const pulseInputs: string[] = [];
+    const mockChat = new MockChatModel();
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockChat,
+      startHeartbeatTimer: false,
+      decisionClient: {
+        async decide(req) {
+          pulseInputs.push(req.input);
+          return {
+            backend: "mock-decision",
+            answers: { worth_reaching_out: { noul: 0.9 } },
+          };
+        },
+      },
+    });
+    activeRuntimes.push(runtime);
+
+    runtime.config.circadian = {
+      sleepStart: "23:30",
+      sleepEnd: "07:30",
+      bedtimeIdleMin: 30,
+      bedtimeForceAfterSleepEndMin: 240,
+      heartbeatIntervalMin: 30,
+      proactiveEnabled: true,
+      dailyWakeBudget: 5,
+      proactiveMinGapMin: 240,
+      proactiveCooldownMin: 180,
+    };
+    runtime.config.pulse = {
+      mode: "active",
+      intervalMin: 30,
+      minCooldownMin: 120,
+      threshold: 0.65,
+      timeoutMs: 6000,
+      logEnabled: false,
+      solitude: {
+        enabled: false,
+        dailyBudget: 0,
+        minCooldownMin: 180,
+        threshold: 0.6,
+      },
+    };
+
+    const code = runtime.pairing.issueCode().code;
+    const pairRes = await runtime.app.request("/api/v1/auth/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code, deviceName: "TestMac", platform: "macos" }),
+    });
+    expect(pairRes.status).toBe(200);
+    const pairJson = (await pairRes.json()) as { token: string };
+
+    // 种子用户消息（09:00），使 13:30 满足距上次互动 > 30m 触发 pulse 主动唤醒
+    runtime.events.append({
+      sessionId: runtime.engine.getActiveSessionId(),
+      role: "user",
+      kind: "chat",
+      content: "早上好，先去忙会儿",
+    });
+
+    let markWakeStarted!: () => void;
+    const wakeStarted = new Promise<void>((resolve) => {
+      markWakeStarted = resolve;
+    });
+    let releaseWake!: () => void;
+    const wakeRelease = new Promise<void>((resolve) => {
+      releaseWake = resolve;
+    });
+
+    // 第 1 轮主动唤醒（13:30）暂停在流式生成中途
+    clock.jumpToWallClock(2026, 11, 26, 13, 30, 0);
+    mockChat.queueStream(async function* () {
+      markWakeStarted();
+      await wakeRelease;
+      yield { type: "text_delta", delta: "中午歇会儿了吗？" };
+    });
+    const wake1Promise = runtime.tickHeartbeat();
+    await wakeStarted;
+
+    // 唤醒途中用户发新消息 -> 归零计数并递增 userMessageSeq
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "好嘞，慢慢吃。" }]);
+    const msgRes = await runtime.app.request("/api/v1/chat/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${pairJson.token}`,
+      },
+      body: JSON.stringify({ content: "刚准备去吃午饭" }),
+    });
+    expect(msgRes.status).toBe(202);
+
+    releaseWake();
+    const wake1 = await wake1Promise;
+    expect(wake1.action).toBe("proactive");
+    await runtime.engine.waitForTurnIdle();
+
+    // 第 2 轮主动唤醒（18:00）：快照不应误标「上次主动唤醒状态：对方尚未回复」
+    clock.jumpToWallClock(2026, 11, 26, 18, 0, 0);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "晚饭想好没？" }]);
+    const wake2 = await runtime.tickHeartbeat();
+    expect(wake2.action).toBe("proactive");
+    expect(pulseInputs).toHaveLength(2);
+    expect(pulseInputs[1]).not.toContain("上次主动唤醒状态：对方尚未回复");
+
+    // 第 3 轮主动唤醒（22:30）：由于第 1 轮未误计数，第 2 轮仅记 1 次未回，第 3 轮仍应放行并带未回提示
+    clock.jumpToWallClock(2026, 11, 26, 22, 30, 0);
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "早点休息呀。" }]);
+    const wake3 = await runtime.tickHeartbeat();
+    expect(wake3.action).toBe("proactive");
+    expect(pulseInputs).toHaveLength(3);
+    expect(pulseInputs[2]).toContain("上次主动唤醒状态：对方尚未回复");
+  });
 });
