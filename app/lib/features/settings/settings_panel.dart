@@ -474,15 +474,15 @@ class _SettingsPageState extends State<SettingsPage> {
     switch (section) {
       case SettingsSection.modelProviders:
         final count = snap?.providers.values.where((p) => p.authStatus == 'configured').length ?? 0;
-        return count > 0 ? '已配置 $count 个模型服务商' : '配置 API 地址与密钥';
+        return count > 0 ? '已配置 $count 个模型服务商' : '未配置';
       case SettingsSection.modelUsage:
         final slot = snap?.chatSlot;
         if (slot != null && slot.model.isNotEmpty) {
           return '${slot.provider} · ${slot.model}';
         }
-        return '分配主对话、整理与可选槽位';
+        return '未选择主模型';
       case SettingsSection.usage:
-        return '按时间范围查看 Token 与费用';
+        return 'Token 与费用';
       case SettingsSection.rhythmNotify:
         final c = snap?.circadian;
         final p = snap?.pulse;
@@ -494,7 +494,7 @@ class _SettingsPageState extends State<SettingsPage> {
           };
           return '夜间静默 ${c.sleepStart} – ${c.sleepEnd}$pulseTag';
         }
-        return '作息、主动招呼与离线推送';
+        return '作息与推送';
       case SettingsSection.perception:
         final p = snap?.perception;
         if (p == null) return '默认关闭（零静默采集）';
@@ -542,7 +542,7 @@ class _SettingsPageState extends State<SettingsPage> {
         return memTag.isNotEmpty ? '$memTag · $extTag' : extTag;
       case SettingsSection.about:
         final ver = snap?.systemInfo?.version ?? '0.1.0';
-        return '版本 $ver · 配置文件与记忆目录';
+        return '版本 $ver';
     }
   }
 
@@ -1677,7 +1677,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                   key: const Key('bark_enabled_switch'),
                   contentPadding: const EdgeInsets.symmetric(vertical: 6),
                   title: 'Bark 推送 (iOS)',
-                  subtitle: _hasBarkKey ? '设备 Key 已配置' : '零证书直达 iOS 锁屏',
+                  subtitle: _hasBarkKey ? '已配置' : 'iOS 推送',
                   value: _barkEnabled,
                   onChanged: (v) {
                     setState(() => _barkEnabled = v);
@@ -1731,7 +1731,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                   key: const Key('ntfy_enabled_switch'),
                   contentPadding: const EdgeInsets.symmetric(vertical: 6),
                   title: 'ntfy 推送 (跨端)',
-                  subtitle: '支持 Android / iOS / 桌面自建',
+                  subtitle: '跨端推送',
                   value: _ntfyEnabled,
                   onChanged: (v) {
                     setState(() => _ntfyEnabled = v);
@@ -1841,11 +1841,6 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Text(
-                  '也可直接在左侧栏顶部的双人状态卡点击头像更换。',
-                  style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                ),
-                const SizedBox(height: 10),
                 Row(
                   children: [
                     Expanded(
@@ -2015,7 +2010,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
                   style: TextStyle(fontSize: 13.5, color: colors.inkDeep),
                 ),
                 subtitle: Text(
-                  '生成 5 分钟有效的一次性二维码供手机扫码直连',
+                  '生成一次性二维码（5 分钟有效）',
                   style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
                 ),
                 trailing: Icon(
@@ -2274,7 +2269,7 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
           _QuietSwitchTile(
             key: const Key('cinema_audio_rewind_switch'),
             title: '伴看音频回溯（最近 60 秒内存缓存）',
-            subtitle: '伴看期间仅在内存中滚动缓存最近 60 秒剧声，支持一键捞回刚刚 15 秒与 AI 回看画面时顺带听剧声；伴看结束即清空',
+            subtitle: '仅内存保留最近 60 秒剧声，支持捞回 15 秒，结束即清空',
             value: cinema.audioRewindEnabled,
             onChanged: (v) => unawaited(_patchCinemaSwitch({'audioRewindEnabled': v})),
           ),
@@ -8962,7 +8957,7 @@ class _PerceptionSectionState extends State<_PerceptionSection> {
               contentPadding: const EdgeInsets.symmetric(vertical: 4),
               title: '开启同屋可见（书架 / 唱片机 / 书桌）',
               subtitle:
-                  '纯可选，不监控电脑其他应用。开启后，你在书架翻完哪一章、在唱片机听歌或单曲循环哪首歌、在书桌粘便利贴，$residentLabel 醒来时会轻轻知道；不想被看见随时一键关闭，关掉即刻清空痕迹。',
+                  '可选，不监控其他应用。开启后 $residentLabel 可感知书架、唱片机与书桌动态，关闭即刻清空。',
               value: _housePresenceEnabled,
               onChanged: (v) {
                 setState(() => _housePresenceEnabled = v);

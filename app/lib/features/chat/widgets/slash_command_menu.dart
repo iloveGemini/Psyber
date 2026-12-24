@@ -54,7 +54,7 @@ const List<SlashCommandSpec> kSlashCommandSpecs = <SlashCommandSpec>[
     command: '/wrap',
     aliases: <String>['/换段', '/存记忆', 'wrap', '换段', '存记忆'],
     title: '存记忆换段',
-    subtitle: '把当前这段收拢进长期记忆，开启新一段',
+    subtitle: '收拢记忆，开启新一段',
     icon: PhosphorIconsLight.bookmarkSimple,
   ),
   SlashCommandSpec(
@@ -62,7 +62,7 @@ const List<SlashCommandSpec> kSlashCommandSpecs = <SlashCommandSpec>[
     command: '/note',
     aliases: <String>['/纸条', '/留纸条', 'note', '纸条', '留纸条'],
     title: '留一张门缝纸条',
-    subtitle: '塞进门缝，不打扰也不要求立刻回复',
+    subtitle: '塞进门缝，不打扰对方',
     icon: PhosphorIconsLight.envelopeSimpleOpen,
   ),
   SlashCommandSpec(
@@ -70,7 +70,7 @@ const List<SlashCommandSpec> kSlashCommandSpecs = <SlashCommandSpec>[
     command: '/urgent',
     aliases: <String>['/紧急', '/有急事', 'urgent', '紧急', '有急事'],
     title: '紧急直达',
-    subtitle: '关门或对方自设勿扰时直达，仅限本条',
+    subtitle: '突破关门或勿扰，仅限本条',
     icon: PhosphorIconsLight.lightning,
   ),
 ];

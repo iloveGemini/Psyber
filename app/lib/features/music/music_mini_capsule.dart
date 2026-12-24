@@ -174,7 +174,7 @@ class _MusicMiniCapsuleState extends State<MusicMiniCapsule>
         ? '白噪音 · ${_noiseLabel(state.activeNoiseTrack)}'
         : (track?.title ?? '唱片准备中');
     final subtitleText = isNoise
-        ? (ctrl.isPlaying ? '环境声景正在轻柔伴随' : '已暂停声景')
+        ? (ctrl.isPlaying ? '播放中' : '已暂停')
         : (lyric.isNotEmpty
             ? lyric
             : (ctrl.isFmMode

@@ -597,10 +597,8 @@ class _WindowPageState extends State<WindowPage> {
     WebcamWindowSnapshot? cam,
     String residentName,
   ) {
-    final String subtitle;
-    if (cam == null) {
-      subtitle = '你和 $residentName 共享的一扇世界实景窗';
-    } else {
+    String? subtitle;
+    if (cam != null) {
       final who = cam.openedBy == 'resident' ? residentName : '你';
       final when = _relativeTime(cam.openedAtMs);
       subtitle = when.isNotEmpty ? '$who 在 $when 推开了这扇窗' : '$who 推开了这扇窗';
@@ -622,15 +620,17 @@ class _WindowPageState extends State<WindowPage> {
                   height: 1.2,
                 ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                subtitle,
-                style: TextStyle(
-                  fontSize: 13,
-                  color: colors.inkQuiet,
-                  height: 1.35,
+              if (subtitle != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: colors.inkQuiet,
+                    height: 1.35,
+                  ),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -702,12 +702,6 @@ class _WindowPageState extends State<WindowPage> {
               fontWeight: FontWeight.w500,
               color: colors.inkDeep,
             ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '连接完成后，这里会同步你和居民共享的世界实景窗台。',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 13, color: colors.inkQuiet),
           ),
         ],
       ),
@@ -804,7 +798,7 @@ class _WindowPageState extends State<WindowPage> {
           ),
           const SizedBox(height: 8),
           Text(
-            '前往「设置 → 工具与设备 → 世界窗台」填入免费的 Windy Webcams API Key，\n就能和居民一起随时推开世界各地的实时风景窗。',
+            '在「设置 → 工具与设备 → 世界窗台」填入 Windy API Key 后即可开启。',
             textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 13,
@@ -853,13 +847,7 @@ class _WindowPageState extends State<WindowPage> {
                 color: colors.inkDeep,
               ),
             ),
-            const SizedBox(height: 6),
-            Text(
-              '选个喜欢的风景分类，或者直接随机推开一扇窗看看外面现在是什么天气。',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: colors.inkQuiet),
-            ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 16),
             FilledButton.icon(
               onPressed: _opening ? null : () => _openWindow(),
               style: FilledButton.styleFrom(
@@ -1162,7 +1150,7 @@ class _WindowPageState extends State<WindowPage> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  '实景由 Windy Webcams 提供 · 画面为公开实况快照',
+                  'Windy Webcams 公开实况',
                   style: TextStyle(fontSize: 11, color: colors.inkFaint),
                 ),
               ],
@@ -1184,15 +1172,6 @@ class _WindowPageState extends State<WindowPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            '想看哪里的风景',
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w500,
-              color: colors.inkQuiet,
-            ),
-          ),
-          const SizedBox(height: 10),
           Wrap(
             spacing: 6,
             runSpacing: 6,
@@ -1243,7 +1222,7 @@ class _WindowPageState extends State<WindowPage> {
                   decoration: InputDecoration(
                     counterText: '',
                     isDense: true,
-                    hintText: '可选两位国家码，如 JP / IS / CH / US',
+                    hintText: '国家码（可选，如 JP / IS / CH）',
                     hintStyle: TextStyle(fontSize: 12.5, color: colors.inkFaint),
                     filled: true,
                     fillColor: colors.mineralCanvas,

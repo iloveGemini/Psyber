@@ -967,7 +967,7 @@ class ReaderNotesListView extends StatelessWidget {
     if (notes.isEmpty) {
       return Center(
         child: Text(
-          '这一章还没有批注\n长按划词或多选段落即可摘录与批注',
+          '本章暂无批注\n长按划词即可摘录',
           textAlign: TextAlign.center,
           style: TextStyle(fontSize: 12.5, height: 1.6, color: colors.inkQuiet),
         ),
@@ -1247,7 +1247,6 @@ class _ReaderNoteDialogState extends State<ReaderNoteDialog> {
                 contentPadding: EdgeInsets.zero,
                 controlAffinity: ListTileControlAffinity.leading,
                 title: const Text('按进度防剧透折叠', style: TextStyle(fontSize: 13)),
-                subtitle: const Text('对方读到这一段之前会自动折叠隐藏', style: TextStyle(fontSize: 11.5)),
               ),
             ],
           ),

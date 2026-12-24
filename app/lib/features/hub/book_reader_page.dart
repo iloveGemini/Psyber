@@ -1503,7 +1503,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
                           child: Padding(
                             padding: const EdgeInsets.all(24),
                             child: Text(
-                              '输入关键词，检索本书全部章节段落',
+                              '输入关键词检索全书',
                               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
                             ),
                           ),
@@ -4082,7 +4082,7 @@ class _BookReaderPageState extends State<BookReaderPage> {
               children: [
                 Expanded(
                   child: Text(
-                    '开启「一起读」后，${_residentName()} 能直接看见你此刻屏幕上的段落',
+                    '开启「一起读」后，${_residentName()} 可看见当前阅读段落',
                     style: TextStyle(fontSize: 11.5, color: colors.statusSuccess),
                   ),
                 ),

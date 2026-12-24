@@ -1504,10 +1504,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           ],
           const SizedBox(height: 6),
           Text(
-            participant?.impression ??
-                (editable
-                    ? (isMusic ? '点右上角「编辑」记下你的状态和一句话听后感' : '点右上角「编辑」记下你的状态和一句话感想')
-                    : '还没有写感想'),
+            participant?.impression ?? (isMusic ? '暂无听后感' : '暂无感想'),
             style: TextStyle(
               fontSize: 13,
               height: 1.45,
@@ -1561,13 +1558,13 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 : _lyricsError != null
                     ? Text(_lyricsError!, style: TextStyle(fontSize: 12.5, color: colors.inkQuiet))
                     : (_lyrics == null || _lyrics!.lines.isEmpty)
-                        ? Text('暂无歌词（可能是纯音乐或网易云未收录歌词）',
+                        ? Text('暂无歌词',
                             style: TextStyle(fontSize: 12.5, color: colors.inkQuiet))
                         : Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '点任意一句歌词可直接摘录并写一句乐评：',
+                                '点击歌词可摘录',
                                 style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
                               ),
                               const SizedBox(height: 8),
@@ -1650,7 +1647,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               border: Border.all(color: colors.hairline),
             ),
             child: Text(
-              isCustom ? '歌单里还没有歌，点右上角「添一首歌」搜网易云加进来。' : '暂未读取到曲目表，可点右上角刷新同步。',
+              isCustom ? '歌单里还没有歌' : '暂无曲目表',
               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
             ),
           )
@@ -1756,7 +1753,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               border: Border.all(color: colors.hairline),
             ),
             child: Text(
-              '用观影伴看（cinema）一起看完后，会自动把这一场演到的剧情按集合成在这里。',
+              '观影伴看结束后，会自动按集归档在这里。',
               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
             ),
           )
@@ -1942,9 +1939,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
               border: Border.all(color: colors.hairline),
             ),
             child: Text(
-              isMusic
-                  ? '还没有乐评。可以摘两句喜欢的歌词，或者写下第一次听这首歌的心情。'
-                  : '还没有批注。可以记下喜欢的台词、追剧心得，带进度的批注会自动防剧透。',
+              isMusic ? '暂无乐评' : '暂无批注',
               style: TextStyle(fontSize: 12.5, color: colors.inkQuiet),
             ),
           )
@@ -2429,7 +2424,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
             ],
           ] else ...[
             Text(
-              '目前只记录了书目与进度；如果你手头有 EPUB / TXT / MD 电子书文件，可以随时导入进书房，解锁暖纸阅读器与「一起读」伴读。',
+              '导入电子书后可在此阅读与伴读。',
               style: TextStyle(fontSize: 12.5, height: 1.5, color: colors.inkQuiet),
             ),
             const SizedBox(height: 10),

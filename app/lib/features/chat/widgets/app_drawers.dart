@@ -207,7 +207,6 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                     icon: PhosphorIconsLight.desk,
                     iconColor: colors.accent,
                     label: '书桌',
-                    subtitle: isRoomShellMode ? null : '共享桌面、私密抽屉与记忆星图',
                     badgeCount: deskBadge,
                     selected: activeDestination == RoomNavDestination.desk,
                     onTap: () => _navigateTo(context, RoomNavDestination.desk),
@@ -230,7 +229,6 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                           icon: PhosphorIconsLight.bookOpenText,
                           iconColor: colors.accent,
                           label: '书架',
-                          subtitle: isRoomShellMode ? null : '暖纸阅读器、双人进度与防剧透批注',
                           badgeCount: bookUnseen,
                           selected: activeDestination == RoomNavDestination.bookshelf,
                           onTap: () => _navigateTo(context, RoomNavDestination.bookshelf),
@@ -243,7 +241,6 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                           icon: PhosphorIconsLight.vinylRecord,
                           iconColor: colors.accent,
                           label: '唱片机',
-                          subtitle: isRoomShellMode ? null : '常听曲库、主题歌单与伴生声景',
                           badgeCount: musicUnseen,
                           selected: activeDestination == RoomNavDestination.turntable,
                           onTap: () => _navigateTo(context, RoomNavDestination.turntable),
@@ -256,7 +253,6 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                           icon: PhosphorIconsLight.filmSlate,
                           iconColor: colors.accent,
                           label: '影院',
-                          subtitle: isRoomShellMode ? null : '片单档案、分集剧情与放映伴看',
                           badgeCount: screenUnseen,
                           selected: activeDestination == RoomNavDestination.cinema,
                           onTap: () => _navigateTo(context, RoomNavDestination.cinema),
@@ -589,7 +585,6 @@ class _SidebarNavTile extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.iconColor,
-    this.subtitle,
     this.badgeCount = 0,
   });
 
@@ -598,7 +593,6 @@ class _SidebarNavTile extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
   final Color? iconColor;
-  final String? subtitle;
   final int badgeCount;
 
   @override
@@ -616,37 +610,22 @@ class _SidebarNavTile extends StatelessWidget {
           borderRadius: BorderRadius.circular(10),
           onTap: onTap,
           child: Padding(
-            padding: EdgeInsets.symmetric(
+            padding: const EdgeInsets.symmetric(
               horizontal: 12,
-              vertical: subtitle != null ? 10 : 9,
+              vertical: 9,
             ),
             child: Row(
               children: [
                 Icon(icon, size: 17, color: effectiveIconColor),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                          color: selected ? colors.inkDeep : colors.inkDeep.withValues(alpha: 0.84),
-                        ),
-                      ),
-                      if (subtitle != null) ...[
-                        const SizedBox(height: 1),
-                        Text(
-                          subtitle!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
-                        ),
-                      ],
-                    ],
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                      color: selected ? colors.inkDeep : colors.inkDeep.withValues(alpha: 0.84),
+                    ),
                   ),
                 ),
                 if (badgeCount > 0)
@@ -888,7 +867,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                   _ => mode == 'variety' ? '自动·综艺' : '自动·影视',
                 };
 
-                String subtitle;
+                String? subtitle;
                 if (isActive) {
                   final title = activity.title.isEmpty ? '伴看视频' : activity.title;
                   final parts = <String>[
@@ -899,15 +878,14 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                   subtitle = parts.join(' · ');
                 } else if (bridgeReachable) {
                   subtitle = detectedTitle != null
-                      ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}，开启后发消息会自动附带四宫格与台词。'
-                      : '本地伴看服务已连通，开启后发消息会自动附带最新四宫格与台词。';
+                      ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}'
+                      : null;
                 } else if (canAutoStart) {
-                  subtitle = '开启后，发消息时自动附带实时画面与字幕。';
+                  subtitle = null;
                 } else if (autoStartEnabled && bridge?.configured == true) {
-                  subtitle =
-                      '未配置可用本地采集命令或当前为远程地址；可到「设置 → 工具与设备」配置，或手动运行 cowatch serve。';
+                  subtitle = '未配置本地采集命令，可在设置配置或手动运行 cowatch serve';
                 } else {
-                  subtitle = '先在终端运行 cowatch serve，再点「开始一起看」，发消息时会自动附带实时画面与字幕。';
+                  subtitle = '需先在终端运行 cowatch serve';
                 }
 
                 return Container(
@@ -961,15 +939,17 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                             ),
                         ],
                       ),
-                      const SizedBox(height: 8),
-                      Text(
-                        subtitle,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: colors.inkQuiet,
-                          height: 1.45,
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          subtitle,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: colors.inkQuiet,
+                            height: 1.4,
+                          ),
                         ),
-                      ),
+                      ],
                       if (_error != null) ...[
                         const SizedBox(height: 6),
                         Text(
@@ -1041,9 +1021,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                         ),
                                       ),
                                       Text(
-                                        overlayOn
-                                            ? '已开启 · 按 $hotkeyLabel 在全屏视频上呼出输入，AI 将自动收紧篇幅'
-                                            : '浮在全屏视频角落，不切屏不挡字幕（$hotkeyLabel 呼出）',
+                                        '$hotkeyLabel 呼出',
                                         style: TextStyle(
                                           fontSize: 10.5,
                                           color: colors.inkQuiet,
@@ -1103,7 +1081,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Text(
-                                        '伴看音频回溯（60 秒缓存）',
+                                        '伴看音频回溯',
                                         style: TextStyle(
                                           fontSize: 12,
                                           fontWeight: FontWeight.w500,
@@ -1111,9 +1089,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                         ),
                                       ),
                                       Text(
-                                        audioRewindOn
-                                            ? '已开启 · 仅内存中保留最近 60 秒剧声，伴看结束即清空'
-                                            : '已关闭 · 不缓存伴看音频，也不支持回溯剧声',
+                                        '仅内存保留 60 秒，结束即清空',
                                         style: TextStyle(
                                           fontSize: 10.5,
                                           color: colors.inkQuiet,
@@ -1452,7 +1428,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                               const SizedBox(height: 6),
                               if (chars.isEmpty)
                                 Text(
-                                  '尚未录入角色，可一键导入主演表或看剧时自动收录。',
+                                  '暂无角色',
                                   style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
                                 )
                               else
@@ -1717,14 +1693,6 @@ class RightActivityDrawer extends StatelessWidget {
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Text(
-                '顺手续接正在进行的读、听、看。',
-                style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.4),
-              ),
-            ),
-            const SizedBox(height: 12),
             Divider(height: 1, color: colors.hairline),
             Expanded(
               child: ListView(
@@ -1897,25 +1865,20 @@ class _RecentReadingCardState extends State<_RecentReadingCard> {
                       Icon(PhosphorIconsLight.bookOpenText, size: 19, color: colors.inkDeep),
                       const SizedBox(width: 10),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '最近在读',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: colors.inkDeep,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '去书架挑一本电子书开始读',
-                              style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                            ),
-                          ],
+                        child: Text(
+                          '最近在读',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: colors.inkDeep,
+                          ),
                         ),
                       ),
+                      Text(
+                        '去书架',
+                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                      ),
+                      const SizedBox(width: 4),
                       Icon(PhosphorIconsLight.caretRight, size: 15, color: colors.inkFaint),
                     ],
                   ),
@@ -2066,9 +2029,9 @@ class _MusicQuickEntryCard extends StatelessWidget {
           'coffee' => '咖啡馆',
           _ => '雨声',
         };
-        final subtitle = music.state.soundTrackMode == 'noise'
+        final String? subtitle = music.state.soundTrackMode == 'noise'
             ? '白噪音 · $noiseLabel'
-            : (track != null ? '${track.title} · ${track.artist}' : '选歌、歌词同步、雨声/微风白噪音');
+            : (track != null ? '${track.title} · ${track.artist}' : null);
         return InkWell(
           key: const Key('activity_music_entry_card'),
           borderRadius: BorderRadius.circular(14),
@@ -2103,20 +2066,22 @@ class _MusicQuickEntryCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '最近在听 · 唱片与声景',
+                        '最近在听',
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w600,
                           color: colors.inkDeep,
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, color: colors.inkQuiet),
-                      ),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        ),
+                      ],
                     ],
                   ),
                 ),

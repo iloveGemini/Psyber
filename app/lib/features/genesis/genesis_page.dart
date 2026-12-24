@@ -146,7 +146,7 @@ class _GenesisPageState extends State<GenesisPage> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '名字和称呼都可以先留空，进屋之后在日常聊天里慢慢认识与决定。',
+                    '名字与称呼均可留空，稍后再定。',
                     style: TextStyle(fontSize: 13.5, color: colors.inkQuiet, height: 1.5),
                   ),
                   const SizedBox(height: 18),

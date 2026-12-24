@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-24（三层 `<runtime_context>` 拆分、自定义 `core/style_anchor.md` 与 Review P1–P3 加固）。
+> 最后更新：2026-12-24（客户端 UI 文案精简、`DESIGN.md` 布局自解释规范与 Review 修复）。
 
 ## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
 
 ### 已完成
+- **客户端冗余文案精简、`DESIGN.md` 规范与 Review 修复（`app/` + `DESIGN.md` + `AGENTS.md`，2026-12-24）**：清理 16 个客户端页面的重复副标题与解释性长句，在 `DESIGN.md` 与 `AGENTS.md` 补充「UI 改动先读 `DESIGN.md`」与「布局自解释、拒绝多余文案」原则，并同步 `DESIGN.md` §4.4 抽屉/书桌描述；Review 修复：`DrawerPage` 宽屏嵌入 `myOnly` 改为分段栏与「记一笔」单行排布、其余嵌入模式固定顶行高度，消除切换子 Tab 时的 44px 跳动与 2px 贴线（在 `psyber_app_test.dart` 补垂直位置回归断言）；`app_drawers.dart` 常驻显示「伴看音频回溯」的「仅内存保留 60 秒，结束即清空」隐私说明；`shelf_page.dart` 明确「EPUB 自动提取封面与目录」，`DrawerPage` 私藏匣与门缝纸条详情空态补回单行短提示。
 - **三层 `<runtime_context>` 拆分、自定义 `core/style_anchor.md` 与 Review P1–P3 加固（`server/` + `prompts/` + `docs/`，2026-12-24）**：将上下文拆为 Layer 1 会话冻结基线 `<session_baseline>`（`short_term_state`/`upcoming_dates`/`user_status`/`resident_status`/置顶 `<desk>`/在读 `<activity_hub>`）、Layer 2 一次性变动信封 `<turn_event>`（`metadata.turnEnvelope`，向下兼容旧版 `metadata.timeHint`）与 Layer 3 极简 `<runtime_context>`（`notes=0` 省略属性、`<events_notice>` 仅保留待审批抽屉请求）；`<style_anchor>` 改为仅读 `memory/core/style_anchor.md`（写前校验与读时兜底均限 200 码点，留空即关闭不回退 `prompts/style-anchor.md`）。Review 加固：`metadata.turnEnvelope` 推迟至 `producedNonSilentTurn` 落盘（修复失败重试跳过游标推进与重复注入）、静默 `wake` 仅落纯时间/间隔自闭合标签（不固化未消费事件）、跨日清空短期状态补发通知、`core/state.md` 长期主线改按 `lastAnnouncedStateLongTerm` 追踪修复 `A->B->A` 漏报、`userStatus`/`residentStatus` 变更键去 `updatedAt` 防误报、`buildTurnEnvelope` 转义闭合标签、`hub.buildDelta` 放宽批注查询至 50 并追加超限汇总行、三处新增截断改用码点安全切分；同步 `prompts/main.md`（`v36`）、`prompts/README.md`、`prompts/style-anchor.md` 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)；修复 `server/tests/runtime_context_layers.test.ts` 5 处 TS 错误并补齐全部回归用例。
 - **主动唤醒未回计数与跨会话竞态修复、影院拦截去重日志（`server/`，2026-12-24）**：`index.ts` 新增单调递增 `userMessageSeq`（在 `onUserMessagePersisted` 递增），`executeWakeTurn` 与 `tickCinemaRelay` 仅在唤醒期间无新用户消息到达时才递增未回计数；`tickCinemaRelay` 在会话切换时跳过回写冷却、报错退避、已评水位、未回计数与 `acknowledgeRelayUpTo`，拦截分支补齐按 `sessionId:blockReason:watermark` 去重的精简日志 `[psyber] cinema proactive wake blocked: ...`，并补齐 `cinema_activity.test.ts` 与 `runtime_boot_and_backup.test.ts` 回归用例。
 - **「双人窗台」与 `tool_search` 分类目录及 Review P0–P3 收口（`server/` + `app/` + `docs/`，2026-12-24）**：
@@ -71,7 +72,7 @@
 
 ## 2. 验证结果
 - **`server/`（2026-12-24）**：`bun run typecheck` 零错误；前序全量 `bun test` **445/446 pass**（仅新测试 mock 队列 1 例失败），修复该 mock 并补 `hub.buildDelta` 汇总/emoji 回归后 `runtime_context_layers.test.ts` + `hub_space_perception.test.ts` **8/8 pass**（116 断言，合计 446/446）。
-- **`app/`（2026-12-24）**：`flutter analyze --no-pub` 零问题；全量 `flutter test` **188/188 pass**。
+- **`app/`（2026-12-24）**：`flutter analyze --no-pub` 零问题（1.7s）；全量 `flutter test --no-pub` **188/188 pass**（21s）。
 - **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

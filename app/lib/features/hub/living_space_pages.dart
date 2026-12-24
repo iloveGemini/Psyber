@@ -207,17 +207,17 @@ class _TurntableConsoleState extends State<_TurntableConsole> {
           _ => '雨声',
         };
         final headline = isNoise
-            ? '伴生白噪音 · $noiseLabel'
+            ? '白噪音 · $noiseLabel'
             : (track != null ? track.title : '唱片机静候中');
-        final subtitle = isNoise
-            ? (music.isPlaying ? '正在轻轻流淌' : '已暂停')
+        final String? subtitle = isNoise
+            ? (music.isPlaying ? '播放中' : '已暂停')
             : (track != null
                 ? [
                     if (track.artist.trim().isNotEmpty) track.artist.trim(),
                     if ((track.album ?? '').trim().isNotEmpty)
                       track.album!.trim(),
                   ].join(' · ')
-                : '点下方单曲即播，或打开网易云曲库搜索、歌单与私人 FM');
+                : null);
 
         final rawDuration = music.durationSec > 0
             ? music.durationSec
@@ -304,16 +304,18 @@ class _TurntableConsoleState extends State<_TurntableConsole> {
                             ],
                           ],
                         ),
-                        const SizedBox(height: 2.5),
-                        Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: colors.inkQuiet,
+                        if (subtitle != null && subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 2.5),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: colors.inkQuiet,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),
