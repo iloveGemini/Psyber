@@ -237,6 +237,7 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   schedule: "查看或调整了作息安排",
   web_search: "上网搜了一下",
   web_fetch: "去网页上查了资料",
+  world_webcam: "望了望远方的风景",
   bash: "在本机跑了一条命令",
   fs_list: "看了看书桌上的文件",
   fs_read: "读取了文件",
@@ -296,6 +297,7 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   schedule: "趁你不在，调整了自己的作息",
   web_search: "趁你不在，上网搜了搜",
   web_fetch: "趁你不在，去网页上查了资料",
+  world_webcam: "趁你不在，望了望远方的风景",
   bash: "趁你不在，在本机跑了一条命令",
   fs_list: "趁你不在，看了看书桌上的文件",
   fs_read: "趁你不在，读了份文件",
@@ -514,7 +516,7 @@ export function categorizeWakeTools(toolNames: readonly string[]): string[] {
       name === "drawer_respond_request"
     ) {
       add("drawer");
-    } else if (name === "web_search" || name === "web_fetch" || name.startsWith("mcp.")) {
+    } else if (name === "web_search" || name === "web_fetch" || name === "world_webcam" || name.startsWith("mcp.")) {
       add("search");
     } else if (name === "bash" || name.startsWith("fs_")) {
       add("workspace");

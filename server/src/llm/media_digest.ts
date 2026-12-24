@@ -96,6 +96,8 @@ function buildAudioInstruction(req: AudioDigestRequest): string {
 export interface ImageDigestRequest {
   images: ChatImageContent[];
   contextHint?: string;
+  /** 可选自定义图片摘要指令（用于非用户上传场景如实景摄像头，避免被标为「用户附言」） */
+  instruction?: string;
   isVideoKeyframes?: boolean;
   durationSec?: number;
   maxChars?: number;
@@ -288,9 +290,11 @@ export class DynamicMediaDigestClient implements MediaDigestClient {
     const contextLine = req.contextHint?.trim()
       ? `用户附言（仅供参考上下文，不要复述附言本身）：${redactSecrets(req.contextHint.trim().slice(0, 160)).text}\n`
       : "";
-    const instruction = req.isVideoKeyframes
-      ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(req.durationSec ?? 1))} 秒短视频按时间顺序提取的 ${req.images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
-      : `${contextLine}请客观概括以下 ${req.images.length} 张图片的画面内容。`;
+    const instruction = req.instruction?.trim()
+      ? redactSecrets(req.instruction.trim().slice(0, 320)).text
+      : req.isVideoKeyframes
+        ? `${contextLine}以下是一段约 ${Math.max(1, Math.round(req.durationSec ?? 1))} 秒短视频按时间顺序提取的 ${req.images.length} 张关键帧，请概括这段视频的画面内容与动作变化。`
+        : `${contextLine}请客观概括以下 ${req.images.length} 张图片的画面内容。`;
     return this.runTextStream({
       client,
       systemPrompt: IMAGE_DIGEST_SYSTEM_PROMPT,

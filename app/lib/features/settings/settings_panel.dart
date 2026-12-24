@@ -1921,6 +1921,9 @@ class _SettingsSectionBodyState extends State<_SettingsSectionBody> {
         const _SectionLabel('联网搜索（内置常驻）'),
         _WebSearchCard(controller: widget.controller, snap: snap),
         const SizedBox(height: 18),
+        const _SectionLabel('看风景（Windy 实景摄像头）'),
+        _WorldWebcamCard(controller: widget.controller, snap: snap),
+        const SizedBox(height: 18),
         const _SectionLabel('Psyber 内置能力与工具'),
         _AllToolsCatalogCard(controller: widget.controller, snap: snap),
         const SizedBox(height: 10),
@@ -7097,6 +7100,223 @@ class _TavilyKeyDialogState extends State<_TavilyKeyDialog> {
         ),
         FilledButton(
           key: const Key('web_search_save_key_button'),
+          onPressed: () => Navigator.of(context).pop((action: 'save', key: _keyCtrl.text.trim())),
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 内置看风景工具卡片（Windy Webcams API Key 配置；配置后自动注册 Tier 3 工具 world_webcam）。
+class _WorldWebcamCard extends StatefulWidget {
+  const _WorldWebcamCard({required this.controller, required this.snap});
+
+  final AppController controller;
+  final SettingsSnapshot? snap;
+
+  @override
+  State<_WorldWebcamCard> createState() => _WorldWebcamCardState();
+}
+
+class _WorldWebcamCardState extends State<_WorldWebcamCard> {
+  bool _busy = false;
+
+  Future<void> _openKeyDialog(BuildContext context, bool configured) async {
+    final result = await showDialog<({String action, String key})>(
+      context: context,
+      builder: (_) => _WindyKeyDialog(configured: configured),
+    );
+    if (result == null) return;
+    if (result.action == 'save' && result.key.isEmpty) return;
+
+    setState(() => _busy = true);
+    try {
+      final updated = await widget.controller.patchSettings({
+        'worldWebcamSecrets': {
+          'windyApiKey': result.action == 'clear' ? null : result.key,
+        },
+      });
+      if (updated == null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.action == 'clear'
+                  ? '当前未连接服务端，无法清除 Windy API Key'
+                  : '当前未连接服务端，无法保存 Windy API Key',
+            ),
+          ),
+        );
+      }
+    } catch (err) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.action == 'clear'
+                  ? '清除 Windy API Key 失败：$err'
+                  : '保存 Windy API Key 失败：$err',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final wc = widget.snap?.worldWebcam ?? const WorldWebcamSettings();
+    final statusLabel = wc.isReady ? '已就绪 · 按需调用' : '未配置密钥';
+    final statusColor = wc.isReady ? colors.statusSuccess : colors.inkQuiet;
+
+    return _SurfaceBox(
+      child: Padding(
+        key: const Key('world_webcam_settings_card'),
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  'Windy 全球实景摄像头',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: colors.inkDeep,
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: wc.isReady ? colors.celadonWash : colors.mineralCanvas,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: colors.hairline),
+                  ),
+                  child: Text(
+                    statusLabel,
+                    style: TextStyle(fontSize: 10.5, color: statusColor),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              wc.isReady
+                  ? '内置 world_webcam 已就绪（Tier 3 按需调用，零 Prompt 开销），Psyber 可随时透过公开实景摄像头看看世界角落的此刻风景。'
+                  : '填入 Windy Webcams API Key 后自动启用内置 world_webcam（Tier 3 按需检索，未配置时不占用任何提示词空间）。',
+              style: TextStyle(fontSize: 11.5, color: colors.inkQuiet, height: 1.45),
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const Key('world_webcam_configure_key_button'),
+                onPressed: _busy ? null : () => unawaited(_openKeyDialog(context, wc.windyKeyConfigured)),
+                icon: const Icon(PhosphorIconsLight.key, size: 15),
+                label: Text(
+                  wc.windyKeyConfigured ? '更换或清除 API Key' : '配置 Windy API Key',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Windy Webcams API Key 配置弹窗。
+class _WindyKeyDialog extends StatefulWidget {
+  const _WindyKeyDialog({required this.configured});
+
+  final bool configured;
+
+  @override
+  State<_WindyKeyDialog> createState() => _WindyKeyDialogState();
+}
+
+class _WindyKeyDialogState extends State<_WindyKeyDialog> {
+  final TextEditingController _keyCtrl = TextEditingController();
+  bool _obscure = true;
+
+  @override
+  void dispose() {
+    _keyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        widget.configured ? '更换 Windy API Key' : '配置 Windy API Key',
+        style: TextStyle(fontSize: 15, color: colors.inkDeep),
+      ),
+      content: SingleChildScrollView(
+        child: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '密钥仅保存于本机 0600 credentials.json，配置后 Psyber 可通过 world_webcam 查看世界各地的公开实景定时抓拍。',
+                style: TextStyle(fontSize: 12, color: colors.inkQuiet, height: 1.45),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('world_webcam_windy_key_input'),
+                controller: _keyCtrl,
+                obscureText: _obscure,
+                autofocus: true,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (raw) {
+                  final trimmed = raw.trim();
+                  if (trimmed.isNotEmpty) {
+                    Navigator.of(context).pop((action: 'save', key: trimmed));
+                  }
+                },
+                style: PsyberTheme.monoStyle.copyWith(fontSize: 12.5, color: colors.inkDeep),
+                decoration: InputDecoration(
+                  labelText: 'Windy API Key',
+                  hintText: '在 api.windy.com 申请的 Webcams Key',
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscure ? PhosphorIconsLight.eye : PhosphorIconsLight.eyeSlash,
+                      size: 16,
+                    ),
+                    onPressed: () => setState(() => _obscure = !_obscure),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        if (widget.configured)
+          TextButton(
+            key: const Key('world_webcam_clear_key_button'),
+            onPressed: () => Navigator.of(context).pop((action: 'clear', key: '')),
+            child: Text('清除密钥', style: TextStyle(color: colors.dangerInk)),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('world_webcam_save_key_button'),
           onPressed: () => Navigator.of(context).pop((action: 'save', key: _keyCtrl.text.trim())),
           child: const Text('保存'),
         ),

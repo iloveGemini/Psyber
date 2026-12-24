@@ -2858,6 +2858,7 @@ class SettingsSnapshot {
     this.devices = const <PairedDeviceView>[],
     this.bash = const BashSettings(),
     this.webSearch = const WebSearchSettings(),
+    this.worldWebcam = const WorldWebcamSettings(),
     this.mcpServers = const <McpServerView>[],
     this.memoryMcp = const MemoryMcpSettings(),
     this.cinema = const CinemaSettings(),
@@ -2912,6 +2913,7 @@ class SettingsSnapshot {
   final List<PairedDeviceView> devices;
   final BashSettings bash;
   final WebSearchSettings webSearch;
+  final WorldWebcamSettings worldWebcam;
   final List<McpServerView> mcpServers;
   final MemoryMcpSettings memoryMcp;
   final CinemaSettings cinema;
@@ -3139,6 +3141,9 @@ class SettingsSnapshot {
       webSearch: json['webSearch'] is Map<String, dynamic>
           ? WebSearchSettings.fromJson(json['webSearch'] as Map<String, dynamic>)
           : const WebSearchSettings(),
+      worldWebcam: json['worldWebcam'] is Map<String, dynamic>
+          ? WorldWebcamSettings.fromJson(json['worldWebcam'] as Map<String, dynamic>)
+          : const WorldWebcamSettings(),
       mcpServers: (json['mcpServers'] is List<dynamic>)
           ? (json['mcpServers'] as List<dynamic>)
               .whereType<Map<String, dynamic>>()
@@ -3249,6 +3254,23 @@ class WebSearchSettings {
       defaultMaxResults: (json['defaultMaxResults'] as num?)?.toInt() ?? 5,
       timeoutMs: (json['timeoutMs'] as num?)?.toInt() ?? 15000,
       tavilyKeyConfigured: json['tavilyKeyConfigured'] == true,
+    );
+  }
+}
+
+@immutable
+class WorldWebcamSettings {
+  const WorldWebcamSettings({
+    this.windyKeyConfigured = false,
+  });
+
+  final bool windyKeyConfigured;
+
+  bool get isReady => windyKeyConfigured;
+
+  factory WorldWebcamSettings.fromJson(Map<String, dynamic> json) {
+    return WorldWebcamSettings(
+      windyKeyConfigured: json['windyKeyConfigured'] == true,
     );
   }
 }

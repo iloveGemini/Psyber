@@ -90,6 +90,7 @@ import { registerViewMediaTool } from "./extensions/view_media.ts";
 import { registerMusicListenTool } from "./extensions/music/listen.ts";
 import { registerWebFetchTool } from "./extensions/web_fetch.ts";
 import { syncWebSearchToolRegistration } from "./extensions/web_search.ts";
+import { syncWorldWebcamToolRegistration, type WorldWebcamDeps } from "./extensions/world_webcam.ts";
 import { McpManager, type McpManagerDeps } from "./extensions/mcp.ts";
 import type { NcmApiClient } from "./extensions/music/netease_provider.ts";
 import { MusicService, registerMusicTools } from "./extensions/music/service.ts";
@@ -905,7 +906,18 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     fetchImpl: opts.fetchImpl,
   });
-  // 新注册的 Tier 3 音频工具同步应用已保存的 disabledTools 列表
+  const worldWebcamDeps: WorldWebcamDeps = {
+    loadCredentials: () => loadCredentials(dataDir),
+    media,
+    clock,
+    getChatCapabilities: resolveChatCapsForTools,
+    getSyncProxyCapabilities: resolveSyncProxyCapsForTools,
+    mediaDigestClient,
+    promptsDir,
+    fetchImpl: opts.fetchImpl,
+  };
+  syncWorldWebcamToolRegistration(registry, initialCreds, worldWebcamDeps);
+  // 新注册的 Tier 3 工具同步应用已保存的 disabledTools 列表
   registry.setDisabledTools(config.disabledTools ?? []);
   digestCinemaRelayHook = async (o) => {
     const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
@@ -3656,6 +3668,10 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     onWebSearchUpdated: (creds) => {
       syncWebSearchToolRegistration(registry, config, creds, webSearchDeps);
+    },
+    onWorldWebcamUpdated: (creds) => {
+      syncWorldWebcamToolRegistration(registry, creds, worldWebcamDeps);
+      registry.setDisabledTools(config.disabledTools ?? []);
     },
     onUserStatusUpdated: () => {
       alarmBackoffMinMs = 0;

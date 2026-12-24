@@ -10105,8 +10105,12 @@ void main() {
       await tester.pumpAndSettle();
 
       // 1. 内置联网搜索卡片：未配 Key -> 弹窗配置 Key -> 状态切换为「已就绪 · 常驻」
-      expect(find.byKey(const Key('web_search_settings_card')), findsOneWidget);
-      expect(find.text('未配置密钥'), findsOneWidget);
+      final webSearchCard = find.byKey(const Key('web_search_settings_card'));
+      expect(webSearchCard, findsOneWidget);
+      expect(
+        find.descendant(of: webSearchCard, matching: find.text('未配置密钥')),
+        findsOneWidget,
+      );
       await tester.tap(find.byKey(const Key('web_search_configure_key_button')));
       await tester.pumpAndSettle();
       await tester.enterText(
