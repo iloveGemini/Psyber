@@ -998,6 +998,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   // 运行时作息与异步队列状态
   let lastBedtimeNightDate = events.getBedtimeNightDate();
   let lastWakeMs = events.getLastWakeMs();
+  let userMessageSeq = 0;
   let consecutiveUnansweredWakes = 0;
   let lastPulseEvalMs: number | null = null;
   let lastSolitudeMs: number | null = null;
@@ -1777,6 +1778,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   ): Promise<{ ok: boolean; silent: boolean; replied: boolean }> => {
     const wakeStartMs = clock.now();
     const lastUserMsBeforeWake = events.getLastUserMessageMs();
+    const userMessageSeqBeforeWake = userMessageSeq;
     if (wakeOpts.updateLastWakeMs !== false) {
       lastWakeMs = wakeStartMs;
     }
@@ -1861,7 +1863,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       if (wakeOpts.updateLastWakeMs === false) {
         lastWakeMs = clock.now();
       }
-      if (wakeOpts.countTowardsUnanswered) {
+      if (wakeOpts.countTowardsUnanswered && userMessageSeq === userMessageSeqBeforeWake) {
         consecutiveUnansweredWakes += 1;
         // 仅统计发前 30m 无对方消息的主动发出，避免正常聊完收尾被误判为“超时未回”
         if (lastUserMsBeforeWake === null || wakeStartMs - lastUserMsBeforeWake >= AWAKE_WINDOW_MS) {
@@ -3300,6 +3302,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let lastEvaluatedCinemaRelayWatermark = 0;
   let consecutiveUnansweredCinemaWakes = 0;
   let lastCinemaSessionIdForWake: string | null = cinema.getActiveSession()?.id ?? null;
+  let lastCinemaBlockLogKey = "";
 
   onCinemaSessionChangedHook = (session) => {
     const nextId = session?.id ?? null;
@@ -3309,6 +3312,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       lastCinemaProactiveWakeMs = 0;
       cinemaProactiveErrorBackoffUntilMs = 0;
       lastEvaluatedCinemaRelayWatermark = 0;
+      lastCinemaBlockLogKey = "";
     }
   };
 
@@ -3379,41 +3383,60 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       }
 
       if (blockReason) {
+        const blockLogKey = `${active?.id ?? "-"}:${blockReason}:${targetWatermarkSeq}`;
+        if (blockLogKey !== lastCinemaBlockLogKey) {
+          lastCinemaBlockLogKey = blockLogKey;
+          console.log(
+            `[psyber] cinema proactive wake blocked: ${blockReason} (progress=${harvested.progress || "-"}, relaySegments=${relayStats.segmentsCount}, unanswered=${consecutiveUnansweredCinemaWakes})`,
+          );
+        }
         return { relay: harvested, proactiveWake: "blocked", blockReason };
       }
+      lastCinemaBlockLogKey = "";
 
       cinemaWakeInFlight = true;
       try {
+        const userMessageSeqBeforeWake = userMessageSeq;
+        const sessionIdBeforeWake = active?.id ?? null;
         const title = harvested.title || active?.title || "一起看视频";
         const progPart = harvested.progress ? `（进度：${harvested.progress}）` : "";
         const wakeReason = `一起看《${title}》${progPart}，对方有一会儿没发言，刚收拢了一段新剧情与台词`;
         const wakeOutcome = await executeWakeTurn(wakeReason, {
           countTowardsUnanswered: false,
         });
+        const sameSession = lastCinemaSessionIdForWake === sessionIdBeforeWake;
         if (wakeOutcome.replied) {
-          lastCinemaProactiveWakeMs = clock.now();
-          cinemaProactiveErrorBackoffUntilMs = 0;
-          lastEvaluatedCinemaRelayWatermark = Math.max(
-            lastEvaluatedCinemaRelayWatermark,
-            targetWatermarkSeq,
-          );
-          consecutiveUnansweredCinemaWakes += 1;
-          if (targetWatermarkSeq > 0) {
-            await cinema.acknowledgeRelayUpTo(targetWatermarkSeq);
+          if (sameSession) {
+            lastCinemaProactiveWakeMs = clock.now();
+            cinemaProactiveErrorBackoffUntilMs = 0;
+            lastEvaluatedCinemaRelayWatermark = Math.max(
+              lastEvaluatedCinemaRelayWatermark,
+              targetWatermarkSeq,
+            );
+            if (userMessageSeq === userMessageSeqBeforeWake) {
+              consecutiveUnansweredCinemaWakes += 1;
+            }
+            if (targetWatermarkSeq > 0) {
+              await cinema.acknowledgeRelayUpTo(targetWatermarkSeq);
+            }
           }
           return { relay: harvested, proactiveWake: "replied" };
         }
         if (wakeOutcome.ok && wakeOutcome.silent) {
-          lastCinemaProactiveWakeMs = clock.now();
-          cinemaProactiveErrorBackoffUntilMs = 0;
-          lastEvaluatedCinemaRelayWatermark = Math.max(
-            lastEvaluatedCinemaRelayWatermark,
-            targetWatermarkSeq,
-          );
+          if (sameSession) {
+            lastCinemaProactiveWakeMs = clock.now();
+            cinemaProactiveErrorBackoffUntilMs = 0;
+            lastEvaluatedCinemaRelayWatermark = Math.max(
+              lastEvaluatedCinemaRelayWatermark,
+              targetWatermarkSeq,
+            );
+          }
           return { relay: harvested, proactiveWake: "silent" };
         }
         // 瞬时模型/网络报错仅做 60s 短退避，不吃满完整 proactiveCooldownMin 且保留水位供退避后补评
-        cinemaProactiveErrorBackoffUntilMs = clock.now() + Math.min(60_000, cooldownMs);
+        if (sameSession) {
+          cinemaProactiveErrorBackoffUntilMs = clock.now() + Math.min(60_000, cooldownMs);
+        }
         return { relay: harvested, proactiveWake: "error" };
       } finally {
         cinemaWakeInFlight = false;
@@ -3656,6 +3679,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     approvalTimeoutMs: opts.approvalTimeoutMs,
     askUserTimeoutMs: opts.askUserTimeoutMs,
     onUserMessagePersisted: () => {
+      userMessageSeq += 1;
       consecutiveUnansweredWakes = 0;
       consecutiveUnansweredCinemaWakes = 0;
       lastProactiveUnanswered = false;
