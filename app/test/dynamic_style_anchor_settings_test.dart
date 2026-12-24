@@ -80,6 +80,12 @@ void main() {
     await tester.pumpAndSettle();
 
     final switchFinder = find.byKey(const Key('dynamic_style_anchor_switch'));
+    await tester.scrollUntilVisible(
+      switchFinder,
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.pumpAndSettle();
     expect(find.text('对话自然感锚点'), findsOneWidget);
     expect(switchFinder, findsOneWidget);
 

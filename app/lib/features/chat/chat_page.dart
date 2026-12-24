@@ -106,8 +106,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.timelineNotifier.addListener(_onStreamOrTimelineUpdated);
     widget.controller.pendingCinemaAudioNotifier.addListener(_onPendingCinemaAudioChanged);
     widget.controller.pendingComposerQuoteNotifier.addListener(_onPendingComposerQuoteChanged);
+    widget.controller.pendingComposerAttachmentNotifier.addListener(_onPendingComposerAttachmentChanged);
     _syncPendingCinemaAudio();
     _consumePendingComposerQuote();
+    _consumePendingComposerAttachment();
     _scrollController.addListener(_onScroll);
     _inputController.addListener(_onDraftChanged);
     if (widget.controller.timelineNotifier.value.isNotEmpty) {
@@ -301,6 +303,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     widget.controller.timelineNotifier.removeListener(_onStreamOrTimelineUpdated);
     widget.controller.pendingCinemaAudioNotifier.removeListener(_onPendingCinemaAudioChanged);
     widget.controller.pendingComposerQuoteNotifier.removeListener(_onPendingComposerQuoteChanged);
+    widget.controller.pendingComposerAttachmentNotifier.removeListener(_onPendingComposerAttachmentChanged);
     widget.controller.chatDraftNotifier.removeListener(_onExternalDraftChanged);
     _scrollController.removeListener(_onScroll);
     _inputController.removeListener(_onDraftChanged);
@@ -325,6 +328,43 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       text: merged,
       selection: TextSelection.collapsed(offset: merged.length),
     );
+  }
+
+  void _onPendingComposerAttachmentChanged() {
+    if (!mounted) return;
+    _consumePendingComposerAttachment();
+  }
+
+  void _consumePendingComposerAttachment() {
+    final staged = widget.controller.takeComposerAttachment();
+    if (staged == null) return;
+    setState(() {
+      final exists = _pendingAttachments.any((a) => a.hash == staged.mediaHash);
+      if (!exists) {
+        _pendingAttachments.add(
+          PendingAttachment(
+            hash: staged.mediaHash,
+            filename: staged.filename,
+            bytes: const <int>[],
+          ),
+        );
+      }
+    });
+    final draft = staged.draftText?.trim() ?? '';
+    if (draft.isNotEmpty) {
+      final cur = _inputController.text;
+      final alreadyIncluded = cur
+          .split('\n')
+          .map((line) => line.trim())
+          .any((line) => line == draft);
+      if (!alreadyIncluded) {
+        final merged = cur.trim().isEmpty ? '$draft ' : '$cur\n$draft ';
+        _inputController.value = TextEditingValue(
+          text: merged,
+          selection: TextSelection.collapsed(offset: merged.length),
+        );
+      }
+    }
   }
 
   void _syncPendingCinemaAudio() {

@@ -16,6 +16,7 @@ export type Ring1SseEventName =
   | "desk.updated"
   | "drawer.updated"
   | "drawer.request.updated"
+  | "webcam_window.updated"
   | "share.opened"
   | "turn.start"
   | "turn.thinking"

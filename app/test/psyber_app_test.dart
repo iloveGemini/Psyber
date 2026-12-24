@@ -3190,6 +3190,54 @@ class FakePsyberApiClient implements PsyberApiClient {
   }
 
   @override
+  Future<WebcamWindowState> getWebcamWindow(ConnectionProfile profile) async {
+    return const WebcamWindowState(keyConfigured: false);
+  }
+
+  @override
+  Future<WebcamWindowState> openWebcamWindow(
+    ConnectionProfile profile, {
+    String? webcamId,
+    String? country,
+    String? category,
+    double? lat,
+    double? lng,
+    int? radiusKm,
+  }) async {
+    return const WebcamWindowState(keyConfigured: true);
+  }
+
+  @override
+  Future<WebcamSnapshotResult> snapshotWebcamToMedia(
+    ConnectionProfile profile,
+    String webcamId,
+  ) async {
+    return const WebcamSnapshotResult(
+      mediaHash: 'fake_webcam_hash',
+      mimeType: 'image/jpeg',
+    );
+  }
+
+  @override
+  Future<List<WebcamFavoriteItem>> addWebcamFavorite(
+    ConnectionProfile profile, {
+    required String webcamId,
+    String? title,
+    String? location,
+    String? detailUrl,
+  }) async {
+    return const <WebcamFavoriteItem>[];
+  }
+
+  @override
+  Future<List<WebcamFavoriteItem>> removeWebcamFavorite(
+    ConnectionProfile profile,
+    String webcamId,
+  ) async {
+    return const <WebcamFavoriteItem>[];
+  }
+
+  @override
   Stream<SseEventFrame> openEventStream(
     ConnectionProfile profile, {
     required bool foreground,
@@ -3676,6 +3724,15 @@ void main() {
 
     // 切到「工具与设备」分组，验证已配对设备（本机）可见且无重复「上锁的抽屉」入口
     await tester.tap(find.byKey(const Key('settings_nav_toolsDevices')));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('本机'),
+      250,
+      scrollable: find.descendant(
+        of: find.byKey(const Key('settings_tools_devices_list')),
+        matching: find.byType(Scrollable),
+      ).first,
+    );
     await tester.pumpAndSettle();
     expect(find.text('本机'), findsOneWidget);
     expect(
@@ -8350,13 +8407,21 @@ void main() {
       expect(find.byKey(const Key('allowed_dir_desk_path')), findsOneWidget);
       expect(find.text('/Users/demo/Notes'), findsOneWidget);
 
-      await tester.enterText(find.byKey(const Key('allowed_dir_input')), '/Users/demo/Notes');
-      await tester.tap(find.byKey(const Key('allowed_dir_add_button')));
+      final dirInput = find.byKey(const Key('allowed_dir_input'));
+      final dirAddBtn = find.byKey(const Key('allowed_dir_add_button'));
+      await tester.ensureVisible(dirInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(dirInput, '/Users/demo/Notes');
+      await tester.ensureVisible(dirAddBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(dirAddBtn);
       await tester.pumpAndSettle();
       expect(find.text('该目录已在授权列表中'), findsOneWidget);
 
-      await tester.enterText(find.byKey(const Key('allowed_dir_input')), '~/Documents/books');
-      await tester.tap(find.byKey(const Key('allowed_dir_add_button')));
+      await tester.enterText(dirInput, '~/Documents/books');
+      await tester.ensureVisible(dirAddBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(dirAddBtn);
       await tester.pumpAndSettle();
       expect(
         (api.settingsPatches.last['bash'] as Map<String, dynamic>)['allowedDirs'],
@@ -8364,6 +8429,8 @@ void main() {
       );
       expect(find.text('~/Documents/books'), findsOneWidget);
 
+      await tester.ensureVisible(find.byKey(const Key('allowed_dir_delete_0')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('allowed_dir_delete_0')));
       await tester.pumpAndSettle();
       expect(

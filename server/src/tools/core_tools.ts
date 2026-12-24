@@ -578,7 +578,8 @@ export function registerCoreTier1Tools(
     name: "tool_search",
     tier: 1,
     security: "auto",
-    description: "按意图检索当前可用的扩展工具，返回精简调用规范",
+    description:
+      "检索当前可用的扩展工具：传简短关键词（可用空格分隔）返回匹配工具及参数规范；留空或传 \"*\" 返回全部可用扩展工具的精简分类目录",
     tags: ["extension", "search"],
     parameters: {
       type: "object",
@@ -586,12 +587,11 @@ export function registerCoreTier1Tools(
         query: { type: "string" },
         limit: { type: "integer" },
       },
-      required: ["query"],
     },
     execute: async (args) => ({
       ok: true,
       output: registry.searchExtendedTools(
-        String(args.query ?? ""),
+        typeof args.query === "string" ? args.query : "",
         typeof args.limit === "number" ? args.limit : 8,
       ),
     }),

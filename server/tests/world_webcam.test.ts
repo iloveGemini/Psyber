@@ -13,6 +13,7 @@ import { MockChatModel } from "./mocks/chat_model.ts";
 import {
   isWorldWebcamReady,
   syncWorldWebcamToolRegistration,
+  WorldWebcamService,
 } from "../src/extensions/world_webcam.ts";
 
 // 1x1 合法 PNG 字节（用于离线单测通过图片解压缩与 MediaStore 校验）
@@ -152,7 +153,7 @@ describe("world_webcam 内置看风景工具", () => {
     expect(seenRequests.length).toBe(1);
     expect(seenRequests[0]?.apiKey).toBe("windy_secret_abc");
     expect(seenRequests[0]?.url).toContain("countries=IS");
-    expect(seenRequests[0]?.url).toContain("categories=harbor");
+    expect(seenRequests[0]?.url).toContain("categories=port");
     expect(res.output).toContain("Reykjavik Harbor Sunset");
     expect(res.output).toContain(MOCK_DETAIL_URL);
     expect(res.output).not.toContain("Offline Cam");
@@ -664,6 +665,419 @@ describe("world_webcam 内置看风景工具", () => {
       const mediaRes = await server.app.request(uploaded.url, { headers: auth });
       expect(mediaRes.status).toBe(200);
       expect(mediaRes.headers.get("x-content-type-options")).toBe("nosniff");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("双人共享窗台 HTTP 路由：开窗、图片代理鉴权、收藏、落盘抓拍以及同步 Psyber 最近看过的窗", async () => {
+    const dir = await makeTempDir("psyber-webcam-window-");
+    const server = await bootPsyberRuntime({
+      dataDir: dir,
+      promptsDir: path.resolve(import.meta.dir, "../../prompts"),
+      clock: new VirtualClock(Date.parse("2026-12-23T17:30:00Z")),
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      worldWebcamUrlGuard: { skipDnsLookup: true },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (isWindyApiListOrDetail(url)) {
+          if (url.includes("/998877")) {
+            return new Response(
+              JSON.stringify(
+                sampleWebcamPayload({
+                  webcamId: 998877,
+                  title: "Kyoto Kamo River",
+                  location: { city: "Kyoto", country: "Japan", country_code: "JP" },
+                }),
+              ),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({ webcams: [sampleWebcamPayload()] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(TINY_PNG, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }) as typeof fetch,
+    });
+
+    try {
+      const pairRes = await server.app.request("/api/v1/auth/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code: server.pairing.issueCode().code,
+          deviceName: "TestMac",
+          platform: "macos",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const auth = { authorization: `Bearer ${token}` };
+
+      // 1) 未配置 Key 时窗台状态返回 keyConfigured=false，开窗返回 409
+      const w0 = await server.app.request("/api/v1/webcams/window", { headers: auth });
+      expect(w0.status).toBe(200);
+      const w0Json = (await w0.json()) as { keyConfigured: boolean; window: unknown; favorites: unknown[] };
+      expect(w0Json.keyConfigured).toBe(false);
+      expect(w0Json.window).toBeNull();
+
+      const openBlocked = await server.app.request("/api/v1/webcams/window/open", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(openBlocked.status).toBe(409);
+
+      // 2) 配置 Windy Key 后由用户推开一扇窗
+      await server.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ worldWebcamSecrets: { windyApiKey: "windy_window_key" } }),
+      });
+
+      const openRes = await server.app.request("/api/v1/webcams/window/open", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ category: "port" }),
+      });
+      expect(openRes.status).toBe(200);
+      const openJson = (await openRes.json()) as {
+        ok: boolean;
+        window: { webcamId: string; title: string; openedBy: string };
+      };
+      expect(openJson.ok).toBe(true);
+      expect(openJson.window.webcamId).toBe("1234567890");
+      expect(openJson.window.openedBy).toBe("user");
+
+      // 3) 通过 ?token= 鉴权代理拉取实景图（供 Flutter Image.network 使用）
+      const imgRes = await server.app.request(
+        `/api/v1/webcams/1234567890/image?token=${encodeURIComponent(token)}`,
+      );
+      expect(imgRes.status).toBe(200);
+      expect(imgRes.headers.get("content-type")).toBe("image/png");
+
+      // 4) 一键抓拍落盘 MediaStore 以便发给 Psyber 一起看
+      const snapRes = await server.app.request("/api/v1/webcams/1234567890/snapshot", {
+        method: "POST",
+        headers: auth,
+      });
+      expect(snapRes.status).toBe(200);
+      const snapJson = (await snapRes.json()) as { ok: boolean; mediaHash: string };
+      expect(snapJson.ok).toBe(true);
+      expect(snapJson.mediaHash).toMatch(/^[a-f0-9]{64}$/);
+
+      // 5) 收藏与取消收藏
+      const favAdd = await server.app.request("/api/v1/webcams/favorites", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ webcamId: "1234567890" }),
+      });
+      expect(favAdd.status).toBe(200);
+      const favAddJson = (await favAdd.json()) as { favorites: Array<{ webcamId: string }> };
+      expect(favAddJson.favorites.some((f) => f.webcamId === "1234567890")).toBe(true);
+
+      const favDel = await server.app.request("/api/v1/webcams/favorites/1234567890", {
+        method: "DELETE",
+        headers: auth,
+      });
+      expect(favDel.status).toBe(200);
+      const favDelJson = (await favDel.json()) as { favorites: Array<{ webcamId: string }> };
+      expect(favDelJson.favorites.length).toBe(0);
+
+      // 6) Psyber 调用 world_webcam 看另一扇窗后，共享窗台自动更新为 openedBy="resident"
+      const toolRes = await server.registry.invoke(
+        "world_webcam",
+        { webcamId: "998877" },
+        makeCtx("t_resident"),
+      );
+      expect(toolRes.ok).toBe(true);
+
+      const wAfter = await server.app.request("/api/v1/webcams/window", { headers: auth });
+      const wAfterJson = (await wAfter.json()) as {
+        window: { webcamId: string; title: string; openedBy: string };
+      };
+      expect(wAfterJson.window.webcamId).toBe("998877");
+      expect(wAfterJson.window.title).toBe("Kyoto Kamo River");
+      expect(wAfterJson.window.openedBy).toBe("resident");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("双人窗台安全与并发回归：nosniff、image/jpg、非法 JSON/URL 拦截、并发读盘不丢收藏与清 Key 立即阻断缓存图", async () => {
+    const dir = await makeTempDir("psyber-webcam-hardening-");
+    let currentKey = "windy_live_key";
+    let cancelledErrorBodies = 0;
+
+    // 1) 预先写入持久化收藏，测试首次并发 getState + addFavorite 不丢已有收藏
+    const stateFile = path.join(dir, "webcam_window.json");
+    await fs.writeFile(
+      stateFile,
+      JSON.stringify({
+        window: null,
+        favorites: [
+          {
+            webcamId: "111",
+            title: "Existing Harbor",
+            location: "Oslo, Norway",
+            detailUrl: "https://www.windy.com/webcams/111",
+            savedAtMs: 1,
+          },
+        ],
+      }),
+      "utf-8",
+    );
+
+    const credUrl = ["https://", "u:p", "@example.com/cam"].join("");
+    const service = new WorldWebcamService({
+      dataDir: dir,
+      loadCredentials: async () => makeCreds(currentKey || undefined),
+      urlGuard: { skipDnsLookup: true },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/429cam")) {
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelledErrorBodies += 1;
+            },
+          });
+          return new Response(stream, { status: 429 });
+        }
+        if (isWindyApiListOrDetail(url)) {
+          return new Response(
+            JSON.stringify(
+              sampleWebcamPayload({
+                webcamId: 222,
+                title: "Jpg Cam",
+                urls: { detail: credUrl },
+              }),
+            ),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(TINY_PNG, {
+          status: 200,
+          headers: { "content-type": "image/jpg; charset=binary" },
+        });
+      }) as typeof fetch,
+    });
+
+    const [, addRes] = await Promise.all([
+      service.getState(),
+      service.addFavorite({ webcamId: "222", title: "Second Cam", location: "JP" }),
+    ]);
+    expect(addRes.ok).toBe(true);
+    if (addRes.ok) {
+      expect(addRes.favorites.map((f) => f.webcamId)).toEqual(["222", "111"]);
+    }
+
+    // 2) 并发 saveState 写入均应落盘且无临时文件残留
+    await Promise.all([
+      service.addFavorite({ webcamId: "333", title: "Third" }),
+      service.addFavorite({ webcamId: "444", title: "Fourth" }),
+    ]);
+    const dirFiles = await fs.readdir(dir);
+    expect(dirFiles.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    const persisted = JSON.parse(await fs.readFile(stateFile, "utf-8")) as {
+      favorites: Array<{ webcamId: string }>;
+    };
+    expect(persisted.favorites.map((f) => f.webcamId)).toEqual(["444", "333", "222", "111"]);
+
+    // 3) image/jpg 归一化为 image/jpeg，含账号密码 detailUrl 回退到官方地址
+    const imgRes = await service.fetchWebcamImage("222");
+    expect(imgRes.ok).toBe(true);
+    if (imgRes.ok) {
+      expect(imgRes.mimeType).toBe("image/jpeg");
+      expect(imgRes.webcam.detailUrl).toBe("https://www.windy.com/webcams/222");
+    }
+
+    // 4) 清除 Windy Key 后，即使 90s 图片缓存仍热，也必须立即拒绝访问
+    currentKey = "";
+    const blockedAfterClear = await service.fetchWebcamImage("222");
+    expect(blockedAfterClear.ok).toBe(false);
+    if (!blockedAfterClear.ok) {
+      expect(blockedAfterClear.status).toBe(409);
+      expect(blockedAfterClear.code).toBe("WINDY_KEY_NOT_CONFIGURED");
+    }
+    currentKey = "windy_live_key";
+
+    // 5) addFavorite 拒绝危险协议、带凭据 URL 与超长 detailUrl
+    const badJsUrl = await service.addFavorite({
+      webcamId: "555",
+      detailUrl: "javascript:alert(1)",
+    });
+    expect(badJsUrl.ok).toBe(false);
+    const badCredUrl = await service.addFavorite({
+      webcamId: "556",
+      detailUrl: credUrl,
+    });
+    expect(badCredUrl.ok).toBe(false);
+    const tooLongUrl = await service.addFavorite({
+      webcamId: "557",
+      detailUrl: `https://www.windy.com/webcams/${"a".repeat(2050)}`,
+    });
+    expect(tooLongUrl.ok).toBe(false);
+
+    // 5b) clearCache() 代际保护：在途拉图返回后不得回写进缓存
+    let slowFetchCount = 0;
+    let releaseSlowImg!: () => void;
+    const slowImgGate = new Promise<void>((resolve) => {
+      releaseSlowImg = resolve;
+    });
+    const epochService = new WorldWebcamService({
+      loadCredentials: async () => makeCreds("windy_live_key"),
+      urlGuard: { skipDnsLookup: true },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (isWindyApiListOrDetail(url)) {
+          return new Response(JSON.stringify(sampleWebcamPayload({ webcamId: 888 })), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        slowFetchCount += 1;
+        if (slowFetchCount === 1) {
+          await slowImgGate;
+        }
+        return new Response(TINY_PNG, {
+          status: 200,
+          headers: { "content-type": "image/png" },
+        });
+      }) as typeof fetch,
+    });
+    const inflight = epochService.fetchWebcamImage("888");
+    await Promise.resolve();
+    await Promise.resolve();
+    epochService.clearCache();
+    releaseSlowImg();
+    const firstSlow = await inflight;
+    expect(firstSlow.ok).toBe(true);
+    const secondAfterClear = await epochService.fetchWebcamImage("888");
+    expect(secondAfterClear.ok).toBe(true);
+    expect(slowFetchCount).toBe(2);
+
+    // 6) queryWindy 非 2xx 早退时取消响应体；400 时透出 Windy 错误详情
+    const errQuery = await service.queryWindy(
+      "https://api.windy.com/webcams/api/v3/webcams/429cam",
+      "windy_live_key",
+      new AbortController().signal,
+    );
+    expect(errQuery.ok).toBe(false);
+    expect(cancelledErrorBodies).toBe(1);
+
+    const badReqService = new WorldWebcamService({
+      loadCredentials: async () => makeCreds("windy_live_key"),
+      urlGuard: { skipDnsLookup: true },
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({ message: "categories must be a valid enum value", statusCode: 400 }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    const upstream400 = await badReqService.queryWindy(
+      "https://api.windy.com/webcams/api/v3/webcams?categories=sunset",
+      "windy_live_key",
+      new AbortController().signal,
+    );
+    expect(upstream400.ok).toBe(false);
+    if (!upstream400.ok) {
+      expect(upstream400.status).toBe(400);
+      expect(upstream400.code).toBe("WINDY_BAD_REQUEST");
+      expect(upstream400.error).toContain("categories must be a valid enum value");
+    }
+
+    // 7) HTTP 路由：nosniff 响应头 + 非对象 JSON 返 400 + favorites 拒非法 detailUrl
+    const serverDir = await makeTempDir("psyber-webcam-http-hardening-");
+    const server = await bootPsyberRuntime({
+      dataDir: serverDir,
+      promptsDir: path.resolve(import.meta.dir, "../../prompts"),
+      clock: new VirtualClock(Date.parse("2026-12-23T18:00:00Z")),
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      worldWebcamUrlGuard: { skipDnsLookup: true },
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (isWindyApiListOrDetail(url)) {
+          return new Response(
+            JSON.stringify(sampleWebcamPayload({ webcamId: 777 })),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(TINY_PNG, {
+          status: 200,
+          headers: { "content-type": "image/jpg" },
+        });
+      }) as typeof fetch,
+    });
+    try {
+      const pairRes = await server.app.request("/api/v1/auth/pair", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          code: server.pairing.issueCode().code,
+          deviceName: "TestMac",
+          platform: "macos",
+        }),
+      });
+      const { token } = (await pairRes.json()) as { token: string };
+      const auth = { authorization: `Bearer ${token}` };
+
+      await server.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ worldWebcamSecrets: { windyApiKey: "windy_http_key" } }),
+      });
+
+      const imgHttp = await server.app.request(`/api/v1/webcams/777/image?token=${encodeURIComponent(token)}`);
+      expect(imgHttp.status).toBe(200);
+      expect(imgHttp.headers.get("content-type")).toBe("image/jpeg");
+      expect(imgHttp.headers.get("x-content-type-options")).toBe("nosniff");
+
+      const nullOpen = await server.app.request("/api/v1/webcams/window/open", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: "null",
+      });
+      expect(nullOpen.status).toBe(400);
+
+      const arrFav = await server.app.request("/api/v1/webcams/favorites", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: "[]",
+      });
+      expect(arrFav.status).toBe(400);
+
+      const badFav = await server.app.request("/api/v1/webcams/favorites", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ webcamId: "777", detailUrl: "javascript:alert(1)" }),
+      });
+      expect(badFav.status).toBe(400);
+
+      // 不在 Windy 官方枚举里的分类（如 sunset / snow）直接本地返回 400 明确提示
+      const badCat = await server.app.request("/api/v1/webcams/window/open", {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ country: "JP", category: "sunset" }),
+      });
+      expect(badCat.status).toBe(400);
+      const badCatText = await badCat.text();
+      expect(badCatText).toContain("不支持的分类");
+      expect(badCatText).toContain("port");
+
+      // 清空 Key 后缓存图立刻失效返回 409
+      await server.app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ worldWebcamSecrets: { windyApiKey: "" } }),
+      });
+      const clearedImg = await server.app.request(`/api/v1/webcams/777/image?token=${encodeURIComponent(token)}`);
+      expect(clearedImg.status).toBe(409);
     } finally {
       await server.stop();
     }

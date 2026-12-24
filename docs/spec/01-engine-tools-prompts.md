@@ -369,16 +369,19 @@ export interface RegisteredTool {
 // 8. tool_search
 {
   name: "tool_search",
-  description: "按意图检索当前可用的 Tier 2/3 工具，返回 Top-5 精简调用规范（≤ 1200 字）",
+  description: "检索当前可用的扩展工具：传简短关键词（可用空格分隔）返回匹配工具及参数规范；留空或传 \"*\" 返回全部可用扩展工具的精简分类目录",
   parameters: {
     type: "object",
     properties: {
-      query: { type: "string", description: "自然语言意图，如「网页搜索」「控制视频进度」「执行本机终端」" },
-      limit: { type: "integer", description: "最多返回工具数，默认 5" }
-    },
-    required: ["query"]
+      query: { type: "string" },
+      limit: { type: "integer" }
+    }
   }
 }
+// 约定：
+// - 关键词命中模式返回匹配度排序后的精简参数规范（≤ 4000 字符，limit 夹逼 1..15）；
+// - query 留空或传 "*" 时返回全部未停用 Tier 2/3 工具的精简分类目录（不含 params schema，≤ 8000 字符）；
+// - 0 命中时保留原提示前缀并附带分类工具名速览兜底（≤ 2000 字符）。
 
 // 9. write
 {

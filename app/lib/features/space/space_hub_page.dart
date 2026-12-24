@@ -9,13 +9,15 @@ import '../../shared/theme.dart';
 import 'desk_page.dart';
 import 'drawer_page.dart';
 import 'starmap_slot.dart';
+import 'window_page.dart';
 
-/// Spec 12 §2.3 · 「书桌」一级空间内的 4 个分段（桌面 / 我的抽屉 / TA 的抽屉 / 星图）。
+/// Spec 12 §2.3 · 「书桌」一级空间内的 5 个分段（桌面 / 我的抽屉 / TA 的抽屉 / 星图 / 窗台）。
 enum SpaceSubTab {
   desk,
   myDrawer,
   residentDrawer,
   starmap,
+  window,
 }
 
 /// Spec 12 · 「书桌」一级空间宿主页：
@@ -26,6 +28,7 @@ class SpaceHubPage extends StatelessWidget {
     required this.controller,
     required this.activeSubTab,
     required this.onSelectSubTab,
+    this.isVisible = true,
     this.imagePicker,
     this.showTopSwitcher = true,
     this.onOpenMobileStatus,
@@ -43,6 +46,8 @@ class SpaceHubPage extends StatelessWidget {
   final AppController controller;
   final SpaceSubTab activeSubTab;
   final ValueChanged<SpaceSubTab> onSelectSubTab;
+  /// 一级空间宿主当前是否可见（IndexedStack 常驻挂载，用于避免隐藏页吞掉子分页角标或后台拉图）。
+  final bool isVisible;
   final ImageFilePicker? imagePicker;
   final bool showTopSwitcher;
   final VoidCallback? onOpenMobileStatus;
@@ -69,11 +74,13 @@ class SpaceHubPage extends StatelessWidget {
         controller.identityNotifier,
         controller.deskUnseenCountNotifier,
         controller.pendingIncomingDrawerRequestCountNotifier,
+        controller.webcamWindowUnseenNotifier,
       ]),
       builder: (context, _) {
         final residentName = controller.identityNotifier.value.residentSubject;
         final deskUnseen = controller.deskUnseenCountNotifier.value;
         final pendingReq = controller.pendingIncomingDrawerRequestCountNotifier.value;
+        final webcamUnseen = controller.webcamWindowUnseenNotifier.value;
         final residentLabel = compact
             ? (residentName.runes.length <= 3 ? '$residentName的抽屉' : 'TA的抽屉')
             : '$residentName的抽屉';
@@ -163,6 +170,13 @@ class SpaceHubPage extends StatelessWidget {
                 label: '星图',
                 tab: SpaceSubTab.starmap,
               ),
+              const SizedBox(width: 2),
+              pill(
+                key: const Key('desk_section_window'),
+                label: '窗台',
+                tab: SpaceSubTab.window,
+                badgeCount: webcamUnseen ? 1 : 0,
+              ),
             ],
           ),
         );
@@ -236,6 +250,12 @@ class SpaceHubPage extends StatelessWidget {
           sidebarCollapsed: desktopSidebarCollapsed,
           onToggleImmersive: onToggleImmersive,
           canvasBuilder: starMapBuilder,
+        ),
+        WindowPage(
+          controller: controller,
+          isWide: isWide,
+          active: isVisible && activeSubTab == SpaceSubTab.window,
+          bottomClearance: bottomInsetClearance,
         ),
       ],
     );

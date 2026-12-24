@@ -300,7 +300,7 @@ export class ToolRegistry {
       }));
   }
 
-  /** 按意图关键词检索 Tier 2/3 工具并返回精简规范（≤ 4000 字符） */
+  /** 按意图关键词检索 Tier 2/3 工具并返回精简规范（≤ 4000 字符）；留空或传 "*" 返回全量精简分类目录（≤ 8000 字符） */
   searchExtendedTools(query: string, limit = 8): string {
     const q = query.trim().toLowerCase();
     const candidates = Array.from(this.tools.values()).filter(
@@ -313,28 +313,78 @@ export class ToolRegistry {
     const securityRank = (sec: ToolSecurityLevel): number =>
       sec === "auto" ? 2 : sec === "guarded" ? 1 : 0;
 
+    const compareTools = (a: RegisteredTool, b: RegisteredTool): number =>
+      securityRank(b.security) - securityRank(a.security) ||
+      (b.searchPriority ?? 0) - (a.searchPriority ?? 0) ||
+      a.name.localeCompare(b.name);
+
+    const groupByCategory = (items: RegisteredTool[]): Array<[string, RegisteredTool[]]> => {
+      const grouped = new Map<string, RegisteredTool[]>();
+      for (const tool of items) {
+        const cat = resolveToolCategory(tool);
+        const list = grouped.get(cat);
+        if (list) list.push(tool);
+        else grouped.set(cat, [tool]);
+      }
+      const catRank = (cat: string): number => (cat === "外部 MCP" ? 1 : cat === "其他工具" ? 2 : 0);
+      return Array.from(grouped.entries())
+        .sort(([a], [b]) => catRank(a) - catRank(b) || a.localeCompare(b, "zh-Hans-CN"))
+        .map(([cat, list]) => [cat, list.sort(compareTools)]);
+    };
+
+    const truncateSafe = (text: string, maxChars: number, suffix: string): string => {
+      const cps = Array.from(text);
+      if (cps.length <= maxChars) return text;
+      const keep = Math.max(0, maxChars - Array.from(suffix).length);
+      return cps.slice(0, keep).join("") + suffix;
+    };
+
+    const compactDesc = (raw: string, maxLen = 160): string =>
+      truncateSafe(raw.trim().replace(/\s+/g, " "), maxLen, "…");
+
+    // 空 query 或 "*"：返回全量扩展工具精简分类目录（不含 params schema，不卡 15 条上限）
+    if (!q || q === "*") {
+      const sections = groupByCategory(candidates).map(([cat, list]) => {
+        const lines = list.map(
+          (tool) => `- ${tool.name} (${tool.security}): ${compactDesc(tool.description, 56)}`,
+        );
+        return `[${cat}]\n${lines.join("\n")}`;
+      });
+      const header = `当前可用扩展工具目录（共 ${candidates.length} 个；用 tool_search(query="工具名") 查看参数规范）：`;
+      const joined = `${header}\n${sections.join("\n")}`;
+      const MAX_CATALOG_OUTPUT_CHARS = 8000;
+      return truncateSafe(joined, MAX_CATALOG_OUTPUT_CHARS, "\n…（已截断）");
+    }
+
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(15, Math.floor(limit)))
+      : 8;
+
     const scored = candidates
       .map((t) => {
         const hay = `${t.name} ${t.description} ${t.tags.join(" ")}`.toLowerCase();
         let score = 0;
-        if (q && hay.includes(q)) score += 3;
+        if (hay.includes(q)) score += 3;
         for (const token of q.split(/\s+/).filter(Boolean)) {
           if (hay.includes(token)) score += 1;
         }
         return { tool: t, score };
       })
-      .filter((x) => !q || x.score > 0)
-      .sort(
-        (a, b) =>
-          b.score - a.score ||
-          securityRank(b.tool.security) - securityRank(a.tool.security) ||
-          (b.tool.searchPriority ?? 0) - (a.tool.searchPriority ?? 0) ||
-          a.tool.name.localeCompare(b.tool.name),
-      )
-      .slice(0, Math.max(1, Math.min(15, limit)));
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || compareTools(a.tool, b.tool))
+      .slice(0, safeLimit);
 
     if (scored.length === 0) {
-      return `未找到匹配 "${query}" 的扩展工具。`;
+      const nameIndex = groupByCategory(candidates)
+        .map(([cat, list]) => `- ${cat}: ${list.map((t) => t.name).join(", ")}`)
+        .join("\n");
+      const MAX_FALLBACK_CHARS = 2000;
+      const safeIndex = truncateSafe(nameIndex, MAX_FALLBACK_CHARS, "\n…（已截断）");
+      return (
+        `未找到匹配 "${query}" 的扩展工具。\n` +
+        `可用扩展工具速览（可传工具名查参数，或留空 query 浏览带说明的完整目录）：\n` +
+        safeIndex
+      );
     }
 
     const compactSchemaNode = (rawNode: unknown, depth = 0): unknown => {
@@ -387,20 +437,13 @@ export class ToolRegistry {
       });
     };
 
-    const compactDesc = (raw: string): string => {
-      const clean = raw.trim().replace(/\s+/g, " ");
-      return clean.length > 160 ? `${clean.slice(0, 159)}…` : clean;
-    };
-
     const blocks = scored.map(
       ({ tool }) =>
         `- ${tool.name} (${tool.security}): ${compactDesc(tool.description)}\n  params: ${compactParams(tool.parameters)}`,
     );
     const joined = blocks.join("\n");
     const MAX_SEARCH_OUTPUT_CHARS = 4000;
-    return joined.length > MAX_SEARCH_OUTPUT_CHARS
-      ? joined.slice(0, MAX_SEARCH_OUTPUT_CHARS - 10) + "\n…（已截断）"
-      : joined;
+    return truncateSafe(joined, MAX_SEARCH_OUTPUT_CHARS, "\n…（已截断）");
   }
 
   async invoke(

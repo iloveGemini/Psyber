@@ -142,9 +142,14 @@ void main() {
     );
 
     // 2. 自定义天数输入（越界校验不发请求）
-    await tester.ensureVisible(find.byKey(const Key('media_cleanup_chat_days_input')));
-    await tester.enterText(find.byKey(const Key('media_cleanup_chat_days_input')), '9999');
-    await tester.tap(find.byKey(const Key('media_cleanup_chat_days_apply')));
+    final chatDaysInput = find.byKey(const Key('media_cleanup_chat_days_input'));
+    final chatDaysApply = find.byKey(const Key('media_cleanup_chat_days_apply'));
+    await tester.ensureVisible(chatDaysInput);
+    await tester.pumpAndSettle();
+    await tester.enterText(chatDaysInput, '9999');
+    await tester.ensureVisible(chatDaysApply);
+    await tester.pumpAndSettle();
+    await tester.tap(chatDaysApply);
     await tester.pumpAndSettle();
 
     expect(api.settingsPatches.length, 1);
@@ -154,8 +159,10 @@ void main() {
     );
 
     // 3. 自定义天数输入（有效值 45 天）
-    await tester.enterText(find.byKey(const Key('media_cleanup_chat_days_input')), '45');
-    await tester.tap(find.byKey(const Key('media_cleanup_chat_days_apply')));
+    await tester.enterText(chatDaysInput, '45');
+    await tester.ensureVisible(chatDaysApply);
+    await tester.pumpAndSettle();
+    await tester.tap(chatDaysApply);
     await tester.pumpAndSettle();
 
     expect(api.settingsPatches.last, <String, dynamic>{
@@ -180,8 +187,10 @@ void main() {
     );
 
     // 5. 关闭总开关后隐藏保留时长配置项
-    await tester.ensureVisible(find.byKey(const Key('media_cleanup_enabled_switch')));
-    await tester.tap(find.byKey(const Key('media_cleanup_enabled_switch')));
+    final enabledSwitch = find.byKey(const Key('media_cleanup_enabled_switch'));
+    await tester.ensureVisible(enabledSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(enabledSwitch);
     await tester.pumpAndSettle();
 
     expect(api.settingsPatches.last, <String, dynamic>{

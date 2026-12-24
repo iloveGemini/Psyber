@@ -1923,6 +1923,7 @@ class _AdaptiveComposerState extends State<AdaptiveComposer> {
                                             _PendingThumbChip(
                                               key: Key('pending_attachment_$i'),
                                               attachment: widget.pendingAttachments[i],
+                                              profile: widget.profile,
                                               onRemove: () => widget.onRemoveAttachment(i),
                                             ),
                                         ],
@@ -2231,15 +2232,43 @@ class _PendingThumbChip extends StatelessWidget {
   const _PendingThumbChip({
     super.key,
     required this.attachment,
+    this.profile,
     required this.onRemove,
   });
 
   final PendingAttachment attachment;
+  final ConnectionProfile? profile;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final fallbackIcon = SizedBox(
+      width: 34,
+      height: 34,
+      child: Icon(PhosphorIconsLight.image, size: 18, color: colors.inkQuiet),
+    );
+    final Widget thumb;
+    if (attachment.bytes.isNotEmpty) {
+      thumb = Image.memory(
+        Uint8List.fromList(attachment.bytes),
+        width: 34,
+        height: 34,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallbackIcon,
+      );
+    } else if (profile != null && attachment.hash.isNotEmpty) {
+      thumb = Image.network(
+        profile!.resolveMediaUrl('/api/v1/media/${attachment.hash}'),
+        headers: {'Authorization': 'Bearer ${profile!.token}'},
+        width: 34,
+        height: 34,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => fallbackIcon,
+      );
+    } else {
+      thumb = fallbackIcon;
+    }
     return Container(
       padding: const EdgeInsets.fromLTRB(4, 4, 6, 4),
       decoration: BoxDecoration(
@@ -2252,23 +2281,7 @@ class _PendingThumbChip extends StatelessWidget {
         children: [
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
-            child: attachment.bytes.isNotEmpty
-                ? Image.memory(
-                    Uint8List.fromList(attachment.bytes),
-                    width: 34,
-                    height: 34,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => SizedBox(
-                      width: 34,
-                      height: 34,
-                      child: Icon(PhosphorIconsLight.image, size: 18, color: colors.inkQuiet),
-                    ),
-                  )
-                : SizedBox(
-                    width: 34,
-                    height: 34,
-                    child: Icon(PhosphorIconsLight.image, size: 18, color: colors.inkQuiet),
-                  ),
+            child: thumb,
           ),
           const SizedBox(width: 6),
           ConstrainedBox(

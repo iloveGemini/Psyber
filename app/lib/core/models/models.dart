@@ -5316,3 +5316,153 @@ class MusicQrCheckView {
     );
   }
 }
+
+@immutable
+class WebcamWindowSnapshot {
+  const WebcamWindowSnapshot({
+    required this.webcamId,
+    required this.title,
+    this.city,
+    this.region,
+    this.country,
+    this.countryCode,
+    this.latitude,
+    this.longitude,
+    this.categories = const <String>[],
+    this.lastUpdatedOn,
+    required this.detailUrl,
+    required this.openedBy,
+    required this.openedAtMs,
+  });
+
+  final String webcamId;
+  final String title;
+  final String? city;
+  final String? region;
+  final String? country;
+  final String? countryCode;
+  final double? latitude;
+  final double? longitude;
+  final List<String> categories;
+  final String? lastUpdatedOn;
+  final String detailUrl;
+
+  /// `'user'` 或 `'resident'`
+  final String openedBy;
+  final int openedAtMs;
+
+  String get locationLabel {
+    final parts = <String>[
+      if (city != null && city!.trim().isNotEmpty) city!.trim(),
+      if (region != null &&
+          region!.trim().isNotEmpty &&
+          region!.trim() != city?.trim())
+        region!.trim(),
+      if (country != null && country!.trim().isNotEmpty) country!.trim(),
+    ];
+    return parts.join(', ');
+  }
+
+  factory WebcamWindowSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawCats = json['categories'];
+    final cats = rawCats is List
+        ? rawCats.map((e) => '$e').where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    return WebcamWindowSnapshot(
+      webcamId: json['webcamId'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      city: json['city'] as String?,
+      region: json['region'] as String?,
+      country: json['country'] as String?,
+      countryCode: json['countryCode'] as String?,
+      latitude: (json['latitude'] as num?)?.toDouble(),
+      longitude: (json['longitude'] as num?)?.toDouble(),
+      categories: cats,
+      lastUpdatedOn: json['lastUpdatedOn'] as String?,
+      detailUrl: json['detailUrl'] as String? ?? '',
+      openedBy: json['openedBy'] as String? ?? 'user',
+      openedAtMs: (json['openedAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class WebcamFavoriteItem {
+  const WebcamFavoriteItem({
+    required this.webcamId,
+    required this.title,
+    required this.location,
+    required this.detailUrl,
+    required this.savedAtMs,
+  });
+
+  final String webcamId;
+  final String title;
+  final String location;
+  final String detailUrl;
+  final int savedAtMs;
+
+  factory WebcamFavoriteItem.fromJson(Map<String, dynamic> json) {
+    return WebcamFavoriteItem(
+      webcamId: json['webcamId'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      location: json['location'] as String? ?? '',
+      detailUrl: json['detailUrl'] as String? ?? '',
+      savedAtMs: (json['savedAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class WebcamWindowState {
+  const WebcamWindowState({
+    required this.keyConfigured,
+    this.window,
+    this.favorites = const <WebcamFavoriteItem>[],
+  });
+
+  final bool keyConfigured;
+  final WebcamWindowSnapshot? window;
+  final List<WebcamFavoriteItem> favorites;
+
+  factory WebcamWindowState.fromJson(Map<String, dynamic> json) {
+    final rawWindow = json['window'];
+    final rawFavs = json['favorites'];
+    return WebcamWindowState(
+      keyConfigured: json['keyConfigured'] as bool? ?? true,
+      window: rawWindow is Map<String, dynamic>
+          ? WebcamWindowSnapshot.fromJson(rawWindow)
+          : null,
+      favorites: rawFavs is List
+          ? rawFavs
+              .whereType<Map<String, dynamic>>()
+              .map(WebcamFavoriteItem.fromJson)
+              .toList()
+          : const <WebcamFavoriteItem>[],
+    );
+  }
+}
+
+@immutable
+class WebcamSnapshotResult {
+  const WebcamSnapshotResult({
+    required this.mediaHash,
+    required this.mimeType,
+    this.window,
+  });
+
+  final String mediaHash;
+  final String mimeType;
+  final WebcamWindowSnapshot? window;
+
+  factory WebcamSnapshotResult.fromJson(Map<String, dynamic> json) {
+    final rawWindow = json['window'];
+    return WebcamSnapshotResult(
+      mediaHash: json['mediaHash'] as String? ?? '',
+      mimeType: json['mimeType'] as String? ?? 'image/jpeg',
+      window: rawWindow is Map<String, dynamic>
+          ? WebcamWindowSnapshot.fromJson(rawWindow)
+          : null,
+    );
+  }
+}

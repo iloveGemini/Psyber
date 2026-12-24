@@ -213,12 +213,20 @@ class AppController {
   /// 从阅读器「带这段去聊」带回的待填引用草稿（对话页消费后自动清零）。
   final ValueNotifier<String?> pendingComposerQuoteNotifier = ValueNotifier<String?>(null);
 
+  /// 从窗台等空间带回聊天输入框的待发图片草稿（对话页消费后自动清零）。
+  final ValueNotifier<({String mediaHash, String filename, String? draftText})?>
+      pendingComposerAttachmentNotifier =
+      ValueNotifier<({String mediaHash, String filename, String? draftText})?>(null);
+
   /// Spec 09：共享书桌与双向对称抽屉实时变更版本号与未看提醒/待回应查阅请求角标。
   final ValueNotifier<int> deskRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> deskUnseenCountNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> drawerRevisionNotifier = ValueNotifier<int>(0);
   final ValueNotifier<int> pendingIncomingDrawerRequestCountNotifier =
       ValueNotifier<int>(0);
+  final ValueNotifier<int> webcamWindowRevisionNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<bool> webcamWindowUnseenNotifier =
+      ValueNotifier<bool>(false);
   /// 伴看条或全屏悬浮窗一键回溯的伴看剧声待发草稿（可附言后发送，或直接单发）。
   final ValueNotifier<PendingCinemaAudioDraft?> pendingCinemaAudioNotifier =
       ValueNotifier<PendingCinemaAudioDraft?>(null);
@@ -890,6 +898,9 @@ class AppController {
     musicUnseenCountNotifier.value = 0;
     screenUnseenCountNotifier.value = 0;
     pendingIncomingDrawerRequestCountNotifier.value = 0;
+    webcamWindowUnseenNotifier.value = false;
+    pendingComposerQuoteNotifier.value = null;
+    pendingComposerAttachmentNotifier.value = null;
     activeRoomSpaceNotifier.value = 'chat';
     _pendingFloatChatOpen = false;
     floatChatExpandedNotifier.value = false;
@@ -2287,6 +2298,26 @@ class AppController {
     return v;
   }
 
+  void stageComposerAttachment({
+    required String mediaHash,
+    required String filename,
+    String? draftText,
+  }) {
+    final hash = mediaHash.trim();
+    if (hash.isEmpty) return;
+    pendingComposerAttachmentNotifier.value = (
+      mediaHash: hash,
+      filename: filename.trim().isEmpty ? 'window.jpg' : filename.trim(),
+      draftText: draftText?.trim(),
+    );
+  }
+
+  ({String mediaHash, String filename, String? draftText})? takeComposerAttachment() {
+    final v = pendingComposerAttachmentNotifier.value;
+    pendingComposerAttachmentNotifier.value = null;
+    return v;
+  }
+
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
 
   String? deskRawUrl(String relPath) {
@@ -2652,6 +2683,90 @@ class AppController {
     final req = await _api.cancelOutgoingDrawerRequest(profile, requestId);
     drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
     return req;
+  }
+
+  String? webcamImageUrl(
+    String webcamId, {
+    bool refresh = false,
+    int? cacheBust,
+  }) {
+    final profile = profileNotifier.value;
+    final id = webcamId.trim();
+    if (profile == null || id.isEmpty) return null;
+    final base = profile.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final encodedId = Uri.encodeComponent(id);
+    final uri = Uri.parse('$base/api/v1/webcams/$encodedId/image').replace(
+      queryParameters: <String, String>{
+        'token': profile.token,
+        if (refresh) 'refresh': '1',
+        if (cacheBust != null) 'v': '$cacheBust',
+      },
+    );
+    return uri.toString();
+  }
+
+  Future<WebcamWindowState?> loadWebcamWindow() async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.getWebcamWindow(profile);
+  }
+
+  Future<WebcamWindowState?> openWebcamWindow({
+    String? webcamId,
+    String? country,
+    String? category,
+    double? lat,
+    double? lng,
+    int? radiusKm,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final state = await _api.openWebcamWindow(
+      profile,
+      webcamId: webcamId,
+      country: country,
+      category: category,
+      lat: lat,
+      lng: lng,
+      radiusKm: radiusKm,
+    );
+    webcamWindowUnseenNotifier.value = false;
+    return state;
+  }
+
+  Future<WebcamSnapshotResult?> snapshotWebcamToMedia(String webcamId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    return _api.snapshotWebcamToMedia(profile, webcamId);
+  }
+
+  Future<List<WebcamFavoriteItem>> addWebcamFavorite({
+    required String webcamId,
+    String? title,
+    String? location,
+    String? detailUrl,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <WebcamFavoriteItem>[];
+    return _api.addWebcamFavorite(
+      profile,
+      webcamId: webcamId,
+      title: title,
+      location: location,
+      detailUrl: detailUrl,
+    );
+  }
+
+  Future<List<WebcamFavoriteItem>> removeWebcamFavorite(String webcamId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return const <WebcamFavoriteItem>[];
+    return _api.removeWebcamFavorite(profile, webcamId);
+  }
+
+  void markWebcamWindowSeen() {
+    if (webcamWindowUnseenNotifier.value) {
+      webcamWindowUnseenNotifier.value = false;
+    }
   }
 
   Future<UsageStatsSnapshot?> loadUsageStats({int? days}) async {
@@ -3499,6 +3614,15 @@ class AppController {
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
         unawaited(refreshDrawerRequestCount());
         return;
+      case 'webcam_window.updated':
+        // 先置未读再递增 revision，确保前台可见的 WindowPage 在监听回调里能同步销掉红点
+        final rawWindow = frame.data['window'];
+        if (rawWindow is Map && rawWindow['openedBy'] == 'resident') {
+          webcamWindowUnseenNotifier.value = true;
+        }
+        webcamWindowRevisionNotifier.value =
+            webcamWindowRevisionNotifier.value + 1;
+        return;
       case 'sync.reset':
         final latestSeq = frame.data['latestStreamSeq'];
         if (latestSeq != null) {
@@ -3830,6 +3954,8 @@ class AppController {
     deskUnseenCountNotifier.dispose();
     drawerRevisionNotifier.dispose();
     pendingIncomingDrawerRequestCountNotifier.dispose();
+    webcamWindowRevisionNotifier.dispose();
+    webcamWindowUnseenNotifier.dispose();
     recallEvalModeNotifier.dispose();
     themeModeNotifier.dispose();
     lightPaletteNotifier.dispose();
@@ -3842,6 +3968,7 @@ class AppController {
     voiceLocaleNotifier.dispose();
     clientDeskSendAppNameNotifier.dispose();
     pendingComposerQuoteNotifier.dispose();
+    pendingComposerAttachmentNotifier.dispose();
     activeRoomSpaceNotifier.dispose();
     navigateToSpaceRequestNotifier.dispose();
     readerOverlayNotifier.dispose();
