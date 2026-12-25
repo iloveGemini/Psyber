@@ -12,6 +12,8 @@ export type Ring1SseEventName =
   | "activity.updated"
   | "cinema.proposals.updated"
   | "music.updated"
+  | "music.resident_updated"
+  | "music.handover"
   | "hub.updated"
   | "desk.updated"
   | "drawer.updated"

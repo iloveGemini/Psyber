@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/music/music_controller.dart';
+import 'package:psyber_app/core/network/api_client.dart' show ApiException;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/music/music_comments_sheet.dart';
@@ -11,6 +12,7 @@ import 'package:psyber_app/features/music/music_cover_art.dart';
 import 'package:psyber_app/features/music/music_track_tile.dart';
 import 'package:psyber_app/features/music/turntable_player_page.dart';
 import 'package:psyber_app/features/shell/room_shell.dart';
+import 'package:psyber_app/features/shell/root_overlay_host.dart';
 import 'package:psyber_app/main.dart' show PsyberHttpOverrides;
 import 'package:psyber_app/shared/theme.dart';
 
@@ -529,4 +531,551 @@ void main() {
       expect(provider.headers, isNull);
     }
   });
+
+  testWidgets(
+    'Spec 13 Phase 2：唱片机「TA 的」分区（实时在听/红心/歌单/播客/历史/一键红心）与持久化递歌卡片及非唱片机页顶部轻提示条',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
+      const liveTrack = MusicTrackView(
+        id: 'netease:50001',
+        source: 'netease',
+        externalId: '50001',
+        title: '夜航船',
+        artist: '独立乐队',
+        album: '冬夜集',
+        durationSec: 215,
+        streamUrl: 'https://cdn.invalid/50001.mp3',
+      );
+      const handoverTrack1 = MusicTrackView(
+        id: 'netease:50002',
+        source: 'netease',
+        externalId: '50002',
+        title: '晚风来信',
+        artist: '民谣歌手',
+        durationSec: 190,
+        streamUrl: 'https://cdn.invalid/50002.mp3',
+      );
+      api.musicOverview = const MusicOverviewView(
+        enabled: true,
+        state: MusicPlaybackStateView(
+          soundTrackMode: 'music',
+          isPlaying: false,
+          currentTrack: liveTrack,
+          queue: [liveTrack],
+        ),
+        neteaseAuth: NeteaseAuthStatusView(
+          enabled: true,
+          isLoggedIn: true,
+          nickname: '听众甲',
+          userId: 1001,
+        ),
+      );
+      api.musicSearchResults = [liveTrack, handoverTrack1];
+      api.musicHandovers = [
+        MusicHandoverView(
+          id: 'ho_1',
+          trackId: 'netease:50002',
+          title: '晚风来信',
+          artist: '民谣歌手',
+          album: '南窗',
+          durationSec: 190,
+          note: '觉得今晚吹风时听这首正好',
+          status: 'pending',
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
+        ),
+        MusicHandoverView(
+          id: 'ho_2',
+          trackId: 'netease:50001',
+          title: '夜航船',
+          artist: '独立乐队',
+          durationSec: 215,
+          note: '另一首备选',
+          status: 'pending',
+          createdAt: DateTime.now().millisecondsSinceEpoch - 1000,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
+        ),
+      ];
+      api.residentMusicOverview = ResidentMusicOverviewView(
+        playback: ResidentPlaybackStateView(
+          status: 'listening',
+          track: liveTrack,
+          startedAt: DateTime.now().millisecondsSinceEpoch,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 600000,
+          note: '写日记时的背景音',
+        ),
+        stats: const ResidentMusicStatsView(
+          likesCount: 1,
+          playlistsCount: 1,
+          podcastsCount: 1,
+          historyCount: 1,
+        ),
+      );
+      api.residentMusicLikes = [
+        const ResidentMusicLikeView(
+          trackId: 'netease:50001',
+          title: '夜航船',
+          artist: '独立乐队',
+          album: '冬夜集',
+          durationSec: 215,
+          note: '副歌的风琴很温柔',
+        ),
+      ];
+      api.residentMusicPlaylists = [
+        const ResidentMusicPlaylistView(
+          id: 'rpl_night',
+          name: '深夜独处',
+          description: '半夜听的歌',
+          trackCount: 1,
+        ),
+      ];
+      api.residentMusicPlaylistTracks = {
+        'rpl_night': [
+          const ResidentMusicPlaylistTrackView(
+            playlistId: 'rpl_night',
+            trackId: 'netease:50002',
+            title: '晚风来信',
+            artist: '民谣歌手',
+            durationSec: 190,
+            note: '第一首就放它',
+          ),
+        ],
+      };
+      api.residentPodcastSubs = [
+        const ResidentPodcastSubView(
+          radioId: 'netease_dj_radio:888',
+          title: '午夜电波',
+          host: '主播 A',
+          note: '聊老电影很对胃口',
+        ),
+      ];
+      api.residentMusicHistory = [
+        ResidentMusicHistoryItemView(
+          id: 1,
+          trackId: 'netease:50001',
+          title: '夜航船',
+          artist: '独立乐队',
+          durationSec: 215,
+          listenedAt: DateTime.now().millisecondsSinceEpoch - 120000,
+          note: '循环了两遍',
+        ),
+      ];
+
+      const profile = ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:8787',
+        token: 'test-token',
+        deviceId: 'dev-p2',
+        instanceId: 'inst-p2',
+        deviceName: 'TestMac',
+      );
+      final bridge = _TestMusicBridge();
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile),
+        musicBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+
+      final navKey = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          theme: PsyberTheme.light(),
+          builder: (context, child) => PsyberRootOverlayHost(
+            controller: controller,
+            navigatorKey: navKey,
+            child: child ?? const SizedBox.shrink(),
+          ),
+          home: Scaffold(
+            body: TurntablePlayerPage(
+              controller: controller,
+              isWide: true,
+              isVisible: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) 唱片机顶部展示离线拉取到的持久化递歌卡 ho_1（附 +1 计数）
+      expect(find.byKey(const Key('music_handover_card_ho_1')), findsOneWidget);
+      expect(find.textContaining('觉得今晚吹风时听这首正好'), findsOneWidget);
+
+      // 点「下一首播放」-> 调 accept 且把晚风来信插到队列下一首，随后自动展示第二张递歌卡 ho_2
+      await tester.tap(find.byKey(const Key('handover_enqueue_next_ho_1')));
+      await tester.pumpAndSettle();
+      expect(
+        api.musicHandoverActions.any((a) => a['id'] == 'ho_1' && a['action'] == 'accept'),
+        isTrue,
+      );
+      expect(
+        controller.musicController.state.queue.map((t) => t.id),
+        contains('netease:50002'),
+      );
+      expect(find.byKey(const Key('music_handover_card_ho_2')), findsOneWidget);
+
+      // 点「收起」-> 调 dismiss 清空递歌区
+      await tester.tap(find.byKey(const Key('handover_dismiss_ho_2')));
+      await tester.pumpAndSettle();
+      expect(
+        api.musicHandoverActions.any((a) => a['id'] == 'ho_2' && a['action'] == 'dismiss'),
+        isTrue,
+      );
+      expect(find.byKey(const Key('music_handover_card_ho_2')), findsNothing);
+
+      // 2) 切到「TA 的」分区：验证实时在听、红心、自建歌单详情、播客订阅与历史
+      await tester.tap(find.byKey(const Key('turntable_tab_resident')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('resident_playback_card')), findsOneWidget);
+      expect(find.textContaining('正在听'), findsOneWidget);
+      expect(find.textContaining('写日记时的背景音'), findsOneWidget);
+      expect(find.textContaining('副歌的风琴很温柔'), findsOneWidget);
+
+      // 一键红心到我的网易云
+      await tester.tap(find.byKey(const Key('resident_hero_like_btn')));
+      await tester.pumpAndSettle();
+      expect(controller.musicController.isTrackLiked('netease:50001'), isTrue);
+
+      // 切换 TA 的歌单 -> 点进详情 -> 播放全部
+      await tester.tap(find.byKey(const Key('resident_subtab_playlists')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('resident_playlist_card_rpl_night')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('resident_playlist_card_rpl_night')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('第一首就放它'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('resident_playlist_play_all')));
+      await tester.pumpAndSettle();
+      expect(bridge.playCalls.last['title'], '晚风来信');
+
+      // 返回歌单网格，再查看播客与听过历史
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('resident_subtab_podcasts')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('resident_podcast_card_netease_dj_radio:888')), findsOneWidget);
+      expect(find.textContaining('午夜电波'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('resident_subtab_history')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('循环了两遍'), findsOneWidget);
+
+      // 3) 非唱片机页收到新递歌 SSE -> 顶部轻弹暖纸提示条，关闭提示条不丢失持久化记录
+      controller.setActiveRoomSpace('chat');
+      controller.musicController.handleSseHandover(
+        handover: MusicHandoverView(
+          id: 'ho_live',
+          trackId: 'netease:50002',
+          title: '晚风来信',
+          artist: '民谣歌手',
+          note: '刚想到的这首',
+          status: 'pending',
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
+        ),
+        showBanner: true,
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('music_handover_toast_ho_live')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('handover_toast_close_ho_live')));
+      await tester.pump();
+      expect(find.byKey(const Key('music_handover_toast_ho_live')), findsNothing);
+      // 持久化递歌队列仍保留 ho_live，进唱片机可见
+      expect(
+        controller.musicController.pendingHandovers.any((h) => h.id == 'ho_live'),
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'Spec 13 Phase 2 审查回归：TA 的分区防请求风暴、切换实例清空残留、递歌失败回滚/409同步、无误导提示与 320px 窄屏无溢出',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = _Phase2ReviewFakeApi();
+      const trackA = MusicTrackView(
+        id: 'netease:60001',
+        source: 'netease',
+        externalId: '60001',
+        title: '有源歌曲',
+        artist: '乐队 A',
+        durationSec: 180,
+        streamUrl: 'https://cdn.invalid/60001.mp3',
+      );
+      api.musicOverview = const MusicOverviewView(
+        enabled: true,
+        state: MusicPlaybackStateView(
+          soundTrackMode: 'music',
+          isPlaying: false,
+          currentTrack: trackA,
+          queue: [trackA],
+        ),
+      );
+      api.musicHandovers = [
+        MusicHandoverView(
+          id: 'ho_fail_play',
+          trackId: 'netease:60002',
+          title: 'VIP 无源歌曲',
+          artist: '乐队 B',
+          status: 'pending',
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
+        ),
+      ];
+      api.failLikesOnce = true;
+
+      const profile1 = ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:8787',
+        token: 'tok-1',
+        deviceId: 'dev-1',
+        instanceId: 'inst-1',
+        deviceName: 'Test1',
+      );
+      const profile2 = ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:8788',
+        token: 'tok-2',
+        deviceId: 'dev-2',
+        instanceId: 'inst-2',
+        deviceName: 'Test2',
+      );
+      final bridge = _TestMusicBridge();
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile1),
+        musicBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+
+      // P3：即使 getMusicState 失败，initialize / refreshOverview 仍独立拉取递歌与 TA 状态
+      api.failMusicState = true;
+      final handoversBefore = api.handoverFetchCount;
+      await controller.musicController.refreshOverview();
+      await tester.pump();
+      expect(api.handoverFetchCount, greaterThan(handoversBefore));
+      api.failMusicState = false;
+
+      // P2：播放失败时不得标记 accept 或吞掉递歌卡
+      final playOk = await controller.musicController.acceptHandoverAndPlay(
+        api.musicHandovers.first,
+      );
+      expect(playOk, isFalse);
+      expect(api.musicHandoverActions, isEmpty);
+      expect(
+        controller.musicController.pendingHandovers.any((h) => h.id == 'ho_fail_play'),
+        isTrue,
+      );
+
+      // P2：dismiss 遇到非 409 错误时回滚卡片并返 false；遇到 409 时不回滚并同步
+      api.dismissError = const ApiException(statusCode: 500, code: 'SERVER_ERR', message: '网络异常');
+      final dismissFail = await controller.musicController.dismissHandover(
+        api.musicHandovers.first,
+      );
+      expect(dismissFail, isFalse);
+      expect(
+        controller.musicController.pendingHandovers.any((h) => h.id == 'ho_fail_play'),
+        isTrue,
+      );
+
+      api.dismissError = const ApiException(
+        statusCode: 409,
+        code: 'HANDOVER_ALREADY_HANDLED',
+        message: '已处理',
+      );
+      final dismiss409 = await controller.musicController.dismissHandover(
+        api.musicHandovers.first,
+      );
+      expect(dismiss409, isTrue);
+      expect(
+        controller.musicController.pendingHandovers.any((h) => h.id == 'ho_fail_play'),
+        isFalse,
+      );
+      api.dismissError = null;
+
+      // P2：下一首与当前歌曲相同时返回 alreadyCurrent，不弹出误导「加入下一首」提示
+      expect(await controller.musicController.playTrack(trackA), isTrue);
+      api.musicHandovers = [
+        MusicHandoverView(
+          id: 'ho_same',
+          trackId: trackA.id,
+          title: trackA.title,
+          artist: trackA.artist,
+          status: 'pending',
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+          expiresAt: DateTime.now().millisecondsSinceEpoch + 3600000,
+        ),
+      ];
+      await controller.musicController.refreshHandovers();
+      expect(
+        await controller.musicController.acceptHandoverEnqueueNext(api.musicHandovers.first),
+        MusicEnqueueNextResult.alreadyCurrent,
+      );
+
+      // 挂载 320px 窄屏唱片机页，准备测试 P1 防风暴与 P3 窄屏不溢出
+      api.residentMusicLikes = List.generate(
+        120,
+        (i) => ResidentMusicLikeView(
+          trackId: 'netease:${70000 + i}',
+          title: '歌曲 $i',
+          artist: '歌手',
+          durationSec: 180,
+        ),
+      );
+      api.residentMusicHistory = List.generate(
+        105,
+        (i) => ResidentMusicHistoryItemView(
+          id: i + 1,
+          trackId: 'netease:${70000 + i}',
+          title: '历史 $i',
+          artist: '歌手',
+          durationSec: 180,
+          listenedAt: DateTime.now().millisecondsSinceEpoch - i * 1000,
+        ),
+      );
+      api.musicHandovers = const <MusicHandoverView>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: TurntablePlayerPage(
+              controller: controller,
+              isWide: false,
+              isVisible: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // P1：首次进入 TA 的分区时 likes 失败，随后多次播放进度 rebuild 不得反复重拉
+      final likesCallsBefore = api.residentLikesFetchCount;
+      await tester.tap(find.byKey(const Key('turntable_tab_resident')));
+      await tester.pumpAndSettle();
+      expect(api.residentLikesFetchCount, likesCallsBefore + 1);
+      expect(find.text('重试'), findsOneWidget);
+
+      for (var i = 0; i < 4; i += 1) {
+        await controller.musicController.handleSseState(
+          controller.musicController.state.copyWith(positionSec: (i + 1) * 5.0),
+        );
+        await tester.pump();
+      }
+      expect(api.residentLikesFetchCount, likesCallsBefore + 1);
+
+      // 手动点击重试 -> 成功加载 likes(limit=100) & history(limit=50)，且 320px 窄屏无 RenderFlex 溢出
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(api.residentLikesFetchCount, likesCallsBefore + 2);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('resident_subtab_likes')),
+          matching: find.text('100'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('resident_subtab_history')),
+          matching: find.text('50'),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      // P2：切换连接 profile 后旧实例数据立即清空
+      api.residentMusicLikes = const <ResidentMusicLikeView>[];
+      api.residentMusicHistory = const <ResidentMusicHistoryItemView>[];
+      api.residentMusicPlaylists = const <ResidentMusicPlaylistView>[];
+      api.residentPodcastSubs = const <ResidentPodcastSubView>[];
+      controller.profileNotifier.value = profile2;
+      await tester.pumpAndSettle();
+      expect(find.text('还没有红心曲目'), findsOneWidget);
+      expect(find.text('歌曲 0'), findsNothing);
+    },
+  );
+}
+
+class _Phase2ReviewFakeApi extends FakePsyberApiClient {
+  bool failMusicState = false;
+  bool failLikesOnce = false;
+  ApiException? dismissError;
+  int handoverFetchCount = 0;
+  int residentLikesFetchCount = 0;
+
+  @override
+  Future<MusicOverviewView> getMusicState(ConnectionProfile profile) async {
+    if (failMusicState) {
+      throw const ApiException(statusCode: 502, code: 'UPSTREAM_ERR', message: '状态失败');
+    }
+    return super.getMusicState(profile);
+  }
+
+  @override
+  Future<MusicTrackView> parseMusicTrack(
+    ConnectionProfile profile,
+    String trackId,
+  ) async {
+    if (trackId == 'netease:60002') {
+      return const MusicTrackView(
+        id: 'netease:60002',
+        source: 'netease',
+        externalId: '60002',
+        title: 'VIP 无源歌曲',
+        artist: '乐队 B',
+        durationSec: 180,
+      );
+    }
+    return super.parseMusicTrack(profile, trackId);
+  }
+
+  @override
+  Future<MusicHandoversPageView> getMusicHandovers(
+    ConnectionProfile profile, {
+    String status = 'pending',
+    int limit = 20,
+  }) async {
+    handoverFetchCount += 1;
+    return super.getMusicHandovers(profile, status: status, limit: limit);
+  }
+
+  @override
+  Future<MusicHandoverView?> actOnMusicHandover(
+    ConnectionProfile profile,
+    String handoverId, {
+    required String action,
+  }) async {
+    if (action == 'dismiss' && dismissError != null) {
+      throw dismissError!;
+    }
+    return super.actOnMusicHandover(profile, handoverId, action: action);
+  }
+
+  @override
+  Future<List<ResidentMusicLikeView>> getResidentMusicLikes(
+    ConnectionProfile profile, {
+    int limit = 100,
+  }) async {
+    residentLikesFetchCount += 1;
+    if (failLikesOnce) {
+      failLikesOnce = false;
+      throw const ApiException(statusCode: 500, code: 'FAIL_ONCE', message: '模拟加载失败');
+    }
+    return super.getResidentMusicLikes(profile, limit: limit);
+  }
 }

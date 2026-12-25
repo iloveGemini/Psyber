@@ -8,6 +8,10 @@ import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials, saveCredentials } from "../src/core/credentials.ts";
 import { parseLrcLines, getLyricWindow } from "../src/extensions/music/lyrics.ts";
 import type { NcmApiClient } from "../src/extensions/music/netease_provider.ts";
+import { sanitizeCoverUrl } from "../src/extensions/music/resident_store.ts";
+import { MusicService, registerMusicTools } from "../src/extensions/music/service.ts";
+import { MusicError } from "../src/extensions/music/types.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import { hashBearerToken } from "../src/api/pairing.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -280,7 +284,10 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
             type: "tool_call",
             id: "tc-play",
             name: "tool_call",
-            args: { name: "music_play", arguments: { id: "netease:186016", reason: "听首歌放松一下" } },
+            args: {
+              name: "music_play",
+              arguments: { id: "netease:186016", delivery: "direct", reason: "听首歌放松一下" },
+            },
           },
         ];
       });
@@ -1095,6 +1102,660 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       );
       expect(toolRes.ok).toBe(true);
       expect(toolRes.output).toContain("这期播客");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 13 Phase 2：双人数据解耦、持久化递歌（hand_over vs direct）、music_resident_library、双人断点隔离与 /resident/* 接口", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-phase2-"));
+    const clock = new VirtualClock(Date.UTC(2026, 11, 25, 12, 0, 0));
+    let userPlaylistMutateCalls = 0;
+
+    const fakeNcm: NcmApiClient = {
+      cloudsearch: async () => ({
+        body: {
+          code: 200,
+          result: {
+            songs: [
+              {
+                id: 300001,
+                name: "夜航船",
+                ar: [{ name: "独立乐队" }],
+                al: { name: "冬夜集", picUrl: "http://p1.music.126.net/yh.jpg" },
+                dt: 215000,
+              },
+              {
+                id: 300002,
+                name: "晚风来信",
+                ar: [{ name: "民谣歌手" }],
+                al: { name: "南窗", picUrl: "http://p1.music.126.net/wf.jpg" },
+                dt: 190000,
+              },
+            ],
+          },
+        },
+      }),
+      song_url_v1: async () => ({
+        body: {
+          code: 200,
+          data: [{ id: 300001, url: "http://m701.music.126.net/yh.mp3", time: 215000 }],
+        },
+      }),
+      lyric_new: async () => ({
+        body: {
+          code: 200,
+          lrc: { lyric: "[00:01.00]窗外飘着微雪\n[00:10.00]夜航船慢慢离岸" },
+        },
+      }),
+      user_account: async () => ({
+        body: { code: 200, profile: { userId: 777, nickname: "用户甲" } },
+      }),
+      user_playlist: async () => ({
+        body: {
+          code: 200,
+          playlist: [
+            { id: 9001, name: "用户甲喜欢的音乐", trackCount: 1, specialType: 5, userId: 777 },
+          ],
+        },
+      }),
+      playlist_track_all: async () => ({
+        body: {
+          code: 200,
+          songs: [
+            {
+              id: 300002,
+              name: "晚风来信",
+              ar: [{ name: "民谣歌手" }],
+              al: { name: "南窗", picUrl: "https://p1.music.126.net/wf.jpg" },
+              dt: 190000,
+            },
+          ],
+        },
+      }),
+      playlist_tracks: async () => {
+        userPlaylistMutateCalls += 1;
+        return { body: { code: 200 } };
+      },
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      song_detail: async () => ({ body: { code: 200, songs: [] } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      playlist_detail: async () => ({ body: { code: 200, playlist: { id: 9001, name: "用户甲喜欢的音乐", trackCount: 1, tracks: [] } } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [300002] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      login_qr_key: async () => ({ body: { data: { unikey: "u" } } }),
+      login_qr_create: async () => ({ body: { data: { qrurl: "https://example.com" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+    };
+
+    const fakeFetch: typeof fetch = (async () =>
+      new Response(new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01, 0x02, 0x03]), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      })) as unknown as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      ncmClient: fakeNcm,
+      fetchImpl: fakeFetch,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    const emittedSse: Array<{ event: string; data: Record<string, unknown> }> = [];
+    runtime.sse.subscribe((frame) => emittedSse.push({ event: frame.event, data: frame.data }));
+    const token = `tok-${crypto.randomBytes(8).toString("hex")}`;
+    const cfg = runtime.config;
+    cfg.auth.devices.push({
+      deviceId: "dev-p2",
+      deviceName: "Phase2Test",
+      platform: "macos",
+      tokenHash: hashBearerToken(token),
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, cfg);
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const toolCtx = {
+      sessionId: "s-p2",
+      turnId: "t-p2",
+      mode: "chat" as const,
+      touchedMemoryPaths: new Set<string>(),
+      expressionCount: 0,
+      expressions: [],
+    };
+
+    try {
+      const creds = await loadCredentials(dataDir);
+      creds.neteaseCookie = "MUSIC_U=phase2_cookie;";
+      await saveCredentials(dataDir, creds);
+
+      // 用户当前正在播放《晚风来信》
+      await runtime.app.request("/api/v1/music/state", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          soundTrackMode: "music",
+          isPlaying: true,
+          currentTrack: {
+            id: "netease:300002",
+            source: "netease",
+            title: "晚风来信",
+            artist: "民谣歌手",
+            durationSec: 190,
+          },
+          positionSec: 40,
+        }),
+      });
+
+      // 1) 搜歌进白名单
+      const searchRes = await runtime.registry.invoke(
+        "music_search",
+        { query: "夜航船" },
+        toolCtx,
+      );
+      expect(searchRes.ok).toBe(true);
+      expect(searchRes.output).toContain("netease:300001");
+
+      // 2) music_play 默认 delivery="hand_over"：持久化落库、发 music.handover、计入 musicUnseen、不打断用户当前播放
+      const handoverRes = await runtime.registry.invoke(
+        "music_play",
+        {
+          id: "netease:300001",
+          note: "刚才听到这首觉得很适合今晚下雨的时候听",
+        },
+        toolCtx,
+      );
+      expect(handoverRes.ok).toBe(true);
+      expect(handoverRes.output).toContain("未打断当前播放");
+      // 用户播放器仍停留在《晚风来信》
+      expect(runtime.music.getState().currentTrack?.id).toBe("netease:300002");
+      expect(emittedSse.some((e) => e.event === "music.handover")).toBe(true);
+
+      // /api/v1/space/unseen 计入待收递歌数
+      const unseenRes1 = await runtime.app.request("/api/v1/space/unseen", { headers });
+      expect(unseenRes1.status).toBe(200);
+      const unseen1 = (await unseenRes1.json()) as { musicUnseen: number };
+      expect(unseen1.musicUnseen).toBe(1);
+
+      // 离线重连拉取待收递歌列表
+      const listHoRes = await runtime.app.request("/api/v1/music/handovers?status=pending", {
+        headers,
+      });
+      expect(listHoRes.status).toBe(200);
+      const listHo = (await listHoRes.json()) as {
+        handovers: Array<{ id: string; trackId: string; note: string; status: string }>;
+        pendingCount: number;
+      };
+      expect(listHo.pendingCount).toBe(1);
+      expect(listHo.handovers[0]?.trackId).toBe("netease:300001");
+      expect(listHo.handovers[0]?.note).toContain("今晚下雨");
+
+      // 非法参数与不存在 ID 拦截
+      expect(
+        (await runtime.app.request("/api/v1/music/handovers?status=weird", { headers })).status,
+      ).toBe(400);
+      expect(
+        (
+          await runtime.app.request("/api/v1/music/handovers/ho_missing/action", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ action: "accept" }),
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await runtime.app.request(`/api/v1/music/handovers/${listHo.handovers[0]!.id}/action`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ action: "invalid" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // 接收递歌 -> 状态变 accepted、pendingCount 归零、musicUnseen 归零
+      const actRes = await runtime.app.request(
+        `/api/v1/music/handovers/${listHo.handovers[0]!.id}/action`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ action: "accept" }),
+        },
+      );
+      expect(actRes.status).toBe(200);
+      const actJson = (await actRes.json()) as {
+        ok: boolean;
+        handover: { status: string };
+        pendingCount: number;
+      };
+      expect(actJson.ok).toBe(true);
+      expect(actJson.handover.status).toBe("accepted");
+      expect(actJson.pendingCount).toBe(0);
+
+      const unseenRes2 = await runtime.app.request("/api/v1/space/unseen", { headers });
+      const unseen2 = (await unseenRes2.json()) as { musicUnseen: number };
+      expect(unseen2.musicUnseen).toBe(0);
+
+      // 7 天后过期递歌不再出现在 pending 列表
+      runtime.music.handOverTrack(
+        { id: "netease:300001", source: "netease", title: "夜航船", artist: "独立乐队" },
+        "过期测试",
+      );
+      expect(runtime.music.countPendingHandovers()).toBe(1);
+      clock.advance(7 * 24 * 3600 * 1000 + 1000);
+      expect(runtime.music.countPendingHandovers()).toBe(0);
+      expect(runtime.music.listHandovers({ status: "pending" }).handovers.length).toBe(0);
+
+      // 3) music_resident_library CRUD（绝不触碰用户网易云歌单）
+      const likeRes = await runtime.registry.invoke(
+        "music_resident_library",
+        { action: "like", track_id: "netease:300001", note: "编曲里的风琴很温柔" },
+        toolCtx,
+      );
+      expect(likeRes.ok).toBe(true);
+      const plRes = await runtime.registry.invoke(
+        "music_resident_library",
+        { action: "create_playlist", name: "深夜独处", description: "半夜写东西时循环" },
+        toolCtx,
+      );
+      expect(plRes.ok).toBe(true);
+      const plIdMatch = plRes.output.match(/\[(rpl_[a-f0-9]+)\]/);
+      expect(plIdMatch).not.toBeNull();
+      const rplId = plIdMatch![1]!;
+
+      const addTrackRes = await runtime.registry.invoke(
+        "music_resident_library",
+        {
+          action: "add_to_playlist",
+          playlist_id: rplId,
+          track_id: "netease:300001",
+          note: "第一首就放它",
+        },
+        toolCtx,
+      );
+      expect(addTrackRes.ok).toBe(true);
+
+      // 播客频道 ID 强制前缀校验
+      const badSub = await runtime.registry.invoke(
+        "music_resident_library",
+        { action: "subscribe_podcast", radio_id: "12345", title: "无前缀应失败" },
+        toolCtx,
+      );
+      expect(badSub.ok).toBe(false);
+      const goodSub = await runtime.registry.invoke(
+        "music_resident_library",
+        {
+          action: "subscribe_podcast",
+          radio_id: "netease_dj_radio:5201314",
+          title: "午夜电波",
+          host: "主播 A",
+          note: "聊电影聊得很有意思",
+        },
+        toolCtx,
+      );
+      expect(goodSub.ok).toBe(true);
+      expect(userPlaylistMutateCalls).toBe(0);
+      expect(emittedSse.some((e) => e.event === "music.resident_updated")).toBe(true);
+
+      // 4) music_listen 独自听歌：写入 resident_music_history 与 resident_playback，不再自动往 hub 刷条
+      const listenRes = await runtime.registry.invoke(
+        "music_listen",
+        { id: "netease:300001" },
+        toolCtx,
+      );
+      expect(listenRes.ok).toBe(true);
+      expect(runtime.hub.listItems({ kind: "music" }).length).toBe(0);
+      const ctxLine = runtime.music.getContextLine() ?? "";
+      expect(ctxLine).toContain("你刚才戴耳机在听：独立乐队《夜航船》");
+
+      // 5) /api/v1/music/resident/* 全套只读接口
+      const resState = (await (
+        await runtime.app.request("/api/v1/music/resident/state", { headers })
+      ).json()) as {
+        playback: { status: string; track: { id: string } | null };
+        stats: { likesCount: number; playlistsCount: number; podcastsCount: number; historyCount: number };
+      };
+      expect(resState.playback.status).toBe("listening");
+      expect(resState.playback.track?.id).toBe("netease:300001");
+      expect(resState.stats).toEqual({
+        likesCount: 1,
+        playlistsCount: 1,
+        podcastsCount: 1,
+        historyCount: 1,
+      });
+
+      const resLikes = (await (
+        await runtime.app.request("/api/v1/music/resident/likes", { headers })
+      ).json()) as { items: Array<{ trackId: string; note?: string }> };
+      expect(resLikes.items.length).toBe(1);
+      expect(resLikes.items[0]?.note).toBe("编曲里的风琴很温柔");
+
+      const resPls = (await (
+        await runtime.app.request("/api/v1/music/resident/playlists", { headers })
+      ).json()) as { playlists: Array<{ id: string; trackCount: number; coverUrl?: string }> };
+      expect(resPls.playlists[0]?.id).toBe(rplId);
+      expect(resPls.playlists[0]?.trackCount).toBe(1);
+      expect(resPls.playlists[0]?.coverUrl).toBe("https://p1.music.126.net/yh.jpg");
+
+      const resPlTracks = (await (
+        await runtime.app.request(`/api/v1/music/resident/playlists/${rplId}/tracks`, { headers })
+      ).json()) as { tracks: Array<{ trackId: string; note?: string }>; total: number };
+      expect(resPlTracks.total).toBe(1);
+      expect(resPlTracks.tracks[0]?.note).toBe("第一首就放它");
+
+      const resPods = (await (
+        await runtime.app.request("/api/v1/music/resident/podcasts", { headers })
+      ).json()) as { items: Array<{ radioId: string; title: string }> };
+      expect(resPods.items[0]?.radioId).toBe("netease_dj_radio:5201314");
+
+      const resHist = (await (
+        await runtime.app.request("/api/v1/music/resident/history", { headers })
+      ).json()) as { items: Array<{ trackId: string }> };
+      expect(resHist.items[0]?.trackId).toBe("netease:300001");
+
+      // 6) music_playlist(owner="resident") 查看自己库
+      const ownerResList = await runtime.registry.invoke(
+        "music_playlist",
+        { owner: "resident", action: "list" },
+        toolCtx,
+      );
+      expect(ownerResList.ok).toBe(true);
+      expect(ownerResList.output).toContain("深夜独处");
+
+      const ownerResLikes = await runtime.registry.invoke(
+        "music_playlist",
+        { owner: "resident", action: "likes" },
+        toolCtx,
+      );
+      expect(ownerResLikes.ok).toBe(true);
+      expect(ownerResLikes.output).toContain("夜航船");
+
+      // 7) 超过单曲时长 + 5 分钟后 resident_playback 自动回落 idle
+      clock.advance(215_000 + 5 * 60_000 + 1000);
+      expect(runtime.music.getResidentPlaybackState().status).toBe("idle");
+
+      // 8) 双人播客断点隔离（actor='user' vs actor='resident'）与文字稿缓存
+      const store = runtime.music.requireResidentStore();
+      store.upsertPodcastProgress({
+        actor: "user",
+        programId: "netease_dj:99001",
+        radioId: "netease_dj_radio:5201314",
+        positionSec: 1200,
+        durationSec: 3600,
+      });
+      store.upsertPodcastProgress({
+        actor: "resident",
+        programId: "netease_dj:99001",
+        radioId: "netease_dj_radio:5201314",
+        positionSec: 3590,
+        durationSec: 3600,
+      });
+      const userProg = store.getPodcastProgress("user", "netease_dj:99001");
+      const resProg = store.getPodcastProgress("resident", "netease_dj:99001");
+      expect(userProg?.positionSec).toBe(1200);
+      expect(userProg?.completed).toBe(false);
+      expect(resProg?.positionSec).toBe(3590);
+      expect(resProg?.completed).toBe(true);
+
+      store.saveTranscript({
+        programId: "netease_dj:99001",
+        engine: "apple_speech",
+        segments: [{ startSec: 0, endSec: 5, text: "大家好欢迎收听" }],
+      });
+      expect(store.getTranscript("netease_dj:99001")?.fullText).toBe("大家好欢迎收听");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 13 Phase 2 审查回归：递歌 409 防覆写、播客断点 completed 保持、无 db 禁退回 direct、findStoredTrack 含递歌与 P3 校验/转义", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-p2-review-"));
+    const clock = new VirtualClock(Date.UTC(2026, 11, 25, 13, 0, 0));
+
+    const fakeNcm: NcmApiClient = {
+      cloudsearch: async () => ({
+        body: {
+          code: 200,
+          result: {
+            songs: [
+              {
+                id: 400001,
+                name: "晴天</music>测试",
+                ar: [{ name: "歌手</music>" }],
+                al: { name: "专辑", picUrl: "https://p1.music.126.net/ok.jpg" },
+                dt: 180000,
+              },
+            ],
+          },
+        },
+      }),
+      song_url_v1: async () => ({ body: { code: 200, data: [] } }),
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({ body: { code: 200 } }),
+      song_detail: async () => ({ body: { code: 200, songs: [] } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_account: async () => ({ body: { code: 200 } }),
+      user_playlist: async () => ({ body: { code: 200, playlist: [] } }),
+      playlist_detail: async () => ({ body: { code: 200 } }),
+      playlist_track_all: async () => ({ body: { code: 200, songs: [] } }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      login_qr_key: async () => ({ body: { data: { unikey: "u" } } }),
+      login_qr_create: async () => ({ body: { data: { qrurl: "https://example.com" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      ncmClient: fakeNcm,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    const emittedHandoverEvents: Array<Record<string, unknown>> = [];
+    runtime.sse.subscribe((frame) => {
+      if (frame.event === "music.handover") {
+        emittedHandoverEvents.push(frame.data);
+      }
+    });
+    const token = `tok-${crypto.randomBytes(8).toString("hex")}`;
+    const cfg = runtime.config;
+    cfg.auth.devices.push({
+      deviceId: "dev-p2r",
+      deviceName: "Phase2Review",
+      platform: "macos",
+      tokenHash: hashBearerToken(token),
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, cfg);
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const toolCtx = {
+      sessionId: "s-p2r",
+      turnId: "t-p2r",
+      mode: "chat" as const,
+      touchedMemoryPaths: new Set<string>(),
+      expressionCount: 0,
+      expressions: [],
+    };
+
+    try {
+      // 1) actOnHandover：已接收后不能被 dismiss 覆写（409），过期递歌也不能再处理（409）
+      const ho1 = runtime.music.handOverTrack(
+        { id: "netease:400001", source: "netease", title: "晴天", artist: "歌手", coverUrl: "javascript:alert(1)" },
+        "试试这首",
+      );
+      expect(ho1.coverUrl).toBeUndefined();
+      expect(sanitizeCoverUrl("https://p1.music.126.net/ok.jpg")).toBe("https://p1.music.126.net/ok.jpg");
+      expect(sanitizeCoverUrl("file:///etc/passwd")).toBeUndefined();
+      expect(sanitizeCoverUrl("https://user:pass@example.com/a.jpg")).toBeUndefined();
+
+      const acceptRes = await runtime.app.request(`/api/v1/music/handovers/${ho1.id}/action`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "accept" }),
+      });
+      expect(acceptRes.status).toBe(200);
+      const countBeforeConflict = emittedHandoverEvents.length;
+
+      const conflictRes = await runtime.app.request(`/api/v1/music/handovers/${ho1.id}/action`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "dismiss" }),
+      });
+      expect(conflictRes.status).toBe(409);
+      expect(runtime.music.requireResidentStore().getHandover(ho1.id)?.status).toBe("accepted");
+      expect(emittedHandoverEvents.length).toBe(countBeforeConflict);
+
+      const ho2 = runtime.music.handOverTrack(
+        { id: "netease:400002", source: "netease", title: "旧歌", artist: "歌手" },
+        "过期递歌",
+      );
+      clock.advance(7 * 24 * 3600 * 1000 + 5000);
+      const expiredRes = await runtime.app.request(`/api/v1/music/handovers/${ho2.id}/action`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ action: "accept" }),
+      });
+      expect(expiredRes.status).toBe(409);
+      expect(runtime.music.requireResidentStore().getHandover(ho2.id)?.status).toBe("pending");
+
+      // 2) findStoredTrack 兜底查询 music_handovers
+      expect(runtime.music.requireResidentStore().findStoredTrack("netease:400002")?.title).toBe("旧歌");
+
+      // 3) upsertPodcastProgress 省略 durationSec 时仍按库里已有时长判定 completed
+      const store = runtime.music.requireResidentStore();
+      store.upsertPodcastProgress({
+        actor: "user",
+        programId: "netease_dj:88001",
+        radioId: "netease_dj_radio:777",
+        positionSec: 1200,
+        durationSec: 3600,
+      });
+      const updatedDone = store.upsertPodcastProgress({
+        actor: "user",
+        programId: "netease_dj:88001",
+        positionSec: 3590,
+      });
+      expect(updatedDone.durationSec).toBe(3600);
+      expect(updatedDone.completed).toBe(true);
+      const updatedUndo = store.upsertPodcastProgress({
+        actor: "user",
+        programId: "netease_dj:88001",
+        positionSec: 1200,
+      });
+      expect(updatedUndo.durationSec).toBe(3600);
+      expect(updatedUndo.completed).toBe(false);
+
+      // 4) music_search 拒未知 type；music_resident_library 拒非法 cover_url
+      const badSearch = await runtime.registry.invoke(
+        "music_search",
+        { query: "测试", type: "podcast" },
+        toolCtx,
+      );
+      expect(badSearch.ok).toBe(false);
+      expect(badSearch.output).toContain("暂不支持搜索类型");
+
+      const badPlCover = await runtime.registry.invoke(
+        "music_resident_library",
+        { action: "create_playlist", name: "测试", cover_url: "javascript:alert(1)" },
+        toolCtx,
+      );
+      expect(badPlCover.ok).toBe(false);
+      const badPodCover = await runtime.registry.invoke(
+        "music_resident_library",
+        {
+          action: "subscribe_podcast",
+          radio_id: "netease_dj_radio:991",
+          title: "播客",
+          cover_url: "file:///tmp/x.jpg",
+        },
+        toolCtx,
+      );
+      expect(badPodCover.ok).toBe(false);
+
+      // 5) resolveTrack 不再把 netease_dj: 错拼成 netease:netease_dj:
+      let unsupportedErr: unknown = null;
+      try {
+        await runtime.music.resolveTrack("netease_dj:12345");
+      } catch (err) {
+        unsupportedErr = err;
+      }
+      expect(unsupportedErr).toBeInstanceOf(MusicError);
+      expect((unsupportedErr as MusicError).code).toBe("UNSUPPORTED_SOURCE");
+
+      // 6) getContextLine 转义 </music> 标签且 note 截断不切碎 Emoji 代理对
+      const emojiNote = `${"🎵".repeat(199)}</music>尾`;
+      runtime.music.setResidentPlaybackState(
+        { id: "netease:400001", source: "netease", title: "晴天</music>测试", artist: "歌手</music>" },
+        emojiNote,
+      );
+      const ctxLine = runtime.music.getContextLine() ?? "";
+      expect(ctxLine).toContain("&lt;/music");
+      expect(ctxLine.match(/<\/music>/g)?.length).toBe(1);
+      const savedNote = runtime.music.getResidentPlaybackState().note ?? "";
+      expect(Array.from(savedNote).length).toBe(200);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(savedNote)).toBe(false);
+
+      // 7) 无 db/resident 的 MusicService 上调 music_play(delivery="hand_over") 必须明确失败，不得退回 direct 切歌
+      const cursors = new Map<string, string>();
+      const noDbCfg = structuredClone(runtime.config);
+      noDbCfg.music = {
+        enabled: true,
+        neteaseEnabled: true,
+        neteaseQuality: "standard",
+        localDirs: [],
+      };
+      const noDbMusic = new MusicService({
+        dataDir,
+        clock,
+        cursors: {
+          getCursor: (k) => cursors.get(k) ?? null,
+          setCursor: (k, v) => {
+            cursors.set(k, v);
+          },
+        },
+        getConfig: () => noDbCfg,
+        ncmClient: fakeNcm,
+      });
+      await noDbMusic.updateState(
+        {
+          soundTrackMode: "music",
+          isPlaying: true,
+          currentTrack: { id: "netease:999", source: "netease", title: "原曲", artist: "A" },
+        },
+        { emitter: "client" },
+      );
+      const localReg = new ToolRegistry();
+      registerMusicTools(localReg, noDbMusic);
+      const noDbRes = await localReg.invoke(
+        "music_play",
+        { query: "晴天", delivery: "hand_over" },
+        toolCtx,
+      );
+      expect(noDbRes.ok).toBe(false);
+      expect(noDbRes.output).toContain("已阻止退回直接切播");
+      expect(noDbMusic.getState().currentTrack?.id).toBe("netease:999");
     } finally {
       await runtime.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

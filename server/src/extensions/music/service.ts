@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import type { Clock } from "../../core/clock.ts";
 import {
   mergeMusicConfig,
@@ -10,13 +11,22 @@ import { LocalMusicProvider, type LocalTrackFile } from "./local_provider.ts";
 import { getLyricWindow } from "./lyrics.ts";
 import { NeteaseMusicProvider, type NcmApiClient } from "./netease_provider.ts";
 import {
+  ResidentMusicStore,
+  sanitizeCoverUrl,
+  truncateCodePoints,
+} from "./resident_store.ts";
+import {
   MusicError,
   type MusicCommentFloorPage,
   type MusicCommentItem,
   type MusicCommentResourceType,
   type MusicCommentSort,
   type MusicCommentsPage,
+  type MusicHandoverAction,
+  type MusicHandoverItem,
+  type MusicHandoverStatus,
   type MusicNoiseTrack,
+  type MusicPlayDelivery,
   type MusicPlayMode,
   type MusicPlaybackState,
   type MusicPlaylistSummary,
@@ -25,6 +35,7 @@ import {
   type MusicSoundTrackMode,
   type MusicTrack,
   type NeteaseAuthStatus,
+  type ResidentPlaybackState,
 } from "./types.ts";
 import type {
   NeteaseAlbumDetail,
@@ -33,10 +44,13 @@ import type {
 } from "./netease_provider.ts";
 
 const CURSOR_MUSIC_STATE = "music:state";
+const CURSOR_MUSIC_RESIDENT_STATE = "music:resident_state";
 /** 正在播放曲目时客户端每 5 秒上报一次进度，超过 10 分钟未刷新视作失联/已停，避免僵尸注入 */
 const MUSIC_TRACK_PLAYING_STALE_MS = 10 * 60_000;
 /** 白噪音无 5 秒进度上报，单次上限 2 小时防遗忘常驻 */
 const MUSIC_NOISE_PLAYING_STALE_MS = 2 * 3600_000;
+/** Psyber 独自在听态额外留存缓冲（单曲时长 + 5 分钟后自动回落 idle） */
+const RESIDENT_PLAYBACK_TAIL_BUFFER_MS = 5 * 60_000;
 
 const NOISE_LABELS: Record<MusicNoiseTrack, string> = {
   rain: "壁炉与细雨",
@@ -51,14 +65,31 @@ export interface MusicCursorStorage {
 
 export interface MusicServiceDeps {
   dataDir: string;
+  db?: Database;
   clock: Clock;
   cursors: MusicCursorStorage;
   getConfig: () => PsyberConfig;
   ncmClient?: NcmApiClient;
   onStateBroadcast?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
+  onResidentStateBroadcast?: (playback: ResidentPlaybackState, reason?: string) => void;
+  onHandoverEvent?: (payload: {
+    handover: MusicHandoverItem;
+    pendingCount: number;
+    action?: "created" | MusicHandoverAction;
+  }) => void;
   onPerceptionSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => Promise<void> | void;
   /** 每次播放状态更新（含进度心跳）均回调，供架子等扩展做有效收听计时与自动归档 */
   onPlaybackSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
+}
+
+function defaultResidentState(): ResidentPlaybackState {
+  return {
+    status: "idle",
+    track: null,
+    startedAt: null,
+    expiresAt: null,
+    note: null,
+  };
 }
 
 function defaultState(nowMs: number): MusicPlaybackState {
@@ -88,17 +119,26 @@ function sanitizeStreamUrl(raw: unknown): string | undefined {
   return undefined;
 }
 
+function escapeMusicTagText(raw: string): string {
+  return raw
+    .replace(/\r?\n+/g, " ")
+    // 防止歌名/歌手/附言包含闭合标签提前截断 Dynamic Tail <music> 块
+    .replace(/<(\/?music)\b/gi, "&lt;$1")
+    .trim();
+}
+
 function sanitizeTrack(raw: unknown): MusicTrack | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const id = typeof r.id === "string" ? r.id.trim().slice(0, 128) : "";
-  const title = typeof r.title === "string" ? r.title.trim().slice(0, 160) : "";
+  const title = typeof r.title === "string" ? truncateCodePoints(r.title.trim(), 160) : "";
   if (!id || !title) return null;
   const source = typeof r.source === "string" && r.source.trim() ? r.source.trim().slice(0, 32) : "local";
-  const artist = typeof r.artist === "string" && r.artist.trim() ? r.artist.trim().slice(0, 120) : "未知歌手";
-  const album = typeof r.album === "string" && r.album.trim() ? r.album.trim().slice(0, 120) : undefined;
-  const coverUrl =
-    typeof r.coverUrl === "string" && r.coverUrl.trim() ? r.coverUrl.trim().slice(0, 512) : undefined;
+  const artist =
+    typeof r.artist === "string" && r.artist.trim() ? truncateCodePoints(r.artist.trim(), 120) : "未知歌手";
+  const album =
+    typeof r.album === "string" && r.album.trim() ? truncateCodePoints(r.album.trim(), 120) : undefined;
+  const coverUrl = sanitizeCoverUrl(r.coverUrl);
   const streamUrl = sanitizeStreamUrl(r.streamUrl);
   const lrcText =
     typeof r.lrcText === "string" && r.lrcText.trim() ? r.lrcText.slice(0, 64_000) : undefined;
@@ -121,6 +161,20 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
     ...(streamUrl ? { streamUrl } : {}),
     ...(lrcText ? { lrcText } : {}),
     ...(tlyricText ? { tlyricText } : {}),
+  };
+}
+
+function mergeTrackMeta(existing: MusicTrack | undefined, incoming: MusicTrack): MusicTrack {
+  if (!existing || existing.id !== incoming.id) return incoming;
+  return {
+    ...existing,
+    ...incoming,
+    album: incoming.album ?? existing.album,
+    durationSec: incoming.durationSec ?? existing.durationSec,
+    coverUrl: incoming.coverUrl ?? existing.coverUrl,
+    streamUrl: incoming.streamUrl ?? existing.streamUrl,
+    lrcText: incoming.lrcText ?? existing.lrcText,
+    tlyricText: incoming.tlyricText ?? existing.tlyricText,
   };
 }
 
@@ -148,7 +202,9 @@ function isMaterialStateChange(prev: MusicPlaybackState, next: MusicPlaybackStat
 export class MusicService {
   readonly local: LocalMusicProvider;
   readonly netease: NeteaseMusicProvider;
+  readonly resident: ResidentMusicStore | null;
   private state: MusicPlaybackState;
+  private residentState: ResidentPlaybackState;
   private readonly knownTracks = new Map<string, MusicTrack>();
 
   constructor(private readonly deps: MusicServiceDeps) {
@@ -161,9 +217,14 @@ export class MusicService {
       getMusicConfig: () => this.getMusicConfig(),
       ncmClient: deps.ncmClient,
     });
+    this.resident = deps.db ? new ResidentMusicStore(deps.db, deps.clock) : null;
     this.state = this.loadState();
+    this.residentState = this.loadResidentState();
     if (this.state.currentTrack) {
       this.knownTracks.set(this.state.currentTrack.id, this.state.currentTrack);
+    }
+    if (this.residentState.track) {
+      this.knownTracks.set(this.residentState.track.id, this.residentState.track);
     }
     this.rememberTracks(this.state.queue);
   }
@@ -227,9 +288,175 @@ export class MusicService {
     this.deps.cursors.setCursor(CURSOR_MUSIC_STATE, JSON.stringify(this.state));
   }
 
+  private loadResidentState(): ResidentPlaybackState {
+    const raw = this.deps.cursors.getCursor(CURSOR_MUSIC_RESIDENT_STATE);
+    if (!raw) return defaultResidentState();
+    try {
+      const parsed = JSON.parse(raw) as Partial<ResidentPlaybackState>;
+      const track = sanitizeTrack(parsed.track);
+      const startedAt =
+        typeof parsed.startedAt === "number" && Number.isFinite(parsed.startedAt)
+          ? parsed.startedAt
+          : null;
+      const expiresAt =
+        typeof parsed.expiresAt === "number" && Number.isFinite(parsed.expiresAt)
+          ? parsed.expiresAt
+          : null;
+      const status = parsed.status === "listening" && track ? "listening" : "idle";
+      const note =
+        typeof parsed.note === "string" && parsed.note.trim()
+          ? truncateCodePoints(parsed.note.trim(), 200)
+          : null;
+      return { status, track, startedAt, expiresAt, note };
+    } catch {
+      return defaultResidentState();
+    }
+  }
+
+  private persistResidentState(): void {
+    this.deps.cursors.setCursor(CURSOR_MUSIC_RESIDENT_STATE, JSON.stringify(this.residentState));
+  }
+
+  getResidentPlaybackState(): ResidentPlaybackState {
+    const cur = this.residentState;
+    const nowMs = this.deps.clock.now();
+    const expired =
+      cur.status === "listening" && cur.expiresAt !== null && nowMs > cur.expiresAt;
+    return {
+      status: expired || !cur.track ? "idle" : cur.status,
+      track: cur.track ? { ...cur.track } : null,
+      startedAt: cur.startedAt,
+      expiresAt: cur.expiresAt,
+      note: cur.note,
+    };
+  }
+
+  setResidentPlaybackState(track: MusicTrack, note?: string | null): ResidentPlaybackState {
+    const nowMs = this.deps.clock.now();
+    const safeTrack = sanitizeTrack(track) ?? track;
+    const durMs = Math.max(60, safeTrack.durationSec ?? 240) * 1000;
+    const cleanNote =
+      typeof note === "string" && note.trim() ? truncateCodePoints(note.trim(), 200) : null;
+    this.residentState = {
+      status: "listening",
+      track: safeTrack,
+      startedAt: nowMs,
+      expiresAt: nowMs + durMs + RESIDENT_PLAYBACK_TAIL_BUFFER_MS,
+      note: cleanNote,
+    };
+    this.knownTracks.set(safeTrack.id, mergeTrackMeta(this.knownTracks.get(safeTrack.id), safeTrack));
+    this.persistResidentState();
+    const snapshot = this.getResidentPlaybackState();
+    this.deps.onResidentStateBroadcast?.(snapshot, "playback");
+    return snapshot;
+  }
+
+  notifyResidentLibraryChanged(reason: string): void {
+    this.deps.onResidentStateBroadcast?.(this.getResidentPlaybackState(), reason);
+  }
+
+  recordResidentListen(
+    track: MusicTrack,
+    opts?: { note?: string; recordHistory?: boolean },
+  ): ResidentPlaybackState {
+    const snapshot = this.setResidentPlaybackState(track, opts?.note);
+    if (opts?.recordHistory !== false && this.resident) {
+      try {
+        this.resident.recordHistory({
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          coverUrl: track.coverUrl,
+          durationSec: track.durationSec,
+          note: opts?.note,
+        });
+      } catch {
+        // 历史记账失败不阻断听歌主流程
+      }
+    }
+    return snapshot;
+  }
+
+  getResidentOverview(): {
+    playback: ResidentPlaybackState;
+    stats: {
+      likesCount: number;
+      playlistsCount: number;
+      podcastsCount: number;
+      historyCount: number;
+    };
+  } {
+    this.assertEnabled();
+    return {
+      playback: this.getResidentPlaybackState(),
+      stats: this.resident
+        ? this.resident.getStats()
+        : { likesCount: 0, playlistsCount: 0, podcastsCount: 0, historyCount: 0 },
+    };
+  }
+
+  requireResidentStore(): ResidentMusicStore {
+    this.assertEnabled();
+    if (!this.resident) {
+      throw new MusicError("RESIDENT_STORE_UNAVAILABLE", "本地音乐存储未初始化", 500);
+    }
+    return this.resident;
+  }
+
+  handOverTrack(track: MusicTrack, note?: string): MusicHandoverItem {
+    const store = this.requireResidentStore();
+    const mergedTrack = mergeTrackMeta(this.knownTracks.get(track.id), track);
+    this.knownTracks.set(mergedTrack.id, mergedTrack);
+    const handover = store.createHandover({
+      track: mergedTrack,
+      note,
+    });
+    const pendingCount = store.countPendingHandovers();
+    this.deps.onHandoverEvent?.({
+      handover,
+      pendingCount,
+      action: "created",
+    });
+    return handover;
+  }
+
+  listHandovers(opts?: {
+    status?: MusicHandoverStatus | "all";
+    limit?: number;
+  }): { handovers: MusicHandoverItem[]; pendingCount: number } {
+    const store = this.requireResidentStore();
+    return {
+      handovers: store.listHandovers(opts),
+      pendingCount: store.countPendingHandovers(),
+    };
+  }
+
+  countPendingHandovers(): number {
+    if (!this.getMusicConfig().enabled || !this.resident) return 0;
+    return this.resident.countPendingHandovers();
+  }
+
+  actOnHandover(
+    id: string,
+    action: MusicHandoverAction,
+  ): { handover: MusicHandoverItem; pendingCount: number } {
+    const store = this.requireResidentStore();
+    const updated = store.actOnHandover(id, action);
+    if (!updated) {
+      throw new MusicError("HANDOVER_NOT_FOUND", `找不到递歌记录 ${id}`, 404);
+    }
+    const pendingCount = store.countPendingHandovers();
+    this.deps.onHandoverEvent?.({
+      handover: updated,
+      pendingCount,
+      action,
+    });
+    return { handover: updated, pendingCount };
+  }
+
   rememberTracks(tracks: MusicTrack[]): void {
     for (const t of tracks) {
-      this.knownTracks.set(t.id, t);
+      this.knownTracks.set(t.id, mergeTrackMeta(this.knownTracks.get(t.id), t));
     }
     if (this.knownTracks.size > 400) {
       const overflow = this.knownTracks.size - 300;
@@ -335,7 +562,7 @@ export class MusicService {
     const nextReason =
       patch.reason !== undefined
         ? typeof patch.reason === "string" && patch.reason.trim()
-          ? patch.reason.trim().slice(0, 200)
+          ? truncateCodePoints(patch.reason.trim(), 200)
           : null
         : prev.reason;
 
@@ -444,6 +671,14 @@ export class MusicService {
       if (!resolved) throw new MusicError("TRACK_NOT_FOUND", `未找到本地曲目 ${clean}`, 404);
       this.knownTracks.set(resolved.id, resolved);
       return resolved;
+    }
+
+    if (clean.startsWith("netease_dj:") || clean.startsWith("rss_ep:") || clean.startsWith("rss:")) {
+      throw new MusicError(
+        "UNSUPPORTED_SOURCE",
+        "播客与外链音源播放将在下一阶段接入",
+        400,
+      );
     }
 
     const normalizedNeteaseId = clean.startsWith("netease:") ? clean : `netease:${clean}`;
@@ -607,6 +842,12 @@ export class MusicService {
     if (clean.startsWith("local:")) return true;
     if (this.knownTracks.has(clean)) return true;
     if (!clean.startsWith("netease:") && this.knownTracks.has(`netease:${clean}`)) return true;
+    if (this.resident) {
+      if (this.resident.findStoredTrack(clean)) return true;
+      if (!clean.startsWith("netease:") && this.resident.findStoredTrack(`netease:${clean}`)) {
+        return true;
+      }
+    }
     return false;
   }
 
@@ -615,6 +856,8 @@ export class MusicService {
     return (
       this.knownTracks.get(clean) ??
       (!clean.startsWith("netease:") ? this.knownTracks.get(`netease:${clean}`) : undefined) ??
+      this.resident?.findStoredTrack(clean) ??
+      (!clean.startsWith("netease:") ? this.resident?.findStoredTrack(`netease:${clean}`) : null) ??
       null
     );
   }
@@ -622,31 +865,52 @@ export class MusicService {
   /**
    * 渲染注入 Dynamic Tail 的极薄 <music> 单行摘要与三句实时歌词窗（仅在活跃播放中或刚暂停 5 分钟内注入；
    * 若客户端异常退出导致 isPlaying 悬空超过保活窗则自动失效，绝不僵尸常驻）。
+   * Spec 13 Phase 2：若 Psyber 自己戴耳机在听且处于活跃窗内，追加一行极短提示。
    */
   getContextLine(): string | null {
     if (!this.getMusicConfig().enabled) return null;
     const s = this.state;
     const nowMs = this.deps.clock.now();
-    if (s.soundTrackMode === "silent") return null;
-    if (!s.isPlaying && nowMs - s.updatedAt > 5 * 60_000) return null;
+    const lines: string[] = [];
 
-    if (s.soundTrackMode === "noise") {
-      if (!s.isPlaying || nowMs - s.updatedAt > MUSIC_NOISE_PLAYING_STALE_MS) return null;
-      const label = NOISE_LABELS[s.activeNoiseTrack] ?? s.activeNoiseTrack;
-      return `<music>唱片角正在播放氛围白噪：${label}</music>`;
+    const userActive =
+      s.soundTrackMode !== "silent" &&
+      (s.isPlaying || nowMs - s.updatedAt <= 5 * 60_000);
+
+    if (userActive) {
+      if (s.soundTrackMode === "noise") {
+        if (s.isPlaying && nowMs - s.updatedAt <= MUSIC_NOISE_PLAYING_STALE_MS) {
+          const label = NOISE_LABELS[s.activeNoiseTrack] ?? s.activeNoiseTrack;
+          lines.push(`唱片角正在播放氛围白噪：${label}`);
+        }
+      } else if (
+        s.currentTrack &&
+        (!s.isPlaying || nowMs - s.updatedAt <= MUSIC_TRACK_PLAYING_STALE_MS)
+      ) {
+        const statusText = s.isPlaying ? "正在播放" : "刚暂停";
+        const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
+        const lyricParts: string[] = [];
+        if (win?.previous) lyricParts.push(`上句「${escapeMusicTagText(win.previous)}」`);
+        if (win?.current) lyricParts.push(`此刻「${escapeMusicTagText(win.current)}」`);
+        if (win?.next) lyricParts.push(`下句「${escapeMusicTagText(win.next)}」`);
+        const lyricSuffix = lyricParts.length > 0 ? ` · 歌词：${lyricParts.join(" / ")}` : "";
+        const reasonSuffix = s.reason ? `（推荐语：${escapeMusicTagText(s.reason)}）` : "";
+        lines.push(
+          `唱片角${statusText}：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${lyricSuffix}`,
+        );
+      }
     }
 
-    if (!s.currentTrack) return null;
-    if (s.isPlaying && nowMs - s.updatedAt > MUSIC_TRACK_PLAYING_STALE_MS) return null;
-    const statusText = s.isPlaying ? "正在播放" : "刚暂停";
-    const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
-    const lyricParts: string[] = [];
-    if (win?.previous) lyricParts.push(`上句「${win.previous}」`);
-    if (win?.current) lyricParts.push(`此刻「${win.current}」`);
-    if (win?.next) lyricParts.push(`下句「${win.next}」`);
-    const lyricSuffix = lyricParts.length > 0 ? ` · 歌词：${lyricParts.join(" / ")}` : "";
-    const reasonSuffix = s.reason ? `（推荐语：${s.reason}）` : "";
-    return `<music>唱片角${statusText}：${s.currentTrack.artist}《${s.currentTrack.title}》${reasonSuffix}${lyricSuffix}</music>`;
+    const resState = this.getResidentPlaybackState();
+    if (resState.status === "listening" && resState.track) {
+      const noteSuffix = resState.note ? `（${escapeMusicTagText(resState.note)}）` : "";
+      lines.push(
+        `你刚才戴耳机在听：${escapeMusicTagText(resState.track.artist)}《${escapeMusicTagText(resState.track.title)}》${noteSuffix}`,
+      );
+    }
+
+    if (lines.length === 0) return null;
+    return `<music>${lines.join("\n")}</music>`;
   }
 }
 
@@ -659,16 +923,16 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "在本地曲库或网易云音乐中搜索歌曲，返回带曲目 ID 的列表，用于后续 music_play 或 music_playlist。",
-    tags: ["music", "song", "search", "音乐", "搜歌", "歌曲", "唱片"],
+      "在网易云音乐中搜索单曲、歌单或专辑，返回带 ID 的列表，供后续 music_play、music_listen、music_playlist 或 music_resident_library 使用。",
+    tags: ["music", "song", "search", "音乐", "搜歌", "歌曲", "歌单", "唱片"],
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "歌名、歌手或关键词" },
-        source: {
+        query: { type: "string", description: "歌名、歌手、歌单名或关键词" },
+        type: {
           type: "string",
-          enum: ["all", "local", "netease"],
-          description: "指定音源（默认 all）",
+          enum: ["song", "playlist", "album"],
+          description: "搜索类型：song（单曲，默认）/ playlist（歌单）/ album（专辑）",
         },
         limit: { type: "integer", description: "返回条数（1..20，默认 10）" },
       },
@@ -676,24 +940,60 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     },
     execute: async (args) => {
       const query = typeof args.query === "string" ? args.query.trim() : "";
-      if (!query) return { ok: false, output: "请提供要搜索的歌名或歌手关键词。" };
-      const source =
-        args.source === "local" || args.source === "netease" ? args.source : "all";
+      if (!query) return { ok: false, output: "请提供要搜索的歌名、歌手或关键词。" };
+      const rawType = typeof args.type === "string" ? args.type.trim().toLowerCase() : "song";
       const limit =
         typeof args.limit === "number" && Number.isFinite(args.limit)
           ? Math.max(1, Math.min(20, Math.floor(args.limit)))
           : 10;
-      const tracks = await service.search(query, source, limit);
+
+      if (rawType === "playlist") {
+        const playlists = await service.searchPlaylists(query, limit);
+        if (playlists.length === 0) {
+          return { ok: true, output: `没有找到和「${query}」相关的歌单。` };
+        }
+        const lines = playlists.map(
+          (p, idx) =>
+            `${idx + 1}. [${p.id}] ${p.title}（${p.trackCount} 首${p.creator ? ` · ${p.creator}` : ""}）`,
+        );
+        return {
+          ok: true,
+          output: `找到以下歌单：\n${lines.join("\n")}\n\n可用 music_playlist(action="view", playlist_id="...") 查看曲目。`,
+        };
+      }
+
+      if (rawType === "album") {
+        const albums = await service.searchAlbums(query, limit);
+        if (albums.length === 0) {
+          return { ok: true, output: `没有找到和「${query}」相关的专辑。` };
+        }
+        const lines = albums.map(
+          (a, idx) => `${idx + 1}. [${a.id}] ${a.artist} - 《${a.title}》（${a.trackCount} 首）`,
+        );
+        return {
+          ok: true,
+          output: `找到以下专辑：\n${lines.join("\n")}`,
+        };
+      }
+
+      if (rawType !== "song" && rawType !== "playlist" && rawType !== "album") {
+        return {
+          ok: false,
+          output: `暂不支持搜索类型「${rawType}」，当前仅支持 song、playlist 或 album。`,
+        };
+      }
+
+      const tracks = await service.search(query, "netease", limit);
       if (tracks.length === 0) {
         return { ok: true, output: `没有找到和「${query}」相关的曲目。` };
       }
       const lines = tracks.map(
         (t, idx) =>
-          `${idx + 1}. [${t.id}] ${t.artist} - 《${t.title}》（${t.source === "local" ? "本地" : "网易云"}）`,
+          `${idx + 1}. [${t.id}] ${t.artist} - 《${t.title}》（网易云）`,
       );
       return {
         ok: true,
-        output: `找到以下歌曲：\n${lines.join("\n")}\n\n可用 music_play(id="...") 播放，或 music_playlist(action="add", playlist_id="...", track_id="...") 加入歌单。`,
+        output: `找到以下歌曲：\n${lines.join("\n")}\n\n可用 music_play(id="...", delivery="hand_over"|"direct") 递歌或放歌，music_listen(id="...") 自己戴耳机听，或 music_resident_library 收入自己的收藏/歌单。`,
       };
     },
   });
@@ -703,15 +1003,15 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "控制内置唱片角播放：可点播指定曲目 id 或关键词、切换氛围白噪音（rain/breeze/coffee），或执行 pause/resume/next/prev。",
-    tags: ["music", "play", "noise", "ambient", "放歌", "点歌", "白噪音", "唱片", "切歌"],
+      "给对方递歌、直接点播或控制内置唱片角。对话中自然分享/推荐歌曲请传 delivery=\"hand_over\"（默认，持久化递歌卡不打断当前播放）；仅当对方明确要求「帮我放一首 XX」「切歌」「暂停」「开白噪音」时传 delivery=\"direct\" 或对应 action/noise_track。自己想听歌请用 music_listen。",
+    tags: ["music", "play", "handover", "noise", "ambient", "放歌", "递歌", "点歌", "白噪音", "唱片", "切歌"],
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
           enum: ["play", "pause", "resume", "next", "prev"],
-          description: "播放动作（默认 play）",
+          description: "播控动作（默认 play）；pause/resume/next/prev 直接控制播放器",
         },
         mode: {
           type: "string",
@@ -725,21 +1025,40 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         },
         id: {
           type: "string",
-          description: "要播放的曲目 ID（须先从 music_search / music_playlist 获取）",
+          description: "要递给或播放的曲目 ID（须先从 music_search / music_playlist 获取）",
+        },
+        track_id: {
+          type: "string",
+          description: "同 id（兼容别名）",
         },
         query: {
           type: "string",
-          description: "未传 id 时按关键词搜索并播放首条匹配结果",
+          description: "未传 id 时按关键词搜网易云首条匹配并投递",
+        },
+        delivery: {
+          type: "string",
+          enum: ["hand_over", "direct"],
+          description:
+            "投递方式（默认 hand_over）：hand_over 持久化递歌卡给对方不打断播放；direct 立刻切播对方扬声器（仅在明确要求放歌/一起听时使用）",
+        },
+        note: {
+          type: "string",
+          description: "递歌或放歌时附带的一句短话（展示在递歌卡片上，≤80字，可选）",
         },
         reason: {
           type: "string",
-          description: "给对方看的选曲理由或随口附言（可选）",
+          description: "同 note（兼容别名）",
         },
       },
     },
     execute: async (args) => {
       const action = typeof args.action === "string" ? args.action : "play";
-      const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
+      const note =
+        typeof args.note === "string" && args.note.trim()
+          ? args.note.trim()
+          : typeof args.reason === "string" && args.reason.trim()
+            ? args.reason.trim()
+            : undefined;
 
       if (action === "pause") {
         const next = await service.updateState({ isPlaying: false }, { emitter: "agent" });
@@ -777,66 +1096,101 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             soundTrackMode: "noise",
             activeNoiseTrack: nt,
             isPlaying: true,
-            reason: reason ?? null,
+            reason: note ?? null,
           },
           { emitter: "agent" },
         );
         return { ok: true, output: `已打开氛围白噪：${NOISE_LABELS[nt]}。` };
       }
 
-      const rawId = typeof args.id === "string" ? args.id.trim() : "";
+      const rawId =
+        typeof args.id === "string" && args.id.trim()
+          ? args.id.trim()
+          : typeof args.track_id === "string" && args.track_id.trim()
+            ? args.track_id.trim()
+            : "";
       const query = typeof args.query === "string" ? args.query.trim() : "";
+      const delivery: MusicPlayDelivery = args.delivery === "direct" ? "direct" : "hand_over";
 
-      let targetTrack: MusicTrack | null = null;
-      if (rawId) {
-        if (!service.isKnownTrack(rawId)) {
-          return {
-            ok: false,
-            output: `还不认识曲目 ID「${rawId}」，请先用 music_search 或 music_playlist 查看后再点播，避免编造曲目。`,
-          };
+      try {
+        let targetTrack: MusicTrack | null = null;
+        if (rawId) {
+          if (!service.isKnownTrack(rawId)) {
+            return {
+              ok: false,
+              output: `还不认识曲目 ID「${rawId}」，请先用 music_search 或 music_playlist 查看后再点播，避免编造曲目。`,
+            };
+          }
+          const known = service.getKnownTrack(rawId);
+          if (delivery === "hand_over" && known) {
+            targetTrack = known;
+          } else {
+            targetTrack = await service.resolveTrack(rawId, known);
+          }
+        } else if (query) {
+          const found = await service.search(query, "netease", 5);
+          if (found.length === 0) {
+            return { ok: false, output: `没有搜到「${query}」，换个关键词试试？` };
+          }
+          targetTrack =
+            delivery === "hand_over"
+              ? found[0]!
+              : await service.resolveTrack(found[0]!.id, found[0]!);
+        } else {
+          const cur = service.getState();
+          if (cur.currentTrack) {
+            const next = await service.updateState(
+              { soundTrackMode: "music", isPlaying: true, ...(note ? { reason: note } : {}) },
+              { emitter: "agent" },
+            );
+            return {
+              ok: true,
+              output: `开始播放：${next.currentTrack?.artist} - 《${next.currentTrack?.title}》`,
+            };
+          }
+          return { ok: false, output: "请传入 id、query 或 noise_track。" };
         }
-        targetTrack = await service.resolveTrack(rawId, service.getKnownTrack(rawId));
-      } else if (query) {
-        const found = await service.search(query, "all", 5);
-        if (found.length === 0) {
-          return { ok: false, output: `没有搜到「${query}」，换个关键词试试？` };
-        }
-        targetTrack = await service.resolveTrack(found[0]!.id, found[0]!);
-      } else {
-        const cur = service.getState();
-        if (cur.currentTrack) {
-          const next = await service.updateState(
-            { soundTrackMode: "music", isPlaying: true, ...(reason ? { reason } : {}) },
-            { emitter: "agent" },
-          );
+
+        if (delivery === "hand_over") {
+          if (!service.resident) {
+            return {
+              ok: false,
+              output: "本地递歌存储未初始化，无法递歌（已阻止退回直接切播）。",
+            };
+          }
+          const handover = service.handOverTrack(targetTrack, note);
           return {
             ok: true,
-            output: `开始播放：${next.currentTrack?.artist} - 《${next.currentTrack?.title}》`,
+            output: `已把 ${handover.artist} - 《${handover.title}》 递到对方唱片机（未打断当前播放，id=${handover.id}${handover.note ? `，附言：「${handover.note}」` : ""}）。`,
           };
         }
-        return { ok: false, output: "请传入 id、query 或 noise_track。" };
-      }
 
-      const cur = service.getState();
-      const nextQueue = cur.queue.some((t) => t.id === targetTrack!.id)
-        ? cur.queue
-        : [targetTrack, ...cur.queue].slice(0, 100);
-      await service.updateState(
-        {
-          soundTrackMode: "music",
-          currentTrack: targetTrack,
-          queue: nextQueue,
-          isPlaying: true,
-          positionSec: 0,
-          durationSec: targetTrack.durationSec ?? 0,
-          reason: reason ?? null,
-        },
-        { emitter: "agent" },
-      );
-      return {
-        ok: true,
-        output: `已放上唱片：${targetTrack.artist} - 《${targetTrack.title}》${reason ? `（${reason}）` : ""}`,
-      };
+        const resolvedDirect = targetTrack.streamUrl
+          ? targetTrack
+          : await service.resolveTrack(targetTrack.id, targetTrack);
+        const cur = service.getState();
+        const nextQueue = cur.queue.some((t) => t.id === resolvedDirect.id)
+          ? cur.queue
+          : [resolvedDirect, ...cur.queue].slice(0, 100);
+        await service.updateState(
+          {
+            soundTrackMode: "music",
+            currentTrack: resolvedDirect,
+            queue: nextQueue,
+            isPlaying: true,
+            positionSec: 0,
+            durationSec: resolvedDirect.durationSec ?? 0,
+            reason: note ?? null,
+          },
+          { emitter: "agent" },
+        );
+        return {
+          ok: true,
+          output: `已直接放上唱片：${resolvedDirect.artist} - 《${resolvedDirect.title}》${note ? `（${note}）` : ""}`,
+        };
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : "点播或递歌失败" };
+      }
     },
   });
 
@@ -845,15 +1199,21 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "查看歌单列表、翻看歌单曲目、向我的歌单加歌，或查看每日推荐与私人漫游 FM。",
-    tags: ["music", "playlist", "recommend", "fm", "歌单", "推荐", "音乐"],
+      "查看对方（owner=\"user\"，默认只读）或自己（owner=\"resident\"）的歌单、红心、最近听过、播客订阅，以及网易云每日推荐与私人漫游 FM。管理自己的红心/自建歌单/播客订阅请用 music_resident_library；仅当对方明确要求代操作时才可对 owner=\"user\" 执行 add。",
+    tags: ["music", "playlist", "likes", "recent", "recommend", "fm", "歌单", "红心", "推荐", "音乐"],
     parameters: {
       type: "object",
       properties: {
+        owner: {
+          type: "string",
+          enum: ["user", "resident"],
+          description: "查看归属：user（对方的网易云，默认）或 resident（自己的本地音乐库）",
+        },
         action: {
           type: "string",
-          enum: ["list", "view", "add", "recommend", "fm"],
-          description: "list 列出歌单；view 看曲目；add 加进网易云歌单；recommend 每日推荐；fm 私人漫游",
+          enum: ["list", "view", "likes", "recent", "podcasts", "recommend", "fm", "add"],
+          description:
+            "list 列歌单；view 看歌单曲目；likes 看红心；recent 看最近播放；podcasts 看订阅播客；recommend 每日推荐；fm 私人漫游；add 仅对方明确要求时向对方网易云歌单加歌",
         },
         playlist_id: { type: "string", description: "歌单 ID（view / add 时必填）" },
         track_id: { type: "string", description: "要添加的曲目 ID（add 时必填）" },
@@ -861,14 +1221,112 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
       required: ["action"],
     },
     execute: async (args) => {
+      try {
+      const owner = args.owner === "resident" ? "resident" : "user";
       const action = typeof args.action === "string" ? args.action : "list";
+
+      if (owner === "resident") {
+        const store = service.requireResidentStore();
+        if (action === "list") {
+          const pls = store.listPlaylists();
+          if (pls.length === 0) return { ok: true, output: "你目前还没有自建本地歌单，可用 music_resident_library(action=\"create_playlist\") 创建。" };
+          return {
+            ok: true,
+            output: pls
+              .map((p) => `- [${p.id}] ${p.name}（${p.trackCount} 首${p.description ? ` · ${p.description}` : ""}）`)
+              .join("\n"),
+          };
+        }
+        if (action === "view") {
+          const pid = typeof args.playlist_id === "string" ? args.playlist_id.trim() : "";
+          if (!pid) return { ok: false, output: "请提供 playlist_id。" };
+          const page = store.listPlaylistTracksPage(pid, 30, 0);
+          service.rememberTracks(
+            page.tracks.map((t) => ({
+              id: t.trackId,
+              source: t.trackId.startsWith("netease_dj:") ? "netease_dj" : "netease",
+              title: t.title,
+              artist: t.artist || "未知歌手",
+              album: t.album || undefined,
+              coverUrl: t.coverUrl,
+              durationSec: t.durationSec,
+            })),
+          );
+          if (page.tracks.length === 0) return { ok: true, output: `歌单「${page.playlist.name}」里还没有歌曲。` };
+          return {
+            ok: true,
+            output: `歌单「${page.playlist.name}」（共 ${page.total} 首）：\n${page.tracks
+              .map((t, i) => `${i + 1}. [${t.trackId}] ${t.artist} - 《${t.title}》${t.note ? `（${t.note}）` : ""}`)
+              .join("\n")}`,
+          };
+        }
+        if (action === "likes") {
+          const likes = store.listLikes(30);
+          service.rememberTracks(
+            likes.map((t) => ({
+              id: t.trackId,
+              source: t.trackId.startsWith("netease_dj:") ? "netease_dj" : "netease",
+              title: t.title,
+              artist: t.artist || "未知歌手",
+              album: t.album || undefined,
+              coverUrl: t.coverUrl,
+              durationSec: t.durationSec,
+            })),
+          );
+          if (likes.length === 0) return { ok: true, output: "你的红心列表目前为空。" };
+          return {
+            ok: true,
+            output: likes
+              .map((t, i) => `${i + 1}. [${t.trackId}] ${t.artist} - 《${t.title}》${t.note ? `（${t.note}）` : ""}`)
+              .join("\n"),
+          };
+        }
+        if (action === "recent") {
+          const hist = store.listHistory(30);
+          service.rememberTracks(
+            hist.map((t) => ({
+              id: t.trackId,
+              source: t.trackId.startsWith("netease_dj:") ? "netease_dj" : "netease",
+              title: t.title,
+              artist: t.artist || "未知歌手",
+              coverUrl: t.coverUrl,
+              durationSec: t.durationSec,
+            })),
+          );
+          if (hist.length === 0) return { ok: true, output: "你最近还没有本地收听历史。" };
+          return {
+            ok: true,
+            output: hist
+              .map((t, i) => `${i + 1}. [${t.trackId}] ${t.artist} - 《${t.title}》${t.note ? `（${t.note}）` : ""}`)
+              .join("\n"),
+          };
+        }
+        if (action === "podcasts") {
+          const subs = store.listPodcastSubs();
+          if (subs.length === 0) return { ok: true, output: "你目前还没有订阅播客频道。" };
+          return {
+            ok: true,
+            output: subs
+              .map((s, i) => `${i + 1}. [${s.radioId}] 《${s.title}》${s.host ? ` · ${s.host}` : ""}${s.note ? `（${s.note}）` : ""}`)
+              .join("\n"),
+          };
+        }
+        if (action === "add") {
+          return {
+            ok: false,
+            output: "编辑你自己的歌单请改用 music_resident_library(action=\"add_to_playlist\", playlist_id=\"...\", track_id=\"...\")。",
+          };
+        }
+        return { ok: false, output: `owner="resident" 暂不支持动作 ${action}` };
+      }
+
       if (action === "list") {
-        const pls = await service.listPlaylists();
-        if (pls.length === 0) return { ok: true, output: "当前还没有可用的本地或在线歌单。" };
+        const pls = await service.listPlaylists("netease");
+        if (pls.length === 0) return { ok: true, output: "对方网易云账号当前还没有可用的歌单（或尚未登录）。" };
         return {
           ok: true,
           output: pls
-            .map((p) => `- [${p.id}] ${p.name}（${p.trackCount} 首${p.isMine ? " · 可编辑" : ""}）`)
+            .map((p) => `- [${p.id}] ${p.name}（${p.trackCount} 首${p.isFavorite ? " · 红心歌单" : ""}${p.isMine ? " · 自建" : ""}）`)
             .join("\n"),
         };
       }
@@ -883,6 +1341,36 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             .map((t, i) => `${i + 1}. [${t.id}] ${t.artist} - 《${t.title}》`)
             .join("\n"),
         };
+      }
+      if (action === "likes") {
+        const pls = await service.listPlaylists("netease");
+        const fav = pls.find((p) => p.isFavorite);
+        if (fav) {
+          const tracks = await service.getPlaylistTracks(fav.id, 30);
+          if (tracks.length === 0) return { ok: true, output: "对方的红心歌单目前为空。" };
+          return {
+            ok: true,
+            output: `对方的红心歌曲（前 ${tracks.length} 首）：\n${tracks
+              .map((t, i) => `${i + 1}. [${t.id}] ${t.artist} - 《${t.title}》`)
+              .join("\n")}`,
+          };
+        }
+        const ids = await service.netease.getLikedTrackIds();
+        if (ids.length === 0) return { ok: true, output: "未拉取到对方的红心歌曲（可能尚未登录网易云）。" };
+        return { ok: true, output: `对方共有 ${ids.length} 首红心歌曲（前 20 个 ID：${ids.slice(0, 20).join(", ")}）。` };
+      }
+      if (action === "recent") {
+        const items = await service.getRecentSongs(20);
+        if (items.length === 0) return { ok: true, output: "暂时没有拉取到对方的最近播放记录。" };
+        return {
+          ok: true,
+          output: items
+            .map((item, i) => `${i + 1}. [${item.track.id}] ${item.track.artist} - 《${item.track.title}》`)
+            .join("\n"),
+        };
+      }
+      if (action === "podcasts") {
+        return { ok: true, output: "对方网易云播客订阅浏览将在播客阶段接入；查看你自己订阅的播客请传 owner=\"resident\"。" };
       }
       if (action === "recommend" || action === "fm") {
         const tracks =
@@ -908,10 +1396,248 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         const ok = await service.netease.modifyPlaylistTrack(pid, tid, "add");
         return {
           ok,
-          output: ok ? `已把 [${tid}] 加入歌单 [${pid}]。` : "添加到歌单未成功，请确认歌单是否为本人创建。",
+          output: ok
+            ? `已按要求把 [${tid}] 加入对方网易云歌单 [${pid}]。`
+            : "添加到歌单未成功，请确认歌单是否为本人创建。",
         };
       }
       return { ok: false, output: `不支持的动作 ${action}` };
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : "查询歌单失败" };
+      }
+    },
+  });
+
+  registry.register({
+    name: "music_resident_library",
+    tier: 3,
+    security: "auto",
+    description:
+      "管理你自己的本地音乐与播客收藏（红心喜欢、自建歌单与选歌备注、订阅播客频道）。全部保存在本地，不会改动对方的网易云账号，且对方可在唱片机「TA 的」分区看到。",
+    tags: [
+      "music",
+      "resident",
+      "like",
+      "playlist",
+      "podcast",
+      "红心",
+      "收藏",
+      "歌单",
+      "播客",
+      "自建歌单",
+    ],
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "like",
+            "unlike",
+            "create_playlist",
+            "add_to_playlist",
+            "remove_from_playlist",
+            "delete_playlist",
+            "subscribe_podcast",
+            "unsubscribe_podcast",
+          ],
+          description: "操作类型",
+        },
+        track_id: {
+          type: "string",
+          description: "曲目或播客单集 ID（like / unlike / add_to_playlist / remove_from_playlist 必填，须来自检索或播放结果）",
+        },
+        playlist_id: {
+          type: "string",
+          description: "自己的歌单 ID（add_to_playlist / remove_from_playlist / delete_playlist 必填）",
+        },
+        name: {
+          type: "string",
+          description: "歌单名称（create_playlist 必填）",
+        },
+        description: {
+          type: "string",
+          description: "歌单简介或播客简介（可选）",
+        },
+        note: {
+          type: "string",
+          description: "喜欢的原因、选歌备注或订阅理由（可选，≤240字）",
+        },
+        radio_id: {
+          type: "string",
+          description: "播客频道 ID（subscribe_podcast / unsubscribe_podcast 必填，须带前缀如 netease_dj_radio:<rid> 或 rss_feed:<hash>）",
+        },
+        title: {
+          type: "string",
+          description: "播客频道名称（subscribe_podcast 必填）",
+        },
+        host: {
+          type: "string",
+          description: "播客主播名（subscribe_podcast 可选）",
+        },
+        cover_url: {
+          type: "string",
+          description: "可选封面地址",
+        },
+      },
+      required: ["action"],
+    },
+    execute: async (args) => {
+      try {
+      const store = service.requireResidentStore();
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+      const note = typeof args.note === "string" ? args.note.trim() : undefined;
+
+      if (action === "like") {
+        const tid = typeof args.track_id === "string" ? args.track_id.trim() : "";
+        if (!tid) return { ok: false, output: "请提供 track_id。" };
+        if (!service.isKnownTrack(tid)) {
+          return {
+            ok: false,
+            output: `还不认识曲目 ID「${tid}」，请先用 music_search、music_playlist 或 music_listen 确认曲目后再点红心。`,
+          };
+        }
+        const known = service.getKnownTrack(tid);
+        const track = known ?? (await service.resolveTrack(tid));
+        const liked = store.likeTrack({
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          coverUrl: track.coverUrl,
+          durationSec: track.durationSec,
+          note,
+        });
+        service.notifyResidentLibraryChanged("like");
+        return {
+          ok: true,
+          output: `已将 ${liked.artist} - 《${liked.title}》 加入你的红心列表${liked.note ? `（备注：「${liked.note}」）` : ""}。`,
+        };
+      }
+
+      if (action === "unlike") {
+        const tid = typeof args.track_id === "string" ? args.track_id.trim() : "";
+        if (!tid) return { ok: false, output: "请提供 track_id。" };
+        const removed = store.unlikeTrack(tid);
+        if (removed) service.notifyResidentLibraryChanged("unlike");
+        return {
+          ok: true,
+          output: removed ? `已从你的红心列表移除 [${tid}]。` : `红心列表里没有 [${tid}]。`,
+        };
+      }
+
+      if (action === "create_playlist") {
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        if (!name) return { ok: false, output: "请提供歌单名称 name。" };
+        const rawCover = typeof args.cover_url === "string" ? args.cover_url.trim() : "";
+        const coverUrl = rawCover ? sanitizeCoverUrl(rawCover) : undefined;
+        if (rawCover && !coverUrl) {
+          return { ok: false, output: "cover_url 仅支持无凭据的 http/https 链接（≤512 字符）。" };
+        }
+        const pl = store.createPlaylist({
+          name,
+          description: typeof args.description === "string" ? args.description : undefined,
+          coverUrl,
+        });
+        service.notifyResidentLibraryChanged("create_playlist");
+        return {
+          ok: true,
+          output: `已创建你的本地歌单 [${pl.id}]「${pl.name}」。`,
+        };
+      }
+
+      if (action === "add_to_playlist") {
+        const pid = typeof args.playlist_id === "string" ? args.playlist_id.trim() : "";
+        const tid = typeof args.track_id === "string" ? args.track_id.trim() : "";
+        if (!pid || !tid) return { ok: false, output: "请提供 playlist_id 和 track_id。" };
+        if (!service.isKnownTrack(tid)) {
+          return {
+            ok: false,
+            output: `还不认识曲目 ID「${tid}」，请先用 music_search、music_playlist 或 music_listen 确认后再加入歌单。`,
+          };
+        }
+        const known = service.getKnownTrack(tid);
+        const track = known ?? (await service.resolveTrack(tid));
+        const item = store.addTrackToPlaylist(pid, {
+          trackId: track.id,
+          title: track.title,
+          artist: track.artist,
+          album: track.album,
+          coverUrl: track.coverUrl,
+          durationSec: track.durationSec,
+          note,
+        });
+        service.notifyResidentLibraryChanged("add_to_playlist");
+        return {
+          ok: true,
+          output: `已将 ${item.artist} - 《${item.title}》 加入你的歌单 [${pid}]${item.note ? `（备注：「${item.note}」）` : ""}。`,
+        };
+      }
+
+      if (action === "remove_from_playlist") {
+        const pid = typeof args.playlist_id === "string" ? args.playlist_id.trim() : "";
+        const tid = typeof args.track_id === "string" ? args.track_id.trim() : "";
+        if (!pid || !tid) return { ok: false, output: "请提供 playlist_id 和 track_id。" };
+        const removed = store.removeTrackFromPlaylist(pid, tid);
+        if (removed) service.notifyResidentLibraryChanged("remove_from_playlist");
+        return {
+          ok: true,
+          output: removed ? `已从歌单 [${pid}] 移除 [${tid}]。` : `歌单 [${pid}] 中没有 [${tid}]。`,
+        };
+      }
+
+      if (action === "delete_playlist") {
+        const pid = typeof args.playlist_id === "string" ? args.playlist_id.trim() : "";
+        if (!pid) return { ok: false, output: "请提供 playlist_id。" };
+        const deleted = store.deletePlaylist(pid);
+        if (deleted) service.notifyResidentLibraryChanged("delete_playlist");
+        return {
+          ok: true,
+          output: deleted ? `已删除你的歌单 [${pid}]。` : `未找到歌单 [${pid}]。`,
+        };
+      }
+
+      if (action === "subscribe_podcast") {
+        const radioId = typeof args.radio_id === "string" ? args.radio_id.trim() : "";
+        const title = typeof args.title === "string" ? args.title.trim() : "";
+        if (!radioId || !title) {
+          return { ok: false, output: "请提供带前缀的 radio_id（如 netease_dj_radio:123）与频道名称 title。" };
+        }
+        const rawCover = typeof args.cover_url === "string" ? args.cover_url.trim() : "";
+        const coverUrl = rawCover ? sanitizeCoverUrl(rawCover) : undefined;
+        if (rawCover && !coverUrl) {
+          return { ok: false, output: "cover_url 仅支持无凭据的 http/https 链接（≤512 字符）。" };
+        }
+        const sub = store.subscribePodcast({
+          radioId,
+          title,
+          host: typeof args.host === "string" ? args.host : undefined,
+          description: typeof args.description === "string" ? args.description : undefined,
+          coverUrl,
+          note,
+        });
+        service.notifyResidentLibraryChanged("subscribe_podcast");
+        return {
+          ok: true,
+          output: `已订阅播客频道 [${sub.radioId}]《${sub.title}》${sub.note ? `（理由：「${sub.note}」）` : ""}。`,
+        };
+      }
+
+      if (action === "unsubscribe_podcast") {
+        const radioId = typeof args.radio_id === "string" ? args.radio_id.trim() : "";
+        if (!radioId) return { ok: false, output: "请提供 radio_id。" };
+        const removed = store.unsubscribePodcast(radioId);
+        if (removed) service.notifyResidentLibraryChanged("unsubscribe_podcast");
+        return {
+          ok: true,
+          output: removed ? `已取消订阅播客 [${radioId}]。` : `未订阅过播客 [${radioId}]。`,
+        };
+      }
+
+      return { ok: false, output: `不支持的操作 ${action}` };
+      } catch (err) {
+        return { ok: false, output: err instanceof Error ? err.message : "操作本地音乐库失败" };
+      }
     },
   });
 

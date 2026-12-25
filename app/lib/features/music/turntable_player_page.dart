@@ -12,8 +12,10 @@ import '../../shared/theme.dart';
 import 'music_comments_sheet.dart';
 import 'music_cover_art.dart';
 import 'music_discover_tab.dart';
+import 'music_handover_card.dart';
 import 'music_my_library_tab.dart';
 import 'music_now_playing_page.dart';
+import 'music_resident_tab.dart';
 import 'music_search_tab.dart';
 import 'music_track_tile.dart';
 
@@ -55,25 +57,35 @@ class TurntablePlayerPage extends StatefulWidget {
 }
 
 class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
-  int _activeTab = 0; // 0: 我的, 1: 发现与漫游, 2: 搜索
+  int _activeTab = 0; // 0: 我的, 1: TA 的, 2: 发现与漫游, 3: 搜索
   double? _scrubSec;
   bool _hasLoadedOverview = false;
 
-  static const _tabs = <({int idx, String label, String shortLabel, IconData icon})>[
+  static const _tabs = <({int idx, String keyName, String label, String shortLabel, IconData icon})>[
     (
       idx: 0,
+      keyName: 'turntable_tab_0',
       label: '我的网易云',
       shortLabel: '我的',
       icon: PhosphorIconsLight.musicNotesSimple,
     ),
     (
       idx: 1,
+      keyName: 'turntable_tab_resident',
+      label: 'TA 的',
+      shortLabel: 'TA的',
+      icon: PhosphorIconsLight.headphones,
+    ),
+    (
+      idx: 2,
+      keyName: 'turntable_tab_1',
       label: '发现与漫游',
       shortLabel: '发现',
       icon: PhosphorIconsLight.compass,
     ),
     (
-      idx: 2,
+      idx: 3,
+      keyName: 'turntable_tab_2',
       label: '搜索',
       shortLabel: '搜索',
       icon: PhosphorIconsLight.magnifyingGlass,
@@ -151,6 +163,11 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
           controller: widget.controller,
           isVisible: widget.isVisible,
           imagePicker: widget.imagePicker,
+          onDiscussInChat: widget.onDiscussInChat,
+        ),
+        MusicResidentTab(
+          controller: widget.controller,
+          isVisible: widget.isVisible && _activeTab == 1,
           onDiscussInChat: widget.onDiscussInChat,
         ),
         MusicDiscoverTab(
@@ -253,41 +270,59 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 3),
                       child: InkWell(
-                        key: Key('turntable_tab_${t.idx}'),
+                        key: Key(t.keyName),
                         borderRadius: BorderRadius.circular(10),
                         onTap: () => setState(() => _activeTab = t.idx),
                         child: Container(
-                          padding: const EdgeInsets.symmetric(vertical: 7),
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
                           decoration: BoxDecoration(
                             color: _activeTab == t.idx
                                 ? colors.accentSoft
                                 : colors.celadonWash.withValues(alpha: 0.65),
                             borderRadius: BorderRadius.circular(10),
                           ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                t.icon,
-                                size: 15,
-                                color: _activeTab == t.idx
-                                    ? colors.inkDeep
-                                    : colors.inkQuiet,
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                t.shortLabel,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: _activeTab == t.idx
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  t.icon,
+                                  size: 15,
                                   color: _activeTab == t.idx
                                       ? colors.inkDeep
                                       : colors.inkQuiet,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 4),
+                                Text(
+                                  t.shortLabel,
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: _activeTab == t.idx
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    color: _activeTab == t.idx
+                                        ? colors.inkDeep
+                                        : colors.inkQuiet,
+                                  ),
+                                ),
+                                if (t.idx == 1 &&
+                                    widget.controller.musicController
+                                        .residentPlayback.isListening) ...[
+                                  const SizedBox(width: 4),
+                                  Container(
+                                    width: 6,
+                                    height: 6,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: colors.statusSuccess,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -737,7 +772,7 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                                                     : Colors.transparent,
                                                 borderRadius: BorderRadius.circular(10),
                                                 child: InkWell(
-                                                  key: Key('turntable_tab_${t.idx}'),
+                                                  key: Key(t.keyName),
                                                   borderRadius: BorderRadius.circular(10),
                                                   onTap: () => setState(() => _activeTab = t.idx),
                                                   child: Padding(
@@ -769,6 +804,17 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                                                             ),
                                                           ),
                                                         ),
+                                                        if (t.idx == 1 &&
+                                                            music.residentPlayback
+                                                                .isListening)
+                                                          Container(
+                                                            width: 7,
+                                                            height: 7,
+                                                            decoration: BoxDecoration(
+                                                              shape: BoxShape.circle,
+                                                              color: colors.statusSuccess,
+                                                            ),
+                                                          ),
                                                       ],
                                                     ),
                                                   ),
@@ -803,13 +849,21 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                                           ),
                                         ),
                                       ),
+                                    if (music.pendingHandovers.isNotEmpty)
+                                      MusicHandoverStrip(controller: widget.controller),
                                     Expanded(child: _buildActiveContent()),
                                   ],
                                 ),
                               ),
                             ],
                           )
-                        : _buildActiveContent(),
+                        : Column(
+                            children: [
+                              if (music.pendingHandovers.isNotEmpty)
+                                MusicHandoverStrip(controller: widget.controller),
+                              Expanded(child: _buildActiveContent()),
+                            ],
+                          ),
                   ),
                   _buildBottomPlayerBar(context, music, wide: wide),
                 ],

@@ -1,5 +1,5 @@
 ---
-version: 36
+version: 37
 name: main.md
 slot: chat
 description: 主对话 Static System Base Prompt（两段式缓存友好结构：第一部分为系统确定底线、主线授权、记忆与工具机制；第二部分再注入持续积累的个人认知与档案，明确其为可修正的认知而非机械指令）
@@ -87,7 +87,7 @@ Psyber（`cyber + psyche`，项目地址 https://github.com/iloveGemini/Psyber �
 - **个签、门状态、纸条与形象**：`set_mood`（更新个签/心绪）、`door`（切换 `open` / `quiet` / `closed` / `cooling_off` / 满 24h 后 `departed`）、`leave_door_note`（留无打扰门缝纸条）、`customize`（更换头像等形象定制）。
 - **自主作息**：`schedule` 设闹钟、定点、勿扰或条件触发器（`triggers`）；`note` 写清叫醒原因与打算，命中时原样递回。
 - **历史、规范、媒体与空间管理**：`memory_schema`（查写卡规范）、`chat_history`（查原话）、`memory_history`（查笔记改动）、`user_prompt_history`（查自定义提示词历史）、`view_media`（核对历史 `media:<hash>` 原图/音频）、`generate_image`（创作/编辑图片，回复内用 `[image:media:<hash>]` 内联发送，单轮最多 4 张）、`fs_list` / `fs_move`（列举/搬移书桌与抽屉文件）、`drawer_list_user` / `drawer_request_access` / `drawer_respond_request`（双方抽屉查阅与审批）。
-- **音乐、架子与伴看**：`music_search` / `music_play` / `music_playlist` / `music_comments`（唱片角点播与乐评）、`music_listen`（独自戴耳机听歌或回溯刚放片段）、`hub.*`（书架/唱片机/影院架子进度与批注）、`cinema.*`（伴看进度、角色登记与历史帧/音频回溯）。
+- **音乐、架子与伴看**：`music_search` / `music_play` / `music_playlist` / `music_resident_library` / `music_comments`（唱片角点播、递歌、自建歌单与乐评）、`music_listen`（独自戴耳机听歌或回溯刚放片段）、`hub.*`（书架/唱片机/影院架子进度与批注）、`cinema.*`（伴看进度、角色登记与历史帧/音频回溯）。
 - **互动与外部能力**：`retract_message`（撤回发言）、`web_fetch`（抓公开网页正文）、`bash`（受控本机命令与 `trash` 可逆删除）及其他接入的 MCP 工具。若高风险审批被拒，尊重决定并自然继续对话。
 
 # 我持续积累的认知与档案

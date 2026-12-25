@@ -118,6 +118,9 @@ class AppController {
       bridge: musicBridge,
     );
     musicController.addListener(_onMusicPlaybackChanged);
+    musicController.onHandoversChanged = () {
+      unawaited(refreshSpaceUnseen());
+    };
     cinemaOverlay = CinemaOverlayCoordinator(
       api: _api,
       bridge: cinemaOverlayBridge ?? NativeCinemaOverlayBridge.instance,
@@ -3594,6 +3597,30 @@ class AppController {
           );
         }
         return;
+      case 'music.resident_updated':
+        final rawPlayback = frame.data['playback'];
+        if (rawPlayback is Map<String, dynamic>) {
+          musicController.handleSseResidentState(
+            ResidentPlaybackStateView.fromJson(rawPlayback),
+          );
+        }
+        return;
+      case 'music.handover':
+        final rawHandover = frame.data['handover'];
+        if (rawHandover is Map<String, dynamic>) {
+          final parsed = MusicHandoverView.fromJson(rawHandover);
+          final action = frame.data['action'] as String?;
+          final showBanner =
+              action == 'created' &&
+              parsed.isPending &&
+              activeRoomSpaceNotifier.value != 'turntable';
+          musicController.handleSseHandover(
+            handover: parsed,
+            showBanner: showBanner,
+          );
+        }
+        unawaited(refreshSpaceUnseen());
+        return;
       case 'hub.updated':
         hubRevisionNotifier.value = hubRevisionNotifier.value + 1;
         unawaited(refreshSpaceUnseen());
@@ -3631,6 +3658,8 @@ class AppController {
           _lastStreamSeq = null;
         }
         unawaited(refreshSnapshot());
+        unawaited(musicController.refreshHandovers());
+        unawaited(musicController.refreshResidentState());
         return;
     }
   }

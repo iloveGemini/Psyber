@@ -1911,6 +1911,130 @@ class FakePsyberApiClient implements PsyberApiClient {
     return auth;
   }
 
+  // ── Spec 13 Phase 2：持久化递歌与 Psyber 本地音乐库桩实现 ──
+  List<MusicHandoverView> musicHandovers = <MusicHandoverView>[];
+  final List<Map<String, String>> musicHandoverActions = <Map<String, String>>[];
+  ResidentMusicOverviewView residentMusicOverview = const ResidentMusicOverviewView();
+  List<ResidentMusicLikeView> residentMusicLikes = <ResidentMusicLikeView>[];
+  List<ResidentMusicPlaylistView> residentMusicPlaylists = <ResidentMusicPlaylistView>[];
+  Map<String, List<ResidentMusicPlaylistTrackView>> residentMusicPlaylistTracks =
+      <String, List<ResidentMusicPlaylistTrackView>>{};
+  List<ResidentPodcastSubView> residentPodcastSubs = <ResidentPodcastSubView>[];
+  List<ResidentMusicHistoryItemView> residentMusicHistory = <ResidentMusicHistoryItemView>[];
+
+  @override
+  Future<MusicHandoversPageView> getMusicHandovers(
+    ConnectionProfile profile, {
+    String status = 'pending',
+    int limit = 20,
+  }) async {
+    final filtered = status == 'all'
+        ? musicHandovers
+        : musicHandovers.where((h) => h.status == status).toList(growable: false);
+    final pendingCount = musicHandovers.where((h) => h.status == 'pending').length;
+    return MusicHandoversPageView(
+      handovers: filtered.take(limit).toList(growable: false),
+      pendingCount: pendingCount,
+    );
+  }
+
+  @override
+  Future<MusicHandoverView?> actOnMusicHandover(
+    ConnectionProfile profile,
+    String handoverId, {
+    required String action,
+  }) async {
+    musicHandoverActions.add({'id': handoverId, 'action': action});
+    final idx = musicHandovers.indexWhere((h) => h.id == handoverId);
+    if (idx < 0) return null;
+    final old = musicHandovers[idx];
+    final updated = MusicHandoverView(
+      id: old.id,
+      trackId: old.trackId,
+      resourceType: old.resourceType,
+      title: old.title,
+      artist: old.artist,
+      album: old.album,
+      coverUrl: old.coverUrl,
+      durationSec: old.durationSec,
+      mainTrackId: old.mainTrackId,
+      note: old.note,
+      status: action == 'accept' ? 'accepted' : 'dismissed',
+      createdAt: old.createdAt,
+      expiresAt: old.expiresAt,
+      handledAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    musicHandovers = [
+      ...musicHandovers.sublist(0, idx),
+      updated,
+      ...musicHandovers.sublist(idx + 1),
+    ];
+    return updated;
+  }
+
+  @override
+  Future<ResidentMusicOverviewView> getResidentMusicState(
+    ConnectionProfile profile,
+  ) async {
+    return residentMusicOverview;
+  }
+
+  @override
+  Future<List<ResidentMusicLikeView>> getResidentMusicLikes(
+    ConnectionProfile profile, {
+    int limit = 100,
+  }) async {
+    return residentMusicLikes.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<List<ResidentMusicPlaylistView>> getResidentMusicPlaylists(
+    ConnectionProfile profile,
+  ) async {
+    return residentMusicPlaylists;
+  }
+
+  @override
+  Future<ResidentMusicPlaylistTracksPageView> getResidentMusicPlaylistTracks(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final pl = residentMusicPlaylists.firstWhere(
+      (p) => p.id == playlistId,
+      orElse: () => ResidentMusicPlaylistView(id: playlistId, name: '歌单'),
+    );
+    final all = residentMusicPlaylistTracks[playlistId] ??
+        const <ResidentMusicPlaylistTrackView>[];
+    final slice = offset >= all.length
+        ? const <ResidentMusicPlaylistTrackView>[]
+        : all.skip(offset).take(limit).toList(growable: false);
+    return ResidentMusicPlaylistTracksPageView(
+      playlist: pl,
+      tracks: slice,
+      total: all.length,
+      limit: limit,
+      offset: offset,
+      hasMore: offset + slice.length < all.length,
+    );
+  }
+
+  @override
+  Future<List<ResidentPodcastSubView>> getResidentPodcastSubs(
+    ConnectionProfile profile,
+  ) async {
+    return residentPodcastSubs;
+  }
+
+  @override
+  Future<List<ResidentMusicHistoryItemView>> getResidentMusicHistory(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async {
+    return residentMusicHistory.take(limit).toList(growable: false);
+  }
+
   // ── 架子（Activity Hub Phase 1a）桩实现 ──
   bool hubTmdbKeyConfigured = false;
   List<HubItemSummary> hubItems = <HubItemSummary>[];

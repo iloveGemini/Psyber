@@ -117,6 +117,126 @@ export interface MusicPlaylistTracksPage {
   hasMore: boolean;
 }
 
+export type MusicResourceType = "song" | "program";
+
+export type MusicHandoverStatus = "pending" | "accepted" | "dismissed";
+
+export type MusicHandoverAction = "accept" | "dismiss";
+
+export type MusicPlayDelivery = "hand_over" | "direct";
+
+export interface ResidentPlaybackState {
+  status: "listening" | "idle";
+  track: MusicTrack | null;
+  startedAt: number | null;
+  expiresAt: number | null;
+  note: string | null;
+}
+
+export interface ResidentMusicLikeItem {
+  trackId: string;
+  resourceType: MusicResourceType;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl?: string;
+  durationSec?: number;
+  mainTrackId?: string;
+  note?: string;
+  createdAt: number;
+}
+
+export interface ResidentMusicPlaylistSummary {
+  id: string;
+  name: string;
+  description: string;
+  coverUrl?: string;
+  trackCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResidentMusicPlaylistTrackItem {
+  playlistId: string;
+  trackId: string;
+  resourceType: MusicResourceType;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl?: string;
+  durationSec?: number;
+  mainTrackId?: string;
+  note?: string;
+  position: number;
+  addedAt: number;
+}
+
+export interface ResidentPodcastSubItem {
+  radioId: string;
+  source: string;
+  title: string;
+  host: string;
+  description: string;
+  coverUrl?: string;
+  note?: string;
+  subscribedAt: number;
+}
+
+export interface ResidentMusicHistoryItem {
+  id: number;
+  trackId: string;
+  resourceType: MusicResourceType;
+  title: string;
+  artist: string;
+  coverUrl?: string;
+  durationSec?: number;
+  listenedAt: number;
+  note?: string;
+}
+
+export interface MusicPodcastProgressItem {
+  actor: "user" | "resident";
+  programId: string;
+  radioId: string;
+  positionSec: number;
+  durationSec: number;
+  completed: boolean;
+  updatedAt: number;
+}
+
+export interface MusicPodcastTranscriptSegment {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface MusicPodcastTranscriptItem {
+  programId: string;
+  source: string;
+  engine: string;
+  language: string;
+  segments: MusicPodcastTranscriptSegment[];
+  fullText: string;
+  createdAt: number;
+}
+
+export interface MusicHandoverItem {
+  id: string;
+  trackId: string;
+  resourceType: MusicResourceType;
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl?: string;
+  durationSec?: number;
+  mainTrackId?: string;
+  note: string;
+  status: MusicHandoverStatus;
+  createdAt: number;
+  expiresAt: number;
+  handledAt: number | null;
+}
+
 export interface MusicSourceProvider {
   readonly slug: string;
   readonly label: string;

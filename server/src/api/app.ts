@@ -2942,11 +2942,12 @@ export function createApp(deps: AppDeps): Hono {
       deps.hub && deps.hub.isEnabled()
         ? deps.hub.getUnseenSummary()
         : { itemIds: [], bookUnseen: 0, musicUnseen: 0, screenUnseen: 0 };
+    const pendingHandovers = deps.music ? deps.music.countPendingHandovers() : 0;
     return c.json({
       deskCount: deskPaths.length,
       hubCount: hubUnseen.itemIds.length,
       bookUnseen: hubUnseen.bookUnseen,
-      musicUnseen: hubUnseen.musicUnseen,
+      musicUnseen: hubUnseen.musicUnseen + pendingHandovers,
       screenUnseen: hubUnseen.screenUnseen,
       deskPaths,
       hubItemIds: hubUnseen.itemIds,

@@ -552,6 +552,53 @@ abstract class PsyberApiClient {
   /// Slice 5：退出网易云音乐登录。
   Future<NeteaseAuthStatusView> logoutMusicNetease(ConnectionProfile profile);
 
+  /// Spec 13 Phase 2：拉取持久化递歌队列（GET /api/v1/music/handovers）。
+  Future<MusicHandoversPageView> getMusicHandovers(
+    ConnectionProfile profile, {
+    String status = 'pending',
+    int limit = 20,
+  });
+
+  /// Spec 13 Phase 2：接收或忽略递歌卡片（POST /api/v1/music/handovers/:id/action）。
+  Future<MusicHandoverView?> actOnMusicHandover(
+    ConnectionProfile profile,
+    String handoverId, {
+    required String action,
+  });
+
+  /// Spec 13 Phase 2：读取 Psyber 此刻在听与本地库统计（GET /api/v1/music/resident/state）。
+  Future<ResidentMusicOverviewView> getResidentMusicState(ConnectionProfile profile);
+
+  /// Spec 13 Phase 2：读取 Psyber 红心列表（GET /api/v1/music/resident/likes）。
+  Future<List<ResidentMusicLikeView>> getResidentMusicLikes(
+    ConnectionProfile profile, {
+    int limit = 100,
+  });
+
+  /// Spec 13 Phase 2：读取 Psyber 自建歌单（GET /api/v1/music/resident/playlists）。
+  Future<List<ResidentMusicPlaylistView>> getResidentMusicPlaylists(
+    ConnectionProfile profile,
+  );
+
+  /// Spec 13 Phase 2：读取 Psyber 歌单曲目分页（GET /api/v1/music/resident/playlists/:id/tracks）。
+  Future<ResidentMusicPlaylistTracksPageView> getResidentMusicPlaylistTracks(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
+  });
+
+  /// Spec 13 Phase 2：读取 Psyber 订阅的播客频道（GET /api/v1/music/resident/podcasts）。
+  Future<List<ResidentPodcastSubView>> getResidentPodcastSubs(
+    ConnectionProfile profile,
+  );
+
+  /// Spec 13 Phase 2：读取 Psyber 收听历史（GET /api/v1/music/resident/history）。
+  Future<List<ResidentMusicHistoryItemView>> getResidentMusicHistory(
+    ConnectionProfile profile, {
+    int limit = 50,
+  });
+
   /// 架子 Phase 1a/1b（Spec 07 §7.1–7.2）：列出指定品类作品（screen / music / all）。
   Future<List<HubItemSummary>> listHubItems(
     ConnectionProfile profile, {
@@ -2879,6 +2926,166 @@ class HttpPsyberApiClient implements PsyberApiClient {
     return raw is Map<String, dynamic>
         ? NeteaseAuthStatusView.fromJson(raw)
         : const NeteaseAuthStatusView();
+  }
+
+  @override
+  Future<MusicHandoversPageView> getMusicHandovers(
+    ConnectionProfile profile, {
+    String status = 'pending',
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/handovers')
+        .replace(queryParameters: {'status': status, 'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicHandoversPageView.fromJson(json);
+  }
+
+  @override
+  Future<MusicHandoverView?> actOnMusicHandover(
+    ConnectionProfile profile,
+    String handoverId, {
+    required String action,
+  }) async {
+    final encodedId = Uri.encodeComponent(handoverId);
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/handovers/$encodedId/action',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'action': action},
+    );
+    final raw = json['handover'];
+    return raw is Map<String, dynamic> ? MusicHandoverView.fromJson(raw) : null;
+  }
+
+  @override
+  Future<ResidentMusicOverviewView> getResidentMusicState(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/state',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return ResidentMusicOverviewView.fromJson(json);
+  }
+
+  @override
+  Future<List<ResidentMusicLikeView>> getResidentMusicLikes(
+    ConnectionProfile profile, {
+    int limit = 100,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/likes',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(ResidentMusicLikeView.fromJson)
+            .where((e) => e.trackId.isNotEmpty)
+            .toList(growable: false)
+        : const <ResidentMusicLikeView>[];
+  }
+
+  @override
+  Future<List<ResidentMusicPlaylistView>> getResidentMusicPlaylists(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/playlists',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['playlists'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(ResidentMusicPlaylistView.fromJson)
+            .where((e) => e.id.isNotEmpty)
+            .toList(growable: false)
+        : const <ResidentMusicPlaylistView>[];
+  }
+
+  @override
+  Future<ResidentMusicPlaylistTracksPageView> getResidentMusicPlaylistTracks(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final encodedId = Uri.encodeComponent(playlistId);
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/playlists/$encodedId/tracks',
+    ).replace(queryParameters: {'limit': '$limit', 'offset': '$offset'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return ResidentMusicPlaylistTracksPageView.fromJson(json);
+  }
+
+  @override
+  Future<List<ResidentPodcastSubView>> getResidentPodcastSubs(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/podcasts',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(ResidentPodcastSubView.fromJson)
+            .where((e) => e.radioId.isNotEmpty)
+            .toList(growable: false)
+        : const <ResidentPodcastSubView>[];
+  }
+
+  @override
+  Future<List<ResidentMusicHistoryItemView>> getResidentMusicHistory(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/resident/history',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(ResidentMusicHistoryItemView.fromJson)
+            .where((e) => e.trackId.isNotEmpty)
+            .toList(growable: false)
+        : const <ResidentMusicHistoryItemView>[];
   }
 
   @override

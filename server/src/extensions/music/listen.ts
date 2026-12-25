@@ -676,11 +676,13 @@ export function registerMusicListenTool(
         nowMs: deps.clock.now(),
       });
 
-      // 记住该曲目以便后续顺手调用 music_play / music_comments
+      // 记住该曲目以便后续顺手调用 music_play / music_comments / music_resident_library
       service.rememberTracks([track]);
 
       let shelfItemId: string | null = null;
       if (!isClipped) {
+        // Spec 13 Phase 2：独自听完后更新 Psyber 自己的 resident_playback 并写入本地收听历史（不打断用户播放器）
+        service.recordResidentListen(track, { recordHistory: true });
         try {
           const recorded = deps.onResidentTrackListened?.(track);
           if (recorded && typeof recorded === "object" && typeof recorded.id === "string") {

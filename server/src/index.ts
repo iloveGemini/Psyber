@@ -587,12 +587,26 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   ) => void = () => {};
   const music = new MusicService({
     dataDir,
+    db,
     clock,
     cursors: events,
     getConfig: () => config,
     ncmClient: opts.ncmClient,
     onStateBroadcast: (state) => {
       sse.emit("music.updated", { state });
+    },
+    onResidentStateBroadcast: (playback, reason) => {
+      sse.emit("music.resident_updated", {
+        playback,
+        ...(reason ? { reason } : {}),
+      });
+    },
+    onHandoverEvent: (payload) => {
+      sse.emit("music.handover", {
+        handover: payload.handover,
+        pendingCount: payload.pendingCount,
+        ...(payload.action ? { action: payload.action } : {}),
+      });
     },
     onPerceptionSync: async (state, prev) => {
       await onMusicStateUpdatedHook(state, prev);
@@ -902,10 +916,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     supportsAudioInput: () => Boolean(chatModel.supportsAudioInput),
     audioDigestClient,
     promptsDir,
-    onResidentTrackListened: (track) => {
-      const summary = hub.recordResidentMusicListen(track);
-      return summary ? { id: summary.item.id } : null;
-    },
     fetchImpl: opts.fetchImpl,
   });
   const worldWebcamService = new WorldWebcamService({

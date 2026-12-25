@@ -5634,6 +5634,475 @@ class MusicQrCheckView {
   }
 }
 
+/// Spec 13 Phase 2 · Psyber 独立的「此刻在听」状态（与用户扬声器完全解耦）。
+@immutable
+class ResidentPlaybackStateView {
+  const ResidentPlaybackStateView({
+    this.status = 'idle',
+    this.track,
+    this.startedAt,
+    this.expiresAt,
+    this.note,
+  });
+
+  final String status; // 'listening' | 'idle'
+  final MusicTrackView? track;
+  final int? startedAt;
+  final int? expiresAt;
+  final String? note;
+
+  bool get isListening {
+    if (status != 'listening' || track == null) return false;
+    final exp = expiresAt;
+    if (exp != null && exp > 0 && DateTime.now().millisecondsSinceEpoch > exp) {
+      return false;
+    }
+    return true;
+  }
+
+  factory ResidentPlaybackStateView.fromJson(Map<String, dynamic> json) {
+    final rawTrack = json['track'];
+    return ResidentPlaybackStateView(
+      status: json['status'] as String? ?? 'idle',
+      track: rawTrack is Map<String, dynamic>
+          ? MusicTrackView.fromJson(rawTrack)
+          : null,
+      startedAt: (json['startedAt'] as num?)?.toInt(),
+      expiresAt: (json['expiresAt'] as num?)?.toInt(),
+      note: (json['note'] as String?)?.trim(),
+    );
+  }
+}
+
+@immutable
+class ResidentMusicStatsView {
+  const ResidentMusicStatsView({
+    this.likesCount = 0,
+    this.playlistsCount = 0,
+    this.podcastsCount = 0,
+    this.historyCount = 0,
+  });
+
+  final int likesCount;
+  final int playlistsCount;
+  final int podcastsCount;
+  final int historyCount;
+
+  factory ResidentMusicStatsView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicStatsView(
+      likesCount: (json['likesCount'] as num?)?.toInt() ?? 0,
+      playlistsCount: (json['playlistsCount'] as num?)?.toInt() ?? 0,
+      podcastsCount: (json['podcastsCount'] as num?)?.toInt() ?? 0,
+      historyCount: (json['historyCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class ResidentMusicOverviewView {
+  const ResidentMusicOverviewView({
+    this.playback = const ResidentPlaybackStateView(),
+    this.stats = const ResidentMusicStatsView(),
+  });
+
+  final ResidentPlaybackStateView playback;
+  final ResidentMusicStatsView stats;
+
+  ResidentMusicOverviewView copyWith({
+    ResidentPlaybackStateView? playback,
+    ResidentMusicStatsView? stats,
+  }) {
+    return ResidentMusicOverviewView(
+      playback: playback ?? this.playback,
+      stats: stats ?? this.stats,
+    );
+  }
+
+  factory ResidentMusicOverviewView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicOverviewView(
+      playback: json['playback'] is Map<String, dynamic>
+          ? ResidentPlaybackStateView.fromJson(json['playback'] as Map<String, dynamic>)
+          : const ResidentPlaybackStateView(),
+      stats: json['stats'] is Map<String, dynamic>
+          ? ResidentMusicStatsView.fromJson(json['stats'] as Map<String, dynamic>)
+          : const ResidentMusicStatsView(),
+    );
+  }
+}
+
+String _inferTrackSourceFromId(String trackId) {
+  if (trackId.startsWith('netease_dj:')) return 'netease_dj';
+  if (trackId.startsWith('netease:')) return 'netease';
+  if (trackId.startsWith('local:')) return 'local';
+  return 'netease';
+}
+
+String _stripSourcePrefix(String id) {
+  final idx = id.indexOf(':');
+  return idx >= 0 ? id.substring(idx + 1) : id;
+}
+
+@immutable
+class ResidentMusicLikeView {
+  const ResidentMusicLikeView({
+    required this.trackId,
+    this.resourceType = 'song',
+    required this.title,
+    this.artist = '',
+    this.album = '',
+    this.coverUrl,
+    this.durationSec = 0,
+    this.mainTrackId,
+    this.note,
+    this.createdAt = 0,
+  });
+
+  final String trackId;
+  final String resourceType;
+  final String title;
+  final String artist;
+  final String album;
+  final String? coverUrl;
+  final double durationSec;
+  final String? mainTrackId;
+  final String? note;
+  final int createdAt;
+
+  MusicTrackView toTrackView() => MusicTrackView(
+        id: trackId,
+        source: _inferTrackSourceFromId(trackId),
+        externalId: _stripSourcePrefix(trackId),
+        title: title,
+        artist: artist.isNotEmpty ? artist : '未知歌手',
+        album: album.isNotEmpty ? album : null,
+        durationSec: durationSec,
+        coverUrl: coverUrl,
+      );
+
+  factory ResidentMusicLikeView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicLikeView(
+      trackId: json['trackId'] as String? ?? '',
+      resourceType: json['resourceType'] as String? ?? 'song',
+      title: json['title'] as String? ?? '',
+      artist: json['artist'] as String? ?? '',
+      album: json['album'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      mainTrackId: (json['mainTrackId'] as String?)?.trim(),
+      note: (json['note'] as String?)?.trim(),
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class ResidentMusicPlaylistView {
+  const ResidentMusicPlaylistView({
+    required this.id,
+    required this.name,
+    this.description = '',
+    this.coverUrl,
+    this.trackCount = 0,
+    this.createdAt = 0,
+    this.updatedAt = 0,
+  });
+
+  final String id;
+  final String name;
+  final String description;
+  final String? coverUrl;
+  final int trackCount;
+  final int createdAt;
+  final int updatedAt;
+
+  factory ResidentMusicPlaylistView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicPlaylistView(
+      id: json['id'] as String? ?? '',
+      name: json['name'] as String? ?? '',
+      description: json['description'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class ResidentMusicPlaylistTrackView {
+  const ResidentMusicPlaylistTrackView({
+    required this.playlistId,
+    required this.trackId,
+    this.resourceType = 'song',
+    required this.title,
+    this.artist = '',
+    this.album = '',
+    this.coverUrl,
+    this.durationSec = 0,
+    this.mainTrackId,
+    this.note,
+    this.position = 0,
+    this.addedAt = 0,
+  });
+
+  final String playlistId;
+  final String trackId;
+  final String resourceType;
+  final String title;
+  final String artist;
+  final String album;
+  final String? coverUrl;
+  final double durationSec;
+  final String? mainTrackId;
+  final String? note;
+  final int position;
+  final int addedAt;
+
+  MusicTrackView toTrackView() => MusicTrackView(
+        id: trackId,
+        source: _inferTrackSourceFromId(trackId),
+        externalId: _stripSourcePrefix(trackId),
+        title: title,
+        artist: artist.isNotEmpty ? artist : '未知歌手',
+        album: album.isNotEmpty ? album : null,
+        durationSec: durationSec,
+        coverUrl: coverUrl,
+      );
+
+  factory ResidentMusicPlaylistTrackView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicPlaylistTrackView(
+      playlistId: json['playlistId'] as String? ?? '',
+      trackId: json['trackId'] as String? ?? '',
+      resourceType: json['resourceType'] as String? ?? 'song',
+      title: json['title'] as String? ?? '',
+      artist: json['artist'] as String? ?? '',
+      album: json['album'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      mainTrackId: (json['mainTrackId'] as String?)?.trim(),
+      note: (json['note'] as String?)?.trim(),
+      position: (json['position'] as num?)?.toInt() ?? 0,
+      addedAt: (json['addedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class ResidentMusicPlaylistTracksPageView {
+  const ResidentMusicPlaylistTracksPageView({
+    required this.playlist,
+    this.tracks = const <ResidentMusicPlaylistTrackView>[],
+    this.total = 0,
+    this.limit = 50,
+    this.offset = 0,
+    this.hasMore = false,
+  });
+
+  final ResidentMusicPlaylistView playlist;
+  final List<ResidentMusicPlaylistTrackView> tracks;
+  final int total;
+  final int limit;
+  final int offset;
+  final bool hasMore;
+
+  factory ResidentMusicPlaylistTracksPageView.fromJson(Map<String, dynamic> json) {
+    final rawTracks = json['tracks'];
+    return ResidentMusicPlaylistTracksPageView(
+      playlist: json['playlist'] is Map<String, dynamic>
+          ? ResidentMusicPlaylistView.fromJson(json['playlist'] as Map<String, dynamic>)
+          : const ResidentMusicPlaylistView(id: '', name: ''),
+      tracks: rawTracks is List<dynamic>
+          ? rawTracks
+              .whereType<Map<String, dynamic>>()
+              .map(ResidentMusicPlaylistTrackView.fromJson)
+              .toList(growable: false)
+          : const <ResidentMusicPlaylistTrackView>[],
+      total: (json['total'] as num?)?.toInt() ?? 0,
+      limit: (json['limit'] as num?)?.toInt() ?? 50,
+      offset: (json['offset'] as num?)?.toInt() ?? 0,
+      hasMore: json['hasMore'] == true,
+    );
+  }
+}
+
+@immutable
+class ResidentPodcastSubView {
+  const ResidentPodcastSubView({
+    required this.radioId,
+    this.source = 'netease_dj',
+    required this.title,
+    this.host = '',
+    this.description = '',
+    this.coverUrl,
+    this.note,
+    this.subscribedAt = 0,
+  });
+
+  final String radioId;
+  final String source;
+  final String title;
+  final String host;
+  final String description;
+  final String? coverUrl;
+  final String? note;
+  final int subscribedAt;
+
+  factory ResidentPodcastSubView.fromJson(Map<String, dynamic> json) {
+    return ResidentPodcastSubView(
+      radioId: json['radioId'] as String? ?? '',
+      source: json['source'] as String? ?? 'netease_dj',
+      title: json['title'] as String? ?? '',
+      host: json['host'] as String? ?? '',
+      description: json['description'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      note: (json['note'] as String?)?.trim(),
+      subscribedAt: (json['subscribedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class ResidentMusicHistoryItemView {
+  const ResidentMusicHistoryItemView({
+    required this.id,
+    required this.trackId,
+    this.resourceType = 'song',
+    required this.title,
+    this.artist = '',
+    this.coverUrl,
+    this.durationSec = 0,
+    this.listenedAt = 0,
+    this.note,
+  });
+
+  final int id;
+  final String trackId;
+  final String resourceType;
+  final String title;
+  final String artist;
+  final String? coverUrl;
+  final double durationSec;
+  final int listenedAt;
+  final String? note;
+
+  MusicTrackView toTrackView() => MusicTrackView(
+        id: trackId,
+        source: _inferTrackSourceFromId(trackId),
+        externalId: _stripSourcePrefix(trackId),
+        title: title,
+        artist: artist.isNotEmpty ? artist : '未知歌手',
+        durationSec: durationSec,
+        coverUrl: coverUrl,
+      );
+
+  factory ResidentMusicHistoryItemView.fromJson(Map<String, dynamic> json) {
+    return ResidentMusicHistoryItemView(
+      id: (json['id'] as num?)?.toInt() ?? 0,
+      trackId: json['trackId'] as String? ?? '',
+      resourceType: json['resourceType'] as String? ?? 'song',
+      title: json['title'] as String? ?? '',
+      artist: json['artist'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      listenedAt: (json['listenedAt'] as num?)?.toInt() ?? 0,
+      note: (json['note'] as String?)?.trim(),
+    );
+  }
+}
+
+/// Spec 13 Phase 2 · 持久化递歌卡片（防锁屏/离线错过）。
+@immutable
+class MusicHandoverView {
+  const MusicHandoverView({
+    required this.id,
+    required this.trackId,
+    this.resourceType = 'song',
+    required this.title,
+    this.artist = '',
+    this.album = '',
+    this.coverUrl,
+    this.durationSec = 0,
+    this.mainTrackId,
+    this.note = '',
+    this.status = 'pending',
+    this.createdAt = 0,
+    this.expiresAt = 0,
+    this.handledAt,
+  });
+
+  final String id;
+  final String trackId;
+  final String resourceType;
+  final String title;
+  final String artist;
+  final String album;
+  final String? coverUrl;
+  final double durationSec;
+  final String? mainTrackId;
+  final String note;
+  final String status; // 'pending' | 'accepted' | 'dismissed'
+  final int createdAt;
+  final int expiresAt;
+  final int? handledAt;
+
+  bool get isPending => status == 'pending';
+
+  MusicTrackView toTrackView() => MusicTrackView(
+        id: trackId,
+        source: _inferTrackSourceFromId(trackId),
+        externalId: _stripSourcePrefix(trackId),
+        title: title,
+        artist: artist.isNotEmpty ? artist : '未知歌手',
+        album: album.isNotEmpty ? album : null,
+        durationSec: durationSec,
+        coverUrl: coverUrl,
+      );
+
+  factory MusicHandoverView.fromJson(Map<String, dynamic> json) {
+    return MusicHandoverView(
+      id: json['id'] as String? ?? '',
+      trackId: json['trackId'] as String? ?? '',
+      resourceType: json['resourceType'] as String? ?? 'song',
+      title: json['title'] as String? ?? '',
+      artist: json['artist'] as String? ?? '',
+      album: json['album'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      mainTrackId: (json['mainTrackId'] as String?)?.trim(),
+      note: json['note'] as String? ?? '',
+      status: json['status'] as String? ?? 'pending',
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      expiresAt: (json['expiresAt'] as num?)?.toInt() ?? 0,
+      handledAt: (json['handledAt'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
+class MusicHandoversPageView {
+  const MusicHandoversPageView({
+    this.handovers = const <MusicHandoverView>[],
+    this.pendingCount = 0,
+  });
+
+  final List<MusicHandoverView> handovers;
+  final int pendingCount;
+
+  factory MusicHandoversPageView.fromJson(Map<String, dynamic> json) {
+    final raw = json['handovers'];
+    return MusicHandoversPageView(
+      handovers: raw is List<dynamic>
+          ? raw
+              .whereType<Map<String, dynamic>>()
+              .map(MusicHandoverView.fromJson)
+              .where((h) => h.id.isNotEmpty)
+              .toList(growable: false)
+          : const <MusicHandoverView>[],
+      pendingCount: (json['pendingCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 @immutable
 class WebcamWindowSnapshot {
   const WebcamWindowSnapshot({
