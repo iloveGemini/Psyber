@@ -1853,6 +1853,7 @@ final class PsyberMusicPlayerController {
   private var playGeneration: Int = 0
   private var isPlaybackActive = false
   private var preferredRate: Float = 1.0
+  private var preferredVolume: Float = 1.0
   private var artworkCache: [String: UIImage] = [:]
   private var artworkCacheOrder: [String] = []
   private var currentArtworkUrl: String?
@@ -1946,6 +1947,9 @@ final class PsyberMusicPlayerController {
       let coverUrl = (args["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
       let positionSec = (args["positionSec"] as? NSNumber)?.doubleValue ?? 0
       let durationSec = (args["durationSec"] as? NSNumber)?.doubleValue ?? 0
+      let isPodcast = (args["isPodcast"] as? Bool) ?? false
+      let canLike = (args["canLike"] as? Bool) ?? false
+      let isLiked = (args["isLiked"] as? Bool) ?? false
       playTrack(
         url: url,
         token: (token?.isEmpty == false) ? token : nil,
@@ -1954,7 +1958,10 @@ final class PsyberMusicPlayerController {
         album: album,
         coverUrl: (coverUrl?.isEmpty == false) ? coverUrl : nil,
         positionSec: positionSec,
-        durationSec: durationSec
+        durationSec: durationSec,
+        isPodcast: isPodcast,
+        canLike: canLike,
+        isLiked: isLiked
       )
       result(true)
     case "startNoise":
@@ -1975,6 +1982,10 @@ final class PsyberMusicPlayerController {
       let rate = (args["rate"] as? NSNumber)?.doubleValue ?? 1.0
       setPlaybackRate(rate)
       result(true)
+    case "setVolume":
+      let vol = (args["volume"] as? NSNumber)?.doubleValue ?? 1.0
+      setVolume(vol)
+      result(true)
     case "seekBy":
       let delta = (args["deltaSec"] as? NSNumber)?.doubleValue ?? 0
       seekBy(deltaSec: delta)
@@ -1993,6 +2004,11 @@ final class PsyberMusicPlayerController {
         durationSec: (args["durationSec"] as? NSNumber)?.doubleValue ?? 0,
         isPlaying: (args["isPlaying"] as? Bool) ?? false
       )
+      result(true)
+    case "updateLikeState":
+      let canLike = (args["canLike"] as? Bool) ?? false
+      let isLiked = (args["isLiked"] as? Bool) ?? false
+      updateLikeCommandState(canLike: canLike, isLiked: isLiked)
       result(true)
     default:
       result(FlutterMethodNotImplemented)
@@ -2014,9 +2030,18 @@ final class PsyberMusicPlayerController {
     album: String?,
     coverUrl: String?,
     positionSec: Double,
-    durationSec: Double
+    durationSec: Double,
+    isPodcast: Bool = false,
+    canLike: Bool = false,
+    isLiked: Bool = false
   ) {
     activatePlaybackSession()
+    updateRemoteCommandModes(
+      isPodcast: isPodcast,
+      isNoise: false,
+      canLike: canLike,
+      isLiked: isLiked
+    )
     stopNoiseEngine()
     teardownPlayer()
     playGeneration += 1
@@ -2039,6 +2064,7 @@ final class PsyberMusicPlayerController {
 
     let player = AVPlayer(playerItem: item)
     player.automaticallyWaitsToMinimizeStalling = true
+    player.volume = preferredVolume
     self.player = player
 
     itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
@@ -2121,6 +2147,7 @@ final class PsyberMusicPlayerController {
 
   private func startNoise(track: String) {
     activatePlaybackSession()
+    updateRemoteCommandModes(isPodcast: false, isNoise: true, canLike: false, isLiked: false)
     teardownPlayer()
     stopNoiseEngine()
     playGeneration += 1
@@ -2205,7 +2232,7 @@ final class PsyberMusicPlayerController {
 
     engine.attach(sourceNode)
     engine.connect(sourceNode, to: engine.mainMixerNode, format: format)
-    engine.mainMixerNode.outputVolume = 0.65
+    engine.mainMixerNode.outputVolume = 0.65 * preferredVolume
     do {
       try engine.start()
       self.noiseEngine = engine
@@ -2277,6 +2304,13 @@ final class PsyberMusicPlayerController {
     updateNowPlayingPlaying(isPlaybackActive)
   }
 
+  private func setVolume(_ volume: Double) {
+    let clamped = Float(min(1.0, max(0.0, volume)))
+    preferredVolume = clamped
+    player?.volume = clamped
+    noiseEngine?.mainMixerNode.outputVolume = 0.65 * clamped
+  }
+
   private func seekBy(deltaSec: Double) {
     guard let player else { return }
     let cur = CMTimeGetSeconds(player.currentTime())
@@ -2299,6 +2333,7 @@ final class PsyberMusicPlayerController {
     teardownPlayer()
     stopNoiseEngine()
     currentNoiseTrack = nil
+    updateRemoteCommandModes(isPodcast: false, isNoise: true, canLike: false, isLiked: false)
     MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     emitEvent(["type": "state", "isPlaying": false])
   }
@@ -2369,20 +2404,61 @@ final class PsyberMusicPlayerController {
       self?.emitEvent(["type": "remoteSeek", "positionSec": posEvent.positionTime])
       return .success
     }))
-    center.skipBackwardCommand.isEnabled = true
+    center.skipBackwardCommand.isEnabled = false
     center.skipBackwardCommand.preferredIntervals = [15]
     remoteTargetTokens.append((center.skipBackwardCommand, center.skipBackwardCommand.addTarget { [weak self] event in
       let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
       self?.emitEvent(["type": "remoteSkip", "deltaSec": -abs(interval)])
       return .success
     }))
-    center.skipForwardCommand.isEnabled = true
+    center.skipForwardCommand.isEnabled = false
     center.skipForwardCommand.preferredIntervals = [15]
     remoteTargetTokens.append((center.skipForwardCommand, center.skipForwardCommand.addTarget { [weak self] event in
       let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
       self?.emitEvent(["type": "remoteSkip", "deltaSec": abs(interval)])
       return .success
     }))
+    center.likeCommand.localizedTitle = "喜欢"
+    center.likeCommand.localizedShortTitle = "喜欢"
+    center.likeCommand.isEnabled = false
+    center.likeCommand.isActive = false
+    remoteTargetTokens.append((center.likeCommand, center.likeCommand.addTarget { [weak self] _ in
+      self?.emitEvent(["type": "remoteLike"])
+      return .success
+    }))
+  }
+
+  private func updateRemoteCommandModes(
+    isPodcast: Bool,
+    isNoise: Bool,
+    canLike: Bool,
+    isLiked: Bool
+  ) {
+    let center = MPRemoteCommandCenter.shared()
+    if isNoise {
+      center.previousTrackCommand.isEnabled = false
+      center.nextTrackCommand.isEnabled = false
+      center.skipBackwardCommand.isEnabled = false
+      center.skipForwardCommand.isEnabled = false
+    } else if isPodcast {
+      center.previousTrackCommand.isEnabled = false
+      center.nextTrackCommand.isEnabled = false
+      center.skipBackwardCommand.isEnabled = true
+      center.skipForwardCommand.isEnabled = true
+    } else {
+      center.previousTrackCommand.isEnabled = true
+      center.nextTrackCommand.isEnabled = true
+      center.skipBackwardCommand.isEnabled = false
+      center.skipForwardCommand.isEnabled = false
+    }
+    center.likeCommand.isEnabled = canLike
+    center.likeCommand.isActive = canLike && isLiked
+  }
+
+  private func updateLikeCommandState(canLike: Bool, isLiked: Bool) {
+    let center = MPRemoteCommandCenter.shared()
+    center.likeCommand.isEnabled = canLike
+    center.likeCommand.isActive = canLike && isLiked
   }
 
   private func updateNowPlaying(

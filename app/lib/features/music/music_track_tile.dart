@@ -434,7 +434,7 @@ class _MusicPlaylistDetailViewState extends State<MusicPlaylistDetailView> {
                               ),
                             )
                           : ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 116),
                               itemCount: _tracks.length + (_hasMore ? 1 : 0),
                               itemBuilder: (context, idx) {
                                 if (idx == _tracks.length) {
@@ -617,7 +617,7 @@ class _MusicAlbumDetailPaneState extends State<MusicAlbumDetailPane> {
                   : _error != null
                       ? Center(child: Text(_error!, style: TextStyle(color: colors.inkQuiet)))
                       : ListView.builder(
-                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 116),
                           itemCount: tracks.length,
                           itemBuilder: (context, idx) {
                             final track = tracks[idx];

@@ -307,7 +307,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                       ),
                                     )
                                   : ListView.builder(
-                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 116),
                                       itemCount: _playlists.length,
                                       itemBuilder: (context, idx) {
                                         final pl = _playlists[idx];
@@ -363,7 +363,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                       ),
                                     )
                                   : ListView.builder(
-                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 116),
                                       itemCount: _albums.length,
                                       itemBuilder: (context, idx) {
                                         final alb = _albums[idx];
@@ -422,7 +422,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                       ),
                                     )
                                   : ListView.builder(
-                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 116),
                                       itemCount: _podcasts.length,
                                       itemBuilder: (context, idx) {
                                         final radio = _podcasts[idx];
@@ -482,7 +482,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                       ),
                                     )
                                   : ListView.builder(
-                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 116),
                                       itemCount: _voices.length,
                                       itemBuilder: (context, idx) {
                                         final prog = _voices[idx];
@@ -515,7 +515,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                       ),
                                     )
                                   : ListView.builder(
-                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 116),
                                       itemCount: _songs.length,
                                       itemBuilder: (context, idx) {
                                         final track = _songs[idx];

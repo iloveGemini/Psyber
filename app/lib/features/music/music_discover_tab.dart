@@ -303,7 +303,7 @@ class _MusicDiscoverTabState extends State<MusicDiscoverTab> {
                 )
               else
                 SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 116),
                   sliver: SliverList.builder(
                     itemCount: _recommends.length,
                     itemBuilder: (context, idx) {

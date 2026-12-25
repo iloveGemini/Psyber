@@ -10,10 +10,10 @@ import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
 import '../hub/shelf_page.dart';
 import 'music_comments_sheet.dart';
-import 'music_cover_art.dart';
+import 'music_vinyl_turntable.dart';
 
-/// 沉浸播放详情页（Spec 13 §6.3）：
-/// - 宽屏：左封面/播控/音质/白噪音，右三合一 Tab（歌词含双语翻译切换 / 评论 / 双人记事）；
+/// 沉浸播放详情页（Spec 13 §6.3 · 物理唱盘舞台）：
+/// - 宽屏：左物理黑胶唱盘/极简唱臂/播控/实体白噪音控制台，右三合一 Tab（渐隐双语歌词或文稿 / 评论 / 双人记事）；
 /// - 窄屏：顶部切换「播放 / 歌词 / 评论 / 记事」，点击歌词可直接跳转进度。
 class MusicNowPlayingPage extends StatefulWidget {
   const MusicNowPlayingPage({
@@ -43,11 +43,6 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
   bool _transcriptLoading = false;
   Timer? _transcriptPollTimer;
 
-  static const _noiseOptions = <({String id, String label, IconData icon})>[
-    (id: 'rain', label: '雨声', icon: PhosphorIconsLight.cloudRain),
-    (id: 'breeze', label: '微风', icon: PhosphorIconsLight.wind),
-    (id: 'coffee', label: '咖啡馆', icon: PhosphorIconsLight.coffee),
-  ];
 
   static const _qualityLabels = <String, String>{
     'standard': '标准',
@@ -210,11 +205,8 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
     final isNoise = state.soundTrackMode == 'noise';
     final queue = state.queue;
 
-    final noiseLabel = switch (state.activeNoiseTrack) {
-      'breeze' => '微风',
-      'coffee' => '咖啡馆',
-      _ => '雨声',
-    };
+    final noiseOption = MusicSoundscapeConsole.optionFor(state.activeNoiseTrack);
+    final noiseLabel = noiseOption.label;
     final headline = isNoise
         ? '白噪音 · $noiseLabel'
         : (track != null ? track.title : '唱片机静候中');
@@ -227,33 +219,22 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
               ].join(' · ')
             : '挑选一首歌或开启白噪音');
 
-    final rawDuration = music.durationSec > 0
-        ? music.durationSec
-        : (track != null && track.durationSec > 0 ? track.durationSec : 0.0);
-    final sliderMax = math.max(1.0, rawDuration);
-    final sliderVal = (_scrubSec ?? music.positionSec).clamp(0.0, sliderMax);
-
-    final artSize = compact ? 200.0 : 240.0;
+    final artSize = compact ? 208.0 : 248.0;
 
     return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(compact ? 22 : 28, 12, compact ? 22 : 28, 24),
+      padding: EdgeInsets.fromLTRB(compact ? 20 : 26, 8, compact ? 20 : 26, 24),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          MusicCoverArt(
+          MusicVinylTurntable(
             coverUrl: isNoise ? null : track?.coverUrl,
+            isPlaying: music.isPlaying,
+            isNoise: isNoise,
+            noiseLabel: noiseLabel,
             size: artSize,
-            borderRadius: 18,
-            isCircle: isNoise || track == null,
             fallbackIcon: isNoise
-                ? _noiseOptions
-                    .firstWhere(
-                      (e) => e.id == state.activeNoiseTrack,
-                      orElse: () => _noiseOptions.first,
-                    )
-                    .icon
+                ? noiseOption.icon
                 : PhosphorIconsLight.vinylRecord,
-            isActive: music.isPlaying,
           ),
           const SizedBox(height: 20),
           Text(
@@ -277,51 +258,66 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
           ),
           if (!isNoise && track != null) ...[
             const SizedBox(height: 20),
-            SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 3,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-                activeTrackColor: colors.accent,
-                inactiveTrackColor: colors.hairline,
-                thumbColor: colors.accent,
-              ),
-              child: Slider(
-                value: sliderVal,
-                min: 0,
-                max: sliderMax,
-                onChanged: rawDuration > 0 ? (v) => setState(() => _scrubSec = v) : null,
-                onChangeEnd: rawDuration > 0
-                    ? (v) {
-                        setState(() => _scrubSec = null);
-                        unawaited(music.seek(v));
-                      }
-                    : null,
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              child: Row(
-                children: [
-                  Text(
-                    _formatClock(sliderVal),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.inkQuiet,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+            ListenableBuilder(
+              listenable: music.progressTickNotifier,
+              builder: (context, _) {
+                final rawDuration = music.durationSec > 0
+                    ? music.durationSec
+                    : (track.durationSec > 0 ? track.durationSec : 0.0);
+                final sliderMax = math.max(1.0, rawDuration);
+                final sliderVal = (_scrubSec ?? music.positionSec).clamp(0.0, sliderMax);
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        trackHeight: 3,
+                        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                        overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+                        activeTrackColor: colors.accent,
+                        inactiveTrackColor: colors.hairline,
+                        thumbColor: colors.accent,
+                      ),
+                      child: Slider(
+                        value: sliderVal,
+                        min: 0,
+                        max: sliderMax,
+                        onChanged: rawDuration > 0 ? (v) => setState(() => _scrubSec = v) : null,
+                        onChangeEnd: rawDuration > 0
+                            ? (v) {
+                                setState(() => _scrubSec = null);
+                                unawaited(music.seek(v));
+                              }
+                            : null,
+                      ),
                     ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    _formatClock(rawDuration),
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: colors.inkQuiet,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      child: Row(
+                        children: [
+                          Text(
+                            _formatClock(sliderVal),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.inkQuiet,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          const Spacer(),
+                          Text(
+                            _formatClock(rawDuration),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: colors.inkQuiet,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                );
+              },
             ),
           ] else
             const SizedBox(height: 22),
@@ -460,62 +456,64 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
               ],
             ),
           ],
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.center,
-            children: [
-              if (music.isFmMode && track != null)
-                ActionChip(
-                  avatar: Icon(PhosphorIconsLight.trash, size: 14, color: colors.inkQuiet),
-                  label: const Text('不喜欢', style: TextStyle(fontSize: 12)),
-                  onPressed: () => unawaited(music.trashCurrentFmTrack()),
-                ),
-              if (!isNoise && track != null && track.source == 'netease')
-                PopupMenuButton<String>(
-                  tooltip: '音质偏好',
-                  onSelected: (q) => unawaited(_selectQuality(q)),
-                  itemBuilder: (_) => _qualityLabels.entries
-                      .map(
-                        (e) => PopupMenuItem<String>(
-                          value: e.key,
-                          child: Row(
-                            children: [
-                              Expanded(child: Text(e.value)),
-                              if (music.neteaseQuality == e.key)
-                                Icon(PhosphorIconsLight.check, size: 15, color: colors.accent),
-                            ],
+          if (track != null &&
+              (music.isFmMode || (!isNoise && track.source == 'netease'))) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              alignment: WrapAlignment.center,
+              children: [
+                if (music.isFmMode)
+                  ActionChip(
+                    avatar: Icon(PhosphorIconsLight.trash, size: 14, color: colors.inkQuiet),
+                    label: const Text('不喜欢', style: TextStyle(fontSize: 12)),
+                    onPressed: () => unawaited(music.trashCurrentFmTrack()),
+                  ),
+                if (!isNoise && track.source == 'netease')
+                  PopupMenuButton<String>(
+                    tooltip: '音质偏好',
+                    onSelected: (q) => unawaited(_selectQuality(q)),
+                    itemBuilder: (_) => _qualityLabels.entries
+                        .map(
+                          (e) => PopupMenuItem<String>(
+                            value: e.key,
+                            child: Row(
+                              children: [
+                                Expanded(child: Text(e.value)),
+                                if (music.neteaseQuality == e.key)
+                                  Icon(PhosphorIconsLight.check, size: 15, color: colors.accent),
+                              ],
+                            ),
                           ),
-                        ),
-                      )
-                      .toList(growable: false),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: colors.celadonWash,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                    child: Text(
-                      '音质 · ${_qualityLabels[music.neteaseQuality] ?? music.neteaseQuality}',
-                      style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                        )
+                        .toList(growable: false),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: colors.celadonWash,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '音质 · ${_qualityLabels[music.neteaseQuality] ?? music.neteaseQuality}',
+                        style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),
+                      ),
                     ),
                   ),
-                ),
-              for (final opt in _noiseOptions)
-                ChoiceChip(
-                  avatar: Icon(opt.icon, size: 14),
-                  label: Text(opt.label, style: const TextStyle(fontSize: 12)),
-                  selected: isNoise && state.activeNoiseTrack == opt.id && music.isPlaying,
-                  onSelected: (_) {
-                    if (isNoise && state.activeNoiseTrack == opt.id && music.isPlaying) {
-                      unawaited(music.togglePlay());
-                    } else {
-                      unawaited(music.startWhiteNoise(opt.id));
-                    }
-                  },
-                ),
-            ],
+              ],
+            ),
+          ],
+          const SizedBox(height: 18),
+          MusicSoundscapeConsole(
+            activeNoiseId: state.activeNoiseTrack,
+            isNoisePlaying: isNoise && music.isPlaying,
+            onToggleNoise: (id) {
+              if (isNoise && state.activeNoiseTrack == id && music.isPlaying) {
+                unawaited(music.togglePlay());
+              } else {
+                unawaited(music.startWhiteNoise(id));
+              }
+            },
           ),
         ],
       ),
@@ -529,8 +527,6 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
       return _buildPodcastTranscriptPane(context, music, track);
     }
     final lines = music.lyrics;
-    final activeIdx = music.activeLyricIndex;
-    _maybeAutoScrollLyric(music.state.currentTrack?.id ?? '', activeIdx);
 
     if (lines.isEmpty) {
       return Center(
@@ -577,49 +573,78 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
             ),
           ),
         Expanded(
-          child: ListView.builder(
-            controller: _lyricsScroll,
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 64),
-            itemCount: lines.length,
-            itemBuilder: (context, idx) {
-              final line = lines[idx];
-              final isActive = idx == activeIdx;
-              final translated = music.showTranslatedLyrics
-                  ? music.translatedTextFor(line.timeSec)
-                  : null;
-              return InkWell(
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => unawaited(music.seek(line.timeSec)),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        line.text,
-                        style: TextStyle(
-                          fontSize: isActive ? 16 : 14.5,
-                          height: 1.5,
-                          fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
-                          color: isActive ? colors.inkDeep : colors.inkQuiet,
-                        ),
-                      ),
-                      if (translated != null && translated.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          translated,
+          child: ListenableBuilder(
+            listenable: music.progressTickNotifier,
+            builder: (context, _) {
+              final activeIdx = music.activeLyricIndex;
+              _maybeAutoScrollLyric(music.state.currentTrack?.id ?? '', activeIdx);
+              return ShaderMask(
+            shaderCallback: (bounds) => const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.transparent,
+                Colors.black,
+                Colors.black,
+                Colors.transparent,
+              ],
+              stops: [0.0, 0.08, 0.88, 1.0],
+            ).createShader(bounds),
+            blendMode: BlendMode.dstIn,
+            child: ListView.builder(
+              controller: _lyricsScroll,
+              padding: const EdgeInsets.fromLTRB(28, 32, 28, 84),
+              itemCount: lines.length,
+              itemBuilder: (context, idx) {
+                final line = lines[idx];
+                final isActive = idx == activeIdx;
+                final translated = music.showTranslatedLyrics
+                    ? music.translatedTextFor(line.timeSec)
+                    : null;
+                return InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () => unawaited(music.seek(line.timeSec)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        AnimatedDefaultTextStyle(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
                           style: TextStyle(
-                            fontSize: 12.5,
-                            height: 1.4,
+                            fontSize: isActive ? 17 : 14.5,
+                            height: 1.55,
+                            fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
                             color: isActive
-                                ? colors.inkQuiet
-                                : colors.inkFaint,
+                                ? colors.inkDeep
+                                : colors.inkQuiet.withValues(alpha: 0.78),
+                          ),
+                          child: Text(
+                            line.text,
+                            textAlign: TextAlign.center,
                           ),
                         ),
+                        if (translated != null && translated.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            translated,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              height: 1.45,
+                              color: isActive
+                                  ? colors.inkQuiet
+                                  : colors.inkFaint,
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
+                );
+              },
+            ),
               );
             },
           ),
@@ -637,7 +662,6 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
     _ensureTranscriptLoaded(track.id);
     final tr = _transcript;
     final status = tr?.status ?? 'none';
-    final pos = music.positionSec;
     return ListView(
       key: const Key('podcast_transcript_pane'),
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
@@ -770,47 +794,62 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
             ),
           )
         else if (status == 'ready' && tr != null && tr.segments.isNotEmpty)
-          ...tr.segments.map((seg) {
-            final isCurrent = pos >= seg.startSec && pos <= (seg.endSec > seg.startSec ? seg.endSec : seg.startSec + 4);
-            return InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => unawaited(music.seek(seg.startSec)),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: isCurrent ? colors.accentSoft : Colors.transparent,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: 48,
-                      child: Text(
-                        _formatClock(seg.startSec),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: isCurrent ? colors.accent : colors.inkFaint,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
+          ListenableBuilder(
+            listenable: music.progressTickNotifier,
+            builder: (context, _) {
+              final pos = music.positionSec;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final seg in tr.segments)
+                    Builder(
+                      builder: (context) {
+                        final isCurrent = pos >= seg.startSec &&
+                            pos <= (seg.endSec > seg.startSec ? seg.endSec : seg.startSec + 4);
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => unawaited(music.seek(seg.startSec)),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: isCurrent ? colors.accentSoft : Colors.transparent,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 48,
+                                  child: Text(
+                                    _formatClock(seg.startSec),
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: isCurrent ? colors.accent : colors.inkFaint,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    seg.text,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      height: 1.5,
+                                      fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                                      color: isCurrent ? colors.inkDeep : colors.inkQuiet,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
-                    Expanded(
-                      child: Text(
-                        seg.text,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          height: 1.5,
-                          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
-                          color: isCurrent ? colors.inkDeep : colors.inkQuiet,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          })
+                ],
+              );
+            },
+          )
         else if (status == 'ready' && tr?.fullText != null && tr!.fullText!.isNotEmpty)
           Text(
             tr.fullText!,
@@ -982,7 +1021,7 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
           return Row(
             children: [
               SizedBox(
-                width: 400,
+                width: 420,
                 child: Center(
                   child: _buildPlaybackPane(context, music, compact: false),
                 ),
@@ -992,53 +1031,59 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
                 child: Column(
                   children: [
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
-                      child: Row(
-                        children: [
-                          for (final (idx, label) in [
-                            (0, track?.isPodcast == true ? '文稿' : '歌词'),
-                            (1, '评论'),
-                            (2, '双人记事'),
-                          ])
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: InkWell(
-                                key: Key('now_playing_tab_$idx'),
-                                borderRadius: BorderRadius.circular(999),
-                                onTap: () => setState(() {
-                                  _rightTab = idx;
-                                  if (idx == 0) _lastScrolledLyricIdx = -1;
-                                }),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 6,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: _rightTab == idx
-                                        ? colors.accentSoft
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    label,
-                                    style: TextStyle(
-                                      fontSize: 13.5,
-                                      fontWeight: _rightTab == idx
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
+                      padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: colors.celadonWash.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final (idx, label) in [
+                                (0, track?.isPodcast == true ? '文稿' : '歌词'),
+                                (1, '评论'),
+                                (2, '双人记事'),
+                              ])
+                                InkWell(
+                                  key: Key('now_playing_tab_$idx'),
+                                  borderRadius: BorderRadius.circular(999),
+                                  onTap: () => setState(() {
+                                    _rightTab = idx;
+                                    if (idx == 0) _lastScrolledLyricIdx = -1;
+                                  }),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
                                       color: _rightTab == idx
-                                          ? colors.inkDeep
-                                          : colors.inkQuiet,
+                                          ? colors.letterSurface
+                                          : Colors.transparent,
+                                      borderRadius: BorderRadius.circular(999),
+                                    ),
+                                    child: Text(
+                                      label,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: _rightTab == idx
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                        color: _rightTab == idx
+                                            ? colors.inkDeep
+                                            : colors.inkQuiet,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
-                        ],
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                    Divider(height: 1, color: colors.hairline),
                     Expanded(
                       child: switch (_rightTab) {
                         1 => _buildCommentsPane(track),

@@ -12713,6 +12713,9 @@ class _FakeMusicBridge implements MusicPlatformBridge {
     String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
+    bool isPodcast = false,
+    bool canLike = false,
+    bool isLiked = false,
   }) async {
     playCalls.add({
       'url': url,
@@ -12723,6 +12726,9 @@ class _FakeMusicBridge implements MusicPlatformBridge {
       'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
+      'isPodcast': isPodcast,
+      'canLike': canLike,
+      'isLiked': isLiked,
     });
   }
 
@@ -12748,12 +12754,21 @@ class _FakeMusicBridge implements MusicPlatformBridge {
   Future<void> setPlaybackRate(double rate) async {}
 
   @override
+  Future<void> setVolume(double volume) async {}
+
+  @override
   Future<void> seekBy(double deltaSec) async {}
 
   @override
   Future<void> stop() async {
     stopCount += 1;
   }
+
+  @override
+  Future<void> updateLikeState({
+    required bool canLike,
+    required bool isLiked,
+  }) async {}
 
   @override
   Future<void> updateMetadata({

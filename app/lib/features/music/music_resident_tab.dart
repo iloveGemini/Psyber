@@ -669,7 +669,7 @@ class _MusicResidentTabState extends State<MusicResidentTab> {
           onRefresh: _loadAll,
           child: ListView(
             key: const Key('music_resident_tab'),
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
             children: [
               _buildPlaybackHero(context),
               const SizedBox(height: 14),
@@ -906,7 +906,7 @@ class _ResidentPlaylistDetailViewState
                               ),
                             )
                           : ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+                              padding: const EdgeInsets.fromLTRB(12, 8, 12, 116),
                               itemCount: _tracks.length + (_hasMore ? 1 : 0),
                               itemBuilder: (context, idx) {
                                 if (idx >= _tracks.length) {
