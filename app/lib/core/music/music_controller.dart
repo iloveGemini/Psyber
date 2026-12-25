@@ -74,6 +74,9 @@ abstract class MusicPlatformBridge {
     String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
+    bool isPodcast = false,
+    bool canLike = false,
+    bool isLiked = false,
   });
 
   Future<void> startNoise(String track);
@@ -81,6 +84,7 @@ abstract class MusicPlatformBridge {
   Future<void> resume();
   Future<void> seek(double positionSec);
   Future<void> setPlaybackRate(double rate);
+  Future<void> setVolume(double volume);
   Future<void> seekBy(double deltaSec);
   Future<void> stop();
   Future<void> updateMetadata({
@@ -91,6 +95,10 @@ abstract class MusicPlatformBridge {
     double positionSec = 0,
     double durationSec = 0,
     bool isPlaying = false,
+  });
+  Future<void> updateLikeState({
+    required bool canLike,
+    required bool isLiked,
   });
 }
 
@@ -146,6 +154,9 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
     String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
+    bool isPodcast = false,
+    bool canLike = false,
+    bool isLiked = false,
   }) {
     return _invoke('playTrack', {
       'url': url,
@@ -156,6 +167,9 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
       if (coverUrl != null && coverUrl.isNotEmpty) 'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
+      'isPodcast': isPodcast,
+      'canLike': canLike,
+      'isLiked': isLiked,
     });
   }
 
@@ -177,6 +191,10 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
   @override
   Future<void> setPlaybackRate(double rate) =>
       _invoke('setPlaybackRate', {'rate': rate});
+
+  @override
+  Future<void> setVolume(double volume) =>
+      _invoke('setVolume', {'volume': volume});
 
   @override
   Future<void> seekBy(double deltaSec) =>
@@ -203,6 +221,17 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
       'positionSec': positionSec,
       'durationSec': durationSec,
       'isPlaying': isPlaying,
+    });
+  }
+
+  @override
+  Future<void> updateLikeState({
+    required bool canLike,
+    required bool isLiked,
+  }) {
+    return _invoke('updateLikeState', {
+      'canLike': canLike,
+      'isLiked': isLiked,
     });
   }
 }
@@ -240,11 +269,16 @@ class MusicController extends ChangeNotifier {
   int _lastPositionSyncMs = 0;
   int _lastPodcastProgressSyncMs = 0;
   double _playbackRate = 1.0;
+  double _volume = 1.0;
+  double _lastNonZeroVolume = 0.8;
   int _playGen = 0;
   String? _loadedTrackAudioId;
   String? _errorMessage;
   bool _busy = false;
   bool _disposed = false;
+  /// 高频播放进度通知（0.5s/次），与结构性状态 [notifyListeners] 分离，
+  /// 避免后台播放时每半秒重建整页唱片机、侧边栏与全局浮层。
+  final ValueNotifier<int> progressTickNotifier = ValueNotifier<int>(0);
   // 无线流模式：'normal' | 'fm'（无限私人漫游）| 'intelligence'（心动无限流）
   String _streamMode = 'normal';
   bool _refillingStream = false;
@@ -273,6 +307,8 @@ class MusicController extends ChangeNotifier {
   double get positionSec => _localPositionSec;
   double get durationSec => _localDurationSec;
   double get playbackRate => _playbackRate;
+  double get volume => _volume;
+  bool get isMuted => _volume <= 0.001;
   bool get isCurrentPodcast => state.currentTrack?.isPodcast == true;
   List<LrcLine> get lyrics => _lyrics;
   List<LrcLine> get translatedLyrics => _translatedLyrics;
@@ -595,6 +631,7 @@ class MusicController extends ChangeNotifier {
       if (_disposed) return;
       _likedIds = ids.toSet();
       notifyListeners();
+      _syncNativeLikeState();
     } catch (_) {
       // 忽略未登录或接口限流
     }
@@ -1293,6 +1330,27 @@ class MusicController extends ChangeNotifier {
     await _bridge.setPlaybackRate(clamped);
   }
 
+  /// 调节播放器音量（0.0–1.0），供桌面端悬浮播控岛使用。
+  Future<void> setVolume(double volume) async {
+    final clamped = volume.clamp(0.0, 1.0).toDouble();
+    if ((clamped - _volume).abs() < 0.001) return;
+    _volume = clamped;
+    if (clamped > 0.01) {
+      _lastNonZeroVolume = clamped;
+    }
+    notifyListeners();
+    await _bridge.setVolume(clamped);
+  }
+
+  /// 一键静音 / 恢复上次非零音量。
+  Future<void> toggleMute() async {
+    if (isMuted) {
+      await setVolume(_lastNonZeroVolume > 0.05 ? _lastNonZeroVolume : 0.8);
+    } else {
+      await setVolume(0.0);
+    }
+  }
+
   /// Spec 13 Phase 3：相对当前位置快进/快退（默认播客 ±15 秒）。
   Future<void> seekBy(double deltaSec) async {
     final rawTarget = _localPositionSec + deltaSec;
@@ -1380,7 +1438,7 @@ class MusicController extends ChangeNotifier {
 
   Future<void> toggleLikeCurrent() async {
     final track = state.currentTrack;
-    if (track == null || track.source != 'netease') return;
+    if (track == null || track.source != 'netease' || track.isPodcast) return;
     await toggleLikeTrack(track.id);
   }
 
@@ -1394,6 +1452,9 @@ class MusicController extends ChangeNotifier {
       _likedIds.remove(trackId);
     }
     notifyListeners();
+    if (state.currentTrack?.id == trackId) {
+      _syncNativeLikeState();
+    }
     try {
       final ok = await _api.toggleMusicLike(profile, trackId: trackId, like: nextLiked);
       if (!ok && !_disposed) {
@@ -1403,6 +1464,9 @@ class MusicController extends ChangeNotifier {
           _likedIds.add(trackId);
         }
         notifyListeners();
+        if (state.currentTrack?.id == trackId) {
+          _syncNativeLikeState();
+        }
       }
     } catch (_) {
       if (!_disposed) {
@@ -1412,8 +1476,23 @@ class MusicController extends ChangeNotifier {
           _likedIds.add(trackId);
         }
         notifyListeners();
+        if (state.currentTrack?.id == trackId) {
+          _syncNativeLikeState();
+        }
       }
     }
+  }
+
+  void _syncNativeLikeState() {
+    final track = state.currentTrack;
+    final canLike = state.soundTrackMode == 'music' &&
+        track != null &&
+        track.source == 'netease' &&
+        !track.isPodcast;
+    unawaited(_bridge.updateLikeState(
+      canLike: canLike,
+      isLiked: canLike && isCurrentLiked,
+    ));
   }
 
   /// 将曲目插入到当前播放曲目之后的下一首位置（若队列为空则直接播放）。
@@ -1465,6 +1544,7 @@ class MusicController extends ChangeNotifier {
       _streamMode = 'normal';
       _intelligencePlaylistId = null;
       updateNeteaseAuth(nextAuth);
+      _syncNativeLikeState();
     } catch (_) {
       // 忽略异常
     }
@@ -1539,6 +1619,7 @@ class MusicController extends ChangeNotifier {
     );
     notifyListeners();
 
+    final canLike = resolved.source == 'netease' && !resolved.isPodcast;
     await _bridge.playTrack(
       url: fullUrl,
       token: authToken,
@@ -1548,6 +1629,9 @@ class MusicController extends ChangeNotifier {
       coverUrl: resolved.coverUrl,
       positionSec: positionSec,
       durationSec: _localDurationSec,
+      isPodcast: resolved.isPodcast,
+      canLike: canLike,
+      isLiked: canLike && isCurrentLiked,
     );
     return true;
   }
@@ -1655,7 +1739,7 @@ class MusicController extends ChangeNotifier {
         if (dur != null && dur.isFinite && dur > 0) {
           _localDurationSec = dur;
         }
-        notifyListeners();
+        progressTickNotifier.value += 1;
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         if (_localPlaying && nowMs - _lastPositionSyncMs >= 5000) {
           _lastPositionSyncMs = nowMs;
@@ -1725,6 +1809,9 @@ class MusicController extends ChangeNotifier {
           unawaited(seekBy(delta));
         }
         break;
+      case 'remoteLike':
+        unawaited(toggleLikeCurrent());
+        break;
       case 'error':
         final msg = (event['message'] as String?) ?? '音频播放出错';
         _errorMessage = msg;
@@ -1782,6 +1869,7 @@ class MusicController extends ChangeNotifier {
     _bannerAutoHideTimer = null;
     _bridge.setEventHandler(null);
     unawaited(_bridge.stop());
+    progressTickNotifier.dispose();
     super.dispose();
   }
 }

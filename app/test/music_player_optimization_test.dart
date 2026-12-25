@@ -27,7 +27,9 @@ class _TestMusicBridge implements MusicPlatformBridge {
   final List<Map<String, Object?>> playCalls = <Map<String, Object?>>[];
   final List<String> noiseCalls = <String>[];
   final List<double> rateCalls = <double>[];
+  final List<double> volumeCalls = <double>[];
   final List<double> seekByCalls = <double>[];
+  final List<Map<String, bool>> likeStateCalls = <Map<String, bool>>[];
   int pauseCount = 0;
   int stopCount = 0;
 
@@ -48,6 +50,9 @@ class _TestMusicBridge implements MusicPlatformBridge {
     String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
+    bool isPodcast = false,
+    bool canLike = false,
+    bool isLiked = false,
   }) async {
     playCalls.add(<String, Object?>{
       'url': url,
@@ -56,6 +61,9 @@ class _TestMusicBridge implements MusicPlatformBridge {
       'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
+      'isPodcast': isPodcast,
+      'canLike': canLike,
+      'isLiked': isLiked,
     });
   }
 
@@ -75,6 +83,9 @@ class _TestMusicBridge implements MusicPlatformBridge {
   Future<void> setPlaybackRate(double rate) async => rateCalls.add(rate);
 
   @override
+  Future<void> setVolume(double volume) async => volumeCalls.add(volume);
+
+  @override
   Future<void> seekBy(double deltaSec) async => seekByCalls.add(deltaSec);
 
   @override
@@ -90,6 +101,14 @@ class _TestMusicBridge implements MusicPlatformBridge {
     double durationSec = 0,
     bool isPlaying = false,
   }) async {}
+
+  @override
+  Future<void> updateLikeState({
+    required bool canLike,
+    required bool isLiked,
+  }) async {
+    likeStateCalls.add(<String, bool>{'canLike': canLike, 'isLiked': isLiked});
+  }
 }
 
 void main() {

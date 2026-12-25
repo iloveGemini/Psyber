@@ -218,6 +218,152 @@ class MusicHandoverStrip extends StatelessWidget {
   }
 }
 
+/// 唱片机一级页顶部轻量「TA 的暖纸招牌卡」：
+/// - 有待收递歌时优先渲染 `MusicHandoverStrip`；
+/// - 无递歌但 TA 正在听（且当前不在「TA 的」Tab）时，渲染紧凑暖纸伴听卡并支持一键「一起听」；
+/// - 两者皆静默时自动收起，零空壳占位。
+class MusicCompanionSignboard extends StatelessWidget {
+  const MusicCompanionSignboard({
+    super.key,
+    required this.controller,
+    this.showLiveCompanion = true,
+    this.onOpenResidentTab,
+  });
+
+  final AppController controller;
+  final bool showLiveCompanion;
+  final VoidCallback? onOpenResidentTab;
+
+  @override
+  Widget build(BuildContext context) {
+    final music = controller.musicController;
+    if (music.pendingHandovers.isNotEmpty) {
+      return MusicHandoverStrip(controller: controller);
+    }
+
+    final playback = music.residentPlayback;
+    final liveTrack = playback.track;
+    if (!showLiveCompanion || !playback.isListening || liveTrack == null) {
+      return const SizedBox.shrink();
+    }
+
+    final colors = context.colors;
+    final residentName = controller.identityNotifier.value.displayResidentName;
+    final note = playback.note?.trim() ?? '';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Material(
+        color: colors.slipPaper,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          key: const Key('music_companion_live_card'),
+          borderRadius: BorderRadius.circular(14),
+          onTap: onOpenResidentTab,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: colors.hairlineWarm),
+            ),
+            child: Row(
+              children: [
+                MusicCoverArt(
+                  coverUrl: liveTrack.coverUrl,
+                  size: 42,
+                  borderRadius: 9,
+                  isActive: true,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 6.5,
+                            height: 6.5,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: colors.statusSuccess,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              '$residentName 正在听',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: colors.inkQuiet,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '《${liveTrack.title}》${liveTrack.artist.trim().isNotEmpty ? ' · ${liveTrack.artist.trim()}' : ''}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: PsyberTheme.editorialSerif.copyWith(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkDeep,
+                        ),
+                      ),
+                      if (note.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '“$note”',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: colors.inkQuiet,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                FilledButton.icon(
+                  key: const Key('music_companion_listen_together_btn'),
+                  onPressed: () => unawaited(music.playTrack(liveTrack)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colors.accent,
+                    foregroundColor: colors.onAccent,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    minimumSize: const Size(0, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  icon: const Icon(PhosphorIconsLight.headphones, size: 13.5),
+                  label: const Text('一起听'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Spec 13 Phase 2 · 非唱片机页顶部短暂轻弹的暖纸递歌提示条：
 /// 自动 8 秒收起或点击/上滑关闭（不丢失持久化记录，进入唱片机仍可处理）。
 class MusicHandoverToastBanner extends StatelessWidget {

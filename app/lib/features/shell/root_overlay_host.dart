@@ -88,8 +88,9 @@ class PsyberRootNavigatorObserver extends NavigatorObserver {
 }
 
 /// 根级全局浮层宿主（挂载于 `MaterialApp.builder`，位于 `Navigator` 之外）：
-/// - 外层通过 [Overlay.wrap] 提供合法 Overlay 祖先，确保浮层内的 [Tooltip]、[TextField] 选区工具栏
-///   等在所有平台与路由下均能正常工作；
+/// - 仅将局部 [Overlay.wrap] 套在浮层自身（而非包裹整个 `Navigator`），并用 [Semantics(container: true)]
+///   隔离，确保浮层内的 [Tooltip]、[TextField] 选区工具栏正常工作，同时避免把主页面/抽屉内的
+///   `Tooltip`（`OverlayPortal`）吸出路由边界而触发桌面端 `ui::AXTree` 跨层 reparent 报错与崩溃；
 /// - 始终保持 `Stack(children: [child, ...])` 树结构恒定，避免显隐切换时触发 Navigator 重挂；
 /// - 承接全局 [ChatFloatBubble]，在未配对/创世、全屏灯箱、模态弹窗、主对话页
 ///   以及宽屏阅读器右侧栏展开时自动让位隐藏（音乐跨端播控改由 macOS/iOS 系统控制中心承担）。
@@ -114,20 +115,23 @@ class PsyberRootOverlayHost extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Overlay.wrap(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          child,
-          _FloatingOverlaysLayer(
-            controller: controller,
-            navigatorKey: navigatorKey,
-            modalOverlayCountListenable: modalOverlayCountListenable,
-            onOpenFullChat: () => _navigateToSpace('chat'),
-            onOpenTurntable: () => _navigateToSpace('turntable'),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        child,
+        Semantics(
+          container: true,
+          child: Overlay.wrap(
+            child: _FloatingOverlaysLayer(
+              controller: controller,
+              navigatorKey: navigatorKey,
+              modalOverlayCountListenable: modalOverlayCountListenable,
+              onOpenFullChat: () => _navigateToSpace('chat'),
+              onOpenTurntable: () => _navigateToSpace('turntable'),
+            ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }

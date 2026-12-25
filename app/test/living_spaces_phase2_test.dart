@@ -633,4 +633,63 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
   });
+
+  testWidgets('PsyberRootOverlayHost 不把 Navigator 包进外层 Overlay 且隔离浮层语义', (tester) async {
+    final handle = tester.ensureSemantics();
+
+    final api = FakePsyberApiClient();
+    final storage = MemorySessionStorage();
+    await storage.save(
+      const ConnectionProfile(
+        baseUrl: 'http://127.0.0.1:3847',
+        token: 'phase2-token',
+        deviceId: 'dev-phase2',
+        deviceName: 'Phase 2 Test Device',
+        instanceId: 'inst-test-001',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    await controller.initialize();
+    controller.setActiveRoomSpace('bookshelf');
+
+    final navKey = GlobalKey<NavigatorState>();
+    final observer = PsyberRootNavigatorObserver();
+    addTearDown(() async {
+      await api.closeStream();
+      observer.dispose();
+      controller.dispose();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navKey,
+        navigatorObservers: [observer],
+        theme: PsyberTheme.light(),
+        builder: (context, child) => PsyberRootOverlayHost(
+          controller: controller,
+          navigatorKey: navKey,
+          modalOverlayCountListenable: observer.modalRouteCountNotifier,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: const Scaffold(
+          body: Center(
+            child: Tooltip(message: '页内按钮', child: Text('书房')),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Navigator 上方不得再存在外层 Overlay（避免页内 Tooltip 的 OverlayPortal 跨出路由边界）
+    final navContext = navKey.currentContext!;
+    expect(navContext.findAncestorWidgetOfExactType<Overlay>(), isNull);
+    // 浮层气泡的 Tooltip 不得被并进根节点语义（id=1）
+    final rootNode = tester.getSemantics(find.byType(PsyberRootOverlayHost));
+    expect(rootNode.tooltip, isEmpty);
+    expect(find.byKey(const Key('chat_float_bubble_button')), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    handle.dispose();
+  });
 }

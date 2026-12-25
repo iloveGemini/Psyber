@@ -2168,7 +2168,8 @@ let excludedNonVideoApps: Set<String> = [
     "Code", "Visual Studio Code", "Terminal", "终端", "iTerm2", "Xcode", "Ghostty",
     "Alacritty", "Finder", "访达", "Warp", "Roxy", "Gemini", "Cursor",
     "Claude", "ChatGPT", "OpenCode", "WorkBuddy", "CodeBuddy CN", "Antigravity",
-    "Muse", "Muse Desktop", "WeChat", "微信", "ToDesk", "LibreOffice"
+    "Muse", "Muse Desktop", "WeChat", "微信", "ToDesk", "LibreOffice",
+    "Psyber", "psyber_app"
 ]
 
 let localPlayerUtilityTitles: Set<String> = [
@@ -2307,6 +2308,15 @@ func getRealAXWindows() -> [CGWindowID: AXWindowMeta] {
     var result: [CGWindowID: AXWindowMeta] = [:]
     for app in NSWorkspace.shared.runningApplications {
         guard app.activationPolicy == .regular else { continue }
+        // 避免无差别戳非视频应用（尤其是 Psyber 自身）的辅助功能通道，
+        // 防止意外唤醒桌面端 Flutter 的 AccessibilityBridge 语义树。
+        let localized = (app.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleId = (app.bundleIdentifier ?? "").lowercased()
+        if excludedNonVideoApps.contains(localized) ||
+            localized.lowercased().contains("psyber") ||
+            bundleId.contains("psyber") {
+            continue
+        }
         let pid = app.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
         var winRef: CFTypeRef?

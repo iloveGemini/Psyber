@@ -173,10 +173,10 @@ class _MusicPodcastTabState extends State<MusicPodcastTab> {
           onRefresh: _loadAll,
           child: ListView(
             key: const Key('music_podcast_tab_list'),
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 116),
             children: [
               if (_recent.isNotEmpty) ...[
-                _SectionHeader(title: '最近收听', subtitle: '自动记录断点进度'),
+                const _SectionHeader(title: '最近收听', subtitle: '自动记录断点进度'),
                 const SizedBox(height: 8),
                 for (final item in _recent)
                   _RecentPodcastTile(
@@ -229,7 +229,7 @@ class _MusicPodcastTabState extends State<MusicPodcastTab> {
                         unawaited(_toggleSubscribe(radio, !radio.subscribed)),
                   ),
               const SizedBox(height: 18),
-              _SectionHeader(title: '推荐播客', subtitle: '精选电台与深度对谈'),
+              const _SectionHeader(title: '推荐播客', subtitle: '精选电台与深度对谈'),
               const SizedBox(height: 8),
               if (_recommend.isEmpty)
                 Padding(
@@ -544,7 +544,7 @@ class _PodcastRadioDetailPaneState extends State<PodcastRadioDetailPane> {
                               ),
                             )
                           : ListView.builder(
-                              padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
+                              padding: const EdgeInsets.fromLTRB(12, 6, 12, 116),
                               itemCount: _programs.length + (_hasMore ? 1 : 0),
                               itemBuilder: (context, idx) {
                                 if (idx == _programs.length) {
