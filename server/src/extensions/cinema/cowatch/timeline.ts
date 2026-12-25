@@ -189,6 +189,30 @@ function entryDeltaSec(
   return null;
 }
 
+const SUB_CORE_STRIP_RE = /[\s：:，,。.！!？?、…\-—~·•"'“”‘’()（）\[\]【】]+/g;
+
+/** 判定 A -> B -> A' 中短时单帧闪现的 B 是否为与 A 无字面重叠的瞬时 OCR 幻觉（如切镜模糊误识「上上鼻」） */
+function isTransientHallucinationBounce(opts: {
+  prev2Txt: string;
+  prev1Txt: string;
+  curTxt: string;
+  dtB: number | null;
+  dtA: number | null;
+  prev1SeenCount?: number;
+  prev1Conf?: number | null;
+  isVariety: boolean;
+}): boolean {
+  const { prev2Txt, prev1Txt, curTxt, dtB, dtA, prev1SeenCount, prev1Conf = null, isVariety } = opts;
+  if (dtB === null || dtA === null) return false;
+  if (dtB < 0 || dtB > 2.0 || dtA < 0 || dtA > 4.0) return false;
+  if (prev1SeenCount !== undefined && prev1SeenCount > 1) return false;
+  if (prev1Conf !== null && prev1Conf > 0.55) return false;
+  const aCore = prev2Txt.replace(SUB_CORE_STRIP_RE, "");
+  const bCore = prev1Txt.replace(SUB_CORE_STRIP_RE, "");
+  if (aCore.length < 4 || bCore.length === 0 || bCore.length > 4) return false;
+  return isSimilarSubtitle(curTxt, prev2Txt, { isVariety });
+}
+
 export function evaluateCaptureStep(opts: {
   data: Record<string, unknown>;
   nowStr: string;
@@ -353,14 +377,24 @@ export function evaluateCaptureStep(opts: {
         const prev2Txt = String(prev2SubEntry.subtitle || "");
         const dtB = nowT - Number(lastSubEntry.wall_ts || 0.0);
         const dtA = nowT - Number(prev2SubEntry.wall_ts || 0.0);
-        if (
+        const isJitterBounce =
           dtB >= 0 &&
           dtB <= 3.5 &&
           dtA >= 0 &&
           dtA <= 8.0 &&
           isSimilarSubtitle(subs, prev2Txt, { isVariety }) &&
-          isOcrJitterVariant(prev1Txt, prev2Txt, { isVariety, relaxed: true })
-        ) {
+          isOcrJitterVariant(prev1Txt, prev2Txt, { isVariety, relaxed: true });
+        const isHallucinationBounce = isTransientHallucinationBounce({
+          prev2Txt,
+          prev1Txt,
+          curTxt: subs,
+          dtB,
+          dtA,
+          prev1SeenCount: Number(lastSubEntry._seen_count || 1),
+          prev1Conf: lastSubEntry.ocr_conf ?? null,
+          isVariety,
+        });
+        if (isJitterBounce || isHallucinationBounce) {
           const idxToRemove = subtitlesBuf.indexOf(lastSubEntry);
           if (idxToRemove !== -1) subtitlesBuf.splice(idxToRemove, 1);
           recordSubVariant(prev2SubEntry, subs, nowT, subConf, isVariety);
@@ -691,15 +725,25 @@ export function formatContextPack(opts: {
       const prev1 = cleanSubs[cleanSubs.length - 1];
       const dtB = entryDeltaSec(prev1, cleanSubEvents[cleanSubEvents.length - 1].sec, s, sSec);
       const dtA = entryDeltaSec(prev2, cleanSubEvents[cleanSubEvents.length - 2].sec, s, sSec);
-      if (
+      const isJitterBounce =
         (dtB === null || (dtB >= 0 && dtB <= 4.0)) &&
         (dtA === null || (dtA >= 0 && dtA <= 8.0)) &&
         isSimilarSubtitle(txt, prev2.subtitle || "", { isVariety }) &&
         isOcrJitterVariant(prev1.subtitle || "", prev2.subtitle || "", {
           isVariety,
           relaxed: true,
-        })
-      ) {
+        });
+      const isHallucinationBounce = isTransientHallucinationBounce({
+        prev2Txt: prev2.subtitle || "",
+        prev1Txt: prev1.subtitle || "",
+        curTxt: txt,
+        dtB,
+        dtA,
+        prev1SeenCount: prev1._seen_count !== undefined ? Number(prev1._seen_count) : undefined,
+        prev1Conf: prev1.ocr_conf ?? null,
+        isVariety,
+      });
+      if (isJitterBounce || isHallucinationBounce) {
         cleanSubs.pop();
         const badEv = cleanSubEvents.pop()!;
         const idx = events.indexOf(badEv);
