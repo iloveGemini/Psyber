@@ -8,6 +8,11 @@ import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials, saveCredentials } from "../src/core/credentials.ts";
 import { parseLrcLines, getLyricWindow } from "../src/extensions/music/lyrics.ts";
 import type { NcmApiClient } from "../src/extensions/music/netease_provider.ts";
+import { registerMusicListenTool } from "../src/extensions/music/listen.ts";
+import {
+  DefaultPodcastTranscriber,
+  isAppleSpeechAnalyzerSupported,
+} from "../src/extensions/music/podcast_transcriber.ts";
 import { sanitizeCoverUrl } from "../src/extensions/music/resident_store.ts";
 import { MusicService, registerMusicTools } from "../src/extensions/music/service.ts";
 import { MusicError } from "../src/extensions/music/types.ts";
@@ -1670,7 +1675,7 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       // 4) music_search 拒未知 type；music_resident_library 拒非法 cover_url
       const badSearch = await runtime.registry.invoke(
         "music_search",
-        { query: "测试", type: "podcast" },
+        { query: "测试", type: "video" },
         toolCtx,
       );
       expect(badSearch.ok).toBe(false);
@@ -1694,10 +1699,10 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       );
       expect(badPodCover.ok).toBe(false);
 
-      // 5) resolveTrack 不再把 netease_dj: 错拼成 netease:netease_dj:
+      // 5) resolveTrack 拦截尚未接入的 rss_ep:，绝不误拼 netease: 前缀
       let unsupportedErr: unknown = null;
       try {
-        await runtime.music.resolveTrack("netease_dj:12345");
+        await runtime.music.resolveTrack("rss_ep:12345");
       } catch (err) {
         unsupportedErr = err;
       }
@@ -1756,6 +1761,710 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       expect(noDbRes.ok).toBe(false);
       expect(noDbRes.output).toContain("已阻止退回直接切播");
       expect(noDbMusic.getState().currentTrack?.id).toBe("netease:999");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 13 Phase 3：网易云播客全链路、冷启动 dj_program_detail 回退、三级离线转写与单飞锁、music_listen 双层听感与播客进度", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-phase3-"));
+    const clock = new VirtualClock(Date.UTC(2026, 11, 26, 20, 0, 0));
+    let subState = true;
+    let detailCalls = 0;
+    let appleSpeechCalls = 0;
+
+    const fakeNcm: NcmApiClient = {
+      login_qr_key: async () => ({ body: { code: 200, data: { unikey: "u" } } }),
+      login_qr_create: async () => ({ body: { code: 200, data: { qrurl: "https://example.com" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+      user_account: async () => ({ body: { code: 200, profile: { userId: 101, nickname: "播客听众" } } }),
+      cloudsearch: async ({ type }) => {
+        if (type === 1009) {
+          return {
+            body: {
+              code: 200,
+              result: {
+                djRadios: [
+                  {
+                    id: 77001,
+                    name: "深夜咖啡馆电台",
+                    desc: "聊书、电影与日常",
+                    picUrl: "http://p1.music.126.net/yh.jpg",
+                    category: "文化",
+                    programCount: 42,
+                    subCount: 1200,
+                    dj: { nickname: "林主播" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (type === 2000) {
+          return {
+            body: {
+              code: 200,
+              data: {
+                resources: [
+                  {
+                    resourceId: 88001,
+                    baseInfo: {
+                      id: 88001,
+                      name: "EP42 雨夜读诗",
+                      description: "今晚聊聊雨夜适合读的诗集",
+                      coverUrl: "http://p1.music.126.net/yh.jpg",
+                      duration: 2700000,
+                      mainTrackId: 55001,
+                      radio: { id: 77001, name: "深夜咖啡馆电台", dj: { nickname: "林主播" } },
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return { body: { code: 200, result: { songs: [] } } };
+      },
+      song_url_v1: async ({ id }) => {
+        if (String(id) === "55001" || String(id) === "55002") {
+          return {
+            body: {
+              code: 200,
+              data: [
+                {
+                  id: Number(id),
+                  url: "http://m701.music.126.net/yh.mp3",
+                  time: 2700000,
+                  freeTrialInfo: null,
+                },
+              ],
+            },
+          };
+        }
+        return { body: { code: 200, data: [] } };
+      },
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({ body: { code: 200 } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_playlist: async () => ({ body: { code: 200, playlist: [] } }),
+      playlist_detail: async () => ({ body: { code: 200 } }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      dj_sublist: async () => ({
+        body: {
+          code: 200,
+          djRadios: subState
+            ? [
+                {
+                  id: 77001,
+                  name: "深夜咖啡馆电台",
+                  desc: "聊书、电影与日常",
+                  picUrl: "http://p1.music.126.net/yh.jpg",
+                  programCount: 42,
+                  subCount: 1200,
+                  lastProgramName: "EP42 雨夜读诗",
+                  dj: { nickname: "林主播" },
+                },
+              ]
+            : [],
+        },
+      }),
+      dj_sub: async ({ t }) => {
+        subState = Number(t) === 1;
+        return { body: { code: 200 } };
+      },
+      dj_personalize_recommend: async () => ({
+        body: {
+          code: 200,
+          data: [
+            {
+              id: 77002,
+              name: "科技漫谈",
+              desc: "聊聊 AI 与工程",
+              programCount: 18,
+              subCount: 800,
+              dj: { nickname: "陈主播" },
+            },
+          ],
+        },
+      }),
+      record_recent_voice: async () => ({
+        body: {
+          code: 200,
+          data: {
+            list: [
+              {
+                playTime: clock.now() - 60_000,
+                data: {
+                  pubDJProgramData: {
+                    id: 88001,
+                    name: "EP42 雨夜读诗",
+                    duration: 2700000,
+                    mainTrackId: 55001,
+                    radio: { id: 77001, name: "深夜咖啡馆电台", dj: { nickname: "林主播" } },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      }),
+      dj_detail: async () => ({
+        body: {
+          code: 200,
+          data: {
+            id: 77001,
+            name: "深夜咖啡馆电台",
+            desc: "聊书、电影与日常",
+            programCount: 42,
+            subCount: 1200,
+            subed: subState,
+            dj: { nickname: "林主播" },
+          },
+        },
+      }),
+      dj_program: async ({ asc }) => {
+        const items = [
+          {
+            id: 88001,
+            name: "EP42 雨夜读诗",
+            description: "今晚聊聊雨夜适合读的诗集",
+            duration: 2700000,
+            mainTrackId: 55001,
+            serialNum: 42,
+            radio: { id: 77001, name: "深夜咖啡馆电台", dj: { nickname: "林主播" } },
+          },
+          {
+            id: 88002,
+            name: "EP41 冬日书单",
+            description: "五本适合冬天窝在沙发读的小书",
+            duration: 1800000,
+            mainTrackId: 55002,
+            serialNum: 41,
+            radio: { id: 77001, name: "深夜咖啡馆电台", dj: { nickname: "林主播" } },
+          },
+        ];
+        return {
+          body: {
+            code: 200,
+            count: 2,
+            more: false,
+            programs: asc ? [...items].reverse() : items,
+          },
+        };
+      },
+      dj_program_detail: async ({ id }) => {
+        detailCalls += 1;
+        return {
+          body: {
+            code: 200,
+            program: {
+              id: Number(id),
+              name: String(id) === "88002" ? "EP41 冬日书单" : "EP42 雨夜读诗",
+              description: "冷启动回退补全的节目简介",
+              duration: 2700000,
+              mainTrackId: String(id) === "88002" ? 55002 : 55001,
+              radio: { id: 77001, name: "深夜咖啡馆电台", dj: { nickname: "林主播" } },
+            },
+          },
+        };
+      },
+      voice_lyric: async ({ id }) => {
+        if (String(id) === "88002") {
+          return {
+            body: {
+              code: 200,
+              data: { lyric: "[00:00.00]欢迎收听冬日书单\n[00:12.50]第一本推荐的是散文集" },
+            },
+          };
+        }
+        return { body: { code: 200, data: { lyric: "" } } };
+      },
+    };
+
+    const fakeFetch: typeof fetch = (async () =>
+      new Response(new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01, 0x02, 0x03]), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      })) as unknown as typeof fetch;
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      ncmClient: fakeNcm,
+      fetchImpl: fakeFetch,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+
+    const token = `tok-${crypto.randomBytes(8).toString("hex")}`;
+    runtime.config.auth.devices.push({
+      deviceId: "dev-p3",
+      deviceName: "Phase3Test",
+      platform: "macos",
+      tokenHash: hashBearerToken(token),
+      createdAt: clock.now(),
+      lastSeenAt: clock.now(),
+    });
+    await saveConfig(dataDir, runtime.config);
+    const creds = await loadCredentials(dataDir);
+    creds.neteaseCookie = "MUSIC_U=phase3_cookie;";
+    await saveCredentials(dataDir, creds);
+
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+    const toolCtx = {
+      sessionId: "s-p3",
+      turnId: "t-p3",
+      mode: "chat" as const,
+      touchedMemoryPaths: new Set<string>(),
+      expressionCount: 0,
+      expressions: [],
+    };
+
+    try {
+      // 1) 冷启动解析 netease_dj:88002（无缓存时自动回退 dj_program_detail 补全 mainTrackId）
+      const parseRes = await runtime.app.request("/api/v1/music/parse?id=netease_dj:88002", { headers });
+      expect(parseRes.status).toBe(200);
+      const parseJson = (await parseRes.json()) as {
+        track: { id: string; resourceType?: string; mainTrackId?: string; streamUrl?: string };
+      };
+      expect(parseJson.track.id).toBe("netease_dj:88002");
+      expect(parseJson.track.resourceType).toBe("program");
+      expect(parseJson.track.mainTrackId).toBe("55002");
+      expect(parseJson.track.streamUrl).toBe("https://m701.music.126.net/yh.mp3");
+      expect(detailCalls).toBeGreaterThanOrEqual(1);
+
+      // 2) 播客订阅、取消订阅、推荐、详情、剧集列表（asc 切换）与搜索
+      const subRes = await runtime.app.request("/api/v1/music/podcasts/subscribed", { headers });
+      expect(subRes.status).toBe(200);
+      expect(((await subRes.json()) as { podcasts: Array<{ id: string }> }).podcasts[0]?.id).toBe(
+        "netease_dj_radio:77001",
+      );
+
+      const unsubRes = await runtime.app.request("/api/v1/music/podcasts/netease_dj_radio:77001/subscribe", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ subscribe: false }),
+      });
+      expect(unsubRes.status).toBe(200);
+      expect(subState).toBe(false);
+      await runtime.app.request("/api/v1/music/podcasts/netease_dj_radio:77001/subscribe", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ subscribe: true }),
+      });
+      expect(subState).toBe(true);
+
+      const recRes = await runtime.app.request("/api/v1/music/podcasts/recommend", { headers });
+      expect(((await recRes.json()) as { podcasts: Array<{ id: string }> }).podcasts[0]?.id).toBe(
+        "netease_dj_radio:77002",
+      );
+
+      const detailRes = await runtime.app.request("/api/v1/music/podcasts/netease_dj_radio:77001", {
+        headers,
+      });
+      expect(((await detailRes.json()) as { podcast: { title: string } }).podcast.title).toBe(
+        "深夜咖啡馆电台",
+      );
+
+      const progsAscRes = await runtime.app.request(
+        "/api/v1/music/podcasts/netease_dj_radio:77001/programs?asc=true",
+        { headers },
+      );
+      const progsAsc = (await progsAscRes.json()) as {
+        asc: boolean;
+        programs: Array<{ id: string }>;
+      };
+      expect(progsAsc.asc).toBe(true);
+      expect(progsAsc.programs[0]?.id).toBe("netease_dj:88002");
+
+      const searchPodRes = await runtime.app.request("/api/v1/music/search?q=深夜&type=podcast", {
+        headers,
+      });
+      expect(((await searchPodRes.json()) as { podcasts: Array<{ id: string }> }).podcasts[0]?.id).toBe(
+        "netease_dj_radio:77001",
+      );
+      const searchVoiceRes = await runtime.app.request("/api/v1/music/search?q=雨夜&type=voice", {
+        headers,
+      });
+      expect(((await searchVoiceRes.json()) as { voices: Array<{ id: string }> }).voices[0]?.id).toBe(
+        "netease_dj:88001",
+      );
+
+      // 3) 播客断点上报 & 最近收听融合
+      const saveProgRes = await runtime.app.request("/api/v1/music/podcasts/progress", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          programId: "netease_dj:88001",
+          radioId: "netease_dj_radio:77001",
+          positionSec: 1100,
+          durationSec: 2700,
+        }),
+      });
+      expect(saveProgRes.status).toBe(200);
+
+      const recentPodRes = await runtime.app.request("/api/v1/music/podcasts/recent", { headers });
+      const recentPods = (await recentPodRes.json()) as {
+        items: Array<{ programId: string; positionSec: number; completed: boolean }>;
+      };
+      expect(recentPods.items[0]?.programId).toBe("netease_dj:88001");
+      expect(recentPods.items[0]?.positionSec).toBe(1100);
+      expect(recentPods.items[0]?.completed).toBe(false);
+
+      // 4) getContextLine 播客进度（MM:SS / MM:SS）
+      await runtime.music.updateState(
+        {
+          soundTrackMode: "music",
+          isPlaying: true,
+          currentTrack: {
+            id: "netease_dj:88001",
+            source: "netease_dj",
+            title: "EP42 雨夜读诗",
+            artist: "林主播",
+            durationSec: 2700,
+            resourceType: "program",
+            radioId: "netease_dj_radio:77001",
+          },
+          positionSec: 1100,
+          durationSec: 2700,
+        },
+        { emitter: "client" },
+      );
+      const podCtxLine = runtime.music.getContextLine() ?? "";
+      expect(podCtxLine).toContain("播客");
+      expect(podCtxLine).toContain("18:20 / 45:00");
+
+      // 5) Tier 1 网易云 voice_lyric 直接命中 + music_listen 双层听感（默认 transcript）
+      const listenTranscriptRes = await runtime.registry.invoke(
+        "music_listen",
+        { id: "netease_dj:88002" },
+        toolCtx,
+      );
+      expect(listenTranscriptRes.ok).toBe(true);
+      expect(listenTranscriptRes.output).toContain("netease_voice_lyric");
+      expect(listenTranscriptRes.output).toContain("欢迎收听冬日书单");
+      expect(runtime.music.getPodcastProgress("resident", "netease_dj:88002")).not.toBeNull();
+
+      // 播客 mode='audio' 超 12 分钟未切片触发硬护栏提示
+      const listenLongAudio = await runtime.registry.invoke(
+        "music_listen",
+        { id: "netease_dj:88002", mode: "audio" },
+        toolCtx,
+      );
+      expect(listenLongAudio.ok).toBe(false);
+      expect(listenLongAudio.output).toContain("transcript");
+
+      // 6) music_search(type='podcast'|'voice') & music_playlist(owner='user', action='podcasts')
+      const toolSearchPod = await runtime.registry.invoke(
+        "music_search",
+        { query: "深夜", type: "podcast" },
+        toolCtx,
+      );
+      expect(toolSearchPod.ok).toBe(true);
+      expect(toolSearchPod.output).toContain("netease_dj_radio:77001");
+
+      const toolUserPods = await runtime.registry.invoke(
+        "music_playlist",
+        { owner: "user", action: "podcasts" },
+        toolCtx,
+      );
+      expect(toolUserPods.ok).toBe(true);
+      expect(toolUserPods.output).toContain("深夜咖啡馆电台");
+
+      // 7) DefaultPodcastTranscriber 单元测试：Tier 2 Apple SpeechAnalyzer + 单飞锁 + 非 macOS 26 降级 + 3h 护栏
+      expect(isAppleSpeechAnalyzerSupported("darwin", "25.5.1")).toBe(true);
+      expect(isAppleSpeechAnalyzerSupported("darwin", "24.6.0")).toBe(false);
+      expect(isAppleSpeechAnalyzerSupported("linux", "25.0.0")).toBe(false);
+
+      const store = runtime.music.requireResidentStore();
+      const mac26Transcriber = new DefaultPodcastTranscriber(store, {
+        platform: "darwin",
+        darwinRelease: "25.5.1",
+        fetchFn: fakeFetch,
+        runAppleSpeech: async () => {
+          appleSpeechCalls += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return {
+            engine: "apple_speech",
+            language: "zh-CN",
+            segments: [
+              { startSec: 0, endSec: 6, text: "这是离线转写的第一段" },
+              { startSec: 6, endSec: 15, text: "这是第二段内容" },
+            ],
+          };
+        },
+      });
+      const req1 = {
+        programId: "netease_dj:88001",
+        resolveProgram: async () => ({
+          id: "netease_dj:88001",
+          source: "netease_dj",
+          radioId: "netease_dj_radio:77001",
+          radioTitle: "深夜咖啡馆电台",
+          title: "EP42 雨夜读诗",
+          host: "林主播",
+          description: "",
+          durationSec: 2700,
+          streamUrl: "http://m701.music.126.net/yh.mp3",
+        }),
+      };
+      // 并发触发两次，单飞锁保证底层 Apple Speech 只执行 1 次
+      const [tRes1, tRes2] = await Promise.all([
+        mac26Transcriber.ensureTranscript(req1),
+        mac26Transcriber.ensureTranscript(req1),
+      ]);
+      expect(tRes1.status).toBe("ready");
+      expect(tRes2.status).toBe("ready");
+      expect(appleSpeechCalls).toBe(1);
+      expect(tRes1.transcript?.engine).toBe("apple_speech");
+
+      // 3 小时超长护栏
+      const tooLongRes = await mac26Transcriber.ensureTranscript({
+        programId: "netease_dj:88099",
+        resolveProgram: async () => ({
+          id: "netease_dj:88099",
+          source: "netease_dj",
+          radioId: "netease_dj_radio:77001",
+          radioTitle: "超长特辑",
+          title: "4小时马拉松",
+          host: "林主播",
+          description: "",
+          durationSec: 4 * 3600,
+          streamUrl: "http://m701.music.126.net/yh.mp3",
+        }),
+      });
+      expect(tooLongRes.status).toBe("failed");
+      expect(tooLongRes.error).toContain("3 小时");
+
+      // 非 macOS 26 优雅降级
+      const legacyTranscriber = new DefaultPodcastTranscriber(store, {
+        platform: "darwin",
+        darwinRelease: "24.5.0",
+        fetchFn: fakeFetch,
+      });
+      const legacyRes = await legacyTranscriber.ensureTranscript({
+        programId: "netease_dj:88098",
+        resolveProgram: async () => null,
+      });
+      expect(legacyRes.status).toBe("failed");
+      expect(legacyRes.error).toContain("macOS 26+");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 13 Phase 3 审查回归：force 重转写状态优先 running、非 http 协议拦截、下载超时保护与 >15MB 播客片段裁剪", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-p3-review-"));
+    const clock = new VirtualClock(Date.UTC(2026, 11, 26, 21, 0, 0));
+
+    const fakeNcm: NcmApiClient = {
+      login_qr_key: async () => ({ body: { code: 200, data: { unikey: "u" } } }),
+      login_qr_create: async () => ({ body: { code: 200, data: { qrurl: "https://example.com" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+      user_account: async () => ({ body: { code: 200, profile: { userId: 102, nickname: "回归听众" } } }),
+      cloudsearch: async () => ({ body: { code: 200, result: { songs: [] } } }),
+      song_url_v1: async ({ id }) => ({
+        body: {
+          code: 200,
+          data: [{ id: Number(id), url: "http://m701.music.126.net/yh.mp3", time: 3600000 }],
+        },
+      }),
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({ body: { code: 200 } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_playlist: async () => ({ body: { code: 200, playlist: [] } }),
+      playlist_detail: async () => ({ body: { code: 200 } }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      dj_program_detail: async ({ id }) => ({
+        body: {
+          code: 200,
+          program: {
+            id: Number(id),
+            name: "EP99 超大音频播客",
+            description: "时长 60 分钟，完整音频超 15 MB",
+            duration: 3600000,
+            mainTrackId: 66001,
+            radio: { id: 77099, name: "长电台", dj: { nickname: "主播" } },
+          },
+        },
+      }),
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      ncmClient: fakeNcm,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+
+    try {
+      const store = runtime.music.requireResidentStore();
+      const okFetch: typeof fetch = (async () =>
+        new Response(new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01, 0x02, 0x03]), {
+          status: 200,
+          headers: { "content-type": "audio/mpeg" },
+        })) as unknown as typeof fetch;
+
+      // 1) force: true 重新转写期间，getStatus() 必须返回 running 而非旧缓存 ready，完成后落库新文稿
+      store.saveTranscript({
+        programId: "netease_dj:99010",
+        source: "netease_dj",
+        engine: "apple_speech",
+        language: "zh-CN",
+        segments: [{ startSec: 0, endSec: 5, text: "旧版文稿" }],
+      });
+      let releaseSpeech!: () => void;
+      const speechGate = new Promise<void>((resolve) => {
+        releaseSpeech = resolve;
+      });
+      const forceTranscriber = new DefaultPodcastTranscriber(store, {
+        platform: "darwin",
+        darwinRelease: "25.5.1",
+        fetchFn: okFetch,
+        runAppleSpeech: async () => {
+          await speechGate;
+          return {
+            engine: "apple_speech",
+            language: "zh-CN",
+            segments: [{ startSec: 0, endSec: 8, text: "新版重转写文稿" }],
+          };
+        },
+      });
+      const forcePromise = forceTranscriber.ensureTranscript({
+        programId: "netease_dj:99010",
+        force: true,
+        resolveProgram: async () => ({
+          id: "netease_dj:99010",
+          source: "netease_dj",
+          radioId: "netease_dj_radio:77099",
+          radioTitle: "长电台",
+          title: "重转写测试",
+          host: "主播",
+          description: "",
+          durationSec: 600,
+          streamUrl: "http://m701.music.126.net/yh.mp3",
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(forceTranscriber.getStatus("netease_dj:99010").status).toBe("running");
+      releaseSpeech();
+      const forceDone = await forcePromise;
+      expect(forceDone.status).toBe("ready");
+      expect(forceDone.transcript?.fullText).toBe("新版重转写文稿");
+
+      // 2) 非 http:/https: 协议的 streamUrl 被拒绝
+      const badProtoRes = await forceTranscriber.ensureTranscript({
+        programId: "netease_dj:99011",
+        resolveProgram: async () => ({
+          id: "netease_dj:99011",
+          source: "netease_dj",
+          radioId: "netease_dj_radio:77099",
+          radioTitle: "长电台",
+          title: "非法协议测试",
+          host: "主播",
+          description: "",
+          durationSec: 600,
+          streamUrl: "file:///etc/passwd",
+        }),
+      });
+      expect(badProtoRes.status).toBe("failed");
+      expect(badProtoRes.error).toContain("不支持的播客音频协议");
+
+      // 3) 下载超时（downloadTimeoutMs）触发 AbortSignal 并优雅失败
+      const stalledFetch: typeof fetch = ((_url: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("aborted")),
+            { once: true },
+          );
+        })) as unknown as typeof fetch;
+      const timeoutTranscriber = new DefaultPodcastTranscriber(store, {
+        platform: "darwin",
+        darwinRelease: "25.5.1",
+        downloadTimeoutMs: 30,
+        fetchFn: stalledFetch,
+      });
+      const timeoutRes = await timeoutTranscriber.ensureTranscript({
+        programId: "netease_dj:99012",
+        resolveProgram: async () => ({
+          id: "netease_dj:99012",
+          source: "netease_dj",
+          radioId: "netease_dj_radio:77099",
+          radioTitle: "长电台",
+          title: "超时测试",
+          host: "主播",
+          description: "",
+          durationSec: 600,
+          streamUrl: "http://m701.music.126.net/yh.mp3",
+        }),
+      });
+      expect(timeoutRes.status).toBe("failed");
+      expect(timeoutRes.error).toContain("超时");
+
+      // 4) music_listen 播客片段模式（mode='audio' + start_sec/duration_sec）支持 >15 MB 原始长音频经裁剪后成功聆听
+      const bigBuf = new Uint8Array(16 * 1024 * 1024);
+      bigBuf.set([0x49, 0x44, 0x33, 0x03], 0);
+      const bigFetch: typeof fetch = (async () =>
+        new Response(bigBuf, {
+          status: 200,
+          headers: {
+            "content-type": "audio/mpeg",
+            "content-length": String(bigBuf.byteLength),
+          },
+        })) as unknown as typeof fetch;
+      let clippedInputSize = 0;
+      const localReg = new ToolRegistry();
+      registerMusicListenTool(localReg, runtime.music, {
+        media: runtime.media,
+        clock,
+        fetchImpl: bigFetch,
+        clipImpl: async (input) => {
+          clippedInputSize = input.bytes?.byteLength ?? 0;
+          return {
+            bytes: new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+            mimeType: "audio/mp4",
+          };
+        },
+      });
+      const clipRes = await localReg.invoke(
+        "music_listen",
+        { id: "netease_dj:99013", mode: "audio", start_sec: 120, duration_sec: 30 },
+        {
+          sessionId: "s-p3r",
+          turnId: "t-p3r",
+          mode: "chat",
+          touchedMemoryPaths: new Set<string>(),
+          expressionCount: 0,
+          expressions: [],
+        },
+      );
+      expect(clipRes.ok).toBe(true);
+      expect(clippedInputSize).toBe(16 * 1024 * 1024);
+      expect(clipRes.output).toContain("回溯片段");
     } finally {
       await runtime.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

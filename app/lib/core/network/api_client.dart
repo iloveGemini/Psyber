@@ -612,6 +612,89 @@ abstract class PsyberApiClient {
     int limit = 50,
   });
 
+  /// Spec 13 Phase 3：已订阅的网易云播客列表（GET /api/v1/music/podcasts/subscribed）。
+  Future<List<PodcastRadioView>> getSubscribedPodcasts(
+    ConnectionProfile profile,
+  );
+
+  /// Spec 13 Phase 3：订阅/取消订阅播客（POST /api/v1/music/podcasts/:rid/subscribe）。
+  Future<bool> subscribePodcast(
+    ConnectionProfile profile, {
+    required String rid,
+    required bool subscribe,
+  });
+
+  /// Spec 13 Phase 3：推荐播客列表（GET /api/v1/music/podcasts/recommend）。
+  Future<List<PodcastRadioView>> getRecommendPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  });
+
+  /// Spec 13 Phase 3：最近播放的播客声音（GET /api/v1/music/podcasts/recent）。
+  Future<List<PodcastRecentItemView>> getRecentPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  });
+
+  /// Spec 13 Phase 3：搜索播客节目单（GET /api/v1/music/search?type=podcast）。
+  Future<List<PodcastRadioView>> searchPodcasts(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  });
+
+  /// Spec 13 Phase 3：搜索播客声音单期（GET /api/v1/music/search?type=voice）。
+  Future<List<PodcastProgramView>> searchVoices(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  });
+
+  /// Spec 13 Phase 3：获取播客详情（GET /api/v1/music/podcasts/:rid）。
+  Future<PodcastRadioView?> getPodcastDetail(
+    ConnectionProfile profile,
+    String rid,
+  );
+
+  /// Spec 13 Phase 3：分页获取播客单期列表（GET /api/v1/music/podcasts/:rid/programs）。
+  Future<PodcastProgramsPageView> getPodcastPrograms(
+    ConnectionProfile profile,
+    String rid, {
+    int limit = 30,
+    int offset = 0,
+    bool asc = false,
+  });
+
+  /// Spec 13 Phase 3：读取单期断点进度（GET /api/v1/music/podcasts/progress?actor=user&programId=...）。
+  Future<PodcastProgressView?> getPodcastProgress(
+    ConnectionProfile profile,
+    String programId,
+  );
+
+  /// Spec 13 Phase 3：保存单期断点进度（POST /api/v1/music/podcasts/progress）。
+  Future<PodcastProgressView?> savePodcastProgress(
+    ConnectionProfile profile, {
+    required String programId,
+    String? radioId,
+    required double positionSec,
+    double? durationSec,
+    bool completed = false,
+  });
+
+  /// Spec 13 Phase 3：查询离线转写状态与文稿（GET /api/v1/music/podcasts/:programId/transcript）。
+  Future<PodcastTranscriptStatusView> getPodcastTranscript(
+    ConnectionProfile profile,
+    String programId,
+  );
+
+  /// Spec 13 Phase 3：触发离线转写（POST /api/v1/music/podcasts/:programId/transcript）。
+  Future<PodcastTranscriptStatusView> triggerPodcastTranscription(
+    ConnectionProfile profile,
+    String programId, {
+    String? locale,
+    bool force = false,
+  });
+
   /// 架子 Phase 1a/1b（Spec 07 §7.1–7.2）：列出指定品类作品（screen / music / all）。
   Future<List<HubItemSummary>> listHubItems(
     ConnectionProfile profile, {
@@ -3140,6 +3223,282 @@ class HttpPsyberApiClient implements PsyberApiClient {
             .where((e) => e.trackId.isNotEmpty)
             .toList(growable: false)
         : const <ResidentMusicHistoryItemView>[];
+  }
+
+  @override
+  Future<List<PodcastRadioView>> getSubscribedPodcasts(
+    ConnectionProfile profile,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/subscribed',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['podcasts'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(PodcastRadioView.fromJson)
+            .where((r) => r.id.isNotEmpty)
+            .toList(growable: false)
+        : const <PodcastRadioView>[];
+  }
+
+  @override
+  Future<bool> subscribePodcast(
+    ConnectionProfile profile, {
+    required String rid,
+    required bool subscribe,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/${Uri.encodeComponent(rid)}/subscribe',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {'subscribe': subscribe},
+    );
+    return json['ok'] == true;
+  }
+
+  @override
+  Future<List<PodcastRadioView>> getRecommendPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/recommend',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['podcasts'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(PodcastRadioView.fromJson)
+            .where((r) => r.id.isNotEmpty)
+            .toList(growable: false)
+        : const <PodcastRadioView>[];
+  }
+
+  @override
+  Future<List<PodcastRecentItemView>> getRecentPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/recent',
+    ).replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(PodcastRecentItemView.fromJson)
+            .where((item) => item.program.id.isNotEmpty)
+            .toList(growable: false)
+        : const <PodcastRecentItemView>[];
+  }
+
+  @override
+  Future<List<PodcastRadioView>> searchPodcasts(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/search',
+    ).replace(queryParameters: {
+      'q': query,
+      'type': 'podcast',
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['podcasts'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(PodcastRadioView.fromJson)
+            .where((r) => r.id.isNotEmpty)
+            .toList(growable: false)
+        : const <PodcastRadioView>[];
+  }
+
+  @override
+  Future<List<PodcastProgramView>> searchVoices(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/search',
+    ).replace(queryParameters: {
+      'q': query,
+      'type': 'voice',
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['voices'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(PodcastProgramView.fromJson)
+            .where((p) => p.id.isNotEmpty)
+            .toList(growable: false)
+        : const <PodcastProgramView>[];
+  }
+
+  @override
+  Future<PodcastRadioView?> getPodcastDetail(
+    ConnectionProfile profile,
+    String rid,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/${Uri.encodeComponent(rid)}',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['podcast'];
+    return raw is Map<String, dynamic> ? PodcastRadioView.fromJson(raw) : null;
+  }
+
+  @override
+  Future<PodcastProgramsPageView> getPodcastPrograms(
+    ConnectionProfile profile,
+    String rid, {
+    int limit = 30,
+    int offset = 0,
+    bool asc = false,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/${Uri.encodeComponent(rid)}/programs',
+    ).replace(queryParameters: {
+      'limit': '$limit',
+      'offset': '$offset',
+      'asc': asc ? 'true' : 'false',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return PodcastProgramsPageView.fromJson(json);
+  }
+
+  @override
+  Future<PodcastProgressView?> getPodcastProgress(
+    ConnectionProfile profile,
+    String programId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/progress',
+    ).replace(queryParameters: {'actor': 'user', 'programId': programId});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['progress'];
+    return raw is Map<String, dynamic>
+        ? PodcastProgressView.fromJson(raw)
+        : null;
+  }
+
+  @override
+  Future<PodcastProgressView?> savePodcastProgress(
+    ConnectionProfile profile, {
+    required String programId,
+    String? radioId,
+    required double positionSec,
+    double? durationSec,
+    bool completed = false,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/progress',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'programId': programId,
+        if (radioId != null && radioId.isNotEmpty) 'radioId': radioId,
+        'positionSec': positionSec,
+        if (durationSec != null && durationSec > 0) 'durationSec': durationSec,
+        'completed': completed,
+      },
+    );
+    final raw = json['progress'];
+    return raw is Map<String, dynamic>
+        ? PodcastProgressView.fromJson(raw)
+        : null;
+  }
+
+  @override
+  Future<PodcastTranscriptStatusView> getPodcastTranscript(
+    ConnectionProfile profile,
+    String programId,
+  ) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/${Uri.encodeComponent(programId)}/transcript',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    if (json.isEmpty) {
+      return PodcastTranscriptStatusView(programId: programId);
+    }
+    return PodcastTranscriptStatusView.fromJson(json);
+  }
+
+  @override
+  Future<PodcastTranscriptStatusView> triggerPodcastTranscription(
+    ConnectionProfile profile,
+    String programId, {
+    String? locale,
+    bool force = false,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/podcasts/${Uri.encodeComponent(programId)}/transcript',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      timeout: const Duration(seconds: 30),
+      body: {
+        if (locale != null && locale.isNotEmpty) 'language': locale,
+        if (force) 'force': true,
+      },
+    );
+    if (json.isEmpty) {
+      return PodcastTranscriptStatusView(programId: programId);
+    }
+    return PodcastTranscriptStatusView.fromJson(json);
   }
 
   @override

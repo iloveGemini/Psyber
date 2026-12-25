@@ -1,14 +1,18 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/music/music_controller.dart';
-import 'package:psyber_app/core/network/api_client.dart' show ApiException;
+import 'package:psyber_app/core/network/api_client.dart' show ApiException, HttpPsyberApiClient;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
 import 'package:psyber_app/features/music/music_comments_sheet.dart';
 import 'package:psyber_app/features/music/music_cover_art.dart';
+import 'package:psyber_app/features/music/music_now_playing_page.dart';
 import 'package:psyber_app/features/music/music_track_tile.dart';
 import 'package:psyber_app/features/music/turntable_player_page.dart';
 import 'package:psyber_app/features/shell/room_shell.dart';
@@ -19,13 +23,20 @@ import 'package:psyber_app/shared/theme.dart';
 import 'psyber_app_test.dart' show FakePsyberApiClient;
 
 class _TestMusicBridge implements MusicPlatformBridge {
+  void Function(Map<String, dynamic> event)? _handler;
   final List<Map<String, Object?>> playCalls = <Map<String, Object?>>[];
   final List<String> noiseCalls = <String>[];
+  final List<double> rateCalls = <double>[];
+  final List<double> seekByCalls = <double>[];
   int pauseCount = 0;
   int stopCount = 0;
 
+  void emitNative(Map<String, dynamic> event) => _handler?.call(event);
+
   @override
-  void setEventHandler(void Function(Map<String, dynamic> event)? handler) {}
+  void setEventHandler(void Function(Map<String, dynamic> event)? handler) {
+    _handler = handler;
+  }
 
   @override
   Future<void> playTrack({
@@ -43,6 +54,8 @@ class _TestMusicBridge implements MusicPlatformBridge {
       'title': title,
       'artist': artist,
       'coverUrl': coverUrl,
+      'positionSec': positionSec,
+      'durationSec': durationSec,
     });
   }
 
@@ -57,6 +70,12 @@ class _TestMusicBridge implements MusicPlatformBridge {
 
   @override
   Future<void> seek(double positionSec) async {}
+
+  @override
+  Future<void> setPlaybackRate(double rate) async => rateCalls.add(rate);
+
+  @override
+  Future<void> seekBy(double deltaSec) async => seekByCalls.add(deltaSec);
 
   @override
   Future<void> stop() async => stopCount += 1;
@@ -1009,6 +1028,559 @@ void main() {
       expect(find.text('歌曲 0'), findsNothing);
     },
   );
+
+  test('Phase 3: 播客倍速控制、切回普通歌曲自动归零 1.0x 与 ±15s seekBy / remoteSkip', () async {
+    final api = FakePsyberApiClient();
+    final bridge = _TestMusicBridge();
+    const profile = ConnectionProfile(
+      baseUrl: 'https://example.com',
+      token: 'tok',
+      deviceId: 'dev-p3-rate',
+      instanceId: 'inst-p3-rate',
+      deviceName: 'Mac',
+    );
+    final music = MusicController(
+      api: api,
+      getProfile: () => profile,
+      bridge: bridge,
+    );
+    addTearDown(music.dispose);
+
+    const podcast = MusicTrackView(
+      id: 'netease_dj:7001',
+      source: 'netease_dj',
+      externalId: '7001',
+      title: '随机波动 Ep.1',
+      artist: '主播',
+      album: '随机波动',
+      durationSec: 1800,
+      streamUrl: 'http://m701.music.126.net/yh.mp3',
+      resourceType: 'program',
+      radioId: 'netease_dj_radio:3001',
+    );
+    const song = MusicTrackView(
+      id: 'netease:8001',
+      source: 'netease',
+      externalId: '8001',
+      title: '晴天',
+      artist: '周杰伦',
+      durationSec: 260,
+      streamUrl: 'http://m701.music.126.net/yh.mp3',
+    );
+
+    expect(podcast.isPodcast, isTrue);
+    expect(song.isPodcast, isFalse);
+
+    await music.playTrack(podcast);
+    await music.setPlaybackRate(1.5);
+    expect(music.playbackRate, 1.5);
+    expect(bridge.rateCalls.last, 1.5);
+
+    // ±15s 快进与锁屏 remoteSkip
+    await music.seekBy(15);
+    expect(music.positionSec, 15);
+    expect(bridge.seekByCalls.last, 15);
+
+    bridge.emitNative(<String, dynamic>{'type': 'remoteSkip', 'deltaSec': -15});
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(music.positionSec, 0);
+    expect(bridge.seekByCalls.last, -15);
+
+    // 切回普通歌曲时倍速自动归零 1.0x
+    await music.playTrack(song);
+    expect(music.playbackRate, 1.0);
+    expect(bridge.rateCalls.last, 1.0);
+  });
+
+  test('Phase 3: 播客断点续播自动恢复与暂停/播完进度保存', () async {
+    final api = FakePsyberApiClient();
+    api.podcastProgressByProgram['netease_dj:7002'] = const PodcastProgressView(
+      programId: 'netease_dj:7002',
+      radioId: 'netease_dj_radio:3002',
+      positionSec: 120,
+      durationSec: 1800,
+      completed: false,
+    );
+    final bridge = _TestMusicBridge();
+    const profile = ConnectionProfile(
+      baseUrl: 'https://example.com',
+      token: 'tok',
+      deviceId: 'dev-p3-resume',
+      instanceId: 'inst-p3-resume',
+      deviceName: 'Mac',
+    );
+    final music = MusicController(
+      api: api,
+      getProfile: () => profile,
+      bridge: bridge,
+    );
+    addTearDown(music.dispose);
+
+    const podcast = MusicTrackView(
+      id: 'netease_dj:7002',
+      source: 'netease_dj',
+      externalId: '7002',
+      title: '声动早咖啡',
+      artist: '声动活泼',
+      album: '声动早咖啡',
+      durationSec: 1800,
+      streamUrl: 'http://m701.music.126.net/yh.mp3',
+      resourceType: 'program',
+      radioId: 'netease_dj_radio:3002',
+    );
+
+    await music.playTrack(podcast);
+    expect(bridge.playCalls.last['positionSec'], 120.0);
+
+    // 模拟播放推进到 300 秒后暂停 -> 自动保存进度
+    bridge.emitNative(<String, dynamic>{
+      'type': 'progress',
+      'positionSec': 300.0,
+      'durationSec': 1800.0,
+    });
+    await music.togglePlay();
+    expect(
+      api.savedPodcastProgressCalls.any(
+        (c) => c['programId'] == 'netease_dj:7002' && c['positionSec'] == 300.0 && c['completed'] == false,
+      ),
+      isTrue,
+    );
+
+    // 播完 -> 保存 completed: true
+    bridge.emitNative(<String, dynamic>{'type': 'ended'});
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(
+      api.savedPodcastProgressCalls.any(
+        (c) => c['programId'] == 'netease_dj:7002' && c['completed'] == true,
+      ),
+      isTrue,
+    );
+  });
+
+  testWidgets('Phase 3: 唱片机「播客」Tab 渲染最近收听、订阅与推荐并支持展开详情页', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final api = FakePsyberApiClient();
+    api.musicOverview = const MusicOverviewView(
+      enabled: true,
+      neteaseAuth: NeteaseAuthStatusView(
+        enabled: true,
+        isLoggedIn: true,
+        nickname: 'Joy',
+        userId: 1001,
+      ),
+    );
+    const radio = PodcastRadioView(
+      id: 'netease_dj_radio:9001',
+      externalId: '9001',
+      title: '故事FM',
+      host: '爱哲',
+      category: '人文',
+      programCount: 2,
+      subscribed: true,
+    );
+    const prog1 = PodcastProgramView(
+      id: 'netease_dj:9101',
+      externalId: '9101',
+      radioId: 'netease_dj_radio:9001',
+      radioTitle: '故事FM',
+      title: 'E100 城市漫游者',
+      host: '爱哲',
+      durationSec: 1200,
+      serialNum: 100,
+    );
+    api.subscribedPodcasts = const <PodcastRadioView>[radio];
+    api.recommendPodcasts = const <PodcastRadioView>[radio];
+    api.recentPodcasts = const <PodcastRecentItemView>[
+      PodcastRecentItemView(program: prog1, positionSec: 240, completed: false),
+    ];
+    api.podcastProgramsByRadio['netease_dj_radio:9001'] = const <PodcastProgramView>[prog1];
+
+    const profile = ConnectionProfile(
+      baseUrl: 'https://example.com',
+      token: 'tok',
+      deviceId: 'dev-p3-ui',
+      instanceId: 'inst-p3-ui',
+      deviceName: 'Mac',
+    );
+    final bridge = _TestMusicBridge();
+    final controller = AppController(
+      api: api,
+      storage: MemorySessionStorage(profile),
+      musicBridge: bridge,
+    );
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+    await controller.initialize();
+    await controller.musicController.refreshOverview();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: TurntablePlayerPage(
+            controller: controller,
+            isVisible: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('turntable_tab_podcast')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('最近收听'), findsOneWidget);
+    expect(find.text('我的订阅'), findsOneWidget);
+    expect(find.text('E100 城市漫游者'), findsOneWidget);
+    expect(find.text('故事FM'), findsWidgets);
+
+    // 点开播客进入详情页
+    await tester.tap(find.text('故事FM').first);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('podcast_detail_sort_btn')), findsOneWidget);
+    expect(find.text('倒序'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('podcast_detail_sort_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('正序'), findsOneWidget);
+  });
+
+  test('Phase 3 审查回归：HttpPsyberApiClient 与服务端播客 11 条接口及扁平/嵌套 JSON 契约一致', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+
+    final recorded = <String, Map<String, Object?>>{};
+    server.listen((HttpRequest req) async {
+      final rawBody = await utf8.decoder.bind(req).join();
+      final body = rawBody.isEmpty
+          ? const <String, dynamic>{}
+          : (jsonDecode(rawBody) as Map<String, dynamic>);
+      final path = Uri.decodeComponent(req.uri.path);
+      final qp = req.uri.queryParameters;
+      recorded['${req.method} $path'] = <String, Object?>{'query': qp, 'body': body};
+
+      Map<String, dynamic> resp;
+      if (req.method == 'GET' && path == '/api/v1/music/podcasts/subscribed') {
+        resp = <String, dynamic>{
+          'podcasts': [
+            {
+              'id': 'netease_dj_radio:77001',
+              'source': 'netease_dj_radio',
+              'title': '深夜咖啡馆电台',
+              'host': '林主播',
+              'programCount': 42,
+              'subCount': 1200,
+            },
+          ],
+        };
+      } else if (req.method == 'POST' && path == '/api/v1/music/podcasts/netease_dj_radio:77001/subscribe') {
+        resp = <String, dynamic>{'ok': true, 'subscribed': body['subscribe'] == true};
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/recommend') {
+        resp = <String, dynamic>{
+          'podcasts': [
+            {
+              'id': 'netease_dj_radio:77002',
+              'source': 'netease_dj_radio',
+              'title': '科技漫谈',
+              'host': '陈主播',
+            },
+          ],
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/recent') {
+        resp = <String, dynamic>{
+          'items': [
+            {
+              'programId': 'netease_dj:88001',
+              'radioId': 'netease_dj_radio:77001',
+              'title': 'EP42 雨夜读诗',
+              'radioTitle': '深夜咖啡馆电台',
+              'host': '林主播',
+              'durationSec': 2700,
+              'mainTrackId': '55001',
+              'playedAt': 1700000000000,
+              'positionSec': 1100,
+              'completed': false,
+            },
+          ],
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/search' && qp['type'] == 'podcast') {
+        resp = <String, dynamic>{
+          'podcasts': [
+            {'id': 'netease_dj_radio:77001', 'title': '深夜咖啡馆电台', 'host': '林主播'},
+          ],
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/search' && qp['type'] == 'voice') {
+        resp = <String, dynamic>{
+          'voices': [
+            {
+              'id': 'netease_dj:88001',
+              'radioId': 'netease_dj_radio:77001',
+              'radioTitle': '深夜咖啡馆电台',
+              'title': 'EP42 雨夜读诗',
+              'host': '林主播',
+              'durationSec': 2700,
+              'createTime': 1700000001000,
+            },
+          ],
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/netease_dj_radio:77001') {
+        resp = <String, dynamic>{
+          'podcast': {
+            'id': 'netease_dj_radio:77001',
+            'title': '深夜咖啡馆电台',
+            'host': '林主播',
+            'programCount': 42,
+          },
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/netease_dj_radio:77001/programs') {
+        resp = <String, dynamic>{
+          'radioId': 'netease_dj_radio:77001',
+          'total': 2,
+          'limit': 30,
+          'offset': 0,
+          'asc': true,
+          'hasMore': false,
+          'programs': [
+            {
+              'id': 'netease_dj:88002',
+              'radioId': 'netease_dj_radio:77001',
+              'radioTitle': '深夜咖啡馆电台',
+              'title': 'EP41 冬日书单',
+              'host': '林主播',
+              'durationSec': 1800,
+              'createTime': 1700000002000,
+            },
+          ],
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/progress') {
+        resp = <String, dynamic>{
+          'progress': {
+            'actor': 'user',
+            'programId': qp['programId'],
+            'radioId': 'netease_dj_radio:77001',
+            'positionSec': 600,
+            'durationSec': 2700,
+            'completed': false,
+          },
+        };
+      } else if (req.method == 'POST' && path == '/api/v1/music/podcasts/progress') {
+        resp = <String, dynamic>{
+          'ok': true,
+          'progress': {
+            'programId': body['programId'],
+            'radioId': body['radioId'],
+            'positionSec': body['positionSec'],
+            'durationSec': body['durationSec'],
+            'completed': body['completed'],
+          },
+        };
+      } else if (req.method == 'GET' && path == '/api/v1/music/podcasts/netease_dj:88001/transcript') {
+        resp = <String, dynamic>{
+          'programId': 'netease_dj:88001',
+          'status': 'ready',
+          'engine': 'apple_speech',
+          'language': 'zh-CN',
+          'transcript': {
+            'programId': 'netease_dj:88001',
+            'source': 'netease_dj',
+            'engine': 'apple_speech',
+            'language': 'zh-CN',
+            'segments': [
+              {'startSec': 0, 'endSec': 6, 'text': '大家好欢迎收听'},
+            ],
+            'fullText': '大家好欢迎收听',
+            'createdAt': 1700000009000,
+          },
+        };
+      } else if (req.method == 'POST' && path == '/api/v1/music/podcasts/netease_dj:88001/transcript') {
+        resp = <String, dynamic>{
+          'programId': 'netease_dj:88001',
+          'status': 'running',
+          'language': body['language'] ?? 'zh-CN',
+        };
+      } else {
+        req.response.statusCode = 404;
+        req.response.write(jsonEncode({'error': {'code': 'NOT_FOUND', 'message': path}}));
+        await req.response.close();
+        return;
+      }
+
+      req.response.statusCode = 200;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode(resp));
+      await req.response.close();
+    });
+
+    final client = HttpPsyberApiClient(
+      clientFactory: () => PsyberHttpOverrides().createHttpClient(null),
+    );
+    final baseUrl = Uri(scheme: 'http', host: InternetAddress.loopbackIPv4.address, port: server.port).toString();
+    final profile = ConnectionProfile(
+      baseUrl: baseUrl,
+      token: 'tok-contract',
+      deviceId: 'dev-contract',
+      instanceId: 'inst-contract',
+      deviceName: 'Mac',
+    );
+
+    final subscribed = await client.getSubscribedPodcasts(profile);
+    expect(subscribed.single.id, 'netease_dj_radio:77001');
+    expect(subscribed.single.externalId, '77001');
+
+    final subOk = await client.subscribePodcast(
+      profile,
+      rid: 'netease_dj_radio:77001',
+      subscribe: false,
+    );
+    expect(subOk, isTrue);
+    expect(
+      (recorded['POST /api/v1/music/podcasts/netease_dj_radio:77001/subscribe']?['body'] as Map?)?['subscribe'],
+      isFalse,
+    );
+
+    final recs = await client.getRecommendPodcasts(profile, limit: 10);
+    expect(recs.single.id, 'netease_dj_radio:77002');
+
+    final recents = await client.getRecentPodcasts(profile, limit: 10);
+    expect(recents.single.program.id, 'netease_dj:88001');
+    expect(recents.single.program.externalId, '88001');
+    expect(recents.single.program.title, 'EP42 雨夜读诗');
+    expect(recents.single.positionSec, 1100);
+
+    final searchedPods = await client.searchPodcasts(profile, '深夜');
+    expect(searchedPods.single.id, 'netease_dj_radio:77001');
+
+    final searchedVoices = await client.searchVoices(profile, '雨夜');
+    expect(searchedVoices.single.id, 'netease_dj:88001');
+    expect(searchedVoices.single.externalId, '88001');
+    expect(searchedVoices.single.publishedAt, 1700000001000);
+
+    final detail = await client.getPodcastDetail(profile, 'netease_dj_radio:77001');
+    expect(detail?.title, '深夜咖啡馆电台');
+
+    final progs = await client.getPodcastPrograms(profile, 'netease_dj_radio:77001', asc: true);
+    expect(progs.count, 2);
+    expect(progs.programs.single.id, 'netease_dj:88002');
+    expect(progs.programs.single.publishedAt, 1700000002000);
+
+    final prog = await client.getPodcastProgress(profile, 'netease_dj:88001');
+    expect(prog?.positionSec, 600);
+    expect(
+      (recorded['GET /api/v1/music/podcasts/progress']?['query'] as Map?)?['actor'],
+      'user',
+    );
+    expect(
+      (recorded['GET /api/v1/music/podcasts/progress']?['query'] as Map?)?['programId'],
+      'netease_dj:88001',
+    );
+
+    final saved = await client.savePodcastProgress(
+      profile,
+      programId: 'netease_dj:88001',
+      radioId: 'netease_dj_radio:77001',
+      positionSec: 900,
+      durationSec: 2700,
+    );
+    expect(saved?.positionSec, 900);
+
+    final tr = await client.getPodcastTranscript(profile, 'netease_dj:88001');
+    expect(tr.status, 'ready');
+    expect(tr.engine, 'apple_speech');
+    expect(tr.segments.single.text, '大家好欢迎收听');
+    expect(tr.fullText, '大家好欢迎收听');
+    expect(tr.updatedAt, 1700000009000);
+
+    final triggered = await client.triggerPodcastTranscription(
+      profile,
+      'netease_dj:88001',
+      locale: 'zh-CN',
+      force: true,
+    );
+    expect(triggered.status, 'running');
+    expect(
+      (recorded['POST /api/v1/music/podcasts/netease_dj:88001/transcript']?['body'] as Map?)?['language'],
+      'zh-CN',
+    );
+  });
+
+  testWidgets(
+    'Phase 3 审查回归：MusicNowPlayingPage 播客文稿 pending 不误显示转写中、无 build 内 setState 且触发转写切 running',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final api = _TranscriptPhase3FakeApi();
+      const podcastTrack = MusicTrackView(
+        id: 'netease_dj:95001',
+        source: 'netease_dj',
+        externalId: '95001',
+        title: 'EP01 离线文稿状态机验证',
+        artist: '林主播',
+        album: '深夜电台',
+        durationSec: 1800,
+        streamUrl: 'https://cdn.invalid/60001.mp3',
+        resourceType: 'program',
+        radioId: 'netease_dj_radio:77001',
+        description: '节目简介文本',
+      );
+      api.musicOverview = const MusicOverviewView(
+        enabled: true,
+        state: MusicPlaybackStateView(
+          soundTrackMode: 'music',
+          isPlaying: false,
+          currentTrack: podcastTrack,
+          queue: [podcastTrack],
+        ),
+      );
+      api.podcastTranscriptByProgram['netease_dj:95001'] = const PodcastTranscriptStatusView(
+        programId: 'netease_dj:95001',
+        status: 'pending',
+      );
+
+      const profile = ConnectionProfile(
+        baseUrl: 'https://example.com',
+        token: 'tok',
+        deviceId: 'dev-p3-tr',
+        instanceId: 'inst-p3-tr',
+        deviceName: 'Mac',
+      );
+      final bridge = _TestMusicBridge();
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile),
+        musicBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+      await controller.musicController.refreshOverview();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: MusicNowPlayingPage(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('podcast_transcribe_trigger_btn')), findsOneWidget);
+      expect(find.textContaining('正在本地离线转写中'), findsNothing);
+
+      await tester.tap(find.byKey(const Key('podcast_transcribe_trigger_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(api.triggerCount, 1);
+      expect(find.textContaining('正在本地离线转写中'), findsOneWidget);
+    },
+  );
 }
 
 class _Phase2ReviewFakeApi extends FakePsyberApiClient {
@@ -1077,5 +1649,26 @@ class _Phase2ReviewFakeApi extends FakePsyberApiClient {
       throw const ApiException(statusCode: 500, code: 'FAIL_ONCE', message: '模拟加载失败');
     }
     return super.getResidentMusicLikes(profile, limit: limit);
+  }
+}
+
+class _TranscriptPhase3FakeApi extends FakePsyberApiClient {
+  int triggerCount = 0;
+
+  @override
+  Future<PodcastTranscriptStatusView> triggerPodcastTranscription(
+    ConnectionProfile profile,
+    String programId, {
+    String? locale,
+    bool force = false,
+  }) async {
+    triggerCount += 1;
+    final running = PodcastTranscriptStatusView(
+      programId: programId,
+      status: 'running',
+      locale: locale ?? 'zh-CN',
+    );
+    podcastTranscriptByProgram[programId] = running;
+    return running;
   }
 }

@@ -11,7 +11,7 @@ export type MusicSoundTrackMode = "noise" | "music" | "silent";
 
 export interface MusicTrack {
   id: string;
-  source: string; // "local" | "netease" | ...
+  source: string; // "local" | "netease" | "netease_dj" | ...
   title: string;
   artist: string;
   album?: string;
@@ -21,6 +21,17 @@ export interface MusicTrack {
   lrcText?: string;
   /** 翻译歌词（网易云 tlyric，可选） */
   tlyricText?: string;
+  /** 资源类型：默认 song，播客单集为 program */
+  resourceType?: MusicResourceType;
+  /** 播客节目源前缀 ID（如 netease_dj_radio:<rid>） */
+  radioId?: string;
+  /** 网易云播客单集对应的底层音频 ID（用于 song_url_v1 拉流，绝不用于评论） */
+  mainTrackId?: string;
+  /** 单集简介 / shownotes */
+  description?: string;
+  /** 音频是否为受限试听片段或需 VIP 付费 */
+  isTrial?: boolean;
+  requiresVip?: boolean;
 }
 
 export interface MusicPlaylistSummary {
@@ -235,6 +246,100 @@ export interface MusicHandoverItem {
   createdAt: number;
   expiresAt: number;
   handledAt: number | null;
+}
+
+export interface PodcastRadioSummary {
+  /** 带源前缀的节目 ID，如 netease_dj_radio:<rid> */
+  id: string;
+  source: string; // "netease_dj" | "rss" | ...
+  title: string;
+  host: string;
+  description: string;
+  coverUrl?: string;
+  category?: string;
+  programCount: number;
+  subCount: number;
+  subscribed?: boolean;
+  lastProgramName?: string;
+  lastProgramCreateTime?: number;
+}
+
+export interface PodcastProgramItem {
+  /** 带源前缀的单集 ID，如 netease_dj:<programId> */
+  id: string;
+  source: string; // "netease_dj" | "rss" | ...
+  radioId: string;
+  radioTitle: string;
+  title: string;
+  host: string;
+  description: string;
+  coverUrl?: string;
+  durationSec: number;
+  /** 网易云播客音频播放用 mainTrackId；评论严禁使用此字段 */
+  mainTrackId?: string;
+  createTime?: number;
+  listenerCount?: number;
+  serialNum?: number;
+  streamUrl?: string;
+  isTrial?: boolean;
+  requiresVip?: boolean;
+}
+
+export interface PodcastProgramsPage {
+  radioId: string;
+  total: number;
+  limit: number;
+  offset: number;
+  asc: boolean;
+  hasMore: boolean;
+  programs: PodcastProgramItem[];
+}
+
+export interface PodcastRecentItem {
+  programId: string;
+  radioId: string;
+  title: string;
+  radioTitle: string;
+  host: string;
+  coverUrl?: string;
+  durationSec: number;
+  mainTrackId?: string;
+  playedAt: number;
+  positionSec: number;
+  completed: boolean;
+}
+
+export type PodcastTranscriptJobState = "pending" | "running" | "ready" | "failed";
+
+export interface PodcastTranscriptStatus {
+  programId: string;
+  status: PodcastTranscriptJobState;
+  engine?: string;
+  language?: string;
+  progress?: number;
+  error?: string;
+  transcript?: MusicPodcastTranscriptItem;
+}
+
+export interface PodcastSourceProvider {
+  readonly slug: string;
+  readonly label: string;
+  getSubscribedPodcasts(limit?: number, offset?: number): Promise<PodcastRadioSummary[]>;
+  subscribePodcast(radioId: string, subscribe: boolean): Promise<boolean>;
+  getRecommendPodcasts(limit?: number): Promise<PodcastRadioSummary[]>;
+  getRecentPodcasts(limit?: number): Promise<PodcastRecentItem[]>;
+  searchPodcasts(query: string, limit?: number): Promise<PodcastRadioSummary[]>;
+  searchVoices(query: string, limit?: number): Promise<PodcastProgramItem[]>;
+  getPodcastDetail(radioId: string): Promise<PodcastRadioSummary | null>;
+  getPodcastPrograms(
+    radioId: string,
+    opts?: { limit?: number; offset?: number; asc?: boolean },
+  ): Promise<PodcastProgramsPage>;
+  resolvePodcastProgram(
+    programId: string,
+    opts?: { mainTrackId?: string; quality?: string },
+  ): Promise<PodcastProgramItem | null>;
+  getVoiceLyric?(programId: string): Promise<MusicPodcastTranscriptSegment[] | null>;
 }
 
 export interface MusicSourceProvider {

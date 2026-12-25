@@ -7,6 +7,7 @@ import '../../core/models/models.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/theme.dart';
 import 'music_cover_art.dart';
+import 'music_podcast_tab.dart';
 import 'music_track_tile.dart';
 
 /// 唱片机「搜索」分区（Spec 13 §6.2）：
@@ -28,7 +29,7 @@ class MusicSearchTab extends StatefulWidget {
 
 class _MusicSearchTabState extends State<MusicSearchTab> {
   final TextEditingController _queryController = TextEditingController();
-  String _searchType = 'song'; // 'song' | 'playlist' | 'album'
+  String _searchType = 'song'; // 'song' | 'playlist' | 'album' | 'podcast' | 'voice'
   bool _searching = false;
   bool _hasSearched = false;
   String? _error;
@@ -36,9 +37,12 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
   List<MusicTrackView> _songs = const <MusicTrackView>[];
   List<MusicSearchPlaylistView> _playlists = const <MusicSearchPlaylistView>[];
   List<MusicSearchAlbumView> _albums = const <MusicSearchAlbumView>[];
+  List<PodcastRadioView> _podcasts = const <PodcastRadioView>[];
+  List<PodcastProgramView> _voices = const <PodcastProgramView>[];
 
   MusicSearchPlaylistView? _openedPlaylist;
   MusicSearchAlbumView? _openedAlbum;
+  PodcastRadioView? _openedPodcast;
   int _reqEpoch = 0;
 
   @override
@@ -58,6 +62,7 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
       _error = null;
       _openedPlaylist = null;
       _openedAlbum = null;
+      _openedPodcast = null;
     });
     try {
       if (_searchType == 'playlist') {
@@ -80,6 +85,28 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
         if (!mounted || epoch != _reqEpoch) return;
         setState(() {
           _albums = list;
+          _searching = false;
+        });
+      } else if (_searchType == 'podcast') {
+        final list = await widget.controller.api.searchPodcasts(
+          profile,
+          query,
+          limit: 20,
+        );
+        if (!mounted || epoch != _reqEpoch) return;
+        setState(() {
+          _podcasts = list;
+          _searching = false;
+        });
+      } else if (_searchType == 'voice') {
+        final list = await widget.controller.api.searchVoices(
+          profile,
+          query,
+          limit: 20,
+        );
+        if (!mounted || epoch != _reqEpoch) return;
+        setState(() {
+          _voices = list;
           _searching = false;
         });
       } else {
@@ -133,11 +160,22 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
         onDiscussInChat: widget.onDiscussInChat,
       );
     }
+    if (_openedPodcast != null) {
+      final radio = _openedPodcast!;
+      return PodcastRadioDetailPane(
+        controller: widget.controller,
+        radio: radio,
+        onBack: () => setState(() => _openedPodcast = null),
+        onDiscussInChat: widget.onDiscussInChat,
+      );
+    }
 
     const types = <(String, String)>[
       ('song', '单曲'),
       ('playlist', '歌单'),
       ('album', '专辑'),
+      ('podcast', '播客'),
+      ('voice', '声音'),
     ];
 
     return ListenableBuilder(
@@ -370,6 +408,99 @@ class _MusicSearchTabState extends State<MusicSearchTab> {
                                             color: colors.inkFaint,
                                           ),
                                           onTap: () => setState(() => _openedAlbum = alb),
+                                        );
+                                      },
+                                    ),
+                              'podcast' => _podcasts.isEmpty
+                                  ? Center(
+                                      child: Text(
+                                        '未找到相关播客',
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          color: colors.inkFaint,
+                                        ),
+                                      ),
+                                    )
+                                  : ListView.builder(
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      itemCount: _podcasts.length,
+                                      itemBuilder: (context, idx) {
+                                        final radio = _podcasts[idx];
+                                        return ListTile(
+                                          contentPadding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 2,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(10),
+                                          ),
+                                          leading: MusicCoverArt(
+                                            coverUrl: radio.coverUrl,
+                                            size: 46,
+                                            borderRadius: 8,
+                                            fallbackIcon: PhosphorIconsLight.microphoneStage,
+                                          ),
+                                          title: Text(
+                                            radio.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w500,
+                                              color: colors.inkDeep,
+                                            ),
+                                          ),
+                                          subtitle: Text(
+                                            [
+                                              if (radio.host.isNotEmpty) radio.host,
+                                              if (radio.programCount > 0) '${radio.programCount} 期',
+                                            ].join(' · '),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: colors.inkQuiet,
+                                            ),
+                                          ),
+                                          trailing: Icon(
+                                            PhosphorIconsLight.caretRight,
+                                            size: 16,
+                                            color: colors.inkFaint,
+                                          ),
+                                          onTap: () => setState(() => _openedPodcast = radio),
+                                        );
+                                      },
+                                    ),
+                              'voice' => _voices.isEmpty
+                                  ? Center(
+                                      child: Text(
+                                        '未找到相关声音',
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          color: colors.inkFaint,
+                                        ),
+                                      ),
+                                    )
+                                  : ListView.builder(
+                                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                                      itemCount: _voices.length,
+                                      itemBuilder: (context, idx) {
+                                        final prog = _voices[idx];
+                                        final track = prog.toTrackView();
+                                        return MusicTrackTile(
+                                          controller: widget.controller,
+                                          track: track,
+                                          index: idx,
+                                          isActive: currentId == track.id,
+                                          onDiscussInChat: widget.onDiscussInChat,
+                                          onPlay: () => unawaited(
+                                            music.playTrack(
+                                              track,
+                                              queue: _voices
+                                                  .map((v) => v.toTrackView())
+                                                  .toList(growable: false),
+                                            ),
+                                          ),
                                         );
                                       },
                                     ),

@@ -24,6 +24,8 @@ export const MAX_MUSIC_LISTEN_BYTES = 15 * 1024 * 1024;
 const LOCAL_TRANSCODE_THRESHOLD_BYTES = 12 * 1024 * 1024;
 /** 允许参与本地转码的原始音频文件上限（120 MB，防止恶意超大文件拖垮磁盘/进程） */
 const MAX_LOCAL_RAW_FILE_BYTES = 120 * 1024 * 1024;
+/** 播客片段回落下载的原始音频体积上限（100 MB，仅在远程直接切片不可用时用于下载后裁剪） */
+const MAX_PODCAST_CLIP_RAW_BYTES = 100 * 1024 * 1024;
 /** 单首曲目时长硬护栏（12 分钟；屏蔽 1 小时播客/合集，覆盖常规与偏长曲目） */
 export const MAX_MUSIC_LISTEN_DURATION_SEC = 12 * 60;
 /** 远程音频拉取超时（毫秒） */
@@ -56,7 +58,7 @@ export interface MusicListenToolDeps {
   ) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
   /** 可选自定义时间段切片器（默认走 ffmpeg 按 startSec/durationSec 切出 96k AAC .m4a） */
   clipImpl?: (
-    input: { filePath?: string; bytes?: Uint8Array; mimeType?: string },
+    input: { filePath?: string; remoteUrl?: string; bytes?: Uint8Array; mimeType?: string },
     startSec: number,
     durationSec: number,
     signal?: AbortSignal,
@@ -93,9 +95,67 @@ function inferAudioMimeType(
 function formatDurationLabel(sec?: number): string {
   if (!sec || !Number.isFinite(sec) || sec <= 0) return "未知时长";
   const rounded = Math.round(sec);
-  const m = Math.floor(rounded / 60);
+  const h = Math.floor(rounded / 3600);
+  const m = Math.floor((rounded % 3600) / 60);
   const s = rounded % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
   return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+const PODCAST_TRANSCRIPT_PAGE_CHARS = 4_000;
+
+function formatPodcastTranscriptSlice(
+  segments: Array<{ startSec: number; endSec: number; text: string }>,
+  opts: { startSec: number | null; durationSec: number | null; page: number },
+): {
+  text: string;
+  page: number;
+  totalPages: number;
+  lastEndSec: number;
+  matchedCount: number;
+} {
+  let filtered = segments;
+  if (opts.startSec !== null) {
+    const winEnd = opts.startSec + (opts.durationSec ?? 600);
+    filtered = segments.filter((seg) => seg.endSec >= opts.startSec! && seg.startSec <= winEnd);
+  }
+  if (filtered.length === 0) {
+    return { text: "", page: 1, totalPages: 1, lastEndSec: opts.startSec ?? 0, matchedCount: 0 };
+  }
+  const formattedLines = filtered.map(
+    (seg) => `[${formatDurationLabel(seg.startSec)}] ${seg.text}`,
+  );
+  const pages: Array<{ lines: string[]; lastEndSec: number }> = [];
+  let curLines: string[] = [];
+  let curChars = 0;
+  let curLastEnd = 0;
+  for (let i = 0; i < formattedLines.length; i++) {
+    const line = formattedLines[i]!;
+    const endSec = filtered[i]!.endSec;
+    if (curLines.length > 0 && curChars + line.length + 1 > PODCAST_TRANSCRIPT_PAGE_CHARS) {
+      pages.push({ lines: curLines, lastEndSec: curLastEnd });
+      curLines = [];
+      curChars = 0;
+    }
+    curLines.push(line);
+    curChars += line.length + 1;
+    curLastEnd = Math.max(curLastEnd, Math.round(endSec));
+  }
+  if (curLines.length > 0) {
+    pages.push({ lines: curLines, lastEndSec: curLastEnd });
+  }
+  const totalPages = Math.max(1, pages.length);
+  const safePage = Math.max(1, Math.min(totalPages, opts.page));
+  const picked = pages[safePage - 1]!;
+  return {
+    text: picked.lines.join("\n"),
+    page: safePage,
+    totalPages,
+    lastEndSec: picked.lastEndSec,
+    matchedCount: filtered.length,
+  };
 }
 
 export function formatCleanLyrics(lrcText?: string, maxChars = MAX_LYRICS_CHARS): string | null {
@@ -275,7 +335,7 @@ async function defaultTranscodeLocalAudioToAac(
 }
 
 async function defaultClipAudioSegment(
-  input: { filePath?: string; bytes?: Uint8Array; mimeType?: string },
+  input: { filePath?: string; remoteUrl?: string; bytes?: Uint8Array; mimeType?: string },
   startSec: number,
   durationSec: number,
   signal?: AbortSignal,
@@ -286,6 +346,16 @@ async function defaultClipAudioSegment(
   let tmpIn: string | null = null;
   try {
     let sourcePath = input.filePath;
+    if (!sourcePath && input.remoteUrl) {
+      try {
+        const u = new URL(input.remoteUrl);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          sourcePath = input.remoteUrl;
+        }
+      } catch {
+        // 无效 URL 时跳过远程切片
+      }
+    }
     if (!sourcePath && input.bytes) {
       const ext =
         input.mimeType === "audio/mp4"
@@ -381,10 +451,12 @@ export function registerMusicListenTool(
     tier: 3,
     security: "auto",
     description:
-      "自己戴耳机静静听完一整首歌（无需对方开启播放器，也不会改动唱片角正在播的音乐），或回溯正在播的刚刚那一段/指定段落。省略片段参数默认听全曲；传 recent_sec=15..30 可直接回溯唱片角当前歌曲刚刚播过的那一段；传 start_sec 与 duration_sec 可精准听某一小段。",
+      "自己戴耳机静静听完一整首歌或播客单集（无需对方开启播放器，也不会改动唱片角正在播的音乐），或回溯正在播的刚刚那一段/指定段落。播客（netease_dj:*）默认 mode='transcript' 通过离线转写返回带时间戳的文字稿（可翻页或按 start_sec/duration_sec 定位），传入 mode='audio' 可直接听指定片段的原声。",
     tags: [
       "music",
       "song",
+      "podcast",
+      "transcript",
       "listen",
       "audio",
       "hear",
@@ -392,6 +464,8 @@ export function registerMusicListenTool(
       "clip",
       "rewind",
       "听歌",
+      "听播客",
+      "播客文稿",
       "听一整首",
       "回溯",
       "刚刚那段",
@@ -407,23 +481,32 @@ export function registerMusicListenTool(
       properties: {
         id: {
           type: "string",
-          description: "要听的曲目 ID（如 netease:12345 或 local:xxx，可从 music_search / music_playlist / 架子获得）",
+          description: "要听的曲目或播客单集 ID（如 netease:12345、netease_dj:67890 或 local:xxx）",
         },
         query: {
           type: "string",
           description: "未传 id 时按歌名或歌手关键词搜索并听首条匹配曲目",
         },
+        mode: {
+          type: "string",
+          enum: ["transcript", "audio"],
+          description: "播客聆听模式：transcript（默认，读离线转写带时间戳文稿）或 audio（亲耳听原声片段）",
+        },
+        page: {
+          type: "integer",
+          description: "可选：播客文稿翻页页码（≥1，默认 1）",
+        },
         recent_sec: {
           type: "integer",
-          description: "可选：仅回溯唱片角当前正在播歌曲「刚刚播过的最近 N 秒」（5~60 秒），省略则听整首",
+          description: "可选：仅回溯唱片角当前正在播内容「刚刚播过的最近 N 秒」（5~60 秒），省略则听整首",
         },
         start_sec: {
           type: "integer",
-          description: "可选：指定从歌曲第几秒开始切片聆听（≥0，配合 duration_sec 使用）",
+          description: "可选：指定从第几秒开始切片聆听或定位播客文稿（≥0，配合 duration_sec 使用）",
         },
         duration_sec: {
           type: "integer",
-          description: "可选：配合 start_sec 使用的切片时长（5~60 秒，默认 20 秒）",
+          description: "可选：配合 start_sec 使用的时长（音频切片 5~60 秒，默认 20 秒；文稿模式为时间窗秒数）",
         },
       },
     },
@@ -434,6 +517,11 @@ export function registerMusicListenTool(
 
       const rawId = typeof args.id === "string" ? args.id.trim() : "";
       const query = typeof args.query === "string" ? args.query.trim() : "";
+      const rawMode = typeof args.mode === "string" ? args.mode.trim().toLowerCase() : "";
+      const rawPage =
+        typeof args.page === "number" && Number.isFinite(args.page)
+          ? Math.max(1, Math.floor(args.page))
+          : 1;
       const rawRecentSec =
         typeof args.recent_sec === "number" && Number.isFinite(args.recent_sec)
           ? Math.max(5, Math.min(60, Math.round(args.recent_sec)))
@@ -446,6 +534,10 @@ export function registerMusicListenTool(
         typeof args.duration_sec === "number" && Number.isFinite(args.duration_sec)
           ? Math.max(5, Math.min(60, Math.round(args.duration_sec)))
           : 20;
+      const rawTranscriptWindowSec =
+        typeof args.duration_sec === "number" && Number.isFinite(args.duration_sec)
+          ? Math.max(30, Math.min(3600, Math.round(args.duration_sec)))
+          : null;
 
       const playbackState = service.getState();
       let targetId = "";
@@ -455,7 +547,7 @@ export function registerMusicListenTool(
         if (service.isKnownTrack(rawId)) {
           targetId = rawId;
           metaHint = service.getKnownTrack(rawId);
-        } else if (/^netease:\d+$/.test(rawId)) {
+        } else if (/^(netease|netease_dj):\d+$/.test(rawId)) {
           targetId = rawId;
         } else {
           return {
@@ -527,6 +619,100 @@ export function registerMusicListenTool(
         };
       };
 
+      const isPodcast = targetId.startsWith("netease_dj:");
+      // 播客双层听感：默认 transcript（离线转写文稿），显式传 mode='audio' 时走原声片段聆听
+      if (isPodcast && rawMode !== "audio") {
+        let podcastMeta = metaHint;
+        if (!podcastMeta || !podcastMeta.description) {
+          try {
+            const detail = await service.getPodcastProgramDetail(targetId);
+            if (detail) {
+              podcastMeta = {
+                id: detail.id,
+                source: detail.source,
+                title: detail.title,
+                artist: detail.host || detail.radioTitle || "播客",
+                ...(detail.radioTitle ? { album: detail.radioTitle } : {}),
+                ...(detail.coverUrl ? { coverUrl: detail.coverUrl } : {}),
+                ...(detail.durationSec > 0 ? { durationSec: detail.durationSec } : {}),
+                resourceType: "program",
+                radioId: detail.radioId,
+                ...(detail.mainTrackId ? { mainTrackId: detail.mainTrackId } : {}),
+                ...(detail.description ? { description: detail.description } : {}),
+              };
+            }
+          } catch {
+            // 详情拉取失败不阻断转写流程
+          }
+        }
+
+        const transcriptStatus = await service.ensurePodcastTranscript(targetId);
+        const podcastTrack: MusicTrack = podcastMeta ?? {
+          id: targetId,
+          source: "netease_dj",
+          title: targetId,
+          artist: "播客",
+          resourceType: "program",
+        };
+        service.rememberTracks([podcastTrack]);
+
+        if (transcriptStatus.status === "ready" && transcriptStatus.transcript) {
+          const slice = formatPodcastTranscriptSlice(transcriptStatus.transcript.segments, {
+            startSec: rawStartSec,
+            durationSec: rawTranscriptWindowSec,
+            page: rawPage,
+          });
+          service.recordResidentListen(podcastTrack, { recordHistory: true });
+          if (service.resident) {
+            try {
+              service.savePodcastProgress({
+                actor: "resident",
+                programId: targetId,
+                radioId: podcastTrack.radioId,
+                positionSec: slice.lastEndSec,
+                durationSec: podcastTrack.durationSec,
+              });
+            } catch {
+              // 进度写入失败不阻断返回
+            }
+          }
+          const header = [
+            `播客：${podcastTrack.artist} - 《${podcastTrack.title}》${podcastTrack.album ? `（节目《${podcastTrack.album}》）` : ""}`,
+            `时长：${formatDurationLabel(podcastTrack.durationSec)} · 文稿来源：${transcriptStatus.transcript.engine}（第 ${slice.page}/${slice.totalPages} 页）`,
+          ];
+          if (podcastTrack.description && slice.page === 1) {
+            header.push(`节目简介：${podcastTrack.description.slice(0, 400)}`);
+          }
+          header.push(
+            slice.text
+              ? `\n带时间戳文稿：\n${slice.text}`
+              : "\n（指定时间窗内无匹配文稿段落，可调整 start_sec 或省略时间窗查看全文。）",
+          );
+          if (slice.page < slice.totalPages) {
+            header.push(`\n提示：还有后续内容，可传 page=${slice.page + 1} 继续阅读，或传 mode="audio" + start_sec/duration_sec 亲耳听某段原声。`);
+          } else {
+            header.push("\n提示：如需感受语气与笑声，可传 mode=\"audio\" + start_sec/duration_sec 亲耳听指定片段原声。");
+          }
+          return {
+            ok: true,
+            output: header.join("\n"),
+            previewLabel: `读了播客《${podcastTrack.title}》文稿`,
+          };
+        }
+
+        const fallbackLines = [
+          `播客：${podcastTrack.artist} - 《${podcastTrack.title}》${podcastTrack.album ? `（节目《${podcastTrack.album}》）` : ""}`,
+          `离线文稿暂不可用：${transcriptStatus.error ?? "转写未完成"}`,
+        ];
+        if (podcastTrack.description) {
+          fallbackLines.push(`节目简介：${podcastTrack.description}`);
+        }
+        fallbackLines.push(
+          `可改用 music_listen(id="${targetId}", mode="audio", start_sec=0, duration_sec=60) 亲耳听指定片段原声。`,
+        );
+        return { ok: true, output: fallbackLines.join("\n") };
+      }
+
       // 是否属于片段回溯/指定段落模式
       const wantRecent = rawRecentSec !== null;
       const wantExplicitSlice = !wantRecent && rawStartSec !== null;
@@ -559,6 +745,29 @@ export function registerMusicListenTool(
             }
             audioBytes = fullLocal.bytes;
             audioMimeType = fullLocal.mimeType;
+          }
+        } else if (isPodcast) {
+          const resolved = await service.resolveTrack(targetId, metaHint);
+          if (!resolved.streamUrl) {
+            return { ok: false, output: `暂时拿不到播客 ${targetId} 的音频播放地址。` };
+          }
+          track = resolved;
+          isTrial = Boolean(resolved.isTrial);
+          if (!isTrial && !wantClip && track.durationSec && track.durationSec > MAX_MUSIC_LISTEN_DURATION_SEC) {
+            return {
+              ok: false,
+              output: `播客《${track.title}》时长约 ${formatDurationLabel(track.durationSec)}，超过单次全集原声直听上限（${Math.floor(MAX_MUSIC_LISTEN_DURATION_SEC / 60)} 分钟）。请改用 mode="transcript" 阅读完整转写文稿，或传入 start_sec 与 duration_sec 听指定原声片段。`,
+            };
+          }
+          // 播客片段模式下，优先在下方通过 ffmpeg 远程 Range seek 直接切片；仅在无远程切片或注入测试 fetch 时才先拉流
+          if (!wantClip || deps.fetchImpl) {
+            const downloaded = await fetchAudioBytesWithLimit(resolved.streamUrl, {
+              fetchImpl,
+              signal: ctx.signal,
+              maxBytes: wantClip ? MAX_PODCAST_CLIP_RAW_BYTES : MAX_MUSIC_LISTEN_BYTES,
+            });
+            audioBytes = downloaded.bytes;
+            audioMimeType = downloaded.mimeType;
           }
         } else {
           const listenResolved = await service.netease.resolveTrackForListen(targetId, metaHint);
@@ -637,14 +846,43 @@ export function registerMusicListenTool(
           reqDur = Math.max(5, Math.round(maxTrackSec - reqStart));
         }
 
-        const clipped = await clipImpl(
-          localSourcePath
-            ? { filePath: localSourcePath, mimeType: audioMimeType }
-            : { bytes: audioBytes ?? undefined, mimeType: audioMimeType },
-          reqStart,
-          reqDur,
-          ctx.signal,
-        );
+        let clipped: { bytes: Uint8Array; mimeType: string } | null = null;
+        if (isPodcast && !audioBytes && track.streamUrl) {
+          clipped = await clipImpl(
+            { remoteUrl: track.streamUrl, mimeType: audioMimeType },
+            reqStart,
+            reqDur,
+            ctx.signal,
+          );
+          if (!clipped) {
+            try {
+              const downloaded = await fetchAudioBytesWithLimit(track.streamUrl, {
+                fetchImpl,
+                signal: ctx.signal,
+                maxBytes: MAX_PODCAST_CLIP_RAW_BYTES,
+              });
+              audioBytes = downloaded.bytes;
+              audioMimeType = downloaded.mimeType;
+              clipped = await clipImpl(
+                { bytes: audioBytes, mimeType: audioMimeType },
+                reqStart,
+                reqDur,
+                ctx.signal,
+              );
+            } catch {
+              // 远程拉流也失败时交由下方兜底处理
+            }
+          }
+        } else {
+          clipped = await clipImpl(
+            localSourcePath
+              ? { filePath: localSourcePath, mimeType: audioMimeType }
+              : { bytes: audioBytes ?? undefined, mimeType: audioMimeType },
+            reqStart,
+            reqDur,
+            ctx.signal,
+          );
+        }
         if (clipped && clipped.bytes.byteLength > 0) {
           audioBytes = clipped.bytes;
           audioMimeType = clipped.mimeType;
@@ -660,6 +898,12 @@ export function registerMusicListenTool(
             }
             audioBytes = fullLocal.bytes;
             audioMimeType = fullLocal.mimeType;
+          }
+          if (audioBytes && audioBytes.byteLength > MAX_MUSIC_LISTEN_BYTES) {
+            return {
+              ok: false,
+              output: `播客《${track.title}》完整音频超过 ${Math.round(MAX_MUSIC_LISTEN_BYTES / (1024 * 1024))} MB 且当前环境未能完成片段裁剪（需可用 ffmpeg），请改用 mode="transcript" 阅读转写文稿。`,
+            };
           }
           clipFallbackNote = "（注：当前环境未能按时间段切片，已自动改为提供整首音频。）";
         }
@@ -690,6 +934,19 @@ export function registerMusicListenTool(
           }
         } catch {
           // 架子记账异常不影响听歌主流程
+        }
+      }
+      if (isPodcast && service.resident) {
+        try {
+          service.savePodcastProgress({
+            actor: "resident",
+            programId: track.id,
+            radioId: track.radioId,
+            positionSec: isClipped ? clipEndSec : (track.durationSec ?? 0),
+            durationSec: track.durationSec,
+          });
+        } catch {
+          // 进度写入失败不阻断听歌主流程
         }
       }
 

@@ -15,6 +15,7 @@ import 'music_discover_tab.dart';
 import 'music_handover_card.dart';
 import 'music_my_library_tab.dart';
 import 'music_now_playing_page.dart';
+import 'music_podcast_tab.dart';
 import 'music_resident_tab.dart';
 import 'music_search_tab.dart';
 import 'music_track_tile.dart';
@@ -57,7 +58,7 @@ class TurntablePlayerPage extends StatefulWidget {
 }
 
 class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
-  int _activeTab = 0; // 0: 我的, 1: TA 的, 2: 发现与漫游, 3: 搜索
+  int _activeTab = 0; // 0: 我的, 1: TA 的, 2: 发现与漫游, 3: 播客, 4: 搜索
   double? _scrubSec;
   bool _hasLoadedOverview = false;
 
@@ -85,6 +86,13 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
     ),
     (
       idx: 3,
+      keyName: 'turntable_tab_podcast',
+      label: '播客',
+      shortLabel: '播客',
+      icon: PhosphorIconsLight.microphoneStage,
+    ),
+    (
+      idx: 4,
       keyName: 'turntable_tab_2',
       label: '搜索',
       shortLabel: '搜索',
@@ -173,6 +181,11 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
         MusicDiscoverTab(
           controller: widget.controller,
           isVisible: widget.isVisible,
+          onDiscussInChat: widget.onDiscussInChat,
+        ),
+        MusicPodcastTab(
+          controller: widget.controller,
+          isVisible: widget.isVisible && _activeTab == 3,
           onDiscussInChat: widget.onDiscussInChat,
         ),
         MusicSearchTab(
@@ -650,10 +663,61 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
             ),
           ),
           const SizedBox(width: 12),
-          // 右侧：红心 + 评论 + 队列
+          // 右侧：播客快捷控制（倍速/±15s）或红心 + 评论 + 队列
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (track != null && !isNoise && track.isPodcast) ...[
+                IconButton(
+                  key: const Key('turntable_skip_back_15_btn'),
+                  tooltip: '快退 15 秒',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => unawaited(music.seekBy(-15)),
+                  icon: Icon(
+                    PhosphorIconsLight.clockCounterClockwise,
+                    size: 17,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+                InkWell(
+                  key: const Key('turntable_speed_chip'),
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () {
+                    const speeds = <double>[0.8, 1.0, 1.25, 1.5, 2.0];
+                    final idx = speeds.indexWhere((s) => (s - music.playbackRate).abs() < 0.05);
+                    final next = speeds[(idx + 1) % speeds.length];
+                    unawaited(music.setPlaybackRate(next));
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: music.playbackRate != 1.0 ? colors.accentSoft : colors.letterSurface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: colors.hairline),
+                    ),
+                    child: Text(
+                      '${music.playbackRate == music.playbackRate.roundToDouble() ? music.playbackRate.toStringAsFixed(1) : music.playbackRate}x',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: music.playbackRate != 1.0 ? colors.accent : colors.inkQuiet,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const Key('turntable_skip_forward_15_btn'),
+                  tooltip: '快进 15 秒',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => unawaited(music.seekBy(15)),
+                  icon: Icon(
+                    PhosphorIconsLight.clockClockwise,
+                    size: 17,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+              ],
               if (track != null &&
                   !isNoise &&
                   track.source == 'netease' &&
@@ -683,6 +747,7 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                       trackId: track.id,
                       trackTitle: track.title,
                       trackArtist: track.artist,
+                      resourceType: track.isPodcast ? 'program' : 'song',
                       onDiscussInChat: widget.onDiscussInChat,
                     ),
                   ),
@@ -712,7 +777,7 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = widget.isWide || constraints.maxWidth >= PsyberTheme.desktopBreakpoint;
-        return ColoredBox(
+        return Material(
           key: const Key('turntable_space_page'),
           color: colors.mineralCanvas,
           child: ListenableBuilder(

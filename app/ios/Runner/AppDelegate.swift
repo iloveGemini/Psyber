@@ -1852,6 +1852,7 @@ final class PsyberMusicPlayerController {
   private var lastPublishedDuration: Double = 0
   private var playGeneration: Int = 0
   private var isPlaybackActive = false
+  private var preferredRate: Float = 1.0
   private var artworkCache: [String: UIImage] = [:]
   private var artworkCacheOrder: [String] = []
   private var currentArtworkUrl: String?
@@ -1970,6 +1971,14 @@ final class PsyberMusicPlayerController {
       let pos = (args["positionSec"] as? NSNumber)?.doubleValue ?? 0
       seekTo(positionSec: pos)
       result(true)
+    case "setPlaybackRate":
+      let rate = (args["rate"] as? NSNumber)?.doubleValue ?? 1.0
+      setPlaybackRate(rate)
+      result(true)
+    case "seekBy":
+      let delta = (args["deltaSec"] as? NSNumber)?.doubleValue ?? 0
+      seekBy(deltaSec: delta)
+      result(true)
     case "stop":
       stopAll()
       result(true)
@@ -2086,10 +2095,16 @@ final class PsyberMusicPlayerController {
         DispatchQueue.main.async {
           guard let self, self.playGeneration == gen, self.isPlaybackActive else { return }
           player?.play()
+          if self.preferredRate != 1.0 {
+            player?.rate = self.preferredRate
+          }
         }
       }
     } else {
       player.play()
+      if preferredRate != 1.0 {
+        player.rate = preferredRate
+      }
     }
 
     updateNowPlaying(
@@ -2228,6 +2243,9 @@ final class PsyberMusicPlayerController {
     if let player {
       isPlaybackActive = true
       player.play()
+      if preferredRate != 1.0 {
+        player.rate = preferredRate
+      }
       updateNowPlayingPlaying(true)
       emitEvent(["type": "state", "isPlaying": true])
       return
@@ -2248,6 +2266,27 @@ final class PsyberMusicPlayerController {
     let target = CMTime(seconds: clamped, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
     refreshNowPlayingElapsed(positionSec: clamped, durationSec: lastPublishedDuration, isPlaying: isPlaybackActive)
+  }
+
+  private func setPlaybackRate(_ rate: Double) {
+    let clamped = Float(min(2.5, max(0.5, rate)))
+    preferredRate = clamped
+    if let player, isPlaybackActive {
+      player.rate = clamped
+    }
+    updateNowPlayingPlaying(isPlaybackActive)
+  }
+
+  private func seekBy(deltaSec: Double) {
+    guard let player else { return }
+    let cur = CMTimeGetSeconds(player.currentTime())
+    let base = cur.isFinite ? cur : 0
+    let dur = CMTimeGetSeconds(player.currentItem?.duration ?? .invalid)
+    var target = max(0, base + deltaSec)
+    if dur.isFinite && dur > 0 {
+      target = min(dur, target)
+    }
+    seekTo(positionSec: target)
   }
 
   private func stopAll() {
@@ -2330,6 +2369,20 @@ final class PsyberMusicPlayerController {
       self?.emitEvent(["type": "remoteSeek", "positionSec": posEvent.positionTime])
       return .success
     }))
+    center.skipBackwardCommand.isEnabled = true
+    center.skipBackwardCommand.preferredIntervals = [15]
+    remoteTargetTokens.append((center.skipBackwardCommand, center.skipBackwardCommand.addTarget { [weak self] event in
+      let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+      self?.emitEvent(["type": "remoteSkip", "deltaSec": -abs(interval)])
+      return .success
+    }))
+    center.skipForwardCommand.isEnabled = true
+    center.skipForwardCommand.preferredIntervals = [15]
+    remoteTargetTokens.append((center.skipForwardCommand, center.skipForwardCommand.addTarget { [weak self] event in
+      let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+      self?.emitEvent(["type": "remoteSkip", "deltaSec": abs(interval)])
+      return .success
+    }))
   }
 
   private func updateNowPlaying(
@@ -2345,7 +2398,7 @@ final class PsyberMusicPlayerController {
       MPMediaItemPropertyTitle: title,
       MPMediaItemPropertyArtist: artist,
       MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, positionSec),
-      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+      MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(preferredRate) : 0.0,
     ]
     if let album, !album.isEmpty {
       info[MPMediaItemPropertyAlbumTitle] = album
@@ -2442,7 +2495,7 @@ final class PsyberMusicPlayerController {
     if durationSec > 0 {
       lastMeta[MPMediaItemPropertyPlaybackDuration] = durationSec
     }
-    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(preferredRate) : 0.0
     MPNowPlayingInfoCenter.default().nowPlayingInfo = lastMeta
   }
 
@@ -2454,7 +2507,7 @@ final class PsyberMusicPlayerController {
         lastMeta[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentPos
       }
     }
-    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+    lastMeta[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(preferredRate) : 0.0
     MPNowPlayingInfoCenter.default().nowPlayingInfo = lastMeta
   }
 

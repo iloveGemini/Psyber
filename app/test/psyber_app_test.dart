@@ -2059,6 +2059,147 @@ class FakePsyberApiClient implements PsyberApiClient {
     return residentMusicHistory.take(limit).toList(growable: false);
   }
 
+  // ── 播客（Spec 13 Phase 3）桩实现 ──
+  List<PodcastRadioView> subscribedPodcasts = <PodcastRadioView>[];
+  List<PodcastRadioView> recommendPodcasts = <PodcastRadioView>[];
+  List<PodcastRecentItemView> recentPodcasts = <PodcastRecentItemView>[];
+  Map<String, List<PodcastProgramView>> podcastProgramsByRadio = <String, List<PodcastProgramView>>{};
+  Map<String, PodcastProgressView> podcastProgressByProgram = <String, PodcastProgressView>{};
+  Map<String, PodcastTranscriptStatusView> podcastTranscriptByProgram = <String, PodcastTranscriptStatusView>{};
+  final List<Map<String, Object?>> savedPodcastProgressCalls = <Map<String, Object?>>[];
+
+  @override
+  Future<List<PodcastRadioView>> getSubscribedPodcasts(ConnectionProfile profile) async {
+    return subscribedPodcasts;
+  }
+
+  @override
+  Future<bool> subscribePodcast(
+    ConnectionProfile profile, {
+    required String rid,
+    required bool subscribe,
+  }) async {
+    return true;
+  }
+
+  @override
+  Future<List<PodcastRadioView>> getRecommendPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  }) async {
+    return recommendPodcasts.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<List<PodcastRecentItemView>> getRecentPodcasts(
+    ConnectionProfile profile, {
+    int limit = 20,
+  }) async {
+    return recentPodcasts.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<List<PodcastRadioView>> searchPodcasts(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  }) async {
+    return recommendPodcasts.take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<List<PodcastProgramView>> searchVoices(
+    ConnectionProfile profile,
+    String query, {
+    int limit = 20,
+  }) async {
+    return podcastProgramsByRadio.values.expand((e) => e).take(limit).toList(growable: false);
+  }
+
+  @override
+  Future<PodcastRadioView?> getPodcastDetail(ConnectionProfile profile, String rid) async {
+    for (final r in [...subscribedPodcasts, ...recommendPodcasts]) {
+      if (r.id == rid) return r;
+    }
+    return null;
+  }
+
+  @override
+  Future<PodcastProgramsPageView> getPodcastPrograms(
+    ConnectionProfile profile,
+    String rid, {
+    int limit = 30,
+    int offset = 0,
+    bool asc = false,
+  }) async {
+    final all = podcastProgramsByRadio[rid] ?? const <PodcastProgramView>[];
+    final ordered = asc ? all.reversed.toList(growable: false) : all;
+    final slice = ordered.skip(offset).take(limit).toList(growable: false);
+    return PodcastProgramsPageView(
+      programs: slice,
+      count: all.length,
+      hasMore: offset + slice.length < all.length,
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  @override
+  Future<PodcastProgressView?> getPodcastProgress(
+    ConnectionProfile profile,
+    String programId,
+  ) async {
+    return podcastProgressByProgram[programId];
+  }
+
+  @override
+  Future<PodcastProgressView?> savePodcastProgress(
+    ConnectionProfile profile, {
+    required String programId,
+    String? radioId,
+    required double positionSec,
+    double? durationSec,
+    bool completed = false,
+  }) async {
+    savedPodcastProgressCalls.add({
+      'programId': programId,
+      'radioId': radioId,
+      'positionSec': positionSec,
+      'durationSec': durationSec,
+      'completed': completed,
+    });
+    final next = PodcastProgressView(
+      programId: programId,
+      radioId: radioId,
+      positionSec: positionSec,
+      durationSec: durationSec ?? 0,
+      completed: completed,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    podcastProgressByProgram[programId] = next;
+    return next;
+  }
+
+  @override
+  Future<PodcastTranscriptStatusView> getPodcastTranscript(
+    ConnectionProfile profile,
+    String programId,
+  ) async {
+    return podcastTranscriptByProgram[programId] ??
+        PodcastTranscriptStatusView(programId: programId);
+  }
+
+  @override
+  Future<PodcastTranscriptStatusView> triggerPodcastTranscription(
+    ConnectionProfile profile,
+    String programId, {
+    String? locale,
+    bool force = false,
+  }) async {
+    return podcastTranscriptByProgram[programId] ??
+        PodcastTranscriptStatusView(programId: programId, status: 'pending');
+  }
+
   // ── 架子（Activity Hub Phase 1a）桩实现 ──
   bool hubTmdbKeyConfigured = false;
   List<HubItemSummary> hubItems = <HubItemSummary>[];
@@ -12602,6 +12743,12 @@ class _FakeMusicBridge implements MusicPlatformBridge {
 
   @override
   Future<void> seek(double positionSec) async {}
+
+  @override
+  Future<void> setPlaybackRate(double rate) async {}
+
+  @override
+  Future<void> seekBy(double deltaSec) async {}
 
   @override
   Future<void> stop() async {
