@@ -42,6 +42,7 @@ export const SUPPORTED_VIDEO_APPS = [
   "爱奇艺", "iqiyi", "qiyimac",
   "芒果", "mgtv", "mango", "hunantv",
   "腾讯视频", "tencentvideo",
+  "飞牛播放器",
   "iina", "vlc", "quicktime", "infuse", "mpv",
   "netflix", "youtube", "disney+", "plex",
 ];

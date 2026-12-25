@@ -152,20 +152,39 @@ export async function searchTmdbMulti(
   return candidates;
 }
 
-/** 优先匹配归一化片名完全相同的候选，否则取排序第一条 */
+/** 优先按归一化片名完全相同与年份消歧，否则回退首条候选 */
 export function pickBestTmdbCandidate(
   queryTitle: string,
   candidates: TmdbSearchCandidate[],
+  preferredYear?: number | null,
 ): TmdbSearchCandidate | null {
   if (candidates.length === 0) return null;
   const targetKey = normalizeMatchKey(queryTitle);
-  if (targetKey) {
-    const exact = candidates.find(
-      (c) =>
-        normalizeMatchKey(c.title) === targetKey ||
-        (c.originalTitle ? normalizeMatchKey(c.originalTitle) === targetKey : false),
+  const yearHint =
+    typeof preferredYear === "number" && Number.isFinite(preferredYear) && preferredYear >= 1880 && preferredYear <= 2100
+      ? Math.floor(preferredYear)
+      : null;
+  const isTitleExact = (c: TmdbSearchCandidate) =>
+    Boolean(
+      targetKey &&
+        (normalizeMatchKey(c.title) === targetKey ||
+          (c.originalTitle ? normalizeMatchKey(c.originalTitle) === targetKey : false)),
     );
+  if (targetKey) {
+    if (yearHint !== null) {
+      const exactAndYear = candidates.find((c) => isTitleExact(c) && c.year === yearHint);
+      if (exactAndYear) return exactAndYear;
+      const exactAndNearYear = candidates.find(
+        (c) => isTitleExact(c) && c.year !== null && Math.abs(c.year - yearHint) <= 1,
+      );
+      if (exactAndNearYear) return exactAndNearYear;
+    }
+    const exact = candidates.find(isTitleExact);
     if (exact) return exact;
+  }
+  if (yearHint !== null) {
+    const yearMatch = candidates.find((c) => c.year === yearHint);
+    if (yearMatch) return yearMatch;
   }
   return candidates[0] ?? null;
 }

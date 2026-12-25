@@ -21,6 +21,7 @@ import { McpReplayRunner } from "../engine/replay_runner.ts";
 import { formatSseFrame, type SseHub } from "../engine/sse.ts";
 import { parseMessageBlocks } from "../expression/express.ts";
 import type { CinemaActivityPlugin, CinemaCharacterImportItem } from "../extensions/cinema.ts";
+import { extractTitleAndYearHint } from "../extensions/cinema/cowatch/text_utils.ts";
 import type { HubService } from "../extensions/hub/service.ts";
 import {
   fetchTmdbCast,
@@ -2541,6 +2542,7 @@ export function createApp(deps: AppDeps): Hono {
           ok: true,
           keyConfigured: false,
           drama: cleanTargetDrama,
+          sourceDrama: cleanTargetDrama,
           matchedFrom: null,
           tmdb: null,
           searchCandidates: [],
@@ -2564,10 +2566,12 @@ export function createApp(deps: AppDeps): Hono {
         resolvedMediaType && resolvedTmdbId ? "explicit" : null;
       let resolvedTitle = cleanTargetDrama;
       let resolvedYear: number | null = null;
+      let boundItem: { id: string; title: string; tmdbId: number; mediaType: "tv" | "movie" } | null = null;
       let searchCandidates: TmdbSearchCandidate[] = [];
 
-      // 未显式指定 tmdbId 且未手动改搜词时，优先复用「架子」hub_items 已绑定的 TMDB 条目
-      if (!resolvedTmdbId && !queryText && cleanTargetDrama && deps.hub?.isEnabled()) {
+      // 查询「架子」hub_items（含 sourceAliases）已绑定的 TMDB 条目；
+      // 未显式指定 tmdbId 且未手动改搜词时优先复用，手动改搜或切换候选时仍透出 boundItem 供前端判断绑定状态
+      if (cleanTargetDrama && deps.hub?.isEnabled()) {
         const hubItem = deps.hub.findItemByTitle("screen", cleanTargetDrama);
         if (
           hubItem &&
@@ -2576,19 +2580,32 @@ export function createApp(deps: AppDeps): Hono {
           hubItem.meta.tmdbId > 0 &&
           (hubItem.meta.mediaType === "tv" || hubItem.meta.mediaType === "movie")
         ) {
-          resolvedTmdbId = Math.floor(hubItem.meta.tmdbId);
-          resolvedMediaType = hubItem.meta.mediaType;
-          resolvedTitle = hubItem.title || cleanTargetDrama;
-          resolvedYear = hubItem.year ?? null;
-          matchedFrom = "hub";
+          const hubTmdbId = Math.floor(hubItem.meta.tmdbId);
+          const hubMediaType = hubItem.meta.mediaType;
+          const hubTitle = hubItem.title || cleanTargetDrama;
+          boundItem = {
+            id: hubItem.id,
+            title: hubTitle,
+            tmdbId: hubTmdbId,
+            mediaType: hubMediaType,
+          };
+          if (!resolvedTmdbId && !queryText) {
+            resolvedTmdbId = hubTmdbId;
+            resolvedMediaType = hubMediaType;
+            resolvedTitle = hubTitle;
+            resolvedYear = hubItem.year ?? null;
+            matchedFrom = "hub";
+          }
         }
       }
 
-      const effectiveQuery = queryText || cleanTargetDrama;
+      const rawEffectiveQuery = queryText || cleanTargetDrama;
+      const titleHint = extractTitleAndYearHint(rawEffectiveQuery);
+      const effectiveQuery = titleHint.title || rawEffectiveQuery;
       if (!resolvedTmdbId && effectiveQuery) {
         try {
           searchCandidates = await searchTmdbMulti(effectiveQuery, tmdbCtx);
-          const best = pickBestTmdbCandidate(effectiveQuery, searchCandidates);
+          const best = pickBestTmdbCandidate(effectiveQuery, searchCandidates, titleHint.year);
           if (best) {
             resolvedTmdbId = best.tmdbId;
             resolvedMediaType = best.mediaType;
@@ -2614,7 +2631,9 @@ export function createApp(deps: AppDeps): Hono {
           ok: true,
           keyConfigured: true,
           drama: cleanTargetDrama,
+          sourceDrama: cleanTargetDrama,
           matchedFrom: null,
+          ...(boundItem ? { boundItem } : {}),
           tmdb: null,
           searchCandidates,
           cast: [],
@@ -2688,8 +2707,10 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({
         ok: true,
         keyConfigured: true,
-        drama: cleanExistingDrama || cleanTargetDrama || resolvedTitle,
+        drama: boundItem?.title || cleanExistingDrama || cleanTargetDrama || resolvedTitle,
+        sourceDrama: cleanTargetDrama,
         matchedFrom,
+        ...(boundItem ? { boundItem } : {}),
         tmdb: {
           tmdbId: resolvedTmdbId,
           mediaType: resolvedMediaType,
@@ -2699,6 +2720,67 @@ export function createApp(deps: AppDeps): Hono {
         searchCandidates,
         cast,
       });
+    });
+
+    app.post("/api/v1/activities/cinema/bind", async (c) => {
+      if (!deps.hub?.isEnabled()) {
+        return c.json({ error: { code: "HUB_DISABLED", message: "影院架子未启用，暂无法持久化绑定" } }, 400);
+      }
+      let body: { tmdbId?: unknown; mediaType?: unknown; sourceAlias?: unknown; titleHint?: unknown };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      const tmdbId =
+        typeof body.tmdbId === "number" && Number.isInteger(body.tmdbId) && body.tmdbId > 0
+          ? body.tmdbId
+          : 0;
+      const mediaType = body.mediaType === "tv" || body.mediaType === "movie" ? body.mediaType : null;
+      if (!tmdbId || !mediaType) {
+        return c.json({ error: { code: "INVALID_ARGUMENT", message: "请提供有效的 tmdbId 与 mediaType（tv/movie）" } }, 400);
+      }
+      const activeSession = cinema.getActiveSession();
+      const activeDrama =
+        (typeof activeSession?.metadata?.dramaName === "string" && activeSession.metadata.dramaName.trim()) ||
+        activeSession?.title ||
+        "";
+      const rawAlias =
+        (typeof body.sourceAlias === "string" && body.sourceAlias.trim()) ||
+        (isPlaceholderCinemaTitle(activeDrama) ? "" : activeDrama);
+      const titleHint = typeof body.titleHint === "string" ? body.titleHint.trim() : undefined;
+      try {
+        const bound = await deps.hub.bindCinemaTitleToTmdb({
+          sourceAlias: rawAlias || undefined,
+          tmdbId,
+          mediaType,
+          titleHint,
+          sessionId: activeSession?.id,
+          signal: c.req.raw.signal,
+        });
+        await cinema.bindDramaAlias(rawAlias || undefined, bound.title, c.req.raw.signal);
+        return c.json({
+          ok: true,
+          bound: true,
+          drama: bound.title,
+          item: {
+            id: bound.id,
+            title: bound.title,
+            year: bound.year,
+            tmdbId,
+            mediaType,
+            sourceAliases: Array.isArray(bound.meta.sourceAliases) ? bound.meta.sourceAliases : [],
+          },
+        });
+      } catch (err) {
+        if (err instanceof HubError) {
+          return c.json({ error: { code: err.code, message: err.message } }, err.status as 400 | 404 | 502);
+        }
+        return c.json(
+          { error: { code: "TMDB_ERROR", message: `绑定 TMDB 作品失败：${formatTmdbErrorMessage(err)}` } },
+          502,
+        );
+      }
     });
 
     app.get("/api/v1/activities/cinema/cast/photo", async (c) => {
@@ -2731,6 +2813,12 @@ export function createApp(deps: AppDeps): Hono {
         drama?: unknown;
         overwriteAvatar?: unknown;
         items?: unknown;
+        bindTmdb?: {
+          tmdbId?: unknown;
+          mediaType?: unknown;
+          sourceAlias?: unknown;
+          titleHint?: unknown;
+        };
       };
       try {
         body = await c.req.json();
@@ -2743,7 +2831,61 @@ export function createApp(deps: AppDeps): Hono {
       if (body.items.length > 30) {
         return c.json({ error: { code: "TOO_MANY_ITEMS", message: "单次最多导入 30 位角色" } }, 400);
       }
-      const drama = typeof body.drama === "string" ? body.drama.trim() : undefined;
+      let drama = typeof body.drama === "string" ? body.drama.trim() : undefined;
+      const photoDownloadErrors: Array<{ index: number; name: string; error: string }> = [];
+      let boundItem:
+        | { id: string; title: string; year: number | null; tmdbId: number; mediaType: "tv" | "movie" }
+        | undefined;
+      const bindRaw = body.bindTmdb;
+      if (bindRaw && typeof bindRaw === "object" && deps.hub?.isEnabled()) {
+        const bTmdbId =
+          typeof bindRaw.tmdbId === "number" && Number.isInteger(bindRaw.tmdbId) && bindRaw.tmdbId > 0
+            ? bindRaw.tmdbId
+            : 0;
+        const bMediaType =
+          bindRaw.mediaType === "tv" || bindRaw.mediaType === "movie" ? bindRaw.mediaType : null;
+        if (bTmdbId && bMediaType) {
+          const activeSession = cinema.getActiveSession();
+          const activeDrama =
+            (typeof activeSession?.metadata?.dramaName === "string" &&
+              activeSession.metadata.dramaName.trim()) ||
+            activeSession?.title ||
+            "";
+          const sourceAlias =
+            (typeof bindRaw.sourceAlias === "string" && bindRaw.sourceAlias.trim()) ||
+            (drama && !isPlaceholderCinemaTitle(drama) ? drama : "") ||
+            (isPlaceholderCinemaTitle(activeDrama) ? "" : activeDrama);
+          const titleHint =
+            typeof bindRaw.titleHint === "string" && bindRaw.titleHint.trim()
+              ? bindRaw.titleHint.trim()
+              : undefined;
+          try {
+            const bound = await deps.hub.bindCinemaTitleToTmdb({
+              sourceAlias: sourceAlias || undefined,
+              tmdbId: bTmdbId,
+              mediaType: bMediaType,
+              titleHint,
+              sessionId: activeSession?.id,
+              signal: c.req.raw.signal,
+            });
+            await cinema.bindDramaAlias(sourceAlias || undefined, bound.title, c.req.raw.signal);
+            drama = bound.title;
+            boundItem = {
+              id: bound.id,
+              title: bound.title,
+              year: bound.year,
+              tmdbId: bTmdbId,
+              mediaType: bMediaType,
+            };
+          } catch (err) {
+            photoDownloadErrors.push({
+              index: -1,
+              name: titleHint || sourceAlias || `TMDB ${bTmdbId}`,
+              error: `绑定 TMDB 作品失败：${formatTmdbErrorMessage(err)}（已继续按原剧名导入角色）`,
+            });
+          }
+        }
+      }
       const overwriteAvatar = body.overwriteAvatar === true;
       const tmdbCfg = mergeHubConfig(deps.getConfig().hub).tmdb;
 
@@ -2751,7 +2893,6 @@ export function createApp(deps: AppDeps): Hono {
         (x): x is Record<string, unknown> => Boolean(x && typeof x === "object" && !Array.isArray(x)),
       );
       const resolvedItems: CinemaCharacterImportItem[] = new Array(rawItems.length);
-      const photoDownloadErrors: Array<{ index: number; name: string; error: string }> = [];
 
       // 限制 4 并发拉取 TMDB 头像，避免瞬间并发打满网络
       let cursor = 0;
@@ -2832,6 +2973,7 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({
         ok: true,
         drama: imported.drama,
+        ...(boundItem ? { boundItem } : {}),
         imported: imported.imported,
         created: imported.created,
         updated: imported.updated,

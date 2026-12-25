@@ -1961,6 +1961,7 @@ let supportedVideoApps: [String] = [
     "爱奇艺", "iqiyi", "qiyimac",
     "芒果", "mgtv", "mango", "hunantv",
     "腾讯视频", "tencentvideo",
+    "飞牛播放器",
     "iina", "vlc", "quicktime", "infuse", "mpv"
 ]
 
@@ -1982,7 +1983,8 @@ let localPlayerUtilityTitles: Set<String> = [
 let genericWinTitles: Set<String> = Set([
     "", "window", "无标题", "播放器", "小窗", "优酷", "youku", "bilibili", "哔哩哔哩", "b站",
     "iina", "vlc", "quicktime player", "infuse", "mpv",
-    "爱奇艺", "iqiyi", "腾讯视频", "tencentvideo", "芒果tv", "芒果", "mgtv", "热门独播"
+    "爱奇艺", "iqiyi", "腾讯视频", "tencentvideo", "芒果tv", "芒果", "mgtv", "热门独播",
+    "飞牛播放器"
 ]).union(localPlayerUtilityTitles)
 
 func isIINAUtilityWindowTitle(_ title: String) -> Bool {
@@ -2199,11 +2201,7 @@ final class MediaRemoteBridge {
         return normalizedFilePathForCompare(raw)
     }
 
-    func queryLocalPlayerState(
-        targetPid: pid_t?,
-        expectedDocUrl: String?,
-        expectedTitle: String?
-    ) -> LocalPlayerPlaybackState? {
+    private func fetchMatchingNowPlayingInfo(targetPid: pid_t?) -> [String: Any]? {
         guard let targetPid = targetPid, targetPid > 0,
               let getClientFn = getClient,
               let getInfoFn = getInfo else {
@@ -2236,6 +2234,28 @@ final class MediaRemoteBridge {
             infoSem.signal()
         }
         guard infoSem.wait(timeout: .now() + 0.25) == .success, !infoDict.isEmpty else { return nil }
+        return infoDict
+    }
+
+    /// 仅读取系统 Now Playing 标题，供 MediaRemote 进度/时长/暂停态不可靠的播放器（如飞牛播放器）兜底片名。
+    /// 注意：macOS 15.4+/26 对未签名/ad-hoc 工具限制 MediaRemote，此时安全返回 nil，由 AX 语义树与缓存兜底。
+    func queryNowPlayingTitle(targetPid: pid_t?) -> String? {
+        guard let infoDict = fetchMatchingNowPlayingInfo(targetPid: targetPid) else {
+            return nil
+        }
+        let mediaTitle = (infoDict["kMRMediaRemoteNowPlayingInfoTitle"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return mediaTitle.isEmpty ? nil : mediaTitle
+    }
+
+    func queryLocalPlayerState(
+        targetPid: pid_t?,
+        expectedDocUrl: String?,
+        expectedTitle: String?
+    ) -> LocalPlayerPlaybackState? {
+        guard let infoDict = fetchMatchingNowPlayingInfo(targetPid: targetPid) else {
+            return nil
+        }
 
         let mediaTitle = (infoDict["kMRMediaRemoteNowPlayingInfoTitle"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2611,6 +2631,103 @@ func isMGTVApp(_ owner: String) -> Bool {
 func isTencentVideoApp(_ owner: String) -> Bool {
     let lower = owner.lowercased()
     return owner.contains("腾讯视频") || lower.contains("tencentvideo") || lower.contains("tenvideo")
+}
+
+func isFeiniuPlayerApp(_ owner: String) -> Bool {
+    return owner.contains("飞牛播放器")
+}
+
+struct FeiniuPlayerMeta {
+    let episodeTitle: String
+    let progress: String
+}
+
+/// 解析飞牛播放器（iPad Flutter 版）AX 语义树中的片名与进度。
+/// 控制栏自动隐藏时 Flutter 会移除覆盖层节点，此时返回 nil 并回退到 MediaRemote 标题兜底。
+func getFeiniuPlayerAXMeta(pid: pid_t, targetWid: CGWindowID? = nil) -> FeiniuPlayerMeta? {
+    let appElement = AXUIElementCreateApplication(pid)
+    var winRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &winRef) == .success,
+          let wins = winRef as? [AXUIElement], !wins.isEmpty else {
+        return nil
+    }
+
+    var targetWin: AXUIElement? = nil
+    if let tw = targetWid {
+        for win in wins {
+            var wid: CGWindowID = 0
+            if _AXUIElementGetWindow(win, &wid) == .success && wid == tw {
+                targetWin = win
+                break
+            }
+        }
+    } else {
+        targetWin = wins.first
+    }
+    guard let win = targetWin else { return nil }
+
+    let exactProgRe = try? NSRegularExpression(
+        pattern: #"^(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)\s*/\s*(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)$"#
+    )
+    var progress = ""
+    var titleCandidates: [(text: String, y: CGFloat)] = []
+    var visited = 0
+
+    func walk(_ el: AXUIElement, depth: Int) {
+        if visited >= 160 || depth > 12 { return }
+        visited += 1
+
+        let role = getAXStringAttr(el, kAXRoleAttribute)
+        if role == "AXStaticText" {
+            let desc = normalizeAXDisplayText(getAXStringAttr(el, kAXDescriptionAttribute))
+            let title = normalizeAXDisplayText(getAXStringAttr(el, kAXTitleAttribute))
+            let val = normalizeAXDisplayText(getAXStringAttr(el, kAXValueAttribute))
+            let text = !desc.isEmpty ? desc : (!title.isEmpty ? title : val)
+            if !text.isEmpty {
+                let ns = text as NSString
+                if let m = exactProgRe?.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) {
+                    let curRaw = ns.substring(with: m.range(at: 1))
+                    let totRaw = ns.substring(with: m.range(at: 2))
+                    if let curS = parseClockTimestampToSeconds(curRaw),
+                       let totS = parseClockTimestampToSeconds(totRaw),
+                       totS > 0 && curS <= totS {
+                        progress = "\(formatSecondsToHMS(Double(curS))) / \(formatSecondsToHMS(Double(totS)))"
+                    }
+                } else if !isGenericOrUtilityWindowTitle(text) {
+                    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                    let isNoise = sharedTitleNoiseRegex?.firstMatch(in: text, range: range) != nil
+                    if !isNoise && !isSharedSubtitleNoise(text) {
+                        let y = getAXRect(el)?.origin.y ?? CGFloat.greatestFiniteMagnitude
+                        titleCandidates.append((text: text, y: y))
+                    }
+                }
+            }
+            return
+        }
+
+        if depth < 12 {
+            for child in getAXChildren(el) {
+                if visited >= 160 { break }
+                walk(child, depth: depth + 1)
+            }
+        }
+    }
+
+    walk(win, depth: 0)
+    // 仅在窗口内确认存在播放进度条文本时才采信 AX 片名，避免误把资源库/首页标题当作正在播放的影视
+    guard !progress.isEmpty else { return nil }
+    let bestTitle = titleCandidates.min(by: { $0.y < $1.y })?.text ?? ""
+    return FeiniuPlayerMeta(episodeTitle: bestTitle, progress: progress)
+}
+
+func resolveFeiniuTitle(pid: pid_t, targetWid: CGWindowID? = nil) -> (title: String, progress: String) {
+    let axMeta = getFeiniuPlayerAXMeta(pid: pid, targetWid: targetWid)
+    if let meta = axMeta, !meta.episodeTitle.isEmpty {
+        return (title: meta.episodeTitle, progress: meta.progress)
+    }
+    let mrRaw = MediaRemoteBridge.shared.queryNowPlayingTitle(targetPid: pid) ?? ""
+    let mrClean = isGenericOrUtilityWindowTitle(mrRaw) ? "" : mrRaw
+    return (title: mrClean, progress: axMeta?.progress ?? "")
 }
 
 func getAXStringAttr(_ el: AXUIElement, _ attr: String) -> String {
@@ -4536,6 +4653,14 @@ if args.count >= 2 && args[1] == "--daemon" {
             cleanWinTitle = tencentMeta.episodeTitle
             axDramaName = tencentMeta.dramaName
             metadataContentMode = tencentMeta.contentModeHint
+        } else if cleanWinTitle.isEmpty && isFeiniuPlayerApp(owner), ownerPid > 0 {
+            let feiniu = resolveFeiniuTitle(pid: ownerPid, targetWid: CGWindowID(wid))
+            if !feiniu.title.isEmpty {
+                cleanWinTitle = feiniu.title
+            } else if metaCache.wid == wid && isFeiniuPlayerApp(metaCache.owner) && !metaCache.cleanWinTitle.isEmpty {
+                // 控制栏自动隐藏且 MediaRemote 不可用时，保留同一窗口上一次已确认的片名
+                cleanWinTitle = metaCache.cleanWinTitle
+            }
         }
 
         metaCache = CachedWinMeta(
@@ -4911,6 +5036,14 @@ if args.count >= 2 && args[1] == "--daemon" {
             : nil
         let preKnownPaused = liveLocalState?.isPaused ?? axPaused ?? false
 
+        let isFeiniu = isFeiniuPlayerApp(metaCache.owner)
+        let feiniuLive = (isFeiniu && metaCache.ownerPid > 0)
+            ? resolveFeiniuTitle(pid: metaCache.ownerPid, targetWid: CGWindowID(wid))
+            : nil
+        if let fn = feiniuLive, !fn.title.isEmpty {
+            metaCache.cleanWinTitle = fn.title
+        }
+        let effectiveKnownTitle = !metaCache.cleanWinTitle.isEmpty ? metaCache.cleanWinTitle : metaCache.axDramaName
         let analysis = runAnalysis(
             on: cgImg,
             imageSource: capturedSrc,
@@ -4918,7 +5051,7 @@ if args.count >= 2 && args[1] == "--daemon" {
             windowRefs: windowRefs,
             castRefs: castRefs,
             mode: modeArgForAnalysis,
-            knownTitle: knownTitleForMode,
+            knownTitle: effectiveKnownTitle,
             subtitleLang: subtitleLangArg,
             isLocalPlayer: isLocalPlayer,
             knownDurationSec: iinaHist?.duration ?? 0.0,
@@ -4932,7 +5065,9 @@ if args.count >= 2 && args[1] == "--daemon" {
         let titleFromOcr = resolvedMetaTitle.isEmpty && !cleanTitleHint.isEmpty
         let finalEpisodeTitle = resolvedMetaTitle.isEmpty ? cleanTitleHint : resolvedMetaTitle
 
-        var finalProgress = (liveLocalState != nil && !liveLocalState!.progress.isEmpty) ? liveLocalState!.progress : analysis.progress
+        var finalProgress = (feiniuLive != nil && !feiniuLive!.progress.isEmpty)
+            ? feiniuLive!.progress
+            : ((liveLocalState != nil && !liveLocalState!.progress.isEmpty) ? liveLocalState!.progress : analysis.progress)
         if finalProgress.isEmpty, let hist = iinaHist,
            let wlStart = getIINAWatchLaterStart(md5: hist.md5, minMtimeEpoch: hist.playedAtEpoch) {
             finalProgress = hist.duration > 0
@@ -5028,6 +5163,12 @@ if args.count >= 2 && args[1] == "--list-windows" {
                   let tencentMeta = getTencentVideoPlayerMeta(pid: pid_t(pidInt), targetWid: CGWindowID(wid)),
                   !tencentMeta.episodeTitle.isEmpty {
             resolvedTitle = tencentMeta.episodeTitle
+        } else if isFeiniuPlayerApp(owner) && genericWinTitles.contains(resolvedTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+                  let pidInt = w[kCGWindowOwnerPID as String] as? Int {
+            let feiniu = resolveFeiniuTitle(pid: pid_t(pidInt), targetWid: CGWindowID(wid))
+            if !feiniu.title.isEmpty {
+                resolvedTitle = feiniu.title
+            }
         }
         let appMatch = matchVideoApp(owner: owner, title: resolvedTitle)
         let isVideoApp = appMatch.isVideo
@@ -5172,7 +5313,8 @@ if let wid = targetWid {
     let genericWinNames: Set<String> = [
         "热门独播", "优酷", "youku", "window", "播放器", "小窗",
         "爱奇艺", "iqiyi", "芒果tv", "芒果", "mgtv",
-        "腾讯视频", "tencentvideo", "哔哩哔哩", "bilibili", "b站"
+        "腾讯视频", "tencentvideo", "哔哩哔哩", "bilibili", "b站",
+        "飞牛播放器"
     ]
     var maxScore: Double = 0
 
@@ -5316,6 +5458,7 @@ if isLocalPlayer && !cleanWinTitle.isEmpty {
 }
 var axDramaName = ""
 var metadataContentMode = ""
+var feiniuAXProgress = ""
 if cleanWinTitle.isEmpty && isIQIYIApp(owner),
    ownerPid > 0,
    let iqiyiTitle = getIQIYIPlayerTitleFromAX(pid: ownerPid, targetWid: CGWindowID(wid)),
@@ -5334,6 +5477,12 @@ if cleanWinTitle.isEmpty && isIQIYIApp(owner),
     cleanWinTitle = tencentMeta.episodeTitle
     axDramaName = tencentMeta.dramaName
     metadataContentMode = tencentMeta.contentModeHint
+} else if cleanWinTitle.isEmpty && isFeiniuPlayerApp(owner), ownerPid > 0 {
+    let feiniu = resolveFeiniuTitle(pid: ownerPid, targetWid: CGWindowID(wid))
+    if !feiniu.title.isEmpty {
+        cleanWinTitle = feiniu.title
+    }
+    feiniuAXProgress = feiniu.progress
 }
 
 let expectedTitleSnapOneshot = cleanWinTitle.isEmpty ? winTitle : cleanWinTitle
@@ -5389,7 +5538,9 @@ let cleanTitleHint = isGenericOrUtilityWindowTitle(trimmedHint) ? "" : trimmedHi
 // 优先使用播放器原生/AX 元数据标题，仅当无有效标题时才回退到画面内 OCR 识别
 let titleFromOcr = cleanWinTitle.isEmpty && !cleanTitleHint.isEmpty
 let finalEpisodeTitle = cleanWinTitle.isEmpty ? cleanTitleHint : cleanWinTitle
-var finalProgress = (liveLocalState != nil && !liveLocalState!.progress.isEmpty) ? liveLocalState!.progress : analysis.progress
+var finalProgress = !feiniuAXProgress.isEmpty
+    ? feiniuAXProgress
+    : ((liveLocalState != nil && !liveLocalState!.progress.isEmpty) ? liveLocalState!.progress : analysis.progress)
 if finalProgress.isEmpty, let hist = iinaHist,
    let wlStart = getIINAWatchLaterStart(md5: hist.md5, minMtimeEpoch: hist.playedAtEpoch) {
     finalProgress = hist.duration > 0

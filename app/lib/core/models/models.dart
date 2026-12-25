@@ -4395,37 +4395,72 @@ class CinemaCastCandidate {
   }
 }
 
+/// 伴看主演表候选拉取结果中已绑定的架子影视条目。
+@immutable
+class CinemaCastBoundItem {
+  const CinemaCastBoundItem({
+    required this.id,
+    required this.title,
+    required this.tmdbId,
+    required this.mediaType,
+  });
+
+  final String id;
+  final String title;
+  final int tmdbId;
+  final String mediaType;
+
+  factory CinemaCastBoundItem.fromJson(Map<String, dynamic> json) {
+    return CinemaCastBoundItem(
+      id: (json['id'] as String? ?? '').trim(),
+      title: (json['title'] as String? ?? '').trim(),
+      tmdbId: (json['tmdbId'] as num?)?.toInt() ?? 0,
+      mediaType: (json['mediaType'] as String? ?? 'tv').trim(),
+    );
+  }
+}
+
 /// 伴看主演表候选拉取结果。
 @immutable
 class CinemaCastCandidatesResponse {
   const CinemaCastCandidatesResponse({
     required this.keyConfigured,
     required this.drama,
+    this.sourceDrama = '',
     this.matchedFrom,
     this.tmdb,
+    this.boundItem,
     this.searchCandidates = const <CinemaCastSearchCandidate>[],
     this.cast = const <CinemaCastCandidate>[],
   });
 
   final bool keyConfigured;
   final String drama;
+  final String sourceDrama;
   final String? matchedFrom; // explicit | hub | search
   final CinemaCastTmdbMatch? tmdb;
+  final CinemaCastBoundItem? boundItem;
   final List<CinemaCastSearchCandidate> searchCandidates;
   final List<CinemaCastCandidate> cast;
 
   factory CinemaCastCandidatesResponse.fromJson(Map<String, dynamic> json) {
     final rawTmdb = json['tmdb'];
+    final rawBound = json['boundItem'];
+    final parsedBound = rawBound is Map<String, dynamic>
+        ? CinemaCastBoundItem.fromJson(rawBound)
+        : null;
     final rawSearch = json['searchCandidates'];
     final rawCast = json['cast'];
     final rawMatched = (json['matchedFrom'] as String?)?.trim();
     return CinemaCastCandidatesResponse(
       keyConfigured: json['keyConfigured'] == true,
       drama: (json['drama'] as String? ?? '').trim(),
+      sourceDrama: (json['sourceDrama'] as String? ?? '').trim(),
       matchedFrom: (rawMatched != null && rawMatched.isNotEmpty) ? rawMatched : null,
       tmdb: rawTmdb is Map<String, dynamic>
           ? CinemaCastTmdbMatch.fromJson(rawTmdb)
           : null,
+      boundItem: parsedBound != null && parsedBound.tmdbId > 0 ? parsedBound : null,
       searchCandidates: rawSearch is List<dynamic>
           ? rawSearch
               .whereType<Map<String, dynamic>>()
@@ -4440,6 +4475,33 @@ class CinemaCastCandidatesResponse {
               .where((c) => c.suggestedName.isNotEmpty)
               .toList(growable: false)
           : const <CinemaCastCandidate>[],
+    );
+  }
+}
+
+/// 伴看原始剧名绑定 TMDB 条目的返回结果。
+@immutable
+class CinemaBindResult {
+  const CinemaBindResult({
+    required this.drama,
+    this.itemId,
+    this.tmdbId,
+    this.mediaType,
+  });
+
+  final String drama;
+  final String? itemId;
+  final int? tmdbId;
+  final String? mediaType;
+
+  factory CinemaBindResult.fromJson(Map<String, dynamic> json) {
+    final rawItem = json['item'];
+    final itemMap = rawItem is Map<String, dynamic> ? rawItem : null;
+    return CinemaBindResult(
+      drama: (json['drama'] as String? ?? itemMap?['title'] as String? ?? '').trim(),
+      itemId: (itemMap?['id'] as String?)?.trim(),
+      tmdbId: (itemMap?['tmdbId'] as num?)?.toInt(),
+      mediaType: (itemMap?['mediaType'] as String?)?.trim(),
     );
   }
 }

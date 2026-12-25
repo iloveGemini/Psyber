@@ -586,11 +586,36 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
   final TextEditingController _tmdbKeyCtrl = TextEditingController();
   bool _loading = true;
   bool _importing = false;
+  bool _binding = false;
   bool _savingKey = false;
   int _loadSeq = 0;
   String? _error;
+  String? _bindNotice;
   CinemaCastCandidatesResponse? _resp;
   List<_EditableCastSelection> _items = <_EditableCastSelection>[];
+
+  bool get _needsBind {
+    final r = _resp;
+    final tmdb = r?.tmdb;
+    if (r == null || tmdb == null) return false;
+    final bound = r.boundItem;
+    if (bound != null &&
+        bound.tmdbId == tmdb.tmdbId &&
+        bound.mediaType == tmdb.mediaType) {
+      return false;
+    }
+    return r.matchedFrom != 'hub';
+  }
+
+  String? get _effectiveSourceAlias {
+    final respSource = (_resp?.sourceDrama ?? '').trim();
+    if (!_isPlaceholderDrama(respSource)) return respSource;
+    final init = (widget.initialDrama ?? '').trim();
+    if (!_isPlaceholderDrama(init)) return init;
+    final q = _searchCtrl.text.trim();
+    if (!_isPlaceholderDrama(q)) return q;
+    return null;
+  }
 
   bool _isPlaceholderDrama(String? raw) {
     final t = (raw ?? '').trim();
@@ -617,10 +642,12 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
   int get _selectedCount => _items.where((e) => e.selected).length;
 
   Future<void> _loadCandidates({
+    String? dramaOverride,
     String? query,
     int? tmdbId,
     String? mediaType,
     CinemaCastSearchCandidate? selectedCandidate,
+    String? preserveBindNotice,
   }) async {
     final seq = ++_loadSeq;
     setState(() {
@@ -629,7 +656,7 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
     });
     try {
       final resp = await widget.controller.fetchCinemaCastCandidates(
-        drama: widget.initialDrama,
+        drama: dramaOverride ?? widget.initialDrama,
         query: query,
         tmdbId: tmdbId,
         mediaType: mediaType,
@@ -657,8 +684,10 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
       final normalizedResp = CinemaCastCandidatesResponse(
         keyConfigured: resp.keyConfigured,
         drama: resp.drama,
+        sourceDrama: resp.sourceDrama.isNotEmpty ? resp.sourceDrama : (_resp?.sourceDrama ?? ''),
         matchedFrom: resp.matchedFrom,
         tmdb: resolvedTmdb,
+        boundItem: resp.boundItem ?? (query == null ? _resp?.boundItem : null),
         searchCandidates: preservedCandidates,
         cast: resp.cast,
       );
@@ -683,6 +712,7 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
       setState(() {
         _resp = normalizedResp;
         _items = nextItems;
+        _bindNotice = preserveBindNotice;
         _loading = false;
       });
     } catch (e) {
@@ -778,6 +808,50 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
     );
   }
 
+  Future<void> _bindCurrentMatch() async {
+    final r = _resp;
+    final tmdb = r?.tmdb;
+    if (r == null || tmdb == null || _binding || _importing) return;
+    setState(() {
+      _binding = true;
+      _error = null;
+      _bindNotice = null;
+    });
+    try {
+      final res = await widget.controller.bindCinemaTmdb(
+        tmdbId: tmdb.tmdbId,
+        mediaType: tmdb.mediaType,
+        sourceAlias: _effectiveSourceAlias,
+        titleHint: tmdb.title,
+      );
+      if (!mounted) return;
+      if (res == null) {
+        setState(() {
+          _error = '尚未连接到服务端';
+        });
+        return;
+      }
+      final canonical = res.drama.isNotEmpty ? res.drama : tmdb.title;
+      await _loadCandidates(
+        dramaOverride: canonical,
+        tmdbId: tmdb.tmdbId,
+        mediaType: tmdb.mediaType,
+        preserveBindNotice: '已绑定《$canonical》',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '绑定失败：$e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _binding = false;
+        });
+      }
+    }
+  }
+
   Future<void> _submitImport() async {
     final selected = _items.where((e) => e.selected && e.name.trim().isNotEmpty).toList();
     if (selected.isEmpty || _importing) return;
@@ -786,13 +860,19 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
       _error = null;
     });
     try {
+      final tmdb = _resp?.tmdb;
+      final shouldBind = _needsBind && tmdb != null;
       final drama = !_isPlaceholderDrama(_resp?.drama)
           ? _resp!.drama.trim()
           : (!_isPlaceholderDrama(widget.initialDrama)
               ? widget.initialDrama!.trim()
-              : _resp?.tmdb?.title);
+              : tmdb?.title);
       final result = await widget.controller.importCinemaCast(
         drama: drama,
+        bindTmdbId: shouldBind ? tmdb.tmdbId : null,
+        bindMediaType: shouldBind ? tmdb.mediaType : null,
+        bindSourceAlias: shouldBind ? _effectiveSourceAlias : null,
+        bindTitleHint: shouldBind ? tmdb.title : null,
         items: selected
             .map(
               (e) => CinemaCastImportItem(
@@ -966,7 +1046,34 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
                         style: TextStyle(fontSize: 12, color: colors.inkDeep),
                       ),
                     ),
+                    if (_needsBind) ...[
+                      const SizedBox(width: 6),
+                      OutlinedButton(
+                        key: const Key('cinema_cast_bind_button'),
+                        onPressed: (_loading || _importing || _binding)
+                            ? null
+                            : () => unawaited(_bindCurrentMatch()),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          _binding ? '绑定中…' : '绑定',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
                   ],
+                ),
+              ),
+            if (_bindNotice != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+                child: Text(
+                  _bindNotice!,
+                  key: const Key('cinema_cast_bind_notice'),
+                  style: TextStyle(fontSize: 11.5, color: colors.statusSuccess),
                 ),
               ),
             if (resp != null && resp.searchCandidates.length > 1)
@@ -1250,14 +1357,14 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const Key('cinema_cast_import_submit_button'),
-                    onPressed: (_importing || selectedCount == 0) ? null : _submitImport,
+                    onPressed: (_importing || _binding || selectedCount == 0) ? null : _submitImport,
                     child: _importing
                         ? const SizedBox(
                             width: 14,
                             height: 14,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : Text('导入已选 ($selectedCount)'),
+                        : Text(_needsBind ? '导入并绑定 ($selectedCount)' : '导入已选 ($selectedCount)'),
                   ),
                 ],
               ),

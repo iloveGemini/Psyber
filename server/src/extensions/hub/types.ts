@@ -87,6 +87,8 @@ export interface HubScreenMeta {
   episodes?: number;
   runtimeMin?: number;
   verifiedCharacters?: string[];
+  /** 绑定到此作品的原始剧名/本地文件名别名列表，供伴看与架子长期自动命中 */
+  sourceAliases?: string[];
   [key: string]: unknown;
 }
 
@@ -435,7 +437,7 @@ export function normalizeMatchKey(title: string): string {
   return (title ?? "")
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/[《》「」『』【】[\]()（）"'`·•.,:;!?！？，。：；\-—_/\s]+/g, "")
+    .replace(/[《》「」『』【】[\]()（）"'“”‘’`·•.,:;!?！？，。：；\-—_/\\|\s]+/g, "")
     .trim();
 }
 

@@ -341,11 +341,12 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 
 **TMDB 建档**：
 - 凭证：`credentials.json`（`0600`）新增 `tmdbApiKey`；`eyJ` 开头视为 v4 Read Access Token 走 `Authorization: Bearer`，否则按 v3 `api_key` 查询参数。绝不写进 `config.json` 或日志。
-- 调用：`/search/multi`（只取 `tv`/`movie`，片名归一化完全相同优先，否则取第一条）→ `/{tv|movie}/{id}?append_to_response=credits`；海报下载存 `media/`（`origin='hub_cover'`，`pinned`），客户端不直连 TMDB 图床。
+- 调用：先经 `extractTitleAndYearHint` 剥离本地文件名字幕/发布组标签与末尾发布年份（保留如 `2046` 等纯年份片名），`/search/multi` 只传纯片名（只取 `tv`/`movie`，按「片名归一化完全相同且年份一致 → ±1 年 → 片名相同 → 年份一致 → 首条」顺序消歧）→ `/{tv|movie}/{id}?append_to_response=credits`；海报下载存 `media/`（`origin='hub_cover'`，`pinned`），客户端不直连 TMDB 图床。
+- 原名别名永久绑定：`hub_items.meta.sourceAliases`（上限 20 条归一化去重，不建新表）保存原始文件名/乱剧名与规范 TMDB 标题的映射；通过 `POST /api/v1/hub/items/:id/enrich` 手动校准改名、或通过 `POST /api/v1/activities/cinema/bind` / `POST /api/v1/activities/cinema/cast/import(bindTmdb)` 绑定后，会自动记录原名并同步活跃 `cinema`/`cowatch` 会话别名表，`findItemByTitle("screen", ...)` 与伴看后续帧均优先解析到规范中文片名。
 - 降级：无 Key → `enrich_status='no_key'`；查无 → `not_found`；网络失败/超时 → `failed`（可手动重试）。三者都只保留片名，不让 LLM 补。
 
 **`cinema` 联动**（`index.ts` 接 `CinemaActivityPlugin` 已有的 `onSessionUpdated` / `onActivityEnded` 钩子，伴看主流程零改动）：
-1. 会话标题不再是占位「一起看视频」时，按 `match_key` 找作品，没有就新建（`created_by='user'`）并异步 TMDB 补全；写 `hub_activity_links`；标题中途变成另一部作品则改链。
+1. 会话标题不再是占位「一起看视频」时，按 `match_key` 或 `meta.sourceAliases` 找作品，没有就新建（`created_by='user'`）并异步 TMDB 补全；写 `hub_activity_links`；标题中途变成另一部作品则改链。
 2. 会话进度变化时，把 User 与 Psyber 的参与记录都推到当前集与秒数（`status='doing'`、`mode='together'`）；电影且已知片长时进度 ≥ 90% 自动标 `done`。
 3. 会话结束后延迟 `hub.plotDelaySec` 秒（等逐轮 digest 落盘），收集本场 `[startEvent, endEvent]` 区间内的 `cinemaDigest` 与 `summarized=true` 的 `cinema_relay`，按集分组合成 `hub_plot_entries`，`anchor_order` 取该组最大进度。
 

@@ -297,11 +297,24 @@ abstract class PsyberApiClient {
     int limit = 20,
   });
 
-  /// Ring 1.5：批量导入伴看主演到当前剧集角色表。
+  /// Ring 1.5：将当前伴看原始剧名/本地文件名永久绑定到指定 TMDB 条目。
+  Future<CinemaBindResult> bindCinemaTmdb(
+    ConnectionProfile profile, {
+    required int tmdbId,
+    required String mediaType,
+    String? sourceAlias,
+    String? titleHint,
+  });
+
+  /// Ring 1.5：批量导入伴看主演到当前剧集角色表（可选顺带绑定 TMDB 原名别名）。
   Future<CinemaCastImportResult> importCinemaCast(
     ConnectionProfile profile, {
     String? drama,
     bool overwriteAvatar = false,
+    int? bindTmdbId,
+    String? bindMediaType,
+    String? bindSourceAlias,
+    String? bindTitleHint,
     required List<CinemaCastImportItem> items,
   });
 
@@ -2106,10 +2119,42 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
+  Future<CinemaBindResult> bindCinemaTmdb(
+    ConnectionProfile profile, {
+    required int tmdbId,
+    required String mediaType,
+    String? sourceAlias,
+    String? titleHint,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/bind',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: <String, dynamic>{
+        'tmdbId': tmdbId,
+        'mediaType': mediaType,
+        if (sourceAlias != null && sourceAlias.trim().isNotEmpty)
+          'sourceAlias': sourceAlias.trim(),
+        if (titleHint != null && titleHint.trim().isNotEmpty)
+          'titleHint': titleHint.trim(),
+      },
+      timeout: const Duration(seconds: 25),
+    );
+    return CinemaBindResult.fromJson(json);
+  }
+
+  @override
   Future<CinemaCastImportResult> importCinemaCast(
     ConnectionProfile profile, {
     String? drama,
     bool overwriteAvatar = false,
+    int? bindTmdbId,
+    String? bindMediaType,
+    String? bindSourceAlias,
+    String? bindTitleHint,
     required List<CinemaCastImportItem> items,
   }) async {
     final uri = Uri.parse(
@@ -2122,6 +2167,15 @@ class HttpPsyberApiClient implements PsyberApiClient {
       body: <String, dynamic>{
         if (drama != null && drama.trim().isNotEmpty) 'drama': drama.trim(),
         'overwriteAvatar': overwriteAvatar,
+        if (bindTmdbId != null && bindTmdbId > 0 && bindMediaType != null && bindMediaType.isNotEmpty)
+          'bindTmdb': <String, dynamic>{
+            'tmdbId': bindTmdbId,
+            'mediaType': bindMediaType,
+            if (bindSourceAlias != null && bindSourceAlias.trim().isNotEmpty)
+              'sourceAlias': bindSourceAlias.trim(),
+            if (bindTitleHint != null && bindTitleHint.trim().isNotEmpty)
+              'titleHint': bindTitleHint.trim(),
+          },
         'items': items.map((e) => e.toJson()).toList(growable: false),
       },
       timeout: const Duration(seconds: 40),
