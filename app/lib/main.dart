@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import 'core/media/image_picker.dart';
@@ -12,8 +14,20 @@ import 'features/shell/room_shell.dart';
 import 'features/shell/root_overlay_host.dart';
 import 'shared/theme.dart';
 
+/// 网易云图床（*.music.126.net）会拦截 Flutter 默认 `User-Agent: Dart/... (dart:io)` 并返 403，
+/// 且 `NetworkImage` 内部使用 `headers.add()` 无法覆盖默认 UA，只能在 `HttpClient` 层替换。
+class PsyberHttpOverrides extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    final client = super.createHttpClient(context);
+    client.userAgent = 'Psyber/1.0';
+    return client;
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = PsyberHttpOverrides();
   final controller = AppController(
     api: HttpPsyberApiClient(),
     storage: FileSessionStorage(),

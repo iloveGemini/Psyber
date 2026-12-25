@@ -4983,6 +4983,7 @@ class MusicTrackView {
     this.coverUrl,
     this.streamUrl,
     this.lrcText,
+    this.tlyricText,
     this.liked,
   });
 
@@ -4996,12 +4997,13 @@ class MusicTrackView {
   final String? coverUrl;
   final String? streamUrl;
   final String? lrcText;
+  final String? tlyricText;
   final bool? liked;
 
   factory MusicTrackView.fromJson(Map<String, dynamic> json) {
     return MusicTrackView(
       id: json['id'] as String? ?? '',
-      source: json['source'] as String? ?? 'local',
+      source: json['source'] as String? ?? 'netease',
       externalId: json['externalId'] as String? ?? '',
       title: json['title'] as String? ?? '未知曲目',
       artist: json['artist'] as String? ?? '未知音乐人',
@@ -5010,6 +5012,7 @@ class MusicTrackView {
       coverUrl: json['coverUrl'] as String?,
       streamUrl: json['streamUrl'] as String?,
       lrcText: json['lrcText'] as String?,
+      tlyricText: json['tlyricText'] as String?,
       liked: json['liked'] as bool?,
     );
   }
@@ -5025,6 +5028,7 @@ class MusicTrackView {
         if (coverUrl != null) 'coverUrl': coverUrl,
         if (streamUrl != null) 'streamUrl': streamUrl,
         if (lrcText != null) 'lrcText': lrcText,
+        if (tlyricText != null) 'tlyricText': tlyricText,
         if (liked != null) 'liked': liked,
       };
 
@@ -5033,6 +5037,7 @@ class MusicTrackView {
     String? streamUrl,
     bool clearStreamUrl = false,
     String? lrcText,
+    String? tlyricText,
     bool? liked,
     double? durationSec,
   }) {
@@ -5047,7 +5052,319 @@ class MusicTrackView {
       coverUrl: coverUrl ?? this.coverUrl,
       streamUrl: clearStreamUrl ? null : (streamUrl ?? this.streamUrl),
       lrcText: lrcText ?? this.lrcText,
+      tlyricText: tlyricText ?? this.tlyricText,
       liked: liked ?? this.liked,
+    );
+  }
+}
+
+@immutable
+class MusicPlaylistTracksPageView {
+  const MusicPlaylistTracksPageView({
+    required this.tracks,
+    this.total,
+    required this.limit,
+    required this.offset,
+    required this.hasMore,
+  });
+
+  final List<MusicTrackView> tracks;
+  final int? total;
+  final int limit;
+  final int offset;
+  final bool hasMore;
+}
+
+@immutable
+class MusicSearchPlaylistView {
+  const MusicSearchPlaylistView({
+    required this.id,
+    required this.title,
+    required this.creator,
+    this.coverUrl,
+    this.trackCount = 0,
+    this.description,
+    this.tags = const <String>[],
+  });
+
+  final String id;
+  final String title;
+  final String creator;
+  final String? coverUrl;
+  final int trackCount;
+  final String? description;
+  final List<String> tags;
+
+  String get prefixedId => id.startsWith('netease:') ? id : 'netease:$id';
+
+  factory MusicSearchPlaylistView.fromJson(Map<String, dynamic> json) {
+    final rawTags = json['tags'];
+    return MusicSearchPlaylistView(
+      id: (json['id'] ?? '').toString(),
+      title: json['title'] as String? ?? json['name'] as String? ?? '未命名歌单',
+      creator: json['creator'] as String? ?? '网易云用户',
+      coverUrl: json['coverUrl'] as String?,
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      description: json['description'] as String?,
+      tags: rawTags is List<dynamic>
+          ? rawTags.whereType<String>().toList(growable: false)
+          : const <String>[],
+    );
+  }
+}
+
+@immutable
+class MusicSearchAlbumView {
+  const MusicSearchAlbumView({
+    required this.id,
+    required this.title,
+    required this.artist,
+    this.year,
+    this.coverUrl,
+    this.trackCount = 0,
+    this.description,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final int? year;
+  final String? coverUrl;
+  final int trackCount;
+  final String? description;
+
+  factory MusicSearchAlbumView.fromJson(Map<String, dynamic> json) {
+    return MusicSearchAlbumView(
+      id: (json['id'] ?? '').toString(),
+      title: json['title'] as String? ?? '未命名专辑',
+      artist: json['artist'] as String? ?? '未知音乐人',
+      year: (json['year'] as num?)?.toInt(),
+      coverUrl: json['coverUrl'] as String?,
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      description: json['description'] as String?,
+    );
+  }
+}
+
+@immutable
+class MusicAlbumDetailView {
+  const MusicAlbumDetailView({
+    required this.id,
+    required this.title,
+    required this.artist,
+    this.year,
+    this.coverUrl,
+    this.trackCount = 0,
+    this.description,
+    this.tracks = const <MusicTrackView>[],
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final int? year;
+  final String? coverUrl;
+  final int trackCount;
+  final String? description;
+  final List<MusicTrackView> tracks;
+
+  factory MusicAlbumDetailView.fromJson(Map<String, dynamic> json) {
+    final rawTracks = json['tracks'];
+    return MusicAlbumDetailView(
+      id: (json['id'] ?? '').toString(),
+      title: json['title'] as String? ?? '未命名专辑',
+      artist: json['artist'] as String? ?? '未知音乐人',
+      year: (json['year'] as num?)?.toInt(),
+      coverUrl: json['coverUrl'] as String?,
+      trackCount: (json['trackCount'] as num?)?.toInt() ?? 0,
+      description: json['description'] as String?,
+      tracks: rawTracks is List<dynamic>
+          ? rawTracks
+              .whereType<Map<String, dynamic>>()
+              .map(MusicTrackView.fromJson)
+              .toList(growable: false)
+          : const <MusicTrackView>[],
+    );
+  }
+}
+
+@immutable
+class MusicRecentSongItemView {
+  const MusicRecentSongItemView({
+    required this.track,
+    required this.playTime,
+  });
+
+  final MusicTrackView track;
+  final int playTime;
+
+  factory MusicRecentSongItemView.fromJson(Map<String, dynamic> json) {
+    final rawTrack = json['track'];
+    return MusicRecentSongItemView(
+      track: rawTrack is Map<String, dynamic>
+          ? MusicTrackView.fromJson(rawTrack)
+          : const MusicTrackView(
+              id: '',
+              source: 'netease',
+              externalId: '',
+              title: '未知曲目',
+              artist: '未知音乐人',
+            ),
+      playTime: (json['playTime'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class MusicCommentRepliedView {
+  const MusicCommentRepliedView({
+    required this.commentId,
+    required this.userName,
+    required this.content,
+  });
+
+  final String commentId;
+  final String userName;
+  final String content;
+
+  factory MusicCommentRepliedView.fromJson(Map<String, dynamic> json) {
+    return MusicCommentRepliedView(
+      commentId: (json['commentId'] ?? '').toString(),
+      userName: json['userName'] as String? ?? '听众',
+      content: json['content'] as String? ?? '',
+    );
+  }
+}
+
+@immutable
+class MusicCommentV2View {
+  const MusicCommentV2View({
+    required this.commentId,
+    required this.userName,
+    this.userAvatar,
+    required this.content,
+    required this.likedCount,
+    required this.liked,
+    required this.time,
+    required this.timeStr,
+    this.ipLocation,
+    this.replyCount = 0,
+    this.beReplied = const <MusicCommentRepliedView>[],
+  });
+
+  final String commentId;
+  final String userName;
+  final String? userAvatar;
+  final String content;
+  final int likedCount;
+  final bool liked;
+  final int time;
+  final String timeStr;
+  final String? ipLocation;
+  final int replyCount;
+  final List<MusicCommentRepliedView> beReplied;
+
+  MusicCommentV2View copyWith({bool? liked, int? likedCount}) {
+    return MusicCommentV2View(
+      commentId: commentId,
+      userName: userName,
+      userAvatar: userAvatar,
+      content: content,
+      likedCount: likedCount ?? this.likedCount,
+      liked: liked ?? this.liked,
+      time: time,
+      timeStr: timeStr,
+      ipLocation: ipLocation,
+      replyCount: replyCount,
+      beReplied: beReplied,
+    );
+  }
+
+  factory MusicCommentV2View.fromJson(Map<String, dynamic> json) {
+    final rawReplied = json['beReplied'];
+    return MusicCommentV2View(
+      commentId: (json['commentId'] ?? '').toString(),
+      userName: json['userName'] as String? ?? '听众',
+      userAvatar: json['userAvatar'] as String?,
+      content: json['content'] as String? ?? '',
+      likedCount: (json['likedCount'] as num?)?.toInt() ?? 0,
+      liked: json['liked'] == true,
+      time: (json['time'] as num?)?.toInt() ?? 0,
+      timeStr: json['timeStr'] as String? ?? '',
+      ipLocation: json['ipLocation'] as String?,
+      replyCount: (json['replyCount'] as num?)?.toInt() ?? 0,
+      beReplied: rawReplied is List<dynamic>
+          ? rawReplied
+              .whereType<Map<String, dynamic>>()
+              .map(MusicCommentRepliedView.fromJson)
+              .toList(growable: false)
+          : const <MusicCommentRepliedView>[],
+    );
+  }
+}
+
+@immutable
+class MusicCommentsPageView {
+  const MusicCommentsPageView({
+    required this.totalCount,
+    required this.hasMore,
+    required this.cursor,
+    required this.comments,
+  });
+
+  final int totalCount;
+  final bool hasMore;
+  final String cursor;
+  final List<MusicCommentV2View> comments;
+
+  factory MusicCommentsPageView.fromJson(Map<String, dynamic> json) {
+    final raw = json['comments'];
+    return MusicCommentsPageView(
+      totalCount: (json['totalCount'] as num?)?.toInt() ?? 0,
+      hasMore: json['hasMore'] == true,
+      cursor: (json['cursor'] ?? '').toString(),
+      comments: raw is List<dynamic>
+          ? raw
+              .whereType<Map<String, dynamic>>()
+              .map(MusicCommentV2View.fromJson)
+              .toList(growable: false)
+          : const <MusicCommentV2View>[],
+    );
+  }
+}
+
+@immutable
+class MusicCommentFloorPageView {
+  const MusicCommentFloorPageView({
+    required this.totalCount,
+    required this.hasMore,
+    required this.time,
+    this.ownerComment,
+    required this.comments,
+  });
+
+  final int totalCount;
+  final bool hasMore;
+  final int time;
+  final MusicCommentV2View? ownerComment;
+  final List<MusicCommentV2View> comments;
+
+  factory MusicCommentFloorPageView.fromJson(Map<String, dynamic> json) {
+    final rawOwner = json['ownerComment'];
+    final rawComments = json['comments'];
+    return MusicCommentFloorPageView(
+      totalCount: (json['totalCount'] as num?)?.toInt() ?? 0,
+      hasMore: json['hasMore'] == true,
+      time: (json['time'] as num?)?.toInt() ?? -1,
+      ownerComment: rawOwner is Map<String, dynamic>
+          ? MusicCommentV2View.fromJson(rawOwner)
+          : null,
+      comments: rawComments is List<dynamic>
+          ? rawComments
+              .whereType<Map<String, dynamic>>()
+              .map(MusicCommentV2View.fromJson)
+              .toList(growable: false)
+          : const <MusicCommentV2View>[],
     );
   }
 }

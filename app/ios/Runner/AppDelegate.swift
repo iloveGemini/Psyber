@@ -1852,6 +1852,12 @@ final class PsyberMusicPlayerController {
   private var lastPublishedDuration: Double = 0
   private var playGeneration: Int = 0
   private var isPlaybackActive = false
+  private var artworkCache: [String: UIImage] = [:]
+  private var artworkCacheOrder: [String] = []
+  private var currentArtworkUrl: String?
+  private var artworkTask: URLSessionDataTask?
+  private let maxArtworkCacheEntries = 24
+  private let maxArtworkBytes = 5 * 1024 * 1024
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
@@ -1859,6 +1865,8 @@ final class PsyberMusicPlayerController {
   }
 
   deinit {
+    artworkTask?.cancel()
+    artworkTask = nil
     teardownPlayer()
     stopNoiseEngine()
     if let obs = interruptionObserver {
@@ -1934,6 +1942,7 @@ final class PsyberMusicPlayerController {
       let title = (args["title"] as? String) ?? "未知曲目"
       let artist = (args["artist"] as? String) ?? "未知音乐人"
       let album = args["album"] as? String
+      let coverUrl = (args["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
       let positionSec = (args["positionSec"] as? NSNumber)?.doubleValue ?? 0
       let durationSec = (args["durationSec"] as? NSNumber)?.doubleValue ?? 0
       playTrack(
@@ -1942,6 +1951,7 @@ final class PsyberMusicPlayerController {
         title: title,
         artist: artist,
         album: album,
+        coverUrl: (coverUrl?.isEmpty == false) ? coverUrl : nil,
         positionSec: positionSec,
         durationSec: durationSec
       )
@@ -1964,10 +1974,12 @@ final class PsyberMusicPlayerController {
       stopAll()
       result(true)
     case "updateMetadata":
+      let coverUrl = (args["coverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
       updateNowPlaying(
-        title: (args["title"] as? String) ?? (lastMeta["title"] as? String ?? "Psyber 唱片"),
-        artist: (args["artist"] as? String) ?? (lastMeta["artist"] as? String ?? ""),
+        title: (args["title"] as? String) ?? (lastMeta[MPMediaItemPropertyTitle] as? String ?? "Psyber 唱片"),
+        artist: (args["artist"] as? String) ?? (lastMeta[MPMediaItemPropertyArtist] as? String ?? ""),
         album: args["album"] as? String,
+        coverUrl: (coverUrl?.isEmpty == false) ? coverUrl : nil,
         positionSec: (args["positionSec"] as? NSNumber)?.doubleValue ?? 0,
         durationSec: (args["durationSec"] as? NSNumber)?.doubleValue ?? 0,
         isPlaying: (args["isPlaying"] as? Bool) ?? false
@@ -1991,6 +2003,7 @@ final class PsyberMusicPlayerController {
     title: String,
     artist: String,
     album: String?,
+    coverUrl: String?,
     positionSec: Double,
     durationSec: Double
   ) {
@@ -2083,6 +2096,7 @@ final class PsyberMusicPlayerController {
       title: title,
       artist: artist,
       album: album,
+      coverUrl: coverUrl,
       positionSec: positionSec,
       durationSec: durationSec,
       isPlaying: true
@@ -2239,6 +2253,10 @@ final class PsyberMusicPlayerController {
   private func stopAll() {
     playGeneration += 1
     isPlaybackActive = false
+    artworkTask?.cancel()
+    artworkTask = nil
+    currentArtworkUrl = nil
+    lastMeta = [:]
     teardownPlayer()
     stopNoiseEngine()
     currentNoiseTrack = nil
@@ -2318,6 +2336,7 @@ final class PsyberMusicPlayerController {
     title: String,
     artist: String,
     album: String?,
+    coverUrl: String? = nil,
     positionSec: Double,
     durationSec: Double,
     isPlaying: Bool
@@ -2334,8 +2353,87 @@ final class PsyberMusicPlayerController {
     if durationSec > 0 {
       info[MPMediaItemPropertyPlaybackDuration] = durationSec
     }
+    if let coverUrl, let cached = artworkCache[coverUrl], cached.size.width > 0, cached.size.height > 0 {
+      info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: cached.size) { _ in cached }
+    }
     lastMeta = info
     MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    loadNowPlayingArtworkIfNeeded(coverUrl: coverUrl)
+  }
+
+  private func loadNowPlayingArtworkIfNeeded(coverUrl: String?) {
+    let trimmed = coverUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let trimmed, !trimmed.isEmpty,
+          let url = URL(string: trimmed),
+          url.scheme?.lowercased() == "https" else {
+      artworkTask?.cancel()
+      artworkTask = nil
+      currentArtworkUrl = nil
+      return
+    }
+    if artworkCache[trimmed] != nil {
+      artworkTask?.cancel()
+      artworkTask = nil
+      currentArtworkUrl = trimmed
+      if let idx = artworkCacheOrder.firstIndex(of: trimmed) {
+        artworkCacheOrder.remove(at: idx)
+        artworkCacheOrder.append(trimmed)
+      }
+      return
+    }
+    if currentArtworkUrl == trimmed, artworkTask != nil {
+      return
+    }
+    artworkTask?.cancel()
+    currentArtworkUrl = trimmed
+    let gen = playGeneration
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 10
+    let maxBytes = maxArtworkBytes
+    let maxEntries = maxArtworkCacheEntries
+    // 简化权衡：单张封面通过 10s 超时 + 状态码/光栅 MIME/5MB 校验兜底，未额外挂流式 Delegate
+    let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+      var decoded: UIImage?
+      if error == nil,
+         let http = response as? HTTPURLResponse,
+         (200...299).contains(http.statusCode),
+         let data, !data.isEmpty, data.count <= maxBytes {
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let isRasterImage = contentType.isEmpty ||
+          (contentType.hasPrefix("image/") && !contentType.hasPrefix("image/svg"))
+        if isRasterImage,
+           let image = UIImage(data: data),
+           image.size.width > 0,
+           image.size.height > 0 {
+          decoded = image
+        }
+      }
+      DispatchQueue.main.async { [weak self] in
+        guard let self,
+              self.playGeneration == gen,
+              self.currentArtworkUrl == trimmed else { return }
+        // 无论成功或失败都释放已完成任务句柄，避免单次失败永久阻塞后续重试
+        self.artworkTask = nil
+        guard let image = decoded, !self.lastMeta.isEmpty else { return }
+        if self.artworkCache[trimmed] == nil {
+          while self.artworkCache.count >= maxEntries, let oldest = self.artworkCacheOrder.first {
+            self.artworkCacheOrder.removeFirst()
+            if oldest != trimmed {
+              self.artworkCache.removeValue(forKey: oldest)
+            }
+          }
+        } else if let idx = self.artworkCacheOrder.firstIndex(of: trimmed) {
+          self.artworkCacheOrder.remove(at: idx)
+        }
+        self.artworkCache[trimmed] = image
+        self.artworkCacheOrder.append(trimmed)
+        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        self.lastMeta[MPMediaItemPropertyArtwork] = artwork
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = self.lastMeta
+      }
+    }
+    artworkTask = task
+    task.resume()
   }
 
   private func refreshNowPlayingElapsed(positionSec: Double, durationSec: Double, isPlaying: Bool) {

@@ -99,6 +99,19 @@ class FakePsyberApiClient implements PsyberApiClient {
   UserStatus userStatus = UserStatus.initial;
   MusicOverviewView musicOverview = const MusicOverviewView();
   List<MusicTrackView> musicSearchResults = const <MusicTrackView>[];
+  List<MusicSearchPlaylistView> musicSearchPlaylistsResults =
+      const <MusicSearchPlaylistView>[];
+  List<MusicSearchAlbumView> musicSearchAlbumsResults =
+      const <MusicSearchAlbumView>[];
+  Map<String, MusicAlbumDetailView> musicAlbumDetails =
+      const <String, MusicAlbumDetailView>{};
+  List<MusicRecentSongItemView> musicRecentSongs =
+      const <MusicRecentSongItemView>[];
+  Map<String, MusicCommentsPageView> musicCommentsPages =
+      const <String, MusicCommentsPageView>{};
+  Map<String, MusicCommentFloorPageView> musicCommentFloors =
+      const <String, MusicCommentFloorPageView>{};
+  final Set<String> musicLikedComments = <String>{};
   List<MusicPlaylistSummaryView> musicPlaylists = const <MusicPlaylistSummaryView>[];
   Map<String, List<MusicTrackView>> musicPlaylistTracks = <String, List<MusicTrackView>>{};
   List<MusicTrackView> musicRecommendTracks = const <MusicTrackView>[];
@@ -110,6 +123,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   final List<Map<String, String>> musicIntelligenceCalls = <Map<String, String>>[];
   Future<MusicTrackView> Function(String trackId)? musicParseOverride;
   String? musicSearchError;
+  int musicPlaylistsFetchCount = 0;
+  int musicRecommendFetchCount = 0;
   int musicQrPollCount = 0;
   NeteaseAuthStatusView? musicQrLoginResult;
   final List<String> retractedIds = <String>[];
@@ -1667,22 +1682,149 @@ class FakePsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(ConnectionProfile profile) async =>
-      musicPlaylists;
+  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(
+    ConnectionProfile profile, {
+    String source = 'netease',
+  }) async {
+    musicPlaylistsFetchCount += 1;
+    if (source == 'all') return musicPlaylists;
+    return musicPlaylists
+        .where((p) => p.source == source)
+        .toList(growable: false);
+  }
 
   @override
   Future<List<MusicTrackView>> getMusicPlaylistTracks(
     ConnectionProfile profile,
     String playlistId, {
     int limit = 50,
-  }) async =>
-      (musicPlaylistTracks[playlistId] ?? const <MusicTrackView>[])
-          .take(limit)
-          .toList(growable: false);
+    int offset = 0,
+  }) async {
+    final all = musicPlaylistTracks[playlistId] ?? const <MusicTrackView>[];
+    if (offset >= all.length) return const <MusicTrackView>[];
+    return all.skip(offset).take(limit).toList(growable: false);
+  }
 
   @override
-  Future<List<MusicTrackView>> getMusicRecommend(ConnectionProfile profile) async =>
-      musicRecommendTracks;
+  Future<MusicPlaylistTracksPageView> getMusicPlaylistTracksPage(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final tracks = await getMusicPlaylistTracks(
+      profile,
+      playlistId,
+      limit: limit,
+      offset: offset,
+    );
+    final total = (musicPlaylistTracks[playlistId] ?? const <MusicTrackView>[]).length;
+    return MusicPlaylistTracksPageView(
+      tracks: tracks,
+      limit: limit,
+      offset: offset,
+      hasMore: offset + tracks.length < total,
+    );
+  }
+
+  @override
+  Future<List<MusicSearchPlaylistView>> searchMusicPlaylists(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  }) async =>
+      musicSearchPlaylistsResults.take(limit).toList(growable: false);
+
+  @override
+  Future<List<MusicSearchAlbumView>> searchMusicAlbums(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  }) async =>
+      musicSearchAlbumsResults.take(limit).toList(growable: false);
+
+  @override
+  Future<MusicAlbumDetailView> getMusicAlbumDetail(
+    ConnectionProfile profile,
+    String albumId,
+  ) async {
+    final hit = musicAlbumDetails[albumId];
+    if (hit != null) return hit;
+    return MusicAlbumDetailView(
+      id: albumId,
+      title: '测试专辑',
+      artist: '测试歌手',
+      tracks: const <MusicTrackView>[],
+    );
+  }
+
+  @override
+  Future<List<MusicRecentSongItemView>> getMusicRecentSongs(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async =>
+      musicRecentSongs.take(limit).toList(growable: false);
+
+  @override
+  Future<MusicCommentsPageView> getMusicComments(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    String sort = 'hot',
+    int pageNo = 1,
+    int pageSize = 20,
+    String? cursor,
+  }) async {
+    return musicCommentsPages['$id:$sort:$pageNo'] ??
+        musicCommentsPages['$id:$sort'] ??
+        musicCommentsPages[id] ??
+        const MusicCommentsPageView(
+          totalCount: 0,
+          hasMore: false,
+          cursor: '',
+          comments: <MusicCommentV2View>[],
+        );
+  }
+
+  @override
+  Future<MusicCommentFloorPageView> getMusicCommentFloor(
+    ConnectionProfile profile, {
+    required String parentCommentId,
+    required String id,
+    String resourceType = 'song',
+    int limit = 20,
+    int time = -1,
+  }) async {
+    return musicCommentFloors[parentCommentId] ??
+        const MusicCommentFloorPageView(
+          totalCount: 0,
+          hasMore: false,
+          time: -1,
+          comments: <MusicCommentV2View>[],
+        );
+  }
+
+  @override
+  Future<bool> toggleMusicCommentLike(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    required String commentId,
+    required bool like,
+  }) async {
+    if (like) {
+      musicLikedComments.add(commentId);
+    } else {
+      musicLikedComments.remove(commentId);
+    }
+    return true;
+  }
+
+  @override
+  Future<List<MusicTrackView>> getMusicRecommend(ConnectionProfile profile) async {
+    musicRecommendFetchCount += 1;
+    return musicRecommendTracks;
+  }
 
   @override
   Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async =>
@@ -7396,15 +7538,20 @@ void main() {
         controller.dispose();
       });
 
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
       await controller.initialize();
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 启动仅水合元信息与胶囊，严禁未经操作或历史状态直接出声
+      // 启动仅水合元信息，严禁未经操作或历史状态直接出声；且不再挂载悬浮迷你胶囊
       expect(bridge.playCalls, isEmpty);
       expect(controller.musicController.isPlaying, isFalse);
-      expect(find.byKey(const Key('music_mini_capsule')), findsOneWidget);
-      expect(find.text('夜晚的雨'), findsOneWidget);
+      expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
+      expect(find.byKey(const Key('turntable_nav_playing_dot')), findsNothing);
 
       // Agent 实时下发切歌 SSE（emitter = agent）
       api.emitSse('music.updated', {
@@ -7422,6 +7569,7 @@ void main() {
             'externalId': '123',
             'title': '海浪与微光',
             'artist': '测试歌手',
+            'coverUrl': 'https://example.com/wave-cover.jpg',
             'durationSec': 210,
             'streamUrl': 'https://example.com/wave.mp3',
             'lrcText': '[00:00.00]第一句歌词\n[00:10.00]第二句歌词',
@@ -7434,9 +7582,16 @@ void main() {
 
       expect(bridge.playCalls.length, 1);
       expect(bridge.playCalls.last['url'], 'https://example.com/wave.mp3');
+      expect(bridge.playCalls.last['coverUrl'], 'https://example.com/wave-cover.jpg');
       // 外链网易云音乐绝不附带 Psyber Bearer Token
       expect(bridge.playCalls.last['token'], isNull);
-      expect(find.text('海浪与微光'), findsOneWidget);
+      // 左侧边栏唱片机项点亮在播微点
+      expect(find.byKey(const Key('turntable_nav_playing_dot')), findsOneWidget);
+
+      // 切到唱片机空间查看实时歌名、歌词、红心与暂停
+      await tester.tap(find.byKey(const Key('open_turntable_entry')));
+      await tester.pumpAndSettle();
+      expect(find.text('海浪与微光'), findsAtLeastNWidgets(1));
       expect(find.text('第一句歌词'), findsOneWidget);
 
       // 模拟原生端进度推进到第 11 秒，验证歌词实时滚行
@@ -7445,11 +7600,11 @@ void main() {
       expect(find.text('第二句歌词'), findsOneWidget);
 
       // 点红心 + 点暂停
-      await tester.tap(find.byKey(const Key('music_capsule_like')));
+      await tester.tap(find.byKey(const Key('turntable_like_btn')));
       await tester.pump();
       expect(api.musicLikeIds, contains('netease:123'));
 
-      await tester.tap(find.byKey(const Key('music_capsule_play_pause')));
+      await tester.tap(find.byKey(const Key('turntable_play_pause_btn')));
       await tester.pump();
       expect(bridge.pauseCount, greaterThanOrEqualTo(1));
       expect(api.musicStatePatches.last['isPlaying'], isFalse);
@@ -7460,7 +7615,7 @@ void main() {
   );
 
   testWidgets(
-    'Spec 08 Slice 5：展开唱片抽屉切换白噪音、本地曲库 Bearer 鉴权播放与网易云扫码登录闭环',
+    'Spec 13 Phase 1：一体化唱片机切换白噪音、网易云搜歌播放与内联扫码登录闭环',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 820);
       tester.view.devicePixelRatio = 1.0;
@@ -7470,18 +7625,19 @@ void main() {
       final api = FakePsyberApiClient();
       api.musicOverview = const MusicOverviewView(
         enabled: true,
-        localTrackCount: 1,
+        localTrackCount: 0,
         neteaseAuth: NeteaseAuthStatusView(enabled: true, isLoggedIn: false),
       );
       api.musicSearchResults = const [
         MusicTrackView(
-          id: 'local:moon.mp3',
-          source: 'local',
-          externalId: 'moon.mp3',
+          id: 'netease:8801',
+          source: 'netease',
+          externalId: '8801',
           title: '月光奏鸣曲',
-          artist: '本地藏品',
+          artist: '贝多芬',
           durationSec: 240,
-          streamUrl: '/api/v1/music/local/local%3Amoon.mp3/stream',
+          coverUrl: 'https://example.com/moon.jpg',
+          streamUrl: 'https://example.com/moon.mp3',
           lrcText: '[00:00.00]月色落在窗台',
         ),
       ];
@@ -7510,48 +7666,42 @@ void main() {
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 从左侧边栏唱片入口展开抽屉
+      // 从左侧边栏唱片机入口直接进入一体化播放器
       await tester.tap(find.byKey(const Key('music_drawer_button')));
       await tester.pumpAndSettle();
-      expect(find.text('唱片与伴生声景'), findsOneWidget);
+      expect(find.byKey(const Key('turntable_space_page')), findsOneWidget);
 
-      // 1) 一键切换环境白噪音
-      await tester.tap(find.byKey(const Key('music_noise_rain')));
+      // 1) 「我的网易云」未登录时内联展示扫码登录卡，完成 801 -> 803 轮询
+      expect(find.byKey(const Key('music_inline_qr_card')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('music_qr_login_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 2600));
+      await tester.pump(const Duration(milliseconds: 2600));
+      await tester.pump();
+      expect(controller.musicController.overview.neteaseAuth.isLoggedIn, isTrue);
+      expect(find.text('测试听众'), findsAtLeastNWidgets(1));
+
+      // 2) 切到「发现与漫游」开启环境白噪音
+      await tester.tap(find.byKey(const Key('turntable_tab_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('music_noise_chip_rain')));
       await tester.pump();
       expect(bridge.noiseCalls, contains('rain'));
       expect(api.musicStatePatches.last['soundTrackMode'], 'noise');
 
-      // 2) 搜索并播放本地曲库，验证自动拼接完整 URL 且附带 Bearer Token
+      // 3) 切到「搜索」搜网易云单曲并点播（验证透传 coverUrl 给原生控播）
+      await tester.tap(find.byKey(const Key('turntable_tab_2')));
+      await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('music_search_input')), '月光');
       await tester.tap(find.byKey(const Key('music_search_submit')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.pumpAndSettle();
       expect(find.text('月光奏鸣曲'), findsOneWidget);
 
       await tester.tap(find.text('月光奏鸣曲'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
-      expect(
-        bridge.playCalls.last['url'],
-        'http://localhost:3100/api/v1/music/local/local%3Amoon.mp3/stream',
-      );
-      expect(bridge.playCalls.last['token'], 'tok-music');
-
-      // 3) 切到网易云账号页，发起扫码登录并完成 801 -> 803 轮询
-      await tester.tap(find.byKey(const Key('music_tab_account')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.tap(find.byKey(const Key('music_netease_qr_btn')));
-      await tester.pump();
-      expect(find.byType(QrCodeView), findsOneWidget);
-
-      // 两次 2s 轮询触发 801 -> 803 授权成功
-      await tester.pump(const Duration(seconds: 2));
-      await tester.pump(const Duration(seconds: 2));
-      await tester.pump();
-
-      expect(controller.musicController.overview.neteaseAuth.isLoggedIn, isTrue);
-      expect(find.text('测试听众'), findsAtLeastNWidgets(1));
+      expect(bridge.playCalls.last['url'], 'https://example.com/moon.mp3');
+      expect(bridge.playCalls.last['coverUrl'], 'https://example.com/moon.jpg');
 
       await controller.disconnect(notifyServer: false);
       await tester.pump();
@@ -7726,7 +7876,7 @@ void main() {
       );
       expect(controller.musicController.positionSec, 42.5);
 
-      // 4) 带灵动岛的 iPhone（顶部安全区 59pt）：迷你胶囊避让灵动岛，top >= 67pt
+      // 4) 带灵动岛的 iPhone（顶部安全区 59pt）：不再渲染悬浮胶囊，切进唱片机页无溢出且跳过 local:all
       tester.view.physicalSize = const Size(393, 852);
       tester.view.devicePixelRatio = 1.0;
       tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
@@ -7734,34 +7884,41 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPadding);
 
+      api.musicPlaylistTracks = const {
+        'netease:9001': [
+          MusicTrackView(
+            id: 'netease:fastB',
+            source: 'netease',
+            externalId: 'fastB',
+            title: '快速后点曲 B',
+            artist: '测试歌手',
+            streamUrl: 'https://example.com/fastB.mp3',
+            lrcText: '',
+          ),
+        ],
+      };
+
       await tester.pumpWidget(PsyberApp(controller: controller));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
 
-      final capsuleRect = tester.getRect(find.byKey(const Key('music_mini_capsule')));
-      expect(capsuleRect.top, greaterThanOrEqualTo(67.0));
+      // 切换到唱片机空间
+      controller.requestNavigateToSpace('turntable');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('turntable_space_page')), findsOneWidget);
+      // 歌单网格仅显示网易云歌单，彻底隐藏 local:all
+      expect(find.byKey(const Key('music_playlist_card_local:all')), findsNothing);
+      expect(find.byKey(const Key('music_playlist_card_netease:9001')), findsOneWidget);
 
-      // 5) 打开唱片抽屉：搜歌报错在顶部错误条可见，且心动模式跳过 local:all 使用 netease:9001
-      await tester.tap(find.text('快速后点曲 B'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      expect(find.text('唱片与伴生声景'), findsOneWidget);
-
+      // 搜歌报错展示可见
+      await tester.tap(find.byKey(const Key('turntable_tab_2')));
+      await tester.pumpAndSettle();
       api.musicSearchError = '网易云接口限流';
       await tester.enterText(find.byKey(const Key('music_search_input')), '测试');
       await tester.tap(find.byKey(const Key('music_search_submit')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.textContaining('搜歌失败'), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('music_tab_playlists')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.tap(find.text('心动模式'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(api.musicIntelligenceCalls.length, 1);
-      expect(api.musicIntelligenceCalls.last['playlistId'], 'netease:9001');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('网易云接口限流'), findsOneWidget);
 
       await controller.disconnect(notifyServer: false);
       await tester.pump();
@@ -12118,6 +12275,7 @@ class _FakeMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
   }) async {
@@ -12127,6 +12285,7 @@ class _FakeMusicBridge implements MusicPlatformBridge {
       'title': title,
       'artist': artist,
       'album': album,
+      'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
     });
@@ -12160,6 +12319,7 @@ class _FakeMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
     bool isPlaying = false,

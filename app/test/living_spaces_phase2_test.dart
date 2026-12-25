@@ -205,24 +205,16 @@ void main() {
     await tester.pumpWidget(PsyberApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // 根级仅存在唯一一个迷你唱片胶囊
-    expect(find.byKey(const Key('music_mini_capsule')), findsOneWidget);
+    // Spec 13：移除全局悬浮迷你胶囊，从左侧栏一键直达一体化唱片机空间
+    expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
 
-    // 打开唱片抽屉并点击「打开唱片机」
-    await tester.tap(find.byKey(const Key('music_mini_capsule')));
-    await tester.pumpAndSettle();
-    expect(
-      find.byKey(const Key('music_drawer_open_turntable_btn')),
-      findsOneWidget,
-    );
-
-    await tester.tap(find.byKey(const Key('music_drawer_open_turntable_btn')));
+    await tester.tap(find.byKey(const Key('open_turntable_entry')));
     await tester.pumpAndSettle();
     expect(controller.activeRoomSpaceNotifier.value, 'turntable');
     expect(find.byKey(const Key('turntable_space_page')), findsOneWidget);
   });
 
-  testWidgets('TurntablePage 完整内联播控台在窄屏下无溢出并支持声景、歌词与队列展开', (tester) async {
+  testWidgets('TurntablePage 一体化播放器在窄屏下无溢出并支持沉浸页、队列与白噪音', (tester) async {
     tester.view.physicalSize = const Size(390, 660);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -230,28 +222,29 @@ void main() {
 
     final api = FakePsyberApiClient();
     const trackA = MusicTrackView(
-      id: 'local:a.mp3',
-      source: 'local',
-      externalId: 'a.mp3',
+      id: 'netease:1001',
+      source: 'netease',
+      externalId: '1001',
       title: '晴朗午后',
       artist: '林间乐队',
       album: '秋日唱片',
-      streamUrl: '/api/v1/music/local/local%3Aa.mp3/stream',
+      streamUrl: 'https://example.com/a.mp3',
+      lrcText: '[00:00.00]阳光洒在窗台',
       durationSec: 240,
     );
     const trackB = MusicTrackView(
-      id: 'local:b.mp3',
-      source: 'local',
-      externalId: 'b.mp3',
+      id: 'netease:1002',
+      source: 'netease',
+      externalId: '1002',
       title: '晚风微凉',
       artist: '林间乐队',
-      streamUrl: '/api/v1/music/local/local%3Ab.mp3/stream',
+      streamUrl: 'https://example.com/b.mp3',
       durationSec: 195,
     );
     api.musicOverview = const MusicOverviewView(
       enabled: true,
-      localTrackCount: 2,
-      neteaseAuth: NeteaseAuthStatusView(enabled: false, isLoggedIn: false),
+      localTrackCount: 0,
+      neteaseAuth: NeteaseAuthStatusView(enabled: true, isLoggedIn: false),
       state: MusicPlaybackStateView(
         soundTrackMode: 'music',
         isPlaying: false,
@@ -282,30 +275,25 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const Key('turntable_now_playing_strip')), findsOneWidget);
+    expect(find.byKey(const Key('turntable_bottom_bar')), findsOneWidget);
     expect(find.text('晴朗午后'), findsOneWidget);
-    expect(find.byKey(const Key('turntable_progress_slider')), findsOneWidget);
     expect(find.byKey(const Key('turntable_play_pause_btn')), findsOneWidget);
-    expect(find.byKey(const Key('turntable_noise_rain')), findsOneWidget);
-    expect(find.byKey(const Key('turntable_noise_breeze')), findsOneWidget);
-    expect(find.byKey(const Key('turntable_noise_coffee')), findsOneWidget);
-    expect(find.byKey(const Key('turntable_open_drawer_btn')), findsOneWidget);
-    // 本地曲且未启用网易云时，不渲染无效红心与网易云音质按钮
-    expect(find.byKey(const Key('turntable_like_btn')), findsNothing);
-    expect(find.byKey(const Key('turntable_quality_btn')), findsNothing);
-
-    // 在唱片机页内点开曲库抽屉时，不显示冗余的「打开唱片机」按钮
-    await tester.tap(find.byKey(const Key('turntable_open_drawer_btn')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('music_drawer_open_turntable_btn')), findsNothing);
-    await tester.tap(find.byTooltip('关闭'));
-    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('turntable_queue_btn')), findsOneWidget);
 
     // 展开队列查看排队曲目
-    await tester.tap(find.byKey(const Key('turntable_queue_toggle_btn')));
+    await tester.tap(find.byKey(const Key('turntable_queue_btn')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('turntable_queue_panel')), findsOneWidget);
     expect(find.text('晚风微凉'), findsOneWidget);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+
+    // 点击底部播控栏进入沉浸播放页，查看歌词
+    await tester.tap(find.byKey(const Key('turntable_open_now_playing')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('music_now_playing_page')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('now_playing_mobile_tab_1')));
+    await tester.pumpAndSettle();
+    expect(find.text('阳光洒在窗台'), findsOneWidget);
   });
 
   testWidgets('Phase 2 审查回归：浮窗过滤内部回执与系统通知、发送失败保留原文提示、阅读态计未读与 dispose 防护',

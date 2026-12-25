@@ -550,4 +550,554 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       await fs.rm(tildeAbsDir, { recursive: true, force: true });
     }
   });
+
+  test("Spec 13 Phase 1：歌单全量分页、翻译歌词 tlyric、最近播放、多类型搜索与评论/楼层/点赞", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-music-p1-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 25, 10, 0, 0), tz);
+    const mockModel = new MockChatModel();
+
+    const commentCalls: Array<Record<string, unknown>> = [];
+    const likedComments = new Set<string>();
+    const fakeNcm: NcmApiClient = {
+      login_qr_key: async () => ({ body: { code: 200, data: { unikey: "k1" } } }),
+      login_qr_create: async () => ({ body: { code: 200, data: { qrurl: "", qrimg: "" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+      user_account: async ({ cookie }) =>
+        cookie
+          ? { body: { code: 200, profile: { userId: 77, nickname: "乐迷A" } } }
+          : { body: { code: 200, profile: null } },
+      cloudsearch: async ({ type }) => {
+        if (type === 1000) {
+          return {
+            body: {
+              code: 200,
+              result: {
+                playlists: [
+                  {
+                    id: 5001,
+                    name: "深夜安静歌单",
+                    trackCount: 80,
+                    coverImgUrl: "http://p1.music.126.net/pl.jpg",
+                    creator: { userId: 77, nickname: "乐迷A" },
+                  },
+                ],
+              },
+            },
+          };
+        }
+        if (type === 10) {
+          return {
+            body: {
+              code: 200,
+              result: {
+                albums: [
+                  {
+                    id: 6001,
+                    name: "安静专辑",
+                    artist: { name: "音乐人X" },
+                    picUrl: "http://p1.music.126.net/alb.jpg",
+                    size: 10,
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          body: {
+            code: 200,
+            result: {
+              songs: [
+                {
+                  id: 20001,
+                  name: "夜曲",
+                  ar: [{ name: "音乐人X" }],
+                  al: { name: "安静专辑", picUrl: "http://p1.music.126.net/c1.jpg" },
+                  dt: 215000,
+                },
+              ],
+            },
+          },
+        };
+      },
+      album: async () => ({
+        body: {
+          code: 200,
+          album: {
+            id: 6001,
+            name: "安静专辑",
+            artist: { name: "音乐人X" },
+            picUrl: "http://p1.music.126.net/alb.jpg",
+            size: 2,
+          },
+          songs: [
+            { id: 20001, name: "夜曲", ar: [{ name: "音乐人X" }], dt: 215000 },
+            { id: 20002, name: "晨光", ar: [{ name: "音乐人X" }], dt: 198000 },
+          ],
+        },
+      }),
+      playlist_track_all: async ({ limit, offset }) => {
+        const start = Number(offset ?? 0);
+        const count = Number(limit ?? 50);
+        const all = Array.from({ length: 65 }, (_, i) => ({
+          id: 30000 + i,
+          name: `曲目 ${i + 1}`,
+          ar: [{ name: "合集歌手" }],
+          dt: 180000,
+        }));
+        return { body: { code: 200, songs: all.slice(start, start + count) } };
+      },
+      song_url_v1: async ({ id }) => ({
+        body: {
+          code: 200,
+          data: [{ id: Number(id), url: `http://m701.music.126.net/${id}.mp3` }],
+        },
+      }),
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({
+        body: {
+          code: 200,
+          lrc: { lyric: "[00:01.00]Hello world\n[00:05.00]Good night" },
+          tlyric: { lyric: "[00:01.00]你好世界\n[00:05.00]晚安" },
+        },
+      }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_playlist: async () => ({
+        body: {
+          code: 200,
+          playlist: [{ id: 5001, name: "深夜安静歌单", trackCount: 65, creator: { userId: 77 } }],
+        },
+      }),
+      playlist_detail: async () => ({ body: { code: 200, playlist: { id: 5001, name: "深夜安静歌单", tracks: [] } } }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      comment_new: async (q) => {
+        commentCalls.push(q);
+        return {
+          body: {
+            code: 200,
+            data: {
+              totalCount: 128,
+              hasMore: Number(q.pageNo ?? 1) === 1,
+              cursor: "1700000000000",
+              comments: [
+                {
+                  commentId: 90001,
+                  user: { nickname: "听众一号", avatarUrl: "http://p1.music.126.net/u1.jpg" },
+                  content: "副歌进来的瞬间起鸡皮疙瘩",
+                  likedCount: 520,
+                  liked: likedComments.has("90001"),
+                  time: 1700000000000,
+                  timeStr: "2026-12-01",
+                  ipLocation: { location: "上海" },
+                  showFloorComment: { replyCount: 3 },
+                },
+              ],
+            },
+          },
+        };
+      },
+      comment_floor: async () => ({
+        body: {
+          code: 200,
+          data: {
+            totalCount: 1,
+            hasMore: false,
+            time: 1700000005000,
+            ownerComment: {
+              commentId: 90001,
+              user: { nickname: "听众一号" },
+              content: "副歌进来的瞬间起鸡皮疙瘩",
+              likedCount: 520,
+              time: 1700000000000,
+            },
+            comments: [
+              {
+                commentId: 90002,
+                user: { nickname: "听众二号" },
+                content: "同感，尤其耳机听鼓点",
+                likedCount: 12,
+                time: 1700000005000,
+              },
+            ],
+          },
+        },
+      }),
+      comment_like: async ({ cid, t }) => {
+        if (Number(t) === 1) likedComments.add(String(cid));
+        else likedComments.delete(String(cid));
+        return { body: { code: 200 } };
+      },
+      record_recent_song: async () => ({
+        body: {
+          code: 200,
+          data: {
+            total: 1,
+            list: [
+              {
+                playTime: 1700000012345,
+                data: {
+                  id: 20001,
+                  name: "夜曲",
+                  ar: [{ name: "音乐人X" }],
+                  dt: 215000,
+                },
+              },
+            ],
+          },
+        },
+      }),
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      ncmClient: fakeNcm,
+    });
+
+    try {
+      const token = "psyber-music-p1-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-p1",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac P1",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+      // 未登录点赞评论返回 401
+      const unauthLikeRes = await runtime.app.request("/api/v1/music/comments/like", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ id: "netease:20001", commentId: "90001", like: true }),
+      });
+      expect(unauthLikeRes.status).toBe(401);
+
+      // 写入 mock cookie 后验证全链路
+      const prevCreds = await loadCredentials(dataDir);
+      await saveCredentials(dataDir, { ...prevCreds, neteaseCookie: "MUSIC_U=p1-cookie;" });
+
+      // 1) 歌单全量分页（第 1 页 50 首 hasMore=true，第 2 页 15 首 hasMore=false）
+      const page1Res = await runtime.app.request(
+        "/api/v1/music/playlists/netease:5001/tracks?limit=50&offset=0",
+        { headers },
+      );
+      expect(page1Res.status).toBe(200);
+      const page1 = (await page1Res.json()) as { tracks: Array<{ id: string }>; hasMore: boolean };
+      expect(page1.tracks.length).toBe(50);
+      expect(page1.hasMore).toBe(true);
+
+      const page2Res = await runtime.app.request(
+        "/api/v1/music/playlists/netease:5001/tracks?limit=50&offset=50",
+        { headers },
+      );
+      const page2 = (await page2Res.json()) as { tracks: Array<{ id: string }>; hasMore: boolean };
+      expect(page2.tracks.length).toBe(15);
+      expect(page2.hasMore).toBe(false);
+
+      // 2) parse 返回 lrcText + tlyricText
+      const parseRes = await runtime.app.request("/api/v1/music/parse?id=netease:20001", { headers });
+      expect(parseRes.status).toBe(200);
+      const parsed = (await parseRes.json()) as {
+        track: { lrcText?: string; tlyricText?: string };
+      };
+      expect(parsed.track.lrcText).toContain("Hello world");
+      expect(parsed.track.tlyricText).toContain("你好世界");
+
+      // 3) 最近播放与多类型搜索（歌单/专辑）+ 专辑详情
+      const recentRes = await runtime.app.request("/api/v1/music/recent?limit=20", { headers });
+      expect(recentRes.status).toBe(200);
+      const recentJson = (await recentRes.json()) as { items: Array<{ track: { id: string }; playTime: number }> };
+      expect(recentJson.items.length).toBe(1);
+      expect(recentJson.items[0]!.track.id).toBe("netease:20001");
+
+      const plSearchRes = await runtime.app.request("/api/v1/music/search?q=深夜&type=playlist", { headers });
+      expect(plSearchRes.status).toBe(200);
+      const plSearch = (await plSearchRes.json()) as { playlists: Array<{ id: string; title: string }> };
+      expect(plSearch.playlists[0]?.title).toBe("深夜安静歌单");
+
+      const albSearchRes = await runtime.app.request("/api/v1/music/search?q=安静&type=album", { headers });
+      expect(albSearchRes.status).toBe(200);
+      const albSearch = (await albSearchRes.json()) as { albums: Array<{ id: string; title: string }> };
+      expect(albSearch.albums[0]?.title).toBe("安静专辑");
+
+      const albDetailRes = await runtime.app.request("/api/v1/music/albums/6001", { headers });
+      expect(albDetailRes.status).toBe(200);
+      const albDetail = (await albDetailRes.json()) as { album: { tracks: Array<{ id: string }> } };
+      expect(albDetail.album.tracks.length).toBe(2);
+
+      // 4) 评论列表（歌曲 type=0、播客 type=4、latest cursor）、楼层回复与点赞
+      const hotRes = await runtime.app.request(
+        "/api/v1/music/comments?id=netease:20001&sort=hot&pageNo=1&pageSize=20",
+        { headers },
+      );
+      expect(hotRes.status).toBe(200);
+      const hotJson = (await hotRes.json()) as {
+        totalCount: number;
+        hasMore: boolean;
+        comments: Array<{ commentId: string; userAvatar?: string; replyCount: number; ipLocation?: string }>;
+      };
+      expect(hotJson.totalCount).toBe(128);
+      expect(hotJson.hasMore).toBe(true);
+      expect(hotJson.comments[0]?.userAvatar).toStartWith("https://");
+      expect(hotJson.comments[0]?.replyCount).toBe(3);
+      expect(hotJson.comments[0]?.ipLocation).toBe("上海");
+      expect(commentCalls[0]?.type).toBe(0);
+      expect(commentCalls[0]?.sortType).toBe(2);
+
+      const progRes = await runtime.app.request(
+        "/api/v1/music/comments?id=netease_dj:88001&resourceType=program&sort=latest&cursor=16999",
+        { headers },
+      );
+      expect(progRes.status).toBe(200);
+      expect(commentCalls[1]?.type).toBe(4);
+      expect(commentCalls[1]?.id).toBe("88001");
+      expect(commentCalls[1]?.sortType).toBe(3);
+      expect(commentCalls[1]?.cursor).toBe("16999");
+
+      const floorRes = await runtime.app.request(
+        "/api/v1/music/comments/floor?parentCommentId=90001&id=netease:20001",
+        { headers },
+      );
+      expect(floorRes.status).toBe(200);
+      const floorJson = (await floorRes.json()) as {
+        totalCount: number;
+        comments: Array<{ commentId: string; content: string }>;
+      };
+      expect(floorJson.totalCount).toBe(1);
+      expect(floorJson.comments[0]?.content).toContain("鼓点");
+
+      const likeRes = await runtime.app.request("/api/v1/music/comments/like", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ id: "netease:20001", commentId: "90001", like: true }),
+      });
+      expect(likeRes.status).toBe(200);
+      expect(((await likeRes.json()) as { ok: boolean }).ok).toBe(true);
+      expect(likedComments.has("90001")).toBe(true);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Spec 13 Phase 1 审查回归：满页精确 hasMore、越界 offset 不误报 502、上游错误码透传与严格参数校验", async () => {
+    const dataDir = path.join(os.tmpdir(), `psyber-music-p1-reg-${crypto.randomUUID()}`);
+    const tz = "Asia/Shanghai";
+    const clock = new VirtualClock(Date.UTC(2026, 11, 25, 11, 0, 0), tz);
+    const mockModel = new MockChatModel();
+
+    let commentCode = 200;
+    let floorCode = 200;
+    let recentCode = 200;
+    let likeCode = 200;
+    const fiftySongs = Array.from({ length: 50 }, (_, i) => ({
+      id: 40000 + i,
+      name: `满页曲目 ${i + 1}`,
+      ar: [{ name: "歌手" }],
+      dt: 180000,
+    }));
+
+    const fakeNcm: NcmApiClient = {
+      login_qr_key: async () => ({ body: { code: 200, data: { unikey: "k1" } } }),
+      login_qr_create: async () => ({ body: { code: 200, data: { qrurl: "", qrimg: "" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+      user_account: async ({ cookie }) =>
+        cookie
+          ? { body: { code: 200, profile: { userId: 88, nickname: "回归测试" } } }
+          : { body: { code: 200, profile: null } },
+      cloudsearch: async () => ({ body: { code: 200, result: { songs: [] } } }),
+      playlist_track_all: async ({ offset, limit }) => {
+        const start = Number(offset ?? 0);
+        const count = Number(limit ?? 50);
+        if (start >= fiftySongs.length) {
+          throw new Error("empty song detail");
+        }
+        return { body: { code: 200, songs: fiftySongs.slice(start, start + count) } };
+      },
+      song_url_v1: async () => ({ body: { code: 200, data: [] } }),
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({ body: { code: 200, lrc: { lyric: "" } } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({ body: { code: 200, data: { dailySongs: [] } } }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async () => ({ body: { code: 200, data: [] } }),
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_playlist: async () => ({ body: { code: 200, playlist: [] } }),
+      playlist_detail: async () => ({
+        body: {
+          code: 200,
+          playlist: {
+            id: 7001,
+            name: "恰好 50 首",
+            trackCount: 50,
+            trackIds: fiftySongs.map((s) => ({ id: s.id })),
+            tracks: [],
+          },
+        },
+      }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      comment_new: async () => ({
+        body: {
+          code: commentCode,
+          data: { totalCount: 0, hasMore: false, cursor: "", comments: [] },
+        },
+      }),
+      comment_floor: async () => ({
+        body: {
+          code: floorCode,
+          data: { totalCount: 0, hasMore: false, time: -1, comments: [] },
+        },
+      }),
+      comment_like: async () => ({ body: { code: likeCode } }),
+      record_recent_song: async () => ({
+        body: { code: recentCode, data: { total: 0, list: [] } },
+      }),
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      chatModel: mockModel,
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+      ncmClient: fakeNcm,
+    });
+
+    try {
+      const token = "psyber-music-p1-reg-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-p1-reg",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac Reg",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const prevCreds = await loadCredentials(dataDir);
+      await saveCredentials(dataDir, { ...prevCreds, neteaseCookie: "MUSIC_U=reg-cookie;" });
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+      // 1) 恰好 50 首：首页 hasMore 必须为 false 且带 total=50；越界 offset=50 返回空数组而非 502
+      const exactPage = await runtime.app.request(
+        "/api/v1/music/playlists/netease:7001/tracks?limit=50&offset=0",
+        { headers },
+      );
+      expect(exactPage.status).toBe(200);
+      const exactJson = (await exactPage.json()) as {
+        tracks: unknown[];
+        total?: number;
+        hasMore: boolean;
+      };
+      expect(exactJson.tracks.length).toBe(50);
+      expect(exactJson.total).toBe(50);
+      expect(exactJson.hasMore).toBe(false);
+
+      const overflowPage = await runtime.app.request(
+        "/api/v1/music/playlists/netease:7001/tracks?limit=50&offset=50",
+        { headers },
+      );
+      expect(overflowPage.status).toBe(200);
+      const overflowJson = (await overflowPage.json()) as { tracks: unknown[]; hasMore: boolean };
+      expect(overflowJson.tracks.length).toBe(0);
+      expect(overflowJson.hasMore).toBe(false);
+
+      // 2) 严格参数与前缀校验
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease:100&resourceType=bad", { headers })).status,
+      ).toBe(400);
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease:100&sort=bad", { headers })).status,
+      ).toBe(400);
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease_dj_radio:100&resourceType=program", { headers })).status,
+      ).toBe(400);
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease_dj:100&resourceType=song", { headers })).status,
+      ).toBe(400);
+      expect(
+        (
+          await runtime.app.request("/api/v1/music/comments/like", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ id: "netease:100", commentId: "1", like: "false" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // 3) 上游非 200 错误码如实透传，不再伪装为空列表
+      commentCode = 301;
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease:100", { headers })).status,
+      ).toBe(401);
+      commentCode = 500;
+      expect(
+        (await runtime.app.request("/api/v1/music/comments?id=netease:100", { headers })).status,
+      ).toBe(502);
+      commentCode = 200;
+
+      floorCode = 500;
+      expect(
+        (await runtime.app.request("/api/v1/music/comments/floor?parentCommentId=1&id=netease:100", { headers })).status,
+      ).toBe(502);
+      floorCode = 200;
+
+      recentCode = 301;
+      expect((await runtime.app.request("/api/v1/music/recent", { headers })).status).toBe(401);
+      recentCode = 500;
+      expect((await runtime.app.request("/api/v1/music/recent", { headers })).status).toBe(502);
+      recentCode = 200;
+
+      likeCode = 301;
+      expect(
+        (
+          await runtime.app.request("/api/v1/music/comments/like", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ id: "netease:100", commentId: "1", like: true }),
+          })
+        ).status,
+      ).toBe(401);
+
+      // 4) music_comments 工具播客空评论措辞正确
+      const toolRes = await runtime.registry.invoke(
+        "music_comments",
+        { track_id: "netease_dj:88001", resource_type: "program" },
+        {
+          sessionId: "s-reg",
+          turnId: "t-reg",
+          mode: "chat",
+          touchedMemoryPaths: new Set<string>(),
+          expressionCount: 0,
+          expressions: [],
+        },
+      );
+      expect(toolRes.ok).toBe(true);
+      expect(toolRes.output).toContain("这期播客");
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

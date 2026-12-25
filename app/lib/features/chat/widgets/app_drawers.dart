@@ -13,7 +13,6 @@ import '../../activities/cinema_character_proposals.dart';
 import '../../hub/book_reader_page.dart';
 import '../../hub/hub_models.dart';
 import '../../hub/living_space_pages.dart';
-import '../../music/music_drawer_sheet.dart';
 import '../../settings/settings_panel.dart';
 import '../../space/desk_page.dart';
 import 'dual_status_card.dart';
@@ -234,14 +233,18 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                           onTap: () => _navigateTo(context, RoomNavDestination.bookshelf),
                         ),
                       ),
-                      ValueListenableBuilder<int>(
-                        valueListenable: controller.musicUnseenCountNotifier,
-                        builder: (context, musicUnseen, _) => _SidebarNavTile(
+                      ListenableBuilder(
+                        listenable: Listenable.merge([
+                          controller.musicUnseenCountNotifier,
+                          controller.musicController,
+                        ]),
+                        builder: (context, _) => _SidebarNavTile(
                           key: const Key('open_turntable_entry'),
                           icon: PhosphorIconsLight.vinylRecord,
                           iconColor: colors.accent,
                           label: '唱片机',
-                          badgeCount: musicUnseen,
+                          badgeCount: controller.musicUnseenCountNotifier.value,
+                          activeIndicator: controller.musicController.isPlaying,
                           selected: activeDestination == RoomNavDestination.turntable,
                           onTap: () => _navigateTo(context, RoomNavDestination.turntable),
                         ),
@@ -309,7 +312,7 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                 const SizedBox(width: 4),
                 IconButton(
                   key: const Key('music_drawer_button'),
-                  tooltip: '唱片与伴生声景',
+                  tooltip: '打开唱片机',
                   icon: Icon(
                     PhosphorIconsLight.vinylRecord,
                     size: 18,
@@ -323,18 +326,7 @@ class _LeftArchivePanelContentState extends State<LeftArchivePanelContent> {
                   ),
                   padding: EdgeInsets.zero,
                   onPressed: () {
-                    if (!isSidebar) {
-                      Navigator.of(context).pop();
-                    }
-                    unawaited(
-                      showMusicDrawerSheet(
-                        context,
-                        controller: controller,
-                        showOpenTurntable:
-                            controller.activeRoomSpaceNotifier.value !=
-                            'turntable',
-                      ),
-                    );
+                    _navigateTo(context, RoomNavDestination.turntable);
                   },
                 ),
                 const Spacer(),
@@ -586,6 +578,7 @@ class _SidebarNavTile extends StatelessWidget {
     required this.onTap,
     this.iconColor,
     this.badgeCount = 0,
+    this.activeIndicator = false,
   });
 
   final IconData icon;
@@ -594,6 +587,7 @@ class _SidebarNavTile extends StatelessWidget {
   final VoidCallback onTap;
   final Color? iconColor;
   final int badgeCount;
+  final bool activeIndicator;
 
   @override
   Widget build(BuildContext context) {
@@ -628,6 +622,19 @@ class _SidebarNavTile extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (activeIndicator)
+                  Padding(
+                    padding: EdgeInsets.only(right: badgeCount > 0 ? 6 : 0),
+                    child: Container(
+                      key: const Key('turntable_nav_playing_dot'),
+                      width: 6.5,
+                      height: 6.5,
+                      decoration: BoxDecoration(
+                        color: colors.statusSuccess,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
                 if (badgeCount > 0)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -2037,14 +2044,7 @@ class _MusicQuickEntryCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(14),
           onTap: () {
             onBeforeOpen();
-            unawaited(
-              showMusicDrawerSheet(
-                context,
-                controller: controller,
-                showOpenTurntable:
-                    controller.activeRoomSpaceNotifier.value != 'turntable',
-              ),
-            );
+            controller.requestNavigateToSpace('turntable');
           },
           child: Container(
             padding: const EdgeInsets.all(14),

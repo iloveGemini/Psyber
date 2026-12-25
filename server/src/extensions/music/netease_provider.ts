@@ -3,8 +3,15 @@ import { loadCredentials, saveCredentials } from "../../core/credentials.ts";
 import type { MusicConfig } from "../../core/config.ts";
 import {
   MusicError,
+  type MusicCommentFloorPage,
   type MusicCommentItem,
+  type MusicCommentResourceType,
+  type MusicCommentSort,
+  type MusicCommentsPage,
+  type MusicCommentV2,
   type MusicPlaylistSummary,
+  type MusicPlaylistTracksPage,
+  type MusicRecentSongItem,
   type MusicSourceProvider,
   type MusicTrack,
   type NeteaseAuthStatus,
@@ -61,14 +68,27 @@ export interface NcmPlaylistItem {
   description?: string;
   tags?: string[];
   tracks?: NcmSongItem[];
+  trackIds?: Array<{ id: number | string }>;
   creator?: { userId?: number; nickname?: string };
 }
 
 export interface NcmCommentRaw {
-  user?: { nickname?: string };
+  commentId?: number | string;
+  user?: { nickname?: string; avatarUrl?: string };
   content?: string;
   time?: number;
+  timeStr?: string;
   likedCount?: number;
+  liked?: boolean;
+  ipLocation?: { location?: string };
+  showFloorComment?: { replyCount?: number };
+  replyCount?: number;
+  beReplied?: Array<{
+    beRepliedCommentId?: number | string;
+    commentId?: number | string;
+    user?: { nickname?: string };
+    content?: string;
+  }>;
 }
 
 export interface NcmApiClient {
@@ -123,7 +143,9 @@ export interface NcmApiClient {
       }>;
     };
   }>;
-  lyric_new: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; lrc?: { lyric?: string } } }>;
+  lyric_new: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; lrc?: { lyric?: string }; tlyric?: { lyric?: string } };
+  }>;
   top_song: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: NcmSongItem[] } }>;
   recommend_songs: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: { dailySongs?: NcmSongItem[] } } }>;
   recommend_resource: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; recommend?: NcmPlaylistItem[] } }>;
@@ -137,6 +159,39 @@ export interface NcmApiClient {
   like: (q: Record<string, unknown>) => Promise<{ body?: { code?: number } }>;
   likelist: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; ids?: number[] } }>;
   comment_music: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; hotComments?: NcmCommentRaw[]; comments?: NcmCommentRaw[] } }>;
+  comment_new?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        totalCount?: number;
+        hasMore?: boolean;
+        cursor?: string | number;
+        comments?: NcmCommentRaw[];
+      };
+    };
+  }>;
+  comment_floor?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        totalCount?: number;
+        hasMore?: boolean;
+        time?: number;
+        ownerComment?: NcmCommentRaw;
+        comments?: NcmCommentRaw[];
+      };
+    };
+  }>;
+  comment_like?: (q: Record<string, unknown>) => Promise<{ body?: { code?: number } }>;
+  record_recent_song?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        total?: number;
+        list?: Array<{ resourceId?: string; playTime?: number; data?: NcmSongItem }>;
+      };
+    };
+  }>;
 }
 
 function forceHttps(url: string | undefined): string | undefined {
@@ -149,6 +204,92 @@ function forceHttps(url: string | undefined): string | undefined {
 export function normalizeNeteaseSongId(trackId: string): string {
   const trimmed = trackId.trim();
   return trimmed.startsWith("netease:") ? trimmed.slice("netease:".length) : trimmed;
+}
+
+export function normalizeNeteaseCommentTargetId(
+  rawId: string,
+  resourceType: MusicCommentResourceType,
+): string | null {
+  const trimmed = rawId.trim();
+  if (!trimmed) return null;
+  // 播客频道 ID 不能用于单曲或播客单集评论，显式拦截防止误查同号资源
+  if (trimmed.startsWith("netease_dj_radio:")) return null;
+  if (resourceType === "program") {
+    if (trimmed.startsWith("netease:")) return null;
+    const stripped = trimmed.startsWith("netease_dj:")
+      ? trimmed.slice("netease_dj:".length)
+      : trimmed;
+    return /^\d+$/.test(stripped) ? stripped : null;
+  }
+  if (trimmed.startsWith("netease_dj:")) return null;
+  const stripped = trimmed.startsWith("netease:")
+    ? trimmed.slice("netease:".length)
+    : trimmed;
+  return /^\d+$/.test(stripped) ? stripped : null;
+}
+
+function assertNcmApiCode(
+  code: number | undefined,
+  errorCode: string,
+  fallbackMessage: string,
+): void {
+  if (code === undefined || code === 200) return;
+  if (code === 301) {
+    throw new MusicError("NETEASE_LOGIN_REQUIRED", "请先扫码登录网易云账号", 401);
+  }
+  throw new MusicError(errorCode, `${fallbackMessage}（网易云返回码 ${code}）`, 502);
+}
+
+function mapCommentResourceType(resourceType: MusicCommentResourceType): number {
+  return resourceType === "program" ? 4 : 0;
+}
+
+function formatCommentTimeStr(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function normalizeCommentV2(raw: NcmCommentRaw): MusicCommentV2 {
+  const time = typeof raw.time === "number" && Number.isFinite(raw.time) ? raw.time : 0;
+  const timeStr =
+    typeof raw.timeStr === "string" && raw.timeStr.trim()
+      ? raw.timeStr.trim()
+      : formatCommentTimeStr(time);
+  const ipLocation =
+    typeof raw.ipLocation?.location === "string" && raw.ipLocation.location.trim()
+      ? raw.ipLocation.location.trim()
+      : undefined;
+  const replyCount = Math.max(
+    0,
+    Number(raw.showFloorComment?.replyCount ?? raw.replyCount ?? 0) || 0,
+  );
+  const beReplied = Array.isArray(raw.beReplied)
+    ? raw.beReplied
+        .filter((r) => typeof r?.content === "string" && r.content.trim().length > 0)
+        .map((r) => ({
+          commentId: String(r.beRepliedCommentId ?? r.commentId ?? ""),
+          userName: r.user?.nickname?.trim() || "听众",
+          content: r.content!.trim(),
+        }))
+    : undefined;
+  const avatar = forceHttps(raw.user?.avatarUrl);
+  return {
+    commentId: String(raw.commentId ?? ""),
+    userName: raw.user?.nickname?.trim() || "听众",
+    ...(avatar ? { userAvatar: avatar } : {}),
+    content: (raw.content ?? "").trim(),
+    likedCount: Math.max(0, Number(raw.likedCount ?? 0) || 0),
+    liked: Boolean(raw.liked),
+    time,
+    timeStr,
+    ...(ipLocation ? { ipLocation } : {}),
+    replyCount,
+    ...(beReplied && beReplied.length > 0 ? { beReplied } : {}),
+  };
 }
 
 export function normalizeNeteasePlaylistId(playlistId: string): string {
@@ -372,13 +513,15 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
       return forceHttps(rawUrl);
     };
 
-    const fetchLyrics = async (): Promise<string | undefined> => {
+    const fetchLyrics = async (): Promise<{ lrcText?: string; tlyricText?: string }> => {
       try {
         const lyricRes = await ncm.lyric_new({ id: rawId, cookie });
-        return lyricRes.body?.lrc?.lyric || undefined;
+        const lrcText = lyricRes.body?.lrc?.lyric?.trim() || undefined;
+        const tlyricText = lyricRes.body?.tlyric?.lyric?.trim() || undefined;
+        return { lrcText, tlyricText };
       } catch {
         // 歌词失败不阻塞播放
-        return undefined;
+        return {};
       }
     };
 
@@ -395,7 +538,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     };
 
     // 音频直链、歌词与曲目详情并发拉取，显著缩短切歌/起播等待耗时
-    const [streamUrl, lrcText, resolvedMeta] = await Promise.all([
+    const [streamUrl, lyricData, resolvedMeta] = await Promise.all([
       fetchStreamUrl(),
       fetchLyrics(),
       fetchMeta(),
@@ -404,7 +547,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     if (!streamUrl) {
       throw new MusicError(
         "TRACK_UNAVAILABLE",
-        "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片抽屉扫码登录网易云账号）",
+        "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片机扫码登录网易云账号）",
         404,
       );
     }
@@ -418,7 +561,8 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
       ...(resolvedMeta?.coverUrl ? { coverUrl: resolvedMeta.coverUrl } : {}),
       ...(resolvedMeta?.durationSec ? { durationSec: resolvedMeta.durationSec } : {}),
       streamUrl,
-      ...(lrcText ? { lrcText } : {}),
+      ...(lyricData.lrcText ? { lrcText: lyricData.lrcText } : {}),
+      ...(lyricData.tlyricText ? { tlyricText: lyricData.tlyricText } : {}),
     };
   }
 
@@ -503,7 +647,7 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     if (!streamUrl) {
       throw new MusicError(
         "TRACK_UNAVAILABLE",
-        "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片抽屉扫码登录网易云账号）",
+        "未获取到有效音频播放地址（可能为 VIP 曲目，请在唱片机扫码登录网易云账号）",
         404,
       );
     }
@@ -623,15 +767,120 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     }));
   }
 
-  async getPlaylistTracks(playlistId: string, limit = 50): Promise<MusicTrack[]> {
+  async getPlaylistTracksPage(
+    playlistId: string,
+    limit = 50,
+    offset = 0,
+  ): Promise<MusicPlaylistTracksPage> {
     this.assertEnabled();
     const rawPid = normalizeNeteasePlaylistId(playlistId);
-    if (!rawPid) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    if (!rawPid) {
+      return { tracks: [], total: 0, limit: safeLimit, offset: safeOffset, hasMore: false };
+    }
     const cookie = await this.readCookie();
-    const res = await this.getClient().playlist_detail({ id: rawPid, cookie });
+    const ncm = this.getClient();
+
+    const readKnownTotal = async (): Promise<number | undefined> => {
+      try {
+        const detail = await ncm.playlist_detail({ id: rawPid, cookie });
+        const pl = detail.body?.playlist;
+        if (!pl) return undefined;
+        if (Array.isArray(pl.trackIds)) return pl.trackIds.length;
+        if (typeof pl.trackCount === "number" && Number.isFinite(pl.trackCount) && pl.trackCount > 0) {
+          return Math.floor(pl.trackCount);
+        }
+        if (Array.isArray(pl.tracks) && pl.tracks.length > 0) {
+          return pl.tracks.length;
+        }
+        return undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    // 优先使用 playlist_track_all 支持大歌单全量分页；无此方法或首页失败时回退 playlist_detail。
+    // 当返回满页或越界失败时补查一次歌单总数，避免曲目数恰好是 limit 整数倍时多请求触发 502。
+    if (ncm.playlist_track_all) {
+      try {
+        const allRes = await ncm.playlist_track_all({
+          id: rawPid,
+          limit: safeLimit,
+          offset: safeOffset,
+          cookie,
+        });
+        assertNcmApiCode(allRes.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
+        const songs = allRes.body?.songs;
+        if (Array.isArray(songs)) {
+          const tracks = songs.map(normalizeTrack);
+          if (tracks.length < safeLimit) {
+            return {
+              tracks,
+              total: safeOffset + tracks.length,
+              limit: safeLimit,
+              offset: safeOffset,
+              hasMore: false,
+            };
+          }
+          const knownTotal = await readKnownTotal();
+          const hasMore =
+            knownTotal !== undefined
+              ? safeOffset + tracks.length < knownTotal
+              : tracks.length >= safeLimit;
+          return {
+            tracks,
+            ...(knownTotal !== undefined ? { total: knownTotal } : {}),
+            limit: safeLimit,
+            offset: safeOffset,
+            hasMore,
+          };
+        }
+      } catch (err) {
+        if (err instanceof MusicError && err.status === 401) {
+          throw err;
+        }
+        if (safeOffset > 0) {
+          const knownTotal = await readKnownTotal();
+          if (knownTotal !== undefined && safeOffset >= knownTotal) {
+            return {
+              tracks: [],
+              total: knownTotal,
+              limit: safeLimit,
+              offset: safeOffset,
+              hasMore: false,
+            };
+          }
+          throw err instanceof MusicError
+            ? err
+            : new MusicError("PLAYLIST_PAGE_ERROR", "拉取歌单更多曲目失败", 502);
+        }
+      }
+    }
+
+    const res = await ncm.playlist_detail({ id: rawPid, cookie });
+    assertNcmApiCode(res.body?.code, "PLAYLIST_PAGE_ERROR", "拉取歌单曲目失败");
     const tracks = res.body?.playlist?.tracks;
-    if (!Array.isArray(tracks)) return [];
-    return tracks.slice(0, limit).map(normalizeTrack);
+    if (!Array.isArray(tracks)) {
+      return { tracks: [], total: 0, limit: safeLimit, offset: safeOffset, hasMore: false };
+    }
+    const page = tracks.slice(safeOffset, safeOffset + safeLimit).map(normalizeTrack);
+    return {
+      tracks: page,
+      total: tracks.length,
+      limit: safeLimit,
+      offset: safeOffset,
+      hasMore: safeOffset + page.length < tracks.length,
+    };
+  }
+
+  async getPlaylistTracks(
+    playlistId: string,
+    limit = 50,
+    offset = 0,
+  ): Promise<MusicTrack[]> {
+    const page = await this.getPlaylistTracksPage(playlistId, limit, offset);
+    return page.tracks;
   }
 
   async modifyPlaylistTrack(
@@ -766,6 +1015,198 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
       time: c.time || 0,
       likedCount: c.likedCount || 0,
     }));
+  }
+
+  /**
+   * 新版分页评论（comment_new）：支持歌曲(type=0)与播客单集(type=4)，以及最热/推荐/最新排序。
+   */
+  async getCommentsV2(opts: {
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    sort?: MusicCommentSort;
+    pageNo?: number;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<MusicCommentsPage> {
+    this.assertEnabled();
+    const resourceType: MusicCommentResourceType =
+      opts.resourceType === "program" ? "program" : "song";
+    const rawId = normalizeNeteaseCommentTargetId(opts.id, resourceType);
+    if (!rawId) {
+      throw new MusicError("INVALID_COMMENT_ID", "无效的评论目标 ID", 400);
+    }
+    const sort: MusicCommentSort =
+      opts.sort === "recommend" || opts.sort === "latest" ? opts.sort : "hot";
+    const pageNo = Math.max(1, Math.floor(opts.pageNo ?? 1));
+    const pageSize = Math.max(1, Math.min(50, Math.floor(opts.pageSize ?? 20)));
+    const cookie = await this.readCookie();
+    const ncm = this.getClient();
+
+    if (!ncm.comment_new) {
+      if (resourceType === "song") {
+        const legacy = await this.getComments(rawId, Math.min(20, pageSize));
+        return {
+          totalCount: legacy.length,
+          hasMore: false,
+          cursor: "",
+          comments: legacy.map((c, idx) => ({
+            commentId: `legacy_${rawId}_${idx}`,
+            userName: c.user,
+            content: c.content,
+            likedCount: c.likedCount,
+            liked: false,
+            time: c.time,
+            timeStr: formatCommentTimeStr(c.time),
+            replyCount: 0,
+          })),
+        };
+      }
+      return { totalCount: 0, hasMore: false, cursor: "", comments: [] };
+    }
+
+    const sortType = sort === "hot" ? 2 : sort === "latest" ? 3 : 99;
+    const query: Record<string, unknown> = {
+      id: rawId,
+      type: mapCommentResourceType(resourceType),
+      sortType,
+      pageNo,
+      pageSize,
+      cookie,
+    };
+    if (sort === "latest" && opts.cursor && opts.cursor.trim()) {
+      query.cursor = opts.cursor.trim();
+    }
+    const res = await ncm.comment_new(query);
+    assertNcmApiCode(res.body?.code, "COMMENT_UPSTREAM_ERROR", "拉取评论失败");
+    const data = res.body?.data;
+    const comments = Array.isArray(data?.comments)
+      ? data!.comments!.map(normalizeCommentV2)
+      : [];
+    const totalCount = Math.max(
+      comments.length,
+      Number(data?.totalCount ?? comments.length) || 0,
+    );
+    const cursor = data?.cursor !== undefined && data?.cursor !== null ? String(data.cursor) : "";
+    return {
+      totalCount,
+      hasMore: Boolean(data?.hasMore),
+      cursor,
+      comments,
+    };
+  }
+
+  /**
+   * 展开单条评论的楼层回复（comment_floor）。
+   */
+  async getCommentFloor(opts: {
+    parentCommentId: string;
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    limit?: number;
+    time?: number;
+  }): Promise<MusicCommentFloorPage> {
+    this.assertEnabled();
+    const resourceType: MusicCommentResourceType =
+      opts.resourceType === "program" ? "program" : "song";
+    const rawId = normalizeNeteaseCommentTargetId(opts.id, resourceType);
+    const parentId = opts.parentCommentId.trim();
+    if (!rawId || !parentId || !/^\d+$/.test(parentId)) {
+      throw new MusicError("INVALID_COMMENT_ID", "无效的评论楼层参数", 400);
+    }
+    const ncm = this.getClient();
+    if (!ncm.comment_floor) {
+      return { totalCount: 0, hasMore: false, time: -1, comments: [] };
+    }
+    const cookie = await this.readCookie();
+    const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 20)));
+    const time = typeof opts.time === "number" && Number.isFinite(opts.time) ? opts.time : -1;
+    const res = await ncm.comment_floor({
+      parentCommentId: parentId,
+      id: rawId,
+      type: mapCommentResourceType(resourceType),
+      limit,
+      time,
+      cookie,
+    });
+    assertNcmApiCode(res.body?.code, "COMMENT_FLOOR_ERROR", "拉取评论回复失败");
+    const data = res.body?.data;
+    const comments = Array.isArray(data?.comments)
+      ? data!.comments!.map(normalizeCommentV2)
+      : [];
+    const ownerComment = data?.ownerComment ? normalizeCommentV2(data.ownerComment) : undefined;
+    const nextTime =
+      typeof data?.time === "number" && Number.isFinite(data.time)
+        ? data.time
+        : comments.length > 0
+          ? comments[comments.length - 1]!.time
+          : -1;
+    return {
+      totalCount: Math.max(comments.length, Number(data?.totalCount ?? comments.length) || 0),
+      hasMore: Boolean(data?.hasMore),
+      time: nextTime,
+      ...(ownerComment ? { ownerComment } : {}),
+      comments,
+    };
+  }
+
+  /**
+   * 给歌曲或播客评论点赞/取消点赞（需登录网易云）。
+   */
+  async likeComment(opts: {
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    commentId: string;
+    like: boolean;
+  }): Promise<boolean> {
+    this.assertEnabled();
+    const cookie = await this.readCookie();
+    if (!cookie) {
+      throw new MusicError("NETEASE_LOGIN_REQUIRED", "请先扫码登录网易云账号再点赞评论", 401);
+    }
+    const resourceType: MusicCommentResourceType =
+      opts.resourceType === "program" ? "program" : "song";
+    const rawId = normalizeNeteaseCommentTargetId(opts.id, resourceType);
+    const cid = opts.commentId.trim();
+    if (!rawId || !cid || !/^\d+$/.test(cid)) {
+      throw new MusicError("INVALID_COMMENT_ID", "无效的评论点赞参数", 400);
+    }
+    const ncm = this.getClient();
+    if (!ncm.comment_like) return false;
+    const res = await ncm.comment_like({
+      id: rawId,
+      cid,
+      t: opts.like ? 1 : 0,
+      type: mapCommentResourceType(resourceType),
+      cookie,
+    });
+    assertNcmApiCode(res.body?.code, "COMMENT_LIKE_ERROR", opts.like ? "点赞评论失败" : "取消点赞失败");
+    return true;
+  }
+
+  /**
+   * 拉取用户网易云最近播放歌曲（record_recent_song，未登录时返回空数组，上游错误向上透传供前端重试）。
+   */
+  async getRecentSongs(limit = 50): Promise<MusicRecentSongItem[]> {
+    if (!(await this.isAvailable())) return [];
+    const cookie = await this.readCookie();
+    if (!cookie) return [];
+    const ncm = this.getClient();
+    if (!ncm.record_recent_song) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const res = await ncm.record_recent_song({ limit: safeLimit, cookie });
+    assertNcmApiCode(res.body?.code, "RECENT_SONGS_ERROR", "拉取最近播放失败");
+    const list = res.body?.data?.list;
+    if (!Array.isArray(list)) return [];
+    const out: MusicRecentSongItem[] = [];
+    for (const item of list) {
+      if (!item?.data?.id) continue;
+      out.push({
+        track: normalizeTrack(item.data),
+        playTime:
+          typeof item.playTime === "number" && Number.isFinite(item.playTime) ? item.playTime : 0,
+      });
+    }
+    return out;
   }
 
   /** 网易云搜专辑（cloudsearch type=10，供架子音乐建档使用） */

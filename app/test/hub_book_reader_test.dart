@@ -1024,9 +1024,8 @@ void main() {
     AnimatedSlide topChrome() =>
         tester.widget<AnimatedSlide>(find.byKey(const Key('reader_top_chrome')));
 
-    // 1. 音乐胶囊在阅读器中可见且展示当前曲目，且宽屏不挂载移动端轻量页眉/页脚
-    expect(find.byKey(const Key('music_mini_capsule')), findsOneWidget);
-    expect(find.text('夜雨伴读'), findsOneWidget);
+    // 1. Spec 13 移除悬浮胶囊以保持阅读面纯净，且宽屏不挂载移动端轻量页眉/页脚
+    expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
     expect(find.byKey(const Key('reader_mobile_header')), findsNothing);
     expect(find.byKey(const Key('reader_mobile_footer')), findsNothing);
 
@@ -1117,20 +1116,22 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    final capsuleFinder = find.byKey(const Key('music_mini_capsule'));
-    expect(capsuleFinder, findsOneWidget);
-    final normalTop = tester.getTopLeft(capsuleFinder).dy;
+    // Spec 13 移除悬浮迷你胶囊，移动端多选模式自动顶起悬浮对话气泡并退出回落
+    expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
+    final bubbleFinder = find.byKey(const Key('chat_float_bubble_button'));
+    expect(bubbleFinder, findsOneWidget);
+    final normalTop = tester.getTopLeft(bubbleFinder).dy;
 
-    // 进入多选模式后，胶囊应自动上移避让底部多选条
+    // 进入多选模式后，浮窗气泡应自动上移避让底部多选条
     await tester.tap(find.byKey(const Key('reader_multiselect_toggle')));
     await tester.pumpAndSettle();
-    final multiSelectTop = tester.getTopLeft(capsuleFinder).dy;
+    final multiSelectTop = tester.getTopLeft(bubbleFinder).dy;
     expect(multiSelectTop, lessThan(normalTop));
 
-    // 退出多选模式后，胶囊回落到常态位置
+    // 退出多选模式后，气泡回落到常态位置
     await tester.tap(find.byKey(const Key('reader_multiselect_done')));
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(capsuleFinder).dy, closeTo(normalTop, 0.5));
+    expect(tester.getTopLeft(bubbleFinder).dy, closeTo(normalTop, 0.5));
   });
 
   test('ReaderPreferences 序列化与越界钳制正确', () {

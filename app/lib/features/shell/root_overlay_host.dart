@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -10,11 +9,9 @@ import '../../core/state/app_controller.dart';
 import '../../shared/media_actions.dart';
 import '../../shared/theme.dart';
 import '../chat/widgets/chat_float_bubble.dart';
-import '../music/music_drawer_sheet.dart';
-import '../music/music_mini_capsule.dart';
 
 /// 追踪根 Navigator 上当前处于打开状态的模态弹窗/半屏抽屉数量：
-/// 当设置弹窗、唱片抽屉、移动端对话抽屉或全屏灯箱打开时，根级浮层自动退让，避免反压弹窗。
+/// 当设置弹窗、移动端对话抽屉或全屏灯箱打开时，根级浮层自动退让，避免反压弹窗。
 class PsyberRootNavigatorObserver extends NavigatorObserver {
   final ValueNotifier<int> modalRouteCountNotifier = ValueNotifier<int>(0);
   final Set<Route<dynamic>> _activeModalRoutes = <Route<dynamic>>{};
@@ -93,8 +90,8 @@ class PsyberRootNavigatorObserver extends NavigatorObserver {
 /// - 外层通过 [Overlay.wrap] 提供合法 Overlay 祖先，确保浮层内的 [Tooltip]、[TextField] 选区工具栏
 ///   等在所有平台与路由下均能正常工作；
 /// - 始终保持 `Stack(children: [child, ...])` 树结构恒定，避免显隐切换时触发 Navigator 重挂；
-/// - 统一承接 [MusicMiniCapsule] 与 [ChatFloatBubble]，在未配对/创世、全屏灯箱、模态弹窗、主对话页
-///   以及宽屏阅读器右侧栏展开时自动让位隐藏。
+/// - 承接全局 [ChatFloatBubble]，在未配对/创世、全屏灯箱、模态弹窗、主对话页
+///   以及宽屏阅读器右侧栏展开时自动让位隐藏（音乐跨端播控改由 macOS/iOS 系统控制中心承担）。
 class PsyberRootOverlayHost extends StatelessWidget {
   const PsyberRootOverlayHost({
     super.key,
@@ -114,22 +111,6 @@ class PsyberRootOverlayHost extends StatelessWidget {
     controller.requestNavigateToSpace(space);
   }
 
-  void _openMusicDrawer() {
-    final navContext = navigatorKey.currentContext;
-    if (navContext == null) return;
-    final alreadyOnTurntable =
-        controller.activeRoomSpaceNotifier.value == 'turntable' &&
-        !controller.readerOverlayNotifier.value.active;
-    unawaited(
-      showMusicDrawerSheet(
-        navContext,
-        controller: controller,
-        showOpenTurntable: !alreadyOnTurntable,
-        onOpenTurntable: () => _navigateToSpace('turntable'),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return Overlay.wrap(
@@ -141,7 +122,6 @@ class PsyberRootOverlayHost extends StatelessWidget {
             controller: controller,
             navigatorKey: navigatorKey,
             modalOverlayCountListenable: modalOverlayCountListenable,
-            onOpenMusicDrawer: _openMusicDrawer,
             onOpenFullChat: () => _navigateToSpace('chat'),
           ),
         ],
@@ -155,14 +135,12 @@ class _FloatingOverlaysLayer extends StatelessWidget {
     required this.controller,
     required this.navigatorKey,
     required this.modalOverlayCountListenable,
-    required this.onOpenMusicDrawer,
     required this.onOpenFullChat,
   });
 
   final AppController controller;
   final GlobalKey<NavigatorState> navigatorKey;
   final ValueListenable<int>? modalOverlayCountListenable;
-  final VoidCallback onOpenMusicDrawer;
   final VoidCallback onOpenFullChat;
 
   @override
@@ -236,38 +214,9 @@ class _FloatingOverlaysLayer extends StatelessWidget {
               bubbleBottom = bottomSafe + 20.0;
             }
 
-            final double musicBottomClearance;
-            if (readerOverlay.active) {
-              final baseClearance = readerOverlay.multiSelectMode
-                  ? math.max(88.0, bottomSafe + 76.0)
-                  : (readerOverlay.bottomBarVisible
-                      ? (readerOverlay.returnOriginVisible
-                          ? bottomSafe + 112.0
-                          : bottomSafe + 64.0)
-                      : (readerOverlay.hasMobileFooter
-                          ? (readerOverlay.returnOriginVisible
-                              ? bottomSafe + 96.0
-                              : bottomSafe + 46.0)
-                          : 20.0));
-              musicBottomClearance = showChatBubble
-                  ? math.max(baseClearance, bubbleBottom + 60.0)
-                  : baseClearance;
-            } else {
-              musicBottomClearance = 96.0;
-            }
-
             return Stack(
               fit: StackFit.expand,
               children: [
-                MusicMiniCapsule(
-                  controller: controller.musicController,
-                  navigatorKey: navigatorKey,
-                  viewportSize: viewportSize,
-                  preferBottom: readerOverlay.active,
-                  bottomClearance: musicBottomClearance,
-                  hidden: temporarilyHidden || hideForReaderBottomPanel,
-                  onOpenDrawer: onOpenMusicDrawer,
-                ),
                 if (showChatBubble)
                   ChatFloatBubble(
                     controller: controller,

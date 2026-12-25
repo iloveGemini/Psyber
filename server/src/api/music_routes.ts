@@ -64,11 +64,20 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
 
   app.get("/api/v1/music/search", async (c) => {
     const q = (c.req.query("q") ?? "").trim();
+    const rawType = (c.req.query("type") ?? "song").trim().toLowerCase();
     const rawSource = (c.req.query("source") ?? "all").trim().toLowerCase();
     const source = rawSource === "local" || rawSource === "netease" ? rawSource : "all";
     const rawLimit = Number(c.req.query("limit") ?? 15);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 15;
     try {
+      if (rawType === "playlist") {
+        const playlists = await music.searchPlaylists(q, limit);
+        return c.json({ playlists });
+      }
+      if (rawType === "album") {
+        const albums = await music.searchAlbums(q, limit);
+        return c.json({ albums });
+      }
       const tracks = await music.search(q, source, limit);
       return c.json({ tracks });
     } catch (err) {
@@ -172,8 +181,10 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
   });
 
   app.get("/api/v1/music/playlists", async (c) => {
+    const rawSource = (c.req.query("source") ?? "all").trim().toLowerCase();
+    const source = rawSource === "local" || rawSource === "netease" ? rawSource : "all";
     try {
-      const playlists = await music.listPlaylists();
+      const playlists = await music.listPlaylists(source);
       return c.json({ playlists });
     } catch (err) {
       const e = errorResponse(err);
@@ -187,10 +198,163 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
       return c.json({ error: { code: "INVALID_ID", message: "歌单 ID 编码无效" } }, 400);
     }
     const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    const rawOffset = Number(c.req.query("offset") ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    try {
+      const page = await music.getPlaylistTracksPage(id, limit, offset);
+      return c.json(page);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/albums/:id", async (c) => {
+    const id = safeDecodeParam(c.req.param("id"));
+    if (id === null || !id.trim()) {
+      return c.json({ error: { code: "INVALID_ID", message: "专辑 ID 编码无效" } }, 400);
+    }
+    try {
+      const album = await music.getAlbumDetail(id);
+      if (!album) {
+        return c.json({ error: { code: "NOT_FOUND", message: "未找到该专辑" } }, 404);
+      }
+      return c.json({ album });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/recent", async (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 50);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
     try {
-      const tracks = await music.getPlaylistTracks(id, limit);
-      return c.json({ tracks });
+      const items = await music.getRecentSongs(limit);
+      return c.json({ items });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/comments", async (c) => {
+    const id = (c.req.query("id") ?? "").trim();
+    if (!id) {
+      return c.json({ error: { code: "MISSING_ID", message: "缺少评论目标 id" } }, 400);
+    }
+    const rawResType = (c.req.query("resourceType") ?? "song").trim().toLowerCase();
+    if (rawResType !== "song" && rawResType !== "program") {
+      return c.json(
+        { error: { code: "INVALID_RESOURCE_TYPE", message: "resourceType 仅支持 song 或 program" } },
+        400,
+      );
+    }
+    const rawSort = (c.req.query("sort") ?? "hot").trim().toLowerCase();
+    if (rawSort !== "hot" && rawSort !== "recommend" && rawSort !== "latest") {
+      return c.json(
+        { error: { code: "INVALID_SORT", message: "sort 仅支持 hot、recommend 或 latest" } },
+        400,
+      );
+    }
+    const rawPageNo = Number(c.req.query("pageNo") ?? 1);
+    const pageNo = Number.isFinite(rawPageNo) ? Math.max(1, Math.floor(rawPageNo)) : 1;
+    const rawPageSize = Number(c.req.query("pageSize") ?? 20);
+    const pageSize = Number.isFinite(rawPageSize)
+      ? Math.max(1, Math.min(50, Math.floor(rawPageSize)))
+      : 20;
+    const cursor = (c.req.query("cursor") ?? "").trim() || undefined;
+    try {
+      const page = await music.getCommentsV2({
+        id,
+        resourceType: rawResType,
+        sort: rawSort,
+        pageNo,
+        pageSize,
+        cursor,
+      });
+      return c.json(page);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/comments/floor", async (c) => {
+    const parentCommentId = (c.req.query("parentCommentId") ?? "").trim();
+    const id = (c.req.query("id") ?? "").trim();
+    if (!parentCommentId || !id) {
+      return c.json(
+        { error: { code: "MISSING_PARAMS", message: "缺少 parentCommentId 或 id" } },
+        400,
+      );
+    }
+    const rawResType = (c.req.query("resourceType") ?? "song").trim().toLowerCase();
+    if (rawResType !== "song" && rawResType !== "program") {
+      return c.json(
+        { error: { code: "INVALID_RESOURCE_TYPE", message: "resourceType 仅支持 song 或 program" } },
+        400,
+      );
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 20;
+    const rawTime = Number(c.req.query("time") ?? -1);
+    const time = Number.isFinite(rawTime) ? rawTime : -1;
+    try {
+      const floor = await music.getCommentFloor({
+        parentCommentId,
+        id,
+        resourceType: rawResType,
+        limit,
+        time,
+      });
+      return c.json(floor);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/music/comments/like", async (c) => {
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    const body = parsed as {
+      id?: unknown;
+      resourceType?: unknown;
+      commentId?: unknown;
+      like?: unknown;
+    };
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    const commentId = typeof body.commentId === "string" ? body.commentId.trim() : "";
+    if (!id || !commentId) {
+      return c.json({ error: { code: "MISSING_PARAMS", message: "缺少 id 或 commentId" } }, 400);
+    }
+    if (typeof body.like !== "boolean") {
+      return c.json({ error: { code: "INVALID_LIKE", message: "like 须为布尔值 true 或 false" } }, 400);
+    }
+    const rawResType = body.resourceType === undefined ? "song" : body.resourceType;
+    if (rawResType !== "song" && rawResType !== "program") {
+      return c.json(
+        { error: { code: "INVALID_RESOURCE_TYPE", message: "resourceType 仅支持 song 或 program" } },
+        400,
+      );
+    }
+    try {
+      const ok = await music.likeComment({
+        id,
+        resourceType: rawResType,
+        commentId,
+        like: body.like,
+      });
+      return c.json({ ok });
     } catch (err) {
       const e = errorResponse(err);
       return c.json(e.body, e.status);

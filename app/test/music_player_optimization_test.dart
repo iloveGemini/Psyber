@@ -1,15 +1,17 @@
-import 'dart:async';
-
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/music/music_controller.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
+import 'package:psyber_app/features/music/music_comments_sheet.dart';
 import 'package:psyber_app/features/music/music_cover_art.dart';
-import 'package:psyber_app/features/music/music_drawer_sheet.dart';
-import 'package:psyber_app/features/music/music_mini_capsule.dart';
+import 'package:psyber_app/features/music/music_track_tile.dart';
+import 'package:psyber_app/features/music/turntable_player_page.dart';
+import 'package:psyber_app/features/shell/room_shell.dart';
+import 'package:psyber_app/main.dart' show PsyberHttpOverrides;
 import 'package:psyber_app/shared/theme.dart';
 
 import 'psyber_app_test.dart' show FakePsyberApiClient;
@@ -30,10 +32,16 @@ class _TestMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
   }) async {
-    playCalls.add(<String, Object?>{'url': url, 'title': title, 'artist': artist});
+    playCalls.add(<String, Object?>{
+      'url': url,
+      'title': title,
+      'artist': artist,
+      'coverUrl': coverUrl,
+    });
   }
 
   @override
@@ -56,6 +64,7 @@ class _TestMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
     bool isPlaying = false,
@@ -64,43 +73,30 @@ class _TestMusicBridge implements MusicPlatformBridge {
 
 void main() {
   testWidgets(
-    '音乐播放器优化回归：封面展示、歌单网格与详情钻取、无限私人漫游自动去重补池与不喜欢切歌',
+    'Spec 13 Phase 1：一体化唱片机歌单分页、最近播放、评论与楼层回复、和TA聊这条、翻译歌词与无限漫游',
     (tester) async {
-      // 1) 模型解析：歌单扩展字段与曲目 copyWith(coverUrl)
-      final parsedPl = MusicPlaylistSummaryView.fromJson(const <String, dynamic>{
-        'id': 'netease:9001',
-        'source': 'netease',
-        'externalId': '9001',
-        'name': '我喜欢的音乐',
-        'coverUrl': 'https://cdn.invalid/pl.jpg',
-        'trackCount': 42,
-        'isFavorite': true,
-        'isMine': true,
-        'copywriter': '收藏的深夜歌单',
-      });
-      expect(parsedPl.isFavorite, isTrue);
-      expect(parsedPl.isMine, isTrue);
-      expect(parsedPl.copywriter, '收藏的深夜歌单');
-      expect(parsedPl.coverUrl, 'https://cdn.invalid/pl.jpg');
-
-      const baseTrack = MusicTrackView(
-        id: 'netease:1',
-        source: 'netease',
-        externalId: '1',
-        title: '雾灯',
-        artist: '乐队甲',
-      );
-      expect(
-        baseTrack.copyWith(coverUrl: 'https://cdn.invalid/t1.jpg').coverUrl,
-        'https://cdn.invalid/t1.jpg',
-      );
-
       tester.view.physicalSize = const Size(1280, 820);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
       final api = FakePsyberApiClient();
+      final playlistTracks = List<MusicTrackView>.generate(
+        60,
+        (i) => MusicTrackView(
+          id: 'netease:${2000 + i}',
+          source: 'netease',
+          externalId: '${2000 + i}',
+          title: '歌单曲目 ${i + 1}',
+          artist: '合集歌手',
+          coverUrl: 'https://cdn.invalid/t$i.jpg',
+          durationSec: 200,
+          streamUrl: 'https://cdn.invalid/t$i.mp3',
+          lrcText: '[00:01.00]Hello world\n[00:06.00]Good night',
+          tlyricText: '[00:01.00]你好世界\n[00:06.00]晚安',
+        ),
+      );
+
       api.musicOverview = const MusicOverviewView(
         enabled: true,
         localTrackCount: 1,
@@ -109,19 +105,6 @@ void main() {
           isLoggedIn: true,
           nickname: '测试听众',
           userId: 1001,
-        ),
-        state: MusicPlaybackStateView(
-          soundTrackMode: 'music',
-          isPlaying: false,
-          currentTrack: MusicTrackView(
-            id: 'local:demo.mp3',
-            source: 'local',
-            externalId: 'demo.mp3',
-            title: '窗边雨',
-            artist: '本地采样',
-            streamUrl: '/api/v1/music/local/local%3Ademo.mp3/stream',
-            durationSec: 185,
-          ),
         ),
       );
       api.musicPlaylists = const [
@@ -137,35 +120,70 @@ void main() {
           source: 'netease',
           externalId: '9001',
           name: '红心歌单',
-          trackCount: 2,
+          trackCount: 60,
           isFavorite: true,
           isMine: true,
-          copywriter: '常听收藏',
         ),
       ];
-      api.musicPlaylistTracks = const {
-        'netease:9001': [
-          MusicTrackView(
-            id: 'netease:p1',
-            source: 'netease',
-            externalId: 'p1',
-            title: '歌单曲目一',
-            artist: '歌手甲',
-            durationSec: 210,
-            streamUrl: 'https://cdn.invalid/p1.mp3',
-            lrcText: '',
-          ),
-          MusicTrackView(
-            id: 'netease:p2',
-            source: 'netease',
-            externalId: 'p2',
-            title: '歌单曲目二',
-            artist: '歌手乙',
-            durationSec: 195,
-            streamUrl: 'https://cdn.invalid/p2.mp3',
-            lrcText: '',
-          ),
-        ],
+      api.musicPlaylistTracks = {'netease:9001': playlistTracks};
+      api.musicRecentSongs = [
+        MusicRecentSongItemView(track: playlistTracks.first, playTime: 1700000000000),
+      ];
+      api.musicCommentsPages = {
+        'netease:2000:hot': const MusicCommentsPageView(
+          totalCount: 42,
+          hasMore: false,
+          cursor: '',
+          comments: [
+            MusicCommentV2View(
+              commentId: 'c1',
+              userName: '夜听客',
+              content: '前奏一响就安静下来了',
+              likedCount: 99,
+              liked: false,
+              time: 1700000000000,
+              timeStr: '2026-12-01',
+              ipLocation: '北京',
+              replyCount: 2,
+            ),
+          ],
+        ),
+        'netease:2000:latest': const MusicCommentsPageView(
+          totalCount: 42,
+          hasMore: false,
+          cursor: '1700000001000',
+          comments: [
+            MusicCommentV2View(
+              commentId: 'c2',
+              userName: '最新听众',
+              content: '深夜刚刷到这首',
+              likedCount: 1,
+              liked: false,
+              time: 1700000001000,
+              timeStr: '2026-12-25',
+              replyCount: 0,
+            ),
+          ],
+        ),
+      };
+      api.musicCommentFloors = {
+        'c1': const MusicCommentFloorPageView(
+          totalCount: 1,
+          hasMore: false,
+          time: 1700000005000,
+          comments: [
+            MusicCommentV2View(
+              commentId: 'c1_r1',
+              userName: '回复者',
+              content: '确实很治愈',
+              likedCount: 5,
+              liked: false,
+              time: 1700000005000,
+              timeStr: '2026-12-02',
+              replyCount: 0,
+            ),
+          ],
+        ),
       };
 
       var fmFetchCount = 0;
@@ -193,16 +211,6 @@ void main() {
               streamUrl: 'https://cdn.invalid/fm2.mp3',
               lrcText: '',
             ),
-            MusicTrackView(
-              id: 'netease:fm3',
-              source: 'netease',
-              externalId: 'fm3',
-              title: '漫游三号',
-              artist: '电台歌手 C',
-              durationSec: 210,
-              streamUrl: 'https://cdn.invalid/fm3.mp3',
-              lrcText: '',
-            ),
           ];
         }
         return const [
@@ -217,23 +225,13 @@ void main() {
             lrcText: '',
           ),
           MusicTrackView(
-            id: 'netease:fm4',
+            id: 'netease:fm3',
             source: 'netease',
-            externalId: 'fm4',
-            title: '漫游四号',
-            artist: '电台歌手 D',
-            durationSec: 215,
-            streamUrl: 'https://cdn.invalid/fm4.mp3',
-            lrcText: '',
-          ),
-          MusicTrackView(
-            id: 'netease:fm5',
-            source: 'netease',
-            externalId: 'fm5',
-            title: '漫游五号',
-            artist: '电台歌手 E',
-            durationSec: 220,
-            streamUrl: 'https://cdn.invalid/fm5.mp3',
+            externalId: 'fm3',
+            title: '漫游三号',
+            artist: '电台歌手 C',
+            durationSec: 210,
+            streamUrl: 'https://cdn.invalid/fm3.mp3',
             lrcText: '',
           ),
         ];
@@ -256,480 +254,279 @@ void main() {
         await api.closeStream();
         controller.dispose();
       });
-
       await controller.initialize();
-      await tester.pump();
-      final music = controller.musicController;
 
-      // 2) 迷你胶囊封面渲染、长歌词横向滚动与长按收起菜单（保留红心，精简常驻 X）
-      await music.playTrack(
-        const MusicTrackView(
-          id: 'netease:marquee1',
-          source: 'netease',
-          externalId: 'marquee1',
-          title: 'Timeless (duet with a very long featuring artist name)',
-          artist: '歌手',
-          durationSec: 210,
-          streamUrl: 'https://cdn.invalid/marquee1.mp3',
-          lrcText:
-              '[00:00.00]This is timeless, like a very long lyric line that definitely needs horizontal marquee scrolling',
-        ),
-      );
       await tester.pumpWidget(
         MaterialApp(
           theme: PsyberTheme.light(),
           home: Scaffold(
-            body: Stack(
-              children: [
-                MusicMiniCapsule(
-                  controller: music,
-                  onOpenDrawer: () {},
-                ),
-              ],
+            body: TurntablePlayerPage(
+              controller: controller,
+              embedded: true,
+              isWide: true,
             ),
           ),
         ),
       );
-      await tester.pump();
-      expect(find.byKey(const Key('music_capsule_cover')), findsOneWidget);
-      expect(find.byKey(const Key('music_capsule_like')), findsOneWidget);
-      expect(find.byKey(const Key('music_capsule_close')), findsNothing);
-      expect(find.byType(MusicCoverArt), findsOneWidget);
+      await tester.pumpAndSettle();
 
-      // 超过 1.1s 停顿后触发横向跑马灯滚动（偏移 > 0）
-      final subScrollFinder = find.descendant(
-        of: find.byKey(const Key('music_capsule_subtitle')),
-        matching: find.byType(SingleChildScrollView),
-      );
-      expect(subScrollFinder, findsOneWidget);
-      final scrollWidget = tester.widget<SingleChildScrollView>(subScrollFinder);
-      expect(scrollWidget.controller!.offset, 0.0);
-      await tester.pump(const Duration(milliseconds: 1200));
-      await tester.pump(const Duration(milliseconds: 500));
-      await tester.pump();
-      expect(scrollWidget.controller!.offset, greaterThan(0.0));
-
-      // 桌面端切出再切回 App（触发 onAppPaused -> onAppResumed -> connectAndSync），
-      // 播放态、暂停按钮与封面旋转不得被重置为暂停
-      controller.onAppPaused();
-      await tester.pump();
-      controller.onAppResumed();
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(music.isPlaying, isTrue);
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('music_capsule_play_pause')),
-          matching: find.byIcon(PhosphorIconsFill.pause),
-        ),
-        findsOneWidget,
-      );
-      final spinBefore = tester
-          .widget<RotationTransition>(
-            find.descendant(
-              of: find.byKey(const Key('music_mini_capsule')),
-              matching: find.byType(RotationTransition),
-            ),
-          )
-          .turns
-          .value;
-      await tester.pump(const Duration(milliseconds: 400));
-      final spinAfter = tester
-          .widget<RotationTransition>(
-            find.descendant(
-              of: find.byKey(const Key('music_mini_capsule')),
-              matching: find.byType(RotationTransition),
-            ),
-          )
-          .turns
-          .value;
-      expect(spinAfter, isNot(spinBefore));
-
-      // 长按胶囊弹出菜单可停止播放并收起胶囊
-      await tester.longPress(find.byKey(const Key('music_mini_capsule')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 200));
-      expect(find.text('停止并收起胶囊'), findsOneWidget);
-      await tester.tap(find.text('停止并收起胶囊'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(music.hasCapsuleContent, isFalse);
-      expect(find.byKey(const Key('music_mini_capsule')), findsNothing);
-
-      // 恢复一首当地曲目以供后续抽屉测试展示
-      await music.playTrack(
-        const MusicTrackView(
-          id: 'local:demo.mp3',
-          source: 'local',
-          externalId: 'demo.mp3',
-          title: '窗边雨',
-          artist: '本地采样',
-          streamUrl: '/api/v1/music/local/local%3Ademo.mp3/stream',
-          durationSec: 185,
-          lrcText: '',
-        ),
-      );
-      await tester.pump();
-
-      // 3) 唱片抽屉：主封面、歌单网格、歌单详情钻取与返回
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: PsyberTheme.light(),
-          home: Scaffold(
-            body: Builder(
-              builder: (ctx) => ElevatedButton(
-                key: const Key('open_music_drawer_test_btn'),
-                onPressed: () => showMusicDrawerSheet(ctx, controller: controller),
-                child: const Text('open'),
-              ),
-            ),
-          ),
-        ),
-      );
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('open_music_drawer_test_btn')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      expect(find.byKey(const Key('music_now_playing_cover')), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('music_tab_playlists')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
+      // 1) 歌单网格仅展示网易云歌单，彻底过滤 local:all
       expect(find.byKey(const Key('music_playlist_grid')), findsOneWidget);
+      expect(find.byKey(const Key('music_playlist_card_local:all')), findsNothing);
       expect(find.byKey(const Key('music_playlist_card_netease:9001')), findsOneWidget);
-      expect(find.byKey(const Key('music_playlist_card_local:all')), findsOneWidget);
 
+      // 2) 点开 60 首大歌单：首屏 50 首，底部加载更多拉出第 60 首
       await tester.tap(find.byKey(const Key('music_playlist_card_netease:9001')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.byKey(const Key('music_playlist_back')), findsOneWidget);
-      expect(find.byKey(const Key('music_playlist_play_all')), findsOneWidget);
-      expect(find.text('歌单曲目一'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.text('歌单曲目 1'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('music_playlist_back')));
-      await tester.pump();
-      expect(find.byKey(const Key('music_playlist_grid')), findsOneWidget);
-
-      // 4) 无限私人漫游：开启电台、余量 < 3 自动去重补池、不喜欢移出并切下一首
-      await tester.tap(find.byKey(const Key('music_tab_discover')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.byKey(const Key('music_fm_start_btn')), findsOneWidget);
-
-      await tester.tap(find.byKey(const Key('music_fm_start_btn')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
-
-      expect(music.isFmMode, isTrue);
-      expect(music.isRoaming, isTrue);
-      expect(music.state.currentTrack?.id, 'netease:fm1');
-      expect(fmFetchCount, greaterThanOrEqualTo(2));
-      expect(
-        music.state.queue.map((t) => t.id).toList(),
-        ['netease:fm1', 'netease:fm2', 'netease:fm3', 'netease:fm4', 'netease:fm5'],
+      final listScrollable = find.descendant(
+        of: find.byType(MusicPlaylistDetailView),
+        matching: find.byType(Scrollable),
       );
-      expect(find.byKey(const Key('music_roaming_badge')), findsOneWidget);
-      expect(find.byKey(const Key('music_roaming_queue')), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('music_playlist_load_more')),
+        400,
+        scrollable: listScrollable,
+      );
+      await tester.ensureVisible(find.byKey(const Key('music_playlist_load_more')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('music_playlist_load_more')));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('歌单曲目 60'),
+        400,
+        scrollable: listScrollable,
+      );
+      expect(find.text('歌单曲目 60'), findsOneWidget);
+
+      // 播放全部并验证 coverUrl 透传给原生控播
+      await tester.tap(find.byKey(const Key('music_playlist_play_all')));
+      await tester.pumpAndSettle();
+      expect(bridge.playCalls.last['coverUrl'], 'https://cdn.invalid/t0.jpg');
+      expect(controller.musicController.hasTranslatedLyrics, isTrue);
+
+      // 3) 点开沉浸播放页：展示双语翻译歌词并支持开关切换
+      await tester.tap(find.byKey(const Key('turntable_open_now_playing')));
+      await tester.pumpAndSettle();
+      expect(find.text('Hello world'), findsOneWidget);
+      expect(find.text('你好世界'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('now_playing_tlyric_toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('你好世界'), findsNothing);
+
+      // 4) 在沉浸播放页切到「评论」Tab：热评 -> 展开楼层 -> 切最新 -> 「和 TA 聊这条」写入草稿
+      await tester.tap(find.byKey(const Key('now_playing_tab_1')));
+      await tester.pumpAndSettle();
+      expect(find.text('前奏一响就安静下来了'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('music_comment_floor_c1')));
+      await tester.pumpAndSettle();
+      expect(find.text('确实很治愈'), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('music_comments_sort_latest')));
+      await tester.pumpAndSettle();
+      expect(find.text('深夜刚刷到这首'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('music_comment_discuss_c2')));
+      await tester.pumpAndSettle();
+      expect(controller.chatDraftNotifier.value, contains('深夜刚刷到这首'));
+
+      // 5) 返回唱片机主壳（由 onDiscussInChat 自动关闭沉浸页），验证无限私人漫游自动去重补池与不喜欢切歌
+      expect(find.byKey(const Key('turntable_tab_1')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('turntable_tab_1')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('music_start_fm_btn')));
+      await tester.pumpAndSettle();
+      expect(controller.musicController.isFmMode, isTrue);
+      expect(
+        controller.musicController.state.queue.map((t) => t.id),
+        containsAll(['netease:fm1', 'netease:fm2', 'netease:fm3']),
+      );
 
       await tester.tap(find.byKey(const Key('music_fm_trash_btn')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
       expect(api.musicFmTrashedIds, contains('netease:fm1'));
-      expect(music.state.currentTrack?.id, 'netease:fm2');
-      expect(music.state.queue.any((t) => t.id == 'netease:fm1'), isFalse);
-
-      await controller.disconnect(notifyServer: false);
-      await tester.pump();
+      expect(controller.musicController.state.currentTrack?.id, 'netease:fm2');
     },
   );
 
   testWidgets(
-    '音乐播放器审查回归：漫游 SSE 防旧队列回退、并发切歌抢占取消、尾曲等续载与歌单乱序隔离',
+    'Spec 13 Phase 1 审查回归：隐藏态懒加载、⇧⌘M 切唱片机、Emoji 安全截断与双人唱片架去重标题',
     (tester) async {
-      final slowPlaylistGate = Completer<List<MusicTrackView>>();
-      final api = _TestRaceApiClient(slowPlaylistGate: slowPlaylistGate);
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final api = FakePsyberApiClient();
       api.musicOverview = const MusicOverviewView(
         enabled: true,
-        localTrackCount: 1,
-        neteaseAuth: NeteaseAuthStatusView(
-          enabled: true,
-          isLoggedIn: true,
-          nickname: '这是一个非常长的网易云昵称用于测试窄屏顶栏溢出保护',
-          userId: 1001,
-        ),
-        state: MusicPlaybackStateView(soundTrackMode: 'silent', isPlaying: false),
+        neteaseAuth: NeteaseAuthStatusView(enabled: true, isLoggedIn: false),
       );
       api.musicPlaylists = const [
         MusicPlaylistSummaryView(
-          id: 'netease:slow',
+          id: 'netease:9002',
           source: 'netease',
-          externalId: 'slow',
-          name: '慢速歌单A',
-          trackCount: 1,
-        ),
-        MusicPlaylistSummaryView(
-          id: 'netease:fast',
-          source: 'netease',
-          externalId: 'fast',
-          name: '快速歌单B',
+          externalId: '9002',
+          name: '回归歌单',
           trackCount: 1,
         ),
       ];
-      api.musicPlaylistTracks = const {
-        'netease:fast': [
-          MusicTrackView(
-            id: 'netease:fast1',
-            source: 'netease',
-            externalId: 'fast1',
-            title: '快速歌单曲目B',
-            artist: '歌手B',
-            durationSec: 180,
-            streamUrl: 'https://cdn.invalid/fast1.mp3',
-            lrcText: '',
-          ),
-        ],
-      };
-
-      var fmBatch = 0;
-      Completer<List<MusicTrackView>>? pendingRefillGate;
-      api.musicFmHandler = () async {
-        fmBatch += 1;
-        if (fmBatch == 1) {
-          return const [
-            MusicTrackView(
-              id: 'netease:f1',
-              source: 'netease',
-              externalId: 'f1',
-              title: '漫游1',
-              artist: 'A',
-              durationSec: 180,
-              streamUrl: 'https://cdn.invalid/f1.mp3',
-              lrcText: '',
-            ),
-            MusicTrackView(
-              id: 'netease:f2',
-              source: 'netease',
-              externalId: 'f2',
-              title: '漫游2',
-              artist: 'B',
-              durationSec: 180,
-              streamUrl: 'https://cdn.invalid/f2.mp3',
-              lrcText: '',
-            ),
-            MusicTrackView(
-              id: 'netease:f3',
-              source: 'netease',
-              externalId: 'f3',
-              title: '漫游3',
-              artist: 'C',
-              durationSec: 180,
-              streamUrl: 'https://cdn.invalid/f3.mp3',
-              lrcText: '',
-            ),
-          ];
-        }
-        if (pendingRefillGate != null) {
-          return pendingRefillGate.future;
-        }
-        return const [
-          MusicTrackView(
-            id: 'netease:f4',
-            source: 'netease',
-            externalId: 'f4',
-            title: '漫游4',
-            artist: 'D',
-            durationSec: 180,
-            streamUrl: 'https://cdn.invalid/f4.mp3',
-            lrcText: '',
-          ),
-        ];
-      };
-
       const profile = ConnectionProfile(
         baseUrl: 'https://psyber.invalid',
         token: '',
-        deviceId: 'dev-1',
-        instanceId: 'inst-test-002',
-        deviceName: 'iPhone',
+        deviceId: 'dev-reg',
+        instanceId: 'inst-reg-001',
+        deviceName: 'Mac',
       );
-      final bridge = _TestMusicBridge();
       final controller = AppController(
         api: api,
         storage: MemorySessionStorage(profile),
-        musicBridge: bridge,
+        musicBridge: _TestMusicBridge(),
       );
       addTearDown(() async {
         await api.closeStream();
         controller.dispose();
       });
-
       await controller.initialize();
-      await tester.pump();
-      final music = controller.musicController;
 
-      // 1) startPersonalFm 请求途中被手动点歌抢占，不得反客为主切回 FM
-      final fmGate = Completer<List<MusicTrackView>>();
-      final origHandler = api.musicFmHandler;
-      api.musicFmHandler = () => fmGate.future;
-      final fmPreemptFuture = music.startPersonalFm();
-      await tester.pump();
-      await music.playTrack(
-        const MusicTrackView(
-          id: 'netease:manual',
-          source: 'netease',
-          externalId: 'manual',
-          title: '手动点播',
-          artist: '歌手',
-          durationSec: 160,
-          streamUrl: 'https://cdn.invalid/manual.mp3',
-          lrcText: '',
-        ),
-      );
-      fmGate.complete(const [
-        MusicTrackView(
-          id: 'netease:late_fm',
-          source: 'netease',
-          externalId: 'late_fm',
-          title: '迟到漫游',
-          artist: '歌手',
-          durationSec: 160,
-          streamUrl: 'https://cdn.invalid/late.mp3',
-          lrcText: '',
-        ),
-      ]);
-      expect(await fmPreemptFuture, isFalse);
-      expect(music.isFmMode, isFalse);
-      expect(music.state.currentTrack?.id, 'netease:manual');
-
-      // 2) 开启 FM 并模拟在途续载，playNext 到达队尾时等待在途续载完成后播 f4，且旧 SSE 不得回退队列
-      api.musicFmHandler = origHandler;
-      pendingRefillGate = Completer<List<MusicTrackView>>();
-      expect(await music.startPersonalFm(), isTrue);
-      await tester.pump();
-      // 此时 f1..f3 正在播放且后台第 2 批续载（pendingRefillGate）挂起中
-      await music.playNext(); // -> f2
-      await music.playNext(); // -> f3（队尾）
-      final nextAtTailFuture = music.playNext(); // 到达队尾，应等待同一在途续载
-      await tester.pump();
-
-      pendingRefillGate.complete(const [
-        MusicTrackView(
-          id: 'netease:f4',
-          source: 'netease',
-          externalId: 'f4',
-          title: '漫游4',
-          artist: 'D',
-          durationSec: 180,
-          streamUrl: 'https://cdn.invalid/f4.mp3',
-          lrcText: '',
-        ),
-      ]);
-      pendingRefillGate = null;
-      await nextAtTailFuture;
-      await tester.pump();
-      expect(music.state.currentTrack?.id, 'netease:f4');
-      expect(music.state.queue.map((t) => t.id), [
-        'netease:f1',
-        'netease:f2',
-        'netease:f3',
-        'netease:f4',
-      ]);
-
-      // 滞后的客户端 SSE 回流旧队列（updatedAt 更小）不得把 f4 冲掉
-      await music.handleSseState(
-        MusicPlaybackStateView(
-          soundTrackMode: 'music',
-          isPlaying: true,
-          emitter: 'client',
-          updatedAt: 1,
-          currentTrack: music.state.queue.first,
-          queue: music.state.queue.take(2).toList(growable: false),
-        ),
-      );
-      expect(music.state.queue.length, 4);
-      expect(music.state.currentTrack?.id, 'netease:f4');
-
-      // 3) 360px 移动端窄屏 + 1.35x 大字号：漫游徽标 + 长昵称顶栏与 2 列歌单网格均无溢出，且乱序歌单请求不覆写新选择
-      tester.view.physicalSize = const Size(360, 720);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
+      // 1) RoomShell 启动停在对话页时，隐藏的唱片机不应预发歌单/日推请求；⇧⌘M（或 Ctrl+Shift+M）直切唱片机并触发懒加载
       await tester.pumpWidget(
         MaterialApp(
           theme: PsyberTheme.light(),
-          builder: (ctx, child) => MediaQuery(
-            data: MediaQuery.of(ctx).copyWith(textScaler: const TextScaler.linear(1.35)),
-            child: child!,
-          ),
+          home: RoomShell(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(api.musicPlaylistsFetchCount, 0);
+      expect(api.musicRecommendFetchCount, 0);
+      expect(controller.activeRoomSpaceNotifier.value, 'chat');
+
+      final useMeta = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+      final modifier = useMeta ? LogicalKeyboardKey.metaLeft : LogicalKeyboardKey.controlLeft;
+      await tester.sendKeyDownEvent(modifier);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyM);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyM);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(modifier);
+      await tester.pumpAndSettle();
+
+      expect(controller.activeRoomSpaceNotifier.value, 'turntable');
+      expect(api.musicPlaylistsFetchCount, 1);
+      expect(api.musicRecommendFetchCount, 1);
+
+      // 2) 「双人唱片架」子页内不再重复渲染第二行「双人唱片架」标题
+      await tester.tap(find.byKey(const Key('music_my_subtab_2')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('turntable_hub_music_shelf')), findsOneWidget);
+      // 仅有顶部子 Tab 胶囊中的 1 处文字，不再出现 ShelfPage 重复标题
+      expect(find.text('双人唱片架'), findsOneWidget);
+
+      // 3) 评论昵称首字与 120 码点摘要遇 Emoji 不切碎 UTF-16 代理对
+      final longEmojiContent = '${'a' * 119}🎧${'b' * 20}';
+      api.musicCommentsPages = {
+        'netease:emoji1:hot': MusicCommentsPageView(
+          totalCount: 1,
+          hasMore: false,
+          cursor: '',
+          comments: [
+            MusicCommentV2View(
+              commentId: 'e1',
+              userName: '🎵听众',
+              content: longEmojiContent,
+              likedCount: 3,
+              liked: false,
+              time: 1700000000000,
+              timeStr: '2026-12-25',
+              replyCount: 0,
+            ),
+          ],
+        ),
+      };
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
           home: Scaffold(
-            body: Builder(
-              builder: (ctx) => ElevatedButton(
-                key: const Key('open_mobile_music_drawer_btn'),
-                onPressed: () => showMusicDrawerSheet(ctx, controller: controller),
-                child: const Text('open'),
-              ),
+            body: MusicCommentsPanel(
+              controller: controller,
+              trackId: 'netease:emoji1',
+              trackTitle: '夜曲',
+              trackArtist: '歌手',
             ),
           ),
         ),
       );
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('open_mobile_music_drawer_btn')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 350));
-      expect(find.byKey(const Key('music_roaming_badge')), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.text('🎵'), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('music_tab_playlists')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.byKey(const Key('music_playlist_grid')), findsOneWidget);
-
-      // 先点开慢速歌单 A，立刻返回并点开快速歌单 B，随后慢速歌单 A 返回不得覆盖 B 的曲目
-      await tester.tap(find.byKey(const Key('music_playlist_card_netease:slow')));
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('music_playlist_back')));
-      await tester.pump();
-      await tester.tap(find.byKey(const Key('music_playlist_card_netease:fast')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('快速歌单曲目B'), findsOneWidget);
-
-      slowPlaylistGate.complete(const [
-        MusicTrackView(
-          id: 'netease:slow1',
-          source: 'netease',
-          externalId: 'slow1',
-          title: '迟到歌单曲目A',
-          artist: '歌手A',
-          durationSec: 180,
-          streamUrl: 'https://cdn.invalid/slow1.mp3',
-          lrcText: '',
-        ),
-      ]);
-      await tester.pump();
-      expect(find.text('快速歌单曲目B'), findsOneWidget);
-      expect(find.text('迟到歌单曲目A'), findsNothing);
-
-      await controller.disconnect(notifyServer: false);
-      await tester.pump();
+      await tester.tap(find.byKey(const Key('music_comment_discuss_e1')));
+      await tester.pumpAndSettle();
+      final draft = controller.chatDraftNotifier.value;
+      expect(draft, contains('🎧'));
+      // 确认无孤立 UTF-16 代理码元
+      for (var i = 0; i < draft.length; i++) {
+        final cu = draft.codeUnitAt(i);
+        if (cu >= 0xD800 && cu <= 0xDBFF) {
+          expect(i + 1 < draft.length, isTrue);
+          final next = draft.codeUnitAt(i + 1);
+          expect(next >= 0xDC00 && next <= 0xDFFF, isTrue);
+          i += 1;
+        } else if (cu >= 0xDC00 && cu <= 0xDFFF) {
+          fail('found unpaired low surrogate in draft');
+        }
+      }
     },
   );
-}
 
-class _TestRaceApiClient extends FakePsyberApiClient {
-  _TestRaceApiClient({required this.slowPlaylistGate});
+  testWidgets('MusicCoverArt 对网易云图床按尺寸附加缩略图参数且不重复拼接，PsyberHttpOverrides 替换默认 Dart UA', (tester) async {
+    final httpClient = PsyberHttpOverrides().createHttpClient(null);
+    addTearDown(httpClient.close);
+    expect(httpClient.userAgent, 'Psyber/1.0');
 
-  final Completer<List<MusicTrackView>> slowPlaylistGate;
-
-  @override
-  Future<List<MusicTrackView>> getMusicPlaylistTracks(
-    ConnectionProfile profile,
-    String playlistId, {
-    int limit = 50,
-  }) async {
-    if (playlistId == 'netease:slow') {
-      return slowPlaylistGate.future;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: const Scaffold(
+          body: Column(
+            children: [
+              MusicCoverArt(
+                coverUrl: 'https://p1.music.126.net/abc==/123.jpg',
+                size: 40,
+              ),
+              MusicCoverArt(
+                coverUrl: 'https://p2.music.126.net/def==/456.jpg',
+                size: 120,
+              ),
+              MusicCoverArt(
+                coverUrl: 'https://p3.music.126.net/ghi==/789.jpg?param=300y300',
+                size: 120,
+              ),
+              MusicCoverArt(
+                coverUrl: 'https://other.invalid/cover.jpg',
+                size: 60,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final providers = tester
+        .widgetList<Image>(find.byType(Image))
+        .map((img) => img.image as NetworkImage)
+        .toList(growable: false);
+    expect(providers.map((p) => p.url).toList(growable: false), [
+      'https://p1.music.126.net/abc==/123.jpg?param=200y200',
+      'https://p2.music.126.net/def==/456.jpg?param=400y400',
+      'https://p3.music.126.net/ghi==/789.jpg?param=300y300',
+      'https://other.invalid/cover.jpg',
+    ]);
+    for (final provider in providers) {
+      expect(provider.headers, isNull);
     }
-    return super.getMusicPlaylistTracks(profile, playlistId, limit: limit);
-  }
+  });
 }

@@ -11,15 +11,26 @@ import { getLyricWindow } from "./lyrics.ts";
 import { NeteaseMusicProvider, type NcmApiClient } from "./netease_provider.ts";
 import {
   MusicError,
+  type MusicCommentFloorPage,
   type MusicCommentItem,
+  type MusicCommentResourceType,
+  type MusicCommentSort,
+  type MusicCommentsPage,
   type MusicNoiseTrack,
   type MusicPlayMode,
   type MusicPlaybackState,
   type MusicPlaylistSummary,
+  type MusicPlaylistTracksPage,
+  type MusicRecentSongItem,
   type MusicSoundTrackMode,
   type MusicTrack,
   type NeteaseAuthStatus,
 } from "./types.ts";
+import type {
+  NeteaseAlbumDetail,
+  NeteaseAlbumSummary,
+  NeteasePlaylistDetail,
+} from "./netease_provider.ts";
 
 const CURSOR_MUSIC_STATE = "music:state";
 /** 正在播放曲目时客户端每 5 秒上报一次进度，超过 10 分钟未刷新视作失联/已停，避免僵尸注入 */
@@ -91,6 +102,10 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
   const streamUrl = sanitizeStreamUrl(r.streamUrl);
   const lrcText =
     typeof r.lrcText === "string" && r.lrcText.trim() ? r.lrcText.slice(0, 64_000) : undefined;
+  const tlyricText =
+    typeof r.tlyricText === "string" && r.tlyricText.trim()
+      ? r.tlyricText.slice(0, 64_000)
+      : undefined;
   const durationSec =
     typeof r.durationSec === "number" && Number.isFinite(r.durationSec) && r.durationSec >= 0
       ? Math.round(r.durationSec)
@@ -105,6 +120,7 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
     ...(coverUrl ? { coverUrl } : {}),
     ...(streamUrl ? { streamUrl } : {}),
     ...(lrcText ? { lrcText } : {}),
+    ...(tlyricText ? { tlyricText } : {}),
   };
 }
 
@@ -444,8 +460,14 @@ export class MusicService {
     return this.local.resolveLocalFile(trackId);
   }
 
-  async listPlaylists(): Promise<MusicPlaylistSummary[]> {
+  async listPlaylists(source: "all" | "local" | "netease" = "all"): Promise<MusicPlaylistSummary[]> {
     this.assertEnabled();
+    if (source === "netease") {
+      return this.netease.listPlaylists();
+    }
+    if (source === "local") {
+      return this.local.listPlaylists();
+    }
     const [localPls, neteasePls] = await Promise.all([
       this.local.listPlaylists(),
       this.netease.listPlaylists(),
@@ -453,14 +475,64 @@ export class MusicService {
     return [...localPls, ...neteasePls];
   }
 
-  async getPlaylistTracks(playlistId: string, limit = 50): Promise<MusicTrack[]> {
+  async getPlaylistTracksPage(
+    playlistId: string,
+    limit = 50,
+    offset = 0,
+  ): Promise<MusicPlaylistTracksPage> {
     this.assertEnabled();
-    const tracks =
-      playlistId.startsWith("local:")
-        ? await this.local.getPlaylistTracks(playlistId, limit)
-        : await this.netease.getPlaylistTracks(playlistId, limit);
-    this.rememberTracks(tracks);
-    return tracks;
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const safeOffset = Math.max(0, Math.floor(offset));
+    if (playlistId.startsWith("local:")) {
+      const all = await this.local.getPlaylistTracks(playlistId, Number.MAX_SAFE_INTEGER);
+      const tracks = all.slice(safeOffset, safeOffset + safeLimit);
+      this.rememberTracks(tracks);
+      return {
+        tracks,
+        total: all.length,
+        limit: safeLimit,
+        offset: safeOffset,
+        hasMore: safeOffset + tracks.length < all.length,
+      };
+    }
+    const page = await this.netease.getPlaylistTracksPage(playlistId, safeLimit, safeOffset);
+    this.rememberTracks(page.tracks);
+    return page;
+  }
+
+  async getPlaylistTracks(
+    playlistId: string,
+    limit = 50,
+    offset = 0,
+  ): Promise<MusicTrack[]> {
+    const page = await this.getPlaylistTracksPage(playlistId, limit, offset);
+    return page.tracks;
+  }
+
+  async searchPlaylists(query: string, limit = 15): Promise<NeteasePlaylistDetail[]> {
+    this.assertEnabled();
+    return this.netease.searchPlaylists(query, limit);
+  }
+
+  async searchAlbums(query: string, limit = 15): Promise<NeteaseAlbumSummary[]> {
+    this.assertEnabled();
+    return this.netease.searchAlbums(query, limit);
+  }
+
+  async getAlbumDetail(albumId: string): Promise<NeteaseAlbumDetail | null> {
+    this.assertEnabled();
+    const detail = await this.netease.getAlbumDetail(albumId);
+    if (detail?.tracks.length) {
+      this.rememberTracks(detail.tracks);
+    }
+    return detail;
+  }
+
+  async getRecentSongs(limit = 50): Promise<MusicRecentSongItem[]> {
+    this.assertEnabled();
+    const items = await this.netease.getRecentSongs(limit);
+    this.rememberTracks(items.map((item) => item.track));
+    return items;
   }
 
   async getRecommendations(limit = 20): Promise<MusicTrack[]> {
@@ -488,6 +560,46 @@ export class MusicService {
     this.assertEnabled();
     if (trackId.startsWith("local:")) return [];
     return this.netease.getComments(trackId, limit);
+  }
+
+  async getCommentsV2(opts: {
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    sort?: MusicCommentSort;
+    pageNo?: number;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<MusicCommentsPage> {
+    this.assertEnabled();
+    if (opts.id.startsWith("local:")) {
+      return { totalCount: 0, hasMore: false, cursor: "", comments: [] };
+    }
+    return this.netease.getCommentsV2(opts);
+  }
+
+  async getCommentFloor(opts: {
+    parentCommentId: string;
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    limit?: number;
+    time?: number;
+  }): Promise<MusicCommentFloorPage> {
+    this.assertEnabled();
+    if (opts.id.startsWith("local:")) {
+      return { totalCount: 0, hasMore: false, time: -1, comments: [] };
+    }
+    return this.netease.getCommentFloor(opts);
+  }
+
+  async likeComment(opts: {
+    id: string;
+    resourceType?: MusicCommentResourceType;
+    commentId: string;
+    like: boolean;
+  }): Promise<boolean> {
+    this.assertEnabled();
+    if (opts.id.startsWith("local:")) return false;
+    return this.netease.likeComment(opts);
   }
 
   isKnownTrack(trackId: string): boolean {
@@ -807,13 +919,23 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     name: "music_comments",
     tier: 3,
     security: "auto",
-    description: "查看当前播放或指定网易云歌曲的热门乐评（最多 5 条）。",
-    tags: ["music", "comments", "乐评", "热评", "音乐"],
+    description: "查看当前播放或指定网易云歌曲/播客节目的乐评（支持最热/推荐/最新排序）。",
+    tags: ["music", "comments", "乐评", "热评", "评论", "音乐"],
     parameters: {
       type: "object",
       properties: {
-        track_id: { type: "string", description: "曲目 ID（省略则默认查看当前播放歌曲）" },
-        limit: { type: "integer", description: "条数（1..10，默认 5）" },
+        track_id: { type: "string", description: "曲目或播客单集 ID（省略则默认查看当前播放歌曲）" },
+        resource_type: {
+          type: "string",
+          enum: ["song", "program"],
+          description: "资源类型：song（歌曲，默认）或 program（播客单集）",
+        },
+        sort: {
+          type: "string",
+          enum: ["hot", "recommend", "latest"],
+          description: "排序方式：hot（最热，默认）/ recommend（推荐）/ latest（最新）",
+        },
+        limit: { type: "integer", description: "条数（1..15，默认 5）" },
       },
     },
     execute: async (args) => {
@@ -825,17 +947,37 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
       if (tid.startsWith("local:")) {
         return { ok: true, output: "本地曲库音频没有在线乐评。" };
       }
+      const resourceType: MusicCommentResourceType =
+        args.resource_type === "program" || tid.startsWith("netease_dj:") ? "program" : "song";
+      const sort: MusicCommentSort =
+        args.sort === "recommend" || args.sort === "latest" ? args.sort : "hot";
       const limit =
         typeof args.limit === "number" && Number.isFinite(args.limit)
-          ? Math.max(1, Math.min(10, Math.floor(args.limit)))
+          ? Math.max(1, Math.min(15, Math.floor(args.limit)))
           : 5;
-      const comments = await service.getComments(tid, limit);
-      if (comments.length === 0) return { ok: true, output: "这首歌暂时没有拉取到热评。" };
+      const page = await service.getCommentsV2({
+        id: tid,
+        resourceType,
+        sort,
+        pageNo: 1,
+        pageSize: limit,
+      });
+      if (page.comments.length === 0) {
+        return {
+          ok: true,
+          output:
+            resourceType === "program"
+              ? "这期播客暂时没有拉取到评论。"
+              : "这首歌暂时没有拉取到评论。",
+        };
+      }
+      const lines = page.comments.map(
+        (c, idx) =>
+          `${idx + 1}. ${c.userName}（👍${c.likedCount}${c.timeStr ? ` · ${c.timeStr}` : ""}）：${c.content}`,
+      );
       return {
         ok: true,
-        output: comments
-          .map((c, idx) => `${idx + 1}. ${c.user}（👍${c.likedCount}）：${c.content}`)
-          .join("\n"),
+        output: `共 ${page.totalCount} 条评论（当前展示 ${lines.length} 条）：\n${lines.join("\n")}`,
       };
     },
   });

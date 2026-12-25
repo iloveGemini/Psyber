@@ -437,14 +437,81 @@ abstract class PsyberApiClient {
     String trackId,
   );
 
-  /// Slice 5：拉取用户歌单或本地曲库合集。
-  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(ConnectionProfile profile);
+  /// Spec 13：拉取网易云歌单列表（默认仅网易云，不混入本地目录）。
+  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(
+    ConnectionProfile profile, {
+    String source = 'netease',
+  });
 
-  /// Slice 5：拉取歌单内曲目列表。
+  /// Slice 5 / Spec 13：拉取歌单内曲目列表（兼容接口）。
   Future<List<MusicTrackView>> getMusicPlaylistTracks(
     ConnectionProfile profile,
     String playlistId, {
     int limit = 50,
+    int offset = 0,
+  });
+
+  /// Spec 13：拉取歌单内曲目分页（含 hasMore）。
+  Future<MusicPlaylistTracksPageView> getMusicPlaylistTracksPage(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
+  });
+
+  /// Spec 13：网易云多类型搜索（歌单 / 专辑）。
+  Future<List<MusicSearchPlaylistView>> searchMusicPlaylists(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  });
+
+  Future<List<MusicSearchAlbumView>> searchMusicAlbums(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  });
+
+  /// Spec 13：拉取网易云专辑详情与曲目。
+  Future<MusicAlbumDetailView> getMusicAlbumDetail(
+    ConnectionProfile profile,
+    String albumId,
+  );
+
+  /// Spec 13：拉取网易云最近播放歌曲。
+  Future<List<MusicRecentSongItemView>> getMusicRecentSongs(
+    ConnectionProfile profile, {
+    int limit = 50,
+  });
+
+  /// Spec 13：拉取歌曲或播客分页评论（支持最热 / 推荐 / 最新）。
+  Future<MusicCommentsPageView> getMusicComments(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    String sort = 'hot',
+    int pageNo = 1,
+    int pageSize = 20,
+    String? cursor,
+  });
+
+  /// Spec 13：展开单条评论的楼层回复。
+  Future<MusicCommentFloorPageView> getMusicCommentFloor(
+    ConnectionProfile profile, {
+    required String parentCommentId,
+    required String id,
+    String resourceType = 'song',
+    int limit = 20,
+    int time = -1,
+  });
+
+  /// Spec 13：给歌曲或播客评论点赞/取消点赞。
+  Future<bool> toggleMusicCommentLike(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    required String commentId,
+    required bool like,
   });
 
   /// Slice 5：每日推荐。
@@ -2445,8 +2512,12 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(ConnectionProfile profile) async {
-    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/playlists');
+  Future<List<MusicPlaylistSummaryView>> getMusicPlaylists(
+    ConnectionProfile profile, {
+    String source = 'netease',
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/playlists')
+        .replace(queryParameters: {'source': source});
     final json = await _requestJson(
       method: 'GET',
       uri: uri,
@@ -2466,20 +2537,219 @@ class HttpPsyberApiClient implements PsyberApiClient {
     ConnectionProfile profile,
     String playlistId, {
     int limit = 50,
+    int offset = 0,
+  }) async {
+    final page = await getMusicPlaylistTracksPage(
+      profile,
+      playlistId,
+      limit: limit,
+      offset: offset,
+    );
+    return page.tracks;
+  }
+
+  @override
+  Future<MusicPlaylistTracksPageView> getMusicPlaylistTracksPage(
+    ConnectionProfile profile,
+    String playlistId, {
+    int limit = 50,
+    int offset = 0,
   }) async {
     final encodedId = Uri.encodeComponent(playlistId);
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/playlists/$encodedId/tracks',
-    ).replace(queryParameters: {'limit': '$limit'});
+    ).replace(queryParameters: {'limit': '$limit', 'offset': '$offset'});
     final json = await _requestJson(
       method: 'GET',
       uri: uri,
       bearerToken: profile.token,
     );
     final raw = json['tracks'];
-    return raw is List<dynamic>
+    final tracks = raw is List<dynamic>
         ? raw.whereType<Map<String, dynamic>>().map(MusicTrackView.fromJson).toList(growable: false)
         : const <MusicTrackView>[];
+    final total = (json['total'] as num?)?.toInt();
+    final hasMore = json['hasMore'] == true;
+    return MusicPlaylistTracksPageView(
+      tracks: tracks,
+      total: total,
+      limit: (json['limit'] as num?)?.toInt() ?? limit,
+      offset: (json['offset'] as num?)?.toInt() ?? offset,
+      hasMore: hasMore,
+    );
+  }
+
+  @override
+  Future<List<MusicSearchPlaylistView>> searchMusicPlaylists(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/search')
+        .replace(queryParameters: {
+      'q': query,
+      'type': 'playlist',
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['playlists'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(MusicSearchPlaylistView.fromJson)
+            .toList(growable: false)
+        : const <MusicSearchPlaylistView>[];
+  }
+
+  @override
+  Future<List<MusicSearchAlbumView>> searchMusicAlbums(
+    ConnectionProfile profile, {
+    required String query,
+    int limit = 15,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/search')
+        .replace(queryParameters: {
+      'q': query,
+      'type': 'album',
+      'limit': '$limit',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['albums'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(MusicSearchAlbumView.fromJson)
+            .toList(growable: false)
+        : const <MusicSearchAlbumView>[];
+  }
+
+  @override
+  Future<MusicAlbumDetailView> getMusicAlbumDetail(
+    ConnectionProfile profile,
+    String albumId,
+  ) async {
+    final encodedId = Uri.encodeComponent(albumId);
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/albums/$encodedId',
+    );
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['album'];
+    if (raw is Map<String, dynamic>) {
+      return MusicAlbumDetailView.fromJson(raw);
+    }
+    throw const ApiException(
+      statusCode: 404,
+      code: 'NOT_FOUND',
+      message: '未找到该专辑',
+    );
+  }
+
+  @override
+  Future<List<MusicRecentSongItemView>> getMusicRecentSongs(
+    ConnectionProfile profile, {
+    int limit = 50,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/recent')
+        .replace(queryParameters: {'limit': '$limit'});
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    final raw = json['items'];
+    return raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(MusicRecentSongItemView.fromJson)
+            .toList(growable: false)
+        : const <MusicRecentSongItemView>[];
+  }
+
+  @override
+  Future<MusicCommentsPageView> getMusicComments(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    String sort = 'hot',
+    int pageNo = 1,
+    int pageSize = 20,
+    String? cursor,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/comments')
+        .replace(queryParameters: {
+      'id': id,
+      'resourceType': resourceType,
+      'sort': sort,
+      'pageNo': '$pageNo',
+      'pageSize': '$pageSize',
+      if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicCommentsPageView.fromJson(json);
+  }
+
+  @override
+  Future<MusicCommentFloorPageView> getMusicCommentFloor(
+    ConnectionProfile profile, {
+    required String parentCommentId,
+    required String id,
+    String resourceType = 'song',
+    int limit = 20,
+    int time = -1,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/comments/floor')
+        .replace(queryParameters: {
+      'parentCommentId': parentCommentId,
+      'id': id,
+      'resourceType': resourceType,
+      'limit': '$limit',
+      'time': '$time',
+    });
+    final json = await _requestJson(
+      method: 'GET',
+      uri: uri,
+      bearerToken: profile.token,
+    );
+    return MusicCommentFloorPageView.fromJson(json);
+  }
+
+  @override
+  Future<bool> toggleMusicCommentLike(
+    ConnectionProfile profile, {
+    required String id,
+    String resourceType = 'song',
+    required String commentId,
+    required bool like,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/comments/like');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'id': id,
+        'resourceType': resourceType,
+        'commentId': commentId,
+        'like': like,
+      },
+    );
+    return json['ok'] == true;
   }
 
   @override
