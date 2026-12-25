@@ -341,6 +341,115 @@ CREATE TABLE IF NOT EXISTS hub_book_chapters (
 );
 `;
 
+const MIGRATION_018_MUSIC_PHASE2 = `
+-- Spec 13 Phase 2: Psyber 本地音乐/播客库、双人播客断点、文字稿缓存与持久化递歌队列
+CREATE TABLE IF NOT EXISTS resident_music_likes (
+  track_id       TEXT PRIMARY KEY,
+  resource_type  TEXT NOT NULL DEFAULT 'song',
+  title          TEXT NOT NULL,
+  artist         TEXT NOT NULL DEFAULT '',
+  album          TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  duration_sec   INTEGER,
+  main_track_id  TEXT,
+  note           TEXT,
+  created_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resident_music_likes_created ON resident_music_likes(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS resident_music_playlists (
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  description    TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resident_music_playlists_updated ON resident_music_playlists(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS resident_music_playlist_tracks (
+  playlist_id    TEXT NOT NULL REFERENCES resident_music_playlists(id) ON DELETE CASCADE,
+  track_id       TEXT NOT NULL,
+  resource_type  TEXT NOT NULL DEFAULT 'song',
+  title          TEXT NOT NULL,
+  artist         TEXT NOT NULL DEFAULT '',
+  album          TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  duration_sec   INTEGER,
+  main_track_id  TEXT,
+  note           TEXT,
+  position       INTEGER NOT NULL DEFAULT 0,
+  added_at       INTEGER NOT NULL,
+  PRIMARY KEY (playlist_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_resident_playlist_tracks_order ON resident_music_playlist_tracks(playlist_id, position ASC, added_at ASC);
+
+CREATE TABLE IF NOT EXISTS resident_podcast_subs (
+  radio_id       TEXT PRIMARY KEY,
+  source         TEXT NOT NULL DEFAULT 'netease_dj',
+  title          TEXT NOT NULL,
+  host           TEXT NOT NULL DEFAULT '',
+  description    TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  note           TEXT,
+  subscribed_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resident_podcast_subs_at ON resident_podcast_subs(subscribed_at DESC);
+
+CREATE TABLE IF NOT EXISTS resident_music_history (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_id       TEXT NOT NULL,
+  resource_type  TEXT NOT NULL DEFAULT 'song',
+  title          TEXT NOT NULL,
+  artist         TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  duration_sec   INTEGER,
+  listened_at    INTEGER NOT NULL,
+  note           TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_resident_music_history_at ON resident_music_history(listened_at DESC);
+
+CREATE TABLE IF NOT EXISTS music_podcast_progress (
+  actor          TEXT NOT NULL DEFAULT 'user',
+  program_id     TEXT NOT NULL,
+  radio_id       TEXT NOT NULL DEFAULT '',
+  position_sec   INTEGER NOT NULL DEFAULT 0,
+  duration_sec   INTEGER NOT NULL DEFAULT 0,
+  completed      INTEGER NOT NULL DEFAULT 0,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (actor, program_id)
+);
+CREATE INDEX IF NOT EXISTS idx_music_podcast_progress_actor ON music_podcast_progress(actor, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS music_podcast_transcripts (
+  program_id     TEXT PRIMARY KEY,
+  source         TEXT NOT NULL DEFAULT 'netease_dj',
+  engine         TEXT NOT NULL,
+  language       TEXT NOT NULL DEFAULT 'zh-CN',
+  segments_json  TEXT NOT NULL,
+  full_text      TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS music_handovers (
+  id             TEXT PRIMARY KEY,
+  track_id       TEXT NOT NULL,
+  resource_type  TEXT NOT NULL DEFAULT 'song',
+  title          TEXT NOT NULL,
+  artist         TEXT NOT NULL DEFAULT '',
+  album          TEXT NOT NULL DEFAULT '',
+  cover_url      TEXT,
+  duration_sec   INTEGER,
+  main_track_id  TEXT,
+  note           TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending',
+  created_at     INTEGER NOT NULL,
+  expires_at     INTEGER NOT NULL,
+  handled_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_music_handovers_status_exp ON music_handovers(status, expires_at, created_at DESC);
+`;
+
 /**
  * 打开 SQLite 数据库并启用 WAL + 外键 + 忙等待，保证单进程并发读写稳定。
  */
@@ -561,5 +670,11 @@ export function runMigrations(db: Database, nowMs: number): void {
     }
     db.exec("CREATE INDEX IF NOT EXISTS idx_hub_notes_reply_to ON hub_notes(reply_to_note_id);");
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (17, ?)").run(nowMs);
+  }
+
+  const v18 = db.query("SELECT 1 FROM _migrations WHERE version = 18").get();
+  if (!v18) {
+    db.exec(MIGRATION_018_MUSIC_PHASE2);
+    db.query("INSERT INTO _migrations (version, applied_at) VALUES (18, ?)").run(nowMs);
   }
 }

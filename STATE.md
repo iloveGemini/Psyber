@@ -1,11 +1,16 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-25（Spec 13 Phase 1 唱片机播放器化升级及 Review 收口：`⇧⌘M` 切唱片机、封面拉取/分页/报错/校验加固）。
+> 最后更新：2026-12-25（Spec 13 Phase 2 唱片机双人数据解耦、持久化递歌与「TA 的」分区验收）。
 
-## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1 已验收，待 Phase 2/3）
+## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1–2 已验收，待 Phase 3）
 
 ### 已完成
+- **Spec 13 Phase 2 · 唱片机双人数据解耦、持久化递歌与「TA 的」分区（`docs/` + `prompts/` + `server/` + `app/`，2026-12-25）**：
+  - 数据库与后端：SQLite v18 新增 8 张表（`resident_music_likes`/`resident_music_playlists`/`resident_music_playlist_tracks`/`resident_podcast_subs`/`resident_music_history`、按 `actor` 隔离的 `music_podcast_progress`、共享 `music_podcast_transcripts` 及 7 天有效期的 `music_handovers`）；新增 `ResidentMusicStore`；`MusicService` 拆出独立 `resident_playback`（`music:resident_state`，超时自动回落 `idle`）与持久化递歌，`getContextLine()` 追加「你刚才戴耳机在听」提示，`/api/v1/space/unseen` 将待收递歌计入 `musicUnseen`，新增 SSE `music.resident_updated` / `music.handover` 及 `/handovers`、`/handovers/:id/action`、`/resident/{state,likes,playlists,playlists/:id/tracks,podcasts,history}` 路由；
+  - AI 工具与提示词：`music_play` 落地 `delivery: "hand_over" | "direct"`（默认 `hand_over` 写库递歌不打断播放，保留暂停/切歌/白噪音兼容），新增 `music_resident_library` 专管 TA 本地红心/歌单/播客订阅（绝不误改用户网易云），`music_playlist` 增 `owner: "user" | "resident"` 收口只读边界，`music_listen` 改记 `resident_music_history` + `resident_playback` 不再往共享 Hub 刷条；同步 `docs/API.md`、`prompts/main.md`（v37）、`prompts/README.md`、`docs/spec/01-engine-tools-prompts.md` 与 `direct.ts` 状态文案；
+  - 客户端：`MusicController` 与 `AppController` 接入 `music.resident_updated`/`music.handover` SSE 与离线/重连拉取；`TurntablePlayerPage` 新增「TA 的」分区（`MusicResidentTab`：实时在听/最近听过卡、红心、自建歌单与详情、播客订阅、历史及一键红心到我的网易云）与顶部持久化暖纸递歌卡（`MusicHandoverStrip`：立即播放/下一首/收起）；`PsyberRootOverlayHost` 新增非唱片机页顶部短暂轻弹递歌提示条（`MusicHandoverToastBanner`）；
+  - Review 加固（2026-12-25，P1–P3）：修复 `MusicResidentTab.didUpdateWidget` 在播放进度或首拉失败时反复重拉的请求风暴；`actOnHandover` 原子限 `pending` 且未过期（冲突/过期返 `409` 不覆写不误播）、`upsertPodcastProgress` 省略 `durationSec` 时按库内有效时长计算 `completed`、`music_play(delivery="hand_over")` 无本地库时明确报错拒退回 `direct`、`findStoredTrack` 补查 `music_handovers`；统一 `sanitizeCoverUrl`（仅无凭据 `http/https`）、`music_search` 拒未知 `type` 并移除残留 `source=="local"`、`resolveTrack` 拦截 `netease_dj:`/`rss*` 前缀、`getContextLine` 转义 `</music>` 与 Emoji 码点安全截断；客户端 `refreshOverview`/`initialize` 独立拉取递歌与 TA 状态、`acceptHandover*`/`dismissHandover` 失败回滚且按 `MusicEnqueueNextResult` 精确提示（`409`/`404` 同步不回滚）、切实例清空旧数据、窄屏分段栏 `FittedBox` 防溢出；补齐前后端审查回归用例。
 - **Spec 13 Phase 1 · 唱片机一体化播放器、评论全链路、歌单分页与原生封面控播（`docs/` + `server/` + `app/`，2026-12-25）**：
   - 契约与后端：修订 [docs/spec/13-turntable-player-redesign.md](docs/spec/13-turntable-player-redesign.md)（v0.3）并同步 [docs/API.md](docs/API.md)；`NeteaseMusicProvider` 与 `music_routes.ts` 接入 `playlist_track_all` 全量分页（`limit`/`offset`/`hasMore`）、`lyric_new` 双语翻译歌词 `tlyricText`、`record_recent_song` 最近播放、`search?type=playlist|album` 与 `/albums/:id`、`comment_new`/`comment_floor`/`comment_like` 歌曲与播客评论（支持最热/推荐/最新排序与游标分页），升级 `music_comments` 工具；
   - 原生与客户端：macOS [MainFlutterWindow.swift](app/macos/Runner/MainFlutterWindow.swift) 与 iOS [AppDelegate.swift](app/ios/Runner/AppDelegate.swift) 补齐 `coverUrl` 异步拉取缓存写入 `MPMediaItemPropertyArtwork`，系统控制中心/锁屏完整带封面控播；彻底移除悬浮 `MusicMiniCapsule` 与独立 `MusicDrawerSheet` 抽屉，在左侧边栏「唱片机」项加入播放中绿点；`TurntablePage` 升级为模块化 `TurntablePlayerPage`（我的网易云含内联扫码登录/歌单分页/最近播放/双人唱片架、发现与漫游含私人 FM 与白噪音、单曲/歌单/专辑多类型搜索、底部常驻播控栏、队列弹页、沉浸播放详情页含双语歌词开关、以及评论面板与「和 TA 聊这条」引用草稿）；彻底移除前端本地曲库 UI。
@@ -71,13 +76,12 @@
   - **11-21–30**：`gist_pass` 四层梗概、高敏物理隔离、`chat_history`/`event_fts`、凭证脱敏、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
-- **Spec 13 Phase 2（双人数据解耦与持久化递歌）**：新增 SQLite Psyber 本地音乐/播客表、双人播客断点表与 `music_handovers`、`music_play(delivery: "hand_over" | "direct")`、`music_resident_library` 工具与唱片机「TA 的」分区（同步 `prompts/main.md` 与 `direct.ts` 状态文案）。
 - **Spec 13 Phase 3（网易云播客 + Apple `SpeechAnalyzer` 离线转写）**：先在本机做 `apple_speech_helper.swift` 最小验证，再接入播客订阅/分集/双人断点/倍速/±15s 与双层收听。
 - **Spec 12 Phase 3（影院独看记录 + 客户端原生拉起视频 App）**及实机观察收口。
 
 ## 2. 验证结果
-- **`server/`（2026-12-25）**：`bun run typecheck` 零错误；全量 `bun test` **449/449 pass**（6972 断言，含 Spec 13 Phase 1 全链路与满页/越界/错误码/参数校验回归）。
-- **`app/`（2026-12-25）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **189/189 pass**（含隐藏态懒加载、`⇧⌘M` 切唱片机、Emoji 安全截断、双人唱片架去重标题与 `MusicCoverArt` 缩略图参数回归）；`swiftc -parse` 验证 macOS/iOS 原生 Runner 零语法错误（含 iOS `arm64-apple-ios16.0` 目标）。
+- **`server/`（2026-12-25）**：`bun run typecheck` 零错误；全量 `bun test` **451/451 pass**（7056 断言，含 Spec 13 Phase 2 及 P1–P3 审查回归）。
+- **`app/`（2026-12-25）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub`（186 项）与复跑 `music_player_optimization_test.dart`（5/5）合计 **191/191 pass**（含防请求风暴、递歌失败回滚/409同步、切实例清空与 320px 窄屏无溢出回归）；`swiftc -parse` 验证 macOS/iOS 原生 Runner 零语法错误（含 iOS `arm64-apple-ios16.0` 目标）。
 - **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

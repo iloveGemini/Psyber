@@ -13,7 +13,7 @@ function safeDecodeParam(raw: string): string | null {
 function errorResponse(err: unknown) {
   if (err instanceof MusicError) {
     return {
-      status: err.status as 400 | 401 | 403 | 404 | 502,
+      status: err.status as 400 | 401 | 403 | 404 | 409 | 500 | 502,
       body: { error: { code: err.code, message: err.message } },
     };
   }
@@ -471,6 +471,136 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
     try {
       const ok = await music.netease.setTrackLiked(id, body.like !== false);
       return c.json({ ok });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ==================== Spec 13 Phase 2：持久化递歌队列 ====================
+
+  app.get("/api/v1/music/handovers", (c) => {
+    const rawStatus = (c.req.query("status") ?? "pending").trim().toLowerCase();
+    if (
+      rawStatus !== "pending" &&
+      rawStatus !== "accepted" &&
+      rawStatus !== "dismissed" &&
+      rawStatus !== "all"
+    ) {
+      return c.json(
+        { error: { code: "INVALID_STATUS", message: "status 仅支持 pending、accepted、dismissed 或 all" } },
+        400,
+      );
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 20;
+    try {
+      const result = music.listHandovers({ status: rawStatus, limit });
+      return c.json(result);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/music/handovers/:id/action", async (c) => {
+    const id = safeDecodeParam(c.req.param("id"));
+    if (id === null || !id.trim()) {
+      return c.json({ error: { code: "INVALID_ID", message: "递歌 ID 编码无效" } }, 400);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    const body = parsed as { action?: unknown };
+    if (body.action !== "accept" && body.action !== "dismiss") {
+      return c.json(
+        { error: { code: "INVALID_ACTION", message: "action 仅支持 accept 或 dismiss" } },
+        400,
+      );
+    }
+    try {
+      const res = music.actOnHandover(id, body.action);
+      return c.json({ ok: true, handover: res.handover, pendingCount: res.pendingCount });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ==================== Spec 13 Phase 2：Psyber 本地音乐/播客库只读浏览 ====================
+
+  app.get("/api/v1/music/resident/state", (c) => {
+    try {
+      const overview = music.getResidentOverview();
+      return c.json(overview);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/resident/likes", (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 100);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 100;
+    try {
+      const store = music.requireResidentStore();
+      return c.json({ items: store.listLikes(limit) });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/resident/playlists", (c) => {
+    try {
+      const store = music.requireResidentStore();
+      return c.json({ playlists: store.listPlaylists() });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/resident/playlists/:id/tracks", (c) => {
+    const id = safeDecodeParam(c.req.param("id"));
+    if (id === null || !id.trim()) {
+      return c.json({ error: { code: "INVALID_ID", message: "歌单 ID 编码无效" } }, 400);
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    const rawOffset = Number(c.req.query("offset") ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    try {
+      const store = music.requireResidentStore();
+      return c.json(store.listPlaylistTracksPage(id, limit, offset));
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/resident/podcasts", (c) => {
+    try {
+      const store = music.requireResidentStore();
+      return c.json({ items: store.listPodcastSubs() });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/resident/history", (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    try {
+      const store = music.requireResidentStore();
+      return c.json({ items: store.listHistory(limit) });
     } catch (err) {
       const e = errorResponse(err);
       return c.json(e.body, e.status);

@@ -23,7 +23,7 @@
 
 | 提示词文件 | 逻辑槽位 / 轮次 | 载入位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v36）：两段式缓存友好结构（第一部分为系统确定底线、正面主线授权、记忆边界与精简工具入口，具体参数交由 schema；第二部分集中注入 `<self>`、`<user>`、`<user_prompt>` 与 `<core>`，明确为持续积累且可修正的认知而非机械指令） |
+| [`main.md`](main.md) | `chat` | Static Prefix（单遍代入变量） | 主对话 Static System Base Prompt（v37）：两段式缓存友好结构（第一部分为系统确定底线、正面主线授权、记忆边界与精简工具入口，具体参数交由 schema；第二部分集中注入 `<self>`、`<user>`、`<user_prompt>` 与 `<core>`，明确为持续积累且可修正的认知而非机械指令） |
 | [`tidy.md`](tidy.md) | `memory_task` | 静默整理轮写作阶段（阶段 A） | 静默记忆整理轮 Prompt（v21，系统第二人称派发、第一人称落笔）：与 `_memory-schema.md` 联动去重，聚焦视角底线、四个决策问题与 `<memory_radar>` 只读线索核实 |
 | [`gist.md`](gist.md) | `memory_task` | 睡前独立纯净时间梗概轮 | 独立时间梗概 Prompt（v5，系统第二人称派发、第一人称落笔）：仅携带 `<self>` + `gist.md`，以纯文本自然段完成日/周/月/年四层压缩与 8000 字水位向上滚动，隔离注册表与复杂 Schema 污染 |
 | [`_memory-schema.md`](_memory-schema.md) | `memory_shared` | 由 `tidy.md` / `reflect.md` 按需 `{{> ...}}` 引入 | 共享记忆机制与最小 Schema 底座（v8）：合并去重后的紧凑结构，统一说明长卡分块边界与单卡粒度、冷热 `warmth` 与有效性 `status` 解耦、目录与路径速查、极薄 Frontmatter（无需必填 `kind`）、`threads/` 自由组织与安全红线 |

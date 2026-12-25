@@ -9,6 +9,7 @@ import '../../core/state/app_controller.dart';
 import '../../shared/media_actions.dart';
 import '../../shared/theme.dart';
 import '../chat/widgets/chat_float_bubble.dart';
+import '../music/music_handover_card.dart';
 
 /// 追踪根 Navigator 上当前处于打开状态的模态弹窗/半屏抽屉数量：
 /// 当设置弹窗、移动端对话抽屉或全屏灯箱打开时，根级浮层自动退让，避免反压弹窗。
@@ -123,6 +124,7 @@ class PsyberRootOverlayHost extends StatelessWidget {
             navigatorKey: navigatorKey,
             modalOverlayCountListenable: modalOverlayCountListenable,
             onOpenFullChat: () => _navigateToSpace('chat'),
+            onOpenTurntable: () => _navigateToSpace('turntable'),
           ),
         ],
       ),
@@ -136,12 +138,14 @@ class _FloatingOverlaysLayer extends StatelessWidget {
     required this.navigatorKey,
     required this.modalOverlayCountListenable,
     required this.onOpenFullChat,
+    required this.onOpenTurntable,
   });
 
   final AppController controller;
   final GlobalKey<NavigatorState> navigatorKey;
   final ValueListenable<int>? modalOverlayCountListenable;
   final VoidCallback onOpenFullChat;
+  final VoidCallback onOpenTurntable;
 
   @override
   Widget build(BuildContext context) {
@@ -224,6 +228,19 @@ class _FloatingOverlaysLayer extends StatelessWidget {
                     viewportSize: viewportSize,
                     bottomClearance: bubbleBottom,
                     onOpenFullChat: onOpenFullChat,
+                  ),
+                if (!temporarilyHidden && activeSpace != 'turntable')
+                  ListenableBuilder(
+                    listenable: controller.musicController,
+                    builder: (context, _) {
+                      final banner = controller.musicController.bannerHandover;
+                      if (banner == null) return const SizedBox.shrink();
+                      return MusicHandoverToastBanner(
+                        controller: controller,
+                        handover: banner,
+                        onOpenTurntable: onOpenTurntable,
+                      );
+                    },
                   ),
               ],
             );

@@ -197,6 +197,9 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
   }
 }
 
+/// 加入「下一首播放」的实际结果，避免前端在无变化或失败时弹出误导提示。
+enum MusicEnqueueNextResult { added, playedNow, alreadyCurrent, failed }
+
 /// 音乐与环境声景控制器：管理原生播放态、LRC 时间轴同步、SSE 防回环及网易云扫码登录态。
 class MusicController extends ChangeNotifier {
   MusicController({
@@ -237,8 +240,20 @@ class MusicController extends ChangeNotifier {
   String? _intelligencePlaylistId;
   int _inFlightStatePushes = 0;
   int _lastConfirmedPushServerTs = 0;
+  // Spec 13 Phase 2：Psyber 本地音乐状态与持久化递歌队列
+  ResidentMusicOverviewView _residentOverview = const ResidentMusicOverviewView();
+  int _residentRevision = 0;
+  List<MusicHandoverView> _pendingHandovers = const <MusicHandoverView>[];
+  MusicHandoverView? _bannerHandover;
+  Timer? _bannerAutoHideTimer;
+  VoidCallback? onHandoversChanged;
 
   MusicOverviewView get overview => _overview;
+  ResidentMusicOverviewView get residentOverview => _residentOverview;
+  ResidentPlaybackStateView get residentPlayback => _residentOverview.playback;
+  int get residentRevision => _residentRevision;
+  List<MusicHandoverView> get pendingHandovers => _pendingHandovers;
+  MusicHandoverView? get bannerHandover => _bannerHandover;
   MusicPlaybackStateView get state => _overview.state;
   bool get enabled => _overview.enabled;
   String get neteaseQuality => _overview.neteaseQuality;
@@ -323,6 +338,8 @@ class MusicController extends ChangeNotifier {
       return;
     }
     final genAtStart = _playGen;
+    unawaited(refreshHandovers());
+    unawaited(refreshResidentState());
     try {
       final fetched = await _api.getMusicState(profile);
       if (_disposed || _playGen != genAtStart || _localPlaying) return;
@@ -346,13 +363,15 @@ class MusicController extends ChangeNotifier {
         unawaited(_refreshLikes(profile));
       }
     } catch (_) {
-      // 音乐模块失败不影响主对话
+      // 音乐模块失败不影响主对话，递歌与 TA 的状态仍独立拉取
     }
   }
 
   Future<void> refreshOverview({bool preservePlaybackState = false}) async {
     final profile = _getProfile();
     if (profile == null || _disposed) return;
+    unawaited(refreshHandovers());
+    unawaited(refreshResidentState());
     try {
       final fetched = await _api.getMusicState(profile);
       if (_disposed) return;
@@ -375,7 +394,184 @@ class MusicController extends ChangeNotifier {
       }
       notifyListeners();
     } catch (_) {
+      // 忽略瞬时错误，递歌与 TA 的状态仍独立拉取
+    }
+  }
+
+  /// 拉取待处理的持久化递歌卡片（启动/重连/进入唱片机时调用）。
+  Future<void> refreshHandovers() async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return;
+    try {
+      final page = await _api.getMusicHandovers(profile, status: 'pending', limit: 20);
+      if (_disposed) return;
+      _pendingHandovers = page.handovers;
+      if (_bannerHandover != null &&
+          !_pendingHandovers.any((h) => h.id == _bannerHandover!.id)) {
+        _bannerHandover = null;
+        _bannerAutoHideTimer?.cancel();
+        _bannerAutoHideTimer = null;
+      }
+      notifyListeners();
+    } catch (_) {
+      // 递歌拉取失败不影响主播放
+    }
+  }
+
+  /// 拉取 Psyber 本地音乐此刻在听与统计信息。
+  Future<void> refreshResidentState() async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return;
+    try {
+      final fetched = await _api.getResidentMusicState(profile);
+      if (_disposed) return;
+      _residentOverview = fetched;
+      notifyListeners();
+    } catch (_) {
       // 忽略瞬时错误
+    }
+  }
+
+  /// 处理 SSE `music.resident_updated`：即时刷新 TA 此刻在听并驱动「TA 的」页面更新。
+  void handleSseResidentState(ResidentPlaybackStateView playback) {
+    if (_disposed) return;
+    _residentOverview = _residentOverview.copyWith(playback: playback);
+    _residentRevision += 1;
+    notifyListeners();
+    unawaited(refreshResidentState());
+  }
+
+  /// 处理 SSE `music.handover`：同步待收递歌队列，并按需在非唱片机页短暂弹出暖纸轻提示条。
+  void handleSseHandover({
+    required MusicHandoverView handover,
+    bool showBanner = false,
+  }) {
+    if (_disposed || handover.id.isEmpty) return;
+    final next = _pendingHandovers
+        .where((h) => h.id != handover.id)
+        .toList(growable: true);
+    if (handover.isPending) {
+      next.insert(0, handover);
+      if (showBanner) {
+        _bannerHandover = handover;
+        _bannerAutoHideTimer?.cancel();
+        _bannerAutoHideTimer = Timer(const Duration(seconds: 8), () {
+          if (_disposed) return;
+          if (_bannerHandover?.id == handover.id) {
+            _bannerHandover = null;
+            notifyListeners();
+          }
+        });
+      }
+    } else if (_bannerHandover?.id == handover.id) {
+      _bannerHandover = null;
+      _bannerAutoHideTimer?.cancel();
+      _bannerAutoHideTimer = null;
+    }
+    _pendingHandovers = List<MusicHandoverView>.unmodifiable(next);
+    notifyListeners();
+  }
+
+  /// 仅收起非唱片机页顶部的短暂提示条，不改动服务端持久化递歌状态（唱片机顶部仍保留）。
+  void dismissBannerOnly() {
+    if (_bannerHandover == null) return;
+    _bannerAutoHideTimer?.cancel();
+    _bannerAutoHideTimer = null;
+    _bannerHandover = null;
+    notifyListeners();
+  }
+
+  Future<bool> acceptHandoverAndPlay(MusicHandoverView handover) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return false;
+    final played = await playTrack(handover.toTrackView());
+    if (!played || _disposed) return false;
+    final removedIdx = _removePendingHandoverLocal(handover.id);
+    final ok = await _actHandoverRemote(profile, handover.id, 'accept');
+    if (!ok && !_disposed) {
+      _restorePendingHandoverLocal(handover, removedIdx);
+      return false;
+    }
+    return true;
+  }
+
+  Future<MusicEnqueueNextResult> acceptHandoverEnqueueNext(
+    MusicHandoverView handover,
+  ) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return MusicEnqueueNextResult.failed;
+    final result = await enqueueNext(handover.toTrackView());
+    if (result == MusicEnqueueNextResult.failed || _disposed) {
+      return MusicEnqueueNextResult.failed;
+    }
+    final removedIdx = _removePendingHandoverLocal(handover.id);
+    final ok = await _actHandoverRemote(profile, handover.id, 'accept');
+    if (!ok && !_disposed) {
+      _restorePendingHandoverLocal(handover, removedIdx);
+    }
+    return result;
+  }
+
+  Future<bool> dismissHandover(MusicHandoverView handover) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return false;
+    final removedIdx = _removePendingHandoverLocal(handover.id);
+    final ok = await _actHandoverRemote(profile, handover.id, 'dismiss');
+    if (!ok && !_disposed) {
+      _restorePendingHandoverLocal(handover, removedIdx);
+      return false;
+    }
+    return true;
+  }
+
+  int _removePendingHandoverLocal(String id) {
+    final idx = _pendingHandovers.indexWhere((h) => h.id == id);
+    final next = _pendingHandovers.where((h) => h.id != id).toList(growable: false);
+    final bannerHit = _bannerHandover?.id == id;
+    if (bannerHit) {
+      _bannerAutoHideTimer?.cancel();
+      _bannerAutoHideTimer = null;
+      _bannerHandover = null;
+    }
+    if (idx >= 0 || bannerHit) {
+      _pendingHandovers = next;
+      notifyListeners();
+    }
+    return idx;
+  }
+
+  void _restorePendingHandoverLocal(MusicHandoverView handover, int preferredIdx) {
+    if (_pendingHandovers.any((h) => h.id == handover.id)) return;
+    final next = List<MusicHandoverView>.from(_pendingHandovers);
+    final insertAt = preferredIdx < 0
+        ? 0
+        : preferredIdx.clamp(0, next.length);
+    next.insert(insertAt, handover);
+    _pendingHandovers = List<MusicHandoverView>.unmodifiable(next);
+    notifyListeners();
+  }
+
+  /// 返回 true 表示服务端已确认处理或已因 409/404（已被他端处理/过期）无需回滚。
+  Future<bool> _actHandoverRemote(
+    ConnectionProfile profile,
+    String handoverId,
+    String action,
+  ) async {
+    try {
+      await _api.actOnMusicHandover(profile, handoverId, action: action);
+      return true;
+    } on ApiException catch (err) {
+      if (err.statusCode == 409 || err.statusCode == 404) {
+        unawaited(refreshHandovers());
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      if (!_disposed) {
+        onHandoversChanged?.call();
+      }
     }
   }
 
@@ -623,14 +819,14 @@ class MusicController extends ChangeNotifier {
     }
   }
 
-  Future<void> playTrack(
+  Future<bool> playTrack(
     MusicTrackView track, {
     List<MusicTrackView>? queue,
     bool preserveStreamMode = false,
     bool triggerRefill = true,
   }) async {
     final profile = _getProfile();
-    if (profile == null || _disposed) return;
+    if (profile == null || _disposed) return false;
     if (!preserveStreamMode && _streamMode != 'normal') {
       _streamMode = 'normal';
       _intelligencePlaylistId = null;
@@ -655,7 +851,7 @@ class MusicController extends ChangeNotifier {
     final genBefore = _playGen + 1;
     try {
       final started = await _startTrackPlayback(profile, track, positionSec: 0);
-      if (started == null || _disposed) return;
+      if (started == null || _disposed) return false;
       await _pushStatePatch(profile, {
         'soundTrackMode': 'music',
         'isPlaying': started,
@@ -667,6 +863,7 @@ class MusicController extends ChangeNotifier {
       if (preserveStreamMode && isRoaming && triggerRefill) {
         unawaited(_maybeRefillStream());
       }
+      return started;
     } finally {
       if (!_disposed && _playGen == genBefore) {
         _busy = false;
@@ -1090,15 +1287,17 @@ class MusicController extends ChangeNotifier {
   }
 
   /// 将曲目插入到当前播放曲目之后的下一首位置（若队列为空则直接播放）。
-  Future<void> enqueueNext(MusicTrackView track) async {
+  Future<MusicEnqueueNextResult> enqueueNext(MusicTrackView track) async {
     final profile = _getProfile();
-    if (profile == null || _disposed) return;
+    if (profile == null || _disposed) return MusicEnqueueNextResult.failed;
     if (state.currentTrack == null) {
-      await playTrack(track);
-      return;
+      final played = await playTrack(track);
+      return played
+          ? MusicEnqueueNextResult.playedNow
+          : MusicEnqueueNextResult.failed;
     }
     final curId = state.currentTrack!.id;
-    if (curId == track.id) return;
+    if (curId == track.id) return MusicEnqueueNextResult.alreadyCurrent;
     final filtered = state.queue.where((t) => t.id != track.id).toList();
     final curIdx = filtered.indexWhere((t) => t.id == curId);
     final insertIdx = curIdx < 0 ? 0 : curIdx + 1;
@@ -1109,6 +1308,7 @@ class MusicController extends ChangeNotifier {
     await _pushStatePatch(profile, {
       'queue': trimmed.map((t) => t.toJson()).toList(growable: false),
     });
+    return MusicEnqueueNextResult.added;
   }
 
   /// 从播放队列移除指定曲目（保留当前正在播放的曲目）。
@@ -1410,6 +1610,12 @@ class MusicController extends ChangeNotifier {
     _likedIds.clear();
     _errorMessage = null;
     _overview = const MusicOverviewView();
+    _residentOverview = const ResidentMusicOverviewView();
+    _residentRevision = 0;
+    _pendingHandovers = const <MusicHandoverView>[];
+    _bannerAutoHideTimer?.cancel();
+    _bannerAutoHideTimer = null;
+    _bannerHandover = null;
     unawaited(_bridge.stop());
     if (!_disposed) {
       notifyListeners();
@@ -1420,6 +1626,8 @@ class MusicController extends ChangeNotifier {
   void dispose() {
     _playGen += 1;
     _disposed = true;
+    _bannerAutoHideTimer?.cancel();
+    _bannerAutoHideTimer = null;
     _bridge.setEventHandler(null);
     unawaited(_bridge.stop());
     super.dispose();
