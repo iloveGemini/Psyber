@@ -71,6 +71,7 @@ abstract class MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
   });
@@ -84,6 +85,7 @@ abstract class MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
     bool isPlaying = false,
@@ -139,6 +141,7 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
   }) {
@@ -148,6 +151,7 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
       'title': title,
       'artist': artist,
       if (album != null) 'album': album,
+      if (coverUrl != null && coverUrl.isNotEmpty) 'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
     });
@@ -176,6 +180,7 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
     required String title,
     required String artist,
     String? album,
+    String? coverUrl,
     double positionSec = 0,
     double durationSec = 0,
     bool isPlaying = false,
@@ -184,6 +189,7 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
       'title': title,
       'artist': artist,
       if (album != null) 'album': album,
+      if (coverUrl != null && coverUrl.isNotEmpty) 'coverUrl': coverUrl,
       'positionSec': positionSec,
       'durationSec': durationSec,
       'isPlaying': isPlaying,
@@ -213,6 +219,8 @@ class MusicController extends ChangeNotifier {
   double _localPositionSec = 0;
   double _localDurationSec = 0;
   List<LrcLine> _lyrics = const <LrcLine>[];
+  List<LrcLine> _translatedLyrics = const <LrcLine>[];
+  bool _showTranslatedLyrics = true;
   String _lyricsTrackId = '';
   Set<String> _likedIds = <String>{};
   int _lastHandledAgentUpdatedAt = 0;
@@ -238,7 +246,32 @@ class MusicController extends ChangeNotifier {
   double get positionSec => _localPositionSec;
   double get durationSec => _localDurationSec;
   List<LrcLine> get lyrics => _lyrics;
+  List<LrcLine> get translatedLyrics => _translatedLyrics;
+  bool get hasTranslatedLyrics => _translatedLyrics.isNotEmpty;
+  bool get showTranslatedLyrics => _showTranslatedLyrics;
   Set<String> get likedIds => _likedIds;
+
+  void toggleTranslatedLyrics() {
+    _showTranslatedLyrics = !_showTranslatedLyrics;
+    notifyListeners();
+  }
+
+  /// 按时间戳就近匹配某句原歌词的翻译行（允许 1.5s 误差，适配网易云双语时间轴微差）。
+  String? translatedTextFor(double timeSec) {
+    if (_translatedLyrics.isEmpty) return null;
+    LrcLine? best;
+    double bestDiff = 1.51;
+    for (final line in _translatedLyrics) {
+      final diff = (line.timeSec - timeSec).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = line;
+      }
+    }
+    return best?.text;
+  }
+
+  bool isTrackLiked(String trackId) => _likedIds.contains(trackId);
   String? get errorMessage => _errorMessage;
   bool get busy => _busy;
   String get streamMode => _streamMode;
@@ -910,6 +943,7 @@ class MusicController extends ChangeNotifier {
       localTrackCount: _overview.localTrackCount,
     );
     _lyrics = const <LrcLine>[];
+    _translatedLyrics = const <LrcLine>[];
     _lyricsTrackId = '';
     _localPositionSec = 0;
     _localDurationSec = 0;
@@ -1018,37 +1052,77 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> toggleLikeCurrent() async {
-    final profile = _getProfile();
     final track = state.currentTrack;
-    if (profile == null || track == null || track.source != 'netease') return;
-    final nextLiked = !isCurrentLiked;
+    if (track == null || track.source != 'netease') return;
+    await toggleLikeTrack(track.id);
+  }
+
+  Future<void> toggleLikeTrack(String trackId) async {
+    final profile = _getProfile();
+    if (profile == null || !trackId.startsWith('netease:') || _disposed) return;
+    final nextLiked = !_likedIds.contains(trackId);
     if (nextLiked) {
-      _likedIds.add(track.id);
+      _likedIds.add(trackId);
     } else {
-      _likedIds.remove(track.id);
+      _likedIds.remove(trackId);
     }
     notifyListeners();
     try {
-      final ok = await _api.toggleMusicLike(profile, trackId: track.id, like: nextLiked);
+      final ok = await _api.toggleMusicLike(profile, trackId: trackId, like: nextLiked);
       if (!ok && !_disposed) {
-        // 回滚乐观状态
         if (nextLiked) {
-          _likedIds.remove(track.id);
+          _likedIds.remove(trackId);
         } else {
-          _likedIds.add(track.id);
+          _likedIds.add(trackId);
         }
         notifyListeners();
       }
     } catch (_) {
       if (!_disposed) {
         if (nextLiked) {
-          _likedIds.remove(track.id);
+          _likedIds.remove(trackId);
         } else {
-          _likedIds.add(track.id);
+          _likedIds.add(trackId);
         }
         notifyListeners();
       }
     }
+  }
+
+  /// 将曲目插入到当前播放曲目之后的下一首位置（若队列为空则直接播放）。
+  Future<void> enqueueNext(MusicTrackView track) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return;
+    if (state.currentTrack == null) {
+      await playTrack(track);
+      return;
+    }
+    final curId = state.currentTrack!.id;
+    if (curId == track.id) return;
+    final filtered = state.queue.where((t) => t.id != track.id).toList();
+    final curIdx = filtered.indexWhere((t) => t.id == curId);
+    final insertIdx = curIdx < 0 ? 0 : curIdx + 1;
+    filtered.insert(insertIdx.clamp(0, filtered.length), track);
+    final trimmed = filtered.take(100).toList(growable: false);
+    _patchLocalState(queue: trimmed);
+    notifyListeners();
+    await _pushStatePatch(profile, {
+      'queue': trimmed.map((t) => t.toJson()).toList(growable: false),
+    });
+  }
+
+  /// 从播放队列移除指定曲目（保留当前正在播放的曲目）。
+  Future<void> removeFromQueue(String trackId) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return;
+    if (state.currentTrack?.id == trackId) return;
+    final nextQueue = state.queue.where((t) => t.id != trackId).toList(growable: false);
+    if (nextQueue.length == state.queue.length) return;
+    _patchLocalState(queue: nextQueue);
+    notifyListeners();
+    await _pushStatePatch(profile, {
+      'queue': nextQueue.map((t) => t.toJson()).toList(growable: false),
+    });
   }
 
   Future<void> logoutNetease() async {
@@ -1087,6 +1161,7 @@ class MusicController extends ChangeNotifier {
               : track.coverUrl,
           streamUrl: parsed.streamUrl ?? track.streamUrl,
           lrcText: parsed.lrcText ?? track.lrcText,
+          tlyricText: parsed.tlyricText ?? track.tlyricText,
           durationSec: parsed.durationSec > 0 ? parsed.durationSec : track.durationSec,
         );
         _patchLocalState(currentTrack: resolved);
@@ -1140,6 +1215,7 @@ class MusicController extends ChangeNotifier {
       title: resolved.title,
       artist: resolved.artist,
       album: resolved.album,
+      coverUrl: resolved.coverUrl,
       positionSec: positionSec,
       durationSec: _localDurationSec,
     );
@@ -1158,6 +1234,7 @@ class MusicController extends ChangeNotifier {
     final track = nextState.currentTrack;
     if (track == null) {
       _lyrics = const <LrcLine>[];
+      _translatedLyrics = const <LrcLine>[];
       _lyricsTrackId = '';
       _localPositionSec = 0;
       _localDurationSec = 0;
@@ -1166,9 +1243,13 @@ class MusicController extends ChangeNotifier {
     final trackChanged = track.id != _lyricsTrackId;
     final hasNewLyrics =
         track.lrcText != null && track.lrcText!.trim().isNotEmpty && _lyrics.isEmpty;
-    if (trackChanged || hasNewLyrics) {
+    final hasNewTlyric = track.tlyricText != null &&
+        track.tlyricText!.trim().isNotEmpty &&
+        _translatedLyrics.isEmpty;
+    if (trackChanged || hasNewLyrics || hasNewTlyric) {
       _lyricsTrackId = track.id;
       _lyrics = parseLrc(track.lrcText);
+      _translatedLyrics = parseLrc(track.tlyricText);
       if (trackChanged) {
         _localPositionSec = nextState.positionSec;
       }
@@ -1324,6 +1405,7 @@ class MusicController extends ChangeNotifier {
     _localPositionSec = 0;
     _localDurationSec = 0;
     _lyrics = const <LrcLine>[];
+    _translatedLyrics = const <LrcLine>[];
     _lyricsTrackId = '';
     _likedIds.clear();
     _errorMessage = null;

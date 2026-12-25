@@ -1,11 +1,15 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-24（客户端 UI 文案精简、`DESIGN.md` 布局自解释规范与 Review 修复）。
+> 最后更新：2026-12-25（Spec 13 Phase 1 唱片机播放器化升级及 Review 收口：`⇧⌘M` 切唱片机、封面拉取/分页/报错/校验加固）。
 
-## 1. 当前阶段：Spec 12 生活化空间重构（Phase 1/2 + 书房优化 + 5 项同屋互动增强已验收）
+## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1 已验收，待 Phase 2/3）
 
 ### 已完成
+- **Spec 13 Phase 1 · 唱片机一体化播放器、评论全链路、歌单分页与原生封面控播（`docs/` + `server/` + `app/`，2026-12-25）**：
+  - 契约与后端：修订 [docs/spec/13-turntable-player-redesign.md](docs/spec/13-turntable-player-redesign.md)（v0.3）并同步 [docs/API.md](docs/API.md)；`NeteaseMusicProvider` 与 `music_routes.ts` 接入 `playlist_track_all` 全量分页（`limit`/`offset`/`hasMore`）、`lyric_new` 双语翻译歌词 `tlyricText`、`record_recent_song` 最近播放、`search?type=playlist|album` 与 `/albums/:id`、`comment_new`/`comment_floor`/`comment_like` 歌曲与播客评论（支持最热/推荐/最新排序与游标分页），升级 `music_comments` 工具；
+  - 原生与客户端：macOS [MainFlutterWindow.swift](app/macos/Runner/MainFlutterWindow.swift) 与 iOS [AppDelegate.swift](app/ios/Runner/AppDelegate.swift) 补齐 `coverUrl` 异步拉取缓存写入 `MPMediaItemPropertyArtwork`，系统控制中心/锁屏完整带封面控播；彻底移除悬浮 `MusicMiniCapsule` 与独立 `MusicDrawerSheet` 抽屉，在左侧边栏「唱片机」项加入播放中绿点；`TurntablePage` 升级为模块化 `TurntablePlayerPage`（我的网易云含内联扫码登录/歌单分页/最近播放/双人唱片架、发现与漫游含私人 FM 与白噪音、单曲/歌单/专辑多类型搜索、底部常驻播控栏、队列弹页、沉浸播放详情页含双语歌词开关、以及评论面板与「和 TA 聊这条」引用草稿）；彻底移除前端本地曲库 UI。
+  - Review 加固（2026-12-25）：Swift 封面下载结束后必清 `artworkTask` 防单次失败锁死重试、收紧为仅 `https` + 10s 超时 + 2xx/光栅 MIME/5MB 校验 + 24 张 FIFO/LRU 淘汰与 `stopAll` 清理；后端 `getPlaylistTracksPage` 返回精确 `total`/`hasMore` 且越界偏移返空数组不误报 `502`、`getCommentsV2`/`getCommentFloor`/`likeComment`/`getRecentSongs` 透传网易云非 200 错误码（`301 -> 401`）、严格校验 `resourceType`/`sort`/布尔 `like` 并拦截播客频道 `netease_dj_radio:`；客户端 `RoomShell` 将 `⇧⌘M` 改为直切唱片机（并按 `isVisible` 懒加载歌单/日推）、评论摘要与头像首字按 Unicode 码点切分防切碎 Emoji、点赞回滚补 `_reqEpoch` 与楼层分页转圈、扫码 `803` 去重双发并监听 `profileNotifier` 与 3 分钟轮询上限、沉浸页切歌/切回歌词 Tab 自动重滚、`ShelfPage` 嵌入子页隐藏重复标题与 macOS 28px 顶部留白；`MusicCoverArt` 与歌单网格补齐明确尺寸、网易云 `?param=` 缩略图参数与 debug 错误日志；[main.dart](app/lib/main.dart) 通过 `PsyberHttpOverrides` 替换 `HttpClient` 默认 `Dart/...` UA 为 `Psyber/1.0`（修复 `NetworkImage` 内部 `headers.add()` 追加导致网易云 CDN 仍见 `Dart` 返 `403`）；清理 `DESIGN.md`/`root_overlay_host.dart`/`parseTrackLight` 旧文案并补齐前后端回归用例。
 - **客户端冗余文案精简、`DESIGN.md` 规范与 Review 修复（`app/` + `DESIGN.md` + `AGENTS.md`，2026-12-24）**：清理 16 个客户端页面的重复副标题与解释性长句，在 `DESIGN.md` 与 `AGENTS.md` 补充「UI 改动先读 `DESIGN.md`」与「布局自解释、拒绝多余文案」原则，并同步 `DESIGN.md` §4.4 抽屉/书桌描述；Review 修复：`DrawerPage` 宽屏嵌入 `myOnly` 改为分段栏与「记一笔」单行排布、其余嵌入模式固定顶行高度，消除切换子 Tab 时的 44px 跳动与 2px 贴线（在 `psyber_app_test.dart` 补垂直位置回归断言）；`app_drawers.dart` 常驻显示「伴看音频回溯」的「仅内存保留 60 秒，结束即清空」隐私说明；`shelf_page.dart` 明确「EPUB 自动提取封面与目录」，`DrawerPage` 私藏匣与门缝纸条详情空态补回单行短提示。
 - **三层 `<runtime_context>` 拆分、自定义 `core/style_anchor.md` 与 Review P1–P3 加固（`server/` + `prompts/` + `docs/`，2026-12-24）**：将上下文拆为 Layer 1 会话冻结基线 `<session_baseline>`（`short_term_state`/`upcoming_dates`/`user_status`/`resident_status`/置顶 `<desk>`/在读 `<activity_hub>`）、Layer 2 一次性变动信封 `<turn_event>`（`metadata.turnEnvelope`，向下兼容旧版 `metadata.timeHint`）与 Layer 3 极简 `<runtime_context>`（`notes=0` 省略属性、`<events_notice>` 仅保留待审批抽屉请求）；`<style_anchor>` 改为仅读 `memory/core/style_anchor.md`（写前校验与读时兜底均限 200 码点，留空即关闭不回退 `prompts/style-anchor.md`）。Review 加固：`metadata.turnEnvelope` 推迟至 `producedNonSilentTurn` 落盘（修复失败重试跳过游标推进与重复注入）、静默 `wake` 仅落纯时间/间隔自闭合标签（不固化未消费事件）、跨日清空短期状态补发通知、`core/state.md` 长期主线改按 `lastAnnouncedStateLongTerm` 追踪修复 `A->B->A` 漏报、`userStatus`/`residentStatus` 变更键去 `updatedAt` 防误报、`buildTurnEnvelope` 转义闭合标签、`hub.buildDelta` 放宽批注查询至 50 并追加超限汇总行、三处新增截断改用码点安全切分；同步 `prompts/main.md`（`v36`）、`prompts/README.md`、`prompts/style-anchor.md` 与 [docs/spec/01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md)；修复 `server/tests/runtime_context_layers.test.ts` 5 处 TS 错误并补齐全部回归用例。
 - **主动唤醒未回计数与跨会话竞态修复、影院拦截去重日志（`server/`，2026-12-24）**：`index.ts` 新增单调递增 `userMessageSeq`（在 `onUserMessagePersisted` 递增），`executeWakeTurn` 与 `tickCinemaRelay` 仅在唤醒期间无新用户消息到达时才递增未回计数；`tickCinemaRelay` 在会话切换时跳过回写冷却、报错退避、已评水位、未回计数与 `acknowledgeRelayUpTo`，拦截分支补齐按 `sessionId:blockReason:watermark` 去重的精简日志 `[psyber] cinema proactive wake blocked: ...`，并补齐 `cinema_activity.test.ts` 与 `runtime_boot_and_backup.test.ts` 回归用例。
@@ -67,12 +71,13 @@
   - **11-21–30**：`gist_pass` 四层梗概、高敏物理隔离、`chat_history`/`event_fts`、凭证脱敏、快脑体检雷达与 1 跳双链召回。
 
 ### 下一步
-- **Spec 12 Phase 3（影院独看记录 + 客户端原生拉起视频 App）**：`youku_helper.swift` 采集 `bundle_id` 写 `watchSource`、`cinema` 解耦 `watchMode: "solo" | "together"` 6 条隔离与 Pulse 不唤醒护栏，及 macOS `NSWorkspace` 原生拉起视频 App。
-- **实机观察与收口**：在 `~/.psyber/test/gist-trial` 跑一轮 `bedtime` 对比月梗概滚动；按 [docs/spec/09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 实机试用书桌、双向抽屉与时间胶囊；低优先级收口 `0600` 凭证盲填及 [UI 优化清单](docs/UI-POLISH-BRIEF-20261120.md) 尾项。
+- **Spec 13 Phase 2（双人数据解耦与持久化递歌）**：新增 SQLite Psyber 本地音乐/播客表、双人播客断点表与 `music_handovers`、`music_play(delivery: "hand_over" | "direct")`、`music_resident_library` 工具与唱片机「TA 的」分区（同步 `prompts/main.md` 与 `direct.ts` 状态文案）。
+- **Spec 13 Phase 3（网易云播客 + Apple `SpeechAnalyzer` 离线转写）**：先在本机做 `apple_speech_helper.swift` 最小验证，再接入播客订阅/分集/双人断点/倍速/±15s 与双层收听。
+- **Spec 12 Phase 3（影院独看记录 + 客户端原生拉起视频 App）**及实机观察收口。
 
 ## 2. 验证结果
-- **`server/`（2026-12-24）**：`bun run typecheck` 零错误；前序全量 `bun test` **445/446 pass**（仅新测试 mock 队列 1 例失败），修复该 mock 并补 `hub.buildDelta` 汇总/emoji 回归后 `runtime_context_layers.test.ts` + `hub_space_perception.test.ts` **8/8 pass**（116 断言，合计 446/446）。
-- **`app/`（2026-12-24）**：`flutter analyze --no-pub` 零问题（1.7s）；全量 `flutter test --no-pub` **188/188 pass**（21s）。
+- **`server/`（2026-12-25）**：`bun run typecheck` 零错误；全量 `bun test` **449/449 pass**（6972 断言，含 Spec 13 Phase 1 全链路与满页/越界/错误码/参数校验回归）。
+- **`app/`（2026-12-25）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **189/189 pass**（含隐藏态懒加载、`⇧⌘M` 切唱片机、Emoji 安全截断、双人唱片架去重标题与 `MusicCoverArt` 缩略图参数回归）；`swiftc -parse` 验证 macOS/iOS 原生 Runner 零语法错误（含 iOS `arm64-apple-ios16.0` 目标）。
 - **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
 - **`cowatch/`（2026-12-17）**：纯 TS 直连原生 `youku_helper.swift`（`swiftc -O` 编译通过，守护进程实机联通）。
 - **`skills/epub-clean/`（2026-12-16）**：零依赖合成回归 **5/5 pass**。

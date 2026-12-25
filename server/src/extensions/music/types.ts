@@ -19,6 +19,8 @@ export interface MusicTrack {
   coverUrl?: string;
   streamUrl?: string;
   lrcText?: string;
+  /** 翻译歌词（网易云 tlyric，可选） */
+  tlyricText?: string;
 }
 
 export interface MusicPlaylistSummary {
@@ -61,6 +63,58 @@ export interface MusicCommentItem {
   content: string;
   time: number;
   likedCount: number;
+}
+
+export type MusicCommentSort = "hot" | "recommend" | "latest";
+
+export type MusicCommentResourceType = "song" | "program";
+
+export interface MusicCommentReplied {
+  commentId: string;
+  userName: string;
+  content: string;
+}
+
+export interface MusicCommentV2 {
+  commentId: string;
+  userName: string;
+  userAvatar?: string;
+  content: string;
+  likedCount: number;
+  liked: boolean;
+  time: number;
+  timeStr: string;
+  ipLocation?: string;
+  replyCount: number;
+  beReplied?: MusicCommentReplied[];
+}
+
+export interface MusicCommentsPage {
+  totalCount: number;
+  hasMore: boolean;
+  cursor: string;
+  comments: MusicCommentV2[];
+}
+
+export interface MusicCommentFloorPage {
+  totalCount: number;
+  hasMore: boolean;
+  time: number;
+  ownerComment?: MusicCommentV2;
+  comments: MusicCommentV2[];
+}
+
+export interface MusicRecentSongItem {
+  track: MusicTrack;
+  playTime: number;
+}
+
+export interface MusicPlaylistTracksPage {
+  tracks: MusicTrack[];
+  total?: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
 }
 
 export interface MusicSourceProvider {

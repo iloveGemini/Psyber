@@ -26,7 +26,7 @@ import '../space/space_hub_page.dart';
 /// - 承接 5 个平行一级生活空间：对话 / 书桌（含抽屉与星图）/ 书架 / 唱片机 / 影院；
 /// - 桌面端（>= 920px）左侧固定静室侧边栏原地切换，`IndexedStack` 保活各空间状态；
 /// - 移动端（< 920px）同构左滑抽屉切换各空间；
-/// - 跨空间常驻：放映伴看/伴读浮条（ActivityBannerSlot）、迷你唱片胶囊（MusicMiniCapsule）、全局快捷键（⌘, / ⌘\ / ⇧⌘M）。
+/// - 跨空间常驻：放映伴看/伴读浮条（ActivityBannerSlot）、全局快捷键（⌘, 设置 / ⌘\ 折栏 / ⇧⌘M 切唱片机）。
 class RoomShell extends StatefulWidget {
   const RoomShell({
     super.key,
@@ -209,8 +209,10 @@ class _RoomShellState extends State<RoomShell> {
           control: !isMacOs,
           shift: true,
         ): () {
-          _selectDestination(RoomNavDestination.chat);
-          _voiceToggleTrigger.value += 1;
+          final settings = widget.controller.settingsNotifier.value;
+          if (settings == null || settings.hubEnabled) {
+            _selectDestination(RoomNavDestination.turntable);
+          }
         },
       },
       child: Focus(
@@ -326,6 +328,8 @@ class _RoomShellState extends State<RoomShell> {
                                       controller: widget.controller,
                                       embedded: true,
                                       isWide: isWide,
+                                      isVisible: activeDestination ==
+                                          RoomNavDestination.turntable,
                                       desktopSidebarCollapsed: !_showDesktopSidebar,
                                       hasTopActivityBanner: hasTopActivityBanner,
                                       bottomClearance: 0.0,

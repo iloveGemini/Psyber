@@ -30,6 +30,8 @@ class ShelfPage extends StatefulWidget {
     this.scrollableHeader = false,
     this.embedded = false,
     this.isWide = false,
+    this.showEmbeddedTitle = true,
+    this.reserveMacTopInset = true,
     this.desktopSidebarCollapsed = false,
     this.bottomClearance = 0,
     this.onOpenMobileStatus,
@@ -48,6 +50,9 @@ class ShelfPage extends StatefulWidget {
   final bool scrollableHeader;
   final bool embedded;
   final bool isWide;
+  /// 嵌入二级子面板（如唱片机「双人唱片架」子页）时可关闭重复标题与 macOS 顶部窗口安全区留白。
+  final bool showEmbeddedTitle;
+  final bool reserveMacTopInset;
   final bool desktopSidebarCollapsed;
   final double bottomClearance;
   final VoidCallback? onOpenMobileStatus;
@@ -1389,12 +1394,16 @@ class _ShelfPageState extends State<ShelfPage> {
           ? (isMacOs ? 120.0 : 56.0)
           : 12.0;
       final rightPad = widget.isWide ? 56.0 : 8.0;
-      final topPad = (isMacOs && !widget.isWide && !widget.hasTopActivityBanner)
+      final topPad = (isMacOs &&
+              !widget.isWide &&
+              widget.reserveMacTopInset &&
+              !widget.hasTopActivityBanner)
           ? 28.0
-          : 8.0;
+          : (widget.showEmbeddedTitle ? 8.0 : 4.0);
       return ColoredBox(
         color: colors.mineralCanvas,
         child: SafeArea(
+          top: widget.reserveMacTopInset,
           bottom: false,
           child: Column(
             children: [
@@ -1417,12 +1426,15 @@ class _ShelfPageState extends State<ShelfPage> {
                       ),
                       const SizedBox(width: 4),
                     ],
-                    Expanded(
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: titleRow,
-                      ),
-                    ),
+                    if (widget.showEmbeddedTitle)
+                      Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: titleRow,
+                        ),
+                      )
+                    else
+                      const Spacer(),
                     if (!isMusic && !isBook) tmdbBtn,
                     addBtn,
                     if (showMobileActions && widget.onOpenRightActivity != null)

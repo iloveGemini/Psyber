@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
@@ -30,10 +31,26 @@ class MusicCoverArt extends StatelessWidget {
   String? get _normalizedUrl {
     final raw = coverUrl?.trim() ?? '';
     if (raw.isEmpty) return null;
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
-      return raw;
+    if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
+      if (kDebugMode) {
+        debugPrint('[MusicCoverArt] ignored non-http coverUrl: $raw');
+      }
+      return null;
     }
-    return null;
+    final uri = Uri.tryParse(raw);
+    if (uri == null) return raw;
+    // 网易云图床未带 param 时会下发高清原图；按显示尺寸请求缩略图可大幅加快网格加载并降低内存占用
+    if (uri.host.toLowerCase().endsWith('.music.126.net') &&
+        !uri.queryParameters.containsKey('param')) {
+      final px = (size != null && size! > 0 && size! <= 80) ? 200 : 400;
+      return uri
+          .replace(queryParameters: <String, String>{
+            ...uri.queryParameters,
+            'param': '${px}y$px',
+          })
+          .toString();
+    }
+    return raw;
   }
 
   @override
@@ -78,12 +95,21 @@ class MusicCoverArt extends StatelessWidget {
         height: size,
         fit: BoxFit.cover,
         gaplessPlayback: true,
-        errorBuilder: (_, __, ___) => buildFallback(),
+        errorBuilder: (_, error, __) {
+          if (kDebugMode) {
+            debugPrint('[MusicCoverArt] load failed: url=$url error=$error');
+          }
+          return buildFallback();
+        },
         loadingBuilder: (ctx, child, progress) {
           if (progress == null) return child;
           return buildFallback();
         },
       );
+    }
+
+    if (size == null) {
+      content = SizedBox.expand(child: content);
     }
 
     final clipped = isCircle
