@@ -78,6 +78,14 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
         const albums = await music.searchAlbums(q, limit);
         return c.json({ albums });
       }
+      if (rawType === "podcast") {
+        const podcasts = await music.searchPodcasts(q, limit);
+        return c.json({ podcasts });
+      }
+      if (rawType === "voice") {
+        const voices = await music.searchVoices(q, limit);
+        return c.json({ voices });
+      }
       const tracks = await music.search(q, source, limit);
       return c.json({ tracks });
     } catch (err) {
@@ -601,6 +609,214 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
     try {
       const store = music.requireResidentStore();
       return c.json({ items: store.listHistory(limit) });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  // ==================== Spec 13 Phase 3：网易云播客 + 离线转写 ====================
+
+  app.get("/api/v1/music/podcasts/subscribed", async (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
+    const rawOffset = Number(c.req.query("offset") ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    try {
+      const podcasts = await music.getSubscribedPodcasts(limit, offset);
+      return c.json({ podcasts });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/recommend", async (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 12);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 12;
+    try {
+      const podcasts = await music.getRecommendPodcasts(limit);
+      return c.json({ podcasts });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/recent", async (c) => {
+    const rawLimit = Number(c.req.query("limit") ?? 30);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 30;
+    try {
+      const items = await music.getRecentPodcasts(limit);
+      return c.json({ items });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/progress", (c) => {
+    const rawActor = (c.req.query("actor") ?? "user").trim().toLowerCase();
+    const actor = rawActor === "resident" ? "resident" : "user";
+    const programId = (c.req.query("programId") ?? "").trim();
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    try {
+      if (programId) {
+        const progress = music.getPodcastProgress(actor, programId);
+        return c.json({ progress });
+      }
+      const items = music.listPodcastProgress(actor, limit);
+      return c.json({ items });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/music/podcasts/progress", async (c) => {
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+    }
+    const body = parsed as {
+      actor?: unknown;
+      programId?: unknown;
+      radioId?: unknown;
+      positionSec?: unknown;
+      durationSec?: unknown;
+      completed?: unknown;
+    };
+    const programId = typeof body.programId === "string" ? body.programId.trim() : "";
+    if (!programId) {
+      return c.json({ error: { code: "MISSING_PROGRAM_ID", message: "缺少 programId" } }, 400);
+    }
+    const positionSec =
+      typeof body.positionSec === "number" && Number.isFinite(body.positionSec)
+        ? Math.max(0, Math.floor(body.positionSec))
+        : 0;
+    const durationSec =
+      typeof body.durationSec === "number" && Number.isFinite(body.durationSec)
+        ? Math.max(0, Math.floor(body.durationSec))
+        : undefined;
+    try {
+      const progress = music.savePodcastProgress({
+        actor: body.actor === "resident" ? "resident" : "user",
+        programId,
+        radioId: typeof body.radioId === "string" ? body.radioId.trim() : undefined,
+        positionSec,
+        durationSec,
+        completed: body.completed === true,
+      });
+      return c.json({ ok: true, progress });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/music/podcasts/:rid/subscribe", async (c) => {
+    const rid = safeDecodeParam(c.req.param("rid"));
+    if (rid === null || !rid.trim()) {
+      return c.json({ error: { code: "INVALID_RADIO_ID", message: "播客节目 ID 编码无效" } }, 400);
+    }
+    let subscribe = true;
+    try {
+      const parsed = await c.req.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const body = parsed as { subscribe?: unknown };
+        if (typeof body.subscribe === "boolean") subscribe = body.subscribe;
+      }
+    } catch {
+      // 空 body 默认 subscribe = true
+    }
+    try {
+      const ok = await music.subscribePodcast(rid, subscribe);
+      return c.json({ ok, subscribed: subscribe });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/:rid/programs", async (c) => {
+    const rid = safeDecodeParam(c.req.param("rid"));
+    if (rid === null || !rid.trim()) {
+      return c.json({ error: { code: "INVALID_RADIO_ID", message: "播客节目 ID 编码无效" } }, 400);
+    }
+    const rawLimit = Number(c.req.query("limit") ?? 30);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 30;
+    const rawOffset = Number(c.req.query("offset") ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    const rawAsc = (c.req.query("asc") ?? "false").trim().toLowerCase();
+    const asc = rawAsc === "true" || rawAsc === "1";
+    try {
+      const page = await music.getPodcastPrograms(rid, { limit, offset, asc });
+      return c.json(page);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/:programId/transcript", (c) => {
+    const programId = safeDecodeParam(c.req.param("programId"));
+    if (programId === null || !programId.trim()) {
+      return c.json({ error: { code: "INVALID_PROGRAM_ID", message: "播客单集 ID 编码无效" } }, 400);
+    }
+    try {
+      const status = music.getPodcastTranscriptStatus(programId);
+      return c.json(status);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.post("/api/v1/music/podcasts/:programId/transcript", async (c) => {
+    const programId = safeDecodeParam(c.req.param("programId"));
+    if (programId === null || !programId.trim()) {
+      return c.json({ error: { code: "INVALID_PROGRAM_ID", message: "播客单集 ID 编码无效" } }, 400);
+    }
+    let language: string | undefined;
+    let force = false;
+    try {
+      const parsed = await c.req.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const body = parsed as { language?: unknown; force?: unknown };
+        if (typeof body.language === "string" && body.language.trim()) {
+          language = body.language.trim();
+        }
+        if (body.force === true) force = true;
+      }
+    } catch {
+      // 空 body 允许直接触发默认语言转写
+    }
+    try {
+      const status = music.startPodcastTranscription(programId, { language, force });
+      return c.json(status);
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
+  app.get("/api/v1/music/podcasts/:rid", async (c) => {
+    const rid = safeDecodeParam(c.req.param("rid"));
+    if (rid === null || !rid.trim()) {
+      return c.json({ error: { code: "INVALID_RADIO_ID", message: "播客节目 ID 编码无效" } }, 400);
+    }
+    try {
+      const podcast = await music.getPodcastDetail(rid);
+      if (!podcast) {
+        return c.json({ error: { code: "NOT_FOUND", message: "未找到该播客节目" } }, 404);
+      }
+      return c.json({ podcast });
     } catch (err) {
       const e = errorResponse(err);
       return c.json(e.body, e.status);

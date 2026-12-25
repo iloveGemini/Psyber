@@ -11,10 +11,16 @@ import {
   type MusicCommentV2,
   type MusicPlaylistSummary,
   type MusicPlaylistTracksPage,
+  type MusicPodcastTranscriptSegment,
   type MusicRecentSongItem,
   type MusicSourceProvider,
   type MusicTrack,
   type NeteaseAuthStatus,
+  type PodcastProgramItem,
+  type PodcastProgramsPage,
+  type PodcastRadioSummary,
+  type PodcastRecentItem,
+  type PodcastSourceProvider,
 } from "./types.ts";
 
 const require = createRequire(import.meta.url);
@@ -72,6 +78,42 @@ export interface NcmPlaylistItem {
   creator?: { userId?: number; nickname?: string };
 }
 
+export interface NcmDjRadioItem {
+  id: number | string;
+  name?: string;
+  desc?: string;
+  rcmdText?: string;
+  picUrl?: string;
+  category?: string;
+  programCount?: number;
+  subCount?: number;
+  subed?: boolean;
+  lastProgramName?: string;
+  lastProgramCreateTime?: number;
+  dj?: { userId?: number; nickname?: string; avatarUrl?: string };
+}
+
+export interface NcmDjProgramItem {
+  id: number | string;
+  name?: string;
+  description?: string;
+  coverUrl?: string;
+  blurCoverUrl?: string;
+  duration?: number;
+  mainTrackId?: number | string;
+  mainSong?: { id?: number | string; duration?: number; name?: string };
+  createTime?: number;
+  listenerCount?: number;
+  serialNum?: number;
+  dj?: { userId?: number; nickname?: string };
+  radio?: {
+    id?: number | string;
+    name?: string;
+    picUrl?: string;
+    dj?: { nickname?: string };
+  };
+}
+
 export interface NcmCommentRaw {
   commentId?: number | string;
   user?: { nickname?: string; avatarUrl?: string };
@@ -103,6 +145,13 @@ export interface NcmApiClient {
         songs?: NcmSongItem[];
         albums?: NcmAlbumItem[];
         playlists?: NcmPlaylistItem[];
+        djRadios?: NcmDjRadioItem[];
+      };
+      data?: {
+        resources?: Array<{
+          resourceId?: number | string;
+          baseInfo?: NcmDjProgramItem;
+        }>;
       };
     };
   }>;
@@ -191,6 +240,65 @@ export interface NcmApiClient {
         list?: Array<{ resourceId?: string; playTime?: number; data?: NcmSongItem }>;
       };
     };
+  }>;
+  // 播客 / 声音（Spec 13 Phase 3）
+  dj_sublist?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; count?: number; hasMore?: boolean; djRadios?: NcmDjRadioItem[] };
+  }>;
+  dj_sub?: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; message?: string } }>;
+  dj_recommend?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; djRadios?: NcmDjRadioItem[] };
+  }>;
+  dj_personalize_recommend?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; data?: NcmDjRadioItem[] };
+  }>;
+  dj_detail?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; data?: NcmDjRadioItem; djRadio?: NcmDjRadioItem };
+  }>;
+  dj_program?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; count?: number; more?: boolean; programs?: NcmDjProgramItem[] };
+  }>;
+  dj_program_detail?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; program?: NcmDjProgramItem };
+  }>;
+  record_recent_dj?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        list?: Array<{ resourceId?: string; playTime?: number; data?: NcmDjRadioItem }>;
+      };
+    };
+  }>;
+  record_recent_voice?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        list?: Array<{
+          resourceId?: string;
+          playTime?: number;
+          data?: { pubDJProgramData?: NcmDjProgramItem } & Partial<NcmDjProgramItem>;
+        }>;
+      };
+    };
+  }>;
+  voicelist_search?: (q: Record<string, unknown>) => Promise<{
+    body?: {
+      code?: number;
+      data?: {
+        list?: Array<{
+          voiceListId?: number | string;
+          voiceListName?: string;
+          description?: string;
+          coverUrl?: string;
+          creatorName?: string;
+          voiceCount?: number;
+          subCount?: number;
+        }>;
+      };
+    };
+  }>;
+  voice_lyric?: (q: Record<string, unknown>) => Promise<{
+    body?: { code?: number; data?: { lyric?: string }; lrc?: { lyric?: string } };
   }>;
 }
 
@@ -320,12 +428,149 @@ function normalizeTrack(song: NcmSongItem): MusicTrack {
  * - 全部外部调用懒加载 @neteasecloudmusicapienhanced/api，支持离线单测注入 mock client；
  * - 未开启 music.neteaseEnabled 时安全静默不可用，不影响本地曲库与白噪音。
  */
-export class NeteaseMusicProvider implements MusicSourceProvider {
+export function normalizeNeteaseRadioId(radioId: string): string | null {
+  const trimmed = radioId.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("netease:") || trimmed.startsWith("netease_dj:")) return null;
+  const stripped = trimmed.startsWith("netease_dj_radio:")
+    ? trimmed.slice("netease_dj_radio:".length)
+    : trimmed;
+  return /^\d+$/.test(stripped) ? stripped : null;
+}
+
+export function normalizeNeteaseProgramId(programId: string): string | null {
+  const trimmed = programId.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("netease:") || trimmed.startsWith("netease_dj_radio:")) return null;
+  const stripped = trimmed.startsWith("netease_dj:")
+    ? trimmed.slice("netease_dj:".length)
+    : trimmed;
+  return /^\d+$/.test(stripped) ? stripped : null;
+}
+
+export function parseLrcToTranscriptSegments(rawLrc: string): MusicPodcastTranscriptSegment[] {
+  const tagRegex = /\[(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?\]/g;
+  const rows: Array<{ startSec: number; text: string }> = [];
+  for (const line of rawLrc.split(/\r?\n/)) {
+    const matches = [...line.matchAll(tagRegex)];
+    if (matches.length === 0) continue;
+    const text = line.replace(tagRegex, "").trim();
+    if (!text) continue;
+    for (const m of matches) {
+      const mins = Number.parseInt(m[1] ?? "0", 10) || 0;
+      const secs = Number.parseInt(m[2] ?? "0", 10) || 0;
+      const fracStr = m[3] ?? "";
+      const denom =
+        fracStr.length === 3 ? 1000 : fracStr.length === 2 ? 100 : fracStr.length === 1 ? 10 : 1;
+      const frac = fracStr ? (Number.parseInt(fracStr, 10) || 0) / denom : 0;
+      rows.push({ startSec: Math.round((mins * 60 + secs + frac) * 100) / 100, text });
+    }
+  }
+  rows.sort((a, b) => a.startSec - b.startSec);
+  return rows.map((row, idx) => {
+    const nextStart = rows[idx + 1]?.startSec;
+    const endSec =
+      nextStart !== undefined && nextStart >= row.startSec ? nextStart : row.startSec + 4;
+    return { startSec: row.startSec, endSec, text: row.text };
+  });
+}
+
+export function podcastProgramToTrack(program: PodcastProgramItem): MusicTrack {
+  return {
+    id: program.id,
+    source: program.source,
+    title: program.title,
+    artist: program.host || program.radioTitle || "播客",
+    ...(program.radioTitle ? { album: program.radioTitle } : {}),
+    ...(program.coverUrl ? { coverUrl: program.coverUrl } : {}),
+    ...(program.durationSec > 0 ? { durationSec: program.durationSec } : {}),
+    ...(program.streamUrl ? { streamUrl: program.streamUrl } : {}),
+    resourceType: "program",
+    radioId: program.radioId,
+    ...(program.mainTrackId ? { mainTrackId: program.mainTrackId } : {}),
+    ...(program.description ? { description: program.description } : {}),
+    ...(program.isTrial !== undefined ? { isTrial: program.isTrial } : {}),
+    ...(program.requiresVip !== undefined ? { requiresVip: program.requiresVip } : {}),
+  };
+}
+
+function normalizeDjRadio(raw: NcmDjRadioItem): PodcastRadioSummary {
+  const rid = String(raw.id);
+  const cover = forceHttps(raw.picUrl);
+  return {
+    id: `netease_dj_radio:${rid}`,
+    source: "netease_dj",
+    title: raw.name?.trim() || `播客 ${rid}`,
+    host: raw.dj?.nickname?.trim() || "主播",
+    description: (raw.desc || raw.rcmdText || "").trim(),
+    ...(cover ? { coverUrl: cover } : {}),
+    ...(raw.category?.trim() ? { category: raw.category.trim() } : {}),
+    programCount: Math.max(0, Number(raw.programCount ?? 0) || 0),
+    subCount: Math.max(0, Number(raw.subCount ?? 0) || 0),
+    ...(typeof raw.subed === "boolean" ? { subscribed: raw.subed } : {}),
+    ...(raw.lastProgramName?.trim() ? { lastProgramName: raw.lastProgramName.trim() } : {}),
+    ...(typeof raw.lastProgramCreateTime === "number" && raw.lastProgramCreateTime > 0
+      ? { lastProgramCreateTime: raw.lastProgramCreateTime }
+      : {}),
+  };
+}
+
+function normalizeDjProgram(
+  raw: NcmDjProgramItem,
+  fallbackRadio?: { id?: string; title?: string; host?: string; coverUrl?: string },
+): PodcastProgramItem {
+  const pid = String(raw.id);
+  const rawRid =
+    raw.radio?.id !== undefined && raw.radio?.id !== null
+      ? String(raw.radio.id)
+      : fallbackRadio?.id?.replace(/^netease_dj_radio:/, "") ?? "";
+  const radioId = rawRid ? `netease_dj_radio:${rawRid}` : fallbackRadio?.id ?? "";
+  const radioTitle = raw.radio?.name?.trim() || fallbackRadio?.title || "";
+  const host =
+    raw.dj?.nickname?.trim() ||
+    raw.radio?.dj?.nickname?.trim() ||
+    fallbackRadio?.host ||
+    radioTitle ||
+    "主播";
+  const cover = forceHttps(
+    raw.coverUrl || raw.blurCoverUrl || raw.radio?.picUrl || fallbackRadio?.coverUrl,
+  );
+  const durationMs = Number(raw.duration ?? raw.mainSong?.duration ?? 0) || 0;
+  const mainTrackRaw = raw.mainTrackId ?? raw.mainSong?.id;
+  const mainTrackId =
+    mainTrackRaw !== undefined && mainTrackRaw !== null && String(mainTrackRaw).trim()
+      ? String(mainTrackRaw).trim()
+      : undefined;
+  return {
+    id: `netease_dj:${pid}`,
+    source: "netease_dj",
+    radioId,
+    radioTitle,
+    title: raw.name?.trim() || raw.mainSong?.name?.trim() || `单集 ${pid}`,
+    host,
+    description: (raw.description ?? "").trim(),
+    ...(cover ? { coverUrl: cover } : {}),
+    durationSec: durationMs > 0 ? Math.round(durationMs / 1000) : 0,
+    ...(mainTrackId ? { mainTrackId } : {}),
+    ...(typeof raw.createTime === "number" && raw.createTime > 0
+      ? { createTime: raw.createTime }
+      : {}),
+    ...(typeof raw.listenerCount === "number" && raw.listenerCount >= 0
+      ? { listenerCount: raw.listenerCount }
+      : {}),
+    ...(typeof raw.serialNum === "number" && raw.serialNum > 0
+      ? { serialNum: raw.serialNum }
+      : {}),
+  };
+}
+
+export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceProvider {
   readonly slug = "netease";
   readonly label = "网易云音乐";
 
   private lazyClient: NcmApiClient | null = null;
   private cachedUid: { cookie: string; uid: number } | null = null;
+  private readonly programCache = new Map<string, PodcastProgramItem>();
 
   constructor(
     private readonly deps: {
@@ -1375,6 +1620,452 @@ export class NeteaseMusicProvider implements MusicSourceProvider {
     } catch {
       return null;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 网易云播客 / 声音（Spec 13 Phase 3，PodcastSourceProvider）
+  // ---------------------------------------------------------------------------
+
+  private rememberProgram(item: PodcastProgramItem): void {
+    if (this.programCache.size > 500) {
+      const firstKey = this.programCache.keys().next().value;
+      if (firstKey) this.programCache.delete(firstKey);
+    }
+    this.programCache.set(item.id, item);
+  }
+
+  async getSubscribedPodcasts(limit = 50, offset = 0): Promise<PodcastRadioSummary[]> {
+    if (!(await this.isAvailable())) return [];
+    const cookie = await this.readCookie();
+    if (!cookie) return [];
+    const ncm = this.getClient();
+    if (!ncm.dj_sublist) return [];
+    const res = await ncm.dj_sublist({
+      limit: Math.max(1, Math.min(100, Math.floor(limit))),
+      offset: Math.max(0, Math.floor(offset)),
+      cookie,
+    });
+    assertNcmApiCode(res.body?.code, "PODCAST_SUBLIST_ERROR", "拉取已订阅播客失败");
+    const radios = res.body?.djRadios;
+    if (!Array.isArray(radios)) return [];
+    return radios.map((r) => ({ ...normalizeDjRadio(r), subscribed: true }));
+  }
+
+  async subscribePodcast(radioId: string, subscribe: boolean): Promise<boolean> {
+    this.assertEnabled();
+    const cookie = await this.readCookie();
+    if (!cookie) {
+      throw new MusicError("NETEASE_LOGIN_REQUIRED", "请先扫码登录网易云账号再订阅播客", 401);
+    }
+    const rawRid = normalizeNeteaseRadioId(radioId);
+    if (!rawRid) {
+      throw new MusicError("INVALID_RADIO_ID", "无效的播客节目 ID", 400);
+    }
+    const ncm = this.getClient();
+    if (!ncm.dj_sub) return false;
+    const res = await ncm.dj_sub({
+      rid: rawRid,
+      t: subscribe ? 1 : 0,
+      cookie,
+    });
+    assertNcmApiCode(
+      res.body?.code,
+      "PODCAST_SUB_ERROR",
+      subscribe ? "订阅播客失败" : "取消订阅失败",
+    );
+    return true;
+  }
+
+  async getRecommendPodcasts(limit = 12): Promise<PodcastRadioSummary[]> {
+    this.assertEnabled();
+    const cookie = await this.readCookie();
+    const ncm = this.getClient();
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    if (ncm.dj_personalize_recommend) {
+      try {
+        const res = await ncm.dj_personalize_recommend({ limit: safeLimit, cookie });
+        const list = res.body?.data;
+        if (Array.isArray(list) && list.length > 0) {
+          return list.slice(0, safeLimit).map(normalizeDjRadio);
+        }
+      } catch {
+        // fallback dj_recommend
+      }
+    }
+    if (ncm.dj_recommend) {
+      const res = await ncm.dj_recommend({ cookie });
+      assertNcmApiCode(res.body?.code, "PODCAST_RECOMMEND_ERROR", "拉取推荐播客失败");
+      const list = res.body?.djRadios;
+      if (Array.isArray(list)) {
+        return list.slice(0, safeLimit).map(normalizeDjRadio);
+      }
+    }
+    return [];
+  }
+
+  async getRecentPodcasts(limit = 30): Promise<PodcastRecentItem[]> {
+    if (!(await this.isAvailable())) return [];
+    const cookie = await this.readCookie();
+    if (!cookie) return [];
+    const ncm = this.getClient();
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const out: PodcastRecentItem[] = [];
+
+    if (ncm.record_recent_voice) {
+      try {
+        const res = await ncm.record_recent_voice({ limit: safeLimit, cookie });
+        const list = res.body?.data?.list;
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            const rawProg = entry?.data?.pubDJProgramData ?? entry?.data;
+            if (!rawProg?.id) continue;
+            const prog = normalizeDjProgram(rawProg as NcmDjProgramItem);
+            this.rememberProgram(prog);
+            out.push({
+              programId: prog.id,
+              radioId: prog.radioId,
+              title: prog.title,
+              radioTitle: prog.radioTitle,
+              host: prog.host,
+              ...(prog.coverUrl ? { coverUrl: prog.coverUrl } : {}),
+              durationSec: prog.durationSec,
+              ...(prog.mainTrackId ? { mainTrackId: prog.mainTrackId } : {}),
+              playedAt:
+                typeof entry.playTime === "number" && Number.isFinite(entry.playTime)
+                  ? entry.playTime
+                  : 0,
+              positionSec: 0,
+              completed: false,
+            });
+          }
+        }
+      } catch {
+        // 回退尝试 record_recent_dj
+      }
+    }
+
+    if (out.length === 0 && ncm.record_recent_dj) {
+      try {
+        const res = await ncm.record_recent_dj({ limit: safeLimit, cookie });
+        const list = res.body?.data?.list;
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            const radio = entry?.data;
+            if (!radio?.id) continue;
+            const normRadio = normalizeDjRadio(radio);
+            out.push({
+              programId: "",
+              radioId: normRadio.id,
+              title: normRadio.lastProgramName || normRadio.title,
+              radioTitle: normRadio.title,
+              host: normRadio.host,
+              ...(normRadio.coverUrl ? { coverUrl: normRadio.coverUrl } : {}),
+              durationSec: 0,
+              playedAt:
+                typeof entry.playTime === "number" && Number.isFinite(entry.playTime)
+                  ? entry.playTime
+                  : 0,
+              positionSec: 0,
+              completed: false,
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return out.slice(0, safeLimit);
+  }
+
+  async searchPodcasts(query: string, limit = 15): Promise<PodcastRadioSummary[]> {
+    this.assertEnabled();
+    const clean = query.trim();
+    if (!clean) return [];
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    const cookie = await this.readCookie();
+    const ncm = this.getClient();
+    const res = await ncm.cloudsearch({
+      keywords: clean,
+      type: 1009,
+      limit: safeLimit,
+      cookie,
+    });
+    const radios = res.body?.result?.djRadios;
+    if (Array.isArray(radios) && radios.length > 0) {
+      return radios.slice(0, safeLimit).map(normalizeDjRadio);
+    }
+    if (ncm.voicelist_search) {
+      try {
+        const vlRes = await ncm.voicelist_search({ keyword: clean, limit: safeLimit, cookie });
+        const list = vlRes.body?.data?.list;
+        if (Array.isArray(list)) {
+          return list.slice(0, safeLimit).map((item) => ({
+            id: `netease_dj_radio:${String(item.voiceListId ?? "")}`,
+            source: "netease_dj",
+            title: item.voiceListName?.trim() || "未命名播客",
+            host: item.creatorName?.trim() || "主播",
+            description: (item.description ?? "").trim(),
+            ...(forceHttps(item.coverUrl) ? { coverUrl: forceHttps(item.coverUrl) } : {}),
+            programCount: Math.max(0, Number(item.voiceCount ?? 0) || 0),
+            subCount: Math.max(0, Number(item.subCount ?? 0) || 0),
+          }));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return [];
+  }
+
+  async searchVoices(query: string, limit = 15): Promise<PodcastProgramItem[]> {
+    this.assertEnabled();
+    const clean = query.trim();
+    if (!clean) return [];
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    const cookie = await this.readCookie();
+    const res = await this.getClient().cloudsearch({
+      keywords: clean,
+      type: 2000,
+      limit: safeLimit,
+      cookie,
+    });
+    const resources = res.body?.data?.resources;
+    if (!Array.isArray(resources)) return [];
+    const out: PodcastProgramItem[] = [];
+    for (const entry of resources) {
+      const base = entry?.baseInfo;
+      if (!base?.id) continue;
+      const item = normalizeDjProgram(base);
+      this.rememberProgram(item);
+      out.push(item);
+    }
+    return out.slice(0, safeLimit);
+  }
+
+  async getPodcastDetail(radioId: string): Promise<PodcastRadioSummary | null> {
+    this.assertEnabled();
+    const rawRid = normalizeNeteaseRadioId(radioId);
+    if (!rawRid) {
+      throw new MusicError("INVALID_RADIO_ID", "无效的播客节目 ID", 400);
+    }
+    const ncm = this.getClient();
+    if (!ncm.dj_detail) return null;
+    const cookie = await this.readCookie();
+    const res = await ncm.dj_detail({ rid: rawRid, cookie });
+    assertNcmApiCode(res.body?.code, "PODCAST_DETAIL_ERROR", "拉取播客详情失败");
+    const raw = res.body?.data ?? res.body?.djRadio;
+    if (!raw) return null;
+    return normalizeDjRadio(raw);
+  }
+
+  async getPodcastPrograms(
+    radioId: string,
+    opts?: { limit?: number; offset?: number; asc?: boolean },
+  ): Promise<PodcastProgramsPage> {
+    this.assertEnabled();
+    const rawRid = normalizeNeteaseRadioId(radioId);
+    if (!rawRid) {
+      throw new MusicError("INVALID_RADIO_ID", "无效的播客节目 ID", 400);
+    }
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(opts?.limit ?? 30)));
+    const safeOffset = Math.max(0, Math.floor(opts?.offset ?? 0));
+    const asc = Boolean(opts?.asc);
+    const ncm = this.getClient();
+    if (!ncm.dj_program) {
+      return {
+        radioId: `netease_dj_radio:${rawRid}`,
+        total: 0,
+        limit: safeLimit,
+        offset: safeOffset,
+        asc,
+        hasMore: false,
+        programs: [],
+      };
+    }
+    const cookie = await this.readCookie();
+    const res = await ncm.dj_program({
+      rid: rawRid,
+      limit: safeLimit,
+      offset: safeOffset,
+      asc,
+      cookie,
+    });
+    assertNcmApiCode(res.body?.code, "PODCAST_PROGRAMS_ERROR", "拉取播客剧集列表失败");
+    const rawPrograms = Array.isArray(res.body?.programs) ? res.body!.programs! : [];
+    const programs = rawPrograms.map((p) => {
+      const item = normalizeDjProgram(p, { id: `netease_dj_radio:${rawRid}` });
+      this.rememberProgram(item);
+      return item;
+    });
+    const total = Math.max(
+      safeOffset + programs.length,
+      Number(res.body?.count ?? programs.length) || 0,
+    );
+    const hasMore =
+      typeof res.body?.more === "boolean"
+        ? res.body.more
+        : safeOffset + programs.length < total;
+    return {
+      radioId: `netease_dj_radio:${rawRid}`,
+      total,
+      limit: safeLimit,
+      offset: safeOffset,
+      asc,
+      hasMore,
+      programs,
+    };
+  }
+
+  async getPodcastProgramDetail(programId: string): Promise<PodcastProgramItem | null> {
+    this.assertEnabled();
+    const rawPid = normalizeNeteaseProgramId(programId);
+    if (!rawPid) return null;
+    const ncm = this.getClient();
+    if (!ncm.dj_program_detail) {
+      return this.programCache.get(`netease_dj:${rawPid}`) ?? null;
+    }
+    const cookie = await this.readCookie();
+    const res = await ncm.dj_program_detail({ id: rawPid, cookie });
+    assertNcmApiCode(res.body?.code, "PODCAST_PROGRAM_DETAIL_ERROR", "拉取播客单集详情失败");
+    const raw = res.body?.program;
+    if (!raw) return this.programCache.get(`netease_dj:${rawPid}`) ?? null;
+    const item = normalizeDjProgram(raw);
+    this.rememberProgram(item);
+    return item;
+  }
+
+  async getVoiceLyric(programId: string): Promise<MusicPodcastTranscriptSegment[] | null> {
+    this.assertEnabled();
+    const rawPid = normalizeNeteaseProgramId(programId);
+    if (!rawPid) return null;
+    const ncm = this.getClient();
+    if (!ncm.voice_lyric) return null;
+    const cookie = await this.readCookie();
+    try {
+      const res = await ncm.voice_lyric({ id: rawPid, cookie });
+      const rawLrc = (res.body?.data?.lyric || res.body?.lrc?.lyric || "").trim();
+      if (!rawLrc) return null;
+      const segs = parseLrcToTranscriptSegments(rawLrc);
+      return segs.length > 0 ? segs : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 解析播客单集音频直链（Spec 13 §7.1）：
+   * - 优先用调用方传入或内存缓存的 mainTrackId；
+   * - 冷启动或递歌场景缓存未命中时，回退调用 dj_program_detail(programId) 补全 mainTrackId 与元数据；
+   * - 通过 song_url_v1 / song_url 拉取音频流，并明确识别 VIP 付费/试听片段。
+   */
+  async resolvePodcastProgram(
+    programId: string,
+    opts?: { mainTrackId?: string; quality?: string },
+  ): Promise<PodcastProgramItem | null> {
+    this.assertEnabled();
+    const rawPid = normalizeNeteaseProgramId(programId);
+    if (!rawPid) return null;
+    const prefixedId = `netease_dj:${rawPid}`;
+    const cookie = await this.readCookie();
+    const ncm = this.getClient();
+
+    let meta = this.programCache.get(prefixedId) ?? null;
+    let mainTrackId = opts?.mainTrackId?.trim() || meta?.mainTrackId;
+    if (!mainTrackId || !meta) {
+      const fetched = await this.getPodcastProgramDetail(prefixedId);
+      if (fetched) {
+        meta = fetched;
+        mainTrackId = mainTrackId || fetched.mainTrackId;
+      }
+    }
+    if (!mainTrackId || !/^\d+$/.test(mainTrackId)) {
+      throw new MusicError(
+        "PODCAST_MAIN_TRACK_MISSING",
+        "未能获取该播客单集的音频映射 ID（请稍后重试）",
+        404,
+      );
+    }
+
+    const preferredQuality =
+      opts?.quality || this.deps.getMusicConfig().neteaseQuality || "standard";
+    let streamUrl: string | undefined;
+    let isTrial = false;
+    let entryDurationSec: number | undefined;
+
+    const tryLevels = Array.from(new Set([preferredQuality, "standard", "higher", "exhigh"]));
+    for (const level of tryLevels) {
+      try {
+        const res = await ncm.song_url_v1({ id: mainTrackId, level, cookie });
+        const item = res.body?.data?.[0];
+        if (item?.url) {
+          streamUrl = forceHttps(item.url);
+          const trial = item.freeTrialInfo;
+          isTrial = Boolean(
+            trial &&
+              typeof trial.end === "number" &&
+              Number.isFinite(trial.end) &&
+              trial.end > (typeof trial.start === "number" ? trial.start : 0),
+          );
+          if (typeof item.time === "number" && item.time > 0) {
+            entryDurationSec = Math.round(item.time / 1000);
+          }
+          break;
+        }
+      } catch {
+        // 尝试下一档位
+      }
+    }
+    if (!streamUrl) {
+      try {
+        const fb = await ncm.song_url({ id: mainTrackId, br: 128000, cookie });
+        const item = fb.body?.data?.[0];
+        if (item?.url) {
+          streamUrl = forceHttps(item.url);
+          const trial = item.freeTrialInfo;
+          isTrial = Boolean(
+            trial &&
+              typeof trial.end === "number" &&
+              Number.isFinite(trial.end) &&
+              trial.end > (typeof trial.start === "number" ? trial.start : 0),
+          );
+          if (typeof item.time === "number" && item.time > 0) {
+            entryDurationSec = Math.round(item.time / 1000);
+          }
+        }
+      } catch {
+        // 下方统一处理 VIP 降级
+      }
+    }
+
+    const requiresVip = !streamUrl || isTrial;
+    if (!streamUrl) {
+      throw new MusicError(
+        "PODCAST_VIP_REQUIRED",
+        "该播客单集为付费/VIP 专享内容或暂无可用音源（请在唱片机登录网易云会员账号后重试）",
+        403,
+      );
+    }
+
+    const resolved: PodcastProgramItem = {
+      id: prefixedId,
+      source: "netease_dj",
+      radioId: meta?.radioId || "",
+      radioTitle: meta?.radioTitle || "",
+      title: meta?.title || `播客单集 ${rawPid}`,
+      host: meta?.host || "主播",
+      description: meta?.description || "",
+      ...(meta?.coverUrl ? { coverUrl: meta.coverUrl } : {}),
+      durationSec: meta?.durationSec || entryDurationSec || 0,
+      mainTrackId,
+      ...(meta?.createTime ? { createTime: meta.createTime } : {}),
+      ...(meta?.listenerCount !== undefined ? { listenerCount: meta.listenerCount } : {}),
+      ...(meta?.serialNum !== undefined ? { serialNum: meta.serialNum } : {}),
+      streamUrl,
+      isTrial,
+      requiresVip,
+    };
+    this.rememberProgram(resolved);
+    return resolved;
   }
 }
 

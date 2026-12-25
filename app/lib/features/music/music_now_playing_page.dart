@@ -33,11 +33,15 @@ class MusicNowPlayingPage extends StatefulWidget {
 
 class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
   double? _scrubSec;
-  int _rightTab = 0; // 0: 歌词, 1: 评论, 2: 双人记事
-  int _mobileTab = 0; // 0: 播放, 1: 歌词, 2: 评论, 3: 双人记事
+  int _rightTab = 0; // 0: 歌词/文稿, 1: 评论, 2: 双人记事
+  int _mobileTab = 0; // 0: 播放, 1: 歌词/文稿, 2: 评论, 3: 双人记事
   final ScrollController _lyricsScroll = ScrollController();
   String _lastScrolledLyricTrackId = '';
   int _lastScrolledLyricIdx = -1;
+  String _transcriptTrackId = '';
+  PodcastTranscriptStatusView? _transcript;
+  bool _transcriptLoading = false;
+  Timer? _transcriptPollTimer;
 
   static const _noiseOptions = <({String id, String label, IconData icon})>[
     (id: 'rain', label: '雨声', icon: PhosphorIconsLight.cloudRain),
@@ -54,8 +58,83 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
 
   @override
   void dispose() {
+    _transcriptPollTimer?.cancel();
+    _transcriptPollTimer = null;
     _lyricsScroll.dispose();
     super.dispose();
+  }
+
+  void _ensureTranscriptLoaded(String programId) {
+    if (_transcriptTrackId == programId) return;
+    _transcriptTrackId = programId;
+    _transcript = null;
+    _transcriptLoading = true;
+    _transcriptPollTimer?.cancel();
+    _transcriptPollTimer = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _transcriptTrackId != programId) return;
+      unawaited(_fetchTranscript(programId, showSpinner: false));
+    });
+  }
+
+  Future<void> _fetchTranscript(String programId, {bool showSpinner = false}) async {
+    if (showSpinner && mounted) {
+      setState(() => _transcriptLoading = true);
+    }
+    try {
+      final res = await widget.controller.musicController.getPodcastTranscript(programId);
+      if (!mounted || _transcriptTrackId != programId) return;
+      setState(() {
+        _transcript = res;
+        _transcriptLoading = false;
+      });
+      if (res?.status == 'running') {
+        _scheduleTranscriptPoll(programId);
+      } else {
+        _transcriptPollTimer?.cancel();
+        _transcriptPollTimer = null;
+      }
+    } catch (_) {
+      if (!mounted || _transcriptTrackId != programId) return;
+      setState(() => _transcriptLoading = false);
+    }
+  }
+
+  Future<void> _triggerTranscription(String programId, {bool force = false}) async {
+    if (!mounted) return;
+    setState(() => _transcriptLoading = true);
+    try {
+      final res = await widget.controller.musicController.triggerPodcastTranscription(
+        programId,
+        force: force,
+      );
+      if (!mounted || _transcriptTrackId != programId) return;
+      setState(() {
+        _transcript = res;
+        _transcriptLoading = false;
+      });
+      if (res?.status == 'running') {
+        _scheduleTranscriptPoll(programId);
+      }
+    } catch (err) {
+      if (!mounted || _transcriptTrackId != programId) return;
+      setState(() {
+        _transcript = PodcastTranscriptStatusView(
+          programId: programId,
+          status: 'failed',
+          error: err.toString().replaceFirst('Exception: ', ''),
+        );
+        _transcriptLoading = false;
+      });
+    }
+  }
+
+  void _scheduleTranscriptPoll(String programId) {
+    _transcriptPollTimer?.cancel();
+    _transcriptPollTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || _transcriptTrackId != programId) return;
+      unawaited(_fetchTranscript(programId));
+    });
   }
 
   String _formatClock(double sec) {
@@ -313,6 +392,74 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
                 const SizedBox(width: 40),
             ],
           ),
+          if (track != null && !isNoise && track.isPodcast) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              alignment: WrapAlignment.center,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('now_playing_skip_back_15_btn'),
+                  onPressed: () => unawaited(music.seekBy(-15)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.inkDeep,
+                    side: BorderSide(color: colors.hairline),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  icon: const Icon(PhosphorIconsLight.clockCounterClockwise, size: 14),
+                  label: const Text('-15s', style: TextStyle(fontSize: 12)),
+                ),
+                for (final speed in const <double>[0.8, 1.0, 1.25, 1.5, 2.0])
+                  InkWell(
+                    key: Key('now_playing_speed_$speed'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => unawaited(music.setPlaybackRate(speed)),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: (music.playbackRate - speed).abs() < 0.05
+                            ? colors.accentSoft
+                            : colors.letterSurface,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: (music.playbackRate - speed).abs() < 0.05
+                              ? colors.accent.withValues(alpha: 0.45)
+                              : colors.hairline,
+                        ),
+                      ),
+                      child: Text(
+                        '${speed == speed.roundToDouble() ? speed.toStringAsFixed(1) : speed}x',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: (music.playbackRate - speed).abs() < 0.05
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: (music.playbackRate - speed).abs() < 0.05
+                              ? colors.accent
+                              : colors.inkQuiet,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                OutlinedButton.icon(
+                  key: const Key('now_playing_skip_forward_15_btn'),
+                  onPressed: () => unawaited(music.seekBy(15)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.inkDeep,
+                    side: BorderSide(color: colors.hairline),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  icon: const Icon(PhosphorIconsLight.clockClockwise, size: 14),
+                  label: const Text('+15s', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 14),
           Wrap(
             spacing: 8,
@@ -377,6 +524,10 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
 
   Widget _buildLyricsPane(BuildContext context, MusicController music) {
     final colors = context.colors;
+    final track = music.state.currentTrack;
+    if (track != null && music.state.soundTrackMode != 'noise' && track.isPodcast) {
+      return _buildPodcastTranscriptPane(context, music, track);
+    }
     final lines = music.lyrics;
     final activeIdx = music.activeLyricIndex;
     _maybeAutoScrollLyric(music.state.currentTrack?.id ?? '', activeIdx);
@@ -477,6 +628,229 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
     );
   }
 
+  Widget _buildPodcastTranscriptPane(
+    BuildContext context,
+    MusicController music,
+    MusicTrackView track,
+  ) {
+    final colors = context.colors;
+    _ensureTranscriptLoaded(track.id);
+    final tr = _transcript;
+    final status = tr?.status ?? 'none';
+    final pos = music.positionSec;
+    return ListView(
+      key: const Key('podcast_transcript_pane'),
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+      children: [
+        if (track.description != null && track.description!.trim().isNotEmpty) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '节目简介',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  track.description!.trim(),
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.55,
+                    color: colors.inkDeep,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
+        Row(
+          children: [
+            Text(
+              '离线转写文稿',
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: colors.inkDeep,
+              ),
+            ),
+            const Spacer(),
+            if (status == 'ready')
+              TextButton.icon(
+                onPressed: _transcriptLoading
+                    ? null
+                    : () => unawaited(_triggerTranscription(track.id, force: true)),
+                icon: const Icon(PhosphorIconsLight.arrowClockwise, size: 14),
+                label: const Text('重新转写', style: TextStyle(fontSize: 12)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (_transcriptLoading && tr == null)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          )
+        else if (status == 'running')
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    '正在本地离线转写中（Apple 原生语音识别，无需联网）…',
+                    style: TextStyle(fontSize: 13, color: colors.inkQuiet),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else if (status == 'unavailable')
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Text(
+              tr?.error?.isNotEmpty == true
+                  ? tr!.error!
+                  : '当前服务端环境暂不支持 Apple 原生离线转写（需 macOS 26+）。',
+              style: TextStyle(fontSize: 13, color: colors.inkQuiet, height: 1.5),
+            ),
+          )
+        else if (status == 'failed')
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  tr?.error?.isNotEmpty == true ? '转写失败：${tr!.error}' : '转写失败，请稍后重试',
+                  style: TextStyle(fontSize: 13, color: colors.dangerInk),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  key: const Key('podcast_transcribe_retry_btn'),
+                  onPressed: _transcriptLoading
+                      ? null
+                      : () => unawaited(_triggerTranscription(track.id, force: true)),
+                  icon: const Icon(PhosphorIconsLight.arrowClockwise, size: 15),
+                  label: const Text('重试离线转写'),
+                ),
+              ],
+            ),
+          )
+        else if (status == 'ready' && tr != null && tr.segments.isNotEmpty)
+          ...tr.segments.map((seg) {
+            final isCurrent = pos >= seg.startSec && pos <= (seg.endSec > seg.startSec ? seg.endSec : seg.startSec + 4);
+            return InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => unawaited(music.seek(seg.startSec)),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: isCurrent ? colors.accentSoft : Colors.transparent,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 48,
+                      child: Text(
+                        _formatClock(seg.startSec),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: isCurrent ? colors.accent : colors.inkFaint,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Text(
+                        seg.text,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          height: 1.5,
+                          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                          color: isCurrent ? colors.inkDeep : colors.inkQuiet,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          })
+        else if (status == 'ready' && tr?.fullText != null && tr!.fullText!.isNotEmpty)
+          Text(
+            tr.fullText!,
+            style: TextStyle(fontSize: 13.5, height: 1.65, color: colors.inkDeep),
+          )
+        else
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.letterSurface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: colors.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '尚未生成本期节目的离线文稿。点击下方按钮将调用本机 Apple 原生语音引擎进行离线转写，生成后可点击任意段落跳转播放。',
+                  style: TextStyle(fontSize: 13, color: colors.inkQuiet, height: 1.5),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  key: const Key('podcast_transcribe_trigger_btn'),
+                  onPressed: _transcriptLoading
+                      ? null
+                      : () => unawaited(_triggerTranscription(track.id)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: colors.accent,
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(PhosphorIconsLight.waveform, size: 16),
+                  label: const Text('生成离线文稿'),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget _buildCommentsPane(MusicTrackView? track) {
     if (track == null || track.id.startsWith('local:')) {
       return Center(
@@ -491,6 +865,7 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
       trackId: track.id,
       trackTitle: track.title,
       trackArtist: track.artist,
+      resourceType: track.isPodcast ? 'program' : 'song',
       onDiscussInChat: () {
         Navigator.of(context).pop();
         widget.onDiscussInChat?.call();
@@ -537,9 +912,9 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
             : Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  for (final (idx, label) in const [
+                  for (final (idx, label) in [
                     (0, '播放'),
-                    (1, '歌词'),
+                    (1, widget.controller.musicController.isCurrentPodcast ? '文稿' : '歌词'),
                     (2, '评论'),
                     (3, '记事'),
                   ])
@@ -620,8 +995,8 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
                       padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
                       child: Row(
                         children: [
-                          for (final (idx, label) in const [
-                            (0, '歌词'),
+                          for (final (idx, label) in [
+                            (0, track?.isPodcast == true ? '文稿' : '歌词'),
                             (1, '评论'),
                             (2, '双人记事'),
                           ])

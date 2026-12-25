@@ -5047,6 +5047,12 @@ class MusicTrackView {
     this.lrcText,
     this.tlyricText,
     this.liked,
+    this.resourceType,
+    this.radioId,
+    this.mainTrackId,
+    this.description,
+    this.isTrial = false,
+    this.requiresVip = false,
   });
 
   final String id;
@@ -5061,6 +5067,17 @@ class MusicTrackView {
   final String? lrcText;
   final String? tlyricText;
   final bool? liked;
+  final String? resourceType;
+  final String? radioId;
+  final String? mainTrackId;
+  final String? description;
+  final bool isTrial;
+  final bool requiresVip;
+
+  bool get isPodcast =>
+      resourceType == 'program' ||
+      source == 'netease_dj' ||
+      id.startsWith('netease_dj:');
 
   factory MusicTrackView.fromJson(Map<String, dynamic> json) {
     return MusicTrackView(
@@ -5076,6 +5093,12 @@ class MusicTrackView {
       lrcText: json['lrcText'] as String?,
       tlyricText: json['tlyricText'] as String?,
       liked: json['liked'] as bool?,
+      resourceType: json['resourceType'] as String?,
+      radioId: json['radioId'] as String?,
+      mainTrackId: json['mainTrackId'] as String?,
+      description: json['description'] as String?,
+      isTrial: json['isTrial'] == true,
+      requiresVip: json['requiresVip'] == true,
     );
   }
 
@@ -5092,6 +5115,12 @@ class MusicTrackView {
         if (lrcText != null) 'lrcText': lrcText,
         if (tlyricText != null) 'tlyricText': tlyricText,
         if (liked != null) 'liked': liked,
+        if (resourceType != null) 'resourceType': resourceType,
+        if (radioId != null) 'radioId': radioId,
+        if (mainTrackId != null) 'mainTrackId': mainTrackId,
+        if (description != null) 'description': description,
+        if (isTrial) 'isTrial': true,
+        if (requiresVip) 'requiresVip': true,
       };
 
   MusicTrackView copyWith({
@@ -5102,6 +5131,12 @@ class MusicTrackView {
     String? tlyricText,
     bool? liked,
     double? durationSec,
+    String? resourceType,
+    String? radioId,
+    String? mainTrackId,
+    String? description,
+    bool? isTrial,
+    bool? requiresVip,
   }) {
     return MusicTrackView(
       id: id,
@@ -5116,6 +5151,12 @@ class MusicTrackView {
       lrcText: lrcText ?? this.lrcText,
       tlyricText: tlyricText ?? this.tlyricText,
       liked: liked ?? this.liked,
+      resourceType: resourceType ?? this.resourceType,
+      radioId: radioId ?? this.radioId,
+      mainTrackId: mainTrackId ?? this.mainTrackId,
+      description: description ?? this.description,
+      isTrial: isTrial ?? this.isTrial,
+      requiresVip: requiresVip ?? this.requiresVip,
     );
   }
 }
@@ -5839,6 +5880,8 @@ class ResidentMusicLikeView {
         album: album.isNotEmpty ? album : null,
         durationSec: durationSec,
         coverUrl: coverUrl,
+        resourceType: resourceType,
+        mainTrackId: mainTrackId,
       );
 
   factory ResidentMusicLikeView.fromJson(Map<String, dynamic> json) {
@@ -5929,6 +5972,8 @@ class ResidentMusicPlaylistTrackView {
         album: album.isNotEmpty ? album : null,
         durationSec: durationSec,
         coverUrl: coverUrl,
+        resourceType: resourceType,
+        mainTrackId: mainTrackId,
       );
 
   factory ResidentMusicPlaylistTrackView.fromJson(Map<String, dynamic> json) {
@@ -6055,6 +6100,7 @@ class ResidentMusicHistoryItemView {
         artist: artist.isNotEmpty ? artist : '未知歌手',
         durationSec: durationSec,
         coverUrl: coverUrl,
+        resourceType: resourceType,
       );
 
   factory ResidentMusicHistoryItemView.fromJson(Map<String, dynamic> json) {
@@ -6118,6 +6164,8 @@ class MusicHandoverView {
         album: album.isNotEmpty ? album : null,
         durationSec: durationSec,
         coverUrl: coverUrl,
+        resourceType: resourceType,
+        mainTrackId: mainTrackId,
       );
 
   factory MusicHandoverView.fromJson(Map<String, dynamic> json) {
@@ -6161,6 +6209,324 @@ class MusicHandoversPageView {
               .toList(growable: false)
           : const <MusicHandoverView>[],
       pendingCount: (json['pendingCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// Spec 13 Phase 3 · 播客节目单（网易云电台）。
+@immutable
+class PodcastRadioView {
+  const PodcastRadioView({
+    required this.id,
+    required this.externalId,
+    required this.title,
+    this.host = '',
+    this.description = '',
+    this.category = '',
+    this.coverUrl,
+    this.programCount = 0,
+    this.subCount = 0,
+    this.subscribed = false,
+    this.lastProgramName,
+    this.lastProgramCreateTime,
+  });
+
+  final String id;
+  final String externalId;
+  final String title;
+  final String host;
+  final String description;
+  final String category;
+  final String? coverUrl;
+  final int programCount;
+  final int subCount;
+  final bool subscribed;
+  final String? lastProgramName;
+  final int? lastProgramCreateTime;
+
+  PodcastRadioView copyWith({bool? subscribed}) => PodcastRadioView(
+        id: id,
+        externalId: externalId,
+        title: title,
+        host: host,
+        description: description,
+        category: category,
+        coverUrl: coverUrl,
+        programCount: programCount,
+        subCount: subCount,
+        subscribed: subscribed ?? this.subscribed,
+        lastProgramName: lastProgramName,
+        lastProgramCreateTime: lastProgramCreateTime,
+      );
+
+  factory PodcastRadioView.fromJson(Map<String, dynamic> json) {
+    final id = json['id'] as String? ?? '';
+    final rawExternal = (json['externalId'] as String?)?.trim();
+    return PodcastRadioView(
+      id: id,
+      externalId: (rawExternal != null && rawExternal.isNotEmpty)
+          ? rawExternal
+          : _stripSourcePrefix(id),
+      title: json['title'] as String? ?? '未知播客',
+      host: json['host'] as String? ?? '',
+      description: json['description'] as String? ?? '',
+      category: json['category'] as String? ?? '',
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      programCount: (json['programCount'] as num?)?.toInt() ?? 0,
+      subCount: (json['subCount'] as num?)?.toInt() ?? 0,
+      subscribed: json['subscribed'] == true,
+      lastProgramName: (json['lastProgramName'] as String?)?.trim(),
+      lastProgramCreateTime: (json['lastProgramCreateTime'] as num?)?.toInt(),
+    );
+  }
+}
+
+/// Spec 13 Phase 3 · 播客单期节目。
+@immutable
+class PodcastProgramView {
+  const PodcastProgramView({
+    required this.id,
+    required this.externalId,
+    required this.radioId,
+    required this.radioTitle,
+    required this.title,
+    this.host = '',
+    this.description = '',
+    this.durationSec = 0,
+    this.coverUrl,
+    this.mainTrackId,
+    this.publishedAt,
+    this.listenerCount = 0,
+    this.serialNum,
+  });
+
+  final String id;
+  final String externalId;
+  final String radioId;
+  final String radioTitle;
+  final String title;
+  final String host;
+  final String description;
+  final double durationSec;
+  final String? coverUrl;
+  final String? mainTrackId;
+  final int? publishedAt;
+  final int listenerCount;
+  final int? serialNum;
+
+  MusicTrackView toTrackView() => MusicTrackView(
+        id: id,
+        source: 'netease_dj',
+        externalId: externalId.isNotEmpty ? externalId : _stripSourcePrefix(id),
+        title: title,
+        artist: host.isNotEmpty ? host : (radioTitle.isNotEmpty ? radioTitle : '未知主播'),
+        album: radioTitle.isNotEmpty ? radioTitle : null,
+        durationSec: durationSec,
+        coverUrl: coverUrl,
+        resourceType: 'program',
+        radioId: radioId.isNotEmpty ? radioId : null,
+        mainTrackId: mainTrackId,
+        description: description.isNotEmpty ? description : null,
+      );
+
+  factory PodcastProgramView.fromJson(Map<String, dynamic> json) {
+    final id = json['id'] as String? ?? '';
+    final rawExternal = (json['externalId'] as String?)?.trim();
+    return PodcastProgramView(
+      id: id,
+      externalId: (rawExternal != null && rawExternal.isNotEmpty)
+          ? rawExternal
+          : _stripSourcePrefix(id),
+      radioId: json['radioId'] as String? ?? '',
+      radioTitle: json['radioTitle'] as String? ?? '',
+      title: json['title'] as String? ?? '未知节目',
+      host: json['host'] as String? ?? '',
+      description: json['description'] as String? ?? '',
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      coverUrl: (json['coverUrl'] as String?)?.trim(),
+      mainTrackId: (json['mainTrackId'] as String?)?.trim(),
+      publishedAt:
+          (json['createTime'] as num?)?.toInt() ?? (json['publishedAt'] as num?)?.toInt(),
+      listenerCount: (json['listenerCount'] as num?)?.toInt() ?? 0,
+      serialNum: (json['serialNum'] as num?)?.toInt(),
+    );
+  }
+}
+
+@immutable
+class PodcastProgramsPageView {
+  const PodcastProgramsPageView({
+    this.programs = const <PodcastProgramView>[],
+    this.count = 0,
+    this.hasMore = false,
+    this.limit = 30,
+    this.offset = 0,
+  });
+
+  final List<PodcastProgramView> programs;
+  final int count;
+  final bool hasMore;
+  final int limit;
+  final int offset;
+
+  factory PodcastProgramsPageView.fromJson(Map<String, dynamic> json) {
+    final raw = json['programs'];
+    return PodcastProgramsPageView(
+      programs: raw is List<dynamic>
+          ? raw
+              .whereType<Map<String, dynamic>>()
+              .map(PodcastProgramView.fromJson)
+              .where((p) => p.id.isNotEmpty)
+              .toList(growable: false)
+          : const <PodcastProgramView>[],
+      count: (json['total'] as num?)?.toInt() ?? (json['count'] as num?)?.toInt() ?? 0,
+      hasMore: json['hasMore'] == true,
+      limit: (json['limit'] as num?)?.toInt() ?? 30,
+      offset: (json['offset'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class PodcastRecentItemView {
+  const PodcastRecentItemView({
+    required this.program,
+    this.positionSec = 0,
+    this.completed = false,
+    this.playedAt = 0,
+  });
+
+  final PodcastProgramView program;
+  final double positionSec;
+  final bool completed;
+  final int playedAt;
+
+  factory PodcastRecentItemView.fromJson(Map<String, dynamic> json) {
+    final prog = json['program'];
+    final PodcastProgramView parsedProgram;
+    if (prog is Map<String, dynamic>) {
+      parsedProgram = PodcastProgramView.fromJson(prog);
+    } else {
+      final programId = json['programId'] as String? ?? '';
+      parsedProgram = PodcastProgramView(
+        id: programId,
+        externalId: _stripSourcePrefix(programId),
+        radioId: json['radioId'] as String? ?? '',
+        radioTitle: json['radioTitle'] as String? ?? '',
+        title: json['title'] as String? ?? '未知节目',
+        host: json['host'] as String? ?? '',
+        durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+        coverUrl: (json['coverUrl'] as String?)?.trim(),
+        mainTrackId: (json['mainTrackId'] as String?)?.trim(),
+      );
+    }
+    return PodcastRecentItemView(
+      program: parsedProgram,
+      positionSec: (json['positionSec'] as num?)?.toDouble() ?? 0,
+      completed: json['completed'] == true,
+      playedAt: (json['playedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class PodcastProgressView {
+  const PodcastProgressView({
+    required this.programId,
+    this.radioId,
+    this.positionSec = 0,
+    this.durationSec = 0,
+    this.completed = false,
+    this.updatedAt = 0,
+  });
+
+  final String programId;
+  final String? radioId;
+  final double positionSec;
+  final double durationSec;
+  final bool completed;
+  final int updatedAt;
+
+  factory PodcastProgressView.fromJson(Map<String, dynamic> json) {
+    return PodcastProgressView(
+      programId: json['programId'] as String? ?? '',
+      radioId: (json['radioId'] as String?)?.trim(),
+      positionSec: (json['positionSec'] as num?)?.toDouble() ?? 0,
+      durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      completed: json['completed'] == true,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+@immutable
+class PodcastTranscriptSegmentView {
+  const PodcastTranscriptSegmentView({
+    required this.startSec,
+    required this.endSec,
+    required this.text,
+  });
+
+  final double startSec;
+  final double endSec;
+  final String text;
+
+  factory PodcastTranscriptSegmentView.fromJson(Map<String, dynamic> json) {
+    return PodcastTranscriptSegmentView(
+      startSec: (json['startSec'] as num?)?.toDouble() ?? 0,
+      endSec: (json['endSec'] as num?)?.toDouble() ?? 0,
+      text: json['text'] as String? ?? '',
+    );
+  }
+}
+
+@immutable
+class PodcastTranscriptStatusView {
+  const PodcastTranscriptStatusView({
+    required this.programId,
+    this.status = 'none',
+    this.engine,
+    this.locale,
+    this.segments = const <PodcastTranscriptSegmentView>[],
+    this.fullText,
+    this.error,
+    this.updatedAt = 0,
+  });
+
+  final String programId;
+  final String status;
+  final String? engine;
+  final String? locale;
+  final List<PodcastTranscriptSegmentView> segments;
+  final String? fullText;
+  final String? error;
+  final int updatedAt;
+
+  factory PodcastTranscriptStatusView.fromJson(Map<String, dynamic> json) {
+    final rawNested = json['transcript'];
+    final nested = rawNested is Map<String, dynamic> ? rawNested : null;
+    final rawSegs = nested?['segments'] ?? json['segments'];
+    return PodcastTranscriptStatusView(
+      programId: (json['programId'] as String?) ??
+          (nested?['programId'] as String?) ??
+          '',
+      status: json['status'] as String? ?? 'none',
+      engine: ((json['engine'] ?? nested?['engine']) as String?)?.trim(),
+      locale: ((json['language'] ?? nested?['language'] ?? json['locale']) as String?)?.trim(),
+      segments: rawSegs is List<dynamic>
+          ? rawSegs
+              .whereType<Map<String, dynamic>>()
+              .map(PodcastTranscriptSegmentView.fromJson)
+              .where((s) => s.text.isNotEmpty)
+              .toList(growable: false)
+          : const <PodcastTranscriptSegmentView>[],
+      fullText: (nested?['fullText'] as String?) ?? (json['fullText'] as String?),
+      error: (json['error'] as String?)?.trim(),
+      updatedAt: (nested?['updatedAt'] as num?)?.toInt() ??
+          (nested?['createdAt'] as num?)?.toInt() ??
+          (json['updatedAt'] as num?)?.toInt() ??
+          (json['createdAt'] as num?)?.toInt() ??
+          0,
     );
   }
 }

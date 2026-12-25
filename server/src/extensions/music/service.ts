@@ -9,7 +9,15 @@ import {
 import type { ToolRegistry } from "../../tools/registry.ts";
 import { LocalMusicProvider, type LocalTrackFile } from "./local_provider.ts";
 import { getLyricWindow } from "./lyrics.ts";
-import { NeteaseMusicProvider, type NcmApiClient } from "./netease_provider.ts";
+import {
+  NeteaseMusicProvider,
+  podcastProgramToTrack,
+  type NcmApiClient,
+} from "./netease_provider.ts";
+import {
+  DefaultPodcastTranscriber,
+  type PodcastTranscriber,
+} from "./podcast_transcriber.ts";
 import {
   ResidentMusicStore,
   sanitizeCoverUrl,
@@ -31,10 +39,17 @@ import {
   type MusicPlaybackState,
   type MusicPlaylistSummary,
   type MusicPlaylistTracksPage,
+  type MusicPodcastProgressItem,
   type MusicRecentSongItem,
+  type MusicResourceType,
   type MusicSoundTrackMode,
   type MusicTrack,
   type NeteaseAuthStatus,
+  type PodcastProgramItem,
+  type PodcastProgramsPage,
+  type PodcastRadioSummary,
+  type PodcastRecentItem,
+  type PodcastTranscriptStatus,
   type ResidentPlaybackState,
 } from "./types.ts";
 import type {
@@ -70,6 +85,7 @@ export interface MusicServiceDeps {
   cursors: MusicCursorStorage;
   getConfig: () => PsyberConfig;
   ncmClient?: NcmApiClient;
+  transcriber?: PodcastTranscriber;
   onStateBroadcast?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
   onResidentStateBroadcast?: (playback: ResidentPlaybackState, reason?: string) => void;
   onHandoverEvent?: (payload: {
@@ -127,6 +143,17 @@ function escapeMusicTagText(raw: string): string {
     .trim();
 }
 
+function formatClockTime(sec: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  }
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
 function sanitizeTrack(raw: unknown): MusicTrack | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -150,6 +177,28 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
     typeof r.durationSec === "number" && Number.isFinite(r.durationSec) && r.durationSec >= 0
       ? Math.round(r.durationSec)
       : undefined;
+  const resourceType: MusicResourceType | undefined =
+    r.resourceType === "program"
+      ? "program"
+      : r.resourceType === "song"
+        ? "song"
+        : id.startsWith("netease_dj:") || id.startsWith("rss_ep:")
+          ? "program"
+          : undefined;
+  const radioId =
+    typeof r.radioId === "string" && r.radioId.trim()
+      ? r.radioId.trim().slice(0, 128)
+      : undefined;
+  const mainTrackId =
+    typeof r.mainTrackId === "string" && r.mainTrackId.trim()
+      ? r.mainTrackId.trim().slice(0, 128)
+      : undefined;
+  const description =
+    typeof r.description === "string" && r.description.trim()
+      ? truncateCodePoints(r.description.trim(), 4000)
+      : undefined;
+  const isTrial = typeof r.isTrial === "boolean" ? r.isTrial : undefined;
+  const requiresVip = typeof r.requiresVip === "boolean" ? r.requiresVip : undefined;
   return {
     id,
     source,
@@ -161,6 +210,12 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
     ...(streamUrl ? { streamUrl } : {}),
     ...(lrcText ? { lrcText } : {}),
     ...(tlyricText ? { tlyricText } : {}),
+    ...(resourceType ? { resourceType } : {}),
+    ...(radioId ? { radioId } : {}),
+    ...(mainTrackId ? { mainTrackId } : {}),
+    ...(description ? { description } : {}),
+    ...(isTrial !== undefined ? { isTrial } : {}),
+    ...(requiresVip !== undefined ? { requiresVip } : {}),
   };
 }
 
@@ -175,6 +230,12 @@ function mergeTrackMeta(existing: MusicTrack | undefined, incoming: MusicTrack):
     streamUrl: incoming.streamUrl ?? existing.streamUrl,
     lrcText: incoming.lrcText ?? existing.lrcText,
     tlyricText: incoming.tlyricText ?? existing.tlyricText,
+    resourceType: incoming.resourceType ?? existing.resourceType,
+    radioId: incoming.radioId ?? existing.radioId,
+    mainTrackId: incoming.mainTrackId ?? existing.mainTrackId,
+    description: incoming.description ?? existing.description,
+    isTrial: incoming.isTrial ?? existing.isTrial,
+    requiresVip: incoming.requiresVip ?? existing.requiresVip,
   };
 }
 
@@ -203,6 +264,7 @@ export class MusicService {
   readonly local: LocalMusicProvider;
   readonly netease: NeteaseMusicProvider;
   readonly resident: ResidentMusicStore | null;
+  readonly transcriber: PodcastTranscriber | null;
   private state: MusicPlaybackState;
   private residentState: ResidentPlaybackState;
   private readonly knownTracks = new Map<string, MusicTrack>();
@@ -218,6 +280,8 @@ export class MusicService {
       ncmClient: deps.ncmClient,
     });
     this.resident = deps.db ? new ResidentMusicStore(deps.db, deps.clock) : null;
+    this.transcriber =
+      deps.transcriber ?? (this.resident ? new DefaultPodcastTranscriber(this.resident) : null);
     this.state = this.loadState();
     this.residentState = this.loadResidentState();
     if (this.state.currentTrack) {
@@ -364,6 +428,7 @@ export class MusicService {
       try {
         this.resident.recordHistory({
           trackId: track.id,
+          resourceType: track.resourceType,
           title: track.title,
           artist: track.artist,
           coverUrl: track.coverUrl,
@@ -409,6 +474,8 @@ export class MusicService {
     this.knownTracks.set(mergedTrack.id, mergedTrack);
     const handover = store.createHandover({
       track: mergedTrack,
+      resourceType: mergedTrack.resourceType,
+      mainTrackId: mergedTrack.mainTrackId,
       note,
     });
     const pendingCount = store.countPendingHandovers();
@@ -673,10 +740,22 @@ export class MusicService {
       return resolved;
     }
 
-    if (clean.startsWith("netease_dj:") || clean.startsWith("rss_ep:") || clean.startsWith("rss:")) {
+    if (clean.startsWith("netease_dj:")) {
+      const program = await this.netease.resolvePodcastProgram(clean, {
+        mainTrackId: hint?.mainTrackId,
+      });
+      if (!program) {
+        throw new MusicError("TRACK_NOT_FOUND", `未找到播客单集 ${clean}`, 404);
+      }
+      const merged = mergeTrackMeta(hint ?? undefined, podcastProgramToTrack(program));
+      this.knownTracks.set(merged.id, merged);
+      return merged;
+    }
+
+    if (clean.startsWith("rss_ep:") || clean.startsWith("rss:")) {
       throw new MusicError(
         "UNSUPPORTED_SOURCE",
-        "播客与外链音源播放将在下一阶段接入",
+        "RSS 外链播客音源播放将在下一阶段接入",
         400,
       );
     }
@@ -837,6 +916,211 @@ export class MusicService {
     return this.netease.likeComment(opts);
   }
 
+  // ==================== Spec 13 Phase 3：网易云播客 + 离线转写 ====================
+
+  async getSubscribedPodcasts(limit = 50, offset = 0): Promise<PodcastRadioSummary[]> {
+    this.assertEnabled();
+    return this.netease.getSubscribedPodcasts(limit, offset);
+  }
+
+  async subscribePodcast(radioId: string, subscribe: boolean): Promise<boolean> {
+    this.assertEnabled();
+    return this.netease.subscribePodcast(radioId, subscribe);
+  }
+
+  async getRecommendPodcasts(limit = 12): Promise<PodcastRadioSummary[]> {
+    this.assertEnabled();
+    return this.netease.getRecommendPodcasts(limit);
+  }
+
+  async getRecentPodcasts(limit = 30): Promise<PodcastRecentItem[]> {
+    this.assertEnabled();
+    const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+    const remoteItems = await this.netease.getRecentPodcasts(safeLimit);
+    const localProgress = this.resident ? this.resident.listPodcastProgress("user", safeLimit) : [];
+    const progressByProgram = new Map<string, MusicPodcastProgressItem>();
+    for (const p of localProgress) {
+      progressByProgram.set(p.programId, p);
+    }
+
+    const merged: PodcastRecentItem[] = [];
+    const seenPrograms = new Set<string>();
+
+    for (const item of remoteItems) {
+      if (item.programId) {
+        seenPrograms.add(item.programId);
+        const prog = progressByProgram.get(item.programId);
+        if (prog) {
+          merged.push({
+            ...item,
+            durationSec: item.durationSec > 0 ? item.durationSec : prog.durationSec,
+            positionSec: prog.positionSec,
+            completed: prog.completed,
+            playedAt: Math.max(item.playedAt, prog.updatedAt),
+          });
+          continue;
+        }
+      }
+      merged.push(item);
+    }
+
+    for (const prog of localProgress) {
+      if (seenPrograms.has(prog.programId)) continue;
+      const known = this.getKnownTrack(prog.programId);
+      merged.push({
+        programId: prog.programId,
+        radioId: prog.radioId || known?.radioId || "",
+        title: known?.title || prog.programId,
+        radioTitle: known?.album || "",
+        host: known?.artist || "主播",
+        ...(known?.coverUrl ? { coverUrl: known.coverUrl } : {}),
+        durationSec: prog.durationSec > 0 ? prog.durationSec : (known?.durationSec ?? 0),
+        ...(known?.mainTrackId ? { mainTrackId: known.mainTrackId } : {}),
+        playedAt: prog.updatedAt,
+        positionSec: prog.positionSec,
+        completed: prog.completed,
+      });
+    }
+
+    merged.sort((a, b) => b.playedAt - a.playedAt);
+    const sliced = merged.slice(0, safeLimit);
+    this.rememberTracks(
+      sliced
+        .filter((i) => i.programId)
+        .map((i) => ({
+          id: i.programId,
+          source: i.programId.startsWith("netease_dj:") ? "netease_dj" : "rss",
+          title: i.title,
+          artist: i.host || i.radioTitle || "播客",
+          ...(i.radioTitle ? { album: i.radioTitle } : {}),
+          ...(i.coverUrl ? { coverUrl: i.coverUrl } : {}),
+          ...(i.durationSec > 0 ? { durationSec: i.durationSec } : {}),
+          resourceType: "program" as const,
+          ...(i.radioId ? { radioId: i.radioId } : {}),
+          ...(i.mainTrackId ? { mainTrackId: i.mainTrackId } : {}),
+        })),
+    );
+    return sliced;
+  }
+
+  async searchPodcasts(query: string, limit = 15): Promise<PodcastRadioSummary[]> {
+    this.assertEnabled();
+    return this.netease.searchPodcasts(query, limit);
+  }
+
+  async searchVoices(query: string, limit = 15): Promise<PodcastProgramItem[]> {
+    this.assertEnabled();
+    const items = await this.netease.searchVoices(query, limit);
+    this.rememberTracks(items.map(podcastProgramToTrack));
+    return items;
+  }
+
+  async getPodcastDetail(radioId: string): Promise<PodcastRadioSummary | null> {
+    this.assertEnabled();
+    return this.netease.getPodcastDetail(radioId);
+  }
+
+  async getPodcastPrograms(
+    radioId: string,
+    opts?: { limit?: number; offset?: number; asc?: boolean },
+  ): Promise<PodcastProgramsPage> {
+    this.assertEnabled();
+    const page = await this.netease.getPodcastPrograms(radioId, opts);
+    this.rememberTracks(page.programs.map(podcastProgramToTrack));
+    return page;
+  }
+
+  async getPodcastProgramDetail(programId: string): Promise<PodcastProgramItem | null> {
+    this.assertEnabled();
+    const item = await this.netease.getPodcastProgramDetail(programId);
+    if (item) {
+      this.rememberTracks([podcastProgramToTrack(item)]);
+    }
+    return item;
+  }
+
+  getPodcastProgress(actor: "user" | "resident", programId: string): MusicPodcastProgressItem | null {
+    const store = this.requireResidentStore();
+    return store.getPodcastProgress(actor, programId);
+  }
+
+  listPodcastProgress(actor: "user" | "resident", limit = 50): MusicPodcastProgressItem[] {
+    const store = this.requireResidentStore();
+    return store.listPodcastProgress(actor, limit);
+  }
+
+  savePodcastProgress(input: {
+    actor?: "user" | "resident";
+    programId: string;
+    radioId?: string;
+    positionSec: number;
+    durationSec?: number;
+    completed?: boolean;
+  }): MusicPodcastProgressItem {
+    const store = this.requireResidentStore();
+    return store.upsertPodcastProgress({
+      actor: input.actor === "resident" ? "resident" : "user",
+      programId: input.programId,
+      radioId: input.radioId,
+      positionSec: input.positionSec,
+      durationSec: input.durationSec,
+      completed: input.completed,
+    });
+  }
+
+  private requireTranscriber(): PodcastTranscriber {
+    this.assertEnabled();
+    if (!this.transcriber) {
+      throw new MusicError("TRANSCRIBER_UNAVAILABLE", "离线播客转写服务未初始化", 500);
+    }
+    return this.transcriber;
+  }
+
+  getPodcastTranscriptStatus(programId: string): PodcastTranscriptStatus {
+    const transcriber = this.requireTranscriber();
+    return transcriber.getStatus(programId);
+  }
+
+  startPodcastTranscription(
+    programId: string,
+    opts?: { language?: string; force?: boolean },
+  ): PodcastTranscriptStatus {
+    const transcriber = this.requireTranscriber();
+    const cleanId = programId.trim();
+    const hint = this.getKnownTrack(cleanId);
+    return transcriber.startTranscription({
+      programId: cleanId,
+      language: opts?.language,
+      force: opts?.force,
+      resolveProgram: () =>
+        this.netease.resolvePodcastProgram(cleanId, {
+          mainTrackId: hint?.mainTrackId,
+          quality: "standard",
+        }),
+      fetchVoiceLyric: () => this.netease.getVoiceLyric(cleanId),
+    });
+  }
+
+  async ensurePodcastTranscript(
+    programId: string,
+    opts?: { language?: string; force?: boolean },
+  ): Promise<PodcastTranscriptStatus> {
+    const transcriber = this.requireTranscriber();
+    const cleanId = programId.trim();
+    const hint = this.getKnownTrack(cleanId);
+    return transcriber.ensureTranscript({
+      programId: cleanId,
+      language: opts?.language,
+      force: opts?.force,
+      resolveProgram: () =>
+        this.netease.resolvePodcastProgram(cleanId, {
+          mainTrackId: hint?.mainTrackId,
+          quality: "standard",
+        }),
+      fetchVoiceLyric: () => this.netease.getVoiceLyric(cleanId),
+    });
+  }
+
   isKnownTrack(trackId: string): boolean {
     const clean = trackId.trim();
     if (clean.startsWith("local:")) return true;
@@ -888,16 +1172,33 @@ export class MusicService {
         (!s.isPlaying || nowMs - s.updatedAt <= MUSIC_TRACK_PLAYING_STALE_MS)
       ) {
         const statusText = s.isPlaying ? "正在播放" : "刚暂停";
-        const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
-        const lyricParts: string[] = [];
-        if (win?.previous) lyricParts.push(`上句「${escapeMusicTagText(win.previous)}」`);
-        if (win?.current) lyricParts.push(`此刻「${escapeMusicTagText(win.current)}」`);
-        if (win?.next) lyricParts.push(`下句「${escapeMusicTagText(win.next)}」`);
-        const lyricSuffix = lyricParts.length > 0 ? ` · 歌词：${lyricParts.join(" / ")}` : "";
         const reasonSuffix = s.reason ? `（推荐语：${escapeMusicTagText(s.reason)}）` : "";
-        lines.push(
-          `唱片角${statusText}：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${lyricSuffix}`,
-        );
+        const isPodcast =
+          s.currentTrack.resourceType === "program" ||
+          s.currentTrack.id.startsWith("netease_dj:") ||
+          s.currentTrack.id.startsWith("rss_ep:");
+        if (isPodcast) {
+          const totalSec = s.durationSec || s.currentTrack.durationSec || 0;
+          const progressSuffix =
+            totalSec > 0
+              ? ` · 进度 ${formatClockTime(s.positionSec)} / ${formatClockTime(totalSec)}`
+              : s.positionSec > 0
+                ? ` · 进度 ${formatClockTime(s.positionSec)}`
+                : "";
+          lines.push(
+            `唱片角${statusText}播客：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${progressSuffix}`,
+          );
+        } else {
+          const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
+          const lyricParts: string[] = [];
+          if (win?.previous) lyricParts.push(`上句「${escapeMusicTagText(win.previous)}」`);
+          if (win?.current) lyricParts.push(`此刻「${escapeMusicTagText(win.current)}」`);
+          if (win?.next) lyricParts.push(`下句「${escapeMusicTagText(win.next)}」`);
+          const lyricSuffix = lyricParts.length > 0 ? ` · 歌词：${lyricParts.join(" / ")}` : "";
+          lines.push(
+            `唱片角${statusText}：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${lyricSuffix}`,
+          );
+        }
       }
     }
 
@@ -923,16 +1224,16 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "在网易云音乐中搜索单曲、歌单或专辑，返回带 ID 的列表，供后续 music_play、music_listen、music_playlist 或 music_resident_library 使用。",
-    tags: ["music", "song", "search", "音乐", "搜歌", "歌曲", "歌单", "唱片"],
+      "在网易云音乐中搜索单曲、歌单、专辑、播客节目或播客单集（声音），返回带 ID 的列表，供后续 music_play、music_listen、music_playlist 或 music_resident_library 使用。",
+    tags: ["music", "song", "podcast", "voice", "search", "音乐", "搜歌", "歌曲", "歌单", "播客", "声音", "唱片"],
     parameters: {
       type: "object",
       properties: {
-        query: { type: "string", description: "歌名、歌手、歌单名或关键词" },
+        query: { type: "string", description: "歌名、歌手、歌单名、播客名或关键词" },
         type: {
           type: "string",
-          enum: ["song", "playlist", "album"],
-          description: "搜索类型：song（单曲，默认）/ playlist（歌单）/ album（专辑）",
+          enum: ["song", "playlist", "album", "podcast", "voice"],
+          description: "搜索类型：song（单曲，默认）/ playlist（歌单）/ album（专辑）/ podcast（播客节目）/ voice（播客单集声音）",
         },
         limit: { type: "integer", description: "返回条数（1..20，默认 10）" },
       },
@@ -940,7 +1241,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     },
     execute: async (args) => {
       const query = typeof args.query === "string" ? args.query.trim() : "";
-      if (!query) return { ok: false, output: "请提供要搜索的歌名、歌手或关键词。" };
+      if (!query) return { ok: false, output: "请提供要搜索的歌名、歌手、播客名或关键词。" };
       const rawType = typeof args.type === "string" ? args.type.trim().toLowerCase() : "song";
       const limit =
         typeof args.limit === "number" && Number.isFinite(args.limit)
@@ -976,10 +1277,46 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         };
       }
 
-      if (rawType !== "song" && rawType !== "playlist" && rawType !== "album") {
+      if (rawType === "podcast") {
+        const radios = await service.searchPodcasts(query, limit);
+        if (radios.length === 0) {
+          return { ok: true, output: `没有找到和「${query}」相关的播客节目。` };
+        }
+        const lines = radios.map(
+          (r, idx) =>
+            `${idx + 1}. [${r.id}] 《${r.title}》 · ${r.host}（共 ${r.programCount} 期${r.category ? ` · ${r.category}` : ""}）`,
+        );
+        return {
+          ok: true,
+          output: `找到以下播客节目：\n${lines.join("\n")}\n\n可用 music_resident_library(action="subscribe_podcast", radio_id="...", title="...") 订阅到自己的播客库，或用 type="voice" 搜具体单集。`,
+        };
+      }
+
+      if (rawType === "voice") {
+        const voices = await service.searchVoices(query, limit);
+        if (voices.length === 0) {
+          return { ok: true, output: `没有找到和「${query}」相关的播客单集。` };
+        }
+        const lines = voices.map(
+          (v, idx) =>
+            `${idx + 1}. [${v.id}] ${v.host} - 《${v.title}》${v.durationSec > 0 ? `（${formatClockTime(v.durationSec)}）` : ""}`,
+        );
+        return {
+          ok: true,
+          output: `找到以下播客单集：\n${lines.join("\n")}\n\n可用 music_listen(id="...") 读转写文稿或听原声片段，或 music_play(id="...", delivery="hand_over") 递给对方。`,
+        };
+      }
+
+      if (
+        rawType !== "song" &&
+        rawType !== "playlist" &&
+        rawType !== "album" &&
+        rawType !== "podcast" &&
+        rawType !== "voice"
+      ) {
         return {
           ok: false,
-          output: `暂不支持搜索类型「${rawType}」，当前仅支持 song、playlist 或 album。`,
+          output: `暂不支持搜索类型「${rawType}」，当前仅支持 song、playlist、album、podcast 或 voice。`,
         };
       }
 
@@ -1370,7 +1707,19 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         };
       }
       if (action === "podcasts") {
-        return { ok: true, output: "对方网易云播客订阅浏览将在播客阶段接入；查看你自己订阅的播客请传 owner=\"resident\"。" };
+        const subs = await service.getSubscribedPodcasts(30, 0);
+        if (subs.length === 0) {
+          return { ok: true, output: "对方网易云账号目前没有订阅播客（或尚未登录）。" };
+        }
+        return {
+          ok: true,
+          output: subs
+            .map(
+              (r, i) =>
+                `${i + 1}. [${r.id}] 《${r.title}》 · ${r.host}（共 ${r.programCount} 期${r.lastProgramName ? ` · 最新：${r.lastProgramName}` : ""}）`,
+            )
+            .join("\n"),
+        };
       }
       if (action === "recommend" || action === "fm") {
         const tracks =

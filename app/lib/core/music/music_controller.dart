@@ -80,6 +80,8 @@ abstract class MusicPlatformBridge {
   Future<void> pause();
   Future<void> resume();
   Future<void> seek(double positionSec);
+  Future<void> setPlaybackRate(double rate);
+  Future<void> seekBy(double deltaSec);
   Future<void> stop();
   Future<void> updateMetadata({
     required String title,
@@ -173,6 +175,14 @@ class MethodChannelMusicBridge implements MusicPlatformBridge {
       _invoke('seek', {'positionSec': positionSec});
 
   @override
+  Future<void> setPlaybackRate(double rate) =>
+      _invoke('setPlaybackRate', {'rate': rate});
+
+  @override
+  Future<void> seekBy(double deltaSec) =>
+      _invoke('seekBy', {'deltaSec': deltaSec});
+
+  @override
   Future<void> stop() => _invoke('stop');
 
   @override
@@ -228,6 +238,8 @@ class MusicController extends ChangeNotifier {
   Set<String> _likedIds = <String>{};
   int _lastHandledAgentUpdatedAt = 0;
   int _lastPositionSyncMs = 0;
+  int _lastPodcastProgressSyncMs = 0;
+  double _playbackRate = 1.0;
   int _playGen = 0;
   String? _loadedTrackAudioId;
   String? _errorMessage;
@@ -260,6 +272,8 @@ class MusicController extends ChangeNotifier {
   bool get isPlaying => _localPlaying;
   double get positionSec => _localPositionSec;
   double get durationSec => _localDurationSec;
+  double get playbackRate => _playbackRate;
+  bool get isCurrentPodcast => state.currentTrack?.isPodcast == true;
   List<LrcLine> get lyrics => _lyrics;
   List<LrcLine> get translatedLyrics => _translatedLyrics;
   bool get hasTranslatedLyrics => _translatedLyrics.isNotEmpty;
@@ -784,6 +798,7 @@ class MusicController extends ChangeNotifier {
       _localPlaying = false;
       _patchLocalState(isPlaying: false);
       notifyListeners();
+      _saveCurrentPodcastProgress();
       await _bridge.pause();
       await _pushStatePatch(profile, {
         'isPlaying': false,
@@ -824,9 +839,22 @@ class MusicController extends ChangeNotifier {
     List<MusicTrackView>? queue,
     bool preserveStreamMode = false,
     bool triggerRefill = true,
+    double? startPositionSec,
   }) async {
     final profile = _getProfile();
     if (profile == null || _disposed) return false;
+    final prevTrack = state.currentTrack;
+    if (prevTrack != null && prevTrack.isPodcast && prevTrack.id != track.id) {
+      _saveCurrentPodcastProgress(
+        overrideTrack: prevTrack,
+        overridePos: _localPositionSec,
+        overrideDur: _localDurationSec,
+      );
+    }
+    if (!track.isPodcast && _playbackRate != 1.0) {
+      _playbackRate = 1.0;
+      unawaited(_bridge.setPlaybackRate(1.0));
+    }
     if (!preserveStreamMode && _streamMode != 'normal') {
       _streamMode = 'normal';
       _intelligencePlaylistId = null;
@@ -837,27 +865,50 @@ class MusicController extends ChangeNotifier {
         (state.queue.any((t) => t.id == track.id)
             ? state.queue
             : <MusicTrackView>[track, ...state.queue.take(49)]);
+    double initialPos = startPositionSec ?? 0;
     _patchLocalState(
       soundTrackMode: 'music',
       isPlaying: true,
       currentTrack: track,
       queue: nextQueue,
-      positionSec: 0,
+      positionSec: initialPos,
       durationSec: track.durationSec,
     );
     _syncLyricsAndTimingFromState(_overview.state);
     notifyListeners();
 
+    final preGen = _playGen;
+    if (track.isPodcast && startPositionSec == null) {
+      try {
+        final saved = await _api.getPodcastProgress(profile, track.id);
+        if (_disposed || _playGen != preGen) return false;
+        if (saved != null && !saved.completed && saved.positionSec > 5) {
+          final dur = saved.durationSec > 0 ? saved.durationSec : track.durationSec;
+          if (dur <= 0 || dur - saved.positionSec > 15) {
+            initialPos = saved.positionSec;
+          }
+        }
+      } catch (_) {
+        // 断点进度读取失败不阻塞起播
+      }
+    }
+    if (_disposed || _playGen != preGen) return false;
+
     final genBefore = _playGen + 1;
     try {
-      final started = await _startTrackPlayback(profile, track, positionSec: 0);
+      final started = await _startTrackPlayback(
+        profile,
+        track,
+        positionSec: initialPos,
+      );
       if (started == null || _disposed) return false;
+      _lastPodcastProgressSyncMs = DateTime.now().millisecondsSinceEpoch;
       await _pushStatePatch(profile, {
         'soundTrackMode': 'music',
         'isPlaying': started,
         'currentTrack': (_overview.state.currentTrack ?? track).toJson(),
         'queue': _overview.state.queue.map((t) => t.toJson()).toList(growable: false),
-        'positionSec': 0,
+        'positionSec': initialPos,
         'durationSec': _localDurationSec,
       });
       if (preserveStreamMode && isRoaming && triggerRefill) {
@@ -1113,6 +1164,7 @@ class MusicController extends ChangeNotifier {
 
   Future<void> stopAllPlayback() async {
     final profile = _getProfile();
+    _saveCurrentPodcastProgress();
     _playGen += 1;
     _busy = false;
     _streamMode = 'normal';
@@ -1231,6 +1283,84 @@ class MusicController extends ChangeNotifier {
     if (profile != null) {
       unawaited(_pushStatePatch(profile, {'positionSec': clamped}, structural: false));
     }
+  }
+
+  /// Spec 13 Phase 3：设置播放倍速（0.5x–2.5x，切回普通歌曲时自动归零为 1.0x）。
+  Future<void> setPlaybackRate(double rate) async {
+    final clamped = rate.clamp(0.5, 2.5).toDouble();
+    _playbackRate = clamped;
+    notifyListeners();
+    await _bridge.setPlaybackRate(clamped);
+  }
+
+  /// Spec 13 Phase 3：相对当前位置快进/快退（默认播客 ±15 秒）。
+  Future<void> seekBy(double deltaSec) async {
+    final rawTarget = _localPositionSec + deltaSec;
+    final clamped = max(
+      0.0,
+      _localDurationSec > 0 ? min(rawTarget, _localDurationSec) : rawTarget,
+    );
+    _localPositionSec = clamped;
+    _patchLocalState(positionSec: clamped);
+    notifyListeners();
+    await _bridge.seekBy(deltaSec);
+    final profile = _getProfile();
+    if (profile != null) {
+      unawaited(_pushStatePatch(profile, {'positionSec': clamped}, structural: false));
+    }
+    if (state.currentTrack?.isPodcast == true) {
+      _saveCurrentPodcastProgress(overridePos: clamped);
+    }
+  }
+
+  /// Spec 13 Phase 3：查询播客离线转写状态与文稿。
+  Future<PodcastTranscriptStatusView?> getPodcastTranscript(
+    String programId,
+  ) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return null;
+    return _api.getPodcastTranscript(profile, programId);
+  }
+
+  /// Spec 13 Phase 3：触发播客离线转写。
+  Future<PodcastTranscriptStatusView?> triggerPodcastTranscription(
+    String programId, {
+    String? locale,
+    bool force = false,
+  }) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return null;
+    return _api.triggerPodcastTranscription(
+      profile,
+      programId,
+      locale: locale,
+      force: force,
+    );
+  }
+
+  void _saveCurrentPodcastProgress({
+    bool completed = false,
+    MusicTrackView? overrideTrack,
+    double? overridePos,
+    double? overrideDur,
+  }) {
+    final profile = _getProfile();
+    final track = overrideTrack ?? state.currentTrack;
+    if (profile == null || track == null || !track.isPodcast || _disposed) return;
+    final pos = overridePos ?? _localPositionSec;
+    final dur = overrideDur ?? (_localDurationSec > 0 ? _localDurationSec : track.durationSec);
+    unawaited(
+      _api
+          .savePodcastProgress(
+            profile,
+            programId: track.id,
+            radioId: track.radioId,
+            positionSec: pos,
+            durationSec: dur > 0 ? dur : null,
+            completed: completed,
+          )
+          .catchError((_) => null),
+    );
   }
 
   Future<void> cyclePlayMode() async {
@@ -1539,6 +1669,12 @@ class MusicController extends ChangeNotifier {
             );
           }
         }
+        if (_localPlaying &&
+            state.currentTrack?.isPodcast == true &&
+            nowMs - _lastPodcastProgressSyncMs >= 15000) {
+          _lastPodcastProgressSyncMs = nowMs;
+          _saveCurrentPodcastProgress();
+        }
         break;
       case 'state':
         final playing = event['isPlaying'] == true;
@@ -1548,6 +1684,7 @@ class MusicController extends ChangeNotifier {
           notifyListeners();
           // 系统中断（如拔耳机、语音录制接管）自动暂停时同步给服务端，避免感知悬空在 playing
           if (!playing && state.soundTrackMode != 'silent') {
+            _saveCurrentPodcastProgress();
             final profile = _getProfile();
             if (profile != null) {
               unawaited(_pushStatePatch(profile, {'isPlaying': false, 'positionSec': _localPositionSec}));
@@ -1556,6 +1693,12 @@ class MusicController extends ChangeNotifier {
         }
         break;
       case 'ended':
+        if (state.currentTrack?.isPodcast == true) {
+          _saveCurrentPodcastProgress(
+            completed: true,
+            overridePos: _localDurationSec > 0 ? _localDurationSec : _localPositionSec,
+          );
+        }
         unawaited(playNext(fromEnded: true));
         break;
       case 'remoteToggle':
@@ -1574,6 +1717,12 @@ class MusicController extends ChangeNotifier {
         final target = (event['positionSec'] as num?)?.toDouble();
         if (target != null && target.isFinite) {
           unawaited(seek(target));
+        }
+        break;
+      case 'remoteSkip':
+        final delta = (event['deltaSec'] as num?)?.toDouble();
+        if (delta != null && delta.isFinite) {
+          unawaited(seekBy(delta));
         }
         break;
       case 'error':
@@ -1604,6 +1753,8 @@ class MusicController extends ChangeNotifier {
     _loadedTrackAudioId = null;
     _localPositionSec = 0;
     _localDurationSec = 0;
+    _playbackRate = 1.0;
+    _lastPodcastProgressSyncMs = 0;
     _lyrics = const <LrcLine>[];
     _translatedLyrics = const <LrcLine>[];
     _lyricsTrackId = '';
@@ -1616,6 +1767,7 @@ class MusicController extends ChangeNotifier {
     _bannerAutoHideTimer?.cancel();
     _bannerAutoHideTimer = null;
     _bannerHandover = null;
+    unawaited(_bridge.setPlaybackRate(1.0));
     unawaited(_bridge.stop());
     if (!_disposed) {
       notifyListeners();
