@@ -151,6 +151,18 @@ describe("cowatch pure-TS core: text_utils & timeline", () => {
     expect(isNoiseSubtitle("下集预告")).toBe(true);
     expect(isNoiseSubtitle("导演说今天不拍了")).toBe(false);
     expect(isNoiseSubtitle("I am so glad to be here")).toBe(false);
+    expect(isNoiseSubtitle("QXRT目")).toBe(true);
+    expect(isNoiseSubtitle("ZKP工")).toBe(true);
+    expect(isNoiseSubtitle("A8D3国")).toBe(true);
+    expect(isNoiseSubtitle("93 （a）")).toBe(true);
+    expect(isNoiseSubtitle("92 （S）")).toBe(true);
+    expect(isNoiseSubtitle("© 匙（#）")).toBe(true);
+    expect(isNoiseSubtitle("(sighs)")).toBe(false);
+    expect(isNoiseSubtitle("VIP卡")).toBe(false);
+    expect(isNoiseSubtitle("CEO说")).toBe(false);
+    expect(isNoiseSubtitle("HELLO啊")).toBe(false);
+    expect(isNoiseSubtitle("SORRY呀")).toBe(false);
+    expect(isNoiseSubtitle("我今天去KTV了")).toBe(false);
     expect(shortProgressTag("~00:13:23 / 00:41:31")).toBe("~13:23");
 
     const bilingual = ["别激动 爸爸 这对你没好处", "Calm yourself, Father, this cannot be good for you."];
@@ -226,6 +238,84 @@ describe("cowatch pure-TS core: text_utils & timeline", () => {
       "还是跟我走呢",
       "你再跟我走了",
     ]);
+
+    // 孤立单字前缀防反向覆盖 + 反向清洗（保留常见叹词前缀）
+    expect(preferCleanerSubtitle("真的吗", "甲 真的吗", { oldConf: 0.5, newConf: 0.5 })).toBe(false);
+    expect(preferCleanerSubtitle("甲 真的吗", "真的吗", { oldConf: 0.5, newConf: 0.5 })).toBe(true);
+    expect(preferCleanerSubtitle("快跑 别回头", "甲 快跑 别回头", { oldConf: 0.5, newConf: 0.5 })).toBe(false);
+    expect(preferCleanerSubtitle("甲 快跑 别回头", "快跑 别回头", { oldConf: 0.5, newConf: 0.5 })).toBe(true);
+    expect(preferCleanerSubtitle("真的吗", "喂 真的吗", { oldConf: 0.5, newConf: 0.5 })).toBe(true);
+    expect(preferCleanerSubtitle("嗯 你来了", "你来了", { oldConf: 0.5, newConf: 0.5 })).toBe(false);
+
+    // 短时单帧瞬时幻觉 A -> B -> A'（零重合字符）回滚并拒绝脏前缀覆盖
+    const bounceBuf: SubtitleRecord[] = [];
+    let bounceLast = "";
+    let bounceLastT = 0.0;
+    const bounceStream: Array<[number, string, string, number]> = [
+      [200.0, "~05:00", "怎么会变成这样", 0.5],
+      [200.35, "~05:01", "乙丙丁", 0.3],
+      [200.9, "~05:01", "甲 怎么会变成这样", 0.5],
+      // 负例 1：A 太短（< 4 字），不吞真实短对话
+      [210.0, "~05:10", "嗯", 0.5],
+      [210.35, "~05:11", "走吧", 0.3],
+      [210.9, "~05:11", "嗯", 0.5],
+      // 负例 2：B 置信度高（> 0.55），不误删
+      [220.0, "~05:20", "明天记得早点来", 0.9],
+      [220.35, "~05:21", "不去", 0.9],
+      [220.9, "~05:21", "明天记得早点来", 0.9],
+      // 负例 3：跨度超过 4s，不误删
+      [230.0, "~05:30", "现在已经太晚了", 0.5],
+      [233.0, "~05:33", "丙丁", 0.3],
+      [234.5, "~05:34", "现在已经太晚了", 0.5],
+    ];
+    for (const [ts, prog, text, conf] of bounceStream) {
+      const step = evaluateCaptureStep({
+        data: {
+          subtitles: [text],
+          visual_diff: 0.1,
+          all_ocr: [{ role: "subtitle", text, confidence: conf }],
+        },
+        nowStr: "12:00:00",
+        nowT: ts,
+        progress: prog,
+        epTitle: "合成测试电影",
+        isPaused: false,
+        lastSubtitle: bounceLast,
+        lastSceneText: "",
+        lastKfTime: ts - 10.0,
+        subtitlesBuf: bounceBuf,
+        contentMode: "drama",
+        lastSubTime: bounceLastT,
+      });
+      bounceLast = step.last_subtitle;
+      bounceLastT = step.last_sub_time;
+    }
+    expect(bounceBuf.map((s) => s.subtitle)).toEqual([
+      "怎么会变成这样",
+      "嗯",
+      "走吧",
+      "嗯",
+      "明天记得早点来",
+      "不去",
+      "明天记得早点来",
+      "现在已经太晚了",
+      "丙丁",
+      "现在已经太晚了",
+    ]);
+
+    const pack = formatContextPack({
+      episodeTitle: "合成测试电影",
+      progress: "00:05:02 / 01:00:00",
+      subtitles: [
+        { time: "12:00:00", wall_ts: 200.0, progress: "05:00", subtitle: "怎么会变成这样", ocr_conf: 0.5, _seen_count: 2 },
+        { time: "12:00:00", wall_ts: 200.35, progress: "05:01", subtitle: "乙丙丁", ocr_conf: 0.3, _seen_count: 1 },
+        { time: "12:00:01", wall_ts: 200.9, progress: "05:01", subtitle: "甲 怎么会变成这样", ocr_conf: 0.5, _seen_count: 1 },
+      ],
+      keyframes: [],
+      gridPath: "",
+      writeDisk: false,
+    });
+    expect(pack.subtitles_timeline).toEqual(["[05:00] 怎么会变成这样"]);
 
     const guard = new DramaSwitchGuard(3);
     expect(guard.shouldSwitch("护心", "嫁金钗", true)).toBe(false);

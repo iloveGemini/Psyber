@@ -414,6 +414,34 @@ const COMMON_SHORT_EN = new Set([
   "pm", "so", "to", "uh", "um", "up", "us", "vs", "we", "ya", "ye", "yo",
 ]);
 
+const COMMON_LATIN_ACRONYMS = new Set([
+  "OK", "OKAY", "VIP", "SVIP", "TV", "KTV", "DNA", "RNA", "PPT", "PDF", "USB", "URL", "APP",
+  "CPU", "GPU", "RAM", "CEO", "CFO", "CTO", "COO", "HR", "PR", "IP", "IT", "AI", "AR", "VR",
+  "UI", "UX", "ID", "IQ", "EQ", "PM", "AM", "DJ", "MC", "MV", "PV", "OP", "ED", "CV", "NP",
+  "CP", "BG", "BL", "GL", "OS", "QA", "PK", "KO", "VS", "NO", "YES", "SOS", "ATM", "GPS",
+  "ICU", "MRI", "PCR", "HIV", "GDP", "CPI", "NBA", "CBA", "MLB", "UFC", "FBI", "CIA", "USA",
+  "UK", "CN", "JP", "KR", "NYC", "LA", "SMS", "BMW", "SUV", "MPV", "DIY", "FAQ", "BGM", "OST",
+  "CG", "NG", "DVD", "CD", "PC", "MAC", "IOS", "SIM", "PIN", "OTP", "LED", "LCD", "POS", "ETC",
+  "CBD", "KFC", "BBQ", "SPA", "WIFI", "HTTP", "HTML", "JSON", "SQL", "API", "SDK", "IDE", "CSS",
+]);
+
+const COMMON_ALLCAPS_EN_SUFFIX_RE =
+  /(?:ING|TION|NESS|MENT|ABLE|ERRY|ORRY|ELLO|EASE|IGHT|OOD|INE|OVE|OME|ERE|ARE|OUR|OUT|EAR|ACK|EED|OOK|ALL|ILL|ESS)$/;
+
+/** 拦截「OEOT且」「XQK工」这类把倒置外文标线/图案强行识成大写字母串+孤立单汉字的混杂乱码 */
+function isGarbledMixedScriptSubtitle(text: string): boolean {
+  const compact = text.trim().replace(/\s+/g, "");
+  const m = /^([A-Z0-9]{3,})([\u4e00-\u9fff])$/.exec(compact) ?? /^([\u4e00-\u9fff])([A-Z0-9]{3,})$/.exec(compact);
+  if (!m) return false;
+  const asciiPart = /^[A-Z0-9]+$/.test(m[1]) ? m[1] : m[2];
+  if (COMMON_LATIN_ACRONYMS.has(asciiPart)) return false;
+  if (/^\d+$/.test(asciiPart)) return true;
+  if (/[0-9]/.test(asciiPart)) return true;
+  if (!/[AEIOU]/.test(asciiPart)) return true;
+  if (asciiPart.length >= 4 && !COMMON_ALLCAPS_EN_SUFFIX_RE.test(asciiPart)) return true;
+  return false;
+}
+
 function isValidShortLatinToken(tok: string): boolean {
   if (/^\d+$/.test(tok) || COMMON_SHORT_EN.has(tok.toLowerCase())) return true;
   if (
@@ -458,6 +486,16 @@ export function isNoiseSubtitle(text: string): boolean {
   if (NOISE_EXACT_SUBS.has(t)) return true;
   if (!/\p{L}/u.test(t)) return true;
   if (!/[\u4e00-\u9fff]/.test(t) && /^[A-Za-z0-9@◎._\-]{1,12}$/.test(t)) return true;
+  if (
+    !/[\u4e00-\u9fff]/.test(t) &&
+    /^[\dA-Za-z@◎©®™#§._\-()（）\[\]【】\s]{1,16}$/.test(t) &&
+    !/[A-Za-z]{3,}/.test(t)
+  ) {
+    return true;
+  }
+  if (/[©®™§¶†‡]/.test(t) || /[（(]\s*[#@$%^*+~=\\/|]\s*[）)]/.test(t)) {
+    return true;
+  }
   if (t.length <= 1 && !/[\u4e00-\u9fff]/.test(t)) return true;
   const hans = t.match(/[\u4e00-\u9fff]/g) || [];
   const puncts = t.match(/[:：\-—/\\()（）\[\]【】「」『』<>›‹•·_=+|~]/g) || [];
@@ -466,6 +504,7 @@ export function isNoiseSubtitle(text: string): boolean {
   }
   if (CREDITS_OR_TRAILER_LINE_RE.test(t)) return true;
   if (NOISE_SUBTITLE_KEYWORDS.some((kw) => t.includes(kw))) return true;
+  if (isGarbledMixedScriptSubtitle(t)) return true;
   if (isGarbledLatinSubtitle(t)) return true;
   return isGarbledSubtitle(t);
 }
@@ -1142,6 +1181,35 @@ function compareTuples(a: [number, number], b: [number, number]): number {
   return a[1] - b[1];
 }
 
+const COMMON_EDGE_INTERJECTION_HAN = new Set(
+  Array.from("嗯啊哦诶哎喂嘿呵哇嘛呢吧呀哟哼嘘好行对是不来去"),
+);
+
+/** 判断 candidate 是否仅在 base 首尾多出一个非叹词、空格隔开的孤立单汉字（典型校徽/贴片误识前缀） */
+function hasExtraIsolatedEdgeHan(base: string, candidate: string): boolean {
+  const b = base.trim();
+  const c = candidate.trim();
+  const bNorm = b.replace(SUB_PUNCT_RE, "");
+  const cNorm = c.replace(SUB_PUNCT_RE, "");
+  if (!bNorm || cNorm.length !== bNorm.length + 1) return false;
+
+  const leadMatch = /^([\u4e00-\u9fff])\s+/.exec(c);
+  if (leadMatch && !/^[\u4e00-\u9fff]\s+/.test(b)) {
+    const ch = leadMatch[1];
+    if (!COMMON_EDGE_INTERJECTION_HAN.has(ch) && cNorm.startsWith(ch) && cNorm.slice(1) === bNorm) {
+      return true;
+    }
+  }
+  const trailMatch = /\s+([\u4e00-\u9fff])$/.exec(c);
+  if (trailMatch && !/\s+[\u4e00-\u9fff]$/.test(b)) {
+    const ch = trailMatch[1];
+    if (!COMMON_EDGE_INTERJECTION_HAN.has(ch) && cNorm.endsWith(ch) && cNorm.slice(0, -1) === bNorm) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function preferCleanerSubtitle(
   oldText: string,
   newText: string,
@@ -1197,9 +1265,14 @@ export function preferCleanerSubtitle(
   if (
     newSpaces < oldSpaces &&
     (newNorm.length >= oldNorm.length ||
-      (newNorm.length + 1 === oldNorm.length && /\s+[\u4e00-\u9fff]$/.test(bodyOld)))
+      (newNorm.length + 1 === oldNorm.length && /\s+[\u4e00-\u9fff]$/.test(bodyOld)) ||
+      hasExtraIsolatedEdgeHan(bodyNew, bodyOld))
   ) {
     return true;
+  }
+
+  if (hasExtraIsolatedEdgeHan(bodyOld, bodyNew)) {
+    return false;
   }
 
   if (newNorm.length > oldNorm.length && oldNorm && newNorm.includes(oldNorm)) {

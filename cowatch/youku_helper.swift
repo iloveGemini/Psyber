@@ -772,6 +772,170 @@ func filterSubtitlesByLang(_ lines: [String], subtitleLang: String) -> (filtered
     return (lines, bilingualDetected)
 }
 
+private func strippedSubtitleCoreLength(_ text: String) -> Int {
+    let stripped = text.replacingOccurrences(
+        of: "[\\s\\p{P}\\p{S}]+",
+        with: "",
+        options: .regularExpression
+    )
+    return stripped.count
+}
+
+private func isLeadingDashDialogue(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.hasPrefix("-") || trimmed.hasPrefix("—") || trimmed.hasPrefix("–")
+}
+
+/// 判定 OCR 文本框在像素坐标系下是否明显倾斜或倒置。
+/// 影视剧正片字幕均为后期水平叠字（基线倾角接近 0°），倾斜手机屏幕/纸张/地面喷字通常 >= 10°。
+private func isTiltedSubtitleObservation(
+    _ obs: VNRecognizedTextObservation,
+    imageWidth: Double,
+    imageHeight: Double,
+    maxAngleDeg: Double = 6.0
+) -> Bool {
+    let bl = obs.bottomLeft
+    let br = obs.bottomRight
+    let dx = Double(br.x - bl.x) * imageWidth
+    let dy = Double(br.y - bl.y) * imageHeight
+    // 过窄单字框易受像素取整影响产生伪斜率，仅对足够宽的横排文本框判定倾角
+    guard abs(dx) >= 32.0 else { return false }
+    if dx < 0 { return true }
+    let angleDeg = abs(atan2(dy, dx) * 180.0 / .pi)
+    return angleDeg > maxAngleDeg
+}
+
+/// 影视剧模式下过滤混入字幕区的孤立低置信度非字幕杂物框（如校服胸徽、地面喷字残片），
+/// 同时保留正常双行字幕、双语字幕、同基线分段对白与居中短台词。
+private func filterDramaSubtitleItems<T>(
+    _ items: [T],
+    videoBottomY: Double,
+    videoH: Double,
+    extract: (T) -> (text: String, x: Double, y: Double, w: Double, h: Double, conf: Double),
+    sameLine: (T, T) -> Bool
+) -> [T] {
+    guard !items.isEmpty else { return [] }
+    let safeVideoH = max(0.28, videoH)
+    let metas = items.map(extract)
+
+    var anchorIdx = 0
+    var bestScore = -1e9
+    for (idx, m) in metas.enumerated() {
+        let coreLen = strippedSubtitleCoreLength(m.text)
+        let relY = (m.y - videoBottomY) / safeVideoH
+        let midX = m.x + m.w / 2.0
+        let centerErr = abs(midX - 0.50)
+        let lenScore = min(14.0, Double(coreLen)) * 1.4
+        let centerScore = (1.0 - min(1.0, centerErr * 3.0)) * 5.0
+        let lowScore = (1.0 - min(1.0, max(0.0, relY) * 3.0)) * 3.0
+        let confScore = m.conf * 2.5
+        let score = lenScore + centerScore + lowScore + confScore
+        if score > bestScore {
+            bestScore = score
+            anchorIdx = idx
+        }
+    }
+
+    let anchorItem = items[anchorIdx]
+    let anchor = metas[anchorIdx]
+    let anchorCoreLen = strippedSubtitleCoreLength(anchor.text)
+    let anchorMidX = anchor.x + anchor.w / 2.0
+    let anchorRelY = (anchor.y - videoBottomY) / safeVideoH
+    let anchorMaxY = anchor.y + anchor.h
+
+    // 情形 1：无明显居中主字幕行（例如空镜里只误识出胸徽或地面喷字），仅剔除偏高/偏边且短小或极低置信度的孤立框
+    if items.count == 1 || (anchorCoreLen <= 2 && abs(anchorMidX - 0.50) > 0.14) {
+        return zip(items, metas).compactMap { item, m in
+            let coreLen = strippedSubtitleCoreLength(m.text)
+            let relY = (m.y - videoBottomY) / safeVideoH
+            let midX = m.x + m.w / 2.0
+            let centerErr = abs(midX - 0.50)
+            if coreLen <= 3 {
+                if relY > 0.15 && (centerErr > 0.14 || m.conf <= 0.45) {
+                    return nil
+                }
+                if centerErr > 0.18 && m.conf <= 0.55 {
+                    return nil
+                }
+                if coreLen <= 1 && !isSubstantialNonCjkText(m.text) && m.h > 0.080 && m.conf <= 0.50 {
+                    return nil
+                }
+                if m.conf <= 0.35 && (relY > 0.13 || centerErr > 0.12) {
+                    return nil
+                }
+            } else if relY > 0.16 && m.conf <= 0.35 && centerErr > 0.10 {
+                return nil
+            }
+            return item
+        }
+    }
+
+    // 情形 2：已有明确居中主字幕行时，剔除位置脱节或把居中度明显拉偏的孤立杂物框
+    let sameLineIndices = items.indices.filter { sameLine(items[$0], anchorItem) }
+    var kept: [T] = []
+    for (idx, item) in items.enumerated() {
+        if idx == anchorIdx {
+            kept.append(item)
+            continue
+        }
+        let m = metas[idx]
+        let coreLen = strippedSubtitleCoreLength(m.text)
+        let midX = m.x + m.w / 2.0
+        let centerErr = abs(midX - 0.50)
+        let relY = (m.y - videoBottomY) / safeVideoH
+
+        if sameLine(item, anchorItem) {
+            if coreLen <= 1 && containsHan(m.text) && !isLeadingDashDialogue(m.text) {
+                let others = sameLineIndices.filter { $0 != idx }
+                if !others.isEmpty {
+                    let otherMinX = others.map { metas[$0].x }.min()!
+                    let otherMaxX = others.map { metas[$0].x + metas[$0].w }.max()!
+                    let gap = max(otherMinX - (m.x + m.w), m.x - otherMaxX)
+                    let minGap = max(0.035, anchor.h * 0.75)
+                    let otherCenterErr = abs((otherMinX + otherMaxX) / 2.0 - 0.50)
+                    let combinedMinX = min(otherMinX, m.x)
+                    let combinedMaxX = max(otherMaxX, m.x + m.w)
+                    let combinedCenterErr = abs((combinedMinX + combinedMaxX) / 2.0 - 0.50)
+                    let badScale = m.h > anchor.h * 1.35 || m.h < anchor.h * 0.65
+                    if gap >= minGap && combinedCenterErr > otherCenterErr + 0.025 && (m.conf <= 0.55 || badScale) {
+                        continue
+                    }
+                }
+            }
+            kept.append(item)
+            continue
+        }
+
+        let maxY = m.y + m.h
+        let gapY = max(m.y - anchorMaxY, anchor.y - maxY)
+        let maxLineGap = max(0.038, anchor.h * 0.85)
+        let badScale = m.h > anchor.h * 1.45 || m.h < anchor.h * 0.55
+
+        if gapY > maxLineGap {
+            let isAboveAnchor = m.y > anchorMaxY
+            let looksLikeSubtitle = coreLen >= 3 && centerErr <= 0.12 && !badScale && m.conf >= 0.50
+            if isAboveAnchor && (!looksLikeSubtitle || gapY > maxLineGap * 1.8) {
+                continue
+            }
+            if !isAboveAnchor && (!looksLikeSubtitle || gapY > maxLineGap * 2.2) {
+                continue
+            }
+        }
+        if coreLen <= 2 && centerErr > 0.14 {
+            continue
+        }
+        if coreLen <= 2 && (m.conf <= 0.45 || badScale) && centerErr > 0.08 {
+            continue
+        }
+        if badScale && centerErr > 0.12 && relY > max(anchorRelY, 0.10) {
+            continue
+        }
+        kept.append(item)
+    }
+
+    return kept
+}
+
 func upscaleCGImage(_ img: CGImage, scale: Int = 2) -> CGImage? {
     let nw = img.width * scale
     let nh = img.height * scale
@@ -920,8 +1084,11 @@ func runAnalysis(
 
     let textReq = VNRecognizeTextRequest()
     textReq.recognitionLevel = .accurate
-    textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ko-KR", "ja-JP"]
     textReq.usesLanguageCorrection = true
+    if #available(macOS 13.0, *) {
+        textReq.automaticallyDetectsLanguage = true
+    }
 
     let faceReq = VNDetectFaceRectanglesRequest()
 
@@ -942,7 +1109,7 @@ func runAnalysis(
         if sharedTitleNoiseRegex?.firstMatch(in: cleaned, range: range) != nil {
             return false
         }
-        let hasCJK = cleaned.range(of: "\\p{Han}", options: .regularExpression) != nil
+        let hasCJK = cleaned.range(of: "[\\p{Han}\\p{Hangul}\\p{Hiragana}\\p{Katakana}]", options: .regularExpression) != nil
         if !hasCJK && cleaned.count < 4 { return false }
         return true
     }
@@ -950,7 +1117,9 @@ func runAnalysis(
     var titleCandidate: (text: String, x: CGFloat, y: CGFloat)? = nil
 
     let observations = textReq.results ?? []
-    var parsedObs: [(text: String, conf: Float, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, midX: CGFloat, maxY: CGFloat, isWatermarkBrand: Bool, isProgressMatch: Bool)] = []
+    let imgWidthD = Double(cgImage.width)
+    let imgHeightD = Double(cgImage.height)
+    var parsedObs: [(text: String, conf: Float, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, midX: CGFloat, maxY: CGFloat, isWatermarkBrand: Bool, isProgressMatch: Bool, isTilted: Bool)] = []
 
     for obs in observations {
         guard let candidate = obs.topCandidates(1).first else { continue }
@@ -999,7 +1168,8 @@ func runAnalysis(
             midX: midX,
             maxY: maxY,
             isWatermarkBrand: isWatermarkBrand,
-            isProgressMatch: isProgressMatch
+            isProgressMatch: isProgressMatch,
+            isTilted: isTiltedSubtitleObservation(obs, imageWidth: imgWidthD, imageHeight: imgHeightD)
         ))
     }
 
@@ -1275,7 +1445,10 @@ func runAnalysis(
         } else if y <= subtitleMaxY && (x > 0.68 || midX > 0.72 || isLeftCornerAd) {
             role = "corner_ad"
         } else if (y >= 0.008 || maxY >= 0.045) && y <= subtitleMaxY && !isVarietyFlowerBox && !isOversizedPropBox && midX >= 0.20 && midX <= 0.88 && x < 0.68 {
-            if !isSubtitleNoise(text) && !(effectiveMode == "variety" && isVarietyBannerOrnament(text)) {
+            if effectiveMode != "variety" && item.isTilted {
+                // 影视剧模式下倾斜/倒置文字多为画面内手机屏幕、书信或地面喷字，不混入台词
+                role = "tilted_prop"
+            } else if !isSubtitleNoise(text) && !(effectiveMode == "variety" && isVarietyBannerOrnament(text)) {
                 subtitleItems.append((text: text, x: Double(x), y: Double(y), w: Double(w), h: Double(h), conf: Double(item.conf)))
                 role = "subtitle"
             } else {
@@ -1377,8 +1550,11 @@ func runAnalysis(
     func ocrSubtitleBand(_ img: CGImage, cropX: Double, cropYBottom: Double, cropW: Double, cropH: Double, allowTallSpeaker: Bool = false) -> [SubItem] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
-        req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ko-KR", "ja-JP"]
         req.usesLanguageCorrection = true
+        if #available(macOS 13.0, *) {
+            req.automaticallyDetectsLanguage = true
+        }
         try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
         var items: [SubItem] = []
         for obs in (req.results ?? []) {
@@ -1566,6 +1742,29 @@ func runAnalysis(
             }
         }
         subtitleItems = deduped
+    }
+
+    if effectiveMode != "variety" && !subtitleItems.isEmpty {
+        let beforeCount = subtitleItems.count
+        subtitleItems = filterDramaSubtitleItems(
+            subtitleItems,
+            videoBottomY: videoBottomD,
+            videoH: videoHD,
+            extract: { (text: $0.text, x: $0.x, y: $0.y, w: $0.w, h: $0.h, conf: $0.conf) },
+            sameLine: sameSubtitleLine
+        )
+        if subtitleItems.count < beforeCount {
+            // 同步将剔除框在 allTexts 中的 role 降级为 filtered_noise，防止低置信度杂物拉低整句 ocr_conf 统计
+            let keptKeys = Set(subtitleItems.map { "\(round($0.x * 1000) / 1000)|\(round($0.y * 1000) / 1000)|\($0.text)" })
+            for i in allTexts.indices {
+                if (allTexts[i]["role"] as? String) == "subtitle" {
+                    let key = "\(allTexts[i]["x"] ?? 0)|\(allTexts[i]["y"] ?? 0)|\(allTexts[i]["text"] ?? "")"
+                    if !keptKeys.contains(key) {
+                        allTexts[i]["role"] = "filtered_noise"
+                    }
+                }
+            }
+        }
     }
 
     if effectiveMode == "variety" && !subtitleItems.isEmpty {
@@ -3751,8 +3950,11 @@ func runFastSubtitleCheck(
 
     let textReq = VNRecognizeTextRequest()
     textReq.recognitionLevel = .accurate
-    textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ko-KR", "ja-JP"]
     textReq.usesLanguageCorrection = true
+    if #available(macOS 13.0, *) {
+        textReq.automaticallyDetectsLanguage = true
+    }
     try? VNImageRequestHandler(cgImage: bandImg, options: [:]).perform([textReq])
 
     let varietyBadgeMinY = videoBottomY + 0.025 * videoH
@@ -3762,6 +3964,8 @@ func runFastSubtitleCheck(
     var isPaused = false
     var bottomProgressMaxY = 0.0
     var rawFastObs: [(text: String, x: Double, y: Double, w: Double, h: Double, midX: Double, maxY: Double, conf: Double)] = []
+    let bandW = Double(bandImg.width)
+    let bandH = Double(bandImg.height)
 
     for obs in (textReq.results ?? []) {
         guard let cand = obs.topCandidates(1).first else { continue }
@@ -3769,6 +3973,9 @@ func runFastSubtitleCheck(
         if text.isEmpty { continue }
         if sharedPauseKeywords.contains(where: { text.contains($0) }) {
             isPaused = true
+            continue
+        }
+        if !isVariety && isTiltedSubtitleObservation(obs, imageWidth: bandW, imageHeight: bandH) {
             continue
         }
         let b = obs.boundingBox
@@ -3793,7 +4000,8 @@ func runFastSubtitleCheck(
         rawFastObs.append((text: text, x: x, y: y, w: w, h: h, midX: midX, maxY: maxY, conf: Double(cand.confidence)))
     }
 
-    var items: [(text: String, x: Double, y: Double, h: Double)] = []
+    typealias FastSubItem = (text: String, x: Double, y: Double, w: Double, h: Double, conf: Double)
+    var items: [FastSubItem] = []
     for ob in rawFastObs {
         let isSpeakerBadge = isVariety
             && ob.y >= varietyBadgeMinY && ob.y <= varietyBadgeMaxY && ob.maxY <= varietyBadgeTopY
@@ -3811,13 +4019,10 @@ func runFastSubtitleCheck(
         if !((ob.y >= 0.008 || ob.maxY >= 0.045) && ob.y <= subtitleMaxY && ob.midX >= 0.20 && ob.midX <= 0.88) { continue }
         if ob.text.range(of: "\\p{Han}", options: .regularExpression) == nil && ob.conf < 0.50 { continue }
 
-        items.append((text: ob.text, x: ob.x, y: ob.y, h: ob.h))
+        items.append((text: ob.text, x: ob.x, y: ob.y, w: ob.w, h: ob.h, conf: ob.conf))
     }
 
-    func sameFastLine(
-        _ a: (text: String, x: Double, y: Double, h: Double),
-        _ b: (text: String, x: Double, y: Double, h: Double)
-    ) -> Bool {
+    func sameFastLine(_ a: FastSubItem, _ b: FastSubItem) -> Bool {
         let overlap = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
         let minH = max(0.001, min(a.h, b.h))
         if overlap >= 0.35 * minH {
@@ -3828,6 +4033,16 @@ func runFastSubtitleCheck(
         return abs(midA - midB) <= min(0.035, max(a.h, b.h) * 0.65)
     }
 
+    if !isVariety && !items.isEmpty {
+        items = filterDramaSubtitleItems(
+            items,
+            videoBottomY: videoBottomY,
+            videoH: videoH,
+            extract: { $0 },
+            sameLine: sameFastLine
+        )
+    }
+
     items.sort { a, b in
         if sameFastLine(a, b) {
             return a.x < b.x
@@ -3835,7 +4050,7 @@ func runFastSubtitleCheck(
         return (a.y + a.h / 2.0) > (b.y + b.h / 2.0)
     }
 
-    var groupedLines: [[(text: String, x: Double, y: Double, h: Double)]] = []
+    var groupedLines: [[FastSubItem]] = []
     for item in items {
         if let lastLine = groupedLines.last, lastLine.contains(where: { sameFastLine($0, item) }) {
             groupedLines[groupedLines.count - 1].append(item)

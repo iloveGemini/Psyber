@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-25（伴看标题清洗年份消歧 + TMDB `sourceAliases` 永久绑定 + 飞牛播放器识别）。
+> 最后更新：2026-12-25（伴看影视剧 OCR 字幕噪音修复 + 标题清洗年份消歧 + TMDB `sourceAliases` 永久绑定 + 飞牛播放器识别）。
 
 ## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1–2 已验收，待 Phase 3）
 
 ### 已完成
+- **伴看影视剧 OCR 字幕噪音修复与韩/日语支持（`cowatch/` + `server/`，2026-12-25）**：`youku_helper.swift` 新增 `isTiltedSubtitleObservation`（按像素基线倾角 `> 6°` 或倒置剔除倾斜手机屏幕/地面喷字等非水平文字，全量标 `tilted_prop`、快通道同步拦截）与 `filterDramaSubtitleItems`（全量与快通道复用，过滤偏离居中主字幕带或拉偏居中度的孤立低置信度杂物框如校徽，保护双行/双语/同基线分段对白与居中短台词，剔除框降级为 `filtered_noise` 防拉低 `ocr_conf`），并为三处 `VNRecognizeTextRequest` 补齐 `ko-KR`/`ja-JP` 识别语言与 `automaticallyDetectsLanguage = true`（`macOS 13+`）、放宽 `isPlausibleOcrTitle` 对韩文/日文假名短字卡的长度限制；`text_utils.ts` 新增 `isGarbledMixedScriptSubtitle`（拦「无意义大写串+孤立单汉字」混杂乱码）、补强非中文数字/括号/版权图标乱码过滤与 `hasExtraIsolatedEdgeHan`（`preferCleanerSubtitle` 拒让孤立非叹词前缀覆盖干净台词并支持反向剥离）；`timeline.ts` 新增 `isTransientHallucinationBounce` 补齐 `A -> B -> A'` 短时单帧零重合幻觉剔除；`cowatch_core.test.ts` 补齐合成回归用例。
 - **伴看本地文件名清洗、TMDB 年份消歧与原名永久绑定（`docs/` + `server/` + `app/`，2026-12-25）**：同步 `docs/API.md` 与 `docs/spec/07-activity-hub.md`；`text_utils.ts` 修复 `E\s*\d+` 误切 `Love 2025 -> Lov`、`cleanEpisodeTitle` 剥离前导 `【中字】` 类标签、`extractDramaName` 保护《【我推的孩子】 第1集》类标题并新增 `extractTitleAndYearHint` 拆出发布年份（保留 `2046` 等纯年份片名）；`tmdb.ts` 的 `pickBestTmdbCandidate` 支持按年份消歧；`hub_items.meta.sourceAliases`（上限 20 去重，不建新表）保存原名↔规范 TMDB 片名映射，`findItemByTitle("screen", ...)` 与 `enrichItem`（改名自动留原名并回调伴看）全链路打通；新增 `POST /api/v1/activities/cinema/bind` 并在 `/cast/import` 支持 `bindTmdb`，`cinema.ts`/`engine.ts`/`in_process_bridge.ts` 接入 `resolveCanonicalDrama` 与 `bindDramaAlias`（保留字幕/帧缓冲不中断观看）；Flutter 导入主演表弹窗新增一键「绑定」与「导入并绑定 (N)」。
 - **伴看 `cowatch` 接入飞牛播放器（`cowatch/` + `server/`，2026-12-25）**：在 `youku_helper.swift`、`windows.ts` 与 `text_utils.ts` 加入「飞牛播放器」白名单与通用窗口标题过滤（避免误匹配「飞牛网盘」等网页及把固定窗名当片名）；新增 `getFeiniuPlayerAXMeta` 从 iPad Flutter 语义树精确提取片名与 `HH:MM:SS / HH:MM:SS` 进度（仅在同时存在进度条文本时采信片名，防误抓「视频质量」弹层），并在控制栏自动隐藏/macOS 26.5.1 限制未签名二进制读取 `MediaRemote` 时保留同窗口已确认片名（绝不采信其失真的 `MediaRemote` 进度/时长/暂停态）；`cowatch_core.test.ts` 补齐识别/防误判/标题过滤用例。
 - **Spec 13 Phase 2 · 唱片机双人数据解耦、持久化递歌与「TA 的」分区（`docs/` + `prompts/` + `server/` + `app/`，2026-12-25）**：
@@ -82,6 +83,7 @@
 - **Spec 12 Phase 3（影院独看记录 + 客户端原生拉起视频 App）**及实机观察收口。
 
 ## 2. 验证结果
+- **`cowatch/` & `server/` OCR 噪音修复（2026-12-25）**：`swiftc -O` 重编译 `cowatch/youku_helper` 通过，`bun run typecheck` 零错误，`cowatch_core` + `cinema_activity` **30/30 pass**（733 断言）；合成 `12°` 倾斜文本验证准确标为 `tilted_prop` 且水平字幕保留，本地关键帧复测孤立校徽框降级为 `filtered_noise`。
 - **`server/` & `cowatch/`（2026-12-25）**：`bun run typecheck` 零错误；全量 `bun test` 452 项中 451 过、修好 `【我推的孩子】` 括号保护后复跑 `cowatch_core`/`hub_shelf`/`cinema_activity` **45/45 pass**（1029 断言，含年份消歧与 `sourceAliases` 永久绑定端到端回归）；`youku_helper.swift`（`swiftc -O`）重编译通过并实机 `--list-windows`/单帧/`--daemon` 联通。
 - **`app/`（2026-12-25）**：`flutter analyze --no-pub` 零问题；全量 `flutter test --no-pub` **191/191 pass**（含主演表弹窗「绑定」与「导入并绑定 (1)」回归）；`swiftc -parse` 验证 macOS/iOS 原生 Runner 零语法错误（含 iOS `arm64-apple-ios16.0` 目标）。
 - **`server/` & `app/` 云端备份（2026-12-23）**：`cloud_backup` + `runtime_boot_and_backup` **12/12 pass**（151 断言）；`cloud_backup_settings_test.dart` **3/3 pass**（`psyber_app_test.dart` 前序 **93/93 pass**）。
