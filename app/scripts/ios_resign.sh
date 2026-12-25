@@ -751,14 +751,25 @@ if [[ "${NEED_RENEW}" == "true" ]]; then
   MATCHING_ALL_TEAM_BUNDLE="$(list_matching_managed_profiles "${BUNDLE_ID}" "${EFFECTIVE_TEAM}" "" || true)"
 fi
 
+XCODE_DESTINATION="generic/platform=iOS"
+USE_DEVICE_DESTINATION="false"
+if [[ -n "${TARGET_UDID}" && "${SKIP_PROBE}" != "true" ]]; then
+  XCODE_DESTINATION="id=${TARGET_UDID}"
+  USE_DEVICE_DESTINATION="true"
+fi
+
 XCODE_ARGS=(
   -workspace Runner.xcworkspace
   -scheme Runner
   -configuration "${XCODE_CONFIG}"
-  -destination "generic/platform=iOS"
+  -destination "${XCODE_DESTINATION}"
   -derivedDataPath "${IOS_DERIVED_DATA_DIR}"
   -allowProvisioningUpdates
 )
+if [[ "${USE_DEVICE_DESTINATION}" == "true" ]]; then
+  # 续签时配合具体设备 destination 自动登记/刷新设备描述文件，避免 generic 目标报 "Your team has no devices"
+  XCODE_ARGS+=( -allowProvisioningDeviceRegistration )
+fi
 if [[ -n "${IOS_DEVELOPMENT_TEAM}" ]]; then
   XCODE_ARGS+=( "DEVELOPMENT_TEAM=${IOS_DEVELOPMENT_TEAM}" )
 fi
@@ -804,13 +815,29 @@ if [[ "${NEED_RENEW}" == "true" && -n "${MATCHING_ALL_TEAM_BUNDLE}" ]]; then
   done <<< "${MATCHING_ALL_TEAM_BUNDLE}"
 fi
 
-log_msg "INFO" "开始执行 xcodebuild 编译与签名（-allowProvisioningUpdates，强制刷新缓存=${NEED_RENEW}）..."
-if ! (cd "${APP_DIR}/ios" && xcodebuild "${XCODE_ARGS[@]}") >>"${LOG_FILE}" 2>&1; then
+log_msg "INFO" "开始执行 xcodebuild 编译与签名（destination=${XCODE_DESTINATION}，-allowProvisioningUpdates，强制刷新缓存=${NEED_RENEW}）..."
+XCODE_OUT="${TMP_DIR}/xcodebuild.log"
+if ! (cd "${APP_DIR}/ios" && xcodebuild "${XCODE_ARGS[@]}") >"${XCODE_OUT}" 2>&1; then
+  cat "${XCODE_OUT}" >>"${LOG_FILE}"
   restore_backed_up_profiles
-  log_msg "ERROR" "xcodebuild 编译或签名失败（常见原因：Xcode Apple ID 登录过期，需打开 Xcode 重新登录），请查看 ${LOG_FILE}"
-  [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]] && notify_macos "Psyber iOS 续签失败" "签名或编译报错，请打开 Xcode 检查 Apple ID 登录态或查看日志"
+  FIRST_ERR="$(grep -m 1 -E ': error:|xcodebuild: error:' "${XCODE_OUT}" | sed -E 's/^.*error:[[:space:]]*//' | cut -c1-180 || true)"
+  ERR_HINT="请查看 ${LOG_FILE}"
+  if printf '%s' "${FIRST_ERR}" | grep -qi "No Accounts"; then
+    ERR_HINT="请在 Xcode → Settings → Accounts 重新登录 Apple ID"
+  elif printf '%s' "${FIRST_ERR}" | grep -qi "timed out"; then
+    ERR_HINT="连接 Apple 签名服务器超时，请检查网络或代理设置后重试"
+  elif printf '%s' "${FIRST_ERR}" | grep -qi "no devices"; then
+    ERR_HINT="Apple 团队未识别到可用设备，请确认 Xcode 账号与目标设备一致并保持设备在线"
+  fi
+  if [[ -n "${FIRST_ERR}" ]]; then
+    log_msg "ERROR" "xcodebuild 编译或签名失败：${FIRST_ERR}（${ERR_HINT}）"
+  else
+    log_msg "ERROR" "xcodebuild 编译或签名失败（${ERR_HINT}）"
+  fi
+  [[ "${IOS_NOTIFY_ON_FAILURE}" == "true" ]] && notify_macos "Psyber iOS 续签失败" "${ERR_HINT}"
   exit 1
 fi
+cat "${XCODE_OUT}" >>"${LOG_FILE}"
 
 if [[ ! -d "${APP_PATH}" ]]; then
   restore_backed_up_profiles
