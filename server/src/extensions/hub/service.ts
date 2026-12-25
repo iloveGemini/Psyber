@@ -31,49 +31,7 @@ import {
   searchNeteaseMusicCandidates,
 } from "./music_netease.ts";
 
-/**
- * 规范化并校验架子作品绑定的 memory/threads 相对路径。
- * - 传 null / undefined / 空串时返回 null（用于解绑）
- * - 允许自动兼容 memory/threads/... 或 ./threads/... 及反斜杠
- * - 拒绝路径穿越、绝对路径、控制字符、非 threads/ 前缀或非 .md 后缀
- */
-export function normalizeMemoryThreadPath(raw: string | null | undefined): string | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw !== "string") {
-    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径必须是字符串或空值", 400);
-  }
-  let p = raw.trim().replace(/\\/g, "/");
-  if (!p) return null;
-  if (/[\x00-\x1f\x7f]/.test(p)) {
-    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法控制字符", 400);
-  }
-  if (p.startsWith("/")) {
-    throw new HubError(
-      "INVALID_MEMORY_THREAD_PATH",
-      "关联笔记路径必须是相对于 memory/ 的路径（如 threads/foo.md）",
-      400,
-    );
-  }
-  while (p.startsWith("./")) {
-    p = p.slice(2);
-  }
-  if (p.startsWith("memory/")) {
-    p = p.slice("memory/".length);
-  }
-  p = p.replace(/\/+/g, "/");
-  const segments = p.split("/");
-  if (segments.some((seg) => seg === ".." || seg === "." || seg.length === 0)) {
-    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法段或路径穿越", 400);
-  }
-  if (!p.startsWith("threads/") || !p.toLowerCase().endsWith(".md") || p.toLowerCase().endsWith("/.md")) {
-    throw new HubError(
-      "INVALID_MEMORY_THREAD_PATH",
-      "关联笔记路径必须指向 threads/ 下的 .md 文件（如 threads/xxx.md）",
-      400,
-    );
-  }
-  return p;
-}
+import { extractTitleAndYearHint } from "../cinema/cowatch/text_utils.ts";
 import {
   buildEpisodePlotBody,
   collectCinemaSessionPlotGroups,
@@ -136,6 +94,50 @@ import {
   type HubUnreadReason,
   type TmdbSearchCandidate,
 } from "./types.ts";
+
+/**
+ * 规范化并校验架子作品绑定的 memory/threads 相对路径。
+ * - 传 null / undefined / 空串时返回 null（用于解绑）
+ * - 允许自动兼容 memory/threads/... 或 ./threads/... 及反斜杠
+ * - 拒绝路径穿越、绝对路径、控制字符、非 threads/ 前缀或非 .md 后缀
+ */
+export function normalizeMemoryThreadPath(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径必须是字符串或空值", 400);
+  }
+  let p = raw.trim().replace(/\\/g, "/");
+  if (!p) return null;
+  if (/[\x00-\x1f\x7f]/.test(p)) {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法控制字符", 400);
+  }
+  if (p.startsWith("/")) {
+    throw new HubError(
+      "INVALID_MEMORY_THREAD_PATH",
+      "关联笔记路径必须是相对于 memory/ 的路径（如 threads/foo.md）",
+      400,
+    );
+  }
+  while (p.startsWith("./")) {
+    p = p.slice(2);
+  }
+  if (p.startsWith("memory/")) {
+    p = p.slice("memory/".length);
+  }
+  p = p.replace(/\/+/g, "/");
+  const segments = p.split("/");
+  if (segments.some((seg) => seg === ".." || seg === "." || seg.length === 0)) {
+    throw new HubError("INVALID_MEMORY_THREAD_PATH", "关联笔记路径包含非法段或路径穿越", 400);
+  }
+  if (!p.startsWith("threads/") || !p.toLowerCase().endsWith(".md") || p.toLowerCase().endsWith("/.md")) {
+    throw new HubError(
+      "INVALID_MEMORY_THREAD_PATH",
+      "关联笔记路径必须指向 threads/ 下的 .md 文件（如 threads/xxx.md）",
+      400,
+    );
+  }
+  return p;
+}
 
 interface HubItemRow {
   id: string;
@@ -402,6 +404,12 @@ export interface HubServiceDeps {
     title: string;
     status: HubParticipantStatus;
     progressLabel: string | null;
+  }) => void;
+  /** 当影视条目通过 TMDB 校准改名并记录原名别名时触发（供活跃伴看同步规范剧名） */
+  onScreenAliasBound?: (info: {
+    itemId: string;
+    sourceAlias: string;
+    canonicalTitle: string;
   }) => void;
 }
 
@@ -678,13 +686,71 @@ export class HubService {
     return row ? mapItemRow(row) : null;
   }
 
+  private mergeSourceAliases(
+    existing: string[] | undefined,
+    rawAliases: Array<string | null | undefined>,
+    canonicalTitle: string,
+  ): string[] {
+    const canonKey = normalizeMatchKey(canonicalTitle);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const pushOne = (raw?: string | null) => {
+      const clean = (raw ?? "").trim();
+      if (!clean || isPlaceholderCinemaTitle(clean)) return;
+      const key = normalizeMatchKey(clean);
+      if (!key || key === canonKey || seen.has(key)) return;
+      seen.add(key);
+      out.push(clean);
+    };
+    for (const prev of existing ?? []) {
+      if (typeof prev === "string") pushOne(prev);
+    }
+    for (const raw of rawAliases) {
+      pushOne(raw);
+      const hint = extractTitleAndYearHint(raw ?? "");
+      if (hint.title && hint.title !== (raw ?? "").trim()) {
+        pushOne(hint.title);
+      }
+    }
+    return out.slice(-20);
+  }
+
   findItemByTitle(kind: HubItemKind, title: string): HubItemRecord | null {
-    const key = normalizeMatchKey(title);
+    const rawTrimmed = title.trim();
+    const key = normalizeMatchKey(rawTrimmed);
     if (!key) return null;
-    const row = this.deps.db
+    const directRow = this.deps.db
       .query("SELECT * FROM hub_items WHERE kind = ? AND match_key = ? ORDER BY updated_at DESC LIMIT 1")
       .get(kind, key) as HubItemRow | null;
-    return row ? mapItemRow(row) : null;
+    if (directRow) return mapItemRow(directRow);
+
+    if (kind === "screen") {
+      const cleaned = extractTitleAndYearHint(rawTrimmed).title;
+      const cleanedKey = cleaned ? normalizeMatchKey(cleaned) : "";
+      if (cleanedKey && cleanedKey !== key) {
+        const cleanedRow = this.deps.db
+          .query("SELECT * FROM hub_items WHERE kind = 'screen' AND match_key = ? ORDER BY updated_at DESC LIMIT 1")
+          .get(cleanedKey) as HubItemRow | null;
+        if (cleanedRow) return mapItemRow(cleanedRow);
+      }
+      const rows = this.deps.db
+        .query("SELECT * FROM hub_items WHERE kind = 'screen' AND meta_json LIKE '%sourceAliases%' ORDER BY updated_at DESC LIMIT 200")
+        .all() as HubItemRow[];
+      for (const row of rows) {
+        const item = mapItemRow(row);
+        const aliases = Array.isArray(item.meta.sourceAliases) ? item.meta.sourceAliases : [];
+        if (
+          aliases.some((alias) => {
+            if (typeof alias !== "string") return false;
+            const ak = normalizeMatchKey(alias);
+            return Boolean(ak && (ak === key || (cleanedKey && ak === cleanedKey)));
+          })
+        ) {
+          return item;
+        }
+      }
+    }
+    return null;
   }
 
   findItemByExternalRef(kind: HubItemKind, externalRef: string): HubItemRecord | null {
@@ -1382,9 +1448,11 @@ export class HubService {
       let mediaType = opts.mediaType;
       let tmdbId = opts.tmdbId;
       if (!mediaType || !tmdbId) {
-        const candidates = await searchTmdbMulti(existing.title, reqCtx);
+        const titleHint = extractTitleAndYearHint(existing.title);
+        const searchQuery = titleHint.title || existing.title;
+        const candidates = await searchTmdbMulti(searchQuery, reqCtx);
         if (!isStillCurrent()) return this.getItemById(itemId);
-        const best = pickBestTmdbCandidate(existing.title, candidates);
+        const best = pickBestTmdbCandidate(searchQuery, candidates, titleHint.year ?? existing.year);
         if (!best) {
           if (this.getItemById(itemId)) this.setEnrichStatus(itemId, "not_found");
           return this.getItemById(itemId);
@@ -1427,17 +1495,24 @@ export class HubService {
       const nextTags = !locked.has("tags") && details.tags.length > 0 ? details.tags : latest.tags;
       const nextExternalRef = !locked.has("external_ref") ? details.externalRef : latest.externalRef;
 
-      // 切换影视类型（如剧集改配电影）时清除旧 TMDB 专属字段，仅保留伴看 verifiedCharacters 等非 TMDB 信息
+      // 切换影视类型（如剧集改配电影）时清除旧 TMDB 专属字段，仅保留伴看 verifiedCharacters 与原名别名等非 TMDB 信息
+      const prevTitle = latest.title;
       const cleanedPrevMeta: HubScreenMeta = { ...latest.meta };
+      const existingAliases = Array.isArray(latest.meta.sourceAliases) ? latest.meta.sourceAliases : [];
       delete cleanedPrevMeta.mediaType;
       delete cleanedPrevMeta.tmdbId;
       delete cleanedPrevMeta.cast;
       delete cleanedPrevMeta.seasons;
       delete cleanedPrevMeta.episodes;
       delete cleanedPrevMeta.runtimeMin;
+      const mergedAliases =
+        normalizeMatchKey(prevTitle) !== normalizeMatchKey(nextTitle)
+          ? this.mergeSourceAliases(existingAliases, [prevTitle], nextTitle)
+          : this.mergeSourceAliases(existingAliases, [], nextTitle);
       const mergedMeta: HubScreenMeta = {
         ...cleanedPrevMeta,
         ...details.meta,
+        ...(mergedAliases.length > 0 ? { sourceAliases: mergedAliases } : {}),
       };
       const nowMs = this.deps.clock.now();
 
@@ -1465,6 +1540,14 @@ export class HubService {
           itemId,
         );
 
+      if (normalizeMatchKey(prevTitle) !== normalizeMatchKey(nextTitle) && !isPlaceholderCinemaTitle(prevTitle)) {
+        this.deps.onScreenAliasBound?.({
+          itemId,
+          sourceAlias: prevTitle,
+          canonicalTitle: nextTitle,
+        });
+      }
+
       this.deps.onUpdated?.(itemId);
       return this.getItemById(itemId);
     } catch {
@@ -1479,6 +1562,139 @@ export class HubService {
         this.enrichControllers.delete(itemId);
       }
     }
+  }
+
+  /**
+   * 将伴看原始剧名/本地文件名永久绑定到指定 TMDB 条目：
+   * - 优先复用同 `tmdb:{mediaType}/{tmdbId}` 已有架子条目，其次复用未绑定其他 TMDB ID 的同名条目，否则新建；
+   * - 将原始剧名写入 `meta.sourceAliases`（不新建数据库表），拉取 TMDB 详情与海报，并改链活跃伴看会话。
+   */
+  async bindCinemaTitleToTmdb(opts: {
+    sourceAlias?: string;
+    tmdbId: number;
+    mediaType: "tv" | "movie";
+    titleHint?: string;
+    sessionId?: string;
+    signal?: AbortSignal;
+  }): Promise<HubItemRecord> {
+    if (!Number.isInteger(opts.tmdbId) || opts.tmdbId <= 0) {
+      throw new HubError("INVALID_TMDB_ID", "tmdbId 须为正整数", 400);
+    }
+    const cleanAlias = (opts.sourceAlias ?? "").trim();
+    const usableAlias = cleanAlias && !isPlaceholderCinemaTitle(cleanAlias) ? cleanAlias : "";
+    const externalRef = `tmdb:${opts.mediaType}/${Math.floor(opts.tmdbId)}`;
+
+    const targetTmdbId = Math.floor(opts.tmdbId);
+    let target = this.findItemByExternalRef("screen", externalRef);
+    let created = false;
+    if (!target && usableAlias) {
+      const byAlias = this.findItemByTitle("screen", usableAlias);
+      if (byAlias) {
+        const boundId = typeof byAlias.meta.tmdbId === "number" ? Math.floor(byAlias.meta.tmdbId) : null;
+        const boundType = byAlias.meta.mediaType ?? null;
+        if (!boundId || (boundId === targetTmdbId && boundType === opts.mediaType)) {
+          target = byAlias;
+        }
+      }
+    }
+    if (!target) {
+      const fallbackTitle = (opts.titleHint ?? "").trim() || usableAlias || `TMDB ${targetTmdbId}`;
+      target = this.createItem({
+        kind: "screen",
+        title: fallbackTitle,
+        createdBy: "user",
+        tmdbId: targetTmdbId,
+        mediaType: opts.mediaType,
+        autoEnrich: false,
+      }).item;
+      created = true;
+    }
+
+    const enriched =
+      (await this.enrichItem(target.id, {
+        tmdbId: targetTmdbId,
+        mediaType: opts.mediaType,
+        signal: opts.signal,
+      })) ?? this.getItemById(target.id);
+    if (!enriched) {
+      throw new HubError("ITEM_NOT_FOUND", "绑定后找不到目标作品", 404);
+    }
+    if (enriched.enrichStatus === "no_key") {
+      if (created) this.deleteItem(target.id);
+      throw new HubError("TMDB_KEY_NOT_CONFIGURED", "尚未配置 TMDB API Key", 400);
+    }
+    if (
+      enriched.enrichStatus !== "done" ||
+      enriched.meta.tmdbId !== targetTmdbId ||
+      enriched.meta.mediaType !== opts.mediaType
+    ) {
+      if (created) this.deleteItem(target.id);
+      throw new HubError("TMDB_ENRICH_FAILED", "拉取 TMDB 资料失败，未完成绑定", 502);
+    }
+
+    const nowMs = this.deps.clock.now();
+    if (usableAlias) {
+      const conflictKeys = new Set<string>();
+      const rawKey = normalizeMatchKey(usableAlias);
+      if (rawKey) conflictKeys.add(rawKey);
+      const cleanedAlias = extractTitleAndYearHint(usableAlias).title;
+      const cleanedKey = cleanedAlias ? normalizeMatchKey(cleanedAlias) : "";
+      if (cleanedKey) conflictKeys.add(cleanedKey);
+      if (conflictKeys.size > 0) {
+        const otherRows = this.deps.db
+          .query(
+            "SELECT id, meta_json FROM hub_items WHERE kind = 'screen' AND id != ? AND meta_json LIKE '%sourceAliases%'",
+          )
+          .all(enriched.id) as Array<{ id: string; meta_json: string }>;
+        for (const row of otherRows) {
+          const otherMeta = safeParseMeta(row.meta_json);
+          const otherAliases = Array.isArray(otherMeta.sourceAliases) ? otherMeta.sourceAliases : [];
+          const filtered = otherAliases.filter((a) => {
+            if (typeof a !== "string") return false;
+            const ak = normalizeMatchKey(a);
+            const ack = normalizeMatchKey(extractTitleAndYearHint(a).title);
+            return !(conflictKeys.has(ak) || (ack && conflictKeys.has(ack)));
+          });
+          if (filtered.length !== otherAliases.length) {
+            const nextOtherMeta: HubScreenMeta = { ...otherMeta };
+            if (filtered.length > 0) {
+              nextOtherMeta.sourceAliases = filtered;
+            } else {
+              delete nextOtherMeta.sourceAliases;
+            }
+            this.deps.db
+              .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+              .run(JSON.stringify(nextOtherMeta), nowMs, row.id);
+            this.deps.onUpdated?.(row.id);
+          }
+        }
+      }
+    }
+
+    const prevAliases = Array.isArray(enriched.meta.sourceAliases) ? enriched.meta.sourceAliases : [];
+    const nextAliases = this.mergeSourceAliases(prevAliases, [usableAlias], enriched.title);
+    if (JSON.stringify(nextAliases) !== JSON.stringify(prevAliases)) {
+      const nextMeta: HubScreenMeta = {
+        ...enriched.meta,
+        ...(nextAliases.length > 0 ? { sourceAliases: nextAliases } : {}),
+      };
+      this.deps.db
+        .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(nextMeta), nowMs, enriched.id);
+      this.deps.onUpdated?.(enriched.id);
+    }
+
+    if (opts.sessionId?.trim()) {
+      this.deps.db
+        .query(
+          `INSERT INTO hub_activity_links (activity_session_id, item_id, plot_status, created_at, updated_at)
+           VALUES (?, ?, 'none', ?, ?)
+           ON CONFLICT(activity_session_id) DO UPDATE SET item_id = excluded.item_id, updated_at = excluded.updated_at`,
+        )
+        .run(opts.sessionId.trim(), enriched.id, nowMs, nowMs);
+    }
+
+    return this.getItemById(enriched.id) ?? enriched;
   }
 
   private setEnrichStatus(itemId: string, status: HubEnrichStatus): void {

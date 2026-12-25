@@ -19,6 +19,7 @@ import {
 import type { EventStore } from "../store/events.ts";
 import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
 import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
+import { normalizeMatchKey } from "./hub/types.ts";
 
 export type ActivitySessionStatus = "active" | "stale" | "ended";
 
@@ -315,6 +316,8 @@ export interface CinemaActivityPluginDeps {
   /** 向下兼容：主模型不支持音频输入时复用音频理解通道 */
   audioDigestClient?: AudioDigestClient;
   promptsDir?: string;
+  /** 可选：将原始文件名/乱剧名解析为架子上已绑定的规范中文片名 */
+  resolveCanonicalDrama?: (rawDrama: string) => string | null;
   onSessionUpdated?: (session: ActivitySessionView | null) => void;
   onProposalsUpdated?: (proposals: CinemaCharacterProposal[]) => void;
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
@@ -764,6 +767,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   private lastSentGridHash: string | null = null;
   private relaySessionId: string | null = null;
   private relayDramaName = "";
+  private readonly dramaAliasMap = new Map<string, string>();
   private relaySeq = 0;
   /** 自上次对话/主动搭话确认以来已落库的新接力段计数与近期摘要（用于 Layer 2 主动搭话水位与伴看卡展示；旧段正文自动裁剪防挂机内存增长） */
   private pendingRelaySegments: Array<{ seq: number; chars: number; progress?: string; content?: string }> = [];
@@ -1067,12 +1071,83 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
   }
 
+  private resolveCanonicalDrama(rawDrama?: string): string {
+    const clean = (rawDrama ?? "").trim();
+    if (!clean) return "";
+    const key = normalizeMatchKey(clean);
+    if (key) {
+      const local = this.dramaAliasMap.get(key);
+      if (local) return local;
+    }
+    const ext = this.deps.resolveCanonicalDrama?.(clean)?.trim();
+    if (ext) return ext;
+    return clean;
+  }
+
+  /** 将原始文件名/乱剧名永久映射到规范片名，并同步活跃会话与底层 cowatch 引擎 */
+  async bindDramaAlias(
+    sourceAlias: string | undefined,
+    canonicalDrama: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; drama: string }> {
+    const cleanCanonical = canonicalDrama.trim();
+    if (!cleanCanonical) return { ok: false, drama: "" };
+    const cleanAlias = (sourceAlias ?? "").trim();
+    const canonicalKey = normalizeMatchKey(cleanCanonical);
+    const aliasKey = cleanAlias ? normalizeMatchKey(cleanAlias) : "";
+    if (aliasKey && aliasKey !== canonicalKey) {
+      this.dramaAliasMap.set(aliasKey, cleanCanonical);
+    }
+
+    const active = this.getActiveSession();
+    const prevDrama =
+      (typeof active?.metadata?.dramaName === "string" && active.metadata.dramaName.trim()) ||
+      active?.title ||
+      this.relayDramaName;
+    const prevKey = prevDrama ? normalizeMatchKey(prevDrama) : "";
+    if (prevKey && prevKey !== canonicalKey) {
+      this.dramaAliasMap.set(prevKey, cleanCanonical);
+    }
+
+    if (this.hasBridgeConfigured()) {
+      await this.bridgeJson(
+        "POST",
+        "/switch_drama",
+        undefined,
+        signal,
+        undefined,
+        {
+          drama: cleanCanonical,
+          ...(cleanAlias || prevDrama ? { alias: cleanAlias || prevDrama } : {}),
+        },
+      ).catch(() => {});
+    }
+
+    if (active) {
+      this.relayDramaName = cleanCanonical;
+      this.updateSessionMetadata(active.id, {
+        title: cleanCanonical,
+        topicHint: normalizeTopicHint(cleanCanonical),
+        heartbeatAt: active.lastHeartbeatAt,
+        metaPatch: {
+          dramaName: cleanCanonical,
+        },
+        broadcast: true,
+      });
+    } else {
+      this.relayDramaName = cleanCanonical;
+    }
+
+    return { ok: true, drama: cleanCanonical };
+  }
+
   private resolveCurrentDramaName(overrideDrama?: string): string {
     const clean = (overrideDrama ?? "").trim();
-    if (clean) return clean;
+    if (clean) return this.resolveCanonicalDrama(clean);
     const active = this.getActiveSession();
     const metaDrama = typeof active?.metadata?.dramaName === "string" ? active.metadata.dramaName.trim() : "";
-    return metaDrama || active?.title || this.relayDramaName || "";
+    const resolved = metaDrama || active?.title || this.relayDramaName || "";
+    return this.resolveCanonicalDrama(resolved);
   }
 
   private formatCharacterAvatarProxyUrl(name: string, drama?: string, version?: string): string {
@@ -1637,7 +1712,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   }
 
   private syncRelaySessionAndDrama(sessionId: string, dramaName?: string): void {
-    const cleanDrama = (dramaName ?? "").trim();
+    const cleanDrama = this.resolveCanonicalDrama(dramaName);
     if (this.relaySessionId !== sessionId) {
       this.resetRelayState(sessionId, cleanDrama);
       return;
@@ -1665,16 +1740,17 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       onlyUpdateIfChanged: boolean;
     },
   ): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
-    if (fields.dramaName) {
-      this.syncRelaySessionAndDrama(session.id, fields.dramaName);
+    const resolvedDrama = this.resolveCanonicalDrama(fields.dramaName);
+    if (resolvedDrama) {
+      this.syncRelaySessionAndDrama(session.id, resolvedDrama);
     }
     const stats = this.getRelayStats();
     const latest = this.getActiveSession();
     if (!latest || latest.id !== session.id) return stats;
 
     const posSec = parseProgressToSec(fields.progress);
-    const nextTitle = fields.dramaName || fields.episodeTitle || latest.title;
-    const nextTopic = fields.dramaName ? normalizeTopicHint(fields.dramaName) : latest.topicHint;
+    const nextTitle = resolvedDrama || fields.episodeTitle || latest.title;
+    const nextTopic = resolvedDrama ? normalizeTopicHint(resolvedDrama) : latest.topicHint;
     const contentMode = (fields.contentMode ?? "").trim();
     const contentModeOverride = (fields.contentModeOverride ?? "").trim();
 
@@ -1702,7 +1778,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       heartbeatAt: latest.lastHeartbeatAt,
       metaPatch: {
         bridgeConnected: true,
-        ...(fields.dramaName ? { dramaName: fields.dramaName } : {}),
+        ...(resolvedDrama ? { dramaName: resolvedDrama } : {}),
         ...(fields.episodeTitle ? { episodeTitle: fields.episodeTitle } : {}),
         ...(fields.progress ? { progress: fields.progress } : {}),
         ...(posSec !== undefined ? { positionSec: posSec } : {}),
@@ -1767,7 +1843,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return { action: "unreachable" };
       }
       const health = healthRes.data;
-      const healthDrama = (health.active_drama || "").trim();
+      const healthDrama = this.resolveCanonicalDrama(health.active_drama);
       const healthEp = (health.episode_title || "").trim();
       const healthProgress = (health.progress || "").trim();
       const healthMode = (health.content_mode || "").trim();
@@ -1819,7 +1895,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       }
       const pack = pullRes.data;
       const packIsPaused = Boolean(pack.is_paused);
-      const dramaName = (pack.drama_name || healthRes.data.active_drama || "").trim();
+      const dramaName = this.resolveCanonicalDrama(pack.drama_name || healthRes.data.active_drama);
       const episodeTitle = (pack.episode_title || healthRes.data.episode_title || "").trim();
       const progress = (pack.latest_playback_progress || healthRes.data.progress || "").trim();
       this.syncRelaySessionAndDrama(active.id, dramaName);
@@ -2062,6 +2138,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               packFilename: cfg.env?.COWATCH_PACK_FILENAME,
               helperBinOverride: cfg.env?.COWATCH_HELPER_BIN,
               subtitleLang: cfg.env?.COWATCH_SUBTITLE_LANG,
+              engineOpts: {
+                resolveDramaAlias: (raw) => this.resolveCanonicalDrama(raw) || null,
+              },
             });
           }
           await this.inProcessBridge.startAsync(signal);
@@ -2319,7 +2398,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   ): ActivitySessionView | null {
     const nowMs = this.deps.clock.now();
     const health = bridge.health;
-    const detectedDrama = (opts.overrideDrama || health?.active_drama || "").trim();
+    const detectedDrama = this.resolveCanonicalDrama(opts.overrideDrama || health?.active_drama);
     const detectedEp = (health?.episode_title || "").trim();
     const progress = (health?.progress || "").trim();
     const posSec = parseProgressToSec(progress);
@@ -2772,7 +2851,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const success = res.data.success !== false;
     if (success) {
       this.lastSentGridHash = null;
-      const drama = typeof res.data.active_drama === "string" ? res.data.active_drama.trim() : "";
+      const drama = typeof res.data.active_drama === "string" ? this.resolveCanonicalDrama(res.data.active_drama) : "";
       const active = this.getActiveSession();
       if (active) {
         const bridge = await this.probeBridgeStatus(signal);
@@ -2970,7 +3049,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existingAfterBridge };
       }
 
-      const detectedDrama = bridge.health?.active_drama?.trim() || "";
+      const detectedDrama = this.resolveCanonicalDrama(bridge.health?.active_drama);
       const detectedEp = bridge.health?.episode_title?.trim() || "";
       const resolvedTitle =
         (opts.title && opts.title.trim()) ||
@@ -3273,7 +3352,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         if (pullRes.ok && pullRes.data) {
           const pack = pullRes.data;
           cowatchPromptBlock = (pack.prompt_block || pack.roxy_prompt_block || "").trim();
-          const dramaName = (pack.drama_name || "").trim();
+          const dramaName = this.resolveCanonicalDrama(pack.drama_name);
           const episodeTitle = (pack.episode_title || "").trim();
           const progress = (pack.latest_playback_progress || "").trim();
           const isPaused = Boolean(pack.is_paused);

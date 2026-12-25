@@ -32,6 +32,7 @@ import {
   detectBilingualSubtitles,
   detectContentMode,
   extractDramaName,
+  extractTitleAndYearHint,
   isNoiseSubtitle,
   isOcrJitterVariant,
   preferCleanerSubtitle,
@@ -46,6 +47,8 @@ import {
 import {
   AutoWindowTracker,
   type WindowInfo,
+  isNativeVideoApp,
+  isVideoWindow,
   pickBestVideoWindow,
   windowPlayerTier,
 } from "../src/extensions/cinema/cowatch/windows.ts";
@@ -101,11 +104,25 @@ describe("cowatch pure-TS core: text_utils & timeline", () => {
     expect(extractDramaName("唐朝诡事录.S01E05.1080p.WEB-DL.H265.mp4")).toBe("唐朝诡事录");
     expect(cleanEpisodeTitle("2046.mp4")).toBe("2046");
     expect(extractDramaName("2046.mp4")).toBe("2046");
+    expect(extractTitleAndYearHint("2046.mp4")).toEqual({ title: "2046", year: null });
+    expect(
+      cleanEpisodeTitle("【中字】The.World.of.Love.2025.1080p.WAVVE.WEB-DL.H264.AAC.mkv"),
+    ).toBe("The World of Love 2025");
+    expect(
+      extractDramaName("【中字】The.World.of.Love.2025.1080p.WAVVE.WEB-DL.H264.AAC.mkv"),
+    ).toBe("The World of Love");
+    expect(
+      extractTitleAndYearHint("【中字】The.World.of.Love.2025.1080p.WAVVE.WEB-DL.H264.AAC.mkv"),
+    ).toEqual({ title: "The World of Love", year: 2025 });
+    expect(extractDramaName("【我推的孩子】 第1集 - 哔哩哔哩")).toBe("我推的孩子");
+    expect(extractDramaName("The.World.of.Love.S01E05.1080p.mkv")).toBe("The World of Love");
     expect(cleanEpisodeTitle("利刃出鞘(原声版)")).toBe("利刃出鞘");
     expect(cleanEpisodeTitle("利刃出鞘（国语版）")).toBe("利刃出鞘");
     expect(cleanEpisodeTitle("霸王别姬 (4K修复版)")).toBe("霸王别姬");
     expect(cleanEpisodeTitle("更新亮点")).toBe("视频伴看");
     expect(extractDramaName("Window — OpenSubtitles")).toBe("默认剧集");
+    expect(cleanEpisodeTitle("飞牛播放器")).toBe("视频伴看");
+    expect(extractDramaName("飞牛播放器")).toBe("默认剧集");
 
     expect(detectContentMode("花儿与少年 第3期 上篇", "花儿与少年")).toBe("variety");
     expect(detectContentMode("花儿与少年2026 首映篇：花少团热舞集结亮相", "花儿与少年2026")).toBe("variety");
@@ -309,6 +326,38 @@ describe("cowatch pure-TS core: CharacterBook, windows & DeliveryTracker", () =>
     expect(windowPlayerTier(utilWin)).toBe(1);
     expect(windowPlayerTier(playerWin)).toBe(0);
     expect(pickBestVideoWindow([utilWin, playerWin])?.window_id).toBe(35200);
+
+    const feiniuIdleWin: WindowInfo = {
+      window_id: 40001,
+      owner: "飞牛播放器",
+      title: "飞牛播放器",
+      width: 1201,
+      height: 800,
+      on_screen: true,
+      minimized: false,
+      z_index: 20,
+    };
+    const feiniuPlayingWin: WindowInfo = {
+      ...feiniuIdleWin,
+      window_id: 40002,
+      title: "世界的主人",
+    };
+    const unrelatedSearchTab: WindowInfo = {
+      window_id: 40003,
+      owner: "Google Chrome",
+      title: "飞牛网盘使用教程 - Google 搜索",
+      width: 1280,
+      height: 800,
+      on_screen: true,
+      minimized: false,
+      z_index: 1,
+    };
+    expect(isNativeVideoApp(feiniuIdleWin)).toBe(true);
+    expect(isVideoWindow(feiniuIdleWin)).toBe(true);
+    expect(isVideoWindow(unrelatedSearchTab)).toBe(false);
+    expect(windowPlayerTier(feiniuIdleWin)).toBe(1);
+    expect(windowPlayerTier(feiniuPlayingWin)).toBe(0);
+    expect(pickBestVideoWindow([unrelatedSearchTab, feiniuIdleWin, feiniuPlayingWin])?.window_id).toBe(40002);
 
     const initWin: WindowInfo = {
       window_id: 24716,
@@ -730,5 +779,104 @@ for await (const chunk of Bun.stdin.stream()) {
     const tStop0 = Date.now();
     await engine4.stop();
     expect(Date.now() - tStop0).toBeLessThan(250);
+  });
+
+  test("review regressions: sci-fi future year preserved, multi-tag peel, bindDramaAlias state & canonical drama", async () => {
+    // 1. 未来科幻年份（如 2049 / 2077）无括号时不被误剥为发行年份；带括号年份仍可提取
+    expect(extractTitleAndYearHint("Blade Runner 2049")).toEqual({
+      title: "Blade Runner 2049",
+      year: null,
+    });
+    expect(extractTitleAndYearHint("Cyberpunk 2077")).toEqual({
+      title: "Cyberpunk 2077",
+      year: null,
+    });
+    expect(extractTitleAndYearHint("Blade Runner 2049 (2017)")).toEqual({
+      title: "Blade Runner 2049",
+      year: 2017,
+    });
+    expect(extractDramaName("Blade.Runner.2049.1080p.mkv")).toBe("Blade Runner 2049");
+
+    // 2. 连续前导标签剥离 + 括号剧名保护
+    expect(extractDramaName("【字幕组】【中字】【1080p】The.World.of.Love.2025.WEB-DL.mkv")).toBe(
+      "The World of Love",
+    );
+    expect(extractDramaName("【我推的孩子】 第1集")).toContain("我推的孩子");
+
+    // 3. CoWatchEngine.bindDramaAlias 递增 publishSeq、保留 lastGridPanels 并记录 deliveryTracker
+    const tmp = makeTempDir();
+    const cfg = new CoWatchConfig({ dataDir: join(tmp, "cowatch") });
+    cfg.ensureDirs();
+    const engine = new CoWatchEngine({
+      config: cfg,
+      seedRecent: false,
+      helperBin: "/nonexistent/helper",
+      targetWin: null,
+      logFn: () => {},
+    });
+    const priv = engine as unknown as {
+      currentDrama: string;
+      publishSeq: number;
+      lastGridPanels: Array<{ ts: number; progress: string }>;
+    };
+    priv.currentDrama = "The World of Love";
+    priv.lastGridPanels = [{ ts: 1000, progress: "01:23" }];
+    const seqBefore = priv.publishSeq;
+
+    const bound = engine.bindDramaAlias("The World of Love", "世界的主人");
+    expect(bound).toBe("世界的主人");
+    expect(priv.currentDrama).toBe("世界的主人");
+    expect(priv.publishSeq).toBeGreaterThan(seqBefore);
+    expect(priv.lastGridPanels.length).toBe(1);
+    expect(priv.lastGridPanels[0]?.progress).toBe("01:23");
+    const aliasMap = (engine as unknown as { dramaAliases: Map<string, string> }).dramaAliases;
+    expect(aliasMap.get("theworldoflove")).toBe("世界的主人");
+
+    // 4. CinemaActivityPlugin 在 start 时通过 resolveCanonicalDrama 规范化桥接上报的原始剧名
+    const db = openDatabase(":memory:");
+    const clock = new VirtualClock(Date.parse("2026-04-10T12:00:00Z"));
+    runMigrations(db, clock.now());
+    const events = new EventStore(db, clock);
+    const config = await loadOrCreateConfig(tmp, clock.now());
+    if (config.cinema) {
+      config.cinema.bridgeUrl = "http://127.0.0.1:18765";
+      config.cinema.autoStart = false;
+    }
+    const plugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      dataDir: tmp,
+      getConfig: () => config,
+      getActiveSessionId: () => "sess_canonical",
+      allowAutoSpawn: false,
+      resolveCanonicalDrama: (raw) => (raw.includes("The World of Love") ? "世界的主人" : null),
+      fetchImpl: (async (input: URL | RequestInfo) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (u.pathname === "/health") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              cowatch: true,
+              active_drama: "The World of Love",
+              progress: "05:10",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+    const started = await plugin.start();
+    expect(started.ok).toBe(true);
+    if (started.ok) {
+      expect(started.session.title).toBe("世界的主人");
+      expect(started.session.metadata.dramaName).toBe("世界的主人");
+    }
+    await plugin.end({ reason: "user_ended" });
+    db.close();
   });
 });

@@ -9,7 +9,7 @@ import { saveConfig } from "../src/core/config.ts";
 import { loadCredentials } from "../src/core/credentials.ts";
 import { createDigestPlotSynthesizer } from "../src/extensions/hub/plot_synthesizer.ts";
 import { normalizeMemoryThreadPath } from "../src/extensions/hub/service.ts";
-import { isValidTmdbProfilePath } from "../src/extensions/hub/tmdb.ts";
+import { isValidTmdbProfilePath, pickBestTmdbCandidate } from "../src/extensions/hub/tmdb.ts";
 import {
   encodeScreenProgress,
   isSpoilerLocked,
@@ -2219,6 +2219,297 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
         spoilerGuard: false,
       });
       expect(hubFrames[hubFrames.length - 1]!.payload.noteEvent).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("本地文件名年份消歧 + sourceAliases 永久绑定（POST /cinema/bind 与 enrichItem 自动留原名）", async () => {
+    expect(
+      pickBestTmdbCandidate(
+        "The World of Love",
+        [
+          {
+            tmdbId: 1001,
+            mediaType: "movie",
+            title: "The World of Love",
+            originalTitle: "The World of Love",
+            year: 2010,
+            overview: null,
+            posterUrl: null,
+          },
+          {
+            tmdbId: 202501,
+            mediaType: "movie",
+            title: "世界的主人",
+            originalTitle: "The World of Love",
+            year: 2025,
+            overview: null,
+            posterUrl: null,
+          },
+        ],
+        2025,
+      )?.tmdbId,
+    ).toBe(202501);
+
+    const tmdbSearchQueries: string[] = [];
+    const mockFetch = Object.assign(
+      async (input: URL | RequestInfo) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (u.pathname.endsWith("/search/multi")) {
+          tmdbSearchQueries.push(u.searchParams.get("query") ?? "");
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 1001,
+                  media_type: "movie",
+                  title: "The World of Love",
+                  original_title: "The World of Love",
+                  release_date: "2010-05-01",
+                },
+                {
+                  id: 202501,
+                  media_type: "movie",
+                  title: "世界的主人",
+                  original_title: "The World of Love",
+                  release_date: "2025-09-12",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname.endsWith("/movie/202501/credits")) {
+          return new Response(
+            JSON.stringify({
+              cast: [{ id: 88, name: "演员甲", character: "主角甲", order: 0, profile_path: null }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname.endsWith("/movie/202501")) {
+          return new Response(
+            JSON.stringify({
+              id: 202501,
+              title: "世界的主人",
+              original_title: "The World of Love",
+              release_date: "2025-09-12",
+              runtime: 118,
+              overview: "合成测试简介",
+              genres: [{ name: "剧情" }],
+              credits: { cast: [], crew: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch;
+
+    const { rt, authHeaders: headers, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      await rt.hub.setTmdbApiKey("demo-tmdb-key");
+
+      // 1. 候选检索自动剥离【中字】与年份 2025 传纯片名，并按 2025 选中正确条目
+      const candResp = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?drama=${encodeURIComponent("【中字】The.World.of.Love.2025.1080p.WAVVE.WEB-DL.mkv")}`,
+        { headers },
+      );
+      expect(candResp.status).toBe(200);
+      const candJson = (await candResp.json()) as {
+        matchedFrom: string | null;
+        tmdb: { tmdbId: number; mediaType: string; title: string; year: number | null } | null;
+      };
+      expect(tmdbSearchQueries).toEqual(["The World of Love"]);
+      expect(candJson.matchedFrom).toBe("search");
+      expect(candJson.tmdb?.tmdbId).toBe(202501);
+      expect(candJson.tmdb?.title).toBe("世界的主人");
+
+      // 2. 绑定原始乱文件名 -> 规范 TMDB 中文片名，后续再次按原名查询直接命中架子
+      const bindResp = await rt.app.request("/api/v1/activities/cinema/bind", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          tmdbId: 202501,
+          mediaType: "movie",
+          sourceAlias: "The World of Love",
+        }),
+      });
+      expect(bindResp.status).toBe(200);
+      const bindJson = (await bindResp.json()) as {
+        ok: boolean;
+        bound: boolean;
+        drama: string;
+        item: { id: string; title: string; sourceAliases: string[] };
+      };
+      expect(bindJson.ok).toBe(true);
+      expect(bindJson.drama).toBe("世界的主人");
+      expect(bindJson.item.sourceAliases).toContain("The World of Love");
+
+      const found = rt.hub.findItemByTitle("screen", "【中字】The.World.of.Love.2025.1080p.WAVVE.WEB-DL.mkv");
+      expect(found?.id).toBe(bindJson.item.id);
+      expect(found?.title).toBe("世界的主人");
+
+      const candAfterBind = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?drama=${encodeURIComponent("The World of Love")}`,
+        { headers },
+      );
+      const candAfterJson = (await candAfterBind.json()) as {
+        matchedFrom: string | null;
+        drama: string;
+      };
+      expect(candAfterJson.matchedFrom).toBe("hub");
+      expect(candAfterJson.drama).toBe("世界的主人");
+      expect(tmdbSearchQueries.length).toBe(1);
+
+      // 3. 在架子上手动 enrich 改名时，旧标题也会自动沉淀为 sourceAliases
+      const created = rt.hub.createItem({
+        kind: "screen",
+        title: "Old Messy Release 2025",
+        createdBy: "user",
+        autoEnrich: false,
+      }).item;
+      const enriched = await rt.hub.enrichItem(created.id, {
+        tmdbId: 202501,
+        mediaType: "movie",
+      });
+      expect(enriched?.title).toBe("世界的主人");
+      expect(enriched?.meta.sourceAliases).toContain("Old Messy Release 2025");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("审查回归：bindCinemaTitleToTmdb 失败清理孤儿条目、重绑剔除旧别名、candidates 透出 sourceDrama 与 boundItem", async () => {
+    const mockFetch = Object.assign(
+      async (input: URL | RequestInfo) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (u.pathname.endsWith("/search/multi")) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 202502,
+                  media_type: "movie",
+                  title: "正确作品B",
+                  original_title: "Correct Work B",
+                  release_date: "2025-08-01",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname.endsWith("/movie/202501/credits") || u.pathname.endsWith("/movie/202502/credits")) {
+          return new Response(
+            JSON.stringify({
+              cast: [{ id: 99, name: "演员乙", character: "主角乙", order: 0, profile_path: null }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname.endsWith("/movie/202501")) {
+          return new Response(
+            JSON.stringify({
+              id: 202501,
+              title: "旧作品A",
+              original_title: "Old Work A",
+              release_date: "2024-01-01",
+              runtime: 100,
+              overview: "旧作品简介",
+              genres: [{ name: "剧情" }],
+              credits: { cast: [], crew: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (u.pathname.endsWith("/movie/202502")) {
+          return new Response(
+            JSON.stringify({
+              id: 202502,
+              title: "正确作品B",
+              original_title: "Correct Work B",
+              release_date: "2025-08-01",
+              runtime: 112,
+              overview: "正确作品简介",
+              genres: [{ name: "剧情" }],
+              credits: { cast: [], crew: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+      { preconnect: () => {} },
+    ) as typeof fetch;
+
+    const { rt, authHeaders: headers, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      // 1. 未配置 TMDB Key 时：candidates 仍应返回 sourceDrama；bindCinemaTitleToTmdb 失败不得留下孤儿空条目
+      const noKeyCand = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?drama=${encodeURIComponent("Messy.Title.2025")}`,
+        { headers },
+      );
+      expect(noKeyCand.status).toBe(200);
+      const noKeyJson = (await noKeyCand.json()) as { keyConfigured: boolean; sourceDrama?: string };
+      expect(noKeyJson.keyConfigured).toBe(false);
+      expect(noKeyJson.sourceDrama).toBe("Messy.Title.2025");
+
+      let bindThrew = false;
+      try {
+        await rt.hub.bindCinemaTitleToTmdb({
+          sourceAlias: "Messy.Title.2025",
+          tmdbId: 202501,
+          mediaType: "movie",
+        });
+      } catch {
+        bindThrew = true;
+      }
+      expect(bindThrew).toBe(true);
+      expect(rt.hub.listItems({ kind: "screen" }).length).toBe(0);
+
+      // 2. 配置 Key 后先绑到 202501，再改绑到 202502 -> 旧条目的冲突 sourceAliases 应被剔除
+      await rt.hub.setTmdbApiKey("demo-tmdb-key");
+      const firstBound = await rt.hub.bindCinemaTitleToTmdb({
+        sourceAlias: "Messy.Title.2025",
+        tmdbId: 202501,
+        mediaType: "movie",
+      });
+      expect(firstBound.title).toBe("旧作品A");
+      expect(firstBound.meta.sourceAliases).toContain("Messy.Title.2025");
+
+      const secondBound = await rt.hub.bindCinemaTitleToTmdb({
+        sourceAlias: "Messy.Title.2025",
+        tmdbId: 202502,
+        mediaType: "movie",
+      });
+      expect(secondBound.title).toBe("正确作品B");
+      expect(secondBound.meta.sourceAliases).toContain("Messy.Title.2025");
+
+      const oldDetail = rt.hub.getItemDetail(firstBound.id, "user");
+      const oldAliases = Array.isArray(oldDetail?.item.meta.sourceAliases)
+        ? (oldDetail.item.meta.sourceAliases as string[])
+        : [];
+      expect(oldAliases).not.toContain("Messy.Title.2025");
+      expect(rt.hub.findItemByTitle("screen", "Messy.Title.2025")?.id).toBe(secondBound.id);
+
+      // 3. 手动改搜词 q 或显式指定 tmdbId 时，candidates 仍透出已绑定的 boundItem 与 sourceDrama
+      const explicitCand = await rt.app.request(
+        `/api/v1/activities/cinema/cast/candidates?drama=${encodeURIComponent("Messy.Title.2025")}&tmdbId=202501&mediaType=movie`,
+        { headers },
+      );
+      expect(explicitCand.status).toBe(200);
+      const explicitJson = (await explicitCand.json()) as {
+        sourceDrama?: string;
+        matchedFrom?: string | null;
+        boundItem?: { id: string; title: string; tmdbId: number; mediaType: string };
+      };
+      expect(explicitJson.sourceDrama).toBe("Messy.Title.2025");
+      expect(explicitJson.matchedFrom).toBe("explicit");
+      expect(explicitJson.boundItem?.tmdbId).toBe(202502);
+      expect(explicitJson.boundItem?.title).toBe("正确作品B");
     } finally {
       await cleanup();
     }

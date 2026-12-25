@@ -134,9 +134,10 @@
 - `GET /api/v1/activities/cinema/characters` / `DELETE /api/v1/activities/cinema/characters/:name` — 查询当前剧集已确认角色表与待确认角色变更提案列表，或手动移除指定角色
 - `GET /api/v1/activities/cinema/avatar` / `GET /api/v1/activities/cinema/proposals/:id/preview` — 带 Bearer 鉴权代理角色正式定妆照与待确认预抠人脸图
 - `POST /api/v1/activities/cinema/proposals/:id/decide` — 审批角色变更提案（`action: "approve" | "edit_and_approve" | "reject"`，编辑确认支持改名/别名/外貌/装扮/关系后转正，变更广播 `cinema.proposals.updated` SSE）
-- `GET /api/v1/activities/cinema/cast/candidates` — 拉取当前剧集 TMDB 主演候选列表（支持 `drama`/`q`/`tmdbId`/`mediaType`/`limit`；优先复用「架子」`hub_items` 已绑定的 TMDB 条目，剧集走 `/tv/{id}/aggregate_credits` 按出场集数排序，并对照当前角色表标注 `alreadyExists`）
+- `GET /api/v1/activities/cinema/cast/candidates` — 拉取当前剧集 TMDB 主演候选列表（支持 `drama`/`q`/`tmdbId`/`mediaType`/`limit`；检索词自动剥离前导字幕/发布标签与末尾年份，以年份优先消歧；优先复用「架子」`hub_items` 主标题或 `meta.sourceAliases` 已绑定的 TMDB 条目，剧集走 `/tv/{id}/aggregate_credits` 按出场集数排序，并对照当前角色表标注 `alreadyExists`）
 - `GET /api/v1/activities/cinema/cast/photo` — 带 Bearer 鉴权与路径正则校验代理 TMDB 演员头像缩略图（`w185` / `w342`），避免客户端直连外部图床
-- `POST /api/v1/activities/cinema/cast/import` — 批量导入勾选的主演到当前剧集角色表（4 路并发拉取 `w342` 头像转发至本地 `cowatch` `POST /api/characters/import`，默认 `overwriteAvatar: false` 绝不覆盖已有剧照 `still` 与手写备注）
+- `POST /api/v1/activities/cinema/bind` — 将当前伴看原始剧名/文件名永久绑定到指定 TMDB 条目（`{ tmdbId, mediaType: "tv" | "movie", sourceAlias? }`；写入/更新 `hub_items.meta.sourceAliases` 并触发 TMDB 补全、改链 `hub_activity_links`，同步更新 `cinema`/`cowatch` 内部别名映射与活跃会话标题，避免后续帧切回原乱名字）
+- `POST /api/v1/activities/cinema/cast/import` — 批量导入勾选的主演到当前剧集角色表（4 路并发拉取 `w342` 头像转发至本地 `cowatch` `POST /api/characters/import`，默认 `overwriteAvatar: false` 绝不覆盖已有剧照 `still` 与手写备注；可选携带 `bindTmdb: { tmdbId, mediaType, sourceAlias? }` 先完成作品绑定再按规范中文片名导入角色）
 
 ### 3.1 书房伴读扩展子路由（`ActivityPlugin`: `reading`）
 

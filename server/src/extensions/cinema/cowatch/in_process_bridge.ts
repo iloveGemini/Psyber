@@ -203,7 +203,10 @@ export class InProcessCoWatchBridge {
           if (!target) {
             return { ok: false, error: "缺少 drama 参数", status: 400 };
           }
-          const drama = engine.resetContext(target);
+          const alias = getStr("alias", "").trim();
+          const drama = alias
+            ? engine.bindDramaAlias(alias, target)
+            : engine.resetContext(target);
           return { ok: true, data: { ok: true, active_drama: drama } as T };
         }
 

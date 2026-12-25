@@ -74,6 +74,7 @@ import {
   type HubPlotSynthesizerFn,
 } from "./extensions/hub/plot_synthesizer.ts";
 import { HubService } from "./extensions/hub/service.ts";
+import { normalizeMatchKey } from "./extensions/hub/types.ts";
 import { CompositeActivityProvider, ReadingActivityPlugin } from "./extensions/hub/reading.ts";
 import { registerHubTools } from "./extensions/hub/tools.ts";
 import { registerChatHistoryTool } from "./extensions/chat_history.ts";
@@ -528,6 +529,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   let onCinemaSessionHubSyncHook: (session: ActivitySessionView | null) => void = () => {};
   let onCinemaEndedHubHook: (summary: CinemaEndedSummary) => void = () => {};
+  let resolveCanonicalCinemaDramaHook: (rawDrama: string) => string | null = () => null;
   const cinema = new CinemaActivityPlugin({
     db,
     events,
@@ -563,6 +565,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
             : Promise.resolve(null),
     },
     promptsDir,
+    resolveCanonicalDrama: (rawDrama) => resolveCanonicalCinemaDramaHook(rawDrama),
     onSessionUpdated: (session) => {
       onCinemaSessionChangedHook(session);
       onCinemaSessionHubSyncHook(session);
@@ -639,6 +642,20 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     onDeleted: (itemId) => {
       onHubItemDeletedHook?.(itemId);
+    },
+    onScreenAliasBound: ({ sourceAlias, canonicalTitle }) => {
+      const active = cinema.getActiveSession();
+      if (!active) return;
+      const aliasKey = normalizeMatchKey(sourceAlias);
+      if (!aliasKey) return;
+      const activeDrama =
+        typeof active.metadata?.dramaName === "string" ? active.metadata.dramaName.trim() : "";
+      if (
+        normalizeMatchKey(activeDrama) === aliasKey ||
+        normalizeMatchKey(active.title) === aliasKey
+      ) {
+        void cinema.bindDramaAlias(sourceAlias, canonicalTitle).catch(() => {});
+      }
     },
     onNoteOpenedByUser: (info) => {
       const anchor = info.anchorLabel?.trim() ? `（${info.anchorLabel.trim()}）` : "";
@@ -763,6 +780,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     }
   };
   registerHubTools(registry, hub);
+  resolveCanonicalCinemaDramaHook = (rawDrama) => {
+    if (!hub.isEnabled()) return null;
+    const matched = hub.findItemByTitle("screen", rawDrama);
+    return matched?.title?.trim() || null;
+  };
   onCinemaSessionHubSyncHook = (session) => {
     hub.syncCinemaSession(session);
   };

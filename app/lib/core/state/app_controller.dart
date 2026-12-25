@@ -1819,9 +1819,38 @@ class AppController {
     );
   }
 
+  Future<CinemaBindResult?> bindCinemaTmdb({
+    required int tmdbId,
+    required String mediaType,
+    String? sourceAlias,
+    String? titleHint,
+  }) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final res = await _api.bindCinemaTmdb(
+      profile,
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+      sourceAlias: sourceAlias,
+      titleHint: titleHint,
+    );
+    if (!_disposed) {
+      unawaited(
+        refreshCinemaCharacters(
+          drama: res.drama.isNotEmpty ? res.drama : null,
+        ),
+      );
+    }
+    return res;
+  }
+
   Future<CinemaCastImportResult?> importCinemaCast({
     String? drama,
     bool overwriteAvatar = false,
+    int? bindTmdbId,
+    String? bindMediaType,
+    String? bindSourceAlias,
+    String? bindTitleHint,
     required List<CinemaCastImportItem> items,
   }) async {
     final profile = profileNotifier.value;
@@ -1830,6 +1859,10 @@ class AppController {
       profile,
       drama: drama,
       overwriteAvatar: overwriteAvatar,
+      bindTmdbId: bindTmdbId,
+      bindMediaType: bindMediaType,
+      bindSourceAlias: bindSourceAlias,
+      bindTitleHint: bindTitleHint,
       items: items,
     );
     if (!_disposed) {

@@ -1253,15 +1253,39 @@ class FakePsyberApiClient implements PsyberApiClient {
   }
 
   @override
+  Future<CinemaBindResult> bindCinemaTmdb(
+    ConnectionProfile profile, {
+    required int tmdbId,
+    required String mediaType,
+    String? sourceAlias,
+    String? titleHint,
+  }) async {
+    return CinemaBindResult(
+      drama: (titleHint ?? sourceAlias ?? activeActivity?.title ?? '').trim(),
+      itemId: 'hub-bound-$tmdbId',
+      tmdbId: tmdbId,
+      mediaType: mediaType,
+    );
+  }
+
+  @override
   Future<CinemaCastImportResult> importCinemaCast(
     ConnectionProfile profile, {
     String? drama,
     bool overwriteAvatar = false,
+    int? bindTmdbId,
+    String? bindMediaType,
+    String? bindSourceAlias,
+    String? bindTitleHint,
     required List<CinemaCastImportItem> items,
   }) async {
     importedCinemaCastBatches.add(<String, dynamic>{
       'drama': drama,
       'overwriteAvatar': overwriteAvatar,
+      if (bindTmdbId != null) 'bindTmdbId': bindTmdbId,
+      if (bindMediaType != null) 'bindMediaType': bindMediaType,
+      if (bindSourceAlias != null) 'bindSourceAlias': bindSourceAlias,
+      if (bindTitleHint != null) 'bindTitleHint': bindTitleHint,
       'items': items.map((e) => e.toJson()).toList(growable: false),
     });
     final targetDrama = drama ?? activeActivity?.title ?? '';
@@ -9749,16 +9773,162 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('小B'), findsOneWidget);
 
-    // 导入提交应使用候选剧B（绝不是占位词「一起看视频」）以及改名后的字段
+    // 导入提交应使用候选剧B（绝不是占位词「一起看视频」）以及改名后的字段，并自动附带 TMDB 绑定信息
+    expect(find.byKey(const Key('cinema_cast_bind_button')), findsOneWidget);
+    expect(find.text('导入并绑定 (1)'), findsOneWidget);
     await tester.tap(find.byKey(const Key('cinema_cast_import_submit_button')));
     await tester.pumpAndSettle();
     expect(api.importedCinemaCastBatches.length, 1);
     final batch = api.importedCinemaCastBatches.single;
     expect(batch['drama'], '候选剧B');
+    expect(batch['bindTmdbId'], 222);
+    expect(batch['bindMediaType'], 'tv');
     final items = batch['items'] as List<dynamic>;
     expect((items.single as Map<String, dynamic>)['name'], '小B');
     expect((items.single as Map<String, dynamic>)['aliases'], 'B哥、演员B');
     await tester.pump(const Duration(milliseconds: 350));
+  });
+
+  testWidgets('伴看主演表导入弹窗回归：boundItem 匹配时隐藏绑定按钮，切候选后可独立绑定并刷新候选态', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 验证 CinemaCastCandidatesResponse.fromJson 正确解析 boundItem
+    final parsed = CinemaCastCandidatesResponse.fromJson(<String, dynamic>{
+      'keyConfigured': true,
+      'drama': '世界的主人',
+      'sourceDrama': 'The World of Love',
+      'matchedFrom': 'search',
+      'boundItem': <String, dynamic>{
+        'id': 'hub_item_1',
+        'title': '世界的主人',
+        'tmdbId': 202501,
+        'mediaType': 'movie',
+      },
+      'tmdb': <String, dynamic>{
+        'tmdbId': 202501,
+        'mediaType': 'movie',
+        'title': '世界的主人',
+        'year': 2025,
+      },
+      'cast': <dynamic>[],
+    });
+    expect(parsed.boundItem?.id, 'hub_item_1');
+    expect(parsed.boundItem?.tmdbId, 202501);
+    expect(parsed.boundItem?.mediaType, 'movie');
+
+    var currentBoundTmdbId = 202501;
+    var candidatesRequestCount = 0;
+    final api = FakePsyberApiClient()
+      ..hubTmdbKeyConfigured = true
+      ..activeActivity = const ActivitySessionView(
+        id: 'act_cast_bind',
+        slug: 'cinema',
+        title: 'The World of Love',
+        topicHint: 'the-world-of-love',
+        status: 'active',
+        startedAt: 1795046400000,
+        lastHeartbeatAt: 1795046400000,
+        metadata: <String, dynamic>{'bridgeConnected': true, 'dramaName': 'The World of Love'},
+      );
+
+    const candidates = <CinemaCastSearchCandidate>[
+      CinemaCastSearchCandidate(
+        tmdbId: 202501,
+        mediaType: 'movie',
+        title: '世界的主人',
+        year: 2025,
+      ),
+      CinemaCastSearchCandidate(
+        tmdbId: 202502,
+        mediaType: 'movie',
+        title: '另一部作品',
+        year: 2024,
+      ),
+    ];
+
+    api.cinemaCastCandidatesHandler = ({
+      String? drama,
+      String? query,
+      int? tmdbId,
+      String? mediaType,
+    }) {
+      candidatesRequestCount += 1;
+      final selectedId = tmdbId ?? currentBoundTmdbId;
+      final selectedTitle = selectedId == 202502 ? '另一部作品' : '世界的主人';
+      final boundTitle = currentBoundTmdbId == 202502 ? '另一部作品' : '世界的主人';
+      return CinemaCastCandidatesResponse(
+        keyConfigured: true,
+        drama: boundTitle,
+        sourceDrama: 'The World of Love',
+        matchedFrom: tmdbId != null ? 'explicit' : 'search',
+        boundItem: CinemaCastBoundItem(
+          id: 'hub_item_1',
+          title: boundTitle,
+          tmdbId: currentBoundTmdbId,
+          mediaType: 'movie',
+        ),
+        tmdb: CinemaCastTmdbMatch(
+          tmdbId: selectedId,
+          mediaType: 'movie',
+          title: selectedTitle,
+          year: selectedId == 202502 ? 2024 : 2025,
+        ),
+        searchCandidates: candidates,
+        cast: <CinemaCastCandidate>[
+          CinemaCastCandidate(
+            tmdbPersonId: selectedId,
+            actorName: '主演$selectedId',
+            characterName: '角色$selectedId',
+            suggestedName: '角色$selectedId',
+            suggestedAliases: '主演$selectedId',
+          ),
+        ],
+      );
+    };
+
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('right_drawer_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('cinema_import_cast_button')));
+    await tester.pumpAndSettle();
+
+    // 即使 matchedFrom == 'search'，只要 boundItem 与当前 tmdb 匹配，就不应再显示绑定按钮
+    expect(find.byKey(const Key('cinema_cast_bind_button')), findsNothing);
+    expect(find.text('导入已选 (1)'), findsOneWidget);
+
+    // 切换到未绑定的候选 202502 -> 显示绑定按钮
+    await tester.tap(find.byKey(const Key('cinema_cast_switch_202502')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('cinema_cast_bind_button')), findsOneWidget);
+
+    // 点击绑定 -> 绑定成功后刷新候选列表，绑定按钮再次消失
+    final beforeBindCalls = candidatesRequestCount;
+    currentBoundTmdbId = 202502;
+    await tester.tap(find.byKey(const Key('cinema_cast_bind_button')));
+    await tester.pumpAndSettle();
+    expect(candidatesRequestCount, greaterThan(beforeBindCalls));
+    expect(find.byKey(const Key('cinema_cast_bind_button')), findsNothing);
   });
 
   testWidgets('Spec 09 书桌页与聊天 DeskCard：展示置顶便利贴、共享文件夹树、子目录新建且不展示门缝纸条', (tester) async {

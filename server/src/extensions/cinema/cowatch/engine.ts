@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, readFileSync, statSync, unlinkSync } from "
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { DeliveryTracker, type HostAdapter, createAdapter } from "./adapters.js";
+import { normalizeMatchKey } from "../../hub/types.js";
 import { CharacterBook } from "./character_book.js";
 import {
   CoWatchConfig,
@@ -91,6 +92,8 @@ export interface CoWatchEngineOptions {
   yieldWhenFn?: () => boolean;
   seedRecent?: boolean;
   helperBin?: string;
+  /** 可选：将原始文件名/乱剧名解析为已绑定的规范中文片名 */
+  resolveDramaAlias?: (rawDrama: string) => string | null;
 }
 
 export class CoWatchEngine implements WindowSwitchTarget {
@@ -101,6 +104,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
   readonly latestShotPath: string;
   private readonly logFn?: (msg: string) => void;
   private readonly yieldWhenFn?: () => boolean;
+  private readonly resolveDramaAliasFn?: (rawDrama: string) => string | null;
+  private readonly dramaAliases = new Map<string, string>();
 
   readonly helperBin: string;
   readonly charBook: CharacterBook;
@@ -161,6 +166,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.latestShotPath = join(this.config.outputDir, opts.latestShotName ?? "latest_frame.jpg");
     this.logFn = opts.logFn;
     this.yieldWhenFn = opts.yieldWhenFn;
+    this.resolveDramaAliasFn = opts.resolveDramaAlias;
 
     this.helperBin = opts.helperBin ?? ensureCompiled(this.config);
     this.charBook = new CharacterBook({ config: this.config, helperBin: this.helperBin });
@@ -176,7 +182,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     const initTitle = saved?.title || "";
     const extracted = initTitle ? extractDramaName(initTitle) : "";
     if (isPlausibleDramaName(extracted)) {
-      this.currentDrama = extracted;
+      this.currentDrama = this.resolveCanonicalDrama(extracted);
       this.charBook.setActiveDrama(this.currentDrama);
     } else {
       this.currentDrama = this.charBook.getActiveDrama();
@@ -419,12 +425,74 @@ export class CoWatchEngine implements WindowSwitchTarget {
     });
   }
 
+  resolveCanonicalDrama(rawDrama: string): string {
+    const clean = (rawDrama || "").trim();
+    if (!clean) return clean;
+    const key = normalizeMatchKey(clean);
+    if (key) {
+      const local = this.dramaAliases.get(key);
+      if (local) return local;
+    }
+    const ext = this.resolveDramaAliasFn?.(clean)?.trim();
+    if (ext) return ext;
+    return clean;
+  }
+
+  /** 将原始文件名/乱剧名绑定到规范片名，保留当前字幕与关键帧缓冲不中断观看 */
+  bindDramaAlias(alias: string, canonical: string): string {
+    const cleanCanonical = (canonical || "").trim();
+    if (!cleanCanonical) return this.currentDrama;
+    const cleanAlias = (alias || "").trim();
+    if (cleanAlias) {
+      const aliasKey = normalizeMatchKey(cleanAlias);
+      const canonKey = normalizeMatchKey(cleanCanonical);
+      if (aliasKey && aliasKey !== canonKey) {
+        this.dramaAliases.set(aliasKey, cleanCanonical);
+      }
+      const extracted = extractDramaName(cleanAlias);
+      const extKey = normalizeMatchKey(extracted);
+      if (extKey && extKey !== canonKey) {
+        this.dramaAliases.set(extKey, cleanCanonical);
+      }
+    }
+    if (this.currentDrama !== cleanCanonical) {
+      this.log(`🔗 [片名绑定] 《${this.currentDrama}》 -> 《${cleanCanonical}》`);
+      this.currentDrama = cleanCanonical;
+      this.charBook.setActiveDrama(cleanCanonical);
+      this.dramaGuard.reset();
+      this.publishSeq += 1;
+      const epoch = this.contextEpoch;
+      const pubSeq = this.publishSeq;
+      const gridKfs =
+        this.lastGridPanels.length > 0
+          ? [...this.lastGridPanels]
+          : getGridKeyframes(this.keyframes, this.unpulledKeyframes, { maxPanels: 4 });
+      const pack = this.publishPack({
+        episodeTitle: this.episodeTitle,
+        progress: this.latestProgress,
+        subtitles: this.subtitles,
+        keyframes: gridKfs,
+        gridPath: gridKfs.length > 0 ? this.lastGridOut : "",
+        isPaused: this.lastIsPaused,
+        dramaName: cleanCanonical,
+        preselected: true,
+        contentMode: this.resolveContentMode(this.episodeTitle, cleanCanonical),
+        hasWindow: Boolean(this.targetWin),
+      });
+      if (this.contextEpoch === epoch && this.publishSeq === pubSeq && gridKfs.length > 0) {
+        this.deliveryTracker.recordPublishedPack(pack, gridKfs);
+      }
+    }
+    return this.currentDrama;
+  }
+
   resetContext(newDrama?: string | null): string {
     this.contextEpoch += 1;
     this.publishSeq += 1;
     const epoch = this.contextEpoch;
     const pubSeq = this.publishSeq;
-    const cleanNew = (newDrama || "").trim();
+    const rawNew = (newDrama || "").trim();
+    const cleanNew = rawNew ? this.resolveCanonicalDrama(rawNew) : "";
     if (cleanNew) {
       this.log(`🔄 [切剧复位] 《${this.currentDrama}》 -> 《${cleanNew}》`);
       this.currentDrama = cleanNew;
@@ -1455,10 +1523,11 @@ export class CoWatchEngine implements WindowSwitchTarget {
               activeWin.owner ||
               "视频";
             const epTitle = cleanEpisodeTitle(rawEpTitle) || rawEpTitle;
-            const detectedDrama = resolveDetectedDrama(
+            const rawDetectedDrama = resolveDetectedDrama(
               data as { drama_name?: string | null },
               epTitle,
             );
+            const detectedDrama = this.resolveCanonicalDrama(rawDetectedDrama);
             const titleFromOcr = Boolean(data.title_from_ocr);
             const isPaused = Boolean(data.is_paused);
             const diff = typeof data.visual_diff === "number" ? data.visual_diff : null;

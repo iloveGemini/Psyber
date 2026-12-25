@@ -12,6 +12,7 @@ export const GENERIC_WINDOW_TITLES = new Set([
   "", "window", "无标题", "视频伴看", "播放器", "播放窗口", "小窗",
   "热门独播", "优酷", "youku", "哔哩哔哩", "bilibili", "b站", "哔哩哔哩 (macos)",
   "爱奇艺", "iqiyi", "芒果tv", "芒果", "mgtv", "腾讯视频", "tencentvideo",
+  "飞牛播放器",
   "iina", "vlc", "quicktime", "quicktime player", "infuse", "mpv",
   ...LOCAL_PLAYER_UTILITY_TITLES,
 ]);
@@ -39,6 +40,16 @@ const TECH_HINT_RE = new RegExp(
 );
 const EDITION_SUFFIX_RE =
   /(?:\s*[（(【\[]\s*(?:原声版?|国语版?|粤语版?|英语版?|日语版?|韩语版?|法语版?|中字|中英双字|双语版?|配音版?|未删减版?|导演剪辑版?|加长版?|重映版?|4K修复版?|修复版?|蓝光版?|高帧率版?|杜比版?|IMAX版?|普通话版?|高清版?|完整版?|纯享版?)\s*[）)】\]])+$/i;
+const LEADING_TAG_CORE =
+  "(?:中字|中英双字|中英双字幕|双语字幕|简繁中字|简繁字幕|内封字幕|特效字幕|内嵌字幕|外挂字幕|国英双语|国粤双语|" +
+  "国语版?|粤语版?|英语版?|日语版?|韩语版?|原声版?|生肉|熟肉|未删减版?|导演剪辑版?|加长版?|4K修复版?|修复版?|蓝光版?|杜比版?|" +
+  "压制|高码率|HDR10?\\+?|DoVi|4K|8K|(?:HD|BD)?(?:2160|1080|720|480)[pi]|Blu-?Ray|BDRip|WEB-?DL|WEBRip|HDTV|HDRip|" +
+  "x264|x265|H\\.?264|H\\.?265|HEVC|AVC|AAC|AC3|DTS|FLAC|10bit|8bit|60fps|24fps)";
+const LEADING_RELEASE_TAG_RE = new RegExp(
+  `^(?:\\s*[【\\[（(]\\s*${LEADING_TAG_CORE}(?:[\\s/、·,，+\\-|]+${LEADING_TAG_CORE})*\\s*[】\\]）)]\\s*)+`,
+  "i",
+);
+const TRAILING_RELEASE_YEAR_RE = /^(.*?)(?:\s*[（(](19\d{2}|20\d{2})[）)]|\s+(19\d{2}|20\d{2}))\s*$/;
 const CREDITS_OR_TRAILER_LINE_RE = new RegExp(
   "^(?:" +
     "(?:总?(?:导演|编剧|制片人?|出品人?|监制|策划|统筹|摄影|剪辑|美术|配乐|作曲|作词|演唱|造型|服装|化妆|道具|灯光|录音|配音|特效|视效|字幕|宣传|发行)" +
@@ -618,7 +629,31 @@ export function cleanEpisodeTitle(title: string): string {
     "",
   );
   t = t.replace(EDITION_SUFFIX_RE, "").trim();
+  const strippedLeading = t.replace(LEADING_RELEASE_TAG_RE, "").trim();
+  if (strippedLeading) t = strippedLeading;
   return t.trim() || normalized;
+}
+
+/**
+ * 提取适合 TMDB `/search/multi` 检索的纯片名与可选发布年份。
+ * 保留纯年份片名（如 `2046`、`1917`），仅当年份前存在实质片名时拆分出 `year`。
+ */
+export function extractTitleAndYearHint(rawTitle: string): { title: string; year: number | null } {
+  const cleaned = cleanEpisodeTitle(rawTitle);
+  if (!cleaned || isGenericOrUtilityTitle(cleaned)) {
+    return { title: "", year: null };
+  }
+  const strippedLeading = cleaned.replace(LEADING_RELEASE_TAG_RE, "").trim() || cleaned;
+  const mYear = TRAILING_RELEASE_YEAR_RE.exec(strippedLeading);
+  if (mYear) {
+    const head = (mYear[1] ?? "").replace(/^[-_—|.：:]+|[-_—|.：:]+$/g, "").trim();
+    const yr = Number(mYear[2] || mYear[3]);
+    const maxYear = mYear[2] ? 2099 : new Date().getFullYear() + 2;
+    if (head && (/[\u4e00-\u9fff]/.test(head) || head.length >= 2) && Number.isFinite(yr) && yr >= 1900 && yr <= maxYear) {
+      return { title: head, year: yr };
+    }
+  }
+  return { title: strippedLeading, year: null };
 }
 
 export function cleanSceneTextsList(rawSceneTexts: unknown[], currentSub = "", epTitle = ""): string {
@@ -667,11 +702,28 @@ export function extractDramaName(title: string): string {
     return "默认剧集";
   }
 
-  let s = cleaned.replace(/^[\[【(（][^\]】)）]+[\]】)）]\s*/, "").trim();
+  // 仅当括号后仍有实质片名时才剥离前导发布组/标签括号，避免误删《【我推的孩子】 第1集》类片名本身
+  let s = cleaned;
+  for (let i = 0; i < 5; i += 1) {
+    const leadingBracketMatch = /^[\[【(（]([^\]】)）]+)[\]】)）]\s*(.+)$/.exec(s);
+    if (!leadingBracketMatch) break;
+    const inside = (leadingBracketMatch[1] ?? "").trim();
+    const after = (leadingBracketMatch[2] ?? "").trim();
+    const afterIsOnlyEp =
+      /^(?:第\s*\d+\s*[集期话回章部]|S\d+E\d+|EP\s*\d+|E\s*\d+|第[一二三四五六七八九十百]+[集期话回章部])(?:\s|$)/i.test(
+        after,
+      );
+    if (afterIsOnlyEp) {
+      s = inside;
+      break;
+    }
+    s = after;
+  }
   s = s.replace(/^[Oo0•·▪◆▶►▷\s]+/, "").trim();
 
   const patterns = [
-    /^(.*?)(?:\s+|[-_—|：:])*(?:第\s*\d+\s*[集期话回章部]|EP\s*\d+|E\s*\d+|S\d+E\d+|第[一二三四五六七八九十百]+[集期话回章部])/i,
+    // (?<![A-Za-z]) 防止把英文单词末尾的 e/ep + 年份（如 "Love 2025"）误切为剧名 "Lov" + 第 2025 集
+    /^(.*?)(?:\s+|[-_—|：:])*(?<![A-Za-z])(?:第\s*\d+\s*[集期话回章部]|S\d+E\d+|EP\s*\d+|E\s*\d+|第[一二三四五六七八九十百]+[集期话回章部])/i,
     /^(.*?)(?:\s+|[-_—|])+\d{4}[-./]\d{1,2}[-./]\d{1,2}(?:期)?(?:\s|$|[：:（(])/i,
     /^(.*?)(?:\s+|[-_—|])+(?:加更版|抢鲜版|抢先版|沉浸版|纯享版|会员(?:尊享)?版|SVIP版|VIP版|超前点播|超前营业|先导[片篇]|花絮|特辑|彩蛋|番外[篇]?|预告[片]?|幕后|精华版)(?:[上下中全]|\d+)?(?:\s*[：:.\-—]|$)/i,
   ];
@@ -684,12 +736,33 @@ export function extractDramaName(title: string): string {
     }
   }
   if (!drama) {
+    const mYear = TRAILING_RELEASE_YEAR_RE.exec(s);
+    if (mYear) {
+      const head = (mYear[1] ?? "").trim();
+      const yr = Number(mYear[2] || mYear[3]);
+      const maxYear = mYear[2] ? 2099 : new Date().getFullYear() + 2;
+      if (head && (/[\u4e00-\u9fff]/.test(head) || head.length >= 2) && Number.isFinite(yr) && yr >= 1900 && yr <= maxYear) {
+        drama = head;
+      }
+    }
+  }
+  if (!drama) {
     const mRange = /^(.*?)(?:\s+|[-_—|])+\d{1,4}\s*[-~～]\s*\d{1,4}\s*$/.exec(s);
     if (mRange && mRange[1].trim()) drama = mRange[1].trim();
   }
   if (!drama) {
-    const m2 = /^(.*?)(?:\s+|[-_—|])+\d{1,4}(?:\s+\d{1,4})*$/.exec(s);
-    drama = m2 && m2[1].trim() ? m2[1].trim() : s;
+    const m2 = /^(.*?)(?:\s+|[-_—|])+(\d{1,4})(?:\s+\d{1,4})*$/.exec(s);
+    if (m2 && m2[1].trim()) {
+      const trailingNum = Number(m2[2]);
+      const isPreservedYear =
+        m2[2].length === 4 &&
+        Number.isFinite(trailingNum) &&
+        trailingNum >= 1900 &&
+        trailingNum <= 2099;
+      drama = isPreservedYear ? s : m2[1].trim();
+    } else {
+      drama = s;
+    }
   }
 
   drama = drama.replace(/^《(.*)》$/, "$1").trim();
