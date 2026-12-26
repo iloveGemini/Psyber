@@ -130,6 +130,10 @@ export interface PendingSystemNotice {
   metadata?: Record<string, unknown>;
 }
 
+export interface PendingDoorNote {
+  content: string;
+}
+
 export interface ToolExecutionContext {
   turnId: string;
   sessionId: string;
@@ -142,6 +146,8 @@ export interface ToolExecutionContext {
   musicHandovers?: MusicHandoverCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
+  /** 延迟到本轮审计与回复事件落库后再写入 events，确保 wake_trigger / tool_step / tool_result -> wake/chat -> door_note 单调 seq 时序 */
+  pendingDoorNotes?: PendingDoorNote[];
   signal?: AbortSignal;
   onExpression?: (payload: ExpressionPayload) => void;
   onDeskCard?: (card: DeskCardRecord) => void;

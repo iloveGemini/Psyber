@@ -2,9 +2,17 @@ import { afterEach, describe, expect, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { buildTurnEnvelope } from "../src/core/clock.ts";
-import { DirectEngine } from "../src/engine/direct.ts";
+import { mergeHubConfig } from "../src/core/config.ts";
+import { MediaStore } from "../src/core/media.ts";
+import {
+  DirectEngine,
+  formatPrefixDeltaSummary,
+  stripTurnEnvelopeForRecall,
+} from "../src/engine/direct.ts";
+import { HubService } from "../src/extensions/hub/service.ts";
 import { MemoryTools, STYLE_ANCHOR_MAX_CHARS } from "../src/memory/tools.ts";
 import { HousePresenceTracker } from "../src/perception/house_presence.ts";
+import { registerCoreTier1Tools } from "../src/tools/core_tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { createTestContext, type TestContext } from "./helpers.ts";
 import { MockChatModel } from "./mocks/chat_model.ts";
@@ -606,5 +614,468 @@ describe("三层 <runtime_context> 拆分 + <turn_event> 信封 + 自定义 core
     await engine.runTurn({ mode: "chat", userText: u5.content, userEventId: u5.id });
     const turn5Text = String(mockChat.requests[mockChat.requests.length - 1]!.messages.at(-1)?.content ?? "");
     expect(turn5Text).not.toContain("更新了状态");
+  });
+
+  test("优化回归：HousePresence 心跳去重、Hub 伴看同看免刷屏、同书双源去重、召回剥离 <turn_event> 与跨日标签清理", async () => {
+    ctx = await createTestContext();
+    ctx.clock.jumpToWallClock(2026, 12, 25, 21, 0, 0);
+    ctx.config.perception!.housePresence.enabled = true;
+    ctx.config.hub = { ...mergeHubConfig(ctx.config.hub), enabled: true };
+
+    await fs.writeFile(
+      path.join(ctx.dataDir, "memory/core/state.md"),
+      "## 短期状态与待办\n- [至 2026-12-25] 今晚收尾\n- [至 2026-12-27] 周末安排\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(ctx.dataDir, "memory/core/dates.md"),
+      "# 重要日子\n- [01-01 | celebrate] 元旦\n",
+      "utf8",
+    );
+
+    const housePresence = new HousePresenceTracker({
+      cursors: ctx.events,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+    });
+    const media = new MediaStore(ctx.db, ctx.dataDir);
+    const hub = new HubService({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      clock: ctx.clock,
+      media,
+      getConfig: () => ctx!.config,
+      onUserBookProgress: (info) => housePresence.recordBookProgress(info),
+    });
+
+    // 1. 伴看同看仅在确实存在活跃 cinema 会话时免刷屏；伴看结束后即使残留 mode="together" 仍照常播报单人进度
+    const movie = hub.createItem({
+      kind: "screen",
+      title: "可能的爱",
+      createdBy: "user",
+      autoEnrich: false,
+    });
+    const actSessionId = "cinema-act-active-1";
+    ctx.db
+      .query(
+        `INSERT INTO activity_sessions (id, slug, title, topic_hint, status, start_event_id, started_at, last_heartbeat_at)
+         VALUES (?, 'cinema', '可能的爱', '可能的爱', 'active', 'evt-start-1', ?, ?)`,
+      )
+      .run(actSessionId, ctx.clock.now(), ctx.clock.now());
+    ctx.db
+      .query(
+        `INSERT INTO hub_activity_links (activity_session_id, item_id, plot_status, created_at, updated_at)
+         VALUES (?, ?, 'none', ?, ?)`,
+      )
+      .run(actSessionId, movie.item.id, ctx.clock.now(), ctx.clock.now());
+    const tAfterCreate = ctx.clock.now();
+    ctx.clock.advance(60_000);
+    hub.upsertParticipant(movie.item.id, "user", {
+      status: "doing",
+      mode: "together",
+      progressValue: 120,
+      progressLabel: "02:00",
+    });
+    hub.upsertParticipant(movie.item.id, "resident", {
+      status: "doing",
+      mode: "together",
+      progressValue: 120,
+      progressLabel: "02:00",
+    });
+    const togetherDelta = hub.buildDelta(tAfterCreate);
+    expect(togetherDelta.lines).toEqual([]);
+    expect(togetherDelta.maxUserUpdatedAt).toBe(ctx.clock.now());
+
+    // 伴看结束后未复位 mode="together"，用户手动推进进度仍应播报
+    const tAfterActive = ctx.clock.now();
+    ctx.db.query("UPDATE activity_sessions SET status = 'ended', ended_at = ? WHERE id = ?").run(
+      tAfterActive,
+      actSessionId,
+    );
+    ctx.clock.advance(60_000);
+    hub.upsertParticipant(movie.item.id, "user", {
+      status: "doing",
+      mode: "together",
+      progressValue: 600,
+      progressLabel: "10:00",
+    });
+    const postCowatchDelta = hub.buildDelta(tAfterActive);
+    expect(postCowatchDelta.lines).toEqual(["架上动向：对方把《可能的爱》推到10:00"]);
+
+    // 2. 书籍同章同标签内微调 para 不刷新 updated_at，也不重复触发 HousePresence；
+    //    但 progressMax 变更或空 progressLabel 必须刷新 updated_at
+    const book = hub.createItem({
+      kind: "book",
+      title: "一九八四",
+      createdBy: "user",
+      autoEnrich: false,
+    });
+    ctx.clock.advance(60_000);
+    const p1 = hub.upsertParticipant(book.item.id, "user", {
+      status: "doing",
+      progressValue: 60010,
+      progressLabel: "第 6 章 · 17%",
+      progressMax: 20,
+    });
+    const seenBookAt = p1.updatedAt;
+    ctx.clock.advance(60_000);
+    const p2 = hub.upsertParticipant(book.item.id, "user", {
+      status: "doing",
+      progressValue: 60015,
+      progressLabel: "第 6 章 · 17%",
+      progressMax: 20,
+    });
+    expect(p2.progressValue).toBe(60015);
+    expect(p2.updatedAt).toBe(seenBookAt);
+    expect(hub.buildDelta(seenBookAt).lines).toEqual([]);
+    ctx.clock.advance(60_000);
+    const p3 = hub.upsertParticipant(book.item.id, "user", {
+      status: "doing",
+      progressValue: 60016,
+      progressLabel: "第 6 章 · 17%",
+      progressMax: 24,
+    });
+    expect(p3.progressMax).toBe(24);
+    expect(p3.updatedAt).toBe(ctx.clock.now());
+
+    // 3. HousePresence 同一首歌多次心跳仅按 changedAt 播报一次，且 renderContextBlock 也使用 changedAt
+    const musicBase = {
+      source: "netease" as const,
+      emitter: "client" as const,
+      isPlaying: true,
+      soundTrackMode: "music" as const,
+      activeNoiseTrack: null,
+      playMode: "list" as const,
+      positionSec: 10,
+      currentTrack: { id: "t1", title: "My Jinji", artist: "落日飞车" },
+    };
+    ctx.clock.advance(60_000);
+    housePresence.recordMusicPlayback(musicBase as never);
+    const d1 = housePresence.renderDeltaLines(0, ctx.clock.timeZone);
+    expect(d1.lines.some((l) => l.includes("My Jinji"))).toBe(true);
+    const seenMusicAt = d1.maxUpdatedAt!;
+    ctx.clock.advance(60_000);
+    housePresence.recordMusicPlayback({ ...musicBase, positionSec: 70 } as never);
+    const d2 = housePresence.renderDeltaLines(seenMusicAt, ctx.clock.timeZone);
+    expect(d2.lines).toEqual([]);
+    ctx.clock.advance(2 * 60 * 60_000);
+    housePresence.recordMusicPlayback({ ...musicBase, positionSec: 120 } as never);
+    const ctxBlock = housePresence.renderContextBlock(ctx.clock.timeZone);
+    expect(ctxBlock).toContain("My Jinji");
+    expect(ctxBlock).not.toContain("刚才在唱片机听《My Jinji》");
+
+    // 4. DirectEngine 集成验证：同书双源去重 + 跨日 <upcoming_dates> 不泄漏开标签 + 去掉 ## 短期状态与待办
+    const mockChat = new MockChatModel();
+    const registry = new ToolRegistry();
+    const engine = new DirectEngine({
+      dataDir: ctx.dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock: ctx.clock,
+      getConfig: () => ctx!.config,
+      events: ctx.events,
+      memoryIndex: ctx.index,
+      registry,
+      chatModel: mockChat,
+      housePresenceProvider: {
+        renderDeltaLines: (seenAtMs, tz) => housePresence.renderDeltaLines(seenAtMs, tz),
+      },
+      hubProvider: {
+        buildBaseline: () => hub.buildBaseline(),
+        buildDelta: (seenAtMs, opts) => hub.buildDelta(seenAtMs, opts),
+      },
+      retryDelaysMs: [0, 0],
+    });
+
+    // 先将游标对齐到当前时刻，首轮冻结基线
+    ctx.events.setCursor("house_presence_seen_at", String(ctx.clock.now()));
+    ctx.events.setCursor("hub_seen_at", String(ctx.clock.now()));
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "晚安前聊一句。" }]);
+    await engine.runTurn({ mode: "chat", userText: "准备跨日" });
+
+    // 跨过午夜并推进书架进度到第 7 章（同时触发 HousePresence 和 Hub）；
+    // 同时验证超 28 字长书名（含 》）按 itemId 去重，以及 dropped 状态变更不会被误吞
+    const longBook = hub.createItem({
+      kind: "book",
+      title: "超长书名测试：这是一个超过二十八个字符并且包含》符号的书名典藏纪念版译本",
+      createdBy: "user",
+      autoEnrich: false,
+    });
+    const droppedBook = hub.createItem({
+      kind: "book",
+      title: "中途放下之书",
+      createdBy: "user",
+      autoEnrich: false,
+    });
+    ctx.events.setCursor("house_presence_seen_at", String(ctx.clock.now()));
+    ctx.events.setCursor("hub_seen_at", String(ctx.clock.now()));
+    ctx.clock.jumpToWallClock(2026, 12, 26, 0, 5, 0);
+    hub.upsertParticipant(book.item.id, "user", {
+      status: "doing",
+      progressValue: 70001,
+      progressLabel: "第 7 章 · 21%",
+    });
+    hub.upsertParticipant(longBook.item.id, "user", {
+      status: "doing",
+      progressValue: 20001,
+      progressLabel: "第 2 章 · 12%",
+    });
+    hub.upsertParticipant(droppedBook.item.id, "user", {
+      status: "doing",
+      progressValue: 10001,
+      progressLabel: "第 1 章 · 5%",
+    });
+    ctx.clock.advance(1_000);
+    hub.upsertParticipant(droppedBook.item.id, "user", {
+      status: "dropped",
+      progressLabel: "第 1 章 · 5%",
+    });
+    mockChat.queueStream(() => [{ type: "text_delta", delta: "看到你翻到第 7 章了。" }]);
+    await engine.runTurn({ mode: "chat", userText: "过零点了" });
+    const reqCross = mockChat.requests[mockChat.requests.length - 1]!;
+    const crossText = String(reqCross.messages.at(-1)?.content ?? "");
+    expect(crossText).toContain("在书架翻到《一九八四》第 7 章 · 21%");
+    // 同书进度已被屋内近况播报，不应再重复出现「架上动向：对方把《一九八四》推到...」或长书名重复行
+    expect(crossText).not.toContain("架上动向：对方把《一九八四》推到");
+    expect(crossText).not.toContain("架上动向：对方把《超长书名测试");
+    // 状态已从 doing 切为 dropped 的书不得被同轮早先翻书记录吞掉
+    expect(crossText).toContain("架上动向：对方把《中途放下之书》推到第 1 章 · 5%");
+    // 跨日纪念日与短期状态不得残留未闭合 <upcoming_dates note=...> 或 ## 短期状态与待办
+    expect(crossText).toContain("跨日近期纪念日更新：");
+    expect(crossText).not.toContain("<upcoming_dates");
+    expect(crossText).toContain("跨日短期状态更新：");
+    expect(crossText).not.toContain("## 短期状态与待办");
+
+    // 5. stripTurnEnvelopeForRecall & formatPrefixDeltaSummary 单元测试
+    expect(
+      stripTurnEnvelopeForRecall(
+        '<turn_event time="2026-12-26 16:52">\n- 架上动向：对方把《可能的爱》推到01:53:46\n</turn_event>\n今天吃啥？',
+      ),
+    ).toBe("今天吃啥？");
+    expect(
+      stripTurnEnvelopeForRecall('<turn_event time="2026-12-26 18:52" gap="过了半个多小时" />\n醒了'),
+    ).toBe("醒了");
+
+    const oldOpen =
+      "- 独处有空时接着翻书房里的《一九八四》（已至第 16 章）、《小径分岔的花园》（已至第 5 章《巴比伦彩票》）及新入库硬菜。\n- 另一条被彻底删掉的旧待办";
+    const newOpen =
+      "- 独处有空时接着翻书房里的《一九八四》（已至第 16 章）、《小径分岔的花园》（已至第 7 章《通天塔图书馆》）及新入库硬菜。";
+    const diffSummary = formatPrefixDeltaSummary(oldOpen, newOpen, 280);
+    expect(diffSummary).toContain("第 7 章《通天塔图书馆》");
+    expect(diffSummary).not.toContain("第 5 章《巴比伦彩票》");
+    expect(diffSummary).toContain("移除：- 另一条被彻底删掉的旧待办");
+
+    // 共享日期模板前缀的无关删除行不得被误吞，且一对一匹配不会吞掉两条删除行
+    const oldTemplated =
+      "- [2026-12-20] 记得提醒对方去取干洗店的羽绒服\n- [2026-12-20] 还有一件独立的旧事项";
+    const newTemplated = "- [2026-12-20] 记得周五晚上把书房的灯换一下";
+    const templatedDiff = formatPrefixDeltaSummary(oldTemplated, newTemplated, 280);
+    expect(templatedDiff).toContain("移除：- [2026-12-20] 记得提醒对方去取干洗店的羽绒服");
+    expect(templatedDiff).toContain("还有一件独立的旧事项");
+
+    const oldPair =
+      "- 独处有空时接着翻书房里的《一九八四》（已至第 16 章）及笔记。\n- 独处有空时接着翻书房里的《一九八四》（已至第 15 章）及笔记。";
+    const newPair = "- 独处有空时接着翻书房里的《一九八四》（已至第 17 章）及笔记。";
+    const pairDiff = formatPrefixDeltaSummary(oldPair, newPair, 280);
+    expect(pairDiff).toContain("移除：- 独处有空时接着翻书房里的《一九八四》（已至第 15 章）及笔记。");
+  });
+
+  test("优化回归：<session_baseline> 按会话持久化与调试开关（persistSessionBaseline / PSYBER_FRESH_BASELINE）、wake 门缝纸条 seq 时序、伴看 wake 风格锚点与连续静默唤醒间隔", async () => {
+    ctx = await createTestContext();
+    ctx.clock.jumpToWallClock(2026, 12, 26, 8, 0, 0);
+    ctx.config.userStatus = { moodText: "初始心绪", undisturbed: false, updatedAt: ctx.clock.now() };
+    ctx.config.dynamicStyleAnchor = true;
+    await fs.writeFile(
+      path.join(ctx.dataDir, "memory/core/style_anchor.md"),
+      "直说人话，少端着。\n",
+      "utf8",
+    );
+
+    const prevFreshEnv = process.env.PSYBER_FRESH_BASELINE;
+    delete process.env.PSYBER_FRESH_BASELINE;
+    try {
+      // 1. 首轮冻结 <session_baseline> 并持久化到 active_session
+      let hubProgress = "00:10:00";
+      const makeEngine = (mockChat: MockChatModel, activitySlug?: string) => {
+        const registry = new ToolRegistry();
+        const memoryTools = new MemoryTools(ctx!.dataDir, ctx!.index, ctx!.clock);
+        registerCoreTier1Tools(registry, {
+          memoryTools,
+          events: ctx!.events,
+          clock: ctx!.clock,
+          getConfig: () => ctx!.config,
+          saveConfig: async () => {},
+          dataDir: ctx!.dataDir,
+        });
+        return new DirectEngine({
+          dataDir: ctx!.dataDir,
+          promptsDir: PROMPTS_DIR,
+          clock: ctx!.clock,
+          getConfig: () => ctx!.config,
+          events: ctx!.events,
+          memoryIndex: ctx!.index,
+          registry,
+          chatModel: mockChat,
+          hubProvider: {
+            buildBaseline: () => `在读/在看：《测试片》（对方${hubProgress} / 我${hubProgress}）`,
+            buildDelta: () => ({ lines: [], maxUserUpdatedAt: null }),
+          },
+          ...(activitySlug
+            ? {
+                activityProvider: {
+                  getActiveTurnContext: async () => ({
+                    sessionId: "act-1",
+                    slug: activitySlug,
+                    title: "测试片",
+                    activityHint: "测试片",
+                    topicHint: "测试片",
+                    promptBlock: `<active_activity slug="${activitySlug}" title="测试片">活动中</active_activity>`,
+                  }),
+                },
+              }
+            : {}),
+          retryDelaysMs: [0, 0],
+        });
+      };
+
+      // 0. 首轮报错失败时不提前把瞬时 <session_baseline> 锁进 active_session
+      const chatFail = new MockChatModel();
+      const engineFail = makeEngine(chatFail);
+      chatFail.queueStream(() => [
+        { type: "error", code: "PROVIDER_ERROR", message: "mock down", retryable: false },
+      ]);
+      const failRes = await engineFail.runTurn({ mode: "wake", wakeReason: "首轮失败" });
+      expect(failRes.error?.code).toBe("PROVIDER_ERROR");
+      expect(ctx.events.getActiveSessionState()?.sessionBaseline ?? null).toBeNull();
+
+      const chat1 = new MockChatModel();
+      const engine1 = makeEngine(chat1);
+      chat1.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      await engine1.runTurn({ mode: "wake", wakeReason: "独处自处轮" });
+      const sys1 = chat1.requests[0]!.systemPrompt;
+      expect(sys1).toContain("初始心绪");
+      expect(sys1).toContain("00:10:00");
+      expect(ctx.events.getActiveSessionState()?.sessionBaseline).toContain("00:10:00");
+      // 通用独处 wake 不注入 <style_anchor>
+      expect(String(chat1.requests[0]!.messages.at(-1)?.content ?? "")).not.toContain("<style_anchor>");
+
+      // 2. 连续静默唤醒间隔 >30m：第二次静默唤醒应回落参考上次静默唤醒时间，带出 gap
+      ctx.clock.advance(90 * 60_000);
+      chat1.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-note",
+          name: "tool_call",
+          args: { name: "leave_door_note", arguments: { content: "留张测试纸条" } },
+        },
+      ]);
+      chat1.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      await engine1.runTurn({ mode: "wake", wakeReason: "独处自处轮" });
+      const wake2UserText = String(chat1.requests[1]!.messages.at(-1)?.content ?? "");
+      expect(wake2UserText).toContain('<turn_event time="2026-12-26 09:30" gap="隔了约 2 小时" />');
+
+      // 3. 验证 wake 中调用 leave_door_note 的 seq 严格排在 wake_trigger / tool_step / tool_result / wake 之后
+      const sessEvents = ctx.events.listSessionMessages(engine1.getActiveSessionId());
+      const lastWakeTrigger = sessEvents.filter((e) => e.kind === "wake_trigger").at(-1)!;
+      const lastToolResult = sessEvents.filter((e) => e.kind === "tool_result").at(-1)!;
+      const lastWake = sessEvents.filter((e) => e.kind === "wake").at(-1)!;
+      const doorNote = sessEvents.filter((e) => e.kind === "door_note").at(-1)!;
+      expect(doorNote.seq).toBeGreaterThan(lastWakeTrigger.seq);
+      expect(doorNote.seq).toBeGreaterThan(lastToolResult.seq);
+      expect(doorNote.seq).toBeGreaterThan(lastWake.seq);
+
+      // 4. 模拟服务重启（默认 persistSessionBaseline=true）：即使外部状态与进度变了，System Prompt 仍字节级复用首轮基线
+      hubProgress = "01:28:19";
+      ctx.config.userStatus = { moodText: "重启后改的新心绪", undisturbed: false, updatedAt: ctx.clock.now() };
+      const chat2 = new MockChatModel();
+      const engine2 = makeEngine(chat2, "cinema");
+      chat2.queueStream(() => [{ type: "text_delta", delta: "这段不错。" }]);
+      await engine2.runTurn({ mode: "wake", wakeReason: "一起看《测试片》" });
+      expect(chat2.requests[0]!.systemPrompt).toBe(sys1);
+      // 活跃伴看 wake 应注入 <style_anchor>，且通过 Layer 2 <turn_event> 感知到心绪变更
+      const cowatchWakeText = String(chat2.requests[0]!.messages.at(-1)?.content ?? "");
+      expect(cowatchWakeText).toContain("<style_anchor>\n直说人话，少端着。\n</style_anchor>");
+      expect(cowatchWakeText).toContain("更新了状态：心绪「重启后改的新心绪」");
+
+      // 4b. 非 cinema 的活跃活动 wake 不注入 <style_anchor>
+      const chatReadingWake = new MockChatModel();
+      const engineReadingWake = makeEngine(chatReadingWake, "reading");
+      chatReadingWake.queueStream(() => [{ type: "text_delta", delta: "翻到这页了。" }]);
+      await engineReadingWake.runTurn({ mode: "wake", wakeReason: "共读提醒" });
+      expect(String(chatReadingWake.requests[0]!.messages.at(-1)?.content ?? "")).not.toContain(
+        "<style_anchor>",
+      );
+
+      // 4c. 会话内已有非静默消息后，连续静默唤醒仍取两条查询中更近的时间（不按更早的 chat 误算长 gap）
+      ctx.clock.advance(120 * 60_000);
+      chatReadingWake.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      await engineReadingWake.runTurn({ mode: "wake", wakeReason: "独处自处轮" });
+      const silentAfterChat = String(chatReadingWake.requests[1]!.messages.at(-1)?.content ?? "");
+      expect(silentAfterChat).toContain("隔了约 2 小时");
+      ctx.clock.advance(10 * 60_000);
+      chatReadingWake.queueStream(() => [{ type: "text_delta", delta: "[SILENT]" }]);
+      await engineReadingWake.runTurn({ mode: "wake", wakeReason: "独处自处轮" });
+      const silentSoonAfterSilent = String(
+        chatReadingWake.requests[2]!.messages.at(-1)?.content ?? "",
+      );
+      expect(silentSoonAfterSilent).not.toContain("隔了约 2 小时");
+
+      // 4d. checkpoint 中的 pendingDoorNotes 同样脱敏密钥
+      chatReadingWake.queueStream(() => [
+        {
+          type: "tool_call",
+          id: "tc-secret-note",
+          name: "tool_call",
+          args: {
+            name: "leave_door_note",
+            arguments: { content: "别忘了 sk-test1234567890abcdefghijklmnop" },
+          },
+        },
+      ]);
+      chatReadingWake.queueStream(() => [
+        { type: "error", code: "PROVIDER_ERROR", message: "step 2 failed", retryable: false },
+      ]);
+      const cpRes = await engineReadingWake.runTurn({ mode: "chat", userText: "触发纸条断点" });
+      expect(cpRes.checkpoint?.pendingDoorNotes?.[0]?.content).toBeDefined();
+      expect(cpRes.checkpoint?.pendingDoorNotes?.[0]?.content).not.toContain(
+        "sk-test1234567890abcdefghijklmnop",
+      );
+
+      // 5. 开启调试开关 PSYBER_FRESH_BASELINE=1 后重启：按最新实时状态重新生成 <session_baseline> 并清理旧快照
+      process.env.PSYBER_FRESH_BASELINE = "1";
+      const chat3 = new MockChatModel();
+      const engine3 = makeEngine(chat3);
+      chat3.queueStream(() => [{ type: "text_delta", delta: "看到新基线了。" }]);
+      await engine3.runTurn({ mode: "chat", userText: "调试重启" });
+      expect(chat3.requests[0]!.systemPrompt).toContain("01:28:19");
+      expect(chat3.requests[0]!.systemPrompt).toContain("重启后改的新心绪");
+      expect(ctx.events.getActiveSessionState()?.sessionBaseline ?? null).toBeNull();
+
+      // 6. 关闭环境变量但设置 config.persistSessionBaseline=false 后重启：同样重算最新基线
+      delete process.env.PSYBER_FRESH_BASELINE;
+      ctx.config.persistSessionBaseline = false;
+      hubProgress = "02:00:00";
+      const chat4 = new MockChatModel();
+      const engine4 = makeEngine(chat4);
+      chat4.queueStream(() => [{ type: "text_delta", delta: "收到。" }]);
+      await engine4.runTurn({ mode: "chat", userText: "配置关闭持久化" });
+      expect(chat4.requests[0]!.systemPrompt).toContain("02:00:00");
+
+      // 7. 切回持久化模式并重启：不得回退到调试前的旧基线（00:10:00 / 初始心绪），而是重新生成并锁定最新值
+      ctx.config.persistSessionBaseline = true;
+      hubProgress = "03:00:00";
+      const chat5 = new MockChatModel();
+      const engine5 = makeEngine(chat5);
+      chat5.queueStream(() => [{ type: "text_delta", delta: "已锁定新基线。" }]);
+      await engine5.runTurn({ mode: "chat", userText: "切回持久化" });
+      expect(chat5.requests[0]!.systemPrompt).toContain("03:00:00");
+      expect(chat5.requests[0]!.systemPrompt).not.toContain("00:10:00");
+      expect(ctx.events.getActiveSessionState()?.sessionBaseline).toContain("03:00:00");
+    } finally {
+      if (prevFreshEnv === undefined) {
+        delete process.env.PSYBER_FRESH_BASELINE;
+      } else {
+        process.env.PSYBER_FRESH_BASELINE = prevFreshEnv;
+      }
+    }
   });
 });

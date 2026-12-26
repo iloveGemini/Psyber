@@ -13,7 +13,10 @@ export interface HousePresenceEntry {
   key: string;
   kind: "book" | "music" | "desk";
   summary: string;
+  /** 最近一次活跃/心跳时间（用于 6 小时 TTL 过期裁剪） */
   updatedAt: number;
+  /** 摘要文案最近一次实质变化的时间（仅变化时推进，防止唱片机/书架心跳反复触发 <turn_event> 重报） */
+  changedAt?: number;
 }
 
 const HOUSE_PRESENCE_CURSOR_KEY = "house_presence_log";
@@ -76,8 +79,12 @@ export class HousePresenceTracker {
         const kind = r.kind === "book" || r.kind === "music" || r.kind === "desk" ? r.kind : null;
         const summary = typeof r.summary === "string" ? r.summary.trim() : "";
         const updatedAt = typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : 0;
+        const changedAt =
+          typeof r.changedAt === "number" && Number.isFinite(r.changedAt) && r.changedAt > 0
+            ? r.changedAt
+            : updatedAt;
         if (key && kind && summary && updatedAt > 0) {
-          out.push({ key, kind, summary, updatedAt });
+          out.push({ key, kind, summary, updatedAt, changedAt });
         }
       }
       this.entries = out.slice(0, MAX_ENTRIES);
@@ -100,8 +107,16 @@ export class HousePresenceTracker {
   private upsert(entry: HousePresenceEntry): void {
     if (!this.isEnabled()) return;
     this.pruneExpired(entry.updatedAt);
+    const prev = this.entries.find((e) => e.key === entry.key);
+    const sameSummary = Boolean(prev && prev.summary === entry.summary);
+    const nextEntry: HousePresenceEntry = {
+      ...entry,
+      changedAt: sameSummary
+        ? (prev!.changedAt ?? prev!.updatedAt)
+        : (entry.changedAt ?? entry.updatedAt),
+    };
     const filtered = this.entries.filter((e) => e.key !== entry.key);
-    filtered.unshift(entry);
+    filtered.unshift(nextEntry);
     filtered.sort((a, b) => b.updatedAt - a.updatedAt);
     this.entries = filtered.slice(0, MAX_ENTRIES);
     this.persist();
@@ -222,25 +237,41 @@ export class HousePresenceTracker {
     return this.entries.map((e) => ({ ...e }));
   }
 
-  /** 返回上次已读游标之后的新增屋内近况行（供 Layer 2 <turn_event> 一次性播报后退休） */
+  /** 返回上次已读游标之后的新增屋内近况行（仅按摘要实质变化时间 changedAt 判定，防止心跳反复重报） */
   renderDeltaLines(
     seenAtMs: number,
     timeZone: string,
     nowMs = this.deps.clock.now(),
-  ): { lines: string[]; maxUpdatedAt: number | null } {
+  ): {
+    lines: string[];
+    maxUpdatedAt: number | null;
+    bookProgressItems?: Map<string, "doing" | "done">;
+  } {
     const active = this.listActive(nowMs)
-      .filter((e) => e.updatedAt > seenAtMs)
-      .sort((a, b) => a.updatedAt - b.updatedAt);
+      .filter((e) => (e.changedAt ?? e.updatedAt) > seenAtMs)
+      .sort((a, b) => (a.changedAt ?? a.updatedAt) - (b.changedAt ?? b.updatedAt));
     if (active.length === 0) {
       return { lines: [], maxUpdatedAt: null };
     }
-    let maxUpdatedAt = active[0]!.updatedAt;
+    let maxUpdatedAt = active[0]!.changedAt ?? active[0]!.updatedAt;
+    const bookProgressItems = new Map<string, "doing" | "done">();
     const lines = active.map((e) => {
-      if (e.updatedAt > maxUpdatedAt) maxUpdatedAt = e.updatedAt;
-      const when = vagueMomentWhen(e.updatedAt, nowMs, timeZone, { recentAsJustNow: true });
+      const ts = e.changedAt ?? e.updatedAt;
+      if (ts > maxUpdatedAt) maxUpdatedAt = ts;
+      if (e.kind === "book" && e.key.startsWith("book:")) {
+        const itemId = e.key.slice("book:".length).trim();
+        if (itemId) {
+          bookProgressItems.set(itemId, e.summary.startsWith("在书架读完了") ? "done" : "doing");
+        }
+      }
+      const when = vagueMomentWhen(ts, nowMs, timeZone, { recentAsJustNow: true });
       return `屋内近况：${when}${e.summary}`;
     });
-    return { lines, maxUpdatedAt };
+    return {
+      lines,
+      maxUpdatedAt,
+      ...(bookProgressItems.size > 0 ? { bookProgressItems } : {}),
+    };
   }
 
   /** 渲染注入 Dynamic Tail 的极轻 <house_presence> 块（未开启或无近期动态时返回 null） */
@@ -248,7 +279,8 @@ export class HousePresenceTracker {
     const active = this.listActive(nowMs);
     if (active.length === 0) return null;
     const lines = active.map((e) => {
-      const when = vagueMomentWhen(e.updatedAt, nowMs, timeZone, { recentAsJustNow: true });
+      const ts = e.changedAt ?? e.updatedAt;
+      const when = vagueMomentWhen(ts, nowMs, timeZone, { recentAsJustNow: true });
       return `- ${when}${e.summary}`;
     });
     return `<house_presence>\n屋内近况（对方已开启同屋可见，仅限 Psyber 屋内，供自然知晓）：\n${lines.join("\n")}\n</house_presence>`;

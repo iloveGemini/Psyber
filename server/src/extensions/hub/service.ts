@@ -1903,6 +1903,39 @@ export class HubService {
         : existing?.recommendationNote ?? null;
 
     const nowMs = this.deps.clock.now();
+    const meaningfulChanged =
+      !existing ||
+      existing.status !== status ||
+      existing.mode !== mode ||
+      existing.progressUnit !== progressUnit ||
+      existing.progressValue !== progressValue ||
+      existing.progressMax !== progressMax ||
+      existing.progressLabel !== progressLabel ||
+      existing.stance !== stance ||
+      existing.impression !== impression ||
+      existing.recommendedBy !== recommendedBy ||
+      existing.recommendationNote !== recommendationNote;
+    if (!meaningfulChanged) {
+      return existing;
+    }
+
+    // 书籍同章同百分比内翻段时，仍落盘精确 progress_value 供防剧透与断点续读，但不刷新 updated_at，
+    // 避免 <turn_event> 反复播报完全相同的「推到第 X 章 · Y%」
+    const onlyBookSubLabelMoved =
+      Boolean(existing) &&
+      item.kind === "book" &&
+      Boolean(progressLabel) &&
+      existing!.status === status &&
+      existing!.mode === mode &&
+      existing!.progressUnit === progressUnit &&
+      existing!.progressMax === progressMax &&
+      existing!.progressLabel === progressLabel &&
+      existing!.stance === stance &&
+      existing!.impression === impression &&
+      existing!.recommendedBy === recommendedBy &&
+      existing!.recommendationNote === recommendationNote;
+    const effectiveUpdatedAt = onlyBookSubLabelMoved ? existing!.updatedAt : nowMs;
+
     const startedAt =
       existing?.startedAt ??
       (status === "doing" || status === "done" ? nowMs : null);
@@ -1948,16 +1981,18 @@ export class HubService {
         recommendationNote,
         startedAt,
         finishedAt,
-        nowMs,
+        effectiveUpdatedAt,
       );
 
-    this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
+    if (!onlyBookSubLabelMoved) {
+      this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
+    }
     this.deps.onUpdated?.(itemId);
     const saved = this.getParticipant(itemId, actor)!;
     if (actor === "user" && item.kind === "book") {
       const progressChanged =
         !existing ||
-        existing.progressValue !== saved.progressValue ||
+        existing.progressLabel !== saved.progressLabel ||
         existing.status !== saved.status;
       if (progressChanged && (saved.status === "doing" || saved.status === "done")) {
         this.deps.onUserBookProgress?.({
@@ -5333,7 +5368,7 @@ export class HubService {
   /** Layer 2：固化进 <turn_event> 的书房/影单增量动向（仅 seenAtMs 之后对方新动向，严守防剧透） */
   buildDelta(
     seenAtMs: number,
-    opts?: { excludeNoteIds?: ReadonlySet<string> },
+    opts?: { excludeNoteIds?: ReadonlySet<string>; excludeBookProgressItems?: ReadonlyMap<string, "doing" | "done"> },
   ): { lines: string[]; maxUserUpdatedAt: number | null } {
     if (!this.isEnabled()) return { lines: [], maxUserUpdatedAt: null };
     const items = this.listBookAndScreenItems(60);
@@ -5459,25 +5494,68 @@ export class HubService {
     const extraItemLinesCap = 3;
     let itemUpdatesShown = 0;
     let extraUpdatedItems = 0;
+    let activeCowatchItemIds: Set<string> | null = null;
+    const isItemInActiveCowatch = (itemId: string): boolean => {
+      if (activeCowatchItemIds === null) {
+        activeCowatchItemIds = new Set<string>(
+          (
+            this.deps.db
+              .query(
+                `SELECT l.item_id FROM hub_activity_links l
+                 JOIN activity_sessions s ON s.id = l.activity_session_id
+                 WHERE s.slug = 'cinema' AND s.status IN ('active', 'stale')`,
+              )
+              .all() as Array<{ item_id: string }>
+          ).map((r) => r.item_id),
+        );
+      }
+      return activeCowatchItemIds.has(itemId);
+    };
     for (const it of items) {
       const u = it.participants.user;
+      const r = it.participants.resident;
       const uCreated = it.item.createdBy === "user" && it.item.createdAt > seenAtMs ? it.item.createdAt : 0;
       const uPartUpdated = u && u.updatedAt > seenAtMs ? u.updatedAt : 0;
       const eff = Math.max(uCreated, uPartUpdated);
       if (eff <= seenAtMs) continue;
       bumpMax(eff);
       if (freshItemSet.has(it.item.id)) continue;
+      // 双方正在活跃伴看会话中同看（mode="together" 且都在 doing）的同步进度已由当轮 <active_activity slug="cinema"> 实时呈现，
+      // 绝不把每分钟跳动的同步时间码刷进永久历史 <turn_event>（伴看结束后手动推进、新上架或状态变更仍照常播报）
+      const isCowatchTogetherProgress =
+        it.item.kind === "screen" &&
+        uCreated <= seenAtMs &&
+        u?.mode === "together" &&
+        r?.mode === "together" &&
+        u.status === "doing" &&
+        r.status === "doing" &&
+        isItemInActiveCowatch(it.item.id);
+      if (isCowatchTogetherProgress) {
+        freshItemSet.add(it.item.id);
+        continue;
+      }
+      // 同轮 <turn_event> 已由屋内近况按 itemId 播报过同一本书的同态翻书进度时，跳过重复的「架上动向」进度行
+      // （若状态已转为 dropped/paused/want 或从 doing 变为 done，仍保留架上动向播报）
+      const clippedTitle = clipTitle(it.item.title);
+      const excludedBookStatus =
+        it.item.kind === "book" && uCreated <= seenAtMs
+          ? opts?.excludeBookProgressItems?.get(it.item.id)
+          : undefined;
+      if (excludedBookStatus && u?.status === excludedBookStatus) {
+        freshItemSet.add(it.item.id);
+        continue;
+      }
       freshItemSet.add(it.item.id);
       if (itemUpdatesShown >= extraItemLinesCap) {
         extraUpdatedItems += 1;
         continue;
       }
       if (uCreated > seenAtMs && (!u?.progressLabel || u.status === "want")) {
-        lines.push(`架上动向：对方新上架《${clipTitle(it.item.title)}》`);
+        lines.push(`架上动向：对方新上架《${clippedTitle}》`);
       } else if (u?.progressLabel?.trim()) {
-        lines.push(`架上动向：对方把《${clipTitle(it.item.title)}》推到${u.progressLabel.trim()}`);
+        lines.push(`架上动向：对方把《${clippedTitle}》推到${u.progressLabel.trim()}`);
       } else {
-        lines.push(`架上动向：对方更新了《${clipTitle(it.item.title)}》状态`);
+        lines.push(`架上动向：对方更新了《${clippedTitle}》状态`);
       }
       itemUpdatesShown += 1;
     }

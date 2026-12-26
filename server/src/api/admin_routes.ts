@@ -215,6 +215,7 @@ function sanitizeSettings(
     },
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
+    persistSessionBaseline: cfg.persistSessionBaseline !== false,
     serviceDevice: cfg.serviceDevice ?? "",
     userPrompt: cfg.userPrompt ?? "",
     userPromptUpdatedAt: cfg.userPromptUpdatedAt ?? null,
@@ -1329,6 +1330,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       revokeDeviceIds?: string[];
       recallEvalNoticeResident?: boolean;
       dynamicStyleAnchor?: boolean;
+      persistSessionBaseline?: boolean;
       serviceDevice?: string | null;
       userPrompt?: string | null;
     };
@@ -1795,6 +1797,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     }
     if (typeof body.dynamicStyleAnchor === "boolean") {
       cfg.dynamicStyleAnchor = body.dynamicStyleAnchor;
+    }
+    if (typeof body.persistSessionBaseline === "boolean") {
+      cfg.persistSessionBaseline = body.persistSessionBaseline;
     }
     let staticPrefixDirty = false;
     if (body.serviceDevice !== undefined) {
