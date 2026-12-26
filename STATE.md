@@ -1,11 +1,12 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行）。
-> 最后更新：2026-12-25（微信输入法 AX 触发流式 `RichMessageText` 崩溃：全量 `SelectableText` 替换为 `SelectionArea + Text`；播客频道分集展开 + 主聊天递歌暖纸卡片 + 私人漫游 FM 无限续播修复）。
+> 最后更新：2026-12-26（macOS `PsyberMacIMEStartEditingGuard` 规避微信输入法首次/切回输入框首字母直上屏；微信输入法 AX 触发流式 `RichMessageText` 崩溃：全量 `SelectableText` 替换为 `SelectionArea + Text`；播客频道分集展开 + 主聊天递歌暖纸卡片 + 私人漫游 FM 无限续播修复）。
 
 ## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1–3 已落地，收口优化中）
 
 ### 已完成
+- **macOS 微信输入法首次/切回输入框首字母直上屏修复（`app/macos/`，2026-12-26）**：定位 Flutter 3.50.4 macOS 引擎 `AccessibilityBridgeMac` 在 `VALUE_CHANGED`/`DOCUMENT_SELECTION_CHANGED` 调用 `-[FlutterTextField startEditing]`（`currentEditor != _plugin` 时执行 `[self selectText:self]` 重绑 editor），在微信输入法启用 AX 通道时打断 `setMarkedText` 组字并直接上屏；在 [MainFlutterWindow.swift](app/macos/Runner/MainFlutterWindow.swift) 新增 `PsyberMacIMEStartEditingGuard`（动态查找类，仅当 `firstResponder` 为 `FlutterTextInputPlugin` 且 `hasMarkedText()` 为真且未绑定时延迟 `startEditing`，待选词完成再绑定），`flutter build macos --debug` 编译通过，实机微信输入法首次/切回输入框复测通过（上游修复后可移除）。
 - **唱片机三项体验优化（`server/` + `app/`，2026-12-25）**：
   - 播客频道分集展开：`music_playlist(action="view")` 兼容 `netease_dj_radio:...`（支持 `playlist_id` / `radio_id` 别名及纯数字 `radio_id` 自动补全、`limit`/`offset`/`asc` 分页，自动写入已知曲目缓存便于直接 `music_listen`/`music_play`，拒绝 `rss_feed:` 与非法格式并补齐 `music_search`/`podcasts` 引导提示）；
   - 主聊天递歌卡片：`music_play(delivery="hand_over")` 将递歌卡写入 `ctx.musicHandovers` 并通过 `onMusicHandoverCard` 推送 `turn.music_handover` SSE，持久化至消息 `metadata.musicHandovers`，经 `toTimelineItem` 透传到客户端 `TimelineItem.musicHandovers`（撤回时清空），主聊天 `MessageBubbleRow` 内嵌暖纸 `ChatMusicHandoverCard`（支持直接播放/暂停及失败提示、加入下一首、pending 态收起）；

@@ -5,6 +5,7 @@ import CoreAudio
 import CoreMediaIO
 import FlutterMacOS
 import MediaPlayer
+import ObjectiveC.runtime
 import Speech
 import SwiftUI
 import UserNotifications
@@ -134,6 +135,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
     self.cinemaOverlayController = cinemaOverlayCtrl
 
     super.awakeFromNib()
+    PsyberMacIMEStartEditingGuard.installIfNeeded()
     cleanupStaleTempVideos()
     self.title = "Psyber"
     self.titleVisibility = .hidden
@@ -2691,5 +2693,53 @@ private final class PsyberMediaRedirectDelegate: NSObject, URLSessionTaskDelegat
     var sanitized = request
     sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
     completionHandler(sanitized)
+  }
+}
+
+/// 规避 Flutter 3.50.4 macOS 引擎的无障碍桥接问题：
+/// 第三方输入法（如微信输入法）启用 AX 通道后，首次在输入框敲拼音触发 `VALUE_CHANGED` /
+/// `DOCUMENT_SELECTION_CHANGED` 时，`AccessibilityBridgeMac` 会调用 `-[FlutterTextField startEditing]`；
+/// 该方法在 `currentEditor != _plugin`（冷启动首次或失焦切换空间再回来）时执行 `[self selectText:self]`
+/// 重绑 field editor，打断正在进行中的 IME 组字并把首字母直接上屏。
+/// 这里仅在 `FlutterTextInputPlugin` 当前处于 `hasMarkedText == true`（组字中）时跳过这次接管，
+/// 待用户选词完成（`hasMarkedText == false`）后的下一次事件再正常绑定。
+/// 上游修复 Flutter macOS `FlutterTextField.startEditing` 后即可移除。
+private enum PsyberMacIMEStartEditingGuard {
+  private static var installed = false
+
+  static func installIfNeeded() {
+    guard !installed else { return }
+    installed = true
+
+    guard let textFieldClass = NSClassFromString("FlutterTextField"),
+          let inputPluginClass = NSClassFromString("FlutterTextInputPlugin") else {
+      return
+    }
+    let selector = NSSelectorFromString("startEditing")
+    guard let method = class_getInstanceMethod(textFieldClass, selector) else {
+      return
+    }
+
+    typealias StartEditingIMP = @convention(c) (AnyObject, Selector) -> Void
+    let originalIMP = method_getImplementation(method)
+    let original = unsafeBitCast(originalIMP, to: StartEditingIMP.self)
+
+    let block: @convention(block) (AnyObject) -> Void = { target in
+      if let field = target as? NSTextField,
+         let win = field.window ?? NSApp.keyWindow,
+         let responder = win.firstResponder,
+         responder.isKind(of: inputPluginClass),
+         field.currentEditor() !== responder,
+         let inputClient = responder as? NSTextInputClient,
+         inputClient.hasMarkedText() {
+        #if DEBUG
+        NSLog("[Psyber] deferred FlutterTextField.startEditing while IME hasMarkedText")
+        #endif
+        return
+      }
+      original(target, selector)
+    }
+
+    method_setImplementation(method, imp_implementationWithBlock(block))
   }
 }
