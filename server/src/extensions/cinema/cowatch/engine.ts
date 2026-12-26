@@ -1528,6 +1528,13 @@ export class CoWatchEngine implements WindowSwitchTarget {
         if (!this.running) break;
 
         if (data) {
+          if (Array.isArray(data.sck_notices)) {
+            for (const item of data.sck_notices) {
+              if (typeof item === "string" && item.trim()) {
+                this.log(item.trim());
+              }
+            }
+          }
           if (data.fast_noop) {
             this.captureErrorStreak = 0;
             if (data.on_screen === true) {
@@ -1615,6 +1622,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
             this.captureErrorStreak += 1;
             if (windowMissing || this.captureErrorStreak >= 3) {
               this.captureErrorStreak = 0;
+              this.loggedSckActive = false;
               this.windowTracker.markWindowFailed(wid);
               this.targetWin = null;
               this.log(`⚠️ ${errMsg}，将自动重探测视频窗口`);
@@ -1630,6 +1638,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
             if (capSrc === "sck_stream" && !this.loggedSckActive) {
               this.loggedSckActive = true;
               this.log("⚡ 已启用 ScreenCaptureKit 常驻流 + 双速字幕采样（字幕 0.35s / 画面 1.0s）");
+            } else if (capSrc !== "sck_stream" && this.loggedSckActive) {
+              this.loggedSckActive = false;
             }
             this.lastFullCaptureTs = t0;
             if (data.on_screen !== false) {
