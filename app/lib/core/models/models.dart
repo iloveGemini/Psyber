@@ -4014,6 +4014,7 @@ class CinemaBridgeInfo {
     this.relayChars = 0,
     this.proactiveCommentEnabled = false,
     this.error,
+    this.hasWindow,
     this.activeDrama,
     this.episodeTitle,
     this.progress,
@@ -4034,6 +4035,7 @@ class CinemaBridgeInfo {
   final int relayChars;
   final bool proactiveCommentEnabled;
   final String? error;
+  final bool? hasWindow;
   final String? activeDrama;
   final String? episodeTitle;
   final String? progress;
@@ -4059,6 +4061,7 @@ class CinemaBridgeInfo {
       relayChars: (json['relayChars'] as num?)?.toInt() ?? 0,
       proactiveCommentEnabled: json['proactiveCommentEnabled'] == true,
       error: (json['error'] as String?)?.trim(),
+      hasWindow: health['has_window'] is bool ? health['has_window'] as bool : null,
       activeDrama: (health['active_drama'] as String?)?.trim(),
       episodeTitle: (health['episode_title'] as String?)?.trim(),
       progress: (health['progress'] as String?)?.trim(),

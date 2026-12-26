@@ -9415,6 +9415,99 @@ void main() {
     expect(find.text('伴看采集暂未检测到视频窗口，本轮画面与台词未更新。'), findsOneWidget);
   });
 
+  testWidgets('未检测到视频窗口（has_window=false）：桥接卡片隐藏旧剧名并展示未检测到视频窗口', (tester) async {
+    final parsed = CinemaBridgeInfo.fromJson(const <String, dynamic>{
+      'bridgeUrl': 'in-process',
+      'configured': true,
+      'reachable': true,
+      'health': <String, dynamic>{
+        'ok': true,
+        'has_window': false,
+        'active_drama': '旧剧名',
+        'episode_title': '旧剧名 第9集',
+      },
+    });
+    expect(parsed.hasWindow, isFalse);
+
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()..cinemaBridgeInfo = parsed;
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-nowin',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('right_drawer_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('旧剧名'), findsNothing);
+    expect(find.text('暂未检测到视频窗口'), findsWidgets);
+    expect(find.text('当前剧集角色（0）'), findsOneWidget);
+  });
+
+  testWidgets('活跃会话关窗（hasWindow=false）且角色为空时展示暂未检测到视频窗口', (tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = FakePsyberApiClient()
+      ..activeActivity = const ActivitySessionView(
+        id: 'act-nowin-1',
+        slug: 'cinema',
+        title: '旧剧名',
+        topicHint: '旧剧名',
+        status: 'active',
+        startedAt: 1760000000000,
+        lastHeartbeatAt: 1760000000000,
+        metadata: <String, dynamic>{
+          'hasWindow': false,
+          'bridgeConnected': true,
+        },
+      );
+    final storage = MemorySessionStorage(
+      const ConnectionProfile(
+        baseUrl: 'http://localhost:3721',
+        token: 'demo-session-value',
+        deviceId: 'dev-1',
+        instanceId: 'inst-test-001',
+        deviceName: 'Mac',
+      ),
+    );
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(() async {
+      await api.closeStream();
+      controller.dispose();
+    });
+
+    await controller.initialize();
+    await tester.pumpWidget(PsyberApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('right_drawer_button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('暂未检测到视频窗口'), findsWidgets);
+    expect(find.text('当前剧集角色（0）'), findsOneWidget);
+  });
+
   testWidgets('架子页展示影视列表、进入详情并拆阅防剧透分集剧情与对方批注', (tester) async {
     final api = FakePsyberApiClient();
     const item = HubItemRecord(

@@ -421,7 +421,14 @@ export function isValidNoteType(v: unknown): v is HubNoteType {
 }
 
 /** 占位伴看标题（未识别出具体剧名时绝不据此建档） */
-const PLACEHOLDER_TITLES = new Set(["一起看视频", "一起看", "视频", "未命名"]);
+const PLACEHOLDER_TITLES = new Set([
+  "一起看视频",
+  "一起看",
+  "视频",
+  "未命名",
+  "默认剧集",
+  "视频伴看",
+]);
 
 export function isPlaceholderCinemaTitle(raw?: string | null): boolean {
   const t = (raw ?? "").trim();
@@ -437,7 +444,7 @@ export function normalizeMatchKey(title: string): string {
   return (title ?? "")
     .normalize("NFKC")
     .toLowerCase()
-    .replace(/[《》「」『』【】[\]()（）"'“”‘’`·•.,:;!?！？，。：；\-—_/\\|\s]+/g, "")
+    .replace(/[《》「」『』【】[\]()（）"'“”‘’`·‧・•.,:;!?！？，。：；\-—_/\\|\s]+/g, "")
     .trim();
 }
 

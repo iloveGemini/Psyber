@@ -850,9 +850,27 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 final relaySegmentsCount = metaHasRelay
                     ? ((activity.metadata['relaySegmentsCount'] as num?)?.toInt() ?? 0)
                     : (bridge?.relaySegmentsCount ?? 0);
-                final detectedTitle = (bridge?.activeDrama?.isNotEmpty == true)
-                    ? bridge!.activeDrama!
-                    : (bridge?.episodeTitle?.isNotEmpty == true ? bridge!.episodeTitle! : null);
+                final bridgeHasWindow = bridge?.hasWindow;
+                // 与服务端 server/src/extensions/hub/types.ts 的 PLACEHOLDER_TITLES 保持同步
+                const placeholderTitles = <String>{
+                  '一起看视频',
+                  '一起看',
+                  '视频',
+                  '未命名',
+                  '默认剧集',
+                  '视频伴看',
+                };
+                String? nonPlaceholder(String? raw) {
+                  final clean = raw?.trim() ?? '';
+                  if (clean.isEmpty || placeholderTitles.contains(clean)) {
+                    return null;
+                  }
+                  return clean;
+                }
+                final detectedTitle = bridgeHasWindow == false
+                    ? null
+                    : (nonPlaceholder(bridge?.activeDrama) ??
+                        nonPlaceholder(bridge?.episodeTitle));
                 final String? statusBadge = isActive
                     ? '伴看进行中'
                     : (bridgeReachable
@@ -886,7 +904,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 } else if (bridgeReachable) {
                   subtitle = detectedTitle != null
                       ? '已检测到《$detectedTitle》${bridge?.progress?.isNotEmpty == true ? ' · ${bridge!.progress}' : ''}'
-                      : null;
+                      : (bridgeHasWindow == false ? '暂未检测到视频窗口' : null);
                 } else if (canAutoStart) {
                   subtitle = null;
                 } else if (autoStartEnabled && bridge?.configured == true) {
@@ -1374,7 +1392,12 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           final profile = widget.controller.profileNotifier.value;
                           final initialDrama = (detectedTitle != null && detectedTitle.isNotEmpty)
                               ? detectedTitle
-                              : (activity?.title.isNotEmpty == true ? activity!.title : null);
+                              : nonPlaceholder(activity?.title);
+                          final missingWindowNoDrama = chars.isEmpty &&
+                              ((isActive && activity.metadata['hasWindow'] == false) ||
+                                  (!isActive &&
+                                      bridgeReachable &&
+                                      bridgeHasWindow == false));
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
@@ -1435,7 +1458,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                               const SizedBox(height: 6),
                               if (chars.isEmpty)
                                 Text(
-                                  '暂无角色',
+                                  missingWindowNoDrama ? '暂未检测到视频窗口' : '暂无角色',
                                   style: TextStyle(fontSize: 11.5, color: colors.inkFaint),
                                 )
                               else

@@ -34,6 +34,7 @@ import {
   formatFaceContext,
   isNoiseSubtitle,
   isOcrJitterVariant,
+  isPlausibleDramaName,
   isSimilar,
   isSimilarSubtitle,
   normalizeSubtitleLang,
@@ -56,6 +57,7 @@ export interface SubtitleRecord {
   cut_note?: string;
   frame_path?: string;
   ocr_conf?: number | null;
+  authoritative?: boolean;
   _seen_count?: number;
   _last_seen_ts?: number;
   _variant_counts?: Record<string, number>;
@@ -261,10 +263,24 @@ export function evaluateCaptureStep(opts: {
   const diff = data.visual_diff != null ? Number(data.visual_diff) : null;
   const isSceneChange = isPaused ? false : Boolean(data.is_scene_change);
   const rawSubs = Array.isArray(data.subtitles) ? data.subtitles : [];
+  const isAuthoritativeSub = Boolean(data.authoritative_subtitle);
+  const authoritativeDedupe = Boolean(data.authoritative_dedupe);
+  const authoritativeProgress =
+    isAuthoritativeSub && typeof data.authoritative_progress === "string" && data.authoritative_progress
+      ? data.authoritative_progress
+      : progress;
   const effectiveSubLang = normalizeSubtitleLang(subtitleLang);
-  const bilingualDetected = Boolean(data.bilingual_detected) || detectBilingualSubtitles(rawSubs);
-  let subs = cleanSubtitlesList(rawSubs, { subtitleLang: effectiveSubLang });
-  if (isPaused || isNoiseSubtitle(subs)) subs = "";
+  const bilingualDetected = isAuthoritativeSub
+    ? false
+    : Boolean(data.bilingual_detected) || detectBilingualSubtitles(rawSubs);
+  let subs = isAuthoritativeSub
+    ? rawSubs
+        .map((s) => String(s || "").trim())
+        .filter((s) => s.length > 0)
+        .join(" ")
+        .trim()
+    : cleanSubtitlesList(rawSubs, { subtitleLang: effectiveSubLang });
+  if (isPaused || (!isAuthoritativeSub && isNoiseSubtitle(subs))) subs = "";
   if (isVariety && subs && speakerTracker) {
     [subs] = speakerTracker.normalizeSubtitle(subs, {
       nowT,
@@ -354,7 +370,13 @@ export function evaluateCaptureStep(opts: {
 
     let handledAsExistingSub = false;
     if (subs) {
-      if (isSimilarSubtitle(subs, lastSubtitle, { isVariety })) {
+      if (isAuthoritativeSub) {
+        // 权威字幕轨（mpv IPC + 内嵌/外挂 SRT）已按精确时间轴去重，不做 OCR 抖动/幻觉过滤；
+        // 仅在 ipc_live -> srt_cache 切换瞬间允许 exact 重复去重
+        if (authoritativeDedupe && lastSubtitle && subs === lastSubtitle) {
+          handledAsExistingSub = true;
+        }
+      } else if (isSimilarSubtitle(subs, lastSubtitle, { isVariety })) {
         handledAsExistingSub = true;
         if (
           lastSubEntry &&
@@ -404,7 +426,7 @@ export function evaluateCaptureStep(opts: {
         }
       }
 
-      if (!handledAsExistingSub && lastSubtitle) {
+      if (!isAuthoritativeSub && !handledAsExistingSub && lastSubtitle) {
         const refEntry =
           lastSubEntry &&
           isSimilarSubtitle(String(lastSubEntry.subtitle || ""), lastSubtitle, { isVariety })
@@ -452,12 +474,13 @@ export function evaluateCaptureStep(opts: {
       pendingEntries.push({
         time: nowStr,
         wall_ts: nowT,
-        progress,
+        progress: authoritativeProgress,
         kind: "subtitle",
         subtitle: subs,
         face_context: faceCtx,
         cut_note: cutNote,
-        ocr_conf: subConf,
+        ocr_conf: isAuthoritativeSub ? 1.0 : subConf,
+        ...(isAuthoritativeSub ? { authoritative: true } : {}),
         _seen_count: 1,
         _last_seen_ts: nowT,
         _variant_counts: { [subs]: 1 },
@@ -616,8 +639,9 @@ export function formatContextPack(opts: {
   const isPaused = Boolean(opts.isPaused);
   const writeDisk = opts.writeDisk ?? true;
   const cleanTitle = cleanEpisodeTitle(opts.episodeTitle);
-  const targetDrama =
+  const rawTargetDrama =
     (opts.dramaName || "").trim() || extractDramaName(opts.episodeTitle);
+  const targetDrama = isPlausibleDramaName(rawTargetDrama) ? rawTargetDrama : "";
   const effectiveMode =
     opts.contentMode === "drama" || opts.contentMode === "variety"
       ? opts.contentMode
@@ -696,6 +720,31 @@ export function formatContextPack(opts: {
     }
 
     const rawTxt = (s.subtitle || "").trim();
+    if (s.authoritative) {
+      if (!rawTxt) continue;
+      if (
+        cleanSubs.length > 0 &&
+        cleanSubs[cleanSubs.length - 1]!.authoritative &&
+        cleanSubs[cleanSubs.length - 1]!.subtitle === rawTxt &&
+        cleanSubEvents[cleanSubEvents.length - 1]!.prog_tag === progTag
+      ) {
+        continue;
+      }
+      cleanSubs.push({ ...s, subtitle: rawTxt });
+      const subEv: TimelineEvent = {
+        kind: "subtitle",
+        prog_tag: progTag,
+        sec: sSec,
+        frame_path: fPath,
+        text: rawTxt,
+        face_ctx: faceCtx,
+        cut_note: cutNote,
+      };
+      events.push(subEv);
+      cleanSubEvents.push(subEv);
+      continue;
+    }
+
     let txt = cleanSubtitleText(rawTxt);
     if (!txt || isNoiseSubtitle(txt)) continue;
     txt = txt.replace(/\s+[a-zA-Z0-9]$/, "").trim();
@@ -947,8 +996,11 @@ export function formatContextPack(opts: {
       : "  - (近期无台词)";
 
   const cb = opts.charBook ?? new CharacterBook({ config: cfg });
-  const charsList = cb.listCharacters(targetDrama);
-  const charSection = isVariety && charsList.length === 0 ? "" : cb.formatPromptSection(targetDrama);
+  const charsList = targetDrama ? cb.listCharacters(targetDrama) : [];
+  const charSection =
+    !targetDrama || (isVariety && charsList.length === 0)
+      ? ""
+      : cb.formatPromptSection(targetDrama);
   const progDisplay = opts.progress || "未知";
   const statusStr = isPaused ? `${progDisplay}（已暂停）` : progDisplay;
   const gridGuide = isVariety
