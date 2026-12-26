@@ -389,7 +389,7 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
     const anchorPatchRes = await app.request("/api/v1/settings", {
       method: "PATCH",
       headers: authHeaders,
-      body: JSON.stringify({ dynamicStyleAnchor: true }),
+      body: JSON.stringify({ dynamicStyleAnchor: true, persistSessionBaseline: false }),
     });
     expect(anchorPatchRes.status).toBe(200);
     const settingsGetRes = await app.request("/api/v1/settings", {
@@ -397,8 +397,12 @@ describe("Ring 1.5: 双向社交撤回、主动分享卡、关门紧急通道与
       headers: authHeaders,
     });
     expect(settingsGetRes.status).toBe(200);
-    const settingsJson = (await settingsGetRes.json()) as { dynamicStyleAnchor?: boolean };
+    const settingsJson = (await settingsGetRes.json()) as {
+      dynamicStyleAnchor?: boolean;
+      persistSessionBaseline?: boolean;
+    };
     expect(settingsJson.dynamicStyleAnchor).toBe(true);
+    expect(settingsJson.persistSessionBaseline).toBe(false);
 
     // 未创建 core/style_anchor.md 时应跳过注入
     mockChat.queueStream(() => [{ type: "text_delta", delta: "先躺会儿。" }]);

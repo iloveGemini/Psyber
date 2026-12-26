@@ -58,11 +58,17 @@ import type { DecisionClient } from "../core/decision.ts";
 import type { RerankerClient } from "../core/reranker.ts";
 import { cloneTurnRecallTraces, recallMemories, type EmbeddingClient } from "../memory/recall.ts";
 import { renderCircadianState } from "../mood/circadian.ts";
-import type { ActiveSessionRecord, EventStore, StoredEvent } from "../store/events.ts";
+import type {
+  ActiveSessionRecord,
+  EventStore,
+  PersistedSessionBaselineSnapshot,
+  StoredEvent,
+} from "../store/events.ts";
 import type {
   DeskCardRecord,
   ExpressionPayload,
   MusicHandoverCardRecord,
+  PendingDoorNote,
   PendingDoorUpdate,
   PendingSystemNotice,
   ShareCardRecord,
@@ -595,19 +601,68 @@ export interface PendingToolStepRecord {
   }>;
 }
 
-interface SessionBaselineSnapshot {
-  localDay: string;
-  shortTermState: string;
-  upcomingDates: string;
-  userStatusKey: string;
-  residentStatusKey: string;
+type SessionBaselineSnapshot = PersistedSessionBaselineSnapshot;
+
+function isTruthyEnvFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
 }
 
-/** 计算 Static Prefix 盘中变更的增量摘要（按行提取新增/修改/移除内容，避免整文件头部截断吞掉真实改动） */
-function formatPrefixDeltaSummary(
+/** 剥离 <upcoming_dates ...> 与 </upcoming_dates> 外壳（兼容开标签带 note 等属性） */
+function stripUpcomingDatesWrapper(block: string): string {
+  return block.replace(/<\/?upcoming_dates\b[^>]*>/gi, "").trim();
+}
+
+/** 将 core/state.md 短期状态转为适合 <turn_event> 单行漂移播报的纯文本（去冗余二级标题） */
+function formatShortTermStateInline(md: string): string {
+  return md
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^#+\s*短期状态与待办\s*$/.test(l))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 传给记忆召回 recentTurns 前剥离历史用户消息头部的 <turn_event> 信封，避免系统标签与进度噪音挤占召回词窗 */
+export function stripTurnEnvelopeForRecall(content: string): string {
+  return content
+    .replace(/^\s*<turn_event\b[^>]*\/>\s*/i, "")
+    .replace(/^\s*<turn_event\b[^>]*>[\s\S]*?<\/turn_event>\s*/i, "")
+    .trim();
+}
+
+const LIST_TEMPLATE_PREFIX_RE = /^(?:[-*•]|\d+\.)\s*(?:\[[ xX]\]\s*)?(?:\[[^\]]+\]\s*)?/;
+
+function stripListTemplatePrefix(line: string): string {
+  const stripped = line.replace(LIST_TEMPLATE_PREFIX_RE, "").trim();
+  return stripped.length > 0 ? stripped : line;
+}
+
+function measureCommonPrefixSuffix(a: string, b: string): {
+  prefix: number;
+  suffix: number;
+  maxLen: number;
+} {
+  const ca = Array.from(a);
+  const cb = Array.from(b);
+  const minLen = Math.min(ca.length, cb.length);
+  const maxLen = Math.max(ca.length, cb.length);
+  let prefix = 0;
+  while (prefix < minLen && ca[prefix] === cb[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < minLen - prefix && ca[ca.length - 1 - suffix] === cb[cb.length - 1 - suffix]) {
+    suffix += 1;
+  }
+  return { prefix, suffix, maxLen };
+}
+
+/** 计算 Static Prefix 盘中变更的增量摘要（识别同行局部编辑并避免模板前缀误吞真正被删掉的条目） */
+export function formatPrefixDeltaSummary(
   prevBody: string | undefined,
   nextBody: string,
-  maxChars = 600,
+  maxChars = 280,
 ): string {
   const normalizeLines = (raw: string): string[] =>
     raw
@@ -622,12 +677,40 @@ function formatPrefixDeltaSummary(
     const addedOrChanged = nextLines.filter((l) => !prevSet.has(l));
     const removed = prevLines.filter((l) => !nextSet.has(l));
     if (addedOrChanged.length > 0 || removed.length > 0) {
+      // 剥离列表符与日期标签模板前缀后，按一对一高重叠（前后缀未变占比）判定同行局部修改，
+      // 避免统一前缀（如 "- [至 2026-12-26] "）误吞真正被删掉的无关条目。
+      const addedBodies = addedOrChanged.map(stripListTemplatePrefix);
+      const usedAddedIndices = new Set<number>();
+      const trulyRemoved: string[] = [];
+      for (const rem of removed) {
+        const remBody = stripListTemplatePrefix(rem);
+        let bestIdx = -1;
+        let bestScore = -1;
+        for (let i = 0; i < addedBodies.length; i += 1) {
+          if (usedAddedIndices.has(i)) continue;
+          const { prefix, suffix, maxLen } = measureCommonPrefixSuffix(remBody, addedBodies[i]!);
+          if (maxLen < 6) continue;
+          const unchanged = prefix + suffix;
+          const threshold = suffix > 0 ? Math.ceil(maxLen * 0.65) : Math.ceil(maxLen * 0.75);
+          if (unchanged < threshold) continue;
+          const score = unchanged / maxLen;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          usedAddedIndices.add(bestIdx);
+        } else {
+          trulyRemoved.push(rem);
+        }
+      }
       const parts: string[] = [];
       if (addedOrChanged.length > 0) {
         parts.push(`新增/修改：${addedOrChanged.join("；")}`);
       }
-      if (removed.length > 0) {
-        parts.push(`移除：${removed.join("；")}`);
+      if (trulyRemoved.length > 0) {
+        parts.push(`移除：${trulyRemoved.join("；")}`);
       }
       return clipCodePoints(parts.join(" | "), maxChars);
     }
@@ -663,6 +746,7 @@ export interface TurnCheckpoint {
   musicHandovers?: MusicHandoverCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
+  pendingDoorNotes?: PendingDoorNote[];
   touchedMemoryPaths: string[];
   injectedDoorNoteMaxId: string | null;
   injectedNoticeMaxId: string | null;
@@ -787,7 +871,11 @@ export interface DirectEngineDeps {
     renderDeltaLines: (
       seenAtMs: number,
       timeZone: string,
-    ) => { lines: string[]; maxUpdatedAt: number | null };
+    ) => {
+      lines: string[];
+      maxUpdatedAt: number | null;
+      bookProgressItems?: ReadonlyMap<string, "doing" | "done">;
+    };
   };
   /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
   musicProvider?: {
@@ -811,7 +899,7 @@ export interface DirectEngineDeps {
     buildBaseline: () => string;
     buildDelta: (
       seenAtMs: number,
-      opts?: { excludeNoteIds?: ReadonlySet<string> },
+      opts?: { excludeNoteIds?: ReadonlySet<string>; excludeBookProgressItems?: ReadonlyMap<string, "doing" | "done"> },
     ) => { lines: string[]; maxUserUpdatedAt: number | null };
     buildRecallLinksContext?: (recalledPaths: string[]) => string | null;
   };
@@ -886,6 +974,11 @@ export class DirectEngine {
   private activeState: ActiveSessionRecord;
   private staticPrefixSnapshot: string | null = null;
   private sessionBaselineSnapshot: SessionBaselineSnapshot | null = null;
+  private pendingInitialBaselinePersist: {
+    sessionId: string;
+    baseline: string;
+    snapshot: SessionBaselineSnapshot;
+  } | null = null;
   private lastAnnouncedStateLongTerm: string | null = null;
   private prefixDeltaStateLongTerm: string | null = null;
   private readonly lastAnnouncedPrefixBodies = new Map<string, string>();
@@ -1023,6 +1116,8 @@ export class DirectEngine {
           ...this.activeState,
           carryOverUntilSeq: latest.seq,
           continuity: null,
+          sessionBaseline: null,
+          sessionBaselineSnapshot: null,
         };
         this.resetStaticPrefixCache();
         this.deps.events.setActiveSessionState(this.activeState);
@@ -1198,6 +1293,8 @@ export class DirectEngine {
                 ...this.activeState,
                 carryOverUntilSeq: latest.seq,
                 continuity: null,
+                sessionBaseline: null,
+                sessionBaselineSnapshot: null,
               };
               this.resetStaticPrefixCache();
               this.deps.events.setActiveSessionState(this.activeState);
@@ -1287,24 +1384,66 @@ export class DirectEngine {
   private resetStaticPrefixCache(): void {
     this.staticPrefixSnapshot = null;
     this.sessionBaselineSnapshot = null;
+    this.pendingInitialBaselinePersist = null;
     this.lastAnnouncedStateLongTerm = null;
     this.prefixDeltaStateLongTerm = null;
     this.lastAnnouncedPrefixBodies.clear();
     this.injectedStickerIds.clear();
   }
 
+  private flushPendingInitialBaseline(
+    overrideSnapshot?: SessionBaselineSnapshot | null,
+  ): void {
+    const pending = this.pendingInitialBaselinePersist;
+    if (!pending) return;
+    if (pending.sessionId !== this.activeState.sessionId || !this.shouldPersistSessionBaseline()) {
+      this.pendingInitialBaselinePersist = null;
+      return;
+    }
+    this.activeState = {
+      ...this.activeState,
+      sessionBaseline: pending.baseline,
+      sessionBaselineSnapshot: overrideSnapshot ?? pending.snapshot,
+    };
+    this.deps.events.setActiveSessionState(this.activeState);
+    this.pendingInitialBaselinePersist = null;
+  }
+
   /** 主动失效当前会话静态前缀缓存（用于关闭记忆 MCP 出差模式后重新读入最新记忆） */
   invalidateStaticPrefix(): Promise<void> {
     return this.turnMutex.runExclusive(async () => {
       this.resetStaticPrefixCache();
+      let dirty = false;
+      if (
+        this.activeState.sessionBaseline !== null &&
+        this.activeState.sessionBaseline !== undefined
+      ) {
+        this.activeState = {
+          ...this.activeState,
+          sessionBaseline: null,
+          sessionBaselineSnapshot: null,
+        };
+        dirty = true;
+      }
       if (this.activeState.fresh && !this.deps.events.hasMessagesInSession(this.activeState.sessionId)) {
         this.activeState = {
           ...this.activeState,
           continuity: null,
         };
+        dirty = true;
+      }
+      if (dirty) {
         this.deps.events.setActiveSessionState(this.activeState);
       }
     });
+  }
+
+  /** 是否启用 Layer 1 <session_baseline> 按会话持久化（config.persistSessionBaseline 默认 true；设 false 或 PSYBER_FRESH_BASELINE=1 时每次重启重算，方便开发调试） */
+  private shouldPersistSessionBaseline(): boolean {
+    if (isTruthyEnvFlag(process.env.PSYBER_FRESH_BASELINE)) {
+      return false;
+    }
+    return this.deps.getConfig().persistSessionBaseline !== false;
   }
 
   private computeEffectiveRolloverLimit(mode: "chat" | "wake" = "chat"): number {
@@ -1446,71 +1585,113 @@ export class DirectEngine {
       sections.push(this.activeState.continuity);
     }
 
-    // Layer 1（<session_baseline>）：低频稳态底账，随 Static Prefix 整个会话冻结一次、吃满 KV Cache
-    const baselineParts: string[] = [];
-    const shortTerm = rawCoreState ? splitStateMarkdown(rawCoreState, today).shortTerm : null;
-    if (shortTerm) {
-      baselineParts.push(`<short_term_state>\n${shortTerm}\n</short_term_state>`);
-    }
-    const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
-    const upcomingDatesBlock = rawCoreDates ? renderUpcomingDatesBlock(rawCoreDates, today, 7) : null;
-    const upcomingDatesPlain = upcomingDatesBlock
-      ? upcomingDatesBlock.replace(/<\/?upcoming_dates>/g, "").trim()
-      : "";
-    if (upcomingDatesBlock) {
-      baselineParts.push(upcomingDatesBlock);
-    }
-    const userStatusParts: string[] = [];
-    if (cfg.userStatus?.undisturbed) userStatusParts.push("开着勿扰");
-    if (cfg.userStatus?.moodText) {
-      const userWhen =
-        cfg.userStatus.updatedAt > 0
-          ? `（${vagueMomentWhen(cfg.userStatus.updatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
-          : "";
-      userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
-    }
-    if (userStatusParts.length > 0) {
-      baselineParts.push(
-        `<user_status>${userName}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
-      );
-    }
-    const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
-    const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
-    if (residentMoodText) {
-      const resWhen =
-        resUpdatedAt > 0
-          ? `（${vagueMomentWhen(resUpdatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
-          : "";
-      baselineParts.push(
-        `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
-      );
-    }
-    if (this.deps.spaceProvider) {
-      const deskBaseline = await this.deps.spaceProvider.buildDeskBaseline().catch(() => "");
-      if (deskBaseline.trim()) {
-        baselineParts.push(`<desk>\n${deskBaseline}\n</desk>`);
+    // Layer 1（<session_baseline>）：低频稳态底账，随 Static Prefix 整个会话冻结一次、吃满 KV Cache；
+    // 启用持久化（默认开启，可通过 config.persistSessionBaseline=false 或 PSYBER_FRESH_BASELINE=1 关闭以便开发调试重启看最新基线）时，
+    // 同会话重启直接复用首轮定格的基线文本与比对快照，避免重启打碎 Prompt Cache #1。
+    const persistBaseline = this.shouldPersistSessionBaseline();
+    if (
+      persistBaseline &&
+      typeof this.activeState.sessionBaseline === "string" &&
+      this.activeState.sessionBaselineSnapshot
+    ) {
+      if (this.activeState.sessionBaseline.trim()) {
+        sections.push(this.activeState.sessionBaseline);
       }
-    }
-    if (this.deps.hubProvider) {
-      try {
-        const hubBaseline = this.deps.hubProvider.buildBaseline();
-        if (hubBaseline.trim()) {
-          baselineParts.push(`<activity_hub>\n${hubBaseline}\n</activity_hub>`);
+      this.sessionBaselineSnapshot = { ...this.activeState.sessionBaselineSnapshot };
+      this.pendingInitialBaselinePersist = null;
+    } else {
+      const baselineParts: string[] = [];
+      const shortTerm = rawCoreState ? splitStateMarkdown(rawCoreState, today).shortTerm : null;
+      if (shortTerm) {
+        baselineParts.push(`<short_term_state>\n${shortTerm}\n</short_term_state>`);
+      }
+      const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
+      const upcomingDatesBlock = rawCoreDates ? renderUpcomingDatesBlock(rawCoreDates, today, 7) : null;
+      const upcomingDatesPlain = upcomingDatesBlock
+        ? stripUpcomingDatesWrapper(upcomingDatesBlock)
+        : "";
+      if (upcomingDatesBlock) {
+        baselineParts.push(upcomingDatesBlock);
+      }
+      const userStatusParts: string[] = [];
+      if (cfg.userStatus?.undisturbed) userStatusParts.push("开着勿扰");
+      if (cfg.userStatus?.moodText) {
+        const userWhen =
+          cfg.userStatus.updatedAt > 0
+            ? `（${vagueMomentWhen(cfg.userStatus.updatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
+            : "";
+        userStatusParts.push(`心绪「${cfg.userStatus.moodText}」${userWhen}`);
+      }
+      if (userStatusParts.length > 0) {
+        baselineParts.push(
+          `<user_status>${userName}主动挂出的状态：${userStatusParts.join("；")}。</user_status>`,
+        );
+      }
+      const residentMoodText = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
+      const resUpdatedAt = cfg.residentStatus?.updatedAt ?? cfg.door.updatedAt ?? 0;
+      if (residentMoodText) {
+        const resWhen =
+          resUpdatedAt > 0
+            ? `（${vagueMomentWhen(resUpdatedAt, nowMs, tz, { recentAsJustNow: true })}更新）`
+            : "";
+        baselineParts.push(
+          `<resident_status>我当前挂在左上角的个签：「${residentMoodText}」${resWhen}。</resident_status>`,
+        );
+      }
+      if (this.deps.spaceProvider) {
+        const deskBaseline = await this.deps.spaceProvider.buildDeskBaseline().catch(() => "");
+        if (deskBaseline.trim()) {
+          baselineParts.push(`<desk>\n${deskBaseline}\n</desk>`);
         }
-      } catch {
-        // 活动中心读取失败不阻断会话
+      }
+      if (this.deps.hubProvider) {
+        try {
+          const hubBaseline = this.deps.hubProvider.buildBaseline();
+          if (hubBaseline.trim()) {
+            baselineParts.push(`<activity_hub>\n${hubBaseline}\n</activity_hub>`);
+          }
+        } catch {
+          // 活动中心读取失败不阻断会话
+        }
+      }
+      const baselineRendered =
+        baselineParts.length > 0
+          ? `<session_baseline>\n${baselineParts.join("\n")}\n</session_baseline>`
+          : "";
+      if (baselineRendered) {
+        sections.push(baselineRendered);
+      }
+      const snapshot: SessionBaselineSnapshot = {
+        localDay: today,
+        shortTermState: shortTerm ?? "",
+        upcomingDates: upcomingDatesPlain,
+        userStatusKey: `${cfg.userStatus?.undisturbed ? "1" : "0"}|${cfg.userStatus?.moodText ?? ""}`,
+        residentStatusKey: `${residentMoodText ?? ""}`,
+      };
+      this.sessionBaselineSnapshot = snapshot;
+      if (persistBaseline) {
+        // 推迟到首轮成功完成（非静默落盘或静默唤醒正常结束）后再持久化，避免首轮报错锁死瞬时基线
+        this.pendingInitialBaselinePersist = {
+          sessionId: this.activeState.sessionId,
+          baseline: baselineRendered,
+          snapshot,
+        };
+      } else {
+        this.pendingInitialBaselinePersist = null;
+        // 调试模式重建新鲜基线时同步清空旧持久化快照，防止之后切回持久化模式时回退到过期基线
+        if (
+          this.activeState.sessionBaseline != null ||
+          this.activeState.sessionBaselineSnapshot != null
+        ) {
+          this.activeState = {
+            ...this.activeState,
+            sessionBaseline: null,
+            sessionBaselineSnapshot: null,
+          };
+          this.deps.events.setActiveSessionState(this.activeState);
+        }
       }
     }
-    if (baselineParts.length > 0) {
-      sections.push(`<session_baseline>\n${baselineParts.join("\n")}\n</session_baseline>`);
-    }
-    this.sessionBaselineSnapshot = {
-      localDay: today,
-      shortTermState: shortTerm ?? "",
-      upcomingDates: upcomingDatesPlain,
-      userStatusKey: `${cfg.userStatus?.undisturbed ? "1" : "0"}|${cfg.userStatus?.moodText ?? ""}`,
-      residentStatusKey: `${residentMoodText ?? ""}`,
-    };
 
     this.staticPrefixSnapshot = sections.join("\n\n");
     return this.staticPrefixSnapshot;
@@ -2560,7 +2741,7 @@ export class DirectEngine {
 
     const runtimeBlock = `<runtime_context>\n${ctxBlocks.join("\n")}\n</runtime_context>`;
     let styleAnchorBlock = "";
-    if (opts.mode === "chat" && cfg.dynamicStyleAnchor) {
+    if ((opts.mode === "chat" || activeActivityCtx?.slug === "cinema") && cfg.dynamicStyleAnchor) {
       const customAnchorRaw = await readOptionalMemoryFile(
         this.deps.dataDir,
         "core/style_anchor.md",
@@ -2615,12 +2796,18 @@ export class DirectEngine {
 
     // 1. 同屋在场感（house_presence）增量
     let injectedHousePresenceMaxUpdatedAt: number | null = null;
+    const housePresenceBookProgress = new Map<string, "doing" | "done">();
     if (this.deps.housePresenceProvider?.renderDeltaLines) {
       const hpSeenRaw = this.deps.events.getCursor("house_presence_seen_at");
       const hpSeenAtMs = hpSeenRaw ? Number(hpSeenRaw) || 0 : 0;
       try {
         const hpDelta = this.deps.housePresenceProvider.renderDeltaLines(hpSeenAtMs, tz);
         for (const ln of hpDelta.lines) items.push(ln);
+        if (hpDelta.bookProgressItems) {
+          for (const [itemId, status] of hpDelta.bookProgressItems) {
+            housePresenceBookProgress.set(itemId, status);
+          }
+        }
         injectedHousePresenceMaxUpdatedAt = hpDelta.maxUpdatedAt;
       } catch {
         // ignore
@@ -2706,15 +2893,23 @@ export class DirectEngine {
       injectedDeskMaxUpdatedAt = deskDelta.maxUserUpdatedAt;
     }
 
-    // 4. 活动中心（书房/影单）用户变动增量（跳过已在 events_notice 播报过的同条批注）
+    // 4. 活动中心（书房/影单）用户变动增量（跳过已在 events_notice 播报过的同条批注与同轮屋内近况已报过的书架进度）
     let injectedHubMaxUpdatedAt: number | null = null;
     if (this.deps.hubProvider) {
       const hubSeenRaw = this.deps.events.getCursor("hub_seen_at");
       const hubSeenAtMs = hubSeenRaw ? Number(hubSeenRaw) || 0 : 0;
       try {
+        const deltaOpts: {
+          excludeNoteIds?: ReadonlySet<string>;
+          excludeBookProgressItems?: ReadonlyMap<string, "doing" | "done">;
+        } = {};
+        if (noticedHubNoteIds.size > 0) deltaOpts.excludeNoteIds = noticedHubNoteIds;
+        if (housePresenceBookProgress.size > 0) {
+          deltaOpts.excludeBookProgressItems = housePresenceBookProgress;
+        }
         const hubDelta = this.deps.hubProvider.buildDelta(
           hubSeenAtMs,
-          noticedHubNoteIds.size > 0 ? { excludeNoteIds: noticedHubNoteIds } : undefined,
+          Object.keys(deltaOpts).length > 0 ? deltaOpts : undefined,
         );
         for (const ln of hubDelta.lines) items.push(ln);
         injectedHubMaxUpdatedAt = hubDelta.maxUserUpdatedAt;
@@ -2748,7 +2943,7 @@ export class DirectEngine {
       const rawCoreDates = await readOptionalMemoryFile(this.deps.dataDir, "core/dates.md");
       const curUpcomingBlock = rawCoreDates ? renderUpcomingDatesBlock(rawCoreDates, today, 7) : null;
       const curUpcomingDates = curUpcomingBlock
-        ? curUpcomingBlock.replace(/<\/?upcoming_dates>/g, "").trim()
+        ? stripUpcomingDatesWrapper(curUpcomingBlock)
         : "";
       const curUserStatusKey = `${cfg.userStatus?.undisturbed ? "1" : "0"}|${cfg.userStatus?.moodText ?? ""}`;
       const curResidentMood = cfg.residentStatus?.moodText ?? cfg.door.note ?? null;
@@ -2757,9 +2952,10 @@ export class DirectEngine {
       let drifted = crossedMidnight;
       if (curShortTerm !== snap.shortTermState) {
         drifted = true;
+        const inlineShortTerm = formatShortTermStateInline(curShortTerm);
         items.push(
-          curShortTerm
-            ? `${crossedMidnight ? "跨日短期状态更新" : "短期状态已更新"}：${clipCodePoints(curShortTerm.replace(/\s+/g, " "), 240)}`
+          inlineShortTerm
+            ? `${crossedMidnight ? "跨日短期状态更新" : "短期状态已更新"}：${clipCodePoints(inlineShortTerm, 240)}`
             : crossedMidnight
               ? "跨日短期状态已清空"
               : "短期状态已清空",
@@ -2814,7 +3010,7 @@ export class DirectEngine {
         if (rel === "core/state.md") {
           pendingAnnouncedStateLongTerm = { set: true, value: this.prefixDeltaStateLongTerm };
         }
-        const summary = formatPrefixDeltaSummary(this.lastAnnouncedPrefixBodies.get(rel), body, 600);
+        const summary = formatPrefixDeltaSummary(this.lastAnnouncedPrefixBodies.get(rel), body, 280);
         if (rel === "stickers") {
           items.push(`贴纸库已更新：${summary}`);
         } else {
@@ -2915,6 +3111,8 @@ export class DirectEngine {
       fresh: true,
       carryOverUntilSeq: cutoffSeq,
       continuity: null,
+      sessionBaseline: null,
+      sessionBaselineSnapshot: null,
     };
     this.deps.events.setActiveSessionState(this.activeState);
     this.resetStaticPrefixCache();
@@ -3476,8 +3674,12 @@ export class DirectEngine {
             typeof m.content === "string" &&
             m.content.trim().length > 0,
         )
-        .slice(-(this.deps.getConfig().recall?.queryWindowTurns ?? 4))
-        .map((m) => ({ role: m.role, content: m.content }));
+        .map((m) => ({
+          role: m.role,
+          content: m.role === "user" ? stripTurnEnvelopeForRecall(m.content) : m.content,
+        }))
+        .filter((m) => m.content.trim().length > 0)
+        .slice(-(this.deps.getConfig().recall?.queryWindowTurns ?? 4));
       const storedUserForActivity =
         opts.mode === "chat" && opts.userEventId
           ? this.deps.events.getById(opts.userEventId)
@@ -3567,13 +3769,25 @@ export class DirectEngine {
         pendingBaselineSnapshot = delta.pendingBaselineSnapshot;
         consumedPrefixDeltaEntries = delta.consumedPrefixDeltaEntries;
         pendingAnnouncedStateLongTerm = delta.pendingAnnouncedStateLongTerm;
-        const prevInteractionMs = this.deps.events.getPreviousSessionInteractionMs(
+        const prevNonSilentMs = this.deps.events.getPreviousSessionInteractionMs(
           this.activeState.sessionId,
           {
             excludeEventIds: this.queuedUserEventIds,
             beforeSeq: opts.historyBeforeSeq,
           },
         );
+        const prevAnyMs = this.deps.events.getPreviousSessionInteractionMs(
+          this.activeState.sessionId,
+          {
+            excludeEventIds: this.queuedUserEventIds,
+            beforeSeq: opts.historyBeforeSeq,
+            includeSilentWake: true,
+          },
+        );
+        const prevInteractionMs =
+          prevNonSilentMs !== null && prevAnyMs !== null
+            ? Math.max(prevNonSilentMs, prevAnyMs)
+            : (prevNonSilentMs ?? prevAnyMs);
         const envelope = buildTurnEnvelope({
           prevInteractionMs,
           nowMs: nowMsForTurn,
@@ -3669,6 +3883,7 @@ export class DirectEngine {
             ...(n.metadata ? { metadata: { ...n.metadata } } : {}),
           }))
         : [],
+      pendingDoorNotes: cp?.pendingDoorNotes ? cp.pendingDoorNotes.map((n) => ({ ...n })) : [],
       signal: opts.signal,
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
       onDeskCard: (card) => opts.callbacks?.onDeskCard?.(card),
@@ -4071,6 +4286,13 @@ export class DirectEngine {
               pendingSystemNotices: toolCtx.pendingSystemNotices.map((n) => ({
                 ...n,
                 ...(n.metadata ? { metadata: { ...n.metadata } } : {}),
+              })),
+            }
+          : {}),
+        ...(toolCtx.pendingDoorNotes && toolCtx.pendingDoorNotes.length > 0
+          ? {
+              pendingDoorNotes: toolCtx.pendingDoorNotes.map((n) => ({
+                content: redactSecrets(n.content).text,
               })),
             }
           : {}),
@@ -4712,7 +4934,8 @@ export class DirectEngine {
         break;
       }
 
-      const flushPendingDoorUpdates = () => {
+      const flushPendingDoorUpdates = (): number | null => {
+        let maxSeq: number | null = null;
         if (toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0) {
           for (const upd of toolCtx.pendingDoorUpdates) {
             const { event: doorEv } = this.deps.events.append({
@@ -4723,6 +4946,7 @@ export class DirectEngine {
               content: upd.content,
               metadata: { from: upd.from, to: upd.to, note: upd.note },
             });
+            maxSeq = maxSeq === null ? doorEv.seq : Math.max(maxSeq, doorEv.seq);
             opts.callbacks?.onSystemNoticePersisted?.(doorEv);
           }
           toolCtx.pendingDoorUpdates.length = 0;
@@ -4737,10 +4961,26 @@ export class DirectEngine {
               content: notice.content,
               metadata: notice.metadata ?? null,
             });
+            maxSeq = maxSeq === null ? noticeEv.seq : Math.max(maxSeq, noticeEv.seq);
             opts.callbacks?.onSystemNoticePersisted?.(noticeEv);
           }
           toolCtx.pendingSystemNotices.length = 0;
         }
+        if (toolCtx.pendingDoorNotes && toolCtx.pendingDoorNotes.length > 0) {
+          for (const note of toolCtx.pendingDoorNotes) {
+            const { event: noteEv } = this.deps.events.append({
+              sessionId: turnSessionId,
+              turnId,
+              role: "assistant",
+              kind: "door_note",
+              content: note.content,
+            });
+            maxSeq = maxSeq === null ? noteEv.seq : Math.max(maxSeq, noteEv.seq);
+            opts.callbacks?.onDoorNotePersisted?.(noteEv);
+          }
+          toolCtx.pendingDoorNotes.length = 0;
+        }
+        return maxSeq;
       };
 
       // 仅在已知本轮是否消费了上一笔 prefixDelta 后同步 Static Prefix 文件变更，修复 A -> B -> A 回退漏通知
@@ -4907,12 +5147,13 @@ export class DirectEngine {
           metadata: silentMeta,
         });
         opts.callbacks?.onAssistantPersisted?.(silentEvent);
-        flushPendingDoorUpdates();
+        this.flushPendingInitialBaseline();
+        const flushedMaxSeq = flushPendingDoorUpdates();
         if (thresholdReached) {
           const roll = await this.performRollover({
             reason: "threshold",
             runWrapup: true,
-            cutoffSeq: silentEvent.seq,
+            cutoffSeq: flushedMaxSeq !== null ? Math.max(silentEvent.seq, flushedMaxSeq) : silentEvent.seq,
           });
           if (roll.ok) rolledOver = true;
         }
@@ -4984,6 +5225,17 @@ export class DirectEngine {
       }
       if (producedNonSilentTurn && pendingBaselineSnapshot) {
         this.sessionBaselineSnapshot = pendingBaselineSnapshot;
+      }
+      if (producedNonSilentTurn) {
+        if (this.pendingInitialBaselinePersist) {
+          this.flushPendingInitialBaseline(pendingBaselineSnapshot);
+        } else if (pendingBaselineSnapshot && this.shouldPersistSessionBaseline()) {
+          this.activeState = {
+            ...this.activeState,
+            sessionBaselineSnapshot: pendingBaselineSnapshot,
+          };
+          this.deps.events.setActiveSessionState(this.activeState);
+        }
       }
       if (producedNonSilentTurn && consumedPrefixDeltaEntries.length > 0) {
         for (const [k, v] of consumedPrefixDeltaEntries) {
@@ -5080,16 +5332,21 @@ export class DirectEngine {
 
       // 门状态/个签系统提示仅在本轮未报错落盘后写入，保证时间线时序为「思考/操作/回复 → 门状态变更」；
       // 报错轮若存在断点检查点，暂存待重试成功后再落盘；无检查点的首步报错也不提前写出孤立系统提示。
+      let flushedMaxSeq: number | null = null;
       if (!lastError) {
-        flushPendingDoorUpdates();
+        flushedMaxSeq = flushPendingDoorUpdates();
       }
 
       if (!lastError && thresholdReached) {
-        const cutoffSeq =
+        const baseCutoffSeq =
           persisted?.seq ??
           (opts.userEventId ? this.deps.events.getById(opts.userEventId)?.seq : null) ??
           this.deps.events.getLatestChatEvent()?.seq ??
           null;
+        const cutoffSeq =
+          baseCutoffSeq !== null && flushedMaxSeq !== null
+            ? Math.max(baseCutoffSeq, flushedMaxSeq)
+            : (flushedMaxSeq ?? baseCutoffSeq);
         const roll = await this.performRollover({
           reason: "threshold",
           runWrapup: true,

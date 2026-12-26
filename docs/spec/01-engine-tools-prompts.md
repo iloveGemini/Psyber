@@ -102,7 +102,10 @@ export interface ModelRef {
 │     4. <continuity> 换段/续接自传连续性快照（新段首轮定格，整段不变）    │
 │     5. <session_baseline>（Layer 1 低频稳态底账，同会话冻结一次）：      │
 │        `<short_term_state>`、`<upcoming_dates>`、`<user_status>`、       │
-│        `<resident_status>`、置顶 `<desk>`、在读/在看 `<activity_hub>`   │
+│        `<resident_status>`、置顶 `<desk>`、在读/在看 `<activity_hub>`；  │
+│        默认按 `session_id` 持久化于 `active_session` 以保重启不断缓存    │
+│        （首轮成功完成后落盘；设 `config.persistSessionBaseline = false`  │
+│        或环境变量 `PSYBER_FRESH_BASELINE=1` 时重启重算并清掉旧快照）   │
 │   ★ CACHE BREAKPOINT #1（落在 system 末尾打 ephemeral，一并锁定 tools[]）│
 ├─────────────────────────────────────────────────────────────────────────┤
 │ [Segment 2 · Append-Only History] —— 映射为 messages[]，严禁回改历史消息 │
@@ -133,8 +136,9 @@ export interface ModelRef {
 │       ├─ <recalled_memories> 双轨召回卡片块（含高敏标签与 disputed 提示）│
 │       ├─ <active_activity> 活跃活动状态（内嵌 <cowatch_relay>）+ Tier 2 │
 │       └─ 条件模式标签（`<genesis_mode>` 或 `<wake_mode>`，按需拼入）     │
-│   · 可选 `<style_anchor>`：仅 `chat` 模式且开启 `dynamicStyleAnchor` 时 │
-│     读取 `memory/core/style_anchor.md`（≤200 码点，留空即关闭，不回退）  │
+│   · 可选 `<style_anchor>`：开启 `dynamicStyleAnchor` 且 `chat` 模式或    │
+│     活跃伴看 `wake` 时读取 `memory/core/style_anchor.md`（≤200 码点，    │
+│     留空即关闭，不回退）；通用独处 `wake` 不注入                         │
 │   （本段完全不设 Cache 断点，每轮动态变化）                             │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -165,7 +169,8 @@ export interface ModelRef {
    - **`door_notes_read` 仅由具备对外表达与 `door` 权限的交互/唤醒轮（`chat` / `wake`）推进**：只要该轮正常完成（**包括 `wake` 亲眼看过纸条后自主决定不回并输出 `[SILENT]`**），即推进至已注入的最大纸条 `event.id`（仅模型报错/超时未完成时不推进，避免同一张已看过却不想回的纸条在下次唤醒反复弹出）；静默整理轮（`daily_wrapup` / `bedtime`）可照常读取 `door_note` 记记忆，但**不推进 `door_notes_read`**，确保Psyber下次醒来时仍能看到门口纸条并自主决定是否回应或开门。
 5. **Layer 2 `<turn_event>` 一次性消费与 Static Prefix 变更补丁**：
    - 若盘中通过 `edit`/`write` 修改了 `core/{self,user,boundaries,mirror,open,state,glossary}.md` 或贴纸库，Segment 1 快照保持冻结不改（保护 Breakpoint #1），增量变更与 Layer 1 基线漂移（含跨日短期状态更新/清空、`userStatus` / `residentStatus` 实质变更）在下一轮以 Layer 2 `<turn_event>` 一次性播报；
-   - `metadata.turnEnvelope` 与全部游标（`events_notice`、`desk_seen_at`、`hub_seen_at`、`user_drawer_titles_seen_at`、`house_presence_seen_at`）、基线快照及 `prefixDelta` 消费**统一推迟到非静默轮次成功落盘（`producedNonSilentTurn`）后执行**；静默 `wake` 仅落纯时间/间隔自闭合标签，`core/state.md` 长期主线按 `lastAnnouncedStateLongTerm` 追踪，避免失败重试跳过游标或 `A -> B -> A` 改回漏通知。
+   - `metadata.turnEnvelope` 与全部游标（`events_notice`、`desk_seen_at`、`hub_seen_at`、`user_drawer_titles_seen_at`、`house_presence_seen_at`）、基线快照（含持久化回写 `active_session.sessionBaselineSnapshot`）及 `prefixDelta` 消费**统一推迟到非静默轮次成功落盘（`producedNonSilentTurn`）后执行**（首轮 `<session_baseline>` 则在首轮正常完成含静默唤醒后持久化）；静默 `wake` 仅落纯时间/间隔自闭合标签，`wake` 会同时查询非静默与含静默唤醒的上一次互动时间并取更近值计算间隔；`core/state.md` 长期主线按 `lastAnnouncedStateLongTerm` 追踪，避免失败重试跳过游标或 `A -> B -> A` 改回漏通知；
+   - **去噪与隔离护栏**：仅在确实存在活跃 `cinema` 伴看会话且双方 `mode="together"`、`status="doing"` 时跳过自动同步进度刷屏 `<turn_event>`，`HousePresenceTracker` 仅在摘要实质变化（`changedAt`）时触发增量（`<house_presence>` 同口径使用 `changedAt`），同部书架进度按 `itemId` 且同状态（`doing`/`done`）在单轮信封内去重；传给 `recallMemories()` 的 `recentTurns` 须先剥离 `<turn_event>` 块，防系统标签与进度噪音挤占召回查询窗口；`leave_door_note` 在轮次内通过 `pendingDoorNotes` 延迟到本轮审计/回复落盘后写入，保证 `wake_trigger / tool_step / tool_result -> wake/chat -> door_note` 单调 `seq` 时序。
 
 ### 2.3 Extended Thinking 思考流在单轮多步与跨轮沉淀的处理
 

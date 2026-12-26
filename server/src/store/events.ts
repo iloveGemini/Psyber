@@ -72,6 +72,15 @@ export interface AppendEventInput {
   metadata?: Record<string, unknown> | null;
 }
 
+/** 持久化的 Layer 1 基线比对快照（用于盘中漂移与跨日检测，重启后不丢锚点） */
+export interface PersistedSessionBaselineSnapshot {
+  localDay: string;
+  shortTermState: string;
+  upcomingDates: string;
+  userStatusKey: string;
+  residentStatusKey: string;
+}
+
 /** 持久化的活跃会话指针（存入 task_cursors['active_session']），确保换段未发言重启不复活旧段 */
 export interface ActiveSessionRecord {
   sessionId: string;
@@ -81,6 +90,10 @@ export interface ActiveSessionRecord {
   carryOverUntilSeq?: number | null;
   /** 本段首轮定格后的 <continuity> 文本（同段与短停重启字节级复用，保护 Prompt Cache #1） */
   continuity?: string | null;
+  /** 本段首轮定格后的 <session_baseline> 文本（同段短停重启字节级复用，保护 Prompt Cache #1） */
+  sessionBaseline?: string | null;
+  /** 本段最近一次已播报的 Layer 1 基线比对快照（随盘中漂移更新，重启不重复播报已发过的漂移） */
+  sessionBaselineSnapshot?: PersistedSessionBaselineSnapshot | null;
 }
 
 interface EventRow {
@@ -534,6 +547,24 @@ export class EventStore {
           ? parsed.sessionId.trim()
           : row.last_event_id;
       if (!sessionId) return null;
+      const rawSnap = parsed.sessionBaselineSnapshot;
+      const sessionBaselineSnapshot: PersistedSessionBaselineSnapshot | null =
+        rawSnap &&
+        typeof rawSnap === "object" &&
+        !Array.isArray(rawSnap) &&
+        typeof rawSnap.localDay === "string" &&
+        typeof rawSnap.shortTermState === "string" &&
+        typeof rawSnap.upcomingDates === "string" &&
+        typeof rawSnap.userStatusKey === "string" &&
+        typeof rawSnap.residentStatusKey === "string"
+          ? {
+              localDay: rawSnap.localDay,
+              shortTermState: rawSnap.shortTermState,
+              upcomingDates: rawSnap.upcomingDates,
+              userStatusKey: rawSnap.userStatusKey,
+              residentStatusKey: rawSnap.residentStatusKey,
+            }
+          : null;
       return {
         sessionId,
         fresh: parsed.fresh === true,
@@ -542,19 +573,23 @@ export class EventStore {
             ? parsed.carryOverUntilSeq
             : null,
         continuity: typeof parsed.continuity === "string" ? parsed.continuity : null,
+        sessionBaseline: typeof parsed.sessionBaseline === "string" ? parsed.sessionBaseline : null,
+        sessionBaselineSnapshot,
       };
     } catch {
       return row.last_event_id ? { sessionId: row.last_event_id, fresh: false } : null;
     }
   }
 
-  /** 持久化活跃会话指针与首轮定格的 <continuity>（原子写入 task_cursors） */
+  /** 持久化活跃会话指针与首轮定格的 <continuity> / <session_baseline>（原子写入 task_cursors） */
   setActiveSessionState(state: ActiveSessionRecord): void {
     this.setCursor("active_session", state.sessionId, {
       sessionId: state.sessionId,
       fresh: state.fresh,
       carryOverUntilSeq: state.carryOverUntilSeq ?? null,
       continuity: state.continuity ?? null,
+      sessionBaseline: state.sessionBaseline ?? null,
+      sessionBaselineSnapshot: state.sessionBaselineSnapshot ?? null,
     });
   }
 
@@ -1115,11 +1150,19 @@ export class EventStore {
     return typeof row?.ts === "number" ? row.ts : null;
   }
 
-  /** 返回同会话内上一条有效互动时间戳（chat / door_note / 非静默 wake，用于判断是否固化长间隔时间提示） */
+  /** 返回同会话内上一条有效互动时间戳（chat / door_note / 非静默 wake，用于判断是否固化长间隔时间提示；传 includeSilentWake 可回落参考静默唤醒） */
   getPreviousSessionInteractionMs(
     sessionId: string,
-    opts: { excludeEventId?: string; excludeEventIds?: ReadonlySet<string>; beforeSeq?: number } = {},
+    opts: {
+      excludeEventId?: string;
+      excludeEventIds?: ReadonlySet<string>;
+      beforeSeq?: number;
+      includeSilentWake?: boolean;
+    } = {},
   ): number | null {
+    const silentClause = opts.includeSilentWake
+      ? ""
+      : "AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1";
     const rows = (
       opts.beforeSeq !== undefined
         ? this.db
@@ -1129,7 +1172,7 @@ export class EventStore {
                  AND status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant')
                  AND kind IN ('chat', 'wake', 'door_note')
-                 AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1
+                 ${silentClause}
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT 20`,
@@ -1142,7 +1185,7 @@ export class EventStore {
                  AND status IN ('active', 'retracted')
                  AND role IN ('user', 'assistant')
                  AND kind IN ('chat', 'wake', 'door_note')
-                 AND COALESCE(json_extract(metadata, '$.silent'), 0) != 1
+                 ${silentClause}
                ORDER BY seq DESC
                LIMIT 20`,
             )

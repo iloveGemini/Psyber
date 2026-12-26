@@ -2058,8 +2058,14 @@ export interface PsyberConfig {
   residentStatus?: ResidentStatusConfig;
   /** 开启召回评测检视时是否坦诚告知Psyber（可选透明化开关，默认 false） */
   recallEvalNoticeResident?: boolean;
-  /** 在每轮 chat 尾部追加轻量自然感锚点（<style_anchor>，零破坏 Prompt Cache，默认 false） */
+  /** 在每轮 chat（及活跃伴看 wake）尾部追加轻量自然感锚点（<style_anchor>，零破坏 Prompt Cache，默认 false） */
   dynamicStyleAnchor?: boolean;
+  /**
+   * 是否按 session_id 持久化冻结 Layer 1 `<session_baseline>` 快照（默认 true）：
+   * - true（稳定运行推荐）：服务短停重启后同会话直接复用首轮冻结的 `<session_baseline>`，避免进度/状态变化击穿 Prompt Cache #1；
+   * - false（或设置环境变量 `PSYBER_FRESH_BASELINE=1`）：开发调试期每次重启服务都按实时状态重新生成 `<session_baseline>`，方便立即观察新拼装效果（但同会话重启会失效一次前缀缓存）。
+   */
+  persistSessionBaseline?: boolean;
   /** 已配对客户端设备列表（仅存 token 哈希） */
   auth: {
     devices: PairedDevice[];
@@ -2296,6 +2302,7 @@ export async function loadOrCreateConfig(
         : undefined,
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
+    persistSessionBaseline: cfg.persistSessionBaseline !== false,
     avatars: cfg.avatars
       ? {
           ...(typeof cfg.avatars.userHash === "string" && cfg.avatars.userHash.trim()

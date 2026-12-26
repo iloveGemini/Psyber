@@ -752,14 +752,18 @@ export function registerCoreTier1Tools(
       if (!content) {
         return { ok: false, output: "leave_door_note 缺少纸条正文 content" };
       }
-      const { event } = events.append({
-        sessionId: ctx.sessionId,
-        turnId: ctx.turnId,
-        role: "assistant",
-        kind: "door_note",
-        content,
-      });
-      ctx.onDoorNotePersisted?.(event);
+      if (ctx.pendingDoorNotes) {
+        ctx.pendingDoorNotes.push({ content });
+      } else {
+        const { event } = events.append({
+          sessionId: ctx.sessionId,
+          turnId: ctx.turnId,
+          role: "assistant",
+          kind: "door_note",
+          content,
+        });
+        ctx.onDoorNotePersisted?.(event);
+      }
       return {
         ok: true,
         output: "已把纸条轻轻塞到门缝下（不打扰对方，下次打开 App 时会看到）。",
