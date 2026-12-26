@@ -24,6 +24,7 @@ export type Ring1SseEventName =
   | "turn.thinking"
   | "turn.tool"
   | "turn.desk_card"
+  | "turn.music_handover"
   | "turn.tidy"
   | "turn.rollover"
   | "turn.expression"

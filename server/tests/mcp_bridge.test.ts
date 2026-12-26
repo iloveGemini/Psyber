@@ -18,6 +18,7 @@ import {
   looksLikeChromeExtensionNotReady,
   type CompanionChromeProcessHandle,
 } from "../src/extensions/mcp_companion_chrome.ts";
+import { formatToolActionLabel } from "../src/engine/direct.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
@@ -1316,5 +1317,39 @@ describe("Ring 1.5 外部 MCP 桥接（Tier 3 隔离、凭证分离、confirm �
     expect(callCount2).toBe(1);
     expect(res2.ok).toBe(false);
     await m2.stop();
+  });
+
+  test("formatToolActionLabel 为 huashu-chrome 子工具生成自然中文状态且与搜索区分", () => {
+    expect(formatToolActionLabel("mcp.huashu-chrome.tabs", "chat")).toBe("看了看浏览器标签页");
+    expect(formatToolActionLabel("mcp.huashu-chrome.navigate", "chat")).toBe("打开了一个网页");
+    expect(formatToolActionLabel("mcp.huashu-chrome.snapshot", "chat")).toBe("扫了一眼浏览器页面");
+    expect(formatToolActionLabel("mcp.huashu-chrome.read_text", "chat")).toBe("在浏览器里读了网页正文");
+    expect(formatToolActionLabel("mcp.huashu-chrome.query", "chat")).toBe("在当前网页里找了找内容");
+    expect(formatToolActionLabel("mcp.huashu-chrome.scroll", "chat")).toBe("往下翻了翻网页");
+    expect(formatToolActionLabel("mcp.huashu-chrome.wait", "chat")).toBe("等网页加载了一会儿");
+    expect(formatToolActionLabel("mcp.huashu-chrome.learnings", "chat")).toBe("翻了翻站点浏览笔记");
+    expect(formatToolActionLabel("mcp.huashu-chrome.click", "chat")).toBe("在浏览器里点了一下");
+    expect(formatToolActionLabel("mcp.huashu-chrome.type", "chat")).toBe("在浏览器里输入了内容");
+    expect(formatToolActionLabel("mcp.huashu-chrome.select", "chat")).toBe("在浏览器里选了一项");
+    expect(formatToolActionLabel("mcp.huashu-chrome.key", "chat")).toBe("在浏览器里按了按键");
+    expect(formatToolActionLabel("mcp.huashu-chrome.ask", "chat")).toBe("浏览器里遇到需要你处理的一步");
+
+    expect(formatToolActionLabel("mcp.huashu-chrome.read_text", "wake")).toBe("趁你不在，在浏览器里读了网页正文");
+    expect(formatToolActionLabel("mcp.huashu-chrome.ask", "wake")).toBe("趁你不在，浏览器里遇到需处理的一步（未弹出）");
+    expect(formatToolActionLabel("mcp.huashu-chrome.custom_op", "chat")).toBe("在浏览器里操作了一步（custom_op）");
+    expect(formatToolActionLabel("mcp.huashu-chrome.custom_op", "wake")).toBe("趁你不在，在浏览器里操作了一步（custom_op）");
+
+    // 确认与 web_search / web_fetch / tool_search 文案明显区分，且不影响其他 MCP 默认格式
+    const searchLabel = formatToolActionLabel("web_search", "chat");
+    const fetchLabel = formatToolActionLabel("web_fetch", "chat");
+    const toolSearchLabel = formatToolActionLabel("tool_search", "chat");
+    for (const op of ["tabs", "navigate", "snapshot", "read_text", "query", "scroll"]) {
+      const label = formatToolActionLabel(`mcp.huashu-chrome.${op}`, "chat");
+      expect(label).not.toBe(searchLabel);
+      expect(label).not.toBe(fetchLabel);
+      expect(label).not.toBe(toolSearchLabel);
+      expect(label).not.toContain("搜");
+    }
+    expect(formatToolActionLabel("mcp.other.fetch", "chat")).toBe("调用了外部工具 other/fetch");
   });
 });

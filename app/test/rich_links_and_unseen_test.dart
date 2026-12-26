@@ -82,7 +82,14 @@ void main() {
     );
     await tester.pump();
 
-    final rich = tester.widget<SelectableText>(find.byType(SelectableText));
+    // 回归 flutter#196761：RichMessageText 走 SelectionArea + Text.rich，避免 macOS 输入法/AX 下流式更新闪退
+    expect(find.byType(SelectableText), findsNothing);
+    final rich = tester.widget<Text>(
+      find.descendant(
+        of: find.byType(RichMessageText),
+        matching: find.byType(Text),
+      ).first,
+    );
     final rootSpan = rich.textSpan!;
     final links = <(String, TapGestureRecognizer)>[];
     rootSpan.visitChildren((span) {
@@ -262,10 +269,10 @@ void main() {
     // 回到对话点击正文里的 psyber://hub/hub_1 链接直接跳转 ShelfDetailPage
     await tester.tap(find.byKey(const Key('nav_chat_entry')));
     await tester.pumpAndSettle();
-    final msgRich = tester.widget<SelectableText>(
+    final msgRich = tester.widget<Text>(
       find.descendant(
         of: find.byType(RichMessageText),
-        matching: find.byType(SelectableText),
+        matching: find.byType(Text),
       ).first,
     );
     TapGestureRecognizer? hubLinkTap;

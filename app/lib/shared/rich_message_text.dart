@@ -64,7 +64,6 @@ class RichMessageText extends StatelessWidget {
       text: rawText,
       baseStyle: style,
       colors: colors,
-      selectable: selectable,
       strutStyle: strutStyle,
       onLinkTap: effectiveOnLinkTap,
     );
@@ -87,32 +86,41 @@ class RichMessageText extends StatelessWidget {
       leadingDistribution: TextLeadingDistribution.even,
     );
     final blocks = _parseBlocks(text);
+    final Widget content;
     if (blocks.length == 1 && blocks.first is _ParagraphBlock) {
-      return _buildRichText(
+      content = _buildRichText(
         (blocks.first as _ParagraphBlock).text,
         style,
         colors,
         effectiveOnLinkTap,
         strutStyle: strutStyle,
       );
+    } else {
+      content = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < blocks.length; i++) ...[
+            if (i > 0) SizedBox(height: _blockGap(blocks[i - 1], blocks[i])),
+            _buildBlock(
+              context,
+              blocks[i],
+              style,
+              strutStyle,
+              colors,
+              effectiveOnLinkTap,
+            ),
+          ],
+        ],
+      );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (var i = 0; i < blocks.length; i++) ...[
-          if (i > 0) SizedBox(height: _blockGap(blocks[i - 1], blocks[i])),
-          _buildBlock(
-            context,
-            blocks[i],
-            style,
-            strutStyle,
-            colors,
-            effectiveOnLinkTap,
-          ),
-        ],
-      ],
-    );
+    // Use SelectionArea + Text.rich instead of SelectableText.rich to avoid
+    // Flutter 3.50.x macOS crash -[AXPlatformNodeCocoa startEditing] (flutter#196761)
+    // triggered by AX clients (e.g. WeChat Input Method) during streaming updates.
+    if (selectable) {
+      return SelectionArea(child: content);
+    }
+    return content;
   }
 
   double _blockGap(_ContentBlock prev, _ContentBlock curr) {
@@ -220,7 +228,6 @@ class _InlineRichText extends StatefulWidget {
     required this.text,
     required this.baseStyle,
     required this.colors,
-    required this.selectable,
     this.strutStyle,
     this.onLinkTap,
   });
@@ -228,7 +235,6 @@ class _InlineRichText extends StatefulWidget {
   final String text;
   final TextStyle baseStyle;
   final PsyberColors colors;
-  final bool selectable;
   final StrutStyle? strutStyle;
   final ValueChanged<String>? onLinkTap;
 
@@ -263,9 +269,6 @@ class _InlineRichTextState extends State<_InlineRichText> {
       registerRecognizer: (rec) => _recognizers.add(rec),
     );
     final rootSpan = TextSpan(style: widget.baseStyle, children: spans);
-    if (widget.selectable) {
-      return SelectableText.rich(rootSpan, strutStyle: widget.strutStyle);
-    }
     return Text.rich(rootSpan, strutStyle: widget.strutStyle);
   }
 }
@@ -358,7 +361,7 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.all(12),
-            child: SelectableText(
+            child: Text(
               widget.code,
               style: PsyberTheme.monoStyle.copyWith(
                 fontSize: 13,

@@ -484,3 +484,232 @@ class MusicHandoverToastBanner extends StatelessWidget {
     );
   }
 }
+
+/// 主聊天时间线内嵌的「TA 递来一首歌 / 一期播客」暖纸卡片：
+/// 允许用户在聊天流里直接立即播放/暂停、加入下一首或收起待收递歌，无需跳去唱片机页。
+class ChatMusicHandoverCard extends StatelessWidget {
+  const ChatMusicHandoverCard({
+    super.key,
+    required this.handover,
+    required this.controller,
+  });
+
+  final MusicHandoverView handover;
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final music = controller.musicController;
+    return AnimatedBuilder(
+      animation: Listenable.merge([music, controller.identityNotifier]),
+      builder: (context, _) {
+        final colors = context.colors;
+        final residentName = controller.identityNotifier.value.displayResidentName;
+        final subtitle = [
+          if (handover.artist.trim().isNotEmpty) handover.artist.trim(),
+          if (handover.album.trim().isNotEmpty) handover.album.trim(),
+        ].join(' · ');
+
+        final isCurrent = music.state.soundTrackMode == 'music' &&
+            music.state.currentTrack?.id == handover.trackId;
+        final isCurrentPlaying = isCurrent && music.isPlaying;
+        final isPending = music.pendingHandovers.any((h) => h.id == handover.id);
+
+        final primaryLabel = isCurrentPlaying
+            ? '暂停'
+            : (isCurrent ? '继续播放' : '立即播放');
+        final primaryIcon = isCurrentPlaying
+            ? PhosphorIconsFill.pause
+            : PhosphorIconsFill.play;
+
+        return Container(
+          key: Key('chat_music_handover_card_${handover.id}'),
+          margin: const EdgeInsets.only(top: 8),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colors.slipPaper,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: colors.hairlineWarm),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    PhosphorIconsLight.vinylRecord,
+                    size: 14,
+                    color: colors.thresholdAmber,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '$residentName 递来${handover.isPodcast ? '一期播客' : '一首歌'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  MusicCoverArt(
+                    coverUrl: handover.coverUrl,
+                    size: 46,
+                    borderRadius: 9,
+                    isActive: isCurrentPlaying,
+                  ),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          handover.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w600,
+                            color: colors.inkDeep,
+                          ),
+                        ),
+                        if (subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (handover.note.trim().isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '“${handover.note.trim()}”',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: colors.inkDeep.withValues(alpha: 0.85),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    key: Key('chat_handover_play_${handover.id}'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: colors.accent,
+                      foregroundColor: colors.onAccent,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                    ),
+                    onPressed: () {
+                      if (isCurrent) {
+                        unawaited(music.togglePlay());
+                        return;
+                      }
+                      unawaited(() async {
+                        final ok = isPending
+                            ? await music.acceptHandoverAndPlay(handover)
+                            : await music.playTrack(handover.toTrackView());
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('暂时无法播放《${handover.title}》，请稍后重试'),
+                              duration: const Duration(seconds: 2),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
+                      }());
+                    },
+                    icon: Icon(primaryIcon, size: 13),
+                    label: Text(primaryLabel),
+                  ),
+                  OutlinedButton.icon(
+                    key: Key('chat_handover_enqueue_${handover.id}'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: colors.inkDeep,
+                      side: BorderSide(color: colors.hairlineWarm),
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
+                    ),
+                    onPressed: () {
+                      unawaited(() async {
+                        final result = isPending
+                            ? await music.acceptHandoverEnqueueNext(handover)
+                            : await music.enqueueNext(handover.toTrackView());
+                        if (!context.mounted) return;
+                        final text = switch (result) {
+                          MusicEnqueueNextResult.added => '已将《${handover.title}》加入下一首',
+                          MusicEnqueueNextResult.playedNow => '已开始播放《${handover.title}》',
+                          MusicEnqueueNextResult.alreadyCurrent => '正在播放《${handover.title}》',
+                          MusicEnqueueNextResult.failed => '暂时无法加入《${handover.title}》，请稍后重试',
+                        };
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(text),
+                            duration: const Duration(seconds: 2),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      }());
+                    },
+                    icon: const Icon(PhosphorIconsLight.queue, size: 13),
+                    label: const Text('下一首'),
+                  ),
+                  if (isPending)
+                    TextButton(
+                      key: Key('chat_handover_dismiss_${handover.id}'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: colors.inkQuiet,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const TextStyle(fontSize: 12.5),
+                      ),
+                      onPressed: () {
+                        unawaited(() async {
+                          final ok = await music.dismissHandover(handover);
+                          if (!ok && context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('收起失败，请稍后重试'),
+                                duration: Duration(seconds: 2),
+                                behavior: SnackBarBehavior.floating,
+                              ),
+                            );
+                          }
+                        }());
+                      },
+                      child: const Text('收起'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

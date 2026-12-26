@@ -856,9 +856,9 @@ export class MusicService {
     return tracks;
   }
 
-  async getPersonalFM(): Promise<MusicTrack[]> {
+  async getPersonalFM(opts?: { excludeIds?: Iterable<string> }): Promise<MusicTrack[]> {
     this.assertEnabled();
-    const tracks = await this.netease.getPersonalFM();
+    const tracks = await this.netease.getPersonalFM(opts);
     this.rememberTracks(tracks);
     return tracks;
   }
@@ -1288,7 +1288,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         );
         return {
           ok: true,
-          output: `找到以下播客节目：\n${lines.join("\n")}\n\n可用 music_resident_library(action="subscribe_podcast", radio_id="...", title="...") 订阅到自己的播客库，或用 type="voice" 搜具体单集。`,
+          output: `找到以下播客节目：\n${lines.join("\n")}\n\n可用 music_playlist(action="view", playlist_id="netease_dj_radio:...") 展开频道分集列表，music_resident_library(action="subscribe_podcast", radio_id="...", title="...") 订阅到自己的播客库，或用 type="voice" 搜具体单集。`,
         };
       }
 
@@ -1388,7 +1388,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         },
       },
     },
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const action = typeof args.action === "string" ? args.action : "play";
       const note =
         typeof args.note === "string" && args.note.trim()
@@ -1496,9 +1496,16 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             };
           }
           const handover = service.handOverTrack(targetTrack, note);
+          if (ctx) {
+            ctx.musicHandovers ??= [];
+            if (!ctx.musicHandovers.some((item) => item.id === handover.id)) {
+              ctx.musicHandovers.push({ ...handover });
+            }
+            ctx.onMusicHandoverCard?.({ ...handover });
+          }
           return {
             ok: true,
-            output: `已把 ${handover.artist} - 《${handover.title}》 递到对方唱片机（未打断当前播放，id=${handover.id}${handover.note ? `，附言：「${handover.note}」` : ""}）。`,
+            output: `已把 ${handover.artist} - 《${handover.title}》 递到对话与对方唱片机（未打断当前播放，id=${handover.id}${handover.note ? `，附言：「${handover.note}」` : ""}）。`,
           };
         }
 
@@ -1536,8 +1543,8 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "查看对方（owner=\"user\"，默认只读）或自己（owner=\"resident\"）的歌单、红心、最近听过、播客订阅，以及网易云每日推荐与私人漫游 FM。管理自己的红心/自建歌单/播客订阅请用 music_resident_library；仅当对方明确要求代操作时才可对 owner=\"user\" 执行 add。",
-    tags: ["music", "playlist", "likes", "recent", "recommend", "fm", "歌单", "红心", "推荐", "音乐"],
+      "查看对方（owner=\"user\"，默认只读）或自己（owner=\"resident\"）的歌单、红心、最近听过、播客订阅，按播客频道 ID（netease_dj_radio:...）展开分集列表（action=\"view\"），以及网易云每日推荐与私人漫游 FM。管理自己的红心/自建歌单/播客订阅请用 music_resident_library；仅当对方明确要求代操作时才可对 owner=\"user\" 执行 add。",
+    tags: ["music", "playlist", "likes", "recent", "recommend", "fm", "podcast", "播客", "歌单", "红心", "推荐", "音乐"],
     parameters: {
       type: "object",
       properties: {
@@ -1550,9 +1557,13 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
           type: "string",
           enum: ["list", "view", "likes", "recent", "podcasts", "recommend", "fm", "add"],
           description:
-            "list 列歌单；view 看歌单曲目；likes 看红心；recent 看最近播放；podcasts 看订阅播客；recommend 每日推荐；fm 私人漫游；add 仅对方明确要求时向对方网易云歌单加歌",
+            "list 列歌单；view 看歌单曲目或播客频道分集列表（传 playlist_id 或 radio_id，支持 netease_dj_radio:...）；likes 看红心；recent 看最近播放；podcasts 看订阅播客；recommend 每日推荐；fm 私人漫游；add 仅对方明确要求时向对方网易云歌单加歌",
         },
-        playlist_id: { type: "string", description: "歌单 ID（view / add 时必填）" },
+        playlist_id: { type: "string", description: "歌单 ID 或播客频道 ID（如 netease_dj_radio:...；view / add 时使用）" },
+        radio_id: { type: "string", description: "播客频道 ID 别名（如 netease_dj_radio:...；view 时与 playlist_id 等价）" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "每页条数（view 播客分集时可选，默认 20，最大 50）" },
+        offset: { type: "integer", minimum: 0, description: "分页偏移（view 播客分集时可选，默认 0）" },
+        asc: { type: "boolean", description: "是否按从旧到新排序（view 播客分集时可选，默认 false 即最新在前）" },
         track_id: { type: "string", description: "要添加的曲目 ID（add 时必填）" },
       },
       required: ["action"],
@@ -1561,6 +1572,60 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
       try {
       const owner = args.owner === "resident" ? "resident" : "user";
       const action = typeof args.action === "string" ? args.action : "list";
+
+      if (action === "view") {
+        const rawPlaylistId = typeof args.playlist_id === "string" ? args.playlist_id.trim() : "";
+        const rawRadioId = typeof args.radio_id === "string" ? args.radio_id.trim() : "";
+        let targetId = rawPlaylistId || rawRadioId;
+        if (!rawPlaylistId && rawRadioId && !rawRadioId.startsWith("netease_dj_radio:") && !rawRadioId.startsWith("rss_feed:")) {
+          if (/^\d+$/.test(rawRadioId)) {
+            targetId = `netease_dj_radio:${rawRadioId}`;
+          } else {
+            return {
+              ok: false,
+              output: "播客频道 ID 格式无效，请传 netease_dj_radio:...（如 netease_dj_radio:77001）。",
+            };
+          }
+        }
+        if (targetId.startsWith("rss_feed:")) {
+          return { ok: false, output: "暂不支持展开 RSS 外链播客频道的分集列表。" };
+        }
+        if (targetId.startsWith("netease_dj_radio:")) {
+          const limit = Math.max(1, Math.min(50, Math.floor(Number(args.limit) || 20)));
+          const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+          const asc = args.asc === true;
+          const page = await service.getPodcastPrograms(targetId, { limit, offset, asc });
+          if (page.programs.length === 0) {
+            return {
+              ok: true,
+              output:
+                offset > 0
+                  ? `播客频道 [${targetId}] 在 offset=${offset} 之后没有更多分集了（共 ${page.total} 期）。`
+                  : `播客频道 [${targetId}] 暂时没有拉取到分集。`,
+            };
+          }
+          const radioTitle = page.programs.find((p) => p.radioTitle.trim())?.radioTitle.trim();
+          const header = radioTitle
+            ? `播客频道《${radioTitle}》[${targetId}]（共 ${page.total} 期，当前第 ${offset + 1}..${offset + page.programs.length} 期，${asc ? "从旧到新" : "最新在前"}）：`
+            : `播客频道 [${targetId}]（共 ${page.total} 期，当前第 ${offset + 1}..${offset + page.programs.length} 期，${asc ? "从旧到新" : "最新在前"}）：`;
+          const lines = page.programs.map((p, i) => {
+            const metaParts: string[] = [];
+            if (p.durationSec > 0) metaParts.push(formatClockTime(p.durationSec));
+            if (p.createTime && Number.isFinite(p.createTime) && p.createTime > 0) {
+              metaParts.push(new Date(p.createTime).toISOString().slice(0, 10));
+            }
+            const metaText = metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : "";
+            return `${offset + i + 1}. [${p.id}] 《${p.title}》${metaText}`;
+          });
+          const nextHint = page.hasMore
+            ? `\n还有更多分集，可传 offset=${offset + page.programs.length} 继续翻页。`
+            : "";
+          return {
+            ok: true,
+            output: `${header}\n${lines.join("\n")}${nextHint}\n\n可用 music_listen(id="...") 读转写文稿或听原声片段，或 music_play(id="...", delivery="hand_over") 递给对方。`,
+          };
+        }
+      }
 
       if (owner === "resident") {
         const store = service.requireResidentStore();
@@ -1643,9 +1708,9 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
           if (subs.length === 0) return { ok: true, output: "你目前还没有订阅播客频道。" };
           return {
             ok: true,
-            output: subs
+            output: `${subs
               .map((s, i) => `${i + 1}. [${s.radioId}] 《${s.title}》${s.host ? ` · ${s.host}` : ""}${s.note ? `（${s.note}）` : ""}`)
-              .join("\n"),
+              .join("\n")}\n\n可用 music_playlist(action="view", playlist_id="netease_dj_radio:...") 展开某个频道的分集列表。`,
           };
         }
         if (action === "add") {
@@ -1713,12 +1778,12 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         }
         return {
           ok: true,
-          output: subs
+          output: `${subs
             .map(
               (r, i) =>
                 `${i + 1}. [${r.id}] 《${r.title}》 · ${r.host}（共 ${r.programCount} 期${r.lastProgramName ? ` · 最新：${r.lastProgramName}` : ""}）`,
             )
-            .join("\n"),
+            .join("\n")}\n\n可用 music_playlist(action="view", playlist_id="netease_dj_radio:...") 展开某个频道的分集列表。`,
         };
       }
       if (action === "recommend" || action === "fm") {

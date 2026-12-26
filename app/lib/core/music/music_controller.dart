@@ -284,6 +284,7 @@ class MusicController extends ChangeNotifier {
   bool _refillingStream = false;
   Future<int>? _refillFuture;
   String? _intelligencePlaylistId;
+  final Set<String> _roamingSeenIds = <String>{};
   int _inFlightStatePushes = 0;
   int _lastConfirmedPushServerTs = 0;
   // Spec 13 Phase 2：Psyber 本地音乐状态与持久化递歌队列
@@ -979,6 +980,8 @@ class MusicController extends ChangeNotifier {
       }
       _streamMode = 'fm';
       _intelligencePlaylistId = null;
+      _roamingSeenIds.clear();
+      _recordRoamingSeen(tracks);
       _patchLocalState(playMode: 'sequence');
       await playTrack(tracks.first, queue: tracks, preserveStreamMode: true);
       return !_disposed && isFmMode;
@@ -1021,6 +1024,8 @@ class MusicController extends ChangeNotifier {
       }
       _streamMode = 'intelligence';
       _intelligencePlaylistId = playlistId;
+      _roamingSeenIds.clear();
+      _recordRoamingSeen(tracks);
       _patchLocalState(playMode: 'sequence');
       await playTrack(
         tracks.first,
@@ -1110,6 +1115,24 @@ class MusicController extends ChangeNotifier {
     return future;
   }
 
+  void _recordRoamingSeen(Iterable<MusicTrackView> tracks) {
+    for (final track in tracks) {
+      if (track.id.isEmpty) continue;
+      _roamingSeenIds.remove(track.id);
+      _roamingSeenIds.add(track.id);
+    }
+    while (_roamingSeenIds.length > 200) {
+      _roamingSeenIds.remove(_roamingSeenIds.first);
+    }
+  }
+
+  List<String> _recentRoamingExcludeIds(Set<String> seenIds) {
+    if (seenIds.isEmpty) return const <String>[];
+    final list = seenIds.toList(growable: false);
+    if (list.length <= 50) return list;
+    return list.sublist(list.length - 50);
+  }
+
   Future<int> _doRefillStreamNow() async {
     if (_disposed || !isRoaming) return 0;
     final profile = _getProfile();
@@ -1119,35 +1142,54 @@ class MusicController extends ChangeNotifier {
     _refillingStream = true;
     notifyListeners();
     try {
-      List<MusicTrackView> incoming = const <MusicTrackView>[];
+      final existing = state.queue;
+      final seenIds = <String>{..._roamingSeenIds, ...existing.map((t) => t.id)};
+      final unique = <MusicTrackView>[];
+
       if (mode == 'fm') {
-        incoming = await _api.getMusicFm(profile);
+        final incoming = await _api.getMusicFm(
+          profile,
+          excludeIds: _recentRoamingExcludeIds(seenIds),
+        );
+        if (_disposed || _streamMode != mode) return 0;
+        for (final track in incoming) {
+          if (track.id.isNotEmpty && seenIds.add(track.id)) {
+            unique.add(track);
+          }
+        }
       } else if (mode == 'intelligence') {
         final seed = state.currentTrack;
         if (seed != null && pid != null && pid.isNotEmpty) {
-          incoming = await _api.getMusicIntelligence(
+          final incoming = await _api.getMusicIntelligence(
             profile,
             trackId: seed.id,
             playlistId: pid,
           );
+          if (_disposed || _streamMode != mode || _intelligencePlaylistId != pid) {
+            return 0;
+          }
+          for (final track in incoming) {
+            if (track.id.isNotEmpty && seenIds.add(track.id)) {
+              unique.add(track);
+            }
+          }
         }
       }
+
       if (_disposed ||
           _streamMode != mode ||
           (mode == 'intelligence' && _intelligencePlaylistId != pid) ||
-          incoming.isEmpty) {
+          unique.isEmpty) {
         return 0;
       }
-      final existing = state.queue;
-      final seenIds = existing.map((t) => t.id).toSet();
-      final unique = <MusicTrackView>[];
-      for (final track in incoming) {
-        if (track.id.isNotEmpty && seenIds.add(track.id)) {
-          unique.add(track);
-        }
-      }
-      if (unique.isEmpty) return 0;
-      var nextQueue = <MusicTrackView>[...existing, ...unique];
+      _recordRoamingSeen(unique);
+      final latestExisting = state.queue;
+      final latestExistingIds = latestExisting.map((t) => t.id).toSet();
+      final toAppend = unique
+          .where((track) => !latestExistingIds.contains(track.id))
+          .toList(growable: false);
+      if (toAppend.isEmpty) return 0;
+      var nextQueue = <MusicTrackView>[...latestExisting, ...toAppend];
       // 队列过长时裁剪已播出的较早历史（始终保留当前曲目及之后的曲目）
       if (nextQueue.length > 100) {
         final curId = state.currentTrack?.id;
@@ -1164,7 +1206,7 @@ class MusicController extends ChangeNotifier {
           'queue': nextQueue.map((t) => t.toJson()).toList(growable: false),
         }),
       );
-      return unique.length;
+      return toAppend.length;
     } catch (_) {
       return 0;
     } finally {
@@ -1832,6 +1874,7 @@ class MusicController extends ChangeNotifier {
     _busy = false;
     _streamMode = 'normal';
     _intelligencePlaylistId = null;
+    _roamingSeenIds.clear();
     _refillingStream = false;
     _refillFuture = null;
     _inFlightStatePushes = 0;

@@ -2470,4 +2470,290 @@ describe("唱片角与可插拔音源（Spec 08 Slice 5A）", () => {
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("优化回归：music_playlist 展开播客频道分集、递歌透传 ctx.musicHandovers、私人漫游 FM 去重续播", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-opt-"));
+    const clock = new VirtualClock(Date.UTC(2026, 3, 19, 14, 0, 0));
+    let fmCallCount = 0;
+    const fmTimestamps: number[] = [];
+    const fakeNcm: NcmApiClient = {
+      login_qr_key: async () => ({ body: { code: 200, data: { unikey: "u" } } }),
+      login_qr_create: async () => ({ body: { code: 200, data: { qrurl: "http://localhost/qr" } } }),
+      login_qr_check: async () => ({ body: { code: 801 } }),
+      user_account: async () => ({ body: { code: 200, profile: { userId: 109, nickname: "听众" } } }),
+      cloudsearch: async () => ({ body: { code: 200, result: { songs: [] } } }),
+      song_url_v1: async ({ id }) => ({
+        body: { code: 200, data: [{ id: Number(id), url: `http://localhost/audio/${id}.mp3`, time: 180000 }] },
+      }),
+      song_url: async () => ({ body: { code: 200, data: [] } }),
+      lyric_new: async () => ({ body: { code: 200 } }),
+      top_song: async () => ({ body: { code: 200, data: [] } }),
+      recommend_songs: async () => ({
+        body: {
+          code: 200,
+          data: {
+            dailySongs: [
+              { id: 101, name: "漫游一号", ar: [{ name: "歌手甲" }], al: { name: "辑一" }, dt: 180000 },
+              { id: 201, name: "日推兜底曲一", ar: [{ name: "乐队甲" }], al: { name: "夜色" }, dt: 215000 },
+              { id: 202, name: "日推兜底曲二", ar: [{ name: "乐队乙" }], al: { name: "晨雾" }, dt: 220000 },
+            ],
+          },
+        },
+      }),
+      recommend_resource: async () => ({ body: { code: 200, recommend: [] } }),
+      personalized: async () => ({ body: { code: 200, result: [] } }),
+      personal_fm: async (q) => {
+        fmCallCount += 1;
+        fmTimestamps.push(Number(q.timestamp ?? 0));
+        // 第 1 次返回 101..103；第 2 次模拟网易云返回重复批次 101..103；第 3 次返回新批次 104..106；
+        // 第 4..6 次全部重复 101..106 以验证 recommend_songs 兜底
+        if (fmCallCount <= 2) {
+          return {
+            body: {
+              code: 200,
+              data: [
+                { id: 101, name: "漫游一号", ar: [{ name: "歌手甲" }], al: { name: "辑一" }, dt: 180000 },
+                { id: 102, name: "漫游二号", ar: [{ name: "歌手乙" }], al: { name: "辑一" }, dt: 185000 },
+                { id: 103, name: "漫游三号", ar: [{ name: "歌手丙" }], al: { name: "辑一" }, dt: 190000 },
+              ],
+            },
+          };
+        }
+        if (fmCallCount === 3) {
+          return {
+            body: {
+              code: 200,
+              data: [
+                { id: 104, name: "漫游四号", ar: [{ name: "歌手丁" }], al: { name: "辑二" }, dt: 200000 },
+                { id: 105, name: "漫游五号", ar: [{ name: "歌手戊" }], al: { name: "辑二" }, dt: 205000 },
+                { id: 106, name: "漫游六号", ar: [{ name: "歌手己" }], al: { name: "辑二" }, dt: 210000 },
+              ],
+            },
+          };
+        }
+        return {
+          body: {
+            code: 200,
+            data: [
+              { id: 101, name: "漫游一号", ar: [{ name: "歌手甲" }], al: { name: "辑一" }, dt: 180000 },
+              { id: 104, name: "漫游四号", ar: [{ name: "歌手丁" }], al: { name: "辑二" }, dt: 200000 },
+            ],
+          },
+        };
+      },
+      fm_trash: async () => ({ body: { code: 200 } }),
+      playmode_intelligence_list: async () => ({ body: { code: 200, data: [] } }),
+      user_playlist: async () => ({ body: { code: 200, playlist: [] } }),
+      playlist_detail: async () => ({ body: { code: 200 } }),
+      playlist_tracks: async () => ({ body: { code: 200 } }),
+      like: async () => ({ body: { code: 200 } }),
+      likelist: async () => ({ body: { code: 200, ids: [] } }),
+      comment_music: async () => ({ body: { code: 200, hotComments: [] } }),
+      dj_program: async (q) => {
+        const offset = Number(q.offset ?? 0);
+        const limit = Number(q.limit ?? 20);
+        const all = [
+          {
+            id: 88001,
+            name: "最新一期：深夜书房漫谈",
+            duration: 1800000,
+            createTime: Date.parse("2026-04-18T12:00:00Z"),
+            radio: { id: 77001, name: "夜航电台" },
+            dj: { nickname: "主播甲" },
+            mainSong: { id: 988001 },
+          },
+          {
+            id: 88002,
+            name: "上一期：雨声与爵士",
+            duration: 1500000,
+            createTime: Date.parse("2026-04-11T12:00:00Z"),
+            radio: { id: 77001, name: "夜航电台" },
+            dj: { nickname: "主播甲" },
+            mainSong: { id: 988002 },
+          },
+          {
+            id: 88003,
+            name: "更早一期：老唱片翻新",
+            duration: 1200000,
+            createTime: Date.parse("2026-04-04T12:00:00Z"),
+            radio: { id: 77001, name: "夜航电台" },
+            dj: { nickname: "主播甲" },
+            mainSong: { id: 988003 },
+          },
+        ];
+        const slice = all.slice(offset, offset + limit);
+        return {
+          body: {
+            code: 200,
+            count: all.length,
+            more: offset + slice.length < all.length,
+            programs: slice,
+          },
+        };
+      },
+    };
+
+    const runtime = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      ncmClient: fakeNcm,
+      chatModel: new MockChatModel(),
+      startHeartbeatTimer: false,
+      catchUpMissedBedtime: false,
+    });
+    try {
+      const token = "psyber-music-opt-token";
+      runtime.config.auth.devices.push({
+        deviceId: "dev-opt",
+        tokenHash: hashBearerToken(token),
+        deviceName: "Mac Opt",
+        platform: "macos",
+        createdAt: clock.now(),
+        lastSeenAt: clock.now(),
+      });
+      await saveConfig(dataDir, runtime.config);
+      const prevCreds = await loadCredentials(dataDir);
+      await saveCredentials(dataDir, { ...prevCreds, neteaseCookie: "MUSIC_U=opt_test_cookie;" });
+      const headers = { Authorization: `Bearer ${token}` };
+
+      const streamedCards: import("../src/tools/registry.ts").MusicHandoverCardRecord[] = [];
+      const ctx = {
+        sessionId: "s-opt",
+        turnId: "t-opt",
+        mode: "chat" as const,
+        touchedMemoryPaths: new Set<string>(),
+        expressionCount: 0,
+        expressions: [],
+        musicHandovers: [] as NonNullable<import("../src/tools/registry.ts").ToolExecutionContext["musicHandovers"]>,
+        onMusicHandoverCard: (card: import("../src/tools/registry.ts").MusicHandoverCardRecord) => {
+          streamedCards.push(card);
+        },
+      };
+
+      // 1) music_playlist(action="view") 支持按播客频道 ID（playlist_id / radio_id）分页展开分集
+      const epPage1 = await runtime.registry.invoke(
+        "music_playlist",
+        { owner: "resident", action: "view", playlist_id: "netease_dj_radio:77001", limit: 2, offset: 0 },
+        ctx,
+      );
+      expect(epPage1.ok).toBe(true);
+      expect(epPage1.output).toContain("夜航电台");
+      expect(epPage1.output).toContain("netease_dj:88001");
+      expect(epPage1.output).toContain("netease_dj:88002");
+      expect(epPage1.output).toContain("offset=2");
+      expect(runtime.music.isKnownTrack("netease_dj:88001")).toBe(true);
+
+      const epPage2 = await runtime.registry.invoke(
+        "music_playlist",
+        { owner: "user", action: "view", radio_id: "netease_dj_radio:77001", limit: 2, offset: 2 },
+        ctx,
+      );
+      expect(epPage2.ok).toBe(true);
+      expect(epPage2.output).toContain("netease_dj:88003");
+      expect(epPage2.output).not.toContain("还有更多分集");
+
+      const rssRes = await runtime.registry.invoke(
+        "music_playlist",
+        { action: "view", playlist_id: "rss_feed:demo" },
+        ctx,
+      );
+      expect(rssRes.ok).toBe(false);
+      expect(rssRes.output).toContain("RSS");
+
+      // 纯数字 radio_id 自动补齐 netease_dj_radio: 前缀；非法格式直接给出清晰报错
+      const bareRadioRes = await runtime.registry.invoke(
+        "music_playlist",
+        { action: "view", radio_id: "77001", limit: 1, offset: 0 },
+        ctx,
+      );
+      expect(bareRadioRes.ok).toBe(true);
+      expect(bareRadioRes.output).toContain("netease_dj:88001");
+
+      const badRadioRes = await runtime.registry.invoke(
+        "music_playlist",
+        { action: "view", radio_id: "invalid_radio" },
+        ctx,
+      );
+      expect(badRadioRes.ok).toBe(false);
+      expect(badRadioRes.output).toContain("netease_dj_radio:");
+
+      // 2) music_play(delivery="hand_over") 写入 ctx.musicHandovers 并触发 onMusicHandoverCard，timeline 暴露该字段
+      const handoverRes = await runtime.registry.invoke(
+        "music_play",
+        { id: "netease_dj:88001", delivery: "hand_over", note: "这期很适合睡前听" },
+        ctx,
+      );
+      expect(handoverRes.ok).toBe(true);
+      expect(ctx.musicHandovers.length).toBe(1);
+      expect(ctx.musicHandovers[0]!.trackId).toBe("netease_dj:88001");
+      expect(ctx.musicHandovers[0]!.note).toBe("这期很适合睡前听");
+      expect(streamedCards.length).toBe(1);
+
+      const appended = runtime.events.append({
+        sessionId: "s-opt",
+        turnId: "t-opt",
+        role: "assistant",
+        kind: "chat",
+        content: "递给你一期播客",
+        metadata: { musicHandovers: ctx.musicHandovers },
+      });
+      const tlResp = await runtime.app.request(
+        new Request("http://localhost/api/v1/chat/history?limit=5", { headers }),
+      );
+      expect(tlResp.status).toBe(200);
+      const tlBody = (await tlResp.json()) as {
+        items: Array<{ id: string; musicHandovers?: Array<{ id: string; trackId: string }> }>;
+      };
+      const foundItem = tlBody.items.find((it) => it.id === appended.event.id);
+      expect(foundItem?.musicHandovers?.length).toBe(1);
+      expect(foundItem?.musicHandovers?.[0]?.trackId).toBe("netease_dj:88001");
+
+      // 3) 私人漫游 FM：附带递增 timestamp、跳过重复批次并自动续播，上游全重时兜底日推；全部耗尽时返回空列表
+      const fm1Resp = await runtime.app.request(
+        new Request("http://localhost/api/v1/music/fm", { headers }),
+      );
+      expect(fm1Resp.status).toBe(200);
+      const fm1 = (await fm1Resp.json()) as { tracks: Array<{ id: string }> };
+      expect(fm1.tracks.map((t) => t.id)).toEqual(["netease:101", "netease:102", "netease:103"]);
+      expect(fmTimestamps[0]!).toBeGreaterThan(0);
+
+      // 第二次携带 exclude=101..103：第 2 次上游返重 -> 自动重试第 3 次拿到 104..106
+      const fm2Resp = await runtime.app.request(
+        new Request(
+          "http://localhost/api/v1/music/fm?exclude=netease:101,netease:102,netease:103",
+          { headers },
+        ),
+      );
+      expect(fm2Resp.status).toBe(200);
+      const fm2 = (await fm2Resp.json()) as { tracks: Array<{ id: string }> };
+      expect(fm2.tracks.map((t) => t.id)).toEqual(["netease:104", "netease:105", "netease:106"]);
+      expect(fmTimestamps.length).toBe(3);
+      expect(fmTimestamps[2]!).toBeGreaterThan(fmTimestamps[1]!);
+
+      // 第三次携带 exclude=101..106：上游 3 次均重复 -> 自动走日推兜底返回 201..202，不再循环 6 首
+      const fm3Resp = await runtime.app.request(
+        new Request(
+          "http://localhost/api/v1/music/fm?exclude=netease:101,netease:102,netease:103,netease:104,netease:105,netease:106",
+          { headers },
+        ),
+      );
+      expect(fm3Resp.status).toBe(200);
+      const fm3 = (await fm3Resp.json()) as { tracks: Array<{ id: string }> };
+      expect(fm3.tracks.map((t) => t.id)).toEqual(["netease:201", "netease:202"]);
+
+      // 第四次携带 exclude=101..106,201,202：FM 与日推全部命中 exclude -> 返回空数组，不再吐回旧歌诱导重试
+      const fm4Resp = await runtime.app.request(
+        new Request(
+          "http://localhost/api/v1/music/fm?exclude=netease:101,netease:102,netease:103,netease:104,netease:105,netease:106,netease:201,netease:202",
+          { headers },
+        ),
+      );
+      expect(fm4Resp.status).toBe(200);
+      const fm4 = (await fm4Resp.json()) as { tracks: Array<{ id: string }> };
+      expect(fm4.tracks).toEqual([]);
+    } finally {
+      await runtime.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

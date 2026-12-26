@@ -255,6 +255,7 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
   const urgent = meta.urgent === true ? true : undefined;
   const shares = Array.isArray(meta.shares) ? meta.shares : undefined;
   const deskCards = Array.isArray(meta.deskCards) ? meta.deskCards : undefined;
+  const musicHandovers = Array.isArray(meta.musicHandovers) ? meta.musicHandovers : undefined;
   const userShare =
     meta.userShare && typeof meta.userShare === "object" && !Array.isArray(meta.userShare)
       ? meta.userShare
@@ -307,6 +308,7 @@ export function toTimelineItem(ev: StoredEvent, events: EventStore) {
     ...(urgent ? { urgent: true } : {}),
     ...(shares !== undefined ? { shares } : {}),
     ...(deskCards !== undefined ? { deskCards } : {}),
+    ...(musicHandovers !== undefined ? { musicHandovers } : {}),
     ...(userShare !== undefined ? { userShare } : {}),
     ...(blocks !== undefined ? { blocks } : {}),
     ...(openedAt !== undefined ? { openedAt } : {}),
@@ -541,6 +543,8 @@ export function createApp(deps: AppDeps): Hono {
             deps.sse?.emit("turn.expression", { turnId: activeTurnId, ...payload }),
           onDeskCard: (card) =>
             deps.sse?.emit("turn.desk_card", { turnId: activeTurnId, card }),
+          onMusicHandoverCard: (card) =>
+            deps.sse?.emit("turn.music_handover", { turnId: activeTurnId, card }),
           onDeskUpdated: (info) =>
             deps.sse?.emit("desk.updated", { ...info }),
           onDrawerUpdated: (info) =>

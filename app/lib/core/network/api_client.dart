@@ -531,7 +531,10 @@ abstract class PsyberApiClient {
   Future<List<MusicTrackView>> getMusicRecommend(ConnectionProfile profile);
 
   /// Slice 5：私人 FM。
-  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile);
+  Future<List<MusicTrackView>> getMusicFm(
+    ConnectionProfile profile, {
+    List<String> excludeIds = const <String>[],
+  });
 
   /// Slice 5：FM 垃圾桶标记跳过。
   Future<bool> trashMusicFmTrack(ConnectionProfile profile, String trackId);
@@ -2951,8 +2954,19 @@ class HttpPsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async {
-    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/fm');
+  Future<List<MusicTrackView>> getMusicFm(
+    ConnectionProfile profile, {
+    List<String> excludeIds = const <String>[],
+  }) async {
+    final base = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/fm');
+    final cleaned = excludeIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .take(50)
+        .toList(growable: false);
+    final uri = cleaned.isEmpty
+        ? base
+        : base.replace(queryParameters: {'exclude': cleaned.join(',')});
     final json = await _requestJson(
       method: 'GET',
       uri: uri,

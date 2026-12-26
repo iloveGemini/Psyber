@@ -1851,7 +1851,10 @@ class FakePsyberApiClient implements PsyberApiClient {
   }
 
   @override
-  Future<List<MusicTrackView>> getMusicFm(ConnectionProfile profile) async =>
+  Future<List<MusicTrackView>> getMusicFm(
+    ConnectionProfile profile, {
+    List<String> excludeIds = const <String>[],
+  }) async =>
       musicFmHandler != null ? await musicFmHandler!() : musicFmTracks;
 
   @override
@@ -8776,6 +8779,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('First line'), findsOneWidget);
     expect(find.byKey(const Key('thinking_translate_button')), findsOneWidget);
+    // 回归 flutter#196761：思考正文需走 SelectionArea + Text 而非 SelectableText，避免 macOS AX 下切译文闪退
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('thinking_body')),
+        matching: find.byType(SelectableText),
+      ),
+      findsNothing,
+    );
 
     await tester.tap(find.byKey(const Key('thinking_translate_button')));
     await tester.pumpAndSettle();
@@ -8783,6 +8794,13 @@ void main() {
     expect(find.byKey(const Key('thinking_translated_badge')), findsOneWidget);
     expect(find.textContaining('第一行译文'), findsOneWidget);
     expect(find.text('原文'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('thinking_body')),
+        matching: find.byType(SelectableText),
+      ),
+      findsNothing,
+    );
 
     // 切回原文再切回译文：命中内存缓存不再重复调桥
     await tester.tap(find.byKey(const Key('thinking_translate_button')));

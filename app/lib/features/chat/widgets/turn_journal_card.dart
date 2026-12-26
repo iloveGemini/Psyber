@@ -771,13 +771,20 @@ class _JournalDetailContentState extends State<_JournalDetailContent> {
                             ),
                           ),
                         ),
-                      RichMessageText(
-                        key: const Key('thinking_body'),
-                        text: pureText,
-                        baseStyle: TextStyle(
-                          fontSize: 13.5,
-                          height: 1.68,
-                          color: colors.inkDeep,
+                      // Avoid SelectableText in-place text updates: Flutter 3.50.x macOS
+                      // crashes with -[AXPlatformNodeCocoa startEditing] (flutter#196761)
+                      // when AX is attached and a read-only textField node emits VALUE_CHANGED.
+                      SelectionArea(
+                        key: ValueKey('thinking_pure_sel_${pureShowingTranslated ? 'tr' : 'src'}'),
+                        child: RichMessageText(
+                          key: const Key('thinking_body'),
+                          text: pureText,
+                          selectable: false,
+                          baseStyle: TextStyle(
+                            fontSize: 13.5,
+                            height: 1.68,
+                            color: colors.inkDeep,
+                          ),
                         ),
                       ),
                     ],
@@ -1083,12 +1090,17 @@ class _TimelineStepRow extends StatelessWidget {
                                             ),
                                           ),
                                         ),
-                                      RichMessageText(
-                                        text: displayBody,
-                                        baseStyle: TextStyle(
-                                          fontSize: 13,
-                                          height: 1.62,
-                                          color: colors.inkDeep,
+                                      // Match pure-thinking workaround for flutter#196761 on macOS AX.
+                                      SelectionArea(
+                                        key: ValueKey('thinking_step_sel_${showingTranslated ? 'tr' : 'src'}'),
+                                        child: RichMessageText(
+                                          text: displayBody,
+                                          selectable: false,
+                                          baseStyle: TextStyle(
+                                            fontSize: 13,
+                                            height: 1.62,
+                                            color: colors.inkDeep,
+                                          ),
                                         ),
                                       ),
                                     ],

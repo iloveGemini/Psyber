@@ -559,12 +559,14 @@ class _DrawerPageState extends State<DrawerPage> {
                     borderRadius: BorderRadius.circular(14),
                     border: Border.all(color: colors.hairlineWarm),
                   ),
-                  child: SelectableText(
-                    item.excerpt,
-                    style: PsyberTheme.editorialSerif.copyWith(
-                      fontSize: 15,
-                      height: 1.75,
-                      color: colors.inkDeep,
+                  child: SelectionArea(
+                    child: Text(
+                      item.excerpt,
+                      style: PsyberTheme.editorialSerif.copyWith(
+                        fontSize: 15,
+                        height: 1.75,
+                        color: colors.inkDeep,
+                      ),
                     ),
                   ),
                 ),
@@ -836,12 +838,14 @@ class _DrawerPageState extends State<DrawerPage> {
                       borderRadius: BorderRadius.circular(14),
                       border: Border.all(color: colors.hairlineWarm),
                     ),
-                    child: SelectableText(
-                      item.excerpt,
-                      style: PsyberTheme.editorialSerif.copyWith(
-                        fontSize: 14.5,
-                        height: 1.75,
-                        color: colors.inkDeep,
+                    child: SelectionArea(
+                      child: Text(
+                        item.excerpt,
+                        style: PsyberTheme.editorialSerif.copyWith(
+                          fontSize: 14.5,
+                          height: 1.75,
+                          color: colors.inkDeep,
+                        ),
                       ),
                     ),
                   ),
@@ -1014,12 +1018,14 @@ class _DrawerPageState extends State<DrawerPage> {
                         : colors.hairlineWarm,
                   ),
                 ),
-                child: SelectableText(
-                  note.content,
-                  style: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: 15,
-                    height: 1.8,
-                    color: colors.inkDeep,
+                child: SelectionArea(
+                  child: Text(
+                    note.content,
+                    style: PsyberTheme.editorialSerif.copyWith(
+                      fontSize: 15,
+                      height: 1.8,
+                      color: colors.inkDeep,
+                    ),
                   ),
                 ),
               ),
@@ -1173,12 +1179,14 @@ class _DrawerPageState extends State<DrawerPage> {
                                 : colors.hairlineWarm,
                           ),
                         ),
-                        child: SelectableText(
-                          note.content,
-                          style: PsyberTheme.editorialSerif.copyWith(
-                            fontSize: 14.5,
-                            height: 1.78,
-                            color: colors.inkDeep,
+                        child: SelectionArea(
+                          child: Text(
+                            note.content,
+                            style: PsyberTheme.editorialSerif.copyWith(
+                              fontSize: 14.5,
+                              height: 1.78,
+                              color: colors.inkDeep,
+                            ),
                           ),
                         ),
                       ),

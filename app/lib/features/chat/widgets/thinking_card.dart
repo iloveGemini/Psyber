@@ -77,13 +77,15 @@ class _ThinkingCardState extends State<ThinkingCard> {
                   left: BorderSide(color: colors.hairline, width: 2),
                 ),
               ),
-              child: SelectableText(
-                widget.thinking,
-                key: const Key('thinking_body'),
-                style: TextStyle(
-                  fontSize: 12.5,
-                  height: 1.55,
-                  color: colors.inkQuiet,
+              child: SelectionArea(
+                child: Text(
+                  widget.thinking,
+                  key: const Key('thinking_body'),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.55,
+                    color: colors.inkQuiet,
+                  ),
                 ),
               ),
             ),

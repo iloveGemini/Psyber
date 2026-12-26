@@ -410,7 +410,17 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
 
   app.get("/api/v1/music/fm", async (c) => {
     try {
-      const tracks = await music.getPersonalFM();
+      const rawExclude = (c.req.query("exclude") ?? "").trim();
+      const excludeIds = rawExclude
+        ? rawExclude
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 100)
+        : undefined;
+      const tracks = await music.getPersonalFM(
+        excludeIds && excludeIds.length > 0 ? { excludeIds } : undefined,
+      );
       return c.json({ tracks });
     } catch (err) {
       const e = errorResponse(err);
