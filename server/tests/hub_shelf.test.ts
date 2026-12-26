@@ -5,11 +5,16 @@ import path from "node:path";
 import { describe, expect, test } from "bun:test";
 import { hashBearerToken } from "../src/api/pairing.ts";
 import { VirtualClock } from "../src/core/clock.ts";
-import { saveConfig } from "../src/core/config.ts";
+import { mergeHubConfig, saveConfig } from "../src/core/config.ts";
 import { loadCredentials } from "../src/core/credentials.ts";
 import { createDigestPlotSynthesizer } from "../src/extensions/hub/plot_synthesizer.ts";
 import { normalizeMemoryThreadPath } from "../src/extensions/hub/service.ts";
-import { isValidTmdbProfilePath, pickBestTmdbCandidate } from "../src/extensions/hub/tmdb.ts";
+import {
+  isChineseName,
+  isValidTmdbProfilePath,
+  pickBestTmdbCandidate,
+  pickLocalizedPersonName,
+} from "../src/extensions/hub/tmdb.ts";
 import {
   encodeScreenProgress,
   isSpoilerLocked,
@@ -2513,5 +2518,361 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
     } finally {
       await cleanup();
     }
+  });
+
+  test("伴看 TMDB 演员中文档案提取：translations/also_known_as 优先级、简繁偏好、跳过已中文与降级容错", async () => {
+    // 1. 基础中文名判定：排除日文假名与韩文谚文
+    expect(isChineseName("爱德华·诺顿")).toBe(true);
+    expect(isChineseName("Edward Norton")).toBe(false);
+    expect(isChineseName("송강호")).toBe(false);
+    expect(isChineseName("エドワード・ノートン")).toBe(false);
+    expect(isChineseName("木村拓哉")).toBe(true);
+
+    // 2. translations 精确区域优先于其他区域与 also_known_as
+    expect(
+      pickLocalizedPersonName(
+        {
+          name: "Edward Norton",
+          also_known_as: ["愛德華·諾頓", "爱德华·诺顿（昵称）"],
+          translations: {
+            translations: [
+              { iso_639_1: "zh", iso_3166_1: "TW", data: { name: "愛德華·諾頓" } },
+              { iso_639_1: "zh", iso_3166_1: "CN", data: { name: "爱德华·诺顿" } },
+            ],
+          },
+        },
+        "zh-CN",
+        "Edward Norton",
+      ),
+    ).toBe("爱德华·诺顿");
+
+    // 3. zh-CN 译名仍为英文时回退：简体 also_known_as 优先于繁体 zh-TW 与昵称/带括号项
+    expect(
+      pickLocalizedPersonName(
+        {
+          name: "Brad Pitt",
+          also_known_as: ["William Bradley Pitt", "ブラッド・ピット", "畢彼特", "皮特", "布拉德·皮特 (Brad Pitt)", "布拉德·皮特"],
+          translations: {
+            translations: [
+              { iso_639_1: "zh", iso_3166_1: "CN", data: { name: "Brad Pitt" } },
+              { iso_639_1: "zh", iso_3166_1: "TW", data: { name: "畢彼特" } },
+            ],
+          },
+        },
+        "zh-CN",
+        "Brad Pitt",
+      ),
+    ).toBe("布拉德·皮特");
+
+    // 4. 无 zh-CN 时，strict 简体 also_known_as 可优先于繁体 zh-TW，但若配置为 zh-TW 则优先繁体
+    const dualScriptPerson = {
+      name: "Helena Bonham Carter",
+      also_known_as: ["海伦娜·伯翰·卡特", "海倫娜·寶咸·卡特"],
+      translations: {
+        translations: [
+          { iso_639_1: "zh", iso_3166_1: "TW", data: { name: "海倫娜·寶咸·卡特" } },
+        ],
+      },
+    };
+    expect(pickLocalizedPersonName(dualScriptPerson, "zh-CN", "Helena Bonham Carter")).toBe("海伦娜·伯翰·卡特");
+    expect(pickLocalizedPersonName(dualScriptPerson, "zh-TW", "Helena Bonham Carter")).toBe("海倫娜·寶咸·卡特");
+
+    // 昵称（无间隔号且无简体专属字）不得覆盖正式的繁体 zh-TW 译名
+    expect(
+      pickLocalizedPersonName(
+        {
+          name: "Leonardo DiCaprio",
+          also_known_as: ["小李子"],
+          translations: {
+            translations: [
+              { iso_639_1: "zh", iso_3166_1: "TW", data: { name: "李奧納多·狄卡皮歐" } },
+            ],
+          },
+        },
+        "zh-CN",
+        "Leonardo DiCaprio",
+      ),
+    ).toBe("李奧納多·狄卡皮歐");
+
+    // 5. 端到端 /api/v1/activities/cinema/cast/candidates 验证电影 credits 补查、去重命中英文原名、跳过中文名与单条失败/429 降级
+    const personCalls: number[] = [];
+    let return429OnSecondBatch = false;
+    const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.includes("/movie/550/credits")) {
+        return new Response(
+          JSON.stringify({
+            cast: [
+              {
+                id: 819,
+                name: "Edward Norton",
+                known_for_department: "Acting",
+                order: 0,
+                character: "Narrator",
+                profile_path: "/norton.jpg",
+              },
+              {
+                id: 287,
+                name: "Brad Pitt",
+                known_for_department: "Acting",
+                order: 1,
+                character: "",
+                profile_path: "/pitt.jpg",
+              },
+              {
+                id: 7470,
+                name: "송강호",
+                known_for_department: "Acting",
+                order: 2,
+                character: "Detective",
+                profile_path: null,
+              },
+              {
+                id: 9001,
+                name: "客串中文演员",
+                known_for_department: "Acting",
+                order: 3,
+                character: "医生",
+                profile_path: null,
+              },
+              {
+                id: 9002,
+                name: "Error Actor",
+                known_for_department: "Acting",
+                order: 4,
+                character: "Guard",
+                profile_path: null,
+              },
+              {
+                id: 9003,
+                name: "Rate Limited Actor",
+                known_for_department: "Acting",
+                order: 5,
+                character: "Clerk",
+                profile_path: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/movie/550?") && url.includes("append_to_response=credits")) {
+        return new Response(
+          JSON.stringify({
+            id: 550,
+            title: "搏击俱乐部",
+            original_title: "Fight Club",
+            release_date: "1999-10-15",
+            overview: "合成测试简介",
+            genres: [{ name: "剧情" }],
+            runtime: 139,
+            credits: {
+              cast: [
+                { id: 819, name: "Edward Norton" },
+                { id: 287, name: "Brad Pitt" },
+                { id: 9001, name: "客串中文演员" },
+                { id: 9002, name: "Error Actor" },
+              ],
+              crew: [{ job: "Director", name: "David Fincher" }],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/person/")) {
+        const match = url.match(/\/person\/(\d+)/);
+        const pid = match ? Number(match[1]) : 0;
+        personCalls.push(pid);
+        if (pid === 819) {
+          return new Response(
+            JSON.stringify({
+              id: 819,
+              name: "Edward Norton",
+              translations: {
+                translations: [
+                  { iso_639_1: "zh", iso_3166_1: "CN", data: { name: "爱德华·诺顿" } },
+                ],
+              },
+              also_known_as: ["Edward Harrison Norton"],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (pid === 287) {
+          return new Response(
+            JSON.stringify({
+              id: 287,
+              name: "Brad Pitt",
+              also_known_as: ["畢彼特", "布拉德·皮特", "ブラッド・ピット"],
+              translations: { translations: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (pid === 7470) {
+          return new Response(
+            JSON.stringify({
+              id: 7470,
+              name: "송강호",
+              also_known_as: ["Song Kang-ho", "宋康昊", "ソン・ガンホ"],
+              translations: { translations: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (pid === 9002) {
+          return new Response("upstream boom", { status: 500 });
+        }
+        if (pid === 9003 && return429OnSecondBatch) {
+          return new Response("too many requests", { status: 429 });
+        }
+        return new Response(JSON.stringify({ id: pid, name: "Rate Limited Actor", also_known_as: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url.includes("/api/characters") && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            drama: "搏击俱乐部",
+            characters: [
+              {
+                name: "Edward Norton",
+                drama: "搏击俱乐部",
+                aliases: "",
+                visual_traits: "",
+                current_outfit: "",
+                speech_relations: "",
+                has_avatar: false,
+                avatar_source: "manual",
+                verified: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const { rt, authHeaders, cleanup } = await setupRuntime({ fetchImpl: mockFetch });
+    try {
+      await rt.hub.setTmdbApiKey("demo-tmdb-key");
+      return429OnSecondBatch = true;
+      const res = await rt.app.request(
+        "/api/v1/activities/cinema/cast/candidates?drama=搏击俱乐部&tmdbId=550&mediaType=movie",
+        { headers: authHeaders },
+      );
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as {
+        cast: Array<{
+          tmdbPersonId: number;
+          actorName: string;
+          originalActorName?: string;
+          characterName: string;
+          suggestedName: string;
+          suggestedAliases: string;
+          alreadyExists: boolean;
+        }>;
+      };
+
+      // 已有纯中文名的演员（9001）不发起 /person 请求
+      expect(personCalls).not.toContain(9001);
+      expect(personCalls).toContain(819);
+      expect(personCalls).toContain(287);
+      expect(personCalls).toContain(7470);
+
+      // 爱德华·诺顿：translations zh-CN 命中，并仍通过 originalActorName 命中已有英文名角色
+      expect(data.cast[0]).toMatchObject({
+        tmdbPersonId: 819,
+        actorName: "爱德华·诺顿",
+        originalActorName: "Edward Norton",
+        characterName: "Narrator",
+        suggestedName: "Narrator",
+        suggestedAliases: "爱德华·诺顿、Edward Norton",
+        alreadyExists: true,
+      });
+
+      // 布拉德·皮特：also_known_as 简体优先；无角色名时建议名直接用中文演员名
+      expect(data.cast[1]).toMatchObject({
+        tmdbPersonId: 287,
+        actorName: "布拉德·皮特",
+        originalActorName: "Brad Pitt",
+        characterName: "",
+        suggestedName: "布拉德·皮特",
+        suggestedAliases: "Brad Pitt",
+        alreadyExists: false,
+      });
+
+      // 韩文原名演员同样补查并提取汉字名
+      expect(data.cast[2]).toMatchObject({
+        tmdbPersonId: 7470,
+        actorName: "宋康昊",
+        originalActorName: "송강호",
+        suggestedAliases: "宋康昊、송강호",
+      });
+
+      // 单条 500 或 429 降级保留英文原名，不中断整体返回
+      expect(data.cast[4]?.actorName).toBe("Error Actor");
+      expect(data.cast[4]?.originalActorName).toBeUndefined();
+      expect(data.cast[5]?.actorName).toBe("Rate Limited Actor");
+
+      // 6. 架子 TMDB 详情摘要 meta.cast 复用同一套人物中文档案补查
+      personCalls.length = 0;
+      const shelfCreated = rt.hub.createItem({ title: "搏击俱乐部", autoEnrich: false });
+      const enrichedShelf = await rt.hub.enrichItem(shelfCreated.item.id, {
+        tmdbId: 550,
+        mediaType: "movie",
+      });
+      expect(enrichedShelf?.meta.cast).toEqual([
+        "爱德华·诺顿",
+        "布拉德·皮特",
+        "客串中文演员",
+        "Error Actor",
+      ]);
+      expect(personCalls).not.toContain(9001);
+      expect(personCalls).toContain(819);
+      expect(personCalls).toContain(287);
+
+      // 非中文语言配置（en-US）跳过所有 /person 补查请求（主演候选与架子摘要均跳过）
+      personCalls.length = 0;
+      const baseHub = mergeHubConfig(rt.config.hub);
+      rt.config.hub = {
+        ...baseHub,
+        tmdb: { ...baseHub.tmdb, language: "en-US" },
+      };
+      const enRes = await rt.app.request(
+        "/api/v1/activities/cinema/cast/candidates?drama=Fight%20Club&tmdbId=550&mediaType=movie",
+        { headers: authHeaders },
+      );
+      expect(enRes.status).toBe(200);
+      expect(personCalls.length).toBe(0);
+
+      const enShelf = await rt.hub.enrichItem(shelfCreated.item.id, {
+        tmdbId: 550,
+        mediaType: "movie",
+      });
+      expect(enShelf?.meta.cast).toEqual([
+        "Edward Norton",
+        "Brad Pitt",
+        "客串中文演员",
+        "Error Actor",
+      ]);
+      expect(personCalls.length).toBe(0);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("normalizeMatchKey ignores U+2027 (‧) and U+30FB (・) middle dots", () => {
+    expect(normalizeMatchKey("布拉德‧皮特")).toBe(normalizeMatchKey("布拉德·皮特"));
+    expect(normalizeMatchKey("ブレッド・ピット")).toBe("ブレッドピット");
+    expect(normalizeMatchKey("爱德华·诺顿")).toBe(normalizeMatchKey("爱德华・诺顿"));
   });
 });

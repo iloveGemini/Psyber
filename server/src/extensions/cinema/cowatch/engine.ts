@@ -33,6 +33,7 @@ import {
   rotateLogIfNeeded,
 } from "./frames.js";
 import { HelperDaemonClient, ensureCompiled } from "./helper_client.js";
+import { LocalSubtitleTrackManager } from "./subtitle_tracks.js";
 import {
   DramaSwitchGuard,
   ProgressTracker,
@@ -96,6 +97,8 @@ export interface CoWatchEngineOptions {
   resolveDramaAlias?: (rawDrama: string) => string | null;
 }
 
+const NO_DRAMA_ERROR = "暂未检测到视频窗口或剧名，请先打开视频窗口或手动指定剧名";
+
 export class CoWatchEngine implements WindowSwitchTarget {
   readonly config: CoWatchConfig;
   readonly adapter: HostAdapter;
@@ -148,6 +151,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
   audioRewindEnabled: boolean;
 
   readonly helperDaemon: HelperDaemonClient;
+  readonly subTrackManager: LocalSubtitleTrackManager;
   private ioQueue: Promise<void> = Promise.resolve();
   private loopPromise: Promise<void> | null = null;
   private loopAbort: AbortController | null = null;
@@ -181,11 +185,12 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
     const initTitle = saved?.title || "";
     const extracted = initTitle ? extractDramaName(initTitle) : "";
-    if (isPlausibleDramaName(extracted)) {
+    if (saved && isPlausibleDramaName(extracted)) {
       this.currentDrama = this.resolveCanonicalDrama(extracted);
       this.charBook.setActiveDrama(this.currentDrama);
     } else {
-      this.currentDrama = this.charBook.getActiveDrama();
+      // 未检测到活窗口（或窗口仅含通用标题）时绝不回退读取 characters.json 里上次的旧剧
+      this.currentDrama = "";
     }
 
     this.targetWin = saved ?? null;
@@ -199,7 +204,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.tracker = new ProgressTracker();
     this.deliveryTracker = new DeliveryTracker({ adapter: this.adapter });
 
-    this.episodeTitle = initTitle ? cleanEpisodeTitle(initTitle) : "视频伴看";
+    this.episodeTitle = initTitle ? cleanEpisodeTitle(initTitle) : "";
     this.contentMode = detectContentMode(this.episodeTitle, this.currentDrama);
     this.subtitleLangOverride = normalizeSubtitleLang(this.config.subtitleLang);
     this.subtitleLang = this.resolveSubtitleLang();
@@ -207,6 +212,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
     this.speakerTracker = new VarietySpeakerTracker();
     this.lastGridOut = this.config.gridPath;
     this.helperDaemon = new HelperDaemonClient(this.helperBin);
+    this.subTrackManager = new LocalSubtitleTrackManager({
+      logFn: (m) => this.log(m),
+    });
 
     const envAudio = (process.env.COWATCH_AUDIO_REWIND ?? "1").trim().toLowerCase();
     this.audioRewindEnabled = !["0", "false", "no", "off"].includes(envAudio);
@@ -375,7 +383,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
         content_mode?: string;
         subtitles_timeline?: unknown[];
       };
-      if (pack.drama_name !== this.currentDrama) return;
+      if (!this.currentDrama || pack.drama_name !== this.currentDrama) return;
       const isVarPack = pack.content_mode === "variety";
       const seedNow = Date.now() / 1000;
       for (const item of pack.subtitles_timeline ?? []) {
@@ -500,6 +508,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
     }
     this.dramaGuard.reset();
     this.speakerTracker.reset();
+    this.subTrackManager.resetCursor();
     this.subtitles.length = 0;
     this.keyframes.length = 0;
     this.unpulledKeyframes.length = 0;
@@ -679,6 +688,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
   }): Record<string, unknown> {
     this.deliveryTracker.syncCursor(this.unpulledKeyframes, this.subtitles);
     const targetDrama = (opts.drama || "").trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: false, error: NO_DRAMA_ERROR };
+    }
     let [panelKfs, panelSource] = this.deliveryTracker.resolveSavePanels({
       fallbackLastGrid: this.lastGridPanels,
       allKeyframes: this.keyframes,
@@ -731,6 +743,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
   removeCharacter(name: string, drama = ""): Record<string, unknown> {
     const targetDrama = drama.trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: false, error: NO_DRAMA_ERROR };
+    }
     const res = this.charBook.removeCharacter(name, targetDrama);
     if (res.ok) this.refreshAfterCharacterChange();
     return res;
@@ -738,6 +753,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
   renameCharacter(oldName: string, newName: string, drama = ""): Record<string, unknown> {
     const targetDrama = drama.trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: false, error: NO_DRAMA_ERROR };
+    }
     const res = this.charBook.renameCharacter(oldName, newName, targetDrama);
     if (res.ok) this.refreshAfterCharacterChange();
     return res;
@@ -745,6 +763,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
   listCharacters(drama = ""): Record<string, unknown> {
     const targetDrama = drama.trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: true, drama: "", characters: [] };
+    }
     const items = this.charBook.listCharacters(targetDrama).map((c) => {
       const ap = c.avatar_path || "";
       const hasAvatar = Boolean(ap && existsSync(ap));
@@ -772,6 +793,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
   }): Record<string, unknown> {
     this.deliveryTracker.syncCursor(this.unpulledKeyframes, this.subtitles);
     const targetDrama = (opts.drama || "").trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: false, error: NO_DRAMA_ERROR };
+    }
     let [panelKfs, panelSource] = this.deliveryTracker.resolveSavePanels({
       fallbackLastGrid: this.lastGridPanels,
       allKeyframes: this.keyframes,
@@ -819,6 +843,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
     overwriteText?: boolean;
   }): Record<string, unknown> {
     const targetDrama = (opts.drama || "").trim() || this.currentDrama;
+    if (!targetDrama) {
+      return { ok: false, error: NO_DRAMA_ERROR };
+    }
     const res = this.charBook.commitPreviewCharacter({
       name: opts.name,
       aliases: opts.aliases || "",
@@ -848,6 +875,19 @@ export class CoWatchEngine implements WindowSwitchTarget {
     opts: { drama?: string; overwriteAvatar?: boolean } = {},
   ): Record<string, unknown> {
     const targetDrama = (opts.drama || "").trim() || this.currentDrama;
+    if (!targetDrama) {
+      return {
+        ok: false,
+        drama: "",
+        imported: 0,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: [],
+        characters: [],
+        error: NO_DRAMA_ERROR,
+      };
+    }
     const res = this.charBook.importCharacters(items, {
       drama: targetDrama,
       overwrite_avatar: Boolean(opts.overwriteAvatar),
@@ -871,6 +911,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
     drama?: string;
   } = {}): Record<string, unknown> {
     const targetDrama = (opts.drama || "").trim() || this.currentDrama;
+    if (!targetDrama && !this.targetWin) {
+      return { ok: false, error: "暂未检测到视频窗口，当前暂无可回看的历史关键帧缓存" };
+    }
     return getLookbackFrames({
       progressQuery: opts.progress || "",
       secondsAgo: opts.secondsAgo ?? 0,
@@ -998,6 +1041,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
 
   resolveAvatarFile(name: string, drama = ""): string | null {
     const targetDrama = drama.trim() || this.currentDrama;
+    if (!targetDrama) return null;
     const rec = this.charBook.getCharacter(name, targetDrama);
     if (!rec) return null;
     const ap = rec.avatar_path || "";
@@ -1061,7 +1105,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
       face_context: kf.face_context || "",
     }));
 
-    const characters = this.charBook.listCharacters(targetDrama).map((c) => {
+    const characters = (targetDrama ? this.charBook.listCharacters(targetDrama) : []).map((c) => {
       const ap = c.avatar_path || "";
       let hasAvatar = Boolean(ap && existsSync(ap));
       let avMtime = 0.0;
@@ -1133,6 +1177,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
   async stop(): Promise<void> {
     this.running = false;
     this.loopAbort?.abort();
+    this.subTrackManager.dispose();
     await this.helperDaemon.close().catch(() => {});
     if (this.loopPromise) {
       await Promise.race([this.loopPromise, Bun.sleep(600)]).catch(() => {});
@@ -1488,6 +1533,80 @@ export class CoWatchEngine implements WindowSwitchTarget {
             if (data.on_screen === true) {
               this.windowTracker.noteCaptureAlive(wid);
             }
+            if (data.ipc_playback !== undefined) {
+              const fastPaused = Boolean(data.is_paused);
+              const fastProgRaw =
+                typeof data.playback_progress === "string" ? data.playback_progress : "";
+              const fastProg = fastProgRaw
+                ? this.tracker.update(fastProgRaw, fastPaused)
+                : this.latestProgress;
+              if (fastProg) {
+                this.latestProgress = fastProg;
+              }
+              const authSub = this.subTrackManager.poll(data.ipc_playback, {
+                isPaused: fastPaused,
+              });
+              if (authSub.authoritative && authSub.cues.length > 0) {
+                const nowStr = formatHms();
+                const nowT = Date.now() / 1000;
+                let appended = false;
+                for (const cue of authSub.cues) {
+                  if (cue.dedupeWithLast && cue.text === this.lastSubtitle) continue;
+                  this.subtitles.push({
+                    time: nowStr,
+                    wall_ts: nowT,
+                    progress: cue.progress || fastProg,
+                    kind: "subtitle",
+                    subtitle: cue.text,
+                    ocr_conf: 1.0,
+                    authoritative: true,
+                    _seen_count: 1,
+                    _last_seen_ts: nowT,
+                    _variant_counts: { [cue.text]: 1 },
+                  });
+                  this.lastSubtitle = cue.text;
+                  this.lastSubTime = nowT;
+                  appended = true;
+                  this.log(`💬 字幕轨补录: 「${cue.text}」 (进度 ${cue.progress || fastProg || "--"})`);
+                }
+                if (this.subtitles.length > 100) {
+                  this.subtitles.splice(0, this.subtitles.length - 100);
+                }
+                if (appended) {
+                  this.publishSeq += 1;
+                  const pubSeq = this.publishSeq;
+                  const epoch = this.contextEpoch;
+                  const hasWinSnap = Boolean(this.targetWin);
+                  const subsSnap = this.subtitles.map((s) => ({ ...s }));
+                  const gridKfsSnap = this.gridAlreadyDelivered
+                    ? []
+                    : this.lastGridPanels.length > 0
+                      ? [...this.lastGridPanels]
+                      : getGridKeyframes(this.keyframes, this.unpulledKeyframes, {
+                          maxPanels: 4,
+                          excludePaths: this.deliveryTracker.deliveredPathsSet(),
+                        });
+                  const lastGridSnap = this.gridAlreadyDelivered ? "" : this.lastGridOut;
+                  this.lastPackTime = nowT;
+                  this.scheduleBgPublish({
+                    forceGrid: false,
+                    needPack: true,
+                    gridKfs: [...gridKfsSnap],
+                    subsSnap,
+                    epTitle: this.episodeTitle,
+                    progress: this.latestProgress,
+                    isPaused: fastPaused,
+                    curDrama: this.currentDrama,
+                    effMode: this.contentMode,
+                    epoch,
+                    pubSeq,
+                    nowT,
+                    lastGrid: lastGridSnap,
+                    hasWindow: hasWinSnap,
+                  });
+                }
+              }
+            }
             sleepTarget = data.capture_source === "sck_stream" ? FAST_SUB_INTERVAL : 0.55;
           } else if (typeof data.error === "string" && data.error) {
             const errMsg = data.error;
@@ -1521,7 +1640,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
               String(data.episode_title || "") ||
               String(data.window_title || "") ||
               activeWin.owner ||
-              "视频";
+              "";
             const epTitle = cleanEpisodeTitle(rawEpTitle) || rawEpTitle;
             const rawDetectedDrama = resolveDetectedDrama(
               data as { drama_name?: string | null },
@@ -1564,12 +1683,48 @@ export class CoWatchEngine implements WindowSwitchTarget {
             this.latestProgress = progress;
             const effectiveMode = this.resolveContentMode(epTitle, this.currentDrama);
             this.contentMode = effectiveMode;
-            const rawSubs = Array.isArray(data.subtitles) ? (data.subtitles as string[]) : [];
-            if (Boolean(data.bilingual_detected) || detectBilingualSubtitles(rawSubs)) {
-              if (!this.bilingualDetected) {
-                this.bilingualDetected = true;
-                if (normalizeSubtitleLang(this.subtitleLangOverride) === "auto") {
-                  this.log("🌐 检测到双语字幕，当前剧集自动启用仅识别中文");
+            const authSub = this.subTrackManager.poll(data.ipc_playback, { isPaused });
+            let hadIntermediateAuthCue = false;
+            let stepData: Record<string, unknown> = data;
+            if (authSub.authoritative) {
+              // 权威字幕生效时：中间跨过的短台词先按精准时间戳补录，最新一句交由 evaluateCaptureStep 正常触发关键帧
+              if (authSub.cues.length > 1) {
+                for (const cue of authSub.cues.slice(0, -1)) {
+                  if (cue.dedupeWithLast && cue.text === this.lastSubtitle) continue;
+                  this.subtitles.push({
+                    time: nowStr,
+                    wall_ts: nowT,
+                    progress: cue.progress || progress,
+                    kind: "subtitle",
+                    subtitle: cue.text,
+                    ocr_conf: 1.0,
+                    authoritative: true,
+                    _seen_count: 1,
+                    _last_seen_ts: nowT,
+                    _variant_counts: { [cue.text]: 1 },
+                  });
+                  this.lastSubtitle = cue.text;
+                  this.lastSubTime = nowT;
+                  hadIntermediateAuthCue = true;
+                  this.log(`💬 字幕轨补录: 「${cue.text}」 (进度 ${cue.progress || progress || "--"})`);
+                }
+              }
+              const latestCue = authSub.cues.length > 0 ? authSub.cues[authSub.cues.length - 1]! : null;
+              stepData = {
+                ...data,
+                subtitles: latestCue ? [latestCue.text] : [],
+                authoritative_subtitle: true,
+                authoritative_dedupe: Boolean(latestCue?.dedupeWithLast),
+                authoritative_progress: latestCue?.progress || "",
+              };
+            } else {
+              const rawSubs = Array.isArray(data.subtitles) ? (data.subtitles as string[]) : [];
+              if (Boolean(data.bilingual_detected) || detectBilingualSubtitles(rawSubs)) {
+                if (!this.bilingualDetected) {
+                  this.bilingualDetected = true;
+                  if (normalizeSubtitleLang(this.subtitleLangOverride) === "auto") {
+                    this.log("🌐 检测到双语字幕，当前剧集自动启用仅识别中文");
+                  }
                 }
               }
             }
@@ -1588,7 +1743,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
             }
 
             const step = evaluateCaptureStep({
-              data,
+              data: stepData,
               nowStr,
               nowT,
               progress,
@@ -1625,6 +1780,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
             const hasAnyEvent = Boolean(
               triggerReason ||
                 forceRebuildGrid ||
+                hadIntermediateAuthCue ||
                 step.has_new_sub ||
                 step.sub_updated ||
                 step.has_new_scene_text ||

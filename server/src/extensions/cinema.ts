@@ -19,7 +19,7 @@ import {
 import type { EventStore } from "../store/events.ts";
 import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
 import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
-import { normalizeMatchKey } from "./hub/types.ts";
+import { isPlaceholderCinemaTitle, normalizeMatchKey } from "./hub/types.ts";
 
 export type ActivitySessionStatus = "active" | "stale" | "ended";
 
@@ -905,7 +905,27 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return { ok: false, error: "已取消伴看采集请求" };
       }
       const timeoutMs = Math.max(100, timeoutOverrideMs ?? this.getCinemaConfig().timeoutMs);
-      const reqPromise = this.inProcessBridge.requestJson<T>(method, relPath, params, jsonBody, signal);
+      const timeoutAc = new AbortController();
+      const combinedAc = new AbortController();
+      const forwardAbort = (reason: unknown) => {
+        if (!combinedAc.signal.aborted) {
+          combinedAc.abort(reason);
+        }
+      };
+      const onCallerAbort = () => forwardAbort(signal?.reason ?? new Error("已取消伴看采集请求"));
+      const onTimeoutAbort = () =>
+        forwardAbort(new Error(`进程内伴看采集请求超时（${timeoutMs}ms）`));
+      if (signal) {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      timeoutAc.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+      const reqPromise = this.inProcessBridge.requestJson<T>(
+        method,
+        relPath,
+        params,
+        jsonBody,
+        combinedAc.signal,
+      );
       let timer: ReturnType<typeof setTimeout> | null = null;
       let onAbort: (() => void) | null = null;
       try {
@@ -913,6 +933,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           reqPromise,
           new Promise<{ ok: false; error: string }>((resolve) => {
             timer = setTimeout(() => {
+              timeoutAc.abort();
               resolve({ ok: false, error: `进程内伴看采集请求超时（${timeoutMs}ms）` });
             }, timeoutMs);
             timer.unref?.();
@@ -924,7 +945,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ]);
       } finally {
         if (timer !== null) clearTimeout(timer);
-        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+        timeoutAc.signal.removeEventListener("abort", onTimeoutAbort);
+        if (signal) {
+          signal.removeEventListener("abort", onCallerAbort);
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
       }
     }
     const base = this.getBridgeBaseUrl();
@@ -1141,13 +1166,25 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return { ok: true, drama: cleanCanonical };
   }
 
+  private resolveUsableDrama(rawDrama?: string, hasWindow?: boolean): string {
+    if (hasWindow === false) return "";
+    const clean = this.resolveCanonicalDrama(rawDrama);
+    return clean && !isPlaceholderCinemaTitle(clean) ? clean : "";
+  }
+
+  private resolveUsableEpisodeTitle(rawEp?: string, hasWindow?: boolean): string {
+    if (hasWindow === false) return "";
+    const clean = (rawEp ?? "").trim();
+    return clean && !isPlaceholderCinemaTitle(clean) ? clean : "";
+  }
+
   private resolveCurrentDramaName(overrideDrama?: string): string {
     const clean = (overrideDrama ?? "").trim();
-    if (clean) return this.resolveCanonicalDrama(clean);
+    if (clean) return this.resolveUsableDrama(clean);
     const active = this.getActiveSession();
     const metaDrama = typeof active?.metadata?.dramaName === "string" ? active.metadata.dramaName.trim() : "";
     const resolved = metaDrama || active?.title || this.relayDramaName || "";
-    return this.resolveCanonicalDrama(resolved);
+    return this.resolveUsableDrama(resolved);
   }
 
   private formatCharacterAvatarProxyUrl(name: string, drama?: string, version?: string): string {
@@ -1261,7 +1298,76 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     characters: CinemaCharacterItem[];
     proposals: CinemaCharacterProposal[];
   }> {
-    const targetDrama = this.resolveCurrentDramaName(drama);
+    const explicitDrama = (drama ?? "").trim();
+    let targetDrama = this.resolveCurrentDramaName(drama);
+    if (this.shouldUseInProcessBridge()) {
+      if (!this.inProcessBridge || !this.inProcessBridge.isRunning()) {
+        if (!targetDrama) {
+          return {
+            bridgeOk: true,
+            drama: "",
+            characters: [],
+            proposals: this.listProposals(),
+          };
+        }
+      } else if (!explicitDrama) {
+        // 未显式指定 drama 时，先对齐进程内 /health 的活窗口状态，防止运行中关窗仍返回旧剧角色表
+        const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
+          "GET",
+          "/health",
+          undefined,
+          signal,
+          Math.min(this.getCinemaConfig().timeoutMs, 1500),
+        );
+        if (healthRes.ok && healthRes.data?.has_window === false) {
+          return {
+            bridgeOk: true,
+            drama: "",
+            characters: [],
+            proposals: this.listProposals(),
+          };
+        }
+      }
+    } else if (!targetDrama) {
+      if (!this.hasBridgeConfigured()) {
+        return {
+          bridgeOk: false,
+          error: "未配置本地伴看采集服务地址（cinema.bridgeUrl）",
+          drama: "",
+          characters: [],
+          proposals: this.listProposals(),
+        };
+      }
+      const healthRes = await this.bridgeJson<CinemaBridgeHealth>(
+        "GET",
+        "/health",
+        undefined,
+        signal,
+        Math.min(this.getCinemaConfig().timeoutMs, 1500),
+      );
+      if (!healthRes.ok) {
+        return {
+          bridgeOk: false,
+          error: healthRes.error,
+          ...(healthRes.status !== undefined ? { status: healthRes.status } : {}),
+          drama: "",
+          characters: [],
+          proposals: this.listProposals(),
+        };
+      }
+      const healthHasWindow =
+        typeof healthRes.data?.has_window === "boolean" ? healthRes.data.has_window : undefined;
+      const liveDrama = this.resolveUsableDrama(healthRes.data?.active_drama, healthHasWindow);
+      if (!liveDrama) {
+        return {
+          bridgeOk: true,
+          drama: "",
+          characters: [],
+          proposals: this.listProposals(),
+        };
+      }
+      targetDrama = liveDrama;
+    }
     const res = await this.bridgeJson<{
       ok?: boolean;
       error?: string;
@@ -1269,8 +1375,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       characters?: Array<Record<string, unknown>>;
     }>("GET", "/api/characters", targetDrama ? { drama: targetDrama } : undefined, signal);
     const bridgeOk = Boolean(res.ok && res.data?.ok !== false);
-    const resolvedDrama = (res.ok && typeof res.data.drama === "string" && res.data.drama.trim()) || targetDrama;
-    const characters = bridgeOk && res.ok ? this.mapBridgeCharacters(res.data.characters, resolvedDrama) : [];
+    const rawRespDrama = res.ok && typeof res.data.drama === "string" ? res.data.drama.trim() : "";
+    const resolvedDrama = rawRespDrama ? this.resolveUsableDrama(rawRespDrama) : targetDrama;
+    const characters =
+      bridgeOk && res.ok && resolvedDrama
+        ? this.mapBridgeCharacters(res.data.characters, resolvedDrama)
+        : [];
     return {
       bridgeOk,
       ...(!bridgeOk
@@ -1319,6 +1429,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const cleanName = name.trim();
     if (!cleanName) return { ok: false, error: "角色名不能为空" };
     const targetDrama = this.resolveCurrentDramaName(drama);
+    if (!targetDrama) {
+      return { ok: false, error: "暂未检测到视频窗口或剧名，无法移除角色" };
+    }
     const res = await this.bridgeJson<{ ok?: boolean; error?: string }>(
       "POST",
       "/remove_character",
@@ -1347,6 +1460,20 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     signal?: AbortSignal,
   ): Promise<CinemaCharacterImportResult> {
     const targetDrama = this.resolveCurrentDramaName(opts.drama);
+    if (!targetDrama) {
+      return {
+        ok: false,
+        drama: "",
+        imported: 0,
+        created: 0,
+        updated: 0,
+        skipped: 0,
+        errors: [],
+        characters: [],
+        error: "暂未检测到视频窗口或剧名，请先打开视频窗口或先绑定剧名后再导入角色",
+        status: 400,
+      };
+    }
     if (!Array.isArray(opts.items) || opts.items.length === 0) {
       return {
         ok: false,
@@ -1445,10 +1572,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     const cleanName = name.trim();
     if (!cleanName) return null;
+    const targetDrama = this.resolveCurrentDramaName(drama);
+    if (!targetDrama) return null;
     if (this.shouldUseInProcessBridge()) {
-      const params = new URLSearchParams({ name: cleanName });
-      const targetDrama = this.resolveCurrentDramaName(drama);
-      if (targetDrama) params.set("drama", targetDrama);
+      const params = new URLSearchParams({ name: cleanName, drama: targetDrama });
       const res = await this.inProcessBridge?.readImage(`/api/avatar?${params.toString()}`);
       if (!res || res.bytes.byteLength === 0 || res.bytes.byteLength > DEFAULT_LLM_IMAGE_HARD_BYTES) return null;
       return res;
@@ -1457,8 +1584,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!base || !cleanName) return null;
     const u = new URL(`${base}/api/avatar`);
     u.searchParams.set("name", cleanName);
-    const targetDrama = this.resolveCurrentDramaName(drama);
-    if (targetDrama) u.searchParams.set("drama", targetDrama);
+    u.searchParams.set("drama", targetDrama);
     try {
       const resp = await this.fetchImpl(u.toString(), {
         method: "GET",
@@ -1740,7 +1866,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       onlyUpdateIfChanged: boolean;
     },
   ): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
-    const resolvedDrama = this.resolveCanonicalDrama(fields.dramaName);
+    const resolvedDrama = this.resolveUsableDrama(fields.dramaName, fields.hasWindow);
+    const cleanEpisodeTitle = this.resolveUsableEpisodeTitle(fields.episodeTitle, fields.hasWindow);
     if (resolvedDrama) {
       this.syncRelaySessionAndDrama(session.id, resolvedDrama);
     }
@@ -1749,7 +1876,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (!latest || latest.id !== session.id) return stats;
 
     const posSec = parseProgressToSec(fields.progress);
-    const nextTitle = resolvedDrama || fields.episodeTitle || latest.title;
+    const nextTitle = resolvedDrama || cleanEpisodeTitle || latest.title;
     const nextTopic = resolvedDrama ? normalizeTopicHint(resolvedDrama) : latest.topicHint;
     const contentMode = (fields.contentMode ?? "").trim();
     const contentModeOverride = (fields.contentModeOverride ?? "").trim();
@@ -1757,8 +1884,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const changedVisually =
       nextTitle !== latest.title ||
       latest.metadata.bridgeConnected !== true ||
-      (fields.episodeTitle.length > 0 &&
-        fields.episodeTitle !== String(latest.metadata.episodeTitle ?? "")) ||
+      (cleanEpisodeTitle.length > 0 &&
+        cleanEpisodeTitle !== String(latest.metadata.episodeTitle ?? "")) ||
       (fields.progress.length > 0 && fields.progress !== String(latest.metadata.progress ?? "")) ||
       (fields.isPaused !== undefined && fields.isPaused !== Boolean(latest.metadata.isPaused)) ||
       (fields.hasWindow !== undefined && fields.hasWindow !== (latest.metadata.hasWindow !== false)) ||
@@ -1779,7 +1906,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       metaPatch: {
         bridgeConnected: true,
         ...(resolvedDrama ? { dramaName: resolvedDrama } : {}),
-        ...(fields.episodeTitle ? { episodeTitle: fields.episodeTitle } : {}),
+        ...(cleanEpisodeTitle ? { episodeTitle: cleanEpisodeTitle } : {}),
         ...(fields.progress ? { progress: fields.progress } : {}),
         ...(posSec !== undefined ? { positionSec: posSec } : {}),
         ...(fields.isPaused !== undefined
@@ -1843,14 +1970,14 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return { action: "unreachable" };
       }
       const health = healthRes.data;
-      const healthDrama = this.resolveCanonicalDrama(health.active_drama);
-      const healthEp = (health.episode_title || "").trim();
+      const healthHasWindow =
+        typeof health.has_window === "boolean" ? health.has_window : undefined;
+      const healthDrama = this.resolveUsableDrama(health.active_drama, healthHasWindow);
+      const healthEp = this.resolveUsableEpisodeTitle(health.episode_title, healthHasWindow);
       const healthProgress = (health.progress || "").trim();
       const healthMode = (health.content_mode || "").trim();
       const healthModeOverride = (health.content_mode_override || "").trim();
       const healthPaused = typeof health.is_paused === "boolean" ? health.is_paused : undefined;
-      const healthHasWindow =
-        typeof health.has_window === "boolean" ? health.has_window : undefined;
 
       // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/窗口态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
       const syncHealthMetadata = () => {
@@ -1895,8 +2022,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       }
       const pack = pullRes.data;
       const packIsPaused = Boolean(pack.is_paused);
-      const dramaName = this.resolveCanonicalDrama(pack.drama_name || healthRes.data.active_drama);
-      const episodeTitle = (pack.episode_title || healthRes.data.episode_title || "").trim();
+      const packHasWindow =
+        typeof pack.has_window === "boolean" ? pack.has_window : healthHasWindow;
+      const dramaName = this.resolveUsableDrama(
+        pack.drama_name || healthRes.data.active_drama,
+        packHasWindow,
+      );
+      const episodeTitle = this.resolveUsableEpisodeTitle(
+        pack.episode_title || healthRes.data.episode_title,
+        packHasWindow,
+      );
       const progress = (pack.latest_playback_progress || healthRes.data.progress || "").trim();
       this.syncRelaySessionAndDrama(active.id, dramaName);
 
@@ -2398,14 +2533,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
   ): ActivitySessionView | null {
     const nowMs = this.deps.clock.now();
     const health = bridge.health;
-    const detectedDrama = this.resolveCanonicalDrama(opts.overrideDrama || health?.active_drama);
-    const detectedEp = (health?.episode_title || "").trim();
+    const hasWindow = typeof health?.has_window === "boolean" ? health.has_window : undefined;
+    const detectedDrama = opts.overrideDrama
+      ? this.resolveUsableDrama(opts.overrideDrama)
+      : this.resolveUsableDrama(health?.active_drama, hasWindow);
+    const detectedEp = this.resolveUsableEpisodeTitle(health?.episode_title, hasWindow);
     const progress = (health?.progress || "").trim();
     const posSec = parseProgressToSec(progress);
     const contentMode = (health?.content_mode || "").trim();
     const contentModeOverride = (health?.content_mode_override || "").trim();
     const isPaused = typeof health?.is_paused === "boolean" ? health.is_paused : undefined;
-    const hasWindow = typeof health?.has_window === "boolean" ? health.has_window : undefined;
     const nextTitle = detectedDrama || detectedEp || active.title;
     const nextTopic = detectedDrama ? normalizeTopicHint(detectedDrama) : active.topicHint;
 
@@ -2418,17 +2555,23 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       bridgeConnected: bridge.reachable,
       ...(bridge.managedByServer ? { bridgeManagedByServer: true } : {}),
       ...(detectedDrama ? { dramaName: detectedDrama } : {}),
-      ...(bridge.reachable
+      ...(bridge.reachable && hasWindow !== false
         ? {
             episodeTitle: detectedEp || undefined,
             progress: progress || undefined,
             positionSec: posSec,
           }
-        : {
-            ...(detectedEp ? { episodeTitle: detectedEp } : {}),
-            ...(progress ? { progress } : {}),
-            ...(posSec !== undefined ? { positionSec: posSec } : {}),
-          }),
+        : bridge.reachable && hasWindow === false
+          ? {
+              episodeTitle: undefined,
+              progress: undefined,
+              positionSec: undefined,
+            }
+          : {
+              ...(detectedEp ? { episodeTitle: detectedEp } : {}),
+              ...(progress ? { progress } : {}),
+              ...(posSec !== undefined ? { positionSec: posSec } : {}),
+            }),
       ...(isPaused !== undefined
         ? { playbackState: isPaused ? "paused" : "playing", isPaused }
         : {}),
@@ -2851,7 +2994,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const success = res.data.success !== false;
     if (success) {
       this.lastSentGridHash = null;
-      const drama = typeof res.data.active_drama === "string" ? this.resolveCanonicalDrama(res.data.active_drama) : "";
+      const drama =
+        typeof res.data.active_drama === "string"
+          ? this.resolveUsableDrama(res.data.active_drama)
+          : "";
       const active = this.getActiveSession();
       if (active) {
         const bridge = await this.probeBridgeStatus(signal);
@@ -3043,14 +3189,35 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
       }
 
+      if (bridge.reachable && this.shouldUseInProcessBridge() && bridge.health?.has_window === false) {
+        await this.bridgeJson(
+          "POST",
+          "/auto_window",
+          undefined,
+          opts.signal,
+          Math.min(cfg.timeoutMs, 2500),
+        ).catch(() => {});
+        if (opts.signal?.aborted || this.shuttingDown) {
+          await cleanupNewlyStartedBridge();
+          return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
+        }
+        bridge = await this.probeBridgeStatus(opts.signal);
+      }
+      if (opts.signal?.aborted || this.shuttingDown) {
+        await cleanupNewlyStartedBridge();
+        return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
+      }
+
       const existingAfterBridge = this.getAnyActiveSession();
       if (existingAfterBridge) {
         await cleanupNewlyStartedBridge();
         return { ok: false, code: "ACTIVITY_ALREADY_ACTIVE", activeSession: existingAfterBridge };
       }
 
-      const detectedDrama = this.resolveCanonicalDrama(bridge.health?.active_drama);
-      const detectedEp = bridge.health?.episode_title?.trim() || "";
+      const hasWindow =
+        typeof bridge.health?.has_window === "boolean" ? bridge.health.has_window : undefined;
+      const detectedDrama = this.resolveUsableDrama(bridge.health?.active_drama, hasWindow);
+      const detectedEp = this.resolveUsableEpisodeTitle(bridge.health?.episode_title, hasWindow);
       const resolvedTitle =
         (opts.title && opts.title.trim()) ||
         detectedDrama ||
@@ -3085,6 +3252,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...(opts.durationSec !== undefined ? { durationSec: opts.durationSec } : {}),
         ...(detectedDrama ? { dramaName: detectedDrama } : {}),
         ...(detectedEp ? { episodeTitle: detectedEp } : {}),
+        ...(hasWindow !== undefined ? { hasWindow } : {}),
         ...(bridge.health?.progress ? { progress: bridge.health.progress } : {}),
         ...(posSec !== undefined ? { positionSec: posSec } : {}),
         ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
@@ -3352,11 +3520,11 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         if (pullRes.ok && pullRes.data) {
           const pack = pullRes.data;
           cowatchPromptBlock = (pack.prompt_block || pack.roxy_prompt_block || "").trim();
-          const dramaName = this.resolveCanonicalDrama(pack.drama_name);
-          const episodeTitle = (pack.episode_title || "").trim();
+          const hasWindow = typeof pack.has_window === "boolean" ? pack.has_window : undefined;
+          const dramaName = this.resolveUsableDrama(pack.drama_name, hasWindow);
+          const episodeTitle = this.resolveUsableEpisodeTitle(pack.episode_title, hasWindow);
           const progress = (pack.latest_playback_progress || "").trim();
           const isPaused = Boolean(pack.is_paused);
-          const hasWindow = typeof pack.has_window === "boolean" ? pack.has_window : undefined;
           const contentMode = (pack.content_mode || "").trim();
           if (hasWindow === false) {
             bridgeNote =
@@ -3780,6 +3948,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           };
         }
         const targetDrama = listed.drama || this.resolveCurrentDramaName(dramaArg);
+        if (!targetDrama) {
+          return {
+            ok: false,
+            output: "暂未检测到视频窗口或剧名，请先打开视频窗口或显式传入 drama 参数。",
+          };
+        }
         const existing = listed.characters.find((c) => c.name === name);
 
         const applyExistingTextOnly = async (cropError?: string): Promise<ToolResult> => {
@@ -3999,6 +4173,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           };
         }
         const targetDrama = listed.drama || this.resolveCurrentDramaName(dramaArg);
+        if (!targetDrama) {
+          return {
+            ok: false,
+            output: "暂未检测到视频窗口或剧名，请先打开视频窗口或显式传入 drama 参数。",
+          };
+        }
         const existingOld = listed.characters.find((c) => c.name === oldName);
         if (!existingOld) {
           return { ok: false, output: `当前剧集《${targetDrama}》中未找到原角色「${oldName}」` };

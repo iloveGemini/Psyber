@@ -2367,10 +2367,119 @@ func getAXTitleForPID(_ pid: pid_t, targetWid: CGWindowID) -> String? {
     return getAXWindowMetaForPID(pid, targetWid: targetWid).title
 }
 
+struct MpvSubTrackInfo {
+    let id: Int
+    let ffIndex: Int?
+    let codec: String
+    let lang: String
+    let title: String
+    let isExternal: Bool
+    let externalFilename: String
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = [
+            "id": id,
+            "codec": codec,
+            "lang": lang,
+            "title": title,
+            "external": isExternal,
+            "external_filename": externalFilename
+        ]
+        if let ffi = ffIndex {
+            d["ff_index"] = ffi
+        }
+        return d
+    }
+}
+
+private let mpvBitmapSubCodecs: Set<String> = [
+    "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub",
+    "dvb_subtitle", "dvbsub", "xsub", "vobsub"
+]
+
+func isMpvTextSubTrack(_ track: MpvSubTrackInfo) -> Bool {
+    let codecLow = track.codec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !codecLow.isEmpty && mpvBitmapSubCodecs.contains(codecLow) {
+        return false
+    }
+    if track.isExternal {
+        let ext = URL(fileURLWithPath: track.externalFilename).pathExtension.lowercased()
+        if ext == "sup" || ext == "idx" {
+            return false
+        }
+    }
+    return true
+}
+
+struct MpvIpcPlaybackPayload {
+    let timePos: Double
+    let duration: Double
+    let isPaused: Bool
+    let path: String
+    let subDelay: Double
+    let subText: String
+    let secondarySubText: String
+    let activeSubTrack: MpvSubTrackInfo?
+    let sidDisabled: Bool
+    let trackListComplete: Bool
+
+    var hasAuthoritativeTextSub: Bool {
+        if !trackListComplete {
+            return false
+        }
+        if sidDisabled {
+            return false
+        }
+        if let track = activeSubTrack {
+            return isMpvTextSubTrack(track)
+        }
+        return !subText.isEmpty
+    }
+
+    func toDict() -> [String: Any] {
+        var d: [String: Any] = [
+            "time_pos": timePos,
+            "duration": duration,
+            "is_paused": isPaused,
+            "path": path,
+            "sub_delay": subDelay,
+            "sub_text": subText,
+            "secondary_sub_text": secondarySubText
+        ]
+        if let track = activeSubTrack {
+            d["active_sub_track"] = track.toDict()
+        }
+        if !trackListComplete {
+            d["track_list_incomplete"] = true
+        }
+        return d
+    }
+}
+
+struct MpvTrackCacheEntry {
+    let path: String
+    let sidDisabled: Bool
+    let activeSubTrack: MpvSubTrackInfo?
+    let fetchedAt: TimeInterval
+}
+
 struct LocalPlayerPlaybackState {
     let progress: String
     let isPaused: Bool
     let mediaTitle: String
+    let ipcPayload: MpvIpcPlaybackPayload?
+
+    init(
+        progress: String,
+        isPaused: Bool,
+        mediaTitle: String,
+        ipcPayload: MpvIpcPlaybackPayload? = nil
+    ) {
+        self.progress = progress
+        self.isPaused = isPaused
+        self.mediaTitle = mediaTitle
+        self.ipcPayload = ipcPayload
+    }
 }
 
 final class MediaRemoteBridge {
@@ -2705,7 +2814,8 @@ func discoverIINAMpvSocketPaths() -> [String] {
         for key in ["userOptions", "mpvOptions"] {
             if let pairs = defaults.array(forKey: key) as? [[Any]] {
                 for pair in pairs where pair.count >= 2 {
-                    let k = String(describing: pair[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    var k = String(describing: pair[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if k.hasPrefix("--") { k = String(k.dropFirst(2)) }
                     let v = String(describing: pair[1]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if k == "input-ipc-server" && !v.isEmpty {
                         let expanded = (v as NSString).expandingTildeInPath
@@ -2721,7 +2831,12 @@ func discoverIINAMpvSocketPaths() -> [String] {
     return paths
 }
 
-func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = nil) -> LocalPlayerPlaybackState? {
+func queryMpvIpcPlaybackState(
+    expectedDocUrl: String?,
+    expectedTitle: String? = nil,
+    includeTrackList: Bool = true,
+    cachedTrack: MpvTrackCacheEntry? = nil
+) -> LocalPlayerPlaybackState? {
     let fm = FileManager.default
     let candidates = discoverIINAMpvSocketPaths().filter { fm.fileExists(atPath: $0) }
     guard !candidates.isEmpty else { return nil }
@@ -2753,11 +2868,18 @@ func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = 
         }
         if connRes != 0 { continue }
 
-        let cmdStr = "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
+        var cmdStr = "{\"command\":[\"get_property\",\"time-pos\"],\"request_id\":1}\n"
             + "{\"command\":[\"get_property\",\"duration\"],\"request_id\":2}\n"
             + "{\"command\":[\"get_property\",\"pause\"],\"request_id\":3}\n"
             + "{\"command\":[\"get_property\",\"path\"],\"request_id\":4}\n"
             + "{\"command\":[\"get_property\",\"media-title\"],\"request_id\":5}\n"
+            + "{\"command\":[\"get_property\",\"sub-text\"],\"request_id\":6}\n"
+            + "{\"command\":[\"get_property\",\"secondary-sub-text\"],\"request_id\":7}\n"
+            + "{\"command\":[\"get_property\",\"sub-delay\"],\"request_id\":8}\n"
+        if includeTrackList {
+            cmdStr += "{\"command\":[\"get_property\",\"sid\"],\"request_id\":9}\n"
+                + "{\"command\":[\"get_property\",\"track-list\"],\"request_id\":10}\n"
+        }
         guard let cmdData = cmdStr.data(using: .utf8) else { continue }
         let sent = cmdData.withUnsafeBytes { rawBuf -> Int in
             guard let base = rawBuf.baseAddress else { return -1 }
@@ -2766,15 +2888,33 @@ func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = 
         if sent <= 0 { continue }
 
         var collected = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let deadline = Date().timeIntervalSince1970 + 0.14
-        let reqMarker = Data("\"request_id\"".utf8)
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let deadline = Date().timeIntervalSince1970 + (includeTrackList ? 0.30 : 0.16)
+        let expectedRequestIds = includeTrackList ? 10 : 8
+        var receivedRequestIds = Set<Int>()
+        var parsedOffset = 0
         while Date().timeIntervalSince1970 < deadline {
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 { break }
+            if n == 0 { break }
+            if n < 0 {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                    && Date().timeIntervalSince1970 < deadline {
+                    continue
+                }
+                break
+            }
             collected.append(contentsOf: buf[0..<n])
-            let reqLines = collected.split(separator: UInt8(ascii: "\n")).filter { $0.range(of: reqMarker) != nil }.count
-            if reqLines >= 5 {
+            // 仅按完整换行符切分，避免 track-list 较大时拆包导致提前退出
+            while let nlIdx = collected[parsedOffset...].firstIndex(of: UInt8(ascii: "\n")) {
+                let lineData = collected[parsedOffset..<nlIdx]
+                parsedOffset = collected.index(after: nlIdx)
+                if !lineData.isEmpty,
+                   let obj = (try? JSONSerialization.jsonObject(with: Data(lineData))) as? [String: Any],
+                   let rid = obj["request_id"] as? Int {
+                    receivedRequestIds.insert(rid)
+                }
+            }
+            if receivedRequestIds.count >= expectedRequestIds {
                 break
             }
         }
@@ -2785,6 +2925,12 @@ func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = 
         var isPaused = false
         var mpvPath = ""
         var mediaTitle = ""
+        var subText = ""
+        var secondarySubText = ""
+        var subDelay: Double = 0.0
+        var sidDisabled = false
+        var selectedSid: Int? = nil
+        var rawTrackList: [[String: Any]] = []
         for line in text.components(separatedBy: .newlines) where !line.isEmpty {
             guard let ld = line.data(using: .utf8),
                   let obj = (try? JSONSerialization.jsonObject(with: ld)) as? [String: Any],
@@ -2798,6 +2944,30 @@ func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = 
             case 3: isPaused = (obj["data"] as? Bool) ?? ((obj["data"] as? NSNumber)?.boolValue ?? false)
             case 4: mpvPath = (obj["data"] as? String) ?? ""
             case 5: mediaTitle = (obj["data"] as? String) ?? ""
+            case 6: subText = ((obj["data"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            case 7: secondarySubText = ((obj["data"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            case 8: subDelay = (obj["data"] as? NSNumber)?.doubleValue ?? 0.0
+            case 9:
+                if let rawSid = obj["data"] {
+                    if let num = rawSid as? NSNumber {
+                        if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                            if !num.boolValue { sidDisabled = true }
+                        } else if num.intValue > 0 {
+                            selectedSid = num.intValue
+                        }
+                    } else if let s = rawSid as? String {
+                        let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if low == "no" || low == "false" {
+                            sidDisabled = true
+                        } else if let parsedId = Int(low), parsedId > 0 {
+                            selectedSid = parsedId
+                        }
+                    }
+                }
+            case 10:
+                if let list = obj["data"] as? [[String: Any]] {
+                    rawTrackList = list
+                }
             default: break
             }
         }
@@ -2818,10 +2988,66 @@ func queryMpvIpcPlaybackState(expectedDocUrl: String?, expectedTitle: String? = 
             }
         }
         if let tp = timePos, tp >= 0 {
+            var activeSubTrack: MpvSubTrackInfo? = nil
+            var trackListComplete = false
+            if includeTrackList {
+                trackListComplete = receivedRequestIds.contains(10) || (receivedRequestIds.contains(9) && sidDisabled)
+                if !sidDisabled && !rawTrackList.isEmpty {
+                    let subTracks = rawTrackList.filter { (($0["type"] as? String) ?? "") == "sub" }
+                    var chosen: [String: Any]? = nil
+                    if let wantId = selectedSid {
+                        chosen = subTracks.first { (($0["id"] as? NSNumber)?.intValue ?? -1) == wantId }
+                    }
+                    if chosen == nil {
+                        // 优先主字幕轨（main-selection == 1），再回退任意 selected == true 的字幕轨
+                        chosen = subTracks.first {
+                            (($0["selected"] as? Bool) == true) && ((($0["main-selection"] as? NSNumber)?.intValue ?? 0) == 1)
+                        } ?? subTracks.first { ($0["selected"] as? Bool) == true }
+                    }
+                    if let tr = chosen, let tid = (tr["id"] as? NSNumber)?.intValue {
+                        let ffIdx = (tr["ff-index"] as? NSNumber)?.intValue
+                        let codec = (tr["codec"] as? String) ?? ""
+                        let lang = (tr["lang"] as? String) ?? ""
+                        let title = (tr["title"] as? String) ?? ""
+                        let isExt = (tr["external"] as? Bool) ?? false
+                        let extFile = (tr["external-filename"] as? String) ?? ""
+                        activeSubTrack = MpvSubTrackInfo(
+                            id: tid,
+                            ffIndex: ffIdx,
+                            codec: codec,
+                            lang: lang,
+                            title: title,
+                            isExternal: isExt,
+                            externalFilename: extFile
+                        )
+                    }
+                }
+            } else if let cached = cachedTrack, !mpvPath.isEmpty, cached.path == mpvPath {
+                sidDisabled = cached.sidDisabled
+                activeSubTrack = cached.activeSubTrack
+                trackListComplete = true
+            }
             let prog = duration > 0
                 ? "\(formatSecondsToHMS(tp)) / \(formatSecondsToHMS(duration))"
                 : formatSecondsToHMS(tp)
-            return LocalPlayerPlaybackState(progress: prog, isPaused: isPaused, mediaTitle: mediaTitle)
+            let payload = MpvIpcPlaybackPayload(
+                timePos: tp,
+                duration: duration,
+                isPaused: isPaused,
+                path: mpvPath,
+                subDelay: subDelay,
+                subText: subText,
+                secondarySubText: secondarySubText,
+                activeSubTrack: activeSubTrack,
+                sidDisabled: sidDisabled,
+                trackListComplete: trackListComplete
+            )
+            return LocalPlayerPlaybackState(
+                progress: prog,
+                isPaused: isPaused,
+                mediaTitle: mediaTitle,
+                ipcPayload: payload
+            )
         }
     }
     return nil
@@ -4777,6 +5003,7 @@ if args.count >= 2 && args[1] == "--daemon" {
     var lastFastWid: Int = 0
     var lastPromotedFastNorm: String = ""
     var lastPromotedFastAt: TimeInterval = 0
+    var cachedIpcTrack: MpvTrackCacheEntry? = nil
     var lastObservedLiveTitle: String = ""
     var lastObservedLiveWid: Int = 0
     var sckFailedWids: [Int: TimeInterval] = [:]
@@ -5141,6 +5368,10 @@ if args.count >= 2 && args[1] == "--daemon" {
         let modeArgForAnalysis = (contentModeArg == "auto" && !metaCache.metadataContentMode.isEmpty) ? metaCache.metadataContentMode : contentModeArg
         let effectiveMode = detectContentMode(title: knownTitleForMode, explicitMode: modeArgForAnalysis)
 
+        let isLocalPlayer = isLocalVideoPlayerApp(metaCache.owner)
+        let expectedTitleSnap = metaCache.cleanWinTitle.isEmpty ? metaCache.winTitle : metaCache.cleanWinTitle
+        var preQueriedIpcState: LocalPlayerPlaybackState? = nil
+
         var promotedFromFast = false
         // 仅在 ScreenCaptureKit 常驻流下启用快通道预检；screencapture 回退直接走全量分析，避免双重 OCR
         if fastSub && captureSource == "sck_stream" {
@@ -5157,50 +5388,143 @@ if args.count >= 2 && args[1] == "--daemon" {
             }
             lastFastFrameSeq = curSeq
 
-            let fastRes = runFastSubtitleCheck(
-                on: cgImg,
-                effectiveMode: effectiveMode,
-                subtitleLang: subtitleLangArg,
-                prevCells: &prevFastCells
-            )
-            if fastRes.skipped {
+            // 本地播放器若已连通 mpv IPC 且激活了文本字幕轨，直接按 IPC sub-text / 暂停态判变，免跑底栏快速 OCR；
+            // track-list 复用短期缓存（2s）避免快通道每 0.35s 拉取大 JSON，且 fast_noop 一并回传 ipc_playback 防滞后。
+            if isLocalPlayer {
+                let cacheFresh = (cachedIpcTrack != nil && (now - cachedIpcTrack!.fetchedAt) < 2.0)
+                if cacheFresh {
+                    preQueriedIpcState = queryMpvIpcPlaybackState(
+                        expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
+                        expectedTitle: expectedTitleSnap,
+                        includeTrackList: false,
+                        cachedTrack: cachedIpcTrack
+                    )
+                    if let payload = preQueriedIpcState?.ipcPayload, !payload.trackListComplete {
+                        // 文件路径变更导致缓存失配，补查一次完整 track-list
+                        preQueriedIpcState = queryMpvIpcPlaybackState(
+                            expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
+                            expectedTitle: expectedTitleSnap,
+                            includeTrackList: true
+                        )
+                        if let fullPayload = preQueriedIpcState?.ipcPayload, fullPayload.trackListComplete {
+                            cachedIpcTrack = MpvTrackCacheEntry(
+                                path: fullPayload.path,
+                                sidDisabled: fullPayload.sidDisabled,
+                                activeSubTrack: fullPayload.activeSubTrack,
+                                fetchedAt: now
+                            )
+                        }
+                    }
+                } else {
+                    preQueriedIpcState = queryMpvIpcPlaybackState(
+                        expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
+                        expectedTitle: expectedTitleSnap,
+                        includeTrackList: true
+                    )
+                    if let fullPayload = preQueriedIpcState?.ipcPayload, fullPayload.trackListComplete {
+                        cachedIpcTrack = MpvTrackCacheEntry(
+                            path: fullPayload.path,
+                            sidDisabled: fullPayload.sidDisabled,
+                            activeSubTrack: fullPayload.activeSubTrack,
+                            fetchedAt: now
+                        )
+                    }
+                }
+            }
+            if let ipcStateFast = preQueriedIpcState,
+               let ipcPayload = ipcStateFast.ipcPayload,
+               !ipcPayload.trackListComplete {
+                // 本拍 track-list 半包/超时：直接回传标记并跳过 OCR，避免在 emb:: 与 live:: 间震荡
                 printCompactJSON([
                     "ok": true,
                     "fast_noop": true,
                     "window_id": wid,
                     "on_screen": metaCache.onScreen,
-                    "capture_source": captureSource
+                    "capture_source": captureSource,
+                    "is_paused": ipcPayload.isPaused,
+                    "playback_progress": ipcStateFast.progress,
+                    "ipc_playback": ipcPayload.toDict()
                 ])
                 return
             }
+            if let ipcStateFast = preQueriedIpcState,
+               let ipcPayload = ipcStateFast.ipcPayload,
+               ipcPayload.hasAuthoritativeTextSub {
+                let ipcSubFlat = ipcPayload.subText
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let lastSubFlat = lastSub
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // 权威文本字幕做精确字符串判变（不用面向 OCR 的模糊相似度/1.8s 防抖，防止吞掉短 A->B->A 台词）
+                let shouldPromote = ipcPayload.isPaused || (!ipcSubFlat.isEmpty && ipcSubFlat != lastSubFlat)
+                if !shouldPromote {
+                    printCompactJSON([
+                        "ok": true,
+                        "fast_noop": true,
+                        "window_id": wid,
+                        "on_screen": metaCache.onScreen,
+                        "capture_source": captureSource,
+                        "is_paused": ipcPayload.isPaused,
+                        "playback_progress": ipcStateFast.progress,
+                        "ipc_playback": ipcPayload.toDict()
+                    ])
+                    return
+                }
+                promotedFromFast = true
+                lastPromotedFastNorm = normalizeSubtitleForFastDiff(ipcSubFlat, isVariety: (effectiveMode == "variety"))
+                lastPromotedFastAt = now
+                if metaCache.wid != wid || (now - metaCache.refreshedAt) >= 4.0 {
+                    _ = refreshWindowMetadata(wid: wid, forceFullMeta: false)
+                }
+            } else {
+                let fastRes = runFastSubtitleCheck(
+                    on: cgImg,
+                    effectiveMode: effectiveMode,
+                    subtitleLang: subtitleLangArg,
+                    prevCells: &prevFastCells
+                )
+                if fastRes.skipped {
+                    printCompactJSON([
+                        "ok": true,
+                        "fast_noop": true,
+                        "window_id": wid,
+                        "on_screen": metaCache.onScreen,
+                        "capture_source": captureSource
+                    ])
+                    return
+                }
 
-            let fastJoined = fastRes.subtitles.joined(separator: " ")
-            let fastNorm = normalizeSubtitleForFastDiff(fastJoined, isVariety: (effectiveMode == "variety"))
-            let recentlyPromotedSame = !fastNorm.isEmpty
-                && fastNorm == lastPromotedFastNorm
-                && (now - lastPromotedFastAt) < 1.8
-            let shouldPromote = fastRes.isPaused || (!recentlyPromotedSame && fastSubtitleLooksChanged(
-                fastJoined,
-                lastSubtitle: lastSub,
-                isVariety: (effectiveMode == "variety")
-            ))
-            if !shouldPromote {
-                printCompactJSON([
-                    "ok": true,
-                    "fast_noop": true,
-                    "window_id": wid,
-                    "on_screen": metaCache.onScreen,
-                    "subtitles": fastRes.subtitles,
-                    "capture_source": captureSource
-                ])
-                return
-            }
-            promotedFromFast = true
-            lastPromotedFastNorm = fastNorm
-            lastPromotedFastAt = now
-            // 提升为完整分析前，若窗口元信息过期则补刷一次
-            if metaCache.wid != wid || (now - metaCache.refreshedAt) >= 4.0 {
-                _ = refreshWindowMetadata(wid: wid, forceFullMeta: false)
+                let fastJoined = fastRes.subtitles.joined(separator: " ")
+                let fastNorm = normalizeSubtitleForFastDiff(fastJoined, isVariety: (effectiveMode == "variety"))
+                let recentlyPromotedSame = !fastNorm.isEmpty
+                    && fastNorm == lastPromotedFastNorm
+                    && (now - lastPromotedFastAt) < 1.8
+                let shouldPromote = fastRes.isPaused || (!recentlyPromotedSame && fastSubtitleLooksChanged(
+                    fastJoined,
+                    lastSubtitle: lastSub,
+                    isVariety: (effectiveMode == "variety")
+                ))
+                if !shouldPromote {
+                    printCompactJSON([
+                        "ok": true,
+                        "fast_noop": true,
+                        "window_id": wid,
+                        "on_screen": metaCache.onScreen,
+                        "subtitles": fastRes.subtitles,
+                        "capture_source": captureSource
+                    ])
+                    return
+                }
+                promotedFromFast = true
+                lastPromotedFastNorm = fastNorm
+                lastPromotedFastAt = now
+                // 提升为完整分析前，若窗口元信息过期则补刷一次
+                if metaCache.wid != wid || (now - metaCache.refreshedAt) >= 4.0 {
+                    _ = refreshWindowMetadata(wid: wid, forceFullMeta: false)
+                }
             }
         } else {
             // 全量周期帧也同步更新 fast 序列号并清空旧像素网格，防止跨全量帧出现陈旧缓存
@@ -5221,22 +5545,30 @@ if args.count >= 2 && args[1] == "--daemon" {
             frameWriteOk = saveCGImageAsJPEGAtomic(cgImg, to: outImgPath, quality: 0.85)
         }
 
-        let isLocalPlayer = isLocalVideoPlayerApp(metaCache.owner)
-        let expectedTitleSnap = metaCache.cleanWinTitle.isEmpty ? metaCache.winTitle : metaCache.cleanWinTitle
-        let mrState = isLocalPlayer
+        // 优先 mpv IPC（提供毫秒级 time-pos + 选轨 + 实时字幕），未连通时再回退 MediaRemote
+        let ipcState = isLocalPlayer
+            ? (preQueriedIpcState ?? queryMpvIpcPlaybackState(
+                expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
+                expectedTitle: expectedTitleSnap,
+                includeTrackList: true
+            ))
+            : nil
+        if let fullPayload = ipcState?.ipcPayload, fullPayload.trackListComplete {
+            cachedIpcTrack = MpvTrackCacheEntry(
+                path: fullPayload.path,
+                sidDisabled: fullPayload.sidDisabled,
+                activeSubTrack: fullPayload.activeSubTrack,
+                fetchedAt: now
+            )
+        }
+        let mrState = (isLocalPlayer && ipcState == nil)
             ? MediaRemoteBridge.shared.queryLocalPlayerState(
                 targetPid: metaCache.ownerPid,
                 expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
                 expectedTitle: expectedTitleSnap
             )
             : nil
-        let ipcState = (isLocalPlayer && mrState == nil)
-            ? queryMpvIpcPlaybackState(
-                expectedDocUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
-                expectedTitle: expectedTitleSnap
-            )
-            : nil
-        let liveLocalState = mrState ?? ipcState
+        let liveLocalState = ipcState ?? mrState
         let iinaHist = isIINAApp(metaCache.owner)
             ? getIINAHistoryMeta(
                 docUrl: metaCache.axDocUrl.isEmpty ? nil : metaCache.axDocUrl,
@@ -5337,6 +5669,9 @@ if args.count >= 2 && args[1] == "--daemon" {
         if let minW = analysis.minWindowDiff {
             resDict["min_window_diff"] = minW
             resDict["matched_window_label"] = analysis.matchedWindowLabel
+        }
+        if let ipcPayload = ipcState?.ipcPayload {
+            resDict["ipc_playback"] = ipcPayload.toDict()
         }
         printCompactJSON(resDict)
         }
@@ -5711,20 +6046,20 @@ if cleanWinTitle.isEmpty && isIQIYIApp(owner),
 }
 
 let expectedTitleSnapOneshot = cleanWinTitle.isEmpty ? winTitle : cleanWinTitle
-let mrState = isLocalPlayer
+let ipcState = isLocalPlayer
+    ? queryMpvIpcPlaybackState(
+        expectedDocUrl: axDocUrl.isEmpty ? nil : axDocUrl,
+        expectedTitle: expectedTitleSnapOneshot
+    )
+    : nil
+let mrState = (isLocalPlayer && ipcState == nil)
     ? MediaRemoteBridge.shared.queryLocalPlayerState(
         targetPid: ownerPid,
         expectedDocUrl: axDocUrl.isEmpty ? nil : axDocUrl,
         expectedTitle: expectedTitleSnapOneshot
     )
     : nil
-let ipcState = (isLocalPlayer && mrState == nil)
-    ? queryMpvIpcPlaybackState(
-        expectedDocUrl: axDocUrl.isEmpty ? nil : axDocUrl,
-        expectedTitle: expectedTitleSnapOneshot
-    )
-    : nil
-let liveLocalState = mrState ?? ipcState
+let liveLocalState = ipcState ?? mrState
 let iinaHist = isIINAApp(owner)
     ? getIINAHistoryMeta(
         docUrl: axDocUrl.isEmpty ? nil : axDocUrl,
@@ -5806,6 +6141,9 @@ if let diff = analysis.visualDiff {
 if let minW = analysis.minWindowDiff {
     resDict["min_window_diff"] = minW
     resDict["matched_window_label"] = analysis.matchedWindowLabel
+}
+if let ipcPayload = ipcState?.ipcPayload {
+    resDict["ipc_playback"] = ipcPayload.toDict()
 }
 
 jsonExit(resDict)

@@ -759,6 +759,8 @@ export function applyWindowSwitch(opts: {
   const { new_win: newWin, old_win: oldWin, reason } = switchEvt;
   if (!newWin) {
     if (oldWin) {
+      // 刻意保留 engine.currentDrama 与字幕/帧缓冲，便于用户短暂切桌或最小化后无缝续看；
+      // 对外接口（health.has_window=false 及 cinema.ts listCharacters/syncBridgeHealthIntoSession）严格屏蔽旧剧暴露。
       logFn(
         `📭 原视频窗口 [${oldWin.owner || ""}] (ID: ${oldWin.window_id}) 已关闭，等待新的视频窗口打开...`,
       );

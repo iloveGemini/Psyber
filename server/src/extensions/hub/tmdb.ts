@@ -227,12 +227,34 @@ export async function fetchTmdbDetails(
       ? (data.credits as { cast?: unknown[]; crew?: unknown[] })
       : undefined;
 
-  const cast = Array.isArray(credits?.cast)
+  const rawCastMembers: TmdbCastMember[] = Array.isArray(credits?.cast)
     ? credits!.cast
-        .map((c) => (c && typeof c === "object" ? String((c as { name?: unknown }).name ?? "").trim() : ""))
-        .filter((n) => n.length > 0)
+        .map((c, idx): TmdbCastMember | null => {
+          if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+          const rec = c as Record<string, unknown>;
+          const rawName = String(rec.name ?? "").trim();
+          const rawOrigName = String(rec.original_name ?? "").trim();
+          let actorName = rawName || rawOrigName;
+          if (!actorName) return null;
+          if (!isChineseName(actorName) && rawOrigName && isChineseName(rawOrigName)) {
+            actorName = rawOrigName;
+          }
+          const tmdbPersonId =
+            typeof rec.id === "number" && Number.isFinite(rec.id) && rec.id > 0
+              ? Math.floor(rec.id)
+              : 0;
+          return {
+            tmdbPersonId,
+            actorName,
+            characterName: "",
+            order: idx,
+            profilePath: null,
+          };
+        })
+        .filter((m): m is TmdbCastMember => m !== null)
         .slice(0, 8)
     : [];
+  const cast = (await enrichCastWithLocalizedNames(rawCastMembers, ctx)).map((m) => m.actorName);
 
   let creatorNames: string[] = [];
   if (mediaType === "tv" && Array.isArray(data.created_by)) {
@@ -323,10 +345,376 @@ export function isValidTmdbProfilePath(raw?: string | null): boolean {
 export interface TmdbCastMember {
   tmdbPersonId: number;
   actorName: string;
+  /** actorName 经人物中文档案本地化替换后，保留 credits 原始名便于去重与别名检索 */
+  originalActorName?: string;
   characterName: string;
   order: number;
   episodeCount?: number;
   profilePath: string | null;
+}
+
+const HAN_RE = /\p{Script=Han}/u;
+// 日文假名或韩文谚文即使混有汉字，也不视为可直接展示的中文演员名
+const NON_CHINESE_CJK_RE = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const PURE_HAN_NAME_RE = /^[\p{Script=Han}·‧・•\s]+$/u;
+const MIDDLE_DOT_RE = /[·‧・•]/;
+const BRACKET_OR_QUOTE_RE = /[()（）[\]【】「」『』"'“”‘’]/;
+const LATIN_OR_DIGIT_RE = /[A-Za-z0-9]/;
+
+// 严格互斥的简/繁常用人名字符对，仅在 also_known_as 消歧与繁简兜底时用于排序偏好，避免引入 OpenCC 重依赖
+const SIMPLIFIED_ONLY_CHARS = new Set(
+  "爱华杰凯麦贝莱纳马罗汤约尔达伦温奥维泽宁宝广联艺蓝兰苏诺劳亚乌乔毕强丽汉欧张刘陈杨黄赵吴郑孙谢叶卢龙国东乐荣韦贺邓韩冯许蒋优苍卫冈岛宫辉渊贤实丰长门云风书齐关发伟刚军剑圆坚娅庆栋桥欢润灵玛琼瑶圣莲诚迈远连骏龚",
+);
+const TRADITIONAL_ONLY_CHARS = new Set(
+  "愛華傑凱麥貝萊納馬羅湯約爾達倫溫奧維澤寧寶廣聯藝藍蘭蘇諾勞亞烏喬畢強麗漢歐張劉陳楊黃趙吳鄭孫謝葉盧龍國東樂榮韋賀鄧韓馮許蔣優蒼衛岡島宮輝淵賢實豐長門雲風書齊關發偉剛軍劍圓堅婭慶棟橋歡潤靈瑪瓊瑤聖蓮誠邁遠連駿龔",
+);
+
+const PERSON_LOCALE_CACHE_MAX = 500;
+const PERSON_LOCALE_HIT_TTL_MS = 24 * 60 * 60 * 1000;
+const PERSON_LOCALE_MISS_TTL_MS = 60 * 60 * 1000;
+const PERSON_LOCALE_RATE_LIMIT_COOLDOWN_MS = 30 * 1000;
+const PERSON_LOCALE_CONCURRENCY = 6;
+const PERSON_LOCALE_TIMEOUT_MS = 4000;
+
+// 仅在生产默认 fetch 下启用，避免多个使用 mock fetchImpl 的测试互相串缓存与限流状态
+const personNameCache = new Map<string, { value: string | null; expiresAt: number }>();
+const inflightPersonNameRequests = new Map<string, Promise<{ name: string | null; rateLimited: boolean }>>();
+let personRateLimitUntilMs = 0;
+
+function parseTmdbLocale(language: string): { lang: string; region: string } {
+  const cleaned = language.trim().replace("_", "-");
+  const [rawLang = "", rawRegion = ""] = cleaned.split("-");
+  return {
+    lang: rawLang.toLowerCase(),
+    region: rawRegion.toUpperCase(),
+  };
+}
+
+export function isChineseLocale(language: string): boolean {
+  return parseTmdbLocale(language).lang === "zh";
+}
+
+/** 含汉字且不含日文假名/韩文谚文，视为可展示的中文人名 */
+export function isChineseName(name: string): boolean {
+  const t = name.trim();
+  return t.length > 0 && HAN_RE.test(t) && !NON_CHINESE_CJK_RE.test(t);
+}
+
+function prefersSimplifiedChinese(language: string): boolean {
+  const { lang, region } = parseTmdbLocale(language);
+  if (lang !== "zh") return true;
+  if (region === "TW" || region === "HK" || region === "MO" || region === "HANT") return false;
+  return true;
+}
+
+function analyzeScriptPreference(
+  name: string,
+  wantSimplified: boolean,
+): { targetOnly: number; oppositeOnly: number } {
+  let targetOnly = 0;
+  let oppositeOnly = 0;
+  for (const ch of name) {
+    const isSimp = SIMPLIFIED_ONLY_CHARS.has(ch);
+    const isTrad = TRADITIONAL_ONLY_CHARS.has(ch);
+    if (wantSimplified) {
+      if (isSimp) targetOnly += 1;
+      else if (isTrad) oppositeOnly += 1;
+    } else {
+      if (isTrad) targetOnly += 1;
+      else if (isSimp) oppositeOnly += 1;
+    }
+  }
+  return { targetOnly, oppositeOnly };
+}
+
+function scoreAliasCandidate(
+  candidate: string,
+  originalName: string,
+  wantSimplified: boolean,
+): number {
+  let score = 0;
+  if (!BRACKET_OR_QUOTE_RE.test(candidate) && !LATIN_OR_DIGIT_RE.test(candidate)) {
+    score += 4;
+  }
+  if (PURE_HAN_NAME_RE.test(candidate)) {
+    score += 2;
+  }
+  if (/\s/.test(originalName.trim()) && MIDDLE_DOT_RE.test(candidate)) {
+    // 英文全名多带空格，中文标准译名通常含间隔号（如“布拉德·皮特”），可压过“皮特/小李子”类昵称
+    score += 1;
+  }
+  const { targetOnly, oppositeOnly } = analyzeScriptPreference(candidate, wantSimplified);
+  if (targetOnly > 0 && oppositeOnly === 0) score += 4;
+  else if (oppositeOnly > 0) score -= 2;
+  return score;
+}
+
+/**
+ * 从 TMDB /person/{id}?append_to_response=translations 响应中按目标中文区域优先提取演员中文名。
+ * 优先级：精确区域 translations（zh-CN）→ 同简/繁区域 translations（如 zh-SG）→
+ *   简体/繁体吻合的 also_known_as（避免被另一简繁区域译名截胡）→ 其他 zh translations →
+ *   person.name → also_known_as 最佳候选。
+ */
+export function pickLocalizedPersonName(
+  person: Record<string, unknown>,
+  language: string,
+  originalName = "",
+): string | null {
+  const { lang, region } = parseTmdbLocale(language);
+  if (lang !== "zh") return null;
+  const wantSimplified = prefersSimplifiedChinese(language);
+
+  const translationsObj =
+    person.translations && typeof person.translations === "object" && !Array.isArray(person.translations)
+      ? (person.translations as Record<string, unknown>)
+      : null;
+  const rawTranslations = Array.isArray(translationsObj?.translations)
+    ? translationsObj.translations
+    : [];
+
+  let exactRegionName: string | null = null;
+  let sameScriptRegionName: string | null = null;
+  let otherZhName: string | null = null;
+
+  for (const raw of rawTranslations) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    const isoLang = String(entry.iso_639_1 ?? "").trim().toLowerCase();
+    if (isoLang !== "zh") continue;
+    const isoRegion = String(entry.iso_3166_1 ?? "").trim().toUpperCase();
+    const data =
+      entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)
+        ? (entry.data as Record<string, unknown>)
+        : null;
+    const candidate = String(data?.name ?? "").trim();
+    if (!isChineseName(candidate)) continue;
+
+    if (region && isoRegion === region) {
+      exactRegionName = candidate;
+      break;
+    }
+    const entryIsSimplified = isoRegion !== "TW" && isoRegion !== "HK" && isoRegion !== "MO";
+    if (!sameScriptRegionName && entryIsSimplified === wantSimplified && isoRegion !== "") {
+      sameScriptRegionName = candidate;
+    } else if (!otherZhName) {
+      otherZhName = candidate;
+    }
+  }
+
+  if (exactRegionName) return exactRegionName;
+  if (sameScriptRegionName) return sameScriptRegionName;
+
+  const rawAliases = Array.isArray(person.also_known_as) ? person.also_known_as : [];
+  const hasWhitespaceOriginal = /\s/.test(originalName.trim());
+  let bestAlias: { name: string; score: number; prefersOverOppositeRegion: boolean } | null = null;
+  for (const raw of rawAliases) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!isChineseName(trimmed)) continue;
+    const len = Array.from(trimmed).length;
+    if (len < 2 || len > 24) continue;
+    const score = scoreAliasCandidate(trimmed, originalName, wantSimplified);
+    const { targetOnly, oppositeOnly } = analyzeScriptPreference(trimmed, wantSimplified);
+    const isClean = !BRACKET_OR_QUOTE_RE.test(trimmed) && !LATIN_OR_DIGIT_RE.test(trimmed);
+    // 只有干净且不含对侧简繁专属字符，并具本侧专属字符或外文全名间隔号特征（如“布拉德·皮特”），
+    // 才允许覆盖另一简繁区域的 translations，避免“小李子”类昵称误压正式译名
+    const prefersOverOppositeRegion =
+      isClean &&
+      oppositeOnly === 0 &&
+      (targetOnly > 0 || (hasWhitespaceOriginal && MIDDLE_DOT_RE.test(trimmed)));
+    if (!bestAlias || score > bestAlias.score) {
+      bestAlias = { name: trimmed, score, prefersOverOppositeRegion };
+    }
+  }
+
+  const directName = String(person.name ?? "").trim();
+  if (otherZhName) {
+    const otherScript = analyzeScriptPreference(otherZhName, wantSimplified);
+    if (otherScript.oppositeOnly > 0 && bestAlias?.prefersOverOppositeRegion) {
+      return bestAlias.name;
+    }
+    return otherZhName;
+  }
+
+  if (isChineseName(directName)) {
+    const directScript = analyzeScriptPreference(directName, wantSimplified);
+    if (directScript.oppositeOnly > 0 && bestAlias?.prefersOverOppositeRegion) {
+      return bestAlias.name;
+    }
+    return directName;
+  }
+
+  return bestAlias?.name ?? null;
+}
+
+function getCachedPersonName(cacheKey: string, nowMs: number): string | null | undefined {
+  const hit = personNameCache.get(cacheKey);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= nowMs) {
+    personNameCache.delete(cacheKey);
+    return undefined;
+  }
+  // 命中时移到 Map 末尾，维持真正的 LRU 淘汰顺序
+  personNameCache.delete(cacheKey);
+  personNameCache.set(cacheKey, hit);
+  return hit.value;
+}
+
+function setCachedPersonName(cacheKey: string, value: string | null, nowMs: number): void {
+  if (personNameCache.has(cacheKey)) {
+    personNameCache.delete(cacheKey);
+  } else if (personNameCache.size >= PERSON_LOCALE_CACHE_MAX) {
+    const oldestKey = personNameCache.keys().next().value;
+    if (oldestKey !== undefined) personNameCache.delete(oldestKey);
+  }
+  const ttl = value ? PERSON_LOCALE_HIT_TTL_MS : PERSON_LOCALE_MISS_TTL_MS;
+  personNameCache.set(cacheKey, { value, expiresAt: nowMs + ttl });
+}
+
+function raceWithCallerSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("TMDB_ABORTED"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("TMDB_ABORTED"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchPersonLocalizedName(
+  member: TmdbCastMember,
+  ctx: TmdbRequestContext,
+  useCache: boolean,
+): Promise<{ name: string | null; rateLimited: boolean }> {
+  const cacheKey = `${ctx.config.baseUrl.replace(/\/+$/, "")}|${ctx.config.language.trim().toLowerCase()}|${member.tmdbPersonId}`;
+  const nowMs = Date.now();
+  if (useCache) {
+    const cached = getCachedPersonName(cacheKey, nowMs);
+    if (cached !== undefined) {
+      return { name: cached, rateLimited: false };
+    }
+    if (nowMs < personRateLimitUntilMs) {
+      return { name: null, rateLimited: true };
+    }
+    const existing = inflightPersonNameRequests.get(cacheKey);
+    if (existing) {
+      return await raceWithCallerSignal(existing, ctx.signal);
+    }
+  }
+
+  const doFetch = ctx.fetchImpl ?? fetch;
+  const { url, headers } = buildTmdbUrl(
+    ctx.config.baseUrl,
+    `/person/${member.tmdbPersonId}`,
+    {
+      language: ctx.config.language,
+      append_to_response: "translations",
+    },
+    ctx.apiKey,
+  );
+  const timeoutMs = Math.min(ctx.config.timeoutMs, PERSON_LOCALE_TIMEOUT_MS);
+  // 生产共享在途请求时不绑定单一调用方 signal，避免一个请求取消连带终止其他并发调用
+  const { signal, cleanup } = createTimeoutSignal(useCache ? undefined : ctx.signal, timeoutMs);
+  const task = (async (): Promise<{ name: string | null; rateLimited: boolean }> => {
+    try {
+      const resp = await doFetch(url, { method: "GET", headers, signal });
+      if (resp.status === 429) {
+        void resp.body?.cancel?.();
+        if (useCache) {
+          personRateLimitUntilMs = Date.now() + PERSON_LOCALE_RATE_LIMIT_COOLDOWN_MS;
+        }
+        return { name: null, rateLimited: true };
+      }
+      if (resp.status === 404) {
+        void resp.body?.cancel?.();
+        if (useCache) setCachedPersonName(cacheKey, null, Date.now());
+        return { name: null, rateLimited: false };
+      }
+      if (!resp.ok) {
+        void resp.body?.cancel?.();
+        return { name: null, rateLimited: false };
+      }
+      const parsed = (await resp.json()) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { name: null, rateLimited: false };
+      }
+      const localized = pickLocalizedPersonName(
+        parsed as Record<string, unknown>,
+        ctx.config.language,
+        member.actorName,
+      );
+      if (useCache) setCachedPersonName(cacheKey, localized, Date.now());
+      return { name: localized, rateLimited: false };
+    } catch (err) {
+      if (!useCache && ctx.signal?.aborted) throw err;
+      return { name: null, rateLimited: false };
+    } finally {
+      cleanup();
+    }
+  })();
+
+  if (useCache) {
+    inflightPersonNameRequests.set(cacheKey, task);
+    void task.finally(() => {
+      if (inflightPersonNameRequests.get(cacheKey) === task) {
+        inflightPersonNameRequests.delete(cacheKey);
+      }
+    });
+    return await raceWithCallerSignal(task, ctx.signal);
+  }
+  return await task;
+}
+
+/** 并发补查演员中文档案；单条失败或触发 429 时优雅降级保留 credits 原名 */
+async function enrichCastWithLocalizedNames(
+  cast: TmdbCastMember[],
+  ctx: TmdbRequestContext,
+): Promise<TmdbCastMember[]> {
+  if (!isChineseLocale(ctx.config.language) || cast.length === 0) return cast;
+
+  const targets = cast
+    .map((member, index) => ({ member, index }))
+    .filter(({ member }) => member.tmdbPersonId > 0 && !isChineseName(member.actorName));
+  if (targets.length === 0) return cast;
+
+  const useCache = !ctx.fetchImpl;
+  const result = cast.map((m) => ({ ...m }));
+  let cursor = 0;
+  let rateLimited = false;
+
+  const workerCount = Math.min(PERSON_LOCALE_CONCURRENCY, targets.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < targets.length && !rateLimited) {
+      if (ctx.signal?.aborted) throw ctx.signal.reason ?? new Error("TMDB_ABORTED");
+      const current = targets[cursor++];
+      if (!current) break;
+      const fetched = await fetchPersonLocalizedName(current.member, ctx, useCache);
+      if (fetched.rateLimited) {
+        rateLimited = true;
+        break;
+      }
+      if (fetched.name && fetched.name !== current.member.actorName) {
+        result[current.index] = {
+          ...result[current.index]!,
+          originalActorName: current.member.actorName,
+          actorName: fetched.name,
+        };
+      }
+    }
+  });
+  await Promise.all(workers);
+  return result;
 }
 
 function cleanCharacterRoleName(raw: string): string {
@@ -357,8 +745,16 @@ function parseCastListFromCredits(
 
     const personId =
       typeof rec.id === "number" && Number.isFinite(rec.id) && rec.id > 0 ? Math.floor(rec.id) : -(i + 1);
-    const actorName = String(rec.name ?? rec.original_name ?? "").trim();
+    const rawName = String(rec.name ?? "").trim();
+    const rawOrigName = String(rec.original_name ?? "").trim();
+    let actorName = rawName || rawOrigName;
+    let originalActorName: string | undefined;
     if (!actorName) continue;
+    // 若 credits 的 name 仍为外文而 original_name 已是中文，直接复用避免多余人物请求
+    if (!isChineseName(actorName) && rawOrigName && isChineseName(rawOrigName)) {
+      originalActorName = actorName;
+      actorName = rawOrigName;
+    }
 
     const order =
       typeof rec.order === "number" && Number.isFinite(rec.order) && rec.order >= 0
@@ -427,6 +823,7 @@ function parseCastListFromCredits(
     byPerson.set(personId, {
       tmdbPersonId: personId > 0 ? personId : 0,
       actorName,
+      ...(originalActorName ? { originalActorName } : {}),
       characterName,
       order,
       ...(episodeCount !== undefined ? { episodeCount } : {}),
@@ -466,7 +863,10 @@ export async function fetchTmdbCast(
         ctx,
       );
       if (Array.isArray(agg.cast) && agg.cast.length > 0) {
-        return parseCastListFromCredits(agg.cast, "tv", limit);
+        return await enrichCastWithLocalizedNames(
+          parseCastListFromCredits(agg.cast, "tv", limit),
+          ctx,
+        );
       }
     } catch (err) {
       if (ctx.signal?.aborted) throw err;
@@ -480,7 +880,10 @@ export async function fetchTmdbCast(
     ctx,
   );
   const rawCast = Array.isArray(data.cast) ? data.cast : [];
-  return parseCastListFromCredits(rawCast, mediaType, limit);
+  return await enrichCastWithLocalizedNames(
+    parseCastListFromCredits(rawCast, mediaType, limit),
+    ctx,
+  );
 }
 
 function resolveTmdbImageUrl(imageBaseUrl: string, profilePath: string, size: "w185" | "w342"): string {

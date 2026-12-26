@@ -2683,14 +2683,30 @@ export function createApp(deps: AppDeps): Hono {
 
       const cast = castRaw.map((member) => {
         const suggestedName = member.characterName || member.actorName;
-        const suggestedAliases =
-          member.characterName && member.characterName !== member.actorName ? member.actorName : "";
+        const suggestedKey = normalizeMatchKey(suggestedName);
+        const aliasParts: string[] = [];
+        const addAlias = (raw?: string) => {
+          const t = (raw ?? "").trim();
+          const k = normalizeMatchKey(t);
+          if (!t || !k || k === suggestedKey) return;
+          if (!aliasParts.some((p) => normalizeMatchKey(p) === k)) {
+            aliasParts.push(t);
+          }
+        };
+        addAlias(member.actorName);
+        addAlias(member.originalActorName);
+        // 使用 cowatch 角色库原生分隔符“、”，保证中文名排在 shortAlias 首位
+        const suggestedAliases = aliasParts.join("、");
         const hit =
-          existingByKey.get(normalizeMatchKey(suggestedName)) ??
-          (member.actorName ? existingByKey.get(normalizeMatchKey(member.actorName)) : undefined);
+          existingByKey.get(suggestedKey) ??
+          (member.actorName ? existingByKey.get(normalizeMatchKey(member.actorName)) : undefined) ??
+          (member.originalActorName
+            ? existingByKey.get(normalizeMatchKey(member.originalActorName))
+            : undefined);
         return {
           tmdbPersonId: member.tmdbPersonId,
           actorName: member.actorName,
+          ...(member.originalActorName ? { originalActorName: member.originalActorName } : {}),
           characterName: member.characterName,
           suggestedName,
           suggestedAliases,

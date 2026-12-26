@@ -387,7 +387,7 @@ export function build2x2Grid(
 
   const targetDrama = (opts.dramaName || "").trim();
   const cb = opts.charBook ?? new CharacterBook({ config: cfg });
-  const castItems = cb.getCastForGrid(targetDrama);
+  const castItems = targetDrama ? cb.getCastForGrid(targetDrama) : [];
 
   const panelSig = selected.map((kf) => [
     kf.path || "",

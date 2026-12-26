@@ -7,6 +7,7 @@ import { loadOrCreateConfig } from "../src/core/config.ts";
 import { openDatabase, runMigrations } from "../src/core/db.ts";
 import { MediaStore } from "../src/core/media.ts";
 import { CinemaActivityPlugin } from "../src/extensions/cinema.ts";
+import { isPlaceholderCinemaTitle } from "../src/extensions/hub/types.ts";
 import { DeliveryTracker, GenericAdapter, createAdapter } from "../src/extensions/cinema/cowatch/adapters.ts";
 import {
   CharacterBook,
@@ -966,6 +967,333 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(started.session.title).toBe("世界的主人");
       expect(started.session.metadata.dramaName).toBe("世界的主人");
     }
+    await plugin.end({ reason: "user_ended" });
+    db.close();
+  });
+
+  test("no window detected: never falls back to previous drama for title, subtitles, pack, or character book", async () => {
+    // 1. 占位词防护：涵盖「默认剧集」与「视频伴看」
+    expect(isPlaceholderCinemaTitle("默认剧集")).toBe(true);
+    expect(isPlaceholderCinemaTitle("视频伴看")).toBe(true);
+    expect(isPlaceholderCinemaTitle("一起看视频")).toBe(true);
+
+    // 2. 预置上次看过的「旧剧」角色库与 180 秒内的旧 context_pack.json，但没有活窗口
+    const tmp = makeTempDir();
+    const cwDir = join(tmp, "cowatch");
+    const cfg = new CoWatchConfig({ dataDir: cwDir });
+    cfg.ensureDirs();
+    const book = new CharacterBook({ config: cfg, helperBin: "/nonexistent/helper" });
+    const savedChar = book.upsertCharacter({
+      name: "旧角色",
+      visual_traits: "蓝衬衫",
+      drama: "旧剧",
+    });
+    expect(savedChar.ok).toBe(true);
+    book.setActiveDrama("旧剧");
+    writeFileSync(
+      cfg.packPath,
+      JSON.stringify({
+        drama_name: "旧剧",
+        content_mode: "drama",
+        subtitles_timeline: ["[01:02:03] 上次旧台词"],
+      }),
+      "utf-8",
+    );
+
+    const engine = new CoWatchEngine({
+      config: cfg,
+      helperBin: "/nonexistent/helper",
+      targetWin: null,
+      logFn: () => {},
+    });
+
+    // 构造时不回退「旧剧」，不续接旧字幕，health.has_window=false 且 active_drama/episode_title 为空
+    const health = engine.getHealth();
+    expect(health.has_window).toBe(false);
+    expect(health.active_drama).toBe("");
+    expect(health.episode_title).toBe("");
+    expect(engine.subtitles).toEqual([]);
+
+    // 角色表、UI 状态、头像、写删改/导入/回看在未显式指定剧名时全部留空或拒绝
+    expect(engine.listCharacters()).toEqual({ ok: true, drama: "", characters: [] });
+    const uiState = engine.getUiState() as { selected_drama: string; characters: unknown[]; dramas: string[] };
+    expect(uiState.selected_drama).toBe("");
+    expect(uiState.characters).toEqual([]);
+    expect(uiState.dramas).toContain("旧剧");
+    expect(engine.resolveAvatarFile("旧角色")).toBeNull();
+    expect(engine.saveCharacter({ name: "误写角色", visualTraits: "黑衣" }).ok).toBe(false);
+    expect(engine.removeCharacter("旧角色").ok).toBe(false);
+    expect(engine.renameCharacter("旧角色", "新名").ok).toBe(false);
+    expect(engine.importCharacters([{ name: "误导角色" }]).ok).toBe(false);
+    expect(engine.getFrameAt({ secondsAgo: 10 }).ok).toBe(false);
+    expect(engine.listCharacters("旧剧").characters).toHaveLength(1);
+
+    // formatContextPack 空剧名/通用标题下不泄露旧剧角色或「默认剧集」
+    const emptyPack = formatContextPack({
+      episodeTitle: "",
+      progress: "",
+      subtitles: [],
+      keyframes: [],
+      gridPath: "",
+      dramaName: "",
+      charBook: book,
+      config: cfg,
+      writeDisk: false,
+    });
+    expect(emptyPack.drama_name).toBe("");
+    expect(emptyPack.characters).toEqual([]);
+    expect(String(emptyPack.prompt_block)).not.toContain("旧角色");
+    expect(String(emptyPack.prompt_block)).not.toContain("默认剧集");
+
+    // 3. CinemaActivityPlugin + 外部桥接回报 has_window=false + 旧剧名时，start/listCharacters/remove/import 均不回退旧剧
+    const db = openDatabase(":memory:");
+    const clock = new VirtualClock(Date.parse("2026-12-26T06:00:00Z"));
+    runMigrations(db, clock.now());
+    const events = new EventStore(db, clock);
+    const config = await loadOrCreateConfig(tmp, clock.now());
+    if (config.cinema) {
+      config.cinema.bridgeUrl = "http://127.0.0.1:18765";
+      config.cinema.autoStart = false;
+    }
+    let hasWindow = false;
+    let bridgeDrama = "旧剧";
+    let bridgeEp = "旧剧 第9集";
+    let bridgeChars = [{ name: "旧角色", drama: "旧剧", has_avatar: false, verified: true }];
+    let charQueryCount = 0;
+
+    const plugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      dataDir: tmp,
+      getConfig: () => config,
+      getActiveSessionId: () => "sess_nowin",
+      allowAutoSpawn: false,
+      fetchImpl: (async (input: URL | RequestInfo) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (u.pathname === "/health") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              cowatch: true,
+              has_window: hasWindow,
+              active_drama: bridgeDrama,
+              episode_title: bridgeEp,
+              progress: hasWindow ? "00:10" : "",
+              subtitles_buffered: 0,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/api/characters") {
+          charQueryCount += 1;
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              drama: u.searchParams.get("drama") || bridgeDrama,
+              characters: bridgeChars,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.pathname === "/resume" || u.pathname === "/set_audio_rewind" || u.pathname === "/pause") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    });
+
+    // 会话未开启且无窗口时，listCharacters 返回空且不打 /api/characters
+    const beforeStartChars = await plugin.listCharacters();
+    expect(beforeStartChars.bridgeOk).toBe(true);
+    expect(beforeStartChars.drama).toBe("");
+    expect(beforeStartChars.characters).toEqual([]);
+    expect(charQueryCount).toBe(0);
+
+    const started = await plugin.start();
+    expect(started.ok).toBe(true);
+    if (started.ok) {
+      expect(started.session.title).toBe("一起看视频");
+      expect(started.session.metadata.dramaName).toBeUndefined();
+      expect(started.session.metadata.episodeTitle).toBeUndefined();
+      expect(started.session.metadata.hasWindow).toBe(false);
+    }
+    expect(await plugin.listCharacters()).toMatchObject({ bridgeOk: true, drama: "", characters: [] });
+    expect((await plugin.removeCharacter("旧角色")).ok).toBe(false);
+    expect((await plugin.importCharacters({ items: [{ name: "误导角色" }] })).ok).toBe(false);
+    expect(await plugin.proxyCharacterAvatar("旧角色")).toBeNull();
+
+    // 检测到新窗口后，标题与角色表立即切换至「新剧」
+    hasWindow = true;
+    bridgeDrama = "新剧";
+    bridgeEp = "新剧 第1集";
+    bridgeChars = [{ name: "新角色", drama: "新剧", has_avatar: false, verified: true }];
+    await plugin.harvestRelayIfNeeded();
+    const activeAfter = plugin.getActiveSession();
+    expect(activeAfter?.title).toBe("新剧");
+    expect(activeAfter?.metadata.dramaName).toBe("新剧");
+    expect(activeAfter?.metadata.hasWindow).toBe(true);
+    const charsAfter = await plugin.listCharacters();
+    expect(charsAfter.drama).toBe("新剧");
+    expect(charsAfter.characters.map((c) => c.name)).toEqual(["新角色"]);
+    expect(charQueryCount).toBe(1);
+
+    await plugin.end({ reason: "user_ended" });
+
+    // 4. 进程内桥接 start() 若首探 has_window=false，会先触发一次 /auto_window 探测
+    let autoWindowCalls = 0;
+    const fakeBridge = {
+      isRunning: () => true,
+      startAsync: async () => ({} as CoWatchEngine),
+      stop: async () => {},
+      readImage: async () => null,
+      extractAudioClip: async () => ({ ok: false as const, code: "EMPTY" as const, error: "empty" }),
+      requestJson: async <T>(_method: "GET" | "POST", relPath: string) => {
+        if (relPath === "/health") {
+          const detected = autoWindowCalls > 0;
+          return {
+            ok: true as const,
+            data: {
+              ok: true,
+              cowatch: true,
+              has_window: detected,
+              active_drama: detected ? "首探新剧" : "",
+              episode_title: detected ? "首探新剧 第1集" : "",
+            } as T,
+          };
+        }
+        if (relPath === "/auto_window") {
+          autoWindowCalls += 1;
+          return {
+            ok: true as const,
+            data: { success: true, active_drama: "首探新剧" } as T,
+          };
+        }
+        return { ok: true as const, data: { ok: true } as T };
+      },
+    } as unknown as InProcessCoWatchBridge;
+
+    const inProcPlugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      dataDir: tmp,
+      getConfig: () => config,
+      getActiveSessionId: () => "sess_inproc",
+      inProcessBridge: fakeBridge,
+      allowAutoSpawn: true,
+    });
+    const inProcStarted = await inProcPlugin.start();
+    expect(inProcStarted.ok).toBe(true);
+    expect(autoWindowCalls).toBe(1);
+    if (inProcStarted.ok) {
+      expect(inProcStarted.session.title).toBe("首探新剧");
+      expect(inProcStarted.session.metadata.hasWindow).toBe(true);
+    }
+    await inProcPlugin.end({ reason: "user_ended" });
+    db.close();
+  });
+
+  test("review regressions: closing window in-process hides stale cast, clears stale progress, and aborts bridgeJson on timeout", async () => {
+    const tmp = makeTempDir();
+    const db = openDatabase(":memory:");
+    const clock = new VirtualClock(Date.parse("2026-12-26T06:00:00Z"));
+    runMigrations(db, clock.now());
+    const events = new EventStore(db, clock);
+    const config = await loadOrCreateConfig(tmp, clock.now());
+    const media = new MediaStore(db, tmp);
+
+    const cwDir = join(tmp, "cowatch");
+    const cfg = new CoWatchConfig({ dataDir: cwDir });
+    cfg.ensureDirs();
+    const fakeHelper = join(tmp, "fake_helper.sh");
+    writeFileSync(fakeHelper, "#!/bin/sh\necho '{\"windows\":[]}'\n", { mode: 0o755 });
+
+    const engine = new CoWatchEngine({
+      config: cfg,
+      helperBin: fakeHelper,
+      targetWin: { window_id: 1, owner: "IINA", title: "测试剧 第1集" },
+      seedRecent: false,
+      logFn: () => {},
+    });
+    engine.charBook.upsertCharacter({
+      name: "角色甲",
+      visual_traits: "黑外套",
+      drama: "测试剧",
+    });
+
+    const bridge = new InProcessCoWatchBridge({ engine });
+    engine.running = true;
+
+    const plugin = new CinemaActivityPlugin({
+      db,
+      events,
+      clock,
+      media,
+      dataDir: tmp,
+      getConfig: () => config,
+      getActiveSessionId: () => "sess-review-1",
+      inProcessBridge: bridge,
+      allowAutoSpawn: true,
+    });
+
+    const started = await plugin.start();
+    expect(started.ok).toBe(true);
+
+    // 1. 模拟运行中关窗：targetWin = null，但 engine.currentDrama 仍保留「测试剧」缓冲
+    engine.targetWin = null;
+    const listedAfterClose = await plugin.listCharacters();
+    expect(listedAfterClose.bridgeOk).toBe(true);
+    expect(listedAfterClose.drama).toBe("");
+    expect(listedAfterClose.characters).toEqual([]);
+
+    // 2. syncBridgeHealthIntoSession 在 has_window=false 时清空旧集数/进度
+    const active = plugin.getActiveSession()!;
+    const cleared = (plugin as unknown as {
+      syncBridgeHealthIntoSession: (
+        s: typeof active,
+        b: { bridgeUrl: string; reachable: boolean; managedByServer: boolean; health: Record<string, unknown> },
+      ) => typeof active | null;
+    }).syncBridgeHealthIntoSession(active, {
+      bridgeUrl: "in-process",
+      reachable: true,
+      managedByServer: true,
+      health: {
+        ok: true,
+        has_window: false,
+        active_drama: "测试剧",
+        episode_title: "测试剧 第1集",
+        progress: "00:12:34 / 00:45:00",
+      },
+    });
+    expect(cleared?.metadata.episodeTitle).toBeUndefined();
+    expect(cleared?.metadata.progress).toBeUndefined();
+    expect(cleared?.metadata.positionSec).toBeUndefined();
+
+    // 3. bridgeJson 超时联动 AbortSignal 传入 inProcessBridge.requestJson
+    let receivedSignal: AbortSignal | undefined;
+    const origRequestJson = bridge.requestJson.bind(bridge);
+    bridge.requestJson = async (method, relPath, params, body, sig) => {
+      if (relPath === "/slow_probe") {
+        receivedSignal = sig;
+        await Bun.sleep(250);
+        return { ok: false as const, error: "slow" };
+      }
+      return origRequestJson(method, relPath, params, body, sig);
+    };
+    const timeoutRes = await (plugin as unknown as {
+      bridgeJson: (
+        m: "GET" | "POST",
+        p: string,
+        q?: Record<string, string>,
+        s?: AbortSignal,
+        t?: number,
+      ) => Promise<{ ok: boolean }>;
+    }).bridgeJson("GET", "/slow_probe", undefined, undefined, 100);
+    expect(timeoutRes.ok).toBe(false);
+    expect(receivedSignal?.aborted).toBe(true);
+
+    bridge.requestJson = origRequestJson;
     await plugin.end({ reason: "user_ended" });
     db.close();
   });
