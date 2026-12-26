@@ -156,12 +156,14 @@ class CinemaSnapshotCard extends StatelessWidget {
                         ),
                         content: ConstrainedBox(
                           constraints: const BoxConstraints(maxWidth: 380),
-                          child: SelectableText(
-                            digestText,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              height: 1.6,
-                              color: colors.inkDeep,
+                          child: SelectionArea(
+                            child: Text(
+                              digestText,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                height: 1.6,
+                                color: colors.inkDeep,
+                              ),
                             ),
                           ),
                         ),
@@ -891,35 +893,37 @@ class _CinemaSnapshotDetailContentState
                   border: Border.all(color: colors.hairline, width: 0.7),
                 ),
                 child: snap.weavedTimeline.isNotEmpty
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          for (var i = 0; i < snap.weavedTimeline.length; i++)
-                            Padding(
-                              padding: EdgeInsets.only(
-                                top: i == 0
-                                    ? 0
-                                    : (snap.weavedTimeline[i].startsWith('📍')
-                                        ? 8
-                                        : 3),
-                              ),
-                              child: SelectableText(
-                                snap.weavedTimeline[i],
-                                style: TextStyle(
-                                  fontSize: snap.weavedTimeline[i].startsWith('📍')
-                                      ? 12
-                                      : 12.5,
-                                  fontWeight: snap.weavedTimeline[i].startsWith('📍')
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                  height: 1.5,
-                                  color: snap.weavedTimeline[i].startsWith('📍')
-                                      ? colors.accent
-                                      : colors.inkDeep,
+                    ? SelectionArea(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (var i = 0; i < snap.weavedTimeline.length; i++)
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  top: i == 0
+                                      ? 0
+                                      : (snap.weavedTimeline[i].startsWith('📍')
+                                          ? 8
+                                          : 3),
+                                ),
+                                child: Text(
+                                  snap.weavedTimeline[i],
+                                  style: TextStyle(
+                                    fontSize: snap.weavedTimeline[i].startsWith('📍')
+                                        ? 12
+                                        : 12.5,
+                                    fontWeight: snap.weavedTimeline[i].startsWith('📍')
+                                        ? FontWeight.w600
+                                        : FontWeight.w400,
+                                    height: 1.5,
+                                    color: snap.weavedTimeline[i].startsWith('📍')
+                                        ? colors.accent
+                                        : colors.inkDeep,
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
+                          ],
+                        ),
                       )
                     : Text(
                         snap.bridgeConnected
@@ -970,12 +974,14 @@ class _CinemaSnapshotDetailContentState
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(color: colors.hairline, width: 0.7),
                     ),
-                    child: SelectableText(
-                      snap.rawPromptBlock!,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        height: 1.48,
-                        color: colors.inkQuiet,
+                    child: SelectionArea(
+                      child: Text(
+                        snap.rawPromptBlock!,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.48,
+                          color: colors.inkQuiet,
+                        ),
                       ),
                     ),
                   ),

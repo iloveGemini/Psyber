@@ -100,6 +100,23 @@ export interface DeskCardRecord {
   capsuleState?: "none" | "sealed" | "ready" | "unsealed";
 }
 
+export interface MusicHandoverCardRecord {
+  id: string;
+  trackId: string;
+  resourceType?: "song" | "program";
+  title: string;
+  artist: string;
+  album?: string;
+  coverUrl?: string;
+  durationSec?: number;
+  mainTrackId?: string;
+  note: string;
+  status: "pending" | "accepted" | "dismissed" | "expired";
+  createdAt: number;
+  expiresAt: number;
+  handledAt?: number | null;
+}
+
 export interface PendingDoorUpdate {
   from: DoorState;
   to: DoorState;
@@ -122,11 +139,13 @@ export interface ToolExecutionContext {
   expressions: ExpressionPayload[];
   shares?: ShareCardRecord[];
   deskCards?: DeskCardRecord[];
+  musicHandovers?: MusicHandoverCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   signal?: AbortSignal;
   onExpression?: (payload: ExpressionPayload) => void;
   onDeskCard?: (card: DeskCardRecord) => void;
+  onMusicHandoverCard?: (card: MusicHandoverCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;

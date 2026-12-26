@@ -13,6 +13,7 @@ import '../../../shared/media_actions.dart';
 import '../../../shared/paper_grain.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
+import '../../music/music_handover_card.dart';
 import 'cinema_snapshot_card.dart';
 import 'desk_card.dart';
 import 'recall_feedback_bar.dart';
@@ -830,12 +831,14 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                           ),
                           content: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 380),
-                            child: SelectableText(
-                              digestText,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                height: 1.6,
-                                color: colors.inkDeep,
+                            child: SelectionArea(
+                              child: Text(
+                                digestText,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  height: 1.6,
+                                  color: colors.inkDeep,
+                                ),
                               ),
                             ),
                           ),
@@ -1307,7 +1310,8 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                           item.sticker != null ||
                           item.content.isNotEmpty ||
                           hasVoice ||
-                          item.shares.isNotEmpty;
+                          item.shares.isNotEmpty ||
+                          item.musicHandovers.isNotEmpty;
                       return Padding(
                         key: Key('expression_cue_${item.id}'),
                         padding: EdgeInsets.only(bottom: hasContentAfter ? 5 : 0),
@@ -1473,6 +1477,11 @@ class _MessageBubbleRowState extends State<MessageBubbleRow> {
                     share: share,
                     profile: widget.controller.profileNotifier.value,
                     onOpen: widget.controller.openShare,
+                  ),
+                for (final handover in item.musicHandovers)
+                  ChatMusicHandoverCard(
+                    handover: handover,
+                    controller: widget.controller,
                   ),
                 if (item.aborted)
                   Padding(

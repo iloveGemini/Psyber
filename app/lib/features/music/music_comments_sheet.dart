@@ -563,12 +563,14 @@ class _CommentRow extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SelectableText(
-                comment.content,
-                style: TextStyle(
-                  fontSize: 14,
-                  height: 1.55,
-                  color: colors.inkDeep,
+              SelectionArea(
+                child: Text(
+                  comment.content,
+                  style: TextStyle(
+                    fontSize: 14,
+                    height: 1.55,
+                    color: colors.inkDeep,
+                  ),
                 ),
               ),
               if (comment.beReplied.isNotEmpty) ...[

@@ -3667,6 +3667,16 @@ class AppController {
         deskRevisionNotifier.value = deskRevisionNotifier.value + 1;
         unawaited(refreshSpaceUnseen());
         return;
+      case 'turn.music_handover':
+        final rawCard = frame.data['card'];
+        if (rawCard is Map<String, dynamic>) {
+          musicController.handleSseHandover(
+            handover: MusicHandoverView.fromJson(rawCard),
+            showBanner: false,
+          );
+        }
+        unawaited(refreshSpaceUnseen());
+        return;
       case 'drawer.updated':
         drawerRevisionNotifier.value = drawerRevisionNotifier.value + 1;
         return;

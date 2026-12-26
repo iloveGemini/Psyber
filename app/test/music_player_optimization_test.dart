@@ -10,6 +10,7 @@ import 'package:psyber_app/core/music/music_controller.dart';
 import 'package:psyber_app/core/network/api_client.dart' show ApiException, HttpPsyberApiClient;
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
+import 'package:psyber_app/features/chat/widgets/timeline_items.dart';
 import 'package:psyber_app/features/music/music_comments_sheet.dart';
 import 'package:psyber_app/features/music/music_cover_art.dart';
 import 'package:psyber_app/features/music/music_now_playing_page.dart';
@@ -1600,6 +1601,179 @@ void main() {
       expect(find.textContaining('正在本地离线转写中'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    '优化回归：主聊天气泡内嵌递歌卡片（支持播放/暂停、下一首、收起与撤回清空）',
+    (tester) async {
+      final api = FakePsyberApiClient();
+      const handover = MusicHandoverView(
+        id: 'ho-chat-1',
+        trackId: 'netease:8801',
+        title: '夜航船',
+        artist: '陈粒',
+        album: '如也',
+        durationSec: 215,
+        note: '今晚很适合听这首',
+        status: 'pending',
+      );
+      api.musicOverview = const MusicOverviewView(
+        enabled: true,
+        state: MusicPlaybackStateView(soundTrackMode: 'music', isPlaying: false),
+      );
+      api.musicHandovers = const [handover];
+
+      // 1) TimelineItem.fromJson 正确解析 musicHandovers，撤回时清空
+      final parsedItem = TimelineItem.fromJson({
+        'id': 'ev-chat-ho-1',
+        'seq': 10,
+        'sessionId': 's-1',
+        'role': 'assistant',
+        'kind': 'chat',
+        'content': '给你递了一首歌',
+        'createdAt': 1776600000000,
+        'musicHandovers': [
+          {
+            'id': 'ho-chat-1',
+            'trackId': 'netease:8801',
+            'title': '夜航船',
+            'artist': '陈粒',
+            'album': '如也',
+            'durationSec': 215,
+            'note': '今晚很适合听这首',
+            'status': 'pending',
+          },
+        ],
+      });
+      expect(parsedItem.musicHandovers.length, 1);
+      expect(parsedItem.musicHandovers.first.id, 'ho-chat-1');
+
+      final retractedItem = TimelineItem.fromJson({
+        'id': 'ev-chat-ho-2',
+        'seq': 11,
+        'sessionId': 's-1',
+        'role': 'assistant',
+        'kind': 'chat',
+        'content': '',
+        'retracted': true,
+        'createdAt': 1776600001000,
+        'musicHandovers': [
+          {'id': 'ho-chat-1', 'trackId': 'netease:8801', 'title': '夜航船'},
+        ],
+      });
+      expect(retractedItem.musicHandovers, isEmpty);
+
+      // 2) MessageBubbleRow 内嵌渲染 ChatMusicHandoverCard，支持在聊天里直接播放与暂停
+      const profile = ConnectionProfile(
+        baseUrl: 'https://example.com',
+        token: 'tok',
+        deviceId: 'dev-chat-ho',
+        instanceId: 'inst-chat-ho',
+        deviceName: 'Mac',
+      );
+      final bridge = _TestMusicBridge();
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile),
+        musicBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+      await controller.musicController.refreshOverview();
+      await controller.musicController.refreshHandovers();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: PsyberTheme.light(),
+          home: Scaffold(
+            body: MessageBubbleRow(
+              item: parsedItem,
+              controller: controller,
+              isInActiveSession: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('chat_music_handover_card_ho-chat-1')), findsOneWidget);
+      expect(find.text('夜航船'), findsOneWidget);
+      expect(find.text('“今晚很适合听这首”'), findsOneWidget);
+      expect(find.byKey(const Key('chat_handover_play_ho-chat-1')), findsOneWidget);
+      expect(find.byKey(const Key('chat_handover_enqueue_ho-chat-1')), findsOneWidget);
+      expect(find.byKey(const Key('chat_handover_dismiss_ho-chat-1')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('chat_handover_play_ho-chat-1')));
+      await tester.pumpAndSettle();
+      expect(controller.musicController.state.currentTrack?.id, 'netease:8801');
+      expect(controller.musicController.isPlaying, isTrue);
+      expect(find.text('暂停'), findsOneWidget);
+      // 接收后不再是 pending，「收起」按钮自动隐藏
+      expect(find.byKey(const Key('chat_handover_dismiss_ho-chat-1')), findsNothing);
+    },
+  );
+
+  test(
+    '优化回归：私人漫游 FM 携带 excludeIds 单次续播突破 6 首循环，耗尽时不放大重试',
+    () async {
+      final api = _RoamingFmFakeApi();
+      const profile = ConnectionProfile(
+        baseUrl: 'https://example.com',
+        token: 'tok',
+        deviceId: 'dev-fm-inf',
+        instanceId: 'inst-fm-inf',
+        deviceName: 'Mac',
+      );
+      final bridge = _TestMusicBridge();
+      final controller = AppController(
+        api: api,
+        storage: MemorySessionStorage(profile),
+        musicBridge: bridge,
+      );
+      addTearDown(() async {
+        await api.closeStream();
+        controller.dispose();
+      });
+      await controller.initialize();
+
+      final started = await controller.musicController.startPersonalFm();
+      expect(started, isTrue);
+      // 初始 3 首 + 首次自动预取 3 首 = 6 首
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(controller.musicController.state.queue.length, 6);
+
+      // 连续播完/切歌，触发续播并突破 6 首拿到第 7..9 首
+      for (var i = 0; i < 6; i++) {
+        await controller.musicController.playNext(fromEnded: true);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(controller.musicController.state.queue.length, greaterThanOrEqualTo(9));
+      expect(
+        controller.musicController.state.queue.map((t) => t.id).toSet().length,
+        controller.musicController.state.queue.length,
+      );
+      // 确认后续请求确实携带了 excludeIds
+      expect(api.excludeHistory.where((e) => e.isNotEmpty), isNotEmpty);
+
+      // 服务端耗尽返回空列表时，切到队尾仅触发单次续播请求，不做客户端三重重试放大
+      api.exhausted = true;
+      final remaining = controller.musicController.state.queue.length -
+          controller.musicController.state.queue.indexWhere(
+            (t) => t.id == controller.musicController.state.currentTrack?.id,
+          ) -
+          1;
+      for (var i = 0; i < remaining; i++) {
+        await controller.musicController.playNext(fromEnded: true);
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final beforeCalls = api.excludeHistory.length;
+      await controller.musicController.playNext(fromEnded: true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(api.excludeHistory.length - beforeCalls, 1);
+    },
+  );
 }
 
 class _Phase2ReviewFakeApi extends FakePsyberApiClient {
@@ -1689,5 +1863,39 @@ class _TranscriptPhase3FakeApi extends FakePsyberApiClient {
     );
     podcastTranscriptByProgram[programId] = running;
     return running;
+  }
+}
+
+class _RoamingFmFakeApi extends FakePsyberApiClient {
+  int _nextTrackNum = 1;
+  bool exhausted = false;
+  final List<List<String>> excludeHistory = <List<String>>[];
+
+  MusicTrackView _makeTrack(int n) => MusicTrackView(
+        id: 'netease:${9000 + n}',
+        source: 'netease',
+        externalId: '${9000 + n}',
+        title: '漫游曲目 $n',
+        artist: '歌手 $n',
+        durationSec: 180,
+        streamUrl: 'http://localhost/fm_$n.mp3',
+      );
+
+  @override
+  Future<List<MusicTrackView>> getMusicFm(
+    ConnectionProfile profile, {
+    List<String> excludeIds = const <String>[],
+  }) async {
+    excludeHistory.add(List<String>.from(excludeIds));
+    if (exhausted) return const <MusicTrackView>[];
+    final excluded = excludeIds.toSet();
+    final batch = <MusicTrackView>[];
+    while (batch.length < 3) {
+      final track = _makeTrack(_nextTrackNum++);
+      if (!excluded.contains(track.id)) {
+        batch.add(track);
+      }
+    }
+    return batch;
   }
 }

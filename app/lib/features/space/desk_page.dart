@@ -2313,13 +2313,15 @@ class _DeskRawFileSheetState extends State<_DeskRawFileSheet> {
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: colors.hairline),
               ),
-              child: SelectableText(
-                widget.textPreview ?? '',
-                style: TextStyle(
-                  fontSize: 13,
-                  height: 1.55,
-                  color: colors.inkDeep,
-                  fontFamily: 'monospace',
+              child: SelectionArea(
+                child: Text(
+                  widget.textPreview ?? '',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.55,
+                    color: colors.inkDeep,
+                    fontFamily: 'monospace',
+                  ),
                 ),
               ),
             ),

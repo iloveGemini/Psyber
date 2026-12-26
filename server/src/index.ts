@@ -1834,6 +1834,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         onTextDelta: (delta) => sse.emit("turn.text", { turnId: wakeTurnId, delta }),
         onExpression: (payload) => sse.emit("turn.expression", { turnId: wakeTurnId, ...payload }),
         onDeskCard: (card) => sse.emit("turn.desk_card", { turnId: wakeTurnId, card }),
+        onMusicHandoverCard: (card) => sse.emit("turn.music_handover", { turnId: wakeTurnId, card }),
         onDeskUpdated: (info) => sse.emit("desk.updated", { ...info }),
         onDrawerUpdated: (info) => sse.emit("drawer.updated", { ...info }),
         onDrawerRequestUpdated: (request) => sse.emit("drawer.request.updated", { request }),

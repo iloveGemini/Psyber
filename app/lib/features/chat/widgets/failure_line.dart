@@ -207,12 +207,14 @@ class _FailureLineState extends State<FailureLine> {
                             borderRadius: BorderRadius.circular(8),
                             border: Border.all(color: colors.hairline),
                           ),
-                          child: SelectableText(
-                            failure.message,
-                            style: PsyberTheme.monoStyle.copyWith(
-                              fontSize: 11,
-                              height: 1.4,
-                              color: colors.inkQuiet,
+                          child: SelectionArea(
+                            child: Text(
+                              failure.message,
+                              style: PsyberTheme.monoStyle.copyWith(
+                                fontSize: 11,
+                                height: 1.4,
+                                color: colors.inkQuiet,
+                              ),
                             ),
                           ),
                         ),

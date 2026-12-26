@@ -2825,17 +2825,19 @@ class _BookReaderPageState extends State<BookReaderPage> {
                 ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 280),
                   child: SingleChildScrollView(
-                    child: SelectableText(
-                      content,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        height: 1.7,
-                        letterSpacing: 0.2,
-                        color: colors.inkDeep,
-                        fontFamily: ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily),
-                        fontFamilyFallback:
-                            ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily),
-                        locale: const Locale('zh', 'CN'),
+                    child: SelectionArea(
+                      child: Text(
+                        content,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          height: 1.7,
+                          letterSpacing: 0.2,
+                          color: colors.inkDeep,
+                          fontFamily: ReaderFontManager.instance.primaryFontFamily(_prefs.fontFamily),
+                          fontFamilyFallback:
+                              ReaderFontManager.instance.fontFamilyFallback(_prefs.fontFamily),
+                          locale: const Locale('zh', 'CN'),
+                        ),
                       ),
                     ),
                   ),

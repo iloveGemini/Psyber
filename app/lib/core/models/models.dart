@@ -1177,6 +1177,7 @@ class TimelineItem {
     this.expressions = const <ExpressionPayload>[],
     this.shares = const <ShareCardItem>[],
     this.deskCards = const <DeskCardItem>[],
+    this.musicHandovers = const <MusicHandoverView>[],
     this.userShare,
     this.toolSummary = const <ToolSummaryItem>[],
     this.journalSteps = const <TurnJournalStep>[],
@@ -1220,6 +1221,7 @@ class TimelineItem {
   final List<ExpressionPayload> expressions;
   final List<ShareCardItem> shares;
   final List<DeskCardItem> deskCards;
+  final List<MusicHandoverView> musicHandovers;
   final UserShareCardItem? userShare;
   final List<ToolSummaryItem> toolSummary;
   final List<TurnJournalStep> journalSteps;
@@ -1339,6 +1341,19 @@ class TimelineItem {
         }
       }
     }
+    final rawMusicHandovers =
+        json['musicHandovers'] ?? metaMap['musicHandovers'];
+    final musicHandovers = <MusicHandoverView>[];
+    if (rawMusicHandovers is List<dynamic>) {
+      for (final item in rawMusicHandovers) {
+        if (item is Map<String, dynamic>) {
+          final parsed = MusicHandoverView.fromJson(item);
+          if (parsed.id.isNotEmpty && parsed.trackId.isNotEmpty) {
+            musicHandovers.add(parsed);
+          }
+        }
+      }
+    }
     final rawUserShare = json['userShare'] ?? metaMap['userShare'];
     final userShare = rawUserShare is Map<String, dynamic>
         ? UserShareCardItem.fromJson(rawUserShare)
@@ -1428,6 +1443,7 @@ class TimelineItem {
       expressions: retracted ? const <ExpressionPayload>[] : expressions,
       shares: retracted ? const <ShareCardItem>[] : shares,
       deskCards: retracted ? const <DeskCardItem>[] : deskCards,
+      musicHandovers: retracted ? const <MusicHandoverView>[] : musicHandovers,
       userShare: retracted ? null : userShare,
       toolSummary: retracted ? const <ToolSummaryItem>[] : toolSummary,
       journalSteps: retracted ? const <TurnJournalStep>[] : journalSteps,
@@ -1494,6 +1510,7 @@ class TimelineItem {
       expressions: expressions,
       shares: shares ?? this.shares,
       deskCards: deskCards,
+      musicHandovers: musicHandovers,
       userShare: userShare,
       toolSummary: toolSummary,
       journalSteps: journalSteps,
@@ -6154,6 +6171,8 @@ class MusicHandoverView {
   final int? handledAt;
 
   bool get isPending => status == 'pending';
+  bool get isPodcast =>
+      resourceType == 'program' || trackId.startsWith('netease_dj:');
 
   MusicTrackView toTrackView() => MusicTrackView(
         id: trackId,

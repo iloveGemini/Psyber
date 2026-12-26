@@ -200,6 +200,7 @@ export interface NcmApiClient {
   recommend_resource: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; recommend?: NcmPlaylistItem[] } }>;
   personalized: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; result?: NcmPlaylistItem[] } }>;
   personal_fm: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: NcmSongItem[] } }>;
+  personal_fm_mode?: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: NcmSongItem[] } }>;
   fm_trash: (q: Record<string, unknown>) => Promise<{ body?: { code?: number } }>;
   playmode_intelligence_list: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; data?: Array<{ id?: number; songInfo?: NcmSongItem }> } }>;
   user_playlist: (q: Record<string, unknown>) => Promise<{ body?: { code?: number; playlist?: NcmPlaylistItem[] } }>;
@@ -1170,12 +1171,74 @@ export class NeteaseMusicProvider implements MusicSourceProvider, PodcastSourceP
     return songs.slice(0, limit).map(normalizeTrack);
   }
 
-  async getPersonalFM(): Promise<MusicTrack[]> {
+  async getPersonalFM(opts?: { excludeIds?: Iterable<string> }): Promise<MusicTrack[]> {
     this.assertEnabled();
     const cookie = await this.readCookie();
-    const res = await this.getClient().personal_fm({ cookie });
-    const list = res.body?.data;
-    return Array.isArray(list) ? list.map(normalizeTrack) : [];
+    const client = this.getClient();
+    const exclude = new Set<string>();
+    if (opts?.excludeIds) {
+      for (const raw of opts.excludeIds) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        exclude.add(trimmed);
+        const songId = normalizeNeteaseSongId(trimmed);
+        if (songId) {
+          exclude.add(songId);
+          exclude.add(`netease:${songId}`);
+        }
+      }
+    }
+
+    const collected: MusicTrack[] = [];
+    const seen = new Set<string>(exclude);
+    let firstRawBatch: MusicTrack[] = [];
+
+    const appendBatch = (items: NcmSongItem[] | undefined): void => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      const normalized = items.map(normalizeTrack);
+      if (firstRawBatch.length === 0) firstRawBatch = normalized;
+      for (const track of normalized) {
+        if (seen.has(track.id)) continue;
+        seen.add(track.id);
+        collected.push(track);
+      }
+    };
+
+    const baseTs = Date.now();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await client.personal_fm({ cookie, timestamp: baseTs + attempt * 1000 });
+      appendBatch(res.body?.data);
+      if (collected.length >= 3) break;
+    }
+
+    if (collected.length === 0 && typeof client.personal_fm_mode === "function") {
+      try {
+        const modeRes = await client.personal_fm_mode({
+          mode: "DEFAULT",
+          cookie,
+          timestamp: baseTs + 5000,
+        });
+        appendBatch(modeRes.body?.data);
+      } catch {
+        // ignore optional personal_fm_mode failure and continue to fallback
+      }
+    }
+
+    if (collected.length === 0 && exclude.size > 0) {
+      try {
+        const recs = await this.getRecommendations(20);
+        for (const track of recs) {
+          if (seen.has(track.id)) continue;
+          seen.add(track.id);
+          collected.push(track);
+          if (collected.length >= 6) break;
+        }
+      } catch {
+        // ignore recommendation fallback failure
+      }
+    }
+
+    return collected.length > 0 ? collected : exclude.size > 0 ? [] : firstRawBatch;
   }
 
   async trashPersonalFM(trackId: string): Promise<boolean> {

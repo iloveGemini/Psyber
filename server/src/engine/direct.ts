@@ -62,6 +62,7 @@ import type { ActiveSessionRecord, EventStore, StoredEvent } from "../store/even
 import type {
   DeskCardRecord,
   ExpressionPayload,
+  MusicHandoverCardRecord,
   PendingDoorUpdate,
   PendingSystemNotice,
   ShareCardRecord,
@@ -177,6 +178,7 @@ export interface TurnStreamCallbacks {
   onTextDelta?: (delta: string) => void;
   onExpression?: (payload: ExpressionPayload) => void;
   onDeskCard?: (card: DeskCardRecord) => void;
+  onMusicHandoverCard?: (card: MusicHandoverCardRecord) => void;
   onDeskUpdated?: (info: { action: string; path?: string }) => void;
   onDrawerUpdated?: (info: { scope: "mine" | "resident" | "collections"; id?: string }) => void;
   onDrawerRequestUpdated?: (request: Record<string, unknown>) => void;
@@ -238,6 +240,19 @@ const CHAT_TOOL_LABELS: Record<string, string> = {
   schedule: "查看或调整了作息安排",
   web_search: "上网搜了一下",
   web_fetch: "去网页上查了资料",
+  "mcp.huashu-chrome.tabs": "看了看浏览器标签页",
+  "mcp.huashu-chrome.navigate": "打开了一个网页",
+  "mcp.huashu-chrome.snapshot": "扫了一眼浏览器页面",
+  "mcp.huashu-chrome.read_text": "在浏览器里读了网页正文",
+  "mcp.huashu-chrome.query": "在当前网页里找了找内容",
+  "mcp.huashu-chrome.scroll": "往下翻了翻网页",
+  "mcp.huashu-chrome.wait": "等网页加载了一会儿",
+  "mcp.huashu-chrome.learnings": "翻了翻站点浏览笔记",
+  "mcp.huashu-chrome.click": "在浏览器里点了一下",
+  "mcp.huashu-chrome.type": "在浏览器里输入了内容",
+  "mcp.huashu-chrome.select": "在浏览器里选了一项",
+  "mcp.huashu-chrome.key": "在浏览器里按了按键",
+  "mcp.huashu-chrome.ask": "浏览器里遇到需要你处理的一步",
   world_webcam: "望了望远方的风景",
   bash: "在本机跑了一条命令",
   fs_list: "看了看书桌上的文件",
@@ -299,6 +314,19 @@ const WAKE_TOOL_LABELS: Record<string, string> = {
   schedule: "趁你不在，调整了自己的作息",
   web_search: "趁你不在，上网搜了搜",
   web_fetch: "趁你不在，去网页上查了资料",
+  "mcp.huashu-chrome.tabs": "趁你不在，看了看浏览器标签页",
+  "mcp.huashu-chrome.navigate": "趁你不在，打开了一个网页",
+  "mcp.huashu-chrome.snapshot": "趁你不在，扫了一眼浏览器页面",
+  "mcp.huashu-chrome.read_text": "趁你不在，在浏览器里读了网页正文",
+  "mcp.huashu-chrome.query": "趁你不在，在当前网页里找了找内容",
+  "mcp.huashu-chrome.scroll": "趁你不在，往下翻了翻网页",
+  "mcp.huashu-chrome.wait": "趁你不在，等网页加载了一会儿",
+  "mcp.huashu-chrome.learnings": "趁你不在，翻了翻站点浏览笔记",
+  "mcp.huashu-chrome.click": "趁你不在，在浏览器里点了一下",
+  "mcp.huashu-chrome.type": "趁你不在，在浏览器里输入了内容",
+  "mcp.huashu-chrome.select": "趁你不在，在浏览器里选了一项",
+  "mcp.huashu-chrome.key": "趁你不在，在浏览器里按了按键",
+  "mcp.huashu-chrome.ask": "趁你不在，浏览器里遇到需处理的一步（未弹出）",
   world_webcam: "趁你不在，望了望远方的风景",
   bash: "趁你不在，在本机跑了一条命令",
   fs_list: "趁你不在，看了看书桌上的文件",
@@ -336,6 +364,11 @@ export function formatToolActionLabel(toolName: string, mode: "chat" | "wake"): 
     const parts = toolName.split(".");
     const serverId = parts[1] ?? "mcp";
     const shortName = parts.slice(2).join(".") || toolName;
+    if (serverId === "huashu-chrome") {
+      return mode === "wake"
+        ? `趁你不在，在浏览器里操作了一步（${shortName}）`
+        : `在浏览器里操作了一步（${shortName}）`;
+    }
     return mode === "wake"
       ? `趁你不在，调用了外部工具 ${serverId}/${shortName}`
       : `调用了外部工具 ${serverId}/${shortName}`;
@@ -627,6 +660,7 @@ export interface TurnCheckpoint {
   expressions: ExpressionPayload[];
   shares: ShareCardRecord[];
   deskCards?: DeskCardRecord[];
+  musicHandovers?: MusicHandoverCardRecord[];
   pendingDoorUpdates?: PendingDoorUpdate[];
   pendingSystemNotices?: PendingSystemNotice[];
   touchedMemoryPaths: string[];
@@ -3627,6 +3661,7 @@ export class DirectEngine {
       expressions: cp ? [...cp.expressions] : [],
       shares: cp ? [...cp.shares] : [],
       deskCards: cp?.deskCards ? cp.deskCards.map((c) => ({ ...c })) : [],
+      musicHandovers: cp?.musicHandovers ? cp.musicHandovers.map((c) => ({ ...c })) : [],
       pendingDoorUpdates: cp?.pendingDoorUpdates ? cp.pendingDoorUpdates.map((u) => ({ ...u })) : [],
       pendingSystemNotices: cp?.pendingSystemNotices
         ? cp.pendingSystemNotices.map((n) => ({
@@ -3637,6 +3672,7 @@ export class DirectEngine {
       signal: opts.signal,
       onExpression: (p) => opts.callbacks?.onExpression?.(p),
       onDeskCard: (card) => opts.callbacks?.onDeskCard?.(card),
+      onMusicHandoverCard: (card) => opts.callbacks?.onMusicHandoverCard?.(card),
       onDeskUpdated: (info) => opts.callbacks?.onDeskUpdated?.(info),
       onDrawerUpdated: (info) => opts.callbacks?.onDrawerUpdated?.(info),
       onDrawerRequestUpdated: (req) => opts.callbacks?.onDrawerRequestUpdated?.(req),
@@ -4023,6 +4059,9 @@ export class DirectEngine {
         })),
         ...(toolCtx.deskCards && toolCtx.deskCards.length > 0
           ? { deskCards: toolCtx.deskCards.map((c) => ({ ...c })) }
+          : {}),
+        ...(toolCtx.musicHandovers && toolCtx.musicHandovers.length > 0
+          ? { musicHandovers: toolCtx.musicHandovers.map((c) => ({ ...c })) }
           : {}),
         ...(toolCtx.pendingDoorUpdates && toolCtx.pendingDoorUpdates.length > 0
           ? { pendingDoorUpdates: toolCtx.pendingDoorUpdates.map((u) => ({ ...u })) }
@@ -4750,6 +4789,7 @@ export class DirectEngine {
 
       const shareCount = toolCtx.shares?.length ?? 0;
       const deskCardCount = toolCtx.deskCards?.length ?? 0;
+      const musicHandoverCount = toolCtx.musicHandovers?.length ?? 0;
 
       // wake [SILENT] 判定
       const isSilent =
@@ -4760,7 +4800,8 @@ export class DirectEngine {
           (rawFullText.trim() === "" &&
             toolCtx.expressions.length === 0 &&
             shareCount === 0 &&
-            deskCardCount === 0));
+            deskCardCount === 0 &&
+            musicHandoverCount === 0));
 
       // Spec 01 §2.2：只要交互/唤醒轮正常完成（含 wake [SILENT]），推进 door_notes_read 游标
       if (!lastError && !aborted && injectedDoorNoteMaxId) {
@@ -4893,7 +4934,10 @@ export class DirectEngine {
       if (
         !lastError &&
         !streamStarted &&
-        (rawFullText.trim().length > 0 || toolCtx.expressions.length > 0 || shareCount > 0)
+        (rawFullText.trim().length > 0 ||
+          toolCtx.expressions.length > 0 ||
+          shareCount > 0 ||
+          musicHandoverCount > 0)
       ) {
         flushWakeStart();
         emitParsedPieces(stickerParser.flush(), true);
@@ -4915,6 +4959,7 @@ export class DirectEngine {
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
           deskCardCount > 0 ||
+          musicHandoverCount > 0 ||
           recordedToolCalls.length > 0);
       if (producedNonSilentTurn && injectedNoticeMaxId) {
         this.deps.events.setCursor("events_notice", injectedNoticeMaxId);
@@ -4969,6 +5014,7 @@ export class DirectEngine {
           toolCtx.expressions.length > 0 ||
           shareCount > 0 ||
           deskCardCount > 0 ||
+          musicHandoverCount > 0 ||
           recordedToolCalls.length > 0 ||
           fullThinking.length > 0 ||
           aborted)
@@ -4994,6 +5040,9 @@ export class DirectEngine {
         if (toolCtx.expressions.length > 0) metadata.expressions = toolCtx.expressions;
         if (shareCount > 0 && toolCtx.shares) metadata.shares = toolCtx.shares;
         if (deskCardCount > 0 && toolCtx.deskCards) metadata.deskCards = toolCtx.deskCards.slice(0, 20);
+        if (musicHandoverCount > 0 && toolCtx.musicHandovers) {
+          metadata.musicHandovers = toolCtx.musicHandovers.slice(0, 10);
+        }
         if (recordedToolCalls.length > 0) metadata.toolCalls = recordedToolCalls;
         if (toolSummary.length > 0) metadata.toolSummary = toolSummary;
         if (nonEmptyJournalSteps.length > 0) metadata.journalSteps = nonEmptyJournalSteps;
