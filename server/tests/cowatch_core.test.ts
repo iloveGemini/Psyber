@@ -1297,4 +1297,103 @@ for await (const chunk of Bun.stdin.stream()) {
     await plugin.end({ reason: "user_ended" });
     db.close();
   });
+
+  test("SCStream notices are logged on both fast_noop and full frames, and recovery re-logs SCK active", async () => {
+    const tmp = makeTempDir();
+    const fakeHelper = join(tmp, "fake_helper");
+    writeFileSync(fakeHelper, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeHelper, 0o755);
+
+    const cfg = CoWatchConfig.fromEnv({ dataDir: tmp, helperBinOverride: fakeHelper });
+    const logs: string[] = [];
+    const initialWin: WindowInfo = {
+      window_id: 4242,
+      owner: "IINA",
+      title: "Test.Movie.2026.mkv",
+      on_screen: true,
+    };
+    const engine = new CoWatchEngine({
+      config: cfg,
+      helperBin: fakeHelper,
+      forceCapture: true,
+      seedRecent: false,
+      targetWin: initialWin,
+      logFn: (m) => logs.push(m),
+    });
+
+    const responses: Array<Record<string, unknown>> = [
+      {
+        ok: true,
+        capture_source: "sck_stream",
+        on_screen: true,
+        episode_title: "Test Movie",
+        subtitles: [],
+        scene_texts: [],
+      },
+      {
+        ok: true,
+        fast_noop: true,
+        capture_source: "sck_stream",
+        on_screen: true,
+        sck_notices: ["⚠️ ScreenCaptureKit 常驻流中断（test），正在尝试恢复"],
+      },
+      {
+        ok: true,
+        capture_source: "screencapture",
+        on_screen: true,
+        episode_title: "Test Movie",
+        subtitles: [],
+        scene_texts: [],
+        sck_notices: ["⚠️ 检测到 ScreenCaptureKit 流连续 2 次画面滞后，暂退回截图兜底 30 秒后自动恢复"],
+      },
+      {
+        ok: true,
+        capture_source: "sck_stream",
+        on_screen: true,
+        episode_title: "Test Movie",
+        subtitles: [],
+        scene_texts: [],
+        sck_notices: ["ℹ️ ScreenCaptureKit 冷却结束，正在尝试恢复常驻流"],
+      },
+      {
+        error: "未找到 ID 为 4242 的窗口，可能已关闭",
+      },
+      {
+        ok: true,
+        capture_source: "sck_stream",
+        on_screen: true,
+        episode_title: "Test Movie",
+        subtitles: [],
+        scene_texts: [],
+      },
+    ];
+    let idx = 0;
+    let doneCount = 0;
+    (engine.windowTracker as unknown as { ensureWindowAsync: () => [WindowInfo | null, null] }).ensureWindowAsync =
+      () => [initialWin, null];
+    (engine.helperDaemon as unknown as { request: () => Promise<Record<string, unknown> | null> }).request =
+      async () => {
+        if (idx >= responses.length) {
+          doneCount = responses.length;
+          engine.running = false;
+          return null;
+        }
+        const res = responses[idx]!;
+        idx += 1;
+        return res;
+      };
+
+    engine.start();
+    const deadline = Date.now() + 5000;
+    while (doneCount < responses.length && Date.now() < deadline) {
+      await Bun.sleep(40);
+    }
+    await engine.stop();
+
+    expect(idx).toBe(responses.length);
+    expect(logs.filter((l) => l.includes("已启用 ScreenCaptureKit 常驻流")).length).toBe(3);
+    expect(logs.some((l) => l.includes("常驻流中断（test）"))).toBe(true);
+    expect(logs.some((l) => l.includes("暂退回截图兜底 30 秒后自动恢复"))).toBe(true);
+    expect(logs.some((l) => l.includes("冷却结束，正在尝试恢复常驻流"))).toBe(true);
+  });
 });

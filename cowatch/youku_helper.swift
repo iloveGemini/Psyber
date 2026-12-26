@@ -4080,11 +4080,24 @@ func maxSubtitleBandCellDiff(_ a: [Float], _ b: [Float]) -> Float {
     return maxD
 }
 
-func imagesDifferVisually(_ a: CGImage, _ b: CGImage) -> Bool {
+enum VisualDiffResult: Equatable {
+    case same
+    case different
+    case incomparable
+}
+
+func compareImagesVisually(_ a: CGImage, _ b: CGImage) -> VisualDiffResult {
     let gw = 32
     let gh = 18
     let gcs = CGColorSpaceCreateDeviceGray()
-    func sampleLuma(_ img: CGImage) -> [UInt8]? {
+    func sampleLuma(_ img: CGImage, cropRect: CGRect? = nil) -> [UInt8]? {
+        let target: CGImage
+        if let rect = cropRect {
+            guard let cropped = img.cropping(to: rect) else { return nil }
+            target = cropped
+        } else {
+            target = img
+        }
         guard let ctx = CGContext(
             data: nil,
             width: gw,
@@ -4096,26 +4109,97 @@ func imagesDifferVisually(_ a: CGImage, _ b: CGImage) -> Bool {
         ) else {
             return nil
         }
-        ctx.interpolationQuality = .low
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+        // 高质量缩采样避免将 3K 帧缩至 32x18 时因最近邻混叠在锐利边沿误报差异（如 +54px 裁切边界）
+        ctx.interpolationQuality = .high
+        ctx.draw(target, in: CGRect(x: 0, y: 0, width: gw, height: gh))
         guard let raw = ctx.data else { return nil }
         let ptr = raw.bindMemory(to: UInt8.self, capacity: gw * gh)
         return Array(UnsafeBufferPointer(start: ptr, count: gw * gh))
     }
-    guard let la = sampleLuma(a), let lb = sampleLuma(b), la.count == lb.count else {
-        return true
+    func diffMetrics(_ la: [UInt8], _ lb: [UInt8]) -> (mean: Double, strong: Int) {
+        var sumDiff = 0
+        var strongDiffPixels = 0
+        for i in 0..<la.count {
+            let d = abs(Int(la[i]) - Int(lb[i]))
+            sumDiff += d
+            if d >= 20 {
+                strongDiffPixels += 1
+            }
+        }
+        return (Double(sumDiff) / Double(la.count), strongDiffPixels)
     }
-    var sumDiff = 0
-    var strongDiffPixels = 0
-    for i in 0..<la.count {
-        let d = abs(Int(la[i]) - Int(lb[i]))
-        sumDiff += d
-        if d >= 20 {
-            strongDiffPixels += 1
+
+    let aw = Double(max(1, a.width))
+    let ah = Double(max(1, a.height))
+    let bw = Double(max(1, b.width))
+    let bh = Double(max(1, b.height))
+    let arA = aw / ah
+    let arB = bw / bh
+    let arRatio = max(arA, arB) / min(arA, arB)
+
+    // 窗口刚发生大幅缩放（宽高比变化 > 8%）时，两帧几何结构不可比；返回 incomparable 交由调用方保留新帧且不立即判死流
+    if arRatio > 1.08 {
+        return .incomparable
+    }
+
+    if arRatio <= 1.01 {
+        guard let la = sampleLuma(a), let lb = sampleLuma(b), la.count == lb.count else {
+            return .different
+        }
+        let m = diffMetrics(la, lb)
+        return (m.mean >= 3.0 || m.strong >= 6) ? .different : .same
+    }
+
+    // 小幅宽高比差异（例如 SCStream 与 screencapture 之间相差共享边栏/标题栏高度）：
+    // 将相对更“高”的一帧按 顶/中/底 等比裁切到另一帧的宽高比后取最小差异，避免静态暂停帧竖向错位误报卡死
+    let tallerImg = arA < arB ? a : b
+    let shorterImg = arA < arB ? b : a
+    let targetAr = Double(max(1, shorterImg.width)) / Double(max(1, shorterImg.height))
+    guard let shorterLuma = sampleLuma(shorterImg) else { return .different }
+
+    let tw = Double(tallerImg.width)
+    let th = Double(tallerImg.height)
+    let cropH = max(1.0, min(th, (tw / targetAr).rounded()))
+    let extra = max(0.0, th - cropH)
+    let candidateRects = [
+        CGRect(x: 0, y: 0, width: tw, height: cropH),
+        CGRect(x: 0, y: (extra * 0.5).rounded(), width: tw, height: cropH),
+        CGRect(x: 0, y: extra, width: tw, height: cropH)
+    ]
+
+    for rect in candidateRects {
+        if let croppedLuma = sampleLuma(tallerImg, cropRect: rect), croppedLuma.count == shorterLuma.count {
+            let m = diffMetrics(croppedLuma, shorterLuma)
+            // 裁切边界可能残留 1-2px 重采样误差，阈值略宽于同比例比对，但远小于真实画面切换差异
+            if m.mean < 4.5 && m.strong < 12 {
+                return .same
+            }
         }
     }
-    let meanDiff = Double(sumDiff) / Double(la.count)
-    return meanDiff >= 3.0 || strongDiffPixels >= 6
+    return .different
+}
+
+func sckCooldownSeconds(forCount count: Int) -> TimeInterval {
+    switch count {
+    case ...1: return 15.0
+    case 2: return 30.0
+    case 3: return 60.0
+    default: return 120.0
+    }
+}
+
+// 累计窗口必须显著大于最大冷却时长（120s）加探测延迟，否则冷却刚结束计数就会被清回 1 导致退避循环回 15s
+let sckStallResetWindowSec: TimeInterval = 300.0
+
+func nextSckStallCount(
+    prev: (count: Int, lastAt: TimeInterval)?,
+    now: TimeInterval,
+    resetWindow: TimeInterval = sckStallResetWindowSec
+) -> Int {
+    guard let prev = prev, (now - prev.lastAt) < resetWindow else {
+        return 1
+    }
+    return prev.count + 1
 }
 
 func normalizeSubtitleForFastDiff(_ text: String, isVariety: Bool) -> String {
@@ -4702,8 +4786,11 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
     private var activeWinSize: CGSize = .zero
     private var latestImage: CGImage?
     private var latestFrameTime: TimeInterval = 0
+    // ScreenCaptureKit 在画面静止/暂停时仅推送 .idle 而不推送 .complete，单独记录心跳避免误判流卡死
+    private var lastHeartbeatTime: TimeInterval = 0
     private var frameSeq: UInt64 = 0
     private var streamErrored: Bool = false
+    private var lastStreamError: String = ""
     private var firstFrameSem: DispatchSemaphore?
 
     func isAudioEnabled() -> Bool {
@@ -4746,12 +4833,21 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
         return streamErrored
     }
 
-    func latestFrame() -> (image: CGImage, age: TimeInterval, seq: UInt64)? {
+    func lastErrorDescription() -> String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return lastStreamError
+    }
+
+    func latestFrame() -> (image: CGImage, age: TimeInterval, heartbeatAge: TimeInterval, seq: UInt64)? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard let img = latestImage else { return nil }
-        let age = Date().timeIntervalSince1970 - latestFrameTime
-        return (img, age, frameSeq)
+        let nowTs = Date().timeIntervalSince1970
+        let age = max(0.0, nowTs - latestFrameTime)
+        let hb = max(latestFrameTime, lastHeartbeatTime)
+        let heartbeatAge = hb > 0 ? max(0.0, nowTs - hb) : age
+        return (img, age, heartbeatAge, frameSeq)
     }
 
     private func makeStreamConfig(for winSize: CGSize, captureAudio: Bool? = nil) -> SCStreamConfiguration {
@@ -4812,13 +4908,28 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
 
         let contentSem = DispatchSemaphore(value: 0)
         var targetScWin: SCWindow? = nil
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
+        var contentErr: Error? = nil
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, err in
+            contentErr = err
             if let wins = content?.windows {
                 targetScWin = wins.first(where: { $0.windowID == wid })
             }
             contentSem.signal()
         }
-        guard contentSem.wait(timeout: .now() + 2.5) == .success, let scWin = targetScWin else {
+        let contentWait = contentSem.wait(timeout: .now() + 2.5)
+        guard contentWait == .success, let scWin = targetScWin else {
+            let reason: String
+            if contentWait != .success {
+                reason = "获取共享窗口列表超时"
+            } else if let err = contentErr {
+                let nsErr = err as NSError
+                reason = "\(nsErr.domain)(\(nsErr.code)): \(err.localizedDescription)"
+            } else {
+                reason = "共享窗口列表中未找到 WindowID \(wid)"
+            }
+            stateLock.lock()
+            self.lastStreamError = reason
+            stateLock.unlock()
             return false
         }
 
@@ -4835,8 +4946,10 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
         self.activeWinSize = winSize
         self.firstFrameSem = firstSem
         self.streamErrored = false
+        self.lastStreamError = ""
         self.latestImage = nil
         self.latestFrameTime = 0
+        self.lastHeartbeatTime = 0
         self.frameSeq = 0
         stateLock.unlock()
 
@@ -4846,6 +4959,7 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
                 try? newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioOutputQueue)
             }
         } catch {
+            let nsErr = error as NSError
             stateLock.lock()
             if self.stream === newStream {
                 self.stream = nil
@@ -4853,6 +4967,7 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.activeWinSize = .zero
             }
             self.firstFrameSem = nil
+            self.lastStreamError = "添加输出失败 \(nsErr.domain)(\(nsErr.code)): \(error.localizedDescription)"
             stateLock.unlock()
             return false
         }
@@ -4865,6 +4980,15 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let startWait = startSem.wait(timeout: .now() + 2.5)
         guard startWait == .success, startErr == nil else {
+            let reason: String
+            if startWait != .success {
+                reason = "startCapture 超时"
+            } else if let err = startErr {
+                let nsErr = err as NSError
+                reason = "\(nsErr.domain)(\(nsErr.code)): \(err.localizedDescription)"
+            } else {
+                reason = "startCapture 未知错误"
+            }
             stateLock.lock()
             if self.stream === newStream {
                 self.stream = nil
@@ -4872,9 +4996,11 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.activeWinSize = .zero
                 self.latestImage = nil
                 self.latestFrameTime = 0
+                self.lastHeartbeatTime = 0
                 self.frameSeq = 0
             }
             self.firstFrameSem = nil
+            self.lastStreamError = reason
             stateLock.unlock()
             // 主动停止可能延迟启动成功的孤儿流，并短暂等待释放避免与 screencapture 冲突
             let orphanSem = DispatchSemaphore(value: 0)
@@ -4906,8 +5032,10 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
         activeWinSize = .zero
         latestImage = nil
         latestFrameTime = 0
+        lastHeartbeatTime = 0
         frameSeq = 0
         streamErrored = false
+        lastStreamError = ""
         let pendingSem = firstFrameSem
         firstFrameSem = nil
         stateLock.unlock()
@@ -4938,6 +5066,13 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
                let rawStatus = attachments[.status] as? Int,
                let status = SCFrameStatus(rawValue: rawStatus),
                status != .complete {
+                if status == .idle {
+                    stateLock.lock()
+                    if self.stream === stream {
+                        self.lastHeartbeatTime = Date().timeIntervalSince1970
+                    }
+                    stateLock.unlock()
+                }
                 return
             }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -4945,13 +5080,15 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
             let vtStatus = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImgOut)
             guard vtStatus == noErr, let img = cgImgOut else { return }
 
+            let nowTs = Date().timeIntervalSince1970
             stateLock.lock()
             guard self.stream === stream else {
                 stateLock.unlock()
                 return
             }
             self.latestImage = img
-            self.latestFrameTime = Date().timeIntervalSince1970
+            self.latestFrameTime = nowTs
+            self.lastHeartbeatTime = nowTs
             self.frameSeq &+= 1
             let sem = self.firstFrameSem
             self.firstFrameSem = nil
@@ -4961,9 +5098,12 @@ final class WindowStreamManager: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let nsErr = error as NSError
+        let desc = "\(nsErr.domain)(\(nsErr.code)): \(error.localizedDescription)"
         stateLock.lock()
         if self.stream === stream {
             self.streamErrored = true
+            self.lastStreamError = desc
         }
         let sem = self.firstFrameSem
         self.firstFrameSem = nil
@@ -5008,11 +5148,23 @@ if args.count >= 2 && args[1] == "--daemon" {
     var lastObservedLiveWid: Int = 0
     var sckFailedWids: [Int: TimeInterval] = [:]
     var sckStallStateByWid: [Int: (count: Int, lastAt: TimeInterval)] = [:]
+    var sckHealthySinceByWid: [Int: TimeInterval] = [:]
+    var sckLastProbeAtByWid: [Int: TimeInterval] = [:]
+    var sckIncomparableCountByWid: [Int: Int] = [:]
+    var sckWasInCooldownByWid: Set<Int> = []
     let sckStaleFallbackAge: TimeInterval = 2.2
+    let sckIdleSanityCheckAge: TimeInterval = 10.0
+    let sckHealthyResetSec: TimeInterval = 15.0
 
     func stopActiveStream() {
         #if canImport(ScreenCaptureKit)
         if #available(macOS 12.3, *), let mgr = scManager as? WindowStreamManager {
+            let activeWid = Int(mgr.currentWindowId())
+            if activeWid > 0 {
+                // 流被停掉后必须重新累计连续健康时长，避免把中断前的时长拼进下一次恢复
+                sckHealthySinceByWid.removeValue(forKey: activeWid)
+                sckIncomparableCountByWid.removeValue(forKey: activeWid)
+            }
             mgr.stop()
         }
         #endif
@@ -5250,11 +5402,22 @@ if args.count >= 2 && args[1] == "--daemon" {
         }
 
         let now = Date().timeIntervalSince1970
+        var sckNotices: [String] = []
+        func emitJSONWithNotices(_ dict: [String: Any]) {
+            if sckNotices.isEmpty {
+                printCompactJSON(dict)
+                return
+            }
+            var out = dict
+            out["sck_notices"] = sckNotices
+            printCompactJSON(out)
+        }
+
         var streamHealthy = false
         #if canImport(ScreenCaptureKit)
         if #available(macOS 12.3, *), let mgr = scManager as? WindowStreamManager {
             if let fr = mgr.latestFrame() {
-                streamHealthy = (mgr.currentWindowId() == CGWindowID(wid) && !mgr.hasError() && fr.age <= sckStaleFallbackAge)
+                streamHealthy = (mgr.currentWindowId() == CGWindowID(wid) && !mgr.hasError() && fr.heartbeatAge <= sckStaleFallbackAge)
             }
         }
         #endif
@@ -5267,16 +5430,28 @@ if args.count >= 2 && args[1] == "--daemon" {
             let metaRes = refreshWindowMetadata(wid: wid, forceFullMeta: (metaCache.wid != wid || (now - metaCache.refreshedAt) >= 6.0))
             if !metaRes.ok {
                 stopActiveStream()
-                printCompactJSON(["error": metaRes.error ?? "未找到目标窗口"])
+                sckFailedWids.removeValue(forKey: wid)
+                sckStallStateByWid.removeValue(forKey: wid)
+                sckHealthySinceByWid.removeValue(forKey: wid)
+                sckLastProbeAtByWid.removeValue(forKey: wid)
+                sckIncomparableCountByWid.removeValue(forKey: wid)
+                sckWasInCooldownByWid.remove(wid)
+                emitJSONWithNotices(["error": metaRes.error ?? "未找到目标窗口"])
                 return
             }
-            // 窗口从离屏/切换空间回到当前屏幕时，若 SCStream 帧已陈旧则主动重建流，避免静默卡死
+            // 窗口从离屏/切换空间回到当前屏幕时，若 SCStream 已长时间无新画面则主动重建流，避免静默卡死
             if prevMetaWid == wid && !prevOnScreen && metaCache.onScreen {
                 #if canImport(ScreenCaptureKit)
                 if #available(macOS 12.3, *), let mgr = scManager as? WindowStreamManager,
                    mgr.currentWindowId() == CGWindowID(wid) {
-                    let age = mgr.latestFrame()?.age ?? 999.0
-                    if age > 1.2 {
+                    let maybeAge = mgr.latestFrame()?.age
+                    let age = maybeAge ?? 999.0
+                    if age > sckStaleFallbackAge {
+                        if let actualAge = maybeAge {
+                            sckNotices.append("ℹ️ 窗口回到当前屏幕且录屏画面已静止 \(String(format: "%.1f", actualAge))s，主动重建 ScreenCaptureKit 流")
+                        } else {
+                            sckNotices.append("ℹ️ 窗口回到当前屏幕且尚未收到首帧，主动重建 ScreenCaptureKit 流")
+                        }
                         stopActiveStream()
                     }
                 }
@@ -5300,30 +5475,67 @@ if args.count >= 2 && args[1] == "--daemon" {
         var captureSource = "screencapture"
         var curSeq: UInt64 = 0
         var staleSckFrame: CGImage? = nil
+        var staleSckSeq: UInt64 = 0
 
         #if canImport(ScreenCaptureKit)
         if #available(macOS 12.3, *), let mgr = scManager as? WindowStreamManager {
             let cooldownUntil = sckFailedWids[wid] ?? 0
             if now >= cooldownUntil {
+                if sckWasInCooldownByWid.remove(wid) != nil {
+                    sckNotices.append("ℹ️ ScreenCaptureKit 冷却结束，正在尝试恢复常驻流")
+                }
+                if mgr.currentWindowId() == CGWindowID(wid) && mgr.hasError() {
+                    sckHealthySinceByWid.removeValue(forKey: wid)
+                    sckIncomparableCountByWid.removeValue(forKey: wid)
+                    let errDesc = mgr.lastErrorDescription()
+                    let detail = errDesc.isEmpty ? "未知原因" : errDesc
+                    sckNotices.append("⚠️ ScreenCaptureKit 常驻流中断（\(detail)），正在尝试恢复")
+                }
                 let ensured = mgr.ensureStream(wid: CGWindowID(wid), expectedSize: expectedSize)
                 if ensured {
                     if let fr = mgr.latestFrame() {
-                        if !fastSub && fr.age > sckStaleFallbackAge {
-                            // SCStream 超过 2.2s 未产出新帧：全量周期改走 screencapture 核验，防止静默卡死导致一直写盘旧帧
+                        let isHeartbeatStale = fr.heartbeatAge > sckStaleFallbackAge
+                        let lastProbeAt = sckLastProbeAtByWid[wid] ?? 0
+                        let isIdleProbeDue = !fastSub && fr.age > sckIdleSanityCheckAge && (now - lastProbeAt) >= sckIdleSanityCheckAge
+                        if !fastSub && (isHeartbeatStale || isIdleProbeDue) {
+                            // 心跳中断 > 2.2s 或持续静止满 10s：做一次 screencapture 核验（.idle 心跳活跃时低频抽检，避免暂停期间反复误杀）
+                            sckHealthySinceByWid.removeValue(forKey: wid)
                             staleSckFrame = fr.image
+                            staleSckSeq = fr.seq
+                            sckLastProbeAtByWid[wid] = now
                         } else {
                             capturedImg = fr.image
                             curSeq = fr.seq
                             captureSource = "sck_stream"
+                            if fr.age <= sckStaleFallbackAge {
+                                sckIncomparableCountByWid.removeValue(forKey: wid)
+                                if let healthySince = sckHealthySinceByWid[wid] {
+                                    if (now - healthySince) >= sckHealthyResetSec {
+                                        sckStallStateByWid.removeValue(forKey: wid)
+                                        sckFailedWids.removeValue(forKey: wid)
+                                    }
+                                } else {
+                                    sckHealthySinceByWid[wid] = now
+                                }
+                            } else {
+                                // 暂停或静止期间不保留健康起点，防止把暂停时长算进“连续健康 15s”
+                                sckHealthySinceByWid.removeValue(forKey: wid)
+                            }
                         }
                     }
                     // 若流已成功启动但窗口暂时静止尚未吐出首帧，本次由 screencapture 兜底，不拉黑且保留流供下一拍复用
                 } else {
+                    let errDesc = mgr.lastErrorDescription()
                     mgr.stop()
-                    let prevStall = sckStallStateByWid[wid]
-                    let newCount = (prevStall != nil && (now - prevStall!.lastAt) < 120.0) ? (prevStall!.count + 1) : 1
+                    sckHealthySinceByWid.removeValue(forKey: wid)
+                    sckIncomparableCountByWid.removeValue(forKey: wid)
+                    let newCount = nextSckStallCount(prev: sckStallStateByWid[wid], now: now)
                     sckStallStateByWid[wid] = (count: newCount, lastAt: now)
-                    sckFailedWids[wid] = now + (newCount >= 2 ? 600.0 : 30.0)
+                    let cd = sckCooldownSeconds(forCount: newCount)
+                    sckFailedWids[wid] = now + cd
+                    sckWasInCooldownByWid.insert(wid)
+                    let detail = errDesc.isEmpty ? "未知原因" : errDesc
+                    sckNotices.append("⚠️ ScreenCaptureKit 启动失败（\(detail)），暂退回截图兜底 \(Int(cd)) 秒后重试")
                 }
             }
         }
@@ -5331,22 +5543,69 @@ if args.count >= 2 && args[1] == "--daemon" {
 
         if capturedImg == nil {
             if let fb = captureViaScreencaptureFallback(wid: wid, outPath: outImgPath) {
-                capturedImg = fb.0
-                capturedSrc = fb.1
-                screencaptureTmpPath = fb.2
-                captureSource = "screencapture"
-                if let staleImg = staleSckFrame, imagesDifferVisually(fb.0, staleImg) {
-                    // 窗口实际画面已变化但 SCStream 长时间未推送新帧：判定为流卡死，重置流并在多次卡死后长冷却退回 screencapture，避免反复重启系统共享弹窗
-                    stopActiveStream()
-                    let prevStall = sckStallStateByWid[wid]
-                    let newCount = (prevStall != nil && (now - prevStall!.lastAt) < 120.0) ? (prevStall!.count + 1) : 1
-                    sckStallStateByWid[wid] = (count: newCount, lastAt: now)
-                    if newCount >= 2 {
-                        sckFailedWids[wid] = now + 600.0
+                if let staleImg = staleSckFrame {
+                    switch compareImagesVisually(fb.0, staleImg) {
+                    case .different:
+                        // 窗口实际画面已变化但 SCStream 长时间未推送新帧：判定为真卡死，先重建一次，连续确认卡死再短退避冷却
+                        sckIncomparableCountByWid.removeValue(forKey: wid)
+                        capturedImg = fb.0
+                        capturedSrc = fb.1
+                        screencaptureTmpPath = fb.2
+                        captureSource = "screencapture"
+                        stopActiveStream()
+                        let newCount = nextSckStallCount(prev: sckStallStateByWid[wid], now: now)
+                        sckStallStateByWid[wid] = (count: newCount, lastAt: now)
+                        if newCount >= 2 {
+                            let cd = sckCooldownSeconds(forCount: newCount)
+                            sckFailedWids[wid] = now + cd
+                            sckWasInCooldownByWid.insert(wid)
+                            sckNotices.append("⚠️ 检测到 ScreenCaptureKit 流连续 \(newCount) 次画面滞后，暂退回截图兜底 \(Int(cd)) 秒后自动恢复")
+                        } else {
+                            sckNotices.append("⚠️ 检测到 ScreenCaptureKit 流画面滞后，正在重建常驻流（第 1 次）")
+                        }
+                    case .incomparable:
+                        // 窗口刚大幅缩放（宽高比变化 > 8%）：保留并使用新截图防止旧比例画面死锁，连续多次未追上再触发重建/退避
+                        capturedImg = fb.0
+                        capturedSrc = fb.1
+                        screencaptureTmpPath = fb.2
+                        captureSource = "screencapture"
+                        let incCount = (sckIncomparableCountByWid[wid] ?? 0) + 1
+                        if incCount >= 2 {
+                            stopActiveStream()
+                            let newCount = nextSckStallCount(prev: sckStallStateByWid[wid], now: now)
+                            sckStallStateByWid[wid] = (count: newCount, lastAt: now)
+                            if newCount >= 2 {
+                                let cd = sckCooldownSeconds(forCount: newCount)
+                                sckFailedWids[wid] = now + cd
+                                sckWasInCooldownByWid.insert(wid)
+                                sckNotices.append("⚠️ 窗口缩放后 ScreenCaptureKit 连续未更新至新比例，暂退回截图兜底 \(Int(cd)) 秒后自动恢复")
+                            } else {
+                                sckNotices.append("ℹ️ 窗口缩放后 ScreenCaptureKit 连续 \(incCount) 次未更新至新比例，正在重建常驻流")
+                            }
+                        } else {
+                            sckIncomparableCountByWid[wid] = incCount
+                        }
+                    case .same:
+                        // 核验后确认窗口画面确实静止/暂停：丢弃兜底截图并保留 SCStream 帧与音频缓存，避免尺寸微差污染对比
+                        sckIncomparableCountByWid.removeValue(forKey: wid)
+                        try? FileManager.default.removeItem(atPath: fb.2)
+                        capturedImg = staleImg
+                        curSeq = staleSckSeq
+                        captureSource = "sck_stream"
                     }
+                } else {
+                    capturedImg = fb.0
+                    capturedSrc = fb.1
+                    screencaptureTmpPath = fb.2
+                    captureSource = "screencapture"
                 }
+            } else if let staleImg = staleSckFrame {
+                // 兜底截图瞬时失败但常驻流仍有最近帧时先复用旧帧，避免把暂停/偶发失败报成权限报错
+                capturedImg = staleImg
+                curSeq = staleSckSeq
+                captureSource = "sck_stream"
             } else {
-                printCompactJSON([
+                emitJSONWithNotices([
                     "error": "截取窗口失败（WindowID: \(wid)，应用: \(metaCache.owner)），请检查「系统设置 -> 隐私与安全性 -> 屏幕录制」是否已授权",
                     "window_id": wid,
                     "owner": metaCache.owner,
@@ -5377,7 +5636,7 @@ if args.count >= 2 && args[1] == "--daemon" {
         if fastSub && captureSource == "sck_stream" {
             // 若 SCStream 未推送新帧（窗口画面完全静止），零开销直接返回
             if curSeq != 0 && curSeq == lastFastFrameSeq {
-                printCompactJSON([
+                emitJSONWithNotices([
                     "ok": true,
                     "fast_noop": true,
                     "window_id": wid,
@@ -5435,7 +5694,7 @@ if args.count >= 2 && args[1] == "--daemon" {
                let ipcPayload = ipcStateFast.ipcPayload,
                !ipcPayload.trackListComplete {
                 // 本拍 track-list 半包/超时：直接回传标记并跳过 OCR，避免在 emb:: 与 live:: 间震荡
-                printCompactJSON([
+                emitJSONWithNotices([
                     "ok": true,
                     "fast_noop": true,
                     "window_id": wid,
@@ -5461,7 +5720,7 @@ if args.count >= 2 && args[1] == "--daemon" {
                 // 权威文本字幕做精确字符串判变（不用面向 OCR 的模糊相似度/1.8s 防抖，防止吞掉短 A->B->A 台词）
                 let shouldPromote = ipcPayload.isPaused || (!ipcSubFlat.isEmpty && ipcSubFlat != lastSubFlat)
                 if !shouldPromote {
-                    printCompactJSON([
+                    emitJSONWithNotices([
                         "ok": true,
                         "fast_noop": true,
                         "window_id": wid,
@@ -5487,7 +5746,7 @@ if args.count >= 2 && args[1] == "--daemon" {
                     prevCells: &prevFastCells
                 )
                 if fastRes.skipped {
-                    printCompactJSON([
+                    emitJSONWithNotices([
                         "ok": true,
                         "fast_noop": true,
                         "window_id": wid,
@@ -5508,7 +5767,7 @@ if args.count >= 2 && args[1] == "--daemon" {
                     isVariety: (effectiveMode == "variety")
                 ))
                 if !shouldPromote {
-                    printCompactJSON([
+                    emitJSONWithNotices([
                         "ok": true,
                         "fast_noop": true,
                         "window_id": wid,
@@ -5673,7 +5932,7 @@ if args.count >= 2 && args[1] == "--daemon" {
         if let ipcPayload = ipcState?.ipcPayload {
             resDict["ipc_playback"] = ipcPayload.toDict()
         }
-        printCompactJSON(resDict)
+        emitJSONWithNotices(resDict)
         }
     }
 
