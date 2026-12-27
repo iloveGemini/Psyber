@@ -238,6 +238,7 @@ class AppController {
 
   /// NG-4：召回评测浮条默认关闭，仅在用户主动开启评测模式后呈现。
   final ValueNotifier<bool> recallEvalModeNotifier = ValueNotifier<bool>(false);
+  int _recallEvalModeRev = 0;
 
   /// 外观日夜模式：默认跟随系统，支持随时手动切换。
   final ValueNotifier<ThemeMode> themeModeNotifier =
@@ -705,6 +706,7 @@ class AppController {
     final profile = profileNotifier.value;
     if (profile == null) return null;
     final startRev = _memoryMcpRev;
+    final startRecallEvalRev = _recallEvalModeRev;
     try {
       final snap = await _api.getSettings(profile);
       if (!_disposed) {
@@ -713,6 +715,9 @@ class AppController {
         // 避免在途旧快照覆盖刚收到的 memory_mcp.updated SSE 实时状态
         if (syncMemoryMcp && startRev == _memoryMcpRev) {
           memoryMcpActiveNotifier.value = snap.memoryMcp.enabled;
+        }
+        if (startRecallEvalRev == _recallEvalModeRev) {
+          recallEvalModeNotifier.value = snap.recallEvalMode;
         }
         perceptionReporter.syncConfiguration(
           triggerImmediate: snap.perception.enabled && !wasEnabled,
@@ -736,11 +741,17 @@ class AppController {
   Future<SettingsSnapshot?> patchSettings(Map<String, dynamic> patch) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
+    final touchesRecallEval = patch.containsKey('recallEvalMode');
+    final startRecallEvalRev =
+        touchesRecallEval ? ++_recallEvalModeRev : _recallEvalModeRev;
     final snap = await _api.updateSettings(profile, patch);
     if (_disposed) return snap;
     settingsNotifier.value = snap;
     _memoryMcpRev += 1;
     memoryMcpActiveNotifier.value = snap.memoryMcp.enabled;
+    if (touchesRecallEval && startRecallEvalRev == _recallEvalModeRev) {
+      recallEvalModeNotifier.value = snap.recallEvalMode;
+    }
     perceptionReporter.syncConfiguration(
       triggerImmediate: patch.containsKey('perception') && snap.perception.enabled,
     );
@@ -887,6 +898,7 @@ class AppController {
     contextUsageNotifier.value = null;
     pendingModelSwitchNotifier.value = null;
     memoryMcpActiveNotifier.value = false;
+    recallEvalModeNotifier.value = false;
     settingsNotifier.value = null;
     activeActivityNotifier.value = null;
     cinemaBridgeNotifier.value = null;
@@ -3110,6 +3122,14 @@ class AppController {
     return _api.getTurnRecall(profile, turnId);
   }
 
+  Future<TurnRecallSnapshot> loadTurnRecallDetail(String turnId) async {
+    final profile = profileNotifier.value;
+    if (profile == null) {
+      return const TurnRecallSnapshot(items: <RecallTraceItem>[]);
+    }
+    return _api.getTurnRecallDetail(profile, turnId);
+  }
+
   Future<void> submitRecallFeedback({
     required String turnId,
     required String verdict,
@@ -3128,7 +3148,34 @@ class AppController {
   }
 
   void toggleRecallEvalMode(bool enabled) {
+    final previous = recallEvalModeNotifier.value;
+    if (previous == enabled) return;
+    final rev = ++_recallEvalModeRev;
     recallEvalModeNotifier.value = enabled;
+    unawaited(_persistRecallEvalMode(enabled, previous, rev));
+  }
+
+  Future<void> _persistRecallEvalMode(
+    bool enabled,
+    bool previous,
+    int rev,
+  ) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return;
+    try {
+      final snap = await _api.updateSettings(profile, {
+        'recallEvalMode': enabled,
+      });
+      if (_disposed) return;
+      settingsNotifier.value = snap;
+      if (rev == _recallEvalModeRev) {
+        recallEvalModeNotifier.value = snap.recallEvalMode;
+      }
+    } catch (_) {
+      if (!_disposed && rev == _recallEvalModeRev) {
+        recallEvalModeNotifier.value = previous;
+      }
+    }
   }
 
   /// 一键从伴看采集服务最近 60 秒内存缓存捞回刚刚剧声并挂到待发区（供伴看条与全屏悬浮窗共用）。

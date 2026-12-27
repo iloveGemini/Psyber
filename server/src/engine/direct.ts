@@ -2182,7 +2182,7 @@ export class DirectEngine {
       ...(unreadNotesCount > 0 ? [`notes="${unreadNotesCount}"`] : []),
       ...(opts.urgent ? [`urgent="true"`] : []),
       ...(cfg.userStatus?.undisturbed ? [`user_dnd="true"`] : []),
-      ...(cfg.recallEvalNoticeResident ? [`eval_mode="true"`] : []),
+      ...(cfg.recallEvalMode && cfg.recallEvalNoticeResident ? [`eval_mode="true"`] : []),
     ].join(" ");
     const ctxBlocks: string[] = [`<runtime ${runtimeAttrs} />`];
 
@@ -2249,7 +2249,7 @@ export class DirectEngine {
       if (musicLine) ctxBlocks.push(musicLine);
     }
 
-    if (cfg.recallEvalNoticeResident) {
+    if (cfg.recallEvalMode && cfg.recallEvalNoticeResident) {
       ctxBlocks.push(
         `<eval_notice>${userLabel}当前开启了召回评测检视模式，可能会查看本轮召回的记忆卡片清单并做标注。</eval_notice>`,
       );

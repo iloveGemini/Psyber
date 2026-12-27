@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS recall_traces (
   kw_score      REAL NOT NULL DEFAULT 0,
   rerank_score  REAL,
   final_score   REAL NOT NULL DEFAULT 0,
+  excerpt       TEXT,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_recall_traces_turn    ON recall_traces(turn_id);
@@ -676,5 +677,12 @@ export function runMigrations(db: Database, nowMs: number): void {
   if (!v18) {
     db.exec(MIGRATION_018_MUSIC_PHASE2);
     db.query("INSERT INTO _migrations (version, applied_at) VALUES (18, ?)").run(nowMs);
+  }
+
+  const hasRecallTraceExcerpt = db
+    .query("SELECT 1 FROM pragma_table_info('recall_traces') WHERE name = 'excerpt'")
+    .get();
+  if (!hasRecallTraceExcerpt) {
+    db.exec("ALTER TABLE recall_traces ADD COLUMN excerpt TEXT;");
   }
 }

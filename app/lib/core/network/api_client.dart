@@ -220,6 +220,14 @@ abstract class PsyberApiClient {
     String turnId,
   );
 
+  Future<TurnRecallSnapshot> getTurnRecallDetail(
+    ConnectionProfile profile,
+    String turnId,
+  ) async {
+    final items = await getTurnRecall(profile, turnId);
+    return TurnRecallSnapshot(items: items);
+  }
+
   Future<void> submitRecallFeedback(
     ConnectionProfile profile, {
     required String turnId,
@@ -1908,6 +1916,15 @@ class HttpPsyberApiClient implements PsyberApiClient {
     ConnectionProfile profile,
     String turnId,
   ) async {
+    final detail = await getTurnRecallDetail(profile, turnId);
+    return detail.items;
+  }
+
+  @override
+  Future<TurnRecallSnapshot> getTurnRecallDetail(
+    ConnectionProfile profile,
+    String turnId,
+  ) async {
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/turns/$turnId/recall',
     );
@@ -1917,11 +1934,17 @@ class HttpPsyberApiClient implements PsyberApiClient {
       bearerToken: profile.token,
     );
     final raw = json['items'];
-    if (raw is! List<dynamic>) return const <RecallTraceItem>[];
-    return raw
-        .whereType<Map<String, dynamic>>()
-        .map(RecallTraceItem.fromJson)
-        .toList(growable: false);
+    final items = raw is List<dynamic>
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(RecallTraceItem.fromJson)
+            .toList(growable: false)
+        : const <RecallTraceItem>[];
+    final rawLog = json['log'];
+    final log = rawLog is Map<String, dynamic>
+        ? TurnRecallLogView.fromJson(rawLog)
+        : null;
+    return TurnRecallSnapshot(items: items, log: log);
   }
 
   @override

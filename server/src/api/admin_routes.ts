@@ -213,6 +213,7 @@ function sanitizeSettings(
       moodText: cfg.residentStatus?.moodText ?? cfg.door.note ?? null,
       updatedAt: cfg.residentStatus?.updatedAt ?? 0,
     },
+    recallEvalMode: Boolean(cfg.recallEvalMode),
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
     persistSessionBaseline: cfg.persistSessionBaseline !== false,
@@ -1328,6 +1329,7 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
       memoryMcp?: Partial<MemoryMcpConfig>;
       disabledTools?: string[];
       revokeDeviceIds?: string[];
+      recallEvalMode?: boolean;
       recallEvalNoticeResident?: boolean;
       dynamicStyleAnchor?: boolean;
       persistSessionBaseline?: boolean;
@@ -1791,6 +1793,9 @@ export function registerAdminRoutes(app: Hono, deps: AppDeps): void {
     const prevMemoryMcpEnabled = Boolean(cfg.memoryMcp?.enabled);
     if (typeof body.timezone === "string" && body.timezone.trim()) {
       cfg.timezone = body.timezone.trim();
+    }
+    if (typeof body.recallEvalMode === "boolean") {
+      cfg.recallEvalMode = body.recallEvalMode;
     }
     if (typeof body.recallEvalNoticeResident === "boolean") {
       cfg.recallEvalNoticeResident = body.recallEvalNoticeResident;

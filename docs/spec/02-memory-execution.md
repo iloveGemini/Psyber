@@ -248,11 +248,12 @@ CREATE TABLE recall_traces (
   query         TEXT NOT NULL,
   activity_hint TEXT,
   card_path     TEXT NOT NULL,
-  track         TEXT NOT NULL,                 -- same_activity | cross_vector | daily_recent | linked_hop
+  track         TEXT NOT NULL,                 -- same_activity | cross_vector | daily_recent | entity_direct | cold_direct | linked_hop | verbatim_event
   sem_score     REAL NOT NULL DEFAULT 0,
   kw_score      REAL NOT NULL DEFAULT 0,
   rerank_score  REAL,
   final_score   REAL NOT NULL DEFAULT 0,
+  excerpt       TEXT,
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX idx_recall_traces_turn    ON recall_traces(turn_id);
@@ -578,7 +579,7 @@ const FILLER_EXACT = new Set([
 
 ### 9.1 线上留痕与标注契约
 
-1. **自动留痕**：每轮非短路主对话完成双轨召回后，将所有最终入选卡片写入 `recall_traces`（**严禁记录 `private/`**），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开。
+1. **自动留痕**：每轮非短路主对话完成召回后，将所有最终入选卡片与命中原话写入 `recall_traces`（含 `excerpt` 摘要，**严禁记录 `private/`**），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开，返回 `items`（含 `excerpt`、脱敏后 `fullContent`、原话可读标题）与当轮门控/候选 `log`。
 2. **标注三态语义（`POST /api/v1/recall/feedback`）**：
    - `useful`（准）：对本轮回复确有帮助的命中卡（必填 `cardPath`）；
    - `noisy`（噪声）：与当下语境无关或令人出戏的误召卡（必填 `cardPath`）；

@@ -2230,8 +2230,8 @@ export async function recallMemories(opts: {
     const insert = db.query(
       `INSERT INTO recall_traces (
         turn_id, session_id, query, activity_hint, card_path,
-        track, sem_score, kw_score, rerank_score, final_score, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const touchAccess = db.query(
       `UPDATE card_index
@@ -2252,6 +2252,7 @@ export async function recallMemories(opts: {
           item.kwScore,
           item.rerankScore ?? null,
           item.finalScore,
+          item.excerpt || null,
           nowMs,
         );
         touchAccess.run(nowMs, nowMs, item.path);
@@ -2268,6 +2269,7 @@ export async function recallMemories(opts: {
           v.kwScore,
           v.rerankScore,
           v.rerankScore,
+          v.snippet || null,
           nowMs,
         );
       }
@@ -2330,7 +2332,7 @@ export function cloneTurnRecallTraces(
   const rows = db
     .query(
       `SELECT session_id, query, activity_hint, card_path, track,
-              sem_score, kw_score, rerank_score, final_score
+              sem_score, kw_score, rerank_score, final_score, excerpt
        FROM recall_traces
        WHERE turn_id = ?
        ORDER BY id ASC`,
@@ -2345,6 +2347,7 @@ export function cloneTurnRecallTraces(
     kw_score: number;
     rerank_score: number | null;
     final_score: number;
+    excerpt: string | null;
   }>;
   if (rows.length === 0) return 0;
   const existing = db
@@ -2354,8 +2357,8 @@ export function cloneTurnRecallTraces(
   const insert = db.query(
     `INSERT INTO recall_traces (
       turn_id, session_id, query, activity_hint, card_path,
-      track, sem_score, kw_score, rerank_score, final_score, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const tx = db.transaction(() => {
     for (const r of rows) {
@@ -2370,6 +2373,7 @@ export function cloneTurnRecallTraces(
         r.kw_score,
         r.rerank_score,
         r.final_score,
+        r.excerpt,
         nowMs,
       );
     }
@@ -2378,7 +2382,29 @@ export function cloneTurnRecallTraces(
   return rows.length;
 }
 
-export function getTurnRecallTraces(db: Database, turnId: string): Array<{
+function formatLocalMonthDay(tsMs: number, timeZone?: string): string {
+  const formatWith = (tz?: string) => {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      ...(tz ? { timeZone: tz } : {}),
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date(tsMs));
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    return m && d ? `${m}-${d}` : "";
+  };
+  try {
+    return formatWith(timeZone || "UTC");
+  } catch {
+    return formatWith("UTC");
+  }
+}
+
+export function getTurnRecallTraces(
+  db: Database,
+  turnId: string,
+  opts?: { dataDir?: string; timeZone?: string },
+): Array<{
   cardPath: string;
   title: string;
   track: string;
@@ -2386,12 +2412,15 @@ export function getTurnRecallTraces(db: Database, turnId: string): Array<{
   kwScore: number;
   rerankScore: number | null;
   finalScore: number;
+  excerpt: string;
+  fullContent?: string;
   feedback?: string;
 }> {
   const rows = db
     .query(
       `SELECT r.card_path, COALESCE(c.title, r.card_path) AS title,
               r.track, r.sem_score, r.kw_score, r.rerank_score, r.final_score,
+              r.excerpt,
               (SELECT f.verdict FROM recall_feedback f
                WHERE f.turn_id = r.turn_id AND f.card_path = r.card_path
                ORDER BY f.id DESC LIMIT 1) AS feedback
@@ -2408,19 +2437,112 @@ export function getTurnRecallTraces(db: Database, turnId: string): Array<{
     kw_score: number;
     rerank_score: number | null;
     final_score: number;
+    excerpt: string | null;
     feedback: string | null;
   }>;
 
-  return rows.map((r) => ({
-    cardPath: r.card_path,
-    title: r.title,
-    track: r.track,
-    semScore: r.sem_score,
-    kwScore: r.kw_score,
-    rerankScore: r.rerank_score,
-    finalScore: r.final_score,
-    ...(r.feedback ? { feedback: r.feedback } : {}),
-  }));
+  return rows.map((r) => {
+    let title = r.title;
+    let excerpt = (r.excerpt ?? "").trim();
+    let fullContent: string | undefined;
+
+    if (r.card_path.startsWith(VERBATIM_PATH_PREFIX)) {
+      const anchorSeq = Number(r.card_path.slice(VERBATIM_PATH_PREFIX.length));
+      const validSeq = Number.isInteger(anchorSeq) && anchorSeq > 0;
+      title = validSeq ? `历史原话 #${anchorSeq}` : "历史原话";
+      if (validSeq) {
+        const anchor = db
+          .query(
+            `SELECT session_id, seq, role, content, created_at
+             FROM events
+             WHERE seq = ? AND status = 'active'
+               AND role IN ('user', 'assistant')
+               AND kind IN ('chat', 'wake', 'door_note')
+               AND content != '[SILENT]'
+             LIMIT 1`,
+          )
+          .get(anchorSeq) as {
+          session_id: string;
+          seq: number;
+          role: string;
+          content: string;
+          created_at: number;
+        } | null;
+        if (anchor) {
+          const md = formatLocalMonthDay(anchor.created_at, opts?.timeZone);
+          if (md) title = `历史原话 · ${md} #${anchorSeq}`;
+          const around = db
+            .query(
+              `SELECT seq, role, content
+               FROM events
+               WHERE session_id = ? AND status = 'active'
+                 AND role IN ('user', 'assistant')
+                 AND kind IN ('chat', 'wake', 'door_note')
+                 AND content != '[SILENT]'
+                 AND seq BETWEEN ? AND ?
+               ORDER BY seq ASC`,
+            )
+            .all(anchor.session_id, Math.max(1, anchorSeq - 2), anchorSeq + 2) as Array<{
+            seq: number;
+            role: string;
+            content: string;
+          }>;
+          const formatEventLine = (ev: { seq: number; role: string; content: string }, mark: boolean) => {
+            const speaker = ev.role === "assistant" ? "Psyber" : "对方";
+            const safeText = clipForGate(redactSecrets(ev.content).text.replace(/\s+/g, " ").trim(), 600);
+            const prefix = mark ? "▶ " : "";
+            return `${prefix}[#${ev.seq}] ${speaker}：${safeText}`;
+          };
+          if (around.length > 0) {
+            fullContent = around.map((ev) => formatEventLine(ev, ev.seq === anchorSeq)).join("\n");
+          }
+          if (!excerpt) {
+            const near = around.filter((ev) => Math.abs(ev.seq - anchorSeq) <= 1);
+            const joined = (near.length > 0 ? near : [anchor])
+              .map((ev) => {
+                const speaker = ev.role === "assistant" ? "Psyber" : "对方";
+                const safeText = clipForGate(redactSecrets(ev.content).text.replace(/\s+/g, " ").trim(), 200);
+                return `${speaker}：${safeText}`;
+              })
+              .join(" / ");
+            excerpt = clipForGate(joined, 360);
+          }
+        }
+      }
+      if (!fullContent && excerpt) {
+        fullContent = excerpt;
+      }
+    } else if (opts?.dataDir) {
+      const safeFile = resolveSafeMemoryCardFile(opts.dataDir, r.card_path);
+      if (safeFile) {
+        try {
+          const raw = fsSync.readFileSync(safeFile, "utf8");
+          const body = redactSecrets(stripFrontmatter(raw)).text.trim();
+          if (body) {
+            if (!excerpt) {
+              excerpt = clipForGate(body.replace(/\s+/g, " "), 360);
+            }
+            fullContent = body.length > 4000 ? `${body.slice(0, 3999)}…` : body;
+          }
+        } catch {
+          // 忽略卡片已被删除或不可读的情况
+        }
+      }
+    }
+
+    return {
+      cardPath: r.card_path,
+      title,
+      track: r.track,
+      semScore: r.sem_score,
+      kwScore: r.kw_score,
+      rerankScore: r.rerank_score,
+      finalScore: r.final_score,
+      excerpt,
+      ...(fullContent ? { fullContent } : {}),
+      ...(r.feedback ? { feedback: r.feedback } : {}),
+    };
+  });
 }
 
 export type RecallOutcome =

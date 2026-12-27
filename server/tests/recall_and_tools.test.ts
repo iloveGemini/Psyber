@@ -9,6 +9,7 @@ import { extractMarkdownLinks } from "../src/memory/index.ts";
 import {
   DECISION_TIMEOUT_RECALL_NOTICE,
   getTurnRecallLog,
+  getTurnRecallTraces,
   parseRecallGatePrompt,
   recallMemories,
   type EmbeddingClient,
@@ -1498,5 +1499,121 @@ describe("Ring 1 切片 2: 极简 3 步召回、三层工具注册中心与 SSE 
     const nanLimitOut = registry.searchExtendedTools("demo.tool", Number.NaN);
     expect(nanLimitOut).toContain("demo.tool_01");
     expect(nanLimitOut).toContain("demo.tool_08");
+  });
+
+  test("召回评测优化：recallEvalMode 持久化 + recall_traces 返回摘要、全文与原话可读标题", async () => {
+    const testCtx = await createTestContext();
+    try {
+      const { db, dataDir, authToken } = testCtx;
+      const sessionId = "sess-eval-preview";
+      const app = createApp({
+        version: "0.1.0",
+        clock: testCtx.clock,
+        getConfig: () => testCtx.config,
+        events: testCtx.events,
+        getActiveSessionId: () => sessionId,
+        db,
+        dataDir,
+      });
+
+      // 1) GET / PATCH /api/v1/settings 持久化 recallEvalMode
+      const getInitial = await app.request("/api/v1/settings", {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      expect(getInitial.status).toBe(200);
+      expect((await getInitial.json()).recallEvalMode).toBe(false);
+
+      const patchRes = await app.request("/api/v1/settings", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ recallEvalMode: true, recallEvalNoticeResident: true }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchedJson = await patchRes.json();
+      expect(patchedJson.settings.recallEvalMode).toBe(true);
+      expect(patchedJson.settings.recallEvalNoticeResident).toBe(true);
+
+      const reloadedCfg = await loadOrCreateConfig(dataDir, testCtx.clock.now());
+      expect(reloadedCfg.recallEvalMode).toBe(true);
+      expect(reloadedCfg.recallEvalNoticeResident).toBe(true);
+
+      // 2) 准备一张记忆卡片 + 一组原话事件，验证 getTurnRecallTraces 与 /api/v1/turns/:turnId/recall
+      const cardRelPath = "episodes/2026/12/26/ep-hotpot.md";
+      const cardAbsPath = path.join(dataDir, "memory", cardRelPath);
+      await fs.mkdir(path.dirname(cardAbsPath), { recursive: true });
+      await fs.writeFile(
+        cardAbsPath,
+        "---\ntitle: 12-26 暗格红油火锅\n---\n\n昨晚一起吃了红油火锅，点了一份嫩牛肉和鸭肠。密钥 sk-proj-abc1234567890XYZ9876543210abcdef 不应明文暴露。\n",
+        "utf8",
+      );
+      const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+      await testCtx.index.reindexAll();
+
+      const anchorSeq = 4060;
+      db.query(
+        `INSERT INTO events (id, seq, session_id, role, kind, content, created_at, status)
+         VALUES (?, ?, ?, 'system', 'system', ?, ?, 'active')`,
+      ).run("ev-4059", anchorSeq - 1, sessionId, "内部系统提示不应泄露", nowMs - 1000);
+      db.query(
+        `INSERT INTO events (id, seq, session_id, role, kind, content, created_at, status)
+         VALUES (?, ?, ?, 'user', 'chat', ?, ?, 'active')`,
+      ).run("ev-4060", anchorSeq, sessionId, "昨天点的是特辣红油锅底吗？", nowMs);
+      db.query(
+        `INSERT INTO events (id, seq, session_id, role, kind, content, created_at, status)
+         VALUES (?, ?, ?, 'assistant', 'chat', ?, ?, 'active')`,
+      ).run("ev-4061", anchorSeq + 1, sessionId, "对，当时还加了一份毛肚。", nowMs + 1000);
+      db.query(
+        `INSERT INTO events (id, seq, session_id, role, kind, content, created_at, status)
+         VALUES (?, ?, ?, 'assistant', 'chat', ?, ?, 'active')`,
+      ).run("ev-4062", anchorSeq + 2, sessionId, "[SILENT]", nowMs + 2000);
+
+      const turnId = "turn_eval_preview_01";
+      db.query(
+        `INSERT INTO recall_traces (
+          turn_id, session_id, query, activity_hint, card_path,
+          track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
+        ) VALUES (?, ?, '火锅', NULL, ?, 'daily_recent', 0.8, 0.5, 0.9, 0.85, ?, ?)`,
+      ).run(turnId, sessionId, cardRelPath, "昨晚一起吃了红油火锅", nowMs);
+      // 模拟历史旧数据：excerpt 为 NULL 的 verbatim 记录，检验兜底拼接与可读标题
+      db.query(
+        `INSERT INTO recall_traces (
+          turn_id, session_id, query, activity_hint, card_path,
+          track, sem_score, kw_score, rerank_score, final_score, excerpt, created_at
+        ) VALUES (?, ?, '火锅', NULL, ?, 'verbatim_event', 0, 0.6, 0.88, 0.88, NULL, ?)`,
+      ).run(turnId, sessionId, `verbatim:#${anchorSeq}`, nowMs);
+
+      const traces = getTurnRecallTraces(db, turnId, { dataDir, timeZone: "UTC" });
+      expect(traces.length).toBe(2);
+      expect(traces[0]!.title).toBe("12-26 暗格红油火锅");
+      expect(traces[0]!.excerpt).toBe("昨晚一起吃了红油火锅");
+      expect(traces[0]!.fullContent).toContain("点了一份嫩牛肉和鸭肠");
+      expect(traces[0]!.fullContent).not.toContain("title:");
+      expect(traces[0]!.fullContent).not.toContain("sk-proj-abc1234567890XYZ9876543210abcdef");
+      expect(traces[0]!.fullContent).toContain("[已隐藏:");
+
+      expect(traces[1]!.title).toBe(`历史原话 · 12-26 #${anchorSeq}`);
+      expect(traces[1]!.excerpt).toContain("特辣红油锅底");
+      expect(traces[1]!.excerpt).not.toContain("内部系统提示不应泄露");
+      expect(traces[1]!.fullContent).toContain(`▶ [#${anchorSeq}] 对方：昨天点的是特辣红油锅底吗？`);
+      expect(traces[1]!.fullContent).toContain("毛肚");
+      expect(traces[1]!.fullContent).not.toContain("内部系统提示不应泄露");
+      expect(traces[1]!.fullContent).not.toContain("[SILENT]");
+
+      // 3) 路由端到端验证
+      const apiRes = await app.request(`/api/v1/turns/${turnId}/recall`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      expect(apiRes.status).toBe(200);
+      const apiJson = await apiRes.json();
+      expect(apiJson.items.length).toBe(2);
+      expect(apiJson.items[0].excerpt).toBe("昨晚一起吃了红油火锅");
+      expect(apiJson.items[1].title).toContain(`#${anchorSeq}`);
+      expect(apiJson.items[1].title).not.toContain("verbatim:#");
+    } finally {
+      await testCtx.cleanup();
+    }
   });
 });

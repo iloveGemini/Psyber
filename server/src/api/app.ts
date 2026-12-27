@@ -1987,7 +1987,10 @@ export function createApp(deps: AppDeps): Hono {
     }
     return c.json({
       turnId,
-      items: getTurnRecallTraces(deps.db, turnId),
+      items: getTurnRecallTraces(deps.db, turnId, {
+        dataDir: deps.dataDir,
+        timeZone: deps.getConfig().timezone,
+      }),
       log: getTurnRecallLog(deps.db, turnId),
     });
   });

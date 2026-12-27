@@ -1777,6 +1777,11 @@ class RecallTraceItem {
     required this.title,
     required this.track,
     required this.finalScore,
+    this.semScore = 0.0,
+    this.kwScore = 0.0,
+    this.rerankScore,
+    this.excerpt = '',
+    this.fullContent,
     this.feedback,
   });
 
@@ -1784,7 +1789,15 @@ class RecallTraceItem {
   final String title;
   final String track;
   final double finalScore;
+  final double semScore;
+  final double kwScore;
+  final double? rerankScore;
+  final String excerpt;
+  final String? fullContent;
   final String? feedback;
+
+  bool get isVerbatim =>
+      track == 'verbatim_event' || cardPath.startsWith('verbatim:#');
 
   factory RecallTraceItem.fromJson(Map<String, dynamic> json) {
     return RecallTraceItem(
@@ -1792,6 +1805,11 @@ class RecallTraceItem {
       title: json['title'] as String? ?? '',
       track: json['track'] as String? ?? 'cross_vector',
       finalScore: (json['finalScore'] as num?)?.toDouble() ?? 0.0,
+      semScore: (json['semScore'] as num?)?.toDouble() ?? 0.0,
+      kwScore: (json['kwScore'] as num?)?.toDouble() ?? 0.0,
+      rerankScore: (json['rerankScore'] as num?)?.toDouble(),
+      excerpt: json['excerpt'] as String? ?? '',
+      fullContent: json['fullContent'] as String?,
       feedback: json['feedback'] as String?,
     );
   }
@@ -1802,9 +1820,50 @@ class RecallTraceItem {
       title: title,
       track: track,
       finalScore: finalScore,
+      semScore: semScore,
+      kwScore: kwScore,
+      rerankScore: rerankScore,
+      excerpt: excerpt,
+      fullContent: fullContent,
       feedback: feedback ?? this.feedback,
     );
   }
+}
+
+@immutable
+class TurnRecallLogView {
+  const TurnRecallLogView({
+    required this.outcome,
+    this.gateScore,
+    this.recalledCount = 0,
+    this.topCandidatesCount = 0,
+  });
+
+  final String outcome;
+  final double? gateScore;
+  final int recalledCount;
+  final int topCandidatesCount;
+
+  factory TurnRecallLogView.fromJson(Map<String, dynamic> json) {
+    final rawCandidates = json['topCandidates'];
+    return TurnRecallLogView(
+      outcome: json['outcome'] as String? ?? '',
+      gateScore: (json['gateScore'] as num?)?.toDouble(),
+      recalledCount: (json['recalledCount'] as num?)?.toInt() ?? 0,
+      topCandidatesCount: rawCandidates is List ? rawCandidates.length : 0,
+    );
+  }
+}
+
+@immutable
+class TurnRecallSnapshot {
+  const TurnRecallSnapshot({
+    required this.items,
+    this.log,
+  });
+
+  final List<RecallTraceItem> items;
+  final TurnRecallLogView? log;
 }
 
 @immutable
@@ -2887,6 +2946,7 @@ class SettingsSnapshot {
     this.tools = const <ToolCatalogItemView>[],
     this.disabledTools = const <String>[],
     this.systemInfo,
+    this.recallEvalMode = false,
     this.recallEvalNoticeResident = false,
     this.dynamicStyleAnchor = false,
     this.serviceDevice = '',
@@ -2943,6 +3003,7 @@ class SettingsSnapshot {
   final List<ToolCatalogItemView> tools;
   final List<String> disabledTools;
   final SystemInfoView? systemInfo;
+  final bool recallEvalMode;
   final bool recallEvalNoticeResident;
   final bool dynamicStyleAnchor;
   final String serviceDevice;
@@ -2954,6 +3015,8 @@ class SettingsSnapshot {
     String? userAvatarUrl,
     String? residentAvatarUrl,
     MemoryMcpSettings? memoryMcp,
+    bool? recallEvalMode,
+    bool? recallEvalNoticeResident,
   }) {
     return SettingsSnapshot(
       timezone: timezone,
@@ -3003,7 +3066,9 @@ class SettingsSnapshot {
       tools: tools,
       disabledTools: disabledTools,
       systemInfo: systemInfo,
-      recallEvalNoticeResident: recallEvalNoticeResident,
+      recallEvalMode: recallEvalMode ?? this.recallEvalMode,
+      recallEvalNoticeResident:
+          recallEvalNoticeResident ?? this.recallEvalNoticeResident,
       dynamicStyleAnchor: dynamicStyleAnchor,
       serviceDevice: serviceDevice,
       userPrompt: userPrompt,
@@ -3201,6 +3266,7 @@ class SettingsSnapshot {
       systemInfo: rawSystem is Map<String, dynamic>
           ? SystemInfoView.fromJson(rawSystem)
           : null,
+      recallEvalMode: json['recallEvalMode'] == true,
       recallEvalNoticeResident: json['recallEvalNoticeResident'] == true,
       dynamicStyleAnchor: json['dynamicStyleAnchor'] == true,
       serviceDevice: json['serviceDevice'] as String? ?? '',

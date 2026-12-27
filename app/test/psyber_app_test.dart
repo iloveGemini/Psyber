@@ -87,6 +87,8 @@ class FakePsyberApiClient implements PsyberApiClient {
   int mediaUploadCount = 0;
   final Map<String, List<RecallTraceItem>> recallByTurn =
       <String, List<RecallTraceItem>>{};
+  final Map<String, TurnRecallLogView> recallLogByTurn =
+      <String, TurnRecallLogView>{};
   final List<Map<String, Object?>> feedbackSubmitted = <Map<String, Object?>>[];
   final List<String> abortedTurnIds = <String>[];
   int recallFetchCount = 0;
@@ -710,6 +712,13 @@ class FakePsyberApiClient implements PsyberApiClient {
       );
       settings = settings.copyWith(memoryMcp: nextMemoryMcp);
     }
+    if (patch.containsKey('recallEvalMode') ||
+        patch.containsKey('recallEvalNoticeResident')) {
+      settings = settings.copyWith(
+        recallEvalMode: patch['recallEvalMode'] as bool?,
+        recallEvalNoticeResident: patch['recallEvalNoticeResident'] as bool?,
+      );
+    }
     return settings;
   }
 
@@ -1020,6 +1029,18 @@ class FakePsyberApiClient implements PsyberApiClient {
   ) async {
     recallFetchCount += 1;
     return recallByTurn[turnId] ?? const <RecallTraceItem>[];
+  }
+
+  @override
+  Future<TurnRecallSnapshot> getTurnRecallDetail(
+    ConnectionProfile profile,
+    String turnId,
+  ) async {
+    recallFetchCount += 1;
+    return TurnRecallSnapshot(
+      items: recallByTurn[turnId] ?? const <RecallTraceItem>[],
+      log: recallLogByTurn[turnId],
+    );
   }
 
   @override

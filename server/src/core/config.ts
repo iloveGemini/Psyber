@@ -2231,6 +2231,8 @@ export interface PsyberConfig {
   userStatus?: UserStatusConfig;
   /** Psyber 侧左上角个签/心绪短句 */
   residentStatus?: ResidentStatusConfig;
+  /** 是否开启召回评测检视模式（服务端持久化，默认 false） */
+  recallEvalMode?: boolean;
   /** 开启召回评测检视时是否坦诚告知Psyber（可选透明化开关，默认 false） */
   recallEvalNoticeResident?: boolean;
   /** 在每轮 chat（及活跃伴看 wake）尾部追加轻量自然感锚点（<style_anchor>，零破坏 Prompt Cache，默认 false） */
@@ -2479,6 +2481,7 @@ export async function loadOrCreateConfig(
             updatedAt: typeof cfg.door.updatedAt === "number" ? cfg.door.updatedAt : nowMs,
           }
         : undefined,
+    recallEvalMode: Boolean(cfg.recallEvalMode),
     recallEvalNoticeResident: Boolean(cfg.recallEvalNoticeResident),
     dynamicStyleAnchor: Boolean(cfg.dynamicStyleAnchor),
     persistSessionBaseline: cfg.persistSessionBaseline !== false,

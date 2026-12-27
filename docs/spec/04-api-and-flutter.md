@@ -160,6 +160,7 @@ export interface SanitizedSettings {
   identity?: { residentName: string | null; residentPronoun: string | null; named: boolean; userName: string | null; userPronoun: string | null };
   userStatus?: { moodText: string | null; undisturbed: boolean; updatedAt: number };
   residentStatus?: { moodText: string | null; updatedAt: number };
+  recallEvalMode?: boolean; // 可选：是否开启对话召回评测检视模式（跨端持久化，默认 false）
   recallEvalNoticeResident?: boolean; // 可选：开启召回评测检视时是否坦诚告知Psyber
   dynamicStyleAnchor?: boolean; // 可选：每轮 chat 及活跃伴看 wake 尾部追加轻量自然感锚点（<style_anchor>，默认 false）
   persistSessionBaseline?: boolean; // 可选：是否按 session_id 持久化冻结 <session_baseline>（默认 true）
@@ -186,7 +187,7 @@ export interface SanitizedSettings {
 
 | 端点 | 请求载荷 | 响应 `200 OK` 精确结构与关键错误码 |
 | :--- | :--- | :--- |
-| `GET /api/v1/turns/:turnId/recall` | 无 | `{ "turnId": string, "items": Array<{ "cardPath": string, "title": string, "track": "same_activity"\|"cross_vector"\|"daily_recent"\|"cold_direct"\|"linked_hop", "semScore": number, "kwScore": number, "rerankScore": number \| null, "finalScore": number, "feedback"?: "useful"\|"noisy"\|"missed" }> }`（**严禁包含 `private/`**） |
+| `GET /api/v1/turns/:turnId/recall` | 无 | `{ "turnId": string, "items": Array<{ "cardPath": string, "title": string, "track": "same_activity"\|"cross_vector"\|"daily_recent"\|"entity_direct"\|"cold_direct"\|"linked_hop"\|"verbatim_event", "semScore": number, "kwScore": number, "rerankScore": number \| null, "finalScore": number, "excerpt": string, "fullContent"?: string, "feedback"?: "useful"\|"noisy"\|"missed" }>, "log": TurnRecallLog \| null }`（**严禁包含 `private/`**；卡片与原话正文均经 `redactSecrets` 脱敏，原话标题规范化为 `历史原话 · MM-DD #<seq>`） |
 | `POST /api/v1/recall/feedback` | `{ "turnId": string, "cardPath"?: string, "verdict": "useful"\|"noisy"\|"missed", "note"?: string }` | `{ "id": number, "ok": true }`（`useful`/`noisy` 必填 `cardPath`） |
 | `GET /api/v1/recall/stats` | 无 | `{ "total": number, "useful": number, "noisy": number, "missed": number, "precision": number \| null, "byTrack": Record<string, { "hits": number, "useful": number, "noisy": number }> }` |
 | `GET /api/v1/drawer` | 无 | `{ "items": Array<{ "id": string, "title": string, "createdAt": number, "updatedAt": number, "peeked": boolean, "lastPeekedAt"?: number }> }`（**绝不返回正文**；随 [Spec 09](09-desk-and-drawer.md) 演进为 `GET /api/v1/drawer/resident` + `/api/v1/drawer/mine/*` + `/api/v1/drawer/requests/*`） |
@@ -198,7 +199,7 @@ export interface SanitizedSettings {
 | `POST /api/v1/stickers` | `multipart/form-data`（规划待补） | Ring 1.5 规划接口，后端当前仅实现 `GET` |
 | `POST /api/v1/devices/push-token` | 规划待补 | Ring 1.5/2 规划接口，后端当前使用全局通知通道 |
 | `GET /api/v1/settings` | 无 | `SanitizedSettings`（含 `worldWebcam: { windyKeyConfigured }`；**严禁返回任何 API Key / OAuth Token 明文**） |
-| `PATCH /api/v1/settings` | 局部配置补丁（支持 `llm`/`apiKeys`/`deleteProviderIds`/`credentials`、`recall`、`radar`、`circadian`、`notifications`/`notificationSecrets`、`bash`、`webSearch`/`webSearchSecrets`、`worldWebcamSecrets`、`mcpServers`/`mcpSecrets`、`memoryMcp`、`cinema`、`perception`、`disabledTools`、`serviceDevice`、`userPrompt`、`timezone`、`recallEvalNoticeResident`、`dynamicStyleAnchor`、`persistSessionBaseline`、`revokeDeviceIds`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `webSearch` Tier 1 注册、`world_webcam` Tier 3 注册（重放 `disabledTools`）、`mcpServers`/`perception`/`cinema` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
+| `PATCH /api/v1/settings` | 局部配置补丁（支持 `llm`/`apiKeys`/`deleteProviderIds`/`credentials`、`recall`、`radar`、`circadian`、`notifications`/`notificationSecrets`、`bash`、`webSearch`/`webSearchSecrets`、`worldWebcamSecrets`、`mcpServers`/`mcpSecrets`、`memoryMcp`、`cinema`、`perception`、`disabledTools`、`serviceDevice`、`userPrompt`、`timezone`、`recallEvalMode`、`recallEvalNoticeResident`、`dynamicStyleAnchor`、`persistSessionBaseline`、`revokeDeviceIds`） | `{ "ok": true, "settings": SanitizedSettings }`（热更新 `webSearch` Tier 1 注册、`world_webcam` Tier 3 注册（重放 `disabledTools`）、`mcpServers`/`perception`/`cinema` 与 `circadian` 定时器，立即吊销指定设备并断其 SSE） |
 | `GET /api/v1/llm/models` / `POST /api/v1/llm/catalog/sync` | `?provider=<id>` | `{ "models": Array<{ "id": string; "name": string; "provider": string; "contextWindow"?: number; "maxTokens"?: number; "thinkingLevels"?: string[]; "resolvedCapabilities"?: ResolvedModelCapabilities }> }` / `{ "ok": true, "syncedAt": number }` |
 | `POST /api/v1/llm/test` | `{ "provider": string; "model": string; "probe"?: Array<"text"\|"image"\|"audio"\|"video">; "force"?: boolean }` | `{ "ok": boolean; "latencyMs": number; "error"?: string; "capabilities"?: { "text"?: { "status": "supported"\|"unsupported"\|"unknown"; "latencyMs"?: number; "detail"?: string }; "image"?: ProbeCapabilitySummary; "audio"?: ProbeCapabilitySummary; "video"?: ProbeCapabilitySummary } }`（不传 `probe` 时保持纯文本/专用槽位探活向下兼容；传 `probe` 时写入 `<dataDir>/model_probe_cache.json`，瞬时报错与不确定结果不写负缓存；详见 [Spec 11](11-multimodal-capabilities-and-routing.md)） |
 | `GET /api/v1/usage/stats` | `?days=N` 可选 | `{ "today": UsageBucket, "total": UsageBucket, "daily": Array<{ "date": string } & UsageBucket>, "byModel": Array<{ "model": string } & UsageBucket>, "range"?: UsageBucket, "rangeDays"?: number }` |
@@ -353,7 +354,7 @@ export interface SanitizedSettings {
    - 本地草稿自动持久化；桌面端支持 `⌘V` 剪贴板粘图、文件拖拽、`Enter` 发送 / `Shift+Enter` 换行 / `⌘+Enter` 必发；移动端虚拟键盘 `Enter` 永远换行、按钮发送；
    - 贴纸选择后暂存输入台预览胶囊，支持继续配文/配图一并发送；随手发送短视频时支持原生压缩上传原片（或温和回落前端抽帧），时间线渲染原生 AVKit 播放（或 4 帧轮播回退）的 `VideoTile`；输入框 `/` 命令面板（`/wrap`）提供轻量化上下文水位与手动「存记忆换段」入口。
 4. **可开关召回评测浮条（默认关闭 · NG-4）**：
-   - 仅当用户在设置页开启「召回评测模式」后，在 `recallCount > 0` 的助手气泡下方渲染单行折叠胶囊 `想起 N 张卡`；点击才懒加载 `GET /api/v1/turns/:turnId/recall`，支持单点标 `准 / 噪声` 及补充 `漏召` 备注（设置页可选开启“评测检视对Psyber透明告知”）。
+   - 仅当用户在设置页开启「召回评测模式」（`recallEvalMode` 持久化于服务端 `PATCH /api/v1/settings`）后，在 `recallCount > 0` 的助手气泡下方渲染单行折叠胶囊；点击才懒加载 `GET /api/v1/turns/:turnId/recall`，展示门控与候选摘要、轨道标签、可读标题、召回摘要与脱敏全文/上下文弹窗，支持单点标 `准 / 噪声` 及补充 `漏召` 备注（设置页可选开启“评测检视对Psyber透明告知”）。
 5. **审批卡、异步申请卡与活动伴看槽（Ring 1.5 / Ring 2）**：
    - 观影伴看（`cinema`）：门楣下方窄横幅 + 时间线可折叠 `CoWatchCard`（支持 2×2 四宫格分镜预览与「角色定妆小抄」防脸盲标签）+ 可选侧边分屏网页栏（桌面左右拖宽、手机上下堆叠）；
    - RP 舞台（`rp` · Ring 2）：开戏时同窗平滑覆盖主聊天区（顶栏一键「回到聊天」，普通流内折为一行），支持 `(( ))` 双括号戏外吐槽；音乐模块提供可拖拽迷你唱片/氛围白噪音悬浮胶囊；

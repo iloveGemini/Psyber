@@ -6,7 +6,8 @@ import '../../../shared/theme.dart';
 
 /// 可开关召回标注浮条（Spec 04 §5.4 · NG-4）：
 /// 仅在评测模式开启且 recallCount > 0 时渲染单行胶囊「想起 N 张卡」，
-/// 点击后才懒加载 GET /api/v1/turns/:turnId/recall，支持单点标「准 / 噪声」与补充「漏召」。
+/// 点击后懒加载 GET /api/v1/turns/:turnId/recall，展示轨道标签、标题、正文摘要与全文弹窗，
+/// 支持单点标「准 / 噪声」与补充「漏召」。
 class RecallFeedbackBar extends StatefulWidget {
   const RecallFeedbackBar({
     super.key,
@@ -27,7 +28,22 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
   bool _expanded = false;
   bool _loading = false;
   List<RecallTraceItem>? _items;
+  TurnRecallLogView? _log;
   String? _error;
+  final Set<int> _expandedIndices = <int>{};
+
+  @override
+  void didUpdateWidget(covariant RecallFeedbackBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.turnId != widget.turnId) {
+      _expanded = false;
+      _loading = false;
+      _items = null;
+      _log = null;
+      _error = null;
+      _expandedIndices.clear();
+    }
+  }
 
   Future<void> _toggle() async {
     if (_expanded) {
@@ -42,10 +58,11 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
 
     setState(() => _loading = true);
     try {
-      final loaded = await widget.controller.loadTurnRecall(widget.turnId);
+      final loaded = await widget.controller.loadTurnRecallDetail(widget.turnId);
       if (!mounted) return;
       setState(() {
-        _items = loaded;
+        _items = loaded.items;
+        _log = loaded.log;
         _loading = false;
       });
     } catch (_) {
@@ -100,9 +117,36 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
     }
   }
 
+  void _showFullContentDialog(RecallTraceItem item) {
+    final body = (item.fullContent != null && item.fullContent!.trim().isNotEmpty)
+        ? item.fullContent!.trim()
+        : item.excerpt.trim();
+    if (body.isEmpty) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => _RecallContentDialog(item: item, content: body),
+    );
+  }
+
+  String _summaryLine() {
+    final log = _log;
+    final parts = <String>[];
+    if (log?.gateScore != null) {
+      parts.add('门控 ${log!.gateScore!.toStringAsFixed(2)}');
+    }
+    final count = _items?.length ?? widget.recallCount;
+    if (log != null && log.topCandidatesCount > 0) {
+      parts.add('召回 $count 条（Top ${log.topCandidatesCount} 候选）');
+    } else if (parts.isNotEmpty) {
+      parts.add('召回 $count 条');
+    }
+    return parts.join(' · ');
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final summary = _summaryLine();
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Column(
@@ -148,34 +192,36 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (var i = 0; i < (_items?.length ?? 0); i++)
+                            if (summary.isNotEmpty)
                               Padding(
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        '${_items![i].title} (${_items![i].cardPath})',
-                                        style: const TextStyle(fontSize: 12),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    _VerdictChip(
-                                      key: Key('recall_useful_${widget.turnId}_$i'),
-                                      label: '准',
-                                      selected: _items![i].feedback == 'useful',
-                                      onTap: () => _markVerdict(i, 'useful'),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    _VerdictChip(
-                                      key: Key('recall_noisy_${widget.turnId}_$i'),
-                                      label: '噪声',
-                                      selected: _items![i].feedback == 'noisy',
-                                      onTap: () => _markVerdict(i, 'noisy'),
-                                    ),
-                                  ],
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  summary,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: colors.inkQuiet,
+                                  ),
                                 ),
+                              ),
+                            for (var i = 0; i < (_items?.length ?? 0); i++)
+                              _RecallTraceRow(
+                                turnId: widget.turnId,
+                                index: i,
+                                item: _items![i],
+                                expanded: _expandedIndices.contains(i),
+                                showDivider: i < (_items!.length - 1),
+                                onToggleExpand: () {
+                                  setState(() {
+                                    if (_expandedIndices.contains(i)) {
+                                      _expandedIndices.remove(i);
+                                    } else {
+                                      _expandedIndices.add(i);
+                                    }
+                                  });
+                                },
+                                onOpenFull: () => _showFullContentDialog(_items![i]),
+                                onMarkUseful: () => _markVerdict(i, 'useful'),
+                                onMarkNoisy: () => _markVerdict(i, 'noisy'),
                               ),
                             Align(
                               alignment: Alignment.centerRight,
@@ -195,6 +241,236 @@ class _RecallFeedbackBarState extends State<RecallFeedbackBar> {
           ],
         ],
       ),
+    );
+  }
+}
+
+class _RecallTraceRow extends StatelessWidget {
+  const _RecallTraceRow({
+    required this.turnId,
+    required this.index,
+    required this.item,
+    required this.expanded,
+    required this.showDivider,
+    required this.onToggleExpand,
+    required this.onOpenFull,
+    required this.onMarkUseful,
+    required this.onMarkNoisy,
+  });
+
+  final String turnId;
+  final int index;
+  final RecallTraceItem item;
+  final bool expanded;
+  final bool showDivider;
+  final VoidCallback onToggleExpand;
+  final VoidCallback onOpenFull;
+  final VoidCallback onMarkUseful;
+  final VoidCallback onMarkNoisy;
+
+  String _trackLabel(String track) {
+    switch (track) {
+      case 'verbatim_event':
+        return '原话';
+      case 'entity_direct':
+        return '专名';
+      case 'same_activity':
+        return '同活动';
+      case 'daily_recent':
+        return '近期日常';
+      case 'linked_hop':
+        return '关联延伸';
+      case 'cold_direct':
+        return '点名回忆';
+      default:
+        return '相关记忆';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final displayTitle = item.title.trim().isNotEmpty ? item.title.trim() : item.cardPath;
+    final excerpt = item.excerpt.trim();
+    final hasFull = (item.fullContent != null && item.fullContent!.trim().isNotEmpty) ||
+        excerpt.isNotEmpty;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: showDivider ? 8 : 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onToggleExpand,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: colors.letterSurface,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: colors.hairline),
+                          ),
+                          child: Text(
+                            _trackLabel(item.track),
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: colors.inkQuiet,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            displayTitle,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w500,
+                              color: colors.inkDeep,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _VerdictChip(
+                key: Key('recall_useful_${turnId}_$index'),
+                label: '准',
+                selected: item.feedback == 'useful',
+                onTap: onMarkUseful,
+              ),
+              const SizedBox(width: 4),
+              _VerdictChip(
+                key: Key('recall_noisy_${turnId}_$index'),
+                label: '噪声',
+                selected: item.feedback == 'noisy',
+                onTap: onMarkNoisy,
+              ),
+            ],
+          ),
+          if (excerpt.isNotEmpty)
+            InkWell(
+              borderRadius: BorderRadius.circular(6),
+              onTap: onToggleExpand,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 4, bottom: 2),
+                child: Text(
+                  excerpt,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.45,
+                    color: colors.inkQuiet,
+                  ),
+                  maxLines: expanded ? null : 3,
+                  overflow: expanded ? TextOverflow.visible : TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+          if (expanded) ...[
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 10,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  item.cardPath,
+                  style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                ),
+                Text(
+                  item.rerankScore != null
+                      ? '分 ${item.finalScore.toStringAsFixed(2)} (重排 ${item.rerankScore!.toStringAsFixed(2)})'
+                      : '分 ${item.finalScore.toStringAsFixed(2)}',
+                  style: TextStyle(fontSize: 10.5, color: colors.inkQuiet),
+                ),
+                if (hasFull)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: onOpenFull,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+                      child: Text(
+                        item.isVerbatim ? '查看上下文' : '查看全文',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: colors.inkDeep,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+          if (showDivider) ...[
+            const SizedBox(height: 8),
+            Divider(height: 1, color: colors.hairline),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RecallContentDialog extends StatelessWidget {
+  const _RecallContentDialog({
+    required this.item,
+    required this.content,
+  });
+
+  final RecallTraceItem item;
+  final String content;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final displayTitle = item.title.trim().isNotEmpty ? item.title.trim() : item.cardPath;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(displayTitle, style: const TextStyle(fontSize: 16)),
+          const SizedBox(height: 2),
+          Text(
+            item.cardPath,
+            style: TextStyle(fontSize: 11, color: colors.inkQuiet),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520, maxHeight: 420),
+        child: SingleChildScrollView(
+          child: SelectableText(
+            content,
+            style: TextStyle(
+              fontSize: 13,
+              height: 1.55,
+              color: colors.inkDeep,
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
     );
   }
 }
@@ -226,7 +502,7 @@ class _VerdictChip extends StatelessWidget {
             color: selected ? colors.accentBorder : colors.hairline,
           ),
         ),
-          child: Text(
+        child: Text(
           label,
           style: TextStyle(
             fontSize: 11.5,
