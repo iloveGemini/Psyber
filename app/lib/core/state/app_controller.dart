@@ -1957,17 +1957,35 @@ class AppController {
     ]);
   }
 
-  Future<void> endActiveCinema() async {
+  /// 按会话 ID 复用在途结束伴看请求，避免顶部横幅/抽屉/控制台或跨页重建时重复提交 POST /end。
+  final Map<String, Future<void>> _endingCinemaFutures = <String, Future<void>>{};
+
+  Future<void> endActiveCinema() {
     final profile = profileNotifier.value;
     final session = activeActivityNotifier.value;
-    if (profile == null || session == null) return;
-    await _api.endCinemaActivity(profile, sessionId: session.id);
-    if (!_disposed) {
-      activeActivityNotifier.value = null;
-      cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
-      cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
-      unawaited(refreshCinemaBridgeStatus());
-    }
+    if (profile == null || session == null) return Future<void>.value();
+    final existing = _endingCinemaFutures[session.id];
+    if (existing != null) return existing;
+    final reqSessionId = session.id;
+    late final Future<void> task;
+    task = () async {
+      try {
+        await _api.endCinemaActivity(profile, sessionId: reqSessionId);
+        if (!_disposed && activeActivityNotifier.value?.id == reqSessionId) {
+          activeActivityNotifier.value = null;
+          cinemaCharactersNotifier.value = const <CinemaCharacterItem>[];
+          cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+          unawaited(refreshCinemaBridgeStatus());
+        }
+      } finally {
+        if (identical(_endingCinemaFutures[reqSessionId], task)) {
+          // Map.remove 返回被摘除的已完成 Future，并非发起新异步操作；赋给 _ 消除 unawaited_futures 误报
+          final _ = _endingCinemaFutures.remove(reqSessionId);
+        }
+      }
+    }();
+    _endingCinemaFutures[reqSessionId] = task;
+    return task;
   }
 
   // ── 架子（Activity Hub Phase 1a 影视 + Phase 1b 音乐，底层预留 book） ────

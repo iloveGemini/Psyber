@@ -1504,6 +1504,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
             payload.compare_with = daemonRefs.compare_with;
           }
           data = await this.helperDaemon.request(payload, 5.0);
+          if (!this.running) break;
           if (data === null) {
             this.daemonFailStreak += 1;
             if (this.daemonFailStreak >= 2) {

@@ -280,13 +280,18 @@ export class HelperDaemonClient {
     try {
       if (proc.exitCode === null) {
         proc.kill("SIGTERM");
-        setTimeout(() => {
+        const killTimer = setTimeout(() => {
           try {
             if (proc.exitCode === null) proc.kill("SIGKILL");
           } catch {
             // ignore
           }
         }, 600);
+        killTimer.unref?.();
+        void proc.exited.then(
+          () => clearTimeout(killTimer),
+          () => clearTimeout(killTimer),
+        );
       }
     } catch {
       // ignore
@@ -442,10 +447,18 @@ export class HelperDaemonClient {
         try {
           proc.stdin.write(this.encoder.encode('{"cmd":"quit"}\n'));
           await proc.stdin.flush();
-          await Promise.race([
-            proc.exited,
-            new Promise((r) => setTimeout(r, 450)),
-          ]);
+          let closeTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            await Promise.race([
+              proc.exited,
+              new Promise<void>((r) => {
+                closeTimer = setTimeout(r, 450);
+                closeTimer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (closeTimer !== null) clearTimeout(closeTimer);
+          }
         } catch {
           // ignore
         }

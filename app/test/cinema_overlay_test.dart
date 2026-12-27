@@ -8,6 +8,7 @@ import 'package:psyber_app/core/media/voice_bridge.dart';
 import 'package:psyber_app/core/models/models.dart';
 import 'package:psyber_app/core/state/app_controller.dart';
 import 'package:psyber_app/core/storage/session_storage.dart';
+import 'package:psyber_app/features/activities/activity_banner_slot.dart';
 import 'package:psyber_app/features/chat/chat_page.dart';
 import 'package:psyber_app/shared/theme.dart';
 
@@ -141,6 +142,25 @@ class _FakeVoiceBridge implements VoiceBridge {
   void dispose() {
     unawaited(_updates.close());
     playbackNotifier.dispose();
+  }
+}
+
+class _SlowEndFakeApiClient extends FakePsyberApiClient {
+  int calls = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<void> endCinemaActivity(
+    ConnectionProfile profile, {
+    String? sessionId,
+  }) async {
+    calls += 1;
+    if (sessionId != null) endedCinemaIds.add(sessionId);
+    await gate?.future;
+    if (activeActivity?.id == sessionId) {
+      activeActivity = null;
+      cinemaProposals = <CinemaCharacterProposal>[];
+    }
   }
 }
 
@@ -397,6 +417,146 @@ void main() {
     expect(find.byKey(const Key('cinema_banner_proposals_button')), findsOneWidget);
     expect(find.byKey(const Key('end_activity_button')), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ActivityBannerSlot 结束按钮防连点并在失败时弹 SnackBar 提示可重试', (tester) async {
+    var calls = 0;
+    final completer = Completer<void>();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final session = ActivitySessionView(
+      id: 'cinema_end_guard_1',
+      slug: 'cinema',
+      title: '测试电影',
+      topicHint: '测试电影',
+      status: 'active',
+      startedAt: nowMs,
+      lastHeartbeatAt: nowMs,
+      metadata: const <String, Object?>{},
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: ActivityBannerSlot(
+            session: session,
+            profile: null,
+            onEndActivity: () async {
+              calls += 1;
+              await completer.future;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final btnFinder = find.byKey(const Key('end_activity_button'));
+    expect(find.text('结束伴看'), findsOneWidget);
+
+    await tester.tap(btnFinder);
+    await tester.pump();
+    expect(calls, 1);
+    expect(find.text('结束中…'), findsOneWidget);
+    expect(tester.widget<TextButton>(btnFinder).onPressed, isNull);
+
+    // 在途再次点击不得重复发起请求
+    await tester.tap(btnFinder, warnIfMissed: false);
+    await tester.pump();
+    expect(calls, 1);
+
+    // 请求失败时弹出 SnackBar 并恢复可点击重试
+    completer.completeError(Exception('网络断开'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('结束失败：'), findsOneWidget);
+    expect(find.textContaining('网络断开'), findsOneWidget);
+    expect(find.text('结束伴看'), findsOneWidget);
+    expect(tester.widget<TextButton>(btnFinder).onPressed, isNotNull);
+  });
+
+  testWidgets('ActivityBannerSlot 在途切换会话后旧请求失败不弹错误 SnackBar', (tester) async {
+    final completer = Completer<void>();
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final sessionA = ActivitySessionView(
+      id: 'cinema_old_a',
+      slug: 'cinema',
+      title: '旧电影 A',
+      topicHint: '旧电影 A',
+      status: 'active',
+      startedAt: nowMs,
+      lastHeartbeatAt: nowMs,
+      metadata: const <String, Object?>{},
+    );
+    final sessionB = ActivitySessionView(
+      id: 'cinema_new_b',
+      slug: 'cinema',
+      title: '新电影 B',
+      topicHint: '新电影 B',
+      status: 'active',
+      startedAt: nowMs,
+      lastHeartbeatAt: nowMs,
+      metadata: const <String, Object?>{},
+    );
+
+    Widget buildSlot(ActivitySessionView session, Future<void> Function() onEnd) {
+      return MaterialApp(
+        theme: PsyberTheme.light(),
+        home: Scaffold(
+          body: ActivityBannerSlot(
+            session: session,
+            profile: null,
+            onEndActivity: onEnd,
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(buildSlot(sessionA, () => completer.future));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('end_activity_button')));
+    await tester.pump();
+    expect(find.text('结束中…'), findsOneWidget);
+
+    // 请求仍在途时横幅切换为新会话 B
+    await tester.pumpWidget(buildSlot(sessionB, () async {}));
+    await tester.pump();
+    expect(find.text('结束伴看'), findsOneWidget);
+
+    // 旧会话 A 的请求随后失败：不得给会话 B 弹出针对 A 的错误提示
+    completer.completeError(Exception('旧请求失败'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('结束失败：'), findsNothing);
+    expect(find.textContaining('旧请求失败'), findsNothing);
+  });
+
+  test('AppController.endActiveCinema 按 sessionId 复用在途请求，避免多入口并发重复 POST /end', () async {
+    final api = _SlowEndFakeApiClient();
+    final storage = MemorySessionStorage();
+    final controller = AppController(api: api, storage: storage);
+    addTearDown(controller.dispose);
+
+    await controller.pairAndConnect(
+      baseUrl: 'http://127.0.0.1:3847',
+      code: 'ABCD-1234',
+      deviceName: 'Mac',
+      platform: 'macos',
+    );
+    await controller.startCinemaActivity(title: '并发结束测试片');
+
+    final gate = Completer<void>();
+    api.gate = gate;
+
+    final f1 = controller.endActiveCinema();
+    final f2 = controller.endActiveCinema();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.calls, 1);
+
+    gate.complete();
+    await Future.wait<void>([f1, f2]);
+    expect(api.calls, 1);
+    expect(controller.activeActivityNotifier.value, isNull);
   });
 
   test('全屏悬浮窗一键捞 15s 剧声挂待发区，并支持空文字直接发送附带 VoiceClipInfo 后清空', () async {

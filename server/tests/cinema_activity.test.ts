@@ -7,7 +7,12 @@ import { VirtualClock } from "../src/core/clock.ts";
 import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
 import { isCinemaDigestSlotConfigured, shouldDigestCinemaSnapshot } from "../src/engine/digest.ts";
 import { resolveByokSlot } from "../src/llm/router.ts";
-import type { CinemaManagedProcess, CinemaProcessSpawner } from "../src/extensions/cinema.ts";
+import {
+  CinemaActivityPlugin,
+  type CinemaManagedProcess,
+  type CinemaProcessSpawner,
+} from "../src/extensions/cinema.ts";
+import type { InProcessCoWatchBridge } from "../src/extensions/cinema/cowatch/in_process_bridge.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
 
@@ -4600,6 +4605,713 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       expect(attachCalls).toBe(0);
       expect(rt.events.getById(event.id)?.metadata?.cinemaDigest).toBe("伴看专属模型生成的剧情摘要。");
     } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("结束伴看与定时接力/自愈并发时绝不复活采集进程（覆盖 19:25:38 同源竞态）", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-end-race-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 11, 25, 0), "Asia/Shanghai");
+    let bridgeAlive = false;
+    let bridgeActive = true;
+    const spawnCalls: Array<{ signals: string[] }> = [];
+    let releaseFirstExit!: () => void;
+    let onFirstKilled!: () => void;
+    const firstKilled = new Promise<void>((resolve) => {
+      onFirstKilled = resolve;
+    });
+
+    const spawnProcess: CinemaProcessSpawner = () => {
+      const idx = spawnCalls.length;
+      const entry = { signals: [] as string[] };
+      spawnCalls.push(entry);
+      bridgeAlive = true;
+      bridgeActive = true;
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      return {
+        pid: 9000 + idx,
+        exited,
+        stderr: null,
+        kill(signal) {
+          entry.signals.push(String(signal ?? "SIGTERM"));
+          bridgeAlive = false;
+          if (idx === 0) {
+            onFirstKilled();
+            // 暂缓退出，模拟 stopManagedBridge() 尚未结束期间定时巡检跑进来看到桥接离线
+            void new Promise<void>((resolve) => {
+              releaseFirstExit = resolve;
+            }).then(() => resolveExited(0));
+            return;
+          }
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (!bridgeAlive) throw new TypeError("ECONNREFUSED");
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: bridgeActive,
+            has_window: true,
+            active_drama: "竞态测试片",
+            progress: "00:10:00 / 01:40:00",
+            is_paused: false,
+            subtitles_buffered: 5,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/resume") {
+        bridgeActive = true;
+        return new Response(JSON.stringify({ ok: true, cowatch: true }), { status: 200 });
+      }
+      if (url.pathname === "/pause") {
+        bridgeActive = false;
+        return new Response(JSON.stringify({ ok: true, cowatch: false }), { status: 200 });
+      }
+      if (url.pathname === "/set_audio_rewind") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawnProcess,
+      cinemaStartPollIntervalMs: 15,
+      cinemaKillGraceMs: 500,
+    });
+    try {
+      const cfg = await loadOrCreateConfig(dataDir, clock.now());
+      cfg.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        ...cfg.cinema,
+        bridgeUrl: "http://127.0.0.1:18911",
+        command: "mock-cowatch",
+        args: ["serve"],
+        autoStart: true,
+        stopOnEnd: true,
+      };
+      await saveConfig(dataDir, cfg);
+      rt.config.cinema = cfg.cinema;
+
+      const started = await rt.cinema.start({ title: "竞态测试片" });
+      expect(started.ok).toBe(true);
+      expect(spawnCalls).toHaveLength(1);
+
+      const endPromise = rt.cinema.end({ reason: "user_ended" });
+      await firstKilled;
+      // 模拟 end() 正在停流、桥接已断线时定时接力并发触发（此前会命中 maybeAutoRecoverBridge 重新拉起新进程）
+      const relayRes = await rt.cinema.harvestRelayIfNeeded();
+      expect(relayRes.action).toBe("idle");
+      releaseFirstExit();
+
+      const endRes = await endPromise;
+      expect(endRes.ok).toBe(true);
+      expect(spawnCalls).toHaveLength(1);
+      expect(rt.cinema.hasManagedProcess()).toBe(false);
+      expect(rt.cinema.getActiveSession()).toBeNull();
+    } finally {
+      releaseFirstExit?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("in-process 自愈启动在途时执行 end()：启动完成后立即自毁，不留无主采集引擎", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-inproc-race-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 11, 30, 0), "Asia/Shanghai");
+    let running = false;
+    let startCalls = 0;
+    let stopCalls = 0;
+    let enteredRecoverStart!: () => void;
+    let releaseRecoverStart!: () => void;
+    const recoverStartEntered = new Promise<void>((resolve) => {
+      enteredRecoverStart = resolve;
+    });
+
+    const fakeBridge = {
+      isRunning: () => running,
+      async startAsync() {
+        startCalls += 1;
+        enteredRecoverStart();
+        await new Promise<void>((resolve) => {
+          releaseRecoverStart = resolve;
+        });
+        running = true;
+      },
+      async stop() {
+        stopCalls += 1;
+        running = false;
+      },
+      async requestJson(_method: "GET" | "POST", relPath: string) {
+        if (!running) return { ok: false as const, error: "进程内伴看引擎未启动" };
+        if (relPath === "/health") {
+          return {
+            ok: true as const,
+            data: { ok: true, cowatch: true, has_window: true, active_drama: "测试片" },
+          };
+        }
+        return { ok: true as const, data: { ok: true } };
+      },
+      async readImage() {
+        return null;
+      },
+      async extractAudioClip() {
+        return { ok: false as const, code: "UNAVAILABLE" as const, error: "mock" };
+      },
+    } as unknown as InProcessCoWatchBridge;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+    });
+    const plugin = new CinemaActivityPlugin({
+      db: rt.db,
+      events: rt.events,
+      clock,
+      dataDir,
+      getConfig: () => rt.config,
+      getActiveSessionId: () => rt.engine.getActiveSessionId(),
+      inProcessBridge: fakeBridge,
+      allowAutoSpawn: true,
+    });
+    try {
+      // 先用已运行态插入一条活跃伴看会话
+      running = true;
+      const started = await plugin.start({ title: "恢复竞态片" });
+      expect(started.ok).toBe(true);
+      // 模拟采集引擎意外离线，recoverOnBoot() 正在 startAsync() 等待中
+      running = false;
+      const recoverPromise = plugin.recoverOnBoot();
+      await recoverStartEntered;
+      expect(startCalls).toBe(1);
+
+      // 此时用户点击结束伴看
+      const endRes = await plugin.end({ reason: "user_ended" });
+      expect(endRes.ok).toBe(true);
+
+      // 随后 startAsync() 才返回完成：必须立即 stop() 回收，不得留下无人监管的 running=true 引擎
+      releaseRecoverStart();
+      const recoverRes = await recoverPromise;
+      expect(recoverRes.recovered).toBe(false);
+      expect(running).toBe(false);
+      expect(stopCalls).toBeGreaterThanOrEqual(1);
+      expect(plugin.hasManagedProcess()).toBe(false);
+    } finally {
+      releaseRecoverStart?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("独看模式 end() 拉完尾段字幕后立即停流释放屏幕共享，不等慢摘要模型返回", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-solo-fast-stop-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 12, 0, 0), "Asia/Shanghai");
+    let bridgeAlive = false;
+    const signals: string[] = [];
+    let digestStartedResolve!: () => void;
+    let releaseDigest!: () => void;
+    const digestStarted = new Promise<void>((resolve) => {
+      digestStartedResolve = resolve;
+    });
+
+    const spawnProcess: CinemaProcessSpawner = () => {
+      bridgeAlive = true;
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      return {
+        pid: 9123,
+        exited,
+        stderr: null,
+        kill(signal) {
+          signals.push(String(signal ?? "SIGTERM"));
+          bridgeAlive = false;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (!bridgeAlive) throw new TypeError("ECONNREFUSED");
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            has_window: true,
+            active_drama: "独看电影",
+            progress: "01:40:00 / 02:00:00",
+            is_paused: false,
+            subtitles_buffered: 3,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/pull") {
+        return new Response(
+          JSON.stringify({
+            drama_name: "独看电影",
+            latest_playback_progress: "01:40:00 / 02:00:00",
+            has_window: true,
+            weaved_timeline: ["[01:39:50] 「真相就在这封信里。」"],
+            subtitles_timeline: ["[01:39:50] 「真相就在这封信里。」"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawnProcess,
+      cinemaStartPollIntervalMs: 15,
+      cinemaDigestModel: {
+        modelId: "mock-slow-digest",
+        contextWindow: 100_000,
+        async *stream() {
+          digestStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseDigest = resolve;
+          });
+          yield { type: "text_delta", delta: "尾段收尾摘要：主角拿到关键信件。" };
+        },
+      },
+    });
+    try {
+      const cfg = await loadOrCreateConfig(dataDir, clock.now());
+      cfg.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        ...cfg.cinema,
+        bridgeUrl: "http://127.0.0.1:18912",
+        command: "mock-cowatch",
+        args: ["serve"],
+        autoStart: true,
+        stopOnEnd: true,
+      };
+      await saveConfig(dataDir, cfg);
+      rt.config.cinema = cfg.cinema;
+
+      const started = await rt.cinema.start({ title: "独看电影", mode: "solo" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+
+      const endPromise = rt.cinema.end({ sessionId: started.session.id, reason: "user_ended" });
+      await digestStarted;
+      // 关键断言：慢摘要模型还未返回时，采集进程必须已经收到 SIGTERM 并释放屏幕共享
+      expect(signals).toEqual(["SIGTERM"]);
+      expect(bridgeAlive).toBe(false);
+      expect(rt.cinema.hasManagedProcess()).toBe(false);
+
+      releaseDigest();
+      const endRes = await endPromise;
+      expect(endRes.ok).toBe(true);
+      const row = rt.db
+        .query("SELECT metadata FROM activity_sessions WHERE id = ?")
+        .get(started.session.id) as { metadata: string };
+      const meta = JSON.parse(row.metadata) as {
+        soloRelaySegments?: Array<{ content: string; summarized: boolean }>;
+      };
+      expect(meta.soloRelaySegments?.[0]?.content).toBe("尾段收尾摘要：主角拿到关键信件。");
+      expect(meta.soloRelaySegments?.[0]?.summarized).toBe(true);
+    } finally {
+      releaseDigest?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("旧 recoverAndSyncBridge 过期后绝不误杀新会话 B 进程，也不会抬高代次打断 start()", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-stale-recover-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 12, 10, 0), "Asia/Shanghai");
+    const spawnEntries: Array<{ pid: number; signals: string[] }> = [];
+    const state: { activePid: number | null; blockedResume: boolean } = {
+      activePid: null,
+      blockedResume: false,
+    };
+    let firstRecoverResumeStartedResolve!: () => void;
+    let releaseFirstRecoverResume!: () => void;
+    const firstRecoverResumeStarted = new Promise<void>((resolve) => {
+      firstRecoverResumeStartedResolve = resolve;
+    });
+
+    const spawnProcess: CinemaProcessSpawner = () => {
+      const pid = 9200 + spawnEntries.length;
+      const entry = { pid, signals: [] as string[] };
+      spawnEntries.push(entry);
+      state.activePid = pid;
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      return {
+        pid,
+        exited,
+        stderr: null,
+        kill(signal) {
+          entry.signals.push(String(signal ?? "SIGTERM"));
+          if (state.activePid === pid) state.activePid = null;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (state.activePid === null) throw new TypeError("ECONNREFUSED");
+      if (url.pathname === "/resume" && !state.blockedResume) {
+        state.blockedResume = true;
+        firstRecoverResumeStartedResolve();
+        await new Promise<void>((resolve) => {
+          releaseFirstRecoverResume = resolve;
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            has_window: true,
+            active_drama: state.activePid === 9200 ? "旧会话A" : "新会话B",
+            progress: "00:05:00 / 01:30:00",
+            is_paused: false,
+            subtitles_buffered: 1,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawnProcess,
+      cinemaStartPollIntervalMs: 15,
+    });
+    try {
+      const cfg = await loadOrCreateConfig(dataDir, clock.now());
+      cfg.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        ...cfg.cinema,
+        bridgeUrl: "http://127.0.0.1:18913",
+        command: "mock-cowatch",
+        args: ["serve"],
+        autoStart: true,
+        stopOnEnd: true,
+      };
+      await saveConfig(dataDir, cfg);
+      rt.config.cinema = cfg.cinema;
+
+      // 先插入一条活跃会话 A（当前模拟桥接掉线）
+      rt.db
+        .query(
+          `INSERT INTO activity_sessions
+           (id, slug, title, topic_hint, status, start_event_id, started_at, last_heartbeat_at, metadata)
+           VALUES ('sess_a', 'cinema', '旧会话A', '旧会话A', 'active', '', ?, ?, ?)`,
+        )
+        .run(clock.now(), clock.now(), JSON.stringify({ watchMode: "together" }));
+
+      // 发起旧自愈任务：它拉起进程 9200 后释放 launchMutex，卡在 /resume 阶段
+      const staleRecoverPromise = rt.cinema.recoverOnBoot();
+      await firstRecoverResumeStarted;
+      expect(state.activePid).toBe(9200);
+
+      // 期间结束 A（停掉 9200），并立即开启新会话 B（拉起进程 9201）
+      const endA = await rt.cinema.end({ sessionId: "sess_a", reason: "user_ended" });
+      expect(endA.ok).toBe(true);
+      const startB = await rt.cinema.start({ title: "新会话B" });
+      expect(startB.ok).toBe(true);
+      expect(spawnEntries).toHaveLength(2);
+      expect(state.activePid).toBe(9201);
+
+      // 放行旧自愈：它醒来后看到代次已变更，绝不能误杀会话 B 的采集进程 9201
+      releaseFirstRecoverResume();
+      const staleRes = await staleRecoverPromise;
+      expect(staleRes.recovered).toBe(false);
+      expect(state.activePid).toBe(9201);
+      expect(spawnEntries[1]?.signals).toEqual([]);
+      expect(rt.cinema.hasManagedProcess()).toBe(true);
+      expect(rt.cinema.getActiveSession()?.title).toBe("新会话B");
+    } finally {
+      releaseFirstRecoverResume?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("solo 慢摘要期间并发 end() 复用同一收尾结果，且拒绝 setWatchMode/recordFrame", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-solo-end-dedupe-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 12, 20, 0), "Asia/Shanghai");
+    let bridgeAlive = false;
+    let pullCalls = 0;
+    let digestStartedResolve!: () => void;
+    let releaseDigest!: () => void;
+    const digestStarted = new Promise<void>((resolve) => {
+      digestStartedResolve = resolve;
+    });
+
+    const spawnProcess: CinemaProcessSpawner = () => {
+      bridgeAlive = true;
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      return {
+        pid: 9301,
+        exited,
+        stderr: null,
+        kill() {
+          bridgeAlive = false;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (!bridgeAlive) throw new TypeError("ECONNREFUSED");
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            has_window: true,
+            active_drama: "去重独看片",
+            progress: "00:40:00 / 01:30:00",
+            is_paused: false,
+            subtitles_buffered: 2,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullCalls += 1;
+        return new Response(
+          JSON.stringify({
+            drama_name: "去重独看片",
+            latest_playback_progress: "00:40:00 / 01:30:00",
+            has_window: true,
+            weaved_timeline: ["[00:39:50] 「我们马上出发。」"],
+            subtitles_timeline: ["[00:39:50] 「我们马上出发。」"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawnProcess,
+      cinemaStartPollIntervalMs: 15,
+      cinemaDigestModel: {
+        modelId: "mock-slow-dedupe-digest",
+        contextWindow: 100_000,
+        async *stream() {
+          digestStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseDigest = resolve;
+          });
+          yield { type: "text_delta", delta: "尾段摘要：众人决定出发。" };
+        },
+      },
+    });
+    try {
+      const cfg = await loadOrCreateConfig(dataDir, clock.now());
+      cfg.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        ...cfg.cinema,
+        bridgeUrl: "http://127.0.0.1:18914",
+        command: "mock-cowatch",
+        args: ["serve"],
+        autoStart: true,
+        stopOnEnd: true,
+      };
+      await saveConfig(dataDir, cfg);
+      rt.config.cinema = cfg.cinema;
+
+      const started = await rt.cinema.start({ title: "去重独看片", mode: "solo" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+
+      const firstEnd = rt.cinema.end({ sessionId: started.session.id, reason: "user_ended" });
+      await digestStarted;
+
+      // 慢摘要期间：重复 end() 复用同一收尾；切模式和手动上报帧均被拒绝
+      const secondEnd = rt.cinema.end({ sessionId: started.session.id, reason: "user_ended" });
+      const thirdEnd = rt.cinema.end({ reason: "user_ended" });
+      const switchRes = await rt.cinema.setWatchMode("together", { sessionId: started.session.id });
+      const frameRes = rt.cinema.recordFrame({
+        sessionId: started.session.id,
+        positionSec: 2500,
+        playbackState: "playing",
+      });
+      expect(switchRes.ok).toBe(false);
+      expect(frameRes.ok).toBe(false);
+
+      releaseDigest();
+      const [r1, r2, r3] = await Promise.all([firstEnd, secondEnd, thirdEnd]);
+      expect(r1.ok).toBe(true);
+      expect(r2).toEqual(r1);
+      expect(r3).toEqual(r1);
+      expect(pullCalls).toBe(1);
+
+      const row = rt.db
+        .query("SELECT status, metadata FROM activity_sessions WHERE id = ?")
+        .get(started.session.id) as { status: string; metadata: string };
+      expect(row.status).toBe("ended");
+      const meta = JSON.parse(row.metadata) as { bridgeConnected?: boolean };
+      expect(meta.bridgeConnected).toBe(false);
+    } finally {
+      releaseDigest?.();
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("solo 模式 end() 处于尾段 /pull 窗口时，并发 recoverOnBoot 不会抢先停掉桥接导致丢尾段", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-solo-pull-shield-");
+    const clock = new VirtualClock(Date.UTC(2026, 11, 27, 12, 30, 0), "Asia/Shanghai");
+    let bridgeAlive = false;
+    let pullStartedResolve!: () => void;
+    let releasePull!: () => void;
+    const signals: string[] = [];
+    const pullStarted = new Promise<void>((resolve) => {
+      pullStartedResolve = resolve;
+    });
+
+    const spawnProcess: CinemaProcessSpawner = () => {
+      bridgeAlive = true;
+      let resolveExited!: (code: number | null) => void;
+      const exited = new Promise<number | null>((resolve) => {
+        resolveExited = resolve;
+      });
+      return {
+        pid: 9401,
+        exited,
+        stderr: null,
+        kill(signal) {
+          signals.push(String(signal ?? "SIGTERM"));
+          bridgeAlive = false;
+          resolveExited(0);
+        },
+      };
+    };
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = new URL(String(input));
+      if (!bridgeAlive) throw new TypeError("ECONNREFUSED");
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            cowatch: true,
+            has_window: true,
+            active_drama: "尾段保护电影",
+            progress: "01:10:00 / 01:30:00",
+            is_paused: false,
+            subtitles_buffered: 3,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/pull") {
+        pullStartedResolve();
+        await new Promise<void>((resolve) => {
+          releasePull = resolve;
+        });
+        if (!bridgeAlive) {
+          throw new TypeError("ECONNREFUSED");
+        }
+        return new Response(
+          JSON.stringify({
+            drama_name: "尾段保护电影",
+            latest_playback_progress: "01:10:00 / 01:30:00",
+            has_window: true,
+            weaved_timeline: ["[01:09:50] 「最后这一句台词不能丢。」"],
+            subtitles_timeline: ["[01:09:50] 「最后这一句台词不能丢。」"],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      fetchImpl: mockFetch,
+      cinemaProcessSpawner: spawnProcess,
+      cinemaStartPollIntervalMs: 15,
+    });
+    try {
+      const cfg = await loadOrCreateConfig(dataDir, clock.now());
+      cfg.cinema = {
+        ...DEFAULT_CINEMA_CONFIG,
+        ...cfg.cinema,
+        bridgeUrl: "http://127.0.0.1:18915",
+        command: "mock-cowatch",
+        args: ["serve"],
+        autoStart: true,
+        stopOnEnd: true,
+      };
+      await saveConfig(dataDir, cfg);
+      rt.config.cinema = cfg.cinema;
+
+      const started = await rt.cinema.start({ title: "尾段保护电影", mode: "solo" });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+
+      const endPromise = rt.cinema.end({ sessionId: started.session.id, reason: "user_ended" });
+      await pullStarted;
+
+      // 在 /pull 尚未完成时并发调用 recoverOnBoot()：必须直接放弃，不得抢杀桥接
+      const recoverRes = await rt.cinema.recoverOnBoot();
+      expect(recoverRes.recovered).toBe(false);
+      expect(bridgeAlive).toBe(true);
+      expect(signals).toEqual([]);
+
+      releasePull();
+      const endRes = await endPromise;
+      expect(endRes.ok).toBe(true);
+      expect(signals).toEqual(["SIGTERM"]);
+
+      const row = rt.db
+        .query("SELECT metadata FROM activity_sessions WHERE id = ?")
+        .get(started.session.id) as { metadata: string };
+      const meta = JSON.parse(row.metadata) as {
+        soloRelaySegments?: Array<{ content: string }>;
+      };
+      expect(meta.soloRelaySegments?.[0]?.content).toContain("最后这一句台词不能丢");
+    } finally {
+      releasePull?.();
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });
     }

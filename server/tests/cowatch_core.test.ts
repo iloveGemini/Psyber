@@ -1396,4 +1396,66 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(logs.some((l) => l.includes("暂退回截图兜底 30 秒后自动恢复"))).toBe(true);
     expect(logs.some((l) => l.includes("冷却结束，正在尝试恢复常驻流"))).toBe(true);
   });
+
+  test("stop() 中断 helperDaemon.request() 后不再补跑 captureViaOneshot()", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "cowatch-stop-no-oneshot-"));
+    const cfg = CoWatchConfig.fromEnv({ dataDir: tmp });
+    const fakeHelper = join(tmp, "fake_helper");
+    writeFileSync(fakeHelper, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeHelper, 0o755);
+    const engine = new CoWatchEngine({
+      config: cfg,
+      helperBin: fakeHelper,
+      forceCapture: true,
+      seedRecent: false,
+      targetWin: null,
+    });
+    const initialWin: WindowInfo = {
+      window_id: 5151,
+      owner: "IINA",
+      title: "Stop Guard Movie",
+      width: 1280,
+      height: 720,
+      on_screen: true,
+      minimized: false,
+      is_video: true,
+      owner_match: true,
+      z_index: 1,
+    };
+    let oneshotCalls = 0;
+    let releaseReq!: () => void;
+    let reqStarted!: () => void;
+    const reqStartedPromise = new Promise<void>((resolve) => {
+      reqStarted = resolve;
+    });
+    (engine.windowTracker as unknown as { ensureWindowAsync: () => [WindowInfo | null, null] }).ensureWindowAsync =
+      () => [initialWin, null];
+    (engine.helperDaemon as unknown as { request: () => Promise<Record<string, unknown> | null> }).request =
+      async () => {
+        reqStarted();
+        await new Promise<void>((resolve) => {
+          releaseReq = resolve;
+        });
+        return null;
+      };
+    (engine as unknown as { captureViaOneshot: () => Promise<null> }).captureViaOneshot =
+      async () => {
+        oneshotCalls += 1;
+        return null;
+      };
+
+    try {
+      engine.start();
+      await reqStartedPromise;
+      const stopPromise = engine.stop();
+      releaseReq();
+      await stopPromise;
+
+      expect(oneshotCalls).toBe(0);
+    } finally {
+      releaseReq?.();
+      await engine.stop().catch(() => {});
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -8,7 +8,7 @@ import '../../../shared/theme.dart';
 
 /// Ring 1.5 活动伴看扩展渲染槽（ActivityPlugin UI Slot）：
 /// 仅当服务端存在活跃会话（如观影伴看 cinema）时浮现在门楣下方；日常零占位。
-class ActivityBannerSlot extends StatelessWidget {
+class ActivityBannerSlot extends StatefulWidget {
   const ActivityBannerSlot({
     super.key,
     required this.session,
@@ -40,6 +40,45 @@ class ActivityBannerSlot extends StatelessWidget {
   final Future<void> Function()? onCaptureAudio;
   final VoidCallback? onResumeReading;
 
+  @override
+  State<ActivityBannerSlot> createState() => _ActivityBannerSlotState();
+}
+
+class _ActivityBannerSlotState extends State<ActivityBannerSlot> {
+  bool _ending = false;
+
+  @override
+  void didUpdateWidget(covariant ActivityBannerSlot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.session.id != widget.session.id && _ending) {
+      _ending = false;
+    }
+  }
+
+  Future<void> _handleEnd() async {
+    if (_ending) return;
+    final reqSessionId = widget.session.id;
+    setState(() => _ending = true);
+    try {
+      await widget.onEndActivity();
+    } catch (e) {
+      if (!mounted || widget.session.id != reqSessionId) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('结束失败：$e'),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+    } finally {
+      if (mounted && widget.session.id == reqSessionId && _ending) {
+        setState(() => _ending = false);
+      }
+    }
+  }
+
   String _formatPosition(num? sec) {
     if (sec == null) return '';
     final total = sec.toInt().clamp(0, 864000);
@@ -50,6 +89,18 @@ class ActivityBannerSlot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final session = widget.session;
+    final profile = widget.profile;
+    final pendingProposalsCount = widget.pendingProposalsCount;
+    final onOpenProposals = widget.onOpenProposals;
+    final overlaySupported = widget.overlaySupported;
+    final overlayActive = widget.overlayActive;
+    final overlayHotkeyLabel = widget.overlayHotkeyLabel;
+    final onToggleOverlay = widget.onToggleOverlay;
+    final audioRewindEnabled = widget.audioRewindEnabled;
+    final capturingAudio = widget.capturingAudio;
+    final onCaptureAudio = widget.onCaptureAudio;
+    final onResumeReading = widget.onResumeReading;
     final colors = context.colors;
     final isReading = session.slug == 'reading';
     final meta = session.metadata;
@@ -122,8 +173,8 @@ class ActivityBannerSlot extends StatelessWidget {
                     ClipRRect(
                       borderRadius: BorderRadius.circular(6),
                       child: Image.network(
-                        profile!.resolveMediaUrl(frameUrl),
-                        headers: {'Authorization': 'Bearer ${profile!.token}'},
+                        profile.resolveMediaUrl(frameUrl),
+                        headers: {'Authorization': 'Bearer ${profile.token}'},
                         width: 52,
                         height: 32,
                         fit: BoxFit.cover,
@@ -191,7 +242,7 @@ class ActivityBannerSlot extends StatelessWidget {
                       message: '从伴看最近 60 秒缓存中捞回刚刚 15 秒剧声，挂到输入框待发区',
                       child: OutlinedButton.icon(
                         key: const Key('cinema_banner_audio_rewind_button'),
-                        onPressed: capturingAudio ? null : () => unawaited(onCaptureAudio!()),
+                        onPressed: capturingAudio ? null : () => unawaited(onCaptureAudio()),
                         icon: capturingAudio
                             ? SizedBox(
                                 width: 12,
@@ -221,7 +272,7 @@ class ActivityBannerSlot extends StatelessWidget {
                       child: overlayActive
                           ? FilledButton.tonalIcon(
                               key: const Key('cinema_banner_overlay_button'),
-                              onPressed: () => unawaited(onToggleOverlay!()),
+                              onPressed: () => unawaited(onToggleOverlay()),
                               icon: const Icon(PhosphorIconsLight.pictureInPicture, size: 13.5),
                               label: const Text('悬浮中', style: TextStyle(fontSize: 11.5)),
                               style: FilledButton.styleFrom(
@@ -232,7 +283,7 @@ class ActivityBannerSlot extends StatelessWidget {
                             )
                           : OutlinedButton.icon(
                               key: const Key('cinema_banner_overlay_button'),
-                              onPressed: () => unawaited(onToggleOverlay!()),
+                              onPressed: () => unawaited(onToggleOverlay()),
                               icon: const Icon(PhosphorIconsLight.pictureInPicture, size: 13.5),
                               label: const Text('全屏悬浮', style: TextStyle(fontSize: 11.5)),
                               style: OutlinedButton.styleFrom(
@@ -271,13 +322,16 @@ class ActivityBannerSlot extends StatelessWidget {
                     ),
                   TextButton(
                     key: const Key('end_activity_button'),
-                    onPressed: () => unawaited(onEndActivity()),
+                    onPressed: _ending ? null : () => unawaited(_handleEnd()),
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       minimumSize: Size.zero,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    child: Text(isReading ? '结束共读' : '结束伴看', style: const TextStyle(fontSize: 12)),
+                    child: Text(
+                      _ending ? '结束中…' : (isReading ? '结束共读' : '结束伴看'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
                   ),
                 ];
 
