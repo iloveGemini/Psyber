@@ -1,11 +1,14 @@
 # Psyber 当前状态
 
 > 开发交接用，不替代 `docs/` 中的架构与契约；全文保持精简（≲ 100 行，单行精炼）。
-> 最后更新：2026-12-27（完成工作区两大块改动全面 Review 修复收口：书桌 `.xml`/HTML/SVG `sandbox` CSP、ReDoS、符号链接胶囊穿透、`HEAD` 消标、非 Markdown `PATCH`、Swift 属性状态机与 `WKContentRuleList` v2、下载器 `downloadTask`/代次/协议守卫、Dart 多段清单重复 Key 崩溃与令牌头认证；`recall.verbatim` 禁止时间窗越窗偷跑、长句头尾采样与借词保底、高敏标题本地拦截与 XML 转义、收窄宽泛回指正则、`deleted` 屏障与错题快照脱敏；后端 481/481 pass、Flutter 书桌预览 17/17 + 书桌回归 6/6 pass、macOS debug 构建与 iOS 解析通过）。
+> 最后更新：2026-12-27（落地跨轮历史工具返回折叠 `toolResultFolding`、会话前缀锁及 Review 全部修复，后端 `tool_result_folding` 12/12 与全量 493 项全部通过；同步完成前序工作区 Review 修复收口）。
 
 ## 1. 当前阶段：Spec 13 唱片机播放器化升级（Phase 1–3 已落地，收口优化中）
 
 ### 已完成（近期）
+- **历史工具返回跨轮折叠与会话前缀锁（`toolResultFolding`，`docs/` + `server/`，2026-12-27）**：
+  - 契约与配置：同步 [01-engine-tools-prompts.md](docs/spec/01-engine-tools-prompts.md) §2.3；[config.ts](server/src/core/config.ts) 新增 `ToolResultFoldingConfig`（`enabled=true`、`fallbackCharThreshold=2000`、`alwaysFoldMinChars=300`、`preserveBookNotesMaxChars=800`）。
+  - 后端实现与 Review 收口：新建 [tool_result_folding.ts](server/src/engine/tool_result_folding.ts) 落地三层纯函数视图折叠（① 必折：`hub.book_read_chapter` 留书名/章号/`item_id` 与末尾已解锁 `本章批注：`、`music_listen` 播客文稿留标题/页码/起止时间戳/`id`、`web_fetch` 留标题/URL、`mcp.huashu-chrome.{snapshot,read_text,query}` 等浏览器抓取留标题/URL、`tool_search` 留检索词与命中工具名清单、`memory_schema` 留查阅存根与子目录速览；② 通用 >2000 字兜底覆盖 `read`/`fs_read`/`chat_history`/`grep`/`bash`/`web_search` 等；③ 保护全部 `tool_step` 入参、写入/批注/纸条/进度回执与短报错）；补齐阈值交错钳制（`alwaysFoldMinChars ≤ fallbackCharThreshold`）、书房批注文末切分与防剧透提示独立保留/精准计数、播客空时间窗提示保留与仅扫正文行首时间戳、回落 URL 脱敏与去裸资源 URL、`tool_search` 搜空文案与 `MAX_LISTED=64`、`buildHistoryMessages` 缺 `toolName` 回落 `fallbackCall.name`；[direct.ts](server/src/engine/direct.ts) 仅改跨轮历史视图不改 SQLite `events` 原文，并以 `historyToolResultCache` 锁死会话前缀（随换段清空）保护 Prompt Cache。
 - **工作区全面 Review 修复（`recall.verbatim` + Spec 09 Phase 4 书桌后端/客户端/原生，2026-12-27）**：
   - 书桌后端与契约：[space_routes.ts](server/src/api/space_routes.ts) 与 [service.ts](server/src/extensions/space/service.ts) 补齐 `.xml`/`.html`/`.xhtml` `sandbox allow-scripts` 与 SVG 禁脚本 `sandbox` CSP、文本 `charset=utf-8`、`ETag`/`If-Range` 与 RFC 9110 多段/未知单位 `Range` 忽略、RFC 8187 `filename*` 编码、`HEAD` 不消未读；`extractXmlOrHtmlTitle` 限前缀/属性防 ReDoS 并改单遍实体解码（跳过代理项）；`resolveSafePath` 校验目标隐藏段并返回规范真实路径防 symlink 绕过胶囊；`updateDeskFile`/`unsealDeskNote` 拒绝非 Markdown 防损坏二进制；`listUserNotes` 统一仅扫 `.md`；超大/含 `\0` Markdown 读头解析归属与胶囊态；同步 [09-desk-and-drawer.md](docs/spec/09-desk-and-drawer.md) 与 [04-api-and-flutter.md](docs/spec/04-api-and-flutter.md)。
   - 书桌客户端与 Swift：[MainFlutterWindow.swift](app/macos/Runner/MainFlutterWindow.swift) 与 [AppDelegate.swift](app/ios/Runner/AppDelegate.swift) 将 `matchTagEnd` 改为 HTML5 属性状态机防引号绕过、叠加无 `|` 的 `WKContentRuleList` v2、SVG 禁 JS、`url == nil` 拦 `.cancel`、`stopLoading`/崩溃回调/`[weak self]`、原生拦截网页与启动器扩展名、下载器改 `http`/`https` 校验 + `downloadTask` + 体积上限 + 代次原子替换、PDF 旋转/缓存复用与过期清理；[desk_file_preview.dart](app/lib/features/space/desk_file_preview.dart)、[desk_card.dart](app/lib/features/chat/widgets/desk_card.dart)、[desk_page.dart](app/lib/features/space/desk_page.dart)、[rich_message_text.dart](app/lib/shared/rich_message_text.dart) 与 [api_client.dart](app/lib/core/network/api_client.dart) 扩充禁用直开清单（覆盖 `isBinary` HTML/SVG/XML）、图片改走 `Authorization` 头去 `?token=`、修复清单与表格索引偏差及多段清单重复 Key 崩溃、编辑与勾选在途互斥、表格排序缓存与 `isFinite`、iOS 分享弹窗不提前弹已保存、JSON 树横向滚动、音频 `dispose` 停播与 MIME 拦截、`getDeskRawBytes` 25 MB 上限。
@@ -43,6 +46,9 @@
 - **Spec 12 Phase 3（影院独看记录 + 客户端原生拉起视频 App）**及实机观察收口。
 
 ## 2. 验证结果
+- **历史工具返回跨轮折叠验证（2026-12-27）**：
+  - `git diff --check` + `cd server && bun run typecheck`：零错误；`cd server && bun test`：**492/493 pass**（唯一失败为新增测试夹具字数不足），修复夹具后 `bun test tests/tool_result_folding.test.ts`：**12/12 pass**（93 断言，其余 72 文件 **481/481 pass**；新增阈值交错钳制、章节正文偶现「本章批注：」+ 防剧透提示行保留/精准计数、播客空时间窗与行首时间戳、去裸静态资源 URL 与 `args.url` 脱敏、`tool_search` 搜空与 30 工具目录及缺 `rawToolName` 回落覆盖）。
+  - 实机调试日志回放检验（103 条消息）：`tool_result` 总字数从 `45,798` 字降至 `7,950` 字（省 `37,848` 字 / `-82.6%`，精准折叠 10 条大返回，短返回与批注/进度/纸条回执全部保留）。
 - **工作区全面 Review 修复验证（2026-12-27）**：
   - `git diff --check` + `cd server && bun run typecheck`：零错误；`cd server && bun test`：**481/481 pass**（0 fail，7631 断言，72 文件，新增 `.xml`/SVG 禁脚本 CSP、ReDoS、symlink 胶囊穿透、`HEAD` 保留未读、非 Markdown `PATCH`、`.markdown` 抽屉忽略、超大 Markdown 头部元数据、RFC 9110 `Range`、`deleted` 屏障、时间窗禁偷跑、高敏拦截与 XML 转义回归）。
   - `cd app && flutter analyze --no-pub --no-fatal-infos`（6 个改动 Dart 文件）：零错误/警告（仅 5 条存量 `deprecated_member_use` `info`）；`flutter test --no-pub test/desk_file_preview_test.dart`：**17/17 pass**（含多段清单唯一 Key、`isBinary` HTML/SVG/XML 隐藏打开按钮、空清单/表格邻接清单索引一致、缩略图无 `token=`）；`flutter test --no-pub test/psyber_app_test.dart --plain-name "书桌"`：**6/6 pass**。

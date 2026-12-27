@@ -11,6 +11,7 @@ import {
   vagueWhen,
 } from "../core/clock.ts";
 import { detectServiceDevice, type DoorState, type PsyberConfig } from "../core/config.ts";
+import { foldHistoricalToolResult } from "./tool_result_folding.ts";
 import { commitMemoryPaths } from "../core/git.ts";
 import type { MediaStore } from "../core/media.ts";
 import { AsyncMutex } from "../core/mutex.ts";
@@ -986,6 +987,8 @@ export class DirectEngine {
   private readonly prefixDelta = new Map<string, string>();
   /** 当前会话已渲染过的历史用户消息前缀锁（防异步 digest 晚到中途改写历史击穿 Prompt Cache） */
   private readonly historyUserContentCache = new Map<string, string>();
+  /** 当前会话已渲染过的历史工具返回前缀锁（防盘中热改折叠配置中途改写历史击穿 Prompt Cache） */
+  private readonly historyToolResultCache = new Map<string, string>();
   /** 未编辑用户消息的召回结果缓存（API 报错重试 / reroll 复用，避免重复调用 Embedding/Reranker/Decision） */
   private readonly turnRecallCache = new Map<
     string,
@@ -1979,10 +1982,10 @@ export class DirectEngine {
       excludeEventIds: this.queuedUserEventIds,
       beforeSeq,
     });
-    const pendingToolCallIds = new Set<string>();
+    const pendingToolCalls = new Map<string, ChatToolCall>();
     for (const ev of sessionEvents) {
       if (ev.role === "user" && ev.kind === "wake_trigger") {
-        pendingToolCallIds.clear();
+        pendingToolCalls.clear();
         const envPrefix = this.getEventEnvelopePrefix(ev);
         history.push({
           role: "user",
@@ -1990,7 +1993,7 @@ export class DirectEngine {
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && ev.kind === "cinema_relay") {
-        pendingToolCallIds.clear();
+        pendingToolCalls.clear();
         const cacheKey = `${ev.id}:${ev.status}`;
         let content = this.historyUserContentCache.get(cacheKey);
         if (content === undefined) {
@@ -2003,7 +2006,7 @@ export class DirectEngine {
           timestamp: ev.createdAt,
         });
       } else if (ev.role === "user" && (ev.kind === "chat" || ev.kind === "door_note")) {
-        pendingToolCallIds.clear();
+        pendingToolCalls.clear();
         const envPrefix = this.getEventEnvelopePrefix(ev);
         // 双向社交撤回不对称性：用户撤回后，Psyber上下文只见占位看不到原文
         let content: string;
@@ -2054,7 +2057,7 @@ export class DirectEngine {
               }))
           : [];
         if (toolCalls.length > 0) {
-          for (const tc of toolCalls) pendingToolCallIds.add(tc.id);
+          for (const tc of toolCalls) pendingToolCalls.set(tc.id, tc);
           const stepModel =
             typeof ev.metadata?.model === "string" && ev.metadata.model.trim()
               ? ev.metadata.model.trim()
@@ -2074,21 +2077,38 @@ export class DirectEngine {
         }
       } else if (ev.role === "tool" && ev.kind === "tool_result") {
         const toolCallId = typeof ev.metadata?.toolCallId === "string" ? ev.metadata.toolCallId : "";
-        const rawToolName = typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "tool";
-        const toolName = rawToolName === "call_tool" ? "tool_call" : rawToolName;
-        if (toolCallId && pendingToolCallIds.has(toolCallId)) {
-          pendingToolCallIds.delete(toolCallId);
+        const rawMetaToolName =
+          typeof ev.metadata?.toolName === "string" ? ev.metadata.toolName : "";
+        const normalizedMetaToolName =
+          rawMetaToolName === "call_tool" ? "tool_call" : rawMetaToolName;
+        const toolName = normalizedMetaToolName || "tool";
+        const matchedCall = toolCallId ? pendingToolCalls.get(toolCallId) : undefined;
+        if (toolCallId && matchedCall) {
+          pendingToolCalls.delete(toolCallId);
+          const isError = ev.metadata?.ok === false;
+          let renderedContent = this.historyToolResultCache.get(ev.id);
+          if (renderedContent === undefined) {
+            renderedContent = foldHistoricalToolResult({
+              rawToolName: normalizedMetaToolName,
+              rawArgs: ev.metadata?.arguments,
+              fallbackCall: matchedCall,
+              content: ev.content,
+              isError,
+              config: this.deps.getConfig().toolResultFolding,
+            });
+            this.historyToolResultCache.set(ev.id, renderedContent);
+          }
           history.push({
             role: "toolResult",
             toolCallId,
             toolName,
-            content: ev.content,
-            isError: ev.metadata?.ok === false,
+            content: renderedContent,
+            isError,
             timestamp: ev.createdAt,
           });
         }
       } else if (ev.role === "assistant" && (ev.kind === "chat" || ev.kind === "wake" || ev.kind === "door_note")) {
-        pendingToolCallIds.clear();
+        pendingToolCalls.clear();
         // 跨轮历史严格剥除 thinking；Psyber自己撤回的消息在自身上下文里保留原话；含内联贴纸分段时还原 [sticker:id]
         const isSilentWake = ev.kind === "wake" && ev.metadata?.silent === true;
         const parsedBlocks = parseMessageBlocks(ev.metadata?.blocks);
@@ -3118,6 +3138,7 @@ export class DirectEngine {
     this.resetStaticPrefixCache();
     this.prefixDelta.clear();
     this.historyUserContentCache.clear();
+    this.historyToolResultCache.clear();
     this.turnRecallCache.clear();
     this.lastUsedTokens = 0;
     this.needsLegacyContinuity = false;

@@ -580,6 +580,73 @@ export function mergeReviewConfig(
 }
 
 /**
+ * 历史工具返回跨轮折叠配置（集中维护于 <dataDir>/config.json 的 toolResultFolding 节点）。
+ * 仅作用于 DirectEngine 拼装跨轮历史（Segment 2）的视图层，不修改 SQLite `events` 原文，
+ * 并在会话内施加前缀锁，避免中途改写历史击穿 Prompt Cache。
+ */
+export interface ToolResultFoldingConfig {
+  /** 是否启用跨轮历史工具返回折叠（默认 true；关闭后跨轮回放工具全文） */
+  enabled: boolean;
+  /**
+   * 非必折工具的兜底折叠字符阈值（单位：字符，默认 2000，范围 400..20000）。
+   * - 调小（如 1000）：更省上下文与 Token，但中等长度的 grep / 搜索 / 列表输出也会折叠；
+   * - 调大（如 4000）：更多较长工具结果留在历史中，但会增加输入 Token 并分散注意力。
+   */
+  fallbackCharThreshold: number;
+  /**
+   * 必折「过眼原料 / 说明书」类工具（书房章节、播客文稿、抓网页、浏览器抓取、tool_search、memory_schema）的最小折叠字符阈值（单位：字符，默认 300，范围 100..min(2000, fallbackCharThreshold)）。
+   * 低于该长度的极短提示保持原样，达到后跨轮一律折为存根；会自动不超过 fallbackCharThreshold，防止专属折叠被通用兜底抢走。
+   */
+  alwaysFoldMinChars: number;
+  /**
+   * 折叠 `hub.book_read_chapter` 时为末尾已解锁「本章批注」段落保留的最大字符数（单位：字符，默认 800，范围 0..4000；设为 0 则仅保留批注条数提示）。
+   * 避免折掉小说正文时顺手隐藏对方或自己留在本章的页边批注。
+   */
+  preserveBookNotesMaxChars: number;
+}
+
+export const DEFAULT_TOOL_RESULT_FOLDING_CONFIG: ToolResultFoldingConfig = {
+  enabled: true,
+  fallbackCharThreshold: 2_000,
+  alwaysFoldMinChars: 300,
+  preserveBookNotesMaxChars: 800,
+};
+
+export function mergeToolResultFoldingConfig(
+  base?: Partial<ToolResultFoldingConfig>,
+  patch?: Partial<ToolResultFoldingConfig>,
+): ToolResultFoldingConfig {
+  const b = isPlainRecord(base) ? (base as Partial<ToolResultFoldingConfig>) : undefined;
+  const p = isPlainRecord(patch) ? (patch as Partial<ToolResultFoldingConfig>) : undefined;
+  const rawFallback = pickFinite(
+    b?.fallbackCharThreshold,
+    p?.fallbackCharThreshold,
+    DEFAULT_TOOL_RESULT_FOLDING_CONFIG.fallbackCharThreshold,
+  );
+  const rawAlwaysMin = pickFinite(
+    b?.alwaysFoldMinChars,
+    p?.alwaysFoldMinChars,
+    DEFAULT_TOOL_RESULT_FOLDING_CONFIG.alwaysFoldMinChars,
+  );
+  const rawBookNotes = pickFinite(
+    b?.preserveBookNotesMaxChars,
+    p?.preserveBookNotesMaxChars,
+    DEFAULT_TOOL_RESULT_FOLDING_CONFIG.preserveBookNotesMaxChars,
+  );
+  const fallbackCharThreshold = Math.max(400, Math.min(20_000, Math.floor(rawFallback)));
+  const alwaysFoldMinChars = Math.max(
+    100,
+    Math.min(2_000, fallbackCharThreshold, Math.floor(rawAlwaysMin)),
+  );
+  return {
+    enabled: pickBool(b?.enabled, p?.enabled, DEFAULT_TOOL_RESULT_FOLDING_CONFIG.enabled),
+    fallbackCharThreshold,
+    alwaysFoldMinChars,
+    preserveBookNotesMaxChars: Math.max(0, Math.min(4_000, Math.floor(rawBookNotes))),
+  };
+}
+
+/**
  * 引用感知媒体仓分级清理配置（集中维护于 <dataDir>/config.json 的 mediaCleanup 节点）。
  * 永远保护贴纸、架子封面/书内插图、双人头像及被记忆/书桌/私密/抽屉/收藏/笔记引用的媒体；
  * 淘汰仅删磁盘文件并将 media_assets.expired 置 1（返回 410 MEDIA_EXPIRED），保留消息摘要。
@@ -2182,6 +2249,8 @@ export interface PsyberConfig {
   radar?: RadarConfig;
   /** 记忆整理写后独立复核与自主修订配置（缺失字段自动回落 DEFAULT_REVIEW_CONFIG） */
   review?: ReviewConfig;
+  /** 历史工具返回跨轮折叠配置（缺失字段自动回落 DEFAULT_TOOL_RESULT_FOLDING_CONFIG） */
+  toolResultFolding?: ToolResultFoldingConfig;
   /** 引用感知媒体仓分级清理配置（缺失字段自动回落 DEFAULT_MEDIA_CLEANUP_CONFIG） */
   mediaCleanup?: MediaCleanupConfig;
   /** 自动云端备份与轮转配置（默认关闭，加密口令仅存 credentials.json） */
@@ -2330,6 +2399,7 @@ export async function loadOrCreateConfig(
       recall: mergeRecallConfig(),
       radar: mergeRadarConfig(),
       review: mergeReviewConfig(),
+      toolResultFolding: mergeToolResultFoldingConfig(),
       mediaCleanup: mergeMediaCleanupConfig(),
       backup: mergeBackupConfig(),
       circadian: mergeCircadianConfig(),
@@ -2371,6 +2441,7 @@ export async function loadOrCreateConfig(
     recall: mergeRecallConfig(cfg.recall),
     radar: mergeRadarConfig(cfg.radar),
     review: mergeReviewConfig(cfg.review),
+    toolResultFolding: mergeToolResultFoldingConfig(cfg.toolResultFolding),
     mediaCleanup: mergeMediaCleanupConfig(cfg.mediaCleanup),
     backup: mergeBackupConfig(cfg.backup),
     circadian: mergeCircadianConfig(cfg.circadian),
