@@ -225,6 +225,39 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination, UNUserNotificationCent
         return
       }
       result(NSWorkspace.shared.open(url))
+    case "openAppByBundleId":
+      guard let args = call.arguments as? [String: Any],
+            let rawBundleId = args["bundleId"] as? String else {
+        result(["ok": false, "reason": "missing_bundle_id"])
+        return
+      }
+      let bundleId = rawBundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !bundleId.isEmpty else {
+        result(["ok": false, "reason": "missing_bundle_id"])
+        return
+      }
+      guard let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else {
+        result(["ok": false, "reason": "not_installed"])
+        return
+      }
+      let openConfig = NSWorkspace.OpenConfiguration()
+      openConfig.activates = true
+      NSWorkspace.shared.openApplication(at: appUrl, configuration: openConfig) { app, error in
+        DispatchQueue.main.async {
+          if let error = error {
+            result([
+              "ok": false,
+              "reason": "launch_failed",
+              "error": error.localizedDescription,
+            ])
+          } else {
+            result([
+              "ok": true,
+              "appName": app?.localizedName ?? appUrl.deletingPathExtension().lastPathComponent,
+            ])
+          }
+        }
+      }
     case "saveMedia":
       guard let args = call.arguments as? [String: Any],
             let urlStr = args["url"] as? String,

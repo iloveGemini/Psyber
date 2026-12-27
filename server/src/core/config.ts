@@ -1028,6 +1028,8 @@ export interface LlmConfig {
     fallbacks?: ModelRef[];
     memory_task?: ModelRef;
     digest?: ModelRef;
+    /** 伴看剧情摘要专属可选槽位（逐轮伴看摘要、接力收拢、滚动主线备忘与散场全篇合成；推荐带逻辑思考的多模态轻模型如 gemini-3.8-flash，留空回落 digest，绝不回落 chat） */
+    cinema_digest?: ModelRef;
     /** 轻量决策门控槽位（推荐 Google gemini-decision-1；用于日/周反思门控及后续按轮召回判定） */
     decision?: ModelRef;
     embedding?: ModelRef;

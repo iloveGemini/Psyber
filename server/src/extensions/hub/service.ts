@@ -32,6 +32,7 @@ import {
 } from "./music_netease.ts";
 
 import { extractTitleAndYearHint } from "../cinema/cowatch/text_utils.ts";
+import { isNativeVideoApp } from "../cinema/cowatch/windows.ts";
 import {
   buildEpisodePlotBody,
   collectCinemaSessionPlotGroups,
@@ -92,6 +93,7 @@ import {
   type HubScreenMeta,
   type HubStance,
   type HubUnreadReason,
+  type HubWatchSource,
   type TmdbSearchCandidate,
 } from "./types.ts";
 
@@ -352,6 +354,45 @@ function mapPlotRow(row: HubPlotRow): HubPlotEntryRecord {
   };
 }
 
+function normalizeWatchSourceUrl(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new HubError("INVALID_WATCH_SOURCE_URL", "观看链接必须为字符串", 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    throw new HubError("INVALID_WATCH_SOURCE_URL", "观看链接包含非法空白或控制字符", 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new HubError("INVALID_WATCH_SOURCE_URL", "观看链接格式无效（须为 http:// 或 https:// 链接）", 400);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new HubError("INVALID_WATCH_SOURCE_URL", "观看链接仅支持 http:// 或 https:// 网址", 400);
+  }
+  return parsed.toString();
+}
+
+function sanitizeWatchSourceField(raw: unknown, maxLen = 120): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : null;
+}
+
+function computeSnippetsSig(snippets: string[]): string {
+  // FNV-1a 32-bit over joined snippets so rewind/late segments force a re-synthesis without a schema change.
+  const joined = snippets.join("\n\0");
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < joined.length; i += 1) {
+    hash ^= joined.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${snippets.length}:${(hash >>> 0).toString(16)}`;
+}
+
 export interface HubServiceDeps {
   db: Database;
   dataDir: string;
@@ -431,6 +472,11 @@ export class HubService {
     { timer: ReturnType<typeof setTimeout>; summary: CinemaEndedSummary }
   >();
   private readonly inFlightPlots = new Map<string, Promise<void>>();
+  private readonly pendingSoloPlotReruns = new Map<
+    string,
+    { summary: CinemaEndedSummary; targetItemId?: string }
+  >();
+  private readonly lastSynthesizedPlotSig = new Map<string, string>();
   private readonly inFlightEnrich = new Map<string, Promise<HubItemRecord | null>>();
   private readonly enrichControllers = new Map<string, AbortController>();
   private readonly enrichSeq = new Map<string, number>();
@@ -462,6 +508,8 @@ export class HubService {
       clearTimeout(entry.timer);
     }
     this.pendingPlotTimers.clear();
+    this.pendingSoloPlotReruns.clear();
+    this.lastSynthesizedPlotSig.clear();
     for (const ac of this.enrichControllers.values()) {
       ac.abort(new Error("HUB_STOPPED"));
     }
@@ -476,16 +524,31 @@ export class HubService {
 
   /** 等待所有已调度的分集剧情归档与 TMDB 补全任务落地（测试与优雅收尾用） */
   async flushBackgroundTasks(): Promise<void> {
-    const timers = Array.from(this.pendingPlotTimers.entries());
-    this.pendingPlotTimers.clear();
-    for (const [, entry] of timers) {
-      clearTimeout(entry.timer);
-      await this.synthesizeSessionPlots(entry.summary);
+    while (
+      this.pendingPlotTimers.size > 0 ||
+      this.inFlightPlots.size > 0 ||
+      this.pendingSoloPlotReruns.size > 0 ||
+      this.inFlightEnrich.size > 0
+    ) {
+      if (this.stopped) break;
+      const timers = Array.from(this.pendingPlotTimers.entries());
+      this.pendingPlotTimers.clear();
+      for (const [, entry] of timers) {
+        clearTimeout(entry.timer);
+        const prevJob = this.inFlightPlots.get(entry.summary.sessionId);
+        if (prevJob) {
+          await prevJob.catch(() => undefined);
+        }
+        await this.synthesizeSessionPlots(entry.summary);
+      }
+      if (this.inFlightPlots.size === 0 && this.inFlightEnrich.size === 0) {
+        if (this.pendingPlotTimers.size === 0 && this.pendingSoloPlotReruns.size === 0) break;
+      }
+      await Promise.allSettled([
+        ...Array.from(this.inFlightPlots.values()),
+        ...Array.from(this.inFlightEnrich.values()),
+      ]);
     }
-    await Promise.allSettled([
-      ...Array.from(this.inFlightPlots.values()),
-      ...Array.from(this.inFlightEnrich.values()),
-    ]);
     while (this.inFlightSpineBackfill.size > 0 || this.spineBackfillQueue.length > 0) {
       if (this.stopped) break;
       this.pumpBookSpineBackfill();
@@ -1247,6 +1310,14 @@ export class HubService {
       externalRef?: string | null;
       memoryThreadPath?: string | null;
       meta?: Partial<HubScreenMeta>;
+      watchSource?:
+        | {
+            kind?: "app" | "url";
+            appName?: string | null;
+            bundleId?: string | null;
+            url?: string | null;
+          }
+        | null;
     },
   ): HubItemRecord {
     const existing = this.getItemById(itemId);
@@ -1306,6 +1377,52 @@ export class HubService {
     }
     if (patch.meta && typeof patch.meta === "object" && !Array.isArray(patch.meta)) {
       meta = { ...meta, ...patch.meta };
+    }
+    if (patch.watchSource !== undefined) {
+      if (patch.watchSource === null) {
+        delete meta.watchSource;
+      } else {
+        const prevWs = meta.watchSource;
+        const patchHasUrl = patch.watchSource.url !== undefined;
+        const patchHasApp =
+          patch.watchSource.appName !== undefined || patch.watchSource.bundleId !== undefined;
+        const nextUrl = patchHasUrl
+          ? normalizeWatchSourceUrl(patch.watchSource.url)
+          : (prevWs?.url ?? null);
+        const nextAppName =
+          patch.watchSource.appName !== undefined
+            ? sanitizeWatchSourceField(patch.watchSource.appName, 80)
+            : (prevWs?.appName ?? null);
+        const nextBundleId =
+          patch.watchSource.bundleId !== undefined
+            ? sanitizeWatchSourceField(patch.watchSource.bundleId, 160)
+            : (prevWs?.bundleId ?? null);
+        if (!nextBundleId && !nextUrl) {
+          delete meta.watchSource;
+        } else {
+          const nextKind: "app" | "url" =
+            patch.watchSource.kind === "app" || patch.watchSource.kind === "url"
+              ? patch.watchSource.kind
+              : nextBundleId
+                ? "app"
+                : "url";
+          const nextUrlEdited = patchHasUrl ? nextUrl !== null : prevWs?.urlEdited === true;
+          const nextAppEdited = patchHasApp
+            ? Boolean(nextAppName || nextBundleId)
+            : prevWs?.appEdited === true;
+          const ws: HubWatchSource = {
+            kind: nextKind,
+            appName: nextAppName,
+            bundleId: nextBundleId,
+            url: nextUrl,
+            updatedAt: this.deps.clock.now(),
+            userEdited: Boolean(nextUrlEdited || nextAppEdited),
+            urlEdited: nextUrlEdited,
+            appEdited: nextAppEdited,
+          };
+          meta = { ...meta, watchSource: ws };
+        }
+      }
     }
 
     const nowMs = this.deps.clock.now();
@@ -2530,6 +2647,7 @@ export class HubService {
   private readSessionPlotContext(
     sessionId: string,
     itemTitle: string,
+    itemMeta?: Pick<HubScreenMeta, "mediaType" | "sourceAliases">,
   ): {
     sessionTitle: string;
     startEventId: string | null;
@@ -2571,6 +2689,8 @@ export class HubService {
           episodeTitle: typeof meta.episodeTitle === "string" ? meta.episodeTitle : undefined,
           progress: typeof meta.progress === "string" ? meta.progress : undefined,
           positionSec: typeof meta.positionSec === "number" ? meta.positionSec : undefined,
+          mediaType: itemMeta?.mediaType,
+          sourceAliases: itemMeta?.sourceAliases,
         });
         fallbackProgressValue = parsed.progressValue;
         fallbackEpisodeLabel = parsed.episodeGroupLabel;
@@ -2591,7 +2711,8 @@ export class HubService {
     itemTitle: string,
     anchorLabel: string,
     extraSessionId?: string,
-  ): { anchorOrder: number; snippets: string[]; sessionIds: string[] } {
+    itemMeta?: Pick<HubScreenMeta, "mediaType" | "sourceAliases">,
+  ): { anchorOrder: number; snippets: string[]; sessionIds: string[]; resolvedAnchorLabel: string } {
     const linkedRows = this.deps.db
       .query(
         "SELECT activity_session_id FROM hub_activity_links WHERE item_id = ? ORDER BY created_at ASC",
@@ -2610,12 +2731,28 @@ export class HubService {
       sessionIds.push(extraSessionId);
     }
 
+    // 电影作品历史旧记录可能曾被标为外语原名+年份（如 Possible Love 2026），重跑时自动归正匹配「正片」
+    const targetAnchorLabel =
+      itemMeta?.mediaType === "movie" &&
+      parseScreenProgress({
+        title: itemTitle,
+        episodeTitle: anchorLabel,
+        mediaType: itemMeta.mediaType,
+        sourceAliases: itemMeta.sourceAliases,
+      }).episodeGroupLabel === "正片"
+        ? "正片"
+        : anchorLabel;
+
     let maxOrder = 1;
     const snippets: string[] = [];
     const seenSnippets = new Set<string>();
+    const allowedDramaTitles = [
+      itemTitle,
+      ...(Array.isArray(itemMeta?.sourceAliases) ? itemMeta!.sourceAliases : []),
+    ];
 
     for (const sid of sessionIds) {
-      const sessionCtx = this.readSessionPlotContext(sid, itemTitle);
+      const sessionCtx = this.readSessionPlotContext(sid, itemTitle, itemMeta);
       let groups = collectCinemaSessionPlotGroups(this.deps.db, {
         activitySessionId: sid,
         title: itemTitle,
@@ -2623,8 +2760,13 @@ export class HubService {
         untilEventId: sessionCtx.endEventId,
         fallbackProgressValue: sessionCtx.fallbackProgressValue,
         fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+        mediaType: itemMeta?.mediaType,
+        sourceAliases: itemMeta?.sourceAliases,
+        allowedDramaTitles,
       });
-      let matched = groups.find((g) => g.anchorLabel === anchorLabel);
+      let matched =
+        groups.find((g) => g.anchorLabel === targetAnchorLabel) ??
+        groups.find((g) => g.anchorLabel === anchorLabel);
       if ((!matched || matched.snippets.length === 0) && sessionCtx.sessionTitle !== itemTitle) {
         groups = collectCinemaSessionPlotGroups(this.deps.db, {
           activitySessionId: sid,
@@ -2633,20 +2775,26 @@ export class HubService {
           untilEventId: sessionCtx.endEventId,
           fallbackProgressValue: sessionCtx.fallbackProgressValue,
           fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+          mediaType: itemMeta?.mediaType,
+          sourceAliases: itemMeta?.sourceAliases,
+          allowedDramaTitles,
         });
-        matched = groups.find((g) => g.anchorLabel === anchorLabel);
+        matched =
+          groups.find((g) => g.anchorLabel === targetAnchorLabel) ??
+          groups.find((g) => g.anchorLabel === anchorLabel);
       }
       if (!matched) continue;
       if (matched.anchorOrder > maxOrder) maxOrder = matched.anchorOrder;
       for (const s of matched.snippets) {
-        if (!seenSnippets.has(s)) {
-          seenSnippets.add(s);
+        const dedupeKey = s.replace(/^\[~?\d{1,2}:\d{2}(?::\d{2})?\]\s*/, "").trim();
+        if (dedupeKey && !seenSnippets.has(dedupeKey)) {
+          seenSnippets.add(dedupeKey);
           snippets.push(s);
         }
       }
     }
 
-    return { anchorOrder: maxOrder, snippets, sessionIds };
+    return { anchorOrder: maxOrder, snippets, sessionIds, resolvedAnchorLabel: targetAnchorLabel };
   }
 
   /**
@@ -2680,7 +2828,13 @@ export class HubService {
       throw new HubError("PLOT_SOURCE_NOT_FOUND", "这条分集剧情缺少关联伴看场次，无法重新总结", 400);
     }
 
-    const collected = this.collectItemEpisodeSnippets(itemId, item.title, row.anchor_label, sessionId);
+    const collected = this.collectItemEpisodeSnippets(
+      itemId,
+      item.title,
+      row.anchor_label,
+      sessionId,
+      item.meta,
+    );
     if (collected.snippets.length === 0) {
       throw new HubError("PLOT_SOURCE_EMPTY", "找不到该集对应的原始伴看记录，无法重新总结", 400);
     }
@@ -2693,13 +2847,18 @@ export class HubService {
       else opts.signal.addEventListener("abort", onParentAbort, { once: true });
     }
 
+    const effectiveAnchorLabel = collected.resolvedAnchorLabel || row.anchor_label;
+    const isMoviePlot = item.meta.mediaType === "movie" || effectiveAnchorLabel.trim() === "正片";
     let merged: string | null = null;
     try {
       merged = await this.deps.synthesizePlot({
         title: item.title,
-        anchorLabel: row.anchor_label,
+        anchorLabel: effectiveAnchorLabel,
         snippets: collected.snippets,
         verifiedCharacters: item.meta.verifiedCharacters,
+        castNames: item.meta.cast,
+        isMovie: isMoviePlot,
+        runtimeMin: typeof item.meta.runtimeMin === "number" ? item.meta.runtimeMin : undefined,
         signal: localAc.signal,
       });
     } catch {
@@ -2720,20 +2879,24 @@ export class HubService {
     }
 
     const nextAnchorOrder = Math.max(row.anchor_order, collected.anchorOrder);
-    const updateRes = this.deps.db
-      .query(
-        `UPDATE hub_plot_entries
-         SET body = ?, source = 'cinema_digest', anchor_order = ?
-         WHERE id = ? AND item_id = ?`,
-      )
-      .run(cleaned, nextAnchorOrder, plotId, itemId);
-    if (updateRes.changes === 0) {
+    let updatedChanges = 0;
+    this.deps.db.transaction(() => {
+      // 清理同作品同分集（含归正后的「正片」）由历史跨场次产生的冗余重复行，避免触发 UNIQUE(activity_session_id, anchor_label) 冲突
+      this.deps.db
+        .query("DELETE FROM hub_plot_entries WHERE item_id = ? AND anchor_label IN (?, ?) AND id != ?")
+        .run(itemId, row.anchor_label, effectiveAnchorLabel, plotId);
+      const updateRes = this.deps.db
+        .query(
+          `UPDATE hub_plot_entries
+           SET body = ?, source = 'cinema_digest', anchor_order = ?, anchor_label = ?
+           WHERE id = ? AND item_id = ?`,
+        )
+        .run(cleaned, nextAnchorOrder, effectiveAnchorLabel, plotId, itemId);
+      updatedChanges = updateRes.changes;
+    })();
+    if (updatedChanges === 0) {
       throw new HubError("PLOT_NOT_FOUND", "找不到这条分集剧情（可能已被删除）", 404);
     }
-    // 清理同作品同分集由历史跨场次产生的冗余重复行
-    this.deps.db
-      .query("DELETE FROM hub_plot_entries WHERE item_id = ? AND anchor_label = ? AND id != ?")
-      .run(itemId, row.anchor_label, plotId);
 
     const nowMs = this.deps.clock.now();
     this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(nowMs, itemId);
@@ -2790,18 +2953,14 @@ export class HubService {
       .query("SELECT activity_session_id FROM hub_activity_links WHERE item_id = ? AND plot_status = 'done'")
       .all(itemId) as Array<{ activity_session_id: string }>;
     if (doneLinks.length > 0) {
-      const itemTitle =
-        (
-          this.deps.db.query("SELECT title FROM hub_items WHERE id = ?").get(itemId) as {
-            title: string;
-          } | null
-        )?.title ?? "";
+      const itemRecord = this.getItemById(itemId);
+      const itemTitle = itemRecord?.title ?? "";
       for (const link of doneLinks) {
         if (remainingSessionIds.has(link.activity_session_id)) continue;
         let shouldReset = remainingRows.length === 0 || link.activity_session_id === existing.activity_session_id;
         if (!shouldReset && itemTitle) {
           // 跨场次合并曾把旧场次剧情合并到其他场次 ID 上，检查其曾覆盖的分集是否均已不在剩余剧情里
-          const ctx = this.readSessionPlotContext(link.activity_session_id, itemTitle);
+          const ctx = this.readSessionPlotContext(link.activity_session_id, itemTitle, itemRecord?.meta);
           let groups = collectCinemaSessionPlotGroups(this.deps.db, {
             activitySessionId: link.activity_session_id,
             title: itemTitle,
@@ -2809,6 +2968,8 @@ export class HubService {
             untilEventId: ctx.endEventId,
             fallbackProgressValue: ctx.fallbackProgressValue,
             fallbackEpisodeLabel: ctx.fallbackEpisodeLabel,
+            mediaType: itemRecord?.meta.mediaType,
+            sourceAliases: itemRecord?.meta.sourceAliases,
           });
           if (groups.length === 0 && ctx.sessionTitle !== itemTitle) {
             groups = collectCinemaSessionPlotGroups(this.deps.db, {
@@ -2818,6 +2979,8 @@ export class HubService {
               untilEventId: ctx.endEventId,
               fallbackProgressValue: ctx.fallbackProgressValue,
               fallbackEpisodeLabel: ctx.fallbackEpisodeLabel,
+              mediaType: itemRecord?.meta.mediaType,
+              sourceAliases: itemRecord?.meta.sourceAliases,
             });
           }
           if (groups.length > 0 && groups.every((g) => !remainingAnchorLabels.has(g.anchorLabel))) {
@@ -2925,6 +3088,8 @@ export class HubService {
       progress: typeof meta.progress === "string" ? meta.progress : undefined,
       positionSec: typeof meta.positionSec === "number" ? meta.positionSec : undefined,
       durationSec: typeof meta.durationSec === "number" ? meta.durationSec : undefined,
+      mediaType: item.meta.mediaType,
+      sourceAliases: item.meta.sourceAliases,
     });
 
     // 仅明确为电影且本轮无分集号时，按片长 ≥ 90% 自动标看过；避免剧集缺集号快照时把整部剧误标成 done
@@ -2958,7 +3123,61 @@ export class HubService {
       parsed.sec / knownDurationSec >= 0.9 &&
       parsed.sec <= Math.max(knownDurationSec * 1.25, knownDurationSec + 600);
 
-    for (const actor of ["user", "resident"] as const) {
+    // 自动采集原生视频 App 观看来源（Spec 12 §4.2）：仅记录原生视频 App 的 appName/bundleId，保留用户手填链接不覆盖
+    const windowOwner = typeof meta.windowOwner === "string" ? meta.windowOwner.trim() : "";
+    const windowBundleId = typeof meta.windowBundleId === "string" ? meta.windowBundleId.trim() : "";
+    if (
+      meta.hasWindow !== false &&
+      windowOwner &&
+      windowBundleId &&
+      isNativeVideoApp({ window_id: 0, owner: windowOwner, bundle_id: windowBundleId })
+    ) {
+      const prevWs = item.meta.watchSource;
+      const keepUrl = prevWs?.url ?? null;
+      const keepUserEdited = prevWs?.userEdited === true;
+      const keepUrlEdited = prevWs?.urlEdited;
+      const keepAppEdited = prevWs?.appEdited;
+      // 仅当用户显式编辑/锁定了桌面端 appName/bundleId（或旧记录仅含 userEdited+bundleId）时才禁止自动更新应用锚点；仅补填链接不锁应用锚点
+      const appExplicitlyLocked =
+        keepAppEdited === true ||
+        (keepAppEdited === undefined &&
+          keepUrlEdited === undefined &&
+          keepUserEdited &&
+          Boolean(prevWs?.bundleId));
+      const canUpdateAppAnchor = !appExplicitlyLocked;
+      const nextAppName = canUpdateAppAnchor ? windowOwner.slice(0, 80) : (prevWs?.appName ?? null);
+      const nextBundleId = canUpdateAppAnchor ? windowBundleId.slice(0, 160) : (prevWs?.bundleId ?? null);
+      const nextKind: "app" | "url" =
+        keepUserEdited && prevWs?.kind === "url" && keepUrl && !nextBundleId ? "url" : "app";
+      const wsChanged =
+        !prevWs ||
+        prevWs.kind !== nextKind ||
+        (prevWs.appName ?? null) !== nextAppName ||
+        (prevWs.bundleId ?? null) !== nextBundleId;
+      if (wsChanged && nextBundleId) {
+        const nextWs: HubWatchSource = {
+          kind: nextKind,
+          appName: nextAppName,
+          bundleId: nextBundleId,
+          url: keepUrl,
+          updatedAt: nowMs,
+          ...(keepUserEdited ? { userEdited: true } : {}),
+          ...(keepUrlEdited !== undefined ? { urlEdited: keepUrlEdited } : {}),
+          ...(keepAppEdited !== undefined ? { appEdited: keepAppEdited } : {}),
+        };
+        const nextMeta: HubScreenMeta = { ...item.meta, watchSource: nextWs };
+        this.deps.db
+          .query("UPDATE hub_items SET meta_json = ?, updated_at = ? WHERE id = ?")
+          .run(JSON.stringify(nextMeta), nowMs, item.id);
+        item = { ...item, meta: nextMeta };
+      }
+    }
+
+    const watchMode: HubParticipantMode = meta.watchMode === "solo" ? "solo" : "together";
+    const actorsToSync: readonly HubActor[] =
+      watchMode === "solo" ? (["user"] as const) : (["user", "resident"] as const);
+
+    for (const actor of actorsToSync) {
       const existing = this.getParticipant(item.id, actor);
       const prevValue = existing?.progressValue ?? 0;
       const nextValue = Math.max(prevValue, parsed.progressValue);
@@ -2971,7 +3190,7 @@ export class HubService {
 
       this.upsertParticipant(item.id, actor, {
         status: nextStatus,
-        mode: "together",
+        mode: watchMode,
         progressValue: nextValue,
         progressLabel: nextLabel,
       });
@@ -2998,6 +3217,9 @@ export class HubService {
           autoEnrich: true,
         }).item;
       }
+      if (summary.watchMode === "solo" && !this.getParticipant(item.id, "user")) {
+        this.upsertParticipant(item.id, "user", { status: "doing", mode: "solo" });
+      }
       const nowMs = this.deps.clock.now();
       this.deps.db
         .query(
@@ -3016,17 +3238,25 @@ export class HubService {
       .query("UPDATE hub_activity_links SET plot_status = 'scheduled', updated_at = ? WHERE activity_session_id = ?")
       .run(nowMs, summary.sessionId);
 
+    // 仅清除当前作品的挂起独看重跑，保留同场换剧前刚排队的旧剧冲刷
+    this.pendingSoloPlotReruns.delete(`${summary.sessionId}::${linkRow.item_id}`);
     const prev = this.pendingPlotTimers.get(summary.sessionId);
     if (prev) clearTimeout(prev.timer);
 
     const delayMs = this.getHubConfig().plotDelaySec * 1000;
     const run = () => {
       this.pendingPlotTimers.delete(summary.sessionId);
-      const job: Promise<void> = this.synthesizeSessionPlots(summary)
-        .then(() => undefined)
+      const prevJob = this.inFlightPlots.get(summary.sessionId);
+      const job: Promise<void> = (prevJob ? prevJob.catch(() => undefined) : Promise.resolve())
+        .then(() => {
+          if (this.stopped) return;
+          return this.synthesizeSessionPlots(summary).then(() => undefined);
+        })
         .catch(() => undefined)
         .finally(() => {
-          this.inFlightPlots.delete(summary.sessionId);
+          if (this.inFlightPlots.get(summary.sessionId) === job) {
+            this.inFlightPlots.delete(summary.sessionId);
+          }
         });
       this.inFlightPlots.set(summary.sessionId, job);
     };
@@ -3040,18 +3270,76 @@ export class HubService {
     }
   }
 
-  /** 立即执行某场伴看的分集剧情合成（幂等：同一场同一集只落一条） */
-  async synthesizeSessionPlots(summary: CinemaEndedSummary): Promise<number> {
+  /** 独看记录切集/换剧时立即触发分集剧情合成（同步锁定目标作品 ID，避免改链后串剧；与 inFlightPlots 互斥） */
+  onCinemaSoloEpisodeCompleted(summary: CinemaEndedSummary): void {
+    if (!this.isEnabled() || this.stopped) return;
+    const hintTitle = (summary.filterDramaName || summary.title || "").trim();
+    const resolvedItem =
+      hintTitle && !isPlaceholderCinemaTitle(hintTitle)
+        ? this.findItemByTitle("screen", hintTitle)
+        : null;
+    const linkFallback = resolvedItem
+      ? null
+      : (this.deps.db
+          .query("SELECT item_id FROM hub_activity_links WHERE activity_session_id = ?")
+          .get(summary.sessionId) as { item_id: string } | null);
+    const targetItemId = resolvedItem?.id ?? linkFallback?.item_id;
+    const rerunKey = `${summary.sessionId}::${targetItemId ?? ""}`;
+    if (this.inFlightPlots.has(summary.sessionId)) {
+      this.pendingSoloPlotReruns.set(rerunKey, { summary, targetItemId });
+      return;
+    }
+    this.dispatchSoloPlotJob(summary, targetItemId);
+  }
+
+  private dispatchSoloPlotJob(summary: CinemaEndedSummary, targetItemId?: string): void {
+    if (this.stopped) return;
+    const job: Promise<void> = this.synthesizeSessionPlots(summary, {
+      markLinkDone: false,
+      targetItemId,
+      filterDramaName: summary.filterDramaName,
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.inFlightPlots.get(summary.sessionId) === job) {
+          this.inFlightPlots.delete(summary.sessionId);
+        }
+        if (!this.stopped) {
+          const prefix = `${summary.sessionId}::`;
+          for (const [k, pending] of this.pendingSoloPlotReruns.entries()) {
+            if (!k.startsWith(prefix)) continue;
+            this.pendingSoloPlotReruns.delete(k);
+            this.dispatchSoloPlotJob(pending.summary, pending.targetItemId);
+            break;
+          }
+        }
+      });
+    this.inFlightPlots.set(summary.sessionId, job);
+  }
+
+  /** 立即执行某场伴看的分集剧情合成（幂等：同一场同一集无新增片段时不重复调模型） */
+  async synthesizeSessionPlots(
+    summary: CinemaEndedSummary,
+    opts: { markLinkDone?: boolean; targetItemId?: string; filterDramaName?: string } = {},
+  ): Promise<number> {
+    const markLinkDone = opts.markLinkDone !== false;
     const linkRow = this.deps.db
       .query("SELECT item_id, plot_status FROM hub_activity_links WHERE activity_session_id = ?")
       .get(summary.sessionId) as { item_id: string; plot_status: string } | null;
-    if (!linkRow) return 0;
+    const targetItemId = opts.targetItemId ?? linkRow?.item_id;
+    if (!targetItemId) return 0;
 
-    const item = this.getItemById(linkRow.item_id);
+    const item = this.getItemById(targetItemId);
     if (!item) return 0;
 
     // 读 activity_sessions 拿本场兜底分集与进度（防止某些 digest 快照没带 episodeTitle）
-    const sessionCtx = this.readSessionPlotContext(summary.sessionId, item.title);
+    const sessionCtx = this.readSessionPlotContext(summary.sessionId, item.title, item.meta);
+    const allowedDramaTitles = [
+      item.title,
+      ...(Array.isArray(item.meta.sourceAliases) ? item.meta.sourceAliases : []),
+      ...(opts.filterDramaName ? [opts.filterDramaName] : []),
+    ];
 
     const groups = collectCinemaSessionPlotGroups(this.deps.db, {
       activitySessionId: summary.sessionId,
@@ -3060,13 +3348,18 @@ export class HubService {
       untilEventId: summary.untilEventId ?? sessionCtx.endEventId,
       fallbackProgressValue: sessionCtx.fallbackProgressValue,
       fallbackEpisodeLabel: sessionCtx.fallbackEpisodeLabel,
+      mediaType: item.meta.mediaType,
+      sourceAliases: item.meta.sourceAliases,
+      allowedDramaTitles,
     });
 
     const nowMs = this.deps.clock.now();
     if (groups.length === 0) {
-      this.deps.db
-        .query("UPDATE hub_activity_links SET plot_status = 'empty', updated_at = ? WHERE activity_session_id = ?")
-        .run(nowMs, summary.sessionId);
+      if (markLinkDone) {
+        this.deps.db
+          .query("UPDATE hub_activity_links SET plot_status = 'empty', updated_at = ? WHERE activity_session_id = ?")
+          .run(nowMs, summary.sessionId);
+      }
       return 0;
     }
 
@@ -3082,10 +3375,7 @@ export class HubService {
           anchor_order: number;
           activity_session_id: string | null;
         }>;
-        if (
-          existingRows.some((r) => r.activity_session_id === summary.sessionId) ||
-          (existingRows.length > 0 && linkRow.plot_status === "done")
-        ) {
+        if (markLinkDone && existingRows.length > 0 && linkRow?.plot_status === "done") {
           continue;
         }
 
@@ -3095,18 +3385,32 @@ export class HubService {
           item.title,
           group.anchorLabel,
           summary.sessionId,
+          item.meta,
         );
         const effectiveSnippets = collected.snippets.length > 0 ? collected.snippets : group.snippets;
+        const sigKey = `${item.id}::${group.anchorLabel}::${summary.sessionId}`;
+        const currentSig = computeSnippetsSig(effectiveSnippets);
+        if (
+          existingRows.some((r) => r.activity_session_id === summary.sessionId) &&
+          this.lastSynthesizedPlotSig.get(sigKey) === currentSig
+        ) {
+          continue;
+        }
         const effectiveOrder = Math.max(group.anchorOrder, collected.anchorOrder);
+        const isMoviePlot = item.meta.mediaType === "movie" || group.anchorLabel.trim() === "正片";
 
         const built = await buildEpisodePlotBody({
           title: item.title,
           anchorLabel: group.anchorLabel,
           snippets: effectiveSnippets,
           verifiedCharacters: item.meta.verifiedCharacters,
+          castNames: item.meta.cast,
+          isMovie: isMoviePlot,
+          runtimeMin: typeof item.meta.runtimeMin === "number" ? item.meta.runtimeMin : undefined,
           synthesizer: this.deps.synthesizePlot,
         });
         if (!built) continue;
+        this.lastSynthesizedPlotSig.set(sigKey, currentSig);
 
         const plotNow = this.deps.clock.now();
         if (existingRows.length > 0) {
@@ -3149,18 +3453,22 @@ export class HubService {
       }
 
       const doneAt = this.deps.clock.now();
-      this.deps.db
-        .query("UPDATE hub_activity_links SET plot_status = 'done', updated_at = ? WHERE activity_session_id = ?")
-        .run(doneAt, summary.sessionId);
+      if (markLinkDone) {
+        this.deps.db
+          .query("UPDATE hub_activity_links SET plot_status = 'done', updated_at = ? WHERE activity_session_id = ?")
+          .run(doneAt, summary.sessionId);
+      }
       if (inserted > 0) {
         this.deps.db.query("UPDATE hub_items SET updated_at = ? WHERE id = ?").run(doneAt, item.id);
         this.deps.onUpdated?.(item.id);
       }
       return inserted;
     } catch {
-      this.deps.db
-        .query("UPDATE hub_activity_links SET plot_status = 'failed', updated_at = ? WHERE activity_session_id = ?")
-        .run(this.deps.clock.now(), summary.sessionId);
+      if (markLinkDone) {
+        this.deps.db
+          .query("UPDATE hub_activity_links SET plot_status = 'failed', updated_at = ? WHERE activity_session_id = ?")
+          .run(this.deps.clock.now(), summary.sessionId);
+      }
       return inserted;
     }
   }
@@ -5173,11 +5481,16 @@ export class HubService {
       }
     };
 
-    // 1. 当前在读/在看（最多 2 部，优先有近期更新的）
+    // 1. 当前在读/在看（最多 2 部，优先有近期更新的；排除独看记录影视，避免静默独看泄露到对话上下文）
     const doingItems = items
-      .filter(
-        (it) => it.participants.user?.status === "doing" || it.participants.resident?.status === "doing",
-      )
+      .filter((it) => {
+        const u = it.participants.user;
+        const r = it.participants.resident;
+        if (it.item.kind === "screen" && u?.mode === "solo" && r?.status !== "doing") {
+          return false;
+        }
+        return u?.status === "doing" || r?.status === "doing";
+      })
       .slice(0, 2);
 
     const doingParts: string[] = [];
@@ -5292,6 +5605,11 @@ export class HubService {
       if (eff <= seenAtMs) continue;
       bumpMax(eff);
       if (freshItemSet.has(it.item.id) || freshLines.length >= 3) continue;
+      // Spec 12 §4.1：独看记录（mode === 'solo'）自动建档与进度推进安静沉淀档案，不进架上动向
+      if (it.item.kind === "screen" && u?.mode === "solo") {
+        freshItemSet.add(it.item.id);
+        continue;
+      }
       freshItemSet.add(it.item.id);
       if (uCreated > seenAtMs && (!u?.progressLabel || u.status === "want")) {
         freshLines.push(`新上架《${clipTitle(it.item.title)}》`);
@@ -5494,22 +5812,12 @@ export class HubService {
     const extraItemLinesCap = 3;
     let itemUpdatesShown = 0;
     let extraUpdatedItems = 0;
-    let activeCowatchItemIds: Set<string> | null = null;
-    const isItemInActiveCowatch = (itemId: string): boolean => {
-      if (activeCowatchItemIds === null) {
-        activeCowatchItemIds = new Set<string>(
-          (
-            this.deps.db
-              .query(
-                `SELECT l.item_id FROM hub_activity_links l
-                 JOIN activity_sessions s ON s.id = l.activity_session_id
-                 WHERE s.slug = 'cinema' AND s.status IN ('active', 'stale')`,
-              )
-              .all() as Array<{ item_id: string }>
-          ).map((r) => r.item_id),
-        );
+    let activeTogetherItemIds: Set<string> | null = null;
+    const getActiveTogetherItemIds = () => {
+      if (activeTogetherItemIds === null) {
+        activeTogetherItemIds = this.getActiveTogetherCinemaItemIds();
       }
-      return activeCowatchItemIds.has(itemId);
+      return activeTogetherItemIds;
     };
     for (const it of items) {
       const u = it.participants.user;
@@ -5520,6 +5828,11 @@ export class HubService {
       if (eff <= seenAtMs) continue;
       bumpMax(eff);
       if (freshItemSet.has(it.item.id)) continue;
+      // Spec 12 §4.1：独看记录（mode === 'solo'）的自动建档与进度推进安静沉淀档案，绝不刷进永久历史 <turn_event>
+      if (it.item.kind === "screen" && u?.mode === "solo") {
+        freshItemSet.add(it.item.id);
+        continue;
+      }
       // 双方正在活跃伴看会话中同看（mode="together" 且都在 doing）的同步进度已由当轮 <active_activity slug="cinema"> 实时呈现，
       // 绝不把每分钟跳动的同步时间码刷进永久历史 <turn_event>（伴看结束后手动推进、新上架或状态变更仍照常播报）
       const isCowatchTogetherProgress =
@@ -5529,7 +5842,7 @@ export class HubService {
         r?.mode === "together" &&
         u.status === "doing" &&
         r.status === "doing" &&
-        isItemInActiveCowatch(it.item.id);
+        getActiveTogetherItemIds().has(it.item.id);
       if (isCowatchTogetherProgress) {
         freshItemSet.add(it.item.id);
         continue;
@@ -5564,6 +5877,34 @@ export class HubService {
     }
 
     return { lines, maxUserUpdatedAt };
+  }
+
+  /** 查询关联了活跃一起看影厅会话的影视条目 ID 集合（跳过独看记录） */
+  private getActiveTogetherCinemaItemIds(): Set<string> {
+    const rows = this.deps.db
+      .query(
+        `SELECT l.item_id, s.metadata
+         FROM hub_activity_links l
+         JOIN activity_sessions s ON s.id = l.activity_session_id
+         WHERE s.slug = 'cinema' AND s.status IN ('active', 'stale')`,
+      )
+      .all() as Array<{ item_id: string; metadata: string | null }>;
+    const activeTogether = new Set<string>();
+    for (const row of rows) {
+      let watchMode: string | undefined;
+      if (row.metadata) {
+        try {
+          const parsed = JSON.parse(row.metadata) as { watchMode?: unknown };
+          if (typeof parsed?.watchMode === "string") watchMode = parsed.watchMode;
+        } catch {
+          // ignore malformed metadata
+        }
+      }
+      if (watchMode !== "solo") {
+        activeTogether.add(row.item_id);
+      }
+    }
+    return activeTogether;
   }
 
   /** 供 Pulse 态势板读取的书房/影单未读用户动向信号（严守防剧透） */
@@ -5646,6 +5987,8 @@ export class HubService {
       if (signals.length >= 2) break;
       if (seenItemIds.has(it.item.id)) continue;
       const u = it.participants.user;
+      // Spec 12 §4.1 / §6.1：独看记录（mode === 'solo'）的进度推进与自动建档/剧情落盘安静沉淀档案，绝不进 Pulse pendingRelationSignals 触发唤醒
+      if (it.item.kind === "screen" && u?.mode === "solo") continue;
       const uCreated = it.item.createdBy === "user" && it.item.createdAt > seenAtMs;
       const uPartUpdated = Boolean(u && u.updatedAt > seenAtMs);
       if (!uCreated && !uPartUpdated) continue;

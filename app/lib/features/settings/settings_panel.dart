@@ -5855,6 +5855,7 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
       }
       addSlot(snap.memoryTaskSlot);
       addSlot(snap.digestSlot);
+      addSlot(snap.cinemaDigestSlot);
       addSlot(snap.decisionSlot);
       addSlot(snap.embeddingSlot);
       addSlot(snap.rerankerSlot);
@@ -6330,9 +6331,17 @@ class _ModelAllocationSectionState extends State<_ModelAllocationSection> {
               buildSlotRow(
                 slotKey: 'digest',
                 title: '附件摘要',
-                subtitle: '发图/短视频时并行生成文字摘要供后续轮次与睡前整理记忆，不破缓存',
+                subtitle: '发图/短视频/音频时并行生成文字摘要供后续轮次与睡前整理记忆，不破缓存',
                 current: snap?.digestSlot,
                 emptyLabel: '未配置（不生成附件摘要）',
+              ),
+              Divider(height: 1, color: colors.hairline),
+              buildSlotRow(
+                slotKey: 'cinema_digest',
+                title: '伴看剧情摘要',
+                subtitle: '伴看逐轮摘要、滚动前情与散场全篇总结；推荐带逻辑思考的多模态轻模型',
+                current: snap?.cinemaDigestSlot,
+                emptyLabel: '默认跟随附件摘要模型',
               ),
               Divider(height: 1, color: colors.hairline),
               buildSlotRow(

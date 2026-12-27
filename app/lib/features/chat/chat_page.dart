@@ -961,7 +961,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   ValueListenableBuilder<ActivitySessionView?>(
                   valueListenable: widget.controller.activeActivityNotifier,
                   builder: (context, activity, _) {
-                    if (activity == null) return const SizedBox.shrink();
+                    if (activity == null || activity.isSoloCinema) return const SizedBox.shrink();
                     final narrowHeaderClearance =
                         MediaQuery.paddingOf(context).top + (isMacOs ? 82.0 : 62.0);
                     return ValueListenableBuilder<List<CinemaCharacterProposal>>(

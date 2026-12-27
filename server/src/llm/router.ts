@@ -53,7 +53,15 @@ import {
 } from "./probe.ts";
 import { buildRerankerClient, isRerankerModelId } from "./reranker.ts";
 
-export type LlmSlotName = "chat" | "memory_task" | "digest" | "decision" | "embedding" | "reranker" | "image_gen";
+export type LlmSlotName =
+  | "chat"
+  | "memory_task"
+  | "digest"
+  | "cinema_digest"
+  | "decision"
+  | "embedding"
+  | "reranker"
+  | "image_gen";
 
 export type ProviderKind = "anthropic" | "openai" | "google" | "google-vertex" | "openrouter" | "openai-compat";
 
@@ -214,7 +222,7 @@ function resolveModelRef(
 export function resolveExplicitByokSlot(
   config: PsyberConfig,
   creds: StoredCredentials,
-  slot: "chat" | "memory_task" | "digest",
+  slot: "chat" | "memory_task" | "digest" | "cinema_digest",
 ): ResolveSlotResult {
   const ref = config.llm?.slots?.[slot];
   if (!ref || !ref.provider?.trim() || !ref.model?.trim()) {
@@ -298,6 +306,21 @@ export function resolveByokSlot(
       return { ok: false, reason: "尚未配置生图模型槽位（image_gen），请在设置 → 模型配置中选择 Google 生图模型" };
     }
     return resolveModelRef(config, creds, slots.image_gen);
+  }
+  if (slot === "cinema_digest") {
+    const cinemaRef =
+      slots?.cinema_digest?.provider?.trim() && slots?.cinema_digest?.model?.trim()
+        ? slots.cinema_digest
+        : slots?.digest?.provider?.trim() && slots?.digest?.model?.trim()
+          ? slots.digest
+          : undefined;
+    if (!cinemaRef) {
+      return {
+        ok: false,
+        reason: "尚未配置伴看剧情摘要槽位（cinema_digest）或附件摘要槽位（digest）",
+      };
+    }
+    return resolveModelRef(config, creds, cinemaRef);
   }
   const ref =
     slot === "decision"
@@ -925,6 +948,7 @@ export async function discoverProviderModels(
     ...(slots?.fallbacks ?? []),
     ...(slots?.memory_task ? [slots.memory_task] : []),
     ...(slots?.digest ? [slots.digest] : []),
+    ...(slots?.cinema_digest ? [slots.cinema_digest] : []),
     ...(slots?.decision ? [slots.decision] : []),
     ...(slots?.embedding ? [slots.embedding] : []),
     ...(slots?.reranker ? [slots.reranker] : []),
@@ -1170,11 +1194,13 @@ export function resolveConfiguredSlotContextWindow(
 ): number {
   const slots = config.llm?.slots;
   const ref =
-    slot === "digest"
-      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
-      : slot === "memory_task"
-        ? (slots?.memory_task ?? slots?.chat)
-        : slots?.chat;
+    slot === "cinema_digest"
+      ? (slots?.cinema_digest ?? slots?.digest)
+      : slot === "digest"
+        ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+        : slot === "memory_task"
+          ? (slots?.memory_task ?? slots?.chat)
+          : slots?.chat;
   if (!ref?.provider || !ref?.model) return 200_000;
   const providerCfg = config.llm?.providers?.[ref.provider];
   if (!providerCfg) return 200_000;
@@ -1251,18 +1277,22 @@ export function resolveConfiguredSlotCapabilities(
 ): ResolvedModelCapabilities | null {
   const slots = config.llm?.slots;
   const ref = opts?.explicitOnly
-    ? (slot === "digest"
-        ? slots?.digest
+    ? (slot === "cinema_digest"
+        ? slots?.cinema_digest
+        : slot === "digest"
+          ? slots?.digest
+          : slot === "memory_task"
+            ? slots?.memory_task
+            : slot === "chat"
+              ? slots?.chat
+              : undefined)
+    : slot === "cinema_digest"
+      ? (slots?.cinema_digest ?? slots?.digest)
+      : slot === "digest"
+        ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
         : slot === "memory_task"
-          ? slots?.memory_task
-          : slot === "chat"
-            ? slots?.chat
-            : undefined)
-    : slot === "digest"
-      ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
-      : slot === "memory_task"
-        ? (slots?.memory_task ?? slots?.chat)
-        : slots?.chat;
+          ? (slots?.memory_task ?? slots?.chat)
+          : slots?.chat;
   if (!ref?.provider?.trim() || !ref?.model?.trim()) return null;
   const providerId = ref.provider.trim();
   const modelId = ref.model.trim();
@@ -1416,11 +1446,13 @@ export class DynamicChatModel implements ChatModelClient {
     const cfg = this.deps.getConfig();
     const slots = cfg.llm?.slots;
     const ref =
-      this.slot === "digest"
-        ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
-        : this.slot === "memory_task"
-          ? (slots?.memory_task ?? slots?.chat)
-          : slots?.chat;
+      this.slot === "cinema_digest"
+        ? (slots?.cinema_digest ?? slots?.digest)
+        : this.slot === "digest"
+          ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+          : this.slot === "memory_task"
+            ? (slots?.memory_task ?? slots?.chat)
+            : slots?.chat;
     if (!ref?.provider || !ref?.model) return "";
     const p = cfg.llm?.providers?.[ref.provider];
     const ovCtx = p?.modelOverrides?.[ref.model]?.contextWindow ?? "";
@@ -1456,11 +1488,13 @@ export class DynamicChatModel implements ChatModelClient {
   get modelId(): string | undefined {
     const slots = this.deps.getConfig().llm?.slots;
     const slotRef =
-      this.slot === "digest"
-        ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
-        : this.slot === "memory_task"
-          ? (slots?.memory_task ?? slots?.chat)
-          : slots?.chat;
+      this.slot === "cinema_digest"
+        ? (slots?.cinema_digest ?? slots?.digest)
+        : this.slot === "digest"
+          ? (slots?.digest ?? slots?.memory_task ?? slots?.chat)
+          : this.slot === "memory_task"
+            ? (slots?.memory_task ?? slots?.chat)
+            : slots?.chat;
     return this.activeModelId ?? this.activeClient?.modelId ?? slotRef?.model;
   }
 

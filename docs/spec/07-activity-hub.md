@@ -325,7 +325,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | 层 | 字段 | 谁写 |
 | :--- | :--- | :--- |
 | 作品资料 | `title` / `subtitle`（原名）/ `creator`（主创/导演）/ `year` / `overview` / `cover_media_hash` / `tags_json`（类型）/ `meta_json.cast`（主演 ≤ 8）/ 季数集数片长 | **TMDB 确定性接口**（无 LLM）；User 手改过的字段进 `locked_fields_json`，以后补全永不覆盖 |
-| 分集剧情 | `hub_plot_entries` | **digest 槽位**（无记忆）收集该作品同集全部伴看场次的 `cinemaDigest` 与 `cinema_relay`（单轮摘要缺失时回退提取 `weavedTimeline`，未摘要 relay 同步兜底，并过滤纯演职员表/下集预告噪声），按电影版本/媒体后缀归一化为「正片」；超长片段自动走两阶段 Map-Reduce 分块合成（彻底消除尾部硬截断），注入 `hub_items.meta.verifiedCharacters` 锁定标准中文人名，跨场次同集自动合并去重（内置 1 次短退避自动重试）；digest 不可用或仍失败时退化为逐条原文拼接（`cinema_concat`）；支持在架子上按原始伴看记录手动重跑总结（仅成功才覆盖）与删除单条剧情（同步回落 `hub_activity_links.plot_status`）；**绝不凭模型印象补写未看过的剧情** |
+| 分集剧情 | `hub_plot_entries` | **伴看剧情摘要槽位 `cinema_digest`**（无记忆，留空回落 `digest`，绝不回落 `chat`；散场/重跑全篇合成默认启用轻量 `thinkingLevel: "low"`，底层模型不支持时自动降级）收集该作品同集全部伴看场次的 `cinemaDigest` 与 `cinema_relay`（单轮摘要缺失时回退提取 `weavedTimeline`，未摘要 relay 同步兜底，并过滤纯演职员表/下集预告噪声），**每条保留 `[HH:MM:SS]`/`[MM:SS]` 播放进度时间戳**；结合 `hub_items.meta.mediaType === "movie"`、`sourceAliases` 与版本/媒体/年份后缀归一化为「正片」（避免外语片文件名拆出伪分集标签），按单集（180–350 字）/ 标准电影（350–550 字，2–3 段）/ 超长片 ≥150 分钟（500–750 字，2–4 段，多线片按故事线分段）保留自然段换行输出；单次直通上限提至 18,000 字（整部电影一次看全），超长时走**链式分幕 Map-Reduce**（后一幕自动带入前面阶段摘要作前情，消除盲切失忆）；注入 `hub_items.meta.verifiedCharacters` 对齐人物身份（自动剥离 `meta.cast` 演员真名、严禁写“某某饰演”），且当名单仅为外文/拼音而中文字幕已有中文译名时优先统一用中文名；跨场次同集自动合并去重（内置 1 次短退避自动重试）；摘要槽位不可用或仍失败时退化为逐条原文拼接（`cinema_concat`）；支持在架子上按原始伴看记录手动重跑总结（仅成功才覆盖，电影历史错标标签同步归正为「正片」）与删除单条剧情（同步回落 `hub_activity_links.plot_status`）；**绝不凭模型印象补写未看过的剧情** |
 | 个人记录 | `hub_participants`（状态、进度、`stance`、`impression` 一句话）+ `hub_notes`（批注/摘录） | User 走 REST；Psyber 走 `hub.*` 工具（仅能写 `actor='resident'`） |
 
 > 评价收敛：`review` 不再单列，长心得统一写 `hub_notes(note_type='note')`；状态卡只留 `stance` + `impression`。
@@ -345,10 +345,10 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - 原名别名永久绑定：`hub_items.meta.sourceAliases`（上限 20 条归一化去重，不建新表）保存原始文件名/乱剧名与规范 TMDB 标题的映射；通过 `POST /api/v1/hub/items/:id/enrich` 手动校准改名、或通过 `POST /api/v1/activities/cinema/bind` / `POST /api/v1/activities/cinema/cast/import(bindTmdb)` 绑定后，会自动记录原名并同步活跃 `cinema`/`cowatch` 会话别名表，`findItemByTitle("screen", ...)` 与伴看后续帧均优先解析到规范中文片名。
 - 降级：无 Key → `enrich_status='no_key'`；查无 → `not_found`；网络失败/超时 → `failed`（可手动重试）。三者都只保留片名，不让 LLM 补。
 
-**`cinema` 联动**（`index.ts` 接 `CinemaActivityPlugin` 已有的 `onSessionUpdated` / `onActivityEnded` 钩子，伴看主流程零改动）：
-1. 会话标题不再是占位「一起看视频」时，按 `match_key` 或 `meta.sourceAliases` 找作品，没有就新建（`created_by='user'`）并异步 TMDB 补全；写 `hub_activity_links`；标题中途变成另一部作品则改链。
-2. 会话进度变化时，把 User 与 Psyber 的参与记录都推到当前集与秒数（`status='doing'`、`mode='together'`）；电影且已知片长时进度 ≥ 90% 自动标 `done`。
-3. 会话结束后延迟 `hub.plotDelaySec` 秒（等逐轮 digest 落盘），收集本场 `[startEvent, endEvent]` 区间内的 `cinemaDigest` 与 `summarized=true` 的 `cinema_relay`，按集分组合成 `hub_plot_entries`，`anchor_order` 取该组最大进度。
+**`cinema` 联动**（`index.ts` 接 `CinemaActivityPlugin` 已有的 `onSessionUpdated` / `onActivityEnded` 钩子，支持 `together` 伴看与 `solo` 独看记录双模式，详见 `Spec 12` §4）：
+1. 会话标题不再是占位「一起看视频」/「独看记录」时，按 `match_key` 或 `meta.sourceAliases` 找作品，没有就新建（`created_by='user'`）并异步 TMDB 补全；写 `hub_activity_links`；标题中途变成另一部作品则改链；若锁定到原生视频 App 窗口，自动将 `{ kind: "app", appName, bundleId }` 写入 `meta.watchSource`（保留用户手填的 `url` 不覆盖）。
+2. 会话进度变化时：`watchMode === "together"` 把 User 与 Psyber 的参与记录都推到当前集与秒数（`status='doing'`、`mode='together'`）；`watchMode === "solo"` 仅更新 User（`status='doing'`、`mode='solo'`），不动 Psyber，且不进入 Pulse `pendingRelationSignals` 触发唤醒；电影且已知片长时进度 ≥ 90% 自动标 `done`。
+3. 独看切集或会话结束后延迟 `hub.plotDelaySec` 秒（等逐轮 digest 落盘），收集本场 `cinemaDigest`、`cinema_relay` 与独看模式存储在 `activity_sessions.metadata.soloRelaySegments` 的片段，按集分组合成 `hub_plot_entries`，`anchor_order` 取该组最大进度。
 
 **接口**（全部走现有 Token 鉴权，变更广播 SSE `hub.updated { itemId }`）：
 
@@ -357,7 +357,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 | `GET /api/v1/hub/items?kind=screen&status=&actor=` | 架子列表（含双方状态卡摘要） |
 | `POST /api/v1/hub/items` | 手动新建作品（默认自动 TMDB 补全） |
 | `GET /api/v1/hub/items/:id` | 详情：资料 + 双方参与记录 + 按 User 视角过滤的批注与剧情 |
-| `PATCH /api/v1/hub/items/:id` | 手改客观字段（自动加入 `locked_fields`） |
+| `PATCH /api/v1/hub/items/:id` | 手改客观字段（自动加入 `locked_fields`；支持 `watchSource` 手动填写/更新/清除观看链接 `http(s)` 并防自动采集覆盖） |
 | `DELETE /api/v1/hub/items/:id` | 删除作品（级联） |
 | `POST /api/v1/hub/items/:id/enrich` | 重新补全；可带 `{ tmdbId, mediaType }` 指定候选 |
 | `GET /api/v1/hub/tmdb/search?q=` | 候选搜索（供手动挑选） |

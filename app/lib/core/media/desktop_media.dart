@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../../shared/link_opener.dart';
 import 'image_picker.dart';
 
 @immutable
@@ -354,6 +355,140 @@ class DesktopMediaBridge {
       return false;
     }
   }
+
+  /// 测试可注入覆盖钩子（仅用于离线单测验证原生拉起分支）。
+  @visibleForTesting
+  static Future<OpenAppResult> Function(String bundleId)? openAppByBundleIdOverride;
+
+  @visibleForTesting
+  static Future<bool> Function(String url)? openExternalUrlOverride;
+
+  /// Spec 12 §4.2：macOS 沙盒合规拉起视频 App（原生 NSWorkspace.urlForApplication + openApplication）。
+  static Future<OpenAppResult> openAppByBundleId(String bundleId) async {
+    final clean = bundleId.trim();
+    if (clean.isEmpty) {
+      return const OpenAppResult(ok: false, reason: 'missing_bundle_id');
+    }
+    if (openAppByBundleIdOverride != null) {
+      return openAppByBundleIdOverride!(clean);
+    }
+    if (!isSupported) {
+      return const OpenAppResult(ok: false, reason: 'unsupported_platform');
+    }
+    try {
+      final res = await _channel.invokeMethod<dynamic>('openAppByBundleId', {
+        'bundleId': clean,
+      });
+      if (res is Map<dynamic, dynamic>) {
+        return OpenAppResult(
+          ok: res['ok'] == true,
+          reason: (res['reason'] as String?)?.trim(),
+          appName: (res['appName'] as String?)?.trim(),
+          error: (res['error'] as String?)?.trim(),
+        );
+      }
+      return const OpenAppResult(ok: false, reason: 'launch_failed');
+    } on MissingPluginException {
+      return const OpenAppResult(ok: false, reason: 'unsupported_platform');
+    } catch (e) {
+      return OpenAppResult(ok: false, reason: 'launch_failed', error: '$e');
+    }
+  }
+
+  /// Spec 12 §4.2 统一拉起影视观看来源：
+  /// - macOS：优先用 bundleId 原生拉起视频 App，未安装时若已填 url 则回退外链；
+  /// - 移动端（iOS / Android）：有 url 时通过系统外部链接/Universal Link 拉起；仅记录桌面 bundleId 时给出温和引导。
+  static Future<WatchSourceLaunchResult> launchWatchSource({
+    String? appName,
+    String? bundleId,
+    String? url,
+    TargetPlatform? platformOverride,
+  }) async {
+    final platform = platformOverride ?? defaultTargetPlatform;
+    final cleanBundle = (bundleId ?? '').trim();
+    final cleanApp = (appName ?? '').trim();
+    final cleanUrl = (url ?? '').trim();
+
+    Future<bool> openUrl(String target) {
+      if (openExternalUrlOverride != null) {
+        return openExternalUrlOverride!(target);
+      }
+      return openExternalHttpUrl(target);
+    }
+
+    if (!kIsWeb && platform == TargetPlatform.macOS) {
+      if (cleanBundle.isNotEmpty) {
+        final appRes = await openAppByBundleId(cleanBundle);
+        if (appRes.ok) {
+          return WatchSourceLaunchResult(
+            ok: true,
+            launchedTarget: appRes.appName ?? (cleanApp.isNotEmpty ? cleanApp : cleanBundle),
+          );
+        }
+        if (cleanUrl.isNotEmpty) {
+          final urlOk = await openUrl(cleanUrl);
+          if (urlOk) {
+            return WatchSourceLaunchResult(ok: true, launchedTarget: cleanUrl);
+          }
+        }
+        final label = cleanApp.isNotEmpty ? cleanApp : cleanBundle;
+        final msg = appRes.reason == 'not_installed'
+            ? '未在本机找到「$label」，可先安装或补充网页链接'
+            : '未能打开「$label」${appRes.error != null && appRes.error!.isNotEmpty ? '：${appRes.error}' : ''}';
+        return WatchSourceLaunchResult(ok: false, message: msg);
+      }
+      if (cleanUrl.isNotEmpty) {
+        final urlOk = await openUrl(cleanUrl);
+        return urlOk
+            ? WatchSourceLaunchResult(ok: true, launchedTarget: cleanUrl)
+            : const WatchSourceLaunchResult(ok: false, message: '无法打开该观看链接，请检查链接格式');
+      }
+      return const WatchSourceLaunchResult(ok: false, message: '暂未记录可拉起的应用或链接');
+    }
+
+    // 移动端 / 其他端：优先通过手填链接走系统外链/Universal Link
+    if (cleanUrl.isNotEmpty) {
+      final urlOk = await openUrl(cleanUrl);
+      return urlOk
+          ? WatchSourceLaunchResult(ok: true, launchedTarget: cleanUrl)
+          : const WatchSourceLaunchResult(ok: false, message: '无法打开该观看链接，请检查链接格式');
+    }
+    if (cleanBundle.isNotEmpty) {
+      return const WatchSourceLaunchResult(
+        ok: false,
+        message: '该来源为桌面端应用，可补充链接以在移动端拉起',
+      );
+    }
+    return const WatchSourceLaunchResult(ok: false, message: '暂未记录可拉起的应用或链接');
+  }
+}
+
+@immutable
+class OpenAppResult {
+  const OpenAppResult({
+    required this.ok,
+    this.reason,
+    this.appName,
+    this.error,
+  });
+
+  final bool ok;
+  final String? reason;
+  final String? appName;
+  final String? error;
+}
+
+@immutable
+class WatchSourceLaunchResult {
+  const WatchSourceLaunchResult({
+    required this.ok,
+    this.launchedTarget,
+    this.message,
+  });
+
+  final bool ok;
+  final String? launchedTarget;
+  final String? message;
 }
 
 @immutable

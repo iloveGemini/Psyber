@@ -234,10 +234,18 @@ abstract class PsyberApiClient {
   /// Ring 1.5：探测本地伴看采集服务状态（如 cowatch serve）。
   Future<CinemaBridgeInfo?> getCinemaBridgeStatus(ConnectionProfile profile);
 
-  /// Ring 1.5：开启观影伴看活动（支持按需自动拉起本地采集服务并返回当次 bridge 诊断状态）。
+  /// Ring 1.5 / Spec 12：开启观影会话（mode: 'together' 一起看 | 'solo' 独看记录）。
   Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
+    String mode = 'together',
+  });
+
+  /// Spec 12 §4.1：运行中热切换观影模式（'solo' ↔ 'together'）。
+  Future<ActivitySessionView> setCinemaWatchMode(
+    ConnectionProfile profile,
+    String mode, {
+    String? sessionId,
   });
 
   /// Ring 1.5：列出本地可伴看视频窗口及当前激活窗口状态。
@@ -1987,6 +1995,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
   Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
+    String mode = 'together',
   }) async {
     final uri = Uri.parse(
       '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/start',
@@ -1997,6 +2006,7 @@ class HttpPsyberApiClient implements PsyberApiClient {
       bearerToken: profile.token,
       body: {
         if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        if (mode == 'solo' || mode == 'together') 'mode': mode,
       },
       // 自动拉起本地采集服务并等待就绪可能需要数秒，放宽超时避免提前报错
       timeout: const Duration(seconds: 35),
@@ -2015,6 +2025,35 @@ class HttpPsyberApiClient implements PsyberApiClient {
       statusCode: 500,
       code: 'INVALID_RESPONSE',
       message: '启动伴看返回格式异常',
+    );
+  }
+
+  @override
+  Future<ActivitySessionView> setCinemaWatchMode(
+    ConnectionProfile profile,
+    String mode, {
+    String? sessionId,
+  }) async {
+    final uri = Uri.parse(
+      '${normalizeBaseUrl(profile.baseUrl)}/api/v1/activities/cinema/watch-mode',
+    );
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'mode': mode,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+      },
+    );
+    final raw = json['session'];
+    if (raw is Map<String, dynamic>) {
+      return ActivitySessionView.fromJson(raw);
+    }
+    throw const ApiException(
+      statusCode: 500,
+      code: 'INVALID_RESPONSE',
+      message: '切换观影模式返回格式异常',
     );
   }
 

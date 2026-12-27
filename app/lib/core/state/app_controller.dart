@@ -1871,10 +1871,17 @@ class AppController {
     return res;
   }
 
-  Future<CinemaStartResult?> startCinemaActivity({String? title}) async {
+  Future<CinemaStartResult?> startCinemaActivity({
+    String? title,
+    String mode = 'together',
+  }) async {
     final profile = profileNotifier.value;
     if (profile == null) return null;
-    final result = await _api.startCinemaActivity(profile, title: title);
+    final result = await _api.startCinemaActivity(
+      profile,
+      title: title,
+      mode: mode,
+    );
     if (!_disposed) {
       activeActivityNotifier.value = result.session;
       if (result.bridge != null) {
@@ -1882,9 +1889,33 @@ class AppController {
       } else {
         unawaited(refreshCinemaBridgeStatus());
       }
-      unawaited(refreshCinemaCharacters());
+      if (!result.session.isSoloCinema) {
+        unawaited(refreshCinemaCharacters());
+      }
     }
     return result;
+  }
+
+  /// Spec 12 §4.1：运行中热切换观影模式（'solo' ↔ 'together'），不断前情不重选窗口。
+  Future<ActivitySessionView?> setCinemaWatchMode(String mode) async {
+    final profile = profileNotifier.value;
+    final current = activeActivityNotifier.value;
+    if (profile == null || current == null || !current.isCinema) return null;
+    final updated = await _api.setCinemaWatchMode(
+      profile,
+      mode,
+      sessionId: current.id,
+    );
+    if (!_disposed) {
+      activeActivityNotifier.value = updated;
+      if (!updated.isSoloCinema) {
+        unawaited(refreshCinemaCharacters());
+      } else {
+        cinemaProposalsNotifier.value = const <CinemaCharacterProposal>[];
+      }
+      unawaited(refreshCinemaBridgeStatus());
+    }
+    return updated;
   }
 
   Future<CinemaWindowList> listCinemaWindows() async {

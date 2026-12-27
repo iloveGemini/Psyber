@@ -2846,6 +2846,7 @@ class SettingsSnapshot {
     this.fallbackSlots = const <ModelSlotView>[],
     this.memoryTaskSlot,
     this.digestSlot,
+    this.cinemaDigestSlot,
     this.decisionSlot,
     this.embeddingSlot,
     this.rerankerSlot,
@@ -2901,6 +2902,7 @@ class SettingsSnapshot {
   final List<ModelSlotView> fallbackSlots;
   final ModelSlotView? memoryTaskSlot;
   final ModelSlotView? digestSlot;
+  final ModelSlotView? cinemaDigestSlot;
   final ModelSlotView? decisionSlot;
   final ModelSlotView? embeddingSlot;
   final ModelSlotView? rerankerSlot;
@@ -2961,6 +2963,7 @@ class SettingsSnapshot {
       fallbackSlots: fallbackSlots,
       memoryTaskSlot: memoryTaskSlot,
       digestSlot: digestSlot,
+      cinemaDigestSlot: cinemaDigestSlot,
       decisionSlot: decisionSlot,
       embeddingSlot: embeddingSlot,
       rerankerSlot: rerankerSlot,
@@ -3115,6 +3118,7 @@ class SettingsSnapshot {
       fallbackSlots: fallbackSlots,
       memoryTaskSlot: parseSlot('memory_task'),
       digestSlot: parseSlot('digest'),
+      cinemaDigestSlot: parseSlot('cinema_digest'),
       decisionSlot: parseSlot('decision'),
       embeddingSlot: parseSlot('embedding'),
       rerankerSlot: parseSlot('reranker'),
@@ -3901,6 +3905,10 @@ class ActivitySessionView {
 
   bool get isStale => status == 'stale';
   bool get isEnded => status == 'ended';
+  String get watchMode => metadata['watchMode'] == 'solo' ? 'solo' : 'together';
+  bool get isCinema => slug == 'cinema';
+  bool get isSoloCinema => slug == 'cinema' && watchMode == 'solo';
+  bool get isTogetherCinema => slug == 'cinema' && watchMode != 'solo';
 
   factory ActivitySessionView.fromJson(Map<String, dynamic> json) {
     final rawMeta = json['metadata'];
@@ -4132,6 +4140,7 @@ class CinemaWindowItem {
     required this.windowId,
     required this.owner,
     required this.title,
+    this.bundleId,
     this.isActive = false,
     this.selectionMode,
   });
@@ -4139,6 +4148,7 @@ class CinemaWindowItem {
   final int windowId;
   final String owner;
   final String title;
+  final String? bundleId;
   final bool isActive;
   final String? selectionMode;
 
@@ -4148,10 +4158,12 @@ class CinemaWindowItem {
     String? selectionMode,
   }) {
     final wid = (json['window_id'] as num?)?.toInt() ?? 0;
+    final rawBundle = (json['bundle_id'] as String?)?.trim();
     return CinemaWindowItem(
       windowId: wid,
       owner: json['owner'] as String? ?? '',
       title: json['title'] as String? ?? '',
+      bundleId: (rawBundle != null && rawBundle.isNotEmpty) ? rawBundle : null,
       isActive: activeWindowId != null && wid > 0 && wid == activeWindowId,
       selectionMode: selectionMode,
     );

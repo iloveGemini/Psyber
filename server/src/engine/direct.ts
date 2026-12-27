@@ -92,10 +92,12 @@ import {
   type StickerStreamPiece,
 } from "../expression/express.ts";
 import {
+  DEFAULT_CINEMA_DIGEST_TIMEOUT_MS,
   digestCinemaTurnEvent,
   digestEventAttachments,
   formatCinemaRelayContent,
   generateAttachmentDigest,
+  isCinemaDigestSlotConfigured,
   isDigestSlotConfigured,
   shouldDigestCinemaSnapshot,
   type CinemaDigestSnapshotInput,
@@ -847,6 +849,8 @@ export interface DirectEngineDeps {
   decisionClient?: DecisionClient;
   /** 可选附件摘要模型客户端（仅当配置了 llm.slots.digest 或 forceDigestModel=true 时并行触发） */
   digestModel?: ChatModelClient;
+  /** 可选伴看剧情摘要模型客户端（llm.slots.cinema_digest，未传时自动回落 digestModel） */
+  cinemaDigestModel?: ChatModelClient;
   /** 可选统一多模态摘要客户端（Spec 11：收口图片 / 音频 / 视频同步代理与后台归档摘要） */
   mediaDigestClient?: MediaDigestClient;
   /** 可选音频摘要客户端（向下兼容单测注入） */
@@ -908,6 +912,8 @@ export interface DirectEngineDeps {
   digestTimeoutMs?: number;
   /** 测试注入 digestModel 时强制启用并行摘要（无需额外配置 slots.digest） */
   forceDigestModel?: boolean;
+  /** 测试注入 cinemaDigestModel 时强制启用伴看剧情摘要（无需额外配置 slots.cinema_digest） */
+  forceCinemaDigestModel?: boolean;
   /** 附件摘要状态变更回调（pending / done / failed，供 SSE 推送 message.updated） */
   onAttachmentDigestUpdated?: (event: StoredEvent) => void;
   /** 伴看观影快照回填用户消息后的回调（供 SSE 推送 message.updated） */
@@ -3356,10 +3362,15 @@ export class DirectEngine {
     return visualConfigured || this.isExplicitVideoDigestAvailable();
   }
 
-  /** 当前是否具备可运行的伴看剧情摘要槽位（支持纯台词，不强依赖 media 仓） */
+  /** 当前是否具备可运行的伴看剧情摘要槽位（优先 cinema_digest，缺省回落 digest；支持纯台词，不强依赖 media 仓） */
   canRunCinemaDigest(): boolean {
-    if (!this.deps.digestModel) return false;
-    return Boolean(this.deps.forceDigestModel || isDigestSlotConfigured(this.deps.getConfig()));
+    const cinemaModel = this.deps.cinemaDigestModel ?? this.deps.digestModel;
+    if (!cinemaModel) return false;
+    return Boolean(
+      this.deps.forceCinemaDigestModel ||
+        this.deps.forceDigestModel ||
+        isCinemaDigestSlotConfigured(this.deps.getConfig()),
+    );
   }
 
   scheduleAttachmentDigest(opts: {
@@ -3440,9 +3451,13 @@ export class DirectEngine {
     userText?: string;
     force?: boolean;
   }): Promise<string | null> | null {
-    const digestModel = this.deps.digestModel;
-    if (!digestModel) return null;
-    if (!this.deps.forceDigestModel && !isDigestSlotConfigured(this.deps.getConfig())) {
+    const cinemaModel = this.deps.cinemaDigestModel ?? this.deps.digestModel;
+    if (!cinemaModel) return null;
+    if (
+      !this.deps.forceCinemaDigestModel &&
+      !this.deps.forceDigestModel &&
+      !isCinemaDigestSlotConfigured(this.deps.getConfig())
+    ) {
       return null;
     }
     if (!shouldDigestCinemaSnapshot(opts.snapshot)) return null;
@@ -3453,13 +3468,20 @@ export class DirectEngine {
     const job = digestCinemaTurnEvent({
       eventId: opts.eventId,
       events: this.deps.events,
-      digestModel,
+      db: this.deps.db,
+      digestModel: cinemaModel,
       media: this.deps.media,
       snapshot: opts.snapshot,
       userText: opts.userText,
-      timeoutMs: this.deps.digestTimeoutMs,
+      timeoutMs: this.deps.digestTimeoutMs ?? DEFAULT_CINEMA_DIGEST_TIMEOUT_MS,
       force: opts.force,
       onStateChanged: (ev) => this.deps.onCinemaDigestUpdated?.(ev),
+      onScheduleRunningSynopsis: (refreshJob) => {
+        this.pendingDigests.add(refreshJob);
+        void refreshJob.finally(() => {
+          this.pendingDigests.delete(refreshJob);
+        });
+      },
     }).finally(() => {
       this.digestInFlight.delete(dedupeKey);
       this.pendingDigests.delete(job);

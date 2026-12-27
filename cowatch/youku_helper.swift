@@ -6025,11 +6025,13 @@ if args.count >= 2 && args[1] == "--list-windows" {
         }
 
         let ownerPID = w[kCGWindowOwnerPID as String] as? Int
+        let bundleId = ownerPID.flatMap { NSRunningApplication(processIdentifier: pid_t($0))?.bundleIdentifier } ?? ""
         let isFrontmostApp = (frontmostPID != nil && ownerPID == Int(frontmostPID!))
 
         list.append([
             "window_id": wid,
             "owner": owner,
+            "bundle_id": bundleId,
             "title": resolvedTitle,
             "width": Int(width),
             "height": Int(height),

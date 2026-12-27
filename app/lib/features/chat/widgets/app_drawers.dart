@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../../core/media/desktop_media.dart';
 import '../../../core/media/image_picker.dart';
 import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
@@ -675,25 +676,106 @@ class ActivityCardBody extends StatefulWidget {
   State<ActivityCardBody> createState() => _ActivityCardBodyState();
 }
 
+/// 供「影院控制台」与「最近活动」共用的视频窗口选择弹窗。
+Future<void> showCinemaWindowPicker(
+  BuildContext context,
+  AppController controller,
+) async {
+  final initialData = await controller.listCinemaWindows();
+  if (!context.mounted) return;
+  final selected = await showDialog<int>(
+    context: context,
+    builder: (ctx) => _CinemaWindowPickerDialog(
+      initialData: initialData,
+      onRefresh: controller.listCinemaWindows,
+    ),
+  );
+  if (selected == null) return;
+  await controller.selectCinemaWindow(selected);
+}
+
 class _ActivityCardBodyState extends State<ActivityCardBody> {
   bool _busy = false;
   String? _error;
+  HubItemSummary? _recentWatchableScreen;
+  Timer? _hubRefreshTimer;
+  bool _loadingRecentScreen = false;
+  bool _pendingRecentReload = false;
 
   @override
   void initState() {
     super.initState();
+    widget.controller.hubRevisionNotifier.addListener(_scheduleLoadRecentWatchableScreen);
     unawaited(widget.controller.refreshCinemaBridgeStatus());
     unawaited(widget.controller.refreshCinemaCharacters());
+    unawaited(_loadRecentWatchableScreen());
   }
 
-  Future<void> _handleStart() async {
+  @override
+  void dispose() {
+    _hubRefreshTimer?.cancel();
+    widget.controller.hubRevisionNotifier.removeListener(_scheduleLoadRecentWatchableScreen);
+    super.dispose();
+  }
+
+  void _scheduleLoadRecentWatchableScreen() {
+    _hubRefreshTimer?.cancel();
+    _hubRefreshTimer = Timer(const Duration(milliseconds: 250), () {
+      if (!mounted) return;
+      unawaited(_loadRecentWatchableScreen());
+    });
+  }
+
+  Future<void> _loadRecentWatchableScreen() async {
+    if (_loadingRecentScreen) {
+      _pendingRecentReload = true;
+      return;
+    }
+    _loadingRecentScreen = true;
+    try {
+      final list = await widget.controller.listHubItems(kind: 'screen', status: 'doing');
+      if (!mounted) return;
+      HubItemSummary? hit;
+      for (final item in list) {
+        if (item.item.watchSource?.canLaunch == true) {
+          hit = item;
+          break;
+        }
+      }
+      setState(() => _recentWatchableScreen = hit);
+    } catch (_) {
+      // 忽略次级推荐加载失败
+    } finally {
+      _loadingRecentScreen = false;
+      if (_pendingRecentReload && mounted) {
+        _pendingRecentReload = false;
+        unawaited(_loadRecentWatchableScreen());
+      }
+    }
+  }
+
+  Future<void> _launchRecentWatchSource(HubItemSummary summary) async {
+    final ws = summary.item.watchSource;
+    if (ws == null || !ws.canLaunch) return;
+    final res = await DesktopMediaBridge.launchWatchSource(
+      appName: ws.appName,
+      bundleId: ws.bundleId,
+      url: ws.url,
+    );
+    if (!mounted) return;
+    if (!res.ok && res.message != null && res.message!.isNotEmpty) {
+      setState(() => _error = res.message);
+    }
+  }
+
+  Future<void> _handleStart({String mode = 'together'}) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final result = await widget.controller.startCinemaActivity();
+      final result = await widget.controller.startCinemaActivity(mode: mode);
       if (!mounted) return;
       final bridge = result?.bridge;
       final failedAutoBridge =
@@ -707,6 +789,23 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
     } catch (e) {
       if (mounted) {
         setState(() => _error = '开启失败：$e');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _handleSwitchWatchMode(String nextMode) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.setCinemaWatchMode(nextMode);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '切换模式失败：$e');
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -837,7 +936,9 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
             return ValueListenableBuilder<SettingsSnapshot?>(
               valueListenable: widget.controller.settingsNotifier,
               builder: (context, settings, _) {
-                final isActive = activity != null;
+                final isActive = activity != null && activity.isCinema;
+                final isSolo = activity?.isSoloCinema == true;
+                final isTogether = activity?.isTogetherCinema == true;
                 final bridgeReachable = bridge?.reachable == true;
                 final canAutoStart = bridge?.canAutoStart == true;
                 final autoStartEnabled = bridge?.autoStart == true;
@@ -855,6 +956,7 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                 const placeholderTitles = <String>{
                   '一起看视频',
                   '一起看',
+                  '独看记录',
                   '视频',
                   '未命名',
                   '默认剧集',
@@ -871,11 +973,13 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                     ? null
                     : (nonPlaceholder(bridge?.activeDrama) ??
                         nonPlaceholder(bridge?.episodeTitle));
-                final String? statusBadge = isActive
-                    ? '伴看进行中'
-                    : (bridgeReachable
-                        ? '采集就绪'
-                        : (canAutoStart ? null : '待启动'));
+                final String? statusBadge = isSolo
+                    ? '独看记录中'
+                    : isTogether
+                        ? '伴看进行中'
+                        : (bridgeReachable
+                            ? '采集就绪'
+                            : (canAutoStart ? null : '待启动'));
                 final activeProgress = (activity?.metadata['progress'] as String?)?.trim();
                 final mode =
                     (activity?.metadata['contentMode'] as String?) ?? bridge?.contentMode ?? 'drama';
@@ -894,11 +998,13 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
 
                 String? subtitle;
                 if (isActive) {
-                  final title = activity.title.isEmpty ? '伴看视频' : activity.title;
+                  final title = activity.title.isEmpty
+                      ? (isSolo ? '独看记录' : '伴看视频')
+                      : activity.title;
                   final parts = <String>[
-                    '正在一起看：$title',
+                    isSolo ? '正在独看记录：$title' : '正在一起看：$title',
                     if (activeProgress != null && activeProgress.isNotEmpty) activeProgress,
-                    if (relaySegmentsCount > 0) '已暂存 $relaySegmentsCount 段前情',
+                    if (!isSolo && relaySegmentsCount > 0) '已暂存 $relaySegmentsCount 段前情',
                   ];
                   subtitle = parts.join(' · ');
                 } else if (bridgeReachable) {
@@ -998,33 +1104,35 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           style: TextStyle(fontSize: 11.5, color: colors.thresholdAmber),
                         ),
                       ],
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '看剧时允许主动搭话',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: colors.inkDeep,
+                      if (!isSolo) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '看剧时允许主动搭话',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.inkDeep,
+                                ),
                               ),
                             ),
-                          ),
-                          SizedBox(
-                            height: 26,
-                            child: Transform.scale(
-                              scale: 0.78,
-                              alignment: Alignment.centerRight,
-                              child: Switch.adaptive(
-                                key: const Key('cinema_card_proactive_switch'),
-                                value: proactiveEnabled,
-                                onChanged: _busy ? null : _toggleProactiveComment,
+                            SizedBox(
+                              height: 26,
+                              child: Transform.scale(
+                                scale: 0.78,
+                                alignment: Alignment.centerRight,
+                                child: Switch.adaptive(
+                                  key: const Key('cinema_card_proactive_switch'),
+                                  value: proactiveEnabled,
+                                  onChanged: _busy ? null : _toggleProactiveComment,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                      if (isActive && widget.controller.cinemaOverlay.isSupported) ...[
+                          ],
+                        ),
+                      ],
+                      if (isTogether && widget.controller.cinemaOverlay.isSupported) ...[
                         const SizedBox(height: 6),
                         ValueListenableBuilder<bool>(
                           valueListenable: widget.controller.cinemaOverlay.activeNotifier,
@@ -1077,71 +1185,73 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                           ),
                         ),
                       ],
-                      const SizedBox(height: 6),
-                      ValueListenableBuilder<SettingsSnapshot?>(
-                        valueListenable: widget.controller.settingsNotifier,
-                        builder: (context, settingsSnap, _) {
-                          final audioRewindOn =
-                              activity?.metadata['audioRewindEnabled'] is bool
-                                  ? activity!.metadata['audioRewindEnabled'] == true
-                                  : (settingsSnap?.cinema.audioRewindEnabled ?? true);
-                          return Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: colors.letterSurface,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: colors.hairline),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  PhosphorIconsLight.waveform,
-                                  size: 14,
-                                  color: audioRewindOn ? colors.accent : colors.inkQuiet,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        '伴看音频回溯',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w500,
-                                          color: colors.inkDeep,
-                                        ),
-                                      ),
-                                      Text(
-                                        '仅内存保留 60 秒，结束即清空',
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          color: colors.inkQuiet,
-                                        ),
-                                      ),
-                                    ],
+                      if (!isSolo) ...[
+                        const SizedBox(height: 6),
+                        ValueListenableBuilder<SettingsSnapshot?>(
+                          valueListenable: widget.controller.settingsNotifier,
+                          builder: (context, settingsSnap, _) {
+                            final audioRewindOn =
+                                activity?.metadata['audioRewindEnabled'] is bool
+                                    ? activity!.metadata['audioRewindEnabled'] == true
+                                    : (settingsSnap?.cinema.audioRewindEnabled ?? true);
+                            return Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: colors.letterSurface,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: colors.hairline),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    PhosphorIconsLight.waveform,
+                                    size: 14,
+                                    color: audioRewindOn ? colors.accent : colors.inkQuiet,
                                   ),
-                                ),
-                                SizedBox(
-                                  height: 26,
-                                  child: Transform.scale(
-                                    scale: 0.78,
-                                    alignment: Alignment.centerRight,
-                                    child: Switch.adaptive(
-                                      key: const Key('cinema_card_audio_rewind_switch'),
-                                      value: audioRewindOn,
-                                      onChanged: _busy
-                                          ? null
-                                          : (v) => unawaited(_toggleAudioRewind(v)),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          '伴看音频回溯',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                            color: colors.inkDeep,
+                                          ),
+                                        ),
+                                        Text(
+                                          '仅内存保留 60 秒，结束即清空',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            color: colors.inkQuiet,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
+                                  SizedBox(
+                                    height: 26,
+                                    child: Transform.scale(
+                                      scale: 0.78,
+                                      alignment: Alignment.centerRight,
+                                      child: Switch.adaptive(
+                                        key: const Key('cinema_card_audio_rewind_switch'),
+                                        value: audioRewindOn,
+                                        onChanged: _busy
+                                            ? null
+                                            : (v) => unawaited(_toggleAudioRewind(v)),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,
@@ -1270,10 +1380,33 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                             else
                               const SizedBox.shrink(),
                             if (isActive)
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
-                                  if (activity.metadata['audioRewindEnabled'] != false) ...[
+                                  OutlinedButton(
+                                    key: const Key('cinema_card_switch_watch_mode_button'),
+                                    onPressed: _busy
+                                        ? null
+                                        : () => unawaited(
+                                              _handleSwitchWatchMode(isSolo ? 'together' : 'solo'),
+                                            ),
+                                    style: OutlinedButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 6,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: Text(
+                                      isSolo ? '切换一起看' : '转为独看',
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                  ),
+                                  if (isTogether &&
+                                      activity.metadata['audioRewindEnabled'] != false) ...[
                                     ValueListenableBuilder<bool>(
                                       valueListenable:
                                           widget.controller.capturingCinemaAudioNotifier,
@@ -1315,7 +1448,6 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(width: 6),
                                   ],
                                   FilledButton(
                                     key: const Key('end_activity_button'),
@@ -1328,31 +1460,128 @@ class _ActivityCardBodyState extends State<ActivityCardBody> {
                                       minimumSize: Size.zero,
                                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                     ),
-                                    child: const Text('结束伴看', style: TextStyle(fontSize: 12)),
+                                    child: Text(
+                                      isSolo ? '结束记录' : '结束伴看',
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
                                   ),
                                 ],
                               )
                             else
-                              FilledButton(
-                                key: const Key('start_activity_button'),
-                                onPressed: _busy ? null : _handleStart,
-                                style: FilledButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  OutlinedButton(
+                                    key: const Key('start_solo_activity_button'),
+                                    onPressed: _busy
+                                        ? null
+                                        : () => unawaited(_handleStart(mode: 'solo')),
+                                    style: OutlinedButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 9,
+                                        vertical: 6,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: const Text(
+                                      '独看记录',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
                                   ),
-                                  minimumSize: Size.zero,
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                child: Text(
-                                  _busy ? '开启中…' : '开始一起看',
-                                  style: const TextStyle(fontSize: 12),
-                                ),
+                                  const SizedBox(width: 6),
+                                  FilledButton(
+                                    key: const Key('start_activity_button'),
+                                    onPressed: _busy
+                                        ? null
+                                        : () => unawaited(_handleStart(mode: 'together')),
+                                    style: FilledButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 6,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    child: Text(
+                                      _busy ? '开启中…' : '开始一起看',
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ],
                               ),
                           ],
                         ),
                       ),
-                      ValueListenableBuilder<List<CinemaCharacterProposal>>(
+                      if (!isActive && _recentWatchableScreen != null) ...[
+                        const SizedBox(height: 10),
+                        Divider(height: 1, color: colors.hairline),
+                        const SizedBox(height: 8),
+                        InkWell(
+                          key: const Key('recent_screen_quick_watch'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => unawaited(
+                            _launchRecentWatchSource(_recentWatchableScreen!),
+                          ),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.letterSurface,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: colors.hairline),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  PhosphorIconsLight.playCircle,
+                                  size: 16,
+                                  color: colors.accent,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '继续观看《${_recentWatchableScreen!.item.title}》',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: colors.inkDeep,
+                                        ),
+                                      ),
+                                      if (_recentWatchableScreen!
+                                          .item.watchSource!.displayLabel.isNotEmpty)
+                                        Text(
+                                          _recentWatchableScreen!
+                                              .item.watchSource!.displayLabel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: colors.inkQuiet,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                                Icon(
+                                  PhosphorIconsLight.arrowSquareOut,
+                                  size: 14,
+                                  color: colors.inkFaint,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (!isSolo)
+                        ValueListenableBuilder<List<CinemaCharacterProposal>>(
                         valueListenable: widget.controller.cinemaProposalsNotifier,
                         builder: (context, proposals, _) {
                           if (proposals.isEmpty) return const SizedBox.shrink();

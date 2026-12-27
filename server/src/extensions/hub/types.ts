@@ -79,6 +79,21 @@ export const HUB_STANCES: readonly HubStance[] = ["loved", "liked", "mixed", "me
 
 export const HUB_NOTE_TYPES: readonly HubNoteType[] = ["excerpt", "note"] as const;
 
+/** 影视观看来源（Spec 12 §4.2）：记录原生视频 App 或用户手填链接，供客户端原生拉起 */
+export interface HubWatchSource {
+  kind: "app" | "url";
+  appName?: string | null;
+  bundleId?: string | null;
+  url?: string | null;
+  updatedAt: number;
+  /** 兼容旧字段：只要用户编辑过 url 或 app 锚点即为 true */
+  userEdited?: boolean;
+  /** 用户手动编辑/补充过网页链接时置 true，自动采集绝不覆盖 */
+  urlEdited?: boolean;
+  /** 用户手动编辑/锁定过桌面端 appName/bundleId 时置 true，自动采集绝不覆盖 */
+  appEdited?: boolean;
+}
+
 export interface HubScreenMeta {
   mediaType?: "tv" | "movie";
   tmdbId?: number;
@@ -89,6 +104,8 @@ export interface HubScreenMeta {
   verifiedCharacters?: string[];
   /** 绑定到此作品的原始剧名/本地文件名别名列表，供伴看与架子长期自动命中 */
   sourceAliases?: string[];
+  /** 观看来源（原生视频 App 的 bundleId 与/或用户手填的跨端链接） */
+  watchSource?: HubWatchSource;
   [key: string]: unknown;
 }
 
@@ -424,6 +441,7 @@ export function isValidNoteType(v: unknown): v is HubNoteType {
 const PLACEHOLDER_TITLES = new Set([
   "一起看视频",
   "一起看",
+  "独看记录",
   "视频",
   "未命名",
   "默认剧集",
@@ -520,6 +538,10 @@ export function parseScreenProgress(input: {
   progress?: string;
   positionSec?: number;
   durationSec?: number;
+  /** 可选作品类型：明确为 movie 且无季集号时，归正为「正片」，避免外语文件名/年份拆出伪分集 */
+  mediaType?: HubScreenMeta["mediaType"];
+  /** 可选别名列表（如 TMDB 原名绑定 sourceAliases），用于等价归一化为「正片」 */
+  sourceAliases?: string[];
 }): ParsedScreenProgress {
   const combinedHint = `${input.episodeTitle ?? ""} ${input.progress ?? ""}`.trim();
   let season =
@@ -597,17 +619,36 @@ export function parseScreenProgress(input: {
       )
       .trim();
 
+  const stripTrailingYear = (raw: string): string =>
+    raw.replace(/(?:[\s._-]+(?:19|20)\d{2}|\s*[（(\[【]\s*(?:19|20)\d{2}\s*[）)\]】])\s*$/, "").trim();
+
   let episodeGroupLabel = "正片";
   if (season > 0 && episode > 0) {
     episodeGroupLabel = `S${season}E${String(episode).padStart(2, "0")}`;
   } else if (episode > 0) {
     episodeGroupLabel = `第 ${episode} 集`;
+  } else if (input.mediaType === "movie") {
+    episodeGroupLabel = "正片";
   } else if (input.episodeTitle && input.episodeTitle.trim()) {
     const cleanedEp = stripEditionAndMediaSuffix(input.episodeTitle.trim());
+    const cleanedEpNoYear = stripTrailingYear(cleanedEp);
     const cleanedTitle = stripEditionAndMediaSuffix((input.title ?? "").trim());
-    const epKey = normalizeMatchKey(cleanedEp);
-    const titleKey = normalizeMatchKey(cleanedTitle);
-    if (cleanedEp && epKey && epKey !== titleKey) {
+    const cleanedTitleNoYear = stripTrailingYear(cleanedTitle);
+    const epKeys = new Set([normalizeMatchKey(cleanedEp), normalizeMatchKey(cleanedEpNoYear)].filter(Boolean));
+    const aliasKeys = new Set<string>(
+      [
+        normalizeMatchKey(cleanedTitle),
+        normalizeMatchKey(cleanedTitleNoYear),
+        ...(Array.isArray(input.sourceAliases)
+          ? input.sourceAliases.flatMap((alias) => {
+              const c = stripEditionAndMediaSuffix(String(alias ?? "").trim());
+              return [normalizeMatchKey(c), normalizeMatchKey(stripTrailingYear(c))];
+            })
+          : []),
+      ].filter(Boolean),
+    );
+    const matchesKnownTitle = Array.from(epKeys).some((k) => aliasKeys.has(k));
+    if (cleanedEp && epKeys.size > 0 && !matchesKnownTitle) {
       episodeGroupLabel = cleanedEp.slice(0, 40);
     }
   }

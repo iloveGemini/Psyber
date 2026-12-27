@@ -1049,28 +1049,64 @@ class FakePsyberApiClient implements PsyberApiClient {
     return cinemaBridgeInfo;
   }
 
+  final List<String> startedCinemaModes = <String>[];
+  final List<String> switchedCinemaWatchModes = <String>[];
+
   @override
   Future<CinemaStartResult> startCinemaActivity(
     ConnectionProfile profile, {
     String? title,
+    String mode = 'together',
   }) async {
+    startedCinemaModes.add(mode);
     final now = DateTime.now().millisecondsSinceEpoch;
     final bridge = cinemaStartBridgeOverride ?? cinemaBridgeInfo;
     final session = ActivitySessionView(
       id: 'act-started',
       slug: 'cinema',
-      title: (title != null && title.isNotEmpty) ? title : '测试剧集',
+      title: (title != null && title.isNotEmpty)
+          ? title
+          : (mode == 'solo' ? '独看记录' : '测试剧集'),
       topicHint: '测试剧集',
       status: 'active',
       startedAt: now,
       lastHeartbeatAt: now,
       metadata: {
+        'watchMode': mode == 'solo' ? 'solo' : 'together',
         'progress': '12:03 / 45:00',
         'bridgeConnected': bridge.reachable,
       },
     );
     activeActivity = session;
     return CinemaStartResult(session: session, bridge: bridge);
+  }
+
+  @override
+  Future<ActivitySessionView> setCinemaWatchMode(
+    ConnectionProfile profile,
+    String mode, {
+    String? sessionId,
+  }) async {
+    switchedCinemaWatchModes.add(mode);
+    final cur = activeActivity;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final nextMeta = Map<String, dynamic>.from(cur?.metadata ?? const <String, dynamic>{});
+    nextMeta['watchMode'] = mode == 'solo' ? 'solo' : 'together';
+    if (mode == 'solo') {
+      nextMeta['overlayMode'] = false;
+    }
+    final updated = ActivitySessionView(
+      id: cur?.id ?? sessionId ?? 'act-started',
+      slug: cur?.slug ?? 'cinema',
+      title: cur?.title ?? '测试剧集',
+      topicHint: cur?.topicHint ?? '测试剧集',
+      status: 'active',
+      startedAt: cur?.startedAt ?? now,
+      lastHeartbeatAt: now,
+      metadata: nextMeta,
+    );
+    activeActivity = updated;
+    return updated;
   }
 
   CinemaWindowList cinemaWindowList = const CinemaWindowList(
@@ -2297,12 +2333,16 @@ class FakePsyberApiClient implements PsyberApiClient {
         HubItemDetail(item: HubItemRecord(id: itemId, kind: 'screen', title: '测试剧'));
   }
 
+  final List<({String itemId, Map<String, Object?> patch})> patchedHubItems =
+      <({String itemId, Map<String, Object?> patch})>[];
+
   @override
   Future<HubItemRecord> patchHubItem(
     ConnectionProfile profile,
     String itemId,
     Map<String, Object?> patch,
   ) async {
+    patchedHubItems.add((itemId: itemId, patch: Map<String, Object?>.from(patch)));
     final existing = hubDetails[itemId]?.item ??
         HubItemRecord(id: itemId, kind: 'screen', title: '测试剧');
     return existing;

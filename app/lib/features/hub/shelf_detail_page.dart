@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
@@ -1076,6 +1077,133 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     }
   }
 
+  Future<void> _launchWatchSource(HubItemRecord item) async {
+    final ws = item.watchSource;
+    if (ws == null || !ws.canLaunch) return;
+    final res = await DesktopMediaBridge.launchWatchSource(
+      appName: ws.appName,
+      bundleId: ws.bundleId,
+      url: ws.url,
+    );
+    if (!mounted) return;
+    if (!res.ok && res.message != null && res.message!.isNotEmpty) {
+      _toast(res.message!);
+    }
+  }
+
+  Future<void> _openEditWatchSourceDialog() async {
+    final detail = _detail;
+    if (detail == null) return;
+    final ws = detail.item.watchSource;
+    bool cleared = false;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => _WatchSourceUrlDialog(
+        initialUrl: ws?.url ?? '',
+        desktopAppLabel: ws?.hasApp == true ? (ws!.appName ?? ws.bundleId) : null,
+        onSave: (raw) async {
+          final rawUrl = raw.trim();
+          try {
+            await widget.controller.patchHubItem(widget.itemId, <String, Object?>{
+              'watchSource': <String, Object?>{
+                'url': rawUrl.isEmpty ? null : rawUrl,
+              },
+            });
+            cleared = rawUrl.isEmpty;
+            return null;
+          } on ApiException catch (e) {
+            return e.message;
+          } catch (e) {
+            return '保存失败：$e';
+          }
+        },
+      ),
+    );
+    if (saved != true || !mounted) return;
+    await _load(silent: true);
+    if (mounted) _toast(cleared ? '已清空来源链接' : '已保存观看来源链接');
+  }
+
+  Widget _buildWatchSourceBar(HubItemDetail detail) {
+    final colors = context.colors;
+    final ws = detail.item.watchSource;
+    final hasApp = ws?.hasApp == true;
+    final hasUrl = ws?.hasUrl == true;
+    final labelParts = <String>[
+      if (hasApp) ws!.appName?.trim().isNotEmpty == true ? ws.appName!.trim() : ws.bundleId!,
+      if (hasUrl) '已配链接',
+    ];
+    final sourceSummary = labelParts.isEmpty ? '暂未记录观看来源' : labelParts.join(' · ');
+    return Container(
+      key: const Key('hub_detail_watch_source_card'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.hairline),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            PhosphorIconsLight.televisionSimple,
+            size: 17,
+            color: ws?.canLaunch == true ? colors.accent : colors.inkQuiet,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '观看来源',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: colors.inkDeep,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  sourceSummary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            key: const Key('hub_detail_watch_source_edit'),
+            onPressed: () => unawaited(_openEditWatchSourceDialog()),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: Text(
+              hasUrl ? '编辑链接' : '补充链接',
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          if (ws?.canLaunch == true) ...[
+            const SizedBox(width: 6),
+            FilledButton.tonalIcon(
+              key: const Key('hub_detail_watch_source_launch'),
+              onPressed: () => unawaited(_launchWatchSource(detail.item)),
+              icon: const Icon(PhosphorIconsLight.play, size: 13),
+              label: const Text('继续观看', style: TextStyle(fontSize: 12)),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
@@ -1141,6 +1269,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       padding: EdgeInsets.fromLTRB(16, 8, 16, 36 + widget.bottomClearance),
                       children: [
                         _buildObjectiveCard(detail),
+                        if (detail.item.isScreen) ...[
+                          const SizedBox(height: 12),
+                          _buildWatchSourceBar(detail),
+                        ],
                         const SizedBox(height: 16),
                         _buildDualStatusSection(detail),
                         const SizedBox(height: 18),
@@ -2464,6 +2596,110 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
         overflow: TextOverflow.ellipsis,
         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: fg),
       ),
+    );
+  }
+}
+
+/// 独立管理 TextEditingController 生命周期，并在弹窗内提交与报错，避免输入无效链接时丢失内容。
+class _WatchSourceUrlDialog extends StatefulWidget {
+  const _WatchSourceUrlDialog({
+    required this.initialUrl,
+    required this.onSave,
+    this.desktopAppLabel,
+  });
+
+  final String initialUrl;
+  final String? desktopAppLabel;
+  final Future<String?> Function(String url) onSave;
+
+  @override
+  State<_WatchSourceUrlDialog> createState() => _WatchSourceUrlDialogState();
+}
+
+class _WatchSourceUrlDialogState extends State<_WatchSourceUrlDialog> {
+  late final TextEditingController _urlCtrl;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _urlCtrl = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final err = await widget.onSave(_urlCtrl.text);
+    if (!mounted) return;
+    if (err != null && err.isNotEmpty) {
+      setState(() {
+        _saving = false;
+        _error = err;
+      });
+      return;
+    }
+    Navigator.of(context).pop<bool>(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    return AlertDialog(
+      backgroundColor: colors.letterSurface,
+      title: Text(
+        '观看来源链接',
+        style: TextStyle(fontSize: 16, color: colors.inkDeep),
+      ),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.desktopAppLabel != null && widget.desktopAppLabel!.isNotEmpty) ...[
+              Text(
+                '已自动记录桌面端应用：${widget.desktopAppLabel}',
+                style: TextStyle(fontSize: 12, color: colors.inkQuiet),
+              ),
+              const SizedBox(height: 8),
+            ],
+            TextField(
+              key: const Key('watch_source_url_input'),
+              controller: _urlCtrl,
+              enabled: !_saving,
+              decoration: InputDecoration(
+                labelText: '平台分享链接 / 网页链接（可选，供移动端拉起）',
+                hintText: 'https://...',
+                errorText: _error,
+                errorMaxLines: 2,
+                isDense: true,
+              ),
+              onSubmitted: (_) => unawaited(_submit()),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop<bool>(false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('watch_source_save_button'),
+          onPressed: _saving ? null : () => unawaited(_submit()),
+          child: Text(_saving ? '保存中…' : '保存'),
+        ),
+      ],
     );
   }
 }

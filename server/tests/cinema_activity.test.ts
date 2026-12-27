@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { hashBearerToken } from "../src/api/app.ts";
 import { VirtualClock } from "../src/core/clock.ts";
-import { DEFAULT_CINEMA_CONFIG, saveConfig } from "../src/core/config.ts";
-import { shouldDigestCinemaSnapshot } from "../src/engine/digest.ts";
+import { DEFAULT_CINEMA_CONFIG, loadOrCreateConfig, saveConfig } from "../src/core/config.ts";
+import { isCinemaDigestSlotConfigured, shouldDigestCinemaSnapshot } from "../src/engine/digest.ts";
+import { resolveByokSlot } from "../src/llm/router.ts";
 import type { CinemaManagedProcess, CinemaProcessSpawner } from "../src/extensions/cinema.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import type { ChatModelClient, ChatStreamChunk, ChatStreamRequest } from "../src/llm/client.ts";
@@ -1240,6 +1241,7 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
       },
     };
 
+    const synopsisPrompts: string[] = [];
     const digestModel: ChatModelClient = {
       modelId: "mock-digest-relay-l1",
       contextWindow: 100_000,
@@ -1262,6 +1264,11 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
             return "";
           })
           .join("\n");
+        if (req.systemPrompt?.includes("滚动前情备忘整理器")) {
+          synopsisPrompts.push(txt);
+          yield { type: "text_delta", delta: "主线备忘：林探长持续在档案室追查旧案线索。" };
+          return;
+        }
         digestPrompts.push(txt);
         digestImageCounts.push(imgCount);
         const idx = digestPrompts.length;
@@ -1356,7 +1363,15 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         expect(tick.relay.summarized).toBe(true);
       }
       expect(digestPrompts).toHaveLength(4);
+      // 第 2–4 段接力摘要均应拿到紧邻前段摘要作为前情，避免接力断节
+      expect(digestPrompts[1]).toContain("紧邻前几轮已记录摘要");
+      expect(digestPrompts[1]).toContain("[15:00] 第1段前情摘要");
+      expect(digestPrompts[3]).toContain("[25:00] 第3段前情摘要");
       expect(rt.cinema.getRelayStats().segmentsCount).toBe(4);
+      // 满 4 段后后台应触发首版滚动主线备忘更新并写回 activity_sessions.metadata.runningSynopsis
+      await new Promise((r) => setTimeout(r, 20));
+      expect(synopsisPrompts.length).toBeGreaterThanOrEqual(1);
+      expect(rt.cinema.getActiveSession()?.metadata.runningSynopsis).toContain("主线备忘");
 
       // 6. 用户终于发言 -> 前情摘要按时间顺序出现在 Segment 2 历史消息中，不再重复拼入 Dynamic Tail 的 <cowatch_relay>
       const sendRes = await rt.app.request("/api/v1/chat/messages", {
@@ -4296,6 +4311,294 @@ describe("内置观影伴看插件（cinema · HTTP /pull 零延迟桥接、Tier
         "主角甲（又称：小甲） - 主角",
         "搭档乙（又称：老乙） - 搭档",
       ]);
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("逐轮伴看摘要滚动前情：紧邻摘要注入、短间隔续聊提示、满 4 轮生成 runningSynopsis、历史重跑防穿越与换集隔离", async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-cinema-prior-"));
+    const clock = new VirtualClock(Date.UTC(2026, 6, 10, 12, 0, 0), "Asia/Shanghai");
+
+    const turnDigestCalls: Array<{ systemPrompt: string; userText: string }> = [];
+    const synopsisCalls: Array<{ systemPrompt: string; userText: string }> = [];
+    let turnSeq = 0;
+
+    const digestModel: ChatModelClient = {
+      modelId: "mock-prior-digest",
+      contextWindow: 128_000,
+      async *stream(req): AsyncIterable<ChatStreamChunk> {
+        const userText = req.messages
+          .map((m) =>
+            typeof m.content === "string"
+              ? m.content
+              : Array.isArray(m.content)
+                ? m.content.map((p) => (p.type === "text" ? p.text : "[IMG]")).join("\n")
+                : "",
+          )
+          .join("\n");
+        if (req.systemPrompt?.includes("滚动前情备忘整理器")) {
+          synopsisCalls.push({ systemPrompt: req.systemPrompt, userText });
+          yield {
+            type: "text_delta",
+            delta: "全局备忘：主角甲（陈安）在医院走廊撞见可疑男子并一路追查到老宅。",
+          };
+          return;
+        }
+        turnDigestCalls.push({ systemPrompt: req.systemPrompt ?? "", userText });
+        turnSeq += 1;
+        yield {
+          type: "text_delta",
+          delta: `第${turnSeq}轮客观摘要：陈安继续跟进线索并出现新进展。`,
+        };
+      },
+    };
+
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      digestModel,
+      startHeartbeatTimer: false,
+      chatModel: {
+        modelId: "mock-chat",
+        contextWindow: 100_000,
+        async *stream(): AsyncIterable<ChatStreamChunk> {
+          yield { type: "text_delta", delta: "ok" };
+        },
+      },
+    });
+
+    try {
+      const start = await rt.cinema.start({ title: "悬疑新片" });
+      expect(start.ok).toBe(true);
+      if (!start.ok) return;
+      const sessionId = start.session.id;
+      const chatSid = rt.engine.getActiveSessionId();
+
+      const appendCinemaTurn = (opts: {
+        progress: string;
+        episodeTitle?: string;
+        subtitlesCount?: number;
+        line: string;
+      }) => {
+        const { event } = rt.events.append({
+          sessionId: chatSid,
+          role: "user",
+          kind: "chat",
+          activity: "cinema",
+          content: `讨论：${opts.line}`,
+        });
+        const snap = {
+          sessionId,
+          title: "悬疑新片",
+          ...(opts.episodeTitle ? { episodeTitle: opts.episodeTitle } : {}),
+          progress: opts.progress,
+          subtitlesCount: opts.subtitlesCount ?? 6,
+          weavedTimeline: [`[${opts.progress.split("/")[0]?.trim()}] 「${opts.line}」`],
+          verifiedCharacters: ["Chen An（又称：演员甲）"],
+        };
+        rt.events.setCinemaSnapshot(event.id, snap);
+        return { event, snap };
+      };
+
+      // 第 1 轮：无前情，且人名规则应提示中文字幕优先统一中文名
+      const r1 = appendCinemaTurn({ progress: "00:05:00 / 02:00:00", line: "陈安推开档案室大门" });
+      await rt.engine.scheduleCinemaDigest({ eventId: r1.event.id, snapshot: r1.snap });
+      await rt.engine.waitForPendingDigests();
+      expect(turnDigestCalls).toHaveLength(1);
+      expect(turnDigestCalls[0]!.userText).not.toContain("紧邻前几轮已记录摘要");
+      expect(turnDigestCalls[0]!.systemPrompt).toContain("优先统一使用中文字幕中的中文人名");
+
+      // 第 2 轮：距第 1 轮仅推进 15 秒且少台词 -> 带入第 1 轮摘要 + 短间隔同场续聊提示
+      const r2 = appendCinemaTurn({
+        progress: "00:05:15 / 02:00:00",
+        subtitlesCount: 4,
+        line: "桌上只有半张烧焦的收据",
+      });
+      await rt.engine.scheduleCinemaDigest({ eventId: r2.event.id, snapshot: r2.snap });
+      await rt.engine.waitForPendingDigests();
+      expect(turnDigestCalls).toHaveLength(2);
+      expect(turnDigestCalls[1]!.userText).toContain("[00:05:00] 第1轮客观摘要");
+      expect(turnDigestCalls[1]!.userText).toContain("仅推进约 15 秒");
+
+      // 第 3、4 轮：推进到第 4 轮后自动生成本场首版 runningSynopsis
+      const r3 = appendCinemaTurn({ progress: "00:18:00 / 02:00:00", line: "老宅地下室传来脚步声" });
+      await rt.engine.scheduleCinemaDigest({ eventId: r3.event.id, snapshot: r3.snap });
+      await rt.engine.waitForPendingDigests();
+      expect(synopsisCalls).toHaveLength(0);
+
+      const r4 = appendCinemaTurn({ progress: "00:32:00 / 02:00:00", line: "黑衣人亮出旧警徽" });
+      await rt.engine.scheduleCinemaDigest({ eventId: r4.event.id, snapshot: r4.snap });
+      await rt.engine.waitForPendingDigests();
+      expect(synopsisCalls).toHaveLength(1);
+      expect(rt.cinema.getActiveSession()?.metadata.runningSynopsis).toContain("全局备忘：主角甲（陈安）");
+
+      // 第 5 轮：同时获得 runningSynopsis（全局备忘）+ 紧邻前几轮摘要
+      const r5 = appendCinemaTurn({ progress: "00:46:00 / 02:00:00", line: "陈安在天台质问对方" });
+      await rt.engine.scheduleCinemaDigest({ eventId: r5.event.id, snapshot: r5.snap });
+      await rt.engine.waitForPendingDigests();
+      expect(turnDigestCalls).toHaveLength(5);
+      expect(turnDigestCalls[4]!.userText).toContain("本场已演主线备忘");
+      expect(turnDigestCalls[4]!.userText).toContain("全局备忘：主角甲（陈安）");
+      expect(turnDigestCalls[4]!.userText).toContain("[00:32:00] 第4轮客观摘要");
+      expect(turnDigestCalls[4]!.userText).not.toContain("仅推进约");
+
+      // 手动重跑第 1 轮（force: true）：严格防穿越，绝不把后面才生成的 runningSynopsis 或第 2–5 轮摘要剧透给第 1 轮
+      await rt.engine.scheduleCinemaDigest({
+        eventId: r1.event.id,
+        snapshot: r1.snap,
+        force: true,
+      });
+      await rt.engine.waitForPendingDigests();
+      expect(turnDigestCalls).toHaveLength(6);
+      expect(turnDigestCalls[5]!.userText).not.toContain("全局备忘");
+      expect(turnDigestCalls[5]!.userText).not.toContain("第2轮客观摘要");
+      expect(turnDigestCalls[5]!.userText).not.toContain("第4轮客观摘要");
+
+      // 换集隔离：切换到 S1E02 后，S1E01 的摘要不会混入 S1E02 前情
+      const ep1 = appendCinemaTurn({
+        episodeTitle: "S1E01",
+        progress: "00:40:00 / 00:45:00",
+        line: "第一集结尾反转",
+      });
+      await rt.engine.scheduleCinemaDigest({ eventId: ep1.event.id, snapshot: ep1.snap });
+      await rt.engine.waitForPendingDigests();
+
+      const ep2 = appendCinemaTurn({
+        episodeTitle: "S1E02",
+        progress: "00:02:00 / 00:45:00",
+        line: "第二集全新开场",
+      });
+      await rt.engine.scheduleCinemaDigest({ eventId: ep2.event.id, snapshot: ep2.snap });
+      await rt.engine.waitForPendingDigests();
+      const ep2Call = turnDigestCalls[turnDigestCalls.length - 1]!;
+      expect(ep2Call.userText).not.toContain("第7轮客观摘要");
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("伴看剧情专属槽位 cinema_digest：独立路由、留空回落 digest、绝不回落 chat，并与附件 digest 分流", async () => {
+    const dataDir = await makeTempDir("psyber-cinema-slot-split-");
+    const defaultCfg = await loadOrCreateConfig(dataDir, Date.now());
+    const creds = {
+      apiKeys: { google: "test-key" },
+      channelTokens: {},
+    };
+    const baseCfg = {
+      ...defaultCfg,
+      llm: {
+        ...defaultCfg.llm,
+        thinking: { enabled: false },
+        providers: {
+          google: {
+            kind: "google" as const,
+            authMode: "api_key" as const,
+            models: ["chat-model", "lite-model", "flash-logic-model"],
+          },
+        },
+        slots: {
+          chat: { provider: "google", model: "chat-model" },
+        },
+      },
+    };
+
+    // 1. 仅配置 chat 时：cinema_digest 绝不回落 chat
+    expect(isCinemaDigestSlotConfigured(baseCfg)).toBe(false);
+    expect(resolveByokSlot(baseCfg, creds, "cinema_digest").ok).toBe(false);
+
+    // 2. 配置 digest 但留空 cinema_digest：平滑回落到 digest
+    const withDigestCfg = {
+      ...baseCfg,
+      llm: {
+        ...baseCfg.llm,
+        slots: {
+          ...baseCfg.llm.slots,
+          digest: { provider: "google", model: "lite-model" },
+        },
+      },
+    };
+    expect(isCinemaDigestSlotConfigured(withDigestCfg)).toBe(true);
+    const fb = resolveByokSlot(withDigestCfg, creds, "cinema_digest");
+    expect(fb.ok).toBe(true);
+    if (fb.ok) expect(fb.slot.modelId).toBe("lite-model");
+
+    // 3. 显式配置 cinema_digest：优先使用独立逻辑轻模型，不影响附件 digest
+    const withBothCfg = {
+      ...withDigestCfg,
+      llm: {
+        ...withDigestCfg.llm,
+        slots: {
+          ...withDigestCfg.llm.slots,
+          cinema_digest: { provider: "google", model: "flash-logic-model" },
+        },
+      },
+    };
+    const resolvedCinema = resolveByokSlot(withBothCfg, creds, "cinema_digest");
+    const resolvedDigest = resolveByokSlot(withBothCfg, creds, "digest");
+    expect(resolvedCinema.ok).toBe(true);
+    expect(resolvedDigest.ok).toBe(true);
+    if (resolvedCinema.ok) expect(resolvedCinema.slot.modelId).toBe("flash-logic-model");
+    if (resolvedDigest.ok) expect(resolvedDigest.slot.modelId).toBe("lite-model");
+
+    // 4. 端到端分流：bootPsyberRuntime 同时注入 digestModel 与 cinemaDigestModel 时，伴看逐轮摘要走 cinemaDigestModel、绝不打扰附件 digestModel
+    const clock = new VirtualClock(Date.UTC(2026, 6, 11, 12, 0, 0), "Asia/Shanghai");
+    let attachCalls = 0;
+    let cinemaCalls = 0;
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      clock,
+      startHeartbeatTimer: false,
+      chatModel: {
+        modelId: "mock-chat",
+        contextWindow: 100_000,
+        async *stream() {
+          yield { type: "text_delta", delta: "ok" };
+        },
+      },
+      digestModel: {
+        modelId: "mock-attach-lite",
+        contextWindow: 100_000,
+        async *stream() {
+          attachCalls += 1;
+          yield { type: "text_delta", delta: "普通附件摘要" };
+        },
+      },
+      cinemaDigestModel: {
+        modelId: "mock-cinema-flash",
+        contextWindow: 100_000,
+        async *stream() {
+          cinemaCalls += 1;
+          yield { type: "text_delta", delta: "伴看专属模型生成的剧情摘要。" };
+        },
+      },
+    });
+    try {
+      const start = await rt.cinema.start({ title: "分流测试片" });
+      expect(start.ok).toBe(true);
+      if (!start.ok) return;
+      const { event } = rt.events.append({
+        sessionId: rt.engine.getActiveSessionId(),
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "这幕好紧张",
+      });
+      const snap = {
+        sessionId: start.session.id,
+        title: "分流测试片",
+        progress: "00:12:00 / 01:40:00",
+        subtitlesCount: 5,
+        weavedTimeline: ["[00:12:00] 「快关门，有人追上来了！」"],
+      };
+      rt.events.setCinemaSnapshot(event.id, snap);
+      await rt.engine.scheduleCinemaDigest({ eventId: event.id, snapshot: snap });
+      await rt.engine.waitForPendingDigests();
+      expect(cinemaCalls).toBe(1);
+      expect(attachCalls).toBe(0);
+      expect(rt.events.getById(event.id)?.metadata?.cinemaDigest).toBe("伴看专属模型生成的剧情摘要。");
     } finally {
       await rt.stop();
       await fs.rm(dataDir, { recursive: true, force: true });

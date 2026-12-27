@@ -911,7 +911,8 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(candJson.cast[0]!.alreadyExists).toBe(true);
       expect(candJson.cast[0]!.existingAvatarSource).toBe("still");
       expect(candJson.cast[1]!.suggestedName).toBe("角色乙");
-      expect(candJson.cast[1]!.suggestedAliases).toBe("演员乙");
+      // 演员真名不混入角色别名（由 actorName 单独透出给前端展示）
+      expect(candJson.cast[1]!.suggestedAliases).toBe("");
 
       const photoOk = await rt.app.request(
         `/api/v1/activities/cinema/cast/photo?path=${encodeURIComponent("/actor_b.jpg")}`,
@@ -1556,8 +1557,8 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
     }
   });
 
-  test("伴看摘要链路升级：电影版本后缀归一化、Map-Reduce 全量合成、降级兜底、跨场次同集合并与删后状态同步", async () => {
-    // 1. 电影版本后缀与本地媒体扩展名归一化 -> 统一归为「正片」
+  test("伴看摘要链路升级：电影归正与外语年份兼容、单次直通与链式分幕 Map-Reduce、时间轴留痕、跨场次合并与老记录重跑归正", async () => {
+    // 1. 电影版本后缀、本地媒体扩展名、mediaType=movie 外语原名+年份、以及 sourceAliases 均统一归正为「正片」
     for (const epTitle of [
       "测试电影(原声版)",
       "测试电影（国语版）",
@@ -1574,8 +1575,73 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       });
       expect(parsed.episodeGroupLabel).toBe("正片");
     }
+    expect(
+      parseScreenProgress({
+        title: "可能的爱",
+        episodeTitle: "Possible Love 2026",
+        progress: "01:12:00 / 02:46:30",
+        mediaType: "movie",
+      }).episodeGroupLabel,
+    ).toBe("正片");
+    expect(
+      parseScreenProgress({
+        title: "世界的主人",
+        episodeTitle: "The World of Love 2025",
+        progress: "00:55:00 / 01:58:50",
+        sourceAliases: ["The World of Love"],
+      }).episodeGroupLabel,
+    ).toBe("正片");
 
-    // 2. 两阶段 Map-Reduce 分块合成：超过 3500 字时绝不硬截断尾部剧情，且注入已核实角色表
+    // 2a. 6000 字长片单次直通（默认 18,000 字阈值内不再硬切 Map-Reduce），保留自然段换行与轻度思考参数
+    const singlePassCalls: Array<{ text: string; thinkingLevel?: string; maxTokens?: number }> = [];
+    const singlePassModel = {
+      id: "mock-sp-digest",
+      contextWindow: 128_000,
+      async *stream(req: {
+        messages: Array<{ role: string; content: unknown }>;
+        thinkingLevel?: string;
+        maxTokens?: number;
+      }) {
+        const userText = String(req.messages[req.messages.length - 1]?.content ?? "");
+        singlePassCalls.push({
+          text: userText,
+          thinkingLevel: req.thinkingLevel,
+          maxTokens: req.maxTokens,
+        });
+        yield {
+          type: "text_delta" as const,
+          delta: "第一段：主角甲从开场一路追查旧案线索。\n\n第二段：在终局关键伏笔中于戏台后揭开尘封二十年的真相。",
+        };
+      },
+    };
+    const spSynth = createDigestPlotSynthesizer(singlePassModel, { maxAttempts: 1, timeoutMs: 2000 });
+    const longSnippets = Array.from(
+      { length: 24 },
+      (_, idx) => `[${String(idx * 5).padStart(2, "0")}:00] 第${idx + 1}段剧情实录：${"主角甲在调查旧案线索并与各方周旋。".repeat(12)}`,
+    );
+    longSnippets.push("[01:58:00] 终局关键伏笔：主角甲在戏台后找到了尘封二十年的真相。");
+    const spResult = await spSynth({
+      title: "超长测试电影",
+      anchorLabel: "正片",
+      snippets: longSnippets,
+      verifiedCharacters: ["Protagonist A（又称：主角甲、演员甲）", "Sidekick B（又称：演员乙）"],
+      castNames: ["演员甲", "演员乙"],
+      isMovie: true,
+      runtimeMin: 166,
+    });
+    expect(singlePassCalls).toHaveLength(1);
+    expect(singlePassCalls[0]?.thinkingLevel).toBe("low");
+    expect(singlePassCalls[0]?.text).toContain("500–750 字");
+    expect(singlePassCalls[0]?.text).toContain("片长：约 166 分钟");
+    expect(singlePassCalls[0]?.text).toContain("终局关键伏笔");
+    // 已知演员真名应从角色“又称”中剥离，保留真实剧中别名，防止剧情摘要把演员真名写成角色名
+    expect(singlePassCalls[0]?.text).toContain("Protagonist A（又称：主角甲）");
+    expect(singlePassCalls[0]?.text).not.toContain("演员甲");
+    expect(singlePassCalls[0]?.text).not.toContain("演员乙");
+    expect(spResult).toContain("\n\n");
+    expect(spResult).toContain("终局关键伏笔");
+
+    // 2b. 超出直通阈值时走两阶段「链式分幕 Map-Reduce」：第 2 幕自动带入第 1 幕已整理前情，且不丢终局尾部
     const mapReducePrompts: string[] = [];
     const mrModel = {
       id: "mock-mr-digest",
@@ -1583,35 +1649,41 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       async *stream(req: { messages: Array<{ role: string; content: unknown }> }) {
         const userText = String(req.messages[req.messages.length - 1]?.content ?? "");
         mapReducePrompts.push(userText);
-        if (userText.includes("第 ") && userText.includes(" 组")) {
-          yield { type: "text_delta" as const, delta: `分段要点(${mapReducePrompts.length})：${userText.includes("终局关键伏笔") ? "含终局关键伏笔" : "前段剧情推进"}。` };
+        if (userText.includes("本幕带时间轴观影记录")) {
+          yield {
+            type: "text_delta" as const,
+            delta: `第${mapReducePrompts.length}幕摘要：${userText.includes("终局关键伏笔") ? "主角甲揭开终局关键伏笔" : "主角甲初查密室线索"}。`,
+          };
           return;
         }
         yield {
           type: "text_delta" as const,
-          delta: "汇总完整正片剧情：主角甲从开场一路追查到终局关键伏笔并完成收束。",
+          delta: "汇总完整正片剧情：主角甲从初查密室线索一路追查到终局关键伏笔并完成收束。",
         };
       },
     };
-    const mrSynth = createDigestPlotSynthesizer(mrModel, { maxAttempts: 1, timeoutMs: 2000 });
-    const longSnippets = Array.from(
-      { length: 24 },
-      (_, idx) => `[${String(idx * 5).padStart(2, "0")}:00] 第${idx + 1}段剧情实录：${"主角甲在调查旧案线索并与各方周旋。".repeat(12)}`,
-    );
-    longSnippets.push("[01:58:00] 终局关键伏笔：主角甲在戏台后找到了尘封二十年的真相。");
+    const mrSynth = createDigestPlotSynthesizer(mrModel, {
+      maxAttempts: 1,
+      timeoutMs: 2000,
+      singlePassCharLimit: 2400,
+      mapChunkCharLimit: 1800,
+    });
     const mrResult = await mrSynth({
       title: "测试电影",
       anchorLabel: "正片",
       snippets: longSnippets,
       verifiedCharacters: ["主角甲（别称：小甲；主角）"],
+      isMovie: true,
     });
     expect(mrResult).toContain("终局关键伏笔");
-    // 至少触发 2 次 Map + 1 次 Reduce
+    // 至少触发 2 次分幕 Map + 1 次 Reduce，且第 2 幕必须携带第 1 幕前情
     expect(mapReducePrompts.length).toBeGreaterThanOrEqual(3);
+    expect(mapReducePrompts[1]).toContain("此前阶段已整理前情");
+    expect(mapReducePrompts[1]).toContain("主角甲初查密室线索");
     expect(mapReducePrompts.some((p) => p.includes("终局关键伏笔"))).toBe(true);
     expect(mapReducePrompts[mapReducePrompts.length - 1]).toContain("主角甲（别称：小甲；主角）");
 
-    // 3. 端到端：verifiedCharacters 同步 + 失败 digest/未摘要 relay 兜底 + 跨场次同集合并 + 删剧情同步 plot_status
+    // 3. 端到端：时间戳自动附带 + verifiedCharacters 同步 + 失败 digest/未摘要 relay 兜底 + 跨场次同集合并 + 删剧情同步 plot_status
     const synthCalls: Array<{ snippets: string[]; verifiedCharacters: string[] }> = [];
     const e2eDigestModel = new MockChatModel();
     e2eDigestModel.stream = async function* (req) {
@@ -1620,7 +1692,12 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
         snippets: userText.split("\n"),
         verifiedCharacters: userText.includes("主角甲") ? ["主角甲"] : [],
       });
-      if (userText.includes("后半段反转")) {
+      if (userText.includes("外语老片重新总结")) {
+        yield {
+          type: "text_delta" as const,
+          delta: "第一段：主角甲抵达海边小镇。\n\n第二段：外语老片重新总结完成全片收束。",
+        };
+      } else if (userText.includes("后半段反转")) {
         yield {
           type: "text_delta" as const,
           delta: "S1E05 完整合并剧情：主角甲先在前半段发现密信，随后在后半段反转中识破内鬼。",
@@ -1695,10 +1772,67 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(afterS1.plots.length).toBe(1);
       expect(afterS1.plots[0]!.anchorLabel).toBe("S1E05");
       expect(afterS1.plots[0]!.body).toContain("前半段剧情");
-      // 确认片尾字幕噪声未喂给合成器，且回退提取的密信台词已进入合成器
+      // 确认片尾字幕噪声未喂给合成器，且回退提取的密信台词带时间戳进入合成器
       expect(synthCalls[0]?.snippets.some((l) => l.includes("密信"))).toBe(true);
       expect(synthCalls[0]?.snippets.some((l) => l.includes("出品人"))).toBe(false);
       expect(synthCalls[0]?.verifiedCharacters).toEqual(["主角甲"]);
+
+      // 4. 电影历史伪分集标签（如外语原名+年份 "Foreign Movie 2025"）手动重跑重新总结时，应自动命中历史片段并归正为「正片」
+      const createdMovie = rt.hub.createItem({
+        kind: "screen",
+        title: "海边旧梦",
+        createdBy: "user",
+        autoEnrich: false,
+      });
+      const movieId = createdMovie.item.id;
+      rt.db
+        .query("UPDATE hub_items SET meta_json = ? WHERE id = ?")
+        .run(JSON.stringify({ mediaType: "movie", runtimeMin: 140, sourceAliases: ["Foreign Movie"] }), movieId);
+      const ms = await rt.cinema.start({ title: "海边旧梦" });
+      expect(ms.ok).toBe(true);
+      if (!ms.ok) return;
+      rt.hub.syncCinemaSession({
+        ...ms.session,
+        metadata: {
+          ...ms.session.metadata,
+          dramaName: "海边旧梦",
+          episodeTitle: "Foreign Movie 2025",
+          progress: "01:10:00 / 02:20:00",
+        },
+      });
+      const { event: mEv } = rt.events.append({
+        sessionId: sid,
+        role: "user",
+        kind: "chat",
+        activity: "cinema",
+        content: "看到海边了",
+      });
+      rt.events.setCinemaSnapshot(mEv.id, {
+        sessionId: ms.session.id,
+        title: "海边旧梦",
+        episodeTitle: "Foreign Movie 2025",
+        progress: "01:10:00 / 02:20:00",
+      });
+      rt.events.setCinemaDigestState(mEv.id, {
+        status: "done",
+        digest: "外语老片重新总结：主角甲抵达海边小镇与旧友重逢。",
+      });
+      await rt.cinema.end({ reason: "user_ended" });
+      await rt.hub.flushBackgroundTasks();
+
+      // 模拟历史库中已存在一条 anchor_label 为外语原名+年份的旧剧情条目
+      const moviePlots = rt.hub.getItemDetail(movieId, "user").plots;
+      expect(moviePlots.length).toBe(1);
+      expect(moviePlots[0]!.anchorLabel).toBe("正片");
+      rt.db
+        .query("UPDATE hub_plot_entries SET anchor_label = 'Foreign Movie 2025' WHERE id = ?")
+        .run(moviePlots[0]!.id);
+      const resynthMovie = await rt.hub.resynthesizePlot(movieId, moviePlots[0]!.id);
+      expect(resynthMovie.anchorLabel).toBe("正片");
+      expect(resynthMovie.body).toContain("\n\n");
+      expect(resynthMovie.body).toContain("外语老片重新总结");
+      // 喂给合成器的片段应自动带播放进度时间锚点 [01:10:00]
+      expect(synthCalls[synthCalls.length - 1]?.snippets.some((l) => l.includes("[01:10:00]"))).toBe(true);
 
       // 第二场伴看：同一集 S1E05 后半段，模拟一条未摘要（summarized: false）的 cinema_relay 兜底收录
       const s2 = await rt.cinema.start({ title: "长篇剧" });
@@ -1736,8 +1870,9 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(afterS2.plots[0]!.anchorLabel).toBe("S1E05");
       expect(afterS2.plots[0]!.body).toContain("完整合并剧情");
       // 第二次合成输入同时包含第一场与第二场的片段
-      expect(synthCalls[1]?.snippets.some((l) => l.includes("密信"))).toBe(true);
-      expect(synthCalls[1]?.snippets.some((l) => l.includes("后半段反转"))).toBe(true);
+      const lastCall = synthCalls[synthCalls.length - 1];
+      expect(lastCall?.snippets.some((l) => l.includes("密信"))).toBe(true);
+      expect(lastCall?.snippets.some((l) => l.includes("后半段反转"))).toBe(true);
 
       // 删除该条剧情后，对应 hub_activity_links.plot_status 应同步回落为 'empty'
       const plotId = afterS2.plots[0]!.id;
@@ -2788,34 +2923,34 @@ describe("架子 Phase 1a：影视共享架子、TMDB 客观建档与 cinema 自
       expect(personCalls).toContain(287);
       expect(personCalls).toContain(7470);
 
-      // 爱德华·诺顿：translations zh-CN 命中，并仍通过 originalActorName 命中已有英文名角色
+      // 爱德华·诺顿：translations zh-CN 命中，并仍通过 originalActorName 命中已有英文名角色；演员真名绝不混入 suggestedAliases
       expect(data.cast[0]).toMatchObject({
         tmdbPersonId: 819,
         actorName: "爱德华·诺顿",
         originalActorName: "Edward Norton",
         characterName: "Narrator",
         suggestedName: "Narrator",
-        suggestedAliases: "爱德华·诺顿、Edward Norton",
+        suggestedAliases: "",
         alreadyExists: true,
       });
 
-      // 布拉德·皮特：also_known_as 简体优先；无角色名时建议名直接用中文演员名
+      // 布拉德·皮特：also_known_as 简体优先；无角色名时建议名直接用中文演员名，英文演员名不混入别名
       expect(data.cast[1]).toMatchObject({
         tmdbPersonId: 287,
         actorName: "布拉德·皮特",
         originalActorName: "Brad Pitt",
         characterName: "",
         suggestedName: "布拉德·皮特",
-        suggestedAliases: "Brad Pitt",
+        suggestedAliases: "",
         alreadyExists: false,
       });
 
-      // 韩文原名演员同样补查并提取汉字名
+      // 韩文原名演员同样补查并提取汉字名，演员名保留在 actorName / originalActorName 而不污染角色别名
       expect(data.cast[2]).toMatchObject({
         tmdbPersonId: 7470,
         actorName: "宋康昊",
         originalActorName: "송강호",
-        suggestedAliases: "宋康昊、송강호",
+        suggestedAliases: "",
       });
 
       // 单条 500 或 429 降级保留英文原名，不中断整体返回

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
+import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
@@ -1022,6 +1023,20 @@ class _ShelfPageState extends State<ShelfPage> {
     );
     if (mounted) {
       unawaited(_loadItems(silent: true));
+    }
+  }
+
+  Future<void> _launchWatchSource(HubItemRecord item) async {
+    final ws = item.watchSource;
+    if (ws == null || !ws.canLaunch) return;
+    final res = await DesktopMediaBridge.launchWatchSource(
+      appName: ws.appName,
+      bundleId: ws.bundleId,
+      url: ws.url,
+    );
+    if (!mounted) return;
+    if (!res.ok && res.message != null && res.message!.isNotEmpty) {
+      _toast(res.message!);
     }
   }
 
@@ -2076,6 +2091,52 @@ class _ShelfPageState extends State<ShelfPage> {
                         ),
                       ),
                     ],
+                    if (item.isScreen &&
+                        (item.watchSource?.canLaunch == true || canQuickAdvanceEp) &&
+                        MediaQuery.sizeOf(context).width < 540) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (item.watchSource?.canLaunch == true)
+                            Tooltip(
+                              message: item.watchSource!.displayLabel.isNotEmpty
+                                  ? '继续观看（${item.watchSource!.displayLabel}）'
+                                  : '继续观看',
+                              child: FilledButton.tonalIcon(
+                                key: Key('hub_screen_watch_${item.id}'),
+                                onPressed: () => unawaited(_launchWatchSource(item)),
+                                icon: const Icon(PhosphorIconsLight.play, size: 12.5),
+                                label: const Text('继续观看', style: TextStyle(fontSize: 11.5)),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                  minimumSize: Size.zero,
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                              ),
+                            ),
+                          if (canQuickAdvanceEp)
+                            OutlinedButton(
+                              key: Key('hub_screen_next_ep_${item.id}'),
+                              onPressed: isAdvancingEp
+                                  ? null
+                                  : () => unawaited(_advanceScreenEpisode(summary)),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                side: BorderSide(color: colors.hairline),
+                              ),
+                              child: Text(
+                                isAdvancingEp ? '…' : '+1 集',
+                                style: TextStyle(fontSize: 11.5, color: colors.inkDeep),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2135,21 +2196,50 @@ class _ShelfPageState extends State<ShelfPage> {
                         )
                       : Icon(PhosphorIconsLight.playCircle, size: 24, color: colors.accent),
                 ),
-              ] else if (canQuickAdvanceEp) ...[
+              ] else if (item.isScreen &&
+                  (item.watchSource?.canLaunch == true || canQuickAdvanceEp) &&
+                  MediaQuery.sizeOf(context).width >= 540) ...[
                 const SizedBox(width: 6),
-                OutlinedButton(
-                  key: Key('hub_screen_next_ep_${item.id}'),
-                  onPressed: isAdvancingEp ? null : () => unawaited(_advanceScreenEpisode(summary)),
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    side: BorderSide(color: colors.hairline),
-                  ),
-                  child: Text(
-                    isAdvancingEp ? '…' : '+1 集',
-                    style: TextStyle(fontSize: 11.5, color: colors.inkDeep),
-                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (item.watchSource?.canLaunch == true) ...[
+                      Tooltip(
+                        message: item.watchSource!.displayLabel.isNotEmpty
+                            ? '继续观看（${item.watchSource!.displayLabel}）'
+                            : '继续观看',
+                        child: FilledButton.tonalIcon(
+                          key: Key('hub_screen_watch_${item.id}'),
+                          onPressed: () => unawaited(_launchWatchSource(item)),
+                          icon: const Icon(PhosphorIconsLight.play, size: 12.5),
+                          label: const Text('继续观看', style: TextStyle(fontSize: 11.5)),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                        ),
+                      ),
+                      if (canQuickAdvanceEp) const SizedBox(width: 6),
+                    ],
+                    if (canQuickAdvanceEp)
+                      OutlinedButton(
+                        key: Key('hub_screen_next_ep_${item.id}'),
+                        onPressed: isAdvancingEp
+                            ? null
+                            : () => unawaited(_advanceScreenEpisode(summary)),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          side: BorderSide(color: colors.hairline),
+                        ),
+                        child: Text(
+                          isAdvancingEp ? '…' : '+1 集',
+                          style: TextStyle(fontSize: 11.5, color: colors.inkDeep),
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ],

@@ -326,6 +326,65 @@ class HubBookSpineStyle {
   }
 }
 
+/// Spec 12 §4.2 · 影视观看来源（记录原生视频 App 或用户手填链接，供一键拉起续看）。
+class HubWatchSource {
+  const HubWatchSource({
+    required this.kind,
+    this.appName,
+    this.bundleId,
+    this.url,
+    this.updatedAt = 0,
+    this.userEdited = false,
+  });
+
+  final String kind; // 'app' | 'url'
+  final String? appName;
+  final String? bundleId;
+  final String? url;
+  final int updatedAt;
+  final bool userEdited;
+
+  bool get hasApp => bundleId != null && bundleId!.trim().isNotEmpty;
+  bool get hasUrl => url != null && url!.trim().isNotEmpty;
+  bool get canLaunch => hasApp || hasUrl;
+
+  String get displayLabel {
+    if (appName != null && appName!.trim().isNotEmpty) {
+      return appName!.trim();
+    }
+    if (hasUrl) {
+      final uri = Uri.tryParse(url!.trim());
+      if (uri != null && uri.host.trim().isNotEmpty) {
+        return uri.host.trim();
+      }
+      return '网页链接';
+    }
+    if (hasApp) return bundleId!.trim();
+    return '';
+  }
+
+  factory HubWatchSource.fromJson(Map<String, dynamic> json) {
+    final rawKind = _optStr(json['kind']);
+    final bundleId = _optStr(json['bundleId']);
+    final url = _optStr(json['url']);
+    final kind = rawKind == 'url'
+        ? 'url'
+        : rawKind == 'app'
+            ? 'app'
+            : ((url != null && url.isNotEmpty) && (bundleId == null || bundleId.isEmpty)
+                ? 'url'
+                : 'app');
+    return HubWatchSource(
+      kind: kind,
+      appName: _optStr(json['appName']),
+      bundleId: bundleId,
+      url: url,
+      updatedAt: _optInt(json['updatedAt']) ?? 0,
+      userEdited: json['userEdited'] == true,
+    );
+  }
+}
+
 class HubItemRecord {
   const HubItemRecord({
     required this.id,
@@ -346,6 +405,7 @@ class HubItemRecord {
     this.seasons,
     this.episodes,
     this.runtimeMin,
+    this.watchSource,
     this.musicType,
     this.neteaseId,
     this.albumName,
@@ -388,6 +448,7 @@ class HubItemRecord {
   final int? seasons;
   final int? episodes;
   final int? runtimeMin;
+  final HubWatchSource? watchSource;
   // 音乐专属字段（Phase 1b）
   final String? musicType; // 'track' | 'album' | 'playlist'
   final String? neteaseId;
@@ -442,6 +503,9 @@ class HubItemRecord {
       seasons: _optInt(meta['seasons']),
       episodes: _optInt(meta['episodes']),
       runtimeMin: _optInt(meta['runtimeMin']),
+      watchSource: meta['watchSource'] is Map<String, dynamic>
+          ? HubWatchSource.fromJson(meta['watchSource'] as Map<String, dynamic>)
+          : null,
       musicType: _optStr(meta['musicType']),
       neteaseId: _optStr(meta['neteaseId']),
       albumName: _optStr(meta['albumName']),

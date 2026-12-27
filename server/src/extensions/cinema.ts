@@ -19,9 +19,30 @@ import {
 import type { EventStore } from "../store/events.ts";
 import type { ToolRegistry, ToolResult, ToolResultAudio, ToolResultImage } from "../tools/registry.ts";
 import { InProcessCoWatchBridge } from "./cinema/cowatch/in_process_bridge.ts";
-import { isPlaceholderCinemaTitle, normalizeMatchKey } from "./hub/types.ts";
+import { isPlaceholderCinemaTitle, normalizeMatchKey, parseScreenProgress } from "./hub/types.ts";
 
 export type ActivitySessionStatus = "active" | "stale" | "ended";
+export type CinemaWatchMode = "together" | "solo";
+
+export interface CinemaSoloRelaySegment {
+  seq?: number;
+  dramaName?: string;
+  title: string;
+  episodeTitle?: string;
+  progress?: string;
+  content: string;
+  summarized: boolean;
+  entryCount?: number;
+  capturedAt: number;
+}
+
+export function getCinemaWatchMode(session: ActivitySessionView | null | undefined): CinemaWatchMode {
+  return session?.metadata?.watchMode === "solo" ? "solo" : "together";
+}
+
+export function isCinemaSoloSession(session: ActivitySessionView | null | undefined): boolean {
+  return Boolean(session && session.slug === "cinema" && getCinemaWatchMode(session) === "solo");
+}
 
 export interface ActivitySessionView {
   id: string;
@@ -161,6 +182,8 @@ export interface CinemaBridgeHealth {
   cowatch?: boolean;
   is_paused?: boolean;
   has_window?: boolean;
+  window_owner?: string;
+  window_bundle_id?: string;
   active_drama?: string;
   episode_title?: string;
   progress?: string;
@@ -175,6 +198,7 @@ export interface CinemaBridgeHealth {
 export interface CinemaBridgeWindow {
   window_id: number;
   owner: string;
+  bundle_id?: string;
   title: string;
   width?: number;
   height?: number;
@@ -212,6 +236,7 @@ export interface CinemaRelayHarvestResult {
 }
 
 export type CinemaRelayDigester = (opts: {
+  activitySessionId: string;
   title: string;
   episodeTitle?: string;
   progress?: string;
@@ -220,6 +245,14 @@ export type CinemaRelayDigester = (opts: {
   inlineImage?: { data: string; mimeType: string };
   signal?: AbortSignal;
 }) => Promise<string | null>;
+
+export type CinemaRelaySynopsisRefresher = (opts: {
+  activitySessionId: string;
+  title: string;
+  episodeTitle?: string;
+  verifiedCharacters?: string[];
+  signal?: AbortSignal;
+}) => void;
 
 export interface CinemaManagedProcess {
   pid?: number;
@@ -244,6 +277,8 @@ interface CinemaPullPack {
   latest_playback_progress?: string;
   is_paused?: boolean;
   has_window?: boolean;
+  window_owner?: string;
+  window_bundle_id?: string;
   grid_image_path?: string;
   characters?: unknown[];
   subtitles_timeline?: unknown[];
@@ -275,6 +310,9 @@ export interface CinemaEndedSummary {
   sinceEventId: string;
   untilEventId: string;
   reason: "user_ended" | "finished" | "timeout";
+  watchMode?: CinemaWatchMode;
+  /** 独看切集/换剧冲刷旧作品时携带原规范剧名，避免 hub_activity_links 改链后串剧归档 */
+  filterDramaName?: string;
 }
 
 export interface CinemaActivityPluginDeps {
@@ -303,8 +341,10 @@ export interface CinemaActivityPluginDeps {
   startPollIntervalMs?: number;
   /** 停止自管子进程时等待 SIGTERM 的宽限期（毫秒，默认 2500） */
   killGraceMs?: number;
-  /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词） */
+  /** 可选：后台防溢出收拢单段接力剧情时的客观摘要器（由 index.ts 绑定 digest 槽位，复用伴看单轮剧情摘要提示词与滚动前情） */
   digestRelaySegment?: CinemaRelayDigester;
+  /** 可选：接力摘要落盘后按阈值异步刷新本场滚动主线备忘（由 index.ts 绑定，不阻塞接力收拢） */
+  refreshRunningSynopsis?: CinemaRelaySynopsisRefresher;
   /** 动态读取主模型三层能力视图（Spec 11，供 cinema.get_frame_at 音频回溯分流） */
   getChatCapabilities?: () => ResolvedModelCapabilities | null;
   /** 动态读取前台同步代理解析槽位能力视图（digest -> 显式 memory_task） */
@@ -321,6 +361,8 @@ export interface CinemaActivityPluginDeps {
   onSessionUpdated?: (session: ActivitySessionView | null) => void;
   onProposalsUpdated?: (proposals: CinemaCharacterProposal[]) => void;
   onActivityEnded?: (summary: CinemaEndedSummary) => void;
+  /** 可选：独看记录切集时立即触发分集剧情合成（Spec 12 §4.1） */
+  onSoloEpisodeCompleted?: (summary: CinemaEndedSummary) => void;
 }
 
 const STALE_AFTER_MS = 30 * 60_000; // 30 分钟无互动进入 stale 提醒
@@ -1861,6 +1903,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       progress: string;
       isPaused?: boolean;
       hasWindow?: boolean;
+      windowOwner?: string;
+      windowBundleId?: string;
       contentMode?: string;
       contentModeOverride?: string;
       onlyUpdateIfChanged: boolean;
@@ -1880,6 +1924,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const nextTopic = resolvedDrama ? normalizeTopicHint(resolvedDrama) : latest.topicHint;
     const contentMode = (fields.contentMode ?? "").trim();
     const contentModeOverride = (fields.contentModeOverride ?? "").trim();
+    const windowOwner = fields.hasWindow === false ? "" : (fields.windowOwner ?? "").trim();
+    const windowBundleId = fields.hasWindow === false ? "" : (fields.windowBundleId ?? "").trim();
 
     const changedVisually =
       nextTitle !== latest.title ||
@@ -1889,6 +1935,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       (fields.progress.length > 0 && fields.progress !== String(latest.metadata.progress ?? "")) ||
       (fields.isPaused !== undefined && fields.isPaused !== Boolean(latest.metadata.isPaused)) ||
       (fields.hasWindow !== undefined && fields.hasWindow !== (latest.metadata.hasWindow !== false)) ||
+      (windowOwner.length > 0 && windowOwner !== String(latest.metadata.windowOwner ?? "")) ||
+      (windowBundleId.length > 0 && windowBundleId !== String(latest.metadata.windowBundleId ?? "")) ||
       (contentMode.length > 0 && contentMode !== String(latest.metadata.contentMode ?? "")) ||
       (contentModeOverride.length > 0 &&
         contentModeOverride !== String(latest.metadata.contentModeOverride ?? "")) ||
@@ -1913,6 +1961,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           ? { playbackState: fields.isPaused ? "paused" : "playing", isPaused: fields.isPaused }
           : {}),
         ...(fields.hasWindow !== undefined ? { hasWindow: fields.hasWindow } : {}),
+        ...(windowOwner ? { windowOwner } : {}),
+        ...(windowBundleId ? { windowBundleId } : {}),
         ...(contentMode ? { contentMode } : {}),
         ...(contentModeOverride ? { contentModeOverride } : {}),
         relaySegmentsCount: stats.segmentsCount,
@@ -1921,6 +1971,58 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       broadcast: changedVisually,
     });
     return stats;
+  }
+
+  private appendSoloRelaySegment(
+    sessionId: string,
+    segment: CinemaSoloRelaySegment,
+  ): { segments: CinemaSoloRelaySegment[]; totalChars: number } {
+    const current = this.getSessionById(sessionId);
+    const existingRaw = Array.isArray(current?.metadata.soloRelaySegments)
+      ? (current!.metadata.soloRelaySegments as CinemaSoloRelaySegment[])
+      : [];
+    const prevSeq =
+      typeof current?.metadata.soloRelayNextSeq === "number" && Number.isFinite(current.metadata.soloRelayNextSeq)
+        ? Math.max(0, Math.floor(current.metadata.soloRelayNextSeq))
+        : existingRaw.reduce((max, s, idx) => Math.max(max, typeof s.seq === "number" ? s.seq : idx + 1), 0);
+    const nextSeq = prevSeq + 1;
+    const stampedSegment: CinemaSoloRelaySegment = { ...segment, seq: nextSeq };
+    const next = [...existingRaw, stampedSegment];
+    // 上限保护（最多 60 段 / 36000 字），按 FIFO 保留最新段落防 metadata 无限膨胀
+    const MAX_SOLO_SEGMENTS = 60;
+    const MAX_SOLO_CHARS = 36_000;
+    while (next.length > MAX_SOLO_SEGMENTS) {
+      next.shift();
+    }
+    let totalChars = next.reduce((acc, s) => acc + (typeof s.content === "string" ? s.content.length : 0), 0);
+    while (next.length > 1 && totalChars > MAX_SOLO_CHARS) {
+      const removed = next.shift();
+      totalChars -= removed?.content.length ?? 0;
+    }
+    if (current) {
+      this.updateSessionMetadata(sessionId, {
+        heartbeatAt: current.lastHeartbeatAt,
+        metaPatch: {
+          soloRelaySegments: next,
+          soloRelaySegmentsCount: next.length,
+          soloRelayNextSeq: nextSeq,
+        },
+        broadcast: false,
+      });
+    }
+    return { segments: next, totalChars };
+  }
+
+  private detectEpisodeLabel(title: string, episodeTitle?: string, progress?: string): string {
+    const parsed = parseScreenProgress({
+      title,
+      episodeTitle,
+      progress,
+    });
+    if (parsed.episode > 0) {
+      return parsed.season > 0 ? `S${parsed.season}E${parsed.episode}` : `E${parsed.episode}`;
+    }
+    return parsed.episodeGroupLabel || "";
   }
 
   getRelayStats(): { segmentsCount: number; totalChars: number; watermarkSeq: number } {
@@ -1978,6 +2080,42 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const healthMode = (health.content_mode || "").trim();
       const healthModeOverride = (health.content_mode_override || "").trim();
       const healthPaused = typeof health.is_paused === "boolean" ? health.is_paused : undefined;
+      const healthWindowOwner = healthHasWindow === false ? "" : (health.window_owner || "").trim();
+      const healthWindowBundleId = healthHasWindow === false ? "" : (health.window_bundle_id || "").trim();
+      const isSolo = isCinemaSoloSession(active);
+      const prevDramaName = this.resolveUsableDrama(
+        typeof active.metadata.dramaName === "string" ? active.metadata.dramaName : active.title,
+        true,
+      );
+      const prevEpLabel = this.detectEpisodeLabel(
+        String(active.metadata.dramaName ?? active.title),
+        typeof active.metadata.episodeTitle === "string" ? active.metadata.episodeTitle : undefined,
+        typeof active.metadata.progress === "string" ? active.metadata.progress : undefined,
+      );
+      const nextEpLabel = this.detectEpisodeLabel(
+        healthDrama || String(active.metadata.dramaName ?? active.title),
+        healthEp || undefined,
+        healthProgress || undefined,
+      );
+      const dramaSwitched =
+        isSolo &&
+        Boolean(
+          prevDramaName &&
+            healthDrama &&
+            normalizeMatchKey(prevDramaName) !== normalizeMatchKey(healthDrama),
+        );
+      const episodeSwitched =
+        isSolo &&
+        !dramaSwitched &&
+        Boolean(prevEpLabel && nextEpLabel && prevEpLabel !== nextEpLabel) &&
+        prevEpLabel !== "正片" &&
+        nextEpLabel !== "正片";
+      const soloShouldFlush = dramaSwitched || episodeSwitched;
+      const buffered =
+        typeof health.subtitles_buffered === "number" &&
+        Number.isFinite(health.subtitles_buffered)
+          ? health.subtitles_buffered
+          : 0;
 
       // 即使处于暂停态或字幕缓冲未达收割阈值，只要 /health 中的剧名/集数/进度/暂停态/窗口态/模式有变化，也立即同步会话并推送 SSE（不刷新 lastHeartbeatAt）
       const syncHealthMetadata = () => {
@@ -1989,22 +2127,43 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           progress: healthProgress,
           isPaused: healthPaused,
           hasWindow: healthHasWindow,
+          windowOwner: healthWindowOwner,
+          windowBundleId: healthWindowBundleId,
           contentMode: healthMode,
           contentModeOverride: healthModeOverride,
           onlyUpdateIfChanged: true,
         });
       };
 
+      const emitSoloFlushForPrev = () => {
+        if (!this.deps.onSoloEpisodeCompleted) return;
+        const prevTitle = prevDramaName || String(active.metadata.dramaName ?? active.title);
+        this.deps.onSoloEpisodeCompleted({
+          sessionId: active.id,
+          slug: "cinema",
+          title: prevTitle,
+          topicHint: active.topicHint,
+          sinceEventId: active.startEventId,
+          untilEventId: "",
+          reason: "finished",
+          watchMode: "solo",
+          ...(prevDramaName ? { filterDramaName: prevDramaName } : {}),
+        });
+      };
+
       if (health.cowatch === false || health.is_paused === true) {
-        syncHealthMetadata();
-        return { action: "skipped_paused" };
+        // 暂停态若检测到独看切集/换剧：有待冲刷台词且桥接仍在伴看态则先走 /pull 收尾；否则先按旧作品触发合成再更新元数据
+        if (soloShouldFlush && health.cowatch !== false && buffered > 0) {
+          // fall through to /pull flush
+        } else {
+          if (soloShouldFlush) {
+            emitSoloFlushForPrev();
+          }
+          syncHealthMetadata();
+          return { action: "skipped_paused" };
+        }
       }
-      const buffered =
-        typeof health.subtitles_buffered === "number" &&
-        Number.isFinite(health.subtitles_buffered)
-          ? health.subtitles_buffered
-          : 0;
-      if (buffered < cfg.relayThreshold) {
+      if (buffered < cfg.relayThreshold && !soloShouldFlush) {
         syncHealthMetadata();
         return {
           action: "below_threshold",
@@ -2024,6 +2183,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const packIsPaused = Boolean(pack.is_paused);
       const packHasWindow =
         typeof pack.has_window === "boolean" ? pack.has_window : healthHasWindow;
+      const packWindowOwner =
+        packHasWindow === false ? "" : (pack.window_owner || healthWindowOwner).trim();
+      const packWindowBundleId =
+        packHasWindow === false ? "" : (pack.window_bundle_id || healthWindowBundleId).trim();
       const dramaName = this.resolveUsableDrama(
         pack.drama_name || healthRes.data.active_drama,
         packHasWindow,
@@ -2035,8 +2198,19 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       const progress = (pack.latest_playback_progress || healthRes.data.progress || "").trim();
       this.syncRelaySessionAndDrama(active.id, dramaName);
 
+      const packDramaSwitched =
+        isSolo &&
+        Boolean(
+          prevDramaName &&
+            dramaName &&
+            normalizeMatchKey(prevDramaName) !== normalizeMatchKey(dramaName),
+        );
+      const flushPrev = isSolo && (dramaSwitched || packDramaSwitched || episodeSwitched);
       const { text, entryCount } = extractRelayTimelineText(pack);
       if (!text) {
+        if (flushPrev) {
+          emitSoloFlushForPrev();
+        }
         syncHealthMetadata();
         return {
           action: "below_threshold",
@@ -2049,6 +2223,42 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       }
 
       const nextTitle = dramaName || episodeTitle || active.title;
+      // 切集/换剧触发独看收拢时，判断本次收割内容属于旧集残留还是新集已攒满的一批字幕：
+      // - 未满阈值仅因切集触发的拉取，属于旧集尾段残留；
+      // - 已满阈值且字幕时间戳明显对齐新集进度（远离旧集进度），先冲刷旧集再把本段归属新集。
+      let belongsToPrev = flushPrev;
+      if (flushPrev && buffered >= cfg.relayThreshold) {
+        const prevSec = parseProgressToSec(
+          typeof active.metadata.progress === "string" ? active.metadata.progress : undefined,
+        );
+        const nextSec = parseProgressToSec(progress);
+        if (prevSec !== undefined && nextSec !== undefined) {
+          const tsMatches = Array.from(text.matchAll(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g));
+          const parsedTs = tsMatches
+            .map((m) => parseSingleClockToSec(m[1]))
+            .filter((v): v is number => v !== undefined);
+          if (parsedTs.length > 0) {
+            const sampleSec = parsedTs[parsedTs.length - 1]!;
+            if (Math.abs(sampleSec - nextSec) <= 180 && Math.abs(sampleSec - prevSec) > 300) {
+              belongsToPrev = false;
+            }
+          }
+        }
+      }
+      if (flushPrev && !belongsToPrev) {
+        emitSoloFlushForPrev();
+      }
+      const segDramaName = belongsToPrev ? (prevDramaName || undefined) : (dramaName || undefined);
+      const segTitle =
+        belongsToPrev ? (prevDramaName || String(active.metadata.dramaName ?? active.title)) : nextTitle;
+      const segEpisodeTitle =
+        belongsToPrev
+          ? (typeof active.metadata.episodeTitle === "string" ? active.metadata.episodeTitle : undefined)
+          : (episodeTitle && episodeTitle !== nextTitle ? episodeTitle : undefined);
+      const segProgress =
+        belongsToPrev
+          ? (typeof active.metadata.progress === "string" ? active.metadata.progress : progress || undefined)
+          : (progress || undefined);
       const verifiedCharacters = extractVerifiedCharacters(pack.characters);
       let inlineImage: { data: string; mimeType: string } | undefined;
       const gridPath = (pack.grid_image_path || "").trim();
@@ -2065,9 +2275,10 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (this.deps.digestRelaySegment) {
         try {
           const digested = await this.deps.digestRelaySegment({
-            title: nextTitle,
-            ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
-            ...(progress ? { progress } : {}),
+            activitySessionId: active.id,
+            title: segTitle,
+            ...(segEpisodeTitle && segEpisodeTitle !== segTitle ? { episodeTitle: segEpisodeTitle } : {}),
+            ...(segProgress ? { progress: segProgress } : {}),
             timelineText: text,
             ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
             ...(inlineImage ? { inlineImage } : {}),
@@ -2088,37 +2299,78 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       }
 
       const nowMs = this.deps.clock.now();
-      const { event: relayEvent } = this.deps.events.append({
-        sessionId: this.deps.getActiveSessionId(),
-        role: "user",
-        kind: "cinema_relay",
-        activity: this.slug,
-        content: persistedContent,
-        metadata: {
-          activitySessionId: active.id,
-          title: nextTitle,
-          ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
-          ...(progress ? { progress } : {}),
+      let relayEventId: string | undefined;
+      let seq: number | undefined;
+      if (isSolo) {
+        // Spec 12 §4.1：独看记录模式绝不写 events，客观剧情段暂存在 activity_sessions.metadata.soloRelaySegments
+        this.appendSoloRelaySegment(active.id, {
+          ...(segDramaName ? { dramaName: segDramaName } : {}),
+          title: segTitle,
+          ...(segEpisodeTitle ? { episodeTitle: segEpisodeTitle } : {}),
+          ...(segProgress ? { progress: segProgress } : {}),
+          content: persistedContent,
           summarized,
           entryCount,
           capturedAt: nowMs,
-        },
-      });
+        });
+        if (summarized && this.deps.refreshRunningSynopsis) {
+          this.deps.refreshRunningSynopsis({
+            activitySessionId: active.id,
+            title: segTitle,
+            ...(segEpisodeTitle && segEpisodeTitle !== segTitle ? { episodeTitle: segEpisodeTitle } : {}),
+            ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
+            signal,
+          });
+        }
+      } else {
+        const { event: relayEvent } = this.deps.events.append({
+          sessionId: this.deps.getActiveSessionId(),
+          role: "user",
+          kind: "cinema_relay",
+          activity: this.slug,
+          content: persistedContent,
+          metadata: {
+            activitySessionId: active.id,
+            title: nextTitle,
+            ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+            ...(progress ? { progress } : {}),
+            summarized,
+            entryCount,
+            capturedAt: nowMs,
+          },
+        });
+        relayEventId = relayEvent.id;
+        if (summarized && this.deps.refreshRunningSynopsis) {
+          this.deps.refreshRunningSynopsis({
+            activitySessionId: active.id,
+            title: nextTitle,
+            ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+            ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
+            signal,
+          });
+        }
 
-      const seq = ++this.relaySeq;
-      this.pendingRelaySegments.push({
-        seq,
-        chars: persistedContent.length,
-        ...(progress ? { progress } : {}),
-        content: persistedContent,
-      });
-      this.prunePendingRelayContent();
+        seq = ++this.relaySeq;
+        this.pendingRelaySegments.push({
+          seq,
+          chars: persistedContent.length,
+          ...(progress ? { progress } : {}),
+          content: persistedContent,
+        });
+        this.prunePendingRelayContent();
+      }
+      // 必须在 syncRelayBridgeMetadata 改链 hub_activity_links 之前先触发旧剧/旧集冲刷，避免换剧后剧情串到新剧页
+      if (flushPrev && belongsToPrev) {
+        emitSoloFlushForPrev();
+      }
       const stats = this.syncRelayBridgeMetadata(active, {
         dramaName,
         episodeTitle,
         progress,
         isPaused: packIsPaused,
         hasWindow: typeof pack.has_window === "boolean" ? pack.has_window : healthHasWindow,
+        windowOwner: packWindowOwner,
+        windowBundleId: packWindowBundleId,
         contentMode: healthMode,
         contentModeOverride: healthModeOverride,
         onlyUpdateIfChanged: false,
@@ -2134,8 +2386,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         progress: progress || undefined,
         isPaused: packIsPaused,
         bufferedBefore: buffered,
-        watermarkSeq: seq,
-        eventId: relayEvent.id,
+        ...(seq !== undefined ? { watermarkSeq: seq } : {}),
+        ...(relayEventId ? { eventId: relayEventId } : {}),
         segmentsCount: stats.segmentsCount,
         totalChars: stats.totalChars,
         summarized,
@@ -2543,6 +2795,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     const contentMode = (health?.content_mode || "").trim();
     const contentModeOverride = (health?.content_mode_override || "").trim();
     const isPaused = typeof health?.is_paused === "boolean" ? health.is_paused : undefined;
+    const windowOwner = hasWindow === false ? "" : (health?.window_owner || "").trim();
+    const windowBundleId = hasWindow === false ? "" : (health?.window_bundle_id || "").trim();
     const nextTitle = detectedDrama || detectedEp || active.title;
     const nextTopic = detectedDrama ? normalizeTopicHint(detectedDrama) : active.topicHint;
 
@@ -2560,12 +2814,16 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
             episodeTitle: detectedEp || undefined,
             progress: progress || undefined,
             positionSec: posSec,
+            ...(windowOwner ? { windowOwner } : {}),
+            ...(windowBundleId ? { windowBundleId } : {}),
           }
         : bridge.reachable && hasWindow === false
           ? {
               episodeTitle: undefined,
               progress: undefined,
               positionSec: undefined,
+              windowOwner: undefined,
+              windowBundleId: undefined,
             }
           : {
               ...(detectedEp ? { episodeTitle: detectedEp } : {}),
@@ -2870,7 +3128,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         error: string;
       }
   > {
-    const active = this.getActiveSession();
+    const active = this.getActiveCoWatchSession();
     if (!active) {
       return {
         ok: false,
@@ -2942,6 +3200,9 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       .map((w) => ({
         window_id: Number(w.window_id ?? 0),
         owner: String(w.owner ?? ""),
+        ...(typeof w.bundle_id === "string" && w.bundle_id.trim()
+          ? { bundle_id: w.bundle_id.trim() }
+          : {}),
         title: String(w.title ?? ""),
         ...(typeof w.width === "number" ? { width: w.width } : {}),
         ...(typeof w.height === "number" ? { height: w.height } : {}),
@@ -3055,7 +3316,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return row ? rowToView(row) : null;
   }
 
-  /** 返回当前活跃的 cinema 伴看会话 */
+  /** 返回当前活跃的 cinema 观影会话（含一起看与独看记录，供控制面与进度/剧情管道读取） */
   getActiveSession(): ActivitySessionView | null {
     const row = this.deps.db
       .query(
@@ -3068,9 +3329,60 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return row ? rowToView(row) : null;
   }
 
+  /** 返回当前活跃的「一起看」伴看会话（独看记录 solo 返回 null，用于对话注入与聊天隔离） */
+  getActiveCoWatchSession(): ActivitySessionView | null {
+    const active = this.getActiveSession();
+    return active && !isCinemaSoloSession(active) ? active : null;
+  }
+
+  /** 运行中热切换观影模式（solo ↔ together），不断前情、不重选窗口 */
+  async setWatchMode(
+    nextMode: CinemaWatchMode,
+    opts: { sessionId?: string } = {},
+  ): Promise<
+    | { ok: true; watchMode: CinemaWatchMode; session: ActivitySessionView; changed: boolean }
+    | { ok: false; code: "NO_ACTIVE_SESSION"; error: string }
+  > {
+    const target = opts.sessionId ? this.getSessionById(opts.sessionId) : this.getActiveSession();
+    if (!target || target.status === "ended" || target.slug !== "cinema") {
+      return { ok: false, code: "NO_ACTIVE_SESSION", error: "当前没有进行中的观影会话" };
+    }
+    const prevMode = getCinemaWatchMode(target);
+    if (prevMode === nextMode) {
+      return { ok: true, watchMode: nextMode, session: target, changed: false };
+    }
+    const metaPatch: Record<string, unknown> = {
+      watchMode: nextMode,
+      ...(nextMode === "solo" ? { overlayMode: false } : {}),
+    };
+    const nextTitle =
+      target.title === "独看记录" && nextMode === "together"
+        ? "一起看视频"
+        : target.title === "一起看视频" && nextMode === "solo"
+          ? "独看记录"
+          : target.title;
+    const updated = this.updateSessionMetadata(target.id, {
+      title: nextTitle,
+      status: "active",
+      heartbeatAt: this.deps.clock.now(),
+      metaPatch,
+      broadcast: true,
+    });
+    if (nextMode === "solo") {
+      await this.clearProposals();
+    }
+    return {
+      ok: true,
+      watchMode: nextMode,
+      session: updated ?? target,
+      changed: true,
+    };
+  }
+
   /**
    * 同步桌面端全屏影院悬浮伴看态（overlayMode）：
    * 仅更新活跃会话 metadata 并广播，不刷新 last_heartbeat_at 以防干扰防误结束巡检。
+   * 独看记录模式强制关闭悬浮窗。
    */
   setOverlayMode(enabled: boolean, sessionId?: string): ActivitySessionView | null {
     const active = this.getActiveSession();
@@ -3079,7 +3391,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       return null;
     }
     const prev = active.metadata.overlayMode === true;
-    const next = Boolean(enabled);
+    const next = isCinemaSoloSession(active) ? false : Boolean(enabled);
     if (prev === next) return active;
     return (
       this.updateSessionMetadata(active.id, {
@@ -3130,7 +3442,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return updated;
   }
 
-  /** 开启一场观影伴看会话（按需自动拉起本地采集服务、探测状态并同步 /resume） */
+  /** 开启一场观影会话（支持 together 一起看 / solo 独看记录；按需自动拉起本地采集服务） */
   async start(opts: {
     title?: string;
     source?: string;
@@ -3138,6 +3450,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     episode?: number;
     durationSec?: number;
     topicHint?: string;
+    mode?: CinemaWatchMode;
     signal?: AbortSignal;
   } = {}): Promise<
     | { ok: true; session: ActivitySessionView; bridge: CinemaBridgeStatus }
@@ -3147,6 +3460,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     if (opts.signal?.aborted || this.shuttingDown) {
       return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
     }
+    const watchMode: CinemaWatchMode = opts.mode === "solo" ? "solo" : "together";
     return this.startMutex.runExclusive(async () => {
       if (opts.signal?.aborted || this.shuttingDown) {
         return { ok: false, code: "START_ABORTED", message: "已取消开启观影伴看" };
@@ -3218,34 +3532,42 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         typeof bridge.health?.has_window === "boolean" ? bridge.health.has_window : undefined;
       const detectedDrama = this.resolveUsableDrama(bridge.health?.active_drama, hasWindow);
       const detectedEp = this.resolveUsableEpisodeTitle(bridge.health?.episode_title, hasWindow);
+      const windowOwner = hasWindow === false ? "" : (bridge.health?.window_owner || "").trim();
+      const windowBundleId = hasWindow === false ? "" : (bridge.health?.window_bundle_id || "").trim();
       const resolvedTitle =
         (opts.title && opts.title.trim()) ||
         detectedDrama ||
         detectedEp ||
-        "一起看视频";
+        (watchMode === "solo" ? "独看记录" : "一起看视频");
       const topicHint =
         (opts.topicHint && opts.topicHint.trim()) ||
         normalizeTopicHint(resolvedTitle, opts.season);
 
       const nowMs = this.deps.clock.now();
       const sessionId = ulid(nowMs);
-      const { event: startEvent } = this.deps.events.append({
-        sessionId: this.deps.getActiveSessionId(),
-        role: "system",
-        kind: "activity_event",
-        activity: this.slug,
-        content: `开启观影伴看：《${resolvedTitle}》`,
-        metadata: {
-          action: "start",
-          activitySessionId: sessionId,
-          slug: this.slug,
-          title: resolvedTitle,
-          topicHint,
-        },
-      });
+      // Spec 12 §4.1：独看记录模式绝不往主聊天时间线 events 写入开始系统事件
+      let startEventId = "";
+      if (watchMode === "together") {
+        const { event: startEvent } = this.deps.events.append({
+          sessionId: this.deps.getActiveSessionId(),
+          role: "system",
+          kind: "activity_event",
+          activity: this.slug,
+          content: `开启观影伴看：《${resolvedTitle}》`,
+          metadata: {
+            action: "start",
+            activitySessionId: sessionId,
+            slug: this.slug,
+            title: resolvedTitle,
+            topicHint,
+          },
+        });
+        startEventId = startEvent.id;
+      }
 
       const posSec = parseProgressToSec(bridge.health?.progress);
       const metadata: Record<string, unknown> = {
+        watchMode,
         ...(opts.source ? { source: opts.source } : {}),
         ...(opts.season !== undefined ? { season: opts.season } : {}),
         ...(opts.episode !== undefined ? { episode: opts.episode } : {}),
@@ -3253,6 +3575,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         ...(detectedDrama ? { dramaName: detectedDrama } : {}),
         ...(detectedEp ? { episodeTitle: detectedEp } : {}),
         ...(hasWindow !== undefined ? { hasWindow } : {}),
+        ...(windowOwner ? { windowOwner } : {}),
+        ...(windowBundleId ? { windowBundleId } : {}),
         ...(bridge.health?.progress ? { progress: bridge.health.progress } : {}),
         ...(posSec !== undefined ? { positionSec: posSec } : {}),
         ...(bridge.health?.content_mode ? { contentMode: bridge.health.content_mode } : {}),
@@ -3280,7 +3604,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           this.slug,
           resolvedTitle,
           topicHint,
-          startEvent.id,
+          startEventId,
           nowMs,
           nowMs,
           JSON.stringify(metadata),
@@ -3326,7 +3650,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     return updated ? { ok: true, session: updated } : { ok: false, error: "更新观影会话失败" };
   }
 
-  /** 结束当前观影伴看会话（若由 Psyber 自启且 stopOnEnd=true 则优雅停进程，否则按配置联动 /pause） */
+  /** 结束当前观影会话（独看模式先收尾拉取残留台词进 soloRelaySegments 且不写 events；按配置优雅停进程或联动 /pause） */
   async end(opts: {
     sessionId?: string;
     reason?: "user_ended" | "finished" | "timeout";
@@ -3340,6 +3664,80 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
     }
 
     const cfg = this.getCinemaConfig();
+    const watchMode = getCinemaWatchMode(target);
+    // 独看记录收尾前做一次短超时最终拉取，把未满 relayThreshold 的尾段字幕也收入 soloRelaySegments 供剧情合成
+    if (watchMode === "solo" && this.hasBridgeConfigured()) {
+      await this.relayMutex
+        .runExclusive(async () => {
+          const pullRes = await this.bridgeJson<CinemaPullPack>(
+            "GET",
+            "/pull",
+            { clear: "1" },
+            undefined,
+            Math.min(cfg.timeoutMs, 2000),
+          ).catch(() => ({ ok: false as const, error: "pull failed" }));
+          if (!pullRes.ok || !pullRes.data) return;
+          const pack = pullRes.data;
+          const { text, entryCount } = extractRelayTimelineText(pack);
+          if (!text) return;
+          const packHasWindow = typeof pack.has_window === "boolean" ? pack.has_window : undefined;
+          const dramaName = this.resolveUsableDrama(pack.drama_name, packHasWindow);
+          const episodeTitle = this.resolveUsableEpisodeTitle(pack.episode_title, packHasWindow);
+          const progress = (pack.latest_playback_progress || "").trim();
+          const nextTitle = dramaName || episodeTitle || target.title;
+          const verifiedCharacters = extractVerifiedCharacters(pack.characters);
+          let summarized = false;
+          let persistedContent = "";
+          if (this.deps.digestRelaySegment) {
+            try {
+              const digested = await this.deps.digestRelaySegment({
+                activitySessionId: target.id,
+                title: nextTitle,
+                ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+                ...(progress ? { progress } : {}),
+                timelineText: text,
+                ...(verifiedCharacters.length > 0 ? { verifiedCharacters } : {}),
+              });
+              if (digested && digested.trim()) {
+                persistedContent = digested.trim();
+                summarized = true;
+              }
+            } catch {
+              // 退回裁剪原文
+            }
+          }
+          if (!summarized) {
+            persistedContent = trimRelayFallbackText(text, cfg.relayMaxChars).text;
+          }
+          this.appendSoloRelaySegment(target.id, {
+            ...(dramaName ? { dramaName } : {}),
+            title: nextTitle,
+            ...(episodeTitle && episodeTitle !== nextTitle ? { episodeTitle } : {}),
+            ...(progress ? { progress } : {}),
+            content: persistedContent,
+            summarized,
+            entryCount,
+            capturedAt: this.deps.clock.now(),
+          });
+          if (dramaName || episodeTitle || progress) {
+            const packWindowOwner = packHasWindow === false ? "" : (pack.window_owner || "").trim();
+            const packWindowBundleId = packHasWindow === false ? "" : (pack.window_bundle_id || "").trim();
+            this.syncRelayBridgeMetadata(target, {
+              dramaName,
+              episodeTitle,
+              progress,
+              isPaused: Boolean(pack.is_paused),
+              hasWindow: packHasWindow,
+              windowOwner: packWindowOwner,
+              windowBundleId: packWindowBundleId,
+              onlyUpdateIfChanged: false,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+
+    const latestTarget = this.getSessionById(target.id) ?? target;
     if (this.hasManagedProcess() && cfg.stopOnEnd) {
       await this.stopManagedBridge().catch(() => {});
     } else if (cfg.syncPauseResume && this.hasBridgeConfigured()) {
@@ -3348,21 +3746,25 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
     const nowMs = this.deps.clock.now();
     const reason = opts.reason ?? "user_ended";
-    const { event: endEvent } = this.deps.events.append({
-      sessionId: this.deps.getActiveSessionId(),
-      role: "system",
-      kind: "activity_event",
-      activity: this.slug,
-      content: `结束观影伴看：《${target.title}》`,
-      metadata: {
-        action: "end",
-        reason,
-        activitySessionId: target.id,
-        slug: this.slug,
-        title: target.title,
-        topicHint: target.topicHint,
-      },
-    });
+    let endEventId: string | null = null;
+    if (watchMode === "together") {
+      const { event: endEvent } = this.deps.events.append({
+        sessionId: this.deps.getActiveSessionId(),
+        role: "system",
+        kind: "activity_event",
+        activity: this.slug,
+        content: `结束观影伴看：《${latestTarget.title}》`,
+        metadata: {
+          action: "end",
+          reason,
+          activitySessionId: latestTarget.id,
+          slug: this.slug,
+          title: latestTarget.title,
+          topicHint: latestTarget.topicHint,
+        },
+      });
+      endEventId = endEvent.id;
+    }
 
     this.deps.db
       .query(
@@ -3370,23 +3772,24 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
          SET status = 'ended', end_event_id = ?, ended_at = ?, last_heartbeat_at = ?
          WHERE id = ?`,
       )
-      .run(endEvent.id, nowMs, nowMs, target.id);
+      .run(endEventId, nowMs, nowMs, latestTarget.id);
 
     this.lastSentGridHash = null;
     this.resetRelayState(null, "");
     await this.clearProposals();
     this.deps.onSessionUpdated?.(null);
     this.deps.onActivityEnded?.({
-      sessionId: target.id,
+      sessionId: latestTarget.id,
       slug: "cinema",
-      title: target.title,
-      topicHint: target.topicHint,
-      sinceEventId: target.startEventId,
-      untilEventId: endEvent.id,
+      title: latestTarget.title,
+      topicHint: latestTarget.topicHint,
+      sinceEventId: latestTarget.startEventId,
+      untilEventId: endEventId ?? "",
       reason,
+      watchMode,
     });
 
-    return { ok: true, sessionId: target.id, endedAt: nowMs };
+    return { ok: true, sessionId: latestTarget.id, endedAt: nowMs };
   }
 
   /** 心跳防误结束巡检：30m 停更转 stale 提醒，4h（睡眠窗内 1h）自动软结束 */
@@ -3487,7 +3890,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
 
     return this.relayMutex.runExclusive(async () => {
       const active = this.getActiveSession();
-      if (!active) return null;
+      // Spec 12 §4.1：独看记录模式绝不注入 <active_activity type="cinema">，也绝不拉取画面/台词进主对话
+      if (!active || isCinemaSoloSession(active)) return null;
 
       this.syncRelaySessionAndDrama(active.id);
       const nowMs = this.deps.clock.now();
@@ -3521,6 +3925,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
           const pack = pullRes.data;
           cowatchPromptBlock = (pack.prompt_block || pack.roxy_prompt_block || "").trim();
           const hasWindow = typeof pack.has_window === "boolean" ? pack.has_window : undefined;
+          const packWindowOwner = hasWindow === false ? "" : (pack.window_owner || "").trim();
+          const packWindowBundleId = hasWindow === false ? "" : (pack.window_bundle_id || "").trim();
           const dramaName = this.resolveUsableDrama(pack.drama_name, hasWindow);
           const episodeTitle = this.resolveUsableEpisodeTitle(pack.episode_title, hasWindow);
           const progress = (pack.latest_playback_progress || "").trim();
@@ -3627,6 +4033,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               playbackState: isPaused ? "paused" : "playing",
               isPaused,
               ...(hasWindow !== undefined ? { hasWindow } : {}),
+              ...(packWindowOwner ? { windowOwner: packWindowOwner } : {}),
+              ...(packWindowBundleId ? { windowBundleId: packWindowBundleId } : {}),
               ...(contentMode ? { contentMode } : {}),
               ...(hasPackChars
                 ? {
@@ -3827,6 +4235,48 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       if (bridgeNote) {
         lines.push(`- 采集状态：${bridgeNote}`);
       }
+      // 若本场由「独看记录」中途热切换为「一起看」，首轮一次性补上独看阶段收拢的客观前情，保证不断前情
+      const rawSoloSegs = Array.isArray(effectiveSession.metadata.soloRelaySegments)
+        ? (effectiveSession.metadata.soloRelaySegments as CinemaSoloRelaySegment[])
+        : [];
+      const injectedSeq =
+        typeof effectiveSession.metadata.soloHandoverInjectedSeq === "number" &&
+        Number.isFinite(effectiveSession.metadata.soloHandoverInjectedSeq)
+          ? Math.max(0, Math.floor(effectiveSession.metadata.soloHandoverInjectedSeq))
+          : typeof effectiveSession.metadata.soloHandoverInjectedCount === "number"
+            ? Math.max(0, Math.floor(effectiveSession.metadata.soloHandoverInjectedCount))
+            : 0;
+      const freshSolo = rawSoloSegs.filter((seg, idx) => {
+        const segSeq = typeof seg.seq === "number" && Number.isFinite(seg.seq) ? seg.seq : idx + 1;
+        return segSeq > injectedSeq;
+      });
+      if (freshSolo.length > 0) {
+        const priorLines = freshSolo
+          .slice(-6)
+          .map((seg) => {
+            const p = seg.progress ? `[${seg.progress}] ` : "";
+            return `- ${p}${seg.content.slice(0, 320)}`;
+          })
+          .filter(Boolean);
+        if (priorLines.length > 0) {
+          lines.push("", "【对方刚从独看切到一起看 · 前段客观前情】", ...priorLines);
+        }
+        if (opts.consume) {
+          const maxSegSeq = rawSoloSegs.reduce(
+            (max, seg, idx) =>
+              Math.max(max, typeof seg.seq === "number" && Number.isFinite(seg.seq) ? seg.seq : idx + 1),
+            injectedSeq,
+          );
+          this.updateSessionMetadata(effectiveSession.id, {
+            heartbeatAt: effectiveSession.lastHeartbeatAt,
+            metaPatch: {
+              soloHandoverInjectedSeq: maxSegSeq,
+              soloHandoverInjectedCount: rawSoloSegs.length,
+            },
+            broadcast: false,
+          });
+        }
+      }
       if (images.length > 0) {
         lines.push("- 本轮已随消息附上最新 2×2 四宫格画面（#1左上→#2右上→#3左下→#4右下，顶部若有角色定妆栏可直接对照认人；仅本轮可见，下轮自动回收）。");
       }
@@ -3858,6 +4308,12 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       }
       return { ok: true };
     };
+    const ensureCoWatchMode = (): { ok: true } | { ok: false; output: string } => {
+      if (isCinemaSoloSession(this.getActiveSession())) {
+        return { ok: false, output: "当前处于独看记录模式，暂不提供伴看交互工具。" };
+      }
+      return { ok: true };
+    };
 
     registry.register({
       name: "cinema.status",
@@ -3867,7 +4323,20 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
       tags: ["cinema", "cowatch", "video", "观影", "伴看", "进度"],
       parameters: { type: "object", properties: {} },
       execute: async (_args, ctx): Promise<ToolResult> => {
-        const active = this.getActiveSession();
+        if (isCinemaSoloSession(this.getActiveSession())) {
+          return {
+            ok: true,
+            output: JSON.stringify(
+              {
+                activeSession: null,
+                bridge: { configured: this.hasBridgeConfigured(), reachable: false },
+              },
+              null,
+              2,
+            ),
+          };
+        }
+        const active = this.getActiveCoWatchSession();
         const bridge = await this.probeBridgeStatus(ctx.signal);
         return {
           ok: true,
@@ -3910,6 +4379,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         required: ["name"],
       },
       execute: async (args, ctx): Promise<ToolResult> => {
+        const modeCheck = ensureCoWatchMode();
+        if (!modeCheck.ok) return modeCheck;
         const ready = ensureBridgeReady();
         if (!ready.ok) return ready;
         const name = typeof args.name === "string" ? args.name.trim() : "";
@@ -4056,7 +4527,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                   mimeType: fetchedPreview.image.mimeType,
                   origin: "cinema_frame",
                   nowMs: this.deps.clock.now(),
-                  activitySessionId: this.getActiveSession()?.id,
+                  activitySessionId: this.getActiveCoWatchSession()?.id,
                   pinned: false,
                 });
                 previewMediaHash = saved.hash;
@@ -4148,6 +4619,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         required: ["old_name", "new_name"],
       },
       execute: async (args, ctx): Promise<ToolResult> => {
+        const modeCheck = ensureCoWatchMode();
+        if (!modeCheck.ok) return modeCheck;
         const ready = ensureBridgeReady();
         if (!ready.ok) return ready;
         const oldName = typeof args.old_name === "string" ? args.old_name.trim() : "";
@@ -4258,6 +4731,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         },
       },
       execute: async (args, ctx): Promise<ToolResult> => {
+        const modeCheck = ensureCoWatchMode();
+        if (!modeCheck.ok) return modeCheck;
         const ready = ensureBridgeReady();
         if (!ready.ok) return ready;
         const progress = typeof args.progress === "string" ? args.progress.trim() : "";
@@ -4354,7 +4829,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
               mimeType: frameMime,
               origin: "cinema_frame",
               nowMs: this.deps.clock.now(),
-              activitySessionId: this.getActiveSession()?.id,
+              activitySessionId: this.getActiveCoWatchSession()?.id,
               pinned: false,
             });
             previewImageUrl = saved.url;
@@ -4404,7 +4879,7 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
                     mimeType: normMime,
                     origin: "system_audio",
                     nowMs: this.deps.clock.now(),
-                    activitySessionId: this.getActiveSession()?.id,
+                    activitySessionId: this.getActiveCoWatchSession()?.id,
                   });
                   previewAudioUrl = savedAudio.url;
                   previewDurationSec = actualSec;
@@ -4514,6 +4989,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         },
       },
       execute: async (args, ctx): Promise<ToolResult> => {
+        const modeCheck = ensureCoWatchMode();
+        if (!modeCheck.ok) return modeCheck;
         const ready = ensureBridgeReady();
         if (!ready.ok) return ready;
         if (args.window_id === undefined || args.window_id === null) {
@@ -4548,6 +5025,8 @@ export class CinemaActivityPlugin implements ActiveActivityProvider {
         required: ["mode"],
       },
       execute: async (args, ctx): Promise<ToolResult> => {
+        const modeCheck = ensureCoWatchMode();
+        if (!modeCheck.ok) return modeCheck;
         const ready = ensureBridgeReady();
         if (!ready.ok) return ready;
         const mode = args.mode;

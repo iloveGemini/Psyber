@@ -1087,7 +1087,7 @@ export function createApp(deps: AppDeps): Hono {
     if (isUrgentEffective) metadata.urgent = true;
     if (explicitActivityHint) metadata.activityHint = explicitActivityHint;
 
-    const activeActivity = deps.cinema?.getActiveSession() ?? null;
+    const activeActivity = deps.cinema?.getActiveCoWatchSession() ?? null;
     const { event, deduplicated } = deps.events.append({
       sessionId: deps.getActiveSessionId(),
       turnId,
@@ -2161,6 +2161,7 @@ export function createApp(deps: AppDeps): Hono {
         episode?: number;
         durationSec?: number;
         topicHint?: string;
+        mode?: string;
       } = {};
       try {
         const text = await c.req.text();
@@ -2169,6 +2170,12 @@ export function createApp(deps: AppDeps): Hono {
         }
       } catch {
         return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      if (body.mode !== undefined && body.mode !== "together" && body.mode !== "solo") {
+        return c.json(
+          { error: { code: "INVALID_MODE", message: "mode 须为 together 或 solo" } },
+          400,
+        );
       }
 
       const started = await cinema.start({
@@ -2181,6 +2188,7 @@ export function createApp(deps: AppDeps): Hono {
             ? body.durationSec
             : undefined,
         topicHint: typeof body.topicHint === "string" ? body.topicHint : undefined,
+        mode: body.mode === "solo" ? "solo" : "together",
         signal: c.req.raw.signal,
       });
       if (!started.ok) {
@@ -2333,20 +2341,56 @@ export function createApp(deps: AppDeps): Hono {
     });
 
     app.post("/api/v1/activities/cinema/mode", async (c) => {
-      let body: { mode?: string };
+      let body: { mode?: string; watchMode?: string; sessionId?: string };
       try {
         body = await c.req.json();
       } catch {
         return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
       }
+      const requestedWatchMode = body.watchMode ?? (body.mode === "solo" || body.mode === "together" ? body.mode : undefined);
+      if (requestedWatchMode !== undefined) {
+        if (requestedWatchMode !== "solo" && requestedWatchMode !== "together") {
+          return c.json({ error: { code: "INVALID_MODE", message: "watchMode 须为 solo / together" } }, 400);
+        }
+        const res = await cinema.setWatchMode(requestedWatchMode, {
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+        });
+        if (!res.ok) {
+          return c.json({ error: { code: res.code, message: res.error } }, 404);
+        }
+        return c.json({ ok: true, watchMode: res.watchMode, changed: res.changed, session: res.session });
+      }
       if (body.mode !== "auto" && body.mode !== "drama" && body.mode !== "variety") {
-        return c.json({ error: { code: "INVALID_MODE", message: "mode 须为 auto / drama / variety" } }, 400);
+        return c.json(
+          { error: { code: "INVALID_MODE", message: "mode 须为 auto / drama / variety（或 solo / together）" } },
+          400,
+        );
       }
       const res = await cinema.setBridgeMode(body.mode);
       if (!res.ok) {
         return c.json({ error: { code: "BRIDGE_ERROR", message: res.error || "切换模式失败" } }, 502);
       }
       return c.json({ ok: true, ...(res.data ?? {}) });
+    });
+
+    app.post("/api/v1/activities/cinema/watch-mode", async (c) => {
+      let body: { mode?: string; watchMode?: string; sessionId?: string };
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+      }
+      const raw = body.mode ?? body.watchMode;
+      if (raw !== "solo" && raw !== "together") {
+        return c.json({ error: { code: "INVALID_MODE", message: "mode 须为 solo 或 together" } }, 400);
+      }
+      const res = await cinema.setWatchMode(raw, {
+        sessionId: typeof body.sessionId === "string" ? body.sessionId : undefined,
+      });
+      if (!res.ok) {
+        return c.json({ error: { code: res.code, message: res.error } }, 404);
+      }
+      return c.json({ ok: true, watchMode: res.watchMode, changed: res.changed, session: res.session });
     });
 
     app.post("/api/v1/activities/cinema/overlay", async (c) => {
@@ -2682,23 +2726,26 @@ export function createApp(deps: AppDeps): Hono {
       }
 
       const cast = castRaw.map((member) => {
-        const suggestedName = member.characterName || member.actorName;
+        const charParts = (member.characterName ?? "")
+          .split(/\s*\/\s*|\s*、\s*/)
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        const suggestedName = charParts[0] || member.actorName;
         const suggestedKey = normalizeMatchKey(suggestedName);
+        // 仅收录角色自身的多个剧中称呼（如 "角色A / 别称B"），绝不把演员真名混入“又称/别名”
         const aliasParts: string[] = [];
-        const addAlias = (raw?: string) => {
-          const t = (raw ?? "").trim();
-          const k = normalizeMatchKey(t);
-          if (!t || !k || k === suggestedKey) return;
+        for (const part of charParts.slice(1)) {
+          const k = normalizeMatchKey(part);
+          if (!k || k === suggestedKey) continue;
           if (!aliasParts.some((p) => normalizeMatchKey(p) === k)) {
-            aliasParts.push(t);
+            aliasParts.push(part);
           }
-        };
-        addAlias(member.actorName);
-        addAlias(member.originalActorName);
-        // 使用 cowatch 角色库原生分隔符“、”，保证中文名排在 shortAlias 首位
+        }
         const suggestedAliases = aliasParts.join("、");
         const hit =
           existingByKey.get(suggestedKey) ??
+          aliasParts.map((p) => existingByKey.get(normalizeMatchKey(p))).find(Boolean) ??
+          (member.characterName ? existingByKey.get(normalizeMatchKey(member.characterName)) : undefined) ??
           (member.actorName ? existingByKey.get(normalizeMatchKey(member.actorName)) : undefined) ??
           (member.originalActorName
             ? existingByKey.get(normalizeMatchKey(member.originalActorName))
@@ -3160,7 +3207,7 @@ export function createApp(deps: AppDeps): Hono {
         const kind = deliverAsDoorNote ? "door_note" : "chat";
         const turnId = deliverAsDoorNote || deferredByDnd ? null : ulid(deps.clock.now());
         const content = (message ?? "").trim();
-        const activeActivity = deps.cinema?.getActiveSession() ?? null;
+        const activeActivity = deps.cinema?.getActiveCoWatchSession() ?? null;
         const { event, deduplicated } = deps.events.append({
           sessionId: deps.getActiveSessionId(),
           turnId,

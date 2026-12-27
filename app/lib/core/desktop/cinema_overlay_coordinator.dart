@@ -121,7 +121,8 @@ class CinemaOverlayCoordinator {
     }
     if (!_bridge.isSupported) return false;
     final activity = _activeActivityListenable.value;
-    if (activity == null) return false;
+    // Spec 12 §4.1：独看记录模式绝不开启全屏影院悬浮窗
+    if (activity == null || activity.isSoloCinema) return false;
 
     _overlayErrorText = null;
     _toggling = true;
@@ -212,9 +213,9 @@ class CinemaOverlayCoordinator {
   void _handleActivityChanged() {
     if (_disposed) return;
     final activity = _activeActivityListenable.value;
-    if (activity == null) {
+    if (activity == null || activity.isSoloCinema) {
       if (activeNotifier.value) {
-        // 伴看已结束：自动收起悬浮层，无需再通知已结束的会话
+        // 伴看已结束或切入独看记录：自动收起悬浮层
         unawaited(_deactivate(syncServer: false));
       }
       return;

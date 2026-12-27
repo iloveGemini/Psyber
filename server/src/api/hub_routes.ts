@@ -351,6 +351,19 @@ export function registerHubRoutes(app: Hono, hub: HubService): void {
         ...(body.memoryThreadPath === null || typeof body.memoryThreadPath === "string"
           ? { memoryThreadPath: body.memoryThreadPath as string | null }
           : {}),
+        ...(body.watchSource === null ||
+        (body.watchSource && typeof body.watchSource === "object" && !Array.isArray(body.watchSource))
+          ? {
+              watchSource: body.watchSource as
+                | {
+                    kind?: "app" | "url";
+                    appName?: string | null;
+                    bundleId?: string | null;
+                    url?: string | null;
+                  }
+                | null,
+            }
+          : {}),
       });
       return c.json({ item: updated });
     } catch (err) {

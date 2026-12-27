@@ -416,7 +416,8 @@ export class CoWatchEngine implements WindowSwitchTarget {
     contentMode?: string;
     hasWindow?: boolean;
   }): Record<string, unknown> {
-    return formatContextPack({
+    const hasWindow = opts.hasWindow ?? Boolean(this.targetWin);
+    const pack = formatContextPack({
       episodeTitle: opts.episodeTitle,
       progress: opts.progress,
       subtitles: opts.subtitles,
@@ -427,10 +428,15 @@ export class CoWatchEngine implements WindowSwitchTarget {
       charBook: this.charBook,
       preselected: opts.preselected ?? false,
       contentMode: opts.contentMode ?? "",
-      hasWindow: opts.hasWindow ?? Boolean(this.targetWin),
+      hasWindow,
       config: this.config,
       mirrorPaths: this.adapter.mirrorPackPaths(),
     });
+    if (hasWindow && this.targetWin) {
+      if (this.targetWin.owner) pack.window_owner = this.targetWin.owner;
+      if (this.targetWin.bundle_id) pack.window_bundle_id = this.targetWin.bundle_id;
+    }
+    return pack;
   }
 
   resolveCanonicalDrama(rawDrama: string): string {
@@ -996,6 +1002,7 @@ export class CoWatchEngine implements WindowSwitchTarget {
   }
 
   getHealth(): Record<string, unknown> {
+    const hasWindow = Boolean(this.targetWin);
     return {
       ok: true,
       adapter: this.adapter.name,
@@ -1004,7 +1011,9 @@ export class CoWatchEngine implements WindowSwitchTarget {
       episode_title: this.episodeTitle,
       progress: this.latestProgress,
       is_paused: this.lastIsPaused,
-      has_window: Boolean(this.targetWin),
+      has_window: hasWindow,
+      ...(hasWindow && this.targetWin?.owner ? { window_owner: this.targetWin.owner } : {}),
+      ...(hasWindow && this.targetWin?.bundle_id ? { window_bundle_id: this.targetWin.bundle_id } : {}),
       content_mode: this.contentMode,
       content_mode_override: this.contentModeOverride,
       subtitle_lang: this.subtitleLang,

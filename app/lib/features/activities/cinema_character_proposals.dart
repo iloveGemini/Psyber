@@ -771,7 +771,7 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
                 key: Key('cinema_cast_edit_aliases_$index'),
                 controller: aliasCtrl,
                 decoration: const InputDecoration(
-                  labelText: '别名 / 演员名',
+                  labelText: '角色别名（可选，仅填剧中别称）',
                   isDense: true,
                 ),
               ),
@@ -1290,9 +1290,16 @@ class _CinemaCastImportDialogState extends State<_CinemaCastImportDialog> {
                                                 ],
                                               ],
                                             ),
-                                            if (item.aliases.isNotEmpty)
+                                            if ((c.actorName.isNotEmpty && c.actorName != item.name) ||
+                                                item.aliases.isNotEmpty)
                                               Text(
-                                                '演员 / 别名：${item.aliases}',
+                                                [
+                                                  if (c.actorName.isNotEmpty &&
+                                                      c.actorName != item.name)
+                                                    '演员：${c.actorName}',
+                                                  if (item.aliases.isNotEmpty)
+                                                    '别名：${item.aliases}',
+                                                ].join(' · '),
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(

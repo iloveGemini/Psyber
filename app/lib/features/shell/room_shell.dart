@@ -272,7 +272,10 @@ class _RoomShellState extends State<RoomShell> {
                             ValueListenableBuilder<ActivitySessionView?>(
                               valueListenable: widget.controller.activeActivityNotifier,
                               builder: (context, activity, _) {
-                                final hasTopActivityBanner = !isWide && activity != null;
+                                // Spec 12 §4.1：独看记录模式不在顶部悬挂伴看横幅打扰主聊天
+                                final bannerActivity =
+                                    (activity != null && !activity.isSoloCinema) ? activity : null;
+                                final hasTopActivityBanner = !isWide && bannerActivity != null;
                                 Widget pages = IndexedStack(
                                   index: activeDestination.index,
                                   children: [
@@ -369,7 +372,7 @@ class _RoomShellState extends State<RoomShell> {
                                 }
                                 return Column(
                                   children: [
-                                    if (activity != null)
+                                    if (bannerActivity != null)
                                       ValueListenableBuilder<List<CinemaCharacterProposal>>(
                                         valueListenable:
                                             widget.controller.cinemaProposalsNotifier,
@@ -386,18 +389,18 @@ class _RoomShellState extends State<RoomShell> {
                                               valueListenable: widget
                                                   .controller.capturingCinemaAudioNotifier,
                                               builder: (context, capturingAudio, _) {
-                                                final isReading = activity.slug == 'reading';
+                                                final isReading = bannerActivity.slug == 'reading';
                                                 final audioRewindEnabled =
-                                                    activity.slug == 'cinema' &&
-                                                    activity.metadata['audioRewindEnabled'] != false;
+                                                    bannerActivity.slug == 'cinema' &&
+                                                    bannerActivity.metadata['audioRewindEnabled'] != false;
                                                 final readingItemId =
-                                                    (activity.metadata['itemId'] as String?)?.trim();
+                                                    (bannerActivity.metadata['itemId'] as String?)?.trim();
                                                 final readingChapter =
-                                                    (activity.metadata['chapterIndex'] as num?)?.toInt() ?? 1;
+                                                    (bannerActivity.metadata['chapterIndex'] as num?)?.toInt() ?? 1;
                                                 final readingPara =
-                                                    (activity.metadata['paraIndex'] as num?)?.toInt() ?? 0;
+                                                    (bannerActivity.metadata['paraIndex'] as num?)?.toInt() ?? 0;
                                                 final banner = ActivityBannerSlot(
-                                                  session: activity,
+                                                  session: bannerActivity,
                                                   profile:
                                                       widget.controller.profileNotifier.value,
                                                   onEndActivity: isReading
@@ -413,7 +416,7 @@ class _RoomShellState extends State<RoomShell> {
                                                                 builder: (_) => BookReaderPage(
                                                                   controller: widget.controller,
                                                                   itemId: readingItemId,
-                                                                  bookTitle: activity.title,
+                                                                  bookTitle: bannerActivity.title,
                                                                   initialChapter: readingChapter,
                                                                   initialPara: readingPara,
                                                                   onDiscussInChat: () =>

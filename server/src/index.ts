@@ -43,7 +43,13 @@ import { runMediaCleanup, type MediaCleanupResult } from "./core/media_cleanup.t
 import { AsyncMutex } from "./core/mutex.ts";
 import { stripFrontmatter } from "./core/prompts.ts";
 import { ulid } from "./core/ulid.ts";
-import { generateCinemaRelayDigest, isDigestSlotConfigured } from "./engine/digest.ts";
+import {
+  generateCinemaRelayDigest,
+  isCinemaDigestSlotConfigured,
+  loadCinemaPriorContext,
+  lookupSessionCastNames,
+  maybeRefreshCinemaRunningSynopsis,
+} from "./engine/digest.ts";
 import { DirectEngine, type RolloverReason } from "./engine/direct.ts";
 import {
   evaluateAndRunReflect,
@@ -63,6 +69,7 @@ import { syncStaticStickers } from "./expression/stickers.ts";
 import { registerBashTool } from "./extensions/bash.ts";
 import {
   CinemaActivityPlugin,
+  isCinemaSoloSession,
   type ActivitySessionView,
   type CinemaEndedSummary,
   type CinemaProcessSpawner,
@@ -187,6 +194,8 @@ export interface BootOptions {
   chatModel?: ChatModelClient;
   /** 可注入附件摘要模型客户端（供离线测试验证 digest 槽位） */
   digestModel?: ChatModelClient;
+  /** 可注入伴看剧情摘要模型客户端（供离线测试验证 cinema_digest 槽位；未传时回落 digestModel） */
+  cinemaDigestModel?: ChatModelClient;
   /** 可注入写后独立复核模型客户端（C2.7 Stage B，供离线测试或覆盖配置槽位） */
   reviewModel?: ChatModelClient;
   /** 可注入音频摘要客户端（供离线测试验证系统音频理解） */
@@ -521,6 +530,15 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
 
   const sse = new SseHub();
   let digestCinemaRelayHook: CinemaRelayDigester | undefined;
+  let refreshCinemaSynopsisHook:
+    | ((opts: {
+        activitySessionId: string;
+        title: string;
+        episodeTitle?: string;
+        verifiedCharacters?: string[];
+        signal?: AbortSignal;
+      }) => void)
+    | undefined;
   let supportsAudioInputHook: () => boolean = () => false;
   let getChatCapabilitiesHook: () => ResolvedModelCapabilities | null = () => null;
   let getSyncProxyCapabilitiesHook: (modality: MediaModality) => ResolvedModelCapabilities | null = () => null;
@@ -529,6 +547,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   let onCinemaSessionChangedHook: (session: { id: string } | null) => void = () => {};
   let onCinemaSessionHubSyncHook: (session: ActivitySessionView | null) => void = () => {};
   let onCinemaEndedHubHook: (summary: CinemaEndedSummary) => void = () => {};
+  let onCinemaSoloEpisodeHook: (summary: CinemaEndedSummary) => void = () => {};
   let resolveCanonicalCinemaDramaHook: (rawDrama: string) => string | null = () => null;
   const cinema = new CinemaActivityPlugin({
     db,
@@ -545,6 +564,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     killGraceMs: opts.cinemaKillGraceMs,
     digestRelaySegment: (o) =>
       digestCinemaRelayHook ? digestCinemaRelayHook(o) : Promise.resolve(null),
+    refreshRunningSynopsis: (o) => {
+      refreshCinemaSynopsisHook?.(o);
+    },
     getChatCapabilities: () => getChatCapabilitiesHook(),
     getSyncProxyCapabilities: (modality) => getSyncProxyCapabilitiesHook(modality),
     supportsAudioInput: () => supportsAudioInputHook(),
@@ -573,6 +595,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     onActivityEnded: (summary) => {
       onCinemaEndedHubHook(summary);
+    },
+    onSoloEpisodeCompleted: (summary) => {
+      onCinemaSoloEpisodeHook(summary);
     },
     onProposalsUpdated: (proposals) => {
       sse.emit("cinema.proposals.updated", { proposals });
@@ -791,6 +816,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   onCinemaEndedHubHook = (summary) => {
     hub.onCinemaSessionEnded(summary);
   };
+  onCinemaSoloEpisodeHook = (summary) => {
+    hub.onCinemaSoloEpisodeCompleted(summary);
+  };
   onMusicPlaybackHubSyncHook = (state, prev) => {
     hub.syncMusicPlayback(state, prev);
     housePresence.recordMusicPlayback(state, prev);
@@ -886,6 +914,19 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           probeCache,
           promptsDir,
         }));
+  const cinemaDigestModel: ChatModelClient | undefined =
+    opts.cinemaDigestModel ??
+    opts.digestModel ??
+    (opts.chatModel
+      ? undefined
+      : new DynamicChatModel({
+          dataDir,
+          getConfig: () => config,
+          slot: "cinema_digest",
+          catalog: modelCatalog,
+          probeCache,
+          promptsDir,
+        }));
   const mediaDigestClient: MediaDigestClient | undefined =
     opts.audioDigestClient || opts.chatModel
       ? undefined
@@ -968,15 +1009,28 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   // 新注册的 Tier 3 工具同步应用已保存的 disabledTools 列表
   registry.setDisabledTools(config.disabledTools ?? []);
   digestCinemaRelayHook = async (o) => {
-    const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
-    if (!digestModel || !hasExplicitDigest) return null;
+    const hasExplicitCinemaDigest = Boolean(
+      opts.cinemaDigestModel || opts.digestModel || isCinemaDigestSlotConfigured(config),
+    );
+    if (!cinemaDigestModel || !hasExplicitCinemaDigest) return null;
+    const priorContext = o.activitySessionId
+      ? loadCinemaPriorContext(db, {
+          activitySessionId: o.activitySessionId,
+          currentProgress: o.progress,
+          currentEpisodeTitle: o.episodeTitle,
+          currentTitle: o.title,
+        })
+      : undefined;
+    const castNames = o.activitySessionId ? lookupSessionCastNames(db, o.activitySessionId) : [];
     return generateCinemaRelayDigest({
-      digestModel,
+      digestModel: cinemaDigestModel,
       title: o.title,
       episodeTitle: o.episodeTitle,
       progress: o.progress,
       timelineText: o.timelineText,
       verifiedCharacters: o.verifiedCharacters,
+      ...(castNames.length > 0 ? { castNames } : {}),
+      ...(priorContext ? { priorContext } : {}),
       ...(o.inlineImage
         ? {
             inlineImage: {
@@ -989,13 +1043,36 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       signal: o.signal,
     });
   };
+  refreshCinemaSynopsisHook = (o) => {
+    const hasExplicitCinemaDigest = Boolean(
+      opts.cinemaDigestModel || opts.digestModel || isCinemaDigestSlotConfigured(config),
+    );
+    if (!cinemaDigestModel || !hasExplicitCinemaDigest || !o.activitySessionId) return;
+    void maybeRefreshCinemaRunningSynopsis({
+      db,
+      digestModel: cinemaDigestModel,
+      activitySessionId: o.activitySessionId,
+      title: o.title,
+      episodeTitle: o.episodeTitle,
+      verifiedCharacters: o.verifiedCharacters,
+      signal: o.signal,
+    }).catch(() => null);
+  };
   hubDigestConfiguredHook = () =>
-    Boolean(digestModel && (opts.digestModel || isDigestSlotConfigured(config)));
+    Boolean(
+      cinemaDigestModel &&
+        (opts.cinemaDigestModel || opts.digestModel || isCinemaDigestSlotConfigured(config)),
+    );
   hubPlotSynthesizerHook = async (input) => {
-    const hasExplicitDigest = Boolean(opts.digestModel || isDigestSlotConfigured(config));
-    if (!digestModel || !hasExplicitDigest) return null;
-    // 离线测试注入 digestModel 时跳过真实 3s 退避等待，生产环境默认 45s 超时 + 3s 短退避重试 1 次
-    return createDigestPlotSynthesizer(digestModel, opts.digestModel ? { retryDelayMs: 0 } : undefined)(input);
+    const hasExplicitCinemaDigest = Boolean(
+      opts.cinemaDigestModel || opts.digestModel || isCinemaDigestSlotConfigured(config),
+    );
+    if (!cinemaDigestModel || !hasExplicitCinemaDigest) return null;
+    // 离线测试注入 digestModel/cinemaDigestModel 时跳过真实 3s 退避等待，生产环境默认 60s 超时 + 3s 短退避重试 1 次
+    return createDigestPlotSynthesizer(
+      cinemaDigestModel,
+      opts.cinemaDigestModel || opts.digestModel ? { retryDelayMs: 0 } : undefined,
+    )(input);
   };
   const decisionClient: DecisionClient =
     opts.decisionClient ??
@@ -1626,11 +1703,13 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     reranker: rerankerClient,
     decisionClient: bedtimeDecisionClient,
     digestModel,
+    cinemaDigestModel,
     mediaDigestClient,
     audioDigestClient,
     modelCatalog,
     probeCache,
     forceDigestModel: Boolean(opts.digestModel),
+    forceCinemaDigestModel: Boolean(opts.cinemaDigestModel),
     activityProvider: new CompositeActivityProvider([cinema, reading]),
     perceptionProvider: {
       getContextLine: (o) => perception.renderContextLine(o),
@@ -2293,7 +2372,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       blockReason = "in_sleep_window";
     } else if (dndEval.inDnd) {
       blockReason = "in_resident_dnd";
-    } else if (cinema.getActiveSession()) {
+    } else if (cinema.getActiveCoWatchSession()) {
       blockReason = "cinema_active";
     } else if (budgetUsed >= budgetLimit) {
       blockReason = "budget_exhausted";
@@ -2729,7 +2808,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       emitResidentDndIfChanged(nowMs);
       const firedKeys = scheduleStore.readFiredKeys(nowMs);
       const dndPending = scheduleStore.readDndPending();
-      const cinemaActive = Boolean(cinema.getActiveSession());
+      const cinemaActive = Boolean(cinema.getActiveCoWatchSession());
       const budgetLimit = circadianCfg.dailyWakeBudget ?? 5;
       const budgetUsed = scheduleStore.getBudgetUsedToday(today);
 
@@ -3388,6 +3467,9 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
       const targetWatermarkSeq = harvested.watermarkSeq ?? relayStats.watermarkSeq;
       const nowMs = clock.now();
       const active = cinema.getActiveSession();
+      if (isCinemaSoloSession(active)) {
+        return { relay: harvested, proactiveWake: "blocked", blockReason: "solo_mode" };
+      }
       const circadianCfg = mergeCircadianConfig(config.circadian);
       const sleepStatus = getSleepWindowStatus(nowMs, config.timezone, circadianCfg);
       const dndEval = evaluateDnd(scheduleStore.readRecord()?.schedule, nowMs, config.timezone);

@@ -17,6 +17,7 @@ import { GENERIC_WINDOW_TITLES, cleanEpisodeTitle, extractDramaName } from "./te
 export interface WindowInfo {
   window_id: number;
   owner: string;
+  bundle_id?: string;
   title?: string;
   width?: number;
   height?: number;
