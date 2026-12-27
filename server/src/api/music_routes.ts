@@ -62,6 +62,51 @@ export function registerMusicRoutes(app: Hono, music: MusicService): void {
     }
   });
 
+  /**
+   * POST /api/v1/music/relay/next
+   * 用户侧往「下一首」共享接力队列插播一首歌（可附简短备注）
+   */
+  app.post("/api/v1/music/relay/next", async (c) => {
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await c.req.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ error: { code: "INVALID_JSON", message: "请求体须为 JSON 对象" } }, 400);
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return c.json({ error: { code: "INVALID_JSON", message: "请求体不是合法 JSON" } }, 400);
+    }
+    try {
+      let targetTrack: Parameters<MusicService["enqueueNextTrack"]>[0] | null = null;
+      if (body.track !== undefined && body.track !== null) {
+        if (typeof body.track !== "object" || Array.isArray(body.track)) {
+          return c.json(
+            { error: { code: "INVALID_TRACK", message: "track 须为合法曲目对象" } },
+            400,
+          );
+        }
+        targetTrack = body.track as Parameters<MusicService["enqueueNextTrack"]>[0];
+      } else if (typeof body.trackId === "string" && body.trackId.trim()) {
+        targetTrack = await music.resolveTrack(body.trackId.trim());
+      }
+      if (!targetTrack) {
+        return c.json(
+          { error: { code: "INVALID_TRACK", message: "请提供有效的 track 或 trackId" } },
+          400,
+        );
+      }
+      const next = await music.enqueueNextTrack(targetTrack, {
+        actor: "user",
+        note: typeof body.note === "string" ? body.note : undefined,
+      });
+      return c.json({ ok: true, state: next });
+    } catch (err) {
+      const e = errorResponse(err);
+      return c.json(e.body, e.status);
+    }
+  });
+
   app.get("/api/v1/music/search", async (c) => {
     const q = (c.req.query("q") ?? "").trim();
     const rawType = (c.req.query("type") ?? "song").trim().toLowerCase();

@@ -6,6 +6,7 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../core/media/desktop_media.dart';
 import '../../core/media/image_picker.dart';
+import '../../core/music/music_controller.dart';
 import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../core/storage/session_storage.dart';
@@ -74,6 +75,7 @@ class _ShelfPageState extends State<ShelfPage> {
   String? _error;
   bool _tmdbConfigured = false;
   String? _statusFilter;
+  String _musicShelfSection = 'all'; // 'all' | 'playlists' | 'records' | 'noted'
   final TextEditingController _searchCtrl = TextEditingController();
   List<HubItemSummary> _items = const <HubItemSummary>[];
   ({String id, String title})? _activeDetail;
@@ -215,6 +217,7 @@ class _ShelfPageState extends State<ShelfPage> {
     setState(() {
       _selectedKind = nextKind;
       _statusFilter = null;
+      _musicShelfSection = 'all';
       _activeDetail = null;
       _mobileSpinePreviewBookId = null;
       _items = const <HubItemSummary>[];
@@ -258,6 +261,57 @@ class _ShelfPageState extends State<ShelfPage> {
     } finally {
       if (mounted) setState(() => _playingItemId = null);
     }
+  }
+
+  Future<void> _enqueueMusicItemNext(HubItemRecord item) async {
+    String? trackId;
+    final extRef = item.externalRef?.trim() ?? '';
+    final songMatch = RegExp(r'^netease:song/(\d+)$').firstMatch(extRef);
+    if (songMatch != null) {
+      trackId = 'netease:${songMatch.group(1)}';
+    } else if (item.tracks.isNotEmpty) {
+      final raw = item.tracks.first.neteaseId.trim();
+      if (raw.isNotEmpty) {
+        trackId = raw.startsWith('netease:') ? raw : 'netease:$raw';
+      }
+    }
+    if (trackId == null || trackId.isEmpty) {
+      _toast('该唱片暂无可插播的单曲 ID');
+      return;
+    }
+    final track = MusicTrackView(
+      id: trackId,
+      source: 'netease',
+      externalId: trackId.replaceFirst('netease:', ''),
+      title: item.title,
+      artist: item.creator?.trim().isNotEmpty == true ? item.creator!.trim() : '未知歌手',
+      coverUrl: _resolveCoverUrl(item),
+    );
+    final result = await widget.controller.musicController.enqueueNext(track);
+    if (!mounted) return;
+    switch (result) {
+      case MusicEnqueueNextResult.playedNow:
+        _toast('已在唱片角开始播放《${item.title}》');
+      case MusicEnqueueNextResult.added:
+        _toast('已排到下一首《${item.title}》');
+      case MusicEnqueueNextResult.alreadyCurrent:
+        _toast('《${item.title}》正在播放中');
+      case MusicEnqueueNextResult.failed:
+        _toast('加入下一首失败，请稍后重试');
+    }
+  }
+
+  List<HubItemSummary> _visibleItems() {
+    if (_selectedKind != 'music' || _musicShelfSection == 'all') return _items;
+    return _items.where((s) {
+      final mt = s.item.musicType;
+      return switch (_musicShelfSection) {
+        'playlists' => mt == 'playlist',
+        'records' => mt != 'playlist',
+        'noted' => s.noteCount > 0,
+        _ => true,
+      };
+    }).toList(growable: false);
   }
 
   Future<void> _openTmdbKeyDialog() async {
@@ -1287,6 +1341,31 @@ class _ShelfPageState extends State<ShelfPage> {
             ),
           ),
           const SizedBox(height: 10),
+          if (isMusic) ...[
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final (secKey, secLabel) in const [
+                    ('all', '全部唱片'),
+                    ('playlists', '双人主题歌单'),
+                    ('records', '珍藏唱片'),
+                    ('noted', '有乐评 / 摘录'),
+                  ]) ...[
+                    ChoiceChip(
+                      key: Key('music_shelf_section_$secKey'),
+                      label: Text(secLabel, style: const TextStyle(fontSize: 12)),
+                      selected: _musicShelfSection == secKey,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setState(() => _musicShelfSection = secKey),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+          ],
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -1359,13 +1438,21 @@ class _ShelfPageState extends State<ShelfPage> {
                                   child: _buildEmptyState(),
                                 ),
                               )
+                            else if (_visibleItems().isEmpty)
+                              SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: Padding(
+                                  padding: EdgeInsets.only(bottom: widget.bottomClearance),
+                                  child: _buildEmptyState(),
+                                ),
+                              )
                             else
                               SliverPadding(
                                 padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
                                 sliver: SliverList.separated(
-                                  itemCount: _items.length,
+                                  itemCount: _visibleItems().length,
                                   separatorBuilder: (_, __) => const SizedBox(height: 10),
-                                  itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                                  itemBuilder: (_, idx) => _buildItemCard(_visibleItems()[idx]),
                                 ),
                               ),
                           ],
@@ -1384,15 +1471,15 @@ class _ShelfPageState extends State<ShelfPage> {
                           ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
                           : _error != null
                               ? errorRetryView
-                              : _items.isEmpty
+                              : _visibleItems().isEmpty
                                   ? _buildEmptyState()
                                   : RefreshIndicator(
                                       onRefresh: () => _loadItems(silent: true),
                                       child: ListView.separated(
                                         padding: EdgeInsets.fromLTRB(16, 4, 16, 28 + widget.bottomClearance),
-                                        itemCount: _items.length,
+                                        itemCount: _visibleItems().length,
                                         separatorBuilder: (_, __) => const SizedBox(height: 10),
-                                        itemBuilder: (_, idx) => _buildItemCard(_items[idx]),
+                                        itemBuilder: (_, idx) => _buildItemCard(_visibleItems()[idx]),
                                       ),
                                     ),
                     ),
@@ -2169,6 +2256,19 @@ class _ShelfPageState extends State<ShelfPage> {
                         ),
                       ),
                     IconButton(
+                      key: Key('hub_music_enqueue_next_${item.id}'),
+                      tooltip: '排到下一首',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                      padding: EdgeInsets.zero,
+                      onPressed: () => unawaited(_enqueueMusicItemNext(item)),
+                      icon: Icon(
+                        PhosphorIconsLight.listPlus,
+                        size: 19,
+                        color: colors.inkQuiet,
+                      ),
+                    ),
+                    IconButton(
                       key: Key('hub_music_detail_${item.id}'),
                       tooltip: '乐评与详情',
                       onPressed: () => unawaited(_openDetail(summary)),
@@ -2183,7 +2283,7 @@ class _ShelfPageState extends State<ShelfPage> {
                   ],
                 ),
               ] else if (canQuickPlay) ...[
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 IconButton(
                   key: Key('hub_music_play_${item.id}'),
                   tooltip: '整张送去播放',

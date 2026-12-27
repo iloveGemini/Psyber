@@ -5151,6 +5151,9 @@ class MusicTrackView {
     this.description,
     this.isTrial = false,
     this.requiresVip = false,
+    this.addedBy,
+    this.addedNote,
+    this.addedAt,
   });
 
   final String id;
@@ -5171,6 +5174,9 @@ class MusicTrackView {
   final String? description;
   final bool isTrial;
   final bool requiresVip;
+  final String? addedBy;
+  final String? addedNote;
+  final int? addedAt;
 
   bool get isPodcast =>
       resourceType == 'program' ||
@@ -5197,6 +5203,9 @@ class MusicTrackView {
       description: json['description'] as String?,
       isTrial: json['isTrial'] == true,
       requiresVip: json['requiresVip'] == true,
+      addedBy: json['addedBy'] as String?,
+      addedNote: json['addedNote'] as String?,
+      addedAt: (json['addedAt'] as num?)?.toInt(),
     );
   }
 
@@ -5219,6 +5228,9 @@ class MusicTrackView {
         if (description != null) 'description': description,
         if (isTrial) 'isTrial': true,
         if (requiresVip) 'requiresVip': true,
+        if (addedBy != null) 'addedBy': addedBy,
+        if (addedNote != null) 'addedNote': addedNote,
+        if (addedAt != null) 'addedAt': addedAt,
       };
 
   MusicTrackView copyWith({
@@ -5235,6 +5247,10 @@ class MusicTrackView {
     String? description,
     bool? isTrial,
     bool? requiresVip,
+    String? addedBy,
+    String? addedNote,
+    bool clearAddedNote = false,
+    int? addedAt,
   }) {
     return MusicTrackView(
       id: id,
@@ -5255,6 +5271,9 @@ class MusicTrackView {
       description: description ?? this.description,
       isTrial: isTrial ?? this.isTrial,
       requiresVip: requiresVip ?? this.requiresVip,
+      addedBy: addedBy ?? this.addedBy,
+      addedNote: clearAddedNote ? null : (addedNote ?? this.addedNote),
+      addedAt: addedAt ?? this.addedAt,
     );
   }
 }
@@ -5623,6 +5642,8 @@ class MusicPlaybackStateView {
     this.playMode = 'sequence',
     this.positionSec = 0,
     this.durationSec = 0,
+    this.listenTogether = false,
+    this.listenTogetherSince,
     this.reason,
     this.emitter = 'client',
     this.updatedAt = 0,
@@ -5636,6 +5657,8 @@ class MusicPlaybackStateView {
   final String playMode;
   final double positionSec;
   final double durationSec;
+  final bool listenTogether;
+  final int? listenTogetherSince;
   final String? reason;
   final String emitter;
   final int updatedAt;
@@ -5665,6 +5688,8 @@ class MusicPlaybackStateView {
       playMode: json['playMode'] as String? ?? 'sequence',
       positionSec: (json['positionSec'] as num?)?.toDouble() ?? 0,
       durationSec: (json['durationSec'] as num?)?.toDouble() ?? 0,
+      listenTogether: json['listenTogether'] == true,
+      listenTogetherSince: (json['listenTogetherSince'] as num?)?.toInt(),
       reason: json['reason'] as String?,
       emitter: json['emitter'] as String? ?? 'client',
       updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
@@ -5681,6 +5706,9 @@ class MusicPlaybackStateView {
     String? playMode,
     double? positionSec,
     double? durationSec,
+    bool? listenTogether,
+    int? listenTogetherSince,
+    bool clearListenTogetherSince = false,
     String? reason,
     String? emitter,
     int? updatedAt,
@@ -5694,6 +5722,10 @@ class MusicPlaybackStateView {
       playMode: playMode ?? this.playMode,
       positionSec: positionSec ?? this.positionSec,
       durationSec: durationSec ?? this.durationSec,
+      listenTogether: listenTogether ?? this.listenTogether,
+      listenTogetherSince: clearListenTogetherSince
+          ? null
+          : (listenTogetherSince ?? this.listenTogetherSince),
       reason: reason ?? this.reason,
       emitter: emitter ?? this.emitter,
       updatedAt: updatedAt ?? this.updatedAt,

@@ -24,25 +24,16 @@ const HOUSE_PRESENCE_CURSOR_KEY = "house_presence_log";
 export const HOUSE_PRESENCE_TTL_MS = 6 * 60 * 60_000;
 const MAX_ENTRIES = 4;
 
-const NOISE_LABELS: Record<string, string> = {
-  rain: "雨声",
-  breeze: "微风",
-  coffee: "咖啡馆",
-};
-
 /**
  * 极轻的「同屋在场感」追踪器（纯可选独立开关，仅限 Psyber 屋子内部：书架 / 唱片机 / 书桌）。
  *
  * 设计护栏：
  * - 独立于外部桌面/手机监控总开关（perception.enabled），默认关闭；
  * - 关闭开关时立刻拒记、立即清空持久化缓存，且绝不注入 <house_presence>；
- * - 只记极轻客观动作（翻到哪一章、单曲循环哪首歌、书桌动笔），绝不监控电脑其他应用，也不触发强打扰弹窗。
+ * - 只记极轻客观动作（翻到哪一章、书桌动笔），绝不监控电脑其他应用，也不触发强打扰弹窗；单人听歌不再固化入屋内动静。
  */
 export class HousePresenceTracker {
   private entries: HousePresenceEntry[] = [];
-  private lastMusicTrackId: string | null = null;
-  private lastMusicPositionSec = 0;
-  private singleRepeatCount = 1;
 
   constructor(
     private readonly deps: {
@@ -125,9 +116,6 @@ export class HousePresenceTracker {
   /** 用户一键关闭开关或主动清痕时立刻擦除全部屋内记录 */
   clear(): void {
     this.entries = [];
-    this.lastMusicTrackId = null;
-    this.lastMusicPositionSec = 0;
-    this.singleRepeatCount = 1;
     this.deps.cursors.setCursor(HOUSE_PRESENCE_CURSOR_KEY, "[]");
   }
 
@@ -156,59 +144,10 @@ export class HousePresenceTracker {
     });
   }
 
-  /** 唱片机播放与单曲循环追踪（仅记用户端 client 操作，不把 Psyber 自己放的歌算作用户动静） */
+  /** 唱片机单人听歌不再固化进屋内动静 / <turn_event>（Spec 13 Phase 4） */
   recordMusicPlayback(state: MusicPlaybackState, prev?: MusicPlaybackState): void {
-    if (!this.isEnabled()) return;
-    if (state.emitter !== "client" || !state.isPlaying) return;
-    const nowMs = this.deps.clock.now();
-
-    if (state.soundTrackMode === "noise") {
-      const noiseKey = (state.activeNoiseTrack ?? "").trim().toLowerCase();
-      const label = NOISE_LABELS[noiseKey] ?? "氛围白噪音";
-      this.upsert({
-        key: "music:noise",
-        kind: "music",
-        summary: `在唱片机开着${label}`,
-        updatedAt: nowMs,
-      });
-      return;
-    }
-
-    const track = state.currentTrack;
-    if (!track || !track.title.trim()) return;
-    const title = track.title.trim().slice(0, 32);
-    const artist = track.artist?.trim().slice(0, 24) || "";
-
-    if (this.lastMusicTrackId !== track.id) {
-      this.lastMusicTrackId = track.id;
-      this.lastMusicPositionSec = state.positionSec;
-      this.singleRepeatCount = 1;
-    } else if (
-      state.playMode === "single" &&
-      prev?.isPlaying &&
-      this.lastMusicPositionSec >= 25 &&
-      state.positionSec <= 8
-    ) {
-      // 单曲循环从后段回到开头，记作新一轮循环
-      this.singleRepeatCount = Math.min(99, this.singleRepeatCount + 1);
-      this.lastMusicPositionSec = state.positionSec;
-    } else {
-      this.lastMusicPositionSec = state.positionSec;
-    }
-
-    const summary =
-      state.playMode === "single"
-        ? this.singleRepeatCount > 1
-          ? `在唱片机单曲循环《${title}》（已循环第 ${this.singleRepeatCount} 遍）`
-          : `在唱片机单曲循环《${title}》${artist ? ` - ${artist}` : ""}`
-        : `在唱片机听《${title}》${artist ? ` - ${artist}` : ""}`;
-
-    this.upsert({
-      key: `music:${track.id}`,
-      kind: "music",
-      summary,
-      updatedAt: nowMs,
-    });
+    void state;
+    void prev;
   }
 
   /** 书桌动笔或粘便利贴的极轻痕迹 */

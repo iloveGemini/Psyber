@@ -1670,6 +1670,36 @@ class FakePsyberApiClient implements PsyberApiClient {
   Future<MusicOverviewView> getMusicState(ConnectionProfile profile) async => musicOverview;
 
   @override
+  Future<MusicPlaybackStateView> enqueueMusicRelayNext(
+    ConnectionProfile profile, {
+    required MusicTrackView track,
+    String? note,
+  }) async {
+    final cur = musicOverview.state;
+    final enriched = track.copyWith(
+      addedBy: 'user',
+      addedNote: note?.trim().isNotEmpty == true ? note!.trim() : null,
+      addedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    if (cur.currentTrack == null) {
+      return updateMusicState(profile, {
+        'soundTrackMode': 'music',
+        'isPlaying': true,
+        'currentTrack': enriched.toJson(),
+        'queue': [enriched.toJson()],
+      });
+    }
+    final curId = cur.currentTrack!.id;
+    final filtered = cur.queue.where((t) => t.id != enriched.id).toList();
+    final curIdx = filtered.indexWhere((t) => t.id == curId);
+    final insertIdx = curIdx < 0 ? 0 : curIdx + 1;
+    filtered.insert(insertIdx.clamp(0, filtered.length), enriched);
+    return updateMusicState(profile, {
+      'queue': filtered.map((t) => t.toJson()).toList(growable: false),
+    });
+  }
+
+  @override
   Future<MusicPlaybackStateView> updateMusicState(
     ConnectionProfile profile,
     Map<String, dynamic> patch,

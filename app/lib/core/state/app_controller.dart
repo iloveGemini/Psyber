@@ -3734,6 +3734,7 @@ class AppController {
           unawaited(
             musicController.handleSseState(
               MusicPlaybackStateView.fromJson(rawMusicState),
+              queueOnly: frame.data['queueOnly'] == true,
             ),
           );
         }

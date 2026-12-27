@@ -993,6 +993,53 @@ class _MusicNowPlayingPageState extends State<MusicNowPlayingPage> {
               ),
         centerTitle: true,
         actions: [
+          ListenableBuilder(
+            listenable: widget.controller.musicController,
+            builder: (context, _) {
+              final music = widget.controller.musicController;
+              final active = music.listenTogether;
+              return Padding(
+                padding: const EdgeInsets.only(right: 2),
+                child: Tooltip(
+                  message: active ? '正在一起听（点击收起耳机）' : '递出另一只耳机（一起听）',
+                  child: InkWell(
+                    key: const Key('now_playing_listen_together_btn'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => unawaited(music.setListenTogether(!active)),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: active ? colors.accentSoft : Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: active ? colors.accent.withValues(alpha: 0.45) : colors.hairline,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            active ? PhosphorIconsFill.headphones : PhosphorIconsLight.headphones,
+                            size: 14,
+                            color: active ? colors.accent : colors.inkQuiet,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            active ? '一起听中' : '一起听',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                              color: active ? colors.accent : colors.inkQuiet,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
           if (widget.onOpenQueue != null)
             IconButton(
               key: const Key('now_playing_queue_btn'),

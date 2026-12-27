@@ -609,10 +609,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     state: ReturnType<MusicService["getState"]>,
     prev: ReturnType<MusicService["getState"]>,
   ) => Promise<void> = async () => {};
-  let onMusicPlaybackHubSyncHook: (
-    state: ReturnType<MusicService["getState"]>,
-    prev: ReturnType<MusicService["getState"]>,
-  ) => void = () => {};
   const music = new MusicService({
     dataDir,
     db,
@@ -620,8 +616,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     cursors: events,
     getConfig: () => config,
     ncmClient: opts.ncmClient,
-    onStateBroadcast: (state) => {
-      sse.emit("music.updated", { state });
+    onStateBroadcast: (state, _prev, meta) => {
+      sse.emit("music.updated", {
+        state,
+        ...(meta?.queueOnly ? { queueOnly: true } : {}),
+      });
     },
     onResidentStateBroadcast: (playback, reason) => {
       sse.emit("music.resident_updated", {
@@ -639,8 +638,14 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     onPerceptionSync: async (state, prev) => {
       await onMusicStateUpdatedHook(state, prev);
     },
-    onPlaybackSync: (state, prev) => {
-      onMusicPlaybackHubSyncHook(state, prev);
+    onUserListenTogetherAnchor: (info) => {
+      events.append({
+        sessionId: "system",
+        role: "system",
+        kind: info.kind,
+        content: info.content,
+        metadata: info.metadata,
+      });
     },
   });
   registerMusicTools(registry, music);
@@ -818,10 +823,6 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
   };
   onCinemaSoloEpisodeHook = (summary) => {
     hub.onCinemaSoloEpisodeCompleted(summary);
-  };
-  onMusicPlaybackHubSyncHook = (state, prev) => {
-    hub.syncMusicPlayback(state, prev);
-    housePresence.recordMusicPlayback(state, prev);
   };
 
   registry.setDisabledTools(config.disabledTools ?? []);
@@ -2623,7 +2624,11 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
         lastProactiveWakeAtMs === null ||
         lastUserMessageMs < lastProactiveWakeAtMs);
 
-    const pendingRelationSignals = events.listUnnoticedEvents(5).map((ev) => {
+    const pendingRelationSignals = events
+      .listUnnoticedEvents(5, {
+        excludeKinds: ["music.listen_together", "music.relay_queued"],
+      })
+      .map((ev) => {
       const meta = ev.metadata ?? {};
       const title =
         typeof meta.title === "string" && meta.title.trim() ? `「${meta.title.trim()}」` : "";

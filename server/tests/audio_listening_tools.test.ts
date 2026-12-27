@@ -121,8 +121,8 @@ const TINY_JPEG = new Uint8Array([
   0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
 ]);
 
-describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", () => {
-  test("网易云全曲直听：优先拉 standard 128k MP3、落盘 media 留 hash、不打扰唱片角播放态，并自动记架子与晋升常听", async () => {
+describe("music_listen 全曲自主聆听与近期片段回溯", () => {
+  test("网易云全曲直听：优先拉 standard 128k MP3、落盘 media 留 hash、不打扰唱片角播放态，且不自动塞进音乐架子", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "psyber-music-listen-"));
     try {
       const clock = new VirtualClock(Date.UTC(2026, 11, 15, 3, 0, 0));
@@ -135,11 +135,6 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
       config.hub = {
         ...config.hub!,
         enabled: true,
-        music: {
-          ...config.hub!.music,
-          autoArchiveEnabled: true,
-          frequentThreshold: 2,
-        },
       };
 
       const levelsSeen: string[] = [];
@@ -181,10 +176,6 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
         media,
         clock,
         supportsAudioInput: () => true,
-        onResidentTrackListened: (track) => {
-          const summary = hub.recordResidentMusicListen(track);
-          return summary ? { id: summary.item.id } : null;
-        },
         fetchImpl: fakeFetch,
       });
       registerViewMediaTool(registry, {
@@ -204,25 +195,15 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
       expect(res1.previewLabel).toContain("夜雨寄北");
       expect(res1.output).toContain("窗外雨声轻轻落下");
       expect(res1.output).toContain("完整歌曲");
-      expect(res1.output).toContain("已在音乐架子记为听过");
+      expect(res1.output).not.toContain("已在音乐架子记为听过");
 
       expect(music.getState().isPlaying).toBe(false);
       expect(music.getState().currentTrack).toBeNull();
-
-      const listed = hub.listItems({ kind: "music" });
-      expect(listed.length).toBe(1);
-      const itemId = listed[0]!.item.id;
-      const detail1 = hub.getItemDetail(itemId, "user");
-      expect(detail1.participants.resident?.status).toBe("done");
-      expect(detail1.participants.resident?.mode).toBe("solo");
-      expect(detail1.participants.resident?.progressValue).toBe(1);
-      expect(detail1.participants.user).toBeNull();
+      expect(hub.listItems({ kind: "music" }).length).toBe(0);
 
       const res2 = await registry.invoke("music_listen", { id: "netease:261588" }, makeToolCtx());
       expect(res2.ok).toBe(true);
-      const detail2 = hub.getItemDetail(itemId, "user");
-      expect(detail2.participants.resident?.status).toBe("doing");
-      expect(detail2.participants.resident?.progressValue).toBe(2);
+      expect(hub.listItems({ kind: "music" }).length).toBe(0);
 
       const hashMatch = res1.output.match(/media:([a-f0-9]{64})/);
       expect(hashMatch).not.toBeNull();
@@ -275,7 +256,6 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
       clock.advance(5_000);
 
       const clipCalls: Array<{ startSec: number; durationSec: number }> = [];
-      let shelfRecordCount = 0;
       const digestCalls: AudioDigestRequest[] = [];
       const registry = new ToolRegistry();
       registerMusicListenTool(registry, music, {
@@ -288,10 +268,6 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
             digestCalls.push(req);
             return "副歌部分弦乐拉满，电吉他与鼓点进入。";
           },
-        },
-        onResidentTrackListened: () => {
-          shelfRecordCount += 1;
-          return { id: "should-not-count" };
         },
         fetchImpl: (async () =>
           new Response(new Uint8Array([1, 2, 3, 4]), {
@@ -315,8 +291,6 @@ describe("music_listen 全曲自主聆听、近期片段回溯与架子留痕", 
       expect(recentRes.output).not.toContain("窗外雨声轻轻落下");
       expect(recentRes.previewLabel).toContain("回溯《夜雨寄北》1:10–1:30");
       expect(digestCalls[0]?.mode).toBe("clip");
-      // 短片段回溯不刷全曲听过计次
-      expect(shelfRecordCount).toBe(0);
 
       // 2) 指定 start_sec=75, duration_sec=15 精准切一段
       const sliceRes = await registry.invoke(

@@ -477,10 +477,10 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
     }
   });
 
-  test("唱片胶囊听歌自动归档「听过」、防切歌噪音、满次自动晋升「常听」、尊重手动搁置与 Psyber 点歌双人记次", async () => {
+  test("Spec 13 Phase 4：彻底移除听歌自动入架逻辑，即使旧配置带 autoArchiveEnabled 也不再建档", async () => {
     const { dir, clock, rt, authHeaders } = await setupRuntime();
     try {
-      // 把自动归档阈值设为 30s、常听阈值设为 2 次便于精确验证
+      // 模拟旧配置文件仍携带 hub.music.autoArchiveEnabled: true，验证不会触发任何自动入架
       await rt.app.request("/api/v1/settings", {
         method: "PATCH",
         headers: authHeaders,
@@ -488,6 +488,7 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
           hub: { music: { autoArchiveEnabled: true, autoArchiveMinSec: 30, frequentThreshold: 2 } },
         }),
       });
+      expect("music" in rt.hub.getHubConfig()).toBe(false);
 
       const track = {
         id: "netease:186016",
@@ -518,74 +519,20 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
       await rt.music.updateState({ positionSec: 120 }, { emitter: "client" });
       expect(rt.hub.listItems({ kind: "music" }).length).toBe(0);
 
-      // 3. 真实继续听满 30 秒 → 自动建档进架子，User 状态为「听过（done）」且记录「听过 1 次」
+      // 3. Spec 13 Phase 4：已彻底删除自动入架逻辑，播满 30 秒也不再往唱片架塞入路过曲目
       for (let i = 1; i <= 6; i++) {
         clock.advance(5_000);
         await rt.music.updateState({ positionSec: 120 + i * 5 }, { emitter: "client" });
       }
       await rt.hub.flushBackgroundTasks();
-      const afterFirst = rt.hub.listItems({ kind: "music" });
-      expect(afterFirst.length).toBe(1);
-      const itemId = afterFirst[0]!.item.id;
-      expect(afterFirst[0]!.participants.user?.status).toBe("done");
-      expect(afterFirst[0]!.participants.user?.progressValue).toBe(1);
-      expect(afterFirst[0]!.participants.user?.progressLabel).toBe("听过 1 次");
-      expect(afterFirst[0]!.item.coverMediaHash).toBeTruthy();
-
-      // 4. 单曲循环回到开头再听满 30 秒 → 累计 2 次，自动晋升「常听（doing）」！
-      clock.advance(5_000);
-      await rt.music.updateState({ positionSec: 2 }, { emitter: "client" });
-      for (let i = 1; i <= 6; i++) {
-        clock.advance(5_000);
-        await rt.music.updateState({ positionSec: 2 + i * 5 }, { emitter: "client" });
-      }
-      const afterSecond = rt.hub.getItemSummary(itemId)!;
-      expect(afterSecond.participants.user?.status).toBe("doing");
-      expect(afterSecond.participants.user?.progressValue).toBe(2);
-      expect(afterSecond.participants.user?.progressLabel).toBe("听过 2 次");
-
-      // 5. 用户手动标为「搁置（paused）」后，再播满一轮只加次数、绝不覆写手动状态
-      rt.hub.upsertParticipant(itemId, "user", { status: "paused" });
-      clock.advance(5_000);
-      await rt.music.updateState({ positionSec: 1 }, { emitter: "client" });
-      for (let i = 1; i <= 6; i++) {
-        clock.advance(5_000);
-        await rt.music.updateState({ positionSec: 1 + i * 5 }, { emitter: "client" });
-      }
-      const afterPaused = rt.hub.getItemSummary(itemId)!;
-      expect(afterPaused.participants.user?.status).toBe("paused");
-      expect(afterPaused.participants.user?.progressValue).toBe(3);
-
-      // 6. Psyber 主动点一首短曲（24s → 50%=12s 即有效），同时给 user 与 resident 记 together！
-      const shortTrack = {
-        id: "netease:999001",
-        source: "netease",
-        title: "雨夜短曲",
-        artist: "某乐队",
-        durationSec: 24,
-      };
-      await rt.music.updateState(
-        { soundTrackMode: "music", isPlaying: true, currentTrack: shortTrack, positionSec: 0, durationSec: 24 },
-        { emitter: "agent" },
-      );
-      for (let i = 1; i <= 3; i++) {
-        clock.advance(5_000);
-        await rt.music.updateState({ positionSec: i * 5 }, { emitter: "client" });
-      }
-      await rt.hub.flushBackgroundTasks();
-      const shortItem = rt.hub.findItemByExternalRef("music", "netease:song/999001");
-      expect(shortItem).not.toBeNull();
-      const shortSummary = rt.hub.getItemSummary(shortItem!.id)!;
-      expect(shortSummary.participants.user?.mode).toBe("together");
-      expect(shortSummary.participants.resident?.status).toBe("done");
-      expect(shortSummary.participants.resident?.progressValue).toBe(1);
+      expect(rt.hub.listItems({ kind: "music" }).length).toBe(0);
     } finally {
       await rt.stop();
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("审查回归：tracks 缺 id 不崩 500、MusicError 透传 403、超短曲循环重开计次", async () => {
+  test("审查回归：tracks 缺 id 不崩 500、MusicError 透传 403、超短曲循环不自动建档", async () => {
     const { dir, clock, rt, authHeaders } = await setupRuntime();
     try {
       // 1. 新建自定义歌单时 tracks 仅传 title + neteaseId（不传 id），同时混入无效曲目，不应 500
@@ -645,13 +592,12 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
       const lyricsErr = (await lyricsDisabledRes.json()) as { error: { code: string } };
       expect(lyricsErr.error.code).toBe("NETEASE_DISABLED");
 
-      // 重新打开唱片角，测试 12 秒超短曲单曲循环重开计次
+      // 重新打开唱片角，验证 12 秒超短曲循环不再自动建档
       await rt.app.request("/api/v1/settings", {
         method: "PATCH",
         headers: authHeaders,
         body: JSON.stringify({
           music: { enabled: true, neteaseEnabled: true },
-          hub: { music: { autoArchiveEnabled: true, autoArchiveMinSec: 30, frequentThreshold: 2 } },
         }),
       });
       const tinyTrack = {
@@ -677,14 +623,12 @@ describe("架子 Phase 1b：音乐架子（网易云全形态、双人主题歌�
       clock.advance(4_000);
       await rt.music.updateState({ positionSec: 5 }, { emitter: "client" });
       clock.advance(4_000);
-      await rt.music.updateState({ positionSec: 9 }, { emitter: "client" }); // 第 2 次计次，晋升常听
+      await rt.music.updateState({ positionSec: 9 }, { emitter: "client" });
       await rt.hub.flushBackgroundTasks();
 
+      // 关闭自动入架后，超短曲循环不再自动建档
       const tinyItem = rt.hub.findItemByExternalRef("music", "netease:song/123456");
-      expect(tinyItem).not.toBeNull();
-      const tinySummary = rt.hub.getItemSummary(tinyItem!.id)!;
-      expect(tinySummary.participants.user?.progressValue).toBe(2);
-      expect(tinySummary.participants.user?.status).toBe("doing");
+      expect(tinyItem).toBeNull();
     } finally {
       await rt.stop();
       await fs.rm(dir, { recursive: true, force: true });

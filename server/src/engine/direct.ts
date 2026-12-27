@@ -2901,6 +2901,25 @@ export class DirectEngine {
               ? `（「${meta.excerpt.trim()}」）`
               : "";
           items.push(`${userLabel}在${when}拆阅了你留在门缝下的纸条${excerpt}`);
+        } else if (ev.kind === "music.listen_together") {
+          const esc = (s: string) => s.replace(/\r?\n+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim();
+          const enabled = meta.listenTogether === true;
+          const trackTitleRaw = typeof meta.trackTitle === "string" ? esc(meta.trackTitle) : "";
+          const trackTitle = trackTitleRaw ? `（正在放《${trackTitleRaw}》）` : "";
+          items.push(
+            enabled
+              ? `${userLabel}在${when}打开了唱片机「一起听」，把另一只耳机递给了你${trackTitle}`
+              : `${userLabel}在${when}收起了唱片机「一起听」`,
+          );
+        } else if (ev.kind === "music.relay_queued") {
+          const esc = (s: string) => s.replace(/\r?\n+/g, " ").replace(/</g, "&lt;").replace(/>/g, "&gt;").trim();
+          const trackTitleRaw = typeof meta.trackTitle === "string" ? esc(meta.trackTitle) : "";
+          const trackTitle = trackTitleRaw ? `《${trackTitleRaw}》` : "一首歌";
+          const artistRaw = typeof meta.artist === "string" ? esc(meta.artist) : "";
+          const artist = artistRaw ? `${artistRaw} - ` : "";
+          const noteRaw = typeof meta.note === "string" ? esc(meta.note) : "";
+          const note = noteRaw ? `（附言：「${noteRaw}」）` : "";
+          items.push(`${userLabel}在${when}往一起听接力队列的下一首悄悄排了 ${artist}${trackTitle}${note}`);
         } else {
           items.push(`（${when}）${ev.content}`);
         }

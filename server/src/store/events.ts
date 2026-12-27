@@ -24,6 +24,8 @@ export type EventKind =
   | "hub.note.opened"
   | "hub.note.added"
   | "door_note.opened"
+  | "music.listen_together"
+  | "music.relay_queued"
   | "relationship.departed";
 export type EventStatus = "active" | "candidate" | "discarded" | "deleted" | "retracted";
 
@@ -280,7 +282,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
                  AND seq < ?
                ORDER BY seq DESC
                LIMIT ?`,
@@ -291,7 +293,7 @@ export class EventStore {
               `SELECT * FROM events
                WHERE status IN ('active', 'retracted')
                  AND role != 'tool'
-                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
+                 AND kind NOT IN ('tool_step', 'tool_result', 'cinema_relay', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
                ORDER BY seq DESC
                LIMIT ?`,
             )
@@ -1925,19 +1927,25 @@ export class EventStore {
     return map;
   }
 
-  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened / hub.note.added / door_note.opened） */
-  listUnnoticedEvents(limit = 20): StoredEvent[] {
+  /** 查询尚未经 events_notice 游标告知Psyber的系统事实事件（privacy.peeked / share.opened / request.decided / hub.note.opened / hub.note.added / door_note.opened / music.*）；支持 SQL 层 excludeKinds 防低优先级事件饿死 */
+  listUnnoticedEvents(limit = 20, opts?: { excludeKinds?: readonly EventKind[] }): StoredEvent[] {
     const cursor = this.getCursor("events_notice") ?? "";
+    const excludes = (opts?.excludeKinds ?? []).filter(
+      (k): k is EventKind => typeof k === "string" && k.length > 0,
+    );
+    const excludeClause =
+      excludes.length > 0 ? `AND kind NOT IN (${excludes.map(() => "?").join(", ")})` : "";
     const rows = this.db
       .query(
         `SELECT * FROM events
-         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened', 'hub.note.added', 'door_note.opened')
+         WHERE kind IN ('privacy.peeked', 'share.opened', 'request.decided', 'hub.note.opened', 'hub.note.added', 'door_note.opened', 'music.listen_together', 'music.relay_queued')
            AND status = 'active'
            AND id > ?
+           ${excludeClause}
          ORDER BY seq ASC
          LIMIT ?`,
       )
-      .all(cursor, Math.max(1, limit)) as EventRow[];
+      .all(cursor, ...excludes, Math.max(1, limit)) as EventRow[];
     return rows.map(mapRow);
   }
 

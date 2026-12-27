@@ -47,8 +47,6 @@ export interface MusicListenToolDeps {
   /** 向下兼容：主模型不支持直听音频时，按整首音乐模式走音频理解摘要通道 */
   audioDigestClient?: AudioDigestClient;
   promptsDir?: string;
-  /** Psyber 独立听完歌曲后同步在音乐架子留痕（返回架子条目 ID，可选） */
-  onResidentTrackListened?: (track: MusicTrack) => { id: string } | null | void;
   /** 可选自定义 fetch，供单测离线拦截外部音频下载 */
   fetchImpl?: typeof fetch;
   /** 可选自定义轻量转码器（默认在 macOS 尝试 afconvert，其次 ffmpeg） */
@@ -923,18 +921,9 @@ export function registerMusicListenTool(
       // 记住该曲目以便后续顺手调用 music_play / music_comments / music_resident_library
       service.rememberTracks([track]);
 
-      let shelfItemId: string | null = null;
       if (!isClipped) {
-        // Spec 13 Phase 2：独自听完后更新 Psyber 自己的 resident_playback 并写入本地收听历史（不打断用户播放器）
+        // Spec 13 Phase 2：独自听完后更新 Psyber 自己的 resident_playback 并写入本地收听历史（不打断用户播放器，也不自动塞进音乐架子）
         service.recordResidentListen(track, { recordHistory: true });
-        try {
-          const recorded = deps.onResidentTrackListened?.(track);
-          if (recorded && typeof recorded === "object" && typeof recorded.id === "string") {
-            shelfItemId = recorded.id;
-          }
-        } catch {
-          // 架子记账异常不影响听歌主流程
-        }
       }
       if (isPodcast && service.resident) {
         try {
@@ -970,9 +959,6 @@ export function registerMusicListenTool(
         }${clipFallbackNote ? ` ${clipFallbackNote}` : ""}`,
         `[音频引用: media:${saved.hash}]（已留存媒体仓，后续可用 view_media 重听；未改动唱片角播放状态）`,
       ];
-      if (shelfItemId) {
-        headerLines.push(`架子记录：已在音乐架子记为听过（psyber://hub/${shelfItemId}）`);
-      }
 
       const base64 = Buffer.from(audioBytes).toString("base64");
       const previewLabel = isClipped

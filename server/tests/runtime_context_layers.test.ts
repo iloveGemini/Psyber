@@ -738,7 +738,7 @@ describe("三层 <runtime_context> 拆分 + <turn_event> 信封 + 自定义 core
     expect(p3.progressMax).toBe(24);
     expect(p3.updatedAt).toBe(ctx.clock.now());
 
-    // 3. HousePresence 同一首歌多次心跳仅按 changedAt 播报一次，且 renderContextBlock 也使用 changedAt
+    // 3. Spec 13 Phase 4：单人听歌不再固化进 HousePresence / <turn_event>
     const musicBase = {
       source: "netease" as const,
       emitter: "client" as const,
@@ -752,17 +752,9 @@ describe("三层 <runtime_context> 拆分 + <turn_event> 信封 + 自定义 core
     ctx.clock.advance(60_000);
     housePresence.recordMusicPlayback(musicBase as never);
     const d1 = housePresence.renderDeltaLines(0, ctx.clock.timeZone);
-    expect(d1.lines.some((l) => l.includes("My Jinji"))).toBe(true);
-    const seenMusicAt = d1.maxUpdatedAt!;
-    ctx.clock.advance(60_000);
-    housePresence.recordMusicPlayback({ ...musicBase, positionSec: 70 } as never);
-    const d2 = housePresence.renderDeltaLines(seenMusicAt, ctx.clock.timeZone);
-    expect(d2.lines).toEqual([]);
-    ctx.clock.advance(2 * 60 * 60_000);
-    housePresence.recordMusicPlayback({ ...musicBase, positionSec: 120 } as never);
+    expect(d1.lines.some((l) => l.includes("My Jinji"))).toBe(false);
     const ctxBlock = housePresence.renderContextBlock(ctx.clock.timeZone);
-    expect(ctxBlock).toContain("My Jinji");
-    expect(ctxBlock).not.toContain("刚才在唱片机听《My Jinji》");
+    expect(ctxBlock ?? "").not.toContain("My Jinji");
 
     // 4. DirectEngine 集成验证：同书双源去重 + 跨日 <upcoming_dates> 不泄漏开标签 + 去掉 ## 短期状态与待办
     const mockChat = new MockChatModel();

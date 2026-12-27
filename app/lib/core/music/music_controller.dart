@@ -639,7 +639,11 @@ class MusicController extends ChangeNotifier {
   }
 
   /// 处理来自 SSE `music.updated` 的服务端同步事件（防客户端回环）。
-  Future<void> handleSseState(MusicPlaybackStateView nextState) async {
+  /// [queueOnly] 为 true 时表示 Psyber 仅往共享接力队列插播了下一首，绝不触碰当前播放器与进度。
+  Future<void> handleSseState(
+    MusicPlaybackStateView nextState, {
+    bool queueOnly = false,
+  }) async {
     if (_disposed) return;
     final profile = _getProfile();
     if (nextState.emitter != 'agent') {
@@ -653,6 +657,18 @@ class MusicController extends ChangeNotifier {
       if (hasPendingLocalPush || isOlderServerState || isSameMsStaleRoamingEcho) {
         return;
       }
+    }
+    // Spec 13 Phase 4：Psyber 悄悄插播下一首（queue_next）仅同步队列，不打断缓冲、不唤醒副设备、不回拽进度
+    if (queueOnly &&
+        nextState.emitter == 'agent' &&
+        nextState.soundTrackMode == 'music' &&
+        state.currentTrack != null &&
+        nextState.currentTrack?.id == state.currentTrack?.id) {
+      if (nextState.updatedAt <= _lastHandledAgentUpdatedAt) return;
+      _lastHandledAgentUpdatedAt = nextState.updatedAt;
+      _patchLocalState(queue: nextState.queue);
+      notifyListeners();
+      return;
     }
     _overview = MusicOverviewView(
       enabled: _overview.enabled,
@@ -1537,29 +1553,104 @@ class MusicController extends ChangeNotifier {
     ));
   }
 
+  bool get listenTogether => state.listenTogether;
+
+  /// 开关「一起听」模式（递出另一只耳机并启用共享接力队列）。
+  Future<void> setListenTogether(bool enabled) async {
+    final profile = _getProfile();
+    if (profile == null || _disposed) return;
+    if (state.listenTogether == enabled) return;
+    final prevEnabled = state.listenTogether;
+    final prevSince = state.listenTogetherSince;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _patchLocalState(
+      listenTogether: enabled,
+      listenTogetherSince: enabled ? nowMs : null,
+      clearListenTogetherSince: !enabled,
+    );
+    notifyListeners();
+    final ok = await _pushStatePatch(profile, {'listenTogether': enabled});
+    if (!ok && !_disposed) {
+      _patchLocalState(
+        listenTogether: prevEnabled,
+        listenTogetherSince: prevSince,
+        clearListenTogetherSince: prevSince == null,
+      );
+      notifyListeners();
+    }
+  }
+
   /// 将曲目插入到当前播放曲目之后的下一首位置（若队列为空则直接播放）。
-  Future<MusicEnqueueNextResult> enqueueNext(MusicTrackView track) async {
+  /// 在「一起听」开启或附带短附言时走服务端 /api/v1/music/relay/next，保留点歌人与轻量锚点。
+  Future<MusicEnqueueNextResult> enqueueNext(
+    MusicTrackView track, {
+    String? note,
+  }) async {
     final profile = _getProfile();
     if (profile == null || _disposed) return MusicEnqueueNextResult.failed;
+    final cleanNote = note?.trim().isNotEmpty == true ? note!.trim() : null;
+    final taggedTrack = track.copyWith(
+      addedBy: 'user',
+      addedNote: cleanNote,
+      clearAddedNote: cleanNote == null,
+      addedAt: DateTime.now().millisecondsSinceEpoch,
+    );
     if (state.currentTrack == null) {
-      final played = await playTrack(track);
+      final played = await playTrack(taggedTrack);
       return played
           ? MusicEnqueueNextResult.playedNow
           : MusicEnqueueNextResult.failed;
     }
     final curId = state.currentTrack!.id;
     if (curId == track.id) return MusicEnqueueNextResult.alreadyCurrent;
+    final prevQueue = state.queue;
     final filtered = state.queue.where((t) => t.id != track.id).toList();
     final curIdx = filtered.indexWhere((t) => t.id == curId);
     final insertIdx = curIdx < 0 ? 0 : curIdx + 1;
-    filtered.insert(insertIdx.clamp(0, filtered.length), track);
+    filtered.insert(insertIdx.clamp(0, filtered.length), taggedTrack);
     final trimmed = filtered.take(100).toList(growable: false);
     _patchLocalState(queue: trimmed);
     notifyListeners();
-    await _pushStatePatch(profile, {
-      'queue': trimmed.map((t) => t.toJson()).toList(growable: false),
-    });
-    return MusicEnqueueNextResult.added;
+    if (state.listenTogether || cleanNote != null) {
+      _inFlightStatePushes += 1;
+      try {
+        final serverState = await _api.enqueueMusicRelayNext(
+          profile,
+          track: taggedTrack,
+          note: cleanNote,
+        );
+        if (serverState.updatedAt >= _lastConfirmedPushServerTs) {
+          _lastConfirmedPushServerTs = serverState.updatedAt;
+          if (!_disposed &&
+              _inFlightStatePushes == 1 &&
+              serverState.queue.isNotEmpty) {
+            _patchLocalState(queue: serverState.queue);
+            notifyListeners();
+          }
+        }
+        return MusicEnqueueNextResult.added;
+      } catch (_) {
+        if (!_disposed) {
+          _patchLocalState(queue: prevQueue);
+          notifyListeners();
+        }
+        return MusicEnqueueNextResult.failed;
+      } finally {
+        if (_inFlightStatePushes > 0) _inFlightStatePushes -= 1;
+      }
+    } else {
+      final ok = await _pushStatePatch(profile, {
+        'queue': trimmed.map((t) => t.toJson()).toList(growable: false),
+      });
+      if (!ok) {
+        if (!_disposed) {
+          _patchLocalState(queue: prevQueue);
+          notifyListeners();
+        }
+        return MusicEnqueueNextResult.failed;
+      }
+      return MusicEnqueueNextResult.added;
+    }
   }
 
   /// 从播放队列移除指定曲目（保留当前正在播放的曲目）。
@@ -1725,6 +1816,9 @@ class MusicController extends ChangeNotifier {
     String? playMode,
     double? positionSec,
     double? durationSec,
+    bool? listenTogether,
+    int? listenTogetherSince,
+    bool clearListenTogetherSince = false,
   }) {
     final next = state.copyWith(
       soundTrackMode: soundTrackMode,
@@ -1735,6 +1829,9 @@ class MusicController extends ChangeNotifier {
       playMode: playMode,
       positionSec: positionSec,
       durationSec: durationSec,
+      listenTogether: listenTogether,
+      listenTogetherSince: listenTogetherSince,
+      clearListenTogetherSince: clearListenTogetherSince,
     );
     _overview = MusicOverviewView(
       enabled: _overview.enabled,
@@ -1746,7 +1843,7 @@ class MusicController extends ChangeNotifier {
     );
   }
 
-  Future<void> _pushStatePatch(
+  Future<bool> _pushStatePatch(
     ConnectionProfile profile,
     Map<String, dynamic> patch, {
     bool structural = true,
@@ -1759,8 +1856,10 @@ class MusicController extends ChangeNotifier {
       if (structural && serverState.updatedAt > _lastConfirmedPushServerTs) {
         _lastConfirmedPushServerTs = serverState.updatedAt;
       }
+      return true;
     } catch (_) {
-      // 网络瞬时波动时静默保底，不打断本地听歌
+      // 网络瞬时波动时由调用方决定是否回滚本地状态，默认不打断本地听歌
+      return false;
     } finally {
       if (structural && _inFlightStatePushes > 0) {
         _inFlightStatePushes -= 1;

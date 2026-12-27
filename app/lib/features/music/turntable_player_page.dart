@@ -769,6 +769,18 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                       ),
                     ),
                     IconButton(
+                      key: const Key('turntable_listen_together_mobile_btn'),
+                      tooltip: music.listenTogether ? '正在一起听（点击关闭）' : '开启一起听',
+                      onPressed: () => unawaited(music.setListenTogether(!music.listenTogether)),
+                      icon: Icon(
+                        music.listenTogether
+                            ? PhosphorIconsFill.headphones
+                            : PhosphorIconsLight.headphones,
+                        size: 19,
+                        color: music.listenTogether ? colors.accent : colors.inkQuiet,
+                      ),
+                    ),
+                    IconButton(
                       key: const Key('turntable_queue_btn'),
                       tooltip: '播放队列',
                       onPressed: _openQueueSheet,
@@ -1196,6 +1208,60 @@ class _TurntablePlayerPageState extends State<TurntablePlayerPage> {
                                   ),
                                 ),
                               ),
+                            Tooltip(
+                              message: music.listenTogether
+                                  ? '正在一起听（点击收起耳机）'
+                                  : '开启一起听（递出另一只耳机与共享接力队列）',
+                              child: InkWell(
+                                key: const Key('turntable_listen_together_btn'),
+                                borderRadius: BorderRadius.circular(999),
+                                onTap: () => unawaited(
+                                  music.setListenTogether(!music.listenTogether),
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: music.listenTogether
+                                        ? colors.accentSoft
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(999),
+                                    border: Border.all(
+                                      color: music.listenTogether
+                                          ? colors.accent.withValues(alpha: 0.45)
+                                          : colors.hairline,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        music.listenTogether
+                                            ? PhosphorIconsFill.headphones
+                                            : PhosphorIconsLight.headphones,
+                                        size: 13.5,
+                                        color: music.listenTogether
+                                            ? colors.accent
+                                            : colors.inkQuiet,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        music.listenTogether ? '一起听' : '独听',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: music.listenTogether
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: music.listenTogether
+                                              ? colors.accent
+                                              : colors.inkQuiet,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
                             _DesktopVolumeControl(music: music),
                             IconButton(
                               key: const Key('turntable_queue_btn'),
@@ -1422,7 +1488,9 @@ class _MusicQueueSheet extends StatelessWidget {
               child: Row(
                 children: [
                   Text(
-                    '播放队列 · ${queue.length}',
+                    music.listenTogether
+                        ? '共享接力队列 · ${queue.length}'
+                        : '播放队列 · ${queue.length}',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w600,
@@ -1430,6 +1498,24 @@ class _MusicQueueSheet extends StatelessWidget {
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
+                  if (music.listenTogether) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: colors.accentSoft,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '一起听',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: colors.accent,
+                        ),
+                      ),
+                    ),
+                  ],
                   const Spacer(),
                   if (music.state.currentTrack != null || music.isPlaying)
                     TextButton(
@@ -1485,7 +1571,13 @@ class _MusicQueueSheet extends StatelessWidget {
                             ),
                           ),
                           subtitle: Text(
-                            track.artist,
+                            [
+                              track.artist,
+                              if (track.addedBy == 'resident') '对方排的',
+                              if (track.addedBy == 'user') '我排的',
+                              if (track.addedNote != null && track.addedNote!.isNotEmpty)
+                                '「${track.addedNote!}」',
+                            ].join(' · '),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 11.5, color: colors.inkQuiet),

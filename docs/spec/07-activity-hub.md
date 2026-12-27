@@ -407,15 +407,9 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - **封面落盘**：音乐建档时由服务端下载网易云封面写入 `media/`（`origin='hub_cover'`，`pinned=true`），客户端不直连网易云图床；双人主题歌单无封面时，自动沿用首支加入曲目的封面落盘。
 - **音乐默认不防剧透**：`kind === 'music'` 新增批注默认 `spoilerGuard = false`（除非显式开启）；`quoteText` 用于歌词摘录（详情页支持拉取单曲 `.lrc` 歌词并一键选句摘录）。
 
-**唱片胶囊听歌自动归档与晋升「常听」（`syncMusicPlayback`）**：
-1. **范围**：仅追踪 `soundTrackMode === 'music'` 且 `currentTrack.source === 'netease'` 的播放；白噪音与未开启 `hub.enabled` / `hub.music.autoArchiveEnabled` 时静默跳过。
-2. **有效收听防切歌噪音**：服务端内存追踪当前播放曲目的累计真实播放秒数（单次心跳增量受实际经过时钟封顶，避免拖动进度条误触；暂停不重置，单曲循环回到片头或切歌后再切回视为新一轮播放）。达到 `effectiveMinSec = track.durationSec ? Math.min(autoArchiveMinSec, Math.max(10, Math.floor(track.durationSec * 0.5))) : autoArchiveMinSec` 时记为有效听过 1 次。
-3. **自动建档与状态流转**：
-   - 按 `external_ref = "netease:song/<id>"` 查找或自动新建单曲档（异步补全封面、年份与专辑元信息），绝不重复建档；
-   - 更新 `user` 参与记录：`progress_unit = 'plays'`，`progress_value = playCount`（单调递增），`progress_label = "听过 N 次"`；
-   - 无记录或 `want` → 自动置为 `done`（若 `playCount >= frequentThreshold` 直接置为 `doing`）；`done` 且 `playCount >= frequentThreshold` → 自动晋升为 `doing`（常听）；用户手动标过 `paused` / `dropped` 时**尊重手动选择不覆写状态**，仅累加播放次数；
-   - 若该次播放由 Psyber 主动点歌（`emitter === 'agent'`），`mode` 记为 `together` 并同步为 `resident` 记一次收听；
-   - 若 Psyber 通过 `music_listen` 自己戴耳机独立听完一首网易云单曲（不改动用户播放器），当 `hub.enabled && hub.music.autoArchiveEnabled` 时，同步为 `resident` 在架子上自动建档并记一条听过（`mode: "solo"`，若原为 `together` 则保留 `together`；同样遵循 `frequentThreshold` 晋升「常听」且不覆盖手动 `paused`/`dropped`）。
+**唱片架收录策略（Spec 13 Phase 4 更新：已彻底移除自动入架与 `hub.music.*` 配置）**：
+- 唱片架不再在听歌播放、`music_play` 或 `music_listen` 时自动建档或记次（原 `hub.music.autoArchiveEnabled` / `autoArchiveMinSec` / `frequentThreshold`、`syncMusicPlayback`、`recordResidentMusicListen` 均已移除），避免路过曲目污染架子；
+- 仅保留**手动收藏**、**双人主题歌单**与**写过乐评/歌词摘录**的唱片。
 
 **新增与扩展接口**（均在 `/api/v1/hub/*` 鉴权与 `hub.enabled` 守卫内）：
 
@@ -434,13 +428,7 @@ CREATE TABLE IF NOT EXISTS hub_game_matches (
 - `hub.list` / `hub.get` / `hub.update_progress` / `hub.add_note` / `hub.open_note` 全面适配 `kind: 'screen' | 'music'`（`hub.list` 支持 `kind` 筛选，默认 `'all'` 以便 Psyber 一次看到架子上的影视与音乐）；
 - 新增 `hub.upsert_music`（Tier 3、`auto`，已在 Phase 2 统一收敛为全品类 `hub.upsert`）：允许 Psyber 将网易云单曲/专辑收上架子（如安利进 `want`）或向双人主题歌单添加曲目。
 
-**新增参数（`config.json` `hub.music` 节点）**：
-
-| 参数 | 单位 | 默认 | 调大 / 调小 |
-| :--- | :--- | :--- | :--- |
-| `hub.music.autoArchiveEnabled` | 布尔 | `true` | 是否在唱片胶囊听网易云歌曲时自动记入架子「听过」并按次晋升「常听」；关闭后需手动从搜索页添加 |
-| `hub.music.autoArchiveMinSec` | 秒 | `30` | 播满多少秒算有效听过一次（范围 `5..300`，短曲自动按片长 50% 取较小值）；调小更容易收录短试听，调大更能过滤切歌噪音 |
-| `hub.music.frequentThreshold` | 次 | `3` | 同一首歌累计有效听满几次自动从「听过」晋升为「常听」（范围 `2..50`）；调小更快进常听，调大只留真爱单曲 |
+> 说明：原 `config.json` 中 `hub.music`（自动入架参数）已随 Spec 13 Phase 4 彻底移除；旧配置若残留该字段会被静默忽略。
 
 ### 7.3 Phase 2 落地契约（2026-12-16 拍板 · 书房 2a 底座 + 2b 暖纸阅读器与实时伴读）
 

@@ -452,6 +452,13 @@ abstract class PsyberApiClient {
     Map<String, dynamic> patch,
   );
 
+  /// Spec 13 Phase 4：共享接力队列插播下一首（POST /api/v1/music/relay/next）。
+  Future<MusicPlaybackStateView> enqueueMusicRelayNext(
+    ConnectionProfile profile, {
+    required MusicTrackView track,
+    String? note,
+  });
+
   /// Slice 5：按关键词搜索曲库（本地 + 已登录网易云）。
   Future<List<MusicTrackView>> searchMusic(
     ConnectionProfile profile, {
@@ -2714,6 +2721,28 @@ class HttpPsyberApiClient implements PsyberApiClient {
       uri: uri,
       bearerToken: profile.token,
       body: patch,
+    );
+    final raw = json['state'];
+    return raw is Map<String, dynamic>
+        ? MusicPlaybackStateView.fromJson(raw)
+        : const MusicPlaybackStateView();
+  }
+
+  @override
+  Future<MusicPlaybackStateView> enqueueMusicRelayNext(
+    ConnectionProfile profile, {
+    required MusicTrackView track,
+    String? note,
+  }) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/music/relay/next');
+    final json = await _requestJson(
+      method: 'POST',
+      uri: uri,
+      bearerToken: profile.token,
+      body: {
+        'track': track.toJson(),
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      },
     );
     final raw = json['state'];
     return raw is Map<String, dynamic>

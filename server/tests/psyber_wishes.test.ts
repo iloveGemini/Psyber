@@ -433,7 +433,7 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
       expect(teMatch).toBeTruthy();
       const teBlock = teMatch![0];
       expect(teBlock).toContain("在书架翻到《局外人》第 12 章");
-      expect(teBlock).toContain("在唱片机单曲循环《No Surprises》（已循环第 2 遍）");
+      expect(teBlock).not.toContain("No Surprises");
       expect(teBlock).not.toContain("Agent Song");
       expect(p1).not.toContain("<house_presence>");
 
@@ -530,13 +530,13 @@ describe("Psyber 五项愿望与门缝纸条拆阅回执", () => {
         cursors: rt.events,
         getConfig: () => rt.config,
       });
-      expect(tracker.renderContextBlock("Asia/Shanghai")).toContain("开着微风");
+      expect(tracker.renderContextBlock("Asia/Shanghai") ?? "").not.toContain("开着微风");
       await rt.music.updateState(
         { soundTrackMode: "noise", activeNoiseTrack: "coffee", isPlaying: true },
         { emitter: "client" },
       );
       tracker.recordMusicPlayback(rt.music.getState());
-      expect(tracker.renderContextBlock("Asia/Shanghai")).toContain("开着咖啡馆");
+      expect(tracker.renderContextBlock("Asia/Shanghai") ?? "").not.toContain("开着咖啡馆");
 
       const createdDesk = await rt.space.createDeskNote({
         title: "待办",

@@ -86,7 +86,11 @@ export interface MusicServiceDeps {
   getConfig: () => PsyberConfig;
   ncmClient?: NcmApiClient;
   transcriber?: PodcastTranscriber;
-  onStateBroadcast?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
+  onStateBroadcast?: (
+    state: MusicPlaybackState,
+    prev: MusicPlaybackState,
+    meta?: { queueOnly?: boolean },
+  ) => void;
   onResidentStateBroadcast?: (playback: ResidentPlaybackState, reason?: string) => void;
   onHandoverEvent?: (payload: {
     handover: MusicHandoverItem;
@@ -94,8 +98,12 @@ export interface MusicServiceDeps {
     action?: "created" | MusicHandoverAction;
   }) => void;
   onPerceptionSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => Promise<void> | void;
-  /** 每次播放状态更新（含进度心跳）均回调，供架子等扩展做有效收听计时与自动归档 */
-  onPlaybackSync?: (state: MusicPlaybackState, prev: MusicPlaybackState) => void;
+  /** 用户在「一起听」下的轻量操作锚点回调（仅 user 操作触发，Psyber 自身工具调用不留锚点） */
+  onUserListenTogetherAnchor?: (info: {
+    kind: "music.listen_together" | "music.relay_queued";
+    content: string;
+    metadata?: Record<string, unknown>;
+  }) => void;
 }
 
 function defaultResidentState(): ResidentPlaybackState {
@@ -118,6 +126,8 @@ function defaultState(nowMs: number): MusicPlaybackState {
     playMode: "sequence",
     positionSec: 0,
     durationSec: 0,
+    listenTogether: false,
+    listenTogetherSince: null,
     reason: null,
     emitter: "client",
     updatedAt: nowMs,
@@ -138,8 +148,9 @@ function sanitizeStreamUrl(raw: unknown): string | undefined {
 function escapeMusicTagText(raw: string): string {
   return raw
     .replace(/\r?\n+/g, " ")
-    // 防止歌名/歌手/附言包含闭合标签提前截断 Dynamic Tail <music> 块
-    .replace(/<(\/?music)\b/gi, "&lt;$1")
+    // 防止歌名/歌手/附言包含尖括号标签提前截断 <music> 或外层信封块
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
     .trim();
 }
 
@@ -199,6 +210,13 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
       : undefined;
   const isTrial = typeof r.isTrial === "boolean" ? r.isTrial : undefined;
   const requiresVip = typeof r.requiresVip === "boolean" ? r.requiresVip : undefined;
+  const addedBy = r.addedBy === "user" || r.addedBy === "resident" ? r.addedBy : undefined;
+  const addedNote =
+    typeof r.addedNote === "string" && r.addedNote.trim()
+      ? truncateCodePoints(r.addedNote.trim(), 120)
+      : undefined;
+  const addedAt =
+    typeof r.addedAt === "number" && Number.isFinite(r.addedAt) ? r.addedAt : undefined;
   return {
     id,
     source,
@@ -216,6 +234,9 @@ function sanitizeTrack(raw: unknown): MusicTrack | null {
     ...(description ? { description } : {}),
     ...(isTrial !== undefined ? { isTrial } : {}),
     ...(requiresVip !== undefined ? { requiresVip } : {}),
+    ...(addedBy ? { addedBy } : {}),
+    ...(addedNote ? { addedNote } : {}),
+    ...(addedAt !== undefined ? { addedAt } : {}),
   };
 }
 
@@ -236,12 +257,16 @@ function mergeTrackMeta(existing: MusicTrack | undefined, incoming: MusicTrack):
     description: incoming.description ?? existing.description,
     isTrial: incoming.isTrial ?? existing.isTrial,
     requiresVip: incoming.requiresVip ?? existing.requiresVip,
+    addedBy: incoming.addedBy ?? existing.addedBy,
+    addedNote: incoming.addedNote ?? existing.addedNote,
+    addedAt: incoming.addedAt ?? existing.addedAt,
   };
 }
 
 function isMaterialStateChange(prev: MusicPlaybackState, next: MusicPlaybackState): boolean {
   if (next.emitter === "agent") return true;
   if (prev.isPlaying !== next.isPlaying) return true;
+  if (prev.listenTogether !== next.listenTogether) return true;
   if (prev.soundTrackMode !== next.soundTrackMode) return true;
   if (prev.activeNoiseTrack !== next.activeNoiseTrack) return true;
   if (prev.playMode !== next.playMode) return true;
@@ -339,6 +364,11 @@ export class MusicService {
           typeof parsed.durationSec === "number" && Number.isFinite(parsed.durationSec)
             ? Math.max(0, parsed.durationSec)
             : 0,
+        listenTogether: Boolean(parsed.listenTogether),
+        listenTogetherSince:
+          typeof parsed.listenTogetherSince === "number" && Number.isFinite(parsed.listenTogetherSince)
+            ? parsed.listenTogetherSince
+            : null,
         reason: typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : null,
         emitter: parsed.emitter === "agent" ? "agent" : "client",
         updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : nowMs,
@@ -582,10 +612,11 @@ export class MusicService {
       playMode?: MusicPlayMode;
       positionSec?: number;
       durationSec?: number;
+      listenTogether?: boolean;
       reason?: string | null;
       action?: "next" | "prev";
     },
-    opts: { emitter: "client" | "agent" },
+    opts: { emitter: "client" | "agent"; broadcastMeta?: { queueOnly?: boolean } },
   ): Promise<MusicPlaybackState> {
     this.assertEnabled();
     const prev = this.getState();
@@ -626,12 +657,19 @@ export class MusicService {
       typeof patch.durationSec === "number" && Number.isFinite(patch.durationSec)
         ? Math.max(0, patch.durationSec)
         : prev.durationSec;
-    const nextReason =
+    const nextListenTogether =
+      patch.listenTogether !== undefined ? Boolean(patch.listenTogether) : prev.listenTogether;
+    const nextListenTogetherSince = nextListenTogether
+      ? prev.listenTogether
+        ? (prev.listenTogetherSince ?? nowMs)
+        : nowMs
+      : null;
+    const explicitReason =
       patch.reason !== undefined
         ? typeof patch.reason === "string" && patch.reason.trim()
           ? truncateCodePoints(patch.reason.trim(), 200)
           : null
-        : prev.reason;
+        : undefined;
 
     if ((patch.action === "next" || patch.action === "prev") && nextQueue.length > 0) {
       const curIdx = nextTrack ? nextQueue.findIndex((t) => t.id === nextTrack!.id) : -1;
@@ -656,7 +694,6 @@ export class MusicService {
         patch.durationSec !== undefined ? nextDuration : (nextTrack.durationSec ?? 0);
     }
 
-    let finalReason = nextReason;
     if (nextMode === "silent") {
       nextPlaying = false;
       if (patch.currentTrack === undefined) {
@@ -664,9 +701,22 @@ export class MusicService {
         nextPosition = 0;
         nextDuration = 0;
       }
-      if (patch.reason === undefined) {
-        finalReason = null;
-      }
+    }
+
+    // 修复推荐语粘滞 bug：换歌、切模式或换白噪音场景时自动清掉上一首的 reason，
+    // 若新播曲目自带接力附言（addedNote）则自动承接；同首歌的暂停/续播/进度同步则保留原 reason。
+    const trackChanged = (nextTrack?.id ?? null) !== (prev.currentTrack?.id ?? null);
+    const modeChanged = nextMode !== prev.soundTrackMode;
+    const noiseChanged = nextMode === "noise" && nextNoise !== prev.activeNoiseTrack;
+    let finalReason: string | null;
+    if (explicitReason !== undefined) {
+      finalReason = explicitReason;
+    } else if (nextMode === "silent") {
+      finalReason = null;
+    } else if (trackChanged || modeChanged || noiseChanged) {
+      finalReason = nextMode === "music" && nextTrack?.addedNote ? nextTrack.addedNote : null;
+    } else {
+      finalReason = prev.reason;
     }
 
     if (nextTrack) {
@@ -683,6 +733,8 @@ export class MusicService {
       playMode: nextPlayMode,
       positionSec: nextPosition,
       durationSec: nextDuration,
+      listenTogether: nextListenTogether,
+      listenTogetherSince: nextListenTogetherSince,
       reason: finalReason,
       emitter: opts.emitter,
       updatedAt: nowMs,
@@ -691,22 +743,138 @@ export class MusicService {
     this.state = next;
     this.persistState();
 
+    if (opts.emitter === "client" && prev.listenTogether !== next.listenTogether) {
+      this.deps.onUserListenTogetherAnchor?.({
+        kind: "music.listen_together",
+        content: next.listenTogether ? "打开了唱片机「一起听」" : "关闭了唱片机「一起听」",
+        metadata: {
+          listenTogether: next.listenTogether,
+          ...(next.currentTrack
+            ? {
+                trackId: next.currentTrack.id,
+                trackTitle: next.currentTrack.title,
+                artist: next.currentTrack.artist,
+              }
+            : {}),
+        },
+      });
+    }
+
     if (isMaterialStateChange(prev, next)) {
-      this.deps.onStateBroadcast?.(this.getState(), prev);
+      this.deps.onStateBroadcast?.(this.getState(), prev, opts.broadcastMeta);
       if (this.deps.onPerceptionSync) {
         await this.deps.onPerceptionSync(this.getState(), prev);
       }
     }
 
-    if (this.deps.onPlaybackSync) {
-      try {
-        this.deps.onPlaybackSync(this.getState(), prev);
-      } catch {
-        // 扩展归档回调异常绝不阻断正常播放状态更新
+    return this.getState();
+  }
+
+  /**
+   * 共享接力队列「悄悄插播到下一首」（Spec 13 Phase 4）：
+   * - 当前正在播音乐时，不打断播放，将曲目插到 currentTrack 紧邻的下一位；
+   * - 当前没有在播音乐时，直接解析并开始播放；
+   * - 仅用户端在「一起听」开启时的插播操作写入轻量 <turn_event> 锚点，Psyber 自身调用不写锚点。
+   */
+  async enqueueNextTrack(
+    track: MusicTrack,
+    opts: { actor: "user" | "resident"; note?: string },
+  ): Promise<MusicPlaybackState> {
+    this.assertEnabled();
+    const nowMs = this.deps.clock.now();
+    const cleanNote = opts.note?.trim() ? truncateCodePoints(opts.note.trim(), 120) : undefined;
+    const baseTrack = sanitizeTrack(track);
+    if (!baseTrack) {
+      throw new MusicError("INVALID_TRACK", "曲目信息不完整或格式无效", 400);
+    }
+    const mergedBase = mergeTrackMeta(this.knownTracks.get(baseTrack.id), baseTrack);
+    const enriched: MusicTrack = {
+      ...mergedBase,
+      addedBy: opts.actor,
+      addedAt: nowMs,
+    };
+    if (cleanNote) {
+      enriched.addedNote = cleanNote;
+    } else {
+      // 用户或 Psyber 重新排入该曲且未附备注时，绝不沿用上一轮点歌人的旧附言
+      delete enriched.addedNote;
+    }
+    this.knownTracks.set(enriched.id, enriched);
+
+    const cur = this.getState();
+    const emitter: "client" | "agent" = opts.actor === "resident" ? "agent" : "client";
+
+    if (!cur.currentTrack || cur.soundTrackMode !== "music") {
+      const resolved = enriched.streamUrl
+        ? enriched
+        : await this.resolveTrack(enriched.id, enriched);
+      const finalTrack: MusicTrack = {
+        ...resolved,
+        addedBy: opts.actor,
+        addedAt: nowMs,
+      };
+      if (cleanNote) {
+        finalTrack.addedNote = cleanNote;
+      } else {
+        delete finalTrack.addedNote;
       }
+      const nextQueue = [finalTrack, ...cur.queue.filter((t) => t.id !== finalTrack.id)].slice(0, 100);
+      const nextState = await this.updateState(
+        {
+          soundTrackMode: "music",
+          currentTrack: finalTrack,
+          queue: nextQueue,
+          isPlaying: true,
+          positionSec: 0,
+          durationSec: finalTrack.durationSec ?? 0,
+          reason: cleanNote ?? null,
+        },
+        { emitter },
+      );
+      if (opts.actor === "user" && nextState.listenTogether) {
+        this.deps.onUserListenTogetherAnchor?.({
+          kind: "music.relay_queued",
+          content: `往一起听队列排了 ${finalTrack.artist}《${finalTrack.title}》`,
+          metadata: {
+            trackId: finalTrack.id,
+            trackTitle: finalTrack.title,
+            artist: finalTrack.artist,
+            ...(cleanNote ? { note: cleanNote } : {}),
+          },
+        });
+      }
+      return nextState;
     }
 
-    return this.getState();
+    const curId = cur.currentTrack.id;
+    const baseQueue = cur.queue.some((t) => t.id === curId) ? [...cur.queue] : [cur.currentTrack, ...cur.queue];
+    const withoutDup = baseQueue.filter((t, idx) => t.id !== enriched.id || (t.id === curId && idx === baseQueue.findIndex((x) => x.id === curId)));
+    const curIdx = withoutDup.findIndex((t) => t.id === curId);
+    const insertIdx = curIdx >= 0 ? curIdx + 1 : 0;
+    withoutDup.splice(insertIdx, 0, enriched);
+    const nextQueue = withoutDup.slice(0, 100);
+
+    const nextState = await this.updateState(
+      { queue: nextQueue },
+      {
+        emitter,
+        // 标记为纯队列插入，客户端仅更新 queue，避免打断缓冲、误唤醒副设备或回拽进度
+        ...(opts.actor === "resident" ? { broadcastMeta: { queueOnly: true } } : {}),
+      },
+    );
+    if (opts.actor === "user" && nextState.listenTogether) {
+      this.deps.onUserListenTogetherAnchor?.({
+        kind: "music.relay_queued",
+        content: `往一起听队列下一首排了 ${enriched.artist}《${enriched.title}》`,
+        metadata: {
+          trackId: enriched.id,
+          trackTitle: enriched.title,
+          artist: enriched.artist,
+          ...(cleanNote ? { note: cleanNote } : {}),
+        },
+      });
+    }
+    return nextState;
   }
 
   async search(query: string, source: "all" | "local" | "netease" = "all", limit = 15): Promise<MusicTrack[]> {
@@ -765,8 +933,15 @@ export class MusicService {
     if (!resolved) {
       throw new MusicError("TRACK_NOT_FOUND", `未找到曲目 ${clean}`, 404);
     }
-    this.knownTracks.set(resolved.id, resolved);
-    return resolved;
+    // 保留队列中的接力元数据（点歌人 / 附言 / 时间），同时确保新解析的音频直链与歌词始终优先
+    const merged: MusicTrack = {
+      ...(hint?.addedBy ? { addedBy: hint.addedBy } : {}),
+      ...(hint?.addedNote ? { addedNote: hint.addedNote } : {}),
+      ...(hint?.addedAt !== undefined ? { addedAt: hint.addedAt } : {}),
+      ...resolved,
+    };
+    this.knownTracks.set(merged.id, merged);
+    return merged;
   }
 
   async resolveLocalFile(trackId: string): Promise<LocalTrackFile | null> {
@@ -1165,39 +1340,93 @@ export class MusicService {
       if (s.soundTrackMode === "noise") {
         if (s.isPlaying && nowMs - s.updatedAt <= MUSIC_NOISE_PLAYING_STALE_MS) {
           const label = NOISE_LABELS[s.activeNoiseTrack] ?? s.activeNoiseTrack;
-          lines.push(`唱片角正在播放氛围白噪：${label}`);
+          lines.push(s.listenTogether ? `一起听 · 氛围白噪：${label}` : `唱片角正在播放氛围白噪：${label}`);
         }
       } else if (
         s.currentTrack &&
         (!s.isPlaying || nowMs - s.updatedAt <= MUSIC_TRACK_PLAYING_STALE_MS)
       ) {
         const statusText = s.isPlaying ? "正在播放" : "刚暂停";
-        const reasonSuffix = s.reason ? `（推荐语：${escapeMusicTagText(s.reason)}）` : "";
+        const artist = escapeMusicTagText(s.currentTrack.artist);
+        const title = escapeMusicTagText(s.currentTrack.title);
         const isPodcast =
           s.currentTrack.resourceType === "program" ||
           s.currentTrack.id.startsWith("netease_dj:") ||
           s.currentTrack.id.startsWith("rss_ep:");
-        if (isPodcast) {
+
+        if (!s.listenTogether) {
+          // 单人听歌模式：只留极薄一行（不展开歌词窗、进度与队列，避免日常听歌刷屏）
+          const reasonSuffix = s.reason ? `（附言：${escapeMusicTagText(s.reason)}）` : "";
+          lines.push(
+            isPodcast
+              ? `唱片角${statusText}播客：${artist}《${title}》${reasonSuffix}`
+              : `唱片角${statusText}：${artist}《${title}》${reasonSuffix}`,
+          );
+        } else {
+          // 一起听模式（递给 Psyber 的那只耳机）：歌曲元信息 + 进度 + 点歌人/附言 + 3句双语歌词窗 + 接力待播队列
+          const albumSuffix = s.currentTrack.album
+            ? `（专辑：${escapeMusicTagText(s.currentTrack.album)}）`
+            : "";
           const totalSec = s.durationSec || s.currentTrack.durationSec || 0;
           const progressSuffix =
             totalSec > 0
-              ? ` · 进度 ${formatClockTime(s.positionSec)} / ${formatClockTime(totalSec)}`
+              ? ` · ${formatClockTime(s.positionSec)} / ${formatClockTime(totalSec)}`
               : s.positionSec > 0
-                ? ` · 进度 ${formatClockTime(s.positionSec)}`
+                ? ` · ${formatClockTime(s.positionSec)}`
                 : "";
+          const queuedBySuffix =
+            s.currentTrack.addedBy === "resident"
+              ? " · 你排的歌"
+              : s.currentTrack.addedBy === "user"
+                ? " · 对方排的歌"
+                : "";
+          const activeNote = s.reason ?? s.currentTrack.addedNote ?? null;
+          const noteSuffix = activeNote ? `（附言：${escapeMusicTagText(activeNote)}）` : "";
           lines.push(
-            `唱片角${statusText}播客：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${progressSuffix}`,
+            `一起听 · ${statusText}${isPodcast ? "播客" : ""}：${artist}《${title}》${albumSuffix}${progressSuffix}${queuedBySuffix}${noteSuffix}`,
           );
-        } else {
-          const win = getLyricWindow(s.currentTrack.lrcText, s.positionSec);
-          const lyricParts: string[] = [];
-          if (win?.previous) lyricParts.push(`上句「${escapeMusicTagText(win.previous)}」`);
-          if (win?.current) lyricParts.push(`此刻「${escapeMusicTagText(win.current)}」`);
-          if (win?.next) lyricParts.push(`下句「${escapeMusicTagText(win.next)}」`);
-          const lyricSuffix = lyricParts.length > 0 ? ` · 歌词：${lyricParts.join(" / ")}` : "";
-          lines.push(
-            `唱片角${statusText}：${escapeMusicTagText(s.currentTrack.artist)}《${escapeMusicTagText(s.currentTrack.title)}》${reasonSuffix}${lyricSuffix}`,
-          );
+
+          if (!isPodcast) {
+            const win = getLyricWindow(
+              s.currentTrack.lrcText,
+              s.positionSec,
+              s.currentTrack.tlyricText,
+            );
+            const lyricParts: string[] = [];
+            if (win?.previous) lyricParts.push(`上句「${escapeMusicTagText(win.previous)}」`);
+            if (win?.current) {
+              const trans = win.currentTranslated
+                ? `（译「${escapeMusicTagText(win.currentTranslated)}」）`
+                : "";
+              lyricParts.push(`此刻「${escapeMusicTagText(win.current)}」${trans}`);
+            }
+            if (win?.next) lyricParts.push(`下句「${escapeMusicTagText(win.next)}」`);
+            if (lyricParts.length > 0) {
+              lines.push(`歌词：${lyricParts.join(" / ")}`);
+            }
+          }
+
+          if (s.queue.length > 1) {
+            const curIdx = s.queue.findIndex((t) => t.id === s.currentTrack!.id);
+            const upcoming =
+              curIdx >= 0 ? s.queue.slice(curIdx + 1, curIdx + 4) : s.queue.slice(0, 3);
+            if (upcoming.length > 0) {
+              const queueDesc = upcoming
+                .map((t, i) => {
+                  const who =
+                    t.addedBy === "resident"
+                      ? "你排"
+                      : t.addedBy === "user"
+                        ? "对方排"
+                        : "";
+                  const qNote = t.addedNote ? `「${escapeMusicTagText(t.addedNote)}」` : "";
+                  const tag = who || qNote ? `（${[who, qNote].filter(Boolean).join(" · ")}）` : "";
+                  return `${i + 1}. ${escapeMusicTagText(t.artist)}《${escapeMusicTagText(t.title)}》${tag}`;
+                })
+                .join("；");
+              lines.push(`接力待播：${queueDesc}`);
+            }
+          }
         }
       }
     }
@@ -1340,7 +1569,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
     tier: 3,
     security: "auto",
     description:
-      "给对方递歌、直接点播或控制内置唱片角。对话中自然分享/推荐歌曲请传 delivery=\"hand_over\"（默认，持久化递歌卡不打断当前播放）；仅当对方明确要求「帮我放一首 XX」「切歌」「暂停」「开白噪音」时传 delivery=\"direct\" 或对应 action/noise_track。自己想听歌请用 music_listen。",
+      "给对方递歌、往一起听接力队列插播下一首、直接点播或控制内置唱片角。开启「一起听」时默认 delivery=\"queue_next\"（悄悄插到下一首不打断当前歌）；未开一起听时默认 delivery=\"hand_over\"（递歌卡不打断当前播放）；仅当对方明确要求立刻切播或暂停/切歌/开白噪音时传 delivery=\"direct\" 或对应 action/noise_track。自己想听歌请用 music_listen。",
     tags: ["music", "play", "handover", "noise", "ambient", "放歌", "递歌", "点歌", "白噪音", "唱片", "切歌"],
     parameters: {
       type: "object",
@@ -1374,9 +1603,9 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
         },
         delivery: {
           type: "string",
-          enum: ["hand_over", "direct"],
+          enum: ["hand_over", "queue_next", "direct"],
           description:
-            "投递方式（默认 hand_over）：hand_over 持久化递歌卡给对方不打断播放；direct 立刻切播对方扬声器（仅在明确要求放歌/一起听时使用）",
+            "投递方式：一起听开启时默认 queue_next（悄悄排到接力队列下一首，不打断当前播放）；未开一起听时默认 hand_over（持久化递歌卡）；direct 立刻切播（仅在明确要求立刻放/切歌时使用）",
         },
         note: {
           type: "string",
@@ -1447,7 +1676,16 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             ? args.track_id.trim()
             : "";
       const query = typeof args.query === "string" ? args.query.trim() : "";
-      const delivery: MusicPlayDelivery = args.delivery === "direct" ? "direct" : "hand_over";
+      const delivery: MusicPlayDelivery =
+        args.delivery === "direct"
+          ? "direct"
+          : args.delivery === "queue_next"
+            ? "queue_next"
+            : args.delivery === "hand_over"
+              ? "hand_over"
+              : service.getState().listenTogether
+                ? "queue_next"
+                : "hand_over";
 
       try {
         let targetTrack: MusicTrack | null = null;
@@ -1459,7 +1697,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             };
           }
           const known = service.getKnownTrack(rawId);
-          if (delivery === "hand_over" && known) {
+          if ((delivery === "hand_over" || delivery === "queue_next") && known) {
             targetTrack = known;
           } else {
             targetTrack = await service.resolveTrack(rawId, known);
@@ -1470,7 +1708,7 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
             return { ok: false, output: `没有搜到「${query}」，换个关键词试试？` };
           }
           targetTrack =
-            delivery === "hand_over"
+            delivery === "hand_over" || delivery === "queue_next"
               ? found[0]!
               : await service.resolveTrack(found[0]!.id, found[0]!);
         } else {
@@ -1506,6 +1744,20 @@ export function registerMusicTools(registry: ToolRegistry, service: MusicService
           return {
             ok: true,
             output: `已把 ${handover.artist} - 《${handover.title}》 递到对话与对方唱片机（未打断当前播放，id=${handover.id}${handover.note ? `，附言：「${handover.note}」` : ""}）。`,
+          };
+        }
+
+        if (delivery === "queue_next") {
+          const nextState = await service.enqueueNextTrack(targetTrack, {
+            actor: "resident",
+            note,
+          });
+          const startedNow = nextState.currentTrack?.id === targetTrack.id;
+          return {
+            ok: true,
+            output: startedNow
+              ? `当前没有在播歌曲，已直接放上：${targetTrack.artist} - 《${targetTrack.title}》${note ? `（${note}）` : ""}`
+              : `已悄悄插到接力队列下一首：${targetTrack.artist} - 《${targetTrack.title}》${note ? `（附言：「${note}」）` : ""}（未打断当前播放）`,
           };
         }
 

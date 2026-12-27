@@ -32,6 +32,10 @@ export interface MusicTrack {
   /** 音频是否为受限试听片段或需 VIP 付费 */
   isTrial?: boolean;
   requiresVip?: boolean;
+  /** 共享接力队列元数据（Spec 13 Phase 4） */
+  addedBy?: "user" | "resident";
+  addedNote?: string;
+  addedAt?: number;
 }
 
 export interface MusicPlaylistSummary {
@@ -54,6 +58,10 @@ export interface MusicPlaybackState {
   playMode: MusicPlayMode;
   positionSec: number;
   durationSec: number;
+  /** 是否处于「一起听」模式（共享接力队列 + 完整耳机上下文） */
+  listenTogether: boolean;
+  /** 本次开启「一起听」的时间戳（毫秒），未开启时为 null */
+  listenTogetherSince: number | null;
   /** Psyber 选歌或换歌时附带的简短理由 */
   reason: string | null;
   /** 防回环字段：client 表示客户端本地操作同步，agent 表示 Psyber 主动点歌/控播 */
@@ -134,7 +142,7 @@ export type MusicHandoverStatus = "pending" | "accepted" | "dismissed";
 
 export type MusicHandoverAction = "accept" | "dismiss";
 
-export type MusicPlayDelivery = "hand_over" | "direct";
+export type MusicPlayDelivery = "hand_over" | "queue_next" | "direct";
 
 export interface ResidentPlaybackState {
   status: "listening" | "idle";
