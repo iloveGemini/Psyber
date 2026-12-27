@@ -132,7 +132,7 @@ function resolveCardKind(space: string, relPath: string, rawKindInput: unknown):
   return defaultKindForSpace(space, relPath);
 }
 
-function splitFrontmatter(markdown: string): { yamlText: string | null; body: string } {
+export function splitFrontmatter(markdown: string): { yamlText: string | null; body: string } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
   if (!match) {
     return { yamlText: null, body: markdown };

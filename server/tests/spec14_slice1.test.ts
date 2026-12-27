@@ -9,9 +9,18 @@ import type { DecisionClient, DecisionRequest, DecisionResponse } from "../src/c
 import { readPrompt } from "../src/core/prompts.ts";
 import { bootPsyberRuntime } from "../src/index.ts";
 import {
+  LESSON_MOOD_VALUES,
+  LESSON_SITUATION_VALUES,
+  hasValidLessonSlots,
+  lessonSlotSignature,
+  parseLessonSlots,
+} from "../src/memory/lesson_slots.ts";
+import {
   classifyVagueLessonTrigger,
+  loadLessonSlotsMap,
   renderMemoryRadarBlock,
   runMemoryRadar,
+  scanInvalidLessonSlotFindings,
   scanOverlappingLessonTriggerFindings,
   scanVagueLessonTriggerFindings,
 } from "../src/memory/radar.ts";
@@ -65,19 +74,37 @@ describe("Spec 14 Slice 1 · lessons/ 写作规范提示词", () => {
     expect(reflectPrompt.body).toContain("动作差值");
     expect(reflectPrompt.body).toContain("删除测试");
     expect(reflectPrompt.body).toContain("150–400");
-    expect(reflectPrompt.body).toContain("无硬伤不微调");
+    expect(reflectPrompt.body).not.toContain("无硬伤不微调");
     expect(reflectPrompt.body).toContain("先删 → 再改 → 再移 → 最后加");
     expect(reflectPrompt.body).toContain("等价选更短");
 
     expect(schemaRaw).toContain("version: 9");
-    expect(schemaPrompt.body).toContain("可观测线索");
+    expect(schemaPrompt.body).toContain("明确的情绪/互动状态");
+    expect(schemaPrompt.body).toContain("when_mood");
+    expect(schemaPrompt.body).toContain("when_situation");
     expect(schemaPrompt.body).toContain("删除测试");
     expect(schemaPrompt.body).toContain("150–400");
+
+    // 单一真相源校验：_memory-schema.md 中列出的 when_mood / when_situation 枚举必须与 lesson_slots.ts 完全一致
+    const moodLine = schemaPrompt.body
+      .split("\n")
+      .find((line) => line.includes("- `when_mood`："));
+    const situationLine = schemaPrompt.body
+      .split("\n")
+      .find((line) => line.includes("- `when_situation`："));
+    expect(moodLine).toBeDefined();
+    expect(situationLine).toBeDefined();
+    const extractEnumIds = (line: string, fieldName: string): string[] =>
+      [...line.matchAll(/`([a-z_]+)`/g)]
+        .map((m) => m[1]!)
+        .filter((id) => id !== fieldName);
+    expect(extractEnumIds(moodLine!, "when_mood")).toEqual([...LESSON_MOOD_VALUES]);
+    expect(extractEnumIds(situationLine!, "when_situation")).toEqual([...LESSON_SITUATION_VALUES]);
   });
 });
 
 describe("Spec 14 Slice 1 · Radar 0-token 泛化旧 lesson 巡检（vague_lesson_trigger）", () => {
-  test("classifyVagueLessonTrigger 精准拦截缺失/过短/纯抽象泛词，放行具体可观测线索", () => {
+  test("classifyVagueLessonTrigger 精准拦截缺失/过短/无区分度泛词，放行具体可观测线索与明确情绪分歧状态", () => {
     // 缺失 / 空白
     expect(classifyVagueLessonTrigger(null)).toMatchObject({ vague: true, category: "missing" });
     expect(classifyVagueLessonTrigger("   ")).toMatchObject({ vague: true, category: "missing" });
@@ -86,14 +113,16 @@ describe("Spec 14 Slice 1 · Radar 0-token 泛化旧 lesson 巡检（vague_lesso
     expect(classifyVagueLessonTrigger("任何时候")).toMatchObject({ vague: true, category: "too_short" });
     expect(classifyVagueLessonTrigger("聊天时")).toMatchObject({ vague: true, category: "too_short" });
     expect(classifyVagueLessonTrigger("日常闲聊时")).toMatchObject({ vague: true, category: "too_short" });
-    expect(classifyVagueLessonTrigger("心情不好时")).toMatchObject({ vague: true, category: "too_short" });
 
-    // 长度 >= 6 但纯抽象泛词
-    expect(classifyVagueLessonTrigger("对方心情不好时")).toMatchObject({ vague: true, category: "abstract" });
-    expect(classifyVagueLessonTrigger("沟通有分歧的时候")).toMatchObject({ vague: true, category: "abstract" });
+    // 长度 >= 6 但纯无区分度泛词
     expect(classifyVagueLessonTrigger("平时日常聊天的时候")).toMatchObject({ vague: true, category: "abstract" });
-    expect(classifyVagueLessonTrigger("日常闲聊或心情不好时")).toMatchObject({ vague: true, category: "abstract" });
-    expect(classifyVagueLessonTrigger("当对方不开心或焦虑的时候")).toMatchObject({ vague: true, category: "abstract" });
+    expect(classifyVagueLessonTrigger("日常闲聊或日常沟通时")).toMatchObject({ vague: true, category: "abstract" });
+    expect(classifyVagueLessonTrigger("任何时候或所有场景下")).toMatchObject({ vague: true, category: "abstract" });
+
+    // 明确情绪/分歧状态（交由 Slice 3 高置信语义态承接）-> 不误报
+    expect(classifyVagueLessonTrigger("对方心情不好时").vague).toBe(false);
+    expect(classifyVagueLessonTrigger("沟通有分歧的时候").vague).toBe(false);
+    expect(classifyVagueLessonTrigger("当对方不开心或焦虑的时候").vague).toBe(false);
 
     // 具体可观测线索 -> 不误报
     expect(classifyVagueLessonTrigger("一起看电影（cowatch）暂停或对方感叹画面时").vague).toBe(false);
@@ -116,10 +145,10 @@ describe("Spec 14 Slice 1 · Radar 0-token 泛化旧 lesson 巡检（vague_lesso
       "lessons/short-trigger.md",
       `---\ntitle: 经验·太短\nstatus: active\ncreated: 2026-12-02\nupdated: 2026-12-02\nwhen_to_recall: 聊天时\n---\n\n具体做法。\n`,
     );
-    // 3. 纯抽象泛词 -> 命中
+    // 3. 纯无区分度泛词 -> 命中
     await ctx.tools.write(
       "lessons/abstract-trigger.md",
-      `---\ntitle: 经验·太泛\nstatus: active\ncreated: 2026-12-03\nupdated: 2026-12-03\nwhen_to_recall: 对方心情不好或沟通有分歧的时候\n---\n\n具体做法。\n`,
+      `---\ntitle: 经验·太泛\nstatus: active\ncreated: 2026-12-03\nupdated: 2026-12-03\nwhen_to_recall: 平时日常闲聊或日常沟通的时候\n---\n\n具体做法。\n`,
     );
     // 4. 具体可观测触发 -> 不命中
     await ctx.tools.write(
@@ -269,6 +298,140 @@ describe("Spec 14 Slice 1 · Radar 0-token 泛化旧 lesson 巡检（vague_lesso
     expect(weeklyRes.renderedBlock).toContain("[经验触发高度重合 / 可考虑合并或划清边界]");
     expect(weeklyRes.renderedBlock).toContain("lessons/cowatch-a.md");
     expect(weeklyRes.renderedBlock).toContain("lessons/cowatch-b.md");
+  });
+
+  test("when_mood / when_situation 解析、合法槽位免检短触发、写卡软提醒与 Radar 槽位撞车/未知枚举体检", async () => {
+    // 1. parseLessonSlots 宽容解析与签名
+    const parsedSingle = parseLessonSlots({
+      when_mood: "LOW",
+      when_situation: ["venting", "Venting", "bogus_sit"],
+      when_activity: "cowatch",
+    });
+    expect(parsedSingle).toEqual({
+      mood: ["low"],
+      situation: ["venting"],
+      unknown: ["when_situation: bogus_sit"],
+      hasHardFactSlots: true,
+    });
+    expect(hasValidLessonSlots(parsedSingle)).toBe(true);
+    expect(lessonSlotSignature(parsedSingle)).toBe("mood=low;situation=venting");
+    expect(
+      lessonSlotSignature(parseLessonSlots({ when_mood: ["tired", "low"] })),
+    ).toBe(lessonSlotSignature(parseLessonSlots({ when_mood: ["low", "tired"] })));
+    expect(lessonSlotSignature(parseLessonSlots({ when_mood: ["unknown_only"] }))).toBeNull();
+
+    // 2. classifyVagueLessonTrigger：有合法槽位时放行短句，但缺失 when_to_recall 仍拦截；仅未知槽位不豁免
+    const lowSlot = parseLessonSlots({ when_mood: ["low"] });
+    const conflictSlot = parseLessonSlots({ when_situation: ["conflict"] });
+    const unknownOnlySlot = parseLessonSlots({ when_mood: ["sad"] });
+    expect(classifyVagueLessonTrigger("心情不好时", lowSlot).vague).toBe(false);
+    expect(classifyVagueLessonTrigger("吵架时", conflictSlot).vague).toBe(false);
+    expect(classifyVagueLessonTrigger("   ", lowSlot)).toMatchObject({
+      vague: true,
+      category: "missing",
+    });
+    expect(classifyVagueLessonTrigger("心情不好时", unknownOnlySlot)).toMatchObject({
+      vague: true,
+      category: "too_short",
+    });
+
+    // 3. 写卡软提醒 + Radar 端到端
+    ctx = await createTestContext({ initialTimeMs: Date.parse("2026-12-27T12:00:00+08:00") });
+
+    // 短触发 + 合法 when_mood -> 写入无槽位提醒，Radar 不报 vague_lesson_trigger
+    const okWriteA = await ctx.tools.write(
+      "lessons/low-mood-a.md",
+      `---\ntitle: 经验·低落先接住\nstatus: active\ncreated: 2026-12-01\nupdated: 2026-12-01\nwhen_to_recall: 心情不好时\nwhen_mood: [low]\n---\n\n先陪着听，不急着给方案。\n`,
+    );
+    expect(okWriteA.ok).toBe(true);
+    expect(okWriteA.output).not.toContain("不在可选值内");
+
+    // 另一张字面完全不同但同样只填 when_mood: [low] 的卡 -> 命中槽位撞车
+    const okWriteB = await ctx.tools.write(
+      "lessons/low-mood-b.md",
+      `---\ntitle: 经验·委屈时别讲道理\nstatus: active\ncreated: 2026-12-02\nupdated: 2026-12-02\nwhen_to_recall: 对方委屈闷闷不乐的时候\nwhen_mood: [low]\n---\n\n克制不翻旧账、不顺手讲道理。\n`,
+    );
+    expect(okWriteB.ok).toBe(true);
+
+    // 同样 when_mood: [low]，但带了硬事实槽位 when_time -> 已区分，不与上面两张报槽位撞车
+    await ctx.tools.write(
+      "lessons/low-mood-night.md",
+      `---\ntitle: 经验·深夜情绪崩盘\nstatus: active\ncreated: 2026-12-03\nupdated: 2026-12-03\nwhen_to_recall: 深夜突然emo睡不着时\nwhen_mood: [low]\nwhen_time: [late_night]\n---\n\n放慢节奏，陪到对方愿意去睡。\n`,
+    );
+
+    // 未知枚举值 -> 不拒写（NG-2），但写入返回值带软提醒，且 Radar 报 invalid_lesson_slot
+    const unknownWrite = await ctx.tools.write(
+      "lessons/unknown-slot.md",
+      `---\ntitle: 经验·写错槽位\nstatus: active\ncreated: 2026-12-04\nupdated: 2026-12-04\nwhen_to_recall: 对方吐槽加班太累想发牢骚时\nwhen_mood: [exhausted]\nwhen_situation: [venting, complaining]\n---\n\n先顺着一起吐槽，不急着劝早睡。\n`,
+    );
+    expect(unknownWrite.ok).toBe(true);
+    expect(unknownWrite.output).toContain("when_mood: exhausted");
+    expect(unknownWrite.output).toContain("when_situation: complaining");
+    expect(unknownWrite.output).toContain("不在可选值内");
+
+    // obsolete 含未知枚举 -> Radar 跳过
+    await ctx.tools.write(
+      "lessons/obsolete-unknown-slot.md",
+      `---\ntitle: 经验·已废止坏槽位\nstatus: obsolete\ncreated: 2026-11-01\nupdated: 2026-11-01\nwhen_to_recall: 对方吐槽加班太累想发牢骚时\nwhen_mood: [bad_value]\n---\n\n旧经验。\n`,
+    );
+
+    const slotsMap = await loadLessonSlotsMap(
+      path.join(ctx.dataDir, "memory"),
+      ctx.index,
+      ctx.clock.now(),
+    );
+    expect(
+      scanVagueLessonTriggerFindings({
+        memoryIndex: ctx.index,
+        nowMs: ctx.clock.now(),
+        lessonSlots: slotsMap,
+      }),
+    ).toEqual([]);
+
+    const invalidFindings = scanInvalidLessonSlotFindings({
+      memoryIndex: ctx.index,
+      nowMs: ctx.clock.now(),
+      lessonSlots: slotsMap,
+    });
+    expect(invalidFindings.length).toBe(1);
+    expect(invalidFindings[0]).toMatchObject({
+      kind: "invalid_lesson_slot",
+      source: "lesson_hygiene",
+      targetPath: "lessons/unknown-slot.md",
+    });
+    expect(invalidFindings[0]!.detail).toContain("when_mood: exhausted");
+    expect(invalidFindings[0]!.detail).toContain("when_situation: complaining");
+
+    const overlapFindings = scanOverlappingLessonTriggerFindings({
+      memoryIndex: ctx.index,
+      nowMs: ctx.clock.now(),
+      lessonSlots: slotsMap,
+    });
+    expect(overlapFindings.length).toBe(1);
+    expect(overlapFindings[0]).toMatchObject({
+      kind: "overlapping_lesson_trigger",
+      source: "lesson_hygiene",
+      newCardPath: "lessons/low-mood-a.md",
+      targetPath: "lessons/low-mood-b.md",
+    });
+    expect(overlapFindings[0]!.detail).toContain("when_mood: low");
+
+    // 非反思 bedtime 屏蔽 invalid_lesson_slot，weekly 雷达完整输出
+    expect(
+      renderMemoryRadarBlock(invalidFindings, { scope: "bedtime", includeOpenBoard: false }),
+    ).toBeNull();
+    const weeklyRes = await runMemoryRadar({
+      db: ctx.db,
+      dataDir: ctx.dataDir,
+      clock: ctx.clock,
+      memoryIndex: ctx.index,
+      scope: "weekly",
+      newCardPaths: [],
+    });
+    expect(weeklyRes.renderedBlock).toContain("[经验触发高度重合 / 可考虑合并或划清边界]");
+    expect(weeklyRes.renderedBlock).toContain("[经验槽位取值无法识别 / 可考虑修正]");
+    expect(weeklyRes.renderedBlock).toContain("lessons/unknown-slot.md");
+    expect(weeklyRes.renderedBlock).not.toContain("[经验触发过于泛化 / 可考虑细化]");
   });
 });
 

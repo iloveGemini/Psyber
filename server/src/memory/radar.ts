@@ -18,8 +18,19 @@ import {
   maxChunkPairSimilarity,
   type EmbeddedCardChunk,
 } from "./embeddings.ts";
-import { effectiveStatus, effectiveWarmth, isCardContentValid } from "./frontmatter.ts";
+import {
+  effectiveStatus,
+  effectiveWarmth,
+  isCardContentValid,
+  splitFrontmatter,
+} from "./frontmatter.ts";
 import { normalizeWikiTitle, type CardIndexRow, type MemoryIndex } from "./index.ts";
+import {
+  hasValidLessonSlots,
+  lessonSlotSignature,
+  parseLessonSlots,
+  type LessonSlots,
+} from "./lesson_slots.ts";
 
 export type RadarScope = "bedtime" | "weekly";
 
@@ -32,7 +43,8 @@ export type RadarFindingKind =
   | "link"
   | "stale"
   | "vague_lesson_trigger"
-  | "overlapping_lesson_trigger";
+  | "overlapping_lesson_trigger"
+  | "invalid_lesson_slot";
 
 export interface RadarFinding {
   kind: RadarFindingKind;
@@ -221,6 +233,7 @@ const FINDING_PRIORITY: Record<RadarFindingKind, number> = {
   stale: 7,
   vague_lesson_trigger: 8,
   overlapping_lesson_trigger: 9,
+  invalid_lesson_slot: 10,
 };
 
 /** 判断路径是否为情景切片（episodes/YYYY/MM/DD/ep-*.md） */
@@ -901,7 +914,7 @@ const VAGUE_LESSON_ABSTRACT_PHRASES = new Set([
   "always",
   "anytime",
   "everyday",
-  // 泛聊天 / 泛沟通
+  // 泛聊天 / 泛沟通（无具体情境或互动状态区分度；明确情绪/分歧由 Slice 3 高置信语义态承接，不再当泛词拦截）
   "聊天",
   "日常聊天",
   "闲聊",
@@ -920,27 +933,6 @@ const VAGUE_LESSON_ABSTRACT_PHRASES = new Set([
   "日常相处",
   "chat",
   "dailychat",
-  // 泛情绪 / 泛分歧（不含可观测活动、时段或行为特征）
-  "心情不好",
-  "心情差",
-  "心情低落",
-  "不开心",
-  "难过",
-  "伤心",
-  "情绪不好",
-  "情绪低落",
-  "情绪波动",
-  "有情绪",
-  "压力大",
-  "烦躁",
-  "焦虑",
-  "沟通有分歧",
-  "有分歧",
-  "意见不同",
-  "意见不合",
-  "吵架",
-  "有矛盾",
-  "起冲突",
 ]);
 
 const TRIGGER_PUNCT_RE = /[\s，,。\.、；;：:！!？?（）()【】\[\]「」『』“”"'~～\-—·]+/g;
@@ -960,9 +952,12 @@ export interface VagueLessonTriggerCheck {
 /**
  * 纯本地 0-token 规则判定 `lessons/` 卡片的 `when_to_recall` 是否缺失、过短（<6 字）或仅由纯抽象泛词组成。
  * 宁缺毋滥：只要任意分句包含具体可观测线索（活动、时段、感知或行为特征），即放行不误报。
+ * 填了合法 `when_mood` / `when_situation` 的卡只检查缺失：“心情不好时”这类短句已由枚举槽位精确声明情境（Spec 14 §3.3），
+ * 再按字数/泛词报“太泛”就是误报。
  */
 export function classifyVagueLessonTrigger(
   whenToRecall: string | null | undefined,
+  slots?: LessonSlots | null,
 ): VagueLessonTriggerCheck {
   const trimmed = (whenToRecall ?? "").trim();
   if (!trimmed) {
@@ -974,6 +969,9 @@ export function classifyVagueLessonTrigger(
     };
   }
   const core = trimmed.replace(TRIGGER_PUNCT_RE, "");
+  if (hasValidLessonSlots(slots)) {
+    return { vague: false, coreLength: core.length };
+  }
   if (core.length < 6) {
     return {
       vague: true,
@@ -986,8 +984,15 @@ export function classifyVagueLessonTrigger(
     .split(TRIGGER_CLAUSE_SPLIT_RE)
     .map((part) => {
       let cleaned = part.replace(TRIGGER_PUNCT_RE, "").toLowerCase();
-      // 最多剥离两层泛前缀/后缀，避免“平时日常闲聊的时候”残留外层修饰
+      // 最多剥离两层泛前缀/后缀，避免“平时日常闲聊的时候”残留外层修饰；
+      // 剥离前先直查词典（含仅去尾字“下”的“所有场景下”），避免“场景下”把“所有场景”裁成“所有”
       for (let i = 0; i < 2; i++) {
+        if (VAGUE_LESSON_ABSTRACT_PHRASES.has(cleaned)) break;
+        const withoutXia = cleaned.replace(/下$/, "");
+        if (withoutXia !== cleaned && VAGUE_LESSON_ABSTRACT_PHRASES.has(withoutXia)) {
+          cleaned = withoutXia;
+          break;
+        }
         const next = cleaned
           .replace(TRIGGER_PREFIX_WRAP_RE, "")
           .replace(TRIGGER_SUFFIX_WRAP_RE, "");
@@ -1018,6 +1023,8 @@ export function scanVagueLessonTriggerFindings(opts: {
   memoryIndex: MemoryIndex;
   nowMs: number;
   maxItems?: number;
+  /** 由 `loadLessonSlotsMap` 预读；缺省时按无槽位处理（兼容纯索引调用） */
+  lessonSlots?: ReadonlyMap<string, LessonSlots>;
 }): RadarFinding[] {
   const { memoryIndex, nowMs } = opts;
   const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 5));
@@ -1032,7 +1039,7 @@ export function scanVagueLessonTriggerFindings(opts: {
   for (const row of memoryIndex.listAllRows()) {
     if (row.space !== "lessons") continue;
     if (!isCardContentValid(row.status) || effectiveWarmth(row, nowMs) !== "warm") continue;
-    const check = classifyVagueLessonTrigger(row.when_to_recall);
+    const check = classifyVagueLessonTrigger(row.when_to_recall, opts.lessonSlots?.get(row.path));
     if (!check.vague) continue;
     const severityRank =
       check.category === "missing" ? 0 : check.category === "too_short" ? 1 : 2;
@@ -1101,30 +1108,39 @@ export function scanOverlappingLessonTriggerFindings(opts: {
   memoryIndex: MemoryIndex;
   nowMs: number;
   maxItems?: number;
+  lessonSlots?: ReadonlyMap<string, LessonSlots>;
 }): RadarFinding[] {
   const { memoryIndex, nowMs } = opts;
   const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 3));
   if (maxItems <= 0) return [];
 
   const entries: Array<{ row: CardIndexRow; tokens: Set<string> }> = [];
+  // 情绪/局面槽位完全相同、且都没有硬事实槽位区分的卡：字面可能完全不同（“低落” vs “心情不好”），
+  // 词元比对查不出来，但 Slice 3 匹配时它们会被同一个门控结果同时触发。
+  const slotGroups = new Map<string, CardIndexRow[]>();
   for (const row of memoryIndex.listAllRows()) {
     if (row.space !== "lessons") continue;
     if (!isCardContentValid(row.status) || effectiveWarmth(row, nowMs) !== "warm") continue;
-    if (classifyVagueLessonTrigger(row.when_to_recall).vague) continue;
+    const slots = opts.lessonSlots?.get(row.path);
+    const signature = slots && !slots.hasHardFactSlots ? lessonSlotSignature(slots) : null;
+    if (signature && row.when_to_recall?.trim()) {
+      const group = slotGroups.get(signature) ?? [];
+      group.push(row);
+      slotGroups.set(signature, group);
+    }
+    if (classifyVagueLessonTrigger(row.when_to_recall, slots).vague) continue;
     const tokens = extractLessonTriggerTokens(row.when_to_recall);
     if (tokens.size < 3) continue;
     entries.push({ row, tokens });
   }
-  if (entries.length < 2) return [];
-
   entries.sort((a, b) => a.row.path.localeCompare(b.row.path));
   const pairs: Array<{
     a: CardIndexRow;
     b: CardIndexRow;
-    jaccard: number;
-    containment: number;
     score: number;
+    detail: string;
   }> = [];
+  const pairKeys = new Set<string>();
 
   for (let i = 0; i < entries.length; i++) {
     const ei = entries[i]!;
@@ -1142,11 +1158,38 @@ export function scanOverlappingLessonTriggerFindings(opts: {
       const containment = small.size > 0 ? intersection / small.size : 0;
       if (jaccard >= 0.5 || containment >= 0.72) {
         const score = Math.min(0.95, Math.max(jaccard, containment * 0.85));
-        pairs.push({ a: ei.row, b: ej.row, jaccard, containment, score });
+        pairKeys.add(`${ei.row.path}\u0000${ej.row.path}`);
+        pairs.push({
+          a: ei.row,
+          b: ej.row,
+          score,
+          detail: `两张经验卡的 when_to_recall 高度重合（重叠度 ${Math.round(Math.max(jaccard, containment) * 100)}%：「${clipText(ei.row.when_to_recall ?? "", 36)}」 vs 「${clipText(ej.row.when_to_recall ?? "", 36)}」）；建议读原文核实，能合并为一张 ≤ 300 字小卡优先合并，否则划清各自触发边界`,
+        });
       }
     }
   }
 
+  for (const group of slotGroups.values()) {
+    if (group.length < 2) continue;
+    group.sort((x, y) => x.path.localeCompare(y.path));
+    const label = formatLessonSlotsLabel(opts.lessonSlots?.get(group[0]!.path));
+    for (let i = 0; i < group.length; i++) {
+      for (let j = i + 1; j < group.length; j++) {
+        const a = group[i]!;
+        const b = group[j]!;
+        if (pairKeys.has(`${a.path}\u0000${b.path}`)) continue;
+        pairs.push({
+          a,
+          b,
+          // 低于文字高度重合（≥0.5 起），槽位相同只说明“会被同一门控结果一起触发”，正文未必重复
+          score: 0.5,
+          detail: `两张经验卡的情绪/局面槽位完全相同（${label}），且都没有活动/时段/感知槽位区分，会被同一门控结果同时触发（「${clipText(a.when_to_recall ?? "", 36)}」 vs 「${clipText(b.when_to_recall ?? "", 36)}」）；建议读原文核实，能合并为一张 ≤ 300 字小卡优先合并，否则补一个区分线索或调整槽位`,
+        });
+      }
+    }
+  }
+
+  if (pairs.length === 0) return [];
   pairs.sort(
     (x, y) =>
       y.score - x.score ||
@@ -1154,7 +1197,7 @@ export function scanOverlappingLessonTriggerFindings(opts: {
       x.b.path.localeCompare(y.b.path),
   );
 
-  return pairs.slice(0, maxItems).map(({ a, b, jaccard, containment, score }) => ({
+  return pairs.slice(0, maxItems).map(({ a, b, score, detail }) => ({
     kind: "overlapping_lesson_trigger" as const,
     score,
     source: "lesson_hygiene" as const,
@@ -1162,8 +1205,92 @@ export function scanOverlappingLessonTriggerFindings(opts: {
     newCardTitle: a.title,
     targetPath: b.path,
     targetTitle: b.title,
-    detail: `两张经验卡的 when_to_recall 高度重合（重叠度 ${Math.round(Math.max(jaccard, containment) * 100)}%：「${clipText(a.when_to_recall ?? "", 36)}」 vs 「${clipText(b.when_to_recall ?? "", 36)}」）；建议读原文核实，能合并为一张 ≤ 300 字小卡优先合并，否则划清各自触发边界`,
+    detail,
   }));
+}
+
+function formatLessonSlotsLabel(slots: LessonSlots | null | undefined): string {
+  if (!slots) return "";
+  const parts: string[] = [];
+  if (slots.mood.length > 0) parts.push(`when_mood: ${[...slots.mood].sort().join(", ")}`);
+  if (slots.situation.length > 0) {
+    parts.push(`when_situation: ${[...slots.situation].sort().join(", ")}`);
+  }
+  return parts.join("；");
+}
+
+/**
+ * 纯本地 0-token 扫描活跃 `lessons/` 中 `when_mood` / `when_situation` 的枚举外取值（Spec 14 §3.3）：
+ * 索引与匹配会直接忽略这些值，卡片因此可能静默失配，所以只读提示修正，绝不拒写或回滚（NG-2）。
+ */
+export function scanInvalidLessonSlotFindings(opts: {
+  memoryIndex: MemoryIndex;
+  nowMs: number;
+  lessonSlots: ReadonlyMap<string, LessonSlots>;
+  maxItems?: number;
+}): RadarFinding[] {
+  const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 3));
+  if (maxItems <= 0) return [];
+  const out: RadarFinding[] = [];
+  const rows = opts.memoryIndex
+    .listAllRows()
+    .filter(
+      (row) =>
+        row.space === "lessons" &&
+        isCardContentValid(row.status) &&
+        effectiveWarmth(row, opts.nowMs) === "warm",
+    )
+    .sort((a, b) => a.path.localeCompare(b.path));
+  for (const row of rows) {
+    const slots = opts.lessonSlots.get(row.path);
+    if (!slots || slots.unknown.length === 0) continue;
+    out.push({
+      kind: "invalid_lesson_slot",
+      score: 0.6,
+      source: "lesson_hygiene",
+      targetPath: row.path,
+      targetTitle: row.title,
+      detail: `槽位取值无法识别（${slots.unknown.join("、")}），系统匹配时会忽略这些值；可选值见 memory_schema 的 when_mood / when_situation，判不准的情境可删掉槽位只留 when_to_recall`,
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * 预读活跃 warm 态 `lessons/` 的 Frontmatter 槽位（Spec 14 §3.3）。
+ * 当前阶段槽位尚未进 `card_index`（随 Slice 3 迁移 v19 入库），周反思前直接读盘；
+ * lessons 卡量小且一周一次，读盘成本可忽略。单卡读取/解析失败直接跳过，不影响其余体检。
+ */
+export async function loadLessonSlotsMap(
+  memoryDir: string,
+  memoryIndex: MemoryIndex,
+  nowMs: number,
+): Promise<Map<string, LessonSlots>> {
+  const map = new Map<string, LessonSlots>();
+  const rows = memoryIndex
+    .listAllRows()
+    .filter(
+      (row) =>
+        row.space === "lessons" &&
+        isCardContentValid(row.status) &&
+        effectiveWarmth(row, nowMs) === "warm",
+    );
+  await Promise.all(
+    rows.map(async (row) => {
+      try {
+        const raw = await fs.readFile(path.join(memoryDir, row.path), "utf8");
+        const { yamlText } = splitFrontmatter(raw);
+        if (yamlText === null) return;
+        const parsed = YAML.parse(yamlText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        map.set(row.path, parseLessonSlots(parsed as Record<string, unknown>));
+      } catch {
+        // 宽容跳过：坏 YAML 或文件刚被移走都不该拖垮整轮雷达
+      }
+    }),
+  );
+  return map;
 }
 
 /**
@@ -1444,6 +1571,7 @@ export function renderMemoryRadarBlock(
     { kinds: ["stale"], header: "[久未更新 / 可考虑淡出]" },
     { kinds: ["vague_lesson_trigger"], header: "[经验触发过于泛化 / 可考虑细化]" },
     { kinds: ["overlapping_lesson_trigger"], header: "[经验触发高度重合 / 可考虑合并或划清边界]" },
+    { kinds: ["invalid_lesson_slot"], header: "[经验槽位取值无法识别 / 可考虑修正]" },
   ];
 
   const lines: string[] = [
@@ -1583,17 +1711,31 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
         nowMs,
       }).catch(() => []),
     ]);
+    const lessonSlots = await loadLessonSlotsMap(memoryDir, opts.memoryIndex, nowMs).catch(
+      () => new Map<string, LessonSlots>(),
+    );
     const vagueLessons = scanVagueLessonTriggerFindings({
       memoryIndex: opts.memoryIndex,
       nowMs,
+      lessonSlots,
     });
     const overlappingLessons = scanOverlappingLessonTriggerFindings({
       memoryIndex: opts.memoryIndex,
       nowMs,
+      lessonSlots,
     });
-    return [...staleThreads, ...staleLessons, ...vagueLessons, ...overlappingLessons].sort(
-      compareFindings,
-    );
+    const invalidLessonSlots = scanInvalidLessonSlotFindings({
+      memoryIndex: opts.memoryIndex,
+      nowMs,
+      lessonSlots,
+    });
+    return [
+      ...staleThreads,
+      ...staleLessons,
+      ...vagueLessons,
+      ...overlappingLessons,
+      ...invalidLessonSlots,
+    ].sort(compareFindings);
   };
 
   if (!opts.decisionClient) {

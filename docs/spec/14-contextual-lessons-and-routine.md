@@ -1,6 +1,6 @@
 # Spec 14 · 情境化经验召回、节假日预告与用户作息基线（Contextual Lessons, Holidays & User Routine）
 
-> **版本**：v0.4（2026-12-27，吸收轻量评估与进化机制：补齐 `reflect.md` 存量修订护栏与 `radar.ts` 触发撞车 0-token 体检，Slice 2 接入 `recall_traces`/`recall_feedback` 行为信号 E0/E1/E2 分级巡检，Slice 3 明确路由评测与正文抽测解耦）
+> **版本**：v0.4（2026-12-27，吸收轻量评估与进化机制：补齐 `reflect.md` 存量修订护栏与 `radar.ts` 触发撞车 0-token 体检，Slice 2 接入 `recall_traces`/`recall_feedback` 行为信号 E0/E1/E2 分级巡检，Slice 3 明确路由评测与正文抽测解耦；新增 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`（§3.3），由 Slice 3 门控判定后精确对接）
 > **上游契约**：[`CAPABILITIES.md`](../CAPABILITIES.md)（C4.1–C4.3, C5.1–C5.2, NG-1, NG-2, NG-4, NG-6）· [`01-engine-tools-prompts.md`](01-engine-tools-prompts.md) §2（三明治上下文）· [`02-memory-execution.md`](02-memory-execution.md) · [`06-pulse-and-wake-gate.md`](06-pulse-and-wake-gate.md) · [`08-client-perception-and-music.md`](08-client-perception-and-music.md)
 > **涉及模块**：`server/src/perception/ambient.ts`、`server/src/perception/hub.ts`、`server/src/perception/habit_profile.ts`（新增）、`server/src/mood/schedule.ts`、`server/src/mood/pulse.ts`、`server/src/core/db.ts`（迁移 `v19`）、`server/src/memory/frontmatter.ts`、`server/src/memory/index.ts`、`server/src/memory/recall.ts`、`server/src/memory/radar.ts`、`server/src/engine/direct.ts`、`server/src/engine/tool_result_folding.ts`、`prompts/reflect.md`、`prompts/_memory-schema.md`、`prompts/recall-gate.md`、`prompts/main.md`、Flutter 感知账本 UI
 
@@ -15,13 +15,14 @@
    - 2027 年法定放假安排落地时严格对照国务院办公厅正式通知逐条核对（绝不凭记忆填写），并支持 `<dataDir>/calendar_overrides.json` 覆盖（支持 `YYYY-MM-DD` 单日与 `MM-DD` 周期增删、关闭或改回普通工作日）与单条容错校验；
    - 补齐「**明天收假上班**」「明天调休补班」「明天开始放假」「明天重要节日/文化节点」四类高价值拐点预告，透传给 `<perception>` 与 `pulse_snapshot`，零硬编码打卡提醒。
 2. **`lessons/` 是人格化的局部 Skill，用「可观测触发 + 动作差值 + 轻量进化闭环」治抽象与膨胀**：
-   - 在 `reflect.md` 与 `_memory-schema.md` 中补强 `lessons/` 专属写作标准、删除测试与**存量修订护栏**（无硬伤不微调、先删 → 再改 → 再移 → 最后加、等价选更短），划清 `core/`（全局底色）与 `lessons/`（特定情境下的具体行为修正）；
-   - 由 `memory/radar.ts` 执行 0-token 静态体检（`vague_lesson_trigger` 泛化触发 + `overlapping_lesson_trigger` 触发撞车 + 既有超长水位提示），并在 Slice 2 接入 `recall_traces`/`recall_feedback` 线上行为信号，按证据强度分级（E0 静态硬伤 < E1 召回异常 < E2 实聊实锤）喂给周反思渐进淘汰或重写。
+   - 在 `reflect.md` 与 `_memory-schema.md` 中补强 `lessons/` 专属写作标准、删除测试与**存量修订护栏**（先删 → 再改 → 再移 → 最后加、等价选更短），划清 `core/`（全局底色）与 `lessons/`（特定情境下的具体行为修正）；
+   - 清晰的情绪/互动局面用 **可选枚举槽位 `when_mood` / `when_situation`**（§3.3）声明，门控判出同一枚举即可精确对上；枚举外的模糊情境仍只写 `when_to_recall`，交给语义裁决；
+   - 由 `memory/radar.ts` 执行 0-token 静态体检（`vague_lesson_trigger` 仅拦无区分度泛词，填了合法槽位的卡免检长度/泛词 + `invalid_lesson_slot` 槽位取值无法识别 + `overlapping_lesson_trigger` 触发撞车（文字重合或槽位完全相同且无其他硬事实槽位区分） + 既有超长水位提示），并在 Slice 2 接入 `recall_traces`/`recall_feedback` 线上行为信号，按证据强度分级（E0 静态硬伤 < E1 召回异常 < E2 实聊实锤）喂给周反思渐进淘汰或重写。
 3. **`lessons/` 分阶段从 `hint_only` 演进到混合固化召回，并用离线回放评测校验**：
    - 普通 `<recalled_memories>` 挂在 **Segment 3（Dynamic Tail）** 阅后即焚，不适合整场活动持续生效的行为准则；但纯 `<lesson_hints>` + 主动 `read` 会多一次工具往返、增加延迟，且在聊天界面露出工具步骤可能触及 NG-4，弱模型也可能出现拒读或滥读；
    - Slice 2 先以 **`hint_only`** 上线跑通索引召回、主动 `read` 固化与会话生命周期闭环；待 Slice 3 接通 `<situation>` 与结构化槽位后，再开启 **`hybrid`**（高置信命中静默追加进 **Segment 2** 一次，读一次管整场、零额外往返、不破 KV Cache、UI 零露出；边界不确定命中仍走 `<lesson_hints>`），避免空档期把不该 pin 的卡硬塞进历史。
 4. **`<situation>` 严格隔离：只服务 `lessons/`，不抬升普通记忆误召回**：
-   - 解决 `recallMemories()` 看不到时段/活动/感知的盲区，同时严格限定 `<situation>` 只参与 `lessons/` 的相关性判断，绝不抬升普通记忆的 `needs_memory`（防止看电影全程每轮都在翻电影相关旧账）；
+   - 解决 `recallMemories()` 看不到时段/活动/感知与情绪/互动状态的盲区，同时严格限定 `<situation>`（含 0-token 硬事实与复用当轮 `Decision` 判出的 `mood` / `situation` 枚举态）只参与 `lessons/` 的相关性判断，绝不抬升普通记忆的 `needs_memory`（防止看电影或情绪低落时每轮都在翻旧账）；
    - 尽量少让 Psyber 手写规则字段（对齐 NG-2）：索引层先从 `when_to_recall` 原文 **0-token 自动提取标签**做宽松候选拉取；仅当手写了结构化槽位时才执行严格「同字段内 OR / 跨字段间 AND」。
 5. **习惯画像严守 NG-6 隐私边界，与设备原始信号前缀分家**：
    - 统计推导出的作息/互动习惯属于新生成的「用户画像」，默认与感知总开关绑定，绝不偷偷默认开启，且必须在客户端**感知账本页面**直接展示并支持一键清除；
@@ -44,16 +45,17 @@
 
 ### 3.1 `lessons/` 写作规范、修订护栏与 Radar 0-token 体检
 
-- **修改 `prompts/reflect.md` 与 `prompts/_memory-schema.md`**，为 `lessons/` 加入「Trigger + Delta + 删除测试」四条自检与**三条存量修订护栏**：
-  1. **`when_to_recall` 必须写可观测线索**：写具体的活动、时间段、感知状态或对话特征（如“一起看电影（cowatch）暂停或对方感叹画面时”、“对方深夜发消息吐槽工作卡壳、回复变短时”），禁用“心情不好时 / 沟通有分歧时 / 日常聊天时”等抽象泛词；
+- **修改 `prompts/reflect.md` 与 `prompts/_memory-schema.md`**，为 `lessons/` 加入「Trigger + Delta + 删除测试」四条自检与**两条存量修订护栏**：
+  1. **`when_to_recall` 必须写可观测线索或明确互动状态**：写具体的活动、时间段、感知状态、对话特征或明确的情绪/互动状态（如“一起看电影（cowatch）暂停或对方感叹画面时”、“对方明显情绪低落或烦躁时”、“双方沟通有分歧时”），禁用“日常聊天时 / 平时闲聊时 / 任何时候 / 所有场景”等无区分度泛词；
   2. **正文必须写清“动作差值（Delta）”**：第一人称明确写出**具体怎么做**与**克制不做哪件事**（可选附一句极短分寸参考），禁止写“多体谅、注意语气”这类正确废话；
   3. **删除测试**：落笔前自问“删掉这条 lesson 后，下次遇到该情境我的回复会与有它时有肉眼可见的区别吗？”无区别则重写具体或放弃落卡；
   4. **长度建议**：单张 `lessons/` 控制在 `150–400` 字以内；
-  5. **存量修订护栏（防膨胀与抖动）**：① **无硬伤不微调**（实聊未出问题、仅换措辞更顺口时不改写，避免无意义刷新 `updated_at` 引发重提）；② **先删 → 再改 → 再移 → 最后加**（先删废话/旧条款，再细化动作差值，已成全局习惯迁入 `core/` 或失效标 `obsolete`，最后才加新细节）；③ **等价选更短**（效果等价时越改越短才保留，触发撞车的两张卡能合为一张 `≤ 300` 字小卡优先合并）。
+  5. **存量修订护栏（防膨胀）**：① **先删 → 再改 → 再移 → 最后加**（先删废话/旧条款，再细化动作差值，已成全局习惯迁入 `core/` 或失效标 `obsolete`，最后才加新细节）；② **等价选更短**（效果等价时越改越短才保留，触发撞车的两张卡能合为一张 `≤ 300` 字小卡优先合并）。
 - **存量老卡 0-token 静态体检（`server/src/memory/radar.ts`，E0 级线索）**：
-  - **`vague_lesson_trigger`**：扫描活跃 `lessons/` 中 `when_to_recall` 缺失、过短（`< 6` 字）或命中纯抽象泛词白名单（如“任何时候 / 日常闲聊 / 心情不好时 / 聊天时”）的旧卡；
-  - **`overlapping_lesson_trigger`**：对通过非泛化校验的活跃 `lessons/` 做 0-token `when_to_recall` 词元重叠比对，标出触发条件高度撞车的经验卡对，提示反思轮合并或划清边界；
-  - 两类线索统一归入 `source: "lesson_hygiene"`，与既有 `buildCoreBudgetWatermark` 偏长经验卡水位提示协同工作，在周反思雷达中共享保底名额且绝不扰动非反思 `bedtime`。
+  - **`vague_lesson_trigger`**：扫描活跃 `lessons/` 中 `when_to_recall` 缺失、过短（`< 6` 字）或仅由无区分度泛词（如“任何时候 / 日常闲聊 / 平时聊天 / 沟通交流”）构成的旧卡；**填了至少一个合法 `when_mood` / `when_situation` 取值的卡只检查 `when_to_recall` 是否缺失**，不再按长度或泛词误报（如“心情不好时”配 `when_mood: [low]`）；
+  - **`invalid_lesson_slot`**：`when_mood` / `when_situation` 出现枚举外取值（§3.3）时提示修正；索引与匹配直接忽略未知值，绝不拒写或回滚（NG-2）；
+  - **`overlapping_lesson_trigger`**：对通过非泛化校验的活跃 `lessons/` 做 0-token `when_to_recall` 词元重叠比对；另外两张卡的情绪/局面槽位集合完全相同、且都没有 `when_activity` / `when_time` / `when_perception` 硬事实槽位区分时也标出（解决“低落 / 心情不好”字面不同但触发一致的漏报），提示反思轮合并或划清边界；
+  - 三类线索统一归入 `source: "lesson_hygiene"`，与既有 `buildCoreBudgetWatermark` 偏长经验卡水位提示协同工作，在周反思雷达中共享保底名额且绝不扰动非反思 `bedtime`。
 
 ### 3.2 `ambient.ts` 节假日三表、明日拐点与覆盖校验
 
@@ -71,6 +73,38 @@
 3. **渲染与透传**：
    - `PerceptionHub.renderContextLine()` 在开启 `ambient.enabled` 时输出 `今日：...`（区分连休、民俗正日与文化节点，避免连续 7 天天天刷同一句）与（若有）`明日：...`；
    - `server/src/index.ts` 组装 `pulse_snapshot` 时，若今日命中民俗正日 / 文化节点 / 假期首日 / 调休补班，或命中明日拐点预告，以 `[公共节日] ...` 附入 `upcomingDates`（与 `core/dates.md` 个人重要日子明确区分）。
+
+### 3.3 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`
+
+**为什么要枚举**：门控判出“对方此刻低落”后，必须有一个确定字段去对上卡片；只靠从 `when_to_recall` 原文猜标签，召回宽但对不准。分工为：**枚举内的清晰局面 → 槽位精确匹配；枚举外的模糊情境 → `when_to_recall` + 语义裁决**。
+
+- **字段语义**：
+  - `when_mood`：对方此刻的**情绪或身心状态**（单人状态）；
+  - `when_situation`：当前的**互动局面**（双方之间的状态）；
+  - 均为可选数组（单个字符串宽容包为数组），仅 `lessons/` 生效；沿用 §5.2 组合规则：**同字段内 OR、已填字段间 AND**，因此两者同填会使触发变窄，写作规范建议一般只填一个（只管情绪安抚的卡填 `when_mood`，明确管回应策略如“先听吐槽别急着给方案”的卡填 `when_situation`）；
+  - `when_to_recall` 仍必填（槽位给机器精确对接，自然语言给语义裁决与人读）。
+- **枚举选取标准**：只看当轮文字即可判断、值与值之间不易混淆、宁漏勿误（判不准留空）、能直接改变回应方式（过删除测试）。
+- **初版枚举（单一真相源：`server/src/memory/lesson_slots.ts`，`_memory-schema.md` 与 Slice 3 `recall-gate.md` 的列表由测试保证同步）**：
+
+| `when_mood` | 判据 |
+| :--- | :--- |
+| `low` | 低落、难过、委屈、失落 |
+| `irritated` | 烦躁、生气（不是冲着 Psyber） |
+| `anxious` | 焦虑、紧张、担心某件事 |
+| `tired` | 明确说累、困、精力耗尽 |
+| `unwell` | 生病、疼痛、身体不适 |
+
+| `when_situation` | 判据 |
+| :--- | :--- |
+| `conflict` | 与 Psyber 有分歧、争论、对 Psyber 不满 |
+| `venting` | 具体吐槽倾诉，要共情不要方案 |
+| `seeking_help` | 明确求建议、求解决办法 |
+| `sharing_news` | 分享好消息、成就、新鲜事 |
+| `leaving` | 明确说要忙、要走、要睡了 |
+
+- **演进规则**：新增取值可随时加；**改名或删除须同时迁移存量卡**，故英文 id 一次定好。
+- **门控准确率验收（Slice 3 开启匹配前必做，手动执行、不进 CI）**：用合成夹具（synthetic fixtures）为每个取值准备 ≥ 10 条正例与易混负例（重点：`venting` vs `seeking_help`、`irritated` vs `conflict`、`tired` vs `leaving`、`tired` vs `unwell`），实跑 `recall-gate` 判定；**单值精确率 ≥ 0.9 才启用该值的精确匹配**，不达标的值合并、改判据或暂时只走语义，不改卡片字段名。
+- **当前阶段（Slice 1）落地范围**：枚举常量、`frontmatter` 宽容解析、写卡时未知取值软提醒、Radar 三项体检；门控判定与召回匹配随 Slice 3 接入。
 
 ---
 
@@ -120,9 +154,9 @@
 
 ## 5. Slice 3 · `<situation>` 情境隔离注入与触发提取
 
-### 5.1 `<situation>` 组装与严格隔离边界
+### 5.1 `<situation>` 组装（硬事实 + 高置信语义态）与严格隔离边界
 
-在 `recallMemories()` 中新增可选入参 `situation?: RecallSituationContext`（由 `direct.ts` 纯内存聚合 `clock`、`ambient.ts`、`cowatch`、`PerceptionHub` 生成）：
+在 `recallMemories()` 中新增可选入参 `situation?: RecallSituationContext`（硬事实由 `direct.ts` 纯内存聚合 `clock`、`ambient.ts`、`cowatch`、`PerceptionHub` 生成；高置信语义态零额外往返复用当轮 `Decision` 判定）：
 
 ```ts
 export interface RecallSituationContext {
@@ -132,14 +166,21 @@ export interface RecallSituationContext {
   activities: string[];          // 如 ["cowatch"] / ["listening"] / ["reading"] / ["writing"]
   perceptionSummary?: string | null;
   perceptionTags?: string[];     // 如 ["desk.coding", "place.work", "weather.rain", "habit.late_up"]
+  mood?: LessonMood[];           // §3.3 枚举，零额外往返由当轮 Decision 高置信判定（仅用于 lessons/ 拉取）
+  situation?: LessonSituation[]; // 同上
 }
 ```
 
+- **硬事实 + 高置信枚举态分层**：
+  - **硬事实层**（`timeSlot` / `dayType` / `activities` / `perceptionTags`）：0-token 纯确定性提取，零延迟、无误判；
+  - **高置信枚举态层**（`mood` / `situation`，取值严格限于 §3.3 枚举）：解决「用户不会字面打出“我心情不好”导致 FTS/向量漏召」的痛点，**复用当轮已有 `recall-gate` `Decision` 调用顺带判定（零额外往返）**；`recall-gate.md` 新增两组多选输出，每个取值写明 `## true` / `## false` 判据，只有正例判据明确命中才输出，否则为空（宁漏勿误）；具体编码（多选 `choice` 或逐值布尔）在门控准确率验收时定；
+  - **降级**：`Decision` 不可用或超时时 `mood = situation = []`，`lessons/` 退回 `when_to_recall` 文本/语义召回，不阻塞主对话；
+  - **留痕与隐私（NG-1 / NG-4 / NG-6）**：判出的枚举态**写入当轮 `recall_traces`**（与命中卡同条，供召回评测条标注与离线回放对比门控准确率），保留与清理随 `recall_traces` 现行口径；**不进**习惯画像、`events` 对话流、前台上下文与聊天 UI，不作为长期情绪标签使用。
 - **严格隔离原则（防止误召回普通记忆）**：
-  - `prompts/recall-gate.md` 的 `# needs_memory` 判据**保持不变**，不受 `<situation>` 抬升（不会因为一直在 `cowatch` 就每轮强行捞电影相关的旧 `episodes/` 或 `threads/`）；
+  - `prompts/recall-gate.md` 的 `# needs_memory` 判据**保持不变**，不受 `<situation>`（含 `semanticStates`）抬升（不会因为一直在 `cowatch` 或情绪低落就每轮强行翻普通旧账）；
   - `<situation>` 仅作用于 `lessons/` 候选召回与 `lessons/` 的 `# card_relevance` 判定；即使普通记忆的 `needs_memory` 判为 `false`，只要本轮存在 `situation_lesson` 命中且未在已读/退避列表内，仍可单独对这几张 `lessons/` 做轻量相关性裁决（最多 3–5 张）。
 - **验收红线与评测解耦**：
-  - **路由层评测**：使用现有 100 轮离线回放评测集（`bun run eval:recall-replay`）专注验收 `when_to_recall`/槽位路由命中率，且开启 `<situation>` 后普通记忆的**安静时误召回率（false positive rate）不得升高**；
+  - **路由层评测**：使用现有 100 轮离线回放评测集（`bun run eval:recall-replay`）专注验收 `when_to_recall`/槽位与语义态路由命中率，且开启 `<situation>` 后普通记忆的**安静时误召回率（false positive rate）不得升高**；
   - **正文层按需抽测（替代重型多子 agent 盲评）**：路由确认无误后，对少数核心或争议 `lessons/`（或修订 `reflect.md` 规范时），按需从历史对话抽 2–3 条真实触发回合跑一次极简 **“带该卡 vs 裸跑”** 离线对照，人工扫一眼验证真·删除测试即可。
 
 ### 5.2 自动提取标签（宽松拉入）+ 可选手写槽位（严格 AND/OR）
@@ -147,10 +188,10 @@ export interface RecallSituationContext {
 为避免让 Psyber 写卡时背诵过多谓词枚举（守住 NG-2），采用「自动提取兜底 + 手写精确约束」双层设计：
 
 1. **自动提取标签（0-token 规则，默认生效，宽松拉入候选池）**：
-   - 索引层（`memory/frontmatter.ts` + `memory/index.ts`）在解析 `lessons/` 时，用轻量关键词映射表从 `when_to_recall` 原文自动提取候选标签（如“一起看电影 / 伴看 / cowatch” → `cowatch`，“听歌 / 放歌” → `listening`，“深夜 / 半夜 / 熬夜” → `late_night`，“写代码 / coding” → `desk.coding`）；
+   - 索引层（`memory/frontmatter.ts` + `memory/index.ts`）在解析 `lessons/` 时，用轻量关键词映射表从 `when_to_recall` 原文自动提取候选标签（如“一起看电影 / 伴看 / cowatch” → `cowatch`，“听歌 / 放歌” → `listening`，“深夜 / 半夜 / 熬夜” → `late_night`，“写代码 / coding” → `desk.coding`，“心情不好 / 低落 / 委屈” → `mood: low`，“沟通分歧 / 吵架 / 有矛盾” → `situation: conflict`）；
    - **重要边界**：自动提取的标签**只用于将卡片宽松拉入 `situation_lesson` 候选池，绝不参与严格的跨字段 AND 过滤**（防止句子里偶现词被误提取后反而把合法卡片拦死）；最终是否命中由 `<situation>` + `recall-gate` 语义裁决。
 2. **可选手写结构化槽位（仅在需要精确限定时手写，严格组合语义）**：
-   - `lessons/` Frontmatter 支持三个可选数组：`when_activity`、`when_time`、`when_perception`；
+   - `lessons/` Frontmatter 支持可选数组：`when_activity`、`when_time`、`when_perception`，以及 §3.3 的 `when_mood`、`when_situation`；
    - **严格组合规则**：**同一字段内为 OR**（任一值命中即该字段满足），**已填写的不同字段之间为 AND**（所有填写了的非空字段必须全部满足才算命中）。
    - 合法示例（情境自洽）：
      ```yaml
@@ -166,7 +207,7 @@ export interface RecallSituationContext {
      ```
      （上例要求：必须正在 `cowatch`，**且**当前处于 `late_night` 或 `evening`。）
 3. **数据库迁移与回退说明（`server/src/core/db.ts`）**：
-   - 当前数据库迁移已至 `v18`，本 Slice 新增 **迁移 `v19`**：为 `card_index` 表增加可空列 `situation_triggers TEXT`（存 JSON `{ manual?: { activities?, times?, perceptions? }, auto?: { activities?, times?, perceptions? } }`）；
+   - 当前数据库迁移已至 `v18`，本 Slice 新增 **迁移 `v19`**：为 `card_index` 表增加可空列 `situation_triggers TEXT`（存 JSON `{ manual?: { activities?, times?, perceptions?, moods?, situations? }, auto?: { activities?, times?, perceptions?, moods?, situations? } }`）；
    - **可回退性**：`card_index` 为 `memory/` Markdown 文件的纯派生索引表，降级回退时可直接忽略该列或清空 `card_index` 后启动重建，零数据丢失风险。
 
 ---
@@ -236,9 +277,10 @@ export interface RecallSituationContext {
 ## 8. 实施切片清单
 
 - [x] **Slice 1（写作规范 + 修订护栏 + 节假日三表 + Radar 静态体检 + 基线评测）**：
-  - 更新 `prompts/reflect.md`（v14）与 `prompts/_memory-schema.md`（v9）（Trigger + Delta + 删除测试 + 150–400 字，及无硬伤不微调 / 先删再改再移最后加 / 等价选更短三条存量修订护栏）；
-  - `server/src/memory/radar.ts` 新增 0-token 静态体检：`vague_lesson_trigger`（泛化触发）与 `overlapping_lesson_trigger`（触发撞车），统一归入 `lesson_hygiene` 并在周反思预留保底名额；
+  - 更新 `prompts/reflect.md`（v14）与 `prompts/_memory-schema.md`（v9）（Trigger + Delta + 删除测试 + 150–400 字，及先删再改再移最后加 / 等价选更短两条存量修订护栏；放行明确情绪低落/沟通分歧类触发词）；
+  - `server/src/memory/radar.ts` 新增 0-token 静态体检：`vague_lesson_trigger`（仅拦缺失/过短/无区分度泛词）与 `overlapping_lesson_trigger`（触发撞车），统一归入 `lesson_hygiene` 并在周反思预留保底名额；
   - 升级 `server/src/perception/ambient.ts`（对照国办发明电〔2026〕10号补齐 2027 法定表、2025–2030 民俗农历表、`MM-DD` 公历文化节点表含平安夜/圣诞/跨年夜等、`calendar_overrides.json` 支持单日与 `MM-DD` 增删/关闭/改回普通工作日及单条容错校验、四类明日拐点预告含「明日收假上班」），透传至 `hub.ts` 与 `pulse_snapshot`；
+  - 新增 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`（§3.3）：`server/src/memory/lesson_slots.ts` 单一真相源、写卡未知取值软提醒、Radar 合法槽位免检长度/泛词 + `invalid_lesson_slot` + 槽位相同撞车；
   - 基线数据沿用 2026-12-27 100 轮离线回放基线（见 `STATE.md`），后续开启 Slice 2/3 前可在部署者本地回放库手动运行 `bun run eval:recall-replay` 对比。
 - [ ] **Slice 2（`lessons/` 两段式 `hint_only` 召回、生命周期闭环与线上行为体检）**：
   - 以 `recall.lessons.deliveryMode = "hint_only"` 落地 Dynamic Tail `<lesson_hints>` 索引召回与主动 `read` 固化；
@@ -247,6 +289,7 @@ export interface RecallSituationContext {
 - [ ] **Slice 3（`<situation>` 情境隔离注入 + 槽位/自动提取 + DB `v19` + 启用 `hybrid` 自动 pin）**：
   - `db.ts` 迁移 `v19` 为 `card_index` 增加 `situation_triggers` 列；
   - `frontmatter.ts` / `memory/index.ts` 实现 `when_to_recall` 0-token 自动标签提取（宽松候选拉取）与可选手写槽位解析（严格同字段 OR / 跨字段 AND）；
+  - 先按 §3.3 跑门控枚举准确率验收（合成夹具、手动执行，单值精确率 ≥ 0.9 才启用），再让 `recall-gate.md` 输出 `mood` / `situation` 并写入 `recall_traces`；
   - `recall.ts` / `direct.ts` / `recall-gate.md` 接入 `<situation>`（严格隔离不抬升普通记忆 `needs_memory`），同时上线 Segment 2 内部 `lesson_pin` 合并渲染（UI/导出/原话检索严格隐藏）并开启 `hybrid` 模式，用 100 轮回放集验收路由层（安静时误召回率不升高且对比 `hybrid` vs `hint_only`），并补齐按需单卡“带卡 vs 裸跑”极简离线抽测。
 - [ ] **Slice 4（User Habit 0-Token 基线 + 客户端账本 UI + `habit.*` 触发器）**：
   - 新增 `server/src/perception/habit_profile.ts`（`workday` 21d / `offday` 56d≥5天、排除主动唤醒后 30m 回复、中位数+IQR、中性措辞、`dataBasis` 区分）；

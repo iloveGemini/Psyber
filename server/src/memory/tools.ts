@@ -24,6 +24,11 @@ import {
   gistSpanFromPath,
 } from "./gist.ts";
 import { MemoryIndex, validateRegistryYaml } from "./index.ts";
+import {
+  LESSON_MOOD_VALUES,
+  LESSON_SITUATION_VALUES,
+  parseLessonSlots,
+} from "./lesson_slots.ts";
 
 export interface ToolResultImage {
   type: "image";
@@ -455,6 +460,14 @@ export class MemoryTools {
         notes.push(
           "提醒：sensitive/ 与 lessons/ 卡片建议填写 when_to_recall 一句话触发提示（规范详见 memory_schema）",
         );
+      }
+      if (rel.startsWith("lessons/") && rel.endsWith(".md")) {
+        const unknownSlots = parseLessonSlots(parsed.rawFrontmatter).unknown;
+        if (unknownSlots.length > 0) {
+          notes.push(
+            `提醒：${unknownSlots.join("、")} 不在可选值内，系统匹配时会忽略；when_mood 可选 ${LESSON_MOOD_VALUES.join(" / ")}，when_situation 可选 ${LESSON_SITUATION_VALUES.join(" / ")}`,
+          );
+        }
       }
     }
     if (normTitle && !isFixedCoreOrIndex) {

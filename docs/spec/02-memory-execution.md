@@ -121,6 +121,7 @@ PSYBER-SEALED-V1
 | `ttl_days` | 仅 `kind: state` 生效（不限目录），缺省 `10` | 正整数（`1..365`，越界或非整数读时宽容回落 `10`） |
 | `expires_at` | 仅 `kind: state` 且 `status === 'active'` 时生效；若未填则按 `config.json` 时区的**日历日加减** `addCalendarDays(baseDate, ttl_days)` 取到期日 `00:00:00` 毫秒戳（免疫夏令时 23h/25h 偏移）：新建或常规 `active` 续编时 `baseDate = createdDate`，由 `disputed`/`faded` 恢复为 `active` 且未显式填 `expires_at` 时 `baseDate` 取当日（`updated` 本地日期）重新计时；`status === 'disputed'` 的卡不设 `expires_at`（写/改时若带，沙箱自动清除并在返回值注明） | `YYYY-MM-DD`（按实例时区当天 `00:00:00` 解析）或毫秒戳 |
 | `when_to_recall` | 缺省 `null`（`lessons/`、`sensitive/` 与持久体验建议必填） | 短自然语言字符串（建议 ≤ 120 字） |
+| `when_mood` / `when_situation` | 仅 `lessons/` 可选，缺省 `[]`；单个字符串宽容包为数组，枚举外取值忽略并在写卡返回值软提醒（不拒写） | 枚举数组，取值见 [Spec 14 §3.3](14-contextual-lessons-and-routine.md)（单一真相源 `server/src/memory/lesson_slots.ts`） |
 | `date_kind` | 缺省 `ordinary` | `ordinary \| celebrate \| gentle \| deadline` |
 | `tags` | 字符串自动包为单元素数组，缺省 `[]`（写时宽松允许为空） | `string[]`（归一化去重后以 JSON 存入 `card_index.tags`） |
 | `source` | 缺省 `live` | `live \| import` |
@@ -367,7 +368,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 
 1. **两个触发时机与职责分工**：
    - **每日睡前 `bedtime` Step 2 之前（`scope: "bedtime"`）**：取当日新增/修改的实质卡片（排除 `index.md` 与 `rf-*.md`），重点扫出 `core/state.md` / `core/open.md` 过时项、前后矛盾、重复专卡、跨天重复苗头以及尚未互链的 `[[短标题]]` 补链建议（`link`）；高置信 `contradiction` / `promote` 摘要同步作为参考上下文送入当日日反思门控 `evaluateReflectGate("daily")` 综合判断，完整线索清单注入 `bedtime` Step 2 尾部 `extraMaterials`（不破坏 Step 1 KV Cache）。
-   - **每周日 `reflect_weekly` 之前（`scope: "weekly"`）**：取自上次周反思 commit 以来变动的实质卡片，聚焦 `promote`、`contradiction`、`redundant`、`obsolete`（不展示 `link`，因 `reflect` 不回改历史 `ep-*.md`），并同步执行 0-token 本地巡检：`stale`（长期线索与显式标注 `decay` 的阶段性经验）以及 `lesson_hygiene`（`vague_lesson_trigger` 扫描活跃 `warm` 态 `lessons/` 中 `when_to_recall` 缺失、过短 `< 6` 字或纯抽象泛化的旧卡，`overlapping_lesson_trigger` 扫描活跃 `lessons/` 间触发条件高度撞车的卡对，仅作只读提示交由反思轮自主细化、合并或标 `status: obsolete`，绝不触发非反思 `bedtime` 轮次）；高置信 `contradiction` / `promote` 摘要同样送入周反思门控，完整线索清单注入周反思 `<memory_radar>`。
+   - **每周日 `reflect_weekly` 之前（`scope: "weekly"`）**：取自上次周反思 commit 以来变动的实质卡片，聚焦 `promote`、`contradiction`、`redundant`、`obsolete`（不展示 `link`，因 `reflect` 不回改历史 `ep-*.md`），并同步执行 0-token 本地巡检：`stale`（长期线索与显式标注 `decay` 的阶段性经验）以及 `lesson_hygiene`（`vague_lesson_trigger` 扫描活跃 `warm` 态 `lessons/` 中 `when_to_recall` 缺失、过短 `< 6` 字或纯抽象泛化的旧卡，`overlapping_lesson_trigger` 扫描活跃 `lessons/` 间触发条件高度撞车的卡对（文字重合或情绪/局面槽位完全相同且无硬事实槽位区分），`invalid_lesson_slot` 提示枚举外槽位取值；填了合法 `when_mood` / `when_situation` 的卡免检长度/泛词，仅作只读提示交由反思轮自主细化、合并或标 `status: obsolete`，绝不触发非反思 `bedtime` 轮次）；高置信 `contradiction` / `promote` 摘要同样送入周反思门控，完整线索清单注入周反思 `<memory_radar>`。
 2. **两路低成本扫描算法（提示词外置 [`prompts/memory-radar.md`](../../prompts/memory-radar.md)，`slot: decision`）**：
    - **路 1 · 看板条目巡检**：解析 `core/state.md` 与 `core/open.md` 的有效列表条目，将近期新卡摘要作输入，单次并行 `DecisionClient.decide` 评估每条的 `board_obsolete` 与 `board_contradiction`（`noul` 双边判据）。
    - **路 2 · 新旧卡片 5 问并行扫描**：
