@@ -10,6 +10,7 @@ import { sanitizeUnicode, type DecisionClient, type DecisionQuestion } from "../
 import type { EmbeddingClient } from "../core/embedding.ts";
 import type { RerankerClient } from "../core/reranker.ts";
 import { readPrompt, stripFrontmatter } from "../core/prompts.ts";
+import { redactSecrets } from "../core/redact.ts";
 import {
   SINGLE_CHUNK_MAX_CHARS,
   buildFocusedChunkExcerpt,
@@ -39,14 +40,22 @@ import {
   type RrfRankList,
   type StructuredTimeFilter,
 } from "./recall_query.ts";
+import {
+  collectVerbatimCandidates,
+  VERBATIM_PATH_PREFIX,
+  type RecalledVerbatim,
+  type VerbatimCandidate,
+} from "./verbatim.ts";
 
 export type {
   EmbeddingClient,
   EntityDirectMatch,
+  RecalledVerbatim,
   RerankerClient,
   RrfFusedItem,
   RrfRankList,
   StructuredTimeFilter,
+  VerbatimCandidate,
 };
 export { fuseRankListsRrf, hasPastCallbackCue, loadEntityDirectMatches, parseStructuredTimeFilter };
 
@@ -56,7 +65,8 @@ export type RecallTrack =
   | "cross_vector"
   | "daily_recent"
   | "linked_hop"
-  | "cold_direct";
+  | "cold_direct"
+  | "verbatim_event";
 
 export interface RecallTurnContext {
   role: "user" | "assistant";
@@ -80,6 +90,8 @@ export interface RecalledCard {
 export interface RecallResult {
   skipped: boolean;
   items: RecalledCard[];
+  /** 经 Decision 精排通过的历史原话证据切片（无裁判或超时时恒为空） */
+  verbatimItems?: RecalledVerbatim[];
   renderedBlock: string | null;
   /** 决策门控输出的 needs_memory 概率（未使用门控时为 null） */
   gateScore?: number | null;
@@ -135,6 +147,7 @@ export interface RecallGateQuestionSpec {
 export interface RecallGatePromptSpec {
   needsMemory: RecallGateQuestionSpec;
   cardRelevance: RecallGateQuestionSpec;
+  eventRelevance: RecallGateQuestionSpec;
   evidenceSufficient: RecallGateQuestionSpec;
   hopNeighborRelevance: RecallGateQuestionSpec;
 }
@@ -160,6 +173,21 @@ const DEFAULT_GATE_CARD_RELEVANCE: RecallGateQuestionSpec = {
       "卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事（尤其是标有 `[冷记忆]` 但对话并未点名或追问此事），强行带入会让回复显得刻意翻旧账。",
   },
 };
+
+const DEFAULT_GATE_EVENT_RELEVANCE: RecallGateQuestionSpec = {
+  instructions:
+    "结合 `<resident_context>` 与 `<conversation>`，判断历史原话切片 `{{event_id}}`（来自 `<verbatim_candidates>`）是否补充了常驻记忆或记忆卡片摘要（若本轮同时提供）里可能遗漏的原话归属（谁提议、谁说的、谁做的）或具体细节，值得在此刻自然参考。",
+  criteria: {
+    true_description:
+      "历史原话切片 `{{event_id}}` 直接回应最后一条 `user` 消息的回指、追问或归责，补充了 `<resident_context>` 与当前已提供候选记忆卡（若有）里没有写清的关键原话、归属（谁说的、谁挑的、谁答应的）或具体事实细节，能明显帮上当下回应或避免记岔。",
+    false_description:
+      "历史原话切片 `{{event_id}}` 与当前话题只是偶然字面撞词；或所含事实已被 `<conversation>` 或 `<resident_context>` 充分覆盖；或涉及个人伤痛、健康、财务、亲密关系等高敏隐私且最后一条 `user` 消息并未主动提及或追问此事（一律判 false，严禁在轻松闲聊中突兀翻出旧伤痛或私密原话）。",
+  },
+};
+
+function escapePromptXml(text: string): string {
+  return text.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
 
 const DEFAULT_GATE_EVIDENCE_SUFFICIENT: RecallGateQuestionSpec = {
   instructions:
@@ -290,7 +318,7 @@ function parseQuestionSection(
 
 export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
   const topHeadingRe =
-    /^#\s+(needs_memory|card_relevance|evidence_sufficient|hop_neighbor_relevance)[ \t]*\r?$/gm;
+    /^#\s+(needs_memory|card_relevance|event_relevance|evidence_sufficient|hop_neighbor_relevance)[ \t]*\r?$/gm;
   const sections = new Map<string, string>();
   const matches: Array<{ name: string; start: number; contentStart: number }> = [];
   let m: RegExpExecArray | null;
@@ -306,6 +334,7 @@ export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
   return {
     needsMemory: parseQuestionSection(sections.get("needs_memory"), DEFAULT_GATE_NEEDS_MEMORY),
     cardRelevance: parseQuestionSection(sections.get("card_relevance"), DEFAULT_GATE_CARD_RELEVANCE),
+    eventRelevance: parseQuestionSection(sections.get("event_relevance"), DEFAULT_GATE_EVENT_RELEVANCE),
     evidenceSufficient: parseQuestionSection(
       sections.get("evidence_sufficient"),
       DEFAULT_GATE_EVIDENCE_SUFFICIENT,
@@ -317,8 +346,9 @@ export function parseRecallGatePrompt(body: string): RecallGatePromptSpec {
   };
 }
 
-function buildNoulQuestion(spec: RecallGateQuestionSpec, cardId?: string): DecisionQuestion {
-  const render = (s: string) => (cardId ? s.replaceAll("{{card_id}}", cardId) : s);
+function buildNoulQuestion(spec: RecallGateQuestionSpec, itemId?: string): DecisionQuestion {
+  const render = (s: string) =>
+    itemId ? s.replaceAll("{{card_id}}", itemId).replaceAll("{{event_id}}", itemId) : s;
   const q: DecisionQuestion = {
     type: "noul",
     instructions: render(spec.instructions),
@@ -339,6 +369,7 @@ async function loadRecallGateInstructions(promptsDir?: string): Promise<RecallGa
   const defaults: RecallGatePromptSpec = {
     needsMemory: DEFAULT_GATE_NEEDS_MEMORY,
     cardRelevance: DEFAULT_GATE_CARD_RELEVANCE,
+    eventRelevance: DEFAULT_GATE_EVENT_RELEVANCE,
     evidenceSufficient: DEFAULT_GATE_EVIDENCE_SUFFICIENT,
     hopNeighborRelevance: DEFAULT_GATE_HOP_NEIGHBOR_RELEVANCE,
   };
@@ -422,6 +453,8 @@ export async function recallMemories(opts: {
   const coldRerankThreshold = Math.max(rerankThreshold, coldCfg.rerankThreshold ?? 0.5);
   const coldDirectTitleRerankThreshold = Math.max(rerankThreshold, 0.42);
   const coldMaxCandidates = Math.max(0, coldCfg.maxCandidates ?? 3);
+  const verbatimCfg = cfg.verbatim ?? DEFAULT_RECALL_CONFIG.verbatim!;
+  const verbatimRerankThreshold = Math.max(rerankThreshold, verbatimCfg.rerankThreshold ?? 0.55);
 
   const effectiveRerankThresholdFor = (cand: {
     row: CardIndexRow;
@@ -626,6 +659,7 @@ export async function recallMemories(opts: {
   }
 
   let selected: CandidateEntry[] = [];
+  let selectedVerbatim: RecalledVerbatim[] = [];
   let gateScore: number | null = null;
   let timedOut = false;
   let decisionTimedOut = false;
@@ -694,8 +728,11 @@ export async function recallMemories(opts: {
   const runRetrievalPass = async (
     activePool: CardIndexRow[],
     coldPool: CardIndexRow[],
+    passTimeFilter: StructuredTimeFilter | null = null,
+    allowVerbatimTimeFallback = true,
   ): Promise<RecallResult | null> => {
     selected = [];
+    selectedVerbatim = [];
     gateScore = null;
     timedOut = false;
     decisionTimedOut = false;
@@ -705,6 +742,91 @@ export async function recallMemories(opts: {
     hop0PoolAnchors = [];
     hopQueryVec = null;
     hopCardChunks = null;
+
+    // 历史原话证据补充轨：严格仅在 Decision 裁判可用时粗筛并随同轮并行精排；无裁判绝不裸奔注入
+    const sensitiveTitleTerms = !sensitiveAllowExternalEmbedding
+      ? allValidNonCore
+          .filter((r) => r.space === "sensitive")
+          .map((r) => extractDirectMatchTitle(r.title))
+          .filter((t): t is string => Boolean(t && t.length >= 2))
+      : [];
+    const rawVerbatimCandidates: VerbatimCandidate[] =
+      verbatimCfg.enabled && gateEnabled && opts.decisionClient
+        ? collectVerbatimCandidates({
+            db,
+            sessionId,
+            nowMs,
+            timeZone: clock.timeZone,
+            searchQuery,
+            rawQuery: query,
+            recentTurns: recentSlice,
+            aliasStopTokens,
+            pastCallbackCue,
+            timeFilter: passTimeFilter,
+            allowTimeFilterFallback: allowVerbatimTimeFallback,
+            recentRecalledPaths: recentPaths,
+            config: verbatimCfg,
+          })
+        : [];
+    // 代码层隐私硬边界：拦截引用私密抽屉 `.sealed` 路径的碎片；默认隔离外部接口时，
+    // 若切片命中已知 `sensitive/` 卡片标题且当前用户句未主动提及该词，则在送往云端 Decision 前直接拦下
+    const verbatimCandidates = rawVerbatimCandidates.filter((v) => {
+      if (/(?:private\/[^\s]*\.sealed|\.sealed\b)/i.test(v.snippet)) return false;
+      if (sensitiveTitleTerms.length > 0) {
+        const lowerSnippet = v.snippet.normalize("NFKC").toLowerCase();
+        if (
+          sensitiveTitleTerms.some(
+            (term) => lowerSnippet.includes(term) && !normalizedQueryLower.includes(term),
+          )
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const appendVerbatimToDecision = (
+      inputParts: string[],
+      questions: Record<string, DecisionQuestion>,
+      promptInst: RecallGatePromptSpec,
+    ): void => {
+      if (verbatimCandidates.length === 0) return;
+      const lines: string[] = [];
+      for (let i = 0; i < verbatimCandidates.length; i++) {
+        const v = verbatimCandidates[i]!;
+        const seqLabel = v.startSeq === v.endSeq ? `#${v.startSeq}` : `#${v.startSeq}–#${v.endSeq}`;
+        lines.push(`[e${i}] ${v.whenLabel} | ${seqLabel} | ${escapePromptXml(clipForGate(v.snippet, 220))}`);
+        questions[`e${i}`] = buildNoulQuestion(promptInst.eventRelevance, `[e${i}]`);
+      }
+      inputParts.push("<verbatim_candidates>", lines.join("\n"), "</verbatim_candidates>");
+    };
+
+    const scoreVerbatimFromAnswers = (
+      answers: Record<string, { noul?: number } | undefined>,
+    ): RecallLogCandidate[] => {
+      if (verbatimCandidates.length === 0) return [];
+      const scoredVerbatims: RecalledVerbatim[] = [];
+      const logEntries: RecallLogCandidate[] = [];
+      for (let i = 0; i < verbatimCandidates.length; i++) {
+        const v = verbatimCandidates[i]!;
+        const score = answers[`e${i}`]?.noul ?? 0;
+        const seqLabel = v.startSeq === v.endSeq ? `#${v.startSeq}` : `#${v.startSeq}–#${v.endSeq}`;
+        logEntries.push({
+          path: `${VERBATIM_PATH_PREFIX}${v.anchorSeq}`,
+          title: `[原话 ${v.whenLabel} ${seqLabel}] ${clipForGate(v.snippet, 48)}`,
+          track: "verbatim_event",
+          semScore: 0,
+          kwScore: v.kwScore,
+          rerankScore: score,
+        });
+        if (score >= verbatimRerankThreshold) {
+          scoredVerbatims.push({ ...v, rerankScore: score });
+        }
+      }
+      scoredVerbatims.sort((a, b) => b.rerankScore - a.rerankScore || b.createdAt - a.createdAt);
+      selectedVerbatim = scoredVerbatims.slice(0, verbatimCfg.maxItems);
+      return logEntries.sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0));
+    };
 
     const allowedPaths = new Set<string>();
     for (const r of activePool) allowedPaths.add(r.path);
@@ -824,7 +946,9 @@ export async function recallMemories(opts: {
 
   const runCatalogScan = async (): Promise<RecallResult | null> => {
     const catalogEntries = getCatalogRowsForScan();
-    if (!opts.decisionClient || catalogEntries.length === 0) return null;
+    if (!opts.decisionClient || (catalogEntries.length === 0 && verbatimCandidates.length === 0)) {
+      return null;
+    }
     try {
       const { promptInst, residentBlock } = await getGateBaseContext();
       const convLines = [
@@ -844,18 +968,19 @@ export async function recallMemories(opts: {
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
       }
 
-      const input = [
+      const inputParts: string[] = [
         ...(residentBlock ? [residentBlock] : []),
         "<conversation>",
         convLines.join("\n"),
         "</conversation>",
-        "<memory_catalog>",
-        catalogLines.join("\n"),
-        "</memory_catalog>",
-      ].join("\n");
+      ];
+      if (catalogLines.length > 0) {
+        inputParts.push("<memory_catalog>", catalogLines.join("\n"), "</memory_catalog>");
+      }
+      appendVerbatimToDecision(inputParts, questions, promptInst);
 
       const res = await opts.decisionClient.decide({
-        input,
+        input: inputParts.join("\n"),
         questions,
         signal: AbortSignal.timeout(decisionTimeoutMs),
       });
@@ -866,9 +991,11 @@ export async function recallMemories(opts: {
         if (pastCallbackCue) {
           callbackBypassedGate = true;
         } else {
+          selectedVerbatim = [];
           return {
             skipped: true,
             items: [],
+            verbatimItems: [],
             renderedBlock: null,
             gateScore,
             timedOut: false,
@@ -904,15 +1031,21 @@ export async function recallMemories(opts: {
       }
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
+      const verbatimLogEntries = scoreVerbatimFromAnswers(res.answers);
       scoredCatalog.sort((a, b) => b.score - a.score);
-      lastTopCandidates = scoredCatalog.slice(0, 8).map((x) => ({
-        path: x.row.path,
-        title: x.row.title,
-        track: x.isCold ? "cold_direct" : "cross_vector",
-        semScore: 0,
-        kwScore: 0,
-        rerankScore: x.score,
-      }));
+      lastTopCandidates = [
+        ...scoredCatalog.slice(0, 6).map((x) => ({
+          path: x.row.path,
+          title: x.row.title,
+          track: x.isCold ? "cold_direct" : "cross_vector",
+          semScore: 0,
+          kwScore: 0,
+          rerankScore: x.score,
+        })),
+        ...verbatimLogEntries.slice(0, 4),
+      ]
+        .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
+        .slice(0, 8);
       hop0PoolAnchors = scoredCatalog
         .filter((x) => !x.isCold)
         .slice(0, 2)
@@ -922,6 +1055,7 @@ export async function recallMemories(opts: {
       timedOut = true;
       decisionTimedOut = true;
       usedDecisionGate = false;
+      selectedVerbatim = [];
       console.warn(
         `[psyber] recall catalog scan failed/timed out, skipping fallback injection:`,
         (err as Error).message,
@@ -932,13 +1066,13 @@ export async function recallMemories(opts: {
   };
 
   // 配置了向量或独立精排模型时，跳过全卡目录直扫（避免截胡向量/精排路线）；
-  // 未配置二者且活跃热卡 <= catalogScanMaxCards 时启用全卡目录直扫（并叠加点名命中的冷卡）绕开 FTS5 字面漏召。
+  // 未配置二者且活跃热卡 <= catalogScanMaxCards 时启用全卡目录直扫（并叠加点名命中的冷卡与原话切片）绕开 FTS5 字面漏召。
   const canCatalogScan =
     !rerankerActive &&
     gateEnabled &&
     Boolean(opts.decisionClient) &&
     catalogScanMaxCards > 0 &&
-    (eligibleForCatalog.length > 0 || eligibleColdRows.length > 0) &&
+    (eligibleForCatalog.length > 0 || eligibleColdRows.length > 0 || verbatimCandidates.length > 0) &&
     eligibleForCatalog.length <= catalogScanMaxCards;
   const shouldCatalogScan = !embeddingActive && canCatalogScan;
 
@@ -1387,6 +1521,8 @@ export async function recallMemories(opts: {
     const runDecisionPoolScoring = async (
       poolSlice: CandidateEntry[],
       includeNeedsMemory: boolean,
+      includeVerbatim = true,
+      preservedVerbatimLogs: RecallLogCandidate[] = [],
     ): Promise<RecallResult | null> => {
       const { promptInst, residentBlock } = await getGateBaseContext();
       const convLines = [
@@ -1420,18 +1556,21 @@ export async function recallMemories(opts: {
         questions[`c${i}`] = buildNoulQuestion(promptInst.cardRelevance, `[c${i}]`);
       }
 
-      const input = [
+      const inputParts: string[] = [
         ...(residentBlock ? [residentBlock] : []),
         "<conversation>",
         convLines.join("\n"),
         "</conversation>",
-        "<candidates>",
-        cardSummaries.join("\n\n"),
-        "</candidates>",
-      ].join("\n");
+      ];
+      if (cardSummaries.length > 0) {
+        inputParts.push("<candidates>", cardSummaries.join("\n\n"), "</candidates>");
+      }
+      if (includeVerbatim) {
+        appendVerbatimToDecision(inputParts, questions, promptInst);
+      }
 
       const res = await opts.decisionClient!.decide({
-        input,
+        input: inputParts.join("\n"),
         questions,
         signal: AbortSignal.timeout(decisionTimeoutMs),
       });
@@ -1443,9 +1582,11 @@ export async function recallMemories(opts: {
           if (pastCallbackCue) {
             callbackBypassedGate = true;
           } else {
+            selectedVerbatim = [];
             return {
               skipped: true,
               items: [],
+              verbatimItems: [],
               renderedBlock: null,
               gateScore,
               timedOut: false,
@@ -1471,15 +1612,23 @@ export async function recallMemories(opts: {
       }
       passed.sort((a, b) => b.finalScore - a.finalScore);
       selected = passed.slice(0, 5);
+      const verbatimLogEntries = includeVerbatim
+        ? scoreVerbatimFromAnswers(res.answers)
+        : preservedVerbatimLogs;
       scoredPool.sort((a, b) => b.score - a.score);
-      lastTopCandidates = scoredPool.slice(0, 8).map((x) => ({
-        path: x.entry.row.path,
-        title: x.entry.row.title,
-        track: x.entry.track,
-        semScore: x.entry.semScore,
-        kwScore: x.entry.kwScore,
-        rerankScore: x.score,
-      }));
+      lastTopCandidates = [
+        ...scoredPool.slice(0, 6).map((x) => ({
+          path: x.entry.row.path,
+          title: x.entry.row.title,
+          track: x.entry.track,
+          semScore: x.entry.semScore,
+          kwScore: x.entry.kwScore,
+          rerankScore: x.score,
+        })),
+        ...verbatimLogEntries.slice(0, 4),
+      ]
+        .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
+        .slice(0, 8);
       hop0PoolAnchors = scoredPool
         .filter((x) => !x.entry.isCold)
         .slice(0, 2)
@@ -1532,17 +1681,19 @@ export async function recallMemories(opts: {
           ...recentSlice.map((m) => `${m.role}: ${clipForGate(m.content, 200)}`),
           `user: ${clipForGate(query, 400)}`,
         ];
-        const gateInput = [
+        const gateInputParts = [
           ...(residentBlock ? [residentBlock] : []),
           "<conversation>",
           convLines.join("\n"),
           "</conversation>",
-        ].join("\n");
+        ];
+        const questions: Record<string, DecisionQuestion> = {
+          needs_memory: buildNoulQuestion(promptInst.needsMemory),
+        };
+        appendVerbatimToDecision(gateInputParts, questions, promptInst);
         return opts.decisionClient.decide({
-          input: gateInput,
-          questions: {
-            needs_memory: buildNoulQuestion(promptInst.needsMemory),
-          },
+          input: gateInputParts.join("\n"),
+          questions,
           signal: AbortSignal.timeout(decisionTimeoutMs),
         });
       };
@@ -1555,6 +1706,7 @@ export async function recallMemories(opts: {
       ]);
 
       let gateFailed = false;
+      let verbatimLogEntries: RecallLogCandidate[] = [];
       if (gateOutcome.status === "fulfilled" && gateOutcome.value) {
         usedDecisionGate = true;
         gateScore = gateOutcome.value.answers.needs_memory?.noul ?? 0.5;
@@ -1562,9 +1714,11 @@ export async function recallMemories(opts: {
           if (pastCallbackCue) {
             callbackBypassedGate = true;
           } else {
+            selectedVerbatim = [];
             return {
               skipped: true,
               items: [],
+              verbatimItems: [],
               renderedBlock: null,
               gateScore,
               timedOut: false,
@@ -1572,12 +1726,14 @@ export async function recallMemories(opts: {
             };
           }
         }
+        verbatimLogEntries = scoreVerbatimFromAnswers(gateOutcome.value.answers);
       } else if (gateOutcome.status === "rejected") {
-        // 门控超时/异常时不绕过门控、也不回落规则/FTS5 胡塞，留空卡片（显式 activityHint 除外）并由轻提醒交主模型自决
+        // 门控超时/异常时不绕过门控、也不回落规则/FTS5 胡塞，留空卡片（显式 activityHint 除外）与原话，由轻提醒交主模型自决
         gateFailed = true;
         timedOut = true;
         decisionTimedOut = true;
         usedDecisionGate = false;
+        selectedVerbatim = [];
         console.warn(
           `[psyber] recall needs_memory gate failed/timed out, skipping fallback injection:`,
           (gateOutcome.reason as Error)?.message ?? String(gateOutcome.reason),
@@ -1603,7 +1759,7 @@ export async function recallMemories(opts: {
             }
           }
           selected = passed.slice(0, 5);
-          lastTopCandidates = orderedItems
+          const cardLogEntries = orderedItems
             .map((item): RecallLogCandidate | null => {
               const c = poolSlice[item.index];
               if (!c) return null;
@@ -1616,7 +1772,9 @@ export async function recallMemories(opts: {
                 rerankScore: item.relevanceScore,
               };
             })
-            .filter((x): x is RecallLogCandidate => x !== null)
+            .filter((x): x is RecallLogCandidate => x !== null);
+          lastTopCandidates = [...cardLogEntries.slice(0, 6), ...verbatimLogEntries.slice(0, 4)]
+            .sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0))
             .slice(0, 8);
           hop0PoolAnchors = orderedItems
             .map((item) => poolSlice[item.index])
@@ -1630,11 +1788,13 @@ export async function recallMemories(opts: {
           );
           if (gateEnabled && opts.decisionClient) {
             try {
-              await runDecisionPoolScoring(poolSlice, false);
+              // 若 runGateOnly 已完成原话打分则不再重复覆盖 selectedVerbatim，同时保留原话候选日志
+              await runDecisionPoolScoring(poolSlice, false, !usedDecisionGate, verbatimLogEntries);
             } catch (decErr) {
               timedOut = true;
               decisionTimedOut = true;
               usedDecisionGate = false;
+              selectedVerbatim = [];
               console.warn(
                 `[psyber] recall decision fallback after reranker failure also failed, skipping fallback injection:`,
                 (decErr as Error).message,
@@ -1643,19 +1803,27 @@ export async function recallMemories(opts: {
             }
           } else {
             timedOut = true;
+            selectedVerbatim = [];
             selected = applyRuleFallback(candidates);
           }
         }
       }
-    } else if (!usedDecisionGate && gateEnabled && !timedOut && opts.decisionClient && candidates.length > 0) {
+    } else if (
+      !usedDecisionGate &&
+      gateEnabled &&
+      !timedOut &&
+      opts.decisionClient &&
+      (candidates.length > 0 || verbatimCandidates.length > 0)
+    ) {
       const poolSlice = buildPoolSlice(candidates, candidatePoolLimit);
       try {
-        const skippedRes = await runDecisionPoolScoring(poolSlice, true);
+        const skippedRes = await runDecisionPoolScoring(poolSlice, true, true);
         if (skippedRes) return skippedRes;
       } catch (err) {
         timedOut = true;
         decisionTimedOut = true;
         usedDecisionGate = false;
+        selectedVerbatim = [];
         console.warn(
           `[psyber] recall decision gate failed/timed out, skipping fallback injection:`,
           (err as Error).message,
@@ -1663,6 +1831,8 @@ export async function recallMemories(opts: {
         selected = selectExplicitActivityFallback();
       }
     } else if (!usedDecisionGate && !decisionTimedOut) {
+      // 无 Decision 裁判时严格不降级注入历史原话，仅对记忆卡片执行规则回退
+      selectedVerbatim = [];
       selected = applyRuleFallback(candidates);
     }
   }
@@ -1688,7 +1858,8 @@ export async function recallMemories(opts: {
       (r) => r.space !== "episodes" || matchesTimeFilter(r, timeFilter, clock.timeZone),
     );
     if (hasScopedEpisode && (scopedWarm.length > 0 || scopedCold.length > 0)) {
-      const skippedScoped = await runRetrievalPass(scopedWarm, scopedCold);
+      // scoped pass 禁止原话轨内部越窗偷跑回落，避免跨天原话错误阻断卡片全集回落
+      const skippedScoped = await runRetrievalPass(scopedWarm, scopedCold, timeFilter, false);
       if (skippedScoped) {
         skippedByGateRes = skippedScoped;
         timeFilterApplied = {
@@ -1696,14 +1867,14 @@ export async function recallMemories(opts: {
           endDay: timeFilter.endDay,
           fallbackToFull: false,
         };
-      } else if (selected.length > 0 || decisionTimedOut) {
+      } else if (selected.length > 0 || selectedVerbatim.length > 0 || decisionTimedOut) {
         timeFilterApplied = {
           startDay: timeFilter.startDay,
           endDay: timeFilter.endDay,
           fallbackToFull: false,
         };
       } else {
-        const skippedFull = await runRetrievalPass(allActive, coldRows);
+        const skippedFull = await runRetrievalPass(allActive, coldRows, null, true);
         if (skippedFull) skippedByGateRes = skippedFull;
         timeFilterApplied = {
           startDay: timeFilter.startDay,
@@ -1712,7 +1883,8 @@ export async function recallMemories(opts: {
         };
       }
     } else {
-      const skippedFull = await runRetrievalPass(allActive, coldRows);
+      // 即使该日尚未整理出 episode 卡，仍把 timeFilter 透传给原话轨（其内部空窗会自动回落全库）
+      const skippedFull = await runRetrievalPass(allActive, coldRows, timeFilter, true);
       if (skippedFull) skippedByGateRes = skippedFull;
       timeFilterApplied = {
         startDay: timeFilter.startDay,
@@ -1721,7 +1893,7 @@ export async function recallMemories(opts: {
       };
     }
   } else {
-    const skippedFull = await runRetrievalPass(allActive, coldRows);
+    const skippedFull = await runRetrievalPass(allActive, coldRows, null);
     if (skippedFull) skippedByGateRes = skippedFull;
   }
 
@@ -2002,8 +2174,9 @@ export async function recallMemories(opts: {
     hopStoppedReason = "budget_full";
   }
 
-  // Step 3: 字符预算裁剪与留痕落库
+  // Step 3: 字符预算裁剪与留痕落库（原话切片使用独立紧凑预算，不挤占核心卡片主预算）
   const recalled: RecalledCard[] = [];
+  const recalledVerbatim: RecalledVerbatim[] = [];
   const lines: string[] = [];
   let usedChars = 0;
 
@@ -2029,11 +2202,31 @@ export async function recallMemories(opts: {
     });
   }
 
+  if (selectedVerbatim.length > 0 && verbatimCfg.charBudget > 0 && verbatimCfg.maxItems > 0) {
+    let usedVerbatimChars = 0;
+    for (const v of selectedVerbatim.slice(0, verbatimCfg.maxItems)) {
+      const remaining = verbatimCfg.charBudget - usedVerbatimChars;
+      if (remaining < 60) break;
+      const seqTag = v.startSeq === v.endSeq ? `#${v.startSeq}` : `#${v.startSeq}–#${v.endSeq}`;
+      const header = `- [历史原话 · ${v.whenLabel}] (${seqTag})\n  `;
+      const bodyBudget = remaining - header.length - 1;
+      if (bodyBudget < 24) break;
+      const body =
+        v.snippet.length <= bodyBudget
+          ? v.snippet
+          : `${v.snippet.slice(0, Math.max(16, bodyBudget - 1))}…`;
+      const entry = `${header}${escapePromptXml(body)}`;
+      lines.push(entry);
+      usedVerbatimChars += entry.length + 1;
+      recalledVerbatim.push({ ...v, snippet: body });
+    }
+  }
+
   if (hopStoppedReason === "expanded" && !recalled.some((r) => r.track === "linked_hop")) {
     hopStoppedReason = "budget_full";
   }
 
-  if (recalled.length > 0) {
+  if (recalled.length > 0 || recalledVerbatim.length > 0) {
     const insert = db.query(
       `INSERT INTO recall_traces (
         turn_id, session_id, query, activity_hint, card_path,
@@ -2063,25 +2256,42 @@ export async function recallMemories(opts: {
         );
         touchAccess.run(nowMs, nowMs, item.path);
       }
+      for (const v of recalledVerbatim) {
+        insert.run(
+          turnId,
+          sessionId,
+          query,
+          matchedActivitySlug,
+          `${VERBATIM_PATH_PREFIX}${v.anchorSeq}`,
+          "verbatim_event",
+          0,
+          v.kwScore,
+          v.rerankScore,
+          v.rerankScore,
+          nowMs,
+        );
+      }
     });
     tx();
   }
 
+  const totalRecalledCount = recalled.length + recalledVerbatim.length;
   const renderedBlock =
     lines.length > 0
       ? decisionTimedOut
-        ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>\n${DECISION_TIMEOUT_RECALL_NOTICE}`
-        : `<recalled_memories note="系统按当前话题检索到的历史笔记片段，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
+        ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段与原话记录，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>\n${DECISION_TIMEOUT_RECALL_NOTICE}`
+        : `<recalled_memories note="系统按当前话题检索到的历史笔记片段与原话记录，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
       : decisionTimedOut
         ? DECISION_TIMEOUT_RECALL_NOTICE
         : null;
 
   const outcome: RecallOutcome =
-    recalled.length > 0
+    totalRecalledCount > 0
       ? "recalled"
       : decisionTimedOut
         ? "decision_timeout"
-        : allValidNonCore.length === 0 || lastTopCandidates.length === 0
+        : (allValidNonCore.length === 0 && lastTopCandidates.length === 0) ||
+            lastTopCandidates.length === 0
           ? "empty_pool"
           : "filtered_out";
   persistRecallLog({
@@ -2091,12 +2301,13 @@ export async function recallMemories(opts: {
     callbackBypassedGate,
     timedOut,
     timeFilterApplied,
-    recalledCount: recalled.length,
+    recalledCount: totalRecalledCount,
   });
 
   return {
     skipped: false,
     items: recalled,
+    ...(recalledVerbatim.length > 0 ? { verbatimItems: recalledVerbatim } : {}),
     renderedBlock,
     gateScore,
     timedOut,
@@ -2411,7 +2622,23 @@ function captureRecallMistakeSnapshot(
     const cardPath = (input.cardPath ?? "").trim();
     let cardTitle = cardPath;
     let cardExcerptSnapshot = "";
-    if (cardPath) {
+    if (cardPath.startsWith(VERBATIM_PATH_PREFIX)) {
+      const anchorSeq = Number(cardPath.slice(VERBATIM_PATH_PREFIX.length));
+      cardTitle = `历史原话 #${Number.isInteger(anchorSeq) && anchorSeq > 0 ? anchorSeq : "?"}`;
+      if (Number.isInteger(anchorSeq) && anchorSeq > 0) {
+        const ev = db
+          .query(
+            `SELECT role, content, status FROM events
+             WHERE seq = ? AND status = 'active' LIMIT 1`,
+          )
+          .get(anchorSeq) as { role: string; content: string; status: string } | null;
+        if (ev) {
+          const speaker = ev.role === "assistant" ? "我" : "对方";
+          const safeText = clipForGate(redactSecrets(ev.content).text.replace(/\s+/g, " "), 360);
+          cardExcerptSnapshot = `${speaker}：${safeText}`;
+        }
+      }
+    } else if (cardPath) {
       const cardRow = db
         .query("SELECT title FROM card_index WHERE path = ? LIMIT 1")
         .get(cardPath) as { title: string } | null;

@@ -68,6 +68,26 @@ export interface RecallColdConfig {
   maxCandidates: number;
 }
 
+/** 历史原话证据补充轨配置（基于 event_fts 检索无损历史原话切片，严格经 Decision 精排把关，无裁判绝不裸奔注入） */
+export interface RecallVerbatimConfig {
+  /** 是否开启历史原话证据补充轨（默认 true；关闭后仅召回记忆卡片） */
+  enabled: boolean;
+  /** 锚点词全库历史最高出现条数（单位：条，默认 60；超过此值的常见词将自动收窄至近 recentWindowDays 天复查） */
+  maxDf: number;
+  /** 高频词降级为近期局部低频复查的时间窗（单位：天，默认 14；调大覆盖更久，调小更聚焦近几天） */
+  recentWindowDays: number;
+  /** 近 recentWindowDays 天局部低频上限（单位：条，默认 15；超过则视为近期刷屏常规词跳过） */
+  recentMaxDf: number;
+  /** 粗筛送入 Decision 精排的原话切片候选上限（单位：条，默认 4；其中至多 2 个为近 7 天保底坑位） */
+  maxCandidates: number;
+  /** 原话切片进入上下文的 Decision 精排最低分（0..1，默认 0.55；高于普通记忆卡，调高更安静、调低更爱带原话） */
+  rerankThreshold: number;
+  /** 单轮最多注入上下文的历史原话切片条数（单位：条，默认 2） */
+  maxItems: number;
+  /** 单轮历史原话切片的独立字符总预算（单位：字符，默认 450；不挤占核心记忆卡主预算） */
+  charBudget: number;
+}
+
 export interface RecallConfig {
   /** 单轮注入记忆卡片的字符总预算（单位：字符，默认 3200；调大可塞入更多历史细节但增加单轮上下文开销，调小更精简但可能截断长卡） */
   charBudget: number;
@@ -103,6 +123,8 @@ export interface RecallConfig {
   sensitive?: RecallSensitiveConfig;
   /** 有效冷记忆（warmth: cold、历史 faded/resolved/archived 及超 90 天自然降温的 episodes/）的点名直击门槛与配额 */
   cold?: RecallColdConfig;
+  /** 历史原话证据补充轨配置（弥补记忆卡片有损压缩遗漏的原话与归属细节，需 Decision 裁判把关） */
+  verbatim?: RecallVerbatimConfig;
   /** 普通情景切片（episodes/ ep-*.md）无 core/favorite/lessons 入链且未 pinned 时，超过此天数未更新且未被召回即在索引层自动降为冷态（平时隐身、点名仍可秒捞；单位：天，默认 90；设为 0 禁用） */
   episodeFadeDays?: number;
 }
@@ -142,6 +164,16 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     ftsMinScore: 0.48,
     rerankThreshold: 0.5,
     maxCandidates: 3,
+  },
+  verbatim: {
+    enabled: true,
+    maxDf: 60,
+    recentWindowDays: 14,
+    recentMaxDf: 15,
+    maxCandidates: 4,
+    rerankThreshold: 0.55,
+    maxItems: 2,
+    charBudget: 450,
   },
   episodeFadeDays: 90,
 };
@@ -185,6 +217,8 @@ export function mergeRecallConfig(
   const pSens = isPlainRecord(p?.sensitive) ? p!.sensitive : undefined;
   const bCold = isPlainRecord(b?.cold) ? b!.cold : undefined;
   const pCold = isPlainRecord(p?.cold) ? p!.cold : undefined;
+  const bVerbatim = isPlainRecord(b?.verbatim) ? b!.verbatim : undefined;
+  const pVerbatim = isPlainRecord(p?.verbatim) ? p!.verbatim : undefined;
   const neighborThreshold = pickOptFinite(
     bHop?.neighborThreshold,
     pHop?.neighborThreshold,
@@ -294,6 +328,78 @@ export function mergeRecallConfig(
             bCold?.maxCandidates,
             pCold?.maxCandidates,
             DEFAULT_RECALL_CONFIG.cold!.maxCandidates,
+          ),
+        ),
+      ),
+    },
+    verbatim: {
+      enabled: pickBool(
+        bVerbatim?.enabled,
+        pVerbatim?.enabled,
+        DEFAULT_RECALL_CONFIG.verbatim!.enabled,
+      ),
+      maxDf: Math.max(
+        1,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.maxDf,
+            pVerbatim?.maxDf,
+            DEFAULT_RECALL_CONFIG.verbatim!.maxDf,
+          ),
+        ),
+      ),
+      recentWindowDays: Math.max(
+        1,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.recentWindowDays,
+            pVerbatim?.recentWindowDays,
+            DEFAULT_RECALL_CONFIG.verbatim!.recentWindowDays,
+          ),
+        ),
+      ),
+      recentMaxDf: Math.max(
+        1,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.recentMaxDf,
+            pVerbatim?.recentMaxDf,
+            DEFAULT_RECALL_CONFIG.verbatim!.recentMaxDf,
+          ),
+        ),
+      ),
+      maxCandidates: Math.max(
+        0,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.maxCandidates,
+            pVerbatim?.maxCandidates,
+            DEFAULT_RECALL_CONFIG.verbatim!.maxCandidates,
+          ),
+        ),
+      ),
+      rerankThreshold: pickFinite(
+        bVerbatim?.rerankThreshold,
+        pVerbatim?.rerankThreshold,
+        DEFAULT_RECALL_CONFIG.verbatim!.rerankThreshold,
+      ),
+      maxItems: Math.max(
+        0,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.maxItems,
+            pVerbatim?.maxItems,
+            DEFAULT_RECALL_CONFIG.verbatim!.maxItems,
+          ),
+        ),
+      ),
+      charBudget: Math.max(
+        120,
+        Math.floor(
+          pickFinite(
+            bVerbatim?.charBudget,
+            pVerbatim?.charBudget,
+            DEFAULT_RECALL_CONFIG.verbatim!.charBudget,
           ),
         ),
       ),

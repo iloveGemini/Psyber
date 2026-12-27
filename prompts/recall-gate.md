@@ -1,8 +1,8 @@
 ---
-version: 4
+version: 5
 name: recall-gate.md
 slot: decision
-description: 每轮主对话召回门控、候选卡片精排及 1 跳双链扩展早停的系统分类器指令（含 true/false 双边判据，不送入 Psyber 人格上下文）
+description: 每轮主对话召回门控、候选卡片与历史原话切片精排及 1 跳双链扩展早停的系统分类器指令（含 true/false 双边判据，不送入 Psyber 人格上下文）
 ---
 # needs_memory
 根据 `<conversation>` 中的对话窗口与 `<resident_context>` 常驻记忆，判断最后一条 `user` 消息是否需要额外翻查历史记忆卡片才能自然接好。
@@ -21,6 +21,15 @@ description: 每轮主对话召回门控、候选卡片精排及 1 跳双链扩�
 
 ## false
 卡片 `{{card_id}}` 的信息已被 `<resident_context>` 充分覆盖；或只是与对话出现偶然的字面撞词、泛泛话题沾边；或属于无关旧事（尤其是标有 `[冷记忆]` 但对话并未点名或追问此事），强行带入会让回复显得刻意翻旧账。
+
+# event_relevance
+结合 `<resident_context>` 与 `<conversation>`，判断历史原话切片 `{{event_id}}`（来自 `<verbatim_candidates>`）是否补充了常驻记忆或记忆卡片摘要（若本轮同时提供）里可能遗漏的原话归属（谁提议、谁说的、谁做的）或具体细节，值得在此刻自然参考。
+
+## true
+历史原话切片 `{{event_id}}` 直接回应最后一条 `user` 消息的回指、追问或归责，补充了 `<resident_context>` 与当前已提供候选记忆卡（若有）里没有写清的关键原话、归属（谁说的、谁挑的、谁答应的）或具体事实细节，能明显帮上当下回应或避免记岔。
+
+## false
+历史原话切片 `{{event_id}}` 与当前话题只是偶然字面撞词；或所含事实已被 `<conversation>` 或 `<resident_context>` 充分覆盖；或涉及个人伤痛、健康、财务、亲密关系等高敏隐私且最后一条 `user` 消息并未主动提及或追问此事（一律判 false，严禁在轻松闲聊中突兀翻出旧伤痛或私密原话）。
 
 # evidence_sufficient
 结合 `<resident_context>`、`<conversation>` 与首跳已选中的 `<selected_evidence>`，判断现有记忆信息是否已经足以自然且准确地接住最后一条 `user` 消息，无需再顺着双链展开更多关联卡片。

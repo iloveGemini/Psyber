@@ -134,6 +134,7 @@ export interface ModelRef {
 │       ├─ <events_notice> 仅保留待审批抽屉查阅请求（批完即消）           │
 │       ├─ <door_notes> 未读门缝纸条正文（id > door_notes_read，带模糊时间）│
 │       ├─ <recalled_memories> 双轨召回卡片块（含高敏标签与 disputed 提示）│
+│       │            及按需原话证据切片（经 Decision 精排把关）            │
 │       ├─ <active_activity> 活跃活动状态（内嵌 <cowatch_relay>）+ Tier 2 │
 │       └─ 条件模式标签（`<genesis_mode>` 或 `<wake_mode>`，按需拼入）     │
 │   · 可选 `<style_anchor>`：开启 `dynamicStyleAnchor` 且 `chat` 模式或    │

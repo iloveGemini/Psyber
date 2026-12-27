@@ -2312,7 +2312,7 @@ export class DirectEngine {
           promptsDir: this.deps.promptsDir,
           recallConfig: cfg.recall,
         });
-        recallCount = recalled.items.length;
+        recallCount = recalled.items.length + (recalled.verbatimItems?.length ?? 0);
         let renderedBlock = recalled.renderedBlock;
         if (renderedBlock && recalled.items.length > 0 && this.deps.hubProvider?.buildRecallLinksContext) {
           try {
