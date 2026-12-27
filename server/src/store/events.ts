@@ -13,6 +13,7 @@ export type EventKind =
   | "cinema_relay"
   | "tool_step"
   | "tool_result"
+  | "lesson_pin"
   | "memory_task"
   | "activity_event"
   | "door.updated"

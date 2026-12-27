@@ -4,7 +4,12 @@ import type { Database } from "bun:sqlite";
 import YAML from "yaml";
 import type { Clock } from "../core/clock.ts";
 import { localDay } from "../core/clock.ts";
-import { mergeRadarConfig, type RadarConfig, type RadarThresholdsConfig } from "../core/config.ts";
+import {
+  DEFAULT_RECALL_CONFIG,
+  mergeRadarConfig,
+  type RadarConfig,
+  type RadarThresholdsConfig,
+} from "../core/config.ts";
 import {
   sanitizeUnicode,
   type DecisionClient,
@@ -31,6 +36,13 @@ import {
   parseLessonSlots,
   type LessonSlots,
 } from "./lesson_slots.ts";
+import {
+  computeLessonSituationKey,
+  evaluateLessonUnreadStreak,
+  extractLessonReadFromToolResultEvent,
+  normalizeLessonPath,
+  type LessonHintTracePoint,
+} from "./lesson_lifecycle.ts";
 
 export type RadarScope = "bedtime" | "weekly";
 
@@ -42,6 +54,8 @@ export type RadarFindingKind =
   | "redundant"
   | "link"
   | "stale"
+  | "noisy_lesson_feedback"
+  | "unadopted_lesson_hint"
   | "vague_lesson_trigger"
   | "overlapping_lesson_trigger"
   | "invalid_lesson_slot";
@@ -230,10 +244,13 @@ const FINDING_PRIORITY: Record<RadarFindingKind, number> = {
   merge: 4,
   redundant: 5,
   link: 6,
-  stale: 7,
-  vague_lesson_trigger: 8,
-  overlapping_lesson_trigger: 9,
-  invalid_lesson_slot: 10,
+  // lessons/ 卫生体检按证据强度分层（Spec 14 §4.2）：E2 实聊实锤 > E1 召回异常 > E0 静态硬伤
+  noisy_lesson_feedback: 7,
+  stale: 8,
+  unadopted_lesson_hint: 9,
+  vague_lesson_trigger: 10,
+  overlapping_lesson_trigger: 11,
+  invalid_lesson_slot: 12,
 };
 
 /** 判断路径是否为情景切片（episodes/YYYY/MM/DD/ep-*.md） */
@@ -1258,6 +1275,282 @@ export function scanInvalidLessonSlotFindings(opts: {
 }
 
 /**
+ * 纯本地 0-LLM 线上行为信号体检（Spec 14 §4.2 · E1 / E2 级线索）：
+ * - E2（实聊反馈实锤）：近 `windowDays`（默认 30）天 `recall_feedback` 累计被标为 `noisy >= 2` 次的活跃 `lessons/`，优先置顶提示周反思重写边界或废止；
+ * - E1（召回行为异常）：近 30 天通过 `<lesson_hints>` 累计推送 `>= 3` 次但主动 `read` 采纳率为 `0`，或累计触发同情境未读退避 `>= 2` 次，提示触发写偏或内容冗余；
+ * - 同一张卡同时触发 E2 与 E1 时合并为 E2（并附带推送/采纳统计），避免占用两个周反思名额。
+ */
+export function scanLessonBehaviorFindings(opts: {
+  db: Database;
+  dataDir?: string;
+  memoryIndex: MemoryIndex;
+  nowMs: number;
+  timeZone?: string;
+  unreadBackoffMin?: number;
+  windowDays?: number;
+  maxItems?: number;
+}): RadarFinding[] {
+  const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 5));
+  if (maxItems <= 0) return [];
+  const windowDays = Math.max(1, Math.floor(opts.windowDays ?? 30));
+  const windowStartMs = opts.nowMs - windowDays * 86_400_000;
+  const timeZone = opts.timeZone ?? "UTC";
+  const backoffMs =
+    Math.max(0, opts.unreadBackoffMin ?? DEFAULT_RECALL_CONFIG.lessons!.unreadBackoffMin) * 60_000;
+
+  const activeLessonsByPath = new Map<string, CardIndexRow>();
+  for (const row of opts.memoryIndex.listAllRows()) {
+    if (row.space !== "lessons") continue;
+    if (!isCardContentValid(row.status) || effectiveWarmth(row, opts.nowMs) !== "warm") continue;
+    const norm = normalizeLessonPath(row.path, opts.dataDir) ?? row.path;
+    activeLessonsByPath.set(norm, row);
+  }
+  if (activeLessonsByPath.size === 0) return [];
+
+  // 1) E2：近 windowDays 天 recall_feedback 标 noisy 次数（按 turn_id 去重且仅计仍处于 active 状态的轮次，防同轮误点或已删轮次误报）
+  const noisyTurnsByPath = new Map<string, Set<string>>();
+  try {
+    const fbRows = opts.db
+      .query(
+        `SELECT f.turn_id, f.card_path
+         FROM recall_feedback f
+         WHERE f.verdict = 'noisy'
+           AND f.card_path IS NOT NULL
+           AND f.created_at >= ?
+           AND EXISTS (
+             SELECT 1 FROM events e
+             WHERE e.turn_id = f.turn_id
+               AND e.role = 'assistant'
+               AND e.status = 'active'
+           )`,
+      )
+      .all(windowStartMs) as Array<{ turn_id: string; card_path: string }>;
+    for (const r of fbRows) {
+      const norm = normalizeLessonPath(r.card_path, opts.dataDir);
+      if (!norm || !activeLessonsByPath.has(norm)) continue;
+      let turnSet = noisyTurnsByPath.get(norm);
+      if (!turnSet) {
+        turnSet = new Set<string>();
+        noisyTurnsByPath.set(norm, turnSet);
+      }
+      turnSet.add(r.turn_id);
+    }
+  } catch {
+    // 忽略表缺失或查询异常
+  }
+
+  // 2) E1：近 windowDays 天 <lesson_hints> 推送轨迹与主动 read 采纳统计
+  const hintTracesByPath = new Map<
+    string,
+    Array<{ sessionId: string; turnId: string; activityHint: string | null; createdAt: number }>
+  >();
+  try {
+    const traceRows = opts.db
+      .query(
+        `SELECT r.session_id, r.turn_id, r.card_path, r.activity_hint, r.created_at
+         FROM recall_traces r
+         WHERE r.track = 'lesson_hint'
+           AND r.created_at >= ?
+           AND EXISTS (
+             SELECT 1 FROM events e
+             WHERE e.turn_id = r.turn_id
+               AND e.role = 'assistant'
+               AND e.status = 'active'
+           )
+         ORDER BY r.created_at ASC, r.id ASC`,
+      )
+      .all(windowStartMs) as Array<{
+      session_id: string;
+      turn_id: string;
+      card_path: string;
+      activity_hint: string | null;
+      created_at: number;
+    }>;
+    for (const r of traceRows) {
+      const norm = normalizeLessonPath(r.card_path, opts.dataDir);
+      if (!norm) continue;
+      const activeRow = activeLessonsByPath.get(norm);
+      if (!activeRow) continue;
+      // 对齐 lesson_lifecycle.ts：卡片修订前的旧推送不计入新版本统计（按整数毫秒对齐防浮点 mtimeMs 抖动）
+      if (Math.floor(r.created_at) < Math.floor(activeRow.updated_at)) continue;
+      let list = hintTracesByPath.get(norm);
+      if (!list) {
+        list = [];
+        hintTracesByPath.set(norm, list);
+      }
+      list.push({
+        sessionId: r.session_id,
+        turnId: r.turn_id,
+        activityHint: r.activity_hint,
+        createdAt: r.created_at,
+      });
+    }
+  } catch {
+    // 忽略查询异常
+  }
+
+  // 读取同期活跃 read(lessons/*) 事件，用于判定哪些推送被 Psyber 真正采纳；
+  // SQL 先粗筛 metadata 含 "read" 并只截取前 240 字（仅 [[短标题]] 需要首行 [路径: ...]），避免把近 30 天大返回全量读入内存
+  const readTurnsByPath = new Map<string, Set<string>>();
+  const readTimesByPathSession = new Map<string, number[]>();
+  if (hintTracesByPath.size > 0) {
+    try {
+      const readRows = opts.db
+        .query(
+          `SELECT session_id, turn_id, substr(content, 1, 240) AS content, metadata, created_at
+           FROM events
+           WHERE status = 'active'
+             AND role = 'tool'
+             AND kind = 'tool_result'
+             AND created_at >= ?
+             AND metadata LIKE '%"read"%'
+           ORDER BY seq ASC`,
+        )
+        .all(windowStartMs) as Array<{
+        session_id: string;
+        turn_id: string | null;
+        content: string;
+        metadata: string | null;
+        created_at: number;
+      }>;
+      for (const ev of readRows) {
+        const norm = extractLessonReadFromToolResultEvent(ev.metadata, ev.content, opts.dataDir);
+        if (!norm || !activeLessonsByPath.has(norm)) continue;
+
+        if (ev.turn_id) {
+          let turnSet = readTurnsByPath.get(norm);
+          if (!turnSet) {
+            turnSet = new Set<string>();
+            readTurnsByPath.set(norm, turnSet);
+          }
+          turnSet.add(ev.turn_id);
+        }
+        const psKey = `${norm}\u0000${ev.session_id}`;
+        let tsList = readTimesByPathSession.get(psKey);
+        if (!tsList) {
+          tsList = [];
+          readTimesByPathSession.set(psKey, tsList);
+        }
+        tsList.push(ev.created_at);
+      }
+    } catch {
+      // 忽略查询异常
+    }
+  }
+
+  const findings: RadarFinding[] = [];
+  for (const [normPath, row] of activeLessonsByPath.entries()) {
+    const noisyCount = noisyTurnsByPath.get(normPath)?.size ?? 0;
+    const traces = hintTracesByPath.get(normPath) ?? [];
+    let adoptedCount = 0;
+    const unreadBySession = new Map<string, LessonHintTracePoint[]>();
+
+    if (traces.length > 0) {
+      const readTurns = readTurnsByPath.get(normPath);
+      const pendingBySession = new Map<
+        string,
+        Array<{ activityHint: string | null; createdAt: number; consumed: boolean }>
+      >();
+      for (const tr of traces) {
+        if (readTurns && readTurns.has(tr.turnId)) {
+          adoptedCount += 1;
+          continue;
+        }
+        let pendingList = pendingBySession.get(tr.sessionId);
+        if (!pendingList) {
+          pendingList = [];
+          pendingBySession.set(tr.sessionId, pendingList);
+        }
+        pendingList.push({
+          activityHint: tr.activityHint,
+          createdAt: tr.createdAt,
+          consumed: false,
+        });
+      }
+
+      // 每条跨轮 read 最多消费它之前最近 1 条未读提示，绝不回溯洗白同会话更早发生的未读与退避
+      for (const [sessId, pendingList] of pendingBySession.entries()) {
+        const psKey = `${normPath}\u0000${sessId}`;
+        const sessionReads = readTimesByPathSession.get(psKey);
+        if (sessionReads && sessionReads.length > 0) {
+          for (const readTs of sessionReads) {
+            for (let i = pendingList.length - 1; i >= 0; i--) {
+              const cand = pendingList[i]!;
+              if (!cand.consumed && cand.createdAt <= readTs) {
+                cand.consumed = true;
+                adoptedCount += 1;
+                break;
+              }
+            }
+          }
+        }
+        const remainingUnread = pendingList
+          .filter((p) => !p.consumed)
+          .map((p) => ({
+            createdAt: p.createdAt,
+            situationKey: computeLessonSituationKey(p.createdAt, timeZone, null, p.activityHint),
+          }));
+        if (remainingUnread.length > 0) {
+          unreadBySession.set(sessId, remainingUnread);
+        }
+      }
+    }
+
+    let backoffTriggers = 0;
+    if (backoffMs > 0) {
+      for (const points of unreadBySession.values()) {
+        const res = evaluateLessonUnreadStreak(points, {
+          currentSituationKey: "",
+          nowMs: opts.nowMs,
+          backoffMs,
+        });
+        backoffTriggers += res.triggerCount;
+      }
+    }
+
+    const totalHints = traces.length;
+    const isE2 = noisyCount >= 2;
+    const isE1 = (totalHints >= 3 && adoptedCount === 0) || backoffTriggers >= 2;
+
+    if (isE2) {
+      const hintSummary =
+        totalHints > 0
+          ? `；同期 <lesson_hints> 推送 ${totalHints} 次、主动 read 采纳 ${adoptedCount} 次`
+          : "";
+      findings.push({
+        kind: "noisy_lesson_feedback",
+        score: Math.min(0.98, 0.8 + 0.05 * (noisyCount - 2)),
+        source: "lesson_hygiene",
+        targetPath: row.path,
+        targetTitle: row.title,
+        detail: `[E2 实聊反馈实锤] 近 ${windowDays} 天在召回评测中累计被标为 noisy ${noisyCount} 次${hintSummary}；建议优先读原文核实，重写触发边界或将不再适用的旧经验标为 status: obsolete`,
+      });
+    } else if (isE1) {
+      const reasonParts: string[] = [];
+      if (totalHints >= 3 && adoptedCount === 0) {
+        reasonParts.push(`<lesson_hints> 累计推送 ${totalHints} 次但主动 read 采纳为 0`);
+      } else {
+        reasonParts.push(`<lesson_hints> 推送 ${totalHints} 次、主动 read 采纳 ${adoptedCount} 次`);
+      }
+      if (backoffTriggers >= 2) {
+        reasonParts.push(`累计触发同情境未读退避 ${backoffTriggers} 次`);
+      }
+      findings.push({
+        kind: "unadopted_lesson_hint",
+        score: Math.min(0.85, 0.7 + 0.03 * Math.max(0, totalHints - 3) + 0.04 * backoffTriggers),
+        source: "lesson_hygiene",
+        targetPath: row.path,
+        targetTitle: row.title,
+        detail: `[E1 召回行为异常] 近 ${windowDays} 天${reasonParts.join("，")}；可能触发条件写偏、过泛或内容冗余，建议读原文核实后收窄触发条件、精简正文或标为 status: obsolete`,
+      });
+    }
+  }
+
+  findings.sort((a, b) => compareFindings(a, b) || a.targetPath.localeCompare(b.targetPath));
+  return findings.slice(0, maxItems);
+}
+
+/**
  * 预读活跃 warm 态 `lessons/` 的 Frontmatter 槽位（Spec 14 §3.3）。
  * 当前阶段槽位尚未进 `card_index`（随 Slice 3 迁移 v19 入库），周反思前直接读盘；
  * lessons 卡量小且一周一次，读盘成本可忽略。单卡读取/解析失败直接跳过，不影响其余体检。
@@ -1569,6 +1862,8 @@ export function renderMemoryRadarBlock(
     { kinds: ["merge", "redundant"], header: "[疑似重复专卡 / 可考虑整理]" },
     { kinds: ["link"], header: "[可考虑补双链]" },
     { kinds: ["stale"], header: "[久未更新 / 可考虑淡出]" },
+    { kinds: ["noisy_lesson_feedback"], header: "[经验多次被标为噪声（E2 实聊实锤）/ 优先重写边界或废止]" },
+    { kinds: ["unadopted_lesson_hint"], header: "[经验反复推送零采纳或触发退避（E1 召回异常）/ 可核实触发条件]" },
     { kinds: ["vague_lesson_trigger"], header: "[经验触发过于泛化 / 可考虑细化]" },
     { kinds: ["overlapping_lesson_trigger"], header: "[经验触发高度重合 / 可考虑合并或划清边界]" },
     { kinds: ["invalid_lesson_slot"], header: "[经验槽位取值无法识别 / 可考虑修正]" },
@@ -1664,6 +1959,8 @@ export interface RunMemoryRadarOptions {
   radarConfig?: Partial<RadarConfig>;
   /** 普通情景切片软淡出天数（默认 90，0 禁用） */
   episodeFadeDays?: number;
+  /** lessons/ 同情境未读退避时长（分钟，默认 30，用于 E1 行为信号复算退避触发次数） */
+  lessonUnreadBackoffMin?: number;
   /** bedtime 未合并日反思时不把 core/open.md 渲染进 <memory_radar>（默认 weekly=true, bedtime=false） */
   includeOpenBoardInBlock?: boolean;
   /** 是否收集各看板条目与卡片对的原始打分明细（仅离线干跑与调参使用） */
@@ -1729,9 +2026,18 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
       nowMs,
       lessonSlots,
     });
+    const lessonBehaviors = scanLessonBehaviorFindings({
+      db: opts.db,
+      dataDir: opts.dataDir,
+      memoryIndex: opts.memoryIndex,
+      nowMs,
+      timeZone: opts.clock.timeZone,
+      unreadBackoffMin: opts.lessonUnreadBackoffMin,
+    });
     return [
       ...staleThreads,
       ...staleLessons,
+      ...lessonBehaviors,
       ...vagueLessons,
       ...overlappingLessons,
       ...invalidLessonSlots,

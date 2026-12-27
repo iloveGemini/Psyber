@@ -933,6 +933,7 @@ export async function evaluateAndRunReflect(
               newCardPaths: changedPaths,
               radarConfig: deps.getConfig?.()?.radar,
               episodeFadeDays: deps.getConfig?.()?.recall?.episodeFadeDays,
+              lessonUnreadBackoffMin: deps.getConfig?.()?.recall?.lessons?.unreadBackoffMin,
               includeOpenBoardInBlock: true,
               signal: opts.signal,
             });
@@ -980,6 +981,7 @@ export async function evaluateAndRunReflect(
       newCardPaths: gate.changedPaths,
       radarConfig: deps.getConfig?.()?.radar,
       episodeFadeDays: deps.getConfig?.()?.recall?.episodeFadeDays,
+      lessonUnreadBackoffMin: deps.getConfig?.()?.recall?.lessons?.unreadBackoffMin,
       includeOpenBoardInBlock: true,
       signal: opts.signal,
     });

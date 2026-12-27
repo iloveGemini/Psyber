@@ -1721,6 +1721,7 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
     },
     musicProvider: {
       getContextLine: () => music.getContextLine(),
+      isSituationListeningActive: () => music.isSituationListeningActive(),
     },
     spaceProvider: {
       buildDeskBaseline: () => space.buildDeskBaseline(),

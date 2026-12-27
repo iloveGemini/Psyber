@@ -1322,6 +1322,21 @@ export class MusicService {
   }
 
   /**
+   * 当前是否处于“活跃收听”情境（供 Spec 14 `lessons/` 未读退避的 `situationKey` 使用）。
+   * 刻意排除“刚暂停 5 分钟残余提示”与“单人后台白噪”，避免暂停倒计时自然过期时意外翻转情境键并解除无关经验卡的退避。
+   */
+  isSituationListeningActive(): boolean {
+    if (!this.getMusicConfig().enabled) return false;
+    const s = this.state;
+    const nowMs = this.deps.clock.now();
+    if (s.soundTrackMode === "silent" || !s.isPlaying) return false;
+    if (s.soundTrackMode === "noise") {
+      return s.listenTogether && nowMs - s.updatedAt <= MUSIC_NOISE_PLAYING_STALE_MS;
+    }
+    return Boolean(s.currentTrack) && nowMs - s.updatedAt <= MUSIC_TRACK_PLAYING_STALE_MS;
+  }
+
+  /**
    * 渲染注入 Dynamic Tail 的极薄 <music> 单行摘要与三句实时歌词窗（仅在活跃播放中或刚暂停 5 分钟内注入；
    * 若客户端异常退出导致 isPlaying 悬空超过保活窗则自动失效，绝不僵尸常驻）。
    * Spec 13 Phase 2：若 Psyber 自己戴耳机在听且处于活跃窗内，追加一行极短提示。

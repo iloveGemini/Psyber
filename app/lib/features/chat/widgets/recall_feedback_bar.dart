@@ -282,6 +282,10 @@ class _RecallTraceRow extends StatelessWidget {
         return '关联延伸';
       case 'cold_direct':
         return '点名回忆';
+      case 'lesson_hint':
+        return '经验索引';
+      case 'lesson_pin':
+        return '经验固化';
       default:
         return '相关记忆';
     }

@@ -46,6 +46,13 @@ import {
   type RecalledVerbatim,
   type VerbatimCandidate,
 } from "./verbatim.ts";
+import {
+  collectSessionSeenLessons,
+  computeLessonSituationKey,
+  computeLessonUnreadBackoffSet,
+  normalizeLessonPath,
+  normalizeSituationActivities,
+} from "./lesson_lifecycle.ts";
 
 export type {
   EmbeddingClient,
@@ -66,7 +73,9 @@ export type RecallTrack =
   | "daily_recent"
   | "linked_hop"
   | "cold_direct"
-  | "verbatim_event";
+  | "verbatim_event"
+  | "lesson_hint"
+  | "lesson_pin";
 
 export interface RecallTurnContext {
   role: "user" | "assistant";
@@ -90,6 +99,8 @@ export interface RecalledCard {
 export interface RecallResult {
   skipped: boolean;
   items: RecalledCard[];
+  /** 两段式 `hint_only` / `hybrid` 模式下以 `<lesson_hints>` 递送的经验索引（同存于 items 中且 track = "lesson_hint"） */
+  lessonHints?: RecalledCard[];
   /** 经 Decision 精排通过的历史原话证据切片（无裁判或超时时恒为空） */
   verbatimItems?: RecalledVerbatim[];
   renderedBlock: string | null;
@@ -415,6 +426,8 @@ export async function recallMemories(opts: {
   query: string;
   recentTurns?: RecallTurnContext[];
   activityHint?: string;
+  /** 当前活跃活动列表（用于计算 lessons/ 未读退避的 situationKey，不覆盖 activityHint 路由优先级） */
+  activities?: string[];
   embedding?: EmbeddingClient;
   reranker?: RerankerClient;
   decisionClient?: DecisionClient;
@@ -455,6 +468,18 @@ export async function recallMemories(opts: {
   const coldMaxCandidates = Math.max(0, coldCfg.maxCandidates ?? 3);
   const verbatimCfg = cfg.verbatim ?? DEFAULT_RECALL_CONFIG.verbatim!;
   const verbatimRerankThreshold = Math.max(rerankThreshold, verbatimCfg.rerankThreshold ?? 0.55);
+  const lessonsCfg = cfg.lessons ?? DEFAULT_RECALL_CONFIG.lessons!;
+  // Slice 2：默认跑 "hint_only"，"hybrid" 待 Slice 3 接通 <situation> 后再启用自动 lesson_pin，当前安全按 hint_only 走
+  const useLessonHints = lessonsCfg.deliveryMode !== "legacy_dynamic";
+  const MAX_LESSON_HINTS = 4;
+  const currentSituationActivities = normalizeSituationActivities(opts.activities, opts.activityHint);
+  const currentSituationActivityTag =
+    currentSituationActivities.length > 0 ? currentSituationActivities.join(",") : null;
+  const currentSituationKey = computeLessonSituationKey(
+    nowMs,
+    clock.timeZone,
+    currentSituationActivities,
+  );
 
   const effectiveRerankThresholdFor = (cand: {
     row: CardIndexRow;
@@ -538,11 +563,13 @@ export async function recallMemories(opts: {
   const exemptDedup = CONTINUE_TRIGGERS.test(query);
   const recentPaths = new Set<string>();
   if (!exemptDedup) {
-    // 对齐 Spec 02 §7.5：仅统计关联助手回复仍处于 active 状态的近期召回，排除已作废/软删轮次
+    // 对齐 Spec 02 §7.5：仅统计关联助手回复仍处于 active 状态的近期召回，排除已作废/软删轮次；
+    // lesson_hint / lesson_pin 走独立的会话已读与同情境未读退避生命周期，不混入普通 2h 去重。
     const rows = db
       .query(
         `SELECT DISTINCT r.card_path FROM recall_traces r
          WHERE r.session_id = ? AND r.created_at >= ?
+           AND r.track NOT IN ('lesson_hint', 'lesson_pin')
            AND EXISTS (
              SELECT 1 FROM events e
              WHERE e.turn_id = r.turn_id
@@ -558,7 +585,7 @@ export async function recallMemories(opts: {
     fadeAfterDays: cfg.episodeFadeDays ?? 90,
     nowMs,
   });
-  const allValidNonCore = index.listAllRows().filter((r) => {
+  const rawValidNonCore = index.listAllRows().filter((r) => {
     if (
       r.space === "self" ||
       r.space === "user" ||
@@ -572,6 +599,56 @@ export async function recallMemories(opts: {
     // 仅 status: obsolete 彻底退出所有自动召回；历史 faded/resolved/archived 仍属有效内容，归入冷态按需点名捞出
     return isCardContentValid(r.status);
   });
+
+  // Spec 14 §4.2：hint_only/hybrid 下对 lessons/ 执行路径归一化、会话级已读排除（updated_at > seenAt 重提）与同情境 2 次未读 30m 退避
+  const excludedLessonPaths = new Set<string>();
+  if (useLessonHints) {
+    const lessonUpdatedAtByNorm = new Map<string, number>();
+    for (const r of rawValidNonCore) {
+      if (r.space !== "lessons") continue;
+      const norm = normalizeLessonPath(r.path, dataDir) ?? r.path;
+      lessonUpdatedAtByNorm.set(norm, r.updated_at);
+    }
+    if (lessonUpdatedAtByNorm.size > 0) {
+      const seenLessons = collectSessionSeenLessons(db, sessionId, dataDir);
+      const backedOffLessons = computeLessonUnreadBackoffSet({
+        db,
+        sessionId,
+        nowMs,
+        timeZone: clock.timeZone,
+        currentSituationKey,
+        unreadBackoffMin: lessonsCfg.unreadBackoffMin,
+        seenLessons,
+        updatedAtByPath: lessonUpdatedAtByNorm,
+        dataDir,
+      });
+      for (const r of rawValidNonCore) {
+        if (r.space !== "lessons") continue;
+        const norm = normalizeLessonPath(r.path, dataDir) ?? r.path;
+        const seenAt = seenLessons.get(norm);
+        // 已在本会话主动 read / lesson_pin 且卡片未被修订（按整数毫秒比较，防 APFS 浮点 mtimeMs 在同毫秒内触发假重提）-> 整会话排除
+        if (seenAt !== undefined && Math.floor(r.updated_at) <= Math.floor(seenAt)) {
+          excludedLessonPaths.add(r.path);
+          continue;
+        }
+        // 同情境下连续 2 次 <lesson_hints> 未读 -> 退避窗口内排除
+        if (backedOffLessons.has(norm)) {
+          excludedLessonPaths.add(r.path);
+        }
+      }
+    }
+    // 防御切换模式残留：hint_only 模式下 lessons/ 完全由上述生命周期接管，不被 legacy 2h 去重误拦
+    for (const p of Array.from(recentPaths)) {
+      if (normalizeLessonPath(p, dataDir) !== null) {
+        recentPaths.delete(p);
+      }
+    }
+  }
+
+  const allValidNonCore =
+    excludedLessonPaths.size > 0
+      ? rawValidNonCore.filter((r) => !excludedLessonPaths.has(r.path))
+      : rawValidNonCore;
 
   // 专名直通（Entity Direct-Match Lane）：先于空档短路检测，支持 emoji 别名直达，且遵守会话近期去重
   const entityDirectHits = (await loadEntityDirectMatches(memoryDir, query, allValidNonCore)).filter(
@@ -659,6 +736,7 @@ export async function recallMemories(opts: {
   }
 
   let selected: CandidateEntry[] = [];
+  let selectedLessons: CandidateEntry[] = [];
   let selectedVerbatim: RecalledVerbatim[] = [];
   let gateScore: number | null = null;
   let timedOut = false;
@@ -667,10 +745,26 @@ export async function recallMemories(opts: {
   let callbackBypassedGate = false;
   let hopCount = 0;
   let hopStoppedReason: string | undefined;
+  let addedHopLesson = false;
   let sufficiencyScore: number | null = null;
   let hopQueryVec: Float32Array | null = null;
   let hopCardChunks: Map<string, EmbeddedCardChunk[]> | null = null;
   let hop0PoolAnchors: string[] = [];
+
+  const candidateLogTrack = (row: CardIndexRow, fallbackTrack: string): string =>
+    useLessonHints && row.space === "lessons" ? "lesson_hint" : fallbackTrack;
+
+  const assignPassedCandidates = (passed: CandidateEntry[]) => {
+    if (!useLessonHints) {
+      selected = passed.slice(0, 5);
+      selectedLessons = [];
+      return;
+    }
+    selected = passed.filter((c) => c.row.space !== "lessons").slice(0, 5);
+    selectedLessons = passed
+      .filter((c) => c.row.space === "lessons")
+      .slice(0, MAX_LESSON_HINTS);
+  };
 
   const cardBodyCache = new Map<string, string | null>();
   const readCardBody = async (relPath: string): Promise<string | null> => {
@@ -732,6 +826,7 @@ export async function recallMemories(opts: {
     allowVerbatimTimeFallback = true,
   ): Promise<RecallResult | null> => {
     selected = [];
+    selectedLessons = [];
     selectedVerbatim = [];
     gateScore = null;
     timedOut = false;
@@ -1030,14 +1125,14 @@ export async function recallMemories(opts: {
         }
       }
       passed.sort((a, b) => b.finalScore - a.finalScore);
-      selected = passed.slice(0, 5);
+      assignPassedCandidates(passed);
       const verbatimLogEntries = scoreVerbatimFromAnswers(res.answers);
       scoredCatalog.sort((a, b) => b.score - a.score);
       lastTopCandidates = [
         ...scoredCatalog.slice(0, 6).map((x) => ({
           path: x.row.path,
           title: x.row.title,
-          track: x.isCold ? "cold_direct" : "cross_vector",
+          track: candidateLogTrack(x.row, x.isCold ? "cold_direct" : "cross_vector"),
           semScore: 0,
           kwScore: 0,
           rerankScore: x.score,
@@ -1432,8 +1527,12 @@ export async function recallMemories(opts: {
       }
     }
 
-    const applyRuleFallback = (pool: CandidateEntry[]): CandidateEntry[] => {
+    const applyRuleFallback = (pool: CandidateEntry[]): {
+      regular: CandidateEntry[];
+      lessons: CandidateEntry[];
+    } => {
       const out: CandidateEntry[] = [];
+      const lessonOut: CandidateEntry[] = [];
       let actCount = 0;
       let vecCount = 0;
       let dailyCount = 0;
@@ -1447,8 +1546,13 @@ export async function recallMemories(opts: {
       );
 
       for (const c of pool) {
+        const routeAsLessonHint = useLessonHints && c.row.space === "lessons";
         if (c.track === "entity_direct") {
-          out.push(c);
+          if (routeAsLessonHint) {
+            if (lessonOut.length < MAX_LESSON_HINTS) lessonOut.push(c);
+          } else {
+            out.push(c);
+          }
         } else if (c.track === "same_activity") {
           if (actCount < 3) {
             out.push(c);
@@ -1469,7 +1573,9 @@ export async function recallMemories(opts: {
               (c.semScore === 0 && !hasWarmVectorHit && c.kwScore >= Math.max(coldFtsMinScore, 0.62));
             if (!passedColdRule) continue;
           }
-          if (coldCount < coldMaxCandidates) {
+          if (routeAsLessonHint) {
+            if (lessonOut.length < MAX_LESSON_HINTS) lessonOut.push(c);
+          } else if (coldCount < coldMaxCandidates) {
             out.push(c);
             coldCount++;
           }
@@ -1490,7 +1596,9 @@ export async function recallMemories(opts: {
               continue;
             }
           }
-          if (vecCount < 5) {
+          if (routeAsLessonHint) {
+            if (lessonOut.length < MAX_LESSON_HINTS) lessonOut.push(c);
+          } else if (vecCount < 5) {
             out.push(c);
             vecCount++;
           }
@@ -1501,7 +1609,7 @@ export async function recallMemories(opts: {
           }
         }
       }
-      return out;
+      return { regular: out, lessons: lessonOut };
     };
 
     const buildPoolSlice = (pool: CandidateEntry[], limit: number): CandidateEntry[] => {
@@ -1611,7 +1719,7 @@ export async function recallMemories(opts: {
         }
       }
       passed.sort((a, b) => b.finalScore - a.finalScore);
-      selected = passed.slice(0, 5);
+      assignPassedCandidates(passed);
       const verbatimLogEntries = includeVerbatim
         ? scoreVerbatimFromAnswers(res.answers)
         : preservedVerbatimLogs;
@@ -1620,7 +1728,7 @@ export async function recallMemories(opts: {
         ...scoredPool.slice(0, 6).map((x) => ({
           path: x.entry.row.path,
           title: x.entry.row.title,
-          track: x.entry.track,
+          track: candidateLogTrack(x.entry.row, x.entry.track),
           semScore: x.entry.semScore,
           kwScore: x.entry.kwScore,
           rerankScore: x.score,
@@ -1758,7 +1866,7 @@ export async function recallMemories(opts: {
               });
             }
           }
-          selected = passed.slice(0, 5);
+          assignPassedCandidates(passed);
           const cardLogEntries = orderedItems
             .map((item): RecallLogCandidate | null => {
               const c = poolSlice[item.index];
@@ -1766,7 +1874,7 @@ export async function recallMemories(opts: {
               return {
                 path: c.row.path,
                 title: c.row.title,
-                track: c.track,
+                track: candidateLogTrack(c.row, c.track),
                 semScore: c.semScore,
                 kwScore: c.kwScore,
                 rerankScore: item.relevanceScore,
@@ -1804,7 +1912,9 @@ export async function recallMemories(opts: {
           } else {
             timedOut = true;
             selectedVerbatim = [];
-            selected = applyRuleFallback(candidates);
+            const fallbackRes = applyRuleFallback(candidates);
+            selected = fallbackRes.regular;
+            selectedLessons = fallbackRes.lessons;
           }
         }
       }
@@ -1833,7 +1943,9 @@ export async function recallMemories(opts: {
     } else if (!usedDecisionGate && !decisionTimedOut) {
       // 无 Decision 裁判时严格不降级注入历史原话，仅对记忆卡片执行规则回退
       selectedVerbatim = [];
-      selected = applyRuleFallback(candidates);
+      const fallbackRes = applyRuleFallback(candidates);
+      selected = fallbackRes.regular;
+      selectedLessons = fallbackRes.lessons;
     }
   }
   return null;
@@ -1867,7 +1979,12 @@ export async function recallMemories(opts: {
           endDay: timeFilter.endDay,
           fallbackToFull: false,
         };
-      } else if (selected.length > 0 || selectedVerbatim.length > 0 || decisionTimedOut) {
+      } else if (
+        selected.length > 0 ||
+        selectedLessons.length > 0 ||
+        selectedVerbatim.length > 0 ||
+        decisionTimedOut
+      ) {
         timeFilterApplied = {
           startDay: timeFilter.startDay,
           endDay: timeFilter.endDay,
@@ -1919,17 +2036,29 @@ export async function recallMemories(opts: {
     !rerankerActive &&
     !decisionTimedOut
   ) {
-    // 无门控/精排的纯规则模式：专名在前，记忆在后（按 path 去重，总上限保持 5 张）
-    const entityPaths = new Set(entityDirectCandidates.map((c) => c.row.path));
-    const rest = selected.filter((c) => !entityPaths.has(c.row.path));
-    selected = [...entityDirectCandidates, ...rest].slice(0, 5);
+    // 无门控/精排的纯规则模式：专名在前，记忆在后（按 path 去重，总上限保持 5 张）；
+    // hint_only/hybrid 下若 REGISTRY.yaml 误将别名指向 lessons/，仍分流进 selectedLessons 而非混入 <recalled_memories>
+    const entityRegular = useLessonHints
+      ? entityDirectCandidates.filter((c) => c.row.space !== "lessons")
+      : entityDirectCandidates;
+    const entityLessons = useLessonHints
+      ? entityDirectCandidates.filter((c) => c.row.space === "lessons")
+      : [];
+    const entityRegPaths = new Set(entityRegular.map((c) => c.row.path));
+    const restRegular = selected.filter((c) => !entityRegPaths.has(c.row.path));
+    selected = [...entityRegular, ...restRegular].slice(0, 5);
+    if (entityLessons.length > 0) {
+      const entityLessonPaths = new Set(entityLessons.map((c) => c.row.path));
+      const restLessons = selectedLessons.filter((c) => !entityLessonPaths.has(c.row.path));
+      selectedLessons = [...entityLessons, ...restLessons].slice(0, MAX_LESSON_HINTS);
+    }
   }
 
-  if (lastTopCandidates.length === 0 && selected.length > 0) {
-    lastTopCandidates = selected.slice(0, 8).map((c) => ({
+  if (lastTopCandidates.length === 0 && (selected.length > 0 || selectedLessons.length > 0)) {
+    lastTopCandidates = [...selected, ...selectedLessons].slice(0, 8).map((c) => ({
       path: c.row.path,
       title: c.row.title,
-      track: c.track,
+      track: candidateLogTrack(c.row, c.track),
       semScore: c.semScore,
       kwScore: c.kwScore,
       rerankScore: c.rerankScore,
@@ -2009,6 +2138,8 @@ export async function recallMemories(opts: {
     } else {
       const excludePaths = new Set<string>(recentPaths);
       for (const s of selected) excludePaths.add(s.row.path);
+      for (const s of selectedLessons) excludePaths.add(s.row.path);
+      for (const p of excludedLessonPaths) excludePaths.add(p);
       for (const p of softFadedEpisodes) excludePaths.add(p);
       for (const p of coldPathSet) excludePaths.add(p);
       const maxNeighbors = Math.max(1, multiHopCfg.maxNeighbors ?? 6);
@@ -2143,13 +2274,25 @@ export async function recallMemories(opts: {
               }
             }
             addedNeighbors.sort((a, b) => b.finalScore - a.finalScore);
+            const regularNeighbors = useLessonHints
+              ? addedNeighbors.filter((n) => n.row.space !== "lessons")
+              : addedNeighbors;
+            const lessonNeighbors = useLessonHints
+              ? addedNeighbors.filter((n) => n.row.space === "lessons")
+              : [];
             const slotsLeft = Math.max(0, 5 - selected.length);
-            if (addedNeighbors.length > 0 && slotsLeft > 0) {
-              selected = [...selected, ...addedNeighbors.slice(0, slotsLeft)];
-              hopStoppedReason = "expanded";
-            } else {
-              hopStoppedReason = "no_new_hits";
+            const lessonSlotsLeft = Math.max(0, MAX_LESSON_HINTS - selectedLessons.length);
+            let expandedAny = false;
+            if (regularNeighbors.length > 0 && slotsLeft > 0) {
+              selected = [...selected, ...regularNeighbors.slice(0, slotsLeft)];
+              expandedAny = true;
             }
+            if (lessonNeighbors.length > 0 && lessonSlotsLeft > 0) {
+              selectedLessons = [...selectedLessons, ...lessonNeighbors.slice(0, lessonSlotsLeft)];
+              addedHopLesson = true;
+              expandedAny = true;
+            }
+            hopStoppedReason = expandedAny ? "expanded" : "no_new_hits";
           }
         } catch (err) {
           hopStoppedReason = "timeout_or_error";
@@ -2174,10 +2317,12 @@ export async function recallMemories(opts: {
     hopStoppedReason = "budget_full";
   }
 
-  // Step 3: 字符预算裁剪与留痕落库（原话切片使用独立紧凑预算，不挤占核心卡片主预算）
+  // Step 3: 字符预算裁剪与留痕落库（原话切片使用独立紧凑预算；lessons/ 走两段式 <lesson_hints> 索引提示，不占核心卡片正文预算）
   const recalled: RecalledCard[] = [];
+  const recalledLessonHints: RecalledCard[] = [];
   const recalledVerbatim: RecalledVerbatim[] = [];
   const lines: string[] = [];
+  const lessonHintLines: string[] = [];
   let usedChars = 0;
 
   for (const cand of selected) {
@@ -2202,6 +2347,35 @@ export async function recallMemories(opts: {
     });
   }
 
+  if (useLessonHints && selectedLessons.length > 0) {
+    for (const cand of selectedLessons.slice(0, MAX_LESSON_HINTS)) {
+      const normPath = normalizeLessonPath(cand.row.path, dataDir) ?? cand.row.path;
+      const safePath = escapePromptXml(redactSecrets(normPath).text);
+      const rawTitle = redactSecrets(cand.row.title.replace(/\s+/g, " ").trim()).text;
+      const clippedTitle = clipForGate(rawTitle, 60);
+      const safeTitle = escapePromptXml(clippedTitle);
+      const rawWhen = redactSecrets((cand.row.when_to_recall ?? "").replace(/\s+/g, " ").trim()).text;
+      const clippedWhen = rawWhen ? clipForGate(rawWhen, 80) : "";
+      const hintLine = clippedWhen
+        ? `- ${safePath} | ${safeTitle} | 何时想起：${escapePromptXml(clippedWhen)}`
+        : `- ${safePath} | ${safeTitle}`;
+      lessonHintLines.push(hintLine);
+      recalledLessonHints.push({
+        path: normPath,
+        title: clippedTitle,
+        space: cand.row.space,
+        kind: cand.row.kind,
+        track: "lesson_hint",
+        semScore: cand.semScore,
+        kwScore: cand.kwScore,
+        rerankScore: cand.rerankScore,
+        finalScore: cand.finalScore,
+        updatedAt: cand.row.updated_at,
+        excerpt: clippedWhen ? `何时想起：${clippedWhen}` : "",
+      });
+    }
+  }
+
   if (selectedVerbatim.length > 0 && verbatimCfg.charBudget > 0 && verbatimCfg.maxItems > 0) {
     let usedVerbatimChars = 0;
     for (const v of selectedVerbatim.slice(0, verbatimCfg.maxItems)) {
@@ -2222,11 +2396,15 @@ export async function recallMemories(opts: {
     }
   }
 
-  if (hopStoppedReason === "expanded" && !recalled.some((r) => r.track === "linked_hop")) {
+  if (
+    hopStoppedReason === "expanded" &&
+    !recalled.some((r) => r.track === "linked_hop") &&
+    !addedHopLesson
+  ) {
     hopStoppedReason = "budget_full";
   }
 
-  if (recalled.length > 0 || recalledVerbatim.length > 0) {
+  if (recalled.length > 0 || recalledLessonHints.length > 0 || recalledVerbatim.length > 0) {
     const insert = db.query(
       `INSERT INTO recall_traces (
         turn_id, session_id, query, activity_hint, card_path,
@@ -2257,6 +2435,24 @@ export async function recallMemories(opts: {
         );
         touchAccess.run(nowMs, nowMs, item.path);
       }
+      for (const item of recalledLessonHints) {
+        // <lesson_hints> 仅递送索引提示，不提前累加 card_index.access_count（仅在主动 read 时由 MemoryTools.read 计数）；
+        // activity_hint 在 lesson_hint 轨记录归一化多活动键（如 "cinema,listening"）以支持同情境退避重放，普通卡维持 matchedActivitySlug
+        insert.run(
+          turnId,
+          sessionId,
+          query,
+          currentSituationActivityTag,
+          item.path,
+          "lesson_hint",
+          item.semScore,
+          item.kwScore,
+          item.rerankScore ?? null,
+          item.finalScore,
+          item.excerpt || null,
+          nowMs,
+        );
+      }
       for (const v of recalledVerbatim) {
         insert.run(
           turnId,
@@ -2277,15 +2473,23 @@ export async function recallMemories(opts: {
     tx();
   }
 
-  const totalRecalledCount = recalled.length + recalledVerbatim.length;
-  const renderedBlock =
-    lines.length > 0
-      ? decisionTimedOut
-        ? `<recalled_memories note="系统按当前话题检索到的历史笔记片段与原话记录，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>\n${DECISION_TIMEOUT_RECALL_NOTICE}`
-        : `<recalled_memories note="系统按当前话题检索到的历史笔记片段与原话记录，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`
-      : decisionTimedOut
-        ? DECISION_TIMEOUT_RECALL_NOTICE
-        : null;
+  const allRecalledItems = [...recalled, ...recalledLessonHints];
+  const totalRecalledCount = allRecalledItems.length + recalledVerbatim.length;
+  const renderedParts: string[] = [];
+  if (lines.length > 0) {
+    renderedParts.push(
+      `<recalled_memories note="系统按当前话题检索到的历史笔记片段与原话记录，仅供自然参考，并非必须提及的清单">\n${lines.join("\n")}\n</recalled_memories>`,
+    );
+  }
+  if (lessonHintLines.length > 0) {
+    renderedParts.push(
+      `<lesson_hints note="以下是与当前情境或话题可能相关的经验索引；仅当此刻确实用得上时主动 read 查看全文（读过一次即留在当前会话中），用不上直接忽略">\n${lessonHintLines.join("\n")}\n</lesson_hints>`,
+    );
+  }
+  if (decisionTimedOut) {
+    renderedParts.push(DECISION_TIMEOUT_RECALL_NOTICE);
+  }
+  const renderedBlock = renderedParts.length > 0 ? renderedParts.join("\n") : null;
 
   const outcome: RecallOutcome =
     totalRecalledCount > 0
@@ -2308,7 +2512,8 @@ export async function recallMemories(opts: {
 
   return {
     skipped: false,
-    items: recalled,
+    items: allRecalledItems,
+    ...(recalledLessonHints.length > 0 ? { lessonHints: recalledLessonHints } : {}),
     ...(recalledVerbatim.length > 0 ? { verbatimItems: recalledVerbatim } : {}),
     renderedBlock,
     gateScore,
@@ -2872,16 +3077,19 @@ export function saveRecallFeedback(
     dataDir?: string;
   },
 ): number {
+  const normalizedCardPath = input.cardPath
+    ? (normalizeLessonPath(input.cardPath, input.dataDir) ?? input.cardPath)
+    : undefined;
   const res = db
     .query(
       `INSERT INTO recall_feedback (turn_id, card_path, verdict, note, created_at)
        VALUES (?, ?, ?, ?, ?)`,
     )
-    .run(input.turnId, input.cardPath ?? null, input.verdict, input.note ?? null, input.nowMs);
+    .run(input.turnId, normalizedCardPath ?? null, input.verdict, input.note ?? null, input.nowMs);
   if (input.verdict === "noisy" || input.verdict === "missed") {
     captureRecallMistakeSnapshot(db, {
       turnId: input.turnId,
-      cardPath: input.cardPath,
+      cardPath: normalizedCardPath,
       verdict: input.verdict,
       note: input.note,
       nowMs: input.nowMs,

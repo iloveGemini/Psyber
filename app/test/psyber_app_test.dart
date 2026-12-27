@@ -3975,6 +3975,19 @@ void main() {
           track: 'cross_vector',
           finalScore: 0.88,
         ),
+        RecallTraceItem(
+          cardPath: 'lessons/cowatch-pacing.md',
+          title: '经验·伴看不剧透',
+          track: 'lesson_hint',
+          finalScore: 0.76,
+          excerpt: '何时想起：一起看电影暂停或感叹画面时',
+        ),
+        RecallTraceItem(
+          cardPath: 'lessons/late-night-tone.md',
+          title: '经验·深夜语气',
+          track: 'lesson_pin',
+          finalScore: 0.82,
+        ),
       ];
 
     final storage = MemorySessionStorage(
@@ -4031,6 +4044,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.recallFetchCount, 1);
     expect(find.textContaining('喝热红茶'), findsOneWidget);
+    expect(find.text('经验索引'), findsOneWidget);
+    expect(find.text('经验固化'), findsOneWidget);
+    expect(find.textContaining('经验·伴看不剧透'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('recall_useful_turn_eval_1_0')));
     await tester.pumpAndSettle();

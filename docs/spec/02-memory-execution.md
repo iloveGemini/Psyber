@@ -249,7 +249,7 @@ CREATE TABLE recall_traces (
   query         TEXT NOT NULL,
   activity_hint TEXT,
   card_path     TEXT NOT NULL,
-  track         TEXT NOT NULL,                 -- same_activity | cross_vector | daily_recent | entity_direct | cold_direct | linked_hop | verbatim_event
+  track         TEXT NOT NULL,                 -- same_activity | cross_vector | daily_recent | entity_direct | cold_direct | linked_hop | verbatim_event | lesson_hint | lesson_pin
   sem_score     REAL NOT NULL DEFAULT 0,
   kw_score      REAL NOT NULL DEFAULT 0,
   rerank_score  REAL,
@@ -368,7 +368,7 @@ SQLite 内置 `unicode61` 不切分无空格中文，且 `trigram` 无法命中�
 
 1. **两个触发时机与职责分工**：
    - **每日睡前 `bedtime` Step 2 之前（`scope: "bedtime"`）**：取当日新增/修改的实质卡片（排除 `index.md` 与 `rf-*.md`），重点扫出 `core/state.md` / `core/open.md` 过时项、前后矛盾、重复专卡、跨天重复苗头以及尚未互链的 `[[短标题]]` 补链建议（`link`）；高置信 `contradiction` / `promote` 摘要同步作为参考上下文送入当日日反思门控 `evaluateReflectGate("daily")` 综合判断，完整线索清单注入 `bedtime` Step 2 尾部 `extraMaterials`（不破坏 Step 1 KV Cache）。
-   - **每周日 `reflect_weekly` 之前（`scope: "weekly"`）**：取自上次周反思 commit 以来变动的实质卡片，聚焦 `promote`、`contradiction`、`redundant`、`obsolete`（不展示 `link`，因 `reflect` 不回改历史 `ep-*.md`），并同步执行 0-token 本地巡检：`stale`（长期线索与显式标注 `decay` 的阶段性经验）以及 `lesson_hygiene`（`vague_lesson_trigger` 扫描活跃 `warm` 态 `lessons/` 中 `when_to_recall` 缺失、过短 `< 6` 字或纯抽象泛化的旧卡，`overlapping_lesson_trigger` 扫描活跃 `lessons/` 间触发条件高度撞车的卡对（文字重合或情绪/局面槽位完全相同且无硬事实槽位区分），`invalid_lesson_slot` 提示枚举外槽位取值；填了合法 `when_mood` / `when_situation` 的卡免检长度/泛词，仅作只读提示交由反思轮自主细化、合并或标 `status: obsolete`，绝不触发非反思 `bedtime` 轮次）；高置信 `contradiction` / `promote` 摘要同样送入周反思门控，完整线索清单注入周反思 `<memory_radar>`。
+   - **每周日 `reflect_weekly` 之前（`scope: "weekly"`）**：取自上次周反思 commit 以来变动的实质卡片，聚焦 `promote`、`contradiction`、`redundant`、`obsolete`（不展示 `link`，因 `reflect` 不回改历史 `ep-*.md`），并同步执行 0-token 本地巡检：`stale`（长期线索与显式标注 `decay` 的阶段性经验）以及按证据强度分级的 `lesson_hygiene`（**E2 实聊实锤** `noisy_lesson_feedback`：近 30 天 `recall_feedback` 按轮次去重且仅计活跃轮次累计标 `noisy >= 2` 次优先置顶；**E1 召回异常** `unadopted_lesson_hint`：近 30 天修订后的 `<lesson_hints>` 累计推送 `>= 3` 次且主动 `read` 采纳为 `0` 或多次触发未读退避，每条跨轮 `read` 仅消费前序最近 1 条未读不抹平更早退避；**E0 静态硬伤** `vague_lesson_trigger` / `overlapping_lesson_trigger` / `invalid_lesson_slot`；填了合法 `when_mood` / `when_situation` 的卡免检长度/泛词，仅作只读提示交由反思轮自主细化、合并或标 `status: obsolete`，绝不触发非反思 `bedtime` 轮次）；高置信 `contradiction` / `promote` 摘要同样送入周反思门控，完整线索清单注入周反思 `<memory_radar>`。
 2. **两路低成本扫描算法（提示词外置 [`prompts/memory-radar.md`](../../prompts/memory-radar.md)，`slot: decision`）**：
    - **路 1 · 看板条目巡检**：解析 `core/state.md` 与 `core/open.md` 的有效列表条目，将近期新卡摘要作输入，单次并行 `DecisionClient.decide` 评估每条的 `board_obsolete` 与 `board_contradiction`（`noul` 双边判据）。
    - **路 2 · 新旧卡片 5 问并行扫描**：
@@ -580,7 +580,7 @@ const FILLER_EXACT = new Set([
 
 ### 9.1 线上留痕与标注契约
 
-1. **自动留痕**：每轮非短路主对话完成召回后，将所有最终入选卡片与命中原话写入 `recall_traces`（含 `excerpt` 摘要，**严禁记录 `private/`**），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开，返回 `items`（含 `excerpt`、脱敏后 `fullContent`、原话可读标题）与当轮门控/候选 `log`。
+1. **自动留痕**：每轮非短路主对话完成召回后，将所有最终入选卡片（含 `lessons/` 两段式 `hint_only` 递送的 `<lesson_hints>` 轨迹 `track = 'lesson_hint'` 及后续 Slice 3 的 `lesson_pin`）与命中原话写入 `recall_traces`（含 `excerpt` 摘要，**严禁记录 `private/`**；`lesson_hint` 仅作索引提示不提前累加 `card_index.access_count`，`activity_hint` 列记录归一化活动集合键如 `cinema,listening` 以支持同情境退避重放，并支持会话级已读排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零及同情境累计 2 次未读 30m 退避），并在 `turn.done` 中下发 `recallCount`；前端开启「评测模式」后调用 `GET /api/v1/turns/:turnId/recall` 按需展开，返回 `items`（含 `excerpt`、脱敏后 `fullContent`、原话可读标题与 `lesson_hint`/`lesson_pin` 轨道标识）与当轮门控/候选 `log`。
 2. **标注三态语义（`POST /api/v1/recall/feedback`）**：
    - `useful`（准）：对本轮回复确有帮助的命中卡（必填 `cardPath`）；
    - `noisy`（噪声）：与当下语境无关或令人出戏的误召卡（必填 `cardPath`）；

@@ -730,6 +730,32 @@ function validateRecallPatch(patch: Partial<RecallConfig>): string | null {
       return "recall.cold.maxCandidates 须在 0..20 之间";
     }
   }
+  if (patch.lessons !== undefined) {
+    if (!patch.lessons || typeof patch.lessons !== "object" || Array.isArray(patch.lessons)) {
+      return "recall.lessons 须为对象";
+    }
+    if (
+      patch.lessons.deliveryMode !== undefined &&
+      patch.lessons.deliveryMode !== "hint_only" &&
+      patch.lessons.deliveryMode !== "hybrid" &&
+      patch.lessons.deliveryMode !== "legacy_dynamic"
+    ) {
+      return "recall.lessons.deliveryMode 仅支持 hint_only | hybrid | legacy_dynamic";
+    }
+    if (
+      patch.lessons.directPinThreshold !== undefined &&
+      !isNumInRange(patch.lessons.directPinThreshold, 0, 1)
+    ) {
+      return "recall.lessons.directPinThreshold 须在 0..1 之间";
+    }
+    if (
+      patch.lessons.unreadBackoffMin !== undefined &&
+      (!isNumInRange(patch.lessons.unreadBackoffMin, 0, 1440) ||
+        !Number.isInteger(patch.lessons.unreadBackoffMin))
+    ) {
+      return "recall.lessons.unreadBackoffMin 须为 0..1440 之间的整数";
+    }
+  }
   if (patch.episodeFadeDays !== undefined && !isNumInRange(patch.episodeFadeDays, 0, 3650)) {
     return "recall.episodeFadeDays 须在 0..3650 之间";
   }

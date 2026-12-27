@@ -282,10 +282,10 @@ export interface RecallSituationContext {
   - 升级 `server/src/perception/ambient.ts`（对照国办发明电〔2026〕10号补齐 2027 法定表、2025–2030 民俗农历表、`MM-DD` 公历文化节点表含平安夜/圣诞/跨年夜等、`calendar_overrides.json` 支持单日与 `MM-DD` 增删/关闭/改回普通工作日及单条容错校验、四类明日拐点预告含「明日收假上班」），透传至 `hub.ts` 与 `pulse_snapshot`；
   - 新增 `lessons/` 可选枚举槽位 `when_mood` / `when_situation`（§3.3）：`server/src/memory/lesson_slots.ts` 单一真相源、写卡未知取值软提醒、Radar 合法槽位免检长度/泛词 + `invalid_lesson_slot` + 槽位相同撞车；
   - 基线数据沿用 2026-12-27 100 轮离线回放基线（见 `STATE.md`），后续开启 Slice 2/3 前可在部署者本地回放库手动运行 `bun run eval:recall-replay` 对比。
-- [ ] **Slice 2（`lessons/` 两段式 `hint_only` 召回、生命周期闭环与线上行为体检）**：
-  - 以 `recall.lessons.deliveryMode = "hint_only"` 落地 Dynamic Tail `<lesson_hints>` 索引召回与主动 `read` 固化；
-  - 实现路径归一化、会话级已读排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零、同情境 2 次未读退避（30m）；
-  - `tool_result_folding.ts` 增加 `read(lessons/*)` 短卡免折叠保护；接入召回评测条标注，并在 `radar.ts` 落地基于 `recall_traces`/`recall_feedback` 的 E1/E2 行为信号体检（高推送零采纳、反复未读退避、多次 `noisy`）喂给周反思。
+- [x] **Slice 2（`lessons/` 两段式 `hint_only` 召回、生命周期闭环与线上行为体检）**：
+  - 以 `recall.lessons.deliveryMode = "hint_only"` 落地 Dynamic Tail `<lesson_hints>` 索引召回（最多 4 条、独立于 `<recalled_memories>`、不提前累加 `card_index.access_count`）与主动 `read` 固化；
+  - 新增 `server/src/memory/lesson_lifecycle.ts` 实现路径归一化、会话级已读/已固化排除、`updated_at > seenAt` 变更重提、换 `sessionId` 清零、同情境 2 次未读退避（30m，切活动/跨时段/到期/改写立即解除）；
+  - `tool_result_folding.ts` 增加 `read(lessons/*)` 短卡（`<= 1500` 字）免折叠保护；客户端 `recall_feedback_bar.dart` 与后端 `getTurnRecallTraces` 接入 `lesson_hint`/`lesson_pin` 轨迹展示与标注；`radar.ts` 落地基于 `recall_traces`/`recall_feedback` 的 E1/E2 行为信号体检（多次 `noisy` > 高推送零采纳/反复退避 > E0 静态硬伤）喂给周反思并屏蔽非反思 `bedtime`。
 - [ ] **Slice 3（`<situation>` 情境隔离注入 + 槽位/自动提取 + DB `v19` + 启用 `hybrid` 自动 pin）**：
   - `db.ts` 迁移 `v19` 为 `card_index` 增加 `situation_triggers` 列；
   - `frontmatter.ts` / `memory/index.ts` 实现 `when_to_recall` 0-token 自动标签提取（宽松候选拉取）与可选手写槽位解析（严格同字段 OR / 跨字段 AND）；

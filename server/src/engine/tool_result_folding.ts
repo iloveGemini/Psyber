@@ -3,6 +3,10 @@ import {
   type ToolResultFoldingConfig,
 } from "../core/config.ts";
 import { redactSecrets } from "../core/redact.ts";
+import { extractLessonPathFromReadTool } from "../memory/lesson_lifecycle.ts";
+
+/** 已读 `lessons/` 经验卡免受通用折叠的最大原文字符数（Spec 14 §4.2） */
+export const LESSON_READ_FOLD_EXEMPT_MAX_CHARS = 1_500;
 
 export interface HistoricalToolCallHint {
   name?: string;
@@ -542,6 +546,15 @@ export function foldHistoricalToolResult(input: FoldHistoricalToolResultInput): 
 
   // 明确受保护的写入/批注/纸条/进度/回执类工具，绝不折叠
   if (PROTECTED_RESULT_TOOLS.has(toolName)) {
+    return content;
+  }
+
+  // Spec 14 §4.2：主动 read 的 `lessons/*` 短卡（<= 1500 字）显式豁免通用折叠，确保经验在整场会话历史中保持完整可读
+  if (
+    toolName === "read" &&
+    charLen <= LESSON_READ_FOLD_EXEMPT_MAX_CHARS &&
+    extractLessonPathFromReadTool(args, content) !== null
+  ) {
     return content;
   }
 

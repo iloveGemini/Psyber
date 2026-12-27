@@ -885,6 +885,8 @@ export interface DirectEngineDeps {
   /** 可选唱片角音乐状态提供者（Dynamic Tail 注入当前播放曲目与 3 句实时歌词窗） */
   musicProvider?: {
     getContextLine: () => string | null;
+    /** 仅在真正播放曲目/播客或“一起听”氛围白噪时返回 true，排除“刚暂停 5 分钟残余”以免翻转经验退避键 */
+    isSituationListeningActive?: () => boolean;
   };
   /** 可选 Spec 09 共享书桌与双向对称抽屉提供者（Layer 1 置顶基线 + Layer 2 变动增量 + Layer 3 待批查阅请求） */
   spaceProvider?: {
@@ -2244,9 +2246,13 @@ export class DirectEngine {
       if (perceptionLine) ctxBlocks.push(perceptionLine);
     }
 
+    let hasActiveMusic = false;
     if (this.deps.musicProvider) {
       const musicLine = this.deps.musicProvider.getContextLine();
-      if (musicLine) ctxBlocks.push(musicLine);
+      if (musicLine) {
+        ctxBlocks.push(musicLine);
+      }
+      hasActiveMusic = this.deps.musicProvider.isSituationListeningActive?.() ?? false;
     }
 
     if (cfg.recallEvalMode && cfg.recallEvalNoticeResident) {
@@ -2322,6 +2328,12 @@ export class DirectEngine {
           cloneTurnRecallTraces(this.deps.db, cachedRecall.sourceTurnId, opts.turnId, nowMs);
         }
       } else if (this.deps.db) {
+        const activeSituationActivities: string[] = [];
+        if (effectiveActivityHint) activeSituationActivities.push(effectiveActivityHint);
+        if (activeActivityCtx?.slug && activeActivityCtx.slug !== effectiveActivityHint) {
+          activeSituationActivities.push(activeActivityCtx.slug);
+        }
+        if (hasActiveMusic) activeSituationActivities.push("listening");
         const recalled = await recallMemories({
           db: this.deps.db,
           dataDir: this.deps.dataDir,
@@ -2332,6 +2344,7 @@ export class DirectEngine {
           query: recallQuery,
           recentTurns: opts.recentTurns,
           activityHint: effectiveActivityHint,
+          activities: activeSituationActivities,
           embedding: this.deps.embedding,
           reranker: this.deps.reranker,
           decisionClient: this.deps.decisionClient,
@@ -2342,9 +2355,13 @@ export class DirectEngine {
         let renderedBlock = recalled.renderedBlock;
         if (renderedBlock && recalled.items.length > 0 && this.deps.hubProvider?.buildRecallLinksContext) {
           try {
-            const hubLinks = this.deps.hubProvider.buildRecallLinksContext(
-              recalled.items.map((i) => i.path),
-            );
+            const regularPaths = recalled.items
+              .filter((i) => i.track !== "lesson_hint")
+              .map((i) => i.path);
+            const hubLinks =
+              regularPaths.length > 0
+                ? this.deps.hubProvider.buildRecallLinksContext(regularPaths)
+                : null;
             if (hubLinks) {
               renderedBlock = renderedBlock.includes("</recalled_memories>")
                 ? renderedBlock.replace("</recalled_memories>", `${hubLinks}\n</recalled_memories>`)

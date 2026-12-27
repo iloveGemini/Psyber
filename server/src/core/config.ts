@@ -68,6 +68,23 @@ export interface RecallColdConfig {
   maxCandidates: number;
 }
 
+/** 经验卡（`lessons/`）两段式召回与生命周期配置（Spec 14 §4 & §7.1） */
+export type RecallLessonsDeliveryMode = "hint_only" | "hybrid" | "legacy_dynamic";
+
+export interface RecallLessonsConfig {
+  /**
+   * 经验卡递送策略（默认 `"hint_only"`）：
+   * - `"hint_only"`：命中后以极简 `<lesson_hints>` 索引行注入 Dynamic Tail，由 Psyber 按需主动 `read` 固化进当前会话历史；
+   * - `"hybrid"`：高置信静默固化进 Segment 2、边界走 `<lesson_hints>`（待 Slice 3 接入 `<situation>` 后生效，当前阶段安全按 `"hint_only"` 执行）；
+   * - `"legacy_dynamic"`：退回旧版行为，随普通 `<recalled_memories>` 整篇注入 Dynamic Tail。
+   */
+  deliveryMode: RecallLessonsDeliveryMode;
+  /** 混合模式下高置信静默固化进 Segment 2 的相关性门槛（0..1，默认 0.65；调高更保守、调低更容易自动固化；Slice 3 启用） */
+  directPinThreshold: number;
+  /** 同情境下 `<lesson_hints>` 累计 2 次未被 `read` 后的退避时长（单位：分钟，默认 30，范围 0..1440；设为 0 关闭未读退避；调大减少重复提示、调小更快重提） */
+  unreadBackoffMin: number;
+}
+
 /** 历史原话证据补充轨配置（基于 event_fts 检索无损历史原话切片，严格经 Decision 精排把关，无裁判绝不裸奔注入） */
 export interface RecallVerbatimConfig {
   /** 是否开启历史原话证据补充轨（默认 true；关闭后仅召回记忆卡片） */
@@ -125,6 +142,8 @@ export interface RecallConfig {
   cold?: RecallColdConfig;
   /** 历史原话证据补充轨配置（弥补记忆卡片有损压缩遗漏的原话与归属细节，需 Decision 裁判把关） */
   verbatim?: RecallVerbatimConfig;
+  /** 经验卡（`lessons/`）两段式召回、已读排除与未读退避配置（Spec 14 Slice 2） */
+  lessons?: RecallLessonsConfig;
   /** 普通情景切片（episodes/ ep-*.md）无 core/favorite/lessons 入链且未 pinned 时，超过此天数未更新且未被召回即在索引层自动降为冷态（平时隐身、点名仍可秒捞；单位：天，默认 90；设为 0 禁用） */
   episodeFadeDays?: number;
 }
@@ -175,6 +194,11 @@ export const DEFAULT_RECALL_CONFIG: RecallConfig = {
     maxItems: 2,
     charBudget: 450,
   },
+  lessons: {
+    deliveryMode: "hint_only",
+    directPinThreshold: 0.65,
+    unreadBackoffMin: 30,
+  },
   episodeFadeDays: 90,
 };
 
@@ -219,6 +243,15 @@ export function mergeRecallConfig(
   const pCold = isPlainRecord(p?.cold) ? p!.cold : undefined;
   const bVerbatim = isPlainRecord(b?.verbatim) ? b!.verbatim : undefined;
   const pVerbatim = isPlainRecord(p?.verbatim) ? p!.verbatim : undefined;
+  const bLessons = isPlainRecord(b?.lessons) ? b!.lessons : undefined;
+  const pLessons = isPlainRecord(p?.lessons) ? p!.lessons : undefined;
+  const isDeliveryMode = (v: unknown): v is RecallLessonsDeliveryMode =>
+    v === "hint_only" || v === "hybrid" || v === "legacy_dynamic";
+  const lessonsDeliveryMode: RecallLessonsDeliveryMode = isDeliveryMode(pLessons?.deliveryMode)
+    ? pLessons.deliveryMode
+    : isDeliveryMode(bLessons?.deliveryMode)
+      ? bLessons.deliveryMode
+      : DEFAULT_RECALL_CONFIG.lessons!.deliveryMode;
   const neighborThreshold = pickOptFinite(
     bHop?.neighborThreshold,
     pHop?.neighborThreshold,
@@ -400,6 +433,33 @@ export function mergeRecallConfig(
             bVerbatim?.charBudget,
             pVerbatim?.charBudget,
             DEFAULT_RECALL_CONFIG.verbatim!.charBudget,
+          ),
+        ),
+      ),
+    },
+    lessons: {
+      deliveryMode: lessonsDeliveryMode,
+      directPinThreshold: Math.max(
+        0,
+        Math.min(
+          1,
+          pickFinite(
+            bLessons?.directPinThreshold,
+            pLessons?.directPinThreshold,
+            DEFAULT_RECALL_CONFIG.lessons!.directPinThreshold,
+          ),
+        ),
+      ),
+      unreadBackoffMin: Math.max(
+        0,
+        Math.min(
+          1440,
+          Math.floor(
+            pickFinite(
+              bLessons?.unreadBackoffMin,
+              pLessons?.unreadBackoffMin,
+              DEFAULT_RECALL_CONFIG.lessons!.unreadBackoffMin,
+            ),
           ),
         ),
       ),
