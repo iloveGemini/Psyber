@@ -163,6 +163,7 @@ import {
   NotificationHub,
   type NotificationPayload,
 } from "./notifications/hub.ts";
+import { buildAmbientPulseDates, loadCalendarOverridesSync } from "./perception/ambient.ts";
 import { HousePresenceTracker } from "./perception/house_presence.ts";
 import { PerceptionHub } from "./perception/hub.ts";
 import type {
@@ -2616,6 +2617,16 @@ export async function bootPsyberRuntime(opts: BootOptions = {}): Promise<PsyberR
           return `${dayLabel}：${m.entry.text}${years}`;
         })
       : [];
+    const perceptionCfg = perception.getConfig();
+    if (perceptionCfg.enabled && perceptionCfg.ambient.enabled) {
+      const calendarOverrides = loadCalendarOverridesSync(dataDir);
+      const ambientDates = buildAmbientPulseDates(
+        params.today,
+        perceptionCfg.ambient.region,
+        calendarOverrides,
+      );
+      upcomingDates.push(...ambientDates);
+    }
 
     const lastUserMessageMs = events.getLastUserMessageMs();
     const stillUnanswered =

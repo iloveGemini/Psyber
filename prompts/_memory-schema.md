@@ -1,8 +1,8 @@
 ---
-version: 8
+version: 9
 name: _memory-schema.md
 slot: memory_shared
-description: 记忆系统运行机制说明与最小 Schema 底座（合并去重后的紧凑结构：端到端长卡分块边界与单卡粒度、冷热 warmth 与有效性 status 解耦、目录与路径统一速查、最小 Frontmatter 与安全红线）
+description: 记忆系统运行机制说明与最小 Schema 底座（合并去重后的紧凑结构：端到端长卡分块边界与单卡粒度、冷热 warmth 与有效性 status 解耦、目录与路径统一速查、lessons/ Trigger + Delta + 删除测试标准、最小 Frontmatter 与安全红线）
 ---
 # 记忆系统怎么运行
 
@@ -21,7 +21,7 @@ description: 记忆系统运行机制说明与最小 Schema 底座（合并去�
 - **`threads/<space-slug>/[<子目录>/]<topic>.md`** + **`threads/REGISTRY.yaml`**：长期线索、作品、项目、习惯与清单（每个 `space` 支持平铺或 1 层中英文子目录；`threads/lists/` 可收零碎长期偏好与心愿）。靠 `triggers`、检索与 `[[短标题]]` 浮现，按 `decay` 提醒降温（`none` 永不提醒）。
 - **`entities/<category>/<entity-slug>.md`** + **`entities/REGISTRY.yaml`**：长期存在的人、宠、地点、机构、项目稳定画像，永不自动降温。
 - **`favorite/[<子目录>/]YYYY-MM-DD-<slug>.md`**（最多 2 层中英文子目录）：值得原样重读的高光原话与定格瞬间（附件记 `[照片](media/<hash>)`），永不自动降温，并自动保活所引 `ep-`。
-- **`lessons/[<子目录>/]<slug>.md`** + 可选 **`lessons/REGISTRY.yaml`**（最多 2 层子目录）：带场景限制的经验，靠 `when_to_recall` 与正文检索；失效旧经验标 `status: obsolete`。
+- **`lessons/[<子目录>/]<slug>.md`** + 可选 **`lessons/REGISTRY.yaml`**（最多 2 层子目录）：特定情境下的具体行为修正（区别于跨所有场景生效的 `core/`），靠 `when_to_recall` 与正文检索；单卡建议 `150–400` 字。`when_to_recall` 须写可观测线索（具体活动、时间段、感知状态或对话特征，忌“心情不好时 / 沟通有分歧时 / 日常聊天时 / 任何时候”等抽象泛词）；正文以第一人称写清“具体怎么做”与“克制不做哪件事”（禁写“多体谅、注意语气”等空泛废话），并过删除测试（删掉后下次遇到该情境的回复须有肉眼可见的区别）；失效旧经验标 `status: obsolete`。
 - **`sensitive/[<子目录>/]<slug>.md`**（最多 2 层子目录）：高敏私密隔离区，永不自动降温；**不走外部向量、不进 72 小时自动补挂与 1 跳带出**，仅靠本地关键词与 `when_to_recall` 高门槛浮现。
 - **`gists/{days,weeks,months,years}/*.md`**：新会话 `<continuity>` 时间骨架，不进搜索池，由睡前独立梗概轮维护。
 - **`reflections/{days,weeks,months,years}/*.md`**：反思与溯源台账，**不参与自动召回**；要影响后续聊天的结论须分流至 `core/`、`lessons/`、`threads/` 或 `entities/`。
@@ -40,7 +40,7 @@ description: 记忆系统运行机制说明与最小 Schema 底座（合并去�
   - `pinned`：可选布尔（仅极少数需免于 90 天自动降温的 `ep-*.md` 使用）
   - `felt`：可选单行字符串（仅 `ep-*.md` 可填，记录当时真实感受，无则留空）
   - `source_seq`：可选二元正整数数组 `[start_seq, end_seq]`（仅 `ep-*.md` 可填，标明原始对话序号区间）
-  - `when_to_recall`：一句话触发提示（`lessons/` 与 `sensitive/` 必填，其余可选）
+  - `when_to_recall`：一句话可观测触发线索（`lessons/` 与 `sensitive/` 必填，`lessons/` 须写具体活动/时段/感知/对话特征、忌抽象泛词；其余可选）
   - `covered_until`：仅月梗概（`YYYY-MM-DD`）与年梗概（`YYYY-MM`）必填
 - **看板与周期日子解析格式**：
   - `core/state.md`：固定分 `## 短期状态与待办`（每条带 `[至 YYYY-MM-DD]`）与 `## 进行中的长线`（不带到期日，放当前状态与 `[[短标题]]` 指针）。

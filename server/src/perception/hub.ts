@@ -14,7 +14,13 @@ import {
   normalizeSemanticPlace as normalizeSemanticPlaceAlias,
 } from "../core/perception_aliases.ts";
 import { ulid } from "../core/ulid.ts";
-import { areTimeZonesEquivalent, isValidIanaTimeZone, resolveAmbientDayStatus } from "./ambient.ts";
+import {
+  areTimeZonesEquivalent,
+  isValidIanaTimeZone,
+  loadCalendarOverridesSync,
+  resolveAmbientDayStatus,
+  resolveAmbientTomorrowPreview,
+} from "./ambient.ts";
 import {
   DESK_CATEGORY_LABELS,
   classifyDeskApp,
@@ -1639,9 +1645,19 @@ export class PerceptionHub {
     const parts: string[] = [];
 
     if (cfg.ambient.enabled) {
-      const dayStatus = resolveAmbientDayStatus(localDay(nowMs, tz), cfg.ambient.region);
+      const todayStr = localDay(nowMs, tz);
+      const calendarOverrides = loadCalendarOverridesSync(this.deps.dataDir);
+      const dayStatus = resolveAmbientDayStatus(todayStr, cfg.ambient.region, calendarOverrides);
       if (dayStatus) {
         parts.push(`今日：${dayStatus.label}`);
+      }
+      const tomorrowPreview = resolveAmbientTomorrowPreview(
+        todayStr,
+        cfg.ambient.region,
+        calendarOverrides,
+      );
+      if (tomorrowPreview) {
+        parts.push(`明日：${tomorrowPreview.label}`);
       }
       const amb = this.snapshot.ambient;
       if (

@@ -70,7 +70,7 @@
 | **`phone`**（已有） | iOS 快捷指令（经原生 `AppIntent`） | 专注态 `work` / `driving` / `sleep` / `personal` / `dnd` / `off` | `phone.focus_started` / `phone.focus_ended` | 10 秒下拉配完，绝不在开车/工作专注时冒失打扰 |
 | **`music`**（新增） | 桌面外部 App 余光 / 全端内置唱片胶囊 | 两态 `playing` / `stopped` + 可选 `title` / `artist` / `source`（暂停不刷屏） | `music.started` / `music.stopped`（切歌仅更新快照不刷屏，除非间隔 >30m） | 像同屋听见你在放歌，零隐私侵入的自然话题与回忆引子 |
 | **`routine`**（新增） | iOS 快捷指令（`AppIntent`）/ 客户端 | 极简生活节律事件：`woke_up`（闹钟停/起床）、`bedtime_ready`（深夜插电准备睡）、`low_battery`（外出低电量 <15% 边沿）、`sleep_summary`（可选昨晚睡眠粗档位 `short`/`normal`/`long` + 约几小时） | `routine.woke_up` / `routine.bedtime_ready` / `routine.low_battery` | 极轻的起床/入睡呼吸感，比瞎猜作息准百倍，零原始生理流 |
-| **`ambient`**（新增 · 零用户隐私） | 服务端 + 客户端时区同步 | 客户端仅报 IANA 时区名变化（全年等价偏移防抖，如 `Asia/Shanghai` ↔ `Asia/Taipei` 不误报，跨夏令时地区保留判定）；服务端 Open-Meteo 支持双语/分隔地名回退与瞬态错误重试，补齐**日落时刻**与 **AQI 显著恶化**，叠加地区**法定节假日 / 调休补班日** | `ambient.timezone_changed` / `weather.changed`（含 `aqi_bad`） | 出差跨时区睡眠窗自动对表；调休周六不乱祝“周末愉快”；雾霾/沙尘天有感 |
+| **`ambient`**（新增 · 零用户隐私） | 服务端 + 客户端时区同步 | 客户端仅报 IANA 时区名变化（全年等价偏移防抖，如 `Asia/Shanghai` ↔ `Asia/Taipei` 不误报，跨夏令时地区保留判定）；服务端 Open-Meteo 支持双语/分隔地名回退与瞬态错误重试，补齐**日落时刻**与 **AQI 显著恶化**，叠加**节假日三表**（2025–2027 法定节假日与调休表、2025–2030 民俗农历正日表、跨年 `MM-DD` 公历文化节点表）、`<dataDir>/calendar_overrides.json`（支持 `YYYY-MM-DD` 与 `MM-DD` 增删/关闭/改回普通工作日及单条容错校验）及四类明日拐点预告 | `ambient.timezone_changed` / `weather.changed`（含 `aqi_bad`） | 出差跨时区睡眠窗自动对表；调休周六不乱祝“周末愉快”；连休天数区分与明日收假/放假/重要节点自然有感；雾霾/沙尘天有感 |
 | **`presence`**（增强） | 全端客户端前后台生命周期 + 端内阅读/听歌/书写埋点 | `active` / `background` + `platform`（`ios`/`macos`/`windows`/`android`）+ 可选 `activity`（`reading` / `listening` / `writing`）与 `activityDetail`（≤ 48 字，如书名、曲名、「白噪音」、「书桌」/「抽屉」） | 仅更新快照（不刷账本、不设触发器）；切后台或传 `null` 自动清理，空前台心跳保留当前活动；`listening` 与 `music` 播放态自动去重 | 让 Psyber 知道你在端内看书、听歌还是写东西，即使桌面 `desk` 聚焦 Psyber 也能透出端内活动，便于结合独处脉冲或自然搭话 |
 | **`calendar_busy`**（新增 · 进阶） | iOS / macOS 客户端 `EventKit` | **客户端本地剥光标题/地点/参会人**，仅上传当日纯时间块 `[{ startMs, endMs }]` 或忙闲边沿 `busy` / `free` | `calendar.busy_started` / `calendar.busy_ended` | 知道你 14:00–16:00 有事、四点刚腾出空，但完全不知道你去见了谁 |
 
@@ -79,7 +79,7 @@
 > - `music`：仅在 `playing` 且 2 小时内有效时展示，停止后保留 15 分钟余温即自动淡出；
 > - `routine`：`woke_up` 当日保留 6 小时，`bedtime_ready` 保留 3 小时，`low_battery` 保留 2 小时；
 > - `calendar_busy`：仅在「当前忙碌中（至 HH:mm）」或「刚结束忙碌 30 分钟内」或「30 分钟内有忙碌段」时显示一句话，绝不倾倒整天日程表；
-> - `ambient`：节假日/调休（仅非普通工作日/周末、或明显调休补班时注明，如 `调休工作日` / `元旦假期`）、日落后/跨时区变化仅简洁带过。
+> - `ambient`：节假日三表与本地覆盖（连休区分第 N/M 天与最后一天、组合民俗正日与公历文化节点避免连续刷同一句，并按需附四类 `明日：...` 拐点预告：调休补班 / 收假上班 / 假期开始 / 重要民俗正日或核心文化节点；公历文化节点不改变工作日/休息日判定）、日落后/跨时区变化仅简洁带过。
 
 ---
 

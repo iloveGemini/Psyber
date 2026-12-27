@@ -30,12 +30,14 @@ export type RadarFindingKind =
   | "merge"
   | "redundant"
   | "link"
-  | "stale";
+  | "stale"
+  | "vague_lesson_trigger"
+  | "overlapping_lesson_trigger";
 
 export interface RadarFinding {
   kind: RadarFindingKind;
   score: number;
-  source: "board" | "pair" | "stale";
+  source: "board" | "pair" | "stale" | "lesson_hygiene";
   /** 涉及的新卡路径与短标题（看板巡检时省略或指向最近变动批次） */
   newCardPath?: string;
   newCardTitle?: string;
@@ -217,6 +219,8 @@ const FINDING_PRIORITY: Record<RadarFindingKind, number> = {
   redundant: 5,
   link: 6,
   stale: 7,
+  vague_lesson_trigger: 8,
+  overlapping_lesson_trigger: 9,
 };
 
 /** 判断路径是否为情景切片（episodes/YYYY/MM/DD/ep-*.md） */
@@ -878,6 +882,290 @@ export async function scanStaleLessonFindings(opts: {
   });
 }
 
+const VAGUE_LESSON_ABSTRACT_PHRASES = new Set([
+  // 泛时间 / 无条件
+  "任何时候",
+  "随时",
+  "一直",
+  "总是",
+  "每天",
+  "平时",
+  "日常",
+  "一般",
+  "所有时候",
+  "所有场景",
+  "通用",
+  "全局",
+  "长期",
+  "默认",
+  "always",
+  "anytime",
+  "everyday",
+  // 泛聊天 / 泛沟通
+  "聊天",
+  "日常聊天",
+  "闲聊",
+  "日常闲聊",
+  "平时聊天",
+  "平时闲聊",
+  "对话",
+  "日常对话",
+  "说话",
+  "交流",
+  "沟通",
+  "日常沟通",
+  "日常交流",
+  "互动",
+  "相处",
+  "日常相处",
+  "chat",
+  "dailychat",
+  // 泛情绪 / 泛分歧（不含可观测活动、时段或行为特征）
+  "心情不好",
+  "心情差",
+  "心情低落",
+  "不开心",
+  "难过",
+  "伤心",
+  "情绪不好",
+  "情绪低落",
+  "情绪波动",
+  "有情绪",
+  "压力大",
+  "烦躁",
+  "焦虑",
+  "沟通有分歧",
+  "有分歧",
+  "意见不同",
+  "意见不合",
+  "吵架",
+  "有矛盾",
+  "起冲突",
+]);
+
+const TRIGGER_PUNCT_RE = /[\s，,。\.、；;：:！!？?（）()【】\[\]「」『』“”"'~～\-—·]+/g;
+const TRIGGER_CLAUSE_SPLIT_RE = /[、，,；;/|｜]|或者|以及|或/g;
+const TRIGGER_PREFIX_WRAP_RE =
+  /^(?:每当|每逢|只要|如果|要是|当|在)?(?:平时|日常|一般|通常)?(?:对方|用户|ta|他|她|我们|彼此|两人|双方)?(?:遇到|出现|感到|觉得|处于)?/i;
+const TRIGGER_SUFFIX_WRAP_RE =
+  /(?:的时候|之时|时|期间|场景下|场景|场合|情况下|情况|阶段)$/i;
+
+export interface VagueLessonTriggerCheck {
+  vague: boolean;
+  category?: "missing" | "too_short" | "abstract";
+  coreLength: number;
+  reason?: string;
+}
+
+/**
+ * 纯本地 0-token 规则判定 `lessons/` 卡片的 `when_to_recall` 是否缺失、过短（<6 字）或仅由纯抽象泛词组成。
+ * 宁缺毋滥：只要任意分句包含具体可观测线索（活动、时段、感知或行为特征），即放行不误报。
+ */
+export function classifyVagueLessonTrigger(
+  whenToRecall: string | null | undefined,
+): VagueLessonTriggerCheck {
+  const trimmed = (whenToRecall ?? "").trim();
+  if (!trimmed) {
+    return {
+      vague: true,
+      category: "missing",
+      coreLength: 0,
+      reason: "缺少 when_to_recall 触发条件",
+    };
+  }
+  const core = trimmed.replace(TRIGGER_PUNCT_RE, "");
+  if (core.length < 6) {
+    return {
+      vague: true,
+      category: "too_short",
+      coreLength: core.length,
+      reason: `when_to_recall 过短（仅 ${core.length} 字：「${clipText(trimmed, 40)}」）`,
+    };
+  }
+  const clauses = trimmed
+    .split(TRIGGER_CLAUSE_SPLIT_RE)
+    .map((part) => {
+      let cleaned = part.replace(TRIGGER_PUNCT_RE, "").toLowerCase();
+      // 最多剥离两层泛前缀/后缀，避免“平时日常闲聊的时候”残留外层修饰
+      for (let i = 0; i < 2; i++) {
+        const next = cleaned
+          .replace(TRIGGER_PREFIX_WRAP_RE, "")
+          .replace(TRIGGER_SUFFIX_WRAP_RE, "");
+        if (next === cleaned) break;
+        cleaned = next;
+      }
+      return cleaned;
+    })
+    .filter((c) => c.length > 0);
+
+  if (clauses.length === 0 || clauses.every((c) => VAGUE_LESSON_ABSTRACT_PHRASES.has(c))) {
+    return {
+      vague: true,
+      category: "abstract",
+      coreLength: core.length,
+      reason: `when_to_recall 过于抽象泛化（「${clipText(trimmed, 50)}」）`,
+    };
+  }
+  return { vague: false, coreLength: core.length };
+}
+
+/**
+ * 纯本地 0-token 扫描活跃 `lessons/` 中 `when_to_recall` 缺失、过短（<6 字）或纯抽象泛化的存量旧卡（Spec 14 Slice 1）：
+ * - 仅扫描有效且处于 warm 态的 `lessons/`（跳过 obsolete / cold / 历史 faded·resolved·archived）；
+ * - 仅产出只读线索供反思轮自主决定细化或归档，绝不改盘、不拦截写入。
+ */
+export function scanVagueLessonTriggerFindings(opts: {
+  memoryIndex: MemoryIndex;
+  nowMs: number;
+  maxItems?: number;
+}): RadarFinding[] {
+  const { memoryIndex, nowMs } = opts;
+  const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 5));
+  if (maxItems <= 0) return [];
+
+  const matches: Array<{
+    row: CardIndexRow;
+    check: VagueLessonTriggerCheck;
+    severityRank: number;
+  }> = [];
+
+  for (const row of memoryIndex.listAllRows()) {
+    if (row.space !== "lessons") continue;
+    if (!isCardContentValid(row.status) || effectiveWarmth(row, nowMs) !== "warm") continue;
+    const check = classifyVagueLessonTrigger(row.when_to_recall);
+    if (!check.vague) continue;
+    const severityRank =
+      check.category === "missing" ? 0 : check.category === "too_short" ? 1 : 2;
+    matches.push({ row, check, severityRank });
+  }
+
+  matches.sort(
+    (a, b) =>
+      a.severityRank - b.severityRank ||
+      a.check.coreLength - b.check.coreLength ||
+      a.row.updated_at - b.row.updated_at ||
+      a.row.path.localeCompare(b.row.path),
+  );
+
+  return matches.slice(0, maxItems).map(({ row, check }) => {
+    const score =
+      check.category === "missing" ? 0.65 : check.category === "too_short" ? 0.6 : 0.55;
+    return {
+      kind: "vague_lesson_trigger" as const,
+      score,
+      source: "lesson_hygiene" as const,
+      targetPath: row.path,
+      targetTitle: row.title,
+      detail: `${check.reason}；建议读原文核实，改写为具体的可观测线索（活动、时段、感知或对话特征）与动作差值，或将已无实际区分度的旧经验标为 status: obsolete`,
+    };
+  });
+}
+
+const OVERLAP_TRIGGER_STRIP_RE =
+  /的时候|之时|情况下|场景下|每当|每逢|只要|如果|要是|或者|以及|对方|用户|我们|彼此|两人|双方|一起|开始|正在|突然|出现|遇到|感到|觉得|处于|时候|场景|场合|情况|阶段/g;
+
+/**
+ * 提取 `when_to_recall` 的归一化特征词元（英文/数字词 + 连续中文 2-gram），用于 0-token 触发撞车比对。
+ */
+export function extractLessonTriggerTokens(whenToRecall: string | null | undefined): Set<string> {
+  const raw = (whenToRecall ?? "").trim().toLowerCase();
+  if (!raw) return new Set();
+  const stripped = raw
+    .replace(OVERLAP_TRIGGER_STRIP_RE, " ")
+    .replace(/[时地的了在或和与把被让给向对]/g, " ");
+  const tokens = new Set<string>();
+
+  for (const m of stripped.matchAll(/[a-z0-9_.-]{2,}/g)) {
+    tokens.add(m[0]);
+  }
+  for (const m of stripped.matchAll(/\p{Script=Han}+/gu)) {
+    const seg = m[0];
+    if (seg.length === 1) {
+      tokens.add(seg);
+    } else {
+      for (let i = 0; i < seg.length - 1; i++) {
+        tokens.add(seg.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+/**
+ * 纯本地 0-token 扫描活跃 `lessons/` 之间 `when_to_recall` 高度重合的触发撞车对（Spec 14 Slice 1）：
+ * - 跳过非活跃/冷态卡以及已被 `classifyVagueLessonTrigger` 判为泛化的卡（避免与 vague_lesson_trigger 重复报）；
+ * - 需满足交集词元 >= 3 且 (Jaccard >= 0.50 或 Containment >= 0.72)，宁缺毋滥；
+ * - 仅产出只读线索供反思轮自主决定合并为小卡或划清边界，绝不改盘。
+ */
+export function scanOverlappingLessonTriggerFindings(opts: {
+  memoryIndex: MemoryIndex;
+  nowMs: number;
+  maxItems?: number;
+}): RadarFinding[] {
+  const { memoryIndex, nowMs } = opts;
+  const maxItems = Math.max(0, Math.floor(opts.maxItems ?? 3));
+  if (maxItems <= 0) return [];
+
+  const entries: Array<{ row: CardIndexRow; tokens: Set<string> }> = [];
+  for (const row of memoryIndex.listAllRows()) {
+    if (row.space !== "lessons") continue;
+    if (!isCardContentValid(row.status) || effectiveWarmth(row, nowMs) !== "warm") continue;
+    if (classifyVagueLessonTrigger(row.when_to_recall).vague) continue;
+    const tokens = extractLessonTriggerTokens(row.when_to_recall);
+    if (tokens.size < 3) continue;
+    entries.push({ row, tokens });
+  }
+  if (entries.length < 2) return [];
+
+  entries.sort((a, b) => a.row.path.localeCompare(b.row.path));
+  const pairs: Array<{
+    a: CardIndexRow;
+    b: CardIndexRow;
+    jaccard: number;
+    containment: number;
+    score: number;
+  }> = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const ei = entries[i]!;
+    for (let j = i + 1; j < entries.length; j++) {
+      const ej = entries[j]!;
+      let intersection = 0;
+      const [small, large] =
+        ei.tokens.size <= ej.tokens.size ? [ei.tokens, ej.tokens] : [ej.tokens, ei.tokens];
+      for (const t of small) {
+        if (large.has(t)) intersection++;
+      }
+      if (intersection < 3) continue;
+      const union = ei.tokens.size + ej.tokens.size - intersection;
+      const jaccard = union > 0 ? intersection / union : 0;
+      const containment = small.size > 0 ? intersection / small.size : 0;
+      if (jaccard >= 0.5 || containment >= 0.72) {
+        const score = Math.min(0.95, Math.max(jaccard, containment * 0.85));
+        pairs.push({ a: ei.row, b: ej.row, jaccard, containment, score });
+      }
+    }
+  }
+
+  pairs.sort(
+    (x, y) =>
+      y.score - x.score ||
+      x.a.path.localeCompare(y.a.path) ||
+      x.b.path.localeCompare(y.b.path),
+  );
+
+  return pairs.slice(0, maxItems).map(({ a, b, jaccard, containment, score }) => ({
+    kind: "overlapping_lesson_trigger" as const,
+    score,
+    source: "lesson_hygiene" as const,
+    newCardPath: a.path,
+    newCardTitle: a.title,
+    targetPath: b.path,
+    targetTitle: b.title,
+    detail: `两张经验卡的 when_to_recall 高度重合（重叠度 ${Math.round(Math.max(jaccard, containment) * 100)}%：「${clipText(a.when_to_recall ?? "", 36)}」 vs 「${clipText(b.when_to_recall ?? "", 36)}」）；建议读原文核实，能合并为一张 ≤ 300 字小卡优先合并，否则划清各自触发边界`,
+  }));
+}
+
 /**
  * 扫描指定记忆分区下现存的 1~2 层自定义子目录（忽略隐藏目录），拼成一行极短客观提示供整理/反思轮参考复用。
  */
@@ -1100,7 +1388,7 @@ export async function buildCoreBudgetWatermark(
       .join("、");
     const more = oversizedLessons.length > 5 ? ` 等 ${oversizedLessons.length} 张` : "";
     lines.push(
-      `- 偏长经验卡（单卡软上限 ${lessonLimit} 字，建议按具体触发场景拆分为 200–400 字小卡以提升召回精度）：${top}${more}`,
+      `- 偏长经验卡（单卡软上限 ${lessonLimit} 字，建议按具体触发场景拆分为 150–400 字小卡以提升召回精度）：${top}${more}`,
     );
   }
   if (lines.length === 0) return null;
@@ -1118,6 +1406,9 @@ export function renderMemoryRadarBlock(
   const filtered = findings.filter((f) => {
     if (opts.scope === "weekly" && f.kind === "link") return false;
     if (opts.scope === "bedtime" && f.kind === "stale") return false;
+    if (opts.scope === "bedtime" && !opts.includeOpenBoard && f.source === "lesson_hygiene") {
+      return false;
+    }
     if (!opts.includeOpenBoard && f.source === "board" && f.targetPath === "core/open.md") {
       return false;
     }
@@ -1128,7 +1419,19 @@ export function renderMemoryRadarBlock(
   const rawLimit = opts.maxItems ?? (opts.scope === "bedtime" ? 5 : 8);
   const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 0;
   if (limit <= 0) return null;
-  const top = [...filtered].sort(compareFindings).slice(0, limit);
+  const sorted = [...filtered].sort(compareFindings);
+  let top: RadarFinding[];
+  if (opts.scope === "weekly" && limit >= 2) {
+    // 周度反思为 lesson_hygiene（泛化/撞车旧经验）预留 1–2 个保底名额，避免高优先级线索多时存量旧经验永远被截断饿死
+    const hygieneItems = sorted.filter((f) => f.source === "lesson_hygiene");
+    const otherItems = sorted.filter((f) => f.source !== "lesson_hygiene");
+    const reservedHygiene = Math.min(hygieneItems.length, limit >= 6 ? 2 : 1);
+    const primaryOthers = otherItems.slice(0, Math.max(0, limit - reservedHygiene));
+    const chosenHygiene = hygieneItems.slice(0, limit - primaryOthers.length);
+    top = [...primaryOthers, ...chosenHygiene].sort(compareFindings);
+  } else {
+    top = sorted.slice(0, limit);
+  }
   if (top.length === 0) return null;
 
   const allowReflectTargets = opts.scope === "weekly" || Boolean(opts.includeOpenBoard);
@@ -1139,6 +1442,8 @@ export function renderMemoryRadarBlock(
     { kinds: ["merge", "redundant"], header: "[疑似重复专卡 / 可考虑整理]" },
     { kinds: ["link"], header: "[可考虑补双链]" },
     { kinds: ["stale"], header: "[久未更新 / 可考虑淡出]" },
+    { kinds: ["vague_lesson_trigger"], header: "[经验触发过于泛化 / 可考虑细化]" },
+    { kinds: ["overlapping_lesson_trigger"], header: "[经验触发高度重合 / 可考虑合并或划清边界]" },
   ];
 
   const lines: string[] = [
@@ -1164,6 +1469,15 @@ export function renderMemoryRadarBlock(
       } else if (f.source === "stale") {
         const staleLabel = f.targetPath.startsWith("lessons/") ? "阶段性经验" : "长期线索";
         lines.push(`- ${staleLabel} \`${f.targetPath}\`（[[${f.targetTitle}]]）`);
+        lines.push(`  信号：${detailText}`);
+      } else if (f.source === "lesson_hygiene") {
+        if (f.kind === "overlapping_lesson_trigger" && f.newCardPath) {
+          lines.push(
+            `- 经验卡 \`${f.newCardPath}\`（[[${f.newCardTitle ?? f.newCardPath}]]） ↔ \`${f.targetPath}\`（[[${f.targetTitle}]]）`,
+          );
+        } else {
+          lines.push(`- 经验卡 \`${f.targetPath}\`（[[${f.targetTitle}]]）`);
+        }
         lines.push(`  信号：${detailText}`);
       } else {
         const newLabel = f.newCardPath
@@ -1254,7 +1568,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
   const targetDay = opts.targetDay ?? localDay(nowMs, opts.clock.timeZone);
   const memoryDir = path.join(opts.dataDir, "memory");
 
-  const collectWeeklyStaleFindings = async (): Promise<RadarFinding[]> => {
+  const collectWeeklyLocalFindings = async (): Promise<RadarFinding[]> => {
     const [staleThreads, staleLessons] = await Promise.all([
       scanStaleThreadFindings({
         db: opts.db,
@@ -1269,14 +1583,24 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
         nowMs,
       }).catch(() => []),
     ]);
-    return [...staleThreads, ...staleLessons];
+    const vagueLessons = scanVagueLessonTriggerFindings({
+      memoryIndex: opts.memoryIndex,
+      nowMs,
+    });
+    const overlappingLessons = scanOverlappingLessonTriggerFindings({
+      memoryIndex: opts.memoryIndex,
+      nowMs,
+    });
+    return [...staleThreads, ...staleLessons, ...vagueLessons, ...overlappingLessons].sort(
+      compareFindings,
+    );
   };
 
   if (!opts.decisionClient) {
     if (scope === "weekly") {
-      const staleFindings = await collectWeeklyStaleFindings();
-      if (staleFindings.length > 0) {
-        const renderedBlock = renderMemoryRadarBlock(staleFindings, {
+      const localFindings = await collectWeeklyLocalFindings();
+      if (localFindings.length > 0) {
+        const renderedBlock = renderMemoryRadarBlock(localFindings, {
           scope: "weekly",
           includeOpenBoard: opts.includeOpenBoardInBlock ?? true,
           maxItems: cfg.maxFindingsWeekly,
@@ -1286,7 +1610,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
           scope,
           boardItemsChecked: 0,
           pairsEvaluated: 0,
-          findings: staleFindings,
+          findings: localFindings,
           renderedBlock,
           reflectGateHint: null,
         };
@@ -1325,9 +1649,9 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
 
     if (newCards.length === 0) {
       if (scope === "weekly") {
-        const staleFindings = await collectWeeklyStaleFindings();
-        if (staleFindings.length > 0) {
-          const renderedBlock = renderMemoryRadarBlock(staleFindings, {
+        const localFindings = await collectWeeklyLocalFindings();
+        if (localFindings.length > 0) {
+          const renderedBlock = renderMemoryRadarBlock(localFindings, {
             scope: "weekly",
             includeOpenBoard: opts.includeOpenBoardInBlock ?? true,
             maxItems: cfg.maxFindingsWeekly,
@@ -1337,7 +1661,7 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
             scope,
             boardItemsChecked: 0,
             pairsEvaluated: 0,
-            findings: staleFindings,
+            findings: localFindings,
             renderedBlock,
             reflectGateHint: null,
           };
@@ -1818,8 +2142,8 @@ export async function runMemoryRadar(opts: RunMemoryRadarOptions): Promise<Memor
     }
 
     if (scope === "weekly") {
-      const staleFindings = await collectWeeklyStaleFindings();
-      findings.push(...staleFindings);
+      const localFindings = await collectWeeklyLocalFindings();
+      findings.push(...localFindings);
     }
 
     findings.sort(compareFindings);
