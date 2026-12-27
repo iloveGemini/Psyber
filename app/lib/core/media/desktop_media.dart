@@ -253,6 +253,7 @@ class DesktopMediaBridge {
     required String token,
     required String mediaHash,
     String? mimeType,
+    bool bypassCache = false,
   }) async {
     if (!supportsNativeVideoPlayer) return false;
     final ch = defaultTargetPlatform == TargetPlatform.iOS
@@ -264,6 +265,7 @@ class DesktopMediaBridge {
         'token': token,
         'mediaHash': mediaHash,
         if (mimeType != null && mimeType.trim().isNotEmpty) 'mimeType': mimeType.trim(),
+        if (bypassCache) 'bypassCache': true,
       });
       return ok == true;
     } on MissingPluginException {

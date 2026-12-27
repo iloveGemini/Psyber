@@ -9,6 +9,8 @@ class DeskCardItem {
     this.kind,
     this.pinned = false,
     this.isMarkdown = true,
+    this.mimeType,
+    this.size,
     this.unlockAt,
     this.capsuleState = 'none',
   });
@@ -20,6 +22,8 @@ class DeskCardItem {
   final String? kind; // note | checklist
   final bool pinned;
   final bool isMarkdown;
+  final String? mimeType;
+  final int? size;
   final String? unlockAt;
   final String capsuleState; // none | sealed | ready | unsealed
 
@@ -48,6 +52,8 @@ class DeskCardItem {
       kind: json['kind'] as String?,
       pinned: json['pinned'] == true,
       isMarkdown: json['isMarkdown'] != false,
+      mimeType: json['mimeType'] as String?,
+      size: (json['size'] as num?)?.toInt(),
       unlockAt: json['unlockAt'] as String?,
       capsuleState: json['capsuleState'] as String? ?? 'none',
     );
@@ -209,10 +215,18 @@ class DeskNoteDetail extends DeskNoteSummary {
     required super.updatedAt,
     required this.content,
     required this.raw,
+    this.mimeType,
+    this.size,
+    this.isBinary = false,
+    this.tooLargeForPreview = false,
   });
 
   final String content;
   final String raw;
+  final String? mimeType;
+  final int? size;
+  final bool isBinary;
+  final bool tooLargeForPreview;
 
   factory DeskNoteDetail.fromJson(Map<String, dynamic> json) {
     final base = DeskNoteSummary.fromJson(json);
@@ -235,6 +249,10 @@ class DeskNoteDetail extends DeskNoteSummary {
       updatedAt: base.updatedAt,
       content: json['content'] as String? ?? '',
       raw: json['raw'] as String? ?? '',
+      mimeType: json['mimeType'] as String?,
+      size: (json['size'] as num?)?.toInt(),
+      isBinary: json['isBinary'] == true,
+      tooLargeForPreview: json['tooLargeForPreview'] == true,
     );
   }
 }

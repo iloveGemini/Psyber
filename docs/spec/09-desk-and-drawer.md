@@ -225,14 +225,15 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/v1/desk` | 汇总书桌全景：返回 `{ items, files, doorNotes, unseenCount }`。<br>• `items`：`desk/` 下的 `.md` 暖纸条目（含 `path`, `title`, `kind`, `author`, `pinned`, `excerpt`, `checklistSummary?: { done, total }`, `images`, `createdAt`, `updatedAt`, `hasUnreadUpdate?`，按 `pinned DESC, updatedAt DESC` 排序）；<br>• `files`：`desk/` 下非 `.md` 文件（图片直接可预览，其余归「桌角文件」区，含 `path`, `name`, `mimeType`, `size`, `updatedAt`, `hasUnreadUpdate?`）；<br>• `doorNotes`：近期 `events(kind='door_note')` 投影（默认最近 30 条，支持 `?doorLimit=N`，带已读/拆阅态）；<br>• `unseenCount`：当前来自 Psyber 且用户尚未点开查看的书桌更新数（用户读取/编辑/拆封/删除/移出或调 `POST /api/v1/desk/seen` 自动消标）。 |
+| `GET /api/v1/desk` | 汇总书桌全景：返回 `{ items, files, doorNotes, unseenCount }`。<br>• `items`：`desk/` 下的 `.md`/`.markdown` 暖纸条目（含 `path`, `title`, `kind`, `author`, `pinned`, `excerpt`, `checklistSummary?: { done, total }`, `images`, `createdAt`, `updatedAt`, `hasUnreadUpdate?`，按 `pinned DESC, updatedAt DESC` 排序）；<br>• `files`：`desk/` 下非 Markdown 文件（图片直接可预览，其余归「桌角文件」区，含 `path`, `name`, `mimeType`, `size`, `updatedAt`, `hasUnreadUpdate?`）；<br>• `doorNotes`：近期 `events(kind='door_note')` 投影（默认最近 30 条，支持 `?doorLimit=N`，带已读/拆阅态）；<br>• `unseenCount`：当前来自 Psyber 且用户尚未点开查看的书桌更新数（用户读取/编辑/拆封/删除/移出或调 `POST /api/v1/desk/seen` 自动消标）。 |
 | `POST /api/v1/desk/seen` | 显式标记书桌未看更新已读：`{ path?: string, all?: boolean }` → 清除对应路径（或全部）未看标记并广播 SSE `desk.updated { action: "seen", path? }`。 |
-| `GET /api/v1/desk/file?path=<relPath>` | 读取书桌单个文本/Markdown 文件全文（含解析后的 frontmatter 与正文；默认自动清除该路径未看标记并广播 `seen`，传 `?peek=1` 可只读预览不消标；图片/二进制文件走 `GET /api/v1/desk/raw?path=<relPath>`）。 |
+| `GET /api/v1/desk/file?path=<relPath>` | 读取书桌单个文本/Markdown 文件全文（含解析后的 frontmatter 与正文；默认自动清除该路径未看标记并广播 `seen`，`HEAD` 或 `?peek=1` 只读预览不消标；二进制或超 2 MB 文本安全返回 `isBinary: true` 且 `content: ""`/`raw: ""` 防乱码，超 2 MB 文本额外带 `tooLargeForPreview: true`，Markdown 仍从文件头解析归属/置顶/胶囊元数据；原字节流统一走 `GET /api/v1/desk/raw?path=<relPath>`）。 |
+| `GET /api/v1/desk/raw?path=<relPath>` | 拉取书桌任意原文件字节流（含完整 MIME 映射：图片/SVG/HTML/XML/CSV/PDF/EPUB/音视频/代码/Office 等，文本类响应带 `charset=utf-8`；支持 `HEAD` 与 `?peek=1` 只读预览不消未看标记，如聊天 `DeskCard` 图片缩略图；返回 `ETag` 并校验 `If-Range`，支持单段 HTTP `Range` 分片流式响应（合法 `bytes=a-b`/`a-`/`-n`，非 `bytes` 单位或多段 `Range` 按 RFC 9110 忽略并返 `200`，非法单段如 `bytes=-`/`bytes=-0` 或 0 字节 `Range` 返回 `416` 且不消未看标记）与 `Accept-Ranges: bytes` 供音视频拖动播放；超 20 MB 返回 `413 FILE_TOO_LARGE`；对 `.html`/`.htm`/`.xml`/`.xhtml`/`.svg` 下发严格离线沙盒 `Content-Security-Policy`（含 `sandbox` 隔离同源，SVG 禁用脚本）与 `X-Content-Type-Options: nosniff` 防跨站脚本；未拆封胶囊返回 `409 CAPSULE_SEALED`）。 |
 | `POST /api/v1/desk/notes` | 用户在书桌新建一条随手记或便利贴：`{ title?, kind?: "note" \| "checklist", content, pinned?, images?, unlockAt? }` → 生成安全文件名落盘 `<dataDir>/desk/`，广播 SSE `desk.updated`。 |
 | `PATCH /api/v1/desk/file` | 用户更新书桌 Markdown 条目：`{ path, title?, content?, kind?, pinned?, images?, unlockAt? }`（支持快捷勾选便利贴项；`unlockAt: null` 可清除胶囊日期），更新 `updated` 并广播 `desk.updated`。 |
 | `POST /api/v1/desk/unseal` | 拆封书桌时间胶囊：`{ path }` → 写入 `unsealed_at`（**不改变 `contributors` 归属**），广播 SSE `desk.updated`，返回包含完整正文的 `item`。 |
 | `DELETE /api/v1/desk/file?path=<relPath>` | 删除书桌条目（先移至系统废纸篓或 `.trash/` 可逆留底），广播 `desk.updated`。 |
-| `POST /api/v1/desk/move-to-drawer` | 用户将书桌某条**自己单独所有**的 `.md` 收回到「我的抽屉」：`{ path }` → 校验归属（对方创建或双方共创一律返回 `403 DESK_OWNERSHIP_FORBIDDEN`）→ 原子移入 `<dataDir>/user_drawer/notes/` 并重置 `visible_title: false`，广播 `desk.updated` 与 `drawer.updated`。 |
+| `POST /api/v1/desk/move-to-drawer` | 用户将书桌某条**自己单独所有**的 `.md`/`.markdown` 收回到「我的抽屉」：`{ path }` → 校验归属（对方创建或双方共创一律返回 `403 DESK_OWNERSHIP_FORBIDDEN`）→ 原子移入 `<dataDir>/user_drawer/notes/` 并重置 `visible_title: false`，广播 `desk.updated` 与 `drawer.updated`。 |
 
 ### 5.2 双向抽屉（`/api/v1/drawer/*`）
 
@@ -270,7 +271,7 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 
 ### 5.3 新增 SSE 实时事件
 
-- `turn.desk_card`：`{ turnId, card: { path, title, action: "created" | "updated" | "moved", excerpt?, kind?, isMarkdown } }` — Psyber 当轮写入/更新/搬上书桌时即时推流渲染书桌卡；
+- `turn.desk_card`：`{ turnId, card: { path, title, action: "created" | "updated" | "moved", excerpt?, kind?, isMarkdown, mimeType?, size? } }` — Psyber 当轮写入/更新/搬上书桌时即时推流渲染书桌卡（非 Markdown 文件亦自动带上 `mimeType`/`size`，HTML/SVG 尝试提取 `<title>`，CSV/TSV 附带行列摘要）；
 - `desk.updated`：`{ action, path? }` — 书桌文件变更（任意端写入、编辑、勾选、移入/移出、删除），驱动多端书桌页刷新；
 - `drawer.updated`：`{ scope: "mine" | "resident" | "collections", id? }` — 抽屉目录/私藏变更；
 - `drawer.request.updated`：`{ request }` — 双向查阅请求新建、同意、搬上桌、拒绝或撤回，驱动请求徽标与卡片即时同步。
@@ -332,6 +333,15 @@ CREATE INDEX idx_drawer_req_status ON drawer_access_requests(target_owner, statu
 ### Phase 3 · 时间胶囊火漆仪式、笔记插图与私藏匣媒体渲染
 - **时间胶囊（`unlock_at` + `unsealed_at`）**：书桌与我的抽屉均支持设定未来拆封日期；未到期呈火漆信封封存态（列表/详情/`<desk>`/`DeskCard` 全链路防剧透），到期亮起暖金「可拆封」火漆，点开触发火漆印章拆封动效并落盘 `unsealed_at`（未到期亦提供二次确认「提前拆封」避免锁死）；
 - **笔记插图、正文图文混排与私藏匣媒体**：复用 `POST /api/v1/media` 与 `media:<sha256>`，既支持 Frontmatter `images: ["media:<sha256>"]` 画廊附件，也支持在书桌/抽屉 `.md` 正文中直接内联 `![说明](media:<sha256>)` 或 `[image:media:<sha256>(|说明)?]` 渲染为图文混排暖纸插画（支持点击全屏灯箱与保存/私藏，底部画廊自动去重正文已嵌图，列表摘要自动清洗为 `[插画]`/`[图：说明]`，且受 `media_cleanup` GC Roots 持久保护）；私藏匣卡片支持渲染 `image` / `artwork` 缩略图并无缝预留 `voice` 音频条展示。
+
+### Phase 4 · 多类型书桌文件直接分享与预览（两步落地）
+- **第一步（纯 Flutter 跨端零依赖渲染 + Markdown 富块补齐）**：
+  - `RichMessageText` 补齐 **GFM Markdown 表格**与**任务勾选列表（`- [ ]` / `- [x]`）**（书桌详情支持正文中直接点击勾选落盘）；
+  - 统一多类型文件预览路由（`desk_file_preview.dart`）：支持 **CSV/TSV 交互暖纸表格**（排序/筛选/源码切换）、**图片缩放与保存/复制**、**代码与 JSON 暖纸轻量高亮**（行号/软换行/JSON 格式化与折叠树）、以及**未知/二进制文件信息卡**（彻底消灭乱码，提供保存/打开，`.epub` 专属一键「收到书架去读」直连 `importHubBook`）；
+  - 聊天流 `DeskCard` 与书桌文件树按文件类型展示专属图标、类型徽标及栅格图缩略图。
+- **第二步（原生受控沙盒预览与音视频内嵌播放）**：
+  - 通过 `psyber/file_preview` 原生桥接（macOS `WKWebView`/`PDFKit`/`QLPreviewPanel`/`NSWorkspace`；iOS `WKWebView`/`PDFKit`/`QLPreviewController`），为 **`.html`/`.htm`** 与 **`.svg`** 提供零外网严格沙盒离线快照内联预览 + 一键拉起交互式原生预览窗，为 **`.pdf`** 提供首页快照与原生 `PDFKit` 多页翻阅，为未知格式提供系统 QuickLook / 系统应用打开；
+  - 书桌内音频（`.mp3`/`.m4a`/`.wav`/`.aac`/`.ogg`/`.flac`）复用 `VoiceBridge` 内嵌暖纸播放卡，视频（`.mp4`/`.mov`/`.webm`/`.m4v`）复用原生 `AVKit` 播放器。
 
 ### 离线验收门槛
 - [ ] **物理隔离单测**：`fs_*` 与 `bash` 任何相对路径、符号链接、绝对路径触碰 `user_drawer/`、`memory/`、`credentials.json` 100% 硬拦截；`space="desk"` 写 `private/...` 路径被防呆拒写；

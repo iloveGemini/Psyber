@@ -33,9 +33,38 @@ Set<String> extractInlineMediaHashes(String text) {
   return out;
 }
 
+final RegExp _markdownChecklistTogglePattern = RegExp(
+  r'^(\s*[-*]\s+\[)([ xX])(\]\s+.+)$',
+);
+
+/// 切换 Markdown 正文中第 [targetIndex] 个任务清单项（0-based），严格跳过围栏代码块，
+/// 与 [RichMessageText] 的 `_parseBlocks` 索引规则保持一致。未找到时返回 `null`。
+String? toggleMarkdownChecklistItem(String content, int targetIndex) {
+  if (targetIndex < 0) return null;
+  final lines = content.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  var inFence = false;
+  var seen = -1;
+  for (var i = 0; i < lines.length; i++) {
+    if (lines[i].trimLeft().startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    final match = _markdownChecklistTogglePattern.firstMatch(lines[i]);
+    if (match == null) continue;
+    seen += 1;
+    if (seen == targetIndex) {
+      final nextMark = match.group(2) == ' ' ? 'x' : ' ';
+      lines[i] = '${match.group(1)}$nextMark${match.group(3)}';
+      return lines.join('\n');
+    }
+  }
+  return null;
+}
+
 /// 零第三方依赖的轻量正文渲染器：
-/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、加粗、斜体、行内代码、
-/// 内联本地媒体插画（`![说明](media:<hash>)` / `[image:media:<hash>]`，需传 `mediaProfile`），
+/// 支持段落拆分、分隔线、标题、代码块（带一键复制）、引用块、GFM 表格、任务勾选列表（`- [ ]`/`- [x]`）、
+/// 加粗、斜体、行内代码、内联本地媒体插画（`![说明](media:<hash>)` / `[image:media:<hash>]`，需传 `mediaProfile`），
 /// 以及可点富文本链接（`[标题](https://...)`、裸网址、`psyber://desk/<path>`、`psyber://hub/<id>`），保持文字可选中复制。
 class RichMessageText extends StatelessWidget {
   const RichMessageText({
@@ -45,6 +74,7 @@ class RichMessageText extends StatelessWidget {
     this.selectable = true,
     this.onLinkTap,
     this.mediaProfile,
+    this.onToggleChecklistItem,
   });
 
   final String text;
@@ -52,6 +82,7 @@ class RichMessageText extends StatelessWidget {
   final bool selectable;
   final ValueChanged<String>? onLinkTap;
   final ConnectionProfile? mediaProfile;
+  final ValueChanged<int>? onToggleChecklistItem;
 
   Widget _buildRichText(
     String rawText,
@@ -59,12 +90,14 @@ class RichMessageText extends StatelessWidget {
     PsyberColors colors,
     ValueChanged<String>? effectiveOnLinkTap, {
     StrutStyle? strutStyle,
+    TextAlign textAlign = TextAlign.start,
   }) {
     return _InlineRichText(
       text: rawText,
       baseStyle: style,
       colors: colors,
       strutStyle: strutStyle,
+      textAlign: textAlign,
       onLinkTap: effectiveOnLinkTap,
     );
   }
@@ -96,6 +129,8 @@ class RichMessageText extends StatelessWidget {
         strutStyle: strutStyle,
       );
     } else {
+      var sawTable = false;
+      var sawChecklist = false;
       content = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -108,6 +143,21 @@ class RichMessageText extends StatelessWidget {
               strutStyle,
               colors,
               effectiveOnLinkTap,
+              blockKey: switch (blocks[i]) {
+                _TableBlock() => !sawTable
+                    ? () {
+                        sawTable = true;
+                        return const Key('rich_markdown_table');
+                      }()
+                    : ValueKey<String>('rich_markdown_table_$i'),
+                _ChecklistBlock(:final items) => !sawChecklist
+                    ? () {
+                        sawChecklist = true;
+                        return const Key('rich_markdown_checklist');
+                      }()
+                    : ValueKey<String>('rich_markdown_checklist_${items.first.checkIndex}'),
+                _ => null,
+              },
             ),
           ],
         ],
@@ -129,6 +179,8 @@ class RichMessageText extends StatelessWidget {
     if (prev is _DividerBlock || curr is _DividerBlock) return 14;
     if (prev is _CodeBlock || curr is _CodeBlock) return 14;
     if (prev is _QuoteBlock || curr is _QuoteBlock) return 14;
+    if (prev is _TableBlock || curr is _TableBlock) return 14;
+    if (prev is _ChecklistBlock || curr is _ChecklistBlock) return 12;
     if (prev is _ImageBlock || curr is _ImageBlock) return 12;
     return 14;
   }
@@ -139,8 +191,9 @@ class RichMessageText extends StatelessWidget {
     TextStyle style,
     StrutStyle strutStyle,
     PsyberColors colors,
-    ValueChanged<String>? effectiveOnLinkTap,
-  ) {
+    ValueChanged<String>? effectiveOnLinkTap, {
+    Key? blockKey,
+  }) {
     switch (block) {
       case _DividerBlock():
         return Padding(
@@ -204,6 +257,25 @@ class RichMessageText extends StatelessWidget {
             strutStyle: strutStyle,
           ),
         );
+      case _TableBlock(:final headers, :final alignments, :final rows):
+        return _buildTableBlock(
+          key: blockKey,
+          headers: headers,
+          alignments: alignments,
+          rows: rows,
+          style: style,
+          colors: colors,
+          effectiveOnLinkTap: effectiveOnLinkTap,
+        );
+      case _ChecklistBlock(:final items):
+        return _buildChecklistBlock(
+          key: blockKey,
+          items: items,
+          style: style,
+          strutStyle: strutStyle,
+          colors: colors,
+          effectiveOnLinkTap: effectiveOnLinkTap,
+        );
       case _ImageBlock(:final hash, :final caption):
         return _InlineMediaImageCard(
           profile: mediaProfile,
@@ -220,6 +292,197 @@ class RichMessageText extends StatelessWidget {
         );
     }
   }
+
+  Widget _buildTableBlock({
+    Key? key,
+    required List<String> headers,
+    required List<TextAlign> alignments,
+    required List<List<String>> rows,
+    required TextStyle style,
+    required PsyberColors colors,
+    required ValueChanged<String>? effectiveOnLinkTap,
+  }) {
+    final colCount = headers.length;
+    final cellStyle = style.copyWith(
+      fontSize: ((style.fontSize ?? 15.5) - 1.5).clamp(12.0, 15.0),
+      height: 1.5,
+      fontFeatures: PsyberTheme.tabularFigures,
+    );
+    final headerStyle = cellStyle.copyWith(
+      fontWeight: FontWeight.w600,
+      color: colors.inkDeep,
+    );
+    TextAlign alignFor(int idx) =>
+        idx < alignments.length ? alignments[idx] : TextAlign.left;
+    Alignment boxAlignFor(int idx) => switch (alignFor(idx)) {
+          TextAlign.right => Alignment.centerRight,
+          TextAlign.center => Alignment.center,
+          _ => Alignment.centerLeft,
+        };
+
+    return Container(
+      key: key ?? const Key('rich_markdown_table'),
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: colors.letterSurface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.hairline),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Table(
+          defaultColumnWidth: const IntrinsicColumnWidth(),
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          border: TableBorder(
+            horizontalInside: BorderSide(
+              color: colors.hairline.withValues(alpha: 0.75),
+              width: 0.8,
+            ),
+            verticalInside: BorderSide(
+              color: colors.hairline.withValues(alpha: 0.55),
+              width: 0.8,
+            ),
+          ),
+          children: [
+            TableRow(
+              decoration: BoxDecoration(
+                color: colors.celadonWash.withValues(
+                  alpha: colors.isDark ? 0.65 : 0.78,
+                ),
+              ),
+              children: [
+                for (var c = 0; c < colCount; c++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Align(
+                      alignment: boxAlignFor(c),
+                      child: _buildRichText(
+                        headers[c],
+                        headerStyle,
+                        colors,
+                        effectiveOnLinkTap,
+                        textAlign: alignFor(c),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            for (var r = 0; r < rows.length; r++)
+              TableRow(
+                decoration: r.isOdd
+                    ? BoxDecoration(
+                        color: colors.mineralCanvas.withValues(alpha: 0.45),
+                      )
+                    : null,
+                children: [
+                  for (var c = 0; c < colCount; c++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7.5,
+                      ),
+                      child: Align(
+                        alignment: boxAlignFor(c),
+                        child: _buildRichText(
+                          c < rows[r].length ? rows[r][c] : '',
+                          cellStyle,
+                          colors,
+                          effectiveOnLinkTap,
+                          textAlign: alignFor(c),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildChecklistBlock({
+    Key? key,
+    required List<_ChecklistEntry> items,
+    required TextStyle style,
+    required StrutStyle strutStyle,
+    required PsyberColors colors,
+    required ValueChanged<String>? effectiveOnLinkTap,
+  }) {
+    final toggle = onToggleChecklistItem;
+    return Column(
+      key: key ?? const Key('rich_markdown_checklist'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var idx = 0; idx < items.length; idx++) ...[
+          if (idx > 0) const SizedBox(height: 6),
+          Padding(
+            padding: EdgeInsets.only(left: (items[idx].indent.clamp(0, 3)) * 16.0),
+            child: InkWell(
+              key: Key('rich_checklist_item_${items[idx].checkIndex}'),
+              borderRadius: BorderRadius.circular(6),
+              onTap: toggle == null ? null : () => toggle(items[idx].checkIndex),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: items[idx].checked
+                              ? colors.accent
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(4.5),
+                          border: Border.all(
+                            color: items[idx].checked
+                                ? colors.accent
+                                : colors.inkQuiet.withValues(alpha: 0.55),
+                            width: 1.3,
+                          ),
+                        ),
+                        child: items[idx].checked
+                            ? Icon(
+                                PhosphorIconsBold.check,
+                                size: 10.5,
+                                color: colors.onAccent,
+                              )
+                            : null,
+                      ),
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: _buildRichText(
+                        items[idx].text,
+                        items[idx].checked
+                            ? style.copyWith(
+                                color: colors.inkQuiet,
+                                decoration: TextDecoration.lineThrough,
+                                decorationColor:
+                                    colors.inkQuiet.withValues(alpha: 0.6),
+                              )
+                            : style,
+                        colors,
+                        effectiveOnLinkTap,
+                        strutStyle: strutStyle,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
 }
 
 /// 负责托管并按生命周期释放段落内的链接 TapGestureRecognizer，防止手势泄漏。
@@ -229,6 +492,7 @@ class _InlineRichText extends StatefulWidget {
     required this.baseStyle,
     required this.colors,
     this.strutStyle,
+    this.textAlign = TextAlign.start,
     this.onLinkTap,
   });
 
@@ -236,6 +500,7 @@ class _InlineRichText extends StatefulWidget {
   final TextStyle baseStyle;
   final PsyberColors colors;
   final StrutStyle? strutStyle;
+  final TextAlign textAlign;
   final ValueChanged<String>? onLinkTap;
 
   @override
@@ -269,7 +534,11 @@ class _InlineRichTextState extends State<_InlineRichText> {
       registerRecognizer: (rec) => _recognizers.add(rec),
     );
     final rootSpan = TextSpan(style: widget.baseStyle, children: spans);
-    return Text.rich(rootSpan, strutStyle: widget.strutStyle);
+    return Text.rich(
+      rootSpan,
+      strutStyle: widget.strutStyle,
+      textAlign: widget.textAlign,
+    );
   }
 }
 
@@ -412,6 +681,35 @@ class _ImageBlock extends _ContentBlock {
   final String? caption;
 }
 
+class _TableBlock extends _ContentBlock {
+  const _TableBlock({
+    required this.headers,
+    required this.alignments,
+    required this.rows,
+  });
+  final List<String> headers;
+  final List<TextAlign> alignments;
+  final List<List<String>> rows;
+}
+
+class _ChecklistEntry {
+  const _ChecklistEntry({
+    required this.checkIndex,
+    required this.checked,
+    required this.text,
+    required this.indent,
+  });
+  final int checkIndex;
+  final bool checked;
+  final String text;
+  final int indent;
+}
+
+class _ChecklistBlock extends _ContentBlock {
+  const _ChecklistBlock(this.items);
+  final List<_ChecklistEntry> items;
+}
+
 class _InlineMediaImageCard extends StatelessWidget {
   const _InlineMediaImageCard({
     required this.profile,
@@ -539,12 +837,87 @@ class _InlineMediaImageCard extends StatelessWidget {
 
 final RegExp _dividerPattern = RegExp(r'^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$');
 final RegExp _headingPattern = RegExp(r'^(#{1,4})\s+(.+)$');
+final RegExp _checklistLinePattern = RegExp(r'^(\s*)[-*]\s+\[([ xX])\]\s+(.+)$');
+final RegExp _tableAlignCellPattern = RegExp(r'^:?-{1,}:?$');
+
+bool _isEscapedAt(String text, int index) {
+  var backslashes = 0;
+  for (var j = index - 1; j >= 0 && text[j] == '\\'; j -= 1) {
+    backslashes += 1;
+  }
+  return backslashes.isOdd;
+}
+
+/// 按 GFM 管道语法拆分单行表格单元格，跳过配对行内反引号与真正转义的 `\|`（正确区分 `\\|`）。
+List<String> _splitMarkdownTableRow(String line) {
+  var trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.substring(1);
+  if (trimmed.endsWith('|') && !_isEscapedAt(trimmed, trimmed.length - 1)) {
+    trimmed = trimmed.substring(0, trimmed.length - 1);
+  }
+  final cells = <String>[];
+  final buf = StringBuffer();
+  var inCode = false;
+  for (var idx = 0; idx < trimmed.length; idx++) {
+    final ch = trimmed[idx];
+    if (ch == '\\' && idx + 1 < trimmed.length && trimmed[idx + 1] == '|') {
+      buf.write('|');
+      idx += 1;
+      continue;
+    }
+    if (ch == '\\' && idx + 1 < trimmed.length && trimmed[idx + 1] == '\\') {
+      buf.write(r'\\');
+      idx += 1;
+      continue;
+    }
+    if (ch == '`') {
+      // 仅当后续仍存在配对反引号时才切入代码跨度，避免孤立反引号吞掉整行后续管道符
+      if (inCode || trimmed.indexOf('`', idx + 1) != -1) {
+        inCode = !inCode;
+      }
+      buf.write(ch);
+      continue;
+    }
+    if (ch == '|' && !inCode) {
+      cells.add(buf.toString().trim());
+      buf.clear();
+      continue;
+    }
+    buf.write(ch);
+  }
+  cells.add(buf.toString().trim());
+  return cells;
+}
+
+List<TextAlign>? _parseTableSeparator(String line, int expectedCols) {
+  if (!line.contains('|') && !line.contains('-')) return null;
+  final rawCells = _splitMarkdownTableRow(line);
+  if (rawCells.length < 2 && !line.trim().startsWith('|')) return null;
+  if (rawCells.length != expectedCols) return null;
+  final aligns = <TextAlign>[];
+  for (final cell in rawCells) {
+    final c = cell.trim();
+    if (!_tableAlignCellPattern.hasMatch(c)) return null;
+    final left = c.startsWith(':');
+    final right = c.endsWith(':');
+    if (left && right) {
+      aligns.add(TextAlign.center);
+    } else if (right) {
+      aligns.add(TextAlign.right);
+    } else {
+      aligns.add(TextAlign.left);
+    }
+  }
+  return aligns;
+}
 
 List<_ContentBlock> _parseBlocks(String input) {
-  final lines = input.replaceAll('\r\n', '\n').split('\n');
+  final lines = input.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   final blocks = <_ContentBlock>[];
   final paraBuffer = <String>[];
   final quoteBuffer = <String>[];
+  final checklistBuffer = <_ChecklistEntry>[];
+  var nextChecklistIndex = 0;
 
   void flushParagraph() {
     if (paraBuffer.isEmpty) return;
@@ -558,6 +931,12 @@ List<_ContentBlock> _parseBlocks(String input) {
     quoteBuffer.clear();
   }
 
+  void flushChecklist() {
+    if (checklistBuffer.isEmpty) return;
+    blocks.add(_ChecklistBlock(List<_ChecklistEntry>.of(checklistBuffer)));
+    checklistBuffer.clear();
+  }
+
   var i = 0;
   while (i < lines.length) {
     final line = lines[i];
@@ -566,6 +945,7 @@ List<_ContentBlock> _parseBlocks(String input) {
     if (trimmedLeft.startsWith('```')) {
       flushParagraph();
       flushQuote();
+      flushChecklist();
       final language = trimmedLeft.substring(3).trim();
       final codeLines = <String>[];
       i += 1;
@@ -581,6 +961,7 @@ List<_ContentBlock> _parseBlocks(String input) {
     if (line.trim().isEmpty) {
       flushParagraph();
       flushQuote();
+      flushChecklist();
       i += 1;
       continue;
     }
@@ -588,6 +969,7 @@ List<_ContentBlock> _parseBlocks(String input) {
     if (_dividerPattern.hasMatch(line)) {
       flushParagraph();
       flushQuote();
+      flushChecklist();
       blocks.add(const _DividerBlock());
       i += 1;
       continue;
@@ -597,6 +979,7 @@ List<_ContentBlock> _parseBlocks(String input) {
     if (headingMatch != null) {
       flushParagraph();
       flushQuote();
+      flushChecklist();
       blocks.add(
         _HeadingBlock(
           level: headingMatch.group(1)!.length,
@@ -609,6 +992,7 @@ List<_ContentBlock> _parseBlocks(String input) {
 
     if (trimmedLeft.startsWith('> ')) {
       flushParagraph();
+      flushChecklist();
       quoteBuffer.add(trimmedLeft.substring(2));
       i += 1;
       continue;
@@ -617,6 +1001,57 @@ List<_ContentBlock> _parseBlocks(String input) {
     if (quoteBuffer.isNotEmpty) {
       flushQuote();
     }
+
+    final checklistMatch = _checklistLinePattern.firstMatch(line);
+    if (checklistMatch != null) {
+      flushParagraph();
+      final indentSpaces = checklistMatch.group(1)!.length;
+      final checked = checklistMatch.group(2) != ' ';
+      final itemText = checklistMatch.group(3)!.trim();
+      checklistBuffer.add(
+        _ChecklistEntry(
+          checkIndex: nextChecklistIndex++,
+          checked: checked,
+          text: itemText,
+          indent: indentSpaces ~/ 2,
+        ),
+      );
+      i += 1;
+      continue;
+    }
+
+    if (checklistBuffer.isNotEmpty) {
+      flushChecklist();
+    }
+
+    if (i + 1 < lines.length && line.contains('|')) {
+      final headerCells = _splitMarkdownTableRow(line);
+      if (headerCells.isNotEmpty) {
+        final aligns = _parseTableSeparator(lines[i + 1], headerCells.length);
+        if (aligns != null) {
+          flushParagraph();
+          final rows = <List<String>>[];
+          i += 2;
+          while (i < lines.length &&
+              lines[i].trim().isNotEmpty &&
+              lines[i].contains('|') &&
+              !lines[i].trimLeft().startsWith('```') &&
+              _checklistLinePattern.firstMatch(lines[i]) == null) {
+            rows.add(_splitMarkdownTableRow(lines[i]));
+            i += 1;
+          }
+          blocks.add(
+            _TableBlock(
+              headers: headerCells,
+              alignments: aligns,
+              rows: rows,
+            ),
+          );
+          continue;
+        }
+      }
+    }
+
     final mediaMatches = _inlineMediaTokenPattern.allMatches(line).toList(growable: false);
     if (mediaMatches.isNotEmpty) {
       var cursor = 0;
@@ -645,6 +1080,7 @@ List<_ContentBlock> _parseBlocks(String input) {
   }
 
   flushQuote();
+  flushChecklist();
   flushParagraph();
   if (blocks.isEmpty) {
     blocks.add(const _ParagraphBlock(''));

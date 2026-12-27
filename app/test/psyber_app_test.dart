@@ -3035,6 +3035,16 @@ class FakePsyberApiClient implements PsyberApiClient {
     );
   }
 
+  final Map<String, List<int>> deskRawBytes = <String, List<int>>{};
+
+  @override
+  Future<List<int>> getDeskRawBytes(
+    ConnectionProfile profile,
+    String path,
+  ) async {
+    return deskRawBytes[path] ?? const <int>[];
+  }
+
   final Map<String, String> sealedDeskBodies = <String, String>{};
   final Map<String, String> sealedDrawerBodies = <String, String>{};
   int unsealDeskCalls = 0;

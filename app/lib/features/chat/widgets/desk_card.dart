@@ -5,8 +5,10 @@ import 'package:phosphoricons_flutter/phosphoricons_flutter.dart';
 
 import '../../../core/models/models.dart';
 import '../../../core/state/app_controller.dart';
+import '../../../shared/media_actions.dart';
 import '../../../shared/rich_message_text.dart';
 import '../../../shared/theme.dart';
+import '../../space/desk_file_preview.dart';
 import '../../space/desk_page.dart';
 import '../../space/space_models.dart';
 import '../../space/space_widgets.dart';
@@ -25,6 +27,23 @@ class DeskCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
+    final fileDesc = card.isMarkdown
+        ? null
+        : classifyDeskFile(card.path, mimeType: card.mimeType);
+    final rawThumbUrl = (fileDesc != null && fileDesc.isRasterImage)
+        ? controller.deskRawUrl(card.path, includeToken: false, peek: true)
+        : null;
+    final thumbHeaders = rawThumbUrl != null
+        ? buildMediaAuthHeaders(controller.profileNotifier.value, rawThumbUrl)
+        : null;
+    final leadingIcon = card.isCapsuleConcealed
+        ? PhosphorIconsLight.seal
+        : card.pinned
+            ? PhosphorIconsLight.pushPin
+            : card.kind == 'checklist'
+                ? PhosphorIconsLight.checkSquareOffset
+                : (fileDesc != null ? fileDesc.icon : PhosphorIconsLight.desk);
+
     return Container(
       key: Key('desk_card_${card.path}'),
       margin: const EdgeInsets.symmetric(vertical: 6),
@@ -56,13 +75,7 @@ class DeskCard extends StatelessWidget {
               Row(
                 children: [
                   Icon(
-                    card.isCapsuleConcealed
-                        ? PhosphorIconsLight.seal
-                        : card.pinned
-                            ? PhosphorIconsLight.pushPin
-                            : card.kind == 'checklist'
-                                ? PhosphorIconsLight.checkSquareOffset
-                                : PhosphorIconsLight.desk,
+                    leadingIcon,
                     size: 16,
                     color: (card.capsuleState == 'ready' || card.pinned)
                         ? colors.thresholdAmber
@@ -81,6 +94,28 @@ class DeskCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                  if (fileDesc != null) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: Key('desk_card_badge_${card.path}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colors.celadonWash,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        fileDesc.badgeLabel,
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: colors.inkQuiet,
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(width: 8),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -105,6 +140,22 @@ class DeskCard extends StatelessWidget {
                   capsuleState: card.capsuleState,
                   unlockAt: card.unlockAt,
                 ),
+              ] else if (rawThumbUrl != null) ...[
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 160),
+                    child: Image.network(
+                      rawThumbUrl,
+                      headers: thumbHeaders,
+                      fit: BoxFit.cover,
+                      width: double.infinity,
+                      cacheWidth: 720,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
               ] else if (card.excerpt != null && card.excerpt!.trim().isNotEmpty) ...[
                 const SizedBox(height: 6),
                 Text(
@@ -114,6 +165,18 @@ class DeskCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 12.5,
                     height: 1.5,
+                    color: colors.inkQuiet,
+                  ),
+                ),
+              ] else if (fileDesc != null && (card.size ?? 0) > 0) ...[
+                const SizedBox(height: 5),
+                Text(
+                  '${card.path} · ${formatDeskFileSize(card.size!)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFeatures: PsyberTheme.tabularFigures,
                     color: colors.inkQuiet,
                   ),
                 ),

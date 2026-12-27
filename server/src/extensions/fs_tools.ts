@@ -27,7 +27,7 @@ import {
   preserveDeskCoauthorshipForResidentWrite,
   serializeSpaceMarkdown,
 } from "./space/frontmatter.ts";
-import type { SpaceService } from "./space/service.ts";
+import { isMarkdownFile, type SpaceService } from "./space/service.ts";
 
 export const DEFAULT_FS_READ_LINES = 200;
 export const MAX_FS_READ_LINES = 1_000;
@@ -267,7 +267,7 @@ async function inspectDeskFileCapsule(
   relPath: string | undefined,
   spaceService?: SpaceService,
 ): Promise<{ concealed: boolean; title: string; unlockAt?: string } | null> {
-  if (path.extname(realPath).toLowerCase() !== ".md") return null;
+  if (!isMarkdownFile(realPath)) return null;
   if (spaceService && relPath) {
     const info = await spaceService.inspectDeskCapsule(relPath);
     if (info) {
@@ -302,7 +302,7 @@ async function buildFallbackDeskCard(
     const card = await spaceService.buildDeskCardFromPath(relPath, action);
     if (card) return card;
   }
-  const isMarkdown = path.extname(relPath).toLowerCase() === ".md";
+  const isMarkdown = isMarkdownFile(relPath);
   let excerpt: string | undefined;
   if (isMarkdown) {
     try {
@@ -646,7 +646,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         existed = true;
         if (
           resolved.effectiveSpace === "desk" &&
-          path.extname(resolved.realPath).toLowerCase() === ".md"
+          isMarkdownFile(resolved.realPath)
         ) {
           previousRaw = await fs.readFile(resolved.realPath, "utf8");
         }
@@ -669,7 +669,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         args.kind === "note" || args.kind === "checklist" ? args.kind : undefined;
       const isDeskMd =
         resolved.effectiveSpace === "desk" &&
-        path.extname(resolved.realPath).toLowerCase() === ".md";
+        isMarkdownFile(resolved.realPath);
       const prepared = isDeskMd
         ? prepareResidentDeskMarkdownWrite(previousRaw, content, {
             pinned: requestedPinned,
@@ -822,7 +822,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         original.slice(0, start) + newString + original.slice(start + oldString.length);
       const updated =
         resolved.effectiveSpace === "desk" &&
-        path.extname(resolved.realPath).toLowerCase() === ".md"
+        isMarkdownFile(resolved.realPath)
           ? preserveDeskCoauthorshipForResidentWrite(original, rawUpdated)
           : rawUpdated;
       if (updated.length > MAX_FS_WRITE_CHARS) {
@@ -920,7 +920,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
       if (
         fromSpace === "desk" &&
         toSpace === "private" &&
-        path.extname(src.realPath).toLowerCase() === ".md"
+        isMarkdownFile(src.realPath)
       ) {
         const raw = await fs.readFile(src.realPath, "utf8");
         const { frontmatter, body } = parseSpaceMarkdown(raw);
@@ -955,7 +955,7 @@ export function registerFsTools(registry: ToolRegistry, deps: RegisterFsToolsDep
         if (
           fromSpace === "private" &&
           toSpace === "desk" &&
-          path.extname(dst.realPath).toLowerCase() === ".md"
+          isMarkdownFile(dst.realPath)
         ) {
           const raw = await fs.readFile(src.realPath, "utf8");
           const { frontmatter, body } = parseSpaceMarkdown(raw);

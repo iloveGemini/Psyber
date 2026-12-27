@@ -6,6 +6,7 @@ import { isCapsuleConcealed } from "../extensions/space/frontmatter.ts";
 import {
   CapsuleSealedError,
   DeskOwnershipError,
+  FileTooLargeError,
   type SpaceService,
 } from "../extensions/space/service.ts";
 import {
@@ -82,7 +83,7 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
       if (!detail) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
-      if (!peek && space.markDeskUserSeen(detail.path)) {
+      if (!peek && c.req.method !== "HEAD" && space.markDeskUserSeen(detail.path)) {
         sse?.emit("desk.updated", { action: "seen", path: detail.path });
       }
       return c.json({ item: detail });
@@ -99,25 +100,116 @@ export function registerSpaceRoutes(app: Hono, deps: SpaceRouteDeps): void {
     if (!relPath.trim()) {
       return c.json({ error: { code: "INVALID_PATH", message: "缺少 path 参数" } }, 400);
     }
+    const peekRaw = (c.req.query("peek") ?? "").trim().toLowerCase();
+    const peek = peekRaw === "1" || peekRaw === "true";
     try {
-      const raw = await space.readDeskRawFile(relPath);
-      if (!raw) {
+      const meta = await space.statDeskRawFile(relPath);
+      if (!meta) {
         return c.json({ error: { code: "NOT_FOUND", message: "找不到对应的书桌文件" } }, 404);
       }
-      if (space.markDeskUserSeen(relPath)) {
-        sse?.emit("desk.updated", { action: "seen", path: relPath });
+      const totalLength = meta.size;
+      const encodedName = encodeURIComponent(meta.name).replace(
+        /['()*]/g,
+        (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+      );
+      const etag = `"${totalLength.toString(36)}-${meta.mtimeMs.toString(36)}"`;
+      const contentType =
+        meta.mimeType.startsWith("text/") ||
+        meta.mimeType === "application/xml" ||
+        meta.mimeType === "application/xhtml+xml" ||
+        meta.mimeType === "image/svg+xml"
+          ? `${meta.mimeType}; charset=utf-8`
+          : meta.mimeType;
+      const headers: Record<string, string> = {
+        "Content-Type": contentType,
+        "Cache-Control": "no-cache",
+        "ETag": etag,
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": `inline; filename*=UTF-8''${encodedName}`,
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (meta.mimeType === "image/svg+xml") {
+        // 离线沙盒 CSP：强制不透明来源并禁用 SVG 脚本执行
+        headers["Content-Security-Policy"] =
+          "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';";
+      } else if (
+        meta.mimeType === "text/html" ||
+        meta.mimeType === "application/xml" ||
+        meta.mimeType === "application/xhtml+xml" ||
+        meta.mimeType === "text/xml"
+      ) {
+        // 离线沙盒 CSP：以 `sandbox allow-scripts` 隔离同源存储与顶层跳转，且严禁外部网络请求或表单提交
+        headers["Content-Security-Policy"] =
+          "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none';";
       }
-      return new Response(Buffer.from(raw.bytes), {
+
+      const ifRange = c.req.header("if-range")?.trim();
+      const rangeAllowed = !ifRange || ifRange === etag;
+      const rangeHeader = c.req.header("range")?.trim();
+      const isBytesUnit = Boolean(rangeHeader && /^bytes=/i.test(rangeHeader));
+      const isMultiRange = Boolean(rangeHeader && rangeHeader.includes(","));
+      // 按 RFC 9110 §14.2：非 bytes 单位、多段 Range 或 If-Range 不匹配时忽略 Range 返回 200 完整内容
+      if (rangeHeader && rangeAllowed && isBytesUnit && !isMultiRange) {
+        if (totalLength <= 0) {
+          return new Response(null, {
+            status: 416,
+            headers: { "Content-Range": "bytes */0" },
+          });
+        }
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+        if (!match || (!match[1] && !match[2])) {
+          return new Response(null, {
+            status: 416,
+            headers: { "Content-Range": `bytes */${totalLength}` },
+          });
+        }
+        let start = match[1] ? Number.parseInt(match[1], 10) : 0;
+        let end = match[2] ? Number.parseInt(match[2], 10) : totalLength - 1;
+        if (!match[1] && match[2]) {
+          // suffix-byte-range-spec: bytes=-500
+          const suffixLen = Number.parseInt(match[2], 10);
+          start = Math.max(0, totalLength - suffixLen);
+          end = totalLength - 1;
+        }
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= totalLength ||
+          end < start
+        ) {
+          return new Response(null, {
+            status: 416,
+            headers: { "Content-Range": `bytes */${totalLength}` },
+          });
+        }
+        end = Math.min(end, totalLength - 1);
+        if (!peek && c.req.method !== "HEAD" && space.markDeskUserSeen(meta.path)) {
+          sse?.emit("desk.updated", { action: "seen", path: meta.path });
+        }
+        const sliceLen = end - start + 1;
+        headers["Content-Range"] = `bytes ${start}-${end}/${totalLength}`;
+        headers["Content-Length"] = String(sliceLen);
+        return new Response(Bun.file(meta.absPath).slice(start, end + 1), {
+          status: 206,
+          headers,
+        });
+      }
+
+      if (!peek && c.req.method !== "HEAD" && space.markDeskUserSeen(meta.path)) {
+        sse?.emit("desk.updated", { action: "seen", path: meta.path });
+      }
+      headers["Content-Length"] = String(totalLength);
+      return new Response(Bun.file(meta.absPath), {
         status: 200,
-        headers: {
-          "Content-Type": raw.mimeType,
-          "Cache-Control": "no-cache",
-          "X-Content-Type-Options": "nosniff",
-        },
+        headers,
       });
     } catch (err) {
       if (err instanceof CapsuleSealedError) {
         return c.json({ error: { code: err.code, message: err.message } }, 409);
+      }
+      if (err instanceof FileTooLargeError) {
+        return c.json({ error: { code: err.code, message: err.message } }, 413);
       }
       return c.json(
         { error: { code: "INVALID_PATH", message: err instanceof Error ? err.message : "读取失败" } },

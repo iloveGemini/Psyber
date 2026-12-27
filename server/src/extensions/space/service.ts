@@ -67,25 +67,199 @@ const IMAGE_EXT_TO_MIME: Record<string, string> = {
 
 const TEXT_EXT_TO_MIME: Record<string, string> = {
   ".md": "text/markdown",
+  ".markdown": "text/markdown",
   ".txt": "text/plain",
+  ".log": "text/plain",
+  ".ini": "text/plain",
+  ".conf": "text/plain",
+  ".env": "text/plain",
   ".json": "application/json",
   ".yaml": "text/yaml",
   ".yml": "text/yaml",
+  ".toml": "application/toml",
+  ".xml": "application/xml",
   ".csv": "text/csv",
+  ".tsv": "text/tab-separated-values",
   ".ts": "text/typescript",
+  ".tsx": "text/typescript",
   ".js": "text/javascript",
+  ".jsx": "text/javascript",
+  ".mjs": "text/javascript",
+  ".cjs": "text/javascript",
   ".py": "text/x-python",
+  ".dart": "text/x-dart",
+  ".swift": "text/x-swift",
+  ".go": "text/x-go",
+  ".rs": "text/x-rust",
+  ".java": "text/x-java",
+  ".kt": "text/x-kotlin",
+  ".c": "text/x-c",
+  ".h": "text/x-c",
+  ".cpp": "text/x-c++",
+  ".hpp": "text/x-c++",
+  ".sh": "text/x-shellscript",
+  ".bash": "text/x-shellscript",
+  ".zsh": "text/x-shellscript",
+  ".sql": "application/sql",
   ".html": "text/html",
+  ".htm": "text/html",
   ".css": "text/css",
+  ".scss": "text/x-scss",
+  ".less": "text/x-less",
+  ".vue": "text/plain",
 };
 
-function guessMimeType(filePath: string): { mimeType: string; isImage: boolean } {
+const BINARY_EXT_TO_MIME: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".epub": "application/epub+zip",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".zip": "application/zip",
+  ".gz": "application/gzip",
+  ".tar": "application/x-tar",
+  ".doc": "application/msword",
+  ".xls": "application/vnd.ms-excel",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
+
+export function isMarkdownFile(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === ".md" || ext === ".markdown";
+}
+
+function guessMimeType(filePath: string): { mimeType: string; isImage: boolean; isKnownBinary: boolean } {
   const ext = path.extname(filePath).toLowerCase();
   const img = IMAGE_EXT_TO_MIME[ext];
-  if (img) return { mimeType: img, isImage: true };
+  if (img) return { mimeType: img, isImage: true, isKnownBinary: ext !== ".svg" };
   const txt = TEXT_EXT_TO_MIME[ext];
-  if (txt) return { mimeType: txt, isImage: false };
-  return { mimeType: "application/octet-stream", isImage: false };
+  if (txt) return { mimeType: txt, isImage: false, isKnownBinary: false };
+  const bin = BINARY_EXT_TO_MIME[ext];
+  if (bin) return { mimeType: bin, isImage: false, isKnownBinary: true };
+  return { mimeType: "application/octet-stream", isImage: false, isKnownBinary: false };
+}
+
+function isLikelyBinaryBuffer(buf: Buffer): boolean {
+  const probeLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < probeLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function extractXmlOrHtmlTitle(raw: string): string | undefined {
+  // 限制扫描前缀与属性长度，避免畸形未闭合 `<title ` 引发二次方正则回溯阻塞事件循环
+  const head = raw.slice(0, 65_536);
+  const match = head.match(/<title\b[^>]{0,256}>([\s\S]{1,320}?)<\/title>/i);
+  if (!match) return undefined;
+  const cleaned = match[1]!
+    .replace(/<[^>]{0,256}>/g, "")
+    // 单遍解码数字与命名 HTML 实体，避免二次解码与代理项码点注入
+    .replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos|nbsp));/gi, (full, hex?: string, dec?: string, named?: string) => {
+      if (hex !== undefined) {
+        const code = Number.parseInt(hex, 16);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+          return "";
+        }
+        return String.fromCodePoint(code);
+      }
+      if (dec !== undefined) {
+        const code = Number.parseInt(dec, 10);
+        if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+          return "";
+        }
+        return String.fromCodePoint(code);
+      }
+      switch ((named ?? "").toLowerCase()) {
+        case "amp":
+          return "&";
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "quot":
+          return '"';
+        case "apos":
+          return "'";
+        case "nbsp":
+          return " ";
+        default:
+          return full;
+      }
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || undefined;
+}
+
+function buildDelimitedTableExcerpt(raw: string, delimiter: string): string | undefined {
+  let text = raw;
+  if (text.startsWith("\uFEFF")) text = text.slice(1);
+  text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!text.trim()) return undefined;
+
+  const sep = delimiter[0] ?? ",";
+  let maxCols = 0;
+  let nonEmptyRows = 0;
+  let rowCols = 0;
+  let rowHasContent = false;
+  let cell = "";
+  let inQuotes = false;
+
+  const commitRow = () => {
+    rowCols += 1;
+    if (cell.trim().length > 0) rowHasContent = true;
+    cell = "";
+    if (rowHasContent) {
+      nonEmptyRows += 1;
+      if (rowCols > maxCols) maxCols = rowCols;
+    }
+    rowCols = 0;
+    rowHasContent = false;
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < text.length && text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell.length === 0) {
+      inQuotes = true;
+    } else if (ch === sep) {
+      rowCols += 1;
+      if (cell.trim().length > 0) rowHasContent = true;
+      cell = "";
+    } else if (ch === "\n") {
+      commitRow();
+    } else {
+      cell += ch;
+    }
+  }
+  commitRow();
+
+  if (nonEmptyRows === 0) return undefined;
+  const dataRows = Math.max(0, nonEmptyRows - 1);
+  return `表格 · ${dataRows > 0 ? `${dataRows} 行数据` : "1 行"} × ${maxCols} 列`;
 }
 
 function normalizeRelPosix(raw: string): string {
@@ -224,6 +398,14 @@ export class CapsuleSealedError extends Error {
   constructor(message = "这封时间胶囊尚未拆封，请先拆开火漆后再分享") {
     super(message);
     this.name = "CapsuleSealedError";
+  }
+}
+
+export class FileTooLargeError extends Error {
+  readonly code = "FILE_TOO_LARGE";
+  constructor(message = "文件过大（超过 20 MB 限制）") {
+    super(message);
+    this.name = "FileTooLargeError";
   }
 }
 
@@ -375,7 +557,14 @@ export class SpaceService {
     if (!relFromRoot || relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
       throw new Error("目标路径越出允许空间目录");
     }
-    return { relPath: norm, absPath: realTarget };
+    const relSegs = relFromRoot.split(path.sep);
+    for (const seg of relSegs) {
+      if (!seg || seg === "." || seg === ".." || isHiddenSegment(seg)) {
+        throw new Error(`非法路径段：${seg}`);
+      }
+    }
+    // 返回解析符号链接后的规范相对路径，防止 `preview.txt -> secret-capsule.md` 绕过扩展名或隐藏段守卫
+    return { relPath: relSegs.join("/"), absPath: realTarget };
   }
 
   private async scanDirRecursive(
@@ -622,8 +811,7 @@ export class SpaceService {
     for (const f of scanned) {
       existingPaths.add(f.relPath);
       const hasUnread = f.relPath in unseenMap;
-      const ext = path.extname(f.relPath).toLowerCase();
-      if (ext === ".md") {
+      if (isMarkdownFile(f.relPath)) {
         try {
           const raw = await fs.readFile(f.absPath, "utf8");
           const summary = this.buildDeskNoteSummary(f.relPath, raw, f.birthtimeMs, f.mtimeMs);
@@ -760,23 +948,128 @@ export class SpaceService {
       return null;
     }
     if (!st.isFile()) return null;
-    const raw = await fs.readFile(absPath, "utf8");
+    const { mimeType, isKnownBinary } = guessMimeType(relPath);
+    const createdAt = Math.floor(st.birthtimeMs || st.mtimeMs);
+    const updatedAt = Math.floor(st.mtimeMs);
+    const tooLargeForPreview = !isKnownBinary && st.size > MAX_TEXT_PREVIEW_BYTES;
+    const isMarkdown = isMarkdownFile(relPath);
+    const readMarkdownHeaderSummary = async (headerRaw: string): Promise<DeskNoteDetail> => {
+      const summary = this.buildDeskNoteSummary(relPath, headerRaw, createdAt, updatedAt);
+      return {
+        ...summary,
+        excerpt: "",
+        images: isCapsuleConcealed(summary.capsuleState) ? [] : summary.images,
+        content: "",
+        raw: "",
+        mimeType,
+        size: st.size,
+        isBinary: true,
+        ...(tooLargeForPreview ? { tooLargeForPreview: true } : {}),
+      };
+    };
+    if (isKnownBinary || tooLargeForPreview) {
+      if (isMarkdown && tooLargeForPreview) {
+        let headerRaw = "";
+        let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+        try {
+          handle = await fs.open(absPath, "r");
+          const sliceBuf = Buffer.alloc(Math.min(st.size, 16 * 1024));
+          const { bytesRead } = await handle.read(sliceBuf, 0, sliceBuf.length, 0);
+          headerRaw = sliceBuf.subarray(0, bytesRead).toString("utf8");
+        } catch {
+          headerRaw = "";
+        } finally {
+          await handle?.close().catch(() => {});
+        }
+        return readMarkdownHeaderSummary(headerRaw);
+      }
+      return {
+        path: relPath,
+        title: path.basename(relPath),
+        kind: "note",
+        author: "resident",
+        contributors: ["resident"],
+        coauthored: false,
+        canUserMoveToDrawer: false,
+        pinned: false,
+        excerpt: "",
+        images: [],
+        capsuleState: "none",
+        createdAt,
+        updatedAt,
+        content: "",
+        raw: "",
+        mimeType,
+        size: st.size,
+        isBinary: true,
+        ...(tooLargeForPreview ? { tooLargeForPreview: true } : {}),
+      };
+    }
+    const buf = await fs.readFile(absPath);
+    if (isLikelyBinaryBuffer(buf)) {
+      if (isMarkdown) {
+        return readMarkdownHeaderSummary(buf.subarray(0, 16 * 1024).toString("utf8"));
+      }
+      return {
+        path: relPath,
+        title: path.basename(relPath),
+        kind: "note",
+        author: "resident",
+        contributors: ["resident"],
+        coauthored: false,
+        canUserMoveToDrawer: false,
+        pinned: false,
+        excerpt: "",
+        images: [],
+        capsuleState: "none",
+        createdAt,
+        updatedAt,
+        content: "",
+        raw: "",
+        mimeType,
+        size: st.size,
+        isBinary: true,
+      };
+    }
+    const raw = buf.toString("utf8");
+    if (!isMarkdown) {
+      return {
+        path: relPath,
+        title: path.basename(relPath),
+        kind: "note",
+        author: "resident",
+        contributors: ["resident"],
+        coauthored: false,
+        canUserMoveToDrawer: false,
+        pinned: false,
+        excerpt: "",
+        images: [],
+        capsuleState: "none",
+        createdAt,
+        updatedAt,
+        content: raw,
+        raw,
+        mimeType,
+        size: st.size,
+        isBinary: false,
+      };
+    }
     const { body } = parseSpaceMarkdown(raw);
     const summary = this.buildDeskNoteSummary(
       relPath,
       raw,
-      Math.floor(st.birthtimeMs || st.mtimeMs),
-      Math.floor(st.mtimeMs),
+      createdAt,
+      updatedAt,
     );
     if (opts.maskSealed && isCapsuleConcealed(summary.capsuleState)) {
-      return { ...summary, content: "", raw: "" };
+      return { ...summary, content: "", raw: "", mimeType, size: st.size, isBinary: false };
     }
-    return { ...summary, content: body, raw };
+    return { ...summary, content: body, raw, mimeType, size: st.size, isBinary: false };
   }
 
-  async readDeskRawFile(
+  async statDeskRawFile(
     rawRelPath: string,
-  ): Promise<{ bytes: Uint8Array; mimeType: string; name: string } | null> {
+  ): Promise<{ path: string; absPath: string; size: number; mtimeMs: number; mimeType: string; name: string } | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
     let st: Awaited<ReturnType<typeof fs.stat>>;
     try {
@@ -786,11 +1079,11 @@ export class SpaceService {
     }
     if (!st.isFile()) return null;
     if (st.size > 20 * 1024 * 1024) {
-      throw new Error("文件过大（超过 20 MB 限制）");
+      throw new FileTooLargeError("文件过大（超过 20 MB 限制）");
     }
-    const buf = await fs.readFile(absPath);
-    if (path.extname(relPath).toLowerCase() === ".md") {
-      const { frontmatter } = parseSpaceMarkdown(buf.toString("utf8"));
+    if (isMarkdownFile(relPath)) {
+      const raw = await fs.readFile(absPath, "utf8");
+      const { frontmatter } = parseSpaceMarkdown(raw);
       const capsuleState = computeCapsuleState(
         frontmatter.unlock_at,
         frontmatter.unsealed_at,
@@ -802,9 +1095,25 @@ export class SpaceService {
     }
     const { mimeType } = guessMimeType(relPath);
     return {
-      bytes: new Uint8Array(buf),
+      path: relPath,
+      absPath,
+      size: st.size,
+      mtimeMs: Math.floor(st.mtimeMs),
       mimeType,
       name: path.basename(relPath),
+    };
+  }
+
+  async readDeskRawFile(
+    rawRelPath: string,
+  ): Promise<{ bytes: Uint8Array; mimeType: string; name: string } | null> {
+    const meta = await this.statDeskRawFile(rawRelPath);
+    if (!meta) return null;
+    const buf = await fs.readFile(meta.absPath);
+    return {
+      bytes: new Uint8Array(buf),
+      mimeType: meta.mimeType,
+      name: meta.name,
     };
   }
 
@@ -815,7 +1124,7 @@ export class SpaceService {
     unlockAt?: string;
   } | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
-    if (path.extname(relPath).toLowerCase() !== ".md") return null;
+    if (!isMarkdownFile(relPath)) return null;
     try {
       const st = await fs.stat(absPath);
       if (!st.isFile()) return null;
@@ -907,6 +1216,9 @@ export class SpaceService {
     unlockAt?: string | null;
   }): Promise<DeskNoteDetail | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, input.path);
+    if (!isMarkdownFile(relPath)) {
+      throw new Error("仅支持编辑 Markdown 笔记");
+    }
     let existingRaw: string;
     let st: Awaited<ReturnType<typeof fs.stat>>;
     try {
@@ -988,6 +1300,9 @@ export class SpaceService {
    */
   async unsealDeskNote(rawRelPath: string): Promise<DeskNoteDetail | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
+    if (!isMarkdownFile(relPath)) {
+      throw new Error("仅支持拆封 Markdown 时间胶囊笔记");
+    }
     let existingRaw: string;
     let st: Awaited<ReturnType<typeof fs.stat>>;
     try {
@@ -1032,7 +1347,7 @@ export class SpaceService {
 
   async moveDeskToUserDrawer(rawRelPath: string): Promise<UserDrawerNoteDetail | null> {
     const { relPath, absPath } = await this.resolveSafePath(this.deskDir, rawRelPath);
-    if (path.extname(relPath).toLowerCase() !== ".md") {
+    if (!isMarkdownFile(relPath)) {
       throw new DeskOwnershipError("目前仅支持将自己放上书桌的 Markdown 笔记收回抽屉");
     }
     const existing = await this.readDeskFile(relPath);
@@ -1074,13 +1389,34 @@ export class SpaceService {
     try {
       const st = await fs.stat(absPath);
       if (!st.isFile()) return null;
-      const isMarkdown = path.extname(relPath).toLowerCase() === ".md";
+      const ext = path.extname(relPath).toLowerCase();
+      const isMarkdown = isMarkdownFile(relPath);
       if (!isMarkdown) {
+        const { mimeType } = guessMimeType(relPath);
+        let title = path.basename(relPath);
+        let excerpt: string | undefined;
+        if (st.size <= 512 * 1024) {
+          if (ext === ".html" || ext === ".htm" || ext === ".svg") {
+            const buf = await fs.readFile(absPath);
+            if (!isLikelyBinaryBuffer(buf)) {
+              const extracted = extractXmlOrHtmlTitle(buf.toString("utf8"));
+              if (extracted) title = extracted;
+            }
+          } else if (ext === ".csv" || ext === ".tsv") {
+            const buf = await fs.readFile(absPath);
+            if (!isLikelyBinaryBuffer(buf)) {
+              excerpt = buildDelimitedTableExcerpt(buf.toString("utf8"), ext === ".tsv" ? "\t" : ",");
+            }
+          }
+        }
         return {
           path: relPath,
-          title: path.basename(relPath),
+          title,
           action,
+          ...(excerpt ? { excerpt } : {}),
           isMarkdown: false,
+          mimeType,
+          size: st.size,
         };
       }
       const raw = await fs.readFile(absPath, "utf8");
@@ -1476,7 +1812,8 @@ export class SpaceService {
     const out: UserDrawerNoteSummary[] = [];
     const qLower = opts.q?.trim().toLowerCase() ?? "";
     for (const file of entries) {
-      if (!file.endsWith(".md") || isHiddenSegment(file)) continue;
+      // `user_drawer/notes/` 统一由服务端托管为 `<ulid>.md`，与 `noteAbsPath` 保持一致防 404 和重 ID
+      if (!file.toLowerCase().endsWith(".md") || isHiddenSegment(file)) continue;
       const id = file.slice(0, -3);
       if (!NOTE_ID_RE.test(id)) continue;
       const abs = path.join(this.userNotesDir, file);
@@ -1975,7 +2312,7 @@ export class SpaceService {
       let title = path.basename(f.relPath, ext);
       let createdAt = f.birthtimeMs;
       let updatedAt = f.mtimeMs;
-      if (ext === ".md") {
+      if (isMarkdownFile(f.relPath)) {
         try {
           const raw = await fs.readFile(f.absPath, "utf8");
           const { frontmatter, body } = parseSpaceMarkdown(raw);
@@ -2045,7 +2382,7 @@ export class SpaceService {
       targetDeskRel = await this.pickUniqueFilename(this.deskDir, base, ext || ".md");
     }
     const destResolved = await this.resolveSafePath(this.deskDir, targetDeskRel);
-    if (ext === ".md") {
+    if (isMarkdownFile(relPath)) {
       const raw = await fs.readFile(absPath, "utf8");
       const { frontmatter, body } = parseSpaceMarkdown(raw);
       const nowMs = this.deps.clock.now();

@@ -9,6 +9,7 @@ import '../../core/network/api_client.dart';
 import '../../core/state/app_controller.dart';
 import '../../shared/rich_message_text.dart';
 import '../../shared/theme.dart';
+import 'desk_file_preview.dart';
 import 'space_models.dart';
 import 'space_widgets.dart';
 
@@ -55,7 +56,16 @@ class _DeskPageState extends State<DeskPage> {
   bool _creatingPinned = false;
   String? _creatingTitle;
   String? _creatingContent;
-  ({String relPath, bool isRasterImage, String? textPreview})? _selectedRawFile;
+  ({
+    String relPath,
+    String? mimeType,
+    int size,
+    String? textPreview,
+    bool isBinary,
+    bool tooLargeForPreview,
+    bool hadUnreadImage,
+  })? _selectedRawFile;
+  final Map<String, Future<void>> _cardChecklistQueues = <String, Future<void>>{};
   bool _loadingDetail = false;
   int _detailSessionId = 0;
   int _detailLoadSeq = 0;
@@ -181,7 +191,8 @@ class _DeskPageState extends State<DeskPage> {
         final target = widget.initialFilePath!.trim();
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
-            if (target.toLowerCase().endsWith('.md')) {
+            final lower = target.toLowerCase();
+            if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
               unawaited(_openNoteEditor(path: target));
             } else {
               unawaited(_openRawFilePreview(target));
@@ -294,46 +305,81 @@ class _DeskPageState extends State<DeskPage> {
     );
   }
 
-  Future<void> _openRawFilePreview(String relPath, {bool? isImage}) async {
+  Future<void> _openRawFilePreview(
+    String relPath, {
+    String? mimeType,
+    int? size,
+  }) async {
     final useSplit = _isSplitViewport(context);
     final reqSeq = ++_detailLoadSeq;
-    final lower = relPath.toLowerCase();
-    final rasterImage = (isImage ?? false) ||
-        lower.endsWith('.png') ||
-        lower.endsWith('.jpg') ||
-        lower.endsWith('.jpeg') ||
-        lower.endsWith('.webp') ||
-        lower.endsWith('.gif') ||
-        lower.endsWith('.bmp');
+    DeskFileSummary? matchedFile;
+    for (final f in _overview.files) {
+      if (f.path == relPath) {
+        matchedFile = f;
+        break;
+      }
+    }
+    final resolvedMime = mimeType ?? matchedFile?.mimeType;
+    var resolvedSize = size ?? matchedFile?.size ?? 0;
+    final descriptor = classifyDeskFile(relPath, mimeType: resolvedMime);
+    final shouldLoadMetaOrText =
+        descriptor.needsTextLoad || matchedFile == null || (matchedFile.hasUnreadUpdate);
     if (useSplit) {
       setState(() {
-        _loadingDetail = !rasterImage;
+        _loadingDetail = descriptor.needsTextLoad;
         _creatingNewNote = false;
         _selectedNote = null;
+        _selectedRawFile = null;
       });
     }
     String? textPreview;
-    if (!rasterImage) {
+    var isBinary = !descriptor.needsTextLoad;
+    var tooLargeForPreview = false;
+    var finalMime = resolvedMime ?? descriptor.mimeType;
+    if (shouldLoadMetaOrText && !descriptor.isRasterImage) {
       try {
         final detail = await widget.controller.loadDeskFile(relPath);
         if (!mounted || reqSeq != _detailLoadSeq) return;
-        textPreview = detail?.raw ?? detail?.content ?? '';
+        if (detail != null) {
+          isBinary = detail.isBinary || !descriptor.needsTextLoad;
+          tooLargeForPreview = detail.tooLargeForPreview;
+          if (!detail.isBinary && descriptor.needsTextLoad) {
+            textPreview = detail.raw.isNotEmpty ? detail.raw : detail.content;
+          }
+          if (detail.mimeType != null && detail.mimeType!.isNotEmpty) {
+            finalMime = detail.mimeType!;
+          }
+          if (detail.size != null && detail.size! > 0) {
+            resolvedSize = detail.size!;
+          }
+        }
       } catch (e) {
         if (!mounted || reqSeq != _detailLoadSeq) return;
-        if (useSplit) setState(() => _loadingDetail = false);
+        if (descriptor.needsTextLoad) {
+          if (useSplit) setState(() => _loadingDetail = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('预览文件失败：$e')),
+          );
+          return;
+        }
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('预览文件失败：$e')),
+          SnackBar(content: Text('读取文件信息失败：$e')),
         );
-        return;
       }
     }
+    final hadUnreadImage =
+        descriptor.isRasterImage && (matchedFile?.hasUnreadUpdate ?? false);
     if (!mounted || reqSeq != _detailLoadSeq) return;
     if (useSplit) {
       setState(() {
         _selectedRawFile = (
           relPath: relPath,
-          isRasterImage: rasterImage,
+          mimeType: finalMime,
+          size: resolvedSize,
           textPreview: textPreview,
+          isBinary: isBinary,
+          tooLargeForPreview: tooLargeForPreview,
+          hadUnreadImage: hadUnreadImage,
         );
         _selectedNote = null;
         _creatingNewNote = false;
@@ -348,40 +394,48 @@ class _DeskPageState extends State<DeskPage> {
       backgroundColor: Colors.transparent,
       elevation: 0,
       shape: const RoundedRectangleBorder(),
-      builder: (_) => _DeskRawFileSheet(
+      builder: (_) => DeskFilePreviewSheet(
         controller: widget.controller,
         relPath: relPath,
-        isRasterImage: rasterImage,
+        mimeType: finalMime,
+        size: resolvedSize,
         textPreview: textPreview,
+        isBinary: isBinary,
+        tooLargeForPreview: tooLargeForPreview,
+        onImageLoaded: hadUnreadImage
+            ? () => unawaited(widget.controller.refreshSpaceUnseen())
+            : null,
         onDeleted: () => unawaited(_load(silent: true)),
       ),
     );
   }
 
-  Future<void> _toggleChecklistItemOnCard(DeskNoteSummary summary, int lineIndex) async {
-    try {
-      final detail = await widget.controller.loadDeskFile(summary.path);
-      if (detail == null) return;
-      final lines = detail.content.split('\n');
-      var checkIdx = -1;
-      for (var i = 0; i < lines.length; i++) {
-        final match = RegExp(r'^(\s*[-*]\s+\[)([ xX])(\]\s+.*)$').firstMatch(lines[i]);
-        if (match == null) continue;
-        checkIdx += 1;
-        if (checkIdx == lineIndex) {
-          final nextMark = match.group(2) == ' ' ? 'x' : ' ';
-          lines[i] = '${match.group(1)}$nextMark${match.group(3)}';
-          break;
-        }
+  Future<void> _toggleChecklistItemOnCard(DeskNoteSummary summary, int lineIndex) {
+    final prev = _cardChecklistQueues[summary.path] ?? Future<void>.value();
+    final next = prev.then((_) async {
+      try {
+        final detail = await widget.controller.loadDeskFile(summary.path);
+        if (detail == null) return;
+        final nextContent = toggleMarkdownChecklistItem(detail.content, lineIndex);
+        if (nextContent == null) return;
+        await widget.controller.updateDeskFile(
+          path: summary.path,
+          content: nextContent,
+        );
+        if (mounted) unawaited(_load(silent: true));
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('更新清单失败：$e')),
+        );
       }
-      await widget.controller.updateDeskFile(
-        path: summary.path,
-        content: lines.join('\n'),
-      );
-      if (mounted) unawaited(_load(silent: true));
-    } catch (_) {
-      // 忽略瞬时勾选报错
-    }
+    });
+    _cardChecklistQueues[summary.path] = next;
+    return next.whenComplete(() {
+      if (identical(_cardChecklistQueues[summary.path], next)) {
+        _cardChecklistQueues.remove(summary.path);
+      }
+    });
   }
 
   List<Widget> _buildTreeWidgets(
@@ -536,6 +590,7 @@ class _DeskPageState extends State<DeskPage> {
     final sortedFiles = folder.files.toList()
       ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     for (final f in sortedFiles) {
+      final fileDesc = classifyDeskFile(f.path, mimeType: f.mimeType);
       widgets.add(
         Padding(
           padding: EdgeInsets.only(left: depth * 14.0),
@@ -568,16 +623,18 @@ class _DeskPageState extends State<DeskPage> {
               child: InkWell(
                 key: Key('desk_raw_file_${f.path}'),
                 onTap: () => unawaited(
-                  _openRawFilePreview(f.path, isImage: f.isImage),
+                  _openRawFilePreview(
+                    f.path,
+                    mimeType: f.mimeType,
+                    size: f.size,
+                  ),
                 ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   child: Row(
                     children: [
                       Icon(
-                        f.isImage
-                            ? PhosphorIconsLight.image
-                            : PhosphorIconsLight.fileText,
+                        fileDesc.icon,
                         size: 16,
                         color: colors.inkQuiet,
                       ),
@@ -601,8 +658,27 @@ class _DeskPageState extends State<DeskPage> {
                           ),
                         ),
                       ],
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        margin: const EdgeInsets.only(right: 6),
+                        decoration: BoxDecoration(
+                          color: colors.celadonWash,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          fileDesc.badgeLabel,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w500,
+                            color: colors.inkQuiet,
+                          ),
+                        ),
+                      ),
                       Text(
-                        '${(f.size / 1024).clamp(0.1, 9999).toStringAsFixed(1)} KB',
+                        formatDeskFileSize(f.size),
                         style: TextStyle(
                           fontSize: 11,
                           fontFeatures: PsyberTheme.tabularFigures,
@@ -850,12 +926,18 @@ class _DeskPageState extends State<DeskPage> {
     }
     if (_selectedRawFile != null) {
       final raw = _selectedRawFile!;
-      return _DeskRawFileSheet(
+      return DeskFilePreviewSheet(
         key: ValueKey('desk_inline_raw_${raw.relPath}_$_detailSessionId'),
         controller: widget.controller,
         relPath: raw.relPath,
-        isRasterImage: raw.isRasterImage,
+        mimeType: raw.mimeType,
+        size: raw.size,
         textPreview: raw.textPreview,
+        isBinary: raw.isBinary,
+        tooLargeForPreview: raw.tooLargeForPreview,
+        onImageLoaded: raw.hadUnreadImage
+            ? () => unawaited(widget.controller.refreshSpaceUnseen())
+            : null,
         inline: true,
         onClose: _clearSelection,
         onDeleted: () {
@@ -1709,6 +1791,47 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
     }
   }
 
+  Future<void> _checklistQueue = Future<void>.value();
+  int _checklistInFlight = 0;
+
+  void _toggleChecklistInDetail(int checkIdx) {
+    setState(() => _checklistInFlight += 1);
+    _checklistQueue = _checklistQueue.then((_) async {
+      final d = _detail;
+      if (d == null || _saving || _editing || !mounted) return;
+      final nextContent = toggleMarkdownChecklistItem(d.content, checkIdx);
+      if (nextContent == null) return;
+      try {
+        final saved = await widget.controller.updateDeskFile(
+          path: d.path,
+          content: nextContent,
+        );
+        if (!mounted) return;
+        if (saved != null) {
+          if (!_editing) {
+            setState(() {
+              _detail = saved;
+              _contentCtrl.text = saved.content;
+            });
+            widget.onSavedDetail?.call(saved);
+          } else {
+            _detail = saved;
+          }
+          widget.onChanged();
+        }
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('更新清单失败：$e')),
+        );
+      }
+    }).whenComplete(() {
+      if (mounted) {
+        setState(() => _checklistInFlight = (_checklistInFlight - 1).clamp(0, 999));
+      }
+    });
+  }
+
   Future<bool> _unseal() async {
     final d = _detail;
     if (d == null || _saving) return false;
@@ -1843,10 +1966,12 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
               if (!isNew && !_editing && !concealed)
                 IconButton(
                   tooltip: '编辑',
-                  onPressed: () {
-                    setState(() => _editing = true);
-                    _syncWritingPresence();
-                  },
+                  onPressed: _checklistInFlight > 0
+                      ? null
+                      : () {
+                          setState(() => _editing = true);
+                          _syncWritingPresence();
+                        },
                   icon: Icon(PhosphorIconsLight.pencilSimple, size: 18, color: colors.inkQuiet),
                 ),
               IconButton(
@@ -2030,6 +2155,7 @@ class _DeskNoteSheetState extends State<_DeskNoteSheet> {
                             child: RichMessageText(
                               text: d.content,
                               mediaProfile: widget.controller.profileNotifier.value,
+                              onToggleChecklistItem: _toggleChecklistInDetail,
                               baseStyle: PsyberTheme.editorialSerif.copyWith(
                                 fontSize: 15,
                                 height: 1.7,
@@ -2213,150 +2339,6 @@ class _EmptyHintCard extends StatelessWidget {
           OutlinedButton(onPressed: onAction, child: Text(actionLabel)),
         ],
       ),
-    );
-  }
-}
-
-class _DeskRawFileSheet extends StatefulWidget {
-  const _DeskRawFileSheet({
-    super.key,
-    required this.controller,
-    required this.relPath,
-    required this.isRasterImage,
-    this.textPreview,
-    required this.onDeleted,
-    this.inline = false,
-    this.onClose,
-  });
-
-  final AppController controller;
-  final String relPath;
-  final bool isRasterImage;
-  final String? textPreview;
-  final VoidCallback onDeleted;
-  final bool inline;
-  final VoidCallback? onClose;
-
-  @override
-  State<_DeskRawFileSheet> createState() => _DeskRawFileSheetState();
-}
-
-class _DeskRawFileSheetState extends State<_DeskRawFileSheet> {
-  bool _deleting = false;
-
-  void _closeView() {
-    if (widget.inline) {
-      widget.onClose?.call();
-      return;
-    }
-    Navigator.of(context).pop();
-  }
-
-  Future<void> _delete() async {
-    if (_deleting) return;
-    setState(() => _deleting = true);
-    try {
-      await widget.controller.deleteDeskFile(widget.relPath);
-      widget.onDeleted();
-      if (mounted) _closeView();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _deleting = false);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除失败：$e')));
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = context.colors;
-    final rawUrl = widget.controller.deskRawUrl(widget.relPath);
-    final inner = SingleChildScrollView(
-      padding: widget.inline
-          ? const EdgeInsets.fromLTRB(28, 14, 56, 32)
-          : EdgeInsets.zero,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  widget.relPath,
-                  style: PsyberTheme.editorialSerif.copyWith(
-                    fontSize: widget.inline ? 17 : 15.5,
-                    fontWeight: FontWeight.w600,
-                    color: colors.inkDeep,
-                  ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              IconButton(
-                tooltip: '关闭',
-                onPressed: _closeView,
-                icon: Icon(PhosphorIconsLight.x, size: 18, color: colors.inkQuiet),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          if (widget.isRasterImage && rawUrl != null)
-            ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Image.network(rawUrl, fit: BoxFit.contain),
-            )
-          else
-            Container(
-              key: const Key('desk_raw_preview_text'),
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: colors.letterSurface,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: colors.hairline),
-              ),
-              child: SelectionArea(
-                child: Text(
-                  widget.textPreview ?? '',
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 1.55,
-                    color: colors.inkDeep,
-                    fontFamily: 'monospace',
-                  ),
-                ),
-              ),
-            ),
-          const SizedBox(height: 12),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              onPressed: _deleting ? null : _delete,
-              icon: Icon(PhosphorIconsLight.trash, size: 15, color: colors.dangerInk),
-              label: Text('移到废纸篓', style: TextStyle(color: colors.dangerInk)),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (widget.inline) {
-      return Align(
-        alignment: Alignment.topCenter,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: inner,
-        ),
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(top: 72),
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 22),
-      decoration: BoxDecoration(
-        color: colors.mineralCanvas,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-        border: Border.all(color: colors.hairlineWarm),
-      ),
-      child: inner,
     );
   }
 }

@@ -30,6 +30,8 @@ export interface DeskCardRecord {
   kind?: SpaceNoteKind;
   pinned?: boolean;
   isMarkdown: boolean;
+  mimeType?: string;
+  size?: number;
   unlockAt?: string;
   capsuleState?: CapsuleState;
 }
@@ -66,6 +68,10 @@ export interface DeskNoteSummary {
 export interface DeskNoteDetail extends DeskNoteSummary {
   content: string;
   raw: string;
+  mimeType?: string;
+  size?: number;
+  isBinary?: boolean;
+  tooLargeForPreview?: boolean;
 }
 
 export interface DeskFileSummary {

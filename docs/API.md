@@ -82,7 +82,7 @@
 
 | 方法与路径 | 分期 | 说明 |
 | :--- | :--- | :--- |
-| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/unseal` / `POST /api/v1/desk/move-to-drawer` / `POST /api/v1/desk/seen` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角文件（含 `hasUnreadUpdate` 与 `unseenCount` 未看提醒）、读写勾选、时间胶囊火漆拆封、从书桌收回到我的抽屉（仅限自己独有文件）及显式标记已看 |
+| `GET /api/v1/desk` / `GET/PATCH/DELETE /api/v1/desk/file` / `GET /api/v1/desk/raw` / `POST /api/v1/desk/notes` / `POST /api/v1/desk/unseal` / `POST /api/v1/desk/move-to-drawer` / `POST /api/v1/desk/seen` | Ring 2 (Spec 09) | 双方共享书桌（映射 `<dataDir>/desk/` 与门缝纸条投影）：列举暖纸条目/便利贴/桌角多类型文件（含 `hasUnreadUpdate` 与 `unseenCount` 未看提醒）、读写勾选、原文件字节流预览（支持 `?peek=1` 不消标、HTTP `Range` 分片流式响应、完整音视频/文档/代码/Office MIME 与 HTML/SVG 离线 CSP 沙盒）、二进制或超限文本安全兜底（`isBinary` / `tooLargeForPreview`）、时间胶囊火漆拆封、从书桌收回到我的抽屉（仅限自己独有文件）及显式标记已看 |
 | `GET /api/v1/space/unseen` | Ring 2 (Spec 07 / 09 / 12 / 13) | 轻量汇总书桌与各生活空间当前来自 Psyber 的未看更新角标 `{ deskCount, hubCount, bookUnseen, musicUnseen, screenUnseen, deskPaths, hubItemIds }`（多端同步；`musicUnseen` 同时计入待收递歌数 `pendingHandovers`；点开具体文件、作品详情、处理递歌或直进电子书阅读器自动消红点） |
 | `GET/POST /api/v1/drawer/mine/notes` / `GET/PATCH/DELETE .../notes/:id` / `.../unseal` / `.../move-to-desk` / `.../share-once` | Ring 2 (Spec 09) | 用户私密抽屉（`<dataDir>/user_drawer/`，Psyber 绝不可直读）：随手记/日记/私人清单、时间胶囊火漆封存与拆封、切换「藏深处/露标题」、搬上书桌永久共享、或发一次性会话分享卡 |
 | `GET/POST /api/v1/drawer/mine/collections` / `PATCH/DELETE .../collections/:id` | Ring 2 (Spec 09) | 用户私藏匣（原话、分享卡、图片、架子批注，预留语音条/作品）增删改查，带原消息跳转锚点 |

@@ -2356,15 +2356,19 @@ class AppController {
 
   // ==================== Spec 09：共享书桌与双向对称抽屉 ====================
 
-  String? deskRawUrl(String relPath) {
+  String? deskRawUrl(
+    String relPath, {
+    bool peek = false,
+    bool includeToken = true,
+  }) {
     final profile = profileNotifier.value;
     if (profile == null || relPath.trim().isEmpty) return null;
     final base = profile.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    final uri = Uri.parse('$base/api/v1/desk/raw')
-        .replace(
+    final uri = Uri.parse('$base/api/v1/desk/raw').replace(
       queryParameters: <String, String>{
         'path': relPath,
-        'token': profile.token,
+        if (peek) 'peek': '1',
+        if (includeToken && profile.token.isNotEmpty) 'token': profile.token,
       },
     );
     return uri.toString();
@@ -2388,6 +2392,14 @@ class AppController {
       unawaited(refreshSpaceUnseen());
     }
     return detail;
+  }
+
+  Future<List<int>?> loadDeskRawBytes(String path) async {
+    final profile = profileNotifier.value;
+    if (profile == null) return null;
+    final bytes = await _api.getDeskRawBytes(profile, path);
+    unawaited(refreshSpaceUnseen());
+    return bytes;
   }
 
   Future<DeskNoteDetail?> createDeskNote({

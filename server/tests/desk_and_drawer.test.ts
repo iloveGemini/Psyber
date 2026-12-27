@@ -1322,4 +1322,315 @@ describe("Spec 09 共享书桌（desk/）与双向对称抽屉（private/ & user
       await fs.rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  test("Spec 09 Phase 4 多类型书桌文件：MIME 识别、二进制防乱码、DeskCard 标题摘要、Range 分片与 HTML/SVG CSP 沙盒", async () => {
+    const dataDir = await makeTempDir("psyber-spec09-phase4-");
+    const clock = new VirtualClock(Date.parse("2026-12-26T22:00:00+08:00"), "Asia/Shanghai");
+    const chatModel: ChatModelClient = {
+      contextWindow: 100_000,
+      modelId: "mock-chat",
+      async *stream(): AsyncIterable<ChatStreamChunk> {
+        yield { type: "text_delta", delta: "ok" };
+      },
+    };
+    const rt = await bootPsyberRuntime({
+      dataDir,
+      promptsDir: PROMPTS_DIR,
+      clock,
+      chatModel,
+      startHeartbeatTimer: false,
+    });
+    try {
+      const token = await pairClient(rt);
+      const auth = { Authorization: `Bearer ${token}` };
+      const deskDir = path.join(dataDir, "desk");
+      await fs.mkdir(deskDir, { recursive: true });
+
+      // 1. 写入多种文件：HTML、SVG、CSV、PDF(二进制)、MP3(二进制)、EPUB(二进制)
+      await fs.writeFile(
+        path.join(deskDir, "gift-card.html"),
+        "<!doctype html><html><head><title>冬日小贺卡 &amp; 彩蛋</title></head><body><h1>Hi</h1></body></html>",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(deskDir, "sketch.svg"),
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><title>窗台小猫</title><circle cx="50" cy="50" r="30"/></svg>',
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(deskDir, "trip.csv"),
+        "项目,预算,备注\n机票,1800,往返\n酒店,1200,两晚\n",
+        "utf8",
+      );
+      const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x00, 0x01, 0x02]);
+      await fs.writeFile(path.join(deskDir, "guide.pdf"), pdfBytes);
+      const mp3Bytes = Buffer.from("0123456789ABCDEFGH", "ascii");
+      await fs.writeFile(path.join(deskDir, "rain.mp3"), mp3Bytes);
+      await fs.writeFile(path.join(deskDir, "novel.epub"), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]));
+
+      // 2. listDesk 正确识别各种 MIME
+      const overview = await rt.space.listDesk();
+      const byName = new Map(overview.files.map((f) => [f.name, f]));
+      expect(byName.get("gift-card.html")?.mimeType).toBe("text/html");
+      expect(byName.get("sketch.svg")?.mimeType).toBe("image/svg+xml");
+      expect(byName.get("trip.csv")?.mimeType).toBe("text/csv");
+      expect(byName.get("guide.pdf")?.mimeType).toBe("application/pdf");
+      expect(byName.get("rain.mp3")?.mimeType).toBe("audio/mpeg");
+      expect(byName.get("novel.epub")?.mimeType).toBe("application/epub+zip");
+
+      // 3. readDeskFile 对二进制 PDF 返回 isBinary=true 且不吐乱码；对 SVG/CSV 返回文本
+      const pdfFileRes = await rt.app.request("/api/v1/desk/file?path=guide.pdf", { headers: auth });
+      expect(pdfFileRes.status).toBe(200);
+      const pdfDetail = ((await pdfFileRes.json()) as {
+        item: { isBinary?: boolean; content: string; raw: string; mimeType?: string; size?: number };
+      }).item;
+      expect(pdfDetail.isBinary).toBe(true);
+      expect(pdfDetail.content).toBe("");
+      expect(pdfDetail.raw).toBe("");
+      expect(pdfDetail.mimeType).toBe("application/pdf");
+      expect(pdfDetail.size).toBe(pdfBytes.byteLength);
+
+      const svgFileRes = await rt.app.request("/api/v1/desk/file?path=sketch.svg", { headers: auth });
+      expect(svgFileRes.status).toBe(200);
+      const svgDetail = ((await svgFileRes.json()) as {
+        item: { isBinary?: boolean; content: string; mimeType?: string };
+      }).item;
+      expect(svgDetail.isBinary).toBe(false);
+      expect(svgDetail.content).toContain("<svg");
+      expect(svgDetail.mimeType).toBe("image/svg+xml");
+
+      // 4. DeskCard 自动提取 HTML/SVG <title>、CSV 行列摘要与 mimeType/size
+      const htmlCard = await rt.space.buildDeskCardFromPath("gift-card.html", "created");
+      expect(htmlCard?.title).toBe("冬日小贺卡 & 彩蛋");
+      expect(htmlCard?.mimeType).toBe("text/html");
+      expect(htmlCard?.isMarkdown).toBe(false);
+
+      const svgCard = await rt.space.buildDeskCardFromPath("sketch.svg", "created");
+      expect(svgCard?.title).toBe("窗台小猫");
+      expect(svgCard?.mimeType).toBe("image/svg+xml");
+
+      const csvCard = await rt.space.buildDeskCardFromPath("trip.csv", "created");
+      expect(csvCard?.title).toBe("trip.csv");
+      expect(csvCard?.excerpt).toBe("表格 · 2 行数据 × 3 列");
+      expect(csvCard?.mimeType).toBe("text/csv");
+
+      // 5. /api/v1/desk/raw 对 HTML/SVG 附带严格离线 CSP；支持 HTTP Range 206 分片响应
+      const htmlRawRes = await rt.app.request("/api/v1/desk/raw?path=gift-card.html", { headers: auth });
+      expect(htmlRawRes.status).toBe(200);
+      expect(htmlRawRes.headers.get("content-security-policy")).toContain("default-src 'none'");
+      expect(htmlRawRes.headers.get("accept-ranges")).toBe("bytes");
+
+      const rangeRes = await rt.app.request("/api/v1/desk/raw?path=rain.mp3", {
+        headers: { ...auth, Range: "bytes=2-5" },
+      });
+      expect(rangeRes.status).toBe(206);
+      expect(rangeRes.headers.get("content-range")).toBe(`bytes 2-5/${mp3Bytes.byteLength}`);
+      expect(await rangeRes.text()).toBe("2345");
+
+      const badRangeRes = await rt.app.request("/api/v1/desk/raw?path=rain.mp3", {
+        headers: { ...auth, Range: "bytes=999-1000" },
+      });
+      expect(badRangeRes.status).toBe(416);
+
+      const emptyDashRangeRes = await rt.app.request("/api/v1/desk/raw?path=rain.mp3", {
+        headers: { ...auth, Range: "bytes=-" },
+      });
+      expect(emptyDashRangeRes.status).toBe(416);
+      expect(htmlRawRes.headers.get("content-security-policy")).toContain("connect-src 'none'");
+      expect(htmlRawRes.headers.get("content-security-policy")).toContain("object-src 'none'");
+
+      // 6. 审查回归：.markdown 统一归入 items、老 Office MIME、引号换行 CSV 摘要、数字实体标题、超 2MB 标记与 ?peek=1 不消标
+      await fs.writeFile(
+        path.join(deskDir, "essay.markdown"),
+        "---\ntitle: 长文草稿\n---\n\n正文内容",
+        "utf8",
+      );
+      await fs.writeFile(path.join(deskDir, "old.doc"), Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0x00]));
+      await fs.writeFile(
+        path.join(deskDir, "quoted.csv"),
+        '"项目, 分类",预算,备注\n"机票\n往返",1800,"含""税"""\n酒店,1200,两晚\n',
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(deskDir, "entity.html"),
+        "<!doctype html><html><head><title>冬日&#x2014;小记&nbsp;1</title></head><body>ok</body></html>",
+        "utf8",
+      );
+      await fs.writeFile(path.join(deskDir, "big.log"), "a".repeat(2 * 1024 * 1024 + 16), "utf8");
+
+      const overview2 = await rt.space.listDesk();
+      expect(overview2.items.some((i) => i.path === "essay.markdown" && i.title === "长文草稿")).toBe(true);
+      expect(overview2.files.some((f) => f.path === "essay.markdown")).toBe(false);
+      expect(overview2.files.find((f) => f.name === "old.doc")?.mimeType).toBe("application/msword");
+
+      const quotedCard = await rt.space.buildDeskCardFromPath("quoted.csv", "created");
+      expect(quotedCard?.excerpt).toBe("表格 · 2 行数据 × 3 列");
+
+      const entityCard = await rt.space.buildDeskCardFromPath("entity.html", "created");
+      expect(entityCard?.title).toBe("冬日—小记 1");
+
+      const bigRes = await rt.app.request("/api/v1/desk/file?path=big.log", { headers: auth });
+      expect(bigRes.status).toBe(200);
+      const bigDetail = ((await bigRes.json()) as {
+        item: { isBinary?: boolean; tooLargeForPreview?: boolean; content: string };
+      }).item;
+      expect(bigDetail.isBinary).toBe(true);
+      expect(bigDetail.tooLargeForPreview).toBe(true);
+      expect(bigDetail.content).toBe("");
+
+      rt.space.markDeskResidentUpdate("rain.mp3", "created");
+      const peekRes = await rt.app.request("/api/v1/desk/raw?path=rain.mp3&peek=1", { headers: auth });
+      expect(peekRes.status).toBe(200);
+      expect(await rt.space.getDeskUnseenPaths()).toContain("rain.mp3");
+
+      // 非法 Range 返回 416 时不得清除未看标记
+      const invalidRangeKeepUnseen = await rt.app.request("/api/v1/desk/raw?path=rain.mp3", {
+        headers: { ...auth, Range: "bytes=-" },
+      });
+      expect(invalidRangeKeepUnseen.status).toBe(416);
+      expect(await rt.space.getDeskUnseenPaths()).toContain("rain.mp3");
+
+      const normSeenRes = await rt.app.request("/api/v1/desk/raw?path=./rain.mp3", { headers: auth });
+      expect(normSeenRes.status).toBe(200);
+      expect(await rt.space.getDeskUnseenPaths()).not.toContain("rain.mp3");
+
+      // 7. P1/P2 审查回归：0 字节文件带 Range 返 416、超 20 MB 返 413、fs_write 支持 .markdown Frontmatter
+      await fs.writeFile(path.join(deskDir, "empty.txt"), "");
+      const zeroRangeRes = await rt.app.request("/api/v1/desk/raw?path=empty.txt", {
+        headers: { ...auth, Range: "bytes=0-0" },
+      });
+      expect(zeroRangeRes.status).toBe(416);
+      expect(zeroRangeRes.headers.get("content-range")).toBe("bytes */0");
+
+      const hugePath = path.join(deskDir, "huge.bin");
+      const hugeFh = await fs.open(hugePath, "w");
+      try {
+        await hugeFh.truncate(20 * 1024 * 1024 + 1);
+      } finally {
+        await hugeFh.close();
+      }
+      const tooLargeRes = await rt.app.request("/api/v1/desk/raw?path=huge.bin", { headers: auth });
+      expect(tooLargeRes.status).toBe(413);
+      const tooLargeJson = (await tooLargeRes.json()) as { error?: { code?: string } };
+      expect(tooLargeJson.error?.code).toBe("FILE_TOO_LARGE");
+
+      const mdWriteRes = await rt.registry.invoke(
+        "fs_write",
+        { space: "desk", path: "pinned.markdown", content: "- [ ] 喝温水", pinned: true, kind: "checklist" },
+        {
+          turnId: "t-md-ext",
+          sessionId: "s-md-ext",
+          mode: "chat",
+          touchedMemoryPaths: new Set(),
+          expressionCount: 0,
+          expressions: [],
+        },
+      );
+      expect(mdWriteRes.ok).toBe(true);
+      const pinnedDetail = await rt.space.readDeskFile("pinned.markdown");
+      expect(pinnedDetail?.pinned).toBe(true);
+      expect(pinnedDetail?.kind).toBe("checklist");
+
+      // 8. 审查 P1–P3 全面回归：
+      // (a) .xml/.html/.svg 严格沙盒 CSP + charset=utf-8
+      await fs.writeFile(path.join(deskDir, "doc.xml"), "<root><item>你好</item></root>");
+      const xmlRes = await rt.app.request("/api/v1/desk/raw?path=doc.xml&peek=1", { headers: auth });
+      expect(xmlRes.status).toBe(200);
+      expect(xmlRes.headers.get("content-type")).toBe("application/xml; charset=utf-8");
+      expect(xmlRes.headers.get("content-security-policy")).toContain("sandbox allow-scripts;");
+
+      await fs.writeFile(path.join(deskDir, "badge.svg"), "<svg><text>Hi</text></svg>");
+      const svgRes = await rt.app.request("/api/v1/desk/raw?path=badge.svg&peek=1", { headers: auth });
+      expect(svgRes.status).toBe(200);
+      expect(svgRes.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+      const svgCsp = svgRes.headers.get("content-security-policy") ?? "";
+      expect(svgCsp).toContain("sandbox;");
+      expect(svgCsp).not.toContain("allow-scripts");
+      expect(svgCsp).not.toContain("script-src");
+
+      await fs.writeFile(path.join(deskDir, "report's (v1)*final.html"), "<html><title>&amp;lt;ok&amp;gt;</title></html>");
+      const htmlRes = await rt.app.request(
+        `/api/v1/desk/raw?path=${encodeURIComponent("report's (v1)*final.html")}&peek=1`,
+        { headers: auth },
+      );
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(htmlRes.headers.get("content-security-policy")).toContain("sandbox allow-scripts;");
+      const disp = htmlRes.headers.get("content-disposition") ?? "";
+      expect(disp).toContain("report%27s%20%28v1%29%2Afinal.html");
+      const encodedHtmlCard = await rt.space.buildDeskCardFromPath("report's (v1)*final.html", "created");
+      expect(encodedHtmlCard?.title).toBe("&lt;ok&gt;");
+
+      // (b) ReDoS 防护：490 KB 畸形未闭合 <title 应在远低于 1s 内返回
+      const evilHtml = "<title ".repeat(70_000);
+      await fs.writeFile(path.join(deskDir, "evil-title.html"), evilHtml);
+      const t0 = performance.now();
+      const evilCard = await rt.space.buildDeskCardFromPath("evil-title.html", "created");
+      expect(performance.now() - t0).toBeLessThan(500);
+      expect(evilCard?.title).toBe("evil-title.html");
+
+      // (c) HEAD 请求不得消除未读标记
+      rt.space.markDeskResidentUpdate("doc.xml", "created");
+      const headRawRes = await rt.app.request("/api/v1/desk/raw?path=doc.xml", { method: "HEAD", headers: auth });
+      expect(headRawRes.status).toBe(200);
+      expect(await rt.space.getDeskUnseenPaths()).toContain("doc.xml");
+      const headFileRes = await rt.app.request("/api/v1/desk/file?path=doc.xml", { method: "HEAD", headers: auth });
+      expect(headFileRes.status).toBe(200);
+      expect(await rt.space.getDeskUnseenPaths()).toContain("doc.xml");
+
+      // (d) 书桌内符号链接指向密封胶囊：不得绕过 isMarkdownFile 泄露正文
+      await fs.writeFile(
+        path.join(deskDir, "secret-cap.md"),
+        "---\ntitle: 未来信\nunlock_at: 2099-01-01T00:00:00Z\n---\n绝密正文不能外泄",
+      );
+      await fs.symlink(path.join(deskDir, "secret-cap.md"), path.join(deskDir, "preview.txt"));
+      const symRaw = await rt.app.request("/api/v1/desk/raw?path=preview.txt", { headers: auth });
+      expect(symRaw.status).toBe(409);
+      const symDetail = await rt.space.readDeskFile("preview.txt", { maskSealed: true });
+      expect(symDetail?.capsuleState).toBe("sealed");
+      expect(symDetail?.content).toBe("");
+
+      // (e) PATCH /api/v1/desk/file 拒绝改写非 Markdown 文件，避免损坏二进制
+      const beforeMp3 = await fs.readFile(path.join(deskDir, "rain.mp3"));
+      const patchBinRes = await rt.app.request("/api/v1/desk/file", {
+        method: "PATCH",
+        headers: auth,
+        body: JSON.stringify({ path: "rain.mp3", pinned: true }),
+      });
+      expect(patchBinRes.status).toBe(400);
+      expect(Buffer.compare(await fs.readFile(path.join(deskDir, "rain.mp3")), beforeMp3)).toBe(0);
+
+      // (f) user_drawer/notes 忽略 .markdown，避免 list 有而详情 404
+      await fs.writeFile(path.join(dataDir, "user_drawer/notes/orphan.markdown"), "# 忽略");
+      const mineList = await rt.space.listUserNotes();
+      expect(mineList.some((n) => n.id === "orphan")).toBe(false);
+
+      // (g) >2 MB Markdown 仍从头部解析归属与胶囊元数据
+      const hugeMdHeader = "---\ntitle: 超大笔记\nauthor: user\ncontributors: [user]\nunlock_at: 2099-01-01T00:00:00Z\n---\n";
+      await fs.writeFile(path.join(deskDir, "big-user.md"), hugeMdHeader + "x".repeat(2 * 1024 * 1024 + 64));
+      const hugeMdDetail = await rt.space.readDeskFile("big-user.md", { maskSealed: true });
+      expect(hugeMdDetail?.tooLargeForPreview).toBe(true);
+      expect(hugeMdDetail?.canUserMoveToDrawer).toBe(true);
+      expect(hugeMdDetail?.capsuleState).toBe("sealed");
+      expect(hugeMdDetail?.content).toBe("");
+
+      // (h) RFC 9110 Range：多段/未知单位/If-Range 不匹配均忽略 Range 返 200
+      const multiRangeRes = await rt.app.request("/api/v1/desk/raw?path=doc.xml&peek=1", {
+        headers: { ...auth, Range: "bytes=0-1, 2-3" },
+      });
+      expect(multiRangeRes.status).toBe(200);
+      const unknownUnitRes = await rt.app.request("/api/v1/desk/raw?path=doc.xml&peek=1", {
+        headers: { ...auth, Range: "items=0-2" },
+      });
+      expect(unknownUnitRes.status).toBe(200);
+      const mismatchIfRange = await rt.app.request("/api/v1/desk/raw?path=doc.xml&peek=1", {
+        headers: { ...auth, Range: "bytes=0-2", "If-Range": "\"stale-etag\"" },
+      });
+      expect(mismatchIfRange.status).toBe(200);
+      expect(xmlRes.headers.get("etag")).toBeTruthy();
+    } finally {
+      await rt.stop();
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

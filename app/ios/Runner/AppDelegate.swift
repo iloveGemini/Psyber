@@ -4,13 +4,16 @@ import CoreLocation
 import CoreText
 import Flutter
 import MediaPlayer
+import PDFKit
 import Photos
 import PhotosUI
+import QuickLook
 import Security
 import Speech
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 #if canImport(AppIntents)
 import AppIntents
 #endif
@@ -25,6 +28,7 @@ import Translation
   private var translationController: PsyberIosTranslationController?
   private var mediaController: PsyberIosMediaController?
   private var fontController: PsyberIosFontController?
+  private var filePreviewController: PsyberIosFilePreviewController?
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -139,6 +143,18 @@ import Translation
       fontCtrl?.handle(call, result: result)
     }
     self.fontController = fontCtrl
+
+    let filePreviewChannel = FlutterMethodChannel(
+      name: "psyber/file_preview",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    let filePreviewCtrl = PsyberIosFilePreviewController { [weak self] in
+      self?.topViewController()
+    }
+    filePreviewChannel.setMethodCallHandler { [weak filePreviewCtrl] call, result in
+      filePreviewCtrl?.handle(call, result: result)
+    }
+    self.filePreviewController = filePreviewCtrl
   }
 
   private func presentQrScanner(result: @escaping FlutterResult) {
@@ -360,7 +376,14 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   private var audioPlayer: AVAudioPlayer?
   private var playingAudioId: String?
   private var playbackTimer: Timer?
-  private var downloadTask: URLSessionDataTask?
+  private var downloadTask: URLSessionDownloadTask?
+  private var playbackGeneration: Int = 0
+  private var pendingAudioResult: FlutterResult?
+  private lazy var audioUrlSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 25
+    return URLSession(configuration: cfg, delegate: PsyberIosMediaRedirectDelegate(), delegateQueue: nil)
+  }()
 
   init(channel: FlutterMethodChannel, onAudioTakeover: (() -> Void)? = nil) {
     self.channel = channel
@@ -396,7 +419,9 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
         return
       }
       let token = (args["token"] as? String) ?? ""
-      playAudio(id: id, urlString: urlStr, token: token, result: result)
+      let ext = (args["ext"] as? String) ?? "m4a"
+      let bypassCache = (args["bypassCache"] as? Bool) ?? false
+      playAudio(id: id, urlString: urlStr, token: token, fileExtension: ext, bypassCache: bypassCache, result: result)
     case "stopAudio":
       stopPlayback(notify: true)
       result(true)
@@ -777,48 +802,126 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
     }
   }
 
-  private func playAudio(id: String, urlString: String, token: String, result: @escaping FlutterResult) {
+  private func playAudio(
+    id: String,
+    urlString: String,
+    token: String,
+    fileExtension: String,
+    bypassCache: Bool,
+    result: @escaping FlutterResult
+  ) {
     onAudioTakeover?()
     stopPlayback(notify: true)
+    playbackGeneration &+= 1
+    let gen = playbackGeneration
     let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
       .appendingPathComponent("psyber_voice", isDirectory: true)
     try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-    let safeId = id.replacingOccurrences(of: "/", with: "_")
-    let localFile = cacheDir.appendingPathComponent("\(safeId).m4a")
+    let rawExt = fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+      .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+      .lowercased()
+    let safeExt = (!rawExt.isEmpty && rawExt.count <= 8 && rawExt.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) })
+      ? rawExt
+      : "m4a"
+    let localFile = cacheDir.appendingPathComponent("\(psyberStableCacheHash(id)).\(safeExt)")
 
-    if FileManager.default.fileExists(atPath: localFile.path) {
+    if !bypassCache && FileManager.default.fileExists(atPath: localFile.path) {
       startAudioPlayer(id: id, fileUrl: localFile, result: result)
       return
     }
 
-    guard let remoteUrl = URL(string: urlString) else {
+    guard let remoteUrl = URL(string: urlString), psyberIsAllowedHttpUrl(remoteUrl) else {
       result(FlutterError(code: "INVALID_URL", message: "音频地址无效", details: nil))
       return
     }
+    pendingAudioResult = result
     var request = URLRequest(url: remoteUrl)
     if !token.isEmpty {
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
-    downloadTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-      DispatchQueue.main.async {
-        guard let self = self else { return }
-        if let error = error {
-          result(FlutterError(code: "DOWNLOAD_ERROR", message: error.localizedDescription, details: nil))
+    let tempFile = cacheDir.appendingPathComponent("tmp_\(UUID().uuidString).\(safeExt)")
+    let maxBytes: Int64 = 50 * 1024 * 1024
+    let task = audioUrlSession.downloadTask(with: request) { [weak self] tempUrl, response, error in
+      if let error = error {
+        DispatchQueue.main.async {
+          guard let self = self, self.playbackGeneration == gen else { return }
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "DOWNLOAD_ERROR", message: error.localizedDescription, details: nil))
+        }
+        return
+      }
+      if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        DispatchQueue.main.async {
+          guard let self = self, self.playbackGeneration == gen else { return }
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "HTTP_ERROR", message: "音频下载失败（HTTP \(http.statusCode)）", details: nil))
+        }
+        return
+      }
+      if let response = response, response.expectedContentLength > maxBytes {
+        DispatchQueue.main.async {
+          guard let self = self, self.playbackGeneration == gen else { return }
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "FILE_TOO_LARGE", message: "音频文件过大", details: nil))
+        }
+        return
+      }
+      guard let tempUrl = tempUrl else {
+        DispatchQueue.main.async {
+          guard let self = self, self.playbackGeneration == gen else { return }
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "EMPTY_AUDIO", message: "音频内容为空", details: nil))
+        }
+        return
+      }
+      do {
+        let size = Int64((try tempUrl.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0)
+        guard size > 0, size <= maxBytes else {
+          DispatchQueue.main.async {
+            guard let self = self, self.playbackGeneration == gen else { return }
+            self.downloadTask = nil
+            self.resolvePendingAudioResult(FlutterError(code: size <= 0 ? "EMPTY_AUDIO" : "FILE_TOO_LARGE", message: size <= 0 ? "音频内容为空" : "音频文件过大", details: nil))
+          }
           return
         }
-        guard let data = data, !data.isEmpty else {
-          result(FlutterError(code: "EMPTY_AUDIO", message: "音频内容为空", details: nil))
+        try? FileManager.default.removeItem(at: tempFile)
+        try FileManager.default.moveItem(at: tempUrl, to: tempFile)
+      } catch {
+        let msg = error.localizedDescription
+        DispatchQueue.main.async {
+          guard let self = self, self.playbackGeneration == gen else { return }
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "CACHE_ERROR", message: msg, details: nil))
+        }
+        return
+      }
+      DispatchQueue.main.async {
+        guard let self = self, self.playbackGeneration == gen else {
+          try? FileManager.default.removeItem(at: tempFile)
           return
         }
         do {
-          try data.write(to: localFile, options: .atomic)
-          self.startAudioPlayer(id: id, fileUrl: localFile, result: result)
+          try? FileManager.default.removeItem(at: localFile)
+          try FileManager.default.moveItem(at: tempFile, to: localFile)
+          self.downloadTask = nil
+          self.startAudioPlayer(id: id, fileUrl: localFile) { value in
+            self.resolvePendingAudioResult(value)
+          }
         } catch {
-          result(FlutterError(code: "CACHE_ERROR", message: error.localizedDescription, details: nil))
+          try? FileManager.default.removeItem(at: tempFile)
+          self.downloadTask = nil
+          self.resolvePendingAudioResult(FlutterError(code: "CACHE_ERROR", message: error.localizedDescription, details: nil))
         }
       }
     }
-    downloadTask?.resume()
+    downloadTask = task
+    task.resume()
+  }
+
+  private func resolvePendingAudioResult(_ value: Any?) {
+    guard let cb = pendingAudioResult else { return }
+    pendingAudioResult = nil
+    cb(value)
   }
 
   private func startAudioPlayer(id: String, fileUrl: URL, result: @escaping FlutterResult) {
@@ -845,8 +948,10 @@ private final class PsyberVoiceController: NSObject, AVAudioPlayerDelegate {
   }
 
   private func stopPlayback(notify: Bool) {
+    playbackGeneration &+= 1
     downloadTask?.cancel()
     downloadTask = nil
+    resolvePendingAudioResult(false)
     playbackTimer?.invalidate()
     playbackTimer = nil
     let prevId = playingAudioId
@@ -2772,6 +2877,15 @@ private final class PsyberIosTranslationBackend {
 private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
   private let topViewControllerProvider: () -> UIViewController?
   private var pendingPickResult: FlutterResult?
+  private var videoDownloadTask: URLSessionDownloadTask?
+  private var videoPlayGeneration: Int = 0
+  private var pendingVideoResult: FlutterResult?
+
+  private func resolvePendingVideoResult(_ value: Any?) {
+    guard let cb = pendingVideoResult else { return }
+    pendingVideoResult = nil
+    cb(value)
+  }
 
   init(topViewControllerProvider: @escaping () -> UIViewController?) {
     self.topViewControllerProvider = topViewControllerProvider
@@ -2835,7 +2949,8 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
       }
       let token = (args["token"] as? String) ?? ""
       let mimeType = (args["mimeType"] as? String) ?? "video/mp4"
-      playVideo(urlString: urlStr, token: token, mediaHash: mediaHash, mimeType: mimeType, result: result)
+      let bypassCache = (args["bypassCache"] as? Bool) ?? false
+      playVideo(urlString: urlStr, token: token, mediaHash: mediaHash, mimeType: mimeType, bypassCache: bypassCache, result: result)
     case "saveMedia":
       guard let args = call.arguments as? [String: Any],
             let urlStr = args["url"] as? String,
@@ -3153,24 +3268,36 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
     token: String,
     mediaHash: String,
     mimeType: String,
+    bypassCache: Bool = false,
     result: @escaping FlutterResult
   ) {
+    videoPlayGeneration &+= 1
+    let gen = videoPlayGeneration
+    videoDownloadTask?.cancel()
+    videoDownloadTask = nil
+    resolvePendingVideoResult(false)
+
+    let lowerMime = mimeType.lowercased()
     let ext: String
-    switch mimeType.lowercased() {
-    case "video/quicktime": ext = "mov"
-    case "video/webm": ext = "webm"
-    default: ext = "mp4"
+    if lowerMime.contains("quicktime") || lowerMime.contains("mov") {
+      ext = "mov"
+    } else if lowerMime.contains("webm") {
+      ext = "webm"
+    } else if lowerMime.contains("m4v") {
+      ext = "m4v"
+    } else {
+      ext = "mp4"
     }
     let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
       .appendingPathComponent("psyber_videos", isDirectory: true)
     try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-    let safeHash = mediaHash.replacingOccurrences(of: "/", with: "_")
+    let safeHash = psyberStableCacheHash(mediaHash)
     let localFile = cacheDir.appendingPathComponent("\(safeHash).\(ext)")
 
-    let presentFile: (URL) -> Void = { [weak self] fileUrl in
+    let presentFile: (URL, @escaping FlutterResult) -> Void = { [weak self] fileUrl, cb in
       DispatchQueue.main.async {
         guard let rootVc = self?.topViewControllerProvider() else {
-          result(false)
+          cb(false)
           return
         }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
@@ -3181,36 +3308,83 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
         rootVc.present(playerVc, animated: true) {
           player.play()
         }
-        result(true)
+        cb(true)
       }
     }
 
-    if FileManager.default.fileExists(atPath: localFile.path) {
-      presentFile(localFile)
+    if !bypassCache,
+       FileManager.default.fileExists(atPath: localFile.path),
+       let size = (try? localFile.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+       size > 0 {
+      presentFile(localFile, result)
       return
     }
 
-    guard let remoteUrl = URL(string: urlString) else {
+    guard let remoteUrl = URL(string: urlString), psyberIsAllowedHttpUrl(remoteUrl) else {
       result(false)
       return
     }
+    pendingVideoResult = result
     var req = URLRequest(url: remoteUrl)
     if !token.isEmpty {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
-    URLSession.shared.dataTask(with: req) { data, response, error in
-      let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-      guard error == nil, (200..<300).contains(statusCode), let data, !data.isEmpty else {
-        DispatchQueue.main.async { result(false) }
+    let tempFile = cacheDir.appendingPathComponent("tmp_\(UUID().uuidString).\(ext)")
+    let maxBytes: Int64 = 120 * 1024 * 1024
+    let task = Self.mediaSession.downloadTask(with: req) { [weak self] tempUrl, response, error in
+      guard error == nil,
+            let http = response as? HTTPURLResponse,
+            (200..<300).contains(http.statusCode),
+            (response?.expectedContentLength ?? 0) <= maxBytes,
+            let tempUrl = tempUrl else {
+        DispatchQueue.main.async {
+          guard let self = self, self.videoPlayGeneration == gen else { return }
+          self.videoDownloadTask = nil
+          self.resolvePendingVideoResult(false)
+        }
         return
       }
       do {
-        try data.write(to: localFile, options: .atomic)
-        presentFile(localFile)
+        let size = Int64((try tempUrl.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0)
+        guard size > 0, size <= maxBytes else {
+          DispatchQueue.main.async {
+            guard let self = self, self.videoPlayGeneration == gen else { return }
+            self.videoDownloadTask = nil
+            self.resolvePendingVideoResult(false)
+          }
+          return
+        }
+        try? FileManager.default.removeItem(at: tempFile)
+        try FileManager.default.moveItem(at: tempUrl, to: tempFile)
       } catch {
-        DispatchQueue.main.async { result(false) }
+        DispatchQueue.main.async {
+          guard let self = self, self.videoPlayGeneration == gen else { return }
+          self.videoDownloadTask = nil
+          self.resolvePendingVideoResult(false)
+        }
+        return
       }
-    }.resume()
+      DispatchQueue.main.async {
+        guard let self = self, self.videoPlayGeneration == gen else {
+          try? FileManager.default.removeItem(at: tempFile)
+          return
+        }
+        do {
+          try? FileManager.default.removeItem(at: localFile)
+          try FileManager.default.moveItem(at: tempFile, to: localFile)
+          self.videoDownloadTask = nil
+          presentFile(localFile) { value in
+            self.resolvePendingVideoResult(value)
+          }
+        } catch {
+          try? FileManager.default.removeItem(at: tempFile)
+          self.videoDownloadTask = nil
+          self.resolvePendingVideoResult(false)
+        }
+      }
+    }
+    videoDownloadTask = task
+    task.resume()
   }
 
   private static let maxDownloadBytes: Int64 = 500 * 1024 * 1024
@@ -3282,8 +3456,16 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
       }
 
       let header = Self.readFileHeader(url: downloadedUrl, maxBytes: 12)
-      let resolvedMime = (response as? HTTPURLResponse)?.mimeType ?? mimeType
-      let ext = Self.inferMediaExtension(header: header, mimeType: resolvedMime, kind: kind)
+      let httpMime = (response as? HTTPURLResponse)?.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let resolvedMime: String? = (httpMime != nil && !httpMime!.isEmpty && httpMime!.lowercased() != "application/octet-stream")
+        ? httpMime
+        : mimeType
+      let ext = Self.inferMediaExtension(
+        header: header,
+        mimeType: resolvedMime,
+        suggestedFilename: suggestedFilename,
+        kind: kind
+      )
       let baseName = Self.sanitizeMediaBaseName(suggestedFilename, kind: kind, ext: ext)
       let tempDir = fm.temporaryDirectory.appendingPathComponent(
         "psyber_export_\(UUID().uuidString)",
@@ -3380,19 +3562,76 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
     return [UInt8](chunk)
   }
 
-  private static func inferMediaExtension(header bytes: [UInt8], mimeType: String?, kind: String) -> String {
+  private static func extractSafeExtension(from filename: String?) -> String? {
+    guard let trimmed = filename?.trimmingCharacters(in: .whitespacesAndNewlines),
+          let dot = trimmed.lastIndex(of: "."),
+          dot > trimmed.startIndex else {
+      return nil
+    }
+    let raw = String(trimmed[trimmed.index(after: dot)...]).lowercased()
+    guard !raw.isEmpty,
+          raw.count <= 10,
+          raw.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+      return nil
+    }
+    return raw
+  }
+
+  private static func inferMediaExtension(
+    header bytes: [UInt8],
+    mimeType: String?,
+    suggestedFilename: String?,
+    kind: String
+  ) -> String {
     let lower = (mimeType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if kind == "file" {
+      if let originalExt = extractSafeExtension(from: suggestedFilename) {
+        return originalExt
+      }
+      if lower.contains("application/pdf") { return "pdf" }
+      if lower.contains("application/epub+zip") { return "epub" }
+      if lower.contains("text/csv") { return "csv" }
+      if lower.contains("text/tab-separated-values") { return "tsv" }
+      if lower.contains("text/html") { return "html" }
+      if lower.contains("image/svg+xml") { return "svg" }
+      if lower.contains("application/json") { return "json" }
+      if lower.contains("text/markdown") { return "md" }
+      if lower.contains("text/yaml") { return "yaml" }
+      if lower.contains("application/toml") { return "toml" }
+      if lower.contains("application/xml") || lower.contains("text/xml") { return "xml" }
+      if lower.contains("text/css") { return "css" }
+      if lower.contains("javascript") { return "js" }
+      if lower.contains("typescript") { return "ts" }
+      if lower.contains("application/sql") { return "sql" }
+      if lower.contains("application/zip") { return "zip" }
+      if lower.contains("application/gzip") { return "gz" }
+      if lower.contains("application/x-tar") { return "tar" }
+      if lower.contains("officedocument.wordprocessingml") { return "docx" }
+      if lower.contains("officedocument.spreadsheetml") { return "xlsx" }
+      if lower.contains("officedocument.presentationml") { return "pptx" }
+      if lower.contains("application/msword") { return "doc" }
+      if lower.contains("application/vnd.ms-excel") { return "xls" }
+      if lower.contains("application/vnd.ms-powerpoint") { return "ppt" }
+      if lower.contains("text/plain") { return "txt" }
+      return "bin"
+    }
+
     if lower.contains("png") { return "png" }
     if lower.contains("jpeg") || lower.contains("jpg") { return "jpg" }
     if lower.contains("webp") { return "webp" }
     if lower.contains("gif") { return "gif" }
     if lower.contains("quicktime") || lower.contains("mov") { return "mov" }
     if lower.contains("video/webm") { return "webm" }
-    if lower.contains("video/mp4") { return "mp4" }
+    if lower.contains("video/x-m4v") { return "m4v" }
+    if lower.contains("video/mp4") {
+      return extractSafeExtension(from: suggestedFilename) == "m4v" ? "m4v" : "mp4"
+    }
+    if lower.contains("audio/flac") { return "flac" }
+    if lower.contains("audio/aac") { return "aac" }
     if lower.contains("audio/mpeg") || lower.contains("mp3") { return "mp3" }
     if lower.contains("audio/wav") || lower.contains("wave") { return "wav" }
     if lower.contains("audio/ogg") { return "ogg" }
-    if lower.contains("audio/mp4") || lower.contains("m4a") || lower.contains("aac") { return "m4a" }
+    if lower.contains("audio/mp4") || lower.contains("m4a") { return "m4a" }
 
     if bytes.count >= 4, bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47 {
       return "png"
@@ -3409,9 +3648,12 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
       return "webp"
     }
     switch kind {
-    case "voice": return "m4a"
-    case "video": return "mp4"
-    default: return "png"
+    case "voice":
+      return extractSafeExtension(from: suggestedFilename) ?? "m4a"
+    case "video":
+      return extractSafeExtension(from: suggestedFilename) ?? "mp4"
+    default:
+      return "png"
     }
   }
 
@@ -3423,7 +3665,7 @@ private final class PsyberIosMediaController: NSObject, PHPickerViewControllerDe
       if lower.hasSuffix(".\(ext)") {
         withoutExt = String(trimmed.dropLast(ext.count + 1))
       } else if let dot = trimmed.lastIndex(of: "."),
-                trimmed.distance(from: dot, to: trimmed.endIndex) <= 6 {
+                trimmed.distance(from: dot, to: trimmed.endIndex) <= 11 {
         withoutExt = String(trimmed[..<dot])
       } else {
         withoutExt = trimmed
@@ -3582,5 +3824,769 @@ private final class PsyberIosFontController {
         return true
       }
     }
+  }
+}
+
+// MARK: - iOS 原生受控沙盒文件预览（HTML / SVG / PDF / QuickLook，零第三方插件）
+
+private func psyberStableCacheHash(_ raw: String) -> String {
+  var hash: UInt64 = 0xcbf29ce484222325
+  for byte in raw.utf8 {
+    hash ^= UInt64(byte)
+    hash &*= 0x100000001b3
+  }
+  return String(format: "%016llx", hash)
+}
+
+private func psyberSanitizePreviewFilename(_ raw: String) -> String {
+  let cleaned = raw
+    .replacingOccurrences(of: "/", with: "_")
+    .replacingOccurrences(of: "\\", with: "_")
+    .replacingOccurrences(of: ":", with: "_")
+    .replacingOccurrences(of: "\0", with: "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+    return "file"
+  }
+  return cleaned
+}
+
+private func psyberInjectCspIntoHtml(_ content: String, cspMeta: String, bg: String, fg: String, viewportMeta: String) -> String {
+  let utf16 = content as NSString
+  let len = utf16.length
+  var idx = 0
+  var htmlOpenEnd: Int?
+
+  func skipWhitespaceAndBom() {
+    while idx < len {
+      let ch = utf16.character(at: idx)
+      if ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x0C || ch == 0xFEFF {
+        idx += 1
+      } else {
+        break
+      }
+    }
+  }
+
+  enum AttrState {
+    case beforeName
+    case inName
+    case afterName
+    case beforeValue
+    case inUnquotedValue
+    case inQuoted(unichar)
+  }
+
+  func isAttrWhitespace(_ ch: unichar) -> Bool {
+    return ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x0C
+  }
+
+  func matchTagEnd(from start: Int) -> Int? {
+    var i = start
+    var state: AttrState = .beforeName
+    while i < len {
+      let ch = utf16.character(at: i)
+      switch state {
+      case .inQuoted(let q):
+        if ch == q { state = .beforeName }
+      case .beforeName:
+        if ch == 0x3E { return i + 1 }
+        if !isAttrWhitespace(ch) && ch != 0x2F { state = .inName }
+      case .inName:
+        if ch == 0x3E { return i + 1 }
+        if ch == 0x3D { state = .beforeValue }
+        else if isAttrWhitespace(ch) { state = .afterName }
+      case .afterName:
+        if ch == 0x3E { return i + 1 }
+        if ch == 0x3D { state = .beforeValue }
+        else if !isAttrWhitespace(ch) && ch != 0x2F { state = .inName }
+      case .beforeValue:
+        if ch == 0x3E { return i + 1 }
+        if ch == 0x22 || ch == 0x27 { state = .inQuoted(ch) }
+        else if !isAttrWhitespace(ch) { state = .inUnquotedValue }
+      case .inUnquotedValue:
+        if ch == 0x3E { return i + 1 }
+        if isAttrWhitespace(ch) { state = .beforeName }
+      }
+      i += 1
+    }
+    return nil
+  }
+
+  func readAsciiTagPrefix(from start: Int) -> String {
+    var out = ""
+    var i = start
+    while i < len && out.utf8.count < 16 {
+      let ch = utf16.character(at: i)
+      if ch >= 0x41 && ch <= 0x5A {
+        out.append(Character(UnicodeScalar(ch + 32)!))
+      } else if (ch >= 0x61 && ch <= 0x7A) || ch == 0x21 {
+        out.append(Character(UnicodeScalar(ch)!))
+      } else {
+        break
+      }
+      i += 1
+    }
+    return out
+  }
+
+  func isTagBoundary(_ pos: Int) -> Bool {
+    guard pos < len else { return true }
+    let ch = utf16.character(at: pos)
+    return ch == 0x3E || ch == 0x2F || ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D || ch == 0x0C
+  }
+
+  while idx < len {
+    skipWhitespaceAndBom()
+    guard idx < len, utf16.character(at: idx) == 0x3C else {
+      break
+    }
+    if idx + 3 < len && utf16.substring(with: NSRange(location: idx, length: 4)) == "<!--" {
+      let searchRange = NSRange(location: idx + 4, length: len - (idx + 4))
+      let endRange = utf16.range(of: "-->", options: [], range: searchRange)
+      idx = endRange.location == NSNotFound ? len : endRange.location + endRange.length
+      continue
+    }
+    let tagName = readAsciiTagPrefix(from: idx + 1)
+    let nameEnd = idx + 1 + tagName.utf16.count
+    if tagName == "!doctype" && isTagBoundary(nameEnd) {
+      guard let tagEnd = matchTagEnd(from: nameEnd) else { break }
+      idx = tagEnd
+      continue
+    }
+    if tagName == "html" && isTagBoundary(nameEnd) {
+      guard let tagEnd = matchTagEnd(from: nameEnd) else { break }
+      htmlOpenEnd = tagEnd
+      idx = tagEnd
+      continue
+    }
+    if tagName == "head" && isTagBoundary(nameEnd) {
+      guard let tagEnd = matchTagEnd(from: nameEnd) else { break }
+      let headPrefix = utf16.substring(to: tagEnd)
+      let headSuffix = utf16.substring(from: tagEnd)
+      return "\(headPrefix)\n\(cspMeta)\n\(headSuffix)"
+    }
+    break
+  }
+
+  if let pos = htmlOpenEnd {
+    let prefix = utf16.substring(to: pos)
+    let suffix = utf16.substring(from: pos)
+    return "\(prefix)\n<head>\n\(cspMeta)\n</head>\n\(suffix)"
+  }
+  return """
+  <!doctype html>
+  <html>
+  <head>
+    <meta charset="utf-8">
+    \(viewportMeta)\(cspMeta)
+    <style>
+      html, body { background: \(bg); color: \(fg); font-family: -apple-system, sans-serif; }
+    </style>
+  </head>
+  <body>\(content)</body>
+  </html>
+  """
+}
+
+private func psyberIsAllowedHttpUrl(_ url: URL) -> Bool {
+  let scheme = (url.scheme ?? "").lowercased()
+  return scheme == "http" || scheme == "https"
+}
+
+private let psyberUnsafeSystemOpenExts: Set<String> = [
+  ".sh", ".bash", ".zsh", ".command", ".tool", ".app",
+  ".bat", ".cmd", ".ps1", ".pkg", ".mpkg", ".dmg", ".exe",
+  ".vbs", ".scr", ".jar", ".terminal", ".webloc", ".inetloc",
+  ".applescript", ".scpt", ".workflow",
+  ".html", ".htm", ".xhtml", ".shtml", ".mhtml",
+  ".svg", ".svgz", ".xml",
+]
+
+private func psyberIsUnsafeSystemOpenFilename(_ filename: String) -> Bool {
+  let lower = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  guard let dot = lower.lastIndex(of: ".") else { return false }
+  return psyberUnsafeSystemOpenExts.contains(String(lower[dot...]))
+}
+
+private let psyberOfflineContentRuleJson = """
+[
+  { "trigger": { "url-filter": ".*" }, "action": { "type": "block" } },
+  { "trigger": { "url-filter": "^about:" }, "action": { "type": "ignore-previous-rules" } },
+  { "trigger": { "url-filter": "^data:" }, "action": { "type": "ignore-previous-rules" } },
+  { "trigger": { "url-filter": "^blob:" }, "action": { "type": "ignore-previous-rules" } }
+]
+"""
+
+private func psyberAttachOfflineRuleList(to webView: WKWebView, completion: @escaping () -> Void) {
+  WKContentRuleListStore.default().compileContentRuleList(
+    forIdentifier: "psyber-offline-sandbox-v2",
+    encodedContentRuleList: psyberOfflineContentRuleJson
+  ) { ruleList, _ in
+    DispatchQueue.main.async {
+      if let ruleList = ruleList {
+        webView.configuration.userContentController.add(ruleList)
+      }
+      completion()
+    }
+  }
+}
+
+private final class PsyberIosFilePreviewController: NSObject, QLPreviewControllerDataSource {
+  private let topViewControllerProvider: () -> UIViewController?
+  private var quickLookItemUrl: URL?
+  private var snapshotJob: PsyberIosWebSnapshotJob?
+  private var previewOpenGeneration: UInt64 = 0
+  private let redirectDelegate = PsyberIosMediaRedirectDelegate()
+  private lazy var previewUrlSession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 25
+    return URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+  }()
+
+  init(topViewControllerProvider: @escaping () -> UIViewController?) {
+    self.topViewControllerProvider = topViewControllerProvider
+    super.init()
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any] ?? [:]
+    switch call.method {
+    case "renderWebSnapshot":
+      let content = args["content"] as? String ?? ""
+      let kind = args["kind"] as? String ?? "html"
+      let isDark = args["isDark"] as? Bool ?? false
+      let width = (args["width"] as? NSNumber)?.doubleValue ?? 640
+      let height = (args["height"] as? NSNumber)?.doubleValue ?? 460
+      renderWebSnapshot(
+        content: content,
+        kind: kind,
+        isDark: isDark,
+        size: CGSize(width: max(240, min(1000, width)), height: max(180, min(800, height))),
+        result: result
+      )
+    case "openInteractiveWebPreview":
+      let title = args["title"] as? String ?? "预览"
+      let content = args["content"] as? String ?? ""
+      let kind = args["kind"] as? String ?? "html"
+      let isDark = args["isDark"] as? Bool ?? false
+      openInteractiveWebPreview(title: title, content: content, kind: kind, isDark: isDark, result: result)
+    case "renderPdfThumbnail":
+      guard let urlStr = args["url"] as? String else {
+        result(nil)
+        return
+      }
+      let token = args["token"] as? String ?? ""
+      let cacheKey = args["cacheKey"] as? String ?? "doc"
+      let width = (args["width"] as? NSNumber)?.doubleValue ?? 640
+      renderPdfThumbnail(urlString: urlStr, token: token, cacheKey: cacheKey, width: width, result: result)
+    case "openPdfPreview":
+      guard let urlStr = args["url"] as? String else {
+        result(false)
+        return
+      }
+      let title = args["title"] as? String ?? "PDF 文档"
+      let token = args["token"] as? String ?? ""
+      let cacheKey = args["cacheKey"] as? String ?? "doc"
+      openPdfPreview(title: title, urlString: urlStr, token: token, cacheKey: cacheKey, result: result)
+    case "openQuickLookOrSystem":
+      guard let urlStr = args["url"] as? String else {
+        result(false)
+        return
+      }
+      let token = args["token"] as? String ?? ""
+      let filename = args["filename"] as? String ?? "file"
+      openQuickLook(urlString: urlStr, token: token, filename: filename, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  static func buildSandboxedHtml(content: String, kind: String, isDark: Bool) -> String {
+    let bg = isDark ? "#292927" : "#FFFFFF"
+    let fg = isDark ? "#F1F1ED" : "#222220"
+    if kind == "svg" {
+      let svgCspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';\">"
+      return """
+      <!doctype html>
+      <html>
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        \(svgCspMeta)
+        <style>
+          html, body {
+            margin: 0; padding: 16px; width: 100%; height: 100%; box-sizing: border-box;
+            background: \(bg); color: \(fg);
+            display: flex; align-items: center; justify-content: center; overflow: hidden;
+          }
+          svg { max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; }
+        </style>
+      </head>
+      <body>\(content)</body>
+      </html>
+      """
+    }
+    let cspMeta = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';\">"
+    return psyberInjectCspIntoHtml(
+      content,
+      cspMeta: cspMeta,
+      bg: bg,
+      fg: fg,
+      viewportMeta: "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  "
+    )
+  }
+
+  private func renderWebSnapshot(
+    content: String,
+    kind: String,
+    isDark: Bool,
+    size: CGSize,
+    result: @escaping FlutterResult
+  ) {
+    DispatchQueue.main.async {
+      self.snapshotJob?.cancel()
+      let html = Self.buildSandboxedHtml(content: content, kind: kind, isDark: isDark)
+      let job = PsyberIosWebSnapshotJob(
+        html: html,
+        size: size,
+        allowJavaScript: kind != "svg",
+        hostViewProvider: { [weak self] in self?.topViewControllerProvider()?.view }
+      ) { [weak self] pngData in
+        self?.snapshotJob = nil
+        if let data = pngData, !data.isEmpty {
+          result(FlutterStandardTypedData(bytes: data))
+        } else {
+          result(nil)
+        }
+      }
+      self.snapshotJob = job
+      job.start()
+    }
+  }
+
+  private func openInteractiveWebPreview(
+    title: String,
+    content: String,
+    kind: String,
+    isDark: Bool,
+    result: @escaping FlutterResult
+  ) {
+    DispatchQueue.main.async {
+      guard let topVc = self.topViewControllerProvider() else {
+        result(false)
+        return
+      }
+      let html = Self.buildSandboxedHtml(content: content, kind: kind, isDark: isDark)
+      let vc = PsyberIosSandboxedWebViewController(
+        pageTitle: title,
+        html: html,
+        isDark: isDark,
+        allowJavaScript: kind != "svg"
+      )
+      let nav = UINavigationController(rootViewController: vc)
+      nav.modalPresentationStyle = .pageSheet
+      topVc.present(nav, animated: true)
+      result(true)
+    }
+  }
+
+  private func downloadToCache(
+    urlString: String,
+    token: String,
+    filename: String,
+    reuseCached: Bool = false,
+    completion: @escaping (URL?) -> Void
+  ) {
+    guard let remoteUrl = URL(string: urlString), psyberIsAllowedHttpUrl(remoteUrl) else {
+      DispatchQueue.main.async { completion(nil) }
+      return
+    }
+    let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+      .appendingPathComponent("psyber_file_previews", isDirectory: true)
+    let subDir = dir.appendingPathComponent(psyberStableCacheHash(urlString + "|" + filename), isDirectory: true)
+    let safeName = psyberSanitizePreviewFilename(filename)
+    let dest = subDir.appendingPathComponent(safeName)
+    if reuseCached,
+       let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+       size > 0 {
+      DispatchQueue.main.async { completion(dest) }
+      return
+    }
+    let maxBytes: Int64 = 25 * 1024 * 1024
+    var req = URLRequest(url: remoteUrl)
+    if !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    previewUrlSession.downloadTask(with: req) { tempUrl, response, error in
+      guard error == nil,
+            let http = response as? HTTPURLResponse,
+            (200...299).contains(http.statusCode),
+            (response?.expectedContentLength ?? 0) <= maxBytes,
+            let tempUrl = tempUrl else {
+        DispatchQueue.main.async { completion(nil) }
+        return
+      }
+      do {
+        let size = Int64((try tempUrl.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0)
+        guard size > 0, size <= maxBytes else {
+          DispatchQueue.main.async { completion(nil) }
+          return
+        }
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let tmpDest = subDir.appendingPathComponent("tmp_\(UUID().uuidString)_\(safeName)")
+        try FileManager.default.moveItem(at: tempUrl, to: tmpDest)
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: tmpDest, to: dest)
+        DispatchQueue.main.async { completion(dest) }
+      } catch {
+        DispatchQueue.main.async { completion(nil) }
+      }
+    }.resume()
+  }
+
+  private func renderPdfThumbnail(
+    urlString: String,
+    token: String,
+    cacheKey: String,
+    width: Double,
+    result: @escaping FlutterResult
+  ) {
+    let safeKey = "pdf_\(psyberStableCacheHash(cacheKey)).pdf"
+    downloadToCache(urlString: urlString, token: token, filename: safeKey) { localUrl in
+      guard let fileUrl = localUrl else {
+        result(nil)
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        guard let doc = PDFDocument(url: fileUrl), let page = doc.page(at: 0) else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        let rawBounds = page.bounds(for: .mediaBox)
+        let rotated = abs(page.rotation) % 180 != 0
+        let pageW = rotated ? rawBounds.height : rawBounds.width
+        let pageH = rotated ? rawBounds.width : rawBounds.height
+        let targetW = max(240.0, min(900.0, width))
+        let aspect = pageW > 0 ? (pageH / pageW) : 1.414
+        let img = page.thumbnail(of: CGSize(width: targetW, height: max(200.0, min(1100.0, targetW * aspect))), for: .mediaBox)
+        let pageCount = doc.pageCount
+        guard let png = img.pngData() else {
+          DispatchQueue.main.async { result(nil) }
+          return
+        }
+        DispatchQueue.main.async {
+          result([
+            "bytes": FlutterStandardTypedData(bytes: png),
+            "pageCount": pageCount,
+          ])
+        }
+      }
+    }
+  }
+
+  private func openPdfPreview(
+    title: String,
+    urlString: String,
+    token: String,
+    cacheKey: String,
+    result: @escaping FlutterResult
+  ) {
+    previewOpenGeneration &+= 1
+    let gen = previewOpenGeneration
+    let safeKey = "pdf_\(psyberStableCacheHash(cacheKey)).pdf"
+    downloadToCache(urlString: urlString, token: token, filename: safeKey, reuseCached: true) { [weak self] localUrl in
+      guard let self = self, self.previewOpenGeneration == gen, let fileUrl = localUrl else {
+        result(false)
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        guard let doc = PDFDocument(url: fileUrl) else {
+          DispatchQueue.main.async { result(false) }
+          return
+        }
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.previewOpenGeneration == gen, let topVc = self.topViewControllerProvider() else {
+            result(false)
+            return
+          }
+          let vc = PsyberIosPdfViewController(pageTitle: title, document: doc)
+          let nav = UINavigationController(rootViewController: vc)
+          nav.modalPresentationStyle = .pageSheet
+          topVc.present(nav, animated: true)
+          result(true)
+        }
+      }
+    }
+  }
+
+  private func openQuickLook(
+    urlString: String,
+    token: String,
+    filename: String,
+    result: @escaping FlutterResult
+  ) {
+    if psyberIsUnsafeSystemOpenFilename(filename) {
+      result(false)
+      return
+    }
+    previewOpenGeneration &+= 1
+    let gen = previewOpenGeneration
+    downloadToCache(urlString: urlString, token: token, filename: filename) { [weak self] localUrl in
+      guard let self = self, self.previewOpenGeneration == gen, let topVc = self.topViewControllerProvider(), let fileUrl = localUrl else {
+        result(false)
+        return
+      }
+      self.quickLookItemUrl = fileUrl
+      let ql = QLPreviewController()
+      ql.dataSource = self
+      topVc.present(ql, animated: true)
+      result(true)
+    }
+  }
+
+  func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+    return quickLookItemUrl == nil ? 0 : 1
+  }
+
+  func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+    return (quickLookItemUrl ?? URL(fileURLWithPath: "/")) as NSURL
+  }
+}
+
+private final class PsyberIosSandboxedWebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+  private let pageTitle: String
+  private let html: String
+  private let isDark: Bool
+  private let allowJavaScript: Bool
+  private var webView: WKWebView?
+
+  init(pageTitle: String, html: String, isDark: Bool, allowJavaScript: Bool = true) {
+    self.pageTitle = pageTitle
+    self.html = html
+    self.isDark = isDark
+    self.allowJavaScript = allowJavaScript
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    title = pageTitle
+    view.backgroundColor = isDark ? UIColor(red: 0.16, green: 0.16, blue: 0.15, alpha: 1) : .white
+    navigationItem.rightBarButtonItem = UIBarButtonItem(
+      title: "完成",
+      style: .done,
+      target: self,
+      action: #selector(closeSelf)
+    )
+    let cfg = WKWebViewConfiguration()
+    cfg.websiteDataStore = .nonPersistent()
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+    if #available(iOS 14.0, *) {
+      cfg.defaultWebpagePreferences.allowsContentJavaScript = allowJavaScript
+    }
+    let wv = WKWebView(frame: view.bounds, configuration: cfg)
+    wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    wv.navigationDelegate = self
+    wv.uiDelegate = self
+    view.addSubview(wv)
+    self.webView = wv
+    psyberAttachOfflineRuleList(to: wv) { [weak self] in
+      guard let self = self else { return }
+      self.webView?.loadHTMLString(self.html, baseURL: nil)
+    }
+  }
+
+  @objc private func closeSelf() {
+    dismiss(animated: true)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    guard let url = navigationAction.request.url else {
+      decisionHandler(.cancel)
+      return
+    }
+    let scheme = (url.scheme ?? "").lowercased()
+    decisionHandler(scheme == "about" ? .allow : .cancel)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    createWebViewWith configuration: WKWebViewConfiguration,
+    for navigationAction: WKNavigationAction,
+    windowFeatures: WKWindowFeatures
+  ) -> WKWebView? {
+    return nil
+  }
+}
+
+private final class PsyberIosPdfViewController: UIViewController {
+  private let pageTitle: String
+  private let document: PDFDocument
+
+  init(pageTitle: String, document: PDFDocument) {
+    self.pageTitle = pageTitle
+    self.document = document
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    title = "\(pageTitle)（\(document.pageCount) 页）"
+    view.backgroundColor = .systemBackground
+    navigationItem.rightBarButtonItem = UIBarButtonItem(
+      title: "完成",
+      style: .done,
+      target: self,
+      action: #selector(closeSelf)
+    )
+    let pv = PDFView(frame: view.bounds)
+    pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    pv.autoScales = true
+    pv.displayMode = .singlePageContinuous
+    pv.document = document
+    view.addSubview(pv)
+  }
+
+  @objc private func closeSelf() {
+    dismiss(animated: true)
+  }
+}
+
+private final class PsyberIosWebSnapshotJob: NSObject, WKNavigationDelegate, WKUIDelegate {
+  private let html: String
+  private let size: CGSize
+  private let allowJavaScript: Bool
+  private let hostViewProvider: () -> UIView?
+  private var completion: ((Data?) -> Void)?
+  private var hostContainer: UIView?
+  private var webView: WKWebView?
+  private var timeoutWorkItem: DispatchWorkItem?
+  private var finished = false
+
+  init(
+    html: String,
+    size: CGSize,
+    allowJavaScript: Bool = true,
+    hostViewProvider: @escaping () -> UIView?,
+    completion: @escaping (Data?) -> Void
+  ) {
+    self.html = html
+    self.size = size
+    self.allowJavaScript = allowJavaScript
+    self.hostViewProvider = hostViewProvider
+    self.completion = completion
+    super.init()
+  }
+
+  func start() {
+    let cfg = WKWebViewConfiguration()
+    cfg.websiteDataStore = .nonPersistent()
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = false
+    if #available(iOS 14.0, *) {
+      cfg.defaultWebpagePreferences.allowsContentJavaScript = allowJavaScript
+    }
+    let wv = WKWebView(frame: CGRect(origin: .zero, size: size), configuration: cfg)
+    wv.navigationDelegate = self
+    wv.uiDelegate = self
+    if let hostView = hostViewProvider() {
+      // iOS 上未挂入窗口层级的 WKWebView 调用 takeSnapshot 易出白屏，
+      // 这里以极低透明度、禁交互方式临时置于最底层以触发真实光栅化且避免透出半透明弹窗。
+      let container = UIView(frame: CGRect(origin: .zero, size: size))
+      container.alpha = 0.005
+      container.isOpaque = false
+      container.isUserInteractionEnabled = false
+      container.clipsToBounds = true
+      container.addSubview(wv)
+      hostView.insertSubview(container, at: 0)
+      hostView.sendSubviewToBack(container)
+      hostView.layoutIfNeeded()
+      self.hostContainer = container
+    }
+    self.webView = wv
+
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.finish(with: nil)
+    }
+    self.timeoutWorkItem = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: timeout)
+    psyberAttachOfflineRuleList(to: wv) { [weak self] in
+      guard let self = self, !self.finished else { return }
+      self.webView?.loadHTMLString(self.html, baseURL: nil)
+    }
+  }
+
+  func cancel() {
+    finish(with: nil)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    guard let url = navigationAction.request.url else {
+      decisionHandler(.cancel)
+      return
+    }
+    let scheme = (url.scheme ?? "").lowercased()
+    decisionHandler(scheme == "about" ? .allow : .cancel)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    createWebViewWith configuration: WKWebViewConfiguration,
+    for navigationAction: WKNavigationAction,
+    windowFeatures: WKWindowFeatures
+  ) -> WKWebView? {
+    return nil
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    finish(with: nil)
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+      guard let self = self, !self.finished, let wv = self.webView else { return }
+      let cfg = WKSnapshotConfiguration()
+      cfg.rect = CGRect(origin: .zero, size: self.size)
+      wv.takeSnapshot(with: cfg) { [weak self] image, _ in
+        self?.finish(with: image?.pngData())
+      }
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    finish(with: nil)
+  }
+
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    finish(with: nil)
+  }
+
+  private func finish(with data: Data?) {
+    guard !finished else { return }
+    finished = true
+    timeoutWorkItem?.cancel()
+    timeoutWorkItem = nil
+    webView?.stopLoading()
+    webView?.navigationDelegate = nil
+    webView?.uiDelegate = nil
+    webView?.removeFromSuperview()
+    webView = nil
+    hostContainer?.removeFromSuperview()
+    hostContainer = nil
+    let cb = completion
+    completion = nil
+    cb?(data)
   }
 }

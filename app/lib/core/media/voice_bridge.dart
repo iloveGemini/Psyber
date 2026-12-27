@@ -251,6 +251,24 @@ class NativeVoiceBridge implements VoiceBridge {
     });
   }
 
+  /// 播放任意格式音频文件（可显式指定文件扩展名与是否绕过本地缓存）。
+  Future<void> playAudioFile({
+    required String id,
+    required String url,
+    required String token,
+    required String extension,
+    bool bypassCache = true,
+  }) async {
+    if (!isSupported) return;
+    await _channel.invokeMethod<dynamic>('playAudio', {
+      'id': id,
+      'url': url,
+      'token': token,
+      'ext': extension,
+      'bypassCache': bypassCache,
+    });
+  }
+
   @override
   Future<void> stopAudio() async {
     if (!isSupported) return;

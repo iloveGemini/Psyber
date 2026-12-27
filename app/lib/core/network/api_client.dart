@@ -949,6 +949,11 @@ abstract class PsyberApiClient {
     bool markSeen = true,
   });
 
+  Future<List<int>> getDeskRawBytes(
+    ConnectionProfile profile,
+    String path,
+  );
+
   Future<DeskNoteDetail> createDeskNote(
     ConnectionProfile profile, {
     String? title,
@@ -4314,6 +4319,66 @@ class HttpPsyberApiClient implements PsyberApiClient {
     return DeskNoteDetail.fromJson(
       raw is Map<String, dynamic> ? raw : const <String, dynamic>{},
     );
+  }
+
+  @override
+  Future<List<int>> getDeskRawBytes(
+    ConnectionProfile profile,
+    String path,
+  ) async {
+    final uri = Uri.parse('${normalizeBaseUrl(profile.baseUrl)}/api/v1/desk/raw')
+        .replace(queryParameters: <String, String>{'path': path});
+    final client = _clientFactory();
+    const timeout = Duration(seconds: 25);
+    client.connectionTimeout = timeout;
+    try {
+      final req = await client.openUrl('GET', uri).timeout(timeout);
+      if (profile.token.isNotEmpty) {
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${profile.token}');
+      }
+      const maxRawBytes = 25 * 1024 * 1024;
+      final res = await req.close().timeout(timeout);
+      final builder = BytesBuilder(copy: false);
+      await for (final part in res.timeout(timeout)) {
+        builder.add(part);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          if (builder.length > 64 * 1024) break;
+        } else if (builder.length > maxRawBytes) {
+          throw const ApiException(
+            statusCode: 413,
+            code: 'FILE_TOO_LARGE',
+            message: '文件过大（超过 25 MB 限制）',
+          );
+        }
+      }
+      final bytes = builder.takeBytes();
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        var code = 'HTTP_${res.statusCode}';
+        var message = '下载书桌文件失败（HTTP ${res.statusCode}）';
+        try {
+          final decoded = jsonDecode(utf8.decode(bytes));
+          if (decoded is Map<String, dynamic>) {
+            final err = decoded['error'];
+            if (err is Map<String, dynamic>) {
+              final errCode = err['code'] as String?;
+              final errMsg = err['message'] as String?;
+              if (errCode != null && errCode.trim().isNotEmpty) code = errCode.trim();
+              if (errMsg != null && errMsg.trim().isNotEmpty) message = errMsg.trim();
+            }
+          }
+        } catch (_) {
+          // 保留默认错误文案
+        }
+        throw ApiException(
+          statusCode: res.statusCode,
+          code: code,
+          message: message,
+        );
+      }
+      return bytes;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   @override
